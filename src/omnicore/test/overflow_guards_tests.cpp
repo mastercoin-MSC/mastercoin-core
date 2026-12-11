@@ -32,6 +32,7 @@
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/tx.h>
+#include <omnicore/validationinterface.h>
 
 #include <chainparams.h>
 #include <test/util/setup_common.h>
@@ -61,8 +62,10 @@ const uint64_t OVER_MAX_AMOUNT = MAX_AMOUNT + 1;
 /**
  * Fixture: mainnet consensus parameters (the unit test default), with
  * send-to-many enabled as it is on testnet and regtest, so its logic
- * can be exercised, and with a fresh smart property database, which
- * the logic handlers consult for property validation.
+ * can be exercised, with a fresh smart property database, which
+ * the logic handlers consult for property validation, and with a
+ * registered validation interface, which interpretPacket() requires
+ * for its active-chain lookup.
  */
 class OverflowGuardsTestingSetup : public BasicTestingSetup
 {
@@ -71,6 +74,19 @@ public:
         : oldAmountBoundsBlock(ConsensusParams().AMOUNTBOUNDS_FEATURE_BLOCK),
           oldSendToManyBlock(ConsensusParams().MSC_SEND_TO_MANY_BLOCK)
     {
+        // interpretPacket() looks the transaction's block up in the
+        // active chain, which goes through the validation interface;
+        // without a registered interface, the lookup throws
+        // std::logic_error.  Production registers the interface during
+        // node initialisation (omnicore.cpp), so do the same here.
+        // Its chain is empty, so the lookup simply yields no block
+        // index, which the logic handlers tolerate.  Only register if
+        // none is registered yet, and unregister again on teardown.
+        if (!omniValidationInterface) {
+            omniValidationInterface = std::make_shared<COmniValidationInterface>();
+            createdValidationInterface = true;
+        }
+
         MutableConsensusParams().MSC_SEND_TO_MANY_BLOCK = 0;
 
         if (nullptr == pDbSpInfo) {
@@ -88,6 +104,10 @@ public:
             delete pDbSpInfo;
             pDbSpInfo = nullptr;
         }
+
+        if (createdValidationInterface) {
+            omniValidationInterface.reset();
+        }
     }
 
     //! Forces FEATURE_AMOUNTBOUNDS active for subsequent test transactions.
@@ -101,6 +121,7 @@ private:
     const int oldAmountBoundsBlock;
     const int oldSendToManyBlock;
     bool createdSpInfo = false;
+    bool createdValidationInterface = false;
 };
 
 /** Builds a CMPTransaction for the payload, ready to execute logic. */
