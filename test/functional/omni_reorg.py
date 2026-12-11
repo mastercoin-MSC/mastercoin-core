@@ -4,6 +4,8 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test token balance after reorg."""
 
+import time
+
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (assert_equal, connect_nodes)
 
@@ -18,6 +20,14 @@ class OmniReorgTest(BitcoinTestFramework):
         # Get address for mining and token issuance
         token_address = self.nodes[0].getnewaddress()
         self.nodes[0].generatetoaddress(101, token_address)
+        # Wait until the wallet has processed the mined blocks and a coinbase
+        # is mature in its view: Omni input selection only considers outputs
+        # with available wallet credit, and on fast machines this RPC can
+        # otherwise race the wallet's block processing and fail with -206.
+        for _ in range(60):
+            if self.nodes[0].getbalances()['mine']['trusted'] > 0:
+                break
+            time.sleep(1)
 
         # Create test token
         creation_tx = self.nodes[0].omni_sendissuancefixed(token_address, 2, 2, 0, "", "", "TESTTOKEN", "", "", "100000")
