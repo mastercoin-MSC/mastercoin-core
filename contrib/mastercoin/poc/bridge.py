@@ -160,6 +160,40 @@ class FederationPool:
         self.total_pegged_in: int = 0
         self.total_pegged_out: int = 0
 
+        # Auto-discover compiled Rust verifier for ~20x faster live verification
+        from pathlib import Path
+        candidate = (
+            Path(__file__).resolve().parents[1]
+            / "poc-rs"
+            / "target"
+            / "release"
+            / "mastercoin-shielded"
+        )
+        self.rust_verifier_bin: Optional[str] = str(candidate) if candidate.is_file() else None
+
+    def _verify_transfer(self, tx: crypto.ShieldedTransfer) -> Tuple[bool, str]:
+        """Verify a ShieldedTransfer using the Rust verifier if built, else Python."""
+        if self.rust_verifier_bin:
+            import subprocess
+            payload = bytearray(struct.pack(">I", len(self.notes)))
+            for n in self.notes:
+                payload.extend(n.commitment)
+                payload.extend(n.note_pk)
+            tx_bytes = tx.serialize()
+            payload.extend(struct.pack(">I", len(tx_bytes)))
+            payload.extend(tx_bytes)
+            proc = subprocess.run(
+                [self.rust_verifier_bin, "verify-tx"],
+                input=bytes(payload),
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, "ok (rust)"
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            return False, err or "rust verify-tx failed"
+        return crypto.verify_shielded_transfer(self.ring_snapshot(), tx)
+
     def live_operators(self) -> List[Operator]:
         return [op for op in self.operators if op.online]
 
@@ -267,8 +301,7 @@ class FederationPool:
         if tx.nullifier in self.nullifiers:
             raise ValueError("Double-spend rejected: nullifier already spent")
 
-        ring = self.ring_snapshot()
-        ok, reason = crypto.verify_shielded_transfer(ring, tx)
+        ok, reason = self._verify_transfer(tx)
         if not ok:
             raise ValueError(f"Invalid shielded transfer proof: {reason}")
 
@@ -335,8 +368,7 @@ class FederationPool:
                 f"Peg-out refused: destination Omni address {tx.exit_address} is frozen by issuer"
             )
 
-        ring = self.ring_snapshot()
-        ok, reason = crypto.verify_shielded_transfer(ring, tx)
+        ok, reason = self._verify_transfer(tx)
         if not ok:
             raise ValueError(f"Invalid peg-out proof: {reason}")
 

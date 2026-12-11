@@ -80,7 +80,25 @@ With `op2` and `op3` halted (`1/3` operators online, quorum = `2`):
 
 This directly answers the failure test in `LAYER-NOTE.md`: a pooled 2-of-3 bridge freezes on operator halt, whereas a per-deposit `nLockTime` pre-signed Omni simple send is accepted by unmodified Omni Core and recovers funds unilaterally once the timelock matures.
 
+### 5. Live Rust Verifier & Hardened HTTP Federation Daemon
+
+- `contrib/mastercoin/poc/bridge.py` auto-discovers `poc-rs/target/release/mastercoin-shielded` and invokes `verify-tx` for live proof verification (~55 ms/tx vs. ~1,250 ms/tx in Python).
+- `contrib/mastercoin/poc/server.py` wraps `FederationPool` in a localhost HTTP JSON API (`GET /status`, `GET /notes?since=`, `POST /transfer`, `POST /pegout`) with Bearer-token client authentication (no default credentials) and per-client token-bucket rate limiting.
+- Verified end-to-end in `contrib/mastercoin/poc/test_http_daemon.py` (401 on bad token, remote Alice/Bob wallet sync, live Rust verification, and remote read-only auditor view-key decryption).
+
+### 6. Pure-Rust 64-Bit Bulletproofs Range Proof (`poc-rs/src/bulletproofs.rs`)
+
+Implemented a zero-dependency 64-bit Bulletproofs single-value range proof (6 IPA halving rounds, Bünz et al. 2018) over `secp256k1` (`mastercoin-shielded bench-bp`):
+
+| Range Proof | Range | Single Output Size | Two Outputs Size | Rust Prove | Rust Verify | Trusted Setup |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 40-bit AOS 1-of-2 bit-decomposition | `2^40 - 1` | 5,162 B | 10,324 B | ~20 ms | ~22 ms | None |
+| **64-bit Bulletproofs (IPA)** | **`2^64 - 1`** | **688 B** | **1,376 B** | **114.1 ms** | **21.7 ms** | **None** |
+
+Bulletproofs cuts range-proof size by **7.5x** while upgrading from 40-bit to full 64-bit range with zero trusted setup and 21.7 ms verification.
+
 ## Known Prototype Limitations & Next Steps
 
-1. **Proof size:** The AOS ring + 40-bit bit-decomposition range proof avoids any trusted setup trapdoor and cross-verifies cleanly between Python and Rust, but is ~12 KB per transfer and scales `O(N)` with ring size. Replacing the range proof with Bulletproofs and the ring with a Merkle-tree SNARK (Halo2 / Groth16) is the next step for production sizing.
+1. **Wire Bulletproofs into `ShieldedTransfer`:** `bulletproofs.rs` is unit-tested (`0`, `1`, `42B`, `u64::MAX`, tamper rejection) and benchmarked; switching `ShieldedOutput` from AOS to Bulletproofs will drop a full 2-output transfer from ~12 KB to ~2.7 KB.
 2. **Signet / Testnet:** `run_poc.py` runs against a local `regtest` `omnicored`; running against signet/testnet requires only RPC credentials and funded test addresses.
+

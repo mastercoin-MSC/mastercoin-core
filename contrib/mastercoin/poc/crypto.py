@@ -721,6 +721,72 @@ class ShieldedTransfer:
         out.extend(bp)
         return bytes(out)
 
+    @classmethod
+    def deserialize(cls, data: bytes) -> "ShieldedTransfer":
+        pos = 0
+        ring_size, exit_amount, addr_len = struct.unpack_from(">IQH", data, pos)
+        pos += 14
+        exit_address = data[pos : pos + addr_len].decode("utf-8")
+        pos += addr_len
+        c_in_blinded = data[pos : pos + 33]
+        pos += 33
+        nullifier = data[pos : pos + 33]
+        pos += 33
+        (num_outputs,) = struct.unpack_from(">H", data, pos)
+        pos += 2
+        outputs: List[ShieldedOutput] = []
+        for _ in range(num_outputs):
+            (ob_len,) = struct.unpack_from(">I", data, pos)
+            pos += 4
+            ob = data[pos : pos + ob_len]
+            pos += ob_len
+            c_out = ob[0:33]
+            p_out = ob[33:66]
+            ev_len, rp_len = struct.unpack_from(">II", ob, 66)
+            ev_bytes = ob[74 : 74 + ev_len]
+            rp_bytes = ob[74 + ev_len : 74 + ev_len + rp_len]
+            eph = ev_bytes[0:33]
+            nonce = ev_bytes[33:45]
+            (ct_len,) = struct.unpack_from(">H", ev_bytes, 45)
+            ct = ev_bytes[47 : 47 + ct_len]
+            outputs.append(
+                ShieldedOutput(
+                    commitment=c_out,
+                    note_pk=p_out,
+                    envelope=EncryptedEnvelope(ephemeral_pk=eph, nonce=nonce, ciphertext=ct),
+                    range_proof=RangeProof.deserialize(rp_bytes),
+                )
+            )
+        rp_len, bp_len = struct.unpack_from(">II", data, pos)
+        pos += 8
+        rp_bytes = data[pos : pos + rp_len]
+        pos += rp_len
+        bp_bytes = data[pos : pos + bp_len]
+        (n_resp,) = struct.unpack_from(">I", rp_bytes, 0)
+        c0 = int.from_bytes(rp_bytes[4:36], "big")
+        resps = []
+        rpos = 36
+        for _ in range(n_resp):
+            sd = int.from_bytes(rp_bytes[rpos : rpos + 32], "big")
+            sk = int.from_bytes(rp_bytes[rpos + 32 : rpos + 64], "big")
+            resps.append((sd, sk))
+            rpos += 64
+        ring_proof = RingProof(c0=c0, responses=resps)
+        balance_proof = SchnorrProof(
+            r_point=bp_bytes[0:33],
+            s=int.from_bytes(bp_bytes[33:65], "big"),
+        )
+        return cls(
+            ring_size=ring_size,
+            c_in_blinded=c_in_blinded,
+            nullifier=nullifier,
+            outputs=outputs,
+            exit_amount=exit_amount,
+            exit_address=exit_address,
+            ring_proof=ring_proof,
+            balance_proof=balance_proof,
+        )
+
 
 def build_shielded_transfer(
     ring: Sequence[Tuple[Point, Point]],

@@ -6,6 +6,7 @@
 //!   replay-pool <file.bin>    - Independently replay a serialized pool transcript (JSON)
 //!   generator-h               - Print compressed hex of Pedersen generator H
 
+mod bulletproofs;
 mod secp256k1;
 mod sha256;
 mod shielded;
@@ -93,6 +94,96 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "verify-tx" => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            if buf.len() < 8 {
+                eprintln!("{{\"ok\":false,\"error\":\"input too short\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut pos = 0usize;
+            let ring_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + ring_len * 66 + 4 > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated ring\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut ring = Vec::with_capacity(ring_len);
+            for _ in 0..ring_len {
+                let c_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"ring C: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                let p_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"ring P: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                ring.push((c_pt, p_pt));
+            }
+            let tx_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + tx_len > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated tx\"}}");
+                return ExitCode::FAILURE;
+            }
+            let tx = match shielded::ShieldedTransfer::deserialize(&buf[pos..pos + tx_len]) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"deserialize: {}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t0 = Instant::now();
+            match shielded::verify_shielded_transfer(&ring, &tx) {
+                Ok(()) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    println!("{{\"ok\":true,\"verify_ms\":{:.3}}}", ms);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "bench-bp" => {
+            let v: u64 = 123_456_789_012_345;
+            let r = secp256k1::random_scalar_from_urandom();
+            let c = secp256k1::pedersen_commit(v, r);
+            // Warm up generators
+            let _ = bulletproofs::prove_bulletproof_64(0, r, b"warmup");
+            let t0 = Instant::now();
+            let bp = bulletproofs::prove_bulletproof_64(v, r, b"bench-bp");
+            let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let bytes = bp.serialize();
+            let t1 = Instant::now();
+            let ok = bulletproofs::verify_bulletproof_64(c, &bp, b"bench-bp");
+            let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            if !ok {
+                eprintln!("Bulletproof verification failed!");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{{\"bits\":64,\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"proof_bytes\":{},\"two_output_total_bytes\":{}}}",
+                prove_ms,
+                verify_ms,
+                bytes.len(),
+                bytes.len() * 2
+            );
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("Unknown subcommand: {}", other);
             ExitCode::FAILURE
@@ -102,6 +193,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::bulletproofs::*;
     use super::secp256k1::*;
     use super::shielded::*;
 
@@ -113,13 +205,10 @@ mod tests {
         assert_eq!(g2, mul_g(Scalar::from_u64(2)));
         let g3 = point_add(g2, g);
         assert_eq!(g3, mul_g(Scalar::from_u64(3)));
-        // G + (-G) = O
         assert!(point_add(g, g.neg()).infinity);
-        // Round-trip SEC1 compression
         let enc = g3.to_bytes();
         let dec = AffinePoint::from_bytes(&enc).unwrap();
         assert_eq!(g3, dec);
-        // Scalar inverse
         let a = Scalar::from_u64(123456789);
         assert_eq!(a.mul(a.inv()), Scalar::ONE);
     }
@@ -133,6 +222,20 @@ mod tests {
         assert!(verify_range(c, &rp, b"rust-ctx"));
         assert!(!verify_range(pedersen_commit(v + 1, r), &rp, b"rust-ctx"));
         assert!(!verify_range(c, &rp, b"wrong-ctx"));
+    }
+
+    #[test]
+    fn test_bulletproof_64_valid_and_tamper() {
+        for &v in &[0u64, 1u64, 42_000_000_000u64, u64::MAX] {
+            let r = random_scalar_from_urandom();
+            let c = pedersen_commit(v, r);
+            let bp = prove_bulletproof_64(v, r, b"bp-test");
+            assert_eq!(bp.serialize().len(), BulletproofRangeProof::BYTE_LEN);
+            assert!(verify_bulletproof_64(c, &bp, b"bp-test"));
+            // Tamper: wrong commitment or context must fail
+            assert!(!verify_bulletproof_64(pedersen_commit(v.wrapping_add(1), r), &bp, b"bp-test"));
+            assert!(!verify_bulletproof_64(c, &bp, b"wrong-ctx"));
+        }
     }
 
     #[test]
