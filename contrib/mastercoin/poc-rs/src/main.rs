@@ -18,6 +18,9 @@ mod shielded_v2;
 mod surjection;
 mod triptych;
 mod wal;
+mod xmr_swap;
+#[cfg(test)]
+mod xmr_swap_vectors;
 
 use std::env;
 use std::fs;
