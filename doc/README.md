@@ -5,7 +5,7 @@ Setup
 ---------------------
 Mastercoin Core is a maintained fork of Omni Core, built on Bitcoin Core. It implements the Mastercoin protocol layer on Bitcoin and, like its Bitcoin Core base, downloads and, by default, stores the entire history of Bitcoin transactions, which requires a few hundred gigabytes of disk space. Depending on the speed of your computer and network connection, the synchronization process can take anywhere from a few hours to a day or more.
 
-To download Mastercoin Core, visit the [releases page](https://github.com/voantony/mastercoin-core/releases) of this repository.
+To download Mastercoin Core, visit the [releases page](https://github.com/mastercoin-MSC/mastercoin-core/releases) of this repository.
 
 Running
 ---------------------

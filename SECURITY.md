@@ -4,7 +4,7 @@
 
 The Mastercoin protocol evolves over time. To avoid any consensus divergences, for example when a user with an old version considers a transaction as valid, while it is actually invalid under new rules, it is recommended to always run the latest version of Mastercoin Core:
 
-https://github.com/voantony/mastercoin-core/releases
+https://github.com/mastercoin-MSC/mastercoin-core/releases
 
 
 ## Reporting a Vulnerability
