@@ -14,8 +14,10 @@ reference output in that case, so the change output doubles as the
 reference output and goes to the fee address.
 """
 
+import os
 from decimal import Decimal
 
+from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
@@ -29,6 +31,26 @@ def outputs_to(raw_tx, address):
 
 
 class OmniFundedSend(BitcoinTestFramework):
+    def funded_send(self, node, *args):
+        """Call omni_funded_send, dumping the node's Omni log on failure.
+
+        The builder only reports a generic error code to the RPC caller;
+        the actual reason (e.g. why the wallet refused to create the
+        transaction) is written to omnicore.log, which the test framework
+        does not include in its own log output.
+        """
+        try:
+            return node.omni_funded_send(*args)
+        except JSONRPCException:
+            log_path = os.path.join(node.datadir, "regtest", "omnicore.log")
+            try:
+                with open(log_path) as f:
+                    tail = f.readlines()[-50:]
+                self.log.warning("omnicore.log tail:\n" + "".join(tail))
+            except OSError as e:
+                self.log.warning(f"could not read omnicore.log: {e}")
+            raise
+
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
@@ -117,7 +139,7 @@ class OmniFundedSend(BitcoinTestFramework):
         assert_equal(len(funded_coins), 2)
         sender1_btc_before = sum(sender1_before.values())
 
-        txid = node.omni_funded_send(sender1, receiver, property_id, "25", fee1)
+        txid = self.funded_send(node, sender1, receiver, property_id, "25", fee1)
         self.generatetoaddress(node, 1, coinbase_address)
 
         result = node.omni_gettransaction(txid)
@@ -169,7 +191,7 @@ class OmniFundedSend(BitcoinTestFramework):
         fee2_before = unspent_at(node, fee2)
         fee2_btc_before = sum(fee2_before.values())
 
-        txid = node.omni_funded_send(sender2, receiver, property_id, "25", fee2)
+        txid = self.funded_send(node, sender2, receiver, property_id, "25", fee2)
         self.generatetoaddress(node, 1, coinbase_address)
 
         result = node.omni_gettransaction(txid)
@@ -198,7 +220,7 @@ class OmniFundedSend(BitcoinTestFramework):
         node.sendtoaddress(fee3, 0.5)
         self.generatetoaddress(node, 1, coinbase_address)
 
-        txid = node.omni_funded_send(sender3, fee3, property_id, "10", fee3)
+        txid = self.funded_send(node, sender3, fee3, property_id, "10", fee3)
         self.generatetoaddress(node, 1, coinbase_address)
 
         result = node.omni_gettransaction(txid)

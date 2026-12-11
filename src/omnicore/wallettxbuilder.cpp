@@ -275,46 +275,6 @@ int GetDryPayloadOutputCount(
 }
 
 #ifdef ENABLE_WALLET
-/** Locks all available coins that are not in the set of destinations. */
-static void LockUnrelatedCoins(
-        interfaces::Wallet* iWallet,
-        const std::set<CTxDestination>& destinations,
-        std::vector<COutPoint>& retLockedCoins)
-{
-    if (!iWallet) {
-        return;
-    }
-
-    // lock any other output
-    std::vector<COutput> vCoins;
-    iWallet->availableCoins(vCoins, nullptr, 0);
-
-    for (COutput& output : vCoins) {
-        CTxDestination address;
-        const CScript& scriptPubKey = output.txout.scriptPubKey;
-        bool fValidAddress = ExtractDestination(scriptPubKey, address);
-
-        // don't lock specified coins, but any other
-        if (fValidAddress && destinations.count(address)) {
-            continue;
-        }
-
-        bool write_to_db = false;
-        iWallet->lockCoin(output.outpoint, write_to_db);
-        retLockedCoins.push_back(output.outpoint);
-    }
-}
-
-/** Unlocks all coins, which were previously locked. */
-static void UnlockCoins(
-        interfaces::Wallet* iWallet,
-        const std::vector<COutPoint>& vToUnlock)
-{
-    for (const COutPoint& output : vToUnlock) {
-        iWallet->unlockCoin(output);
-    }
-}
-
 /**
  * Creates and sends a raw transaction by selecting the coins of the sender
  * the transaction requires (an input anchoring the sender, plus the output
@@ -382,7 +342,12 @@ int CreateFundedTransaction(
     // check below), so the change must go to the fee address in that case.
     CCoinControl coinControl;
     coinControl.destChange = DecodeDestination(receiverAddress == feeAddress ? feeAddress : senderAddress);
-    coinControl.m_allow_other_inputs = true;
+    // Only the coins pre-selected below may be used: the sender's coins,
+    // plus coins of the fee source if the sender cannot cover the costs
+    // alone. The wallet must not pull in any other coins of the wallet,
+    // mirroring the other Omni wallet builders, which also work with
+    // pre-selected coins only.
+    coinControl.m_allow_other_inputs = false;
 
     // Amount required for the outputs (the payload output carries no value)
     CAmount outputAmount{0};
@@ -390,39 +355,45 @@ int CreateFundedTransaction(
         outputAmount += recipient.nAmount;
     }
 
-    // prepare sources for fees: while creating the transaction, only coins
-    // of the fee source may be added on top of the selected sender coins
-    std::set<CTxDestination> feeSources;
-    feeSources.insert(DecodeDestination(feeAddress));
-
-    std::vector<COutPoint> vLockedCoins;
-
     CAmount nFeeRet{0};
     CTransactionRef wtxNew;
 
     // Select only the sender coins the transaction requires, mirroring
     // WalletTxBuilder: enough to cover the outputs and the estimated fee.
-    // Any shortfall is covered by the fee source, whose coins are the only
-    // unlocked "other inputs" while the transaction is created. If the
-    // wallet reports a higher required fee, select more sender coins and
+    // Any shortfall is topped up by pre-selecting coins of the fee source,
+    // so the transaction is created from the pre-selected coins alone. If
+    // the wallet reports a higher required fee, select more coins and
     // retry. Previously, SelectAllCoins was used instead, and because every
     // pre-selected coin is consumed by the wallet, a funded send spent the
     // sender's whole UTXO set and sent the remainder to the fee address as
     // change.
     CAmount nFeeRequired = iWallet->getMinimumFee(1000, coinControl, nullptr, nullptr);
 
+    // The sender's pre-selected coins, remembered before any fee source
+    // coins are selected, so the rebuilt transaction below can put a
+    // sender coin first (the sender of a Class C transaction is identified
+    // by the address of its first input)
+    std::set<COutPoint> senderInputs;
+
     while (true) {
-        // Note: the selection has to happen before locking, because
-        // SelectCoins skips locked coins
-        mastercore::SelectCoins(*iWallet, senderAddress, coinControl, outputAmount + nFeeRequired);
+        CAmount nSenderSelected = mastercore::SelectCoins(*iWallet, senderAddress, coinControl, outputAmount + nFeeRequired);
 
         if (!coinControl.HasSelected()) {
             PrintToLog("%s: ERROR: sender %s has no coins\n", __func__, senderAddress);
             return MP_INPUTS_INVALID;
         }
 
-        vLockedCoins.clear();
-        LockUnrelatedCoins(iWallet, feeSources, vLockedCoins);
+        if (senderInputs.empty()) {
+            std::vector<COutPoint> vSelectedInputs;
+            coinControl.ListSelected(vSelectedInputs);
+            senderInputs.insert(vSelectedInputs.begin(), vSelectedInputs.end());
+        }
+
+        // Top up from the fee source, if the sender cannot cover the
+        // outputs and the estimated fee on its own
+        if (nSenderSelected < outputAmount + nFeeRequired) {
+            mastercore::SelectCoins(*iWallet, feeAddress, coinControl, outputAmount + nFeeRequired - nSenderSelected);
+        }
 
         nChangePosRet = 0; // add change first
         auto result = iWallet->createTransaction(vecRecipients, coinControl, false /* sign */, nChangePosRet, nFeeRet, true /* omni */, &nFeeRequired);
@@ -432,11 +403,6 @@ int CreateFundedTransaction(
             wtxNew = result.value();
             break;
         }
-
-        // Restore the original locking state before a possible retry (on
-        // success, the coins stay locked until they are unlocked below)
-        UnlockCoins(iWallet, vLockedCoins);
-        vLockedCoins.clear();
 
         if (nFeeRet == nFeeRequired) {
             strFailReason = ErrorString(result).original;
@@ -464,18 +430,27 @@ int CreateFundedTransaction(
 
     if (fSuccess)
     {
+        std::set<COutPoint> addedInputs;
+
+        // add the sender's pre-selected coins first: the sender of a
+        // Class C transaction is identified by the address of its first
+        // input, so a fee source coin must not precede them
         std::vector<COutPoint> vSelectedInputs;
         coinControl.ListSelected(vSelectedInputs);
-
-        // add previously selected coins
         for(const COutPoint& txIn : vSelectedInputs) {
-            tx.vin.push_back(CTxIn(txIn));
+            if (senderInputs.count(txIn)) {
+                tx.vin.push_back(CTxIn(txIn));
+                addedInputs.insert(txIn);
+            }
         }
 
-        // add other selected coins
+        // add the remaining inputs (the fee source's pre-selected coins,
+        // and any sender coins selected on a retry) in the order chosen
+        // by the wallet
         for(const CTxIn& txin : wtxNew->vin) {
-            if (!coinControl.IsSelected(txin.prevout)) {
+            if (!addedInputs.count(txin.prevout)) {
                 tx.vin.push_back(txin);
+                addedInputs.insert(txin.prevout);
             }
         }
 
@@ -484,9 +459,6 @@ int CreateFundedTransaction(
             tx.vout.push_back(txOut);
         }
     }
-
-    // restore original locking state
-    UnlockCoins(iWallet, vLockedCoins);
 
     // lock selected outputs for this transaction // TODO: could be removed?
     if (fSuccess) {
