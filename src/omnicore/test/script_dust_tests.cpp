@@ -147,4 +147,20 @@ BOOST_AUTO_TEST_CASE(dust_threshold_multisig_uncompressed_compressed_compressed)
 }
 
 
+BOOST_AUTO_TEST_CASE(dust_threshold_reference_amount_core32)
+{
+    // Core 29.1+ lowered DEFAULT_MIN_RELAY_TX_FEE to 100 sat/kvB, but the Omni
+    // reference output amount must stay as develop / v0.12.0.1 produce it:
+    // Omni's minRelayTxFee global is pinned to DUST_RELAY_TX_FEE (3000 sat/kvB),
+    // so a P2PKH reference output is 546 * 3 = 1638 sat, not ~54 sat.
+    BOOST_CHECK_EQUAL(DUST_RELAY_TX_FEE, 3000);
+    minRelayTxFee = CFeeRate(DUST_RELAY_TX_FEE);
+    std::vector<unsigned char> vchScript = ParseHex(
+        "76a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac");
+    CScript script(vchScript.begin(), vchScript.end());
+    BOOST_CHECK_EQUAL(OmniGetDustThreshold(script), 1638);
+    BOOST_CHECK(OmniGetDustThreshold(script) >= 546);
+    minRelayTxFee = minRelayTxFeeOriginal;
+}
+
 BOOST_AUTO_TEST_SUITE_END()

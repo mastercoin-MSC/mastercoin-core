@@ -239,8 +239,8 @@ CMainConsensusParams::CMainConsensusParams()
     SCRIPTHASH_BLOCK = 322000;
     MULTISIG_BLOCK = 0;
     NULLDATA_BLOCK = 395000;
-    WITNESS_V0_BLOCK = 999999;
-    WITNESS_V1_BLOCK = 999999;
+    WITNESS_V0_BLOCK = std::numeric_limits<int>::max();
+    WITNESS_V1_BLOCK = std::numeric_limits<int>::max();
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 249498;

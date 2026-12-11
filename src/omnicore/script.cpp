@@ -328,7 +328,9 @@ std::string TryEncodeOmniAddress(const std::string& address)
 {
     if (fOmniSafeAddresses) {
         auto dest = DecodeDestination(address);
-        if (dest.index() > 2) {
+        if (std::holds_alternative<WitnessV0KeyHash>(dest) ||
+            std::holds_alternative<WitnessV0ScriptHash>(dest) ||
+            std::holds_alternative<WitnessV1Taproot>(dest)) {
             return EncodeOmniDestination(dest);
         }
     }
