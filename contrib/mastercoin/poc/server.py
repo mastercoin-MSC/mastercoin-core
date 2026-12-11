@@ -6,6 +6,11 @@ Exposes a FederationPool over localhost HTTP with:
   - Optional Bearer-token client auth (no default credentials)
   - Per-client token-bucket rate limiting on state-mutating POST endpoints
   - Live Rust verification via FederationPool._verify_transfer (~55 ms/tx)
+
+M4.1: when a v2 `MultiAssetShieldedPool` is attached (`pool_v2`), the same
+daemon also serves the v2 pool under /v2/* (GET /v2/status, GET
+/v2/checkpoint, POST /v2/transfer) — previously /checkpoint served only the
+v1 pool's state under a synthetic pool_id. The v1 routes are unchanged.
 """
 
 from __future__ import annotations
@@ -53,8 +58,12 @@ class FederationHTTPServer:
         auth_token: Optional[str] = None,
         post_rate_per_sec: float = 10.0,
         post_burst: float = 20.0,
+        pool_v2: Optional[object] = None,
+        quorum_coordinator: Optional[object] = None,
     ):
         self.pool = pool
+        self.pool_v2 = pool_v2  # Optional[MultiAssetShieldedPool]
+        self.quorum_coordinator = quorum_coordinator  # Optional[QuorumCoordinator]
         self.auth_token = auth_token
         self._lock = threading.Lock()
         self._buckets: Dict[str, _TokenBucket] = {}
@@ -165,6 +174,55 @@ class FederationHTTPServer:
                         self._send_json(200, cp.to_dict())
                     return
 
+                if parsed.path == "/v2/status":
+                    if parent.pool_v2 is None:
+                        self._send_json(404, {"error": "no v2 pool attached"})
+                        return
+                    with parent._lock:
+                        p2 = parent.pool_v2
+                        self._send_json(
+                            200,
+                            {
+                                "pool_id": p2.pool_id.hex(),  # type: ignore[attr-defined]
+                                "allowed_assets": list(p2.allowed_assets),  # type: ignore[attr-defined]
+                                "notes": len(p2.notes),  # type: ignore[attr-defined]
+                                "nullifiers": len(p2.nullifiers),  # type: ignore[attr-defined]
+                                "epoch": p2.epoch,  # type: ignore[attr-defined]
+                                "pegged_in_by_asset": {
+                                    str(k): v for k, v in p2.pegged_in_by_asset.items()  # type: ignore[attr-defined]
+                                },
+                                "pegged_out_by_asset": {
+                                    str(k): v for k, v in p2.pegged_out_by_asset.items()  # type: ignore[attr-defined]
+                                },
+                                "state_root": p2.compute_state_root().hex(),  # type: ignore[attr-defined]
+                            },
+                        )
+                    return
+
+                if parsed.path == "/v2/checkpoint":
+                    if parent.pool_v2 is None:
+                        self._send_json(404, {"error": "no v2 pool attached"})
+                        return
+                    try:
+                        with parent._lock:
+                            p2 = parent.pool_v2
+                            if parent.quorum_coordinator is not None:
+                                epoch = p2.epoch + 1  # type: ignore[attr-defined]
+                                root = p2.compute_state_root()  # type: ignore[attr-defined]
+                                cp, responded = parent.quorum_coordinator.collect_checkpoint(  # type: ignore[attr-defined]
+                                    p2.pool_id, epoch, root  # type: ignore[attr-defined]
+                                )
+                                p2.epoch = epoch  # type: ignore[attr-defined]
+                                body = cp.to_dict()
+                                body["operators_responded"] = responded
+                                self._send_json(200, body)
+                            else:
+                                cp = p2.create_checkpoint()  # type: ignore[attr-defined]
+                                self._send_json(200, cp.to_dict())
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
                 if parsed.path == "/transcript":
                     with parent._lock:
                         raw = parent.pool.serialize_transcript()
@@ -195,6 +253,19 @@ class FederationHTTPServer:
                     req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
                 except Exception:
                     self._send_json(400, {"error": "invalid JSON"})
+                    return
+
+                if parsed.path == "/v2/transfer":
+                    if parent.pool_v2 is None:
+                        self._send_json(404, {"error": "no v2 pool attached"})
+                        return
+                    try:
+                        tx_bytes = bytes.fromhex(req_obj["tx_hex"])
+                        with parent._lock:
+                            res = parent.pool_v2.submit_transfer_v2(tx_bytes)  # type: ignore[attr-defined]
+                        self._send_json(200, res)
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
                     return
 
                 if parsed.path == "/transfer":

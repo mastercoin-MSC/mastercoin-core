@@ -20,13 +20,46 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from . import crypto, pq_kem
 from .bridge import NoteRecord, Operator
+from .m2 import IncrementalMerkleTree, MerkleProof, hash_note_leaf
 
 CHECKPOINT_MAGIC = b"MSC1"
-CHECKPOINT_PAYLOAD_LEN = 40  # 4B magic + 4B epoch + 32B state_root (<= 83B MAX_OP_RETURN_RELAY)
+# M4.1: the payload now binds the pool via an 8-byte truncated pool tag —
+# 4B magic + 8B pool_tag + 4B epoch + 32B state_root = 48 B (50 B script,
+# still <= 83B MAX_OP_RETURN_RELAY). The legacy 40-byte form (no pool_tag)
+# remains decodable for pre-M4.1 anchors; see LEGACY_CHECKPOINT_PAYLOAD_LEN.
+CHECKPOINT_PAYLOAD_LEN = 48  # 4B magic + 8B pool_tag + 4B epoch + 32B state_root
+LEGACY_CHECKPOINT_PAYLOAD_LEN = 40  # 4B magic + 4B epoch + 32B state_root
+
+
+def compute_pool_tag(pool_id: bytes) -> bytes:
+    """Truncated pool binding for L1 payloads: SHA256(tag-domain || pool_id)[:8]."""
+    if len(pool_id) != 32:
+        raise ValueError("pool_id must be 32 bytes")
+    return hashlib.sha256(b"Mastercoin:CheckpointPoolTag:v1" + pool_id).digest()[:8]
 BULLETPROOF_BYTE_LEN = 688
-PQ_ENVELOPE_PLAINTEXT_LEN = 80   # Fixed padded plaintext (<= 34B memo) to prevent length leakage
-PQ_ENVELOPE_CIPHERTEXT_LEN = 96  # 80B plaintext + 16B Poly1305 tag
-PQ_ENVELOPE_TOTAL_BYTES = 1 + 32 + pq_kem.MLKEM768_CT_BYTES + 12 + PQ_ENVELOPE_CIPHERTEXT_LEN  # 1,229 B
+PQ_ENVELOPE_PLAINTEXT_LEN = 80   # Padding block: plaintext is zero-padded to a multiple of 80 B
+PQ_ENVELOPE_CIPHERTEXT_LEN = 96  # One block: 80 B plaintext + 16 B Poly1305 tag
+PQ_ENVELOPE_TOTAL_BYTES = 1 + 32 + pq_kem.MLKEM768_CT_BYTES + 12 + PQ_ENVELOPE_CIPHERTEXT_LEN  # 1,229 B (one block)
+# M4.1: the fixed 80 B plaintext capped memos at 34 B with a hard ValueError.
+# Plaintext is now padded to a whole number of 80 B blocks (amount || asset ||
+# blinding || memo_len || memo || zeros), so memos of any length work while
+# short memos still produce exactly the legacy 1,229 B envelope, and envelope
+# length only ever reveals the memo's 80 B block count, never its exact size.
+
+
+def pq_padded_plaintext_len(raw_len: int) -> int:
+    """Smallest multiple of the 80 B block that holds `raw_len` bytes (>= 1 block)."""
+    blocks = max(1, -(-raw_len // PQ_ENVELOPE_PLAINTEXT_LEN))
+    return blocks * PQ_ENVELOPE_PLAINTEXT_LEN
+
+
+def is_pq_envelope_bytes(ev_bytes: bytes) -> bool:
+    """True if `ev_bytes` has the Hybrid PQ envelope shape (any block count)."""
+    if len(ev_bytes) < PQ_ENVELOPE_TOTAL_BYTES:
+        return False
+    if ev_bytes[0] != pq_kem.ENVELOPE_VERSION_HYBRID_PQ:
+        return False
+    return (len(ev_bytes) - PQ_ENVELOPE_TOTAL_BYTES) % PQ_ENVELOPE_PLAINTEXT_LEN == 0
 
 
 # ---------------------------------------------------------------------------
@@ -137,11 +170,15 @@ class HybridShieldedAddress:
 
 @dataclass
 class HybridPQEnvelope:
-    """Version-2 fixed-size (1,229 B) hybrid post-quantum encrypted note envelope."""
+    """Version-2 hybrid post-quantum encrypted note envelope.
+
+    1,229 B for memos up to 34 B (one 80 B plaintext block); longer memos
+    extend the ciphertext by whole 80 B blocks (see pq_padded_plaintext_len).
+    """
     eph_x25519_pk: bytes   # 32 bytes
     mlkem768_ct: bytes     # 1,088 bytes
     nonce: bytes           # 12 bytes
-    ciphertext: bytes      # 96 bytes (80 B fixed-padded plaintext + 16 B Poly1305 tag)
+    ciphertext: bytes      # N * 80 B block-padded plaintext + 16 B Poly1305 tag (96 B for N = 1)
 
     def serialize(self) -> bytes:
         return (
@@ -154,9 +191,10 @@ class HybridPQEnvelope:
 
     @classmethod
     def deserialize(cls, data: bytes) -> "HybridPQEnvelope":
-        if len(data) != PQ_ENVELOPE_TOTAL_BYTES:
+        if not is_pq_envelope_bytes(data):
             raise ValueError(
-                f"Invalid HybridPQEnvelope length: {len(data)} != {PQ_ENVELOPE_TOTAL_BYTES}"
+                f"Invalid HybridPQEnvelope length: {len(data)} "
+                f"(must be {PQ_ENVELOPE_TOTAL_BYTES} + k * {PQ_ENVELOPE_PLAINTEXT_LEN})"
             )
         if data[0] != pq_kem.ENVELOPE_VERSION_HYBRID_PQ:
             raise ValueError(f"Unexpected envelope version: {data[0]}")
@@ -167,7 +205,7 @@ class HybridPQEnvelope:
         pos += pq_kem.MLKEM768_CT_BYTES
         nonce = data[pos : pos + 12]
         pos += 12
-        ct_aead = data[pos : pos + PQ_ENVELOPE_CIPHERTEXT_LEN]
+        ct_aead = data[pos:]
         return cls(eph_x25519_pk=eph, mlkem768_ct=ct_kem, nonce=nonce, ciphertext=ct_aead)
 
 
@@ -177,9 +215,14 @@ def derive_stealth_output_pq(
     asset_id: int,
     memo: bytes = b"",
 ) -> Tuple[crypto.Point, crypto.Point, int, HybridPQEnvelope]:
-    """Create a Confidential Asset stealth output protected by ML-KEM-768 + X25519."""
-    if len(memo) > PQ_ENVELOPE_PLAINTEXT_LEN - 46:
-        raise ValueError(f"Memo exceeds {PQ_ENVELOPE_PLAINTEXT_LEN - 46}-byte fixed PQ envelope cap")
+    """Create a Confidential Asset stealth output protected by ML-KEM-768 + X25519.
+
+    Memos of any length are accepted: the plaintext is block-padded to a
+    multiple of 80 B (the memo length itself is carried in a u16 field, so
+    memos up to 65,535 B are representable).
+    """
+    if len(memo) > 0xFFFF:
+        raise ValueError("Memo exceeds the u16 length field (65,535 B)")
     spend_pk = crypto.bytes_to_point(recipient.spend_pk)
     ss_hybrid, eph_x25519_pk, mlkem_ct = pq_kem.hybrid_encaps(recipient.pq_view_pk)
 
@@ -194,7 +237,9 @@ def derive_stealth_output_pq(
         + struct.pack(">H", len(memo))
         + memo
     )
-    padded_payload = raw_payload + b"\x00" * (PQ_ENVELOPE_PLAINTEXT_LEN - len(raw_payload))
+    padded_payload = raw_payload + b"\x00" * (
+        pq_padded_plaintext_len(len(raw_payload)) - len(raw_payload)
+    )
     nonce = os.urandom(12)
     aead = ChaCha20Poly1305(ss_hybrid)
     aad = (
@@ -252,7 +297,7 @@ def try_decrypt_envelope_pq(
 
 
 # ---------------------------------------------------------------------------
-# 40-Byte L1 OP_RETURN State-Root Checkpoint Codec
+# 48-Byte L1 OP_RETURN State-Root Checkpoint Codec (pool-bound, M4.1)
 # ---------------------------------------------------------------------------
 @dataclass
 class PoolCheckpoint:
@@ -261,22 +306,43 @@ class PoolCheckpoint:
     state_root: bytes           # 32 bytes
     attestations: Dict[str, str] = field(default_factory=dict)  # operator_id -> Schnorr sig hex
 
+    def pool_tag(self) -> bytes:
+        return compute_pool_tag(self.pool_id)
+
     def encode_opreturn_payload(self) -> bytes:
-        """Encode 40-byte L1 OP_RETURN payload: 'MSC1' || epoch(u32 BE) || state_root(32B)."""
+        """Encode 48-byte L1 OP_RETURN payload:
+        'MSC1' || pool_tag(8B) || epoch(u32 BE) || state_root(32B).
+
+        M4.1: the legacy 40-byte payload did not bind the pool at all, so an
+        anchor for one pool was indistinguishable from another pool's anchor
+        at the same epoch; the 8-byte pool tag fixes that within the
+        83-byte OP_RETURN relay budget."""
         if len(self.state_root) != 32:
             raise ValueError("state_root must be 32 bytes")
         if not (0 <= self.epoch <= 0xFFFFFFFF):
             raise ValueError("epoch out of u32 range")
-        return CHECKPOINT_MAGIC + struct.pack(">I", self.epoch) + self.state_root
+        return (
+            CHECKPOINT_MAGIC
+            + self.pool_tag()
+            + struct.pack(">I", self.epoch)
+            + self.state_root
+        )
 
     @staticmethod
-    def decode_opreturn_payload(data: bytes) -> Tuple[int, bytes]:
-        if len(data) != CHECKPOINT_PAYLOAD_LEN:
-            raise ValueError(f"invalid checkpoint payload length: {len(data)}")
+    def decode_opreturn_payload(data: bytes) -> Tuple[Optional[bytes], int, bytes]:
+        """Decode a checkpoint payload -> (pool_tag | None, epoch, state_root).
+
+        Accepts the current 48-byte pool-bound form (pool_tag is 8 bytes)
+        and the legacy 40-byte form (pool_tag is None)."""
         if data[:4] != CHECKPOINT_MAGIC:
             raise ValueError(f"invalid checkpoint magic: {data[:4]!r}")
-        (epoch,) = struct.unpack(">I", data[4:8])
-        return epoch, data[8:40]
+        if len(data) == CHECKPOINT_PAYLOAD_LEN:
+            (epoch,) = struct.unpack(">I", data[12:16])
+            return data[4:12], epoch, data[16:48]
+        if len(data) == LEGACY_CHECKPOINT_PAYLOAD_LEN:
+            (epoch,) = struct.unpack(">I", data[4:8])
+            return None, epoch, data[8:40]
+        raise ValueError(f"invalid checkpoint payload length: {len(data)}")
 
     def signing_context(self) -> bytes:
         return b"Mastercoin:Checkpoint:v2" + self.pool_id + struct.pack(">I", self.epoch) + self.state_root
@@ -485,10 +551,7 @@ def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
         p_out = ob[66:99]
         (ev_len,) = struct.unpack_from(">I", ob, 99)
         ev_bytes = ob[103 : 103 + ev_len]
-        if (
-            len(ev_bytes) == PQ_ENVELOPE_TOTAL_BYTES
-            and ev_bytes[0] == pq_kem.ENVELOPE_VERSION_HYBRID_PQ
-        ):
+        if is_pq_envelope_bytes(ev_bytes):
             env: Any = HybridPQEnvelope.deserialize(ev_bytes)
         else:
             eph = ev_bytes[0:33]
@@ -552,6 +615,20 @@ class MultiAssetShieldedPool:
     def ring_bytes(self) -> List[Tuple[bytes, bytes]]:
         return [(n.commitment, n.note_pk) for n in self.notes]
 
+    def note_tree(self) -> IncrementalMerkleTree:
+        """The pool's incremental Merkle note tree (Milestone 2 structure)."""
+        tree = IncrementalMerkleTree()
+        for n in self.notes:
+            tree.append(hash_note_leaf(n.commitment, n.note_pk))
+        return tree
+
+    def note_tree_root(self) -> bytes:
+        return self.note_tree().root()
+
+    def prove_note_inclusion(self, index: int) -> MerkleProof:
+        """Light-client inclusion proof for the note at `index`."""
+        return self.note_tree().prove(index)
+
     def compute_state_root(self) -> bytes:
         h = hashlib.sha256()
         h.update(b"Mastercoin:PoolRoot:v2")
@@ -565,11 +642,21 @@ class MultiAssetShieldedPool:
                     self.pegged_out_by_asset.get(aid, 0),
                 )
             )
-        for n in self.notes:
-            h.update(n.commitment)
-            h.update(n.note_pk)
+        # Note set commitment: root of the incremental Merkle note tree
+        # (m2.IncrementalMerkleTree) instead of the previous linear hash
+        # over every note — append-only, O(log N) updates, and it gives
+        # each note a compact inclusion proof (see prove_note_inclusion).
+        h.update(self.note_tree_root())
+        # Nullifier set commitment: Merkle root over the sorted nullifiers
+        # (leaf = SHA256("Mastercoin:NullifierLeaf:v2" || nf)). Sorting
+        # keeps the root order-independent and deterministic across WAL
+        # replay, exactly as the previous linear hash was.
+        nf_tree = IncrementalMerkleTree()
         for nf in sorted(self.nullifiers):
-            h.update(nf)
+            nf_tree.append(
+                hashlib.sha256(b"Mastercoin:NullifierLeaf:v2" + nf).digest()
+            )
+        h.update(nf_tree.root())
         return h.digest()
 
     def _append_wal(self, record: Dict[str, Any]) -> None:
@@ -583,14 +670,50 @@ class MultiAssetShieldedPool:
     def mint_pegin(
         self,
         asset_id: int,
-        recipient: crypto.ShieldedAddress,
+        recipient: Any,
         amount: int,
         source: str = "pegin",
     ) -> NoteRecord:
+        """Peg funds in as a new pool note.
+
+        A classical `crypto.ShieldedAddress` recipient gets an env_version=1
+        envelope; a `HybridShieldedAddress` recipient gets an env_version=2
+        Hybrid PQ (ML-KEM-768 + X25519) envelope (M4.1 — previously peg-ins
+        were always classical even for PQ wallets).
+        """
         if asset_id not in self.allowed_assets:
             raise ValueError(f"Asset {asset_id} not enabled in pool")
         if amount <= 0:
             raise ValueError("Peg-in amount must be positive")
+        if isinstance(recipient, HybridShieldedAddress):
+            c_pt, p_pt, _, pq_env = derive_stealth_output_pq(
+                recipient, amount, asset_id, source.encode()
+            )
+            rec = NoteRecord(
+                index=len(self.notes),
+                commitment=crypto.point_to_bytes(c_pt),
+                note_pk=crypto.point_to_bytes(p_pt),
+                envelope=pq_env,
+                created_at=time.time(),
+                source=source,
+            )
+            self.notes.append(rec)
+            self.pegged_in_by_asset[asset_id] = (
+                self.pegged_in_by_asset.get(asset_id, 0) + amount
+            )
+            self._append_wal(
+                {
+                    "kind": "pegin",
+                    "env_version": 2,
+                    "asset_id": asset_id,
+                    "amount": amount,
+                    "commitment": rec.commitment.hex(),
+                    "note_pk": rec.note_pk.hex(),
+                    "envelope": pq_env.serialize().hex(),
+                    "source": source,
+                }
+            )
+            return rec
         c_pt, p_pt, _, env = derive_stealth_output_asset(recipient, amount, asset_id, source.encode())
         rec = NoteRecord(
             index=len(self.notes),
@@ -605,6 +728,7 @@ class MultiAssetShieldedPool:
         self._append_wal(
             {
                 "kind": "pegin",
+                "env_version": 1,
                 "asset_id": asset_id,
                 "amount": amount,
                 "commitment": rec.commitment.hex(),
@@ -709,11 +833,14 @@ class MultiAssetShieldedPool:
                     continue
                 rec = json.loads(line)
                 if rec["kind"] == "pegin":
-                    env = crypto.EncryptedEnvelope(
-                        ephemeral_pk=bytes.fromhex(rec["ephemeral_pk"]),
-                        nonce=bytes.fromhex(rec["nonce"]),
-                        ciphertext=bytes.fromhex(rec["ciphertext"]),
-                    )
+                    if rec.get("env_version") == 2:
+                        env = HybridPQEnvelope.deserialize(bytes.fromhex(rec["envelope"]))
+                    else:
+                        env = crypto.EncryptedEnvelope(
+                            ephemeral_pk=bytes.fromhex(rec["ephemeral_pk"]),
+                            nonce=bytes.fromhex(rec["nonce"]),
+                            ciphertext=bytes.fromhex(rec["ciphertext"]),
+                        )
                     pool.notes.append(
                         NoteRecord(
                             index=len(pool.notes),

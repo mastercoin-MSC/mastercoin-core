@@ -78,18 +78,19 @@ class TestMilestone4SignetAndQtProxy(unittest.TestCase):
 
         txid, payload_hex = anchorer.broadcast_checkpoint(cp, op_pks, quorum=2, fee_rate_btc_per_kvb=0.00002)
         self.assertEqual(len(txid), 64)
-        self.assertEqual(len(bytes.fromhex(payload_hex)), 40)
+        # M4.1: payload is 48 bytes (magic || pool_tag || epoch || state_root)
+        self.assertEqual(len(bytes.fromhex(payload_hex)), 48)
         self.assertEqual(
             rpc.calls,
             ["createrawtransaction", "fundrawtransaction", "signrawtransactionwithwallet", "sendrawtransaction"],
         )
 
-        # Build exact Bitcoin OP_RETURN script (42 bytes <= 83 B MAX_OP_RETURN_RELAY)
+        # Build exact Bitcoin OP_RETURN script (50 bytes <= 83 B MAX_OP_RETURN_RELAY)
         script = build_opreturn_script(cp)
-        self.assertEqual(len(script), 42)
+        self.assertEqual(len(script), 50)
         self.assertLessEqual(len(script), MAX_OP_RETURN_RELAY)
         parsed = parse_opreturn_script(script)
-        self.assertEqual(parsed, (1, root_1))
+        self.assertEqual(parsed, (cp.pool_tag(), 1, root_1))
 
         # Verify L1AnchorVerifier accepts valid anchor and rejects conflicting root at same epoch
         verifier = L1AnchorVerifier()
@@ -199,7 +200,7 @@ class TestMilestone4SignetAndQtProxy(unittest.TestCase):
             self.assertTrue(verified["ok"])
             self.assertTrue(verified["quorum_verified"])
             self.assertTrue(verified["l1_anchor_verified"])
-            self.assertEqual(len(bytes.fromhex(verified["opreturn_hex"])), 40)
+            self.assertEqual(len(bytes.fromhex(verified["opreturn_hex"])), 48)
         finally:
             proxy.stop()
             for srv in op_servers:

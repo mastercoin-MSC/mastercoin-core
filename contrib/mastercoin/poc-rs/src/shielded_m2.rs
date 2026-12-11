@@ -10,14 +10,15 @@ use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, compute_nullifier, mul_g, point_add, point_sub, random_scalar_from_urandom,
-    scalar_mul, AffinePoint, Scalar,
+    asset_generator, compute_nullifier, mul_g_ct, point_add, point_sub,
+    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
 use crate::shielded::{
     prove_ring_spend, prove_schnorr, verify_ring_spend, verify_schnorr, RingProof, SchnorrProof,
 };
-use crate::shielded_v2::ShieldedExitV2;
+use crate::shielded_v2::{triptych_depth, InputProofV2, ShieldedExitV2};
+use crate::triptych::{compute_triptych_nullifier, prove_triptych, verify_triptych};
 use crate::surjection::{
     blind_asset_tag, prove_asset_surjection, verify_asset_surjection, AssetSurjectionProof,
 };
@@ -31,7 +32,10 @@ pub struct DecoyInputM2 {
     pub ring_indices: Vec<u32>,
     pub c_in_blinded: [u8; 33],
     pub nullifier: [u8; 33],
-    pub ring_proof: RingProof,
+    /// Kind-tagged membership/spend proof (see `shielded_v2::InputProofV2`):
+    /// Triptych when the decoy ring size is a power of two >= 2 (the usual
+    /// case — the DEX relay uses 16), linear ring proof otherwise.
+    pub proof: InputProofV2,
 }
 
 #[derive(Clone, Debug)]
@@ -165,7 +169,7 @@ impl ShieldedTransferM2 {
             }
             out.extend_from_slice(&inp.c_in_blinded);
             out.extend_from_slice(&inp.nullifier);
-            let rp = inp.ring_proof.serialize();
+            let rp = inp.proof.serialize();
             out.extend_from_slice(&(rp.len() as u32).to_be_bytes());
             out.extend_from_slice(&rp);
         }
@@ -217,12 +221,12 @@ impl ShieldedTransferM2 {
             let c_in_blinded = cur.read_33()?;
             let nullifier = cur.read_33()?;
             let rp_len = cur.read_u32()? as usize;
-            let ring_proof = RingProof::deserialize(cur.read_exact(rp_len)?)?;
+            let proof = InputProofV2::deserialize(cur.read_exact(rp_len)?)?;
             inputs.push(DecoyInputM2 {
                 ring_indices,
                 c_in_blinded,
                 nullifier,
-                ring_proof,
+                proof,
             });
         }
 
@@ -412,8 +416,12 @@ pub fn prove_transfer_m2(
         }
         let (c_k, p_k) = pool_notes[real_note_idx];
         let delta = random_scalar_from_urandom();
-        let c_in_blinded = point_add(c_k, mul_g(delta));
-        let nullifier = compute_nullifier(w.note_sk, p_k);
+        let c_in_blinded = point_add(c_k, mul_g_ct(delta));
+        // Power-of-two decoy rings use the Triptych linking tag as nullifier.
+        let nullifier = match triptych_depth(w.ring_indices.len()) {
+            Some(_) => compute_triptych_nullifier(w.note_sk),
+            None => compute_nullifier(w.note_sk, p_k),
+        };
 
         sum_in_blinding = sum_in_blinding.add(w.blinding).add(delta);
         deltas.push(delta);
@@ -423,10 +431,10 @@ pub fn prove_transfer_m2(
             ring_indices: w.ring_indices.clone(),
             c_in_blinded: c_in_blinded.to_bytes(),
             nullifier: nullifier.to_bytes(),
-            ring_proof: RingProof {
+            proof: InputProofV2::Linear(RingProof {
                 c0: Scalar::ZERO,
                 responses: Vec::new(),
-            },
+            }),
         });
     }
 
@@ -444,12 +452,12 @@ pub fn prove_transfer_m2(
             .ok_or_else(|| format!("output {} asset_id {} not in allowed_asset_ids", idx, spec.asset_id))?;
 
         let (a_out, r_a) = match spec.r_a {
-            Some(ra) => (point_add(asset_generator(spec.asset_id), mul_g(ra)), ra),
+            Some(ra) => (point_add(asset_generator(spec.asset_id), mul_g_ct(ra)), ra),
             None => blind_asset_tag(spec.asset_id),
         };
         let r_v = spec.r_v.unwrap_or_else(random_scalar_from_urandom);
         // C_out = v * A_out + r_v * G = v * H_asset + (v * r_a + r_v) * G
-        let c_out = point_add(scalar_mul(Scalar::from_u64(spec.amount), a_out), mul_g(r_v));
+        let c_out = point_add(scalar_mul_ct(Scalar::from_u64(spec.amount), a_out), mul_g_ct(r_v));
         let total_g_blinding = Scalar::from_u64(spec.amount).mul(r_a).add(r_v);
 
         let mut ctx = Vec::with_capacity(32 + 33 + 2 + 33);
@@ -495,15 +503,27 @@ pub fn prove_transfer_m2(
         let mut inp_msg = Vec::with_capacity(34);
         inp_msg.extend_from_slice(&msg);
         inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
-        tx.inputs[i].ring_proof = prove_ring_spend(
-            &decoy_ring,
-            w.secret_pos_in_ring,
-            deltas[i],
-            w.note_sk,
-            c_in_pts[i],
-            nf_pts[i],
-            &inp_msg,
-        );
+        tx.inputs[i].proof = match triptych_depth(decoy_ring.len()) {
+            Some(depth) => InputProofV2::Triptych(prove_triptych(
+                &decoy_ring,
+                depth,
+                w.secret_pos_in_ring,
+                deltas[i],
+                w.note_sk,
+                c_in_pts[i],
+                nf_pts[i],
+                &inp_msg,
+            )?),
+            None => InputProofV2::Linear(prove_ring_spend(
+                &decoy_ring,
+                w.secret_pos_in_ring,
+                deltas[i],
+                w.note_sk,
+                c_in_pts[i],
+                nf_pts[i],
+                &inp_msg,
+            )),
+        };
     }
 
     let dr = sum_in_blinding.sub(sum_out_blinding);
@@ -559,8 +579,15 @@ pub fn verify_transfer_m2(
         let mut inp_msg = Vec::with_capacity(34);
         inp_msg.extend_from_slice(&msg);
         inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
-        if !verify_ring_spend(&decoy_ring, c_in, nf, &inp_msg, &inp.ring_proof) {
-            return Err(format!("input {} decoy ring spend proof invalid", i));
+        let proof_ok = match &inp.proof {
+            InputProofV2::Linear(rp) => verify_ring_spend(&decoy_ring, c_in, nf, &inp_msg, rp),
+            InputProofV2::Triptych(tp) => {
+                decoy_ring.len() == (1usize << tp.depth)
+                    && verify_triptych(&decoy_ring, c_in, nf, &inp_msg, tp)
+            }
+        };
+        if !proof_ok {
+            return Err(format!("input {} decoy membership/spend proof invalid", i));
         }
         sum_in = point_add(sum_in, c_in);
     }

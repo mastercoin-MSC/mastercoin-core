@@ -9,28 +9,90 @@
 //!   - Confidential Asset generators `H_asset = HashToCurve("Mastercoin:AssetGen:v1", asset_id)`
 //!     enabling multi-asset pools and Atomic Shielded DEX Swaps in a single transfer.
 //!   - Explicit `pool_id: [u8; 32]` domain binding preventing cross-pool replay.
+//!   - Per-input membership/spend proofs (`InputProofV2`): **Triptych**
+//!     (Groth–Kohlweiss, O(log N)) whenever the input's anonymity set is a
+//!     power of two >= 2 — the nullifier is then the Triptych linking tag
+//!     `J = sk^-1 * U` — with the v1 linear ring proof (nullifier
+//!     `I = sk * H_p(P)`) retained for non-power-of-two ring sizes. The proof
+//!     blob on the wire is length-prefixed and kind-tagged (0 = linear,
+//!     1 = Triptych), so parsers that skip proofs by length are unaffected.
 
 use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, compute_nullifier, mul_g, pedersen_commit_asset, point_add, point_sub,
-    random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
+    asset_generator, compute_nullifier, mul_g, mul_g_ct, pedersen_commit_asset, point_add,
+    point_sub, random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
 use crate::shielded::{
     prove_ring_spend, prove_schnorr, verify_ring_spend, verify_schnorr, RingProof, SchnorrProof,
 };
+use crate::triptych::{compute_triptych_nullifier, prove_triptych, verify_triptych, TriptychProof};
 use std::collections::BTreeSet;
 
 pub const WIRE_VERSION_V2: u8 = 2;
+
+/// Wire kind tags for the length-prefixed per-input proof blob.
+pub const INPUT_PROOF_KIND_LINEAR: u8 = 0;
+pub const INPUT_PROOF_KIND_TRIPTYCH: u8 = 1;
+
+/// Per-input membership + spend-authorization proof. Triptych is used
+/// whenever the anonymity set is a power of two >= 2; its nullifier is the
+/// Triptych linking tag `J = sk^-1 * U`. The linear v1 ring proof (and its
+/// `I = sk * H_p(P)` nullifier) is retained for other ring sizes.
+#[derive(Clone, Debug)]
+pub enum InputProofV2 {
+    Linear(RingProof),
+    Triptych(TriptychProof),
+}
+
+impl InputProofV2 {
+    pub fn kind(&self) -> u8 {
+        match self {
+            InputProofV2::Linear(_) => INPUT_PROOF_KIND_LINEAR,
+            InputProofV2::Triptych(_) => INPUT_PROOF_KIND_TRIPTYCH,
+        }
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = vec![self.kind()];
+        match self {
+            InputProofV2::Linear(rp) => out.extend_from_slice(&rp.serialize()),
+            InputProofV2::Triptych(tp) => out.extend_from_slice(&tp.serialize()),
+        }
+        out
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        if data.is_empty() {
+            return Err("input proof: empty".to_string());
+        }
+        match data[0] {
+            INPUT_PROOF_KIND_LINEAR => Ok(InputProofV2::Linear(RingProof::deserialize(&data[1..])?)),
+            INPUT_PROOF_KIND_TRIPTYCH => {
+                Ok(InputProofV2::Triptych(TriptychProof::deserialize(&data[1..])?))
+            }
+            k => Err(format!("input proof: unknown kind {}", k)),
+        }
+    }
+}
+
+/// Triptych depth for an anonymity set of `ring_size`, if Triptych applies.
+pub fn triptych_depth(ring_size: usize) -> Option<usize> {
+    if ring_size >= 2 && ring_size.is_power_of_two() {
+        Some(ring_size.trailing_zeros() as usize)
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ShieldedInputV2 {
     pub ring_size: u32,
     pub c_in_blinded: [u8; 33],
     pub nullifier: [u8; 33],
-    pub ring_proof: RingProof,
+    pub proof: InputProofV2,
 }
 
 #[derive(Clone, Debug)]
@@ -208,7 +270,7 @@ impl ShieldedTransferV2 {
             out.extend_from_slice(&inp.ring_size.to_be_bytes());
             out.extend_from_slice(&inp.c_in_blinded);
             out.extend_from_slice(&inp.nullifier);
-            let rp = inp.ring_proof.serialize();
+            let rp = inp.proof.serialize();
             out.extend_from_slice(&(rp.len() as u32).to_be_bytes());
             out.extend_from_slice(&rp);
         }
@@ -251,12 +313,12 @@ impl ShieldedTransferV2 {
             let nullifier = cur.read_33()?;
             let rp_len = cur.read_u32()? as usize;
             let rp_bytes = cur.read_exact(rp_len)?;
-            let ring_proof = RingProof::deserialize(rp_bytes)?;
+            let proof = InputProofV2::deserialize(rp_bytes)?;
             inputs.push(ShieldedInputV2 {
                 ring_size,
                 c_in_blinded,
                 nullifier,
-                ring_proof,
+                proof,
             });
         }
 
@@ -346,8 +408,13 @@ pub fn prove_transfer_v2(
         }
         let (c_k, p_k) = ring[w.secret_index];
         let delta = random_scalar_from_urandom();
-        let c_in_blinded = point_add(c_k, mul_g(delta));
-        let nullifier = compute_nullifier(w.note_sk, p_k);
+        let c_in_blinded = point_add(c_k, mul_g_ct(delta));
+        // Triptych anonymity sets carry the Triptych linking tag as the
+        // nullifier; other ring sizes keep the v1 ring nullifier.
+        let nullifier = match triptych_depth(w.ring_size) {
+            Some(_) => compute_triptych_nullifier(w.note_sk),
+            None => compute_nullifier(w.note_sk, p_k),
+        };
 
         sum_in_blinding = sum_in_blinding.add(w.blinding).add(delta);
         deltas.push(delta);
@@ -357,10 +424,10 @@ pub fn prove_transfer_v2(
             ring_size: w.ring_size as u32,
             c_in_blinded: c_in_blinded.to_bytes(),
             nullifier: nullifier.to_bytes(),
-            ring_proof: RingProof {
+            proof: InputProofV2::Linear(RingProof {
                 c0: Scalar::ZERO,
                 responses: Vec::new(),
-            },
+            }),
         });
     }
 
@@ -403,20 +470,33 @@ pub fn prove_transfer_v2(
     };
     let msg = tx.digest();
 
-    // 4. Prove 1-of-N linkable ring spend for each input, bound to `msg || input_index`
+    // 4. Prove 1-of-N membership/spend for each input, bound to `msg || input_index`:
+    //    Triptych (O(log N)) for power-of-two anonymity sets, linear ring proof otherwise.
     for (i, w) in input_witnesses.iter().enumerate() {
         let mut inp_msg = Vec::with_capacity(34);
         inp_msg.extend_from_slice(&msg);
         inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
-        tx.inputs[i].ring_proof = prove_ring_spend(
-            &ring[..w.ring_size],
-            w.secret_index,
-            deltas[i],
-            w.note_sk,
-            c_in_pts[i],
-            nf_pts[i],
-            &inp_msg,
-        );
+        tx.inputs[i].proof = match triptych_depth(w.ring_size) {
+            Some(depth) => InputProofV2::Triptych(prove_triptych(
+                &ring[..w.ring_size],
+                depth,
+                w.secret_index,
+                deltas[i],
+                w.note_sk,
+                c_in_pts[i],
+                nf_pts[i],
+                &inp_msg,
+            )?),
+            None => InputProofV2::Linear(prove_ring_spend(
+                &ring[..w.ring_size],
+                w.secret_index,
+                deltas[i],
+                w.note_sk,
+                c_in_pts[i],
+                nf_pts[i],
+                &inp_msg,
+            )),
+        };
     }
 
     // 5. Aggregated Schnorr balance proof: sum(C_in') - sum(C_out) - sum(exit*H_a) = dr * G
@@ -474,8 +554,15 @@ pub fn verify_transfer_v2(
         inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
 
         let sub_ring = &ring[..(inp.ring_size as usize)];
-        if !verify_ring_spend(sub_ring, c_in, nf, &inp_msg, &inp.ring_proof) {
-            return Err(format!("input {} ring spend proof invalid", i));
+        let proof_ok = match &inp.proof {
+            InputProofV2::Linear(rp) => verify_ring_spend(sub_ring, c_in, nf, &inp_msg, rp),
+            InputProofV2::Triptych(tp) => {
+                (inp.ring_size as usize) == (1usize << tp.depth)
+                    && verify_triptych(sub_ring, c_in, nf, &inp_msg, tp)
+            }
+        };
+        if !proof_ok {
+            return Err(format!("input {} membership/spend proof invalid", i));
         }
         sum_in = point_add(sum_in, c_in);
     }

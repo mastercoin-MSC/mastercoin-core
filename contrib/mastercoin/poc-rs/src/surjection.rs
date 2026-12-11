@@ -11,8 +11,8 @@
 //!                            for some allowed pool asset a_j without revealing j.
 
 use crate::secp256k1::{
-    asset_generator, hash_scalar, mul_g, point_add, point_sub, random_scalar_from_urandom,
-    scalar_mul, AffinePoint, Scalar,
+    asset_generator, hash_scalar, mul_g, mul_g_ct, point_add, point_sub,
+    random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
 };
 
 #[derive(Clone, Debug)]
@@ -61,7 +61,7 @@ impl AssetSurjectionProof {
 /// Create a blinded asset tag A_out = H_{asset_id} + r_a * G.
 pub fn blind_asset_tag(asset_id: u32) -> (AffinePoint, Scalar) {
     let r_a = random_scalar_from_urandom();
-    let tag = point_add(asset_generator(asset_id), mul_g(r_a));
+    let tag = point_add(asset_generator(asset_id), mul_g_ct(r_a));
     (tag, r_a)
 }
 
@@ -82,7 +82,7 @@ pub fn prove_asset_surjection(
     let mut responses = vec![Scalar::ZERO; k];
 
     let alpha = random_scalar_from_urandom();
-    let l_k = mul_g(alpha);
+    let l_k = mul_g_ct(alpha);
     let next_idx = (secret_pos + 1) % k;
     challenges[next_idx] = hash_scalar(
         b"Mastercoin:AssetSurjection:v2",

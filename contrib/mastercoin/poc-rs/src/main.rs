@@ -995,6 +995,173 @@ mod tests {
     }
 
     #[test]
+    fn test_v2_triptych_wired_for_power_of_two_rings() {
+        use super::shielded_v2::InputProofV2;
+        let pool_id = [0x77u8; 32];
+        let sk = random_scalar_from_urandom();
+        let bl = random_scalar_from_urandom();
+        let amt = 123_456_789u64;
+        let mut ring = Vec::new();
+        for i in 0..8usize {
+            if i == 3 {
+                ring.push((pedersen_commit_asset(amt, bl, 1), mul_g(sk)));
+            } else {
+                ring.push((
+                    pedersen_commit_asset(1000 + i as u64, random_scalar_from_urandom(), 1),
+                    mul_g(random_scalar_from_urandom()),
+                ));
+            }
+        }
+        let witness = InputWitnessV2 {
+            secret_index: 3,
+            ring_size: 8,
+            amount: amt,
+            asset_id: 1,
+            blinding: bl,
+            note_sk: sk,
+        };
+        let out = OutputSpecV2 {
+            amount: amt,
+            asset_id: 1,
+            blinding: random_scalar_from_urandom(),
+            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            envelope_bytes: vec![0u8; 96],
+        };
+        let tx = prove_transfer_v2(&ring, pool_id, &[witness], &[out], &[]).unwrap();
+        assert!(
+            matches!(tx.inputs[0].proof, InputProofV2::Triptych(_)),
+            "power-of-two anonymity set must use Triptych"
+        );
+        // Nullifier is the Triptych linking tag J = sk^-1 * U, not sk * H_p(P)
+        assert_eq!(
+            tx.inputs[0].nullifier,
+            compute_triptych_nullifier(sk).to_bytes()
+        );
+        assert!(verify_transfer_v2(&ring, &pool_id, &[1], &tx).is_ok());
+        let tx2 = ShieldedTransferV2::deserialize(&tx.serialize()).unwrap();
+        assert!(matches!(tx2.inputs[0].proof, InputProofV2::Triptych(_)));
+        assert!(verify_transfer_v2(&ring, &pool_id, &[1], &tx2).is_ok());
+        // Substituting the v1 ring nullifier must break verification
+        let mut bad = tx2.clone();
+        bad.inputs[0].nullifier = compute_nullifier(sk, ring[3].1).to_bytes();
+        assert!(verify_transfer_v2(&ring, &pool_id, &[1], &bad).is_err());
+    }
+
+    #[test]
+    fn test_v2_linear_ring_fallback_for_non_power_of_two() {
+        use super::shielded_v2::InputProofV2;
+        let pool_id = [0x78u8; 32];
+        let sk = random_scalar_from_urandom();
+        let bl = random_scalar_from_urandom();
+        let amt = 55_000u64;
+        let mut ring = Vec::new();
+        for i in 0..5usize {
+            if i == 2 {
+                ring.push((pedersen_commit_asset(amt, bl, 1), mul_g(sk)));
+            } else {
+                ring.push((
+                    pedersen_commit_asset(2000 + i as u64, random_scalar_from_urandom(), 1),
+                    mul_g(random_scalar_from_urandom()),
+                ));
+            }
+        }
+        let witness = InputWitnessV2 {
+            secret_index: 2,
+            ring_size: 5,
+            amount: amt,
+            asset_id: 1,
+            blinding: bl,
+            note_sk: sk,
+        };
+        let out = OutputSpecV2 {
+            amount: amt,
+            asset_id: 1,
+            blinding: random_scalar_from_urandom(),
+            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            envelope_bytes: vec![0u8; 96],
+        };
+        let tx = prove_transfer_v2(&ring, pool_id, &[witness], &[out], &[]).unwrap();
+        assert!(
+            matches!(tx.inputs[0].proof, InputProofV2::Linear(_)),
+            "non-power-of-two ring must keep the linear ring proof"
+        );
+        assert_eq!(
+            tx.inputs[0].nullifier,
+            compute_nullifier(sk, ring[2].1).to_bytes()
+        );
+        let tx2 = ShieldedTransferV2::deserialize(&tx.serialize()).unwrap();
+        assert!(verify_transfer_v2(&ring, &pool_id, &[1], &tx2).is_ok());
+    }
+
+    #[test]
+    fn test_m2_triptych_wired_for_power_of_two_decoy_ring() {
+        use super::shielded_m2::*;
+        use super::shielded_v2::InputProofV2;
+        let pool_id = [0xCEu8; 32];
+        let assets = [1u32];
+        let sk = random_scalar_from_urandom();
+        let bl = random_scalar_from_urandom();
+        let amt = 777_000u64;
+        let mut pool_notes = Vec::new();
+        for i in 0..8usize {
+            if i == 5 {
+                pool_notes.push((pedersen_commit_asset(amt, bl, 1), mul_g(sk)));
+            } else {
+                pool_notes.push((
+                    pedersen_commit_asset(3000 + i as u64, random_scalar_from_urandom(), 1),
+                    mul_g(random_scalar_from_urandom()),
+                ));
+            }
+        }
+        let out_spec = BlindedOutputSpecM2 {
+            amount: amt,
+            asset_id: 1,
+            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            envelope_bytes: vec![0u8; 96],
+            r_a: None,
+            r_v: None,
+        };
+        // 8-member decoy ring (power of two) -> Triptych + linking-tag nullifier
+        let witness = DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            secret_pos_in_ring: 5,
+            amount: amt,
+            asset_id: 1,
+            blinding: bl,
+            note_sk: sk,
+        };
+        let (tx, _) =
+            prove_transfer_m2(&pool_notes, pool_id, &assets, &[witness], &[out_spec.clone()], &[])
+                .unwrap();
+        assert!(matches!(tx.inputs[0].proof, InputProofV2::Triptych(_)));
+        assert_eq!(
+            tx.inputs[0].nullifier,
+            compute_triptych_nullifier(sk).to_bytes()
+        );
+        let tx2 = ShieldedTransferM2::deserialize(&tx.serialize()).unwrap();
+        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &tx2).is_ok());
+
+        // 5-member decoy ring -> linear fallback + v1 nullifier
+        let witness5 = DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 5, 6],
+            secret_pos_in_ring: 3,
+            amount: amt,
+            asset_id: 1,
+            blinding: bl,
+            note_sk: sk,
+        };
+        let (tx5, _) =
+            prove_transfer_m2(&pool_notes, pool_id, &assets, &[witness5], &[out_spec], &[])
+                .unwrap();
+        assert!(matches!(tx5.inputs[0].proof, InputProofV2::Linear(_)));
+        assert_eq!(
+            tx5.inputs[0].nullifier,
+            compute_nullifier(sk, pool_notes[5].1).to_bytes()
+        );
+        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &tx5).is_ok());
+    }
+
+    #[test]
     fn test_m4_constant_time_scalar_mul_parity() {
         let h_pt = generator_h();
         let edge_scalars = [
