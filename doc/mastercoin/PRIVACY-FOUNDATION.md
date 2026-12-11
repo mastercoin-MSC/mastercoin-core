@@ -17,7 +17,8 @@ unactivated consensus features).
   2-of-3 P2SH multisig (~400–401 vB measured on regtest `omnicored`).
 - **Zero-trusted-setup cryptography**: Pedersen commitments (`C = v*H + r*G`), linkable
   1-of-N ring spend proofs (membership + re-randomized value + spend auth + deterministic
-  key-image nullifier `I = sk * H_p(P)`), Schnorr balance conservation, ChaCha20-Poly1305
+  key-image nullifier `I = sk * H_p(P)` for the v1 linear proof; Triptych anonymity sets
+  use the Triptych linking tag as nullifier instead — see §2.2), Schnorr balance conservation, ChaCha20-Poly1305
   stealth envelopes with read-only incoming auditor view keys (`(spend_pk, view_sk)`),
   and a pure-Rust 64-bit Bulletproofs IPA implementation (`688 B` vs. `5,162 B` for 40-bit AOS).
 - **Dual-implementation auditability**: Independent Python and Rust implementations
@@ -35,8 +36,8 @@ unactivated consensus features).
 | **Asset model** | Single `property_id` per pool; single generator `H`; `tx.digest()` does not bind `pool_id`. | **Multi-asset Confidential Commitments** (`H_asset = HashToCurve("Mastercoin:AssetGen:v1", asset_id)`) + `pool_id` domain binding to prevent cross-pool replay and enable atomic multi-asset swaps. |
 | **Ring scaling** | O(N) ring over full note prefix `[0..ring_size)`. | M1: fixed-size decoy index sets / CLSAG in M2; Merkle/accumulator membership in M3. |
 | **State persistence & root** | In-memory Python lists/sets; O(N) full-rehash `compute_state_root()`. | **Durable append-only transcript WAL** with startup replay verification (M1); incremental Merkle tree (M2). |
-| **L1 anti-equivocation** | Off-chain operator Schnorr attestations only. | **40-byte L1 `OP_RETURN` checkpoint** (`"MSC1" \|\| epoch_u32 \|\| state_root_32`, well within `MAX_OP_RETURN_RELAY = 83` B). |
-| **Key custody & constant-time** | Single process holds all 3 operator WIFs; `poc-rs/src/secp256k1.rs` is not constant-time. | Split operators into independent signing daemons (M2); migrate signing/proving to audited constant-time `k256`/`secp256k1` (M3). |
+| **L1 anti-equivocation** | Off-chain operator Schnorr attestations only. | **48-byte pool-bound L1 `OP_RETURN` checkpoint** (`"MSC1" \|\| pool_tag_8 \|\| epoch_u32 \|\| state_root_32`, well within `MAX_OP_RETURN_RELAY = 83` B; §2.3). |
+| **Key custody & constant-time** | Single process holds all 3 operator WIFs; `poc-rs/src/secp256k1.rs` scalar multiplication was variable-time. | Split operators into independent signing daemons (M3); constant-time scalar multiplication across all secret-bearing prover paths in `secp256k1.rs` (M4.1, with the honestly enumerated remainder in the Milestone 4.1 entry below). |
 | **Client proving UX** | Python proves in ~1.15s (AOS); Bulletproofs in Python would be prohibitive. | **Native Rust `prove-v2` / `verify-v2` CLI** (~100–250 ms prove, ~55 ms verify) invoked by wallets and proxy daemons. |
 
 ---
@@ -63,7 +64,12 @@ outputs, and assets in a single transaction.
 - `pool_id: [u8; 32]` — binds the transaction to a specific federation/network instance
   (prevents cross-pool or testnet/mainnet replay).
 - `inputs: Vec<ShieldedInputV2>` — each input provides `(ring_size, c_in_blinded, nullifier, ring_proof)`.
-  All nullifiers within a transfer must be pairwise distinct and absent from the spent set.
+  The per-input proof blob is length-prefixed and kind-tagged (`0` = linear, `1` = Triptych):
+  **Triptych** (Groth–Kohlweiss, $O(\log N)$) is used whenever the anonymity set is a
+  power of two ≥ 2, and the nullifier is then the Triptych linking tag `J = sk⁻¹ · U`;
+  any other ring size falls back to the v1 linear ring proof with nullifier
+  `I = sk * H_p(P)`. All nullifiers within a transfer must be pairwise distinct and
+  absent from the spent set.
 - `outputs: Vec<ShieldedOutputV2>` — each output provides `(commitment, asset_tag, note_pk, envelope_bytes, bulletproof_64)`.
   `bulletproof_64` is a 688-byte 64-bit IPA range proof over base `asset_tag` (which is
   `H_asset` in M1, and generalizes seamlessly to blinded `H_asset + r_a*G` + surjection
@@ -75,12 +81,25 @@ outputs, and assets in a single transaction.
 To prevent silent federation rollback or equivocation without changing Omni consensus or
 relay policy (`MAX_OP_RETURN_RELAY = 83` bytes):
 ```
-Payload (40 bytes):  b"MSC1" (4 B) || epoch (u32 BE, 4 B) || state_root (32 B)
+Payload (48 bytes):  b"MSC1" (4 B) || pool_tag (8 B) || epoch (u32 BE, 4 B) || state_root (32 B)
+pool_tag = SHA256("Mastercoin:CheckpointPoolTag:v1" || pool_id)[:8]
 ```
-Operators sign `(pool_id || epoch || state_root)` with their quorum attestation keys,
-and any party (operator or watchtower) anchors the 40-byte `OP_RETURN` on Bitcoin L1.
-Clients verify `GET /checkpoint` against L1 `OP_RETURN` history and can download the
-full binary log from `GET /transcript` for independent Rust replay.
+The legacy 40-byte payload (`b"MSC1" || epoch || state_root`, no pool binding) still
+parses, with `pool_tag = None`. Operators sign the checkpoint context
+`b"Mastercoin:Checkpoint:v2" || pool_id || be32(epoch) || state_root`
+(`PoolCheckpoint.signing_context`) with their quorum attestation keys under the Schnorr
+domain `"Mastercoin:Balance:v1"`, and any party (operator or watchtower) anchors the
+48-byte `OP_RETURN` on Bitcoin L1. `L1AnchorVerifier` keys anchors by `(pool_tag, epoch)`
+— equivocation is detected per pool, so two pools anchoring at the same epoch no longer
+collide — and can ingest anchors by scanning the chain itself over JSON-RPC
+(`scan_rpc` / `scan_new_blocks`); the Qt wallet proxy refreshes its anchor set by
+scanning before verifying. Clients verify `GET /checkpoint` (v1 pool) or
+`GET /v2/checkpoint` (when a v2 pool is attached to `FederationHTTPServer`, which then
+also serves `GET /v2/status` and `POST /v2/transfer`) against L1 `OP_RETURN` history and
+can download the full binary log from `GET /transcript` for independent Rust replay.
+The pool state root itself commits to the incremental Merkle note tree
+(`m2.IncrementalMerkleTree`) plus a Merkle root over the sorted nullifier set, rather
+than a linear hash over all notes.
 
 ---
 
@@ -101,12 +120,12 @@ directly on top of the v2 Note + Nullifier + Multi-Asset + Multi-Input foundatio
 │  Mastercoin Privacy Foundation v2                                       │
 │  • Multi-Input ShieldedTransferV2 + 64-bit Bulletproofs (688 B/out)     │
 │  • Confidential Asset Generators H_asset + Stealth Envelopes / ViewKey  │
-│  • Durable Transcript WAL + Quorum Attestations + 40-byte L1 Anchors    │
+│  • Durable Transcript WAL + Quorum Attestations + 48-byte L1 Anchors    │
 ├─────────────────────────────────────────────────────────────────────────┤
 │  Unmodified Omni Core / Bitcoin L1                                      │
 │  • Standard Type-0 SimpleSend pegs (2-of-3 P2SH)                        │
 │  • Per-deposit nLockTime pre-signed Omni refunds (unilateral exit)      │
-│  • 40-byte OP_RETURN state-root checkpoints (<= 83 B relay limit)       │
+│  • 48-byte OP_RETURN state-root checkpoints (<= 83 B relay limit)       │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -115,12 +134,21 @@ directly on top of the v2 Note + Nullifier + Multi-Asset + Multi-Input foundatio
   and a Guardian key that can freeze/recover funds if the spending key is compromised.
 - **Shielded design**: Add a **Vault Policy Predicate** to note spending:
   - Spending a Vault note enters a **Pending-Exit Note** locked until `unlock_epoch = current_epoch + D`
-    (with an optional per-epoch cap verified via range proof on the withdrawn delta).
+    (with an optional per-epoch withdrawal cap).
   - Before `unlock_epoch`, `guardian_pk` can co-sign a **Clawback Transfer** redirecting
     the pending-exit note to a fresh recovery stealth address.
   - After `unlock_epoch`, the owner's normal stealth spend key completes the withdrawal.
   - All amounts remain Pedersen-committed; only the epoch lock / guardian authorization
     is verified by the pool state machine.
+  - **As built (M4.1)**: with a pool attached (`SavingsVaultEngine.attach_pool`),
+    `create_vault` pegs the deposit in as a real escrow note, and withdrawal
+    finalization and guardian clawback settle through `ShieldedTransferV2` — the pool
+    consumes the escrow note's nullifier, and the Rust verifier checks value
+    conservation plus a 64-bit Bulletproof range proof on every output, so the settled
+    amount is cryptographically tied to the escrowed balance. The per-epoch cap itself
+    remains an **initiation-time policy check** at withdrawal initiation; it is not
+    itself range-proven. With no pool attached, the engine keeps its standalone
+    Milestone 3 plaintext state-machine behaviour.
 
 ### 3.2 Smart Properties (User-Issued Tokens)
 - **Whitepaper goal**: Fixed-supply and managed-supply user currencies with issuer grant,
@@ -155,13 +183,18 @@ directly on top of the v2 Note + Nullifier + Multi-Asset + Multi-Input foundatio
   data feed / oracle.
 - **Shielded design**: **DLC-Style Conditional Escrow Notes**:
   - **Open**: Long and Short submit a 2-input `ShieldedTransferV2` locking collateral
-    into a **Contract Note** committed to `(oracle_pk, contract_id, expiry_epoch, payout_curve_hash, long_view_pk, short_view_pk)`.
-  - **Settle**: After `expiry_epoch`, the Oracle signs `sig_oracle = SchnorrSign(oracle_sk, contract_id || price)`.
+    into a **Contract Note** whose `contract_hash` commits to `(oracle_pk, contract_id, expiry_epoch, payout_curve_hash, long_view_pk, short_view_pk)`
+    under the domain tag `Mastercoin:CFDContract:v2` (strike and collaterals are bound
+    through `payout_curve_hash`).
+  - **Settle**: After `expiry_epoch`, the Oracle signs `sig_oracle = SchnorrSign(oracle_sk, "Mastercoin:OraclePrice:v1" || contract_id || price_e8)`.
     Either party (or a watchtower) submits a settlement transfer providing `sig_oracle`
     and proving `payout_long + payout_short == collateral` under the committed curve,
     minting fresh shielded stealth notes to Long and Short.
-  - **Timeout / Cancel**: Mutual cooperative close or expiry refund path returns collateral
-    if the oracle disappears.
+  - **Timeout / Cancel**: A mutual cooperative close — both parties sign
+    `close_auth_context = "Mastercoin:CFDCoopClose:v1" || contract_hash || be64(epoch)` —
+    unwinds the contract at any epoch, refunding each party exactly their locked
+    collateral; the expiry timeout refund (`refund_on_timeout`) remains available if
+    the oracle disappears.
 
 ---
 
@@ -174,18 +207,27 @@ only faces a threat once a cryptographically relevant quantum computer, CRQC, ex
 ### 4.1 Immediate Protection: Hybrid PQ Note Envelopes (`env_version = 2`)
 All v2 note & memo envelopes wrap the ChaCha20-Poly1305 AEAD key and stealth address
 tweak in a **Hybrid PQ KEM combining FIPS 203 ML-KEM-768 + X25519**
-([`poc/pq_kem.py`](file:///home/antigravity/voantony/mastercoin-core/contrib/mastercoin/poc/pq_kem.py)):
+([`poc/pq_kem.py`](../../contrib/mastercoin/poc/pq_kem.py)):
 ```
 ss_hybrid = SHA3-256("Mastercoin:HybridKEM:X25519-MLKEM768:v1"
                      || ss_mlkem768 || ss_x25519
                      || ct_mlkem768 || eph_x25519_pk || recipient_x25519_pk)
 tweak     = HashScalar("Mastercoin:StealthTweak:v2", ss_hybrid)
 ```
-- **Wire format (fixed 1,229 bytes, zero length leakage)**:
-  `env_version (1 B = 2) || eph_x25519_pk (32 B) || mlkem768_ct (1,088 B) || nonce (12 B) || padded_aead_ct (96 B)`.
+- **Wire format (block-padded; 1,229 bytes for a one-block memo)**:
+  `env_version (1 B = 2) || eph_x25519_pk (32 B) || mlkem768_ct (1,088 B) || nonce (12 B) || padded_aead_ct (N × 80 B + 16 B tag)`.
+  The plaintext is zero-padded to a whole number of 80-byte blocks, so the memo length
+  is bounded only by its u16 length field (65,535 B) — the earlier fixed 80-byte
+  plaintext silently capped memos at 34 B. Envelope length reveals only the memo's
+  80-byte block count, never its exact size, and short memos still produce exactly the
+  legacy 1,229-byte envelope. Peg-in (`mint_pegin`) mints an `env_version = 2`
+  `HybridPQEnvelope` whenever the recipient is a `HybridShieldedAddress`; classical
+  `ShieldedAddress` recipients still get `env_version = 1` envelopes.
 - **Security property**: Recorded L2 traffic remains confidential unless *both* X25519
   and ML-KEM-768 are broken. Read-only auditor view keys `(spend_pk, x25519_sk, mlkem768_dk)`
-  continue to work without exposing `spend_sk`.
+  continue to work without exposing `spend_sk`; the Qt wallet proxy's
+  `GET /wallet/audit-key` returns the actual `mlkem768_dk` (hex), so an auditor can run
+  envelope decryption from the exported key alone.
 
 ### 4.2 Upgradable Soundness & Spend Auth (`v1/v2 -> v3` In-Pool Migration)
 The shielded wire format and note records are explicitly versioned so v1/v2 ship fast
@@ -195,7 +237,7 @@ reserving a clean upgrade path to post-quantum soundness and spend authorization
 | Format Version | Note Encryption | Range / Balance ZK | Membership / Spend Auth | Status |
 | --- | --- | --- | --- | --- |
 | **v1** (`poc/crypto.py`) | Classical ECDH (96 B) | 40-bit AOS | Linear 1-of-N ring | PoC baseline |
-| **v2** (`shielded_v2.rs`, `v2.py`) | **Hybrid ML-KEM-768 + X25519 (1,229 B)** | **64-bit Bulletproofs + Confidential Assets** | Multi-input ring / Triptych $O(\log N)$ | **Active foundation** |
+| **v2** (`shielded_v2.rs`, `v2.py`) | **Hybrid ML-KEM-768 + X25519 (1,229 B, block-padded)** | **64-bit Bulletproofs + Confidential Assets** | Multi-input; Triptych $O(\log N)$ for power-of-two anonymity sets ≥ 2, linear ring otherwise | **Active foundation** |
 | **v3** *(reserved)* | Hybrid ML-KEM-768 + X25519 | **Hash-based ZK (STARKs)** | **PQ spend auth (ML-DSA / SLH-DSA)** + Poseidon/SHA-3 Merkle | **Pre-CRQC migration target** |
 
 **In-pool migration path (`MIGRATE_V2_TO_V3`)**: Before a CRQC arrives, users spend
@@ -223,10 +265,11 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     epoch batching, and L1 peg-out decorrelation).
   - Wired 64-bit Bulletproofs (`688 B/output`) into `ShieldedTransferV2` in Rust & Python.
   - Added multi-input spends + Confidential Asset generators `H_asset` + `pool_id` binding.
-  - Added **FIPS 203 ML-KEM-768 + X25519 Hybrid PQ Envelopes** (`env_version = 2`, 1,229 B fixed-size)
-    with PQ read-only auditor view keys.
+  - Added **FIPS 203 ML-KEM-768 + X25519 Hybrid PQ Envelopes** (`env_version = 2`, 1,229 B
+    at M1; block-padded since M4.1 — see §4.1) with PQ read-only auditor view keys.
   - Added native Rust `prove-v2` / `verify-v2` / `bench-v2-multi` / `asset-gen` CLI subcommands.
-  - Added 40-byte L1 `OP_RETURN` checkpoint codec, durable WAL replay, and
+  - Added the L1 `OP_RETURN` checkpoint codec (40-byte payload at M1; extended to the
+    48-byte pool-bound format in M4.1 — see §2.3), durable WAL replay, and
     `GET /checkpoint` + `GET /transcript` HTTP endpoints.
 - **Milestone 2 (merged to `main` / `maintained`)**:
   - $O(1)$ decoy rings (`shielded_m2.rs`), Blinded Confidential Asset tags + 1-of-K
@@ -245,15 +288,52 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
 - **Milestone 4 (merged to `main` / `maintained`)**:
   - **Constant-Time Secret Scalar Multiplication** (`poc-rs/src/secp256k1.rs`): branchless
     fixed-256-bit `mul_g_ct` & `scalar_mul_ct` wired into secret blinding and nullifier
-    derivation paths.
-  - **Live 40-Byte L1 `OP_RETURN` Checkpoint Anchoring & Anti-Equivocation** (`poc/l1_anchor.py`):
-    42-byte Bitcoin `OP_RETURN` script (`6a28 || "MSC1" || epoch || state_root`, <= 83 B
-    `MAX_OP_RETURN_RELAY`), Signet/Regtest JSON-RPC broadcaster, and `L1AnchorVerifier`
-    detecting conflicting roots at the same epoch (`EquivocationError`).
+    derivation paths (coverage completed in M4.1 below).
+  - **Live L1 `OP_RETURN` Checkpoint Anchoring & Anti-Equivocation** (`poc/l1_anchor.py`):
+    Bitcoin `OP_RETURN` script carrying the MSC1 checkpoint payload (40-byte payload at
+    M4; 48-byte pool-bound payload since M4.1, §2.3), Signet/Regtest JSON-RPC
+    broadcaster, and `L1AnchorVerifier` detecting conflicting roots for the same
+    `(pool_tag, epoch)` (`EquivocationError`).
   - **Mastercoin-Qt Local Shielded Wallet Proxy** (`poc/qt_proxy.py`): localhost-only,
     Bearer-authenticated JSON daemon exposing Hybrid PQ addresses, read-only PQ auditor
     keys, Savings/Guardian Vault UX, and L1 + quorum checkpoint verification with zero
     `src/qt/` consensus changes.
+- **Milestone 4.1 (merged to `maintained`, PR #23)** — wired the code to this document:
+  - **Triptych wired into v2/M2 transfers**: kind-tagged per-input proofs; Triptych for
+    power-of-two anonymity sets ≥ 2 with the linking tag as nullifier, v1 linear ring
+    proof otherwise (§2.2). Pool state roots now commit to the incremental Merkle note
+    tree plus a nullifier-set Merkle root (§2.3), and M2 gained a Python pool consumer
+    (`poc/m2_pool.py`).
+  - **Constant-time coverage completed** (`poc-rs/src/secp256k1.rs`): the fixed-sequence
+    Montgomery ladder (`mul_g_ct` / `mul_h_ct` / `scalar_mul_ct`) now covers every
+    secret-bearing prover path — Pedersen value/blinding commitments, v1 and Triptych
+    nullifier derivation, ring-spend / Schnorr / surjection prover nonces and secrets,
+    Bulletproof prover commitments and secret-vector MSMs (including the IPA rounds),
+    Triptych bit-commitments, polynomial sums and masks, and v2/M2 transfer deltas and
+    output blindings. Verifier paths use public data only and remain variable-time.
+    **What remains variable-time, honestly**: Fe/Scalar limb-level reduction and
+    inversion; Jacobian exceptional-case branches (infinity, equal points);
+    hash-to-curve try-and-increment; the `prove_range` secret-bit branch (its nonces
+    are constant-time); RNG rejection sampling; and the Python implementation
+    (`poc/crypto.py`), which has **no constant-time guarantees at all** (CPython big-int
+    arithmetic is inherently variable-time).
+  - **PQ envelopes**: peg-in to a `HybridShieldedAddress` mints `env_version = 2`
+    envelopes; 80-byte block padding removes the 34-byte memo cap (§4.1);
+    `GET /wallet/audit-key` returns the actual `mlkem768_dk` hex.
+  - **Vault & CFD settlement through the pool** (§3.1, §3.4): pool-attached vault
+    finalization/clawback consume the escrow nullifier via `ShieldedTransferV2`; CFD
+    `contract_hash` commits under `Mastercoin:CFDContract:v2`, and cooperative close
+    was added alongside the timeout refund. The Qt proxy gained the routes
+    `POST /wallet/vault/finalize`, `POST /wallet/vault/clawback`,
+    `POST /wallet/cfd/open`, `POST /wallet/cfd/settle`, `POST /wallet/cfd/close`,
+    `POST /wallet/epoch/advance`, `GET /wallet/cfds`, and
+    `POST /wallet/checkpoint/scan`.
+  - **L1 anchoring**: 48-byte pool-bound payload, verifier keyed by `(pool_tag, epoch)`
+    with RPC block scanning (`scan_rpc` / `scan_new_blocks`); the checkpoint signing
+    context was unified to the actual v2 bytes (§2.3) across code and docstrings, and
+    `FederationHTTPServer` serves the v2 endpoints (`GET /v2/status`,
+    `GET /v2/checkpoint`, `POST /v2/transfer`) when a v2 pool is attached. The Rust
+    `wal.rs` MSC1 codec was aligned to the same 48-byte format.
 - **Milestone 5 (merged to `main` / `maintained`)**:
   - **Rust M2 Wire Codec & CLI (`prove-m2`, `verify-m2`, `merkle-root`)** (`poc-rs/src/shielded_m2.rs`, `main.rs`):
     full binary serialization/deserialization for Blinded Confidential Asset transfers,
@@ -263,7 +343,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     complementary Maker/Taker swap intents (OMNI ↔ USDT ↔ Smart Properties) and settles
     them atomically in a single **Blinded M2 transfer** with $O(1)$ decoy rings,
     1-of-K Asset Surjection Proofs (hiding both amounts and asset IDs), 64-bit
-    Bulletproofs, and 1,229-byte Hybrid PQ envelopes that chain cleanly into subsequent spends.
+    Bulletproofs, and Hybrid PQ envelopes (1,229 B for one-block memos) that chain cleanly into subsequent spends.
 - **Milestone 6 (this branch, `feat/mastercoin-m6-smart-properties`)**:
   - **Fixed & Managed Smart Properties + Issuer Compliance** (`poc/smart_property.py`):
     completes all four original Mastercoin whitepaper pillars — fixed-supply genesis
