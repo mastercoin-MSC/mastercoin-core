@@ -1,8 +1,11 @@
-> **Fork notice:** This is the voantony maintained fork of Omni Core.
-> The maintained line, its base, its compatibility promise (no consensus
-> changes) and the table of included fixes are documented in
-> [README-FORK.md](README-FORK.md). Upstream is
-> https://github.com/OmniLayer/omnicore.
+> **Mastercoin Core (maintained fork of Omni Core).** This is
+> `voantony/mastercoin-core`, Antony Vo's maintained fork. Its `maintained`
+> branch (the default) carries fixes, docs, tests and CI on top of upstream
+> `develop` (Bitcoin Core 24.1), with mainnet rules meant to match
+> v0.12.0.1. The compatibility promise covers mainnet only and has not yet
+> been confirmed by a mainnet replay. See [README-FORK.md](README-FORK.md).
+> Technical names (`omnicored`, `omni_*` RPCs, the "omni" marker) are
+> unchanged. Upstream: https://github.com/OmniLayer/omnicore.
 
 Omni Core (beta) integration/staging tree
 =========================================
