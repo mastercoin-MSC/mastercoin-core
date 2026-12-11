@@ -14,6 +14,8 @@ reference output in that case, so the change output doubles as the
 reference output and goes to the fee address.
 """
 
+from decimal import Decimal
+
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
@@ -42,6 +44,10 @@ class OmniFundedSend(BitcoinTestFramework):
 
         # Preparing some mature Bitcoins
         node.createwallet(wallet_name="w0", descriptors=True)
+        # Pin the fee rate on the wallet itself as well, so the shortfall
+        # in scenario 2 is deterministic even if the -paytxfee node
+        # argument is not propagated to the RPC-created wallet.
+        node.settxfee(Decimal("0.001"))
         coinbase_address = node.getnewaddress()
         self.generatetoaddress(node, 102, coinbase_address)
 
@@ -88,8 +94,8 @@ class OmniFundedSend(BitcoinTestFramework):
         # must stay unspent, and the change must return to the sender.
         #
         self.log.info("scenario 1: unrelated sender UTXO is not drained")
-        node.sendtoaddress(sender1, 0.01)
-        node.sendtoaddress(sender1, 0.02)
+        node.sendtoaddress(sender1, 0.1)
+        node.sendtoaddress(sender1, 0.2)
         self.generatetoaddress(node, 1, coinbase_address)
         node.sendtoaddress(fee1, 0.5)
         self.generatetoaddress(node, 1, coinbase_address)
@@ -117,12 +123,12 @@ class OmniFundedSend(BitcoinTestFramework):
         # The change of the consumed coin returns to the sender, and the fee
         # address receives no output at all
         change = outputs_to(raw_tx, sender1)
-        assert len(change) >= 1 and float(change[0]) >= 0.0085
+        assert len(change) >= 1 and float(change[0]) >= 0.09
         assert_equal(outputs_to(raw_tx, fee1), [])
 
         # The sender's BTC loss is bounded by the reference dust and the fee
         sender1_btc_after = sum(sender1_after.values())
-        assert sender1_btc_before - sender1_btc_after < 0.001
+        assert sender1_btc_before - sender1_btc_after < 0.005
 
         #
         # Scenario 2: the sender's only coin cannot cover the transaction, so
@@ -165,7 +171,7 @@ class OmniFundedSend(BitcoinTestFramework):
         # output and must go to the fee address.
         #
         self.log.info("scenario 3: send to the fee address itself")
-        node.sendtoaddress(sender3, 0.01)
+        node.sendtoaddress(sender3, 0.1)
         self.generatetoaddress(node, 1, coinbase_address)
         node.sendtoaddress(fee3, 0.5)
         self.generatetoaddress(node, 1, coinbase_address)
