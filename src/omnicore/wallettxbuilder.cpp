@@ -473,28 +473,28 @@ int CreateFundedTransaction(
         return MP_ERR_CREATE_TX;
     }
 
-    // sign the transaction
-    int nHashType = SIGHASH_ALL;
+    // Sign the rebuilt transaction with the wallet's own signing path --
+    // the same CWallet::SignTransaction that createTransaction(sign=true)
+    // uses for the other Omni wallet builders. Signing the inputs one by
+    // one via interfaces::Wallet::produceSignature cannot work here: it
+    // obtains the signing provider through GetSolvingProvider, which for
+    // descriptor wallets deliberately withholds the private keys, so no
+    // input of a descriptor wallet could ever be signed that way. (With a
+    // legacy wallet the provider is keystore-backed, which is why the
+    // manual loop appeared to work.) CWallet::SignTransaction instead
+    // lets every scriptPubKeyMan sign with its private keys, and builds
+    // the prevout coins from the wallet's own transactions -- every input
+    // above is a pre-selected wallet coin, so all of them are covered.
+    CWallet* pwallet = iWallet->wallet();
+    if (!pwallet) {
+        return MP_ERR_WALLET_ACCESS;
+    }
 
     {
-        bool fCoinbase = false;
-        for (size_t i = 0; i < tx.vin.size(); i++) {
-            auto& txin = tx.vin[i];
-            Coin coin;
-            if (!GetCoin(txin.prevout, coin)) {
-                PrintToLog("%s: ERROR: wallet transaction signing failed: input not found or already spent\n", __func__);
-                continue;
-            }
-
-            const auto& out = coin.out;
-
-            SignatureData sigdata;
-            if (!iWallet->produceSignature(MutableTransactionSignatureCreator(tx, i, out.nValue, nHashType), out.scriptPubKey, sigdata)) {
-                PrintToLog("%s: ERROR: wallet transaction signing failed\n", __func__);
-                return MP_ERR_CREATE_TX;
-            }
-
-            UpdateInput(txin, sigdata);
+        LOCK(pwallet->cs_wallet);
+        if (!pwallet->SignTransaction(tx)) {
+            PrintToLog("%s: ERROR: wallet transaction signing failed\n", __func__);
+            return MP_ERR_CREATE_TX;
         }
     }
 
