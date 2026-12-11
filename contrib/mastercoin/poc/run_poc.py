@@ -186,7 +186,7 @@ def run_poc(omnicored_path: str) -> Dict[str, Any]:
             "Mastercoin",
             "ShieldedPoC",
             "MSC-TEST",
-            "https://github.com/voantony/mastercoin-core",
+            "https://github.com/mastercoin-MSC/mastercoin-core",
             "PoC test property",
         )
         wallet_rpc.call("generatetoaddress", 1, miner_addr)

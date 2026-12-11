@@ -819,4 +819,21 @@ mod tests {
                 .unwrap();
         assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &forged_tx).is_err());
     }
+
+    #[test]
+    fn test_m4_constant_time_scalar_mul_parity() {
+        let h_pt = generator_h();
+        let edge_scalars = [
+            Scalar::ZERO,
+            Scalar::ONE,
+            Scalar::from_u64(2),
+            Scalar::ZERO.sub(Scalar::ONE), // N - 1
+            random_scalar_from_urandom(),
+            random_scalar_from_urandom(),
+        ];
+        for &s in &edge_scalars {
+            assert_eq!(mul_g_ct(s), mul_g(s));
+            assert_eq!(scalar_mul_ct(s, h_pt), scalar_mul(s, h_pt));
+        }
+    }
 }
