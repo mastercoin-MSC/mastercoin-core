@@ -8,6 +8,11 @@ With -debug=rpc, the outcome of every Omni RPC call is logged to
 debug.log (method name and, on failure, the error code only -- never
 parameters or results). Without the debug category, nothing is logged.
 
+Note on the "without" node: the test framework starts every node with
+a bare -debug argument (all logging categories enabled), so a node
+with no extra args still has the rpc category on. The second node
+therefore passes -debugexclude=rpc to genuinely disable it.
+
 The log file is polled directly with a generous deadline instead of
 relying on assert_debug_log's short window: under parallel CI load the
 short window proved too tight for the line to be observed reliably.
@@ -50,7 +55,7 @@ class OmniRPCLoggingTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.setup_clean_chain = True
-        self.extra_args = [['-debug=rpc'], []]
+        self.extra_args = [['-debug=rpc'], ['-debugexclude=rpc']]
 
     def run_test(self):
         node_debug = self.nodes[0]
