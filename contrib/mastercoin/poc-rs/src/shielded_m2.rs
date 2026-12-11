@@ -1,0 +1,357 @@
+//! Mastercoin Privacy Foundation Milestone 2 (`ShieldedTransferM2`, wire version 3-alpha / M2):
+//!   - Decoy ring indices (`ring_indices: Vec<u32>`, strictly ascending unique indices)
+//!     giving O(1) proof size regardless of total pool size N.
+//!   - Blinded Confidential Asset tags (`A_out = H_asset + r_a * G`) + 1-of-K Asset Surjection
+//!     Proofs (`surjection.rs`) hiding BOTH amounts AND which Omni property moved!
+//!   - 64-bit Bulletproofs over `A_out` (`C_out = v * A_out + r_v * G`)
+//!   - Multi-input atomic multi-asset balance conservation (supports Blinded Atomic DEX Swaps!).
+
+use crate::bulletproofs::{
+    prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
+};
+use crate::secp256k1::{
+    asset_generator, compute_nullifier, mul_g, point_add, point_sub, random_scalar_from_urandom,
+    scalar_mul, AffinePoint, Scalar,
+};
+use crate::sha256::Sha256;
+use crate::shielded::{
+    prove_ring_spend, prove_schnorr, verify_ring_spend, verify_schnorr, RingProof, SchnorrProof,
+};
+use crate::shielded_v2::ShieldedExitV2;
+use crate::surjection::{
+    blind_asset_tag, prove_asset_surjection, verify_asset_surjection, AssetSurjectionProof,
+};
+use std::collections::BTreeSet;
+
+pub const WIRE_VERSION_M2: u8 = 0x22; // v2.2: Decoy rings + Blinded Confidential Assets
+
+#[derive(Clone, Debug)]
+pub struct DecoyInputM2 {
+    /// Strictly ascending unique indices into the pool note list (O(1) fixed decoy ring).
+    pub ring_indices: Vec<u32>,
+    pub c_in_blinded: [u8; 33],
+    pub nullifier: [u8; 33],
+    pub ring_proof: RingProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlindedOutputM2 {
+    pub commitment: [u8; 33],
+    pub blinded_asset_tag: [u8; 33], // A_out = H_asset + r_a * G
+    pub note_pk: [u8; 33],
+    pub envelope_bytes: Vec<u8>,
+    pub range_proof: BulletproofRangeProof,
+    pub surjection_proof: AssetSurjectionProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShieldedTransferM2 {
+    pub version: u8,
+    pub pool_id: [u8; 32],
+    pub inputs: Vec<DecoyInputM2>,
+    pub outputs: Vec<BlindedOutputM2>,
+    pub exits: Vec<ShieldedExitV2>,
+    pub balance_proof: SchnorrProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecoyInputWitnessM2 {
+    pub ring_indices: Vec<u32>,
+    pub secret_pos_in_ring: usize,
+    pub amount: u64,
+    pub asset_id: u32,
+    pub blinding: Scalar, // total G-blinding of C_k = amount * H_asset + blinding * G
+    pub note_sk: Scalar,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlindedOutputSpecM2 {
+    pub amount: u64,
+    pub asset_id: u32,
+    pub note_pk: [u8; 33],
+    pub envelope_bytes: Vec<u8>,
+}
+
+impl ShieldedTransferM2 {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"Mastercoin:ShieldedTx:M2");
+        h.update(&[self.version]);
+        h.update(&self.pool_id);
+        h.update(&(self.inputs.len() as u16).to_be_bytes());
+        for inp in &self.inputs {
+            h.update(&(inp.ring_indices.len() as u16).to_be_bytes());
+            for &idx in &inp.ring_indices {
+                h.update(&idx.to_be_bytes());
+            }
+            h.update(&inp.c_in_blinded);
+            h.update(&inp.nullifier);
+        }
+        h.update(&(self.outputs.len() as u16).to_be_bytes());
+        for out in &self.outputs {
+            h.update(&out.commitment);
+            h.update(&out.blinded_asset_tag);
+            h.update(&out.note_pk);
+            h.update(&(out.envelope_bytes.len() as u32).to_be_bytes());
+            h.update(&out.envelope_bytes);
+        }
+        h.update(&(self.exits.len() as u16).to_be_bytes());
+        for ex in &self.exits {
+            h.update(&ex.asset_id.to_be_bytes());
+            h.update(&ex.amount.to_be_bytes());
+            let ab = ex.exit_address.as_bytes();
+            h.update(&(ab.len() as u16).to_be_bytes());
+            h.update(ab);
+        }
+        h.finalize()
+    }
+
+    pub fn serialized_size(&self) -> usize {
+        let mut sz = 1 + 32 + 2;
+        for inp in &self.inputs {
+            sz += 2 + inp.ring_indices.len() * 4 + 33 + 33 + 4 + inp.ring_proof.serialize().len();
+        }
+        sz += 2;
+        for out in &self.outputs {
+            sz += 33 + 33 + 33 + 4 + out.envelope_bytes.len()
+                + BulletproofRangeProof::BYTE_LEN
+                + 4
+                + out.surjection_proof.serialize().len();
+        }
+        sz += 2;
+        for ex in &self.exits {
+            sz += 4 + 8 + 2 + ex.exit_address.len();
+        }
+        sz + 65
+    }
+}
+
+/// Prove a Milestone 2 transfer with decoy rings and fully blinded Confidential Asset tags.
+/// Returns `(tx, output_total_g_blindings)` where `output_total_g_blindings[j] = v_j * r_a_j + r_v_j`
+/// is the effective G-blinding of `C_out[j] = v_j * H_{asset_j} + total_blinding_j * G`.
+pub fn prove_transfer_m2(
+    pool_notes: &[(AffinePoint, AffinePoint)],
+    pool_id: [u8; 32],
+    allowed_asset_ids: &[u32],
+    input_witnesses: &[DecoyInputWitnessM2],
+    output_specs: &[BlindedOutputSpecM2],
+    exits: &[ShieldedExitV2],
+) -> Result<(ShieldedTransferM2, Vec<Scalar>), String> {
+    if input_witnesses.is_empty() {
+        return Err("M2 transfer requires at least one input".to_string());
+    }
+    if output_specs.is_empty() && exits.is_empty() {
+        return Err("M2 transfer requires at least one output or exit".to_string());
+    }
+
+    let mut deltas = Vec::with_capacity(input_witnesses.len());
+    let mut c_in_pts = Vec::with_capacity(input_witnesses.len());
+    let mut nf_pts = Vec::with_capacity(input_witnesses.len());
+    let mut input_shells = Vec::with_capacity(input_witnesses.len());
+    let mut sum_in_blinding = Scalar::ZERO;
+
+    for w in input_witnesses {
+        if w.ring_indices.is_empty() || w.secret_pos_in_ring >= w.ring_indices.len() {
+            return Err("invalid decoy ring_indices or secret_pos_in_ring".to_string());
+        }
+        // Validate strictly ascending unique indices
+        for pair in w.ring_indices.windows(2) {
+            if pair[0] >= pair[1] {
+                return Err("ring_indices must be strictly ascending and unique".to_string());
+            }
+        }
+        let real_note_idx = w.ring_indices[w.secret_pos_in_ring] as usize;
+        if real_note_idx >= pool_notes.len() {
+            return Err("ring index out of bounds".to_string());
+        }
+        let (c_k, p_k) = pool_notes[real_note_idx];
+        let delta = random_scalar_from_urandom();
+        let c_in_blinded = point_add(c_k, mul_g(delta));
+        let nullifier = compute_nullifier(w.note_sk, p_k);
+
+        sum_in_blinding = sum_in_blinding.add(w.blinding).add(delta);
+        deltas.push(delta);
+        c_in_pts.push(c_in_blinded);
+        nf_pts.push(nullifier);
+        input_shells.push(DecoyInputM2 {
+            ring_indices: w.ring_indices.clone(),
+            c_in_blinded: c_in_blinded.to_bytes(),
+            nullifier: nullifier.to_bytes(),
+            ring_proof: RingProof {
+                c0: Scalar::ZERO,
+                responses: Vec::new(),
+            },
+        });
+    }
+
+    // Build outputs with blinded asset tags A_out = H_a + r_a*G, Bulletproofs over A_out,
+    // and 1-of-K Asset Surjection Proofs hiding which asset a_j is committed.
+    let first_nf = input_shells[0].nullifier;
+    let mut outputs = Vec::with_capacity(output_specs.len());
+    let mut total_out_blindings = Vec::with_capacity(output_specs.len());
+    let mut sum_out_blinding = Scalar::ZERO;
+
+    for (idx, spec) in output_specs.iter().enumerate() {
+        let asset_pos = allowed_asset_ids
+            .iter()
+            .position(|&a| a == spec.asset_id)
+            .ok_or_else(|| format!("output {} asset_id {} not in allowed_asset_ids", idx, spec.asset_id))?;
+
+        let (a_out, r_a) = blind_asset_tag(spec.asset_id);
+        let r_v = random_scalar_from_urandom();
+        // C_out = v * A_out + r_v * G = v * H_asset + (v * r_a + r_v) * G
+        let c_out = point_add(scalar_mul(Scalar::from_u64(spec.amount), a_out), mul_g(r_v));
+        let total_g_blinding = Scalar::from_u64(spec.amount).mul(r_a).add(r_v);
+
+        let mut ctx = Vec::with_capacity(32 + 33 + 2 + 33);
+        ctx.extend_from_slice(&pool_id);
+        ctx.extend_from_slice(&first_nf);
+        ctx.extend_from_slice(&(idx as u16).to_be_bytes());
+        ctx.extend_from_slice(&spec.note_pk);
+
+        let bp = prove_bulletproof_64_with_base(spec.amount, r_v, a_out, &ctx);
+        let surj = prove_asset_surjection(allowed_asset_ids, asset_pos, r_a, a_out, &ctx)?;
+
+        sum_out_blinding = sum_out_blinding.add(total_g_blinding);
+        total_out_blindings.push(total_g_blinding);
+        outputs.push(BlindedOutputM2 {
+            commitment: c_out.to_bytes(),
+            blinded_asset_tag: a_out.to_bytes(),
+            note_pk: spec.note_pk,
+            envelope_bytes: spec.envelope_bytes.clone(),
+            range_proof: bp,
+            surjection_proof: surj,
+        });
+    }
+
+    let mut tx = ShieldedTransferM2 {
+        version: WIRE_VERSION_M2,
+        pool_id,
+        inputs: input_shells,
+        outputs,
+        exits: exits.to_vec(),
+        balance_proof: SchnorrProof {
+            r_point: [0u8; 33],
+            s: Scalar::ZERO,
+        },
+    };
+    let msg = tx.digest();
+
+    for (i, w) in input_witnesses.iter().enumerate() {
+        let decoy_ring: Vec<(AffinePoint, AffinePoint)> = w
+            .ring_indices
+            .iter()
+            .map(|&idx| pool_notes[idx as usize])
+            .collect();
+        let mut inp_msg = Vec::with_capacity(34);
+        inp_msg.extend_from_slice(&msg);
+        inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
+        tx.inputs[i].ring_proof = prove_ring_spend(
+            &decoy_ring,
+            w.secret_pos_in_ring,
+            deltas[i],
+            w.note_sk,
+            c_in_pts[i],
+            nf_pts[i],
+            &inp_msg,
+        );
+    }
+
+    let dr = sum_in_blinding.sub(sum_out_blinding);
+    tx.balance_proof = prove_schnorr(dr, &msg);
+    Ok((tx, total_out_blindings))
+}
+
+pub fn verify_transfer_m2(
+    pool_notes: &[(AffinePoint, AffinePoint)],
+    expected_pool_id: &[u8; 32],
+    allowed_asset_ids: &[u32],
+    tx: &ShieldedTransferM2,
+) -> Result<(), String> {
+    if tx.version != WIRE_VERSION_M2 {
+        return Err(format!("invalid M2 version: {}", tx.version));
+    }
+    if &tx.pool_id != expected_pool_id {
+        return Err("pool_id mismatch".to_string());
+    }
+    if tx.inputs.is_empty() || (tx.outputs.is_empty() && tx.exits.is_empty()) {
+        return Err("empty inputs or outputs/exits".to_string());
+    }
+
+    let msg = tx.digest();
+    let mut seen_nullifiers: BTreeSet<[u8; 33]> = BTreeSet::new();
+    let mut sum_in = AffinePoint::INFINITY;
+
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        if inp.ring_indices.is_empty() {
+            return Err(format!("input {} empty ring_indices", i));
+        }
+        for pair in inp.ring_indices.windows(2) {
+            if pair[0] >= pair[1] {
+                return Err(format!("input {} ring_indices not strictly ascending", i));
+            }
+        }
+        if (*inp.ring_indices.last().unwrap() as usize) >= pool_notes.len() {
+            return Err(format!("input {} ring index out of range", i));
+        }
+        if !seen_nullifiers.insert(inp.nullifier) {
+            return Err(format!("input {} duplicate nullifier", i));
+        }
+        let c_in = AffinePoint::from_bytes(&inp.c_in_blinded)?;
+        let nf = AffinePoint::from_bytes(&inp.nullifier)?;
+        if !c_in.is_on_curve() || !nf.is_on_curve() {
+            return Err(format!("input {} off-curve point", i));
+        }
+        let decoy_ring: Vec<(AffinePoint, AffinePoint)> = inp
+            .ring_indices
+            .iter()
+            .map(|&idx| pool_notes[idx as usize])
+            .collect();
+        let mut inp_msg = Vec::with_capacity(34);
+        inp_msg.extend_from_slice(&msg);
+        inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
+        if !verify_ring_spend(&decoy_ring, c_in, nf, &inp_msg, &inp.ring_proof) {
+            return Err(format!("input {} decoy ring spend proof invalid", i));
+        }
+        sum_in = point_add(sum_in, c_in);
+    }
+
+    let first_nf = tx.inputs[0].nullifier;
+    let mut sum_out = AffinePoint::INFINITY;
+
+    for (idx, out) in tx.outputs.iter().enumerate() {
+        let c_out = AffinePoint::from_bytes(&out.commitment)?;
+        let a_out = AffinePoint::from_bytes(&out.blinded_asset_tag)?;
+        let p_out = AffinePoint::from_bytes(&out.note_pk)?;
+        if !c_out.is_on_curve() || !a_out.is_on_curve() || !p_out.is_on_curve() {
+            return Err(format!("output {} off-curve point", idx));
+        }
+        let mut ctx = Vec::with_capacity(32 + 33 + 2 + 33);
+        ctx.extend_from_slice(&tx.pool_id);
+        ctx.extend_from_slice(&first_nf);
+        ctx.extend_from_slice(&(idx as u16).to_be_bytes());
+        ctx.extend_from_slice(&out.note_pk);
+
+        if !verify_asset_surjection(allowed_asset_ids, a_out, &ctx, &out.surjection_proof) {
+            return Err(format!("output {} asset surjection proof invalid", idx));
+        }
+        if !verify_bulletproof_64_with_base(c_out, a_out, &out.range_proof, &ctx) {
+            return Err(format!("output {} 64-bit bulletproof invalid", idx));
+        }
+        sum_out = point_add(sum_out, c_out);
+    }
+
+    for (idx, ex) in tx.exits.iter().enumerate() {
+        if ex.amount == 0 || ex.exit_address.is_empty() || !allowed_asset_ids.contains(&ex.asset_id) {
+            return Err(format!("invalid exit {}", idx));
+        }
+        let h_asset = asset_generator(ex.asset_id);
+        sum_out = point_add(sum_out, scalar_mul(Scalar::from_u64(ex.amount), h_asset));
+    }
+
+    let diff = point_sub(sum_in, sum_out);
+    if !verify_schnorr(diff, &tx.balance_proof, &msg) {
+        return Err("M2 blinded multi-asset value conservation proof invalid".to_string());
+    }
+    Ok(())
+}

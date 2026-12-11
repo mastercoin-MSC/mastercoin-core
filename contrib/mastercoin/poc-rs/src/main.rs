@@ -7,10 +7,13 @@
 //!   generator-h               - Print compressed hex of Pedersen generator H
 
 mod bulletproofs;
+mod merkle;
 mod secp256k1;
 mod sha256;
 mod shielded;
+mod shielded_m2;
 mod shielded_v2;
+mod surjection;
 mod triptych;
 
 use std::env;
@@ -431,6 +434,71 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "bench-m2" => {
+            let pool_size: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
+            let ring_k: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(16);
+            let pool_id = [0x22u8; 32];
+            let assets = [1u32, 31u32, 2u32, 3u32];
+            let maker_sk = secp256k1::random_scalar_from_urandom();
+            let maker_bl = secp256k1::random_scalar_from_urandom();
+            let maker_amt = 50_000_000_000_000u64;
+            let mut notes = Vec::with_capacity(pool_size.max(ring_k));
+            notes.push((
+                secp256k1::pedersen_commit_asset(maker_amt, maker_bl, 1),
+                secp256k1::mul_g(maker_sk),
+            ));
+            for i in 1..pool_size.max(ring_k) {
+                notes.push((
+                    secp256k1::pedersen_commit_asset(1000 + i as u64, secp256k1::Scalar::from_u64(i as u64 + 7), 1),
+                    secp256k1::mul_g(secp256k1::Scalar::from_u64(i as u64 + 13)),
+                ));
+            }
+            let step = (notes.len() / ring_k).max(1);
+            let mut ring_indices: Vec<u32> = (0..ring_k).map(|i| (i * step) as u32).collect();
+            ring_indices[0] = 0;
+
+            let witnesses = vec![shielded_m2::DecoyInputWitnessM2 {
+                ring_indices,
+                secret_pos_in_ring: 0,
+                amount: maker_amt,
+                asset_id: 1,
+                blinding: maker_bl,
+                note_sk: maker_sk,
+            }];
+            let out_specs = vec![
+                shielded_m2::BlindedOutputSpecM2 {
+                    amount: 20_000_000_000_000,
+                    asset_id: 1,
+                    note_pk: secp256k1::mul_g(secp256k1::random_scalar_from_urandom()).to_bytes(),
+                    envelope_bytes: vec![0u8; 96],
+                },
+                shielded_m2::BlindedOutputSpecM2 {
+                    amount: 30_000_000_000_000,
+                    asset_id: 1,
+                    note_pk: secp256k1::mul_g(secp256k1::random_scalar_from_urandom()).to_bytes(),
+                    envelope_bytes: vec![0u8; 96],
+                },
+            ];
+            let t0 = Instant::now();
+            let (tx, _) = shielded_m2::prove_transfer_m2(&notes, pool_id, &assets, &witnesses, &out_specs, &[]).unwrap();
+            let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            if let Err(e) = shielded_m2::verify_transfer_m2(&notes, &pool_id, &assets, &tx) {
+                eprintln!("bench-m2 verify failed: {}", e);
+                return ExitCode::FAILURE;
+            }
+            let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{{\"milestone\":2,\"pool_size\":{},\"decoy_ring\":{},\"asset_set\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"tx_bytes\":{}}}",
+                notes.len(),
+                ring_k,
+                assets.len(),
+                prove_ms,
+                verify_ms,
+                tx.serialized_size()
+            );
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("Unknown subcommand: {}", other);
             ExitCode::FAILURE
@@ -639,5 +707,116 @@ mod tests {
             verify_transfer_v2(&ring, &pool_id, &[asset_omni, asset_usdt], &forged_tx).is_err(),
             "cross-asset inflation must fail balance proof"
         );
+    }
+
+    #[test]
+    fn test_m2_incremental_merkle_tree_and_inclusion_proof() {
+        use super::merkle::*;
+        let mut tree = IncrementalMerkleTree::new();
+        let mut leaves = Vec::new();
+        for i in 0..50u64 {
+            let c = pedersen_commit_asset(1000 + i, Scalar::from_u64(i + 1), 1).to_bytes();
+            let p = mul_g(Scalar::from_u64(i + 100)).to_bytes();
+            let leaf = hash_note_leaf(&c, &p);
+            let idx = tree.append(leaf);
+            assert_eq!(idx, i);
+            leaves.push(leaf);
+        }
+        let root = tree.root();
+        for &check_idx in &[0u64, 1, 15, 25, 49] {
+            let proof = tree.prove(check_idx).unwrap();
+            assert!(verify_merkle_proof(leaves[check_idx as usize], &proof, &root));
+            // Tampered leaf must fail
+            let mut bad_leaf = leaves[check_idx as usize];
+            bad_leaf[0] ^= 0x01;
+            assert!(!verify_merkle_proof(bad_leaf, &proof, &root));
+        }
+    }
+
+    #[test]
+    fn test_m2_blinded_asset_surjection_and_decoy_ring_atomic_swap() {
+        use super::shielded_m2::*;
+        let pool_id = [0xCDu8; 32];
+        let assets = [1u32, 31u32, 2u32, 3u32];
+
+        // 64-note pool, spending via 8-member decoy rings (O(1) size)
+        let maker_sk = random_scalar_from_urandom();
+        let maker_bl = random_scalar_from_urandom();
+        let maker_amt = 40_000_000_000_000u64; // OMNI
+        let taker_sk = random_scalar_from_urandom();
+        let taker_bl = random_scalar_from_urandom();
+        let taker_amt = 120_000_000_000_000u64; // USDT
+
+        let mut pool_notes = Vec::with_capacity(64);
+        for i in 0..64usize {
+            if i == 7 {
+                pool_notes.push((pedersen_commit_asset(maker_amt, maker_bl, 1), mul_g(maker_sk)));
+            } else if i == 42 {
+                pool_notes.push((pedersen_commit_asset(taker_amt, taker_bl, 31), mul_g(taker_sk)));
+            } else {
+                pool_notes.push((
+                    pedersen_commit_asset(500 + i as u64, Scalar::from_u64(i as u64 + 11), 1),
+                    mul_g(Scalar::from_u64(i as u64 + 99)),
+                ));
+            }
+        }
+
+        let witnesses = vec![
+            DecoyInputWitnessM2 {
+                ring_indices: vec![1, 7, 12, 19, 28, 33, 51, 60],
+                secret_pos_in_ring: 1,
+                amount: maker_amt,
+                asset_id: 1,
+                blinding: maker_bl,
+                note_sk: maker_sk,
+            },
+            DecoyInputWitnessM2 {
+                ring_indices: vec![3, 9, 18, 25, 37, 42, 55, 63],
+                secret_pos_in_ring: 5,
+                amount: taker_amt,
+                asset_id: 31,
+                blinding: taker_bl,
+                note_sk: taker_sk,
+            },
+        ];
+
+        let out_specs = vec![
+            BlindedOutputSpecM2 {
+                amount: taker_amt,
+                asset_id: 31,
+                note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+                envelope_bytes: vec![0u8; 96],
+            },
+            BlindedOutputSpecM2 {
+                amount: maker_amt,
+                asset_id: 1,
+                note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+                envelope_bytes: vec![0u8; 96],
+            },
+        ];
+
+        let (swap_tx, _) =
+            prove_transfer_m2(&pool_notes, pool_id, &assets, &witnesses, &out_specs, &[]).unwrap();
+        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &swap_tx).is_ok());
+
+        // Verify blinded asset tags are unlinkable to raw H_1 and H_31
+        let h_omni = asset_generator(1).to_bytes();
+        let h_usdt = asset_generator(31).to_bytes();
+        for out in &swap_tx.outputs {
+            assert_ne!(out.blinded_asset_tag, h_omni);
+            assert_ne!(out.blinded_asset_tag, h_usdt);
+        }
+
+        // Cross-asset inflation attempt with blinded tags must fail balance conservation!
+        let bad_specs = vec![BlindedOutputSpecM2 {
+            amount: maker_amt,
+            asset_id: 31, // attempting to turn OMNI into USDT
+            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            envelope_bytes: vec![0u8; 96],
+        }];
+        let (forged_tx, _) =
+            prove_transfer_m2(&pool_notes, pool_id, &assets, &witnesses[..1], &bad_specs, &[])
+                .unwrap();
+        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &forged_tx).is_err());
     }
 }
