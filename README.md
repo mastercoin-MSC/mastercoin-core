@@ -7,27 +7,32 @@
 > Technical names (`omnicored`, `omni_*` RPCs, the "omni" marker) are
 > unchanged. Upstream: https://github.com/OmniLayer/omnicore.
 
-Omni Core (beta) integration/staging tree
-=========================================
+Mastercoin Core (beta) integration/staging tree
+===============================================
 
-https://bitcoincore.org
+https://github.com/voantony/mastercoin-core
 
-For an immediately usable, binary version of the Bitcoin Core software, see
-https://bitcoincore.org/en/download/.
+What is Mastercoin Core?
+------------------------
 
-What is Bitcoin Core?
----------------------
+Mastercoin Core is the reference implementation of the Mastercoin protocol
+layer on Bitcoin: tokens, smart properties, crowdsales and a distributed
+exchange, embedded in Bitcoin transactions. It is a maintained fork of
+Omni Core, which is itself built on Bitcoin Core, and it keeps Omni Core's
+technical names: the daemon is `omnicored`, the RPC commands are `omni_*`,
+and the transaction marker is "omni".
 
-Bitcoin Core connects to the Bitcoin peer-to-peer network to download and fully
-validate blocks and transactions. It also includes a wallet and graphical user
-interface, which can be optionally built.
+The Bitcoin Core base connects to the Bitcoin peer-to-peer network to
+download and fully validate blocks and transactions. It also includes a
+wallet and graphical user interface, which can be optionally built.
 
-Further information about Bitcoin Core is available in the [doc folder](/doc).
+Further information is available in the [doc folder](/doc), and the fork's
+own documentation is in [README-FORK.md](README-FORK.md).
 
 License
 -------
 
-Bitcoin Core is released under the terms of the MIT license. See [COPYING](COPYING) for more
+Mastercoin Core is released under the terms of the MIT license. See [COPYING](COPYING) for more
 information or see https://opensource.org/licenses/MIT.
 
 Development Process

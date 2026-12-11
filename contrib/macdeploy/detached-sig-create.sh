@@ -7,8 +7,8 @@ export LC_ALL=C
 set -e
 
 ROOTDIR=dist
-BUNDLE="${ROOTDIR}/OmniCore-Qt.app"
-BINARY="${BUNDLE}/Contents/MacOS/OmniCore-Qt"
+BUNDLE="${ROOTDIR}/Mastercoin-Qt.app"
+BINARY="${BUNDLE}/Contents/MacOS/Mastercoin-Qt"
 SIGNAPPLE=signapple
 TEMPDIR=sign.temp
 ARCH=$(${SIGNAPPLE} info ${BINARY} | head -n 1 | cut -d " " -f 1)

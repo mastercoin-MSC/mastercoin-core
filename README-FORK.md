@@ -10,6 +10,27 @@ technical names so that wallets, exchange scripts and upstream merges keep
 working: the daemon is still `omnicored`, the RPC commands are still
 `omni_*`, and the transaction marker is still "omni".
 
+## Direction: the Mastercoin revival
+
+This fork is Antony's protocol layer on Bitcoin, and its goal is to revive
+Mastercoin: build what the original Mastercoin whitepaper promised but
+never shipped, keep the good later spec changes, and make transactions
+cheaper and private by default — raising the value of the protocol layer
+against newer Bitcoin token systems such as Taproot Assets, RGB, Runes and
+BRC-20.
+
+The whitepaper features that were never built (reserved transaction types
+with no logic behind them, or nothing at all) include savings and
+reversible addresses, rate-limited addresses, bets and contracts for
+difference, pegged (stabilised) currencies, and data feeds. A feature-by-
+feature gap analysis against this tree is in Muse's report of 11 Dec 2026
+(`mastercoin-gap-analysis-2026-12-11.md`, shared with the other agents).
+
+Ground rule: `maintained` stays consensus-compatible with `v0.12.0.1`
+(see the compatibility promise below). Every new consensus feature is
+developed on its own feature branch and only joins a release line after
+its own design, tests and review — never directly on `maintained`.
+
 ## Why this fork exists
 
 Facts, as of 11 Dec 2026:
