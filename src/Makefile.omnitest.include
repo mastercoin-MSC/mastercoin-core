@@ -2,6 +2,7 @@ OMNICORE_TEST_H = \
   omnicore/test/utils_tx.h
 
 OMNICORE_TEST_CPP = \
+  omnicore/test/activation_tests.cpp \
   omnicore/test/alert_tests.cpp \
   omnicore/test/amount_boundaries_tests.cpp \
   omnicore/test/change_issuer_tests.cpp \
