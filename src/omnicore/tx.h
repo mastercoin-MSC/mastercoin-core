@@ -48,6 +48,40 @@ private:
     unsigned int type;
     unsigned short version; // = MP_TX_PKT_V0;
 
+    /**
+     * Token amounts are parsed from 8-byte payload fields, and are therefore
+     * stored as uint64_t, while balances (see tally.h) are int64_t. Every use
+     * of the amount fields below in a signed context was audited for the
+     * sign/overflow hazard class of OmniLayer issue #19:
+     *
+     * - nValue / nNewValue (SimpleSend, SendToOwners, AcceptOfferBTC,
+     *   CreatePropertyFixed, CreatePropertyVariable, GrantTokens,
+     *   RevokeTokens, MetaDEx): range-checked against MAX_INT_8_BYTES in
+     *   the logicMath_* handlers before any cast to int64_t. SAFE.
+     * - desired_value (MetaDEx trade / cancel-at-price): range-checked
+     *   against MAX_INT_8_BYTES before use. SAFE.
+     * - nonfungible_token_start / end: range-checked against
+     *   MAX_INT_8_BYTES before use; their difference is bounded. SAFE.
+     * - deadline (CreatePropertyVariable) is a timestamp, not an amount:
+     *   values above INT64_MAX wrap negative in the (int64_t) comparison
+     *   against the block time and are rejected as "in the past". SAFE.
+     * - amount_desired / min_fee (TradeOffer): NOT range-checked. Values
+     *   above INT64_MAX wrap to negative int64_t values in
+     *   DEx_offerCreate/DEx_offerUpdate (dex.h) and are stored in the
+     *   resulting offer, and such offers are currently valid. Rejecting
+     *   them would change consensus validity, so this is a KNOWN HAZARD,
+     *   documented here for a future consensus-gated fix. See
+     *   omnicore/test/amount_boundaries_tests.cpp, which pins the current
+     *   parsing behaviour.
+     * - SendToMany per-output amounts (outputValuesForSTM): NOT
+     *   range-checked individually, and the uint64_t total wraps modulo
+     *   2^64, matching the equally wrapped nValue sum from parsing. An
+     *   output amount above INT64_MAX wraps negative when passed to
+     *   update_tally_map (int64_t). KNOWN HAZARD, same treatment as above;
+     *   unreachable on mainnet while MSC_SEND_TO_MANY_BLOCK is not
+     *   activated, live on testnet/regtest.
+     */
+
     // SimpleSend, SendToOwners, TradeOffer, MetaDEx, AcceptOfferBTC,
     // CreatePropertyFixed, CreatePropertyVariable, GrantTokens, RevokeTokens
     // SendToMany
@@ -219,6 +253,9 @@ public:
     std::string getPayloadData() const { return HexStr({pkt + 4 /* skip version and type */, pkt + pkt_size}); }
     uint64_t getAmount() const { return nValue; }
     uint64_t getNewAmount() const { return nNewValue; }
+    uint64_t getDesiredValue() const { return desired_value; }
+    uint64_t getAmountDesired() const { return amount_desired; }
+    uint64_t getMinFee() const { return min_fee; }
     uint8_t getEcosystem() const { return ecosystem; }
     uint32_t getPreviousId() const { return prev_prop_id; }
     std::string getSPCategory() const { return category; }
