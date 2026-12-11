@@ -254,7 +254,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     Bearer-authenticated JSON daemon exposing Hybrid PQ addresses, read-only PQ auditor
     keys, Savings/Guardian Vault UX, and L1 + quorum checkpoint verification with zero
     `src/qt/` consensus changes.
-- **Milestone 5 (this branch, `feat/mastercoin-m5-blinded-dex-relay`)**:
+- **Milestone 5 (merged to `main` / `maintained`)**:
   - **Rust M2 Wire Codec & CLI (`prove-m2`, `verify-m2`, `merkle-root`)** (`poc-rs/src/shielded_m2.rs`, `main.rs`):
     full binary serialization/deserialization for Blinded Confidential Asset transfers,
     caller-supplied `(r_a, r_v)` blindings for exact Hybrid PQ envelope parity, and
@@ -264,6 +264,13 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     them atomically in a single **Blinded M2 transfer** with $O(1)$ decoy rings,
     1-of-K Asset Surjection Proofs (hiding both amounts and asset IDs), 64-bit
     Bulletproofs, and 1,229-byte Hybrid PQ envelopes that chain cleanly into subsequent spends.
+- **Milestone 6 (this branch, `feat/mastercoin-m6-smart-properties`)**:
+  - **Fixed & Managed Smart Properties + Issuer Compliance** (`poc/smart_property.py`):
+    completes all four original Mastercoin whitepaper pillars — fixed-supply genesis
+    Hybrid PQ minting, Schnorr-authenticated managed Grant/Revoke with auditable supply
+    caps, issuer Freeze/Unfreeze at peg-out without freezing the bridge reserve, and
+    read-only Hybrid PQ auditor selective disclosure.
+  - Extended `.github/workflows/shielded-ci.yml` with `bench-m2` and full M1–M6 discovery.
 - **Future / Later Roadmap — Cross-Chain Monero (XMR) Integration**:
   - Keep Bitcoin + Omni Core as the canonical L1 settlement/anchor layer (for existing
     Omni properties and unilateral `nLockTime` exits), and explore bridging **Monero (XMR)**
