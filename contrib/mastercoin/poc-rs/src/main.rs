@@ -6,6 +6,7 @@
 //!   replay-pool <file.bin>    - Independently replay a serialized pool transcript (JSON)
 //!   generator-h               - Print compressed hex of Pedersen generator H
 
+mod btc_lock;
 mod bulletproofs;
 mod keccak;
 mod merkle;
