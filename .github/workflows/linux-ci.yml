@@ -1,6 +1,6 @@
 # Linux build and test for Omni Core.
 #
-# Runs on pushes to ci/** branches only, so it never runs on other branches.
+# Runs on pushes to the maintained branch and to ci/** branches.
 # workflow_dispatch can build any other ref (for example a PR branch) without
 # changing that branch: pass it as the "ref" input.
 name: Linux CI
@@ -9,6 +9,7 @@ run-name: "Linux CI: ${{ inputs.ref || github.ref_name }}"
 on:
   push:
     branches:
+      - maintained
       - 'ci/**'
   workflow_dispatch:
     inputs:
