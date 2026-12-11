@@ -1,4 +1,5 @@
-//! Durable append-only WAL for shielded pool transcripts + 40-byte `MSC1` L1 checkpoint codec.
+//! Durable append-only WAL for shielded pool transcripts + 48-byte pool-bound `MSC1`
+//! L1 checkpoint codec (M4.1; legacy 40-byte payloads remain decodable).
 //!
 //! Frame layout:
 //!   `magic ("MCWL", 4 B) || record_len (u32 BE, 4 B) || payload (record_len B) || sha256(payload) (32 B)`
@@ -14,29 +15,62 @@ use crate::sha256::sha256;
 
 pub const WAL_MAGIC: [u8; 4] = *b"MCWL";
 pub const CHECKPOINT_MAGIC: [u8; 4] = *b"MSC1";
-pub const CHECKPOINT_PAYLOAD_LEN: usize = 40;
+/// M4.1 pool-bound payload: `"MSC1" || pool_tag(8) || epoch_u32_be || state_root(32)`.
+/// Mirrors poc/v2.py `PoolCheckpoint.encode_opreturn_payload` byte-for-byte.
+pub const CHECKPOINT_PAYLOAD_LEN: usize = 48;
+/// Legacy pre-M4.1 payload length (`"MSC1" || epoch || state_root`, no pool binding).
+pub const LEGACY_CHECKPOINT_PAYLOAD_LEN: usize = 40;
 
-/// Encode a 40-byte L1 `OP_RETURN` state-root checkpoint (`"MSC1" || epoch_u32_be || state_root_32`).
-pub fn encode_checkpoint_opreturn(epoch: u32, state_root: &[u8; 32]) -> [u8; CHECKPOINT_PAYLOAD_LEN] {
+/// Truncated pool binding: `SHA256("Mastercoin:CheckpointPoolTag:v1" || pool_id)[:8]`
+/// (mirrors poc/v2.py `compute_pool_tag`).
+pub fn checkpoint_pool_tag(pool_id: &[u8; 32]) -> [u8; 8] {
+    let mut buf = Vec::with_capacity(29 + 32);
+    buf.extend_from_slice(b"Mastercoin:CheckpointPoolTag:v1");
+    buf.extend_from_slice(pool_id);
+    let digest = sha256(&buf);
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&digest[..8]);
+    tag
+}
+
+/// Encode a 48-byte pool-bound L1 `OP_RETURN` state-root checkpoint.
+pub fn encode_checkpoint_opreturn(
+    pool_id: &[u8; 32],
+    epoch: u32,
+    state_root: &[u8; 32],
+) -> [u8; CHECKPOINT_PAYLOAD_LEN] {
     let mut out = [0u8; CHECKPOINT_PAYLOAD_LEN];
     out[0..4].copy_from_slice(&CHECKPOINT_MAGIC);
-    out[4..8].copy_from_slice(&epoch.to_be_bytes());
-    out[8..40].copy_from_slice(state_root);
+    out[4..12].copy_from_slice(&checkpoint_pool_tag(pool_id));
+    out[12..16].copy_from_slice(&epoch.to_be_bytes());
+    out[16..48].copy_from_slice(state_root);
     out
 }
 
-/// Decode a 40-byte `MSC1` L1 checkpoint payload.
-pub fn decode_checkpoint_opreturn(data: &[u8]) -> Result<(u32, [u8; 32]), String> {
-    if data.len() != CHECKPOINT_PAYLOAD_LEN {
+/// Decode an `MSC1` L1 checkpoint payload -> (pool_tag | None, epoch, state_root).
+/// Accepts the 48-byte pool-bound form and the legacy 40-byte form (tag None),
+/// mirroring poc/v2.py `PoolCheckpoint.decode_opreturn_payload`.
+pub fn decode_checkpoint_opreturn(
+    data: &[u8],
+) -> Result<(Option<[u8; 8]>, u32, [u8; 32]), String> {
+    if data.len() != CHECKPOINT_PAYLOAD_LEN && data.len() != LEGACY_CHECKPOINT_PAYLOAD_LEN {
         return Err(format!("invalid checkpoint length {}", data.len()));
     }
     if data[0..4] != CHECKPOINT_MAGIC {
         return Err("invalid checkpoint magic (expected MSC1)".to_string());
     }
-    let epoch = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
     let mut root = [0u8; 32];
-    root.copy_from_slice(&data[8..40]);
-    Ok((epoch, root))
+    if data.len() == CHECKPOINT_PAYLOAD_LEN {
+        let mut tag = [0u8; 8];
+        tag.copy_from_slice(&data[4..12]);
+        let epoch = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+        root.copy_from_slice(&data[16..48]);
+        Ok((Some(tag), epoch, root))
+    } else {
+        let epoch = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        root.copy_from_slice(&data[8..40]);
+        Ok((None, epoch, root))
+    }
 }
 
 /// Append a single checksummed record to `path` and fsync.
@@ -128,10 +162,21 @@ mod tests {
     #[test]
     fn test_msc1_checkpoint_codec() {
         let root = [0xabu8; 32];
-        let enc = encode_checkpoint_opreturn(42, &root);
-        assert_eq!(enc.len(), 40);
-        let (ep, dec_root) = decode_checkpoint_opreturn(&enc).unwrap();
+        let pool_id = [0x42u8; 32];
+        let enc = encode_checkpoint_opreturn(&pool_id, 42, &root);
+        assert_eq!(enc.len(), 48);
+        let (tag, ep, dec_root) = decode_checkpoint_opreturn(&enc).unwrap();
+        assert_eq!(tag, Some(checkpoint_pool_tag(&pool_id)));
         assert_eq!(ep, 42);
         assert_eq!(dec_root, root);
+        // Legacy 40-byte payloads (no pool tag) still decode
+        let mut legacy = Vec::with_capacity(40);
+        legacy.extend_from_slice(b"MSC1");
+        legacy.extend_from_slice(&42u32.to_be_bytes());
+        legacy.extend_from_slice(&root);
+        let (tag2, ep2, root2) = decode_checkpoint_opreturn(&legacy).unwrap();
+        assert_eq!(tag2, None);
+        assert_eq!(ep2, 42);
+        assert_eq!(root2, root);
     }
 }
