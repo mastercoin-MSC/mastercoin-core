@@ -91,7 +91,11 @@ int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntr
         uint64_t tmpVout, tmpNValue, tmpPropertyId;
         pDbTransactionList->getPurchaseDetails(txid, 1, &tmpBuyer, &tmpSeller, &tmpVout, &tmpPropertyId, &tmpNValue);
         UniValue purchases(UniValue::VARR);
-        if (populateRPCDExPurchases(tx, purchases, filterAddress, iWallet) <= 0) return -1;
+        int purchasesResult = populateRPCDExPurchases(tx, purchases, filterAddress, iWallet);
+        if (purchasesResult <= 0) {
+            PrintToLog("%s(): failed to populate DEx purchases for transaction %s (result: %d)\n", __func__, txid.GetHex(), purchasesResult);
+            return MP_POPULATE_DEX_PURCHASE_FAILED;
+        }
         txobj.pushKV("txid", txid.GetHex());
         txobj.pushKV("type", "DEx Purchase");
         txobj.pushKV("sendingaddress", TryEncodeOmniAddress(tmpBuyer));

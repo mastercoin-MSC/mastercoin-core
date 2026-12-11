@@ -35,6 +35,7 @@ enum MPRPCErrorCode
     MP_TX_IS_NOT_OMNI_PROTOCOL    = -3336,  // No Omni Layer Protocol transaction.
     MP_TXINDEX_STILL_SYNCING      = -3337,  // No such mempool transaction. Blockchain transactions are still in the process of being indexed.
     MP_RPC_DECODE_INPUTS_MISSING  = -3338,  // Transaction inputs missing
+    MP_POPULATE_DEX_PURCHASE_FAILED = -3339,  // Failed to populate DEx purchase details for a transaction.
 };
 
 inline std::string error_str(int ec) {
@@ -161,6 +162,35 @@ inline std::string error_str(int ec) {
           ec_str = "Sender has no tokens to send";
           break;
 
+      case PKT_ERROR_SEND_MANY -22:
+          ec_str = "Transaction type or version not permitted";
+          break;
+      case PKT_ERROR_SEND_MANY -23:
+          ec_str = "Value out of range or zero";
+          break;
+      case PKT_ERROR_SEND_MANY -24:
+          ec_str = "Property does not exist";
+          break;
+      case PKT_ERROR_SEND_MANY -25:
+          ec_str = "Sender has insufficient balance";
+          break;
+      case PKT_ERROR_SEND_MANY -26:
+          ec_str = "Output does not refer to a valid destination";
+          break;
+      case PKT_ERROR_SEND_MANY -27:
+          ec_str = "Receiver is invalid or property is non-fungible";
+          break;
+      case PKT_ERROR_SEND_MANY -28:
+          ec_str = "Sum of output amounts does not match the total amount";
+          break;
+      case PKT_ERROR_SEND_MANY -29:
+          ec_str = "Number of outputs does not match the number of receivers";
+          break;
+
+      case PKT_ERROR_ANYDATA -22:
+          ec_str = "Transaction type or version not permitted";
+          break;
+
       case PKT_ERROR_TRADEOFFER -22:
           ec_str = "Transaction type or version not permitted";
           break;
@@ -210,6 +240,13 @@ inline std::string error_str(int ec) {
           break;
       case DEX_ERROR_ACCEPT -105:
           ec_str = "Transaction fee too small";
+          break;
+
+      case DEX_ERROR_PAYMENT -1:
+          ec_str = "No active accept order for this payment";
+          break;
+      case DEX_ERROR_PAYMENT -2:
+          ec_str = "Desired amount of accept order is zero";
           break;
 
       case PKT_ERROR_METADEX -21:
@@ -308,6 +345,19 @@ inline std::string error_str(int ec) {
           ec_str = "Tokens to issue and desired property are not in the same ecosystem";
           break;
 
+      case PKT_ERROR_CROWD -1:
+          ec_str = "No active crowdsale";
+          break;
+      case PKT_ERROR_CROWD -2:
+          ec_str = "Active crowdsale, but not for this property";
+          break;
+      case PKT_ERROR_CROWD -3:
+          ec_str = "No tokens were transferred";
+          break;
+
+      case PKT_ERROR_TOKENS -20:
+          ec_str = "Block is not in the active chain";
+          break;
       case PKT_ERROR_TOKENS -22:
           ec_str = "Transaction type or version not permitted";
           break;
@@ -323,8 +373,14 @@ inline std::string error_str(int ec) {
       case PKT_ERROR_TOKENS -39:
           ec_str = "Sender has an active crowdsale";
           break;
+      case PKT_ERROR_TOKENS -42:
+          ec_str = "Property is not managed";
+          break;
       case PKT_ERROR_TOKENS -43:
           ec_str = "Sender is not the issuer of the property";
+          break;
+      case PKT_ERROR_TOKENS -44:
+          ec_str = "Attempt to grant more than the maximum number of tokens";
           break;
       case PKT_ERROR_TOKENS -45:
           ec_str = "Receiver is empty";
@@ -388,7 +444,14 @@ inline std::string error_str(int ec) {
           ec_str = "No Omni layer transaction";
           break;
 
+      // Sentinel used by COmniTransactionDB::FetchInvalidReason() when no
+      // processing result (and thus no concrete reason) is stored for a tx.
+      case -999999:
+          ec_str = "No invalid reason was recorded";
+          break;
+
       default:
+          PrintToLog("%s(): unmapped error code %d, reporting \"Unknown error\"\n", __func__, ec);
           ec_str = "Unknown error";
   }
 

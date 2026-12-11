@@ -101,8 +101,11 @@ void PopulateFailure(int error)
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No such mempool transaction. Blockchain transactions are still in the process of being indexed.");
         case MP_RPC_DECODE_INPUTS_MISSING:
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Transaction inputs were not found. Please provide inputs explicitly (see help description) or fully synchronize node.");
+        case MP_POPULATE_DEX_PURCHASE_FAILED:
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to populate DEx purchase details for transaction");
 
     }
+    PrintToLog("%s(): unmapped transaction population failure code %d\n", __func__, error);
     throw JSONRPCError(RPC_INTERNAL_ERROR, "Generic transaction population failure");
 }
 
