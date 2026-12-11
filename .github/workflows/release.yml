@@ -96,6 +96,7 @@ jobs:
 
   build-macos-arm64:
     runs-on: macos-latest
+    continue-on-error: true
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -173,9 +174,10 @@ jobs:
 
   publish:
     needs: [build-linux-x86_64, build-macos-arm64]
+    if: always() && needs.build-linux-x86_64.result == 'success'
     runs-on: ubuntu-24.04
     steps:
-      - name: Download all release artifacts
+      - name: Download all available release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-files
