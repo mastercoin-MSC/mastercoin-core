@@ -125,6 +125,12 @@ class MastercoinQtProxy:
                                 "read_only": True,
                                 "spend_pk": parent.pq_addr.spend_pk.hex(),
                                 "x25519_view_sk": parent.pq_sk.x25519_sk.hex(),
+                                # M4.1: return the actual ML-KEM-768 decapsulation
+                                # key (hex) so an auditor can reconstruct the
+                                # HybridPQSecretKey and run
+                                # try_decrypt_envelope_pq() from this response —
+                                # previously only its length was exposed.
+                                "mlkem768_dk": parent.pq_sk.mlkem768_dk.hex(),
                                 "mlkem768_dk_bytes": len(parent.pq_sk.mlkem768_dk),
                             },
                         )

@@ -109,5 +109,99 @@ class TestM41M2PoolConsumer(unittest.TestCase):
             pool.submit_transfer(tx_bytes)
 
 
+class TestM41PQEnvelopes(unittest.TestCase):
+    def test_long_memo_block_padding_and_roundtrip(self) -> None:
+        from .v2 import (
+            PQ_ENVELOPE_TOTAL_BYTES,
+            HybridPQEnvelope,
+            derive_stealth_output_pq,
+            try_decrypt_envelope_pq,
+        )
+
+        _w, pq_sk, pq_addr = _make_pq_wallet("PQ", b"m41-pq-long-memo")
+        # Short memo: legacy one-block size is preserved exactly
+        c1, p1, _b1, env1 = derive_stealth_output_pq(pq_addr, 123_456, 1, b"short")
+        self.assertEqual(len(env1.serialize()), PQ_ENVELOPE_TOTAL_BYTES)
+        # 200-byte memo: no ValueError; envelope grows by whole 80 B blocks
+        long_memo = bytes(range(200))
+        c2, p2, _b2, env2 = derive_stealth_output_pq(pq_addr, 654_321, 1, long_memo)
+        raw = env2.serialize()
+        self.assertGreater(len(raw), PQ_ENVELOPE_TOTAL_BYTES)
+        self.assertEqual((len(raw) - PQ_ENVELOPE_TOTAL_BYTES) % 80, 0)
+        env2_rt = HybridPQEnvelope.deserialize(raw)
+        self.assertEqual(env2_rt.serialize(), raw)
+        w = _w
+        dec = try_decrypt_envelope_pq(pq_sk, w.spend_pk_pt, c2, p2, env2_rt)
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual((dec[0], dec[1], dec[3]), (654_321, 1, long_memo))
+        dec1 = try_decrypt_envelope_pq(pq_sk, w.spend_pk_pt, c1, p1, env1)
+        self.assertIsNotNone(dec1)
+
+    def test_mint_pegin_pq_path_and_wal_replay(self) -> None:
+        import os
+        import tempfile
+
+        from .v2 import HybridPQEnvelope, try_decrypt_envelope_pq
+
+        w, pq_sk, pq_addr = _make_pq_wallet("Peg", b"m41-pq-pegin")
+        with tempfile.TemporaryDirectory() as td:
+            wal = os.path.join(td, "wal.jsonl")
+            pool = MultiAssetShieldedPool(
+                pool_id=b"\x43" * 32, allowed_assets=[1], operators=[], quorum=1, wal_path=wal
+            )
+            rec = pool.mint_pegin(1, pq_addr, 777_000, source="pegin-pq-test")
+            self.assertIsInstance(rec.envelope, HybridPQEnvelope)
+            dec = try_decrypt_envelope_pq(
+                pq_sk,
+                w.spend_pk_pt,
+                crypto.bytes_to_point(rec.commitment),
+                crypto.bytes_to_point(rec.note_pk),
+                rec.envelope,
+            )
+            self.assertIsNotNone(dec)
+            assert dec is not None
+            self.assertEqual(dec[0], 777_000)
+            root = pool.compute_state_root()
+
+            replayed = MultiAssetShieldedPool.replay_from_wal(
+                wal, pool_id=b"\x43" * 32, allowed_assets=[1], operators=[], quorum=1
+            )
+            self.assertEqual(len(replayed.notes), 1)
+            self.assertIsInstance(replayed.notes[0].envelope, HybridPQEnvelope)
+            self.assertEqual(replayed.compute_state_root(), root)
+
+    def test_audit_key_returns_usable_mlkem_dk(self) -> None:
+        from .qt_proxy import MastercoinQtProxy, QtProxyClient
+        from .v2 import derive_stealth_output_pq, try_decrypt_envelope_pq
+
+        proxy = MastercoinQtProxy(
+            "M41-Audit", b"m41-audit-seed", auth_token="<redacted>", initial_epoch=1
+        )
+        try:
+            proxy.start()
+            client = QtProxyClient(proxy.base_url, auth_token="<redacted>")
+            audit = client.request("GET", "/wallet/audit-key")
+            self.assertEqual(audit["mlkem768_dk_bytes"], 2400)
+            self.assertEqual(len(bytes.fromhex(audit["mlkem768_dk"])), 2400)
+            self.assertNotIn("spend_sk", audit)
+            # Reconstruct an auditor secret key purely from the response
+            auditor_sk = pq_kem.HybridPQSecretKey(
+                x25519_sk=bytes.fromhex(audit["x25519_view_sk"]),
+                x25519_pk=proxy.pq_addr.pq_view_pk.x25519_pk,
+                mlkem768_dk=bytes.fromhex(audit["mlkem768_dk"]),
+                mlkem768_ek=proxy.pq_addr.pq_view_pk.mlkem768_ek,
+            )
+            c, p, _b, env = derive_stealth_output_pq(proxy.pq_addr, 42_000, 1, b"audit-me")
+            dec = try_decrypt_envelope_pq(
+                auditor_sk, proxy.wallet.spend_pk_pt, c, p, env
+            )
+            self.assertIsNotNone(dec)
+            assert dec is not None
+            self.assertEqual(dec[0], 42_000)
+        finally:
+            proxy.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

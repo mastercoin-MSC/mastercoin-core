@@ -37,6 +37,7 @@ from .v2 import (
     asset_generator,
     default_rust_bin,
     pedersen_commit_asset,
+    pq_padded_plaintext_len,
 )
 
 
@@ -78,8 +79,8 @@ def derive_blinded_pq_output(
     recipient verifies `pedersen_commit_asset(v, total_blinding, asset_id) == C_out` and
     can immediately spend the note in future M2 transfers.
     """
-    if len(memo) > PQ_ENVELOPE_PLAINTEXT_LEN - 46:
-        raise ValueError(f"Memo exceeds {PQ_ENVELOPE_PLAINTEXT_LEN - 46}-byte fixed PQ envelope cap")
+    if len(memo) > 0xFFFF:
+        raise ValueError("Memo exceeds the u16 length field (65,535 B)")
 
     spend_pk = crypto.bytes_to_point(recipient.spend_pk)
     ss_hybrid, eph_x25519_pk, mlkem_ct = pq_kem.hybrid_encaps(recipient.pq_view_pk)
@@ -98,7 +99,9 @@ def derive_blinded_pq_output(
         + struct.pack(">H", len(memo))
         + memo
     )
-    padded_payload = raw_payload + b"\x00" * (PQ_ENVELOPE_PLAINTEXT_LEN - len(raw_payload))
+    padded_payload = raw_payload + b"\x00" * (
+        pq_padded_plaintext_len(len(raw_payload)) - len(raw_payload)
+    )
     nonce = os.urandom(12)
     aead = ChaCha20Poly1305(ss_hybrid)
     aad = (

@@ -25,9 +25,29 @@ from .m2 import IncrementalMerkleTree, MerkleProof, hash_note_leaf
 CHECKPOINT_MAGIC = b"MSC1"
 CHECKPOINT_PAYLOAD_LEN = 40  # 4B magic + 4B epoch + 32B state_root (<= 83B MAX_OP_RETURN_RELAY)
 BULLETPROOF_BYTE_LEN = 688
-PQ_ENVELOPE_PLAINTEXT_LEN = 80   # Fixed padded plaintext (<= 34B memo) to prevent length leakage
-PQ_ENVELOPE_CIPHERTEXT_LEN = 96  # 80B plaintext + 16B Poly1305 tag
-PQ_ENVELOPE_TOTAL_BYTES = 1 + 32 + pq_kem.MLKEM768_CT_BYTES + 12 + PQ_ENVELOPE_CIPHERTEXT_LEN  # 1,229 B
+PQ_ENVELOPE_PLAINTEXT_LEN = 80   # Padding block: plaintext is zero-padded to a multiple of 80 B
+PQ_ENVELOPE_CIPHERTEXT_LEN = 96  # One block: 80 B plaintext + 16 B Poly1305 tag
+PQ_ENVELOPE_TOTAL_BYTES = 1 + 32 + pq_kem.MLKEM768_CT_BYTES + 12 + PQ_ENVELOPE_CIPHERTEXT_LEN  # 1,229 B (one block)
+# M4.1: the fixed 80 B plaintext capped memos at 34 B with a hard ValueError.
+# Plaintext is now padded to a whole number of 80 B blocks (amount || asset ||
+# blinding || memo_len || memo || zeros), so memos of any length work while
+# short memos still produce exactly the legacy 1,229 B envelope, and envelope
+# length only ever reveals the memo's 80 B block count, never its exact size.
+
+
+def pq_padded_plaintext_len(raw_len: int) -> int:
+    """Smallest multiple of the 80 B block that holds `raw_len` bytes (>= 1 block)."""
+    blocks = max(1, -(-raw_len // PQ_ENVELOPE_PLAINTEXT_LEN))
+    return blocks * PQ_ENVELOPE_PLAINTEXT_LEN
+
+
+def is_pq_envelope_bytes(ev_bytes: bytes) -> bool:
+    """True if `ev_bytes` has the Hybrid PQ envelope shape (any block count)."""
+    if len(ev_bytes) < PQ_ENVELOPE_TOTAL_BYTES:
+        return False
+    if ev_bytes[0] != pq_kem.ENVELOPE_VERSION_HYBRID_PQ:
+        return False
+    return (len(ev_bytes) - PQ_ENVELOPE_TOTAL_BYTES) % PQ_ENVELOPE_PLAINTEXT_LEN == 0
 
 
 # ---------------------------------------------------------------------------
@@ -138,11 +158,15 @@ class HybridShieldedAddress:
 
 @dataclass
 class HybridPQEnvelope:
-    """Version-2 fixed-size (1,229 B) hybrid post-quantum encrypted note envelope."""
+    """Version-2 hybrid post-quantum encrypted note envelope.
+
+    1,229 B for memos up to 34 B (one 80 B plaintext block); longer memos
+    extend the ciphertext by whole 80 B blocks (see pq_padded_plaintext_len).
+    """
     eph_x25519_pk: bytes   # 32 bytes
     mlkem768_ct: bytes     # 1,088 bytes
     nonce: bytes           # 12 bytes
-    ciphertext: bytes      # 96 bytes (80 B fixed-padded plaintext + 16 B Poly1305 tag)
+    ciphertext: bytes      # N * 80 B block-padded plaintext + 16 B Poly1305 tag (96 B for N = 1)
 
     def serialize(self) -> bytes:
         return (
@@ -155,9 +179,10 @@ class HybridPQEnvelope:
 
     @classmethod
     def deserialize(cls, data: bytes) -> "HybridPQEnvelope":
-        if len(data) != PQ_ENVELOPE_TOTAL_BYTES:
+        if not is_pq_envelope_bytes(data):
             raise ValueError(
-                f"Invalid HybridPQEnvelope length: {len(data)} != {PQ_ENVELOPE_TOTAL_BYTES}"
+                f"Invalid HybridPQEnvelope length: {len(data)} "
+                f"(must be {PQ_ENVELOPE_TOTAL_BYTES} + k * {PQ_ENVELOPE_PLAINTEXT_LEN})"
             )
         if data[0] != pq_kem.ENVELOPE_VERSION_HYBRID_PQ:
             raise ValueError(f"Unexpected envelope version: {data[0]}")
@@ -168,7 +193,7 @@ class HybridPQEnvelope:
         pos += pq_kem.MLKEM768_CT_BYTES
         nonce = data[pos : pos + 12]
         pos += 12
-        ct_aead = data[pos : pos + PQ_ENVELOPE_CIPHERTEXT_LEN]
+        ct_aead = data[pos:]
         return cls(eph_x25519_pk=eph, mlkem768_ct=ct_kem, nonce=nonce, ciphertext=ct_aead)
 
 
@@ -178,9 +203,14 @@ def derive_stealth_output_pq(
     asset_id: int,
     memo: bytes = b"",
 ) -> Tuple[crypto.Point, crypto.Point, int, HybridPQEnvelope]:
-    """Create a Confidential Asset stealth output protected by ML-KEM-768 + X25519."""
-    if len(memo) > PQ_ENVELOPE_PLAINTEXT_LEN - 46:
-        raise ValueError(f"Memo exceeds {PQ_ENVELOPE_PLAINTEXT_LEN - 46}-byte fixed PQ envelope cap")
+    """Create a Confidential Asset stealth output protected by ML-KEM-768 + X25519.
+
+    Memos of any length are accepted: the plaintext is block-padded to a
+    multiple of 80 B (the memo length itself is carried in a u16 field, so
+    memos up to 65,535 B are representable).
+    """
+    if len(memo) > 0xFFFF:
+        raise ValueError("Memo exceeds the u16 length field (65,535 B)")
     spend_pk = crypto.bytes_to_point(recipient.spend_pk)
     ss_hybrid, eph_x25519_pk, mlkem_ct = pq_kem.hybrid_encaps(recipient.pq_view_pk)
 
@@ -195,7 +225,9 @@ def derive_stealth_output_pq(
         + struct.pack(">H", len(memo))
         + memo
     )
-    padded_payload = raw_payload + b"\x00" * (PQ_ENVELOPE_PLAINTEXT_LEN - len(raw_payload))
+    padded_payload = raw_payload + b"\x00" * (
+        pq_padded_plaintext_len(len(raw_payload)) - len(raw_payload)
+    )
     nonce = os.urandom(12)
     aead = ChaCha20Poly1305(ss_hybrid)
     aad = (
@@ -486,10 +518,7 @@ def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
         p_out = ob[66:99]
         (ev_len,) = struct.unpack_from(">I", ob, 99)
         ev_bytes = ob[103 : 103 + ev_len]
-        if (
-            len(ev_bytes) == PQ_ENVELOPE_TOTAL_BYTES
-            and ev_bytes[0] == pq_kem.ENVELOPE_VERSION_HYBRID_PQ
-        ):
+        if is_pq_envelope_bytes(ev_bytes):
             env: Any = HybridPQEnvelope.deserialize(ev_bytes)
         else:
             eph = ev_bytes[0:33]
@@ -608,14 +637,50 @@ class MultiAssetShieldedPool:
     def mint_pegin(
         self,
         asset_id: int,
-        recipient: crypto.ShieldedAddress,
+        recipient: Any,
         amount: int,
         source: str = "pegin",
     ) -> NoteRecord:
+        """Peg funds in as a new pool note.
+
+        A classical `crypto.ShieldedAddress` recipient gets an env_version=1
+        envelope; a `HybridShieldedAddress` recipient gets an env_version=2
+        Hybrid PQ (ML-KEM-768 + X25519) envelope (M4.1 — previously peg-ins
+        were always classical even for PQ wallets).
+        """
         if asset_id not in self.allowed_assets:
             raise ValueError(f"Asset {asset_id} not enabled in pool")
         if amount <= 0:
             raise ValueError("Peg-in amount must be positive")
+        if isinstance(recipient, HybridShieldedAddress):
+            c_pt, p_pt, _, pq_env = derive_stealth_output_pq(
+                recipient, amount, asset_id, source.encode()
+            )
+            rec = NoteRecord(
+                index=len(self.notes),
+                commitment=crypto.point_to_bytes(c_pt),
+                note_pk=crypto.point_to_bytes(p_pt),
+                envelope=pq_env,
+                created_at=time.time(),
+                source=source,
+            )
+            self.notes.append(rec)
+            self.pegged_in_by_asset[asset_id] = (
+                self.pegged_in_by_asset.get(asset_id, 0) + amount
+            )
+            self._append_wal(
+                {
+                    "kind": "pegin",
+                    "env_version": 2,
+                    "asset_id": asset_id,
+                    "amount": amount,
+                    "commitment": rec.commitment.hex(),
+                    "note_pk": rec.note_pk.hex(),
+                    "envelope": pq_env.serialize().hex(),
+                    "source": source,
+                }
+            )
+            return rec
         c_pt, p_pt, _, env = derive_stealth_output_asset(recipient, amount, asset_id, source.encode())
         rec = NoteRecord(
             index=len(self.notes),
@@ -630,6 +695,7 @@ class MultiAssetShieldedPool:
         self._append_wal(
             {
                 "kind": "pegin",
+                "env_version": 1,
                 "asset_id": asset_id,
                 "amount": amount,
                 "commitment": rec.commitment.hex(),
@@ -734,11 +800,14 @@ class MultiAssetShieldedPool:
                     continue
                 rec = json.loads(line)
                 if rec["kind"] == "pegin":
-                    env = crypto.EncryptedEnvelope(
-                        ephemeral_pk=bytes.fromhex(rec["ephemeral_pk"]),
-                        nonce=bytes.fromhex(rec["nonce"]),
-                        ciphertext=bytes.fromhex(rec["ciphertext"]),
-                    )
+                    if rec.get("env_version") == 2:
+                        env = HybridPQEnvelope.deserialize(bytes.fromhex(rec["envelope"]))
+                    else:
+                        env = crypto.EncryptedEnvelope(
+                            ephemeral_pk=bytes.fromhex(rec["ephemeral_pk"]),
+                            nonce=bytes.fromhex(rec["nonce"]),
+                            ciphertext=bytes.fromhex(rec["ciphertext"]),
+                        )
                     pool.notes.append(
                         NoteRecord(
                             index=len(pool.notes),
