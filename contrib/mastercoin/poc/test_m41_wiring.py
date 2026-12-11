@@ -203,5 +203,261 @@ class TestM41PQEnvelopes(unittest.TestCase):
             proxy.stop()
 
 
+class TestM41VaultPoolSettlement(unittest.TestCase):
+    def _pool_and_engine(self):
+        from .v2 import MultiAssetShieldedPool
+        from .vault import SavingsVaultEngine
+
+        pool = MultiAssetShieldedPool(
+            pool_id=b"\x44" * 32, allowed_assets=[1], operators=[], quorum=1
+        )
+        dummy, _sk, _addr = _make_pq_wallet("Dummy", b"m41-vault-dummy")
+        for i in range(3):
+            pool.mint_pegin(1, dummy.address, 1_000 + i, source=f"seed:{i}")
+        engine = SavingsVaultEngine(initial_epoch=1, pool=pool)
+        return pool, engine
+
+    def test_finalize_and_clawback_consume_pool_nullifiers(self) -> None:
+        from .vault import VaultPolicy
+
+        pool, engine = self._pool_and_engine()
+        owner, _osk, owner_pq_addr = _make_pq_wallet("Owner", b"m41-vault-owner")
+        guardian = ShieldedWallet("Guardian", b"m41-vault-guardian")
+        policy = VaultPolicy(
+            vault_id=b"\x51" * 32,
+            asset_id=1,
+            owner_spend_pk=owner.address.spend_pk,
+            guardian_pk=guardian.address.spend_pk,
+            delay_epochs=2,
+            epoch_limit=10_000_000,
+        )
+        rec = engine.create_vault(policy, 500_000)
+        self.assertIsNotNone(rec.escrow_note_index)
+        escrow_idx = rec.escrow_note_index
+        self.assertEqual(len(pool.notes), 4)  # 3 seeds + escrow
+
+        ctx = engine.withdraw_auth_context(policy, 200_000, owner_pq_addr.spend_pk, 1)
+        sig = crypto.prove_schnorr(owner.spend_sk, ctx)
+        pw = engine.initiate_withdrawal(policy.vault_id, 200_000, owner_pq_addr, sig)
+        engine.advance_epoch(2)
+        nf_before = len(pool.nullifiers)
+        note = engine.finalize_withdrawal(policy.vault_id, pw.withdrawal_id)
+        self.assertEqual(note.reason, "withdrawal")
+        # Settlement consumed exactly one nullifier (the old escrow note)
+        self.assertEqual(len(pool.nullifiers), nf_before + 1)
+        # The recipient note is a real pool note; the change escrow exists
+        self.assertIsNotNone(rec.escrow_note_index)
+        self.assertNotEqual(rec.escrow_note_index, escrow_idx)
+        self.assertEqual(len(pool.notes), 6)  # + recipient + change escrow
+        recip = [n for n in pool.notes if n.commitment == note.commitment]
+        self.assertEqual(len(recip), 1)
+
+        # Second vault: guardian clawback sweeps the escrow through the pool
+        policy2 = VaultPolicy(
+            vault_id=b"\x52" * 32,
+            asset_id=1,
+            owner_spend_pk=owner.address.spend_pk,
+            guardian_pk=guardian.address.spend_pk,
+            delay_epochs=5,
+            epoch_limit=10_000_000,
+        )
+        rec2 = engine.create_vault(policy2, 300_000)
+        ctx2 = engine.withdraw_auth_context(policy2, 100_000, owner_pq_addr.spend_pk, 3)
+        sig2 = crypto.prove_schnorr(owner.spend_sk, ctx2)
+        engine.initiate_withdrawal(policy2.vault_id, 100_000, owner_pq_addr, sig2)
+        recovery, _rsk, recovery_addr = _make_pq_wallet("Recovery", b"m41-vault-recovery")
+        cctx = engine.clawback_auth_context(policy2, recovery_addr.spend_pk, 3)
+        gsig = crypto.prove_schnorr(guardian.spend_sk, cctx)
+        nf_before2 = len(pool.nullifiers)
+        recovered, cnote = engine.guardian_clawback(policy2.vault_id, recovery_addr, gsig)
+        self.assertEqual(recovered, 300_000)
+        self.assertEqual(cnote.reason, "guardian_clawback")
+        self.assertEqual(len(pool.nullifiers), nf_before2 + 1)
+        self.assertIsNone(rec2.escrow_note_index)
+        self.assertTrue(rec2.frozen)
+
+
+class TestM41CFDAlignment(unittest.TestCase):
+    def _spec(self):
+        from .cfd import CFDContractSpec, OracleFeed
+
+        feed = OracleFeed("oracle-1", b"m41-cfd-oracle")
+        long_w, _ls, long_addr = _make_pq_wallet("Long", b"m41-cfd-long")
+        short_w, _ss, short_addr = _make_pq_wallet("Short", b"m41-cfd-short")
+        spec = CFDContractSpec(
+            contract_id=b"\x61" * 32,
+            asset_id=1,
+            collateral_long=400_000,
+            collateral_short=600_000,
+            strike_price_e8=100_000_00000000,
+            expiry_epoch=3,
+            timeout_epoch=9,
+            oracle_pk=feed.oracle_pk,
+            long_address=long_addr,
+            short_address=short_addr,
+        )
+        return feed, long_w, short_w, spec
+
+    def test_contract_hash_commits_to_documented_fields(self) -> None:
+        import hashlib as _hl
+        import struct as _st
+
+        _feed, _lw, _sw, spec = self._spec()
+        h = _hl.sha256()
+        h.update(b"Mastercoin:CFDContract:v2")
+        h.update(spec.oracle_pk)
+        h.update(spec.contract_id)
+        h.update(_st.pack(">Q", spec.expiry_epoch))
+        h.update(spec.payout_curve_hash())
+        h.update(spec.long_address.pq_view_pk.x25519_pk + spec.long_address.pq_view_pk.mlkem768_ek)
+        h.update(spec.short_address.pq_view_pk.x25519_pk + spec.short_address.pq_view_pk.mlkem768_ek)
+        h.update(_st.pack(">IQ", spec.asset_id, spec.timeout_epoch))
+        self.assertEqual(spec.contract_hash(), h.digest())
+        # Payout curve hash binds the strike: a different strike is a different contract
+        from dataclasses import replace
+
+        spec2 = replace(spec, strike_price_e8=spec.strike_price_e8 + 1)
+        self.assertNotEqual(spec.contract_hash(), spec2.contract_hash())
+
+    def test_oracle_settle_and_cooperative_close(self) -> None:
+        from .cfd import ShieldedCFDEngine
+
+        feed, long_w, short_w, spec = self._spec()
+        engine = ShieldedCFDEngine(initial_epoch=1)
+        engine.open_contract(spec)
+        engine.advance_epoch(2)  # epoch 3 == expiry
+        att = feed.sign_price(spec.contract_id, 3, 110_000_00000000)  # +10%
+        (payout_long, payout_short), outputs = engine.settle_with_oracle(att)
+        self.assertEqual(payout_long + payout_short, spec.total_collateral)
+        self.assertGreater(payout_long, spec.collateral_long)
+        self.assertEqual(len(outputs), 2)
+
+        # Cooperative close on a fresh contract: both signatures required
+        _f2, _l2, _s2, spec2 = self._spec()
+        from dataclasses import replace
+
+        spec2 = replace(spec2, contract_id=b"\x62" * 32)
+        engine2 = ShieldedCFDEngine(initial_epoch=1)
+        engine2.open_contract(spec2)
+        ctx = engine2.close_auth_context(spec2, 1)
+        long_sig = crypto.prove_schnorr(long_w.spend_sk, ctx)
+        bad_sig = crypto.prove_schnorr(short_w.spend_sk, b"wrong-context")
+        with self.assertRaises(PermissionError):
+            engine2.cooperative_close(spec2.contract_id, long_sig, bad_sig)
+        short_sig = crypto.prove_schnorr(short_w.spend_sk, ctx)
+        outs = engine2.cooperative_close(spec2.contract_id, long_sig, short_sig)
+        self.assertEqual(len(outs), 2)
+        with self.assertRaises(ValueError):
+            engine2.cooperative_close(spec2.contract_id, long_sig, short_sig)
+
+
+class TestM41QtProxyRoutes(unittest.TestCase):
+    def test_vault_finalize_clawback_and_cfd_routes(self) -> None:
+        from .cfd import OracleFeed
+        from .qt_proxy import MastercoinQtProxy, QtProxyClient
+
+        guardian = ShieldedWallet("Guardian", b"m41-proxy-guardian")
+        proxy = MastercoinQtProxy(
+            "M41-Proxy", b"m41-proxy-seed", auth_token="<redacted>", initial_epoch=5
+        )
+        try:
+            proxy.start()
+            client = QtProxyClient(proxy.base_url, auth_token="<redacted>")
+            created = client.request(
+                "POST",
+                "/wallet/vault/create",
+                {
+                    "label": "m41-vault",
+                    "asset_id": 1,
+                    "guardian_pk": guardian.address.spend_pk.hex(),
+                    "delay_epochs": 2,
+                    "epoch_limit": 10_000_000,
+                    "initial_amount": 250_000,
+                },
+            )
+            self.assertTrue(created["ok"])
+            vid = created["vault_id"]
+            wd = client.request(
+                "POST", "/wallet/vault/withdraw", {"vault_id": vid, "amount": 100_000}
+            )
+            self.assertTrue(wd["ok"])
+            client.request("POST", "/wallet/epoch/advance", {"delta": 2})
+            fin = client.request(
+                "POST",
+                "/wallet/vault/finalize",
+                {"vault_id": vid, "withdrawal_id": wd["withdrawal_id"]},
+            )
+            self.assertTrue(fin["ok"])
+            self.assertEqual(fin["reason"], "withdrawal")
+
+            # Guardian clawback route on a second vault
+            created2 = client.request(
+                "POST",
+                "/wallet/vault/create",
+                {
+                    "label": "m41-vault-2",
+                    "asset_id": 1,
+                    "guardian_pk": guardian.address.spend_pk.hex(),
+                    "delay_epochs": 3,
+                    "epoch_limit": 10_000_000,
+                    "initial_amount": 90_000,
+                },
+            )
+            vid2 = created2["vault_id"]
+            rec2 = proxy.vault_engine.vaults[bytes.fromhex(vid2)]
+            cctx = proxy.vault_engine.clawback_auth_context(
+                rec2.policy, proxy.pq_addr.spend_pk, proxy.vault_engine.current_epoch
+            )
+            gsig = crypto.prove_schnorr(guardian.spend_sk, cctx)
+            claw = client.request(
+                "POST",
+                "/wallet/vault/clawback",
+                {"vault_id": vid2, "guardian_sig_hex": gsig.serialize().hex()},
+            )
+            self.assertTrue(claw["ok"])
+            self.assertEqual(claw["recovered"], 90_000)
+
+            # CFD open + settle routes
+            _sw, _ssk, short_addr = _make_pq_wallet("Short", b"m41-proxy-short")
+            feed = OracleFeed("oracle-1", b"m41-proxy-oracle")
+            opened = client.request(
+                "POST",
+                "/wallet/cfd/open",
+                {
+                    "label": "m41-cfd",
+                    "asset_id": 1,
+                    "collateral_long": 100_000,
+                    "collateral_short": 100_000,
+                    "strike_price_e8": 100_000_00000000,
+                    "expiry_epoch": 5,
+                    "timeout_epoch": 12,
+                    "oracle_pk": feed.oracle_pk.hex(),
+                    "short_spend_pk": short_addr.spend_pk.hex(),
+                    "short_x25519_pk": short_addr.pq_view_pk.x25519_pk.hex(),
+                    "short_mlkem768_ek": short_addr.pq_view_pk.mlkem768_ek.hex(),
+                },
+            )
+            self.assertTrue(opened["ok"])
+            cid = opened["contract_id"]
+            att = feed.sign_price(bytes.fromhex(cid), 7, 100_000_00000000)
+            settled = client.request(
+                "POST",
+                "/wallet/cfd/settle",
+                {
+                    "contract_id": cid,
+                    "epoch": 7,
+                    "price_e8": 100_000_00000000,
+                    "oracle_sig_hex": att.signature.serialize().hex(),
+                },
+            )
+            self.assertTrue(settled["ok"])
+            self.assertEqual(settled["payout_long"] + settled["payout_short"], 200_000)
+            listing = client.request("GET", "/wallet/cfds")
+            self.assertEqual(len(listing["contracts"]), 1)
+            self.assertTrue(listing["contracts"][0]["settled"])
+        finally:
+            proxy.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

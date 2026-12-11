@@ -4,12 +4,18 @@ Implements J.R. Willett's original "Distributed Bets & Price-Backed Currencies (
 as DLC-style conditional escrow notes inside the Mastercoin shielded layer:
 
   - Long and Short lock collateral into a shielded Confidential Asset escrow note
-    committed to `(oracle_pk, contract_id, strike_price_e8, expiry_epoch, timeout_epoch)`.
+    whose contract hash commits to the documented tuple
+    `(oracle_pk, contract_id, expiry_epoch, payout_curve_hash, long_view_pk, short_view_pk)`
+    (PRIVACY-FOUNDATION.md §3.4; asset_id and timeout_epoch are bound as extra fields).
   - At or after `expiry_epoch`, the Oracle publishes a Schnorr price attestation
-    `Sign(oracle_sk, "Mastercoin:OraclePrice:v1" || contract_id || epoch || price_e8)`.
+    `Sign(oracle_sk, "Mastercoin:OraclePrice:v1" || contract_id || price_e8)`
+    (the attestation epoch is carried as unsigned metadata and checked against
+    the contract's expiry at settlement time).
   - Settlement verifies the Oracle signature, evaluates the bounded linear CFD payout
     curve (`payout_long + payout_short == collateral_long + collateral_short`), and
     mints fresh Hybrid PQ (ML-KEM-768 + X25519) stealth notes to Long and Short.
+  - Mutual cooperative close: at any time before settlement, Long and Short can
+    both sign the close context and unwind at exactly their locked collateral.
   - If the oracle disappears past `timeout_epoch`, collateral refunds cleanly to both parties.
 """
 
@@ -48,10 +54,15 @@ class OracleFeed:
 
     @staticmethod
     def price_context(contract_id: bytes, epoch: int, price_e8: int) -> bytes:
+        """Documented attestation message (§3.4): the signature commits to
+        `contract_id || price_e8` only. `epoch` is accepted for call-site
+        symmetry and carried in the attestation as unsigned metadata —
+        settlement enforces `attestation.epoch >= expiry_epoch` separately,
+        so omitting it from the signed bytes cannot backdate a settlement."""
         return (
             b"Mastercoin:OraclePrice:v1"
             + contract_id
-            + struct.pack(">QQ", epoch, price_e8)
+            + struct.pack(">Q", price_e8)
         )
 
     def sign_price(self, contract_id: bytes, epoch: int, price_e8: int) -> OracleAttestation:
@@ -84,24 +95,46 @@ class CFDContractSpec:
     def total_collateral(self) -> int:
         return self.collateral_long + self.collateral_short
 
-    def contract_hash(self) -> bytes:
+    def payout_curve_hash(self) -> bytes:
+        """Hash of the canonical payout-curve descriptor: the bounded 1x
+        linear curve, fully determined by (strike, collateral_long,
+        collateral_short) under `evaluate_linear_cfd_payout`."""
         h = hashlib.sha256()
-        h.update(b"Mastercoin:CFDContract:v1")
-        h.update(self.contract_id)
+        h.update(b"Mastercoin:CFDPayoutCurve:v1")
+        h.update(b"linear-1x-bounded")
         h.update(
             struct.pack(
-                ">IQQQQQ",
-                self.asset_id,
+                ">QQQ",
+                self.strike_price_e8,
                 self.collateral_long,
                 self.collateral_short,
-                self.strike_price_e8,
-                self.expiry_epoch,
-                self.timeout_epoch,
             )
         )
+        return h.digest()
+
+    @staticmethod
+    def _view_pk_bytes(addr: HybridShieldedAddress) -> bytes:
+        """Canonical view-pubkey bytes for a Hybrid PQ address:
+        x25519_pk (32 B) || mlkem768_ek (1,184 B)."""
+        return addr.pq_view_pk.x25519_pk + addr.pq_view_pk.mlkem768_ek
+
+    def contract_hash(self) -> bytes:
+        """Contract commitment over the documented §3.4 tuple
+        `(oracle_pk, contract_id, expiry_epoch, payout_curve_hash,
+        long_view_pk, short_view_pk)`. The strike and both collaterals are
+        bound through payout_curve_hash; asset_id and timeout_epoch are
+        bound as additional fields (binding more cannot weaken the
+        commitment). Previously this hashed the parties' *spend* pubkeys
+        and omitted the payout curve entirely."""
+        h = hashlib.sha256()
+        h.update(b"Mastercoin:CFDContract:v2")
         h.update(self.oracle_pk)
-        h.update(self.long_address.spend_pk)
-        h.update(self.short_address.spend_pk)
+        h.update(self.contract_id)
+        h.update(struct.pack(">Q", self.expiry_epoch))
+        h.update(self.payout_curve_hash())
+        h.update(self._view_pk_bytes(self.long_address))
+        h.update(self._view_pk_bytes(self.short_address))
+        h.update(struct.pack(">IQ", self.asset_id, self.timeout_epoch))
         return h.digest()
 
 
@@ -237,6 +270,45 @@ class ShieldedCFDEngine:
             rec.spec, payout_long, payout_short, b"cfd-settle"
         )
         return (payout_long, payout_short), outputs
+
+    @staticmethod
+    def close_auth_context(spec: CFDContractSpec, epoch: int) -> bytes:
+        """Message both parties sign to cooperatively close a contract:
+        bound to the contract hash (hence to oracle, expiry, payout curve
+        and both view keys) and to the epoch at which the close occurs."""
+        return (
+            b"Mastercoin:CFDCoopClose:v1"
+            + spec.contract_hash()
+            + struct.pack(">Q", epoch)
+        )
+
+    def cooperative_close(
+        self,
+        contract_id: bytes,
+        long_sig: crypto.SchnorrProof,
+        short_sig: crypto.SchnorrProof,
+    ) -> List[CFDSettlementOutput]:
+        """Mutual cooperative close (§3.4): with valid Schnorr signatures
+        from BOTH Long and Short over `close_auth_context`, the contract
+        unwinds immediately — at any epoch, even before expiry — refunding
+        each party exactly their locked collateral. Complements (does not
+        replace) oracle settlement and the timeout refund."""
+        rec = self.contracts.get(contract_id)
+        if rec is None:
+            raise KeyError("unknown contract_id")
+        if rec.settled:
+            raise ValueError("CFD contract already settled")
+        ctx = self.close_auth_context(rec.spec, self.current_epoch)
+        long_pt = crypto.bytes_to_point(rec.spec.long_address.spend_pk)
+        if not crypto.verify_schnorr(long_pt, long_sig, ctx):
+            raise PermissionError("Invalid Long signature for cooperative close")
+        short_pt = crypto.bytes_to_point(rec.spec.short_address.spend_pk)
+        if not crypto.verify_schnorr(short_pt, short_sig, ctx):
+            raise PermissionError("Invalid Short signature for cooperative close")
+        rec.settled = True
+        return self._mint_settlement_outputs(
+            rec.spec, rec.spec.collateral_long, rec.spec.collateral_short, b"cfd-coop-close"
+        )
 
     def refund_on_timeout(self, contract_id: bytes) -> List[CFDSettlementOutput]:
         rec = self.contracts.get(contract_id)

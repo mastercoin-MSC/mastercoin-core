@@ -24,8 +24,13 @@ from . import crypto
 from .v2 import (
     HybridPQEnvelope,
     HybridShieldedAddress,
+    InputWitnessV2,
+    OutputSpecV2,
+    derive_stealth_output_asset,
     derive_stealth_output_pq,
     pedersen_commit_asset,
+    rust_prove_v2,
+    try_decrypt_envelope_asset,
 )
 
 
@@ -70,6 +75,13 @@ class VaultRecord:
     frozen: bool = False
     withdrawn_by_epoch: Dict[int, int] = field(default_factory=dict)
     pending: Dict[bytes, PendingWithdrawal] = field(default_factory=dict)
+    # Pool escrow (M4.1): when the engine has a MultiAssetShieldedPool
+    # attached, the vault's funds live in a real pool note owned by a
+    # per-vault keypair held by the engine, and settlements spend it via
+    # ShieldedTransferV2 (consuming its nullifier). None when unattached.
+    escrow_note_index: Optional[int] = None
+    escrow_spend_sk: int = 0
+    escrow_view_sk: int = 0
 
 
 @dataclass
@@ -82,12 +94,91 @@ class SettledVaultNote:
 
 
 class SavingsVaultEngine:
-    """Stateful engine managing Savings / Rate-Limited Guardian Vaults."""
+    """Stateful engine managing Savings / Rate-Limited Guardian Vaults.
 
-    def __init__(self, initial_epoch: int = 1) -> None:
+    Settlement modes (M4.1, per PRIVACY-FOUNDATION.md §3.1):
+      - Pool-attached (`attach_pool`): create_vault pegs the deposit into
+        the attached MultiAssetShieldedPool as an escrow note; withdrawal
+        finalization and guardian clawback settle by building a real
+        ShieldedTransferV2 that spends the escrow note — the pool consumes
+        its nullifier and the Rust verifier checks value conservation plus
+        a 64-bit Bulletproof range proof on every output (so the settled
+        amount is cryptographically tied to the escrowed balance and the
+        epoch-cap policy check performed at initiation).
+      - Standalone (no pool): the original plaintext state machine, which
+        derives fresh stealth outputs directly. Kept for the Qt proxy's
+        standalone mode and the original Milestone 3 tests.
+    """
+
+    def __init__(self, initial_epoch: int = 1, pool: object = None) -> None:
         self.current_epoch = initial_epoch
         self.vaults: Dict[bytes, VaultRecord] = {}
         self.minted_notes: List[SettledVaultNote] = []
+        self.pool = pool  # Optional[MultiAssetShieldedPool]
+
+    def attach_pool(self, pool: object) -> None:
+        """Attach a MultiAssetShieldedPool so vault settlements consume pool
+        nullifiers via ShieldedTransferV2 (see class docstring)."""
+        self.pool = pool
+
+    # -- pool escrow helpers -------------------------------------------------
+    def _escrow_address(self, rec: VaultRecord) -> crypto.ShieldedAddress:
+        return crypto.ShieldedAddress(
+            spend_pk=crypto.point_to_bytes(crypto.mul_G(rec.escrow_spend_sk)),
+            view_pk=crypto.point_to_bytes(crypto.mul_G(rec.escrow_view_sk)),
+        )
+
+    def _escrow_witness(self, rec: VaultRecord) -> Tuple[int, int, int]:
+        """Recover (amount, blinding, note_sk) of the vault's escrow pool note
+        by decrypting its envelope with the engine-held escrow view key."""
+        assert self.pool is not None and rec.escrow_note_index is not None
+        note = self.pool.notes[rec.escrow_note_index]  # type: ignore[attr-defined]
+        dec = try_decrypt_envelope_asset(
+            rec.escrow_view_sk,
+            crypto.mul_G(rec.escrow_spend_sk),
+            crypto.bytes_to_point(note.commitment),
+            crypto.bytes_to_point(note.note_pk),
+            note.envelope,
+        )
+        if dec is None:
+            raise RuntimeError("vault escrow note does not decrypt with escrow view key")
+        amount, _asset_id, blinding, _memo, tweak = dec
+        note_sk = (rec.escrow_spend_sk + tweak) % crypto.N
+        return amount, blinding, note_sk
+
+    def _settle_via_pool(
+        self,
+        rec: VaultRecord,
+        outputs: List[OutputSpecV2],
+    ) -> List[int]:
+        """Spend the escrow note through the pool, returning new note indices
+        (in output order). The pool's Rust verifier enforces conservation
+        and per-output Bulletproof range proofs; the escrow nullifier is
+        consumed, so the same escrow can never settle twice."""
+        assert self.pool is not None and rec.escrow_note_index is not None
+        amount, blinding, note_sk = self._escrow_witness(rec)
+        total_out = sum(o.amount for o in outputs)
+        if total_out != amount:
+            raise ValueError(
+                f"pool settlement must spend the full escrow: outputs={total_out} != escrow={amount}"
+            )
+        witness = InputWitnessV2(
+            secret_index=rec.escrow_note_index,
+            ring_size=len(self.pool.notes),  # type: ignore[attr-defined]
+            amount=amount,
+            asset_id=rec.policy.asset_id,
+            blinding=blinding,
+            note_sk=note_sk,
+        )
+        tx_bytes = rust_prove_v2(
+            self.pool.pool_id,  # type: ignore[attr-defined]
+            self.pool.ring_bytes(),  # type: ignore[attr-defined]
+            [witness],
+            outputs,
+            rust_bin=self.pool.rust_bin,  # type: ignore[attr-defined]
+        )
+        res = self.pool.submit_transfer_v2(tx_bytes)  # type: ignore[attr-defined]
+        return list(res["note_indices"])
 
     def advance_epoch(self, delta: int = 1) -> int:
         if delta < 0:
@@ -113,6 +204,18 @@ class SavingsVaultEngine:
             blinding=blinding,
             commitment=crypto.point_to_bytes(c_pt),
         )
+        if self.pool is not None:
+            # Pool-attached: the deposit becomes a real escrow note in the
+            # pool, owned by a fresh per-vault keypair held by the engine.
+            rec.escrow_spend_sk = crypto.random_scalar()
+            rec.escrow_view_sk = crypto.random_scalar()
+            note = self.pool.mint_pegin(  # type: ignore[attr-defined]
+                policy.asset_id,
+                self._escrow_address(rec),
+                initial_amount,
+                source=f"vault:{policy.vault_id.hex()[:16]}",
+            )
+            rec.escrow_note_index = note.index
         self.vaults[policy.vault_id] = rec
         return rec
 
@@ -216,12 +319,48 @@ class SavingsVaultEngine:
             )
 
         pw.finalized = True
-        c_pt, p_pt, _, pq_env = derive_stealth_output_pq(
+        c_pt, p_pt, r_out, pq_env = derive_stealth_output_pq(
             recipient=pw.recipient,
             amount=pw.amount,
             asset_id=rec.policy.asset_id,
             memo=pw.memo,
         )
+        if self.pool is not None and rec.escrow_note_index is not None:
+            # Pool settlement: spend the escrow note via ShieldedTransferV2.
+            # Outputs are the recipient's PQ note plus, when the vault keeps
+            # a remainder, a fresh escrow change note. The pool consumes the
+            # old escrow nullifier and the Rust verifier checks the range
+            # proof on the withdrawn amount.
+            escrow_amount, _bl, _sk = self._escrow_witness(rec)
+            outputs = [
+                OutputSpecV2(
+                    amount=pw.amount,
+                    asset_id=rec.policy.asset_id,
+                    blinding=r_out,
+                    note_pk=crypto.point_to_bytes(p_pt),
+                    envelope=pq_env,
+                )
+            ]
+            change = escrow_amount - pw.amount
+            change_env = None
+            if change > 0:
+                c_chg, p_chg, r_chg, change_env = derive_stealth_output_asset(
+                    self._escrow_address(rec),
+                    change,
+                    rec.policy.asset_id,
+                    b"vault-change",
+                )
+                outputs.append(
+                    OutputSpecV2(
+                        amount=change,
+                        asset_id=rec.policy.asset_id,
+                        blinding=r_chg,
+                        note_pk=crypto.point_to_bytes(p_chg),
+                        envelope=change_env,
+                    )
+                )
+            new_indices = self._settle_via_pool(rec, outputs)
+            rec.escrow_note_index = new_indices[1] if change > 0 else None
         note = SettledVaultNote(
             commitment=crypto.point_to_bytes(c_pt),
             note_pk=crypto.point_to_bytes(p_pt),
@@ -267,12 +406,28 @@ class SavingsVaultEngine:
             pedersen_commit_asset(0, rec.blinding, rec.policy.asset_id)
         )
 
-        c_pt, p_pt, _, pq_env = derive_stealth_output_pq(
+        c_pt, p_pt, r_out, pq_env = derive_stealth_output_pq(
             recipient=recovery_address,
             amount=recovered,
             asset_id=rec.policy.asset_id,
             memo=memo,
         )
+        if self.pool is not None and rec.escrow_note_index is not None:
+            # Pool settlement: sweep the entire escrow note to the recovery
+            # address in one ShieldedTransferV2 (nullifier consumed).
+            self._settle_via_pool(
+                rec,
+                [
+                    OutputSpecV2(
+                        amount=recovered,
+                        asset_id=rec.policy.asset_id,
+                        blinding=r_out,
+                        note_pk=crypto.point_to_bytes(p_pt),
+                        envelope=pq_env,
+                    )
+                ],
+            )
+            rec.escrow_note_index = None
         note = SettledVaultNote(
             commitment=crypto.point_to_bytes(c_pt),
             note_pk=crypto.point_to_bytes(p_pt),
