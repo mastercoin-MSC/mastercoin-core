@@ -181,6 +181,12 @@ public:
     //! Block to reject token amounts above the signed 64-bit range in DEx sell offers and send-to-many transactions
     int AMOUNTBOUNDS_FEATURE_BLOCK;
 
+    //! Block at which the authorized sender sets for feature activation,
+    //! deactivation and alerts rotate from the legacy (Omni Foundation) sets
+    //! to the fork steward sets; below this block only the legacy sets are
+    //! authorized, at or above it only the steward sets are
+    int AUTHORITY_ROTATION_BLOCK;
+
     /** Returns a mapping of transaction types, and the blocks at which they are enabled. */
     virtual std::vector<TransactionRestriction> GetRestrictions() const;
 

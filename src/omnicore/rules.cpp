@@ -271,6 +271,9 @@ CMainConsensusParams::CMainConsensusParams()
     FREEDEX_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     NONFUNGIBLETOKEN_ISSUER_DATA = NEVER_ACTIVATED_BLOCK;
     AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+    // Authority rotation is not scheduled on mainnet yet; the steward sender
+    // sets ship inert until a rotation height is set in a future release
+    AUTHORITY_ROTATION_BLOCK = NEVER_ACTIVATED_BLOCK;
 }
 
 /**
@@ -322,6 +325,9 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     FREEDEX_FEATURE_BLOCK = 0;
     NONFUNGIBLETOKEN_ISSUER_DATA = 0;
     AMOUNTBOUNDS_FEATURE_BLOCK = 0;
+    // Authority is rotated from the start on testnet, so the steward sender
+    // sets (and the rotation mechanism itself) are exercised by default
+    AUTHORITY_ROTATION_BLOCK = 0;
 }
 
 /**
@@ -373,6 +379,8 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     FREEDEX_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     NONFUNGIBLETOKEN_ISSUER_DATA = NEVER_ACTIVATED_BLOCK;
     AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+    // Authority is rotated from the start on regtest, mirroring testnet
+    AUTHORITY_ROTATION_BLOCK = 0;
 }
 
 //! Consensus parameters for mainnet
