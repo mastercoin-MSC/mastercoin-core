@@ -67,13 +67,13 @@ static UniValue omni_funded_send(const JSONRPCRequest& request)
 
     RPCHelpMan{"omni_funded_send",
        "\nCreates and sends a funded simple send transaction.\n"
-       "\nAll bitcoins from the sender are consumed and if there are bitcoins missing, they are taken from the specified fee source. Change is sent to the fee source!\n",
+       "\nOnly the bitcoins from the sender that are needed to create the transaction are consumed, and if there are bitcoins missing, they are taken from the specified fee source. Change is sent back to the sender (or to the fee source, if the fee source is also the receiver).\n",
        {
            {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to send the tokens from"},
            {"toaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address of the receiver"},
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens to send"},
            {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount to send"},
-           {"feeaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address that is used for change and to pay for fees, if needed"},
+           {"feeaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address that is used to pay for fees, if needed"},
        },
        RPCResult{
            RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
@@ -119,12 +119,12 @@ static UniValue omni_funded_sendall(const JSONRPCRequest& request)
 
     RPCHelpMan{"omni_funded_sendall",
        "\nCreates and sends a transaction that transfers all available tokens in the given ecosystem to the recipient.\n"
-       "\nAll bitcoins from the sender are consumed and if there are bitcoins missing, they are taken from the specified fee source. Change is sent to the fee source!\n",
+       "\nOnly the bitcoins from the sender that are needed to create the transaction are consumed, and if there are bitcoins missing, they are taken from the specified fee source. Change is sent back to the sender (or to the fee source, if the fee source is also the receiver).\n",
        {
            {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to the tokens send from\n"},
            {"toaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address of the receiver\n"},
            {"ecosystem", RPCArg::Type::NUM, RPCArg::Optional::NO, "the ecosystem of the tokens to send (1 for main ecosystem, 2 for test ecosystem)\n"},
-           {"feeaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address that is used for change and to pay for fees, if needed\n"},
+           {"feeaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address that is used to pay for fees, if needed\n"},
        },
        RPCResult{
            RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"

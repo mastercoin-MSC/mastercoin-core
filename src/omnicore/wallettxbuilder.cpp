@@ -316,8 +316,13 @@ static void UnlockCoins(
 }
 
 /**
- * Creates and sends a raw transaction by selecting all coins from the sender
- * and enough coins from a fee source. Change is sent to the fee source!
+ * Creates and sends a raw transaction by selecting the coins of the sender
+ * the transaction requires (an input anchoring the sender, plus the output
+ * amounts and fees as far as the sender can cover them) and, for any
+ * shortfall, enough coins from a fee source. Change is sent back to the
+ * sender, except when the fee source is also the receiver: then there is no
+ * separate reference output, and the change output doubles as the reference
+ * output, so the change goes to the fee source in that case.
  */
 int CreateFundedTransaction(
         const std::string& senderAddress,
@@ -368,32 +373,77 @@ int CreateFundedTransaction(
     std::string strFailReason;
     int nChangePosRet = 0; // add change first
 
-    // set change
+    // Set the change address. Change goes back to the sender, as in the other
+    // Omni wallet builders (WalletTxBuilder, CreateDExTransaction): the fee
+    // source only covers the transaction costs, it does not collect the
+    // sender's remaining bitcoins. Exception: if the receiver is the fee
+    // address, there is no separate reference output, and the change output
+    // doubles as the reference output (see the "send to self without change"
+    // check below), so the change must go to the fee address in that case.
     CCoinControl coinControl;
-    coinControl.destChange = DecodeDestination(feeAddress);
+    coinControl.destChange = DecodeDestination(receiverAddress == feeAddress ? feeAddress : senderAddress);
     coinControl.m_allow_other_inputs = true;
 
-    if (!mastercore::SelectAllCoins(*iWallet, senderAddress, coinControl)) {
-        PrintToLog("%s: ERROR: sender %s has no coins\n", __func__, senderAddress);
-        return MP_INPUTS_INVALID;
+    // Amount required for the outputs (the payload output carries no value)
+    CAmount outputAmount{0};
+    for (const CRecipient& recipient : vecRecipients) {
+        outputAmount += recipient.nAmount;
     }
 
-    // prepare sources for fees
+    // prepare sources for fees: while creating the transaction, only coins
+    // of the fee source may be added on top of the selected sender coins
     std::set<CTxDestination> feeSources;
     feeSources.insert(DecodeDestination(feeAddress));
 
     std::vector<COutPoint> vLockedCoins;
-    LockUnrelatedCoins(iWallet, feeSources, vLockedCoins);
 
-    CAmount nFeeRet;
+    CAmount nFeeRet{0};
     CTransactionRef wtxNew;
-    auto result = iWallet->createTransaction(vecRecipients, coinControl, false /* sign */, nChangePosRet, nFeeRet, true /* omni */);
 
-    if (result.has_value()) {
-        fSuccess = true;
-        wtxNew = result.value();
-    } else {
-        strFailReason = ErrorString(result).original;
+    // Select only the sender coins the transaction requires, mirroring
+    // WalletTxBuilder: enough to cover the outputs and the estimated fee.
+    // Any shortfall is covered by the fee source, whose coins are the only
+    // unlocked "other inputs" while the transaction is created. If the
+    // wallet reports a higher required fee, select more sender coins and
+    // retry. Previously, SelectAllCoins was used instead, and because every
+    // pre-selected coin is consumed by the wallet, a funded send spent the
+    // sender's whole UTXO set and sent the remainder to the fee address as
+    // change.
+    CAmount nFeeRequired = iWallet->getMinimumFee(1000, coinControl, nullptr, nullptr);
+
+    while (true) {
+        // Note: the selection has to happen before locking, because
+        // SelectCoins skips locked coins
+        mastercore::SelectCoins(*iWallet, senderAddress, coinControl, outputAmount + nFeeRequired);
+
+        if (!coinControl.HasSelected()) {
+            PrintToLog("%s: ERROR: sender %s has no coins\n", __func__, senderAddress);
+            return MP_INPUTS_INVALID;
+        }
+
+        vLockedCoins.clear();
+        LockUnrelatedCoins(iWallet, feeSources, vLockedCoins);
+
+        nChangePosRet = 0; // add change first
+        auto result = iWallet->createTransaction(vecRecipients, coinControl, false /* sign */, nChangePosRet, nFeeRet, true /* omni */, &nFeeRequired);
+
+        if (result.has_value()) {
+            fSuccess = true;
+            wtxNew = result.value();
+            break;
+        }
+
+        // Restore the original locking state before a possible retry (on
+        // success, the coins stay locked until they are unlocked below)
+        UnlockCoins(iWallet, vLockedCoins);
+        vLockedCoins.clear();
+
+        if (nFeeRet == nFeeRequired) {
+            strFailReason = ErrorString(result).original;
+            break;
+        }
+        nFeeRet = nFeeRequired;
+        PrintToLog("%s: Increase fee to: %d\n", __func__, nFeeRequired);
     }
 
     if (fSuccess && nChangePosRet == -1 && receiverAddress == feeAddress) {

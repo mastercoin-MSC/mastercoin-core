@@ -187,4 +187,39 @@ BOOST_AUTO_TEST_CASE(create_token_funded_by_fee_address)
     check_outputs(hash, 3);
 }
 
+BOOST_AUTO_TEST_CASE(create_token_funded_change_to_sender)
+{
+    std::vector<CTxDestination> destinations = CreateDestinations({1 * COIN, 0, 1 * COIN});
+
+    uint256 hash;
+    wallet->SetBroadcastTransactions(true);
+    BOOST_CHECK_EQUAL(CreateFundedTransaction(EncodeDestination(destinations[0] /* source */), EncodeDestination(destinations[1] /* receiver */), EncodeDestination(destinations[2] /* fee */), dummy_payload(), hash, interface_wallet.get()), 0);
+
+    // Expect three outputs
+    check_outputs(hash, 3);
+
+    CTransactionRef tx;
+    int blockHeight;
+    BOOST_REQUIRE(GetTransaction(hash, tx, blockHeight));
+
+    bool fChangeToSender = false;
+    bool fOutputToFee = false;
+    bool fReferenceToReceiver = false;
+    for (const CTxOut& txOut : tx->vout) {
+        CTxDestination dest;
+        if (!ExtractDestination(txOut.scriptPubKey, dest)) {
+            continue; // payload output
+        }
+        if (dest == destinations[0]) fChangeToSender = true;
+        if (dest == destinations[2]) fOutputToFee = true;
+        if (dest == destinations[1]) fReferenceToReceiver = true;
+    }
+
+    // The change must go back to the sender, not to the fee source, and the
+    // receiver must get the reference output
+    BOOST_CHECK(fChangeToSender);
+    BOOST_CHECK(!fOutputToFee);
+    BOOST_CHECK(fReferenceToReceiver);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
