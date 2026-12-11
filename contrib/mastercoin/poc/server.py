@@ -10,6 +10,7 @@ Exposes a FederationPool over localhost HTTP with:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import threading
@@ -142,6 +143,40 @@ class FederationHTTPServer:
                             "nullifiers": nullifiers_hex,
                         },
                     )
+                    return
+
+                if parsed.path == "/checkpoint":
+                    from .v2 import PoolCheckpoint
+                    with parent._lock:
+                        root = parent.pool.compute_state_root()
+                        pool_id = hashlib.sha256(
+                            f"Mastercoin:PoolV1:{parent.pool.property_id}:{parent.pool.bridge_address}".encode()
+                        ).digest()
+                        cp = PoolCheckpoint(
+                            pool_id=pool_id,
+                            epoch=len(parent.pool.events),
+                            state_root=root,
+                        )
+                        ctx = cp.signing_context()
+                        for op in parent.pool.operators:
+                            if op.online:
+                                sig = crypto.prove_schnorr(op.attest_sk, ctx)
+                                cp.attestations[op.operator_id] = sig.serialize().hex()
+                        self._send_json(200, cp.to_dict())
+                    return
+
+                if parsed.path == "/transcript":
+                    with parent._lock:
+                        raw = parent.pool.serialize_transcript()
+                        self._send_json(
+                            200,
+                            {
+                                "property_id": parent.pool.property_id,
+                                "events": len(parent.pool.events),
+                                "transcript_bytes": len(raw),
+                                "transcript_hex": raw.hex(),
+                            },
+                        )
                     return
 
                 self._send_json(404, {"error": "not found"})

@@ -8,7 +8,7 @@
 //! while upgrading from 40-bit to full 64-bit range, still with zero trusted setup).
 
 use crate::secp256k1::{
-    generator_h, hash_scalar, hash_to_curve, mul_g, mul_h, point_add, random_scalar_from_urandom,
+    generator_h, hash_scalar, hash_to_curve, mul_g, point_add, random_scalar_from_urandom,
     scalar_mul, AffinePoint, JacPoint, Scalar,
 };
 use std::sync::OnceLock;
@@ -85,12 +85,73 @@ impl BulletproofRangeProof {
         out.extend_from_slice(&self.ipa_b.to_be_bytes());
         out
     }
+
+    pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(format!(
+                "invalid bulletproof length: expected {}, got {}",
+                Self::BYTE_LEN,
+                data.len()
+            ));
+        }
+        let mut pos = 0usize;
+        let read_33 = |p: &mut usize| -> [u8; 33] {
+            let arr: [u8; 33] = data[*p..*p + 33].try_into().unwrap();
+            *p += 33;
+            arr
+        };
+        let read_sc = |p: &mut usize| -> Result<Scalar, String> {
+            let arr: [u8; 32] = data[*p..*p + 32].try_into().unwrap();
+            *p += 32;
+            Scalar::from_be_bytes_exact(&arr).ok_or_else(|| "bulletproof scalar >= N".to_string())
+        };
+        let a_pt = read_33(&mut pos);
+        let s_pt = read_33(&mut pos);
+        let t1_pt = read_33(&mut pos);
+        let t2_pt = read_33(&mut pos);
+        let tau_x = read_sc(&mut pos)?;
+        let mu = read_sc(&mut pos)?;
+        let t_hat = read_sc(&mut pos)?;
+        let mut l_vec = [[0u8; 33]; BP_LOG2];
+        for l in &mut l_vec {
+            *l = read_33(&mut pos);
+        }
+        let mut r_vec = [[0u8; 33]; BP_LOG2];
+        for r in &mut r_vec {
+            *r = read_33(&mut pos);
+        }
+        let ipa_a = read_sc(&mut pos)?;
+        let ipa_b = read_sc(&mut pos)?;
+        Ok(BulletproofRangeProof {
+            a_pt,
+            s_pt,
+            t1_pt,
+            t2_pt,
+            tau_x,
+            mu,
+            t_hat,
+            l_vec,
+            r_vec,
+            ipa_a,
+            ipa_b,
+        })
+    }
 }
 
 pub fn prove_bulletproof_64(value: u64, gamma: Scalar, context: &[u8]) -> BulletproofRangeProof {
+    prove_bulletproof_64_with_base(value, gamma, generator_h(), context)
+}
+
+pub fn prove_bulletproof_64_with_base(
+    value: u64,
+    gamma: Scalar,
+    h_val: AffinePoint,
+    context: &[u8],
+) -> BulletproofRangeProof {
     let (g_vec_arr, h_vec_arr) = bp_generators();
-    let v_commit = point_add(mul_h(Scalar::from_u64(value)), mul_g(gamma));
+    let v_commit = point_add(scalar_mul(Scalar::from_u64(value), h_val), mul_g(gamma));
     let v_bytes = v_commit.to_bytes();
+    let h_val_bytes = h_val.to_bytes();
 
     // 1. Bit decomposition a_L, a_R = a_L - 1
     let mut a_l = [Scalar::ZERO; BP_BITS];
@@ -127,10 +188,20 @@ pub fn prove_bulletproof_64(value: u64, gamma: Scalar, context: &[u8]) -> Bullet
     let s_bytes = s_pt.to_bytes();
 
     // 2. Fiat-Shamir challenges y, z
-    let y = hash_scalar(b"Mastercoin:BP:y:v1", &[context, &v_bytes, &a_bytes, &s_bytes]);
+    let y = hash_scalar(
+        b"Mastercoin:BP:y:v1",
+        &[context, &h_val_bytes, &v_bytes, &a_bytes, &s_bytes],
+    );
     let z = hash_scalar(
         b"Mastercoin:BP:z:v1",
-        &[context, &v_bytes, &a_bytes, &s_bytes, &y.to_be_bytes()],
+        &[
+            context,
+            &h_val_bytes,
+            &v_bytes,
+            &a_bytes,
+            &s_bytes,
+            &y.to_be_bytes(),
+        ],
     );
     let z_sq = z.mul(z);
 
@@ -157,8 +228,8 @@ pub fn prove_bulletproof_64(value: u64, gamma: Scalar, context: &[u8]) -> Bullet
 
     let tau1 = random_scalar_from_urandom();
     let tau2 = random_scalar_from_urandom();
-    let t1_pt = point_add(mul_h(t1), mul_g(tau1));
-    let t2_pt = point_add(mul_h(t2), mul_g(tau2));
+    let t1_pt = point_add(scalar_mul(t1, h_val), mul_g(tau1));
+    let t2_pt = point_add(scalar_mul(t2, h_val), mul_g(tau2));
     let t1_bytes = t1_pt.to_bytes();
     let t2_bytes = t2_pt.to_bytes();
 
@@ -167,6 +238,7 @@ pub fn prove_bulletproof_64(value: u64, gamma: Scalar, context: &[u8]) -> Bullet
         b"Mastercoin:BP:x:v1",
         &[
             context,
+            &h_val_bytes,
             &v_bytes,
             &a_bytes,
             &s_bytes,
@@ -280,7 +352,16 @@ pub fn verify_bulletproof_64(
     proof: &BulletproofRangeProof,
     context: &[u8],
 ) -> bool {
-    if !v_commit.is_on_curve() {
+    verify_bulletproof_64_with_base(v_commit, generator_h(), proof, context)
+}
+
+pub fn verify_bulletproof_64_with_base(
+    v_commit: AffinePoint,
+    h_val: AffinePoint,
+    proof: &BulletproofRangeProof,
+    context: &[u8],
+) -> bool {
+    if !v_commit.is_on_curve() || !h_val.is_on_curve() {
         return false;
     }
     let a_pt = match AffinePoint::from_bytes(&proof.a_pt) {
@@ -302,15 +383,23 @@ pub fn verify_bulletproof_64(
 
     let (g_vec_arr, h_vec_arr) = bp_generators();
     let v_bytes = v_commit.to_bytes();
+    let h_val_bytes = h_val.to_bytes();
 
     // 1. Recompute Fiat-Shamir challenges y, z, x
     let y = hash_scalar(
         b"Mastercoin:BP:y:v1",
-        &[context, &v_bytes, &proof.a_pt, &proof.s_pt],
+        &[context, &h_val_bytes, &v_bytes, &proof.a_pt, &proof.s_pt],
     );
     let z = hash_scalar(
         b"Mastercoin:BP:z:v1",
-        &[context, &v_bytes, &proof.a_pt, &proof.s_pt, &y.to_be_bytes()],
+        &[
+            context,
+            &h_val_bytes,
+            &v_bytes,
+            &proof.a_pt,
+            &proof.s_pt,
+            &y.to_be_bytes(),
+        ],
     );
     let z_sq = z.mul(z);
     let z_cu = z_sq.mul(z);
@@ -319,6 +408,7 @@ pub fn verify_bulletproof_64(
         b"Mastercoin:BP:x:v1",
         &[
             context,
+            &h_val_bytes,
             &v_bytes,
             &proof.a_pt,
             &proof.s_pt,
@@ -343,10 +433,10 @@ pub fn verify_bulletproof_64(
     }
     let delta = z.sub(z_sq).mul(sum_y).sub(z_cu.mul(sum_two));
 
-    // Check polynomial commitment: t_hat*H + tau_x*G == z^2*V + delta*H + x*T1 + x^2*T2
-    let lhs_t = point_add(mul_h(proof.t_hat), mul_g(proof.tau_x));
+    // Check polynomial commitment: t_hat*H_val + tau_x*G == z^2*V + delta*H_val + x*T1 + x^2*T2
+    let lhs_t = point_add(scalar_mul(proof.t_hat, h_val), mul_g(proof.tau_x));
     let rhs_t = point_add(
-        point_add(scalar_mul(z_sq, v_commit), mul_h(delta)),
+        point_add(scalar_mul(z_sq, v_commit), scalar_mul(delta, h_val)),
         point_add(scalar_mul(x, t1_pt), scalar_mul(x_sq, t2_pt)),
     );
     if lhs_t != rhs_t {

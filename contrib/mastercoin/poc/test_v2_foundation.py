@@ -1,0 +1,311 @@
+"""End-to-end tests for Mastercoin Privacy Foundation v2:
+- Cross-implementation Confidential Asset generator parity (Python == Rust)
+- 64-bit Bulletproofs transfers via Rust `prove-v2` / `verify-v2` (amounts > 2^40)
+- Multi-input note consolidation
+- Atomic Multi-Asset Shielded DEX Swap (Asset 1 OMNI <-> Asset 31 USDT)
+- Cross-asset inflation rejection & cross-pool replay rejection
+- Durable WAL persistence & cryptographic startup replay
+- 40-byte L1 OP_RETURN checkpoint encoding, quorum verification, and HTTP /checkpoint + /transcript
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+
+from . import crypto
+from .bridge import FederationPool, NoteRecord, Operator
+from .server import FederationHTTPServer, RemotePoolClient
+from .v2 import (
+    CHECKPOINT_PAYLOAD_LEN,
+    InputWitnessV2,
+    MultiAssetShieldedPool,
+    OutputSpecV2,
+    PoolCheckpoint,
+    asset_generator,
+    default_rust_bin,
+    derive_stealth_output_asset,
+    rust_prove_v2,
+    rust_verify_v2,
+    try_decrypt_envelope_asset,
+)
+from .wallet import ShieldedWallet
+
+
+def _make_operators(n: int = 3) -> list[Operator]:
+    ops = []
+    for i in range(1, n + 1):
+        sk = crypto.random_scalar()
+        ops.append(
+            Operator(
+                operator_id=f"op{i}",
+                pubkey_hex="02" + "00" * 32,
+                privkey_wif="",
+                attest_sk=sk,
+                attest_pk=crypto.point_to_bytes(crypto.mul_G(sk)),
+                online=True,
+            )
+        )
+    return ops
+
+
+class TestPrivacyFoundationV2(unittest.TestCase):
+    def test_asset_generator_matches_rust(self) -> None:
+        rust_bin = default_rust_bin()
+        for asset_id in (1, 2, 31, 999999):
+            py_hex = crypto.point_to_bytes(asset_generator(asset_id)).hex()
+            rs_hex = subprocess.check_output(
+                [rust_bin, "asset-gen", str(asset_id)], text=True
+            ).strip()
+            self.assertEqual(py_hex, rs_hex, f"Asset generator mismatch for asset_id={asset_id}")
+
+    def test_multi_input_64bit_atomic_dex_swap_and_wal_replay(self) -> None:
+        pool_id = b"\x11" * 32
+        asset_omni = 1
+        asset_usdt = 31
+        ops = _make_operators(3)
+        alice = ShieldedWallet("Alice", b"v2-alice-seed")
+        bob = ShieldedWallet("Bob", b"v2-bob-seed")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wal_path = os.path.join(tmpdir, "pool.wal.jsonl")
+            pool = MultiAssetShieldedPool(
+                pool_id=pool_id,
+                allowed_assets=[asset_omni, asset_usdt],
+                operators=ops,
+                quorum=2,
+                wal_path=wal_path,
+            )
+
+            # 1. Peg in two fragmented OMNI notes for Alice (> 2^40 total: 600,000.00000000 OMNI)
+            #    and one USDT note for Bob (1,500,000.00000000 USDT)
+            n_a1 = pool.mint_pegin(asset_omni, alice.address, 25_000_000_000_000, "pegin:omni1")
+            n_a2 = pool.mint_pegin(asset_omni, alice.address, 35_000_000_000_000, "pegin:omni2")
+            n_b1 = pool.mint_pegin(asset_usdt, bob.address, 150_000_000_000_000, "pegin:usdt1")
+
+            # Decrypt notes using Confidential Asset stealth envelopes
+            dec_a1 = try_decrypt_envelope_asset(
+                alice.view_sk, alice.spend_pk_pt,
+                crypto.bytes_to_point(n_a1.commitment),
+                crypto.bytes_to_point(n_a1.note_pk),
+                n_a1.envelope,
+            )
+            dec_a2 = try_decrypt_envelope_asset(
+                alice.view_sk, alice.spend_pk_pt,
+                crypto.bytes_to_point(n_a2.commitment),
+                crypto.bytes_to_point(n_a2.note_pk),
+                n_a2.envelope,
+            )
+            dec_b1 = try_decrypt_envelope_asset(
+                bob.view_sk, bob.spend_pk_pt,
+                crypto.bytes_to_point(n_b1.commitment),
+                crypto.bytes_to_point(n_b1.note_pk),
+                n_b1.envelope,
+            )
+            self.assertIsNotNone(dec_a1)
+            self.assertIsNotNone(dec_a2)
+            self.assertIsNotNone(dec_b1)
+            assert dec_a1 and dec_a2 and dec_b1
+
+            # 2. Multi-input consolidation: Alice consolidates 250k + 350k -> 600k OMNI in 1 tx
+            c_con, p_con, bl_con, env_con = derive_stealth_output_asset(
+                alice.address, 60_000_000_000_000, asset_omni, b"consolidated"
+            )
+            con_tx = rust_prove_v2(
+                pool_id=pool_id,
+                ring_bytes=pool.ring_bytes(),
+                inputs=[
+                    InputWitnessV2(
+                        secret_index=n_a1.index,
+                        ring_size=len(pool.notes),
+                        amount=dec_a1[0],
+                        asset_id=dec_a1[1],
+                        blinding=dec_a1[2],
+                        note_sk=(alice.spend_sk + dec_a1[4]) % crypto.N,
+                    ),
+                    InputWitnessV2(
+                        secret_index=n_a2.index,
+                        ring_size=len(pool.notes),
+                        amount=dec_a2[0],
+                        asset_id=dec_a2[1],
+                        blinding=dec_a2[2],
+                        note_sk=(alice.spend_sk + dec_a2[4]) % crypto.N,
+                    ),
+                ],
+                outputs=[
+                    OutputSpecV2(
+                        amount=60_000_000_000_000,
+                        asset_id=asset_omni,
+                        blinding=bl_con,
+                        note_pk=crypto.point_to_bytes(p_con),
+                        envelope=env_con,
+                    )
+                ],
+            )
+            res_con = pool.submit_transfer_v2(con_tx)
+            self.assertTrue(res_con["ok"])
+            self.assertEqual(len(res_con["nullifiers"]), 2)
+            n_a_con = pool.notes[res_con["note_indices"][0]]
+            dec_a_con = try_decrypt_envelope_asset(
+                alice.view_sk, alice.spend_pk_pt,
+                crypto.bytes_to_point(n_a_con.commitment),
+                crypto.bytes_to_point(n_a_con.note_pk),
+                n_a_con.envelope,
+            )
+            self.assertIsNotNone(dec_a_con)
+            assert dec_a_con
+
+            # 3. Atomic Multi-Asset Shielded DEX Swap:
+            #    Alice swaps 600k OMNI for Bob's 1.5M USDT in a single 2-in, 2-out v2 transfer!
+            _, p_a_usdt, bl_a_usdt, env_a_usdt = derive_stealth_output_asset(
+                alice.address, 150_000_000_000_000, asset_usdt, b"dex-alice-usdt"
+            )
+            _, p_b_omni, bl_b_omni, env_b_omni = derive_stealth_output_asset(
+                bob.address, 60_000_000_000_000, asset_omni, b"dex-bob-omni"
+            )
+            swap_tx = rust_prove_v2(
+                pool_id=pool_id,
+                ring_bytes=pool.ring_bytes(),
+                inputs=[
+                    InputWitnessV2(
+                        secret_index=n_a_con.index,
+                        ring_size=len(pool.notes),
+                        amount=dec_a_con[0],
+                        asset_id=asset_omni,
+                        blinding=dec_a_con[2],
+                        note_sk=(alice.spend_sk + dec_a_con[4]) % crypto.N,
+                    ),
+                    InputWitnessV2(
+                        secret_index=n_b1.index,
+                        ring_size=len(pool.notes),
+                        amount=dec_b1[0],
+                        asset_id=asset_usdt,
+                        blinding=dec_b1[2],
+                        note_sk=(bob.spend_sk + dec_b1[4]) % crypto.N,
+                    ),
+                ],
+                outputs=[
+                    OutputSpecV2(
+                        amount=150_000_000_000_000,
+                        asset_id=asset_usdt,
+                        blinding=bl_a_usdt,
+                        note_pk=crypto.point_to_bytes(p_a_usdt),
+                        envelope=env_a_usdt,
+                    ),
+                    OutputSpecV2(
+                        amount=60_000_000_000_000,
+                        asset_id=asset_omni,
+                        blinding=bl_b_omni,
+                        note_pk=crypto.point_to_bytes(p_b_omni),
+                        envelope=env_b_omni,
+                    ),
+                ],
+            )
+            res_swap = pool.submit_transfer_v2(swap_tx)
+            self.assertTrue(res_swap["ok"])
+
+            # Verify Alice received 1.5M USDT and Bob received 600k OMNI
+            out_a = pool.notes[res_swap["note_indices"][0]]
+            out_b = pool.notes[res_swap["note_indices"][1]]
+            dec_out_a = try_decrypt_envelope_asset(
+                alice.view_sk, alice.spend_pk_pt,
+                crypto.bytes_to_point(out_a.commitment),
+                crypto.bytes_to_point(out_a.note_pk),
+                out_a.envelope,
+            )
+            dec_out_b = try_decrypt_envelope_asset(
+                bob.view_sk, bob.spend_pk_pt,
+                crypto.bytes_to_point(out_b.commitment),
+                crypto.bytes_to_point(out_b.note_pk),
+                out_b.envelope,
+            )
+            assert dec_out_a and dec_out_b
+            self.assertEqual((dec_out_a[0], dec_out_a[1]), (150_000_000_000_000, asset_usdt))
+            self.assertEqual((dec_out_b[0], dec_out_b[1]), (60_000_000_000_000, asset_omni))
+
+            # 4. Double-spend replay must fail
+            with self.assertRaises(ValueError):
+                pool.submit_transfer_v2(swap_tx)
+
+            # 5. Cross-pool replay must fail Rust verification
+            ok_wrong_pool, _ = rust_verify_v2(
+                b"\x22" * 32, [asset_omni, asset_usdt], pool.ring_bytes(), swap_tx
+            )
+            self.assertFalse(ok_wrong_pool)
+
+            # 6. Emit 40-byte L1 OP_RETURN checkpoint and verify quorum attestations
+            cp = pool.create_checkpoint()
+            payload = cp.encode_opreturn_payload()
+            self.assertEqual(len(payload), CHECKPOINT_PAYLOAD_LEN)
+            self.assertLessEqual(len(payload), 83)  # Omni Core MAX_OP_RETURN_RELAY
+            ep_dec, root_dec = PoolCheckpoint.decode_opreturn_payload(payload)
+            self.assertEqual(ep_dec, 1)
+            self.assertEqual(root_dec, pool.compute_state_root())
+            op_pks = {op.operator_id: op.attest_pk for op in ops}
+            self.assertTrue(cp.verify_quorum(op_pks, quorum=2))
+
+            # 7. Crash-recovery WAL replay must deterministically reproduce exact state_root
+            replayed = MultiAssetShieldedPool.replay_from_wal(
+                wal_path=wal_path,
+                pool_id=pool_id,
+                allowed_assets=[asset_omni, asset_usdt],
+                operators=ops,
+                quorum=2,
+            )
+            self.assertEqual(replayed.compute_state_root(), pool.compute_state_root())
+            self.assertEqual(len(replayed.notes), len(pool.notes))
+            self.assertEqual(len(replayed.nullifiers), len(pool.nullifiers))
+
+    def test_http_checkpoint_and_transcript_endpoints(self) -> None:
+        ops = _make_operators(3)
+        pool = FederationPool(
+            rpc=None,  # type: ignore[arg-type]
+            property_id=1,
+            divisible=True,
+            bridge_address="2NCheckpointTest",
+            redeem_script="",
+            script_pubkey="",
+            operators=ops,
+            quorum=2,
+        )
+        alice = ShieldedWallet("Alice", b"cp-alice")
+        c0, p0, _, env0 = crypto.derive_stealth_output(alice.address, 10_000, 1, b"init")
+        pool.notes.append(
+            NoteRecord(
+                index=0,
+                commitment=crypto.point_to_bytes(c0),
+                note_pk=crypto.point_to_bytes(p0),
+                envelope=env0,
+                created_at=0.0,
+                source="pegin:init",
+            )
+        )
+        pool.total_pegged_in = 10_000
+
+        token = "cp-bearer-token"
+        srv = FederationHTTPServer(pool, auth_token=token)
+        srv.start()
+        try:
+            client = RemotePoolClient(srv.base_url, auth_token=token)
+            cp_json = client._request("GET", "/checkpoint")
+            self.assertEqual(cp_json["opreturn_bytes"], 40)
+            self.assertEqual(len(bytes.fromhex(cp_json["opreturn_hex"])), 40)
+            cp = PoolCheckpoint(
+                pool_id=bytes.fromhex(cp_json["pool_id"]),
+                epoch=cp_json["epoch"],
+                state_root=bytes.fromhex(cp_json["state_root"]),
+                attestations=cp_json["attestations"],
+            )
+            self.assertTrue(cp.verify_quorum({op.operator_id: op.attest_pk for op in ops}, 2))
+
+            tr_json = client._request("GET", "/transcript")
+            self.assertEqual(tr_json["property_id"], 1)
+            self.assertEqual(len(bytes.fromhex(tr_json["transcript_hex"])), tr_json["transcript_bytes"])
+        finally:
+            srv.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

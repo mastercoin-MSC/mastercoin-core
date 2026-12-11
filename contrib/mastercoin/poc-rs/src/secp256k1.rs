@@ -734,6 +734,17 @@ pub fn pedersen_commit(value: u64, blinding: Scalar) -> AffinePoint {
     point_add(mul_h(Scalar::from_u64(value)), mul_g(blinding))
 }
 
+/// Nothing-up-my-sleeve Confidential Asset generator for an Omni property ID.
+pub fn asset_generator(asset_id: u32) -> AffinePoint {
+    hash_to_curve(b"Mastercoin:AssetGen:v1", &asset_id.to_be_bytes())
+}
+
+/// Asset-bound Pedersen commitment: C = value * H_{asset_id} + blinding * G.
+pub fn pedersen_commit_asset(value: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
+    let h_a = asset_generator(asset_id);
+    point_add(scalar_mul(Scalar::from_u64(value), h_a), mul_g(blinding))
+}
+
 pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {
     hash_to_curve(b"Mastercoin:Nullifier:Hp:v1", &pub_pt.to_bytes())
 }
