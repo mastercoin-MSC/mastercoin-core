@@ -354,12 +354,14 @@ BASE_SCRIPTS = [
     'omni_stov1.py',
     'omni_deactivation.py',
     'omni_freeze.py',
+    'omni_sendtomany_limit.py',
     'omni_freedexspec.py',
     'omni_dexversionsspec.py',
     'omni_feecache.py',
     'omni_delegation.py',
     'omni_nonfungibletokens.py',
-    'omni_safeaddress.py'
+    'omni_safeaddress.py',
+    'omni_referenceamount.py',
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
 ]
