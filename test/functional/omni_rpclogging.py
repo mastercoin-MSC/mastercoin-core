@@ -63,7 +63,10 @@ class OmniRPCLoggingTest(BitcoinTestFramework):
 
         # Mine a few blocks first (the pattern every other Omni functional
         # test uses) so the Omni layer is fully initialised before the
-        # calls under test.
+        # calls under test. A wallet must be created first: nodes no
+        # longer create a default wallet automatically, and getnewaddress
+        # fails with -18 without one.
+        node_debug.createwallet(wallet_name="w0", descriptors=True)
         self.generatetoaddress(node_debug, 5, node_debug.getnewaddress())
         self.sync_blocks()
 
