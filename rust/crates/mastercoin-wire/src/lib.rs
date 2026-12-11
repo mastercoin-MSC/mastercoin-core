@@ -1,0 +1,29 @@
+//! Zero-dependency Omni/Mastercoin wire protocol library.
+//!
+//! Shared foundation for `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-shielded`,
+//! and future standalone Rust indexers.
+
+pub mod address;
+pub mod base58;
+pub mod dust;
+pub mod error;
+pub mod hash;
+pub mod hex;
+pub mod payload;
+pub mod script;
+pub mod tx;
+pub mod vsize;
+
+pub use address::{Address, AddressKind, Network};
+pub use dust::{
+    get_dust_threshold, omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+    DEFAULT_MIN_RELAY_TX_FEE_SAT_PER_KVB,
+};
+pub use error::WireError;
+pub use payload::OmniPayload;
+pub use script::{
+    msc1_checkpoint_script, omni_class_c_script, parse_msc1_checkpoint_script,
+    parse_omni_class_c_script, MAX_OP_RETURN_RELAY, MSC1_CHECKPOINT_MARKER, OMNI_MARKER,
+};
+pub use tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
+pub use vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};

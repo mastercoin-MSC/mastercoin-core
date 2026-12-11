@@ -7,7 +7,9 @@
 //!   generator-h               - Print compressed hex of Pedersen generator H
 
 mod bulletproofs;
+mod keccak;
 mod merkle;
+mod pq_kem;
 mod secp256k1;
 mod sha256;
 mod shielded;
@@ -15,6 +17,7 @@ mod shielded_m2;
 mod shielded_v2;
 mod surjection;
 mod triptych;
+mod wal;
 
 use std::env;
 use std::fs;
@@ -48,6 +51,23 @@ fn main() -> ExitCode {
                 }
             };
             println!("{}", to_hex(&secp256k1::asset_generator(asset_id).to_bytes()));
+            ExitCode::SUCCESS
+        }
+        "pq-keygen" => {
+            let seed_str = match args.get(2) {
+                Some(s) => s,
+                None => {
+                    eprintln!("pq-keygen requires a UTF-8 seed string");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let kp = pq_kem::derive_hybrid_pq_keypair(seed_str.as_bytes());
+            println!(
+                "{{\"x25519_pk\":\"{}\",\"mlkem768_ek_sha3\":\"{}\",\"mlkem768_dk_sha3\":\"{}\"}}",
+                to_hex(&kp.x25519_pk),
+                to_hex(&keccak::sha3_256(&kp.mlkem768_ek)),
+                to_hex(&keccak::sha3_256(&kp.mlkem768_dk))
+            );
             ExitCode::SUCCESS
         }
         "bench" => {

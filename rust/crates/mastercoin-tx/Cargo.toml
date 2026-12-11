@@ -1,0 +1,14 @@
+[package]
+name = "mastercoin-tx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency offline Mastercoin Class C transaction builder and signer (P2SH-P2WPKH, --funded-by, Omni dust discipline)"
+
+[[bin]]
+name = "mastercoin-tx"
+path = "src/main.rs"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
