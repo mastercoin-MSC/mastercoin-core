@@ -1656,6 +1656,8 @@ $ omnicore-cli "omni_getactivecrowdsales"
 
 Returns information about a crowdsale.
 
+For the initial OMNI crowdsale (property 1, and property 2 as its test ecosystem mirror), which predates the crowdsale machinery, the fundraiser parameters are reported from the consensus parameters and the participant transactions are reconstructed from the Exodus block range; their entries additionally contain `sendingaddress`, `block` and `blocktime`.
+
 **Arguments:**,
 
 | Name                | Type    | Presence | Description                                                                                  |

@@ -4,6 +4,7 @@
 
 #include <omnicore/log.h>
 #include <omnicore/omnicore.h>
+#include <omnicore/rules.h>
 #include <omnicore/uint256_extensions.h>
 
 #include <arith_uint256.h>
@@ -15,6 +16,8 @@
 
 #include <stdint.h>
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <string>
 #include <vector>
@@ -220,6 +223,20 @@ int64_t mastercore::GetMissedIssuerBonus(const CMPSPInfo::Entry& sp, const CMPCr
     }
 
     return ConvertTo64(amountMissing);
+}
+
+// calculateExodusPurchase does the token calculation for a purchase of the
+// initial Exodus crowdsale; it mirrors TXExodusFundraiser() in omnicore.cpp,
+// which credits the purchases when blocks are processed
+int64_t mastercore::calculateExodusPurchase(int64_t amountInvested, unsigned int nTime, const CConsensusParams& params)
+{
+    const int secondsPerWeek = 60 * 60 * 24 * 7;
+
+    int deadlineTimeleft = params.exodusDeadline - nTime;
+    double bonusPercentage = params.exodusBonusPerWeek * deadlineTimeleft / secondsPerWeek;
+    double bonus = 1.0 + std::max(bonusPercentage, 0.0);
+
+    return static_cast<int64_t>(std::round(params.exodusReward * amountInvested * bonus));
 }
 
 // calculateFundraiser does token calculations per transaction

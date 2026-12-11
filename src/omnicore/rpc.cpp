@@ -1515,10 +1515,141 @@ static UniValue omni_listproperties(const JSONRPCRequest& request)
     return response;
 }
 
+/**
+ * Serves omni_getcrowdsale for the initial OMNI crowdsale (property 1, and
+ * property 2 as its test ecosystem mirror).
+ *
+ * The Exodus crowdsale predates the crowdsale machinery: purchases were
+ * credited by TXExodusFundraiser() during block processing, and the two
+ * properties are implied entries without a creation transaction or a stored
+ * participation database, so the regular crowdsale path cannot serve them.
+ * The fundraiser parameters are taken from the consensus parameters, and
+ * the participations are reconstructed by scanning the Exodus block range
+ * and re-evaluating the fundraiser's crediting rule for every transaction
+ * paying the Exodus crowdsale address (see #1277).
+ */
+static UniValue GetExodusCrowdsaleInfo(uint32_t propertyId, bool showVerbose)
+{
+    const CConsensusParams& params = ConsensusParams();
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(propertyId, sp)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Property identifier does not exist");
+    }
+
+    const int tipHeight = GetActiveChain().Height();
+    const int firstBlock = std::max(params.GENESIS_BLOCK, 0);
+    const int lastBlock = std::min(params.LAST_EXODUS_BLOCK, tipHeight);
+
+    int64_t amountRaised = 0;
+    int64_t tokensIssued = 0;
+    UniValue participanttxs(UniValue::VARR);
+
+    for (int height = firstBlock; height <= lastBlock; ++height) {
+        auto* pBlockIndex = GetActiveChain()[height];
+        if (!pBlockIndex) {
+            break;
+        }
+        CBlock block;
+        if (!node::ReadBlockFromDisk(block, pBlockIndex, Params().GetConsensus())) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read block from disk");
+        }
+        const unsigned int blockTime = pBlockIndex->GetBlockTime();
+        const CTxDestination& crowdsaleDest = ExodusCrowdsaleAddress(height);
+
+        for (const CTransactionRef& tx : block.vtx) {
+            // mirror HandleExodusPurchase(): the first output paying the
+            // Exodus crowdsale address determines the invested amount
+            int64_t amountInvested = 0;
+            for (const CTxOut& output : tx->vout) {
+                CTxDestination dest;
+                if (ExtractDestination(output.scriptPubKey, dest) && dest == crowdsaleDest) {
+                    amountInvested = output.nValue;
+                    break;
+                }
+            }
+            if (amountInvested <= 0) {
+                continue;
+            }
+            const int64_t amountGenerated = calculateExodusPurchase(amountInvested, blockTime, params);
+            if (amountGenerated <= 0) {
+                continue;
+            }
+
+            amountRaised += amountInvested;
+            tokensIssued += amountGenerated;
+
+            if (showVerbose) {
+                // the sender is the owner of the first input, mirroring the
+                // sender identification of the transaction parser
+                std::string strSender;
+                if (!tx->vin.empty()) {
+                    CTransactionRef txPrev;
+                    int blockPrev;
+                    const CTxIn& txin = tx->vin[0];
+                    if (GetTransaction(txin.prevout.hash, txPrev, blockPrev) &&
+                            txin.prevout.n < txPrev->vout.size()) {
+                        CTxDestination destPrev;
+                        if (ExtractDestination(txPrev->vout[txin.prevout.n].scriptPubKey, destPrev)) {
+                            strSender = EncodeDestination(destPrev);
+                        }
+                    }
+                }
+
+                UniValue participanttx(UniValue::VOBJ);
+                participanttx.pushKV("txid", tx->GetHash().GetHex());
+                participanttx.pushKV("amountsent", FormatDivisibleMP(amountInvested));
+                participanttx.pushKV("participanttokens", FormatMP(propertyId, amountGenerated));
+                participanttx.pushKV("issuertokens", FormatMP(propertyId, 0));
+                participanttx.pushKV("sendingaddress", strSender);
+                participanttx.pushKV("block", height);
+                participanttx.pushKV("blocktime", static_cast<int64_t>(blockTime));
+                participanttxs.push_back(participanttx);
+            }
+        }
+    }
+
+    int64_t startTime = 0;
+    if (firstBlock <= tipHeight) {
+        if (auto blockIndex = GetActiveChain()[firstBlock]) {
+            startTime = blockIndex->GetBlockTime();
+        }
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("propertyid", static_cast<uint64_t>(propertyId));
+    response.pushKV("name", sp.name);
+    response.pushKV("active", false);
+    response.pushKV("issuer", TryEncodeOmniAddress(sp.issuer));
+    response.pushKV("propertyiddesired", static_cast<uint64_t>(0)); // Bitcoin
+    response.pushKV("tokensperunit", FormatMP(propertyId, params.exodusReward * COIN));
+    response.pushKV("earlybonus", static_cast<int64_t>(params.exodusBonusPerWeek * 100));
+    response.pushKV("percenttoissuer", static_cast<uint64_t>(0));
+    response.pushKV("starttime", startTime);
+    response.pushKV("deadline", static_cast<int64_t>(params.exodusDeadline));
+    response.pushKV("amountraised", FormatDivisibleMP(amountRaised));
+    response.pushKV("tokensissued", FormatMP(propertyId, tokensIssued));
+    response.pushKV("issuerbonustokens", FormatMP(propertyId, 0));
+    response.pushKV("addedissuertokens", FormatMP(propertyId, 0));
+    response.pushKV("closedearly", false);
+    response.pushKV("maxtokens", false);
+
+    if (showVerbose) {
+        response.pushKV("participanttransactions", participanttxs);
+    }
+
+    return response;
+}
+
 static UniValue omni_getcrowdsale(const JSONRPCRequest& request)
 {
     RPCHelpMan{"omni_getcrowdsale",
-       "\nReturns information about a crowdsale.\n",
+       "\nReturns information about a crowdsale.\n"
+       "\nFor the initial OMNI crowdsale (property 1, and property 2 as its test\n"
+       "ecosystem mirror), which predates the crowdsale machinery, the fundraiser\n"
+       "parameters are reported from the consensus parameters and the participant\n"
+       "transactions are reconstructed from the Exodus block range; their entries\n"
+       "additionally contain \"sendingaddress\", \"block\" and \"blocktime\".\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the crowdsale"},
            {"verbose", RPCArg::Type::BOOL, RPCArg::DefaultHint{"false"}, "list crowdsale participants"},
@@ -1552,6 +1683,9 @@ static UniValue omni_getcrowdsale(const JSONRPCRequest& request)
                         {RPCResult::Type::STR_AMOUNT, "amountsent", "the amount of tokens invested by the participant"},
                         {RPCResult::Type::STR_AMOUNT, "participanttokens", "the tokens granted to the participant"},
                         {RPCResult::Type::STR_AMOUNT, "issuertokens",  "the tokens granted to the issuer as bonus"},
+                        {RPCResult::Type::STR, "sendingaddress", "the Bitcoin address of the participant (only for the initial OMNI crowdsale)"},
+                        {RPCResult::Type::NUM, "block", "the block height of the participation transaction (only for the initial OMNI crowdsale)"},
+                        {RPCResult::Type::NUM, "blocktime", "the block time of the participation transaction (only for the initial OMNI crowdsale)"},
                    }},
                }},
            },
@@ -1567,6 +1701,14 @@ static UniValue omni_getcrowdsale(const JSONRPCRequest& request)
 
     EnsureNotProcessingBlock();
     RequireExistingProperty(propertyId);
+
+    // The initial OMNI crowdsale (properties 1 and 2) has no crowdsale entry
+    // with a creation transaction or stored participations; serve it from the
+    // Exodus fundraiser data instead (see #1277)
+    if (propertyId == OMNI_PROPERTY_MSC || propertyId == OMNI_PROPERTY_TMSC) {
+        return GetExodusCrowdsaleInfo(propertyId, showVerbose);
+    }
+
     RequireCrowdsale(propertyId);
 
     CMPSPInfo::Entry sp;
