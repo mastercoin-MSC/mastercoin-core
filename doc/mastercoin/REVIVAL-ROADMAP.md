@@ -35,17 +35,21 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 5. **Track 2a — hardened RPC/ZMQ proxy.** Build the hardened
    read+broadcast proxy specified in OMNILAB-EVAL.md §2(a) (closes the
    stock whitelist_proxy gaps: no client auth, no TLS, no rate limits,
-   prefix allowlist). Owner: mesh build job. Gate: spec conformance +
-   rate-limit/auth tests.
+   prefix allowlist). Implemented in zero-dependency Rust as
+   `rust/crates/mastercoin-proxy`. Gate: spec conformance +
+   rate-limit/auth/zero-retry-broadcast tests.
 6. **Track 2b — offline Class C tx builder.** Implement the offline
    builder workflow in OMNILAB-EVAL.md §2(b): payload construction,
    P2SH-SegWit (`3...`) assembly, offline signing, proxy broadcast.
-   Owner: mesh build job. Gate: regtest end-to-end against `maintained`
-   (Track 3 matrix in OMNILAB-EVAL.md §3 is the test surface).
+   Implemented in zero-dependency Rust as `rust/crates/mastercoin-wire` +
+   `rust/crates/mastercoin-tx`. Gate: golden-vector parity with
+   `create_payload_tests.cpp` / `script_dust_tests.cpp` and regtest
+   end-to-end against `maintained` (Track 3 matrix in OMNILAB-EVAL.md §3
+   is the test surface).
 7. **Wallet fee ergonomics.** Fee estimation that understands Class C
-   sizing (model in `contrib/mastercoin/size.py`, PR #12 branch), and
-   funded-send as a first-class wallet flow. Owner: Muse. Gate:
-   functional tests on regtest.
+   sizing (model in `contrib/mastercoin/size.py`, ported to
+   `mastercoin-wire::vsize`), and funded-send as a first-class wallet
+   flow. Owner: Muse. Gate: functional tests on regtest.
 
 ## Phase 3 — The whitepaper, completed
 
@@ -80,6 +84,21 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
     (e.g. Hyperliquid) — DEFERRED by Antony until the DEX design review
     (Gemini) has been presented; do not let a bridged listing lock the
     architecture by sunk cost.
+
+## Rust-first architecture policy (adopted 11 Dec 2026)
+
+- **L1 consensus anchor stays C++ through Phase 0:** `src/omnicore/`
+  remains the reference L1 engine while 24.1 ships, Stage 0 mainnet
+  replay completes, and `port/core-v32.1` lands.
+- **All new Mastercoin layers are Rust-first:** Zero-dependency Cargo
+  workspace under `rust/` (`mastercoin-wire`, `mastercoin-tx`,
+  `mastercoin-proxy`) plus `contrib/mastercoin/poc-rs`
+  (`mastercoin-shielded`).
+- **Post-Stage-0 trigger for standalone Rust L1 indexer:** Once the
+  Stage 0 `omni_getconsensushash` checkpoint oracle is published, use it
+  as an automated differential-test harness to build a standalone Rust
+  Omni indexer (talking to unmodified `bitcoind` via RPC/ZMQ, reusing
+  `mastercoin-wire`), retiring the perpetual Bitcoin Core fork tax.
 
 ## Standing gates
 

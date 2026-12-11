@@ -1,0 +1,38 @@
+name: Rust Crates CI
+
+on:
+  push:
+    branches: [maintained, 'feat/**', 'port/**']
+    paths:
+      - 'rust/**'
+      - 'contrib/mastercoin/poc-rs/**'
+      - '.github/workflows/rust-crates.yml'
+  pull_request:
+    branches: [maintained]
+    paths:
+      - 'rust/**'
+      - 'contrib/mastercoin/poc-rs/**'
+      - '.github/workflows/rust-crates.yml'
+
+jobs:
+  rust-workspace:
+    name: Workspace (wire, tx, proxy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test rust/ workspace
+        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Build release binaries
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+  rust-shielded-poc:
+    name: Shielded Layer (poc-rs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test contrib/mastercoin/poc-rs (release)
+        run: cargo test --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
