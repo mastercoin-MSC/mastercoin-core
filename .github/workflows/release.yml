@@ -95,7 +95,7 @@ jobs:
             dist/*.sha256
 
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
