@@ -242,6 +242,15 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
   - **Split Multi-Process Federation Operator Signers** (`poc/operator_node.py`):
     isolated per-operator HTTP signer daemons (`OperatorSignerServer`) + M-of-N
     `QuorumCoordinator` tolerating 1-of-3 halt and refusing quorum on 2-of-3 halt.
-- **Milestone 4**: Signet end-to-end deployment with live 40-byte `OP_RETURN` L1
-  checkpoints, constant-time `k256`/`secp256k1` signing backend, and Mastercoin-Qt
-  wallet proxy integration.
+- **Milestone 4 (this branch, `feat/mastercoin-m4-signet-proxy`)**:
+  - **Constant-Time Secret Scalar Multiplication** (`poc-rs/src/secp256k1.rs`): branchless
+    fixed-256-bit `mul_g_ct` & `scalar_mul_ct` wired into secret blinding and nullifier
+    derivation paths.
+  - **Live 40-Byte L1 `OP_RETURN` Checkpoint Anchoring & Anti-Equivocation** (`poc/l1_anchor.py`):
+    42-byte Bitcoin `OP_RETURN` script (`6a28 || "MSC1" || epoch || state_root`, <= 83 B
+    `MAX_OP_RETURN_RELAY`), Signet/Regtest JSON-RPC broadcaster, and `L1AnchorVerifier`
+    detecting conflicting roots at the same epoch (`EquivocationError`).
+  - **Mastercoin-Qt Local Shielded Wallet Proxy** (`poc/qt_proxy.py`): localhost-only,
+    Bearer-authenticated JSON daemon exposing Hybrid PQ addresses, read-only PQ auditor
+    keys, Savings/Guardian Vault UX, and L1 + quorum checkpoint verification with zero
+    `src/qt/` consensus changes.

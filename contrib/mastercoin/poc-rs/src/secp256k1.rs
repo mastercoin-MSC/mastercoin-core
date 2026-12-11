@@ -730,8 +730,64 @@ pub fn mul_h(k: Scalar) -> AffinePoint {
     res.to_affine()
 }
 
+/// Constant-time select: returns `a` if `choice == 1`, `b` if `choice == 0` (branchless).
+#[inline(always)]
+fn ct_select_u64(choice: u64, a: u64, b: u64) -> u64 {
+    let mask = 0u64.wrapping_sub(choice & 1);
+    (a & mask) | (b & !mask)
+}
+
+#[inline(always)]
+fn ct_select_fe(choice: u64, a: Fe, b: Fe) -> Fe {
+    Fe([
+        ct_select_u64(choice, a.0[0], b.0[0]),
+        ct_select_u64(choice, a.0[1], b.0[1]),
+        ct_select_u64(choice, a.0[2], b.0[2]),
+        ct_select_u64(choice, a.0[3], b.0[3]),
+    ])
+}
+
+#[inline(always)]
+fn ct_select_jac(choice: u64, a: JacPoint, b: JacPoint) -> JacPoint {
+    JacPoint {
+        x: ct_select_fe(choice, a.x, b.x),
+        y: ct_select_fe(choice, a.y, b.y),
+        z: ct_select_fe(choice, a.z, b.z),
+    }
+}
+
+/// Constant-time fixed-256-bit basepoint multiplication (no secret-dependent branches).
+pub fn mul_g_ct(k: Scalar) -> AffinePoint {
+    let tbl = g_table();
+    let mut res = JacPoint::INFINITY;
+    for (limb_idx, &limb) in k.0.iter().enumerate() {
+        let base = limb_idx * 64;
+        for bit in 0..64 {
+            let b = (limb >> bit) & 1;
+            let added = res.add(tbl[base + bit]);
+            res = ct_select_jac(b, added, res);
+        }
+    }
+    res.to_affine()
+}
+
+/// Constant-time fixed-256-bit variable-base scalar multiplication (no secret-dependent branches).
+pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
+    let mut acc = JacPoint::INFINITY;
+    let mut cur = p.to_jac();
+    for &limb in k.0.iter() {
+        for bit in 0..64 {
+            let b = (limb >> bit) & 1;
+            let added = acc.add(cur);
+            acc = ct_select_jac(b, added, acc);
+            cur = cur.double();
+        }
+    }
+    acc.to_affine()
+}
+
 pub fn pedersen_commit(value: u64, blinding: Scalar) -> AffinePoint {
-    point_add(mul_h(Scalar::from_u64(value)), mul_g(blinding))
+    point_add(mul_h(Scalar::from_u64(value)), mul_g_ct(blinding))
 }
 
 /// Nothing-up-my-sleeve Confidential Asset generator for an Omni property ID.
@@ -742,7 +798,7 @@ pub fn asset_generator(asset_id: u32) -> AffinePoint {
 /// Asset-bound Pedersen commitment: C = value * H_{asset_id} + blinding * G.
 pub fn pedersen_commit_asset(value: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
     let h_a = asset_generator(asset_id);
-    point_add(scalar_mul(Scalar::from_u64(value), h_a), mul_g(blinding))
+    point_add(scalar_mul(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
 }
 
 pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {
@@ -750,7 +806,7 @@ pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {
 }
 
 pub fn compute_nullifier(note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {
-    scalar_mul(note_sk, hash_point_for_nullifier(note_pk))
+    scalar_mul_ct(note_sk, hash_point_for_nullifier(note_pk))
 }
 
 pub fn random_scalar_from_urandom() -> Scalar {
