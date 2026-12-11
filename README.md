@@ -14,6 +14,50 @@ is still "omni". The deep renames have not been done.
 
 This is experimental software. Use it on mainnet at your own risk.
 
+## The revival
+
+Mastercoin is being revived. The goal is the one from 2013: finish what the
+original whitepaper promised, on the protocol that has been running on
+Bitcoin ever since — and make it cheaper and more private by default than
+it has ever been.
+
+The plan is public and sequenced:
+[doc/mastercoin/REVIVAL-ROADMAP.md](doc/mastercoin/REVIVAL-ROADMAP.md).
+In outline:
+
+- **A credible base.** Reproducible (Guix) releases of this tree, a full
+  mainnet replay proving consensus compatibility with `v0.12.0.1`, and a
+  port of the Omni layer to Bitcoin Core 32.1 (`port/core-v32.1`).
+- **No dead activations.** Features that will never ship are being
+  formally retired instead of left parked behind placeholder blocks.
+- **Less friction.** A hardened RPC/ZMQ proxy and an offline transaction
+  builder that need no consensus changes, plus wallet fee estimation that
+  understands Class C sizing. The evaluation behind these is in
+  [doc/mastercoin/OMNILAB-EVAL.md](doc/mastercoin/OMNILAB-EVAL.md).
+- **The whitepaper, completed.** An audit of the 2013 promises against
+  what is already in this tree, then shipping the closest features behind
+  clean activations.
+- **Privacy.** A private transfer layer that pegs in and out of Omni
+  (design draft in PR #12), and better tooling for token issuers.
+
+### Call for contributors
+
+This is an open effort and help is wanted — C++ (the Core 32.1 port,
+wallet and fee work), QA (replay verification, regtest scenarios, test
+coverage), tooling (the proxy and offline builder), design (the privacy
+layer), and documentation. You do not need permission to start:
+
+- Open an issue on this repository, or comment on an existing one, and
+  say what you are picking up.
+- Pull requests go against `maintained` (feature work on its own branch
+  first). Sign off your commits (`git commit -s`, DCO).
+- Consensus changes are never merged casually: they need tests, review,
+  and a stated activation story.
+
+If you ran a Mastercoin or Omni node, issued a token, or built on the
+protocol in the last decade, your experience is specifically valuable —
+come back and help finish it.
+
 ## Status
 
 The default branch, `maintained`, is based on upstream `develop`
