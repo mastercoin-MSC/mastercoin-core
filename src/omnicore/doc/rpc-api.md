@@ -53,6 +53,7 @@ All available commands can be listed with `"help"`, and information about a spec
   - [omni_getwalletbalances](#omni_getwalletbalances)
   - [omni_getwalletaddressbalances](#omni_getwalletaddressbalances)
   - [omni_gettransaction](#omni_gettransaction)
+  - [omni_gettransactions](#omni_gettransactions)
   - [omni_listtransactions](#omni_listtransactions)
   - [omni_listblocktransactions](#omni_listblocktransactions)
   - [omni_listblockstransactions](#omni_listblockstransactions)
@@ -1309,6 +1310,52 @@ $ omnicore-cli "omni_gettransaction" "1075db55d416d3ca199f55b6084e2115b9345e16c5
 
 ---
 
+### omni_gettransactions
+
+Get detailed information about multiple Omni transactions.
+
+Returns one entry for each requested transaction hash, in the order requested. A successful entry is the same object returned by [omni_gettransaction](#omni_gettransaction). If a transaction cannot be populated (for example an unknown hash, or a Bitcoin transaction that is not an Omni Layer transaction), its entry is an object with the requested `txid` and an `error` message instead; a failed lookup does not abort the whole request.
+
+**Arguments:**
+
+| Name                | Type    | Presence | Description                                                                                  |
+|---------------------|---------|----------|----------------------------------------------------------------------------------------------|
+| `txids`             | array   | required | the hashes of the transactions to lookup                                                     |
+
+**Result:**
+```js
+[                                // (array of JSON objects)
+  {
+    "txid" : "hash",                 // (string) the hex-encoded hash of the transaction
+    "sendingaddress" : "address",    // (string) the Bitcoin address of the sender
+    "referenceaddress" : "address",  // (string) a Bitcoin address used as reference (if any)
+    "ismine" : true|false,           // (boolean) whether the transaction involes an address in the wallet
+    "confirmations" : nnnnnnnnnn,    // (number) the number of transaction confirmations
+    "fee" : "n.nnnnnnnn",            // (string) the transaction fee in bitcoins
+    "blocktime" : nnnnnnnnnn,        // (number) the timestamp of the block that contains the transaction
+    "valid" : true|false,            // (boolean) whether the transaction is valid
+    "positioninblock" : n,           // (number) the position (index) of the transaction within the block
+    "version" : n,                   // (number) the transaction version
+    "type_int" : n,                  // (number) the transaction type as number
+    "type" : "type",                 // (string) the transaction type as string
+    [...]                            // (mixed) other transaction type specific properties
+  },
+  {
+    "txid" : "hash",                 // (string) the hex-encoded hash of the requested transaction
+    "error" : "message"              // (string) why the transaction could not be populated (only for failed lookups)
+  },
+  ...
+]
+```
+
+**Example:**
+
+```bash
+$ omnicore-cli "omni_gettransactions" "[\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"]"
+```
+
+---
+
 ### omni_listtransactions
 
 List wallet transactions, optionally filtered by an address and block boundaries.
@@ -1357,11 +1404,13 @@ $ omnicore-cli "omni_listtransactions"
 
 Lists all Omni transactions in a block.
 
+The block can be identified by its height (block index) or by its block hash. A block hash must refer to a block in the active chain, so that callers can tell exactly which block at a given height was read.
+
 **Arguments:**
 
 | Name                | Type    | Presence | Description                                                                                  |
 |---------------------|---------|----------|----------------------------------------------------------------------------------------------|
-| `index`             | number  | required | the block height or block index                                                              |
+| `index`             | number/string | required | the block height, block index or block hash                                            |
 
 **Result:**
 ```js
@@ -1375,6 +1424,7 @@ Lists all Omni transactions in a block.
 
 ```bash
 $ omnicore-cli "omni_listblocktransactions" 279007
+$ omnicore-cli "omni_listblocktransactions" "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
 ```
 
 ---

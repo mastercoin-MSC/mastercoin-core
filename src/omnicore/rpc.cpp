@@ -50,6 +50,7 @@
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <rpc/server.h>
+#include <rpc/server_util.h>
 #include <rpc/util.h>
 #include <tinyformat.h>
 #include <txmempool.h>
@@ -2230,9 +2231,12 @@ static UniValue omni_getactivedexsells(const JSONRPCRequest& request)
 static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
 {
     RPCHelpMan{"omni_listblocktransactions",
-       "\nLists all Omni transactions in a block.\n",
+       "\nLists all Omni transactions in a block.\n"
+       "\nThe block can be identified by its height (block index) or by its block hash.\n"
+       "A block hash must refer to a block in the active chain, so that callers can tell\n"
+       "exactly which block at a given height was read.\n",
        {
-           {"index", RPCArg::Type::NUM, RPCArg::Optional::NO, "the block height or block index"},
+           {"index", RPCArg::Type::NUM, RPCArg::Optional::NO, "the block height, block index or block hash", "", {"", "string or numeric"}},
        },
        RPCResult{
            RPCResult::Type::ARR, "", "",
@@ -2243,18 +2247,36 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
        RPCExamples{
         HelpExampleCli("omni_listblocktransactions", "279007")
         + HelpExampleRpc("omni_listblocktransactions", "279007")
+        + HelpExampleCli("omni_listblocktransactions", "\"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206\"")
+        + HelpExampleRpc("omni_listblocktransactions", "\"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206\"")
        }
     }.Check(request);
 
-    int blockHeight = request.params[0].getInt<int>();
-
     EnsureNotProcessingBlock();
-    RequireHeightInChain(blockHeight);
 
-    // next let's obtain the block for this height
+    // the block may be identified by height (numeric) or by hash (string),
+    // following the hash_or_height convention of the base Bitcoin Core RPCs
+    const CBlockIndex* pBlockIndex = nullptr;
+    if (request.params[0].isNum()) {
+        int blockHeight = request.params[0].getInt<int>();
+        RequireHeightInChain(blockHeight);
+        pBlockIndex = GetActiveChain()[blockHeight];
+    } else {
+        uint256 blockHash = ParseHashV(request.params[0], "index");
+        auto& node = EnsureAnyNodeContext(request.context);
+        LOCK(cs_main);
+        pBlockIndex = node.chainman->m_blockman.LookupBlockIndex(blockHash);
+        if (!pBlockIndex) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+        }
+        if (!GetActiveChain().Contains(pBlockIndex)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Block is not in the active chain");
+        }
+    }
+
+    // next let's obtain the block identified above
     CBlock block;
     {
-        auto* pBlockIndex = GetActiveChain()[blockHeight];
         if (!pBlockIndex || !node::ReadBlockFromDisk(block, pBlockIndex, Params().GetConsensus())) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read block from disk");
         }
@@ -2359,6 +2381,88 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
     if (populateResult != 0) PopulateFailure(populateResult);
 
     return txobj;
+}
+
+static UniValue omni_gettransactions(const JSONRPCRequest& request)
+{
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
+    RPCHelpMan{"omni_gettransactions",
+       "\nGet detailed information about multiple Omni transactions.\n"
+       "\nReturns one entry for each requested transaction hash, in the order requested.\n"
+       "A successful entry is the same object returned by omni_gettransaction.\n"
+       "If a transaction cannot be populated (for example an unknown hash, or a Bitcoin\n"
+       "transaction that is not an Omni Layer transaction), its entry is an object with\n"
+       "the requested \"txid\" and an \"error\" message instead; a failed lookup does not\n"
+       "abort the whole request.\n",
+       {
+           {"txids", RPCArg::Type::ARR, RPCArg::Optional::NO, "the hashes of the transactions to lookup",
+               {
+                   {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "the hash of a transaction to lookup"},
+               }},
+       },
+       RPCResult{
+           RPCResult::Type::ARR, "", "",
+           {
+               {RPCResult::Type::OBJ, "", "",
+               {
+                   {RPCResult::Type::STR_HEX, "txid", "the hex-encoded hash of the transaction"},
+                   {RPCResult::Type::STR, "sendingaddress", "the Bitcoin address of the sender"},
+                   {RPCResult::Type::STR, "referenceaddress", "a Bitcoin address used as reference (if any)"},
+                   {RPCResult::Type::BOOL, "ismine", "whether the transaction involes an address in the wallet"},
+                   {RPCResult::Type::NUM, "confirmations", "the number of transaction confirmations"},
+                   {RPCResult::Type::STR_AMOUNT, "fee", "the transaction fee in bitcoins"},
+                   {RPCResult::Type::STR_AMOUNT, "blocktime", "the timestamp of the block that contains the transaction"},
+                   {RPCResult::Type::BOOL, "valid", "whether the transaction is valid"},
+                   {RPCResult::Type::STR, "invalidreason", "if a transaction is invalid, the reason"},
+                   {RPCResult::Type::NUM, "version", "the transaction version"},
+                   {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
+                   {RPCResult::Type::STR, "type", "the transaction type as string"},
+                   {RPCResult::Type::STR, "error", "an error message if the transaction could not be populated (only present instead of the fields above)"},
+                   {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
+               }},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_gettransactions", "\"[\\\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\\\"]\"")
+           + HelpExampleRpc("omni_gettransactions", "[\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"]")
+       }
+    }.Check(request);
+
+    if (!request.params[0].isArray()) {
+        throw JSONRPCError(RPC_TYPE_ERROR, "Invalid type provided. Array expected.");
+    }
+
+#ifdef ENABLE_WALLET
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+#endif
+
+    UniValue response(UniValue::VARR);
+
+    for (const UniValue& txidValue : request.params[0].getValues()) {
+        try {
+            uint256 hash = ParseHashV(txidValue, "txid");
+            UniValue txobj(UniValue::VOBJ);
+            int populateResult = populateRPCTransactionObject(hash, txobj, "", false, "", pWallet.get());
+            if (populateResult != 0) PopulateFailure(populateResult);
+            response.push_back(txobj);
+        } catch (const UniValue& objError) {
+            // mark the failed entry instead of aborting the whole batch;
+            // the error message is the one omni_gettransaction would have thrown
+            UniValue entry(UniValue::VOBJ);
+            entry.pushKV("txid", txidValue.isStr() ? txidValue.get_str() : txidValue.write());
+            entry.pushKV("error", (objError.isObject() && !objError["message"].isNull()) ? objError["message"].get_str() : "Failed to populate transaction object");
+            response.push_back(entry);
+        }
+    }
+
+    return response;
 }
 
 #ifdef ENABLE_WALLET
@@ -3034,6 +3138,7 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_getallbalancesforid",       &omni_getallbalancesforid,        {"propertyid"} },
     { "omni layer (data retrieval)", "omni_getbalance",                &omni_getbalance,                 {"address", "propertyid"} },
     { "omni layer (data retrieval)", "omni_gettransaction",            &omni_gettransaction,             {"txid"} },
+    { "omni layer (data retrieval)", "omni_gettransactions",           &omni_gettransactions,            {"txids"} },
     { "omni layer (data retrieval)", "omni_getproperty",               &omni_getproperty,                {"propertyid"} },
     { "omni layer (data retrieval)", "omni_listproperties",            &omni_listproperties,             {} },
     { "omni layer (data retrieval)", "omni_getcrowdsale",              &omni_getcrowdsale,               {"propertyid", "verbose"} },

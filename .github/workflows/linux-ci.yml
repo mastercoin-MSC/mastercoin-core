@@ -81,4 +81,4 @@ jobs:
             omni_calculate_fee.py omni_reorg.py omni_clientexpiry.py omni_metadexprices.py \
             omni_metadexphase3.py omni_stov1.py omni_deactivation.py omni_freeze.py \
             omni_freedexspec.py omni_dexversionsspec.py omni_feecache.py omni_delegation.py \
-            omni_nonfungibletokens.py omni_safeaddress.py
+            omni_nonfungibletokens.py omni_safeaddress.py omni_blocktxbatch.py

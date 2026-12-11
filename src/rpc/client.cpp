@@ -243,6 +243,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "omni_getaddresstxhistory", 4, "endblock" },
     { "omni_getallbalancesforid", 0, "propertyid" },
     { "omni_listblocktransactions", 0, "index" },
+    { "omni_gettransactions", 0, "txids" },
     { "omni_listblockstransactions", 0, "firstblock" },
     { "omni_listblockstransactions", 1, "lastblock" },
     { "omni_getorderbook", 0, "propertyid" },
