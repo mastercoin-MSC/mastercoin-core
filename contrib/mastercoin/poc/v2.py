@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from . import crypto, pq_kem
 from .bridge import NoteRecord, Operator
+from .m2 import IncrementalMerkleTree, MerkleProof, hash_note_leaf
 
 CHECKPOINT_MAGIC = b"MSC1"
 CHECKPOINT_PAYLOAD_LEN = 40  # 4B magic + 4B epoch + 32B state_root (<= 83B MAX_OP_RETURN_RELAY)
@@ -552,6 +553,20 @@ class MultiAssetShieldedPool:
     def ring_bytes(self) -> List[Tuple[bytes, bytes]]:
         return [(n.commitment, n.note_pk) for n in self.notes]
 
+    def note_tree(self) -> IncrementalMerkleTree:
+        """The pool's incremental Merkle note tree (Milestone 2 structure)."""
+        tree = IncrementalMerkleTree()
+        for n in self.notes:
+            tree.append(hash_note_leaf(n.commitment, n.note_pk))
+        return tree
+
+    def note_tree_root(self) -> bytes:
+        return self.note_tree().root()
+
+    def prove_note_inclusion(self, index: int) -> MerkleProof:
+        """Light-client inclusion proof for the note at `index`."""
+        return self.note_tree().prove(index)
+
     def compute_state_root(self) -> bytes:
         h = hashlib.sha256()
         h.update(b"Mastercoin:PoolRoot:v2")
@@ -565,11 +580,21 @@ class MultiAssetShieldedPool:
                     self.pegged_out_by_asset.get(aid, 0),
                 )
             )
-        for n in self.notes:
-            h.update(n.commitment)
-            h.update(n.note_pk)
+        # Note set commitment: root of the incremental Merkle note tree
+        # (m2.IncrementalMerkleTree) instead of the previous linear hash
+        # over every note — append-only, O(log N) updates, and it gives
+        # each note a compact inclusion proof (see prove_note_inclusion).
+        h.update(self.note_tree_root())
+        # Nullifier set commitment: Merkle root over the sorted nullifiers
+        # (leaf = SHA256("Mastercoin:NullifierLeaf:v2" || nf)). Sorting
+        # keeps the root order-independent and deterministic across WAL
+        # replay, exactly as the previous linear hash was.
+        nf_tree = IncrementalMerkleTree()
         for nf in sorted(self.nullifiers):
-            h.update(nf)
+            nf_tree.append(
+                hashlib.sha256(b"Mastercoin:NullifierLeaf:v2" + nf).digest()
+            )
+        h.update(nf_tree.root())
         return h.digest()
 
     def _append_wal(self, record: Dict[str, Any]) -> None:

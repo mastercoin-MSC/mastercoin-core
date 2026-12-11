@@ -119,6 +119,79 @@ impl TriptychProof {
         out.extend_from_slice(&self.z_delta.to_be_bytes());
         out
     }
+
+    /// Inverse of `serialize`. Rejects truncated/overlong buffers and
+    /// out-of-range depths/scalars so a malformed proof cannot alias a
+    /// valid one.
+    pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        if data.is_empty() {
+            return Err("triptych proof: empty".to_string());
+        }
+        let depth = data[0] as usize;
+        if depth == 0 || depth > MAX_DEPTH {
+            return Err(format!("triptych proof: invalid depth {}", depth));
+        }
+        let expected = 1 + (4 + 3 * depth) * 33 + (4 + depth) * 32;
+        if data.len() != expected {
+            return Err(format!(
+                "triptych proof: length {} != expected {} for depth {}",
+                data.len(),
+                expected,
+                depth
+            ));
+        }
+        let mut pos = 1usize;
+        let mut read_pt = |pos: &mut usize| -> [u8; 33] {
+            let b: [u8; 33] = data[*pos..*pos + 33].try_into().unwrap();
+            *pos += 33;
+            b
+        };
+        let a_pt = read_pt(&mut pos);
+        let b_pt = read_pt(&mut pos);
+        let c_pt = read_pt(&mut pos);
+        let d_pt = read_pt(&mut pos);
+        let mut x_pts = Vec::with_capacity(depth);
+        let mut y_pts = Vec::with_capacity(depth);
+        let mut w_pts = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            x_pts.push(read_pt(&mut pos));
+        }
+        for _ in 0..depth {
+            y_pts.push(read_pt(&mut pos));
+        }
+        for _ in 0..depth {
+            w_pts.push(read_pt(&mut pos));
+        }
+        let mut read_scalar = |pos: &mut usize| -> Result<Scalar, String> {
+            let b: [u8; 32] = data[*pos..*pos + 32].try_into().unwrap();
+            *pos += 32;
+            Scalar::from_be_bytes_exact(&b)
+                .ok_or_else(|| "triptych proof: scalar >= N".to_string())
+        };
+        let mut f_scalars = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            f_scalars.push(read_scalar(&mut pos)?);
+        }
+        let z_a = read_scalar(&mut pos)?;
+        let z_c = read_scalar(&mut pos)?;
+        let z_sk = read_scalar(&mut pos)?;
+        let z_delta = read_scalar(&mut pos)?;
+        Ok(TriptychProof {
+            depth: depth as u8,
+            a_pt,
+            b_pt,
+            c_pt,
+            d_pt,
+            x_pts,
+            y_pts,
+            w_pts,
+            f_scalars,
+            z_a,
+            z_c,
+            z_sk,
+            z_delta,
+        })
+    }
 }
 
 pub fn prove_triptych(
