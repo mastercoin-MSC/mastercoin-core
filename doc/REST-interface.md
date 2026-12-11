@@ -127,6 +127,33 @@ Returns the transactions in the mempool.
 Only supports JSON as output format.
 Refer to the `getrawmempool` RPC help for details.
 
+#### Omni Layer transactions
+`GET /rest/omni/tx/<TX-HASH>.json`
+
+Given a transaction hash: returns the details of an Omni Layer transaction,
+in the same format as the `omni_gettransaction` RPC.
+Only supports JSON as output format.
+Responds with 404 if the transaction doesn't exist, is not confirmed, or is
+not an Omni Layer transaction.
+Note that the REST interface is wallet-less: fields that depend on a wallet,
+such as "ismine", reflect a node without a wallet.
+
+#### Omni Layer balances
+`GET /rest/omni/balance/<ADDRESS>/<PROPERTYID>.json`
+
+Given an address and a property identifier: returns the token balance of the
+address, in the same format as the `omni_getbalance` RPC.
+Only supports JSON as output format.
+Responds with 404 if the property doesn't exist.
+
+#### Omni Layer properties
+`GET /rest/omni/property/<PROPERTYID>.json`
+
+Given a property identifier: returns the details of the property, in the same
+format as the `omni_getproperty` RPC.
+Only supports JSON as output format.
+Responds with 404 if the property doesn't exist.
+
 Risks
 -------------
 Running a web browser on the same node with a REST enabled bitcoind can be a risk. Accessing prepared XSS websites could read out tx/block data of your node by placing links like `<script src="http://127.0.0.1:8332/rest/tx/1234567890.json">` which might break the nodes privacy.

@@ -14,6 +14,14 @@
 #include <index/txindex.h>
 #include <node/blockstorage.h>
 #include <node/context.h>
+#include <omnicore/dbspinfo.h>
+#include <omnicore/errors.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/rpc.h>
+#include <omnicore/rpctxobject.h>
+#include <omnicore/rpcvalues.h>
+#include <omnicore/sp.h>
+#include <omnicore/utilsbitcoin.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <rpc/blockchain.h>
@@ -25,6 +33,7 @@
 #include <sync.h>
 #include <txmempool.h>
 #include <util/check.h>
+#include <util/strencodings.h>
 #include <util/system.h>
 #include <validation.h>
 #include <version.h>
@@ -934,6 +943,127 @@ static bool rest_blockhash_by_height(const std::any& context, HTTPRequest* req,
     }
 }
 
+static bool rest_omni_tx(const std::any& context, HTTPRequest* req, const std::string& strURIPart)
+{
+    if (!CheckWarmup(req))
+        return false;
+    std::string hashStr;
+    const RESTResponseFormat rf = ParseDataFormat(hashStr, strURIPart);
+    if (rf != RESTResponseFormat::JSON) {
+        return RESTERR(req, HTTP_NOT_FOUND, "output format not found (available: json)");
+    }
+
+    uint256 hash;
+    if (!ParseHashStr(hashStr, hash))
+        return RESTERR(req, HTTP_BAD_REQUEST, "Invalid hash: " + hashStr);
+
+    EnsureNotProcessingBlock();
+
+    // The wallet is intentionally not consulted: the REST interface is
+    // wallet-less, so the result matches omni_gettransaction on a node
+    // without a wallet (e.g. "ismine" is always false).
+    UniValue txobj(UniValue::VOBJ);
+    const int populateResult = populateRPCTransactionObject(hash, txobj);
+    if (populateResult != 0) {
+        switch (populateResult) {
+        case MP_TX_NOT_FOUND:
+            return RESTERR(req, HTTP_NOT_FOUND, hashStr + " not found");
+        case MP_TX_IS_NOT_OMNI_PROTOCOL:
+            return RESTERR(req, HTTP_NOT_FOUND, hashStr + " is not an Omni Layer transaction");
+        case MP_TX_UNCONFIRMED:
+            return RESTERR(req, HTTP_NOT_FOUND, hashStr + " is not confirmed");
+        default:
+            return RESTERR(req, HTTP_INTERNAL_SERVER_ERROR, "Failed to populate transaction object");
+        }
+    }
+
+    req->WriteHeader("Content-Type", "application/json");
+    req->WriteReply(HTTP_OK, txobj.write() + "\n");
+    return true;
+}
+
+static bool rest_omni_balance(const std::any& context, HTTPRequest* req, const std::string& strURIPart)
+{
+    if (!CheckWarmup(req))
+        return false;
+    std::string param;
+    const RESTResponseFormat rf = ParseDataFormat(param, strURIPart);
+    if (rf != RESTResponseFormat::JSON) {
+        return RESTERR(req, HTTP_NOT_FOUND, "output format not found (available: json)");
+    }
+
+    // The URI part consists of "<address>/<propertyid>"
+    const std::string::size_type pos = param.rfind('/');
+    if (pos == std::string::npos) {
+        return RESTERR(req, HTTP_BAD_REQUEST, "Invalid balance request: " + SanitizeString(param));
+    }
+    const std::string strAddress = param.substr(0, pos);
+    const std::string strPropertyId = param.substr(pos + 1);
+
+    uint32_t propertyId = 0;
+    if (!ParseUInt32(strPropertyId, &propertyId)) {
+        return RESTERR(req, HTTP_BAD_REQUEST, "Invalid property id: " + SanitizeString(strPropertyId));
+    }
+
+    std::string address;
+    try {
+        const UniValue addrVal(UniValue::VSTR, strAddress);
+        address = ParseAddress(addrVal);
+    } catch (const UniValue&) {
+        return RESTERR(req, HTTP_BAD_REQUEST, "Invalid address: " + SanitizeString(strAddress));
+    }
+
+    EnsureNotProcessingBlock();
+    if (!mastercore::IsPropertyIdValid(propertyId)) {
+        return RESTERR(req, HTTP_NOT_FOUND, "Property identifier does not exist");
+    }
+
+    UniValue balanceObj(UniValue::VOBJ);
+    BalanceToJSON(address, propertyId, balanceObj, mastercore::isPropertyDivisible(propertyId));
+
+    req->WriteHeader("Content-Type", "application/json");
+    req->WriteReply(HTTP_OK, balanceObj.write() + "\n");
+    return true;
+}
+
+static bool rest_omni_property(const std::any& context, HTTPRequest* req, const std::string& strURIPart)
+{
+    if (!CheckWarmup(req))
+        return false;
+    std::string param;
+    const RESTResponseFormat rf = ParseDataFormat(param, strURIPart);
+    if (rf != RESTResponseFormat::JSON) {
+        return RESTERR(req, HTTP_NOT_FOUND, "output format not found (available: json)");
+    }
+
+    uint32_t propertyId = 0;
+    if (!ParseUInt32(param, &propertyId)) {
+        return RESTERR(req, HTTP_BAD_REQUEST, "Invalid property id: " + SanitizeString(param));
+    }
+
+    EnsureNotProcessingBlock();
+
+    CMPSPInfo::Entry sp;
+    if (!mastercore::pDbSpInfo->getSP(propertyId, sp)) {
+        return RESTERR(req, HTTP_NOT_FOUND, "Property identifier does not exist");
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("propertyid", (uint64_t) propertyId);
+    PropertyToJSON(sp, response); // name, category, subcategory, ...
+
+    if (sp.manual) {
+        const int currentBlock = mastercore::GetHeight();
+        LOCK(mastercore::cs_tally);
+        response.pushKV("freezingenabled", mastercore::isFreezingEnabled(propertyId, currentBlock));
+    }
+    response.pushKV("totaltokens", mastercore::FormatMP(propertyId, mastercore::getTotalTokens(propertyId)));
+
+    req->WriteHeader("Content-Type", "application/json");
+    req->WriteReply(HTTP_OK, response.write() + "\n");
+    return true;
+}
+
 static const struct {
     const char* prefix;
     bool (*handler)(const std::any& context, HTTPRequest* req, const std::string& strReq);
@@ -948,6 +1078,9 @@ static const struct {
       {"/rest/headers/", rest_headers},
       {"/rest/getutxos", rest_getutxos},
       {"/rest/blockhashbyheight/", rest_blockhash_by_height},
+      {"/rest/omni/tx/", rest_omni_tx},
+      {"/rest/omni/balance/", rest_omni_balance},
+      {"/rest/omni/property/", rest_omni_property},
 };
 
 void StartREST(const std::any& context)
