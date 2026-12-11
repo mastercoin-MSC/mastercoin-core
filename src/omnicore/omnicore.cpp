@@ -1392,7 +1392,7 @@ static void ProcessActivations(int blockHeight, const std::vector<activation>& a
         }
         // alert
         if (OMNICORE_MESSAGE_TYPE_ALERT == mp_obj.getType()) {
-            if (!CheckAlertAuthorization(mp_obj.getSender())) {
+            if (!CheckAlertAuthorization(mp_obj.getSender(), wtxBlock)) {
                 PrintToLog("ERROR: While loading alert %s: sender is not authorized to send alerts.\n", mp_obj.getHash().GetHex());
                 continue;
             }

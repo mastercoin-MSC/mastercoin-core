@@ -1,6 +1,8 @@
 #include <omnicore/notifications.h>
 
+#include <omnicore/activation.h>
 #include <omnicore/log.h>
+#include <omnicore/rules.h>
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/version.h>
 
@@ -74,22 +76,33 @@ void AddAlert(const std::string& sender, uint16_t alertType, uint32_t alertExpir
 /**
  * Determines whether the sender is an authorized source for Omni Core alerts.
  *
+ * Below AUTHORITY_ROTATION_BLOCK only the legacy (Omni Foundation) senders
+ * are authorized; at or above it, only the fork steward senders are.
+ *
  * The option "-omnialertallowsender=source" can be used to whitelist additional sources,
  * and the option "-omnialertignoresender=source" can be used to ignore a source.
  *
  * To consider any alert as authorized, "-omnialertallowsender=any" can be used. This
  * should only be done for testing purposes!
  */
-bool CheckAlertAuthorization(const std::string& sender)
+bool CheckAlertAuthorization(const std::string& sender, int blockHeight)
 {
     std::set<std::string> whitelisted;
 
-    // Mainnet
-    whitelisted.insert("17xr7sbehYY4YSZX9yuJe6gK9rrdRrZx26"); // Craig   <craig@omni.foundation>
-    whitelisted.insert("16oDZYCspsczfgKXVj3xyvsxH21NpEj94F"); // Adam    <adam@omni.foundation>
-    whitelisted.insert("1883ZMsRJfzKNozUBJBTCxQ7EaiNioNDWz"); // Zathras <zathras@omni.foundation>
-    whitelisted.insert("1HHv91gRxqBzQ3gydMob3LU8hqXcWoLfvd"); // dexX7   <dexx@bitwatch.co>
-    whitelisted.insert("34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD"); // multisig (signatories are Craig, Adam, Zathras, dexX7, JR)
+    if (blockHeight >= ConsensusParams().AUTHORITY_ROTATION_BLOCK) {
+        // Steward set - fork steward multisig and steward alert sender,
+        // authorized from AUTHORITY_ROTATION_BLOCK onwards
+        // PLACEHOLDER — replace with the fork steward multisig address before release
+        whitelisted.insert(STEWARD_DEACTIVATION_SENDER);
+        whitelisted.insert(STEWARD_ALERT_SENDER);
+    } else {
+        // Legacy set - Mainnet
+        whitelisted.insert("17xr7sbehYY4YSZX9yuJe6gK9rrdRrZx26"); // Craig   <craig@omni.foundation>
+        whitelisted.insert("16oDZYCspsczfgKXVj3xyvsxH21NpEj94F"); // Adam    <adam@omni.foundation>
+        whitelisted.insert("1883ZMsRJfzKNozUBJBTCxQ7EaiNioNDWz"); // Zathras <zathras@omni.foundation>
+        whitelisted.insert("1HHv91gRxqBzQ3gydMob3LU8hqXcWoLfvd"); // dexX7   <dexx@bitwatch.co>
+        whitelisted.insert("34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD"); // multisig (signatories are Craig, Adam, Zathras, dexX7, JR)
+    }
 
     // Testnet / Regtest
     // use -omnialertallowsender for testing

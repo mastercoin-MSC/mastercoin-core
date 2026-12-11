@@ -17,10 +17,19 @@ struct FeatureActivation
     std::string featureName;
 };
 
-/** Determines whether the sender is an authorized source for Omni Core activations. */
-bool CheckActivationAuthorization(const std::string& sender);
-/** Determines whether the sender is an authorized source to deactivate features. */
-bool CheckDeactivationAuthorization(const std::string& sender);
+//! PLACEHOLDER — replace with the fork steward multisig address before release
+extern const char* const STEWARD_ACTIVATION_SENDER;
+//! PLACEHOLDER — replace with the fork steward multisig address before release
+extern const char* const STEWARD_DEACTIVATION_SENDER;
+//! PLACEHOLDER — replace with the fork steward multisig address before release
+extern const char* const STEWARD_ALERT_SENDER;
+
+/** Determines whether the sender is an authorized source for Omni Core activations at the given block height. */
+bool CheckActivationAuthorization(const std::string& sender, int blockHeight);
+/** Determines whether the sender is an authorized source to deactivate features at the given block height. */
+bool CheckDeactivationAuthorization(const std::string& sender, int blockHeight);
+/** Returns the sender authorized to force a client shutdown via a client-version-expiry alert at the given block height. */
+std::string GetClientExpiryShutdownSender(int blockHeight);
 /** Returns the vector of pending activations */
 std::vector<FeatureActivation> GetPendingActivations();
 /** Returns the vector of completed activations */

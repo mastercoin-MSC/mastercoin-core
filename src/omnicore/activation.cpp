@@ -9,6 +9,7 @@
 #include <omnicore/activation.h>
 
 #include <omnicore/log.h>
+#include <omnicore/rules.h>
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/version.h>
 
@@ -21,6 +22,31 @@
 
 namespace mastercore
 {
+//! Legacy deactivation sender: Omni Foundation 3-of-5 multisig (see
+//! CheckDeactivationAuthorization for the membership record). Authorized
+//! below AUTHORITY_ROTATION_BLOCK only.
+static const char* const LEGACY_DEACTIVATION_SENDER = "34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD";
+
+// PLACEHOLDER — replace with the fork steward multisig address before release
+const char* const STEWARD_ACTIVATION_SENDER = "34jt4z7cCTNVGMRnFCWzubfJxLRojXyTS8";
+// PLACEHOLDER — replace with the fork steward multisig address before release
+const char* const STEWARD_DEACTIVATION_SENDER = "3Gm8u5kUPSXNBmZitQXdYPFBL6fJh6HVGQ";
+// PLACEHOLDER — replace with the fork steward multisig address before release
+const char* const STEWARD_ALERT_SENDER = "1F7nap69vAtqcdnR5mj5pydz8gjcB1LogS";
+
+/**
+ * Whether protocol authority has rotated to the fork steward sender sets at
+ * the given block height.
+ *
+ * Below AUTHORITY_ROTATION_BLOCK only the legacy (Omni Foundation) sender
+ * sets are authorized, which keeps reparsing of historical activations,
+ * deactivations and alerts exact; at or above it, only the steward sets are.
+ */
+static bool IsAuthorityRotated(int blockHeight)
+{
+    return blockHeight >= ConsensusParams().AUTHORITY_ROTATION_BLOCK;
+}
+
 //! Pending activations
 std::vector<FeatureActivation> vecPendingActivations;
 //! Completed activations
@@ -127,17 +153,21 @@ void ClearActivations()
 /**
  * Determines whether the sender is an authorized source for Omni Core feature activation.
  *
+ * Below AUTHORITY_ROTATION_BLOCK only the legacy (Omni Foundation) senders
+ * are authorized; at or above it, only the fork steward senders are.
+ *
  * The option "-omniactivationallowsender=source" can be used to whitelist additional sources,
  * and the option "-omniactivationignoresender=source" can be used to ignore a source.
  *
  * To consider any activation as authorized, "-omniactivationallowsender=any" can be used. This
  * should only be done for testing purposes!
  */
-bool CheckActivationAuthorization(const std::string& sender)
+bool CheckActivationAuthorization(const std::string& sender, int blockHeight)
 {
     std::set<std::string> whitelisted;
 
-    // Mainnet - 4 out of 5 signatures required from developers & board members
+    if (!IsAuthorityRotated(blockHeight)) {
+    // Legacy set - Mainnet - 4 out of 5 signatures required from developers & board members
     /*
     "address": "3Fc5gWzEQh1YGeqVXH6E4GDEGgbZJREJQ3",
     "scriptPubKey": "a91498a2d17e08ac677dc220b92e0b79406f2f441c2487",
@@ -167,6 +197,12 @@ bool CheckActivationAuthorization(const std::string& sender)
     }
     */
     whitelisted.insert("33jx18123xJS59hnHwCgsr6zvYPfiCussh");
+    } else {
+    // Steward set - fork steward multisig, authorized from
+    // AUTHORITY_ROTATION_BLOCK onwards
+    // PLACEHOLDER — replace with the fork steward multisig address before release
+    whitelisted.insert(STEWARD_ACTIVATION_SENDER);
+    }
 
     // Testnet / Regtest
     // use -omniactivationallowsender for testing
@@ -198,13 +234,17 @@ bool CheckActivationAuthorization(const std::string& sender)
 /**
  * Determines whether the sender is an authorized source to deactivate features.
  *
+ * Below AUTHORITY_ROTATION_BLOCK only the legacy (Omni Foundation) sender
+ * is authorized; at or above it, only the fork steward sender is.
+ *
  * The custom options "-omniactivationallowsender=source" and "-omniactivationignoresender=source" are also applied to deactivations.
  */
-bool CheckDeactivationAuthorization(const std::string& sender)
+bool CheckDeactivationAuthorization(const std::string& sender, int blockHeight)
 {
     std::set<std::string> whitelisted;
 
-    // Mainnet - 3 out of 5 signatures required from developers & board members
+    if (!IsAuthorityRotated(blockHeight)) {
+    // Legacy set - Mainnet - 3 out of 5 signatures required from developers & board members
     /*
     "address" : "34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD",
     "script" : "multisig",
@@ -217,7 +257,13 @@ bool CheckDeactivationAuthorization(const std::string& sender)
       "16oDZYCspsczfgKXVj3xyvsxH21NpEj94F" // Adam Chamely - adam@omni.foundation - Project maintainer, developer
     ],
     */
-    whitelisted.insert("34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD");
+    whitelisted.insert(LEGACY_DEACTIVATION_SENDER);
+    } else {
+    // Steward set - fork steward multisig, authorized from
+    // AUTHORITY_ROTATION_BLOCK onwards
+    // PLACEHOLDER — replace with the fork steward multisig address before release
+    whitelisted.insert(STEWARD_DEACTIVATION_SENDER);
+    }
 
     // Testnet / Regtest
     // use -omniactivationallowsender for testing
@@ -244,6 +290,24 @@ bool CheckDeactivationAuthorization(const std::string& sender)
                         whitelisted.count("any"));
 
     return fAuthorized;
+}
+
+/**
+ * Returns the sender authorized to force a client shutdown via a
+ * client-version-expiry alert at the given block height.
+ *
+ * This is the deactivation-grade authority of the era: the legacy
+ * deactivation multisig below AUTHORITY_ROTATION_BLOCK, and the fork
+ * steward multisig at or above it. Regular alert senders can warn, but
+ * only this sender can force an upgrade on mainnet.
+ */
+std::string GetClientExpiryShutdownSender(int blockHeight)
+{
+    if (!IsAuthorityRotated(blockHeight)) {
+        return LEGACY_DEACTIVATION_SENDER;
+    }
+    // PLACEHOLDER — replace with the fork steward multisig address before release
+    return STEWARD_DEACTIVATION_SENDER;
 }
 
 } // namespace mastercore

@@ -27,8 +27,8 @@ struct AlertData
     std::string alert_message;
 };
 
-/** Determines whether the sender is an authorized source for Omni Core alerts. */
-bool CheckAlertAuthorization(const std::string& sender);
+/** Determines whether the sender is an authorized source for Omni Core alerts at the given block height. */
+bool CheckAlertAuthorization(const std::string& sender, int blockHeight);
 
 /** Deletes previously broadcast alerts from the sender. */
 void DeleteAlerts(const std::string& sender);
