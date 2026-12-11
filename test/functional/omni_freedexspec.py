@@ -14,8 +14,11 @@ class OmniFreeDExSpec(BitcoinTestFramework):
         self.extra_args = [['-omniactivationallowsender=any']]
 
     def skip_test_if_missing_module(self):
-        # The test creates a legacy wallet (descriptors=False), which needs BDB
-        self.skip_if_no_bdb()
+        # The test creates a legacy wallet (descriptors=False), which needs BDB.
+        # This tree predates skip_if_no_bdb: here BDB is mandatory whenever the
+        # wallet is enabled (configure fails without libdb_cxx), so skipping on
+        # a missing wallet module is the equivalent guard.
+        self.skip_if_no_wallet()
 
     def run_test(self):
         self.log.info("test dex spec using free dex")
