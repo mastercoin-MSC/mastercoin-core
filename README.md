@@ -1,84 +1,114 @@
-> **Mastercoin Core (maintained fork of Omni Core).** This is
-> `voantony/mastercoin-core`, Antony Vo's maintained fork. Its `maintained`
-> branch (the default) carries fixes, docs, tests and CI on top of upstream
-> `develop` (Bitcoin Core 24.1), with mainnet rules meant to match
-> v0.12.0.1. The compatibility promise covers mainnet only and has not yet
-> been confirmed by a mainnet replay. See [README-FORK.md](README-FORK.md).
-> Technical names (`omnicored`, `omni_*` RPCs, the "omni" marker) are
-> unchanged. Upstream: https://github.com/OmniLayer/omnicore.
+# Mastercoin Core
 
-Omni Core (beta) integration/staging tree
-=========================================
+Mastercoin Core is [Antony Vo](https://github.com/voantony)'s maintained fork of
+[Omni Core](https://github.com/OmniLayer/omnicore), the reference client for the
+Omni Layer protocol on Bitcoin. Mastercoin is the protocol's original name,
+from 2013. The desktop wallet will be called MasterCore-Qt, after Mastercore,
+the original Mastercoin reference client.
 
-https://bitcoincore.org
+This fork was `voantony/omnicore` until 11 Dec 2026; the old URL redirects here.
 
-For an immediately usable, binary version of the Bitcoin Core software, see
-https://bitcoincore.org/en/download/.
+The software keeps its Omni technical names, so wallets, scripts and upstream
+merges keep working. The daemon is still `omnicored`, the GUI is still
+`omnicore-qt`, the RPC commands are still `omni_*`, and the transaction marker
+is still "omni". The deep renames have not been done.
 
-What is Bitcoin Core?
----------------------
+This is experimental software. Use it on mainnet at your own risk.
 
-Bitcoin Core connects to the Bitcoin peer-to-peer network to download and fully
-validate blocks and transactions. It also includes a wallet and graphical user
-interface, which can be optionally built.
+## Status
 
-Further information about Bitcoin Core is available in the [doc folder](/doc).
+The default branch, `maintained`, is based on upstream `develop`
+(`9352212e8`), an integration tree on Bitcoin Core 24.1. It is not a tagged
+release. On mainnet it is meant to follow the same consensus rules as the
+latest upstream release, `v0.12.0.1`. That is a goal, not a proven result.
 
-License
--------
+What changed here on top of upstream `develop`:
 
-Bitcoin Core is released under the terms of the MIT license. See [COPYING](COPYING) for more
-information or see https://opensource.org/licenses/MIT.
+- `0b0eeba6a` omnicore: keep witness address types disabled on mainnet (plus a test)
+- `e80206aff` `<cstdint>` includes so the tree builds with GCC 15
+- `f4147fec3` Linux CI also runs on pushes to `maintained`
+- `b3f96767b` README-FORK and the fork banner
+- The fixes from Antony's upstream PRs
+  [#1323](https://github.com/OmniLayer/omnicore/pull/1323),
+  [#1324](https://github.com/OmniLayer/omnicore/pull/1324),
+  [#1325](https://github.com/OmniLayer/omnicore/pull/1325),
+  [#1326](https://github.com/OmniLayer/omnicore/pull/1326),
+  [#1327](https://github.com/OmniLayer/omnicore/pull/1327),
+  [#1328](https://github.com/OmniLayer/omnicore/pull/1328) and
+  [#1329](https://github.com/OmniLayer/omnicore/pull/1329), plus a docs page on
+  reducing transaction fees. All seven PRs are still open upstream.
 
-Development Process
--------------------
-This software is EXPERIMENTAL software. USE ON MAINNET AT YOUR OWN RISK.
+Proven (11 Dec 2026, at `b3f96767b`):
 
-The `master` branch is regularly built (see `doc/build-*.md` for instructions) and tested, but it is not guaranteed to be
-completely stable. [Tags](https://github.com/bitcoin/bitcoin/tags) are created
-regularly from release branches to indicate new official, stable release versions of Bitcoin Core.
+- [Linux CI](https://github.com/voantony/mastercoin-core/actions/runs/48738066996)
+  passed on Ubuntu 24.04 with BDB 5.3: build, `make check`, and all 14 Omni
+  functional tests.
+- Local headless builds without BDB pass on GCC 13.4, 14.4 and 15.3: 758 of
+  758 unit tests (one, `script_assets_test`, is skipped unless
+  `DIR_UNIT_TEST_DATA` is set), and 13 of the 14 Omni functional tests, with
+  `omni_freedexspec.py` skipped because it needs the legacy BDB wallet.
 
-The https://github.com/bitcoin-core/gui repository is used exclusively for the
-development of the GUI. Its master branch is identical in all monotree
-repositories. Release branches and tags do not exist, so please do not fork
-that repository unless it is for development reasons.
+Not proven yet:
 
-Further, please note that this installation of Omni Core should be viewed as EXPERIMENTAL. Your wallet data, bitcoins and Omni Layer tokens may be lost, deleted, or corrupted, with or without warning due to bugs or glitches. Please take caution.
+- A mainnet replay comparing `maintained` with `v0.12.0.1`. Until that is
+  done, consensus compatibility with `v0.12.0.1` is not confirmed.
+- Windows and macOS builds.
+- GUI builds. Only headless builds have been tested.
 
-This software is provided open-source at no cost. You are responsible for knowing the law in your country and determining if your use of this software contravenes any local laws.
+There are no releases or binaries yet.
 
-PLEASE DO NOT use wallet(s) with significant amounts of bitcoins or Omni Layer tokens while testing!
+## Building
 
-Testnet
--------
+Dependencies and platform notes are in [doc/build-unix.md](doc/build-unix.md).
+On Ubuntu or Debian, CI installs:
 
-Testnet mode allows Omni Core to be run on the Bitcoin testnet blockchain for safe testing.
+    sudo apt-get install build-essential libtool autotools-dev automake pkg-config \
+      bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev
 
-1. To run Omni Core in testnet mode, run Omni Core with the following option in place: `-testnet`.
+The build CI runs (headless, with BDB):
 
-2. To receive OMN (and TOMN) on testnet please send TBTC to `moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP`. For each 1 TBTC you will receive 100 OMN and 100 TOMN.
+    ./autogen.sh
+    ./configure --without-gui --disable-bench --with-incompatible-bdb
+    make -j"$(nproc)"
 
-There are also [regression and integration tests](/test), written
-in Python.
-These tests can be run (if the [test dependencies](/test) are installed) with: `test/functional/test_runner.py`
+Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
 
-The CI (Continuous Integration) systems make sure that every pull request is built for Windows, Linux, and macOS,
-and that unit/sanity tests are run automatically.
+    ./autogen.sh
+    ./configure --without-gui --disable-bench --without-bdb --with-sqlite=yes --disable-zmq
+    make -j4
 
-### Manual Quality Assurance (QA) Testing
+## Testing
 
-Changes should be tested by somebody other than the developer who wrote the
-code. This is especially important for large or high-risk changes. It is useful
-to add a test plan to the pull request description if testing the changes is
-not straightforward.
+    make check
+    python3 test/functional/test_runner.py \
+      omni_calculate_fee.py omni_reorg.py omni_clientexpiry.py omni_metadexprices.py \
+      omni_metadexphase3.py omni_stov1.py omni_deactivation.py omni_freeze.py \
+      omni_freedexspec.py omni_dexversionsspec.py omni_feecache.py omni_delegation.py \
+      omni_nonfungibletokens.py omni_safeaddress.py
 
-Translations
-------------
+`omni_freedexspec.py` is skipped when the build has no BDB.
 
-Changes to translations as well as new translations can be submitted to
-[Bitcoin Core's Transifex page](https://www.transifex.com/bitcoin/bitcoin/).
+## Branches
 
-You will need to install git & pkg-config:
+- `maintained` (default): the maintained line described above.
+- `master`: upstream `master` (v0.11.0), unchanged.
+- `muse/mastercoin-docs-rebrand`: unmerged docs rebrand to the Mastercoin name.
+- `cursor/mastercoin-layer-design-e10b`: design notes for later work.
 
-**Important**: We do not accept translation changes as GitHub pull requests because the next
-pull from Transifex would automatically overwrite them again.
+A port to Bitcoin Core 32.1 is planned and will start from `maintained`.
+
+## Security
+
+Report security issues privately to security [at] antonyvo.com. Do not open a
+public issue for them. See [SECURITY.md](SECURITY.md).
+
+For fork problems that are not security issues (branches, CI, docs), open an
+issue [here](https://github.com/voantony/mastercoin-core/issues).
+
+## License and credits
+
+MIT, the same as upstream. See [COPYING](COPYING) and
+[src/omnicore/COPYING.md](src/omnicore/COPYING.md).
+
+Mastercoin Core builds on the work of the Omni Core developers and the
+Bitcoin Core developers.
