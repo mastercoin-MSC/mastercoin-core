@@ -148,6 +148,23 @@ public issue for them. See [SECURITY.md](SECURITY.md).
 For fork problems that are not security issues (branches, CI, docs), open an
 issue [here](https://github.com/mastercoin-MSC/mastercoin-core/issues).
 
+## Support development
+
+Donations help fund building out this Mastercoin fork, including the desktop
+wallet. They are optional.
+
+**Venmo:** `@Antony-Vo` ([venmo.com/u/Antony-Vo](https://venmo.com/u/Antony-Vo), US)
+
+**Crypto:**
+
+| Coin | Address |
+| --- | --- |
+| Bitcoin (BTC) | `bc1pug8q2ceda7f3p30ezptg2mnz4khg9d5v9fd6p454qqs20zdyzw8qnuf8cx` |
+| Ethereum (ETH, and tokens on EVM chains) | `0xf9439c4330427E45017A3c4454137474DEbB3E36` |
+| Monero (XMR) | `84iCefzmu82Ha9eHPyRpsKPLcuEkBxBRxZm1FSx72T5S1CULgQkabtf9K8Lwxf6NFaLvUoJPqAqvL1EgaSvR7rMbJhKupfr` |
+
+Please double-check the address before you send. Crypto transfers can't be reversed.
+
 ## License and credits
 
 MIT, the same as upstream. See [COPYING](COPYING) and
