@@ -1,6 +1,35 @@
 //! Pure-Rust secp256k1 field, scalar, and Jacobian point arithmetic.
 //!
-//! PROTOTYPE / NOT CONSTANT-TIME — NOT FOR MAINNET KEY HANDLING.
+//! PROTOTYPE — NOT FOR MAINNET KEY HANDLING.
+//!
+//! Constant-time status (M4.1): the scalar-multiplication *ladder* used on
+//! secret-bearing prover paths is fixed-sequence: `mul_g_ct` / `mul_h_ct` /
+//! `scalar_mul_ct` (Montgomery ladder, 256 unconditional double+add steps,
+//! branchless conditional swaps) are used for — Pedersen commitments
+//! (value and blinding), nullifier derivation (v1 ring and Triptych),
+//! ring-spend / Schnorr / surjection prover nonces and secrets, Bulletproof
+//! prover commitments (alpha, rho, tau1, tau2, t1, t2 and the secret-vector
+//! MSMs incl. the IPA rounds), Triptych bit-commitments, polynomial sums,
+//! masks and nullifier, and the v2/M2 transfer blinding deltas and output
+//! blindings. Verifier paths operate on public data only and intentionally
+//! remain variable-time (`mul_g` / `scalar_mul` / `msm` with zero-skip).
+//!
+//! What REMAINS variable-time, honestly:
+//!   - Fe/Scalar field arithmetic: reduction and inversion loops are
+//!     data-dependent at the limb level (no constant-time field layer).
+//!   - Jacobian add/double formulas branch on exceptional cases (infinity,
+//!     equal points); the ladder hides the scalar's bits, not point values.
+//!   - `hash_to_curve` is try-and-increment: its inputs here are public
+//!     (note public keys, generator derivation), but the loop count varies.
+//!   - `prove_range` (v1 40-bit proof) branches on each secret value bit to
+//!     pick the simulated side of the OR-proof; its nonces are CT, the
+//!     branch itself is not.
+//!   - Random scalar generation rejection-samples (data-dependent retries).
+//!   - The Python implementation (poc/crypto.py) has no constant-time
+//!     guarantees at all: CPython big-int arithmetic is inherently
+//!     variable-time. Python signing/decryption paths are therefore NOT
+//!     constant-time and are listed as remaining work, not mitigated.
+//!
 //! Matches the exact secp256k1 parameters, SEC1 encoding, and hash-to-curve
 //! domain separation of contrib/mastercoin/poc/crypto.py so Python and Rust
 //! cross-verify each other's proofs and state roots.
@@ -786,8 +815,13 @@ pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
     acc.to_affine()
 }
 
+/// Constant-time multiplication by the Pedersen generator H (`scalar_mul_ct` ladder).
+pub fn mul_h_ct(k: Scalar) -> AffinePoint {
+    scalar_mul_ct(k, generator_h())
+}
+
 pub fn pedersen_commit(value: u64, blinding: Scalar) -> AffinePoint {
-    point_add(mul_h(Scalar::from_u64(value)), mul_g_ct(blinding))
+    point_add(mul_h_ct(Scalar::from_u64(value)), mul_g_ct(blinding))
 }
 
 /// Nothing-up-my-sleeve Confidential Asset generator for an Omni property ID.
@@ -798,7 +832,7 @@ pub fn asset_generator(asset_id: u32) -> AffinePoint {
 /// Asset-bound Pedersen commitment: C = value * H_{asset_id} + blinding * G.
 pub fn pedersen_commit_asset(value: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
     let h_a = asset_generator(asset_id);
-    point_add(scalar_mul(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
+    point_add(scalar_mul_ct(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
 }
 
 pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {

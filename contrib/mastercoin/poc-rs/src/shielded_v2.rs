@@ -14,8 +14,8 @@ use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, compute_nullifier, mul_g, pedersen_commit_asset, point_add, point_sub,
-    random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
+    asset_generator, compute_nullifier, mul_g, mul_g_ct, pedersen_commit_asset, point_add,
+    point_sub, random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
 use crate::shielded::{
@@ -346,7 +346,7 @@ pub fn prove_transfer_v2(
         }
         let (c_k, p_k) = ring[w.secret_index];
         let delta = random_scalar_from_urandom();
-        let c_in_blinded = point_add(c_k, mul_g(delta));
+        let c_in_blinded = point_add(c_k, mul_g_ct(delta));
         let nullifier = compute_nullifier(w.note_sk, p_k);
 
         sum_in_blinding = sum_in_blinding.add(w.blinding).add(delta);

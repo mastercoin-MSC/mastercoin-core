@@ -10,8 +10,8 @@ use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, compute_nullifier, mul_g, point_add, point_sub, random_scalar_from_urandom,
-    scalar_mul, AffinePoint, Scalar,
+    asset_generator, compute_nullifier, mul_g_ct, point_add, point_sub,
+    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
 use crate::shielded::{
@@ -412,7 +412,7 @@ pub fn prove_transfer_m2(
         }
         let (c_k, p_k) = pool_notes[real_note_idx];
         let delta = random_scalar_from_urandom();
-        let c_in_blinded = point_add(c_k, mul_g(delta));
+        let c_in_blinded = point_add(c_k, mul_g_ct(delta));
         let nullifier = compute_nullifier(w.note_sk, p_k);
 
         sum_in_blinding = sum_in_blinding.add(w.blinding).add(delta);
@@ -444,12 +444,12 @@ pub fn prove_transfer_m2(
             .ok_or_else(|| format!("output {} asset_id {} not in allowed_asset_ids", idx, spec.asset_id))?;
 
         let (a_out, r_a) = match spec.r_a {
-            Some(ra) => (point_add(asset_generator(spec.asset_id), mul_g(ra)), ra),
+            Some(ra) => (point_add(asset_generator(spec.asset_id), mul_g_ct(ra)), ra),
             None => blind_asset_tag(spec.asset_id),
         };
         let r_v = spec.r_v.unwrap_or_else(random_scalar_from_urandom);
         // C_out = v * A_out + r_v * G = v * H_asset + (v * r_a + r_v) * G
-        let c_out = point_add(scalar_mul(Scalar::from_u64(spec.amount), a_out), mul_g(r_v));
+        let c_out = point_add(scalar_mul_ct(Scalar::from_u64(spec.amount), a_out), mul_g_ct(r_v));
         let total_g_blinding = Scalar::from_u64(spec.amount).mul(r_a).add(r_v);
 
         let mut ctx = Vec::with_capacity(32 + 33 + 2 + 33);

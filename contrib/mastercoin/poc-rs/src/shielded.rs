@@ -9,9 +9,9 @@ use crate::bulletproofs::{
     prove_bulletproof_64, verify_bulletproof_64, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    compute_nullifier, generator_h, hash_point_for_nullifier, hash_scalar, mul_g, mul_h,
-    pedersen_commit, point_add, point_sub, random_scalar_from_urandom, scalar_mul, AffinePoint,
-    JacPoint, Scalar,
+    compute_nullifier, generator_h, hash_point_for_nullifier, hash_scalar, mul_g, mul_g_ct,
+    mul_h, pedersen_commit, point_add, point_sub, random_scalar_from_urandom, scalar_mul,
+    scalar_mul_ct, AffinePoint, JacPoint, Scalar,
 };
 use crate::sha256::Sha256;
 use std::collections::BTreeSet;
@@ -322,7 +322,9 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
 
         let (c0, s0, s1) = if b_i == 0 {
             let k0 = random_scalar_from_urandom();
-            let a0 = mul_g(k0);
+            // Secret nonce: constant-time ladder. (The branch on the secret
+            // bit b_i itself remains data-dependent — see secp256k1.rs header.)
+            let a0 = mul_g_ct(k0);
             let c1 = hash_scalar(
                 b"Mastercoin:RangeBit0:v1",
                 &[context, &idx_bytes, &c_i_bytes, &a0.to_bytes()],
@@ -337,7 +339,7 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
             (c0, s0, s1)
         } else {
             let k1 = random_scalar_from_urandom();
-            let a1 = mul_g(k1);
+            let a1 = mul_g_ct(k1);
             let c0 = hash_scalar(
                 b"Mastercoin:RangeBit1:v1",
                 &[context, &idx_bytes, &c_i_bytes, &a1.to_bytes()],
@@ -420,9 +422,13 @@ pub fn prove_ring_spend(
     let a_delta = random_scalar_from_urandom();
     let a_sk = random_scalar_from_urandom();
     let hp_k = hash_point_for_nullifier(p_k);
-    let l_k = mul_g(a_delta);
-    let m_k = mul_g(a_sk);
-    let r_k = scalar_mul(a_sk, hp_k);
+    // Secret-bearing multiplications (blinding-delta nonce, spend-key nonce):
+    // constant-time ladder. The per-index loop below only combines public
+    // Fiat-Shamir challenges with random responses that are published in the
+    // proof, so it stays on the variable-time path.
+    let l_k = mul_g_ct(a_delta);
+    let m_k = mul_g_ct(a_sk);
+    let r_k = scalar_mul_ct(a_sk, hp_k);
 
     let next_idx = (secret_index + 1) % n_ring;
     challenges[next_idx] = hash_scalar(
@@ -499,9 +505,9 @@ pub fn verify_ring_spend(
 
 pub fn prove_schnorr(secret: Scalar, context: &[u8]) -> SchnorrProof {
     let k = random_scalar_from_urandom();
-    let r_pt = mul_g(k);
+    let r_pt = mul_g_ct(k);
     let r_bytes = r_pt.to_bytes();
-    let pub_bytes = mul_g(secret).to_bytes();
+    let pub_bytes = mul_g_ct(secret).to_bytes();
     let e = hash_scalar(b"Mastercoin:Balance:v1", &[context, &pub_bytes, &r_bytes]);
     let s = k.sub(e.mul(secret));
     SchnorrProof {
@@ -705,7 +711,7 @@ pub fn build_bench_transfer(ring_size: usize) -> (Vec<(AffinePoint, AffinePoint)
 
     let t0 = std::time::Instant::now();
     let delta = random_scalar_from_urandom();
-    let c_in_blinded = point_add(c_k, mul_g(delta));
+    let c_in_blinded = point_add(c_k, mul_g_ct(delta));
     let nullifier = compute_nullifier(note_sk, p_k);
     let nf_bytes = nullifier.to_bytes();
 
@@ -876,7 +882,7 @@ pub fn build_bench_transfer_v2(
 
     let t0 = std::time::Instant::now();
     let delta = random_scalar_from_urandom();
-    let c_in_blinded = point_add(c_k, mul_g(delta));
+    let c_in_blinded = point_add(c_k, mul_g_ct(delta));
     let nullifier = compute_nullifier(note_sk, p_k);
     let nf_bytes = nullifier.to_bytes();
 

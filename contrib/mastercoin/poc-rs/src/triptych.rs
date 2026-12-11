@@ -14,8 +14,8 @@
 //!   - N = 1024 (d = 10): 34 pts + 14 scalars = 1,570 bytes  (vs 65,572 B linear ring)
 
 use crate::secp256k1::{
-    hash_scalar, hash_to_curve, mul_g, point_add, point_sub, random_scalar_from_urandom,
-    scalar_mul, AffinePoint, JacPoint, Scalar,
+    hash_scalar, hash_to_curve, mul_g, mul_g_ct, point_add, point_sub, random_scalar_from_urandom,
+    scalar_mul, scalar_mul_ct, AffinePoint, JacPoint, Scalar,
 };
 use std::sync::OnceLock;
 
@@ -40,8 +40,9 @@ fn bit_generators() -> &'static [AffinePoint; MAX_DEPTH] {
 }
 
 /// Deterministic Triptych nullifier (linking tag) J = sk^-1 * U.
+/// Secret-key bearing: computed with the constant-time ladder.
 pub fn compute_triptych_nullifier(note_sk: Scalar) -> AffinePoint {
-    scalar_mul(note_sk.inv(), generator_u())
+    scalar_mul_ct(note_sk.inv(), generator_u())
 }
 
 fn msm(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
@@ -50,6 +51,16 @@ fn msm(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
         if !s.is_zero() && !p.infinity {
             acc = acc.add(scalar_mul(s, p).to_jac());
         }
+    }
+    acc.to_affine()
+}
+
+/// Constant-time MSM for secret scalar vectors (prover side only): no
+/// zero-skip — the skip in `msm` would leak which secret coefficients are 0.
+fn msm_ct(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
+    let mut acc = JacPoint::INFINITY;
+    for (&s, &p) in scalars.iter().zip(points.iter()) {
+        acc = acc.add(scalar_mul_ct(s, p).to_jac());
     }
     acc.to_affine()
 }
@@ -150,10 +161,11 @@ pub fn prove_triptych(
     let r_c = random_scalar_from_urandom();
     let r_d = random_scalar_from_urandom();
 
-    let a_pt = point_add(mul_g(r_a), msm(&a_masks, gens)).to_bytes();
-    let b_pt = point_add(mul_g(r_b), msm(&l_bits, gens)).to_bytes();
-    let c_pt = point_add(mul_g(r_c), msm(&c_coeffs, gens)).to_bytes();
-    let d_pt = point_add(mul_g(r_d), msm(&d_coeffs, gens)).to_bytes();
+    // A/B/C/D commit to the secret index bits and their masks: CT throughout.
+    let a_pt = point_add(mul_g_ct(r_a), msm_ct(&a_masks, gens)).to_bytes();
+    let b_pt = point_add(mul_g_ct(r_b), msm_ct(&l_bits, gens)).to_bytes();
+    let c_pt = point_add(mul_g_ct(r_c), msm_ct(&c_coeffs, gens)).to_bytes();
+    let d_pt = point_add(mul_g_ct(r_d), msm_ct(&d_coeffs, gens)).to_bytes();
 
     // 2. Compute polynomial coefficients p_{i,k} for every i in 0..2^d, k in 0..d
     // p_i(X) = prod_{j=0..d-1} (bit_j(i) ? (l_j*X + a_j) : ((1-l_j)*X - a_j))
@@ -173,10 +185,10 @@ pub fn prove_triptych(
         }
         let q_i = point_sub(c_in_blinded, c_i);
         for k in 0..depth {
-            if !poly[k].is_zero() {
-                sum_p_k[k] = sum_p_k[k].add(scalar_mul(poly[k], p_i).to_jac());
-                sum_q_k[k] = sum_q_k[k].add(scalar_mul(poly[k], q_i).to_jac());
-            }
+            // Polynomial coefficients are secret-dependent (they encode the
+            // secret index bits): no zero-skip, CT ladder for every term.
+            sum_p_k[k] = sum_p_k[k].add(scalar_mul_ct(poly[k], p_i).to_jac());
+            sum_q_k[k] = sum_q_k[k].add(scalar_mul_ct(poly[k], q_i).to_jac());
         }
     }
 
@@ -190,9 +202,9 @@ pub fn prove_triptych(
     for k in 0..depth {
         rho[k] = random_scalar_from_urandom();
         tau[k] = random_scalar_from_urandom();
-        let xk = point_add(sum_p_k[k].to_affine(), mul_g(rho[k])).to_bytes();
-        let yk = scalar_mul(rho[k], nullifier_j).to_bytes();
-        let wk = point_add(sum_q_k[k].to_affine(), mul_g(tau[k])).to_bytes();
+        let xk = point_add(sum_p_k[k].to_affine(), mul_g_ct(rho[k])).to_bytes();
+        let yk = scalar_mul_ct(rho[k], nullifier_j).to_bytes();
+        let wk = point_add(sum_q_k[k].to_affine(), mul_g_ct(tau[k])).to_bytes();
         x_pts.push(xk);
         y_pts.push(yk);
         w_pts.push(wk);
