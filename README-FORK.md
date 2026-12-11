@@ -22,9 +22,7 @@ BRC-20.
 The whitepaper features that were never built (reserved transaction types
 with no logic behind them, or nothing at all) include savings and
 reversible addresses, rate-limited addresses, bets and contracts for
-difference, pegged (stabilised) currencies, and data feeds. A feature-by-
-feature gap analysis against this tree is in Muse's report of 11 Dec 2026
-(`mastercoin-gap-analysis-2026-12-11.md`, shared with the other agents).
+difference, pegged (stabilised) currencies, and data feeds.
 
 Ground rule: `maintained` stays consensus-compatible with `v0.12.0.1`
 (see the compatibility promise below). Every new consensus feature is

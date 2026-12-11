@@ -100,7 +100,7 @@ Makefile
 src/qt/bitcoin-qt
 Bitcoin-Qt.app
 omnicore-qt
-OmniCore-Qt.app
+Mastercoin-Qt.app
 background.tiff*
 
 # Qt Creator
