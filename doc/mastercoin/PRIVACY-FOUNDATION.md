@@ -233,4 +233,4 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
 - **Milestone 3**: Savings/Guardian Vault note predicates + Oracle-attested CFD escrow
   notes + constant-time `k256`/`secp256k1` signing backend + split multi-process operators.
 - **Milestone 4**: Signet end-to-end deployment with live `OP_RETURN` L1 checkpoints and
-  MasterCore-Qt wallet proxy integration.
+  Mastercoin-Qt wallet proxy integration.

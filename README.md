@@ -3,7 +3,7 @@
 Mastercoin Core is [Antony Vo](https://github.com/voantony)'s maintained fork of
 [Omni Core](https://github.com/OmniLayer/omnicore), the reference client for the
 Omni Layer protocol on Bitcoin. Mastercoin is the protocol's original name,
-from 2013. The desktop wallet is called MasterCore-Qt.
+from 2013. The desktop wallet is called Mastercoin-Qt.
 
 This fork was `voantony/omnicore` until 11 Dec 2026; the old URL redirects here.
 

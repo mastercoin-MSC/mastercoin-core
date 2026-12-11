@@ -34,10 +34,10 @@
   <string>????</string>
 
   <key>CFBundleExecutable</key>
-  <string>MasterCore-Qt</string>
+  <string>Mastercoin-Qt</string>
 
   <key>CFBundleName</key>
-  <string>MasterCore-Qt</string>
+  <string>Mastercoin-Qt</string>
 
   <key>LSHasLocalizedDisplayName</key>
   <true/>
