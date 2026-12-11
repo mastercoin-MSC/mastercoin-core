@@ -1,0 +1,48 @@
+# Shielded Layer CI (Rust prover/verifier + Python M1-M4 test suites).
+#
+# Runs on free GitHub-hosted ubuntu-24.04 runners in under a minute.
+name: Shielded Layer CI
+
+on:
+  push:
+    branches:
+      - main
+      - maintained
+      - 'ci/**'
+      - 'feat/**'
+      - 'prototype/**'
+  pull_request:
+    branches:
+      - main
+      - maintained
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shielded-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Python cryptography
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-cryptography
+
+      - name: Rust unit tests (release)
+        run: cargo test --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+
+      - name: Build Rust release binary
+        run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+
+      - name: Python M1-M4 test suites
+        run: python3 -m unittest discover -s contrib/mastercoin/poc -t . -p 'test_*.py' -v
+
+      - name: Rust prover/verifier sanity benchmarks
+        run: |
+          ./contrib/mastercoin/poc-rs/target/release/mastercoin-shielded bench-v2 19
+          ./contrib/mastercoin/poc-rs/target/release/mastercoin-shielded bench-triptych 6

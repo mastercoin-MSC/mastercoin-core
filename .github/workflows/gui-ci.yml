@@ -1,0 +1,58 @@
+# Mastercoin-Qt GUI build and offscreen Qt5 test suite on Ubuntu 24.04.
+name: Mastercoin-Qt GUI CI
+
+on:
+  push:
+    branches:
+      - main
+      - maintained
+      - 'ci/**'
+  pull_request:
+    branches:
+      - main
+      - maintained
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-qt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (including Qt5)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
+            bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev \
+            qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-qt-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-qt-${{ runner.os }}-
+            ccache-${{ runner.os }}-
+
+      - name: Configure with Qt5 GUI
+        run: |
+          ./autogen.sh
+          ./configure --with-gui=qt5 --disable-bench --with-incompatible-bdb \
+            CC="ccache gcc" CXX="ccache g++"
+
+      - name: Build Mastercoin-Qt and Qt test binary
+        run: make -j"$(nproc)" -C src qt/omnicore-qt qt/test/test_omnicore-qt
+
+      - name: Run Mastercoin-Qt offscreen test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ./src/qt/test/test_omnicore-qt
