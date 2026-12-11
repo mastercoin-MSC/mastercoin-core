@@ -15,6 +15,8 @@ class Wallet;
 
 class PrevTxsEntry;
 
+int GetTxConfirmations(int blockHeight, int chainHeight, bool fBlockInActiveChain);
+
 int populateRPCTransactionObject(const uint256& txid, UniValue& txobj, const std::string& filterAddress = {}, bool extendedDetails = false, const std::string& extendedDetailsFilter = {}, interfaces::Wallet* iWallet = nullptr);
 int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntry> inputs, UniValue& txobj, const std::string& filterAddress = {}, bool extendedDetails = false, const std::string& extendedDetailsFilter = {}, int blockHeight = 0, interfaces::Wallet* iWallet = nullptr);
 

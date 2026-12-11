@@ -42,6 +42,25 @@
 using namespace mastercore;
 
 /**
+ * Returns the number of confirmations of a transaction, given the height
+ * of the block the transaction was recorded in, the height of the active
+ * chain, and whether that block is part of the active chain.
+ *
+ * A transaction without a block in the active chain -- because it is
+ * unconfirmed, or because its block was orphaned by a reorganisation --
+ * has 0 confirmations. Without the fBlockInActiveChain condition, the
+ * plain height difference reports a bogus positive number of
+ * confirmations for orphaned transactions (#244).
+ */
+int GetTxConfirmations(int blockHeight, int chainHeight, bool fBlockInActiveChain)
+{
+    if (blockHeight <= 0 || !fBlockInActiveChain) {
+        return 0;
+    }
+    return 1 + chainHeight - blockHeight;
+}
+
+/**
  * Function to standardize RPC output for transactions into a JSON object in either basic or extended mode.
  *
  * Use basic mode for generic calls (e.g. omni_gettransaction/omni_listtransaction etc.)
@@ -79,7 +98,13 @@ int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntr
     }
 
     const uint256& txid = tx.GetHash();
-    confirmations = 1 + GetHeight() - blockHeight;
+    // The transaction only has confirmations if its block is part of the
+    // active chain; a block orphaned by a reorganisation, or no block at
+    // all (unconfirmed), yields 0 confirmations (#244). The block fields
+    // below are gated on confirmations, so they are not populated from a
+    // different block of the active chain either.
+    const bool fBlockInActiveChain = blockHeight > 0 && GetActiveChain()[blockHeight] != nullptr;
+    confirmations = GetTxConfirmations(blockHeight, GetHeight(), fBlockInActiveChain);
 
     // DEx BTC payment needs special handling since it's not actually an Omni message - handle and return
     if (parseRC > 0) {
