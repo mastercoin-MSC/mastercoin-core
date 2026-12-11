@@ -213,6 +213,7 @@ int GetEncodingClass(const CTransaction& tx, int nBlock);
 
 /** Determines, whether it is valid to use a Class C transaction for a given payload size. */
 bool UseEncodingClassC(size_t nDataSize);
+unsigned GetMaxDatacarrierBytes();
 
 bool isTestEcosystemProperty(uint32_t propertyId);
 bool isMainEcosystemProperty(uint32_t propertyId);

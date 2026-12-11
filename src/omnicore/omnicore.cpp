@@ -1797,6 +1797,17 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
  * @param nDataSize The length of the payload
  * @return True, if Class C is enabled and the payload is small enough
  */
+unsigned mastercore::GetMaxDatacarrierBytes()
+{
+    // Read the configured -datacarriersize at call time, like -datacarrier
+    // below. The legacy global nMaxDatacarrierBytes is no longer wired to
+    // the option (it only feeds MemPoolOptions since the Core 32 refactor),
+    // so consulting it here would freeze the limit at the default of
+    // MAX_OP_RETURN_RELAY bytes, however the node was started.
+    const int64_t nSize = gArgs.GetIntArg("-datacarriersize", MAX_OP_RETURN_RELAY);
+    return nSize < 0 ? 0 : static_cast<unsigned>(nSize);
+}
+
 bool mastercore::UseEncodingClassC(size_t nDataSize)
 {
     size_t nTotalSize = nDataSize + GetOmMarker().size(); // Marker "omni"
@@ -1805,7 +1816,7 @@ bool mastercore::UseEncodingClassC(size_t nDataSize)
     if (!IsAllowedOutputType(TxoutType::NULL_DATA, nBlockNow)) {
         fDataEnabled = false;
     }
-    return nTotalSize <= nMaxDatacarrierBytes && fDataEnabled;
+    return nTotalSize <= GetMaxDatacarrierBytes() && fDataEnabled;
 }
 
 /**
