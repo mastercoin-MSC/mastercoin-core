@@ -12,6 +12,7 @@ All available commands can be listed with `"help"`, and information about a spec
 
 ## Table of contents
 
+- [Amount format](#amount-format)
 - [Transaction creation](#transaction-creation)
   - [omni_send](#omni_send)
   - [omni_sendall](#omni_sendall)
@@ -128,6 +129,66 @@ All available commands can be listed with `"help"`, and information about a spec
 - [Deprecated API calls](#deprecated-api-calls)
 
 ---
+
+## Amount format
+
+All token amounts returned by the data retrieval RPCs are JSON **strings**,
+never numbers, and all of them are produced by one formatter
+(`FormatMP` in `src/omnicore/omnicore.cpp`). The format depends only on
+whether the property is divisible:
+
+**Divisible properties** — amounts are stored internally as an integer
+count of base units, where `100000000` base units make one token. The
+string form is the whole-token part, a `.`, and exactly eight decimal
+digits (the base-unit remainder, zero-padded):
+
+```
+"0.00000000"    zero
+"0.00000001"    1 base unit
+"1.00000000"    100000000 base units
+"1.23456789"    123456789 base units
+```
+
+**Indivisible properties** — amounts are whole tokens, and the string form
+is the plain base-10 integer, with no decimal point and no fractional
+part:
+
+```
+"0"
+"7"
+"21000000"
+```
+
+Properties of the format, which clients may rely on:
+
+- Exactly eight decimal places for divisible properties, always — the
+  fractional part is never trimmed and never uses scientific notation.
+- The decimal separator is always `.` and there are no thousands
+  separators, regardless of the node's locale.
+- No rounding ever takes place: the string is the exact decimal rendering
+  of the stored integer amount (integer division and remainder by
+  `100000000`), so parsing the string back recovers the amount exactly.
+- Amounts in these fields are non-negative and carry no sign. (A signed
+  variant of the formatter exists for display purposes elsewhere; it is
+  not used for the fields described here.)
+
+### Balance fields
+
+The balance objects returned by `omni_getbalance`,
+`omni_getallbalancesforid`, `omni_getallbalancesforaddress` and the wallet
+balance RPCs contain three amount fields, each formatted as above
+according to the property's divisibility:
+
+| Field      | Meaning                                                                 |
+|------------|-------------------------------------------------------------------------|
+| `balance`  | the **available** balance: the confirmed balance minus amounts already spent by unconfirmed transactions. There is no separate `available` field — `balance` is the available amount. |
+| `reserved` | the amount reserved by sell offers and accepts (DEx and MetaDEx).       |
+| `frozen`   | the amount frozen by the issuer (managed properties only; `0`-valued in the applicable format otherwise). |
+
+The same format applies to the amount fields of other responses — for
+example `amount` in transaction objects, and `amountavailable` /
+`amountaccepted` in DEx accept objects — since all of them are produced
+by the same formatter.
 
 ## Transaction creation
 

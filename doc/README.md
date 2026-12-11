@@ -46,6 +46,7 @@ The following are developer notes on how to build Mastercoin Core on your native
 - [OpenBSD Build Notes](build-openbsd.md)
 - [NetBSD Build Notes](build-netbsd.md)
 - [Android Build Notes](build-android.md)
+- [Reproducible Builds](mastercoin/reproducible-build.md)
 
 Development
 ---------------------
