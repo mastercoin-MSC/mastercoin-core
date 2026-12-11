@@ -39,10 +39,11 @@ jobs:
       - name: Build Rust release binary
         run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
-      - name: Python M1-M4 test suites
+      - name: Python M1-M6 test suites
         run: python3 -m unittest discover -s contrib/mastercoin/poc -t . -p 'test_*.py' -v
 
       - name: Rust prover/verifier sanity benchmarks
         run: |
           ./contrib/mastercoin/poc-rs/target/release/mastercoin-shielded bench-v2 19
           ./contrib/mastercoin/poc-rs/target/release/mastercoin-shielded bench-triptych 6
+          ./contrib/mastercoin/poc-rs/target/release/mastercoin-shielded bench-m2 1000 16
