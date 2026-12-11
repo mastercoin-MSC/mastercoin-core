@@ -471,12 +471,16 @@ fn main() -> ExitCode {
                     asset_id: 1,
                     note_pk: secp256k1::mul_g(secp256k1::random_scalar_from_urandom()).to_bytes(),
                     envelope_bytes: vec![0u8; 96],
+                    r_a: None,
+                    r_v: None,
                 },
                 shielded_m2::BlindedOutputSpecM2 {
                     amount: 30_000_000_000_000,
                     asset_id: 1,
                     note_pk: secp256k1::mul_g(secp256k1::random_scalar_from_urandom()).to_bytes(),
                     envelope_bytes: vec![0u8; 96],
+                    r_a: None,
+                    r_v: None,
                 },
             ];
             let t0 = Instant::now();
@@ -497,6 +501,148 @@ fn main() -> ExitCode {
                 verify_ms,
                 tx.serialized_size()
             );
+            ExitCode::SUCCESS
+        }
+        "prove-m2" => {
+            use std::io::{Read, Write};
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            let req = match shielded_m2::ProveM2Request::deserialize(&buf) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"request decode: {}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            match shielded_m2::prove_transfer_m2(
+                &req.pool_notes,
+                req.pool_id,
+                &req.allowed_asset_ids,
+                &req.inputs,
+                &req.outputs,
+                &req.exits,
+            ) {
+                Ok((tx, _)) => {
+                    let bytes = tx.serialize();
+                    if let Err(e) = std::io::stdout().write_all(&bytes) {
+                        eprintln!("{{\"ok\":false,\"error\":\"stdout write error: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        "verify-m2" => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            if buf.len() < 38 {
+                eprintln!("{{\"ok\":false,\"error\":\"input too short\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut pos = 0usize;
+            let pool_id: [u8; 32] = buf[pos..pos + 32].try_into().unwrap();
+            pos += 32;
+            let allowed_cnt = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if pos + allowed_cnt * 4 + 4 > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated allowed_assets\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut allowed_assets = Vec::with_capacity(allowed_cnt);
+            for _ in 0..allowed_cnt {
+                allowed_assets.push(u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()));
+                pos += 4;
+            }
+            let notes_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + notes_len * 66 + 4 > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated pool_notes\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut pool_notes = Vec::with_capacity(notes_len);
+            for _ in 0..notes_len {
+                let c_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"note C: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                let p_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"note P: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                pool_notes.push((c_pt, p_pt));
+            }
+            let tx_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + tx_len > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated tx\"}}");
+                return ExitCode::FAILURE;
+            }
+            let tx = match shielded_m2::ShieldedTransferM2::deserialize(&buf[pos..pos + tx_len]) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"deserialize: {}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t0 = Instant::now();
+            match shielded_m2::verify_transfer_m2(&pool_notes, &pool_id, &allowed_assets, &tx) {
+                Ok(()) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    println!("{{\"ok\":true,\"verify_ms\":{:.3}}}", ms);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "merkle-root" => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            if buf.len() < 4 {
+                eprintln!("{{\"ok\":false,\"error\":\"input too short\"}}");
+                return ExitCode::FAILURE;
+            }
+            let n = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
+            if buf.len() < 4 + n * 66 {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated notes\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut tree = merkle::IncrementalMerkleTree::new();
+            let mut pos = 4usize;
+            for _ in 0..n {
+                let c: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
+                pos += 33;
+                let p: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
+                pos += 33;
+                tree.append(merkle::hash_note_leaf(&c, &p));
+            }
+            let root = tree.root();
+            println!("{{\"count\":{},\"root\":\"{}\"}}", n, to_hex(&root));
             ExitCode::SUCCESS
         }
         other => {
@@ -786,23 +932,29 @@ mod tests {
                 asset_id: 31,
                 note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
                 envelope_bytes: vec![0u8; 96],
+                r_a: None,
+                r_v: None,
             },
             BlindedOutputSpecM2 {
                 amount: maker_amt,
                 asset_id: 1,
                 note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
                 envelope_bytes: vec![0u8; 96],
+                r_a: None,
+                r_v: None,
             },
         ];
 
         let (swap_tx, _) =
             prove_transfer_m2(&pool_notes, pool_id, &assets, &witnesses, &out_specs, &[]).unwrap();
-        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &swap_tx).is_ok());
+        let swap_bytes = swap_tx.serialize();
+        let swap_tx2 = ShieldedTransferM2::deserialize(&swap_bytes).unwrap();
+        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &swap_tx2).is_ok());
 
         // Verify blinded asset tags are unlinkable to raw H_1 and H_31
         let h_omni = asset_generator(1).to_bytes();
         let h_usdt = asset_generator(31).to_bytes();
-        for out in &swap_tx.outputs {
+        for out in &swap_tx2.outputs {
             assert_ne!(out.blinded_asset_tag, h_omni);
             assert_ne!(out.blinded_asset_tag, h_usdt);
         }
@@ -813,6 +965,8 @@ mod tests {
             asset_id: 31, // attempting to turn OMNI into USDT
             note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
             envelope_bytes: vec![0u8; 96],
+            r_a: None,
+            r_v: None,
         }];
         let (forged_tx, _) =
             prove_transfer_m2(&pool_notes, pool_id, &assets, &witnesses[..1], &bad_specs, &[])
