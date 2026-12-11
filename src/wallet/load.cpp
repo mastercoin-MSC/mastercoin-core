@@ -30,7 +30,15 @@ bool VerifyWallets(interfaces::Chain& chain, const std::vector<std::string>& wal
             chain.initError(strprintf(_("Specified -walletdir \"%s\" is a relative path").translated, wallet_dir.string()));
             return false;
         }
-        gArgs.ForceSetArg("-walletdir", canonical_wallet_dir.string());
+        // Newer Boost versions may return a canonical path with a trailing
+        // separator; strip it, so the stored path is the canonical directory
+        // path itself (and compares equal to fs::canonical() of the same
+        // directory given without a trailing separator).
+        std::string canonical_dir_str = canonical_wallet_dir.string();
+        while (canonical_dir_str.size() > 1 && (canonical_dir_str.back() == '/' || canonical_dir_str.back() == '\\')) {
+            canonical_dir_str.pop_back();
+        }
+        gArgs.ForceSetArg("-walletdir", canonical_dir_str);
     }
 
     LogPrintf("Using wallet directory %s\n", GetWalletDir().string());
