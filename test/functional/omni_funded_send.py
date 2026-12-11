@@ -30,7 +30,10 @@ class OmniFundedSend(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
-        self.extra_args = [['-omniactivationallowsender=any']]
+        # A fixed, high paytxfee makes the wallet's fee rate deterministic
+        # (100 sat/vB), so the shortfall in scenario 2 does not depend on
+        # fee estimation or the fallback fee of the test environment.
+        self.extra_args = [['-omniactivationallowsender=any', '-paytxfee=0.001']]
 
     def run_test(self):
         self.log.info("test funded send coin selection and change handling")
@@ -126,7 +129,11 @@ class OmniFundedSend(BitcoinTestFramework):
         # the fee source has to top it up -- and actually pays.
         #
         self.log.info("scenario 2: fee source tops up a sender that cannot cover the costs")
-        node.sendtoaddress(sender2, 0.0001)  # an anchor input: above the economic threshold, but not enough for dust + fee
+        # An anchor input of 0.0002 BTC: at the fixed fee rate of 100 sat/vB
+        # it is above the economic threshold (~0.00006 BTC), so it is
+        # selected, but below the transaction costs (~0.00028 BTC for the
+        # reference dust and the fee), so the fee source has to top it up.
+        node.sendtoaddress(sender2, 0.0002)
         self.generatetoaddress(node, 1, coinbase_address)
         node.sendtoaddress(fee2, 0.5)
         self.generatetoaddress(node, 1, coinbase_address)
