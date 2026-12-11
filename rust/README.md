@@ -23,6 +23,13 @@ Guix reproducibility, and minimal supply-chain surface.
   - `build-send` with P2SH-P2WPKH (`3...`) inputs, `--fee-utxo` (`omni_funded_send` rule),
     enforced 3× Omni dust discipline, and offline RFC 6979 low-S ECDSA signing (BIP 143 + legacy).
   - `decode-tx`
+- **`mastercoin-proxy`** (`crates/mastercoin-proxy`): Phase 2a hardened read+broadcast
+  JSON-RPC/ZMQ proxy (`doc/mastercoin/OMNILAB-EVAL.md` §2(a)).
+  - Constant-time SHA-256 per-client API key auth (`read` vs `broadcast` classes), zero default creds.
+  - Exact-match 23-read + 2-broadcast method allowlist (no prefix rules; excludes all wallet RPCs).
+  - Per-key and per-IP token-bucket rate limits, global `max_inflight` cap, 1 MB req / 8 MB resp caps.
+  - Local `sendrawtransaction` tx decode/size validation via `mastercoin-wire`, zero broadcast retries.
+  - Read-only ZMQ `rawblock`/`rawtx` topic filter with rate cap and slow-consumer drop policy.
 
 ## Build & Test
 

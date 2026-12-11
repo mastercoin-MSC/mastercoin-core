@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mastercoin-wire",
     "crates/mastercoin-tx",
+    "crates/mastercoin-proxy",
 ]
 
 [workspace.package]
