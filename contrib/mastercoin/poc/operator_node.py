@@ -4,9 +4,13 @@ Eliminates the single-process key-custody limitation of the PR #15 prototype:
   - Each `OperatorSignerServer` runs as an isolated HTTP service holding ONLY its own
     secp256k1 attestation secret key (`attest_sk`), authenticated with a per-operator
     Bearer token.
-  - `QuorumCoordinator` requests Schnorr checkpoint attestations (`"MSC1" || epoch || state_root`)
-    from each remote operator endpoint, tolerates up to (N - M) halted operators, verifies
-    every returned signature before accepting, and fails cleanly if fewer than M respond.
+  - `QuorumCoordinator` requests Schnorr checkpoint attestations over the v2 signing
+    context `b"Mastercoin:Checkpoint:v2" || pool_id || be32(epoch) || state_root`
+    (see `PoolCheckpoint.signing_context` in poc/v2.py — the actual bytes every
+    operator signs; the "MSC1" magic belongs to the L1 OP_RETURN payload, not the
+    signature context) from each remote operator endpoint, tolerates up to
+    (N - M) halted operators, verifies every returned signature before accepting,
+    and fails cleanly if fewer than M respond.
 """
 
 from __future__ import annotations

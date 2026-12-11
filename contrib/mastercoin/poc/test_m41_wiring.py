@@ -459,5 +459,147 @@ class TestM41QtProxyRoutes(unittest.TestCase):
             proxy.stop()
 
 
+class _FakeChainRPC:
+    """Minimal OmniRPC-shaped fake serving getblockcount/getblockhash/getblock."""
+
+    def __init__(self, blocks):
+        self.blocks = blocks  # list of list of decoded txs
+
+    def call(self, method, *params):
+        if method == "getblockcount":
+            return len(self.blocks) - 1
+        if method == "getblockhash":
+            return f"hash{params[0]}"
+        if method == "getblock":
+            height = int(str(params[0]).removeprefix("hash"))
+            return {"tx": self.blocks[height]}
+        raise ValueError(f"unexpected RPC {method}")
+
+
+class TestM41L1AnchorPoolBinding(unittest.TestCase):
+    def _cp(self, pool_id: bytes, epoch: int, root: bytes):
+        from .v2 import PoolCheckpoint
+
+        return PoolCheckpoint(pool_id=pool_id, epoch=epoch, state_root=root)
+
+    def test_pool_bound_anchors_do_not_collide_across_pools(self) -> None:
+        from .l1_anchor import (
+            EquivocationError,
+            L1AnchorVerifier,
+            build_opreturn_script,
+            parse_opreturn_script,
+        )
+
+        pool_a, pool_b = b"\x71" * 32, b"\x72" * 32
+        root_a, root_b = b"\xa1" * 32, b"\xb2" * 32
+        cp_a = self._cp(pool_a, 7, root_a)
+        cp_b = self._cp(pool_b, 7, root_b)  # same epoch, different pool+root
+
+        verifier = L1AnchorVerifier()
+        for cp in (cp_a, cp_b):
+            tx = {
+                "txid": "cd" * 32,
+                "vout": [{"n": 0, "scriptPubKey": {"hex": build_opreturn_script(cp).hex()}}],
+            }
+            verifier.ingest_decoded_tx(tx, block_height=100)
+        self.assertTrue(verifier.verify_checkpoint_matches_l1(cp_a))
+        self.assertTrue(verifier.verify_checkpoint_matches_l1(cp_b))
+        # A checkpoint from pool A carrying pool B's root must not verify
+        self.assertFalse(verifier.verify_checkpoint_matches_l1(self._cp(pool_a, 7, root_b)))
+
+        # Same pool, same epoch, different root -> equivocation
+        cp_evil = self._cp(pool_a, 7, root_b)
+        tx_evil = {
+            "txid": "ef" * 32,
+            "vout": [{"n": 0, "scriptPubKey": {"hex": build_opreturn_script(cp_evil).hex()}}],
+        }
+        with self.assertRaises(EquivocationError):
+            verifier.ingest_decoded_tx(tx_evil, block_height=101)
+
+        # Legacy 40-byte scripts still parse (pool_tag None)
+        import struct as _st
+
+        from .v2 import CHECKPOINT_MAGIC
+
+        legacy_payload = CHECKPOINT_MAGIC + _st.pack(">I", 3) + root_a
+        legacy_script = bytes([0x6A, len(legacy_payload)]) + legacy_payload
+        self.assertEqual(parse_opreturn_script(legacy_script), (None, 3, root_a))
+
+    def test_rpc_block_scanning_ingestion(self) -> None:
+        from .l1_anchor import L1AnchorVerifier, build_opreturn_script
+
+        pool_id = b"\x73" * 32
+        root = b"\xc3" * 32
+        cp = self._cp(pool_id, 1, root)
+        anchor_tx = {
+            "txid": "ab" * 32,
+            "vout": [{"n": 0, "scriptPubKey": {"hex": build_opreturn_script(cp).hex()}}],
+        }
+        plain_tx = {"txid": "00" * 32, "vout": [{"n": 0, "scriptPubKey": {"hex": "0014" + "11" * 20}}]}
+        rpc = _FakeChainRPC(blocks=[[plain_tx], [], [anchor_tx]])
+        verifier = L1AnchorVerifier()
+        self.assertFalse(verifier.verify_checkpoint_matches_l1(cp))
+        found = verifier.scan_rpc(rpc)  # type: ignore[arg-type]
+        self.assertEqual(found, 1)
+        self.assertEqual(verifier.last_scanned_height, 2)
+        self.assertTrue(verifier.verify_checkpoint_matches_l1(cp))
+        # Incremental scan finds nothing new
+        self.assertEqual(verifier.scan_new_blocks(rpc), 0)  # type: ignore[arg-type]
+
+    def test_server_v2_routes(self) -> None:
+        import time as _time
+
+        from .bridge import FederationPool, NoteRecord, Operator
+        from .server import FederationHTTPServer, RemotePoolClient
+        from .v2 import MultiAssetShieldedPool
+
+        operators = []
+        for i in range(1, 4):
+            sk = crypto.random_scalar()
+            operators.append(
+                Operator(
+                    operator_id=f"op{i}",
+                    pubkey_hex="02" + "00" * 32,
+                    privkey_wif="",
+                    attest_sk=sk,
+                    attest_pk=crypto.point_to_bytes(crypto.mul_G(sk)),
+                    online=True,
+                )
+            )
+        pool_v1 = FederationPool(
+            rpc=None,  # type: ignore[arg-type]
+            property_id=3,
+            divisible=True,
+            bridge_address="2NTestBridge",
+            redeem_script="",
+            script_pubkey="",
+            operators=operators,
+            quorum=2,
+        )
+        pool_v2 = MultiAssetShieldedPool(
+            pool_id=b"\x74" * 32, allowed_assets=[1], operators=operators, quorum=2
+        )
+        alice, _sk, _addr = _make_pq_wallet("V2Srv", b"m41-server-v2")
+        pool_v2.mint_pegin(1, alice.address, 12_345, source="srv:test")
+
+        srv = FederationHTTPServer(pool_v1, auth_token="<redacted>", pool_v2=pool_v2)
+        srv.start()
+        try:
+            client = RemotePoolClient(srv.base_url, auth_token="<redacted>")
+            status = client._request("GET", "/v2/status")
+            self.assertEqual(status["pool_id"], pool_v2.pool_id.hex())
+            self.assertEqual(status["notes"], 1)
+            self.assertEqual(status["state_root"], pool_v2.compute_state_root().hex())
+            cp_json = client._request("GET", "/v2/checkpoint")
+            self.assertEqual(cp_json["pool_id"], pool_v2.pool_id.hex())
+            self.assertEqual(cp_json["opreturn_bytes"], 48)
+            self.assertEqual(len(cp_json["attestations"]), 3)
+            # v1 routes still serve the v1 pool
+            v1_status = client._request("GET", "/status")
+            self.assertEqual(v1_status["property_id"], 3)
+        finally:
+            srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

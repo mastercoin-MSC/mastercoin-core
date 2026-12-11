@@ -4,8 +4,9 @@ Exposes a hardened, localhost-only (`127.0.0.1`), Bearer-authenticated JSON API
 that Mastercoin-Qt (or CLI clients) can call to manage:
   - Hybrid PQ (ML-KEM-768 + X25519) receiving addresses & read-only auditor view keys
   - Savings / Rate-Limited Guardian Vaults (create, withdraw, finalize, guardian clawback)
-  - Oracle-Attested CFDs (open, settle with oracle attestation)
-  - L1 40-byte OP_RETURN checkpoint quorum & anti-equivocation verification
+  - Oracle-Attested CFDs (open, settle with oracle attestation, cooperative close)
+  - L1 48-byte pool-bound OP_RETURN checkpoint quorum & anti-equivocation
+    verification (optionally refreshed by scanning a node's JSON-RPC)
 
 Zero changes to `src/qt/` or Omni Core consensus; secret spend keys never leave the proxy.
 """
@@ -53,6 +54,7 @@ class MastercoinQtProxy:
         port: int = 0,
         initial_epoch: int = 1,
         pool: Optional[object] = None,
+        l1_rpc: Optional[object] = None,
     ) -> None:
         if not auth_token:
             raise ValueError("MastercoinQtProxy requires a non-empty auth_token")
@@ -72,6 +74,10 @@ class MastercoinQtProxy:
             self.vault_engine.attach_pool(pool)
         self.cfd_engine = ShieldedCFDEngine(initial_epoch=initial_epoch)
         self.l1_verifier = L1AnchorVerifier()
+        # M4.1: optional OmniRPC handle; when present, checkpoint
+        # verification first refreshes the anchor set by scanning the
+        # node's blocks (L1AnchorVerifier.scan_new_blocks).
+        self.l1_rpc = l1_rpc
         self._auth_token = auth_token
         self._lock = threading.Lock()
 
@@ -416,9 +422,36 @@ class MastercoinQtProxy:
                         self._send_json(400, {"ok": False, "error": str(exc)})
                     return
 
+                if self.path == "/wallet/checkpoint/scan":
+                    try:
+                        with parent._lock:
+                            if parent.l1_rpc is None:
+                                self._send_json(
+                                    400,
+                                    {"ok": False, "error": "no L1 RPC configured on this proxy"},
+                                )
+                                return
+                            found = parent.l1_verifier.scan_new_blocks(parent.l1_rpc)  # type: ignore[arg-type]
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "anchors_found": found,
+                                    "last_scanned_height": parent.l1_verifier.last_scanned_height,
+                                    "anchors_tracked": len(parent.l1_verifier.anchored),
+                                },
+                            )
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
                 if self.path == "/wallet/checkpoint/verify":
                     try:
                         with parent._lock:
+                            if parent.l1_rpc is not None:
+                                # Refresh anchors from the chain before
+                                # verifying (M4.1 RPC block scanning).
+                                parent.l1_verifier.scan_new_blocks(parent.l1_rpc)  # type: ignore[arg-type]
                             cp = PoolCheckpoint(
                                 pool_id=bytes.fromhex(req["pool_id"]),
                                 epoch=int(req["epoch"]),

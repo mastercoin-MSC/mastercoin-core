@@ -23,7 +23,19 @@ from .bridge import NoteRecord, Operator
 from .m2 import IncrementalMerkleTree, MerkleProof, hash_note_leaf
 
 CHECKPOINT_MAGIC = b"MSC1"
-CHECKPOINT_PAYLOAD_LEN = 40  # 4B magic + 4B epoch + 32B state_root (<= 83B MAX_OP_RETURN_RELAY)
+# M4.1: the payload now binds the pool via an 8-byte truncated pool tag —
+# 4B magic + 8B pool_tag + 4B epoch + 32B state_root = 48 B (50 B script,
+# still <= 83B MAX_OP_RETURN_RELAY). The legacy 40-byte form (no pool_tag)
+# remains decodable for pre-M4.1 anchors; see LEGACY_CHECKPOINT_PAYLOAD_LEN.
+CHECKPOINT_PAYLOAD_LEN = 48  # 4B magic + 8B pool_tag + 4B epoch + 32B state_root
+LEGACY_CHECKPOINT_PAYLOAD_LEN = 40  # 4B magic + 4B epoch + 32B state_root
+
+
+def compute_pool_tag(pool_id: bytes) -> bytes:
+    """Truncated pool binding for L1 payloads: SHA256(tag-domain || pool_id)[:8]."""
+    if len(pool_id) != 32:
+        raise ValueError("pool_id must be 32 bytes")
+    return hashlib.sha256(b"Mastercoin:CheckpointPoolTag:v1" + pool_id).digest()[:8]
 BULLETPROOF_BYTE_LEN = 688
 PQ_ENVELOPE_PLAINTEXT_LEN = 80   # Padding block: plaintext is zero-padded to a multiple of 80 B
 PQ_ENVELOPE_CIPHERTEXT_LEN = 96  # One block: 80 B plaintext + 16 B Poly1305 tag
@@ -285,7 +297,7 @@ def try_decrypt_envelope_pq(
 
 
 # ---------------------------------------------------------------------------
-# 40-Byte L1 OP_RETURN State-Root Checkpoint Codec
+# 48-Byte L1 OP_RETURN State-Root Checkpoint Codec (pool-bound, M4.1)
 # ---------------------------------------------------------------------------
 @dataclass
 class PoolCheckpoint:
@@ -294,22 +306,43 @@ class PoolCheckpoint:
     state_root: bytes           # 32 bytes
     attestations: Dict[str, str] = field(default_factory=dict)  # operator_id -> Schnorr sig hex
 
+    def pool_tag(self) -> bytes:
+        return compute_pool_tag(self.pool_id)
+
     def encode_opreturn_payload(self) -> bytes:
-        """Encode 40-byte L1 OP_RETURN payload: 'MSC1' || epoch(u32 BE) || state_root(32B)."""
+        """Encode 48-byte L1 OP_RETURN payload:
+        'MSC1' || pool_tag(8B) || epoch(u32 BE) || state_root(32B).
+
+        M4.1: the legacy 40-byte payload did not bind the pool at all, so an
+        anchor for one pool was indistinguishable from another pool's anchor
+        at the same epoch; the 8-byte pool tag fixes that within the
+        83-byte OP_RETURN relay budget."""
         if len(self.state_root) != 32:
             raise ValueError("state_root must be 32 bytes")
         if not (0 <= self.epoch <= 0xFFFFFFFF):
             raise ValueError("epoch out of u32 range")
-        return CHECKPOINT_MAGIC + struct.pack(">I", self.epoch) + self.state_root
+        return (
+            CHECKPOINT_MAGIC
+            + self.pool_tag()
+            + struct.pack(">I", self.epoch)
+            + self.state_root
+        )
 
     @staticmethod
-    def decode_opreturn_payload(data: bytes) -> Tuple[int, bytes]:
-        if len(data) != CHECKPOINT_PAYLOAD_LEN:
-            raise ValueError(f"invalid checkpoint payload length: {len(data)}")
+    def decode_opreturn_payload(data: bytes) -> Tuple[Optional[bytes], int, bytes]:
+        """Decode a checkpoint payload -> (pool_tag | None, epoch, state_root).
+
+        Accepts the current 48-byte pool-bound form (pool_tag is 8 bytes)
+        and the legacy 40-byte form (pool_tag is None)."""
         if data[:4] != CHECKPOINT_MAGIC:
             raise ValueError(f"invalid checkpoint magic: {data[:4]!r}")
-        (epoch,) = struct.unpack(">I", data[4:8])
-        return epoch, data[8:40]
+        if len(data) == CHECKPOINT_PAYLOAD_LEN:
+            (epoch,) = struct.unpack(">I", data[12:16])
+            return data[4:12], epoch, data[16:48]
+        if len(data) == LEGACY_CHECKPOINT_PAYLOAD_LEN:
+            (epoch,) = struct.unpack(">I", data[4:8])
+            return None, epoch, data[8:40]
+        raise ValueError(f"invalid checkpoint payload length: {len(data)}")
 
     def signing_context(self) -> bytes:
         return b"Mastercoin:Checkpoint:v2" + self.pool_id + struct.pack(">I", self.epoch) + self.state_root

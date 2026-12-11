@@ -235,12 +235,13 @@ class TestPrivacyFoundationV2(unittest.TestCase):
             )
             self.assertFalse(ok_wrong_pool)
 
-            # 6. Emit 40-byte L1 OP_RETURN checkpoint and verify quorum attestations
+            # 6. Emit 48-byte pool-bound L1 OP_RETURN checkpoint and verify quorum attestations
             cp = pool.create_checkpoint()
             payload = cp.encode_opreturn_payload()
             self.assertEqual(len(payload), CHECKPOINT_PAYLOAD_LEN)
             self.assertLessEqual(len(payload), 83)  # Omni Core MAX_OP_RETURN_RELAY
-            ep_dec, root_dec = PoolCheckpoint.decode_opreturn_payload(payload)
+            tag_dec, ep_dec, root_dec = PoolCheckpoint.decode_opreturn_payload(payload)
+            self.assertEqual(tag_dec, cp.pool_tag())
             self.assertEqual(ep_dec, 1)
             self.assertEqual(root_dec, pool.compute_state_root())
             op_pks = {op.operator_id: op.attest_pk for op in ops}
@@ -290,8 +291,8 @@ class TestPrivacyFoundationV2(unittest.TestCase):
         try:
             client = RemotePoolClient(srv.base_url, auth_token=token)
             cp_json = client._request("GET", "/checkpoint")
-            self.assertEqual(cp_json["opreturn_bytes"], 40)
-            self.assertEqual(len(bytes.fromhex(cp_json["opreturn_hex"])), 40)
+            self.assertEqual(cp_json["opreturn_bytes"], 48)
+            self.assertEqual(len(bytes.fromhex(cp_json["opreturn_hex"])), 48)
             cp = PoolCheckpoint(
                 pool_id=bytes.fromhex(cp_json["pool_id"]),
                 epoch=cp_json["epoch"],
