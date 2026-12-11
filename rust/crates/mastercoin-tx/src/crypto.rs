@@ -1,0 +1,585 @@
+//! Pure-Rust secp256k1 ECDSA (RFC 6979 deterministic k, BIP 62 low-S DER, WIF decoding,
+//! and signature verification). Zero external dependencies.
+
+use mastercoin_wire::base58;
+use mastercoin_wire::hash::hmac_sha256;
+use mastercoin_wire::Network;
+
+/// 256-bit unsigned integer stored as 4 little-endian u64 limbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct U256([u64; 4]);
+
+// secp256k1 field prime p = 2^256 - 2^32 - 977
+const P: U256 = U256([
+    0xFFFF_FFFE_FFFF_FC2F,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+]);
+
+// secp256k1 group order n
+const N: U256 = U256([
+    0xBFD2_5E8C_D036_4141,
+    0xBAAE_DCE6_AF48_A03B,
+    0xFFFF_FFFF_FFFF_FFFE,
+    0xFFFF_FFFF_FFFF_FFFF,
+]);
+
+// n / 2 (for BIP 62 low-S normalization)
+const HALF_N: U256 = U256([
+    0xDFE9_2F46_681B_20A0,
+    0x5D57_6E73_57A4_501D,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x7FFF_FFFF_FFFF_FFFF,
+]);
+
+const GX: U256 = U256([
+    0x59F2_815B_16F8_1798,
+    0x029B_FCDB_2DCE_28D9,
+    0x55A0_6295_CE87_0B07,
+    0x79BE_667E_F9DC_BBAC,
+]);
+
+const GY: U256 = U256([
+    0x9C47_D08F_FB10_D4B8,
+    0xFD17_B448_A685_5419,
+    0x5DA4_FBFC_0E11_08A8,
+    0x483A_DA77_26A3_C465,
+]);
+
+impl U256 {
+    const ZERO: U256 = U256([0, 0, 0, 0]);
+    const ONE: U256 = U256([1, 0, 0, 0]);
+
+    fn from_be_bytes(b: &[u8; 32]) -> Self {
+        U256([
+            u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+            u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        ])
+    }
+
+    fn to_be_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&self.0[3].to_be_bytes());
+        out[8..16].copy_from_slice(&self.0[2].to_be_bytes());
+        out[16..24].copy_from_slice(&self.0[1].to_be_bytes());
+        out[24..32].copy_from_slice(&self.0[0].to_be_bytes());
+        out
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0 == [0, 0, 0, 0]
+    }
+
+    fn is_odd(&self) -> bool {
+        (self.0[0] & 1) == 1
+    }
+
+    fn bit(&self, i: usize) -> bool {
+        ((self.0[i / 64] >> (i % 64)) & 1) == 1
+    }
+
+    fn cmp_u256(&self, other: &Self) -> std::cmp::Ordering {
+        for i in (0..4).rev() {
+            if self.0[i] != other.0[i] {
+                return self.0[i].cmp(&other.0[i]);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn add_raw(a: U256, b: U256) -> (U256, bool) {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let sum = (a.0[i] as u128) + (b.0[i] as u128) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        (U256(out), carry != 0)
+    }
+
+    fn sub_raw(a: U256, b: U256) -> (U256, bool) {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u128;
+        for i in 0..4 {
+            let ai = a.0[i] as u128;
+            let bi = (b.0[i] as u128) + borrow;
+            if ai >= bi {
+                out[i] = (ai - bi) as u64;
+                borrow = 0;
+            } else {
+                out[i] = ((1u128 << 64) + ai - bi) as u64;
+                borrow = 1;
+            }
+        }
+        (U256(out), borrow != 0)
+    }
+
+    fn add_mod(a: U256, b: U256, m: U256) -> U256 {
+        let (sum, carry) = Self::add_raw(a, b);
+        if carry || sum.cmp_u256(&m) != std::cmp::Ordering::Less {
+            Self::sub_raw(sum, m).0
+        } else {
+            sum
+        }
+    }
+
+    fn sub_mod(a: U256, b: U256, m: U256) -> U256 {
+        let (diff, borrow) = Self::sub_raw(a, b);
+        if borrow {
+            Self::add_raw(diff, m).0
+        } else {
+            diff
+        }
+    }
+
+    fn mul_mod(a: U256, b: U256, m: U256) -> U256 {
+        // Double-and-add modulo m: simple, exact, and plenty fast for signing/verification.
+        let mut res = U256::ZERO;
+        let mut base = if a.cmp_u256(&m) != std::cmp::Ordering::Less {
+            Self::sub_raw(a, m).0
+        } else {
+            a
+        };
+        for i in 0..256 {
+            if b.bit(i) {
+                res = Self::add_mod(res, base, m);
+            }
+            base = Self::add_mod(base, base, m);
+        }
+        res
+    }
+
+    fn pow_mod(mut base: U256, exp: U256, m: U256) -> U256 {
+        let mut res = U256::ONE;
+        for i in 0..256 {
+            if exp.bit(i) {
+                res = Self::mul_mod(res, base, m);
+            }
+            base = Self::mul_mod(base, base, m);
+        }
+        res
+    }
+
+    fn inv_mod(a: U256, m: U256) -> U256 {
+        // Fermat's little theorem: a^(m-2) mod m (valid for prime P and prime N).
+        let (exp, _) = Self::sub_raw(m, U256([2, 0, 0, 0]));
+        Self::pow_mod(a, exp, m)
+    }
+
+    fn reduce_mod(mut a: U256, m: U256) -> U256 {
+        while a.cmp_u256(&m) != std::cmp::Ordering::Less {
+            a = Self::sub_raw(a, m).0;
+        }
+        a
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Point {
+    x: U256,
+    y: U256,
+    z: U256,
+    infinity: bool,
+}
+
+impl Point {
+    const INFINITY: Point = Point {
+        x: U256::ZERO,
+        y: U256::ONE,
+        z: U256::ZERO,
+        infinity: true,
+    };
+
+    fn generator() -> Self {
+        Point {
+            x: GX,
+            y: GY,
+            z: U256::ONE,
+            infinity: false,
+        }
+    }
+
+    fn from_compressed(bytes: &[u8; 33]) -> Result<Self, String> {
+        let prefix = bytes[0];
+        if prefix != 0x02 && prefix != 0x03 {
+            return Err("invalid compressed pubkey prefix".to_string());
+        }
+        let mut x_bytes = [0u8; 32];
+        x_bytes.copy_from_slice(&bytes[1..33]);
+        let x = U256::from_be_bytes(&x_bytes);
+        if x.cmp_u256(&P) != std::cmp::Ordering::Less {
+            return Err("pubkey x >= p".to_string());
+        }
+        // y^2 = x^3 + 7 mod p
+        let x2 = U256::mul_mod(x, x, P);
+        let x3 = U256::mul_mod(x2, x, P);
+        let rhs = U256::add_mod(x3, U256([7, 0, 0, 0]), P);
+        // p ≡ 3 (mod 4), so sqrt(rhs) = rhs^((p+1)/4) mod p
+        let exp = U256([
+            0xFFFF_FFFF_BFFF_FF0C,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x3FFF_FFFF_FFFF_FFFF,
+        ]);
+        let mut y = U256::pow_mod(rhs, exp, P);
+        if U256::mul_mod(y, y, P) != rhs {
+            return Err("point not on secp256k1 curve".to_string());
+        }
+        let want_odd = prefix == 0x03;
+        if y.is_odd() != want_odd {
+            y = U256::sub_mod(U256::ZERO, y, P);
+        }
+        Ok(Point {
+            x,
+            y,
+            z: U256::ONE,
+            infinity: false,
+        })
+    }
+
+    fn double(&self) -> Self {
+        if self.infinity || self.y.is_zero() {
+            return Point::INFINITY;
+        }
+        let y2 = U256::mul_mod(self.y, self.y, P);
+        let s = U256::mul_mod(U256([4, 0, 0, 0]), U256::mul_mod(self.x, y2, P), P);
+        let x2 = U256::mul_mod(self.x, self.x, P);
+        let m = U256::mul_mod(U256([3, 0, 0, 0]), x2, P);
+        let m2 = U256::mul_mod(m, m, P);
+        let two_s = U256::add_mod(s, s, P);
+        let x3 = U256::sub_mod(m2, two_s, P);
+        let y4 = U256::mul_mod(y2, y2, P);
+        let eight_y4 = U256::mul_mod(U256([8, 0, 0, 0]), y4, P);
+        let y3 = U256::sub_mod(U256::mul_mod(m, U256::sub_mod(s, x3, P), P), eight_y4, P);
+        let z3 = U256::mul_mod(U256([2, 0, 0, 0]), U256::mul_mod(self.y, self.z, P), P);
+        Point {
+            x: x3,
+            y: y3,
+            z: z3,
+            infinity: false,
+        }
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        if self.infinity {
+            return *other;
+        }
+        if other.infinity {
+            return *self;
+        }
+        let z1z1 = U256::mul_mod(self.z, self.z, P);
+        let z2z2 = U256::mul_mod(other.z, other.z, P);
+        let u1 = U256::mul_mod(self.x, z2z2, P);
+        let u2 = U256::mul_mod(other.x, z1z1, P);
+        let s1 = U256::mul_mod(self.y, U256::mul_mod(other.z, z2z2, P), P);
+        let s2 = U256::mul_mod(other.y, U256::mul_mod(self.z, z1z1, P), P);
+        if u1 == u2 {
+            if s1 == s2 {
+                return self.double();
+            } else {
+                return Point::INFINITY;
+            }
+        }
+        let h = U256::sub_mod(u2, u1, P);
+        let r = U256::sub_mod(s2, s1, P);
+        let h2 = U256::mul_mod(h, h, P);
+        let h3 = U256::mul_mod(h2, h, P);
+        let u1h2 = U256::mul_mod(u1, h2, P);
+        let x3 = U256::sub_mod(
+            U256::sub_mod(U256::mul_mod(r, r, P), h3, P),
+            U256::add_mod(u1h2, u1h2, P),
+            P,
+        );
+        let y3 = U256::sub_mod(
+            U256::mul_mod(r, U256::sub_mod(u1h2, x3, P), P),
+            U256::mul_mod(s1, h3, P),
+            P,
+        );
+        let z3 = U256::mul_mod(U256::mul_mod(self.z, other.z, P), h, P);
+        Point {
+            x: x3,
+            y: y3,
+            z: z3,
+            infinity: false,
+        }
+    }
+
+    fn mul_scalar(&self, k: U256) -> Self {
+        let mut res = Point::INFINITY;
+        let mut acc = *self;
+        for i in 0..256 {
+            if k.bit(i) {
+                res = res.add(&acc);
+            }
+            acc = acc.double();
+        }
+        res
+    }
+
+    fn to_affine(&self) -> Option<(U256, U256)> {
+        if self.infinity || self.z.is_zero() {
+            return None;
+        }
+        let z_inv = U256::inv_mod(self.z, P);
+        let z_inv2 = U256::mul_mod(z_inv, z_inv, P);
+        let z_inv3 = U256::mul_mod(z_inv2, z_inv, P);
+        let x = U256::mul_mod(self.x, z_inv2, P);
+        let y = U256::mul_mod(self.y, z_inv3, P);
+        Some((x, y))
+    }
+
+    fn to_compressed(&self) -> Option<[u8; 33]> {
+        let (x, y) = self.to_affine()?;
+        let mut out = [0u8; 33];
+        out[0] = if y.is_odd() { 0x03 } else { 0x02 };
+        out[1..33].copy_from_slice(&x.to_be_bytes());
+        Some(out)
+    }
+}
+
+/// Decoded Bitcoin private key.
+#[derive(Clone, Debug)]
+pub struct SecretKey {
+    bytes: [u8; 32],
+    pub compressed: bool,
+    pub network: Network,
+}
+
+impl SecretKey {
+    pub fn from_bytes(bytes: [u8; 32], network: Network) -> Result<Self, String> {
+        let s = U256::from_be_bytes(&bytes);
+        if s.is_zero() || s.cmp_u256(&N) != std::cmp::Ordering::Less {
+            return Err("secret key out of range [1, n-1]".to_string());
+        }
+        Ok(Self {
+            bytes,
+            compressed: true,
+            network,
+        })
+    }
+
+    /// Decode a Bitcoin WIF private key (compressed or uncompressed, mainnet or testnet/regtest).
+    pub fn from_wif(wif: &str) -> Result<Self, String> {
+        let raw = base58::decode_check(wif).map_err(|e| format!("invalid WIF: {}", e))?;
+        let (network, compressed) = match (raw.first().copied(), raw.len()) {
+            (Some(0x80), 34) if raw[33] == 0x01 => (Network::Mainnet, true),
+            (Some(0x80), 33) => (Network::Mainnet, false),
+            (Some(0xef), 34) if raw[33] == 0x01 => (Network::Testnet, true),
+            (Some(0xef), 33) => (Network::Testnet, false),
+            _ => return Err("unsupported WIF version or length".to_string()),
+        };
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&raw[1..33]);
+        let s = U256::from_be_bytes(&bytes);
+        if s.is_zero() || s.cmp_u256(&N) != std::cmp::Ordering::Less {
+            return Err("WIF key scalar out of range".to_string());
+        }
+        Ok(Self {
+            bytes,
+            compressed,
+            network,
+        })
+    }
+
+    pub fn to_wif(&self) -> String {
+        let mut buf = Vec::with_capacity(34);
+        buf.push(self.network.wif_version());
+        buf.extend_from_slice(&self.bytes);
+        if self.compressed {
+            buf.push(0x01);
+        }
+        base58::encode_check(&buf)
+    }
+
+    pub fn compressed_pubkey(&self) -> [u8; 33] {
+        let sk = U256::from_be_bytes(&self.bytes);
+        Point::generator()
+            .mul_scalar(sk)
+            .to_compressed()
+            .expect("valid secret key produces valid pubkey")
+    }
+
+    /// Deterministic RFC 6979 ECDSA signing with BIP 62 low-S normalization, returning DER bytes.
+    pub fn sign_ecdsa_der(&self, msg_hash: &[u8; 32]) -> Vec<u8> {
+        let d = U256::from_be_bytes(&self.bytes);
+        let z = U256::reduce_mod(U256::from_be_bytes(msg_hash), N);
+        let k = rfc6979_k(&self.bytes, &z.to_be_bytes());
+
+        let (rx, _) = Point::generator()
+            .mul_scalar(k)
+            .to_affine()
+            .expect("valid nonce");
+        let r = U256::reduce_mod(rx, N);
+        assert!(!r.is_zero(), "degenerate r");
+
+        let k_inv = U256::inv_mod(k, N);
+        let rd = U256::mul_mod(r, d, N);
+        let z_plus_rd = U256::add_mod(z, rd, N);
+        let mut s = U256::mul_mod(k_inv, z_plus_rd, N);
+        assert!(!s.is_zero(), "degenerate s");
+
+        // BIP 62 low-S canonicalization
+        if s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater {
+            s = U256::sub_raw(N, s).0;
+        }
+
+        encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes())
+    }
+}
+
+/// RFC 6979 deterministic nonce generation using HMAC-SHA256.
+fn rfc6979_k(privkey: &[u8; 32], h1: &[u8; 32]) -> U256 {
+    let mut v = [0x01u8; 32];
+    let mut k = [0x00u8; 32];
+
+    let mut msg = Vec::with_capacity(32 + 1 + 32 + 32);
+    msg.extend_from_slice(&v);
+    msg.push(0x00);
+    msg.extend_from_slice(privkey);
+    msg.extend_from_slice(h1);
+    k = hmac_sha256(&k, &msg);
+    v = hmac_sha256(&k, &v);
+
+    msg.clear();
+    msg.extend_from_slice(&v);
+    msg.push(0x01);
+    msg.extend_from_slice(privkey);
+    msg.extend_from_slice(h1);
+    k = hmac_sha256(&k, &msg);
+    v = hmac_sha256(&k, &v);
+
+    loop {
+        v = hmac_sha256(&k, &v);
+        let cand = U256::from_be_bytes(&v);
+        if !cand.is_zero() && cand.cmp_u256(&N) == std::cmp::Ordering::Less {
+            return cand;
+        }
+        let mut retry = [0u8; 33];
+        retry[..32].copy_from_slice(&v);
+        retry[32] = 0x00;
+        k = hmac_sha256(&k, &retry);
+        v = hmac_sha256(&k, &v);
+    }
+}
+
+fn encode_der_int(be: &[u8; 32]) -> Vec<u8> {
+    let mut start = 0;
+    while start < 31 && be[start] == 0 {
+        start += 1;
+    }
+    let slice = &be[start..];
+    let need_pad = (slice[0] & 0x80) != 0;
+    let mut out = Vec::with_capacity(2 + slice.len() + usize::from(need_pad));
+    out.push(0x02);
+    out.push((slice.len() + usize::from(need_pad)) as u8);
+    if need_pad {
+        out.push(0x00);
+    }
+    out.extend_from_slice(slice);
+    out
+}
+
+pub fn encode_der_sig(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
+    let dr = encode_der_int(r);
+    let ds = encode_der_int(s);
+    let mut out = Vec::with_capacity(2 + dr.len() + ds.len());
+    out.push(0x30);
+    out.push((dr.len() + ds.len()) as u8);
+    out.extend_from_slice(&dr);
+    out.extend_from_slice(&ds);
+    out
+}
+
+fn decode_der_sig(der: &[u8]) -> Result<(U256, U256), String> {
+    if der.len() < 8 || der[0] != 0x30 || (der[1] as usize) + 2 != der.len() {
+        return Err("malformed DER sequence".to_string());
+    }
+    let mut pos = 2;
+    let read_int = |pos: &mut usize| -> Result<U256, String> {
+        if *pos + 2 > der.len() || der[*pos] != 0x02 {
+            return Err("expected DER integer".to_string());
+        }
+        let len = der[*pos + 1] as usize;
+        *pos += 2;
+        if len == 0 || *pos + len > der.len() {
+            return Err("invalid DER integer length".to_string());
+        }
+        let slice = &der[*pos..*pos + len];
+        *pos += len;
+        let trimmed = if slice.len() > 1 && slice[0] == 0x00 {
+            &slice[1..]
+        } else {
+            slice
+        };
+        if trimmed.len() > 32 {
+            return Err("DER integer > 32 bytes".to_string());
+        }
+        let mut buf = [0u8; 32];
+        buf[32 - trimmed.len()..].copy_from_slice(trimmed);
+        Ok(U256::from_be_bytes(&buf))
+    };
+    let r = read_int(&mut pos)?;
+    let s = read_int(&mut pos)?;
+    if pos != der.len() {
+        return Err("trailing bytes in DER signature".to_string());
+    }
+    Ok((r, s))
+}
+
+/// Verify a DER-encoded secp256k1 ECDSA signature against a compressed pubkey and 32-byte digest.
+pub fn verify_ecdsa_der(pubkey: &[u8; 33], msg_hash: &[u8; 32], der: &[u8]) -> Result<bool, String> {
+    let (r, s) = decode_der_sig(der)?;
+    if r.is_zero()
+        || s.is_zero()
+        || r.cmp_u256(&N) != std::cmp::Ordering::Less
+        || s.cmp_u256(&N) != std::cmp::Ordering::Less
+    {
+        return Ok(false);
+    }
+    let q = Point::from_compressed(pubkey)?;
+    let z = U256::reduce_mod(U256::from_be_bytes(msg_hash), N);
+    let w = U256::inv_mod(s, N);
+    let u1 = U256::mul_mod(z, w, N);
+    let u2 = U256::mul_mod(r, w, N);
+    let p = Point::generator().mul_scalar(u1).add(&q.mul_scalar(u2));
+    match p.to_affine() {
+        Some((x, _)) => Ok(U256::reduce_mod(x, N) == r),
+        None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_wire::{hash::sha256, hex};
+
+    #[test]
+    fn test_generator_pubkey_and_ecdsa_sign_verify() {
+        // Private key = 1 -> pubkey = G (0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        let sk = SecretKey::from_bytes(one, Network::Mainnet).unwrap();
+        let pk = sk.compressed_pubkey();
+        assert_eq!(
+            hex::encode(&pk),
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        );
+
+        let wif = sk.to_wif();
+        let parsed = SecretKey::from_wif(&wif).unwrap();
+        assert_eq!(parsed.compressed_pubkey(), pk);
+
+        let digest = sha256(b"mastercoin offline tx test");
+        let sig = sk.sign_ecdsa_der(&digest);
+        assert!(sig.len() <= 72);
+        assert!(verify_ecdsa_der(&pk, &digest, &sig).unwrap());
+
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 0x01;
+        assert!(!verify_ecdsa_der(&pk, &bad_digest, &sig).unwrap());
+    }
+}
