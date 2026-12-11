@@ -146,7 +146,7 @@ class OmniFundedSend(BitcoinTestFramework):
         assert_equal(result['valid'], True)
         assert_equal(node.omni_getbalance(receiver, property_id)['balance'], "25")
 
-        raw_tx = node.decoderawtransaction(node.getrawtransaction(txid))
+        raw_tx = node.decoderawtransaction(node.gettransaction(txid)['hex'])
         spent = {(vin['txid'], vin['vout']) for vin in raw_tx['vin']}
         sender1_spent = [out for out in sender1_before if out in spent]
         assert_equal(len(sender1_spent), 1)
@@ -198,7 +198,7 @@ class OmniFundedSend(BitcoinTestFramework):
         assert_equal(result['valid'], True)
         assert_equal(node.omni_getbalance(receiver, property_id)['balance'], "50")
 
-        raw_tx = node.decoderawtransaction(node.getrawtransaction(txid))
+        raw_tx = node.decoderawtransaction(node.gettransaction(txid)['hex'])
         spent = {(vin['txid'], vin['vout']) for vin in raw_tx['vin']}
 
         # The fee source actually paid: one of its coins was consumed, and
@@ -227,7 +227,7 @@ class OmniFundedSend(BitcoinTestFramework):
         assert_equal(result['valid'], True)
         assert_equal(node.omni_getbalance(fee3, property_id)['balance'], "10")
 
-        raw_tx = node.decoderawtransaction(node.getrawtransaction(txid))
+        raw_tx = node.decoderawtransaction(node.gettransaction(txid)['hex'])
         assert len(outputs_to(raw_tx, fee3)) >= 1
 
 
