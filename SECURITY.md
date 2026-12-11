@@ -9,7 +9,7 @@ https://github.com/voantony/mastercoin-core/releases
 
 ## Reporting a Vulnerability
 
-To report security issues please send an email to security-reports [at] omni.foundation.
+To report security issues please send an email to security [at] antonyvo.com.
 
 The following GPG key may be used to communicate sensitive information to developers:
 
