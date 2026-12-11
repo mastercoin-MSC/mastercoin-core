@@ -1,0 +1,495 @@
+"""Trustless Cross-Curve XMR <-> Mastercoin L2 Atomic Swaps (Milestone 8).
+
+Implements Phase A of cross-chain Monero (XMR) <-> Bitcoin/Omni/USDT/Smart Property swaps
+with ZERO Monero multisig custody and ZERO L1 consensus changes on Bitcoin or Monero:
+
+  1. Pure-Python Ed25519 twisted Edwards curve arithmetic (RFC 8032 basepoint B, prime
+     order l = 2^252 + 27742317777372353535851937790883648493, 32-byte compressed encoding).
+  2. Cross-Curve DLEQ Proof (secp256k1 <-> Ed25519, Gugger/COMIT 1-bit challenge protocol
+     with zero modular-wrap across mismatched group orders, 64-round default / configurable):
+     proves T_secp = t * G_secp and T_ed = t * G_ed share the exact same secret scalar t.
+  3. secp256k1 Schnorr Adaptor Signatures (`adaptor_pre_sign`, `adaptor_pre_verify`,
+     `adaptor_complete`, `adaptor_extract`).
+  4. `XMRMastercoinSwapEngine`:
+     - Maker locks a shielded Confidential Asset note (BTC/OMNI/USDT/Smart Property) on
+       Mastercoin L2 behind an Adaptor Escrow bound to T_secp + refund timelock.
+     - Taker verifies the Cross-Curve DLEQ proof and locks XMR on Monero L1 to T_ed.
+     - When Maker claims XMR on Monero L1, revealing t allows Taker to complete the
+       adaptor signature and claim a fresh Blinded Confidential Asset + 1,229-byte
+       FIPS 203 ML-KEM-768/X25519 Hybrid PQ stealth note on Mastercoin L2.
+     - If Taker never funds XMR before `refund_epoch`, Maker reclaims cleanly to a fresh
+       Hybrid PQ stealth note.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import struct
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+from . import crypto
+from .dex_relay import BlindedOutputSpecM2, derive_blinded_pq_output
+from .v2 import (
+    HybridPQEnvelope,
+    HybridShieldedAddress,
+    pedersen_commit_asset,
+)
+
+# ---------------------------------------------------------------------------
+# RFC 8032 Ed25519 Curve Arithmetic (Extended Projective Coordinates X,Y,Z,T)
+# ---------------------------------------------------------------------------
+ED_P = (1 << 255) - 19
+ED_L = (1 << 252) + 27742317777372353535851937790883648493
+ED_D = (-121665 * pow(121666, ED_P - 2, ED_P)) % ED_P
+ED_I = pow(2, (ED_P - 1) // 4, ED_P)
+
+EdPoint = Tuple[int, int, int, int]  # (X, Y, Z, T) where x=X/Z, y=Y/Z, x*y=T/Z
+ED_IDENTITY: EdPoint = (0, 1, 1, 0)
+
+
+def _ed_recover_x(y: int, sign: int) -> Optional[int]:
+    if y >= ED_P:
+        return None
+    y2 = (y * y) % ED_P
+    u = (y2 - 1) % ED_P
+    v = (ED_D * y2 + 1) % ED_P
+    v_inv = pow(v, ED_P - 2, ED_P)
+    x2 = (u * v_inv) % ED_P
+    if x2 == 0:
+        return 0 if sign == 0 else None
+    x = pow(x2, (ED_P + 3) // 8, ED_P)
+    if (x * x - x2) % ED_P != 0:
+        x = (x * ED_I) % ED_P
+    if (x * x - x2) % ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = ED_P - x
+    return x
+
+
+def _make_ed_basepoint() -> EdPoint:
+    y = (4 * pow(5, ED_P - 2, ED_P)) % ED_P
+    x = _ed_recover_x(y, 0)
+    assert x is not None
+    return (x, y, 1, (x * y) % ED_P)
+
+
+ED_G: EdPoint = _make_ed_basepoint()
+
+
+def ed_add(p: EdPoint, q: EdPoint) -> EdPoint:
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = ((y1 - x1) * (y2 - x2)) % ED_P
+    b = ((y1 + x1) * (y2 + x2)) % ED_P
+    c = (2 * ED_D * t1 * t2) % ED_P
+    d = (2 * z1 * z2) % ED_P
+    e = (b - a) % ED_P
+    f = (d - c) % ED_P
+    g = (d + c) % ED_P
+    h = (b + a) % ED_P
+    return ((e * f) % ED_P, (g * h) % ED_P, (f * g) % ED_P, (e * h) % ED_P)
+
+
+def ed_double(p: EdPoint) -> EdPoint:
+    return ed_add(p, p)
+
+
+def ed_scalar_mul(k: int, p: EdPoint = ED_G) -> EdPoint:
+    k %= ED_L
+    res = ED_IDENTITY
+    cur = p
+    while k > 0:
+        if k & 1:
+            res = ed_add(res, cur)
+        cur = ed_double(cur)
+        k >>= 1
+    return res
+
+
+def ed_point_to_bytes(p: EdPoint) -> bytes:
+    x, y, z, _ = p
+    z_inv = pow(z, ED_P - 2, ED_P)
+    ax = (x * z_inv) % ED_P
+    ay = (y * z_inv) % ED_P
+    enc = ay | ((ax & 1) << 255)
+    return enc.to_bytes(32, "little")
+
+
+def ed_bytes_to_point(b: bytes) -> EdPoint:
+    if len(b) != 32:
+        raise ValueError("Ed25519 point must be 32 bytes")
+    enc = int.from_bytes(b, "little")
+    sign = (enc >> 255) & 1
+    y = enc & ((1 << 255) - 1)
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        raise ValueError("Invalid Ed25519 point encoding")
+    return (x, y, 1, (x * y) % ED_P)
+
+
+def ed_equal(p: EdPoint, q: EdPoint) -> bool:
+    return ed_point_to_bytes(p) == ed_point_to_bytes(q)
+
+
+# Precomputed power-of-2 tables for fast Ed25519 basepoint mul
+_ED_G_POW2: List[EdPoint] = []
+_cur_ed = ED_G
+for _ in range(252):
+    _ED_G_POW2.append(_cur_ed)
+    _cur_ed = ed_double(_cur_ed)
+
+
+def ed_mul_g(k: int) -> EdPoint:
+    k %= ED_L
+    res = ED_IDENTITY
+    i = 0
+    while k > 0:
+        if k & 1:
+            res = ed_add(res, _ED_G_POW2[i])
+        k >>= 1
+        i += 1
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Cross-Curve DLEQ Proof (secp256k1 <-> Ed25519, Zero Modular-Wrap Protocol)
+# ---------------------------------------------------------------------------
+ADAPTOR_SECRET_BITS = 192     # t in [1, 2^192) — 192-bit security, 58-bit statistical hiding
+DLEQ_NONCE_LIMIT = 1 << 250   # k in [0, 2^250); k + t < 2^251 < ED_L < secp256k1.N (zero wrap!)
+DEFAULT_DLEQ_ROUNDS = 64
+
+
+@dataclass(frozen=True)
+class CrossCurveDLEQProof:
+    """Proves T_secp = t*G_secp and T_ed = t*G_ed share the exact same secret t."""
+    rounds: int
+    r_secp: List[bytes]    # rounds x 33 bytes
+    r_ed: List[bytes]      # rounds x 32 bytes
+    responses: List[int]   # rounds x integer s_j in [0, 2^251)
+
+    def challenge_bits(self, t_secp_bytes: bytes, t_ed_bytes: bytes, context: bytes) -> List[int]:
+        h = hashlib.sha256()
+        h.update(b"Mastercoin:CrossCurveDLEQ:v1")
+        h.update(context)
+        h.update(t_secp_bytes)
+        h.update(t_ed_bytes)
+        for rs, re in zip(self.r_secp, self.r_ed):
+            h.update(rs)
+            h.update(re)
+        digest = h.digest()
+        # Expand via SHAKE256 if rounds > 256
+        stream = hashlib.shake_256(digest).digest((self.rounds + 7) // 8)
+        return [(stream[i >> 3] >> (i & 7)) & 1 for i in range(self.rounds)]
+
+
+def generate_adaptor_secret() -> Tuple[int, bytes, bytes]:
+    """Generate a cross-curve adaptor secret t in [1, 2^192) and its (T_secp, T_ed) pair."""
+    t = secrets.randbelow((1 << ADAPTOR_SECRET_BITS) - 1) + 1
+    t_secp = crypto.point_to_bytes(crypto.mul_G(t))
+    t_ed = ed_point_to_bytes(ed_mul_g(t))
+    return t, t_secp, t_ed
+
+
+def prove_cross_curve_dleq(
+    t: int,
+    context: bytes = b"",
+    rounds: int = DEFAULT_DLEQ_ROUNDS,
+) -> Tuple[bytes, bytes, CrossCurveDLEQProof]:
+    """Prove that T_secp = t*G_secp and T_ed = t*G_ed share the exact same secret scalar t."""
+    if not (1 <= t < (1 << ADAPTOR_SECRET_BITS)):
+        raise ValueError(f"Adaptor secret t must be in [1, 2^{ADAPTOR_SECRET_BITS})")
+    t_secp_bytes = crypto.point_to_bytes(crypto.mul_G(t))
+    t_ed_bytes = ed_point_to_bytes(ed_mul_g(t))
+
+    nonces: List[int] = []
+    r_secp: List[bytes] = []
+    r_ed: List[bytes] = []
+    for _ in range(rounds):
+        k = secrets.randbelow(DLEQ_NONCE_LIMIT)
+        nonces.append(k)
+        r_secp.append(crypto.point_to_bytes(crypto.mul_G(k)))
+        r_ed.append(ed_point_to_bytes(ed_mul_g(k)))
+
+    shell = CrossCurveDLEQProof(rounds=rounds, r_secp=r_secp, r_ed=r_ed, responses=[])
+    bits = shell.challenge_bits(t_secp_bytes, t_ed_bytes, context)
+    responses = [nonces[i] if bits[i] == 0 else nonces[i] + t for i in range(rounds)]
+    return t_secp_bytes, t_ed_bytes, CrossCurveDLEQProof(
+        rounds=rounds, r_secp=r_secp, r_ed=r_ed, responses=responses
+    )
+
+
+def verify_cross_curve_dleq(
+    t_secp_bytes: bytes,
+    t_ed_bytes: bytes,
+    proof: CrossCurveDLEQProof,
+    context: bytes = b"",
+) -> bool:
+    """Verify a secp256k1 <-> Ed25519 Cross-Curve DLEQ proof."""
+    if (
+        proof.rounds < 32
+        or len(proof.r_secp) != proof.rounds
+        or len(proof.r_ed) != proof.rounds
+        or len(proof.responses) != proof.rounds
+    ):
+        return False
+    try:
+        t_secp = crypto.bytes_to_point(t_secp_bytes)
+        t_ed = ed_bytes_to_point(t_ed_bytes)
+    except ValueError:
+        return False
+    if not crypto.is_on_curve(t_secp):
+        return False
+
+    bits = proof.challenge_bits(t_secp_bytes, t_ed_bytes, context)
+    max_s = DLEQ_NONCE_LIMIT + (1 << ADAPTOR_SECRET_BITS)
+    for i in range(proof.rounds):
+        s_i = proof.responses[i]
+        if not (0 <= s_i < max_s):
+            return False
+        try:
+            rs = crypto.bytes_to_point(proof.r_secp[i])
+            re = ed_bytes_to_point(proof.r_ed[i])
+        except ValueError:
+            return False
+        lhs_secp = crypto.mul_G(s_i)
+        lhs_ed = ed_mul_g(s_i)
+        if bits[i] == 0:
+            if lhs_secp != rs or not ed_equal(lhs_ed, re):
+                return False
+        else:
+            if lhs_secp != crypto.point_add(rs, t_secp):
+                return False
+            if not ed_equal(lhs_ed, ed_add(re, t_ed)):
+                return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# secp256k1 Schnorr Adaptor Signatures
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class AdaptorPreSignature:
+    r_point: bytes    # 33-byte nonce commitment R = k*G
+    s_hat: int        # pre-signature scalar k - e*sk (mod N)
+
+
+def _adaptor_challenge(r_plus_t_bytes: bytes, pub_bytes: bytes, msg: bytes) -> int:
+    return crypto.hash_scalar(b"Mastercoin:AdaptorSig:v1", msg, pub_bytes, r_plus_t_bytes)
+
+
+def adaptor_pre_sign(sk: int, t_secp_bytes: bytes, msg: bytes) -> AdaptorPreSignature:
+    """Create a Schnorr adaptor pre-signature locked to T_secp = t*G."""
+    t_pt = crypto.bytes_to_point(t_secp_bytes)
+    pub_bytes = crypto.point_to_bytes(crypto.mul_G(sk))
+    k = crypto.random_scalar()
+    r_pt = crypto.mul_G(k)
+    r_plus_t = crypto.point_add(r_pt, t_pt)
+    e = _adaptor_challenge(crypto.point_to_bytes(r_plus_t), pub_bytes, msg)
+    s_hat = (k - e * sk) % crypto.N
+    return AdaptorPreSignature(r_point=crypto.point_to_bytes(r_pt), s_hat=s_hat)
+
+
+def adaptor_pre_verify(
+    pk_bytes: bytes,
+    t_secp_bytes: bytes,
+    msg: bytes,
+    pre_sig: AdaptorPreSignature,
+) -> bool:
+    """Verify that `pre_sig` will become a valid Schnorr signature once shifted by secret t."""
+    try:
+        pub = crypto.bytes_to_point(pk_bytes)
+        t_pt = crypto.bytes_to_point(t_secp_bytes)
+        r_pt = crypto.bytes_to_point(pre_sig.r_point)
+    except ValueError:
+        return False
+    r_plus_t = crypto.point_add(r_pt, t_pt)
+    e = _adaptor_challenge(crypto.point_to_bytes(r_plus_t), pk_bytes, msg)
+    lhs = crypto.point_add(crypto.mul_G(pre_sig.s_hat), crypto.scalar_mul(e, pub))
+    return lhs == r_pt
+
+
+def adaptor_complete(pre_sig: AdaptorPreSignature, t: int, t_secp_bytes: bytes) -> crypto.SchnorrProof:
+    """Complete an adaptor pre-signature using secret t -> valid Schnorr signature."""
+    r_pt = crypto.bytes_to_point(pre_sig.r_point)
+    t_pt = crypto.bytes_to_point(t_secp_bytes)
+    r_final = crypto.point_add(r_pt, t_pt)
+    s_final = (pre_sig.s_hat + t) % crypto.N
+    return crypto.SchnorrProof(r_point=crypto.point_to_bytes(r_final), s=s_final)
+
+
+def verify_completed_adaptor_sig(pk_bytes: bytes, msg: bytes, sig: crypto.SchnorrProof) -> bool:
+    """Verify a completed adaptor Schnorr signature."""
+    try:
+        pub = crypto.bytes_to_point(pk_bytes)
+        r_pt = crypto.bytes_to_point(sig.r_point)
+    except ValueError:
+        return False
+    e = _adaptor_challenge(sig.r_point, pk_bytes, msg)
+    lhs = crypto.point_add(crypto.mul_G(sig.s), crypto.scalar_mul(e, pub))
+    return lhs == r_pt
+
+
+def adaptor_extract(pre_sig: AdaptorPreSignature, completed_sig: crypto.SchnorrProof) -> int:
+    """Extract secret adaptor scalar t from `(pre_sig, completed_sig)`."""
+    return (completed_sig.s - pre_sig.s_hat) % crypto.N
+
+
+# ---------------------------------------------------------------------------
+# Trustless XMR <-> Mastercoin L2 Atomic Swap Escrow Engine
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class XMRSwapSpec:
+    swap_id: bytes              # 32 bytes
+    l2_asset_id: int            # Omni/L2 property ID (e.g. 1=OMNI, 31=USDT, or BTC-pegged asset)
+    l2_amount: int              # Locked L2 amount (base units)
+    xmr_piconeros: int          # Agreed Monero L1 amount (1 XMR = 10^12 piconeros)
+    t_secp_bytes: bytes         # 33-byte secp256k1 adaptor point T = t*G_secp
+    t_ed_bytes: bytes           # 32-byte Ed25519 adaptor point T' = t*G_ed
+    maker_pk: bytes             # 33-byte Maker secp256k1 pubkey
+    taker_address: HybridShieldedAddress
+    maker_refund_address: HybridShieldedAddress
+    refund_epoch: int
+
+    def claim_message(self) -> bytes:
+        return (
+            b"Mastercoin:XMRSwapClaim:v1"
+            + self.swap_id
+            + struct.pack(">IQQQ", self.l2_asset_id, self.l2_amount, self.xmr_piconeros, self.refund_epoch)
+            + self.t_secp_bytes
+            + self.t_ed_bytes
+            + self.taker_address.spend_pk
+        )
+
+
+@dataclass
+class XMRSwapEscrow:
+    spec: XMRSwapSpec
+    dleq_proof: CrossCurveDLEQProof
+    pre_sig: AdaptorPreSignature
+    escrow_commitment: bytes
+    claimed: bool = False
+    refunded: bool = False
+
+
+@dataclass
+class SwapSettlementNote:
+    role: str                   # "taker_claim" | "maker_refund"
+    commitment: bytes
+    note_pk: bytes
+    envelope: HybridPQEnvelope
+    out_spec: BlindedOutputSpecM2
+
+
+class XMRMastercoinSwapEngine:
+    """Manages trustless cross-curve XMR (L1) <-> Mastercoin L2 adaptor-signature escrows."""
+
+    def __init__(self, initial_epoch: int = 1) -> None:
+        self.current_epoch = initial_epoch
+        self.swaps: Dict[bytes, XMRSwapEscrow] = {}
+
+    def advance_epoch(self, delta: int = 1) -> int:
+        self.current_epoch += delta
+        return self.current_epoch
+
+    def lock_l2_escrow(
+        self,
+        spec: XMRSwapSpec,
+        dleq_proof: CrossCurveDLEQProof,
+        pre_sig: AdaptorPreSignature,
+    ) -> XMRSwapEscrow:
+        """Verify Cross-Curve DLEQ + Adaptor Pre-Signature and lock Maker's L2 funds."""
+        if spec.swap_id in self.swaps:
+            raise ValueError("swap_id already exists")
+        if spec.l2_amount <= 0 or spec.xmr_piconeros <= 0:
+            raise ValueError("swap amounts must be positive")
+        if not verify_cross_curve_dleq(spec.t_secp_bytes, spec.t_ed_bytes, dleq_proof, spec.swap_id):
+            raise PermissionError("Invalid secp256k1 <-> Ed25519 Cross-Curve DLEQ proof")
+        if not adaptor_pre_verify(spec.maker_pk, spec.t_secp_bytes, spec.claim_message(), pre_sig):
+            raise PermissionError("Invalid secp256k1 adaptor pre-signature")
+
+        blinding = crypto.random_scalar()
+        c_escrow = pedersen_commit_asset(spec.l2_amount, blinding, spec.l2_asset_id)
+        escrow = XMRSwapEscrow(
+            spec=spec,
+            dleq_proof=dleq_proof,
+            pre_sig=pre_sig,
+            escrow_commitment=crypto.point_to_bytes(c_escrow),
+        )
+        self.swaps[spec.swap_id] = escrow
+        return escrow
+
+    def claim_l2_with_adaptor(
+        self,
+        swap_id: bytes,
+        completed_sig: crypto.SchnorrProof,
+    ) -> Tuple[int, SwapSettlementNote]:
+        """Taker submits the completed adaptor signature (after Maker reveals t on Monero L1)
+        to atomically mint a Blinded Confidential Asset + Hybrid PQ note on Mastercoin L2."""
+        escrow = self.swaps.get(swap_id)
+        if escrow is None:
+            raise KeyError("unknown swap_id")
+        if escrow.claimed or escrow.refunded:
+            raise ValueError("swap already settled")
+        if not verify_completed_adaptor_sig(escrow.spec.maker_pk, escrow.spec.claim_message(), completed_sig):
+            raise PermissionError("Invalid completed adaptor signature")
+
+        # Extract secret t and verify it matches BOTH T_secp AND T_ed (cross-curve atomicity!)
+        t_extracted = adaptor_extract(escrow.pre_sig, completed_sig)
+        if (
+            crypto.point_to_bytes(crypto.mul_G(t_extracted)) != escrow.spec.t_secp_bytes
+            or ed_point_to_bytes(ed_mul_g(t_extracted)) != escrow.spec.t_ed_bytes
+        ):
+            raise PermissionError("Completed signature does not match committed cross-curve adaptor point")
+
+        escrow.claimed = True
+        c_pt, p_pt, out_spec = derive_blinded_pq_output(
+            escrow.spec.taker_address,
+            escrow.spec.l2_amount,
+            escrow.spec.l2_asset_id,
+            b"xmr-swap:claim",
+        )
+        note = SwapSettlementNote(
+            role="taker_claim",
+            commitment=crypto.point_to_bytes(c_pt),
+            note_pk=crypto.point_to_bytes(p_pt),
+            envelope=out_spec.envelope,
+            out_spec=out_spec,
+        )
+        return t_extracted, note
+
+    def refund_maker_after_timeout(
+        self,
+        swap_id: bytes,
+        maker_refund_sig: crypto.SchnorrProof,
+    ) -> SwapSettlementNote:
+        """Maker reclaims locked L2 funds into a fresh Hybrid PQ note if swap times out."""
+        escrow = self.swaps.get(swap_id)
+        if escrow is None:
+            raise KeyError("unknown swap_id")
+        if escrow.claimed or escrow.refunded:
+            raise ValueError("swap already settled")
+        if self.current_epoch < escrow.spec.refund_epoch:
+            raise PermissionError(
+                f"Refund locked until epoch {escrow.spec.refund_epoch} (current={self.current_epoch})"
+            )
+        ctx = b"Mastercoin:XMRSwapRefund:v1" + swap_id + struct.pack(">Q", escrow.spec.refund_epoch)
+        if not crypto.verify_schnorr(crypto.bytes_to_point(escrow.spec.maker_pk), maker_refund_sig, ctx):
+            raise PermissionError("Invalid maker refund signature")
+
+        escrow.refunded = True
+        c_pt, p_pt, out_spec = derive_blinded_pq_output(
+            escrow.spec.maker_refund_address,
+            escrow.spec.l2_amount,
+            escrow.spec.l2_asset_id,
+            b"xmr-swap:refund",
+        )
+        return SwapSettlementNote(
+            role="maker_refund",
+            commitment=crypto.point_to_bytes(c_pt),
+            note_pk=crypto.point_to_bytes(p_pt),
+            envelope=out_spec.envelope,
+            out_spec=out_spec,
+        )
