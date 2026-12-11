@@ -1054,10 +1054,10 @@ static bool rest_omni_property(const std::any& context, HTTPRequest* req, const 
 
     if (sp.manual) {
         const int currentBlock = mastercore::GetHeight();
-        LOCK(mastercore::cs_tally);
+        LOCK(cs_tally);
         response.pushKV("freezingenabled", mastercore::isFreezingEnabled(propertyId, currentBlock));
     }
-    response.pushKV("totaltokens", mastercore::FormatMP(propertyId, mastercore::getTotalTokens(propertyId)));
+    response.pushKV("totaltokens", FormatMP(propertyId, mastercore::getTotalTokens(propertyId)));
 
     req->WriteHeader("Content-Type", "application/json");
     req->WriteReply(HTTP_OK, response.write() + "\n");
