@@ -232,7 +232,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
   - $O(1)$ decoy rings (`shielded_m2.rs`), Blinded Confidential Asset tags + 1-of-K
     Asset Surjection Proofs (`surjection.rs`), depth-32 incremental Merkle note tree
     (`merkle.rs`, `m2.py`), and multi-asset L1 peg-out decorrelation (`MultiAssetPegoutBatcher`).
-- **Milestone 3 (this branch, `feat/mastercoin-m3-whitepaper-features`)**:
+- **Milestone 3 (merged to `main` / `maintained`)**:
   - **Savings / Rate-Limited Guardian Vaults** (`poc/vault.py`): per-epoch withdrawal
     caps, timelocked pending exits, and Guardian clawback sweeping to fresh Hybrid PQ
     (`ML-KEM-768 + X25519`) recovery stealth addresses.
@@ -242,7 +242,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
   - **Split Multi-Process Federation Operator Signers** (`poc/operator_node.py`):
     isolated per-operator HTTP signer daemons (`OperatorSignerServer`) + M-of-N
     `QuorumCoordinator` tolerating 1-of-3 halt and refusing quorum on 2-of-3 halt.
-- **Milestone 4 (this branch, `feat/mastercoin-m4-signet-proxy`)**:
+- **Milestone 4 (merged to `main` / `maintained`)**:
   - **Constant-Time Secret Scalar Multiplication** (`poc-rs/src/secp256k1.rs`): branchless
     fixed-256-bit `mul_g_ct` & `scalar_mul_ct` wired into secret blinding and nullifier
     derivation paths.
@@ -254,3 +254,10 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     Bearer-authenticated JSON daemon exposing Hybrid PQ addresses, read-only PQ auditor
     keys, Savings/Guardian Vault UX, and L1 + quorum checkpoint verification with zero
     `src/qt/` consensus changes.
+- **Future / Later Roadmap — Cross-Chain Monero (XMR) Integration**:
+  - Keep Bitcoin + Omni Core as the canonical L1 settlement/anchor layer (for existing
+    Omni properties and unilateral `nLockTime` exits), and explore bridging **Monero (XMR)**
+    as a Confidential Asset ($H_{\text{XMR}}$) inside the Mastercoin L2 shielded pool via
+    **cross-chain adaptor-signature atomic swaps** (secp256k1 ↔ ed25519), enabling atomic
+    shielded XMR ↔ OMNI/USDT/Smart Property DEX swaps, Guardian Vaults, and CFDs without
+    inheriting Monero multisig custody risk.
