@@ -665,6 +665,61 @@ fn main() -> ExitCode {
             println!("{{\"count\":{},\"root\":\"{}\"}}", n, to_hex(&root));
             ExitCode::SUCCESS
         }
+        "merkle-prove" => {
+            use std::io::Read;
+            let index: u64 = match args.get(2).and_then(|s| s.parse().ok()) {
+                Some(i) => i,
+                None => {
+                    eprintln!("{{\"ok\":false,\"error\":\"merkle-prove requires a u64 leaf index\"}}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            if buf.len() < 4 {
+                eprintln!("{{\"ok\":false,\"error\":\"input too short\"}}");
+                return ExitCode::FAILURE;
+            }
+            let n = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
+            if buf.len() < 4 + n * 66 {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated notes\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut tree = merkle::IncrementalMerkleTree::new();
+            let mut pos = 4usize;
+            for _ in 0..n {
+                let c: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
+                pos += 33;
+                let p: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
+                pos += 33;
+                tree.append(merkle::hash_note_leaf(&c, &p));
+            }
+            let root = tree.root();
+            let proof = match tree.prove(index) {
+                Some(p) => p,
+                None => {
+                    eprintln!("{{\"ok\":false,\"error\":\"index out of bounds\"}}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let leaf = tree.leaves[index as usize];
+            if !merkle::verify_merkle_proof(leaf, &proof, &root) {
+                eprintln!("{{\"ok\":false,\"error\":\"internal merkle self-check failed\"}}");
+                return ExitCode::FAILURE;
+            }
+            let sibs: Vec<String> = proof.siblings.iter().map(|s| format!("\"{}\"", to_hex(s))).collect();
+            println!(
+                "{{\"ok\":true,\"index\":{},\"leaf\":\"{}\",\"root\":\"{}\",\"siblings\":[{}]}}",
+                index,
+                to_hex(&leaf),
+                to_hex(&root),
+                sibs.join(",")
+            );
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("Unknown subcommand: {}", other);
             ExitCode::FAILURE
