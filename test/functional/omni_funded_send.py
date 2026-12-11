@@ -89,11 +89,21 @@ class OmniFundedSend(BitcoinTestFramework):
             assert_equal(node.omni_getbalance(sender, property_id)['balance'], "100")
 
         #
-        # Scenario 1: the sender has two UTXOs, either of which alone could
-        # fund the transaction. Exactly one may be consumed, the other one
-        # must stay unspent, and the change must return to the sender.
+        # Scenario 1: the sender has two funded UTXOs, either of which
+        # alone could fund the transaction. Exactly one may be consumed,
+        # the other one must stay unspent, and the change must return to
+        # the sender.
         #
         self.log.info("scenario 1: unrelated sender UTXO is not drained")
+        # The token distribution above already left one UTXO at sender1:
+        # the reference output of the omni_send that delivered its tokens.
+        # It is dust-valued and below the wallet's economic threshold, so
+        # it is never selected as the anchor coin -- but it is part of the
+        # sender's UTXO set, so it must be accounted for here (and it must
+        # also stay unspent).
+        token_coin = unspent_at(node, sender1)
+        assert_equal(len(token_coin), 1)
+
         node.sendtoaddress(sender1, 0.1)
         node.sendtoaddress(sender1, 0.2)
         self.generatetoaddress(node, 1, coinbase_address)
@@ -101,7 +111,10 @@ class OmniFundedSend(BitcoinTestFramework):
         self.generatetoaddress(node, 1, coinbase_address)
 
         sender1_before = unspent_at(node, sender1)
-        assert_equal(len(sender1_before), 2)
+        # The two funded coins plus the token-delivery reference output
+        assert_equal(len(sender1_before), 3)
+        funded_coins = [out for out in sender1_before if out not in token_coin]
+        assert_equal(len(funded_coins), 2)
         sender1_btc_before = sum(sender1_before.values())
 
         txid = node.omni_funded_send(sender1, receiver, property_id, "25", fee1)
@@ -115,10 +128,16 @@ class OmniFundedSend(BitcoinTestFramework):
         spent = {(vin['txid'], vin['vout']) for vin in raw_tx['vin']}
         sender1_spent = [out for out in sender1_before if out in spent]
         assert_equal(len(sender1_spent), 1)
+        # The consumed coin is one of the funded coins, never the dust
+        # reference output
+        assert sender1_spent[0] in funded_coins
 
         sender1_after = unspent_at(node, sender1)
-        sender1_unspent = [out for out in sender1_before if out not in spent]
-        assert sender1_unspent[0] in sender1_after
+        # Every coin that was not spent is still unspent -- in particular
+        # the unrelated funded coin and the token-delivery reference output
+        for out in sender1_before:
+            if out not in spent:
+                assert out in sender1_after
 
         # The change of the consumed coin returns to the sender, and the fee
         # address receives no output at all
@@ -131,8 +150,11 @@ class OmniFundedSend(BitcoinTestFramework):
         assert sender1_btc_before - sender1_btc_after < 0.005
 
         #
-        # Scenario 2: the sender's only coin cannot cover the transaction, so
-        # the fee source has to top it up -- and actually pays.
+        # Scenario 2: the sender's only usable coin cannot cover the
+        # transaction, so the fee source has to top it up -- and actually
+        # pays. (The token distribution also left a dust reference output
+        # at sender2, as in scenario 1; it is below the economic threshold
+        # and never selected, so it plays no part here.)
         #
         self.log.info("scenario 2: fee source tops up a sender that cannot cover the costs")
         # An anchor input of 0.0002 BTC: at the fixed fee rate of 100 sat/vB
