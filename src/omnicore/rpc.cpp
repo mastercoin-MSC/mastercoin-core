@@ -30,6 +30,7 @@
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
 #include <omnicore/tally.h>
+#include <omnicore/dbaddress.h>
 #include <omnicore/dbtransaction.h>
 #include <omnicore/tx.h>
 #include <omnicore/nftdb.h>
@@ -2435,6 +2436,125 @@ static UniValue omni_listtransactions(const JSONRPCRequest& request)
 }
 #endif
 
+static UniValue omni_getaddresstxhistory(const JSONRPCRequest& request)
+{
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
+    RPCHelpMan{"omni_getaddresstxhistory",
+       "\nList Omni transactions involving an address, whether or not it belongs to the wallet.\n"
+       "\nUnlike omni_listtransactions, which only searches the transactions of the local wallet, "
+       "this RPC is built on the address index and therefore also returns the history of foreign "
+       "addresses. It requires the address index to be enabled with -experimental-btc-balances=1 "
+       "(changing that setting requires a rebuild of the database with -reindex-chainstate).\n"
+       "\nOnly confirmed Omni transactions are returned, most recent first, in the same format as "
+       "omni_listtransactions. Unconfirmed transactions are not covered; use "
+       "omni_listpendingtransactions to see pending Omni transactions.\n",
+       {
+           {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to list transactions for"},
+           {"count", RPCArg::Type::NUM, RPCArg::DefaultHint{"10"}, "show at most n transactions"},
+           {"skip", RPCArg::Type::NUM, RPCArg::DefaultHint{"0"}, "skip the first n transactions"},
+           {"startblock", RPCArg::Type::NUM, RPCArg::DefaultHint{"0"}, "first block to begin the search"},
+           {"endblock", RPCArg::Type::NUM, RPCArg::DefaultHint{"999999999"}, "last block to include in the search"},
+       },
+       RPCResult{
+           RPCResult::Type::ARR, "", "",
+           {
+               {RPCResult::Type::OBJ, "", "",
+               {
+                   {RPCResult::Type::STR_HEX, "txid", "the hex-encoded hash of the transaction"},
+                   {RPCResult::Type::STR, "sendingaddress", "the Bitcoin address of the sender"},
+                   {RPCResult::Type::STR, "referenceaddress", "a Bitcoin address used as reference (if any)"},
+                   {RPCResult::Type::BOOL, "ismine", "whether the transaction involes an address in the wallet"},
+                   {RPCResult::Type::NUM, "confirmations", "the number of transaction confirmations"},
+                   {RPCResult::Type::STR_AMOUNT, "fee", "the transaction fee in bitcoins"},
+                   {RPCResult::Type::STR_AMOUNT, "blocktime", "the timestamp of the block that contains the transaction"},
+                   {RPCResult::Type::BOOL, "valid", "whether the transaction is valid"},
+                   {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
+                   {RPCResult::Type::STR, "type", "the transaction type as string"},
+                   {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
+               }},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getaddresstxhistory", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\"")
+           + HelpExampleRpc("omni_getaddresstxhistory", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\"")
+       }
+    }.Check(request);
+
+    if (!fAddressIndex) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled (requires -experimental-btc-balances=1)");
+    }
+
+    const std::string addressParam = request.params[0].get_str();
+    auto addressResult = AddressToUint(addressParam);
+    if (!addressResult) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
+    }
+
+    int64_t nCount = 10;
+    if (request.params.size() > 1) nCount = request.params[1].getInt<int64_t>();
+    if (nCount < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative count");
+    int64_t nFrom = 0;
+    if (request.params.size() > 2) nFrom = request.params[2].getInt<int64_t>();
+    if (nFrom < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative from");
+    int64_t nStartBlock = 0;
+    if (request.params.size() > 3) nStartBlock = request.params[3].getInt<int64_t>();
+    if (nStartBlock < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative start block");
+    int64_t nEndBlock = 999999999;
+    if (request.params.size() > 4) nEndBlock = request.params[4].getInt<int64_t>();
+    if (nEndBlock < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative end block");
+
+    EnsureNotProcessingBlock();
+
+#ifdef ENABLE_WALLET
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+#endif
+
+    // The address index records every confirmed input/output touching the
+    // address as (block height, position in block, txid). Read it and reduce
+    // it to the distinct transactions within the requested block range,
+    // ordered by chain position.
+    std::vector<std::pair<CAddressIndexKey, CAmount>> addressIndex;
+    pDbAddress->ReadAddressIndex(addressResult->second, addressResult->first, addressIndex,
+                                 static_cast<int>(std::min<int64_t>(nStartBlock, std::numeric_limits<int>::max())),
+                                 static_cast<int>(std::min<int64_t>(nEndBlock, std::numeric_limits<int>::max())));
+
+    std::map<std::pair<int, unsigned int>, uint256> txsByPosition;
+    for (const auto& entry : addressIndex) {
+        const int blockHeight = entry.first.blockHeight;
+        if (blockHeight < nStartBlock || blockHeight > nEndBlock) continue;
+        txsByPosition[{blockHeight, entry.first.txindex}] = entry.first.txhash;
+    }
+
+    // Walk the candidates from newest to oldest and keep the ones that are
+    // Omni transactions; Bitcoin-only transactions touching the address are
+    // skipped by populateRPCTransactionObject. No sender/receiver filter is
+    // applied here: the address index has already established that the
+    // address is involved in the transaction, and filtering on sender and
+    // receiver alone would miss, for example, the recipients of a
+    // send-to-owners distribution, who are neither.
+    UniValue response(UniValue::VARR);
+    for (auto it = txsByPosition.rbegin(); it != txsByPosition.rend() && nCount > 0; ++it) {
+        UniValue txobj(UniValue::VOBJ);
+        int populateResult = populateRPCTransactionObject(it->second, txobj, "", false, "", pWallet.get());
+        if (0 != populateResult) continue;
+        if (nFrom > 0) {
+            nFrom--;
+            continue;
+        }
+        response.push_back(txobj);
+        nCount--;
+    }
+
+    return response;
+}
+
 static UniValue omni_listpendingtransactions(const JSONRPCRequest& request)
 {
 #ifdef ENABLE_WALLET
@@ -2919,6 +3039,7 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_listblocktransactions",     &omni_listblocktransactions,      {"index"} },
     { "omni layer (data retrieval)", "omni_listblockstransactions",    &omni_listblockstransactions,     {"firstblock", "lastblock"} },
     { "omni layer (data retrieval)", "omni_listpendingtransactions",   &omni_listpendingtransactions,    {"address"} },
+    { "omni layer (data retrieval)", "omni_getaddresstxhistory",      &omni_getaddresstxhistory,        {"address", "count", "skip", "startblock", "endblock"} },
     { "omni layer (data retrieval)", "omni_getallbalancesforaddress",  &omni_getallbalancesforaddress,   {"address"} },
     { "omni layer (data retrieval)", "omni_gettradehistoryforaddress", &omni_gettradehistoryforaddress,  {"address", "count", "propertyid"} },
     { "omni layer (data retrieval)", "omni_gettradehistoryforpair",    &omni_gettradehistoryforpair,     {"propertyid", "propertyidsecond", "count"} },
