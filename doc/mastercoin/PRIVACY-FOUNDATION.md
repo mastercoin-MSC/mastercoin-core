@@ -165,19 +165,72 @@ directly on top of the v2 Note + Nullifier + Multi-Asset + Multi-Input foundatio
 
 ---
 
-## 4. Implementation Milestones
+## 4. Post-Quantum Readiness (Day-One Design)
+
+Mastercoin's privacy layer separates **confidentiality** (which is vulnerable *today* to
+"harvest now, decrypt later" attacks) from **soundness & spend authorization** (which
+only faces a threat once a cryptographically relevant quantum computer, CRQC, exists).
+
+### 4.1 Immediate Protection: Hybrid PQ Note Envelopes (`env_version = 2`)
+All v2 note & memo envelopes wrap the ChaCha20-Poly1305 AEAD key and stealth address
+tweak in a **Hybrid PQ KEM combining FIPS 203 ML-KEM-768 + X25519**
+([`poc/pq_kem.py`](file:///home/antigravity/voantony/mastercoin-core/contrib/mastercoin/poc/pq_kem.py)):
+```
+ss_hybrid = SHA3-256("Mastercoin:HybridKEM:X25519-MLKEM768:v1"
+                     || ss_mlkem768 || ss_x25519
+                     || ct_mlkem768 || eph_x25519_pk || recipient_x25519_pk)
+tweak     = HashScalar("Mastercoin:StealthTweak:v2", ss_hybrid)
+```
+- **Wire format (fixed 1,229 bytes, zero length leakage)**:
+  `env_version (1 B = 2) || eph_x25519_pk (32 B) || mlkem768_ct (1,088 B) || nonce (12 B) || padded_aead_ct (96 B)`.
+- **Security property**: Recorded L2 traffic remains confidential unless *both* X25519
+  and ML-KEM-768 are broken. Read-only auditor view keys `(spend_pk, x25519_sk, mlkem768_dk)`
+  continue to work without exposing `spend_sk`.
+
+### 4.2 Upgradable Soundness & Spend Auth (`v1/v2 -> v3` In-Pool Migration)
+The shielded wire format and note records are explicitly versioned so v1/v2 ship fast
+today with compact elliptic-curve proofs (64-bit Bulletproofs + Triptych/ring) while
+reserving a clean upgrade path to post-quantum soundness and spend authorization:
+
+| Format Version | Note Encryption | Range / Balance ZK | Membership / Spend Auth | Status |
+| --- | --- | --- | --- | --- |
+| **v1** (`poc/crypto.py`) | Classical ECDH (96 B) | 40-bit AOS | Linear 1-of-N ring | PoC baseline |
+| **v2** (`shielded_v2.rs`, `v2.py`) | **Hybrid ML-KEM-768 + X25519 (1,229 B)** | **64-bit Bulletproofs + Confidential Assets** | Multi-input ring / Triptych $O(\log N)$ | **Active foundation** |
+| **v3** *(reserved)* | Hybrid ML-KEM-768 + X25519 | **Hash-based ZK (STARKs)** | **PQ spend auth (ML-DSA / SLH-DSA)** + Poseidon/SHA-3 Merkle | **Pre-CRQC migration target** |
+
+**In-pool migration path (`MIGRATE_V2_TO_V3`)**: Before a CRQC arrives, users spend
+their v2 notes inside the pool (proving classical v2 ring/Triptych + Bulletproofs) and
+mint v3 PQ-spend-authenticated notes in a single L2 transition—without pegging out to
+L1 or exposing balances. Once the migration window closes, the federation freezes legacy
+v1/v2 spends so a future CRQC cannot forge classical discrete-log proofs.
+
+### 4.3 L1 Constraint & Bridge Key Hygiene
+Bitcoin and Omni Core L1 remain classical ECDSA (`secp256k1`) until Bitcoin itself
+soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridge:
+- **Avoid L1 public-key exposure before spend**: P2SH (`2-of-3`) hashes the redeem
+  script until first spend; rotating bridge escrow addresses per epoch/deposit avoids
+  long-lived revealed public keys on-chain.
+- **Minimize key reuse**: Peg-out batching and per-deposit `nLockTime` escrows should
+  use fresh change/escrow keys so L1 exposure is strictly bounded to mempool/confirmation
+  windows.
+
+---
+
+## 5. Implementation Milestones
 
 - **Milestone 1 (this branch, `feat/mastercoin-privacy-v2`)**:
-  - Wire 64-bit Bulletproofs (`688 B/output`) into `ShieldedTransferV2` in Rust & Python.
-  - Add multi-input spends + Confidential Asset generators `H_asset` + `pool_id` binding.
-  - Add native Rust `prove-v2` / `verify-v2` / `bench-v2` / `asset-gen` CLI subcommands.
-  - Add 40-byte L1 `OP_RETURN` checkpoint codec, durable transcript save/load, and
+  - Rebased onto PR #15 (`e827c47c0`: Triptych $O(\log N)$ anonymity sets, shuffled
+    epoch batching, and L1 peg-out decorrelation).
+  - Wired 64-bit Bulletproofs (`688 B/output`) into `ShieldedTransferV2` in Rust & Python.
+  - Added multi-input spends + Confidential Asset generators `H_asset` + `pool_id` binding.
+  - Added **FIPS 203 ML-KEM-768 + X25519 Hybrid PQ Envelopes** (`env_version = 2`, 1,229 B fixed-size)
+    with PQ read-only auditor view keys.
+  - Added native Rust `prove-v2` / `verify-v2` / `bench-v2-multi` / `asset-gen` CLI subcommands.
+  - Added 40-byte L1 `OP_RETURN` checkpoint codec, durable WAL replay, and
     `GET /checkpoint` + `GET /transcript` HTTP endpoints.
-  - Prove end-to-end: 64-bit amounts (`> 2^40`), multi-input consolidation, and an
-    **Atomic Multi-Asset Shielded DEX Swap** (with cross-asset inflation tamper tests).
-- **Milestone 2**: Fixed-size decoy ring / CLSAG + blinded asset tags with surjection
-  proofs + incremental Merkle note tree + split multi-process operator signers.
+- **Milestone 2**: Wire Triptych $O(\log N)$ / decoy rings + blinded asset tags with
+  surjection proofs + incremental Merkle note tree + integrated L1 peg-out decorrelation.
 - **Milestone 3**: Savings/Guardian Vault note predicates + Oracle-attested CFD escrow
-  notes + constant-time `k256`/`secp256k1` signing backend.
+  notes + constant-time `k256`/`secp256k1` signing backend + split multi-process operators.
 - **Milestone 4**: Signet end-to-end deployment with live `OP_RETURN` L1 checkpoints and
   Mastercoin-Qt wallet proxy integration.

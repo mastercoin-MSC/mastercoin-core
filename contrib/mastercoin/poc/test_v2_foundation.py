@@ -306,6 +306,108 @@ class TestPrivacyFoundationV2(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_hybrid_pq_mlkem768_x25519_envelope_and_v2_transfer(self) -> None:
+        from . import pq_kem
+        from .v2 import (
+            PQ_ENVELOPE_TOTAL_BYTES,
+            HybridPQEnvelope,
+            HybridShieldedAddress,
+            derive_stealth_output_pq,
+            parse_transfer_v2,
+            try_decrypt_envelope_pq,
+        )
+
+        # 1. Verify raw FIPS 203 ML-KEM-768 keygen/encaps/decaps & implicit rejection
+        ek, dk = pq_kem.mlkem768_keygen(b"d" * 32, b"z" * 32)
+        self.assertEqual(len(ek), pq_kem.MLKEM768_EK_BYTES)
+        self.assertEqual(len(dk), pq_kem.MLKEM768_DK_BYTES)
+        ss1, ct = pq_kem.mlkem768_encaps(ek, b"m" * 32)
+        self.assertEqual(len(ct), pq_kem.MLKEM768_CT_BYTES)
+        self.assertEqual(pq_kem.mlkem768_decaps(dk, ct), ss1)
+        # Tampered ciphertext must trigger implicit rejection (different secret, no crash)
+        bad_ct = bytes([ct[0] ^ 0xFF]) + ct[1:]
+        self.assertNotEqual(pq_kem.mlkem768_decaps(dk, bad_ct), ss1)
+
+        # 2. Hybrid PQ stealth output + read-only PQ auditor view key decryption
+        alice = ShieldedWallet("AlicePQ", b"pq-alice-seed")
+        bob = ShieldedWallet("BobPQ", b"pq-bob-seed")
+        alice_pq_sk = pq_kem.derive_hybrid_pq_keypair(b"pq-alice-seed")
+        bob_pq_sk = pq_kem.derive_hybrid_pq_keypair(b"pq-bob-seed")
+        bob_pq_addr = HybridShieldedAddress(
+            spend_pk=bob.address.spend_pk,
+            pq_view_pk=bob_pq_sk.public_key(),
+        )
+
+        c_out, p_out, bl_out, pq_env = derive_stealth_output_pq(
+            bob_pq_addr, 75_000_000_000_000, 1, b"pq-memo"
+        )
+        raw_env = pq_env.serialize()
+        self.assertEqual(len(raw_env), PQ_ENVELOPE_TOTAL_BYTES)
+        self.assertEqual(raw_env[0], pq_kem.ENVELOPE_VERSION_HYBRID_PQ)
+
+        # Bob (or read-only PQ auditor with bob_pq_sk + bob.spend_pk_pt) decrypts cleanly
+        dec_bob = try_decrypt_envelope_pq(
+            bob_pq_sk, bob.spend_pk_pt, c_out, p_out, HybridPQEnvelope.deserialize(raw_env)
+        )
+        self.assertIsNotNone(dec_bob)
+        assert dec_bob
+        self.assertEqual((dec_bob[0], dec_bob[1], dec_bob[3]), (75_000_000_000_000, 1, b"pq-memo"))
+
+        # Alice cannot decrypt Bob's Hybrid PQ envelope
+        self.assertIsNone(
+            try_decrypt_envelope_pq(alice_pq_sk, alice.spend_pk_pt, c_out, p_out, pq_env)
+        )
+
+        # 3. End-to-end Rust ShieldedTransferV2 carrying a 1,229-byte Hybrid PQ envelope
+        pool_id = b"\x77" * 32
+        ops = _make_operators(3)
+        pool = MultiAssetShieldedPool(pool_id=pool_id, allowed_assets=[1], operators=ops, quorum=2)
+        n_in = pool.mint_pegin(1, alice.address, 75_000_000_000_000, "pegin:pq")
+        dec_in = try_decrypt_envelope_asset(
+            alice.view_sk, alice.spend_pk_pt,
+            crypto.bytes_to_point(n_in.commitment),
+            crypto.bytes_to_point(n_in.note_pk),
+            n_in.envelope,
+        )
+        assert dec_in
+        tx_bytes = rust_prove_v2(
+            pool_id=pool_id,
+            ring_bytes=pool.ring_bytes(),
+            inputs=[
+                InputWitnessV2(
+                    secret_index=n_in.index,
+                    ring_size=len(pool.notes),
+                    amount=dec_in[0],
+                    asset_id=1,
+                    blinding=dec_in[2],
+                    note_sk=(alice.spend_sk + dec_in[4]) % crypto.N,
+                )
+            ],
+            outputs=[
+                OutputSpecV2(
+                    amount=75_000_000_000_000,
+                    asset_id=1,
+                    blinding=bl_out,
+                    note_pk=crypto.point_to_bytes(p_out),
+                    envelope=pq_env,
+                )
+            ],
+        )
+        res = pool.submit_transfer_v2(tx_bytes)
+        self.assertTrue(res["ok"])
+        parsed = parse_transfer_v2(tx_bytes)
+        self.assertIsInstance(parsed.outputs[0][3], HybridPQEnvelope)
+        dec_after = try_decrypt_envelope_pq(
+            bob_pq_sk,
+            bob.spend_pk_pt,
+            crypto.bytes_to_point(parsed.outputs[0][0]),
+            crypto.bytes_to_point(parsed.outputs[0][2]),
+            parsed.outputs[0][3],
+        )
+        self.assertIsNotNone(dec_after)
+        assert dec_after
+        self.assertEqual(dec_after[0], 75_000_000_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()

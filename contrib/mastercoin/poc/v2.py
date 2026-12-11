@@ -18,12 +18,15 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
-from . import crypto
+from . import crypto, pq_kem
 from .bridge import NoteRecord, Operator
 
 CHECKPOINT_MAGIC = b"MSC1"
 CHECKPOINT_PAYLOAD_LEN = 40  # 4B magic + 4B epoch + 32B state_root (<= 83B MAX_OP_RETURN_RELAY)
 BULLETPROOF_BYTE_LEN = 688
+PQ_ENVELOPE_PLAINTEXT_LEN = 80   # Fixed padded plaintext (<= 34B memo) to prevent length leakage
+PQ_ENVELOPE_CIPHERTEXT_LEN = 96  # 80B plaintext + 16B Poly1305 tag
+PQ_ENVELOPE_TOTAL_BYTES = 1 + 32 + pq_kem.MLKEM768_CT_BYTES + 12 + PQ_ENVELOPE_CIPHERTEXT_LEN  # 1,229 B
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +119,132 @@ def try_decrypt_envelope_asset(
     amount, asset_id = struct.unpack(">QI", payload[:12])
     blinding = int.from_bytes(payload[12:44], "big")
     (memo_len,) = struct.unpack(">H", payload[44:46])
+    memo = payload[46 : 46 + memo_len]
+    if pedersen_commit_asset(amount, blinding, asset_id) != c_out:
+        return None
+    return amount, asset_id, blinding, memo, tweak
+
+
+# ---------------------------------------------------------------------------
+# Post-Quantum Hybrid Note Envelopes (ML-KEM-768 + X25519, env_version = 2)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class HybridShieldedAddress:
+    """Shielded address with classical spend key + Hybrid PQ (ML-KEM-768 + X25519) view key."""
+    spend_pk: bytes                 # 33-byte secp256k1 compressed pubkey
+    pq_view_pk: pq_kem.HybridPQPublicKey
+
+
+@dataclass
+class HybridPQEnvelope:
+    """Version-2 fixed-size (1,229 B) hybrid post-quantum encrypted note envelope."""
+    eph_x25519_pk: bytes   # 32 bytes
+    mlkem768_ct: bytes     # 1,088 bytes
+    nonce: bytes           # 12 bytes
+    ciphertext: bytes      # 96 bytes (80 B fixed-padded plaintext + 16 B Poly1305 tag)
+
+    def serialize(self) -> bytes:
+        return (
+            bytes([pq_kem.ENVELOPE_VERSION_HYBRID_PQ])
+            + self.eph_x25519_pk
+            + self.mlkem768_ct
+            + self.nonce
+            + self.ciphertext
+        )
+
+    @classmethod
+    def deserialize(cls, data: bytes) -> "HybridPQEnvelope":
+        if len(data) != PQ_ENVELOPE_TOTAL_BYTES:
+            raise ValueError(
+                f"Invalid HybridPQEnvelope length: {len(data)} != {PQ_ENVELOPE_TOTAL_BYTES}"
+            )
+        if data[0] != pq_kem.ENVELOPE_VERSION_HYBRID_PQ:
+            raise ValueError(f"Unexpected envelope version: {data[0]}")
+        pos = 1
+        eph = data[pos : pos + 32]
+        pos += 32
+        ct_kem = data[pos : pos + pq_kem.MLKEM768_CT_BYTES]
+        pos += pq_kem.MLKEM768_CT_BYTES
+        nonce = data[pos : pos + 12]
+        pos += 12
+        ct_aead = data[pos : pos + PQ_ENVELOPE_CIPHERTEXT_LEN]
+        return cls(eph_x25519_pk=eph, mlkem768_ct=ct_kem, nonce=nonce, ciphertext=ct_aead)
+
+
+def derive_stealth_output_pq(
+    recipient: HybridShieldedAddress,
+    amount: int,
+    asset_id: int,
+    memo: bytes = b"",
+) -> Tuple[crypto.Point, crypto.Point, int, HybridPQEnvelope]:
+    """Create a Confidential Asset stealth output protected by ML-KEM-768 + X25519."""
+    if len(memo) > PQ_ENVELOPE_PLAINTEXT_LEN - 46:
+        raise ValueError(f"Memo exceeds {PQ_ENVELOPE_PLAINTEXT_LEN - 46}-byte fixed PQ envelope cap")
+    spend_pk = crypto.bytes_to_point(recipient.spend_pk)
+    ss_hybrid, eph_x25519_pk, mlkem_ct = pq_kem.hybrid_encaps(recipient.pq_view_pk)
+
+    tweak = crypto.hash_scalar(b"Mastercoin:StealthTweak:v2", ss_hybrid)
+    p_out = crypto.point_add(spend_pk, crypto.mul_G(tweak))
+    blinding = crypto.random_scalar()
+    c_out = pedersen_commit_asset(amount, blinding, asset_id)
+
+    raw_payload = (
+        struct.pack(">QI", amount, asset_id)
+        + blinding.to_bytes(32, "big")
+        + struct.pack(">H", len(memo))
+        + memo
+    )
+    padded_payload = raw_payload + b"\x00" * (PQ_ENVELOPE_PLAINTEXT_LEN - len(raw_payload))
+    nonce = os.urandom(12)
+    aead = ChaCha20Poly1305(ss_hybrid)
+    aad = (
+        bytes([pq_kem.ENVELOPE_VERSION_HYBRID_PQ])
+        + crypto.point_to_bytes(c_out)
+        + crypto.point_to_bytes(p_out)
+    )
+    ciphertext = aead.encrypt(nonce, padded_payload, aad)
+    env = HybridPQEnvelope(
+        eph_x25519_pk=eph_x25519_pk,
+        mlkem768_ct=mlkem_ct,
+        nonce=nonce,
+        ciphertext=ciphertext,
+    )
+    return c_out, p_out, blinding, env
+
+
+def try_decrypt_envelope_pq(
+    pq_view_sk: pq_kem.HybridPQSecretKey,
+    spend_pk: crypto.Point,
+    c_out: crypto.Point,
+    p_out: crypto.Point,
+    env: HybridPQEnvelope,
+) -> Optional[Tuple[int, int, int, bytes, int]]:
+    """Decrypt a Hybrid PQ note envelope (works for wallet or read-only PQ auditor view key)."""
+    try:
+        ss_hybrid = pq_kem.hybrid_decaps(pq_view_sk, env.eph_x25519_pk, env.mlkem768_ct)
+    except Exception:
+        return None
+    tweak = crypto.hash_scalar(b"Mastercoin:StealthTweak:v2", ss_hybrid)
+    expected_p = crypto.point_add(spend_pk, crypto.mul_G(tweak))
+    if expected_p != p_out:
+        return None
+
+    aad = (
+        bytes([pq_kem.ENVELOPE_VERSION_HYBRID_PQ])
+        + crypto.point_to_bytes(c_out)
+        + crypto.point_to_bytes(p_out)
+    )
+    aead = ChaCha20Poly1305(ss_hybrid)
+    try:
+        payload = aead.decrypt(env.nonce, env.ciphertext, aad)
+    except Exception:
+        return None
+
+    amount, asset_id = struct.unpack(">QI", payload[:12])
+    blinding = int.from_bytes(payload[12:44], "big")
+    (memo_len,) = struct.unpack(">H", payload[44:46])
+    if 46 + memo_len > len(payload):
+        return None
     memo = payload[46 : 46 + memo_len]
     if pedersen_commit_asset(amount, blinding, asset_id) != c_out:
         return None
@@ -219,7 +348,7 @@ class OutputSpecV2:
     asset_id: int
     blinding: int
     note_pk: bytes          # 33 bytes
-    envelope: crypto.EncryptedEnvelope
+    envelope: Any           # crypto.EncryptedEnvelope or HybridPQEnvelope
 
 
 @dataclass
@@ -318,7 +447,7 @@ class ParsedTransferV2:
     version: int
     pool_id: bytes
     nullifiers: List[bytes]
-    outputs: List[Tuple[bytes, bytes, bytes, crypto.EncryptedEnvelope]]  # (C, asset_tag, P, env)
+    outputs: List[Tuple[bytes, bytes, bytes, Any]]  # (C, asset_tag, P, EncryptedEnvelope|HybridPQEnvelope)
     exits: List[ExitSpecV2]
 
 
@@ -345,7 +474,7 @@ def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
 
     (num_outputs,) = struct.unpack_from(">H", data, pos)
     pos += 2
-    outputs: List[Tuple[bytes, bytes, bytes, crypto.EncryptedEnvelope]] = []
+    outputs: List[Tuple[bytes, bytes, bytes, Any]] = []
     for _ in range(num_outputs):
         (ob_len,) = struct.unpack_from(">I", data, pos)
         pos += 4
@@ -356,11 +485,17 @@ def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
         p_out = ob[66:99]
         (ev_len,) = struct.unpack_from(">I", ob, 99)
         ev_bytes = ob[103 : 103 + ev_len]
-        eph = ev_bytes[0:33]
-        nonce = ev_bytes[33:45]
-        (ct_len,) = struct.unpack_from(">H", ev_bytes, 45)
-        ct = ev_bytes[47 : 47 + ct_len]
-        env = crypto.EncryptedEnvelope(ephemeral_pk=eph, nonce=nonce, ciphertext=ct)
+        if (
+            len(ev_bytes) == PQ_ENVELOPE_TOTAL_BYTES
+            and ev_bytes[0] == pq_kem.ENVELOPE_VERSION_HYBRID_PQ
+        ):
+            env: Any = HybridPQEnvelope.deserialize(ev_bytes)
+        else:
+            eph = ev_bytes[0:33]
+            nonce = ev_bytes[33:45]
+            (ct_len,) = struct.unpack_from(">H", ev_bytes, 45)
+            ct = ev_bytes[47 : 47 + ct_len]
+            env = crypto.EncryptedEnvelope(ephemeral_pk=eph, nonce=nonce, ciphertext=ct)
         outputs.append((c_out, asset_tag, p_out, env))
 
     (num_exits,) = struct.unpack_from(">H", data, pos)
