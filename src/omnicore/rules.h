@@ -49,6 +49,8 @@ const uint16_t FEATURE_NONFUNGIBLE_ISSUER = 18;
 const uint16_t FEATURE_SEND_TO_MANY = 19;
 //! Feature identifier to enable NFTs
 const uint16_t FEATURE_NFTS = 20;
+//! Feature identifier to reject token amounts above the signed 64-bit range in DEx sell offers and send-to-many transactions
+const uint16_t FEATURE_AMOUNTBOUNDS = 21;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
@@ -176,6 +178,8 @@ public:
     int FREEDEX_FEATURE_BLOCK;
     //! Block to activate the ability for only issuers to update issuer data on NFTs
     int NONFUNGIBLETOKEN_ISSUER_DATA;
+    //! Block to reject token amounts above the signed 64-bit range in DEx sell offers and send-to-many transactions
+    int AMOUNTBOUNDS_FEATURE_BLOCK;
 
     /** Returns a mapping of transaction types, and the blocks at which they are enabled. */
     virtual std::vector<TransactionRestriction> GetRestrictions() const;

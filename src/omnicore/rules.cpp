@@ -270,6 +270,7 @@ CMainConsensusParams::CMainConsensusParams()
     FREEZENOTICE_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     FREEDEX_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     NONFUNGIBLETOKEN_ISSUER_DATA = NEVER_ACTIVATED_BLOCK;
+    AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
 }
 
 /**
@@ -320,6 +321,7 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     FREEZENOTICE_FEATURE_BLOCK = 0;
     FREEDEX_FEATURE_BLOCK = 0;
     NONFUNGIBLETOKEN_ISSUER_DATA = 0;
+    AMOUNTBOUNDS_FEATURE_BLOCK = 0;
 }
 
 /**
@@ -370,6 +372,7 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     FREEZENOTICE_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     FREEDEX_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     NONFUNGIBLETOKEN_ISSUER_DATA = NEVER_ACTIVATED_BLOCK;
+    AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
 }
 
 //! Consensus parameters for mainnet
@@ -596,6 +599,9 @@ bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClient
         case FEATURE_NFTS:
             MutableConsensusParams().MSC_NFT_BLOCK = activationBlock;
         break;
+        case FEATURE_AMOUNTBOUNDS:
+            MutableConsensusParams().AMOUNTBOUNDS_FEATURE_BLOCK = activationBlock;
+        break;
         default:
             supported = false;
         break;
@@ -685,6 +691,9 @@ bool DeactivateFeature(uint16_t featureId, int transactionBlock)
         case FEATURE_NFTS:
             MutableConsensusParams().MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
         break;
+        case FEATURE_AMOUNTBOUNDS:
+            MutableConsensusParams().AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+        break;
         default:
             return false;
         break;
@@ -722,6 +731,7 @@ std::string GetFeatureName(uint16_t featureId)
         case FEATURE_DELEGATEDISSUANCE: return "Activate delegated issuance of tokens";
         case FEATURE_SEND_TO_MANY: return "Activate send-to-many transactions";
         case FEATURE_NFTS: return "Activate NFT transactions";
+        case FEATURE_AMOUNTBOUNDS: return "Reject oversized token amounts";
 
         default: return "Unknown feature";
     }
@@ -786,6 +796,9 @@ bool IsFeatureActivated(uint16_t featureId, int transactionBlock)
         break;
         case FEATURE_NFTS:
             activationBlock = params.MSC_NFT_BLOCK;
+        break;
+        case FEATURE_AMOUNTBOUNDS:
+            activationBlock = params.AMOUNTBOUNDS_FEATURE_BLOCK;
         break;
         default:
             return false;

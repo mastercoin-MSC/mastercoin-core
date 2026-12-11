@@ -102,6 +102,7 @@ BOOST_AUTO_TEST_CASE(unactivated_features_stay_disabled_past_999999)
         FEATURE_DELEGATEDISSUANCE,
         FEATURE_SEND_TO_MANY,
         FEATURE_NFTS,
+        FEATURE_AMOUNTBOUNDS,
     };
 
     for (int height : {999998, 999999, 1000000, 2000000}) {

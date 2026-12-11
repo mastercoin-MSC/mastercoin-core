@@ -206,6 +206,9 @@ inline std::string error_str(int ec) {
       case PKT_ERROR_TRADEOFFER -48:
           ec_str = "Sender already has an active sell offer for the property";
           break;
+      case PKT_ERROR_TRADEOFFER -50:
+          ec_str = "Amount desired or minimum fee out of range";
+          break;
 
       case DEX_ERROR_SELLOFFER -101:
           ec_str = "Value out of range or zero";

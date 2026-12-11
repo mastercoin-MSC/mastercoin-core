@@ -1699,6 +1699,20 @@ int CMPTransaction::logicMath_SendToMany()
             return (PKT_ERROR_SEND_MANY -27);
         }
 
+        // Oversized per-output amounts wrap negative in the int64_t
+        // tally updates below, and the uint64_t total can wrap around
+        // to match nValue, so the equality check cannot catch them.
+        // Once FEATURE_AMOUNTBOUNDS is activated, reject them.  Without
+        // the activation, behaviour is unchanged, because such outputs
+        // are valid today wherever send-to-many is enabled (see the
+        // issue #19 audit in tx.h).  The same activation as for the
+        // DEx sell offer guard is used, so one activation transaction
+        // enables both rejections.
+        if (IsFeatureActivated(FEATURE_AMOUNTBOUNDS, block) && MAX_INT_8_BYTES < amount) {
+            PrintToLog("%s(): rejected: amount for output %d out of range\n", __func__, output);
+            return (PKT_ERROR_SEND_MANY -30);
+        }
+
         totalAmount += amount;
         totalOutputs += 1;
     }
@@ -1748,6 +1762,22 @@ int CMPTransaction::logicMath_TradeOffer()
     if (MAX_INT_8_BYTES < nValue) {
         PrintToLog("%s(): rejected: value out of range or zero: %d\n", __func__, nValue);
         return (PKT_ERROR_TRADEOFFER -23);
+    }
+
+    // Oversized amount_desired or min_fee values wrap negative in the
+    // int64_t parameters of DEx_offerCreate/DEx_offerUpdate, and the
+    // wrapped values are stored in the resulting offer.  Once
+    // FEATURE_AMOUNTBOUNDS is activated, reject them for offer creations
+    // and updates.  Cancel actions ignore both fields, and are not
+    // affected.  Without the activation, behaviour is unchanged, because
+    // such offers are valid today (see the issue #19 audit in tx.h).
+    if (IsFeatureActivated(FEATURE_AMOUNTBOUNDS, block)) {
+        const bool createsOrUpdatesOffer = (version == MP_TX_PKT_V0) ? (0 != nValue)
+                                                                      : (NEW == subaction || UPDATE == subaction);
+        if (createsOrUpdatesOffer && (MAX_INT_8_BYTES < amount_desired || MAX_INT_8_BYTES < min_fee)) {
+            PrintToLog("%s(): rejected: amount desired or minimum fee out of range\n", __func__);
+            return (PKT_ERROR_TRADEOFFER -50);
+        }
     }
 
     // Ensure only OMNI and TOMNI are allowed, when the DEx is not yet free
