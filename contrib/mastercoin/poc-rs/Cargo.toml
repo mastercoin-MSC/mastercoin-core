@@ -1,0 +1,10 @@
+[package]
+name = "mastercoin-shielded"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust prover, verifier, and independent log replayer for the Mastercoin Shielded Layer PoC"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
