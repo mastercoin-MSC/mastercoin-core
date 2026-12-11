@@ -1878,6 +1878,69 @@ static UniValue omni_getorderbook(const JSONRPCRequest& request)
     return response;
 }
 
+static UniValue omni_getactivemarkets(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getactivemarkets",
+       "\nList active markets on the distributed token exchange.\n"
+       "\nA market is a pair of properties (tokens for sale, tokens desired) with at least one active offer.\n",
+       {},
+       RPCResult{
+           RPCResult::Type::ARR, "", "",
+           {
+               {RPCResult::Type::OBJ, "", "",
+               {
+                    {RPCResult::Type::NUM, "propertyidforsale", "the identifier of the tokens put up for sale"},
+                    {RPCResult::Type::BOOL, "propertyidforsaleisdivisible", "whether the tokens for sale are divisible"},
+                    {RPCResult::Type::NUM, "propertyiddesired", "the identifier of the tokens desired in exchange"},
+                    {RPCResult::Type::BOOL, "propertyiddesiredisdivisible", "whether the desired tokens are divisible"},
+                    {RPCResult::Type::NUM, "offers", "the number of active offers in this market"},
+               }},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getactivemarkets", "")
+           + HelpExampleRpc("omni_getactivemarkets", "")
+       }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+
+    // Aggregate the active offers of the distributed exchange by market,
+    // using the same iteration over the in-memory trade map as
+    // omni_getorderbook. The std::map keeps the result sorted by
+    // (propertyidforsale, propertyiddesired).
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> mapMarketOffers;
+    {
+        LOCK(cs_tally);
+        for (md_PropertiesMap::const_iterator my_it = metadex.begin(); my_it != metadex.end(); ++my_it) {
+            const md_PricesMap& prices = my_it->second;
+            for (md_PricesMap::const_iterator it = prices.begin(); it != prices.end(); ++it) {
+                const md_Set& indexes = it->second;
+                for (md_Set::const_iterator it = indexes.begin(); it != indexes.end(); ++it) {
+                    const CMPMetaDEx& obj = *it;
+                    mapMarketOffers[std::make_pair(obj.getProperty(), obj.getDesProperty())] += 1;
+                }
+            }
+        }
+    }
+
+    UniValue response(UniValue::VARR);
+    for (std::map<std::pair<uint32_t, uint32_t>, uint64_t>::const_iterator it = mapMarketOffers.begin(); it != mapMarketOffers.end(); ++it) {
+        const uint32_t propertyIdForSale = it->first.first;
+        const uint32_t propertyIdDesired = it->first.second;
+
+        UniValue market(UniValue::VOBJ);
+        market.pushKV("propertyidforsale", (uint64_t) propertyIdForSale);
+        market.pushKV("propertyidforsaleisdivisible", isPropertyDivisible(propertyIdForSale));
+        market.pushKV("propertyiddesired", (uint64_t) propertyIdDesired);
+        market.pushKV("propertyiddesiredisdivisible", isPropertyDivisible(propertyIdDesired));
+        market.pushKV("offers", it->second);
+        response.push_back(market);
+    }
+
+    return response;
+}
+
 static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
 {
 #ifdef ENABLE_WALLET
@@ -2850,6 +2913,7 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_getactivedexsells",         &omni_getactivedexsells,          {"address"} },
     { "omni layer (data retrieval)", "omni_getactivecrowdsales",       &omni_getactivecrowdsales,        {} },
     { "omni layer (data retrieval)", "omni_getorderbook",              &omni_getorderbook,               {"propertyid", "propertyid"} },
+    { "omni layer (data retrieval)", "omni_getactivemarkets",          &omni_getactivemarkets,           {} },
     { "omni layer (data retrieval)", "omni_gettrade",                  &omni_gettrade,                   {"txid"} },
     { "omni layer (data retrieval)", "omni_getsto",                    &omni_getsto,                     {"txid", "recipientfilter"} },
     { "omni layer (data retrieval)", "omni_listblocktransactions",     &omni_listblocktransactions,      {"index"} },

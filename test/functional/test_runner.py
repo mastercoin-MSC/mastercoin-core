@@ -351,6 +351,7 @@ BASE_SCRIPTS = [
     'omni_clientexpiry.py',
     'omni_metadexprices.py',
     'omni_metadexphase3.py',
+    'omni_activemarkets.py',
     'omni_stov1.py',
     'omni_deactivation.py',
     'omni_freeze.py',
