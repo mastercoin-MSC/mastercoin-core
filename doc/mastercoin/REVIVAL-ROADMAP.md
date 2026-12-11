@@ -76,9 +76,18 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 
 ## Phase 5 — Issuers and exchange
 
-11. **Issuer tooling.** The Track 2a proxy is the backend; add the
-    operational layer for managed-property issuers (fee handling,
-    freezing workflows, reporting). Gate: one issuer pilot.
+11. **Issuer tooling — pilot target: a private stablecoin on Mastercoin,
+    settled on the Bitcoin network (named target, Antony, 11 Dec 2026).**
+    The Track 2a proxy is the backend; add the operational layer for
+    managed-property issuers (fee handling, freezing workflows,
+    reporting). The pilot thesis: issuers are moving toward privacy as a
+    feature (Circle's USDCx on Aleo is the proof of appetite), and
+    Mastercoin is the only stack that pairs a decade-live managed-property
+    issuance layer (grant/revoke, freezing) with a shielded transfer
+    layer that is private by default yet auditable by the issuer
+    (auditor view-key export, Phase 4) — private for users, auditable
+    for the issuer's compliance desk, settled on Bitcoin. Gate: one
+    issuer pilot, structured as a private stablecoin issuance.
 12. **DEX, in evidence order.** (a) Metadex UX on existing consensus;
     (b) atomic swaps (no activation needed); (c) external venue routes
     (e.g. Hyperliquid) — DEFERRED by Antony until the DEX design review
