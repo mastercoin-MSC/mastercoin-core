@@ -464,20 +464,66 @@ UniValue CRPCTable::execute(const JSONRPCRequest &request) const
     throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Method not found");
 }
 
+/**
+ * Log the outcome of an Omni Layer RPC call (#264).
+ *
+ * Only the method name and the outcome are logged -- on failure, the
+ * numeric RPC error code is included. Parameters and results are never
+ * written to the log, mirroring the redaction posture of the request
+ * logging in JSONRPCRequest::parse (rpc/request.cpp), which likewise
+ * only logs the method name. The logging is gated by the "rpc" debug
+ * category (-debug=rpc); with the category disabled, nothing is logged
+ * and no work is done beyond the category check.
+ */
+static void LogOmniRPCOutcome(const std::string& strMethod, bool fSuccess, int nErrorCode)
+{
+    if (!LogAcceptCategory(BCLog::RPC, BCLog::Level::Debug)) {
+        return;
+    }
+    // All Omni Layer RPC methods carry the "omni_" prefix; other RPCs
+    // are not affected by this logging.
+    if (strMethod.rfind("omni_", 0) != 0) {
+        return;
+    }
+    if (fSuccess) {
+        LogPrint(BCLog::RPC, "Omni RPC succeeded: method=%s\n", SanitizeString(strMethod));
+    } else {
+        LogPrint(BCLog::RPC, "Omni RPC failed: method=%s code=%d\n", SanitizeString(strMethod), nErrorCode);
+    }
+}
+
 static bool ExecuteCommand(const CRPCCommand& command, const JSONRPCRequest& request, UniValue& result, bool last_handler)
 {
     try
     {
         RPCCommandExecution execution(request.strMethod);
         // Execute, convert arguments to array if necessary
+        bool fExecuted;
         if (request.params.isObject()) {
-            return command.actor(transformNamedArguments(request, command.argNames), result, last_handler);
+            fExecuted = command.actor(transformNamedArguments(request, command.argNames), result, last_handler);
         } else {
-            return command.actor(request, result, last_handler);
+            fExecuted = command.actor(request, result, last_handler);
         }
+        if (fExecuted) {
+            LogOmniRPCOutcome(request.strMethod, /*fSuccess=*/true, /*nErrorCode=*/0);
+        }
+        return fExecuted;
+    }
+    catch (const UniValue& err)
+    {
+        int nErrorCode = RPC_MISC_ERROR;
+        if (err.isObject()) {
+            const UniValue& code = find_value(err.get_obj(), "code");
+            if (code.isNum()) {
+                nErrorCode = code.getInt<int>();
+            }
+        }
+        LogOmniRPCOutcome(request.strMethod, /*fSuccess=*/false, nErrorCode);
+        throw;
     }
     catch (const std::exception& e)
     {
+        LogOmniRPCOutcome(request.strMethod, /*fSuccess=*/false, RPC_MISC_ERROR);
         throw JSONRPCError(RPC_MISC_ERROR, e.what());
     }
 }

@@ -366,6 +366,7 @@ BASE_SCRIPTS = [
     'omni_referenceamount.py',
     'omni_blocktxbatch.py',
     'omni_rest.py',
+    'omni_rpclogging.py',
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
 ]
