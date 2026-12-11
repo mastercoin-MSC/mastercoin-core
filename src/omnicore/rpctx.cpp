@@ -578,7 +578,7 @@ static UniValue omni_sendtomany(const JSONRPCRequest& request)
             "Too many receivers for one send-to-many transaction: %d receivers do not fit into "
             "an OP_RETURN output with -datacarriersize=%d. Send at most %d receivers per "
             "transaction, or raise -datacarriersize, if the network relays larger OP_RETURN outputs",
-            nReceivers, nMaxDatacarrierBytes, nMaxReceivers));
+            nReceivers, GetMaxDatacarrierBytes(), nMaxReceivers));
     }
 
     int payloadOutputCount = GetDryPayloadOutputCount(fromAddress, "", testPayload, pwallet.get());

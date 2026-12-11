@@ -91,7 +91,7 @@ bool OmniCore_Encode_ClassC(const std::vector<unsigned char>& vchPayload,
     std::vector<unsigned char> vchOmBytes = GetOmMarker();
     vchData.insert(vchData.end(), vchOmBytes.begin(), vchOmBytes.end());
     vchData.insert(vchData.end(), vchPayload.begin(), vchPayload.end());
-    if (vchData.size() > nMaxDatacarrierBytes) { return false; }
+    if (vchData.size() > mastercore::GetMaxDatacarrierBytes()) { return false; }
 
     CScript script;
     script << OP_RETURN << vchData;
