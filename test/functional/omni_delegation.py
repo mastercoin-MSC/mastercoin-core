@@ -269,6 +269,12 @@ class OmniDelegation(BitcoinTestFramework):
         sink_balance = node.omni_getbalance(sink_address, 3)
         assert_equal(sink_balance['balance'], "1085")
 
+        # omni_getwalletaddressbalances reports the block the balances are as of
+        wallet_balances = node.omni_getwalletaddressbalances()
+        assert len(wallet_balances) > 0
+        for entry in wallet_balances:
+            assert_equal(entry['block'], node.omni_getinfo()['block'])
+
 
 
 if __name__ == '__main__':

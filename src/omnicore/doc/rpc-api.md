@@ -1247,6 +1247,7 @@ Returns a list of all token balances for every wallet address.
 [                           // (array of JSON objects)
   {
     "address" : "address",      // (string) the address linked to the following balances
+    "block" : n,                // (number) the index of the last processed block, i.e. the block the balances are as of
     "balances" :
     [
       {

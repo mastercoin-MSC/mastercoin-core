@@ -1328,6 +1328,7 @@ static UniValue omni_getwalletaddressbalances(const JSONRPCRequest& request)
                {RPCResult::Type::OBJ, "", "",
                {
                    {RPCResult::Type::STR, "address", "the address linked to the following balances"},
+                   {RPCResult::Type::NUM, "block", "the index of the last processed block, i.e. the block the balances are as of"},
                    {RPCResult::Type::ARR, "balances", "",
                    {
                        {RPCResult::Type::OBJ, "", "",
@@ -1361,6 +1362,9 @@ static UniValue omni_getwalletaddressbalances(const JSONRPCRequest& request)
 
     std::set<std::string> addresses = getWalletAddresses(request, fIncludeWatchOnly);
 
+    // The balances below reflect the state as of the last processed block
+    const int blockHeight = GetHeight();
+
     LOCK(cs_tally);
     for(const std::string& address : addresses) {
         CMPTally* addressTally = getTally(address);
@@ -1392,6 +1396,7 @@ static UniValue omni_getwalletaddressbalances(const JSONRPCRequest& request)
         if (arrBalances.size() > 0) {
             UniValue objEntry(UniValue::VOBJ);
             objEntry.pushKV("address", TryEncodeOmniAddress(address));
+            objEntry.pushKV("block", blockHeight);
             objEntry.pushKV("balances", arrBalances);
             response.push_back(objEntry);
         }
