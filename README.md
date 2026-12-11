@@ -1,3 +1,9 @@
+> **Fork notice:** This is the voantony maintained fork of Omni Core.
+> The maintained line, its base, its compatibility promise (no consensus
+> changes) and the table of included fixes are documented in
+> [README-FORK.md](README-FORK.md). Upstream is
+> https://github.com/OmniLayer/omnicore.
+
 Omni Core (beta) integration/staging tree
 =========================================
 
