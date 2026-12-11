@@ -1,0 +1,207 @@
+# Release binary packaging for Mastercoin Core (omnicored, omnicore-cli,
+# omnicore-tx, Mastercoin-Qt / omnicore-qt, and mastercoin-shielded).
+#
+# Runs on:
+#   - Pushing a version tag matching `v*` (publishes a Draft GitHub Release)
+#   - Manual `workflow_dispatch` (uploads downloadable tarballs + SHA256SUMS
+#     as workflow artifacts without creating a release)
+name: Release Builds
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for tarballs (defaults to short SHA)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version label
+        id: ver
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=dev-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
+            bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev \
+            qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-release-linux-${{ github.run_id }}
+          restore-keys: |
+            ccache-release-linux-
+            ccache-qt-Linux-
+            ccache-Linux-
+
+      - name: Configure and build Mastercoin Core + Mastercoin-Qt
+        run: |
+          ./autogen.sh
+          ./configure --with-gui=qt5 --disable-bench --disable-tests --with-incompatible-bdb \
+            CC="ccache gcc" CXX="ccache g++"
+          make -j"$(nproc)" -C src omnicored omnicore-cli omnicore-tx omnicore-wallet qt/omnicore-qt
+
+      - name: Build mastercoin-shielded (Rust)
+        run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+
+      - name: Package Linux x86_64 tarball
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          PKG="mastercoin-core-${TAG}-x86_64-linux-gnu"
+          mkdir -p "dist/${PKG}/bin"
+          cp src/omnicored src/omnicore-cli src/omnicore-tx src/omnicore-wallet \
+             src/qt/omnicore-qt \
+             contrib/mastercoin/poc-rs/target/release/mastercoin-shielded \
+             "dist/${PKG}/bin/"
+          strip "dist/${PKG}/bin/"*
+          cp README.md COPYING SECURITY.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh "dist/${PKG}.tar.gz"
+          cat "dist/${PKG}.tar.gz.sha256"
+
+      - name: Upload Linux x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-macos-arm64:
+    runs-on: macos-14
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version label
+        id: ver
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=dev-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install automake libtool pkg-config boost libevent qt@5 qrencode ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-release-macos-${{ github.run_id }}
+          restore-keys: |
+            ccache-release-macos-
+
+      - name: Configure and build Mastercoin Core + Mastercoin-Qt (macOS arm64)
+        run: |
+          QT5_PREFIX="$(brew --prefix qt@5)"
+          BOOST_PREFIX="$(brew --prefix boost)"
+          LIBEVENT_PREFIX="$(brew --prefix libevent)"
+          QR_PREFIX="$(brew --prefix qrencode)"
+          export PATH="${QT5_PREFIX}/bin:${PATH}"
+          export PKG_CONFIG_PATH="${QT5_PREFIX}/lib/pkgconfig:${LIBEVENT_PREFIX}/lib/pkgconfig:${QR_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export CPPFLAGS="-I${BOOST_PREFIX}/include -I${LIBEVENT_PREFIX}/include -I${QT5_PREFIX}/include"
+          export LDFLAGS="-L${BOOST_PREFIX}/lib -L${LIBEVENT_PREFIX}/lib -L${QT5_PREFIX}/lib"
+          ./autogen.sh
+          ./configure --with-gui=qt5 --disable-bench --disable-tests \
+            --without-bdb --with-sqlite=yes --disable-zmq \
+            --with-boost-libdir="${BOOST_PREFIX}/lib" \
+            CC="ccache clang" CXX="ccache clang++"
+          make -j"$(sysctl -n hw.ncpu)" -C src omnicored omnicore-cli omnicore-tx omnicore-wallet qt/omnicore-qt
+
+      - name: Build mastercoin-shielded (Rust)
+        run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+
+      - name: Package macOS arm64 tarball
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          PKG="mastercoin-core-${TAG}-arm64-apple-darwin"
+          mkdir -p "dist/${PKG}/bin"
+          cp src/omnicored src/omnicore-cli src/omnicore-tx src/omnicore-wallet \
+             src/qt/omnicore-qt \
+             contrib/mastercoin/poc-rs/target/release/mastercoin-shielded \
+             "dist/${PKG}/bin/"
+          strip -x "dist/${PKG}/bin/"* || true
+          cp README.md COPYING SECURITY.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh "dist/${PKG}.tar.gz"
+          cat "dist/${PKG}.tar.gz.sha256"
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  publish:
+    needs: [build-linux-x86_64, build-macos-arm64]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS
+        run: |
+          cd release-files
+          cat *.sha256 | sort > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mastercoin-core-release-bundle
+          path: |
+            release-files/*.tar.gz
+            release-files/SHA256SUMS
+
+      - name: Create Draft GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-files/*.tar.gz release-files/SHA256SUMS \
+            --draft \
+            --title "Mastercoin Core ${GITHUB_REF_NAME}" \
+            --generate-notes
