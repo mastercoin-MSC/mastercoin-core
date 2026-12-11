@@ -29,11 +29,21 @@ class FundedSendTestingSetup : public TestChain100Setup
 public:
     void ProccessAndSyncBlocks(const std::vector<CMutableTransaction>& txns)
     {
-        auto height = GetActiveChain().Height();
         CreateAndProcessBlock(txns, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-        for (int i = 0; i < 100 && GetActiveChain().Height() != height + 1; i++) {
+        // GetActiveChain() reads the OmniCore validation interface's cached
+        // chain view, which is updated on a background thread and can lag
+        // the real chain tip by several blocks after mining. The wallet
+        // setup below snapshots the wallet's last processed block from this
+        // view, while the rescan reads the real chain; if the view is still
+        // behind, coinbase transactions end up confirmed at heights above
+        // the wallet's last processed height (negative chain depth) or no
+        // coinbase is considered mature yet. Wait until the cached view has
+        // caught up with the chainstate tip before proceeding.
+        const int target_height = m_node.chainman->ActiveChain().Height();
+        for (int i = 0; i < 10000 && GetActiveChain().Height() != target_height; i++) {
             std::this_thread::sleep_for(1ms);
         }
+        BOOST_REQUIRE_EQUAL(GetActiveChain().Height(), target_height);
     }
     FundedSendTestingSetup()
     {
@@ -67,7 +77,11 @@ public:
         int changePos = -1;
         wallet::CCoinControl dummy;
         auto result = wallet::CreateTransaction(*wallet, recipients, changePos, dummy);
-        BOOST_CHECK(result.has_value());
+        // Require (not just check) success: the result is dereferenced
+        // unconditionally below, so a failed creation would otherwise
+        // abort the whole test binary on the empty Result instead of
+        // reporting a test failure.
+        BOOST_REQUIRE(result.has_value());
         auto tx = result->tx;
         wallet->CommitTransaction(tx, {}, {});
         CMutableTransaction blocktx;
