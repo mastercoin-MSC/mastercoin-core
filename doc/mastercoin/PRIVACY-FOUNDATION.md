@@ -344,17 +344,25 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     them atomically in a single **Blinded M2 transfer** with $O(1)$ decoy rings,
     1-of-K Asset Surjection Proofs (hiding both amounts and asset IDs), 64-bit
     Bulletproofs, and Hybrid PQ envelopes (1,229 B for one-block memos) that chain cleanly into subsequent spends.
-- **Milestone 6 (this branch, `feat/mastercoin-m6-smart-properties`)**:
+- **Milestone 6 (merged to `main` / `maintained`, PR #20)**:
   - **Fixed & Managed Smart Properties + Issuer Compliance** (`poc/smart_property.py`):
     completes all four original Mastercoin whitepaper pillars — fixed-supply genesis
     Hybrid PQ minting, Schnorr-authenticated managed Grant/Revoke with auditable supply
     caps, issuer Freeze/Unfreeze at peg-out without freezing the bridge reserve, and
     read-only Hybrid PQ auditor selective disclosure.
   - Extended `.github/workflows/shielded-ci.yml` with `bench-m2` and full M1–M6 discovery.
-- **Future / Later Roadmap — Cross-Chain Monero (XMR) Integration**:
-  - Keep Bitcoin + Omni Core as the canonical L1 settlement/anchor layer (for existing
-    Omni properties and unilateral `nLockTime` exits), and explore bridging **Monero (XMR)**
-    as a Confidential Asset ($H_{\text{XMR}}$) inside the Mastercoin L2 shielded pool via
-    **cross-chain adaptor-signature atomic swaps** (secp256k1 ↔ ed25519), enabling atomic
-    shielded XMR ↔ OMNI/USDT/Smart Property DEX swaps, Guardian Vaults, and CFDs without
-    inheriting Monero multisig custody risk.
+- **Milestone 8 (PR #26, `feat/mastercoin-m8-xmr-btc-adaptor-swap`) — Trustless XMR ↔ Mastercoin L2 Cross-Curve Adaptor Swaps**:
+  - **Phase A Cryptographic Core (`poc/xmr_swap.py`, `test_m8_xmr_swap.py`)**: pure-Python
+    RFC 8032 Ed25519 arithmetic, zero modular-wrap `secp256k1 ↔ Ed25519` Cross-Curve DLEQ
+    proofs, secp256k1 Schnorr adaptor signatures, and `XMRMastercoinSwapEngine` settling
+    any L2 Confidential Asset (BTC/USDT/OMNI/Smart Properties) into a Blinded + Hybrid PQ
+    stealth note with zero Monero multisig custody and zero forced MSC fees.
+  - **Next: Live Bitcoin Signet ↔ Monero Stagenet Execution (Owner: Muse)**:
+    1. **BTC L2 peg-in bridge** (2-of-3 P2SH BTC peg + `nLockTime` unilateral refund) or
+       direct Bitcoin L1 Taproot/P2WSH lock script;
+    2. **Monero `monero-wallet-rpc` wiring** (2-party lock output $S_{\text{lock}} = S_{\text{maker}} + T_{\text{ed}}$,
+       confirmation monitoring, and secret $t$ extraction from confirmed Monero spends);
+    3. **Rust port** of `xmr_swap.py` into `rust/crates/` / `poc-rs` (constant-time
+       Ed25519 + secp256k1 DLEQ/adaptor) + DEX relay swap negotiation;
+    4. **Phase B (later)**: bridged $H_{\text{XMR}}$ Confidential Asset inside the shielded
+       pool for instant sub-second XMR ↔ BTC ↔ USDT ↔ OMNI swaps, Guardian Vaults, and CFDs.

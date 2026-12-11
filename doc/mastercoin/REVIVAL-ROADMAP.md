@@ -89,10 +89,22 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
     for the issuer's compliance desk, settled on Bitcoin. Gate: one
     issuer pilot, structured as a private stablecoin issuance.
 12. **DEX, in evidence order.** (a) Metadex UX on existing consensus;
-    (b) atomic swaps (no activation needed); (c) external venue routes
-    (e.g. Hyperliquid) — DEFERRED by Antony until the DEX design review
-    (Gemini) has been presented; do not let a bridged listing lock the
-    architecture by sunk cost.
+    (b) atomic swaps (no activation needed) — **BTC ↔ XMR cross-chain
+    adaptor swaps** (cryptographic core in PR #26, `poc/xmr_swap.py`).
+    Remaining deliverables for live Bitcoin Signet ↔ Monero Stagenet
+    swaps (**Owner: Muse**):
+    - **BTC L2 peg-in bridge** (2-of-3 P2SH BTC peg + `nLockTime`
+      unilateral refund) or direct Bitcoin L1 Taproot/P2WSH lock script;
+    - **Monero `monero-wallet-rpc` integration** (2-party Ed25519 lock
+      output `S_lock = S_maker + T_ed`, confirmation verification, and
+      secret `t` extraction from confirmed Monero spend);
+    - **Rust port** of `xmr_swap.py` into `rust/crates/` / `poc-rs`
+      (constant-time Ed25519 + secp256k1 DLEQ/adaptor) + DEX relay swap
+      negotiation.
+    Gate: end-to-end Signet ↔ Stagenet atomic swap + abort/refund proof.
+    (c) external venue routes (e.g. Hyperliquid) — DEFERRED by Antony
+    until the DEX design review (Gemini) has been presented; do not let
+    a bridged listing lock the architecture by sunk cost.
 
 ## Rust-first architecture policy (adopted 11 Dec 2026)
 
