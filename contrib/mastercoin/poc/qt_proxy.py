@@ -5,6 +5,10 @@ that Mastercoin-Qt (or CLI clients) can call to manage:
   - Hybrid PQ (ML-KEM-768 + X25519) receiving addresses & read-only auditor view keys
   - Savings / Rate-Limited Guardian Vaults (create, withdraw, finalize, guardian clawback)
   - Oracle-Attested CFDs (open, settle with oracle attestation, cooperative close)
+  - Smart Properties (fixed & managed issuance: create, grant to an optional
+    recipient, revoke, issuer freeze) with issued notes inserted into the
+    attached shielded pool; Merkle root / inclusion-proof routes serve the
+    attached pool's note tree (standalone local tree only when no pool)
   - L1 48-byte pool-bound OP_RETURN checkpoint quorum & anti-equivocation
     verification (optionally refreshed by scanning a node's JSON-RPC)
 
@@ -17,14 +21,19 @@ import hashlib
 import hmac
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
 
 from . import crypto, pq_kem
+from .bridge import NoteRecord
 from .cfd import CFDContractSpec, OracleAttestation, ShieldedCFDEngine
 from .l1_anchor import L1AnchorVerifier
+from .m2 import IncrementalMerkleTree, hash_note_leaf
+from .smart_property import IssuedPropertyNote, SmartPropertyRegistry, SmartPropertySpec
 from .v2 import (
     HybridShieldedAddress,
     PoolCheckpoint,
@@ -55,6 +64,7 @@ class MastercoinQtProxy:
         initial_epoch: int = 1,
         pool: Optional[object] = None,
         l1_rpc: Optional[object] = None,
+        bridge_reserve_address: str = "2NMastercoinBridge",
     ) -> None:
         if not auth_token:
             raise ValueError("MastercoinQtProxy requires a non-empty auth_token")
@@ -73,6 +83,18 @@ class MastercoinQtProxy:
             # ShieldedTransferV2 when a pool is attached.
             self.vault_engine.attach_pool(pool)
         self.cfd_engine = ShieldedCFDEngine(initial_epoch=initial_epoch)
+        # M7: Smart Property registry (fixed & managed issuance). The
+        # bridge reserve address can never be frozen (see
+        # SmartPropertyRegistry.set_freeze).
+        self.sp_registry = SmartPropertyRegistry(
+            bridge_reserve_address=bridge_reserve_address
+        )
+        # M7: the attached shielded pool (if any) is the canonical note
+        # set: issued property notes are inserted into it and the Merkle
+        # routes serve its note tree. The standalone local tree is only a
+        # fallback for proxies running without a pool.
+        self.pool = pool
+        self.merkle_tree = IncrementalMerkleTree()
         self.l1_verifier = L1AnchorVerifier()
         # M4.1: optional OmniRPC handle; when present, checkpoint
         # verification first refreshes the anchor set by scanning the
@@ -116,7 +138,8 @@ class MastercoinQtProxy:
             def do_GET(self) -> None:
                 if not self._check_auth():
                     return
-                if self.path == "/wallet/info":
+                parsed = urlparse(self.path)
+                if parsed.path == "/wallet/info":
                     with parent._lock:
                         self._send_json(
                             200,
@@ -131,11 +154,13 @@ class MastercoinQtProxy:
                                 "epoch": parent.vault_engine.current_epoch,
                                 "vault_count": len(parent.vault_engine.vaults),
                                 "cfd_count": len(parent.cfd_engine.contracts),
+                                "property_count": len(parent.sp_registry.properties),
+                                "merkle_leaf_count": len(parent.note_tree().leaves),
                             },
                         )
                     return
 
-                if self.path == "/wallet/audit-key":
+                if parsed.path == "/wallet/audit-key":
                     # Read-only Hybrid PQ incoming view key (never exposes spend_sk!)
                     with parent._lock:
                         self._send_json(
@@ -155,7 +180,7 @@ class MastercoinQtProxy:
                         )
                     return
 
-                if self.path == "/wallet/vaults":
+                if parsed.path == "/wallet/vaults":
                     with parent._lock:
                         vaults = [
                             {
@@ -172,7 +197,57 @@ class MastercoinQtProxy:
                         self._send_json(200, {"vaults": vaults})
                     return
 
-                if self.path == "/wallet/cfds":
+                if parsed.path == "/wallet/properties":
+                    with parent._lock:
+                        props = [
+                            {
+                                "property_id": pid,
+                                "name": st.spec.name,
+                                "ticker": st.spec.ticker,
+                                "managed": st.spec.managed,
+                                "circulating_supply": st.circulating_supply,
+                                "max_supply": st.spec.max_supply,
+                                "frozen_count": len(st.frozen_l1_addresses),
+                            }
+                            for pid, st in parent.sp_registry.properties.items()
+                        ]
+                        self._send_json(200, {"properties": props})
+                    return
+
+                if parsed.path == "/wallet/merkle/root":
+                    with parent._lock:
+                        tree = parent.note_tree()
+                        self._send_json(
+                            200,
+                            {
+                                "count": len(tree.leaves),
+                                "root": tree.root().hex(),
+                                "source": "pool" if parent.pool is not None else "local",
+                            },
+                        )
+                    return
+
+                if parsed.path == "/wallet/merkle/proof":
+                    qs = parse_qs(parsed.query)
+                    try:
+                        idx = int(qs.get("index", ["-1"])[0])
+                        with parent._lock:
+                            tree = parent.note_tree()
+                            proof = tree.prove(idx)
+                            self._send_json(
+                                200,
+                                {
+                                    "index": proof.index,
+                                    "leaf": tree.leaves[idx].hex(),
+                                    "root": tree.root().hex(),
+                                    "siblings": [s.hex() for s in proof.siblings],
+                                },
+                            )
+                    except Exception as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if parsed.path == "/wallet/cfds":
                     with parent._lock:
                         contracts = [
                             {
@@ -422,6 +497,159 @@ class MastercoinQtProxy:
                         self._send_json(400, {"ok": False, "error": str(exc)})
                     return
 
+                if self.path == "/wallet/property/create":
+                    try:
+                        with parent._lock:
+                            spec = SmartPropertySpec(
+                                property_id=int(req["property_id"]),
+                                name=str(req["name"]),
+                                ticker=str(req["ticker"]),
+                                divisible=bool(req.get("divisible", True)),
+                                managed=bool(req.get("managed", True)),
+                                issuer_pk=parent.pq_addr.spend_pk,
+                                max_supply=int(req.get("max_supply", 0)),
+                                freeze_enabled=bool(req.get("freeze_enabled", True)),
+                            )
+                            resp: Dict[str, Any] = {
+                                "ok": True,
+                                "property_id": spec.property_id,
+                            }
+                            if spec.managed:
+                                st = parent.sp_registry.register_managed(spec)
+                                resp["merkle_index"] = None
+                            else:
+                                st, note = parent.sp_registry.register_fixed(
+                                    spec, parent.pq_addr, int(req["total_supply"])
+                                )
+                                resp["merkle_index"] = parent.insert_issued_note(note)
+                                resp["commitment"] = note.commitment.hex()
+                                resp["note_pk"] = note.note_pk.hex()
+                                resp["envelope"] = note.envelope.serialize().hex()
+                            resp["circulating_supply"] = st.circulating_supply
+                            self._send_json(200, resp)
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                if self.path == "/wallet/property/grant":
+                    try:
+                        with parent._lock:
+                            pid = int(req["property_id"])
+                            amount = int(req["amount"])
+                            memo = str(req.get("memo", "qt-grant")).encode("utf-8")
+                            st = parent.sp_registry.properties.get(pid)
+                            if st is None:
+                                self._send_json(
+                                    404,
+                                    {"ok": False, "error": f"unknown property_id {pid}"},
+                                )
+                                return
+                            # Optional recipient: grant to a customer/user
+                            # Hybrid PQ address instead of the issuer's own
+                            # address (Phase 5 issuer workflow).
+                            if "recipient_spend_pk" in req:
+                                recipient = HybridShieldedAddress(
+                                    spend_pk=bytes.fromhex(req["recipient_spend_pk"]),
+                                    pq_view_pk=pq_kem.HybridPQPublicKey(
+                                        x25519_pk=bytes.fromhex(req["recipient_x25519_pk"]),
+                                        mlkem768_ek=bytes.fromhex(req["recipient_mlkem768_ek"]),
+                                    ),
+                                )
+                            else:
+                                recipient = parent.pq_addr
+                            ctx = parent.sp_registry.grant_context(
+                                st.spec, amount, recipient.spend_pk, st.nonce
+                            )
+                            sig = crypto.prove_schnorr(parent.wallet.spend_sk, ctx)
+                            note = parent.sp_registry.issuer_grant(
+                                pid, amount, recipient, sig, memo
+                            )
+                            leaf_idx = parent.insert_issued_note(note)
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "property_id": pid,
+                                    "circulating_supply": st.circulating_supply,
+                                    "commitment": note.commitment.hex(),
+                                    "note_pk": note.note_pk.hex(),
+                                    "envelope": note.envelope.serialize().hex(),
+                                    "merkle_index": leaf_idx,
+                                    "merkle_root": parent.note_tree().root().hex(),
+                                },
+                            )
+                    except PermissionError as exc:
+                        self._send_json(403, {"ok": False, "error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                if self.path == "/wallet/property/revoke":
+                    try:
+                        with parent._lock:
+                            pid = int(req["property_id"])
+                            amount = int(req["amount"])
+                            st = parent.sp_registry.properties.get(pid)
+                            if st is None:
+                                self._send_json(
+                                    404,
+                                    {"ok": False, "error": f"unknown property_id {pid}"},
+                                )
+                                return
+                            ctx = parent.sp_registry.revoke_context(
+                                st.spec, amount, st.nonce
+                            )
+                            sig = crypto.prove_schnorr(parent.wallet.spend_sk, ctx)
+                            new_supply = parent.sp_registry.issuer_revoke(pid, amount, sig)
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "property_id": pid,
+                                    "circulating_supply": new_supply,
+                                },
+                            )
+                    except PermissionError as exc:
+                        self._send_json(403, {"ok": False, "error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                if self.path == "/wallet/property/freeze":
+                    try:
+                        with parent._lock:
+                            pid = int(req["property_id"])
+                            target = str(req["target_address"])
+                            frozen = bool(req.get("frozen", True))
+                            st = parent.sp_registry.properties.get(pid)
+                            if st is None:
+                                self._send_json(
+                                    404,
+                                    {"ok": False, "error": f"unknown property_id {pid}"},
+                                )
+                                return
+                            ctx = parent.sp_registry.freeze_context(
+                                st.spec, target, frozen, st.nonce
+                            )
+                            sig = crypto.prove_schnorr(parent.wallet.spend_sk, ctx)
+                            parent.sp_registry.set_freeze(pid, target, frozen, sig)
+                            ok_peg, reason = parent.sp_registry.can_pegout(pid, target)
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "property_id": pid,
+                                    "target_address": target,
+                                    "can_pegout": ok_peg,
+                                    "reason": reason,
+                                },
+                            )
+                    except PermissionError as exc:
+                        self._send_json(403, {"ok": False, "error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
                 if self.path == "/wallet/checkpoint/scan":
                     try:
                         with parent._lock:
@@ -482,6 +710,34 @@ class MastercoinQtProxy:
         self._httpd = ThreadingHTTPServer((host, port), Handler)
         self.host, self.port = self._httpd.server_address
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    # -- Smart Property / Merkle unification (M7) ---------------------------
+    def note_tree(self) -> IncrementalMerkleTree:
+        """The canonical note Merkle tree: the attached pool's note tree
+        when a pool is attached, otherwise the standalone local tree fed
+        by property issuance."""
+        if self.pool is not None:
+            return self.pool.note_tree()  # type: ignore[attr-defined]
+        return self.merkle_tree
+
+    def insert_issued_note(self, note: IssuedPropertyNote) -> int:
+        """Insert an issued Smart Property note into the canonical note
+        set (the attached pool, or the local fallback tree) and return its
+        Merkle leaf index."""
+        if self.pool is not None:
+            idx = len(self.pool.notes)  # type: ignore[attr-defined]
+            self.pool.notes.append(  # type: ignore[attr-defined]
+                NoteRecord(
+                    index=idx,
+                    commitment=note.commitment,
+                    note_pk=note.note_pk,
+                    envelope=note.envelope,
+                    created_at=time.time(),
+                    source=f"sp-issue:{note.property_id}",
+                )
+            )
+            return idx
+        return self.merkle_tree.append(hash_note_leaf(note.commitment, note.note_pk))
 
     @property
     def base_url(self) -> str:

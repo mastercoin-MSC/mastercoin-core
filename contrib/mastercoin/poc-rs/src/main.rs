@@ -28,11 +28,60 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// Parse the Merkle stdin wire format shared by `merkle-root` and
+/// `merkle-prove`: u32 BE note count || n * (33-byte commitment || 33-byte
+/// note_pk). The buffer must contain exactly one frame: truncated input
+/// and trailing bytes are both rejected (with checked size arithmetic).
+fn merkle_tree_from_stdin(buf: &[u8]) -> Result<merkle::IncrementalMerkleTree, String> {
+    if buf.len() < 4 {
+        return Err("input too short".to_string());
+    }
+    let n = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
+    let expected = n
+        .checked_mul(66)
+        .and_then(|b| b.checked_add(4))
+        .ok_or_else(|| "input size overflow".to_string())?;
+    if buf.len() < expected {
+        return Err("truncated notes".to_string());
+    }
+    if buf.len() > expected {
+        return Err("trailing bytes after notes".to_string());
+    }
+    let mut tree = merkle::IncrementalMerkleTree::new();
+    let mut pos = 4usize;
+    for _ in 0..n {
+        let c: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
+        pos += 33;
+        let p: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
+        pos += 33;
+        tree.append(merkle::hash_note_leaf(&c, &p));
+    }
+    Ok(tree)
+}
+
+/// Build the tree from `buf` and produce (leaf, root, proof) for `index`,
+/// rejecting out-of-range indices (including an empty tree) without any
+/// lossy u64 -> usize cast.
+fn merkle_prove_from_stdin(
+    index: u64,
+    buf: &[u8],
+) -> Result<([u8; 32], [u8; 32], merkle::MerkleProof), String> {
+    let tree = merkle_tree_from_stdin(buf)?;
+    let idx = usize::try_from(index).map_err(|_| "index does not fit in usize".to_string())?;
+    if idx >= tree.leaves.len() {
+        return Err("index out of bounds".to_string());
+    }
+    let proof = tree
+        .prove(index)
+        .ok_or_else(|| "index out of bounds".to_string())?;
+    Ok((tree.leaves[idx], tree.root(), proof))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: mastercoin-shielded <bench | bench-bp | bench-v2 | prove-v2 | verify-tx | verify-v2 | replay-pool | generator-h | asset-gen>"
+            "Usage: mastercoin-shielded <bench | bench-bp | bench-v2 | prove-v2 | verify-tx | verify-v2 | replay-pool | generator-h | asset-gen | merkle-root | merkle-prove>"
         );
         return ExitCode::FAILURE;
     }
@@ -643,26 +692,50 @@ fn main() -> ExitCode {
                 eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
                 return ExitCode::FAILURE;
             }
-            if buf.len() < 4 {
-                eprintln!("{{\"ok\":false,\"error\":\"input too short\"}}");
-                return ExitCode::FAILURE;
-            }
-            let n = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
-            if buf.len() < 4 + n * 66 {
-                eprintln!("{{\"ok\":false,\"error\":\"truncated notes\"}}");
-                return ExitCode::FAILURE;
-            }
-            let mut tree = merkle::IncrementalMerkleTree::new();
-            let mut pos = 4usize;
-            for _ in 0..n {
-                let c: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
-                pos += 33;
-                let p: [u8; 33] = buf[pos..pos + 33].try_into().unwrap();
-                pos += 33;
-                tree.append(merkle::hash_note_leaf(&c, &p));
-            }
+            let tree = match merkle_tree_from_stdin(&buf) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
             let root = tree.root();
-            println!("{{\"count\":{},\"root\":\"{}\"}}", n, to_hex(&root));
+            println!("{{\"count\":{},\"root\":\"{}\"}}", tree.leaves.len(), to_hex(&root));
+            ExitCode::SUCCESS
+        }
+        "merkle-prove" => {
+            use std::io::Read;
+            let index: u64 = match args.get(2).and_then(|s| s.parse().ok()) {
+                Some(i) => i,
+                None => {
+                    eprintln!("{{\"ok\":false,\"error\":\"merkle-prove requires a u64 leaf index\"}}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            let (leaf, root, proof) = match merkle_prove_from_stdin(index, &buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            if !merkle::verify_merkle_proof(leaf, &proof, &root) {
+                eprintln!("{{\"ok\":false,\"error\":\"internal merkle self-check failed\"}}");
+                return ExitCode::FAILURE;
+            }
+            let sibs: Vec<String> = proof.siblings.iter().map(|s| format!("\"{}\"", to_hex(s))).collect();
+            println!(
+                "{{\"ok\":true,\"index\":{},\"leaf\":\"{}\",\"root\":\"{}\",\"siblings\":[{}]}}",
+                index,
+                to_hex(&leaf),
+                to_hex(&root),
+                sibs.join(",")
+            );
             ExitCode::SUCCESS
         }
         other => {
@@ -1159,6 +1232,62 @@ mod tests {
             compute_nullifier(sk, pool_notes[5].1).to_bytes()
         );
         assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &tx5).is_ok());
+    }
+
+    fn merkle_stdin_buf(notes: &[([u8; 33], [u8; 33])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(notes.len() as u32).to_be_bytes());
+        for (c, p) in notes {
+            buf.extend_from_slice(c);
+            buf.extend_from_slice(p);
+        }
+        buf
+    }
+
+    #[test]
+    fn test_merkle_prove_cli_input_validation() {
+        use super::{merkle_prove_from_stdin, merkle_tree_from_stdin};
+        let notes = [([0x11u8; 33], [0x22u8; 33]), ([0x33u8; 33], [0x44u8; 33])];
+        let buf = merkle_stdin_buf(&notes);
+
+        // Positive: a valid proof verifies against the tree root.
+        let (leaf, root, proof) = merkle_prove_from_stdin(1, &buf).expect("valid proof");
+        assert!(crate::merkle::verify_merkle_proof(leaf, &proof, &root));
+        assert_eq!(proof.index, 1);
+
+        // Out-of-bounds leaf index (== leaf count, and a huge u64 that
+        // must not truncate into range).
+        assert_eq!(
+            merkle_prove_from_stdin(2, &buf).unwrap_err(),
+            "index out of bounds"
+        );
+        assert_eq!(
+            merkle_prove_from_stdin(u64::MAX, &buf).unwrap_err(),
+            "index out of bounds"
+        );
+
+        // Empty tree: any index is out of bounds.
+        let empty = merkle_stdin_buf(&[]);
+        assert_eq!(
+            merkle_prove_from_stdin(0, &empty).unwrap_err(),
+            "index out of bounds"
+        );
+
+        // Malformed stdin: short header, truncated notes, trailing bytes.
+        assert_eq!(
+            merkle_tree_from_stdin(&buf[..3]).unwrap_err(),
+            "input too short"
+        );
+        assert_eq!(
+            merkle_tree_from_stdin(&buf[..buf.len() - 10]).unwrap_err(),
+            "truncated notes"
+        );
+        let mut trailing = buf.clone();
+        trailing.push(0xFF);
+        assert_eq!(
+            merkle_tree_from_stdin(&trailing).unwrap_err(),
+            "trailing bytes after notes"
+        );
     }
 
     #[test]
