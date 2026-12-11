@@ -239,8 +239,9 @@ CMainConsensusParams::CMainConsensusParams()
     SCRIPTHASH_BLOCK = 322000;
     MULTISIG_BLOCK = 0;
     NULLDATA_BLOCK = 395000;
-    WITNESS_V0_BLOCK = 999999;
-    WITNESS_V1_BLOCK = 999999;
+    // v0.12.0.1 never allows witness outputs/inputs on mainnet; keep that, do not use the 999999 sentinel
+    WITNESS_V0_BLOCK = std::numeric_limits<int>::max();
+    WITNESS_V1_BLOCK = std::numeric_limits<int>::max();
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 249498;
