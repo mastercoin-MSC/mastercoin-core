@@ -228,9 +228,20 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
   - Added native Rust `prove-v2` / `verify-v2` / `bench-v2-multi` / `asset-gen` CLI subcommands.
   - Added 40-byte L1 `OP_RETURN` checkpoint codec, durable WAL replay, and
     `GET /checkpoint` + `GET /transcript` HTTP endpoints.
-- **Milestone 2**: Wire Triptych $O(\log N)$ / decoy rings + blinded asset tags with
-  surjection proofs + incremental Merkle note tree + integrated L1 peg-out decorrelation.
-- **Milestone 3**: Savings/Guardian Vault note predicates + Oracle-attested CFD escrow
-  notes + constant-time `k256`/`secp256k1` signing backend + split multi-process operators.
-- **Milestone 4**: Signet end-to-end deployment with live `OP_RETURN` L1 checkpoints and
-  Mastercoin-Qt wallet proxy integration.
+- **Milestone 2 (merged to `main` / `maintained`)**:
+  - $O(1)$ decoy rings (`shielded_m2.rs`), Blinded Confidential Asset tags + 1-of-K
+    Asset Surjection Proofs (`surjection.rs`), depth-32 incremental Merkle note tree
+    (`merkle.rs`, `m2.py`), and multi-asset L1 peg-out decorrelation (`MultiAssetPegoutBatcher`).
+- **Milestone 3 (this branch, `feat/mastercoin-m3-whitepaper-features`)**:
+  - **Savings / Rate-Limited Guardian Vaults** (`poc/vault.py`): per-epoch withdrawal
+    caps, timelocked pending exits, and Guardian clawback sweeping to fresh Hybrid PQ
+    (`ML-KEM-768 + X25519`) recovery stealth addresses.
+  - **Oracle-Attested Bets / CFDs** (`poc/cfd.py`): DLC-style conditional escrow notes
+    with Schnorr oracle price attestations, conserved linear payout curves settling into
+    Hybrid PQ stealth notes, and oracle-offline timeout refunds.
+  - **Split Multi-Process Federation Operator Signers** (`poc/operator_node.py`):
+    isolated per-operator HTTP signer daemons (`OperatorSignerServer`) + M-of-N
+    `QuorumCoordinator` tolerating 1-of-3 halt and refusing quorum on 2-of-3 halt.
+- **Milestone 4**: Signet end-to-end deployment with live 40-byte `OP_RETURN` L1
+  checkpoints, constant-time `k256`/`secp256k1` signing backend, and Mastercoin-Qt
+  wallet proxy integration.
