@@ -118,12 +118,16 @@ impl IncrementalMerkleTree {
 
     /// Generate a 32-level inclusion proof for `index`.
     pub fn prove(&self, index: u64) -> Option<MerkleProof> {
-        if (index as usize) >= self.leaves.len() {
+        // Compare in u64 space: casting `index` to usize first would
+        // truncate indices >= 2^32 on 32-bit targets and could wrap an
+        // out-of-range index back into range.
+        if index >= self.leaves.len() as u64 {
             return None;
         }
         let z = zero_hashes();
         let mut siblings = [[0u8; 32]; MERKLE_DEPTH];
         let mut layer = self.leaves.clone();
+        // Safe: index < leaves.len() <= usize::MAX (checked above).
         let mut idx = index as usize;
 
         for level in 0..MERKLE_DEPTH {
