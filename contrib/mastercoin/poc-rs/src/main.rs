@@ -1,0 +1,822 @@
+//! CLI entrypoint for the Mastercoin Shielded Layer Rust prover, verifier,
+//! and independent pool transcript replayer.
+//!
+//! Subcommands:
+//!   bench [ring_size]         - Benchmark Rust prove & verify times (JSON)
+//!   replay-pool <file.bin>    - Independently replay a serialized pool transcript (JSON)
+//!   generator-h               - Print compressed hex of Pedersen generator H
+
+mod bulletproofs;
+mod merkle;
+mod secp256k1;
+mod sha256;
+mod shielded;
+mod shielded_m2;
+mod shielded_v2;
+mod surjection;
+mod triptych;
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::time::Instant;
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!(
+            "Usage: mastercoin-shielded <bench | bench-bp | bench-v2 | prove-v2 | verify-tx | verify-v2 | replay-pool | generator-h | asset-gen>"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    match args[1].as_str() {
+        "generator-h" => {
+            println!("{}", to_hex(&secp256k1::generator_h().to_bytes()));
+            ExitCode::SUCCESS
+        }
+        "asset-gen" => {
+            let asset_id: u32 = match args.get(2).and_then(|s| s.parse().ok()) {
+                Some(id) => id,
+                None => {
+                    eprintln!("asset-gen requires a u32 asset_id");
+                    return ExitCode::FAILURE;
+                }
+            };
+            println!("{}", to_hex(&secp256k1::asset_generator(asset_id).to_bytes()));
+            ExitCode::SUCCESS
+        }
+        "bench" => {
+            let ring_size: usize = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(19);
+            // Warm up precomputed tables
+            let _ = secp256k1::generator_h();
+            let (ring, tx, prove_ms) = shielded::build_bench_transfer(ring_size);
+            let serialized = tx.serialize();
+            let t0 = Instant::now();
+            let res = shielded::verify_shielded_transfer(&ring, &tx);
+            let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Err(e) = res {
+                eprintln!("Benchmark verification failed: {}", e);
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{{\"ring_size\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"proof_bytes\":{}}}",
+                ring_size,
+                prove_ms,
+                verify_ms,
+                serialized.len()
+            );
+            ExitCode::SUCCESS
+        }
+        "replay-pool" => {
+            let path = match args.get(2) {
+                Some(p) => p,
+                None => {
+                    eprintln!("replay-pool requires a transcript binary path");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let data = match fs::read(path) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Failed to read {}: {}", path, e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t0 = Instant::now();
+            match shielded::replay_pool_transcript(&data) {
+                Ok(r) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    println!(
+                        "{{\"passed\":true,\"state_root\":\"{}\",\"total_notes\":{},\"total_nullifiers\":{},\"pegged_in\":{},\"pegged_out\":{},\"verified_transfers\":{},\"replay_ms\":{:.3}}}",
+                        r.state_root_hex,
+                        r.total_notes,
+                        r.total_nullifiers,
+                        r.pegged_in,
+                        r.pegged_out,
+                        r.verified_transfers,
+                        ms
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{{\"passed\":false,\"error\":\"{}\"}}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "verify-tx" => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            if buf.len() < 8 {
+                eprintln!("{{\"ok\":false,\"error\":\"input too short\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut pos = 0usize;
+            let ring_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + ring_len * 66 + 4 > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated ring\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut ring = Vec::with_capacity(ring_len);
+            for _ in 0..ring_len {
+                let c_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"ring C: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                let p_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"ring P: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                ring.push((c_pt, p_pt));
+            }
+            let tx_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + tx_len > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated tx\"}}");
+                return ExitCode::FAILURE;
+            }
+            let tx = match shielded::ShieldedTransfer::deserialize(&buf[pos..pos + tx_len]) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"deserialize: {}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t0 = Instant::now();
+            match shielded::verify_shielded_transfer(&ring, &tx) {
+                Ok(()) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    println!("{{\"ok\":true,\"verify_ms\":{:.3}}}", ms);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "bench-bp" => {
+            let v: u64 = 123_456_789_012_345;
+            let r = secp256k1::random_scalar_from_urandom();
+            let c = secp256k1::pedersen_commit(v, r);
+            // Warm up generators
+            let _ = bulletproofs::prove_bulletproof_64(0, r, b"warmup");
+            let t0 = Instant::now();
+            let bp = bulletproofs::prove_bulletproof_64(v, r, b"bench-bp");
+            let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let bytes = bp.serialize();
+            let t1 = Instant::now();
+            let ok = bulletproofs::verify_bulletproof_64(c, &bp, b"bench-bp");
+            let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            if !ok {
+                eprintln!("Bulletproof verification failed!");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{{\"bits\":64,\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"proof_bytes\":{},\"two_output_total_bytes\":{}}}",
+                prove_ms,
+                verify_ms,
+                bytes.len(),
+                bytes.len() * 2
+            );
+            ExitCode::SUCCESS
+        }
+        "bench-v2" => {
+            let ring_size: usize = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(19);
+            // Warm up generators
+            let _ = shielded::build_bench_transfer_v2(2, 1, 0);
+            let (ring, tx_split, prove_ms) =
+                shielded::build_bench_transfer_v2(ring_size, 3_000_000_000, 7_000_000_000);
+            let (_, tx_padded, _) =
+                shielded::build_bench_transfer_v2(ring_size, 10_000_000_000, 0);
+            let bytes_split = tx_split.serialize();
+            let bytes_padded = tx_padded.serialize();
+            let t0 = Instant::now();
+            let res = shielded::verify_shielded_transfer_v2(&ring, &tx_split);
+            let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Err(e) = res {
+                eprintln!("V2 verification failed: {}", e);
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{{\"ring_size\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"proof_bytes\":{},\"uniform_size_with_dummy_padding\":{}}}",
+                ring_size,
+                prove_ms,
+                verify_ms,
+                bytes_split.len(),
+                bytes_split.len() == bytes_padded.len()
+            );
+            ExitCode::SUCCESS
+        }
+        "bench-triptych" => {
+            let depth: usize = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6); // default N = 64
+            let n = 1usize << depth;
+            let secret_idx = n / 3;
+            let mut ring = Vec::with_capacity(n);
+            let note_sk = secp256k1::random_scalar_from_urandom();
+            let input_blind = secp256k1::random_scalar_from_urandom();
+            let c_k = secp256k1::pedersen_commit(50_000_000, input_blind);
+            let p_k = secp256k1::mul_g(note_sk);
+            for i in 0..n {
+                if i == secret_idx {
+                    ring.push((c_k, p_k));
+                } else {
+                    ring.push((
+                        secp256k1::pedersen_commit(1_000 + i as u64, secp256k1::random_scalar_from_urandom()),
+                        secp256k1::mul_g(secp256k1::random_scalar_from_urandom()),
+                    ));
+                }
+            }
+            let delta = secp256k1::random_scalar_from_urandom();
+            let c_in_blinded = secp256k1::point_add(c_k, secp256k1::mul_g(delta));
+            let nf_j = triptych::compute_triptych_nullifier(note_sk);
+            // Warm up generators
+            let _ = triptych::generator_u();
+
+            let t0 = Instant::now();
+            let proof = triptych::prove_triptych(
+                &ring,
+                depth,
+                secret_idx,
+                delta,
+                note_sk,
+                c_in_blinded,
+                nf_j,
+                b"bench-triptych",
+            )
+            .unwrap();
+            let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let bytes = proof.serialize();
+            let t1 = Instant::now();
+            let ok = triptych::verify_triptych(&ring, c_in_blinded, nf_j, b"bench-triptych", &proof);
+            let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            if !ok {
+                eprintln!("Triptych verification failed!");
+                return ExitCode::FAILURE;
+            }
+            let linear_ring_bytes = 36 + n * 64;
+            let full_tx_v3_bytes = bytes.len() + 2 * bulletproofs::BulletproofRangeProof::BYTE_LEN + 2 * (33 + 33 + 96) + 65 + 70;
+            println!(
+                "{{\"depth\":{},\"anonymity_set\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"triptych_bytes\":{},\"linear_ring_bytes\":{},\"size_ratio\":{:.2},\"est_full_v3_tx_bytes\":{}}}",
+                depth,
+                n,
+                prove_ms,
+                verify_ms,
+                bytes.len(),
+                linear_ring_bytes,
+                linear_ring_bytes as f64 / bytes.len() as f64,
+                full_tx_v3_bytes
+            );
+            ExitCode::SUCCESS
+        }
+        "bench-v2-multi" => {
+            let ring_size: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(19);
+            let num_inputs: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+            // Warm up tables
+            let _ = secp256k1::asset_generator(1);
+            let (ring, pool_id, tx, prove_ms) =
+                shielded_v2::build_bench_transfer_v2(ring_size, num_inputs);
+            let serialized = tx.serialize();
+            let t0 = Instant::now();
+            let res = shielded_v2::verify_transfer_v2(&ring, &pool_id, &[1], &tx);
+            let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Err(e) = res {
+                eprintln!("v2 multi benchmark verification failed: {}", e);
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{{\"version\":2,\"ring_size\":{},\"num_inputs\":{},\"num_outputs\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"proof_bytes\":{}}}",
+                ring_size,
+                num_inputs,
+                tx.outputs.len(),
+                prove_ms,
+                verify_ms,
+                serialized.len()
+            );
+            ExitCode::SUCCESS
+        }
+        "prove-v2" => {
+            use std::io::{Read, Write};
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            let req = match shielded_v2::ProveV2Request::deserialize(&buf) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"request decode: {}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            match shielded_v2::prove_transfer_v2(
+                &req.ring,
+                req.pool_id,
+                &req.inputs,
+                &req.outputs,
+                &req.exits,
+            ) {
+                Ok(tx) => {
+                    let bytes = tx.serialize();
+                    if let Err(e) = std::io::stdout().write_all(&bytes) {
+                        eprintln!("{{\"ok\":false,\"error\":\"stdout write error: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        "verify-v2" => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+                eprintln!("{{\"ok\":false,\"error\":\"stdin read error: {}\"}}", e);
+                return ExitCode::FAILURE;
+            }
+            if buf.len() < 38 {
+                eprintln!("{{\"ok\":false,\"error\":\"input too short\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut pos = 0usize;
+            let pool_id: [u8; 32] = buf[pos..pos + 32].try_into().unwrap();
+            pos += 32;
+            let allowed_cnt = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if pos + allowed_cnt * 4 + 4 > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated allowed_assets\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut allowed_assets = Vec::with_capacity(allowed_cnt);
+            for _ in 0..allowed_cnt {
+                allowed_assets.push(u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()));
+                pos += 4;
+            }
+            let ring_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + ring_len * 66 + 4 > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated ring\"}}");
+                return ExitCode::FAILURE;
+            }
+            let mut ring = Vec::with_capacity(ring_len);
+            for _ in 0..ring_len {
+                let c_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"ring C: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                let p_pt = match secp256k1::AffinePoint::from_bytes(&buf[pos..pos + 33]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{{\"ok\":false,\"error\":\"ring P: {}\"}}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pos += 33;
+                ring.push((c_pt, p_pt));
+            }
+            let tx_len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + tx_len > buf.len() {
+                eprintln!("{{\"ok\":false,\"error\":\"truncated tx\"}}");
+                return ExitCode::FAILURE;
+            }
+            let tx = match shielded_v2::ShieldedTransferV2::deserialize(&buf[pos..pos + tx_len]) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"deserialize: {}\"}}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t0 = Instant::now();
+            match shielded_v2::verify_transfer_v2(&ring, &pool_id, &allowed_assets, &tx) {
+                Ok(()) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    println!("{{\"ok\":true,\"verify_ms\":{:.3}}}", ms);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "bench-m2" => {
+            let pool_size: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
+            let ring_k: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(16);
+            let pool_id = [0x22u8; 32];
+            let assets = [1u32, 31u32, 2u32, 3u32];
+            let maker_sk = secp256k1::random_scalar_from_urandom();
+            let maker_bl = secp256k1::random_scalar_from_urandom();
+            let maker_amt = 50_000_000_000_000u64;
+            let mut notes = Vec::with_capacity(pool_size.max(ring_k));
+            notes.push((
+                secp256k1::pedersen_commit_asset(maker_amt, maker_bl, 1),
+                secp256k1::mul_g(maker_sk),
+            ));
+            for i in 1..pool_size.max(ring_k) {
+                notes.push((
+                    secp256k1::pedersen_commit_asset(1000 + i as u64, secp256k1::Scalar::from_u64(i as u64 + 7), 1),
+                    secp256k1::mul_g(secp256k1::Scalar::from_u64(i as u64 + 13)),
+                ));
+            }
+            let step = (notes.len() / ring_k).max(1);
+            let mut ring_indices: Vec<u32> = (0..ring_k).map(|i| (i * step) as u32).collect();
+            ring_indices[0] = 0;
+
+            let witnesses = vec![shielded_m2::DecoyInputWitnessM2 {
+                ring_indices,
+                secret_pos_in_ring: 0,
+                amount: maker_amt,
+                asset_id: 1,
+                blinding: maker_bl,
+                note_sk: maker_sk,
+            }];
+            let out_specs = vec![
+                shielded_m2::BlindedOutputSpecM2 {
+                    amount: 20_000_000_000_000,
+                    asset_id: 1,
+                    note_pk: secp256k1::mul_g(secp256k1::random_scalar_from_urandom()).to_bytes(),
+                    envelope_bytes: vec![0u8; 96],
+                },
+                shielded_m2::BlindedOutputSpecM2 {
+                    amount: 30_000_000_000_000,
+                    asset_id: 1,
+                    note_pk: secp256k1::mul_g(secp256k1::random_scalar_from_urandom()).to_bytes(),
+                    envelope_bytes: vec![0u8; 96],
+                },
+            ];
+            let t0 = Instant::now();
+            let (tx, _) = shielded_m2::prove_transfer_m2(&notes, pool_id, &assets, &witnesses, &out_specs, &[]).unwrap();
+            let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            if let Err(e) = shielded_m2::verify_transfer_m2(&notes, &pool_id, &assets, &tx) {
+                eprintln!("bench-m2 verify failed: {}", e);
+                return ExitCode::FAILURE;
+            }
+            let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{{\"milestone\":2,\"pool_size\":{},\"decoy_ring\":{},\"asset_set\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"tx_bytes\":{}}}",
+                notes.len(),
+                ring_k,
+                assets.len(),
+                prove_ms,
+                verify_ms,
+                tx.serialized_size()
+            );
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("Unknown subcommand: {}", other);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bulletproofs::*;
+    use super::secp256k1::*;
+    use super::shielded::*;
+    use super::shielded_v2::{
+        prove_transfer_v2, verify_transfer_v2, InputWitnessV2, OutputSpecV2, ShieldedTransferV2,
+    };
+    use super::triptych::*;
+
+    #[test]
+    fn test_secp256k1_group_laws() {
+        let g = AffinePoint::G;
+        assert!(g.is_on_curve());
+        let g2 = point_add(g, g);
+        assert_eq!(g2, mul_g(Scalar::from_u64(2)));
+        let g3 = point_add(g2, g);
+        assert_eq!(g3, mul_g(Scalar::from_u64(3)));
+        assert!(point_add(g, g.neg()).infinity);
+        let enc = g3.to_bytes();
+        let dec = AffinePoint::from_bytes(&enc).unwrap();
+        assert_eq!(g3, dec);
+        let a = Scalar::from_u64(123456789);
+        assert_eq!(a.mul(a.inv()), Scalar::ONE);
+    }
+
+    #[test]
+    fn test_range_proof_and_tamper() {
+        let r = random_scalar_from_urandom();
+        let v = 987_654_321u64;
+        let c = pedersen_commit(v, r);
+        let rp = prove_range(v, r, b"rust-ctx").unwrap();
+        assert!(verify_range(c, &rp, b"rust-ctx"));
+        assert!(!verify_range(pedersen_commit(v + 1, r), &rp, b"rust-ctx"));
+        assert!(!verify_range(c, &rp, b"wrong-ctx"));
+    }
+
+    #[test]
+    fn test_bulletproof_64_valid_and_tamper() {
+        for &v in &[0u64, 1u64, 42_000_000_000u64, u64::MAX] {
+            let r = random_scalar_from_urandom();
+            let c = pedersen_commit(v, r);
+            let bp = prove_bulletproof_64(v, r, b"bp-test");
+            let bytes = bp.serialize();
+            assert_eq!(bytes.len(), BulletproofRangeProof::BYTE_LEN);
+            let bp2 = BulletproofRangeProof::deserialize(&bytes).unwrap();
+            assert!(verify_bulletproof_64(c, &bp2, b"bp-test"));
+            assert!(!verify_bulletproof_64(pedersen_commit(v.wrapping_add(1), r), &bp2, b"bp-test"));
+            assert!(!verify_bulletproof_64(c, &bp2, b"wrong-ctx"));
+        }
+    }
+
+    #[test]
+    fn test_v2_uniform_size_and_bulletproofs() {
+        let (ring_a, tx_split, _) = super::shielded::build_bench_transfer_v2(8, 300_000, 700_000);
+        let (ring_b, tx_dummy, _) = super::shielded::build_bench_transfer_v2(8, 1_000_000, 0);
+        assert!(verify_shielded_transfer_v2(&ring_a, &tx_split).is_ok());
+        assert!(verify_shielded_transfer_v2(&ring_b, &tx_dummy).is_ok());
+        assert_eq!(tx_split.serialize().len(), tx_dummy.serialize().len());
+    }
+
+    #[test]
+    fn test_triptych_valid_and_tamper() {
+        let depth = 4usize; // N = 16
+        let n = 1usize << depth;
+        let secret_idx = 11usize;
+        let note_sk = random_scalar_from_urandom();
+        let blind = random_scalar_from_urandom();
+        let c_k = pedersen_commit(77_777, blind);
+        let p_k = mul_g(note_sk);
+        let mut ring = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == secret_idx {
+                ring.push((c_k, p_k));
+            } else {
+                ring.push((
+                    pedersen_commit(100 + i as u64, random_scalar_from_urandom()),
+                    mul_g(random_scalar_from_urandom()),
+                ));
+            }
+        }
+        let delta = random_scalar_from_urandom();
+        let c_in_blinded = point_add(c_k, mul_g(delta));
+        let nf_j = compute_triptych_nullifier(note_sk);
+        let proof = prove_triptych(&ring, depth, secret_idx, delta, note_sk, c_in_blinded, nf_j, b"trip").unwrap();
+        assert!(verify_triptych(&ring, c_in_blinded, nf_j, b"trip", &proof));
+        // Wrong message must fail
+        assert!(!verify_triptych(&ring, c_in_blinded, nf_j, b"other", &proof));
+        // Wrong nullifier must fail
+        let fake_j = compute_triptych_nullifier(random_scalar_from_urandom());
+        assert!(!verify_triptych(&ring, c_in_blinded, fake_j, b"trip", &proof));
+        // Wrong blinded value commitment must fail
+        let fake_c = point_add(c_in_blinded, generator_h());
+        assert!(!verify_triptych(&ring, fake_c, nf_j, b"trip", &proof));
+    }
+
+    #[test]
+    fn test_transfer_roundtrip_and_tamper() {
+        let (ring, tx, _) = build_bench_transfer(5);
+        let bytes = tx.serialize();
+        let tx2 = ShieldedTransfer::deserialize(&bytes).unwrap();
+        assert!(verify_shielded_transfer(&ring, &tx2).is_ok());
+
+        let mut bad = tx2.clone();
+        bad.exit_amount = 1;
+        bad.exit_address = "mFake".to_string();
+        assert!(verify_shielded_transfer(&ring, &bad).is_err());
+    }
+
+    #[test]
+    fn test_v2_multi_input_64bit_and_replay_protection() {
+        let (ring, pool_id, tx, _) = super::shielded_v2::build_bench_transfer_v2(8, 2);
+        let bytes = tx.serialize();
+        // 2 inputs (ring=8) + 2 outputs (64-bit BP) must be far smaller than v1 (~12 KB)
+        assert!(bytes.len() < 4000, "unexpected v2 size: {}", bytes.len());
+        let tx2 = ShieldedTransferV2::deserialize(&bytes).unwrap();
+        assert!(verify_transfer_v2(&ring, &pool_id, &[1], &tx2).is_ok());
+
+        // Cross-pool replay must be rejected
+        let wrong_pool = [0x99u8; 32];
+        assert!(verify_transfer_v2(&ring, &wrong_pool, &[1], &tx2).is_err());
+
+        // Unauthorized asset_id must be rejected
+        assert!(verify_transfer_v2(&ring, &pool_id, &[31], &tx2).is_err());
+    }
+
+    #[test]
+    fn test_v2_atomic_multi_asset_dex_swap_and_inflation_rejection() {
+        let pool_id = [0xABu8; 32];
+        let asset_omni = 1u32;
+        let asset_usdt = 31u32;
+
+        // Maker has 500,000.00000000 OMNI (> 2^40!); Taker has 2,000,000.00000000 USDT
+        let maker_sk = random_scalar_from_urandom();
+        let maker_bl = random_scalar_from_urandom();
+        let maker_amt = 50_000_000_000_000u64;
+        let taker_sk = random_scalar_from_urandom();
+        let taker_bl = random_scalar_from_urandom();
+        let taker_amt = 200_000_000_000_000u64;
+
+        let ring = vec![
+            (pedersen_commit_asset(maker_amt, maker_bl, asset_omni), mul_g(maker_sk)),
+            (pedersen_commit_asset(taker_amt, taker_bl, asset_usdt), mul_g(taker_sk)),
+            (pedersen_commit_asset(12345, random_scalar_from_urandom(), asset_omni), mul_g(random_scalar_from_urandom())),
+            (pedersen_commit_asset(67890, random_scalar_from_urandom(), asset_usdt), mul_g(random_scalar_from_urandom())),
+        ];
+
+        let witnesses = vec![
+            InputWitnessV2 {
+                secret_index: 0,
+                ring_size: 4,
+                amount: maker_amt,
+                asset_id: asset_omni,
+                blinding: maker_bl,
+                note_sk: maker_sk,
+            },
+            InputWitnessV2 {
+                secret_index: 1,
+                ring_size: 4,
+                amount: taker_amt,
+                asset_id: asset_usdt,
+                blinding: taker_bl,
+                note_sk: taker_sk,
+            },
+        ];
+
+        // Atomic swap: Maker receives taker_amt USDT, Taker receives maker_amt OMNI
+        let out_specs = vec![
+            OutputSpecV2 {
+                amount: taker_amt,
+                asset_id: asset_usdt,
+                blinding: random_scalar_from_urandom(),
+                note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+                envelope_bytes: b"maker-usdt".to_vec(),
+            },
+            OutputSpecV2 {
+                amount: maker_amt,
+                asset_id: asset_omni,
+                blinding: random_scalar_from_urandom(),
+                note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+                envelope_bytes: b"taker-omni".to_vec(),
+            },
+        ];
+
+        let swap_tx = prove_transfer_v2(&ring, pool_id, &witnesses, &out_specs, &[]).unwrap();
+        assert!(verify_transfer_v2(&ring, &pool_id, &[asset_omni, asset_usdt], &swap_tx).is_ok());
+
+        // Cross-asset inflation attempt: spend OMNI, try to mint equal numeric amount of USDT!
+        let bad_specs = vec![OutputSpecV2 {
+            amount: maker_amt,
+            asset_id: asset_usdt,
+            blinding: random_scalar_from_urandom(),
+            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            envelope_bytes: b"forged-usdt".to_vec(),
+        }];
+        let forged_tx =
+            prove_transfer_v2(&ring, pool_id, &witnesses[..1], &bad_specs, &[]).unwrap();
+        assert!(
+            verify_transfer_v2(&ring, &pool_id, &[asset_omni, asset_usdt], &forged_tx).is_err(),
+            "cross-asset inflation must fail balance proof"
+        );
+    }
+
+    #[test]
+    fn test_m2_incremental_merkle_tree_and_inclusion_proof() {
+        use super::merkle::*;
+        let mut tree = IncrementalMerkleTree::new();
+        let mut leaves = Vec::new();
+        for i in 0..50u64 {
+            let c = pedersen_commit_asset(1000 + i, Scalar::from_u64(i + 1), 1).to_bytes();
+            let p = mul_g(Scalar::from_u64(i + 100)).to_bytes();
+            let leaf = hash_note_leaf(&c, &p);
+            let idx = tree.append(leaf);
+            assert_eq!(idx, i);
+            leaves.push(leaf);
+        }
+        let root = tree.root();
+        for &check_idx in &[0u64, 1, 15, 25, 49] {
+            let proof = tree.prove(check_idx).unwrap();
+            assert!(verify_merkle_proof(leaves[check_idx as usize], &proof, &root));
+            // Tampered leaf must fail
+            let mut bad_leaf = leaves[check_idx as usize];
+            bad_leaf[0] ^= 0x01;
+            assert!(!verify_merkle_proof(bad_leaf, &proof, &root));
+        }
+    }
+
+    #[test]
+    fn test_m2_blinded_asset_surjection_and_decoy_ring_atomic_swap() {
+        use super::shielded_m2::*;
+        let pool_id = [0xCDu8; 32];
+        let assets = [1u32, 31u32, 2u32, 3u32];
+
+        // 64-note pool, spending via 8-member decoy rings (O(1) size)
+        let maker_sk = random_scalar_from_urandom();
+        let maker_bl = random_scalar_from_urandom();
+        let maker_amt = 40_000_000_000_000u64; // OMNI
+        let taker_sk = random_scalar_from_urandom();
+        let taker_bl = random_scalar_from_urandom();
+        let taker_amt = 120_000_000_000_000u64; // USDT
+
+        let mut pool_notes = Vec::with_capacity(64);
+        for i in 0..64usize {
+            if i == 7 {
+                pool_notes.push((pedersen_commit_asset(maker_amt, maker_bl, 1), mul_g(maker_sk)));
+            } else if i == 42 {
+                pool_notes.push((pedersen_commit_asset(taker_amt, taker_bl, 31), mul_g(taker_sk)));
+            } else {
+                pool_notes.push((
+                    pedersen_commit_asset(500 + i as u64, Scalar::from_u64(i as u64 + 11), 1),
+                    mul_g(Scalar::from_u64(i as u64 + 99)),
+                ));
+            }
+        }
+
+        let witnesses = vec![
+            DecoyInputWitnessM2 {
+                ring_indices: vec![1, 7, 12, 19, 28, 33, 51, 60],
+                secret_pos_in_ring: 1,
+                amount: maker_amt,
+                asset_id: 1,
+                blinding: maker_bl,
+                note_sk: maker_sk,
+            },
+            DecoyInputWitnessM2 {
+                ring_indices: vec![3, 9, 18, 25, 37, 42, 55, 63],
+                secret_pos_in_ring: 5,
+                amount: taker_amt,
+                asset_id: 31,
+                blinding: taker_bl,
+                note_sk: taker_sk,
+            },
+        ];
+
+        let out_specs = vec![
+            BlindedOutputSpecM2 {
+                amount: taker_amt,
+                asset_id: 31,
+                note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+                envelope_bytes: vec![0u8; 96],
+            },
+            BlindedOutputSpecM2 {
+                amount: maker_amt,
+                asset_id: 1,
+                note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+                envelope_bytes: vec![0u8; 96],
+            },
+        ];
+
+        let (swap_tx, _) =
+            prove_transfer_m2(&pool_notes, pool_id, &assets, &witnesses, &out_specs, &[]).unwrap();
+        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &swap_tx).is_ok());
+
+        // Verify blinded asset tags are unlinkable to raw H_1 and H_31
+        let h_omni = asset_generator(1).to_bytes();
+        let h_usdt = asset_generator(31).to_bytes();
+        for out in &swap_tx.outputs {
+            assert_ne!(out.blinded_asset_tag, h_omni);
+            assert_ne!(out.blinded_asset_tag, h_usdt);
+        }
+
+        // Cross-asset inflation attempt with blinded tags must fail balance conservation!
+        let bad_specs = vec![BlindedOutputSpecM2 {
+            amount: maker_amt,
+            asset_id: 31, // attempting to turn OMNI into USDT
+            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            envelope_bytes: vec![0u8; 96],
+        }];
+        let (forged_tx, _) =
+            prove_transfer_m2(&pool_notes, pool_id, &assets, &witnesses[..1], &bad_specs, &[])
+                .unwrap();
+        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &forged_tx).is_err());
+    }
+}
