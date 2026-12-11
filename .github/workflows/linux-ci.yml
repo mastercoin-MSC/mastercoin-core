@@ -9,6 +9,7 @@ run-name: "Linux CI: ${{ inputs.ref || github.ref_name }}"
 on:
   push:
     branches:
+      - main
       - maintained
       - 'ci/**'
   workflow_dispatch:
