@@ -88,6 +88,37 @@ class TestFederationHTTPDaemon(unittest.TestCase):
             self.assertEqual(len(audited), 1)
             self.assertEqual(audited[0].amount, 12_500)
             self.assertEqual(audited[0].memo, b"http-pay")
+
+            # Test shuffled epoch batching + fixed 2-output sweep padding + intra-epoch double-spend
+            client_a.sync()
+            alice.scan(client_a)  # type: ignore[arg-type]
+            # Alice sweeps her entire remaining 37,500 note (0 change -> dummy padded to 2 outputs!)
+            tx_sweep, _ = alice.build_transfer(client_a, bob.address, 37_500, memo=b"sweep")  # type: ignore[arg-type]
+            self.assertEqual(len(tx_sweep.outputs), 2)
+            # Bob sends 2,500 back to Alice in the same epoch
+            tx_b2a, _ = bob.build_transfer(client_b, alice.address, 2_500, memo=b"b2a")  # type: ignore[arg-type]
+            self.assertEqual(len(tx_b2a.outputs), 2)
+
+            r1 = client_a.stage_transfer(tx_sweep)
+            self.assertEqual(r1["staged_count"], 1)
+            # Intra-epoch double-spend must be rejected before flush
+            with self.assertRaises(RuntimeError) as ds_cm:
+                client_a.stage_transfer(tx_sweep)
+            self.assertIn("400", str(ds_cm.exception))
+
+            r2 = client_b.stage_transfer(tx_b2a)
+            self.assertEqual(r2["staged_count"], 2)
+
+            flushed = client_a.flush_epoch()
+            self.assertEqual(flushed["committed_transfers"], 2)
+            self.assertEqual(flushed["new_notes"], 4)  # 2 transfers x fixed 2 outputs, shuffled
+
+            client_a.sync()
+            client_b.sync()
+            alice.scan(client_a)  # type: ignore[arg-type]
+            bob.scan(client_b)  # type: ignore[arg-type]
+            self.assertEqual(alice.balance(), 2_500)
+            self.assertEqual(bob.balance(), 47_500)
         finally:
             srv.stop()
 

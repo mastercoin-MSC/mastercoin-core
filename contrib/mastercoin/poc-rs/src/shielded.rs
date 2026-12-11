@@ -5,6 +5,9 @@
 //! act as two independent implementations verifying each other's proofs and
 //! replaying the same pool transcript to the same state root.
 
+use crate::bulletproofs::{
+    prove_bulletproof_64, verify_bulletproof_64, BulletproofRangeProof,
+};
 use crate::secp256k1::{
     compute_nullifier, generator_h, hash_point_for_nullifier, hash_scalar, mul_g, mul_h,
     pedersen_commit, point_add, point_sub, random_scalar_from_urandom, scalar_mul, AffinePoint,
@@ -735,6 +738,176 @@ pub fn build_bench_transfer(ring_size: usize) -> (Vec<(AffinePoint, AffinePoint)
         outputs,
         exit_amount: 0,
         exit_address: String::new(),
+        ring_proof: RingProof {
+            c0: Scalar::ZERO,
+            responses: Vec::new(),
+        },
+        balance_proof: SchnorrProof {
+            r_point: [0u8; 33],
+            s: Scalar::ZERO,
+        },
+    };
+    let msg = tx.digest();
+    tx.ring_proof = prove_ring_spend(&ring, 0, delta, note_sk, c_in_blinded, nullifier, &msg);
+    let dr = input_blind
+        .add(delta)
+        .sub(out_blindings[0])
+        .sub(out_blindings[1]);
+    tx.balance_proof = prove_schnorr(dr, &msg);
+    let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    (ring, tx, prove_ms)
+}
+
+// ---------------------------------------------------------------------------
+// V2 Privacy Transfer: Fixed 2-Output Arity + 688-byte 64-bit Bulletproofs
+// ---------------------------------------------------------------------------
+#[derive(Clone, Debug)]
+pub struct ShieldedOutputV2 {
+    pub commitment: [u8; 33],
+    pub note_pk: [u8; 33],
+    pub envelope_bytes: [u8; 96], // Fixed-size encrypted envelope (no memo length leak)
+    pub range_proof: BulletproofRangeProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShieldedTransferV2 {
+    pub ring_size: u32,
+    pub c_in_blinded: [u8; 33],
+    pub nullifier: [u8; 33],
+    pub outputs: [ShieldedOutputV2; 2], // Always exactly 2 outputs (zero-value dummy padded)
+    pub ring_proof: RingProof,
+    pub balance_proof: SchnorrProof,
+}
+
+impl ShieldedTransferV2 {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"Mastercoin:ShieldedTxV2:v1");
+        h.update(&self.ring_size.to_be_bytes());
+        h.update(&self.c_in_blinded);
+        h.update(&self.nullifier);
+        for out in &self.outputs {
+            h.update(&out.commitment);
+            h.update(&out.note_pk);
+            h.update(&out.envelope_bytes);
+        }
+        h.finalize()
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.ring_size.to_be_bytes());
+        out.extend_from_slice(&self.c_in_blinded);
+        out.extend_from_slice(&self.nullifier);
+        for o in &self.outputs {
+            out.extend_from_slice(&o.commitment);
+            out.extend_from_slice(&o.note_pk);
+            out.extend_from_slice(&o.envelope_bytes);
+            out.extend_from_slice(&o.range_proof.serialize());
+        }
+        out.extend_from_slice(&self.ring_proof.serialize());
+        out.extend_from_slice(&self.balance_proof.serialize());
+        out
+    }
+}
+
+pub fn verify_shielded_transfer_v2(
+    ring: &[(AffinePoint, AffinePoint)],
+    tx: &ShieldedTransferV2,
+) -> Result<(), String> {
+    if tx.ring_size == 0 || (tx.ring_size as usize) > ring.len() {
+        return Err("invalid ring_size".to_string());
+    }
+    let c_in_blinded =
+        AffinePoint::from_bytes(&tx.c_in_blinded).map_err(|e| format!("c_in_blinded: {}", e))?;
+    let nullifier =
+        AffinePoint::from_bytes(&tx.nullifier).map_err(|e| format!("nullifier: {}", e))?;
+    if !c_in_blinded.is_on_curve() || !nullifier.is_on_curve() {
+        return Err("input commitment or nullifier not on curve".to_string());
+    }
+    let msg = tx.digest();
+    let sub_ring = &ring[..(tx.ring_size as usize)];
+    if !verify_ring_spend(sub_ring, c_in_blinded, nullifier, &msg, &tx.ring_proof) {
+        return Err("ring spend proof invalid".to_string());
+    }
+
+    let mut sum_out = AffinePoint::INFINITY;
+    for (idx, out) in tx.outputs.iter().enumerate() {
+        let c_out =
+            AffinePoint::from_bytes(&out.commitment).map_err(|e| format!("c_out: {}", e))?;
+        let p_out = AffinePoint::from_bytes(&out.note_pk).map_err(|e| format!("p_out: {}", e))?;
+        if !c_out.is_on_curve() || !p_out.is_on_curve() {
+            return Err("output point not on curve".to_string());
+        }
+        let mut rp_ctx = Vec::with_capacity(68);
+        rp_ctx.extend_from_slice(&tx.nullifier);
+        rp_ctx.extend_from_slice(&(idx as u16).to_be_bytes());
+        rp_ctx.extend_from_slice(&out.note_pk);
+        if !verify_bulletproof_64(c_out, &out.range_proof, &rp_ctx) {
+            return Err(format!("output {} bulletproof invalid", idx));
+        }
+        sum_out = point_add(sum_out, c_out);
+    }
+
+    let diff = point_sub(c_in_blinded, sum_out);
+    if !verify_schnorr(diff, &tx.balance_proof, &msg) {
+        return Err("value conservation proof invalid".to_string());
+    }
+    Ok(())
+}
+
+pub fn build_bench_transfer_v2(
+    ring_size: usize,
+    out0_val: u64,
+    out1_val: u64,
+) -> (Vec<(AffinePoint, AffinePoint)>, ShieldedTransferV2, f64) {
+    let input_val = out0_val.checked_add(out1_val).expect("overflow");
+    let mut ring = Vec::with_capacity(ring_size);
+    let note_sk = random_scalar_from_urandom();
+    let p_k = mul_g(note_sk);
+    let input_blind = random_scalar_from_urandom();
+    let c_k = pedersen_commit(input_val, input_blind);
+    ring.push((c_k, p_k));
+    for i in 1..ring_size {
+        let sk_i = random_scalar_from_urandom();
+        let bl_i = random_scalar_from_urandom();
+        ring.push((pedersen_commit(1_000_000 + i as u64, bl_i), mul_g(sk_i)));
+    }
+
+    let t0 = std::time::Instant::now();
+    let delta = random_scalar_from_urandom();
+    let c_in_blinded = point_add(c_k, mul_g(delta));
+    let nullifier = compute_nullifier(note_sk, p_k);
+    let nf_bytes = nullifier.to_bytes();
+
+    let out_vals = [out0_val, out1_val];
+    let mut out_blindings = [Scalar::ZERO; 2];
+    let mut built_outs: Vec<ShieldedOutputV2> = Vec::with_capacity(2);
+    for (idx, &val) in out_vals.iter().enumerate() {
+        let r_out = random_scalar_from_urandom();
+        let c_out = pedersen_commit(val, r_out);
+        let p_out = mul_g(random_scalar_from_urandom());
+        let p_out_bytes = p_out.to_bytes();
+        let mut rp_ctx = Vec::with_capacity(68);
+        rp_ctx.extend_from_slice(&nf_bytes);
+        rp_ctx.extend_from_slice(&(idx as u16).to_be_bytes());
+        rp_ctx.extend_from_slice(&p_out_bytes);
+        let rp = prove_bulletproof_64(val, r_out, &rp_ctx);
+        built_outs.push(ShieldedOutputV2 {
+            commitment: c_out.to_bytes(),
+            note_pk: p_out_bytes,
+            envelope_bytes: [0u8; 96],
+            range_proof: rp,
+        });
+        out_blindings[idx] = r_out;
+    }
+
+    let [o0, o1]: [ShieldedOutputV2; 2] = built_outs.try_into().unwrap();
+    let mut tx = ShieldedTransferV2 {
+        ring_size: ring_size as u32,
+        c_in_blinded: c_in_blinded.to_bytes(),
+        nullifier: nf_bytes,
+        outputs: [o0, o1],
         ring_proof: RingProof {
             c0: Scalar::ZERO,
             responses: Vec::new(),

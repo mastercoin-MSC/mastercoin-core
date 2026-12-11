@@ -115,12 +115,18 @@ class ShieldedWallet:
         amount: int,
         memo: bytes = b"",
     ) -> Tuple[crypto.ShieldedTransfer, float]:
-        """Build a shielded in-pool transfer (0 vB on-chain)."""
+        """Build a fixed 2-output shielded in-pool transfer (0 vB on-chain).
+
+        Always emits exactly 2 outputs (padding with a 0-value dummy stealth note
+        to self when change == 0) so 1-recipient sweeps and 2-output sends have
+        identical arity.
+        """
         note = self._select_note(amount)
-        recipients = [(recipient, amount, memo)]
         change = note.amount - amount
-        if change > 0:
-            recipients.append((self.address, change, b"change"))
+        recipients = [
+            (recipient, amount, memo),
+            (self.address, change, b"change" if change > 0 else b"dummy0"),
+        ]
 
         ring = pool.ring_snapshot()
         t0 = time.perf_counter()

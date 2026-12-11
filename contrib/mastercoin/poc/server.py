@@ -205,6 +205,25 @@ class FederationHTTPServer:
                         self._send_json(400, {"ok": False, "error": str(exc)})
                     return
 
+                if parsed.path == "/epoch/submit":
+                    try:
+                        tx = crypto.ShieldedTransfer.deserialize(bytes.fromhex(req_obj["tx_hex"]))
+                        with parent._lock:
+                            staged_count = parent.pool.stage_transfer(tx)
+                        self._send_json(200, {"ok": True, "staged_count": staged_count})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                if parsed.path == "/epoch/flush":
+                    try:
+                        with parent._lock:
+                            res = parent.pool.flush_epoch()
+                        self._send_json(200, {"ok": True, **res})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
                 self._send_json(404, {"error": "not found"})
 
         self._httpd = ThreadingHTTPServer((host, port), Handler)
@@ -276,3 +295,9 @@ class RemotePoolClient:
 
     def submit_transfer(self, tx: crypto.ShieldedTransfer) -> Dict[str, Any]:
         return self._request("POST", "/transfer", {"tx_hex": tx.serialize().hex()})
+
+    def stage_transfer(self, tx: crypto.ShieldedTransfer) -> Dict[str, Any]:
+        return self._request("POST", "/epoch/submit", {"tx_hex": tx.serialize().hex()})
+
+    def flush_epoch(self) -> Dict[str, Any]:
+        return self._request("POST", "/epoch/flush", {})

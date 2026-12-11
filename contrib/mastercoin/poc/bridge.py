@@ -159,6 +159,9 @@ class FederationPool:
         self.events: List[PoolEvent] = []
         self.total_pegged_in: int = 0
         self.total_pegged_out: int = 0
+        self.epoch_id: int = 0
+        self._staged_transfers: List[crypto.ShieldedTransfer] = []
+        self._staged_nullifiers: Set[bytes] = set()
 
         # Auto-discover compiled Rust verifier for ~20x faster live verification
         from pathlib import Path
@@ -341,6 +344,74 @@ class FederationPool:
         )
         self.events.append(ev)
         return ev
+
+    def stage_transfer(self, tx: crypto.ShieldedTransfer) -> int:
+        """Verify and queue an in-pool transfer into the current epoch staging buffer.
+
+        Prevents timing/order correlation by holding outputs until flush_epoch()
+        shuffles all outputs across the batch. Rejects intra-epoch double-spends.
+        """
+        if tx.exit_amount != 0 or tx.exit_address:
+            raise ValueError("Epoch staging supports in-pool transfers only")
+        if tx.nullifier in self.nullifiers or tx.nullifier in self._staged_nullifiers:
+            raise ValueError("Double-spend rejected: nullifier already spent or staged")
+
+        ok, reason = self._verify_transfer(tx)
+        if not ok:
+            raise ValueError(f"Invalid shielded transfer proof: {reason}")
+
+        self._staged_transfers.append(tx)
+        self._staged_nullifiers.add(tx.nullifier)
+        return len(self._staged_transfers)
+
+    def flush_epoch(self) -> Dict[str, Any]:
+        """Cryptographically shuffle all staged transfers and outputs, then commit the epoch."""
+        if not self._staged_transfers:
+            return {"epoch_id": self.epoch_id, "committed_transfers": 0, "new_notes": 0}
+        if len(self.live_operators()) < self.quorum:
+            raise RuntimeError("Federation quorum unavailable for epoch flush")
+
+        import secrets
+        rng = secrets.SystemRandom()
+
+        batch = list(self._staged_transfers)
+        self._staged_transfers.clear()
+        self._staged_nullifiers.clear()
+
+        # Shuffle transfer order and independently shuffle all output notes across the epoch
+        rng.shuffle(batch)
+        all_outputs: List[crypto.ShieldedOutput] = []
+        for tx in batch:
+            self.nullifiers.add(tx.nullifier)
+            all_outputs.extend(tx.outputs)
+        rng.shuffle(all_outputs)
+
+        self.epoch_id += 1
+        new_indices: List[int] = []
+        for out in all_outputs:
+            idx = len(self.notes)
+            self.notes.append(
+                NoteRecord(
+                    index=idx,
+                    commitment=out.commitment,
+                    note_pk=out.note_pk,
+                    envelope=out.envelope,
+                    created_at=time.time(),
+                    source=f"epoch:{self.epoch_id}",
+                )
+            )
+            new_indices.append(idx)
+
+        root = self.compute_state_root()
+        attestations = self._collect_attestations(root)
+        return {
+            "epoch_id": self.epoch_id,
+            "committed_transfers": len(batch),
+            "new_notes": len(new_indices),
+            "note_indices": new_indices,
+            "state_root": root.hex(),
+            "operator_attestations": attestations,
+        }
 
     def _select_bridge_utxo(self) -> Dict[str, Any]:
         utxos = self.rpc.call("listunspent", 1, 9999999, [self.bridge_address])

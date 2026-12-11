@@ -184,6 +184,36 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        "bench-v2" => {
+            let ring_size: usize = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(19);
+            // Warm up generators
+            let _ = shielded::build_bench_transfer_v2(2, 1, 0);
+            let (ring, tx_split, prove_ms) =
+                shielded::build_bench_transfer_v2(ring_size, 3_000_000_000, 7_000_000_000);
+            let (_, tx_padded, _) =
+                shielded::build_bench_transfer_v2(ring_size, 10_000_000_000, 0);
+            let bytes_split = tx_split.serialize();
+            let bytes_padded = tx_padded.serialize();
+            let t0 = Instant::now();
+            let res = shielded::verify_shielded_transfer_v2(&ring, &tx_split);
+            let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Err(e) = res {
+                eprintln!("V2 verification failed: {}", e);
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{{\"ring_size\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"proof_bytes\":{},\"uniform_size_with_dummy_padding\":{}}}",
+                ring_size,
+                prove_ms,
+                verify_ms,
+                bytes_split.len(),
+                bytes_split.len() == bytes_padded.len()
+            );
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("Unknown subcommand: {}", other);
             ExitCode::FAILURE
@@ -232,10 +262,19 @@ mod tests {
             let bp = prove_bulletproof_64(v, r, b"bp-test");
             assert_eq!(bp.serialize().len(), BulletproofRangeProof::BYTE_LEN);
             assert!(verify_bulletproof_64(c, &bp, b"bp-test"));
-            // Tamper: wrong commitment or context must fail
             assert!(!verify_bulletproof_64(pedersen_commit(v.wrapping_add(1), r), &bp, b"bp-test"));
             assert!(!verify_bulletproof_64(c, &bp, b"wrong-ctx"));
         }
+    }
+
+    #[test]
+    fn test_v2_uniform_size_and_bulletproofs() {
+        let (ring_a, tx_split, _) = build_bench_transfer_v2(8, 300_000, 700_000);
+        let (ring_b, tx_dummy, _) = build_bench_transfer_v2(8, 1_000_000, 0);
+        assert!(verify_shielded_transfer_v2(&ring_a, &tx_split).is_ok());
+        assert!(verify_shielded_transfer_v2(&ring_b, &tx_dummy).is_ok());
+        // Exact same byte length whether 1 real output (dummy-padded) or 2 real outputs!
+        assert_eq!(tx_split.serialize().len(), tx_dummy.serialize().len());
     }
 
     #[test]

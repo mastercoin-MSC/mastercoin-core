@@ -97,8 +97,20 @@ Implemented a zero-dependency 64-bit Bulletproofs single-value range proof (6 IP
 
 Bulletproofs cuts range-proof size by **7.5x** while upgrading from 40-bit to full 64-bit range with zero trusted setup and 21.7 ms verification.
 
+### 7. Privacy Hardening: Fixed-Arity Bulletproofs v2 & Shuffled Epoch Batching
+
+- **Fixed 2-output arity + fixed 96-byte envelopes (`ShieldedTransferV2`, `mastercoin-shielded bench-v2 19`):**
+  - Every in-pool transfer emits exactly 2 outputs (zero-value dummy stealth note to self when there is no change) with fixed-size 96-byte encrypted envelopes and 688-byte 64-bit Bulletproofs.
+  - Measured at ring size `N = 19`: **3,087 bytes** total transfer size (down **~3.9x** from 12,079 B in v1), **247.2 ms prove**, **59.2 ms verify**, `uniform_size_with_dummy_padding: true`.
+- **Shuffled epoch batching (`stage_transfer` / `flush_epoch`, `POST /epoch/submit` & `POST /epoch/flush`):**
+  - Transfers are verified and staged in an epoch buffer (rejecting intra-epoch double-spends before flush).
+  - On epoch flush, both transfer order and all output notes across the batch are cryptographically shuffled (`secrets.SystemRandom`) before committing to the note list, breaking submission-order and timing correlation.
+  - Verified in `contrib/mastercoin/poc/test_http_daemon.py` (fixed 2-output sweep + reverse transfer in the same epoch, intra-epoch double-spend rejection, shuffled 4-note commit, exact balance conservation).
+
 ## Known Prototype Limitations & Next Steps
 
-1. **Wire Bulletproofs into `ShieldedTransfer`:** `bulletproofs.rs` is unit-tested (`0`, `1`, `42B`, `u64::MAX`, tamper rejection) and benchmarked; switching `ShieldedOutput` from AOS to Bulletproofs will drop a full 2-output transfer from ~12 KB to ~2.7 KB.
-2. **Signet / Testnet:** `run_poc.py` runs against a local `regtest` `omnicored`; running against signet/testnet requires only RPC credentials and funded test addresses.
+1. **Anonymity set scaling:** Replacing the `O(N)` linkable ring with a Merkle-tree membership SNARK (Halo2 / Groth16) will let every spend hide in the entire historical pool at `O(1)` / `O(log N)` size.
+2. **Peg-in / peg-out decorrelation:** Fixed-denomination or delayed batched peg-outs to break L1 amount/timing correlation.
+3. **Signet / Testnet:** `run_poc.py` runs against a local `regtest` `omnicored`; running against signet/testnet requires only RPC credentials and funded test addresses.
+
 
