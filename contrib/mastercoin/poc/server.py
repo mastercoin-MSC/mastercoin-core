@@ -224,6 +224,32 @@ class FederationHTTPServer:
                         self._send_json(400, {"ok": False, "error": str(exc)})
                     return
 
+                if parsed.path == "/pegout/stage":
+                    try:
+                        tx = crypto.ShieldedTransfer.deserialize(bytes.fromhex(req_obj["tx_hex"]))
+                        enforce = bool(req_obj.get("enforce_standard_denom", True))
+                        with parent._lock:
+                            queued = parent.pool.stage_pegout(tx, enforce_standard_denom=enforce)
+                        self._send_json(200, {"ok": True, "queued_pegouts": queued})
+                    except PermissionError as exc:
+                        self._send_json(403, {"ok": False, "error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                if parsed.path == "/pegout/flush":
+                    try:
+                        min_batch = int(req_obj.get("min_batch_size", 2))
+                        fee_sats = int(req_obj.get("btc_fee_sats", 600))
+                        with parent._lock:
+                            res = parent.pool.flush_pegout_round(
+                                min_batch_size=min_batch, btc_fee_sats=fee_sats
+                            )
+                        self._send_json(200, {"ok": True, **res})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
                 self._send_json(404, {"error": "not found"})
 
         self._httpd = ThreadingHTTPServer((host, port), Handler)
@@ -301,3 +327,13 @@ class RemotePoolClient:
 
     def flush_epoch(self) -> Dict[str, Any]:
         return self._request("POST", "/epoch/flush", {})
+
+    def stage_pegout(self, tx: crypto.ShieldedTransfer, enforce_standard_denom: bool = True) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/pegout/stage",
+            {"tx_hex": tx.serialize().hex(), "enforce_standard_denom": enforce_standard_denom},
+        )
+
+    def flush_pegout_round(self, min_batch_size: int = 2) -> Dict[str, Any]:
+        return self._request("POST", "/pegout/flush", {"min_batch_size": min_batch_size})

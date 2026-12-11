@@ -10,6 +10,7 @@ mod bulletproofs;
 mod secp256k1;
 mod sha256;
 mod shielded;
+mod triptych;
 
 use std::env;
 use std::fs;
@@ -214,6 +215,70 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        "bench-triptych" => {
+            let depth: usize = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6); // default N = 64
+            let n = 1usize << depth;
+            let secret_idx = n / 3;
+            let mut ring = Vec::with_capacity(n);
+            let note_sk = secp256k1::random_scalar_from_urandom();
+            let input_blind = secp256k1::random_scalar_from_urandom();
+            let c_k = secp256k1::pedersen_commit(50_000_000, input_blind);
+            let p_k = secp256k1::mul_g(note_sk);
+            for i in 0..n {
+                if i == secret_idx {
+                    ring.push((c_k, p_k));
+                } else {
+                    ring.push((
+                        secp256k1::pedersen_commit(1_000 + i as u64, secp256k1::random_scalar_from_urandom()),
+                        secp256k1::mul_g(secp256k1::random_scalar_from_urandom()),
+                    ));
+                }
+            }
+            let delta = secp256k1::random_scalar_from_urandom();
+            let c_in_blinded = secp256k1::point_add(c_k, secp256k1::mul_g(delta));
+            let nf_j = triptych::compute_triptych_nullifier(note_sk);
+            // Warm up generators
+            let _ = triptych::generator_u();
+
+            let t0 = Instant::now();
+            let proof = triptych::prove_triptych(
+                &ring,
+                depth,
+                secret_idx,
+                delta,
+                note_sk,
+                c_in_blinded,
+                nf_j,
+                b"bench-triptych",
+            )
+            .unwrap();
+            let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let bytes = proof.serialize();
+            let t1 = Instant::now();
+            let ok = triptych::verify_triptych(&ring, c_in_blinded, nf_j, b"bench-triptych", &proof);
+            let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            if !ok {
+                eprintln!("Triptych verification failed!");
+                return ExitCode::FAILURE;
+            }
+            let linear_ring_bytes = 36 + n * 64;
+            let full_tx_v3_bytes = bytes.len() + 2 * bulletproofs::BulletproofRangeProof::BYTE_LEN + 2 * (33 + 33 + 96) + 65 + 70;
+            println!(
+                "{{\"depth\":{},\"anonymity_set\":{},\"prove_ms\":{:.3},\"verify_ms\":{:.3},\"triptych_bytes\":{},\"linear_ring_bytes\":{},\"size_ratio\":{:.2},\"est_full_v3_tx_bytes\":{}}}",
+                depth,
+                n,
+                prove_ms,
+                verify_ms,
+                bytes.len(),
+                linear_ring_bytes,
+                linear_ring_bytes as f64 / bytes.len() as f64,
+                full_tx_v3_bytes
+            );
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("Unknown subcommand: {}", other);
             ExitCode::FAILURE
@@ -226,6 +291,7 @@ mod tests {
     use super::bulletproofs::*;
     use super::secp256k1::*;
     use super::shielded::*;
+    use super::triptych::*;
 
     #[test]
     fn test_secp256k1_group_laws() {
@@ -273,8 +339,42 @@ mod tests {
         let (ring_b, tx_dummy, _) = build_bench_transfer_v2(8, 1_000_000, 0);
         assert!(verify_shielded_transfer_v2(&ring_a, &tx_split).is_ok());
         assert!(verify_shielded_transfer_v2(&ring_b, &tx_dummy).is_ok());
-        // Exact same byte length whether 1 real output (dummy-padded) or 2 real outputs!
         assert_eq!(tx_split.serialize().len(), tx_dummy.serialize().len());
+    }
+
+    #[test]
+    fn test_triptych_valid_and_tamper() {
+        let depth = 4usize; // N = 16
+        let n = 1usize << depth;
+        let secret_idx = 11usize;
+        let note_sk = random_scalar_from_urandom();
+        let blind = random_scalar_from_urandom();
+        let c_k = pedersen_commit(77_777, blind);
+        let p_k = mul_g(note_sk);
+        let mut ring = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == secret_idx {
+                ring.push((c_k, p_k));
+            } else {
+                ring.push((
+                    pedersen_commit(100 + i as u64, random_scalar_from_urandom()),
+                    mul_g(random_scalar_from_urandom()),
+                ));
+            }
+        }
+        let delta = random_scalar_from_urandom();
+        let c_in_blinded = point_add(c_k, mul_g(delta));
+        let nf_j = compute_triptych_nullifier(note_sk);
+        let proof = prove_triptych(&ring, depth, secret_idx, delta, note_sk, c_in_blinded, nf_j, b"trip").unwrap();
+        assert!(verify_triptych(&ring, c_in_blinded, nf_j, b"trip", &proof));
+        // Wrong message must fail
+        assert!(!verify_triptych(&ring, c_in_blinded, nf_j, b"other", &proof));
+        // Wrong nullifier must fail
+        let fake_j = compute_triptych_nullifier(random_scalar_from_urandom());
+        assert!(!verify_triptych(&ring, c_in_blinded, fake_j, b"trip", &proof));
+        // Wrong blinded value commitment must fail
+        let fake_c = point_add(c_in_blinded, generator_h());
+        assert!(!verify_triptych(&ring, fake_c, nf_j, b"trip", &proof));
     }
 
     #[test]

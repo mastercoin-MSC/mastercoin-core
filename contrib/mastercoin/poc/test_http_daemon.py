@@ -122,6 +122,93 @@ class TestFederationHTTPDaemon(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_l1_pegout_decorrelation_and_batch_round(self) -> None:
+        operators = []
+        for i in range(1, 4):
+            sk = crypto.random_scalar()
+            operators.append(
+                Operator(
+                    operator_id=f"op{i}",
+                    pubkey_hex="02" + "00" * 32,
+                    privkey_wif="",
+                    attest_sk=sk,
+                    attest_pk=crypto.point_to_bytes(crypto.mul_G(sk)),
+                    online=True,
+                )
+            )
+        pool = FederationPool(
+            rpc=None,  # type: ignore[arg-type]
+            property_id=3,
+            divisible=True,
+            bridge_address="2NTestBridge",
+            redeem_script="",
+            script_pubkey="",
+            operators=operators,
+            quorum=2,
+        )
+        alice = ShieldedWallet("Alice", b"decor-alice")
+        bob = ShieldedWallet("Bob", b"decor-bob")
+
+        # Seed Alice with 10.00000000 and Bob with 10.00000000
+        for idx, w in enumerate([alice, bob]):
+            c, p, _, env = crypto.derive_stealth_output(w.address, 1_000_000_000, 3, b"pegin")
+            pool.notes.append(
+                NoteRecord(
+                    index=idx,
+                    commitment=crypto.point_to_bytes(c),
+                    note_pk=crypto.point_to_bytes(p),
+                    envelope=env,
+                    created_at=time.time(),
+                    source=f"pegin:{idx}",
+                )
+            )
+        pool.total_pegged_in = 2_000_000_000
+
+        token = "decor-token"
+        srv = FederationHTTPServer(pool, auth_token=token)
+        srv.start()
+        try:
+            ca = RemotePoolClient(srv.base_url, auth_token=token)
+            cb = RemotePoolClient(srv.base_url, auth_token=token)
+            ca.sync()
+            cb.sync()
+            alice.scan(ca)  # type: ignore[arg-type]
+            bob.scan(cb)  # type: ignore[arg-type]
+
+            # 1. Non-standard odd denomination (1.23456789) must be rejected
+            tx_odd, _ = alice.build_pegout(ca, "mAliceExit", 123_456_789)  # type: ignore[arg-type]
+            with self.assertRaises(RuntimeError) as odd_cm:
+                ca.stage_pegout(tx_odd, enforce_standard_denom=True)
+            self.assertIn("Non-standard exit denomination", str(odd_cm.exception))
+
+            # 2. Standard 1.00000000 exit from Alice queues cleanly
+            tx_a, _ = alice.build_pegout(ca, "mAliceExit", 100_000_000)  # type: ignore[arg-type]
+            r_a = ca.stage_pegout(tx_a, enforce_standard_denom=True)
+            self.assertEqual(r_a["queued_pegouts"], 1)
+
+            # 3. Flushing with only 1 queued exit must fail (min_batch_size=2)
+            with self.assertRaises(RuntimeError) as min_cm:
+                ca.flush_pegout_round(min_batch_size=2)
+            self.assertIn("requires at least 2", str(min_cm.exception))
+
+            # 4. Bob queues standard 5.00000000 exit; flush now executes shuffled batch round
+            tx_b, _ = bob.build_pegout(cb, "mBobExit", 500_000_000)  # type: ignore[arg-type]
+            r_b = cb.stage_pegout(tx_b, enforce_standard_denom=True)
+            self.assertEqual(r_b["queued_pegouts"], 2)
+
+            flushed = ca.flush_pegout_round(min_batch_size=2)
+            self.assertEqual(flushed["count"], 2)
+            self.assertEqual(pool.total_pegged_out, 600_000_000)
+
+            ca.sync()
+            cb.sync()
+            alice.scan(ca)  # type: ignore[arg-type]
+            bob.scan(cb)  # type: ignore[arg-type]
+            self.assertEqual(alice.balance(), 900_000_000)
+            self.assertEqual(bob.balance(), 500_000_000)
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

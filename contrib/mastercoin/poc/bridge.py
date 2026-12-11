@@ -162,6 +162,16 @@ class FederationPool:
         self.epoch_id: int = 0
         self._staged_transfers: List[crypto.ShieldedTransfer] = []
         self._staged_nullifiers: Set[bytes] = set()
+        self.pegout_round_id: int = 0
+        self._staged_pegouts: List[crypto.ShieldedTransfer] = []
+        self._staged_pegout_nullifiers: Set[bytes] = set()
+        # Standard fixed exit denominations (1, 5, 10, 50 divisible tokens) for L1 amount decorrelation
+        self.standard_exit_denoms: Set[int] = {
+            100_000_000,
+            500_000_000,
+            1_000_000_000,
+            5_000_000_000,
+        }
 
         # Auto-discover compiled Rust verifier for ~20x faster live verification
         from pathlib import Path
@@ -528,6 +538,120 @@ class FederationPool:
         )
         self.events.append(ev)
         return ev, current_hex, decoded
+
+    def stage_pegout(
+        self,
+        tx: crypto.ShieldedTransfer,
+        enforce_standard_denom: bool = True,
+    ) -> int:
+        """Stage a peg-out into a delayed, shuffled exit round for L1 decorrelation.
+
+        Enforces:
+          - Standard fixed exit denomination (when enforce_standard_denom=True)
+            so unique peg-out amounts cannot be correlated with peg-in amounts.
+          - Issuer freeze check on destination Omni address.
+          - Valid shielded burn proof + no intra-round double-spend.
+        """
+        if tx.exit_amount <= 0 or not tx.exit_address:
+            raise ValueError("Peg-out requires exit_amount > 0 and exit_address")
+        if enforce_standard_denom and tx.exit_amount not in self.standard_exit_denoms:
+            raise ValueError(
+                f"Non-standard exit denomination {tx.exit_amount}; "
+                f"allowed: {sorted(self.standard_exit_denoms)}"
+            )
+        if (
+            tx.nullifier in self.nullifiers
+            or tx.nullifier in self._staged_nullifiers
+            or tx.nullifier in self._staged_pegout_nullifiers
+        ):
+            raise ValueError("Double-spend rejected: nullifier already spent or staged")
+
+        if self.rpc is not None:
+            dest_bal = self.rpc.call("omni_getbalance", tx.exit_address, self.property_id)
+            if Decimal(str(dest_bal.get("frozen", "0"))) > 0:
+                raise PermissionError(
+                    f"Peg-out refused: destination Omni address {tx.exit_address} is frozen by issuer"
+                )
+        if tx.exit_address in self.frozen_addresses:
+            raise PermissionError(
+                f"Peg-out refused: destination Omni address {tx.exit_address} is frozen by issuer"
+            )
+
+        ok, reason = self._verify_transfer(tx)
+        if not ok:
+            raise ValueError(f"Invalid peg-out proof: {reason}")
+
+        self._staged_pegouts.append(tx)
+        self._staged_pegout_nullifiers.add(tx.nullifier)
+        return len(self._staged_pegouts)
+
+    def flush_pegout_round(
+        self,
+        min_batch_size: int = 2,
+        btc_fee_sats: int = 600,
+    ) -> Dict[str, Any]:
+        """Execute a shuffled L1 peg-out batch round once min_batch_size exits are queued."""
+        if len(self._staged_pegouts) < min_batch_size:
+            raise ValueError(
+                f"Peg-out round requires at least {min_batch_size} queued exits "
+                f"(currently {len(self._staged_pegouts)}) to preserve L1 anonymity"
+            )
+        if len(self.live_operators()) < self.quorum:
+            raise RuntimeError("Federation quorum unavailable for peg-out round")
+
+        import secrets
+        rng = secrets.SystemRandom()
+
+        batch = list(self._staged_pegouts)
+        self._staged_pegouts.clear()
+        self._staged_pegout_nullifiers.clear()
+        rng.shuffle(batch)
+
+        self.pegout_round_id += 1
+        executed: List[Dict[str, Any]] = []
+        for tx in batch:
+            if self.rpc is not None:
+                ev, _, dec = self.submit_pegout(tx, btc_fee_sats=btc_fee_sats)
+                executed.append(
+                    {
+                        "txid": ev.txid,
+                        "vsize_vb": dec["vsize"],
+                        "exit_amount": tx.exit_amount,
+                        "exit_address": tx.exit_address,
+                    }
+                )
+            else:
+                # Dry-run / HTTP unit-test mode without live omnicored RPC
+                self.nullifiers.add(tx.nullifier)
+                for out in tx.outputs:
+                    idx = len(self.notes)
+                    self.notes.append(
+                        NoteRecord(
+                            index=idx,
+                            commitment=out.commitment,
+                            note_pk=out.note_pk,
+                            envelope=out.envelope,
+                            created_at=time.time(),
+                            source=f"pegout-round:{self.pegout_round_id}",
+                        )
+                    )
+                self.total_pegged_out += tx.exit_amount
+                executed.append(
+                    {
+                        "txid": f"sim-round{self.pegout_round_id}-{len(executed)}",
+                        "vsize_vb": 400,
+                        "exit_amount": tx.exit_amount,
+                        "exit_address": tx.exit_address,
+                    }
+                )
+
+        root = self.compute_state_root()
+        return {
+            "pegout_round_id": self.pegout_round_id,
+            "count": len(executed),
+            "exits": executed,
+            "state_root": root.hex(),
+        }
 
     def build_presigned_refund(
         self,

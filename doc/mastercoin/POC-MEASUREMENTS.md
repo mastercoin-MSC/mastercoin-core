@@ -107,10 +107,26 @@ Bulletproofs cuts range-proof size by **7.5x** while upgrading from 40-bit to fu
   - On epoch flush, both transfer order and all output notes across the batch are cryptographically shuffled (`secrets.SystemRandom`) before committing to the note list, breaking submission-order and timing correlation.
   - Verified in `contrib/mastercoin/poc/test_http_daemon.py` (fixed 2-output sweep + reverse transfer in the same epoch, intra-epoch double-spend rejection, shuffled 4-note commit, exact balance conservation).
 
+### 8. `O(log N)` Anonymity Set (Triptych) & L1 Peg-Out Decorrelation
+
+- **Zero-dependency Triptych `O(log N)` linkable membership proof (`poc-rs/src/triptych.rs`):**
+  Proves spend authorization (`P_l = sk*G`), deterministic linking tag (`U = sk*J`), and value-commitment tie (`C_in' - C_l = delta*G`) at the same secret leaf `l` in `(4 + 3*log2(N))` points + `(4 + log2(N))` scalars, with zero trusted setup:
+
+| Anonymity Set `N` (`2^d`) | Triptych Proof | Linear Ring (`O(N)`) | Compression | Rust Prove | Rust Verify | Est. Full V3 Tx (Triptych + 2x BP64) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 (`d=6`) | **1,047 B** | 4,132 B | **3.95x** | 85.3 ms | 24.7 ms | **2,882 B** |
+| 256 (`d=8`) | **1,309 B** | 16,420 B | **12.54x** | 375.0 ms | 84.2 ms | **3,144 B** |
+| 1,024 (`d=10`) | **1,571 B** | 65,572 B | **41.74x** | 1,781.9 ms | 319.3 ms | **3,406 B** |
+
+- **L1 Peg-Out Decorrelation (`stage_pegout` / `flush_pegout_round`, `POST /pegout/stage` & `POST /pegout/flush`):**
+  - Enforces standard fixed exit denominations (`1`, `5`, `10`, `50` tokens) so unique peg-out amounts cannot be matched to peg-ins on Bitcoin L1 (non-standard amounts rejected with HTTP `400`).
+  - Enforces minimum batch size (`min_batch_size >= 2`) and cryptographically shuffles exit order across each round before broadcasting.
+  - Verified in `contrib/mastercoin/poc/test_http_daemon.py::test_l1_pegout_decorrelation_and_batch_round`.
+
 ## Known Prototype Limitations & Next Steps
 
-1. **Anonymity set scaling:** Replacing the `O(N)` linkable ring with a Merkle-tree membership SNARK (Halo2 / Groth16) will let every spend hide in the entire historical pool at `O(1)` / `O(log N)` size.
-2. **Peg-in / peg-out decorrelation:** Fixed-denomination or delayed batched peg-outs to break L1 amount/timing correlation.
-3. **Signet / Testnet:** `run_poc.py` runs against a local `regtest` `omnicored`; running against signet/testnet requires only RPC credentials and funded test addresses.
+1. **Post-Quantum migration path:** The current PoC relies on `secp256k1` ECDLP (not quantum-safe against Shor's algorithm, though SHA-256 and ChaCha20-Poly1305 retain ~128-bit PQ security and Pedersen commitments are information-theoretically hiding). Stopping Harvest-Now-Decrypt-Later requires Hybrid ML-KEM-768 + ECDH note envelopes; full PQ soundness requires a transparent hash-based zk-STARK over a hash Merkle tree.
+2. **Signet / Testnet:** `run_poc.py` runs against a local `regtest` `omnicored`; running against signet/testnet requires only RPC credentials and funded test addresses.
+
 
 
