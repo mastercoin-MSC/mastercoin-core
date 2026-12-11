@@ -70,6 +70,52 @@ pub struct BlindedOutputSpecM2 {
     pub asset_id: u32,
     pub note_pk: [u8; 33],
     pub envelope_bytes: Vec<u8>,
+    /// Optional caller-supplied asset blinding `r_a` and value blinding `r_v`
+    /// so external wallets can pre-compute `C_out` and encrypt `total_blinding = v*r_a + r_v`
+    /// inside Hybrid PQ envelopes before calling `prove-m2`.
+    pub r_a: Option<Scalar>,
+    pub r_v: Option<Scalar>,
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.data.len() {
+            return Err(format!("unexpected EOF at {} (need {})", self.pos, n));
+        }
+        let s = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_exact(1)?[0])
+    }
+    fn read_u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_be_bytes(self.read_exact(2)?.try_into().unwrap()))
+    }
+    fn read_u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_be_bytes(self.read_exact(4)?.try_into().unwrap()))
+    }
+    fn read_u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_be_bytes(self.read_exact(8)?.try_into().unwrap()))
+    }
+    fn read_32(&mut self) -> Result<[u8; 32], String> {
+        Ok(self.read_exact(32)?.try_into().unwrap())
+    }
+    fn read_33(&mut self) -> Result<[u8; 33], String> {
+        Ok(self.read_exact(33)?.try_into().unwrap())
+    }
+    fn read_scalar(&mut self) -> Result<Scalar, String> {
+        let b = self.read_32()?;
+        Scalar::from_be_bytes_exact(&b).ok_or_else(|| "scalar >= N".to_string())
+    }
 }
 
 impl ShieldedTransferM2 {
@@ -106,23 +152,223 @@ impl ShieldedTransferM2 {
         h.finalize()
     }
 
-    pub fn serialized_size(&self) -> usize {
-        let mut sz = 1 + 32 + 2;
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(self.version);
+        out.extend_from_slice(&self.pool_id);
+
+        out.extend_from_slice(&(self.inputs.len() as u16).to_be_bytes());
         for inp in &self.inputs {
-            sz += 2 + inp.ring_indices.len() * 4 + 33 + 33 + 4 + inp.ring_proof.serialize().len();
+            out.extend_from_slice(&(inp.ring_indices.len() as u16).to_be_bytes());
+            for &idx in &inp.ring_indices {
+                out.extend_from_slice(&idx.to_be_bytes());
+            }
+            out.extend_from_slice(&inp.c_in_blinded);
+            out.extend_from_slice(&inp.nullifier);
+            let rp = inp.ring_proof.serialize();
+            out.extend_from_slice(&(rp.len() as u32).to_be_bytes());
+            out.extend_from_slice(&rp);
         }
-        sz += 2;
-        for out in &self.outputs {
-            sz += 33 + 33 + 33 + 4 + out.envelope_bytes.len()
-                + BulletproofRangeProof::BYTE_LEN
-                + 4
-                + out.surjection_proof.serialize().len();
+
+        out.extend_from_slice(&(self.outputs.len() as u16).to_be_bytes());
+        for o in &self.outputs {
+            out.extend_from_slice(&o.commitment);
+            out.extend_from_slice(&o.blinded_asset_tag);
+            out.extend_from_slice(&o.note_pk);
+            out.extend_from_slice(&(o.envelope_bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(&o.envelope_bytes);
+            out.extend_from_slice(&o.range_proof.serialize());
+            let sp = o.surjection_proof.serialize();
+            out.extend_from_slice(&(sp.len() as u32).to_be_bytes());
+            out.extend_from_slice(&sp);
         }
-        sz += 2;
+
+        out.extend_from_slice(&(self.exits.len() as u16).to_be_bytes());
         for ex in &self.exits {
-            sz += 4 + 8 + 2 + ex.exit_address.len();
+            out.extend_from_slice(&ex.asset_id.to_be_bytes());
+            out.extend_from_slice(&ex.amount.to_be_bytes());
+            let ab = ex.exit_address.as_bytes();
+            out.extend_from_slice(&(ab.len() as u16).to_be_bytes());
+            out.extend_from_slice(ab);
         }
-        sz + 65
+
+        let bp = self.balance_proof.serialize();
+        out.extend_from_slice(&(bp.len() as u32).to_be_bytes());
+        out.extend_from_slice(&bp);
+        out
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        let mut cur = Cursor::new(data);
+        let version = cur.read_u8()?;
+        if version != WIRE_VERSION_M2 {
+            return Err(format!("unsupported M2 version: {}", version));
+        }
+        let pool_id = cur.read_32()?;
+
+        let num_inputs = cur.read_u16()? as usize;
+        let mut inputs = Vec::with_capacity(num_inputs);
+        for _ in 0..num_inputs {
+            let k = cur.read_u16()? as usize;
+            let mut ring_indices = Vec::with_capacity(k);
+            for _ in 0..k {
+                ring_indices.push(cur.read_u32()?);
+            }
+            let c_in_blinded = cur.read_33()?;
+            let nullifier = cur.read_33()?;
+            let rp_len = cur.read_u32()? as usize;
+            let ring_proof = RingProof::deserialize(cur.read_exact(rp_len)?)?;
+            inputs.push(DecoyInputM2 {
+                ring_indices,
+                c_in_blinded,
+                nullifier,
+                ring_proof,
+            });
+        }
+
+        let num_outputs = cur.read_u16()? as usize;
+        let mut outputs = Vec::with_capacity(num_outputs);
+        for _ in 0..num_outputs {
+            let commitment = cur.read_33()?;
+            let blinded_asset_tag = cur.read_33()?;
+            let note_pk = cur.read_33()?;
+            let ev_len = cur.read_u32()? as usize;
+            let envelope_bytes = cur.read_exact(ev_len)?.to_vec();
+            let range_proof =
+                BulletproofRangeProof::deserialize(cur.read_exact(BulletproofRangeProof::BYTE_LEN)?)?;
+            let sp_len = cur.read_u32()? as usize;
+            let surjection_proof = AssetSurjectionProof::deserialize(cur.read_exact(sp_len)?)?;
+            outputs.push(BlindedOutputM2 {
+                commitment,
+                blinded_asset_tag,
+                note_pk,
+                envelope_bytes,
+                range_proof,
+                surjection_proof,
+            });
+        }
+
+        let num_exits = cur.read_u16()? as usize;
+        let mut exits = Vec::with_capacity(num_exits);
+        for _ in 0..num_exits {
+            let asset_id = cur.read_u32()?;
+            let amount = cur.read_u64()?;
+            let alen = cur.read_u16()? as usize;
+            let exit_address = String::from_utf8(cur.read_exact(alen)?.to_vec())
+                .map_err(|_| "invalid utf8 exit_address")?;
+            exits.push(ShieldedExitV2 {
+                asset_id,
+                amount,
+                exit_address,
+            });
+        }
+
+        let bp_len = cur.read_u32()? as usize;
+        let balance_proof = SchnorrProof::deserialize(cur.read_exact(bp_len)?)?;
+
+        Ok(ShieldedTransferM2 {
+            version,
+            pool_id,
+            inputs,
+            outputs,
+            exits,
+            balance_proof,
+        })
+    }
+
+    pub fn serialized_size(&self) -> usize {
+        self.serialize().len()
+    }
+}
+
+pub struct ProveM2Request {
+    pub pool_id: [u8; 32],
+    pub allowed_asset_ids: Vec<u32>,
+    pub pool_notes: Vec<(AffinePoint, AffinePoint)>,
+    pub inputs: Vec<DecoyInputWitnessM2>,
+    pub outputs: Vec<BlindedOutputSpecM2>,
+    pub exits: Vec<ShieldedExitV2>,
+}
+
+impl ProveM2Request {
+    pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        let mut cur = Cursor::new(data);
+        let pool_id = cur.read_32()?;
+        let acnt = cur.read_u16()? as usize;
+        let mut allowed_asset_ids = Vec::with_capacity(acnt);
+        for _ in 0..acnt {
+            allowed_asset_ids.push(cur.read_u32()?);
+        }
+        let n_notes = cur.read_u32()? as usize;
+        let mut pool_notes = Vec::with_capacity(n_notes);
+        for _ in 0..n_notes {
+            let c = AffinePoint::from_bytes(&cur.read_33()?)?;
+            let p = AffinePoint::from_bytes(&cur.read_33()?)?;
+            pool_notes.push((c, p));
+        }
+        let n_in = cur.read_u16()? as usize;
+        let mut inputs = Vec::with_capacity(n_in);
+        for _ in 0..n_in {
+            let k = cur.read_u16()? as usize;
+            let mut ring_indices = Vec::with_capacity(k);
+            for _ in 0..k {
+                ring_indices.push(cur.read_u32()?);
+            }
+            let secret_pos_in_ring = cur.read_u16()? as usize;
+            let amount = cur.read_u64()?;
+            let asset_id = cur.read_u32()?;
+            let blinding = cur.read_scalar()?;
+            let note_sk = cur.read_scalar()?;
+            inputs.push(DecoyInputWitnessM2 {
+                ring_indices,
+                secret_pos_in_ring,
+                amount,
+                asset_id,
+                blinding,
+                note_sk,
+            });
+        }
+        let n_out = cur.read_u16()? as usize;
+        let mut outputs = Vec::with_capacity(n_out);
+        for _ in 0..n_out {
+            let amount = cur.read_u64()?;
+            let asset_id = cur.read_u32()?;
+            let r_a = cur.read_scalar()?;
+            let r_v = cur.read_scalar()?;
+            let note_pk = cur.read_33()?;
+            let ev_len = cur.read_u32()? as usize;
+            let envelope_bytes = cur.read_exact(ev_len)?.to_vec();
+            outputs.push(BlindedOutputSpecM2 {
+                amount,
+                asset_id,
+                note_pk,
+                envelope_bytes,
+                r_a: Some(r_a),
+                r_v: Some(r_v),
+            });
+        }
+        let n_ex = cur.read_u16()? as usize;
+        let mut exits = Vec::with_capacity(n_ex);
+        for _ in 0..n_ex {
+            let asset_id = cur.read_u32()?;
+            let amount = cur.read_u64()?;
+            let alen = cur.read_u16()? as usize;
+            let exit_address = String::from_utf8(cur.read_exact(alen)?.to_vec())
+                .map_err(|_| "invalid utf8 exit_address")?;
+            exits.push(ShieldedExitV2 {
+                asset_id,
+                amount,
+                exit_address,
+            });
+        }
+        Ok(ProveM2Request {
+            pool_id,
+            allowed_asset_ids,
+            pool_notes,
+            inputs,
+            outputs,
+            exits,
+        })
     }
 }
 
@@ -197,8 +443,11 @@ pub fn prove_transfer_m2(
             .position(|&a| a == spec.asset_id)
             .ok_or_else(|| format!("output {} asset_id {} not in allowed_asset_ids", idx, spec.asset_id))?;
 
-        let (a_out, r_a) = blind_asset_tag(spec.asset_id);
-        let r_v = random_scalar_from_urandom();
+        let (a_out, r_a) = match spec.r_a {
+            Some(ra) => (point_add(asset_generator(spec.asset_id), mul_g(ra)), ra),
+            None => blind_asset_tag(spec.asset_id),
+        };
+        let r_v = spec.r_v.unwrap_or_else(random_scalar_from_urandom);
         // C_out = v * A_out + r_v * G = v * H_asset + (v * r_a + r_v) * G
         let c_out = point_add(scalar_mul(Scalar::from_u64(spec.amount), a_out), mul_g(r_v));
         let total_g_blinding = Scalar::from_u64(spec.amount).mul(r_a).add(r_v);

@@ -254,6 +254,16 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     Bearer-authenticated JSON daemon exposing Hybrid PQ addresses, read-only PQ auditor
     keys, Savings/Guardian Vault UX, and L1 + quorum checkpoint verification with zero
     `src/qt/` consensus changes.
+- **Milestone 5 (this branch, `feat/mastercoin-m5-blinded-dex-relay`)**:
+  - **Rust M2 Wire Codec & CLI (`prove-m2`, `verify-m2`, `merkle-root`)** (`poc-rs/src/shielded_m2.rs`, `main.rs`):
+    full binary serialization/deserialization for Blinded Confidential Asset transfers,
+    caller-supplied `(r_a, r_v)` blindings for exact Hybrid PQ envelope parity, and
+    cross-implementation depth-32 Merkle root verification (Rust == Python byte-for-byte).
+  - **Shielded DEX Intent/RFQ Matching Relay** (`poc/dex_relay.py`): matches
+    complementary Maker/Taker swap intents (OMNI ↔ USDT ↔ Smart Properties) and settles
+    them atomically in a single **Blinded M2 transfer** with $O(1)$ decoy rings,
+    1-of-K Asset Surjection Proofs (hiding both amounts and asset IDs), 64-bit
+    Bulletproofs, and 1,229-byte Hybrid PQ envelopes that chain cleanly into subsequent spends.
 - **Future / Later Roadmap — Cross-Chain Monero (XMR) Integration**:
   - Keep Bitcoin + Omni Core as the canonical L1 settlement/anchor layer (for existing
     Omni properties and unilateral `nLockTime` exits), and explore bridging **Monero (XMR)**
