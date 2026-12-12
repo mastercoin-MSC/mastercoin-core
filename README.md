@@ -87,7 +87,10 @@ come back and help finish it.
 The default branch, `maintained`, is based on upstream `develop`
 (`9352212e8`), an integration tree on Bitcoin Core 24.1. It is not a tagged
 release. On mainnet it is meant to follow the same consensus rules as the
-latest upstream release, `v0.12.0.1`. That is a goal, not a proven result.
+latest upstream release, `v0.12.0.1`. That is a goal, not a proven result:
+the Stage 0 mainnet replay that would prove it is still in progress
+(reindexing on the Mac), so consensus compatibility with `v0.12.0.1`
+remains unproven.
 
 What changed here on top of upstream `develop`:
 
@@ -104,23 +107,62 @@ What changed here on top of upstream `develop`:
   [#1328](https://github.com/OmniLayer/omnicore/pull/1328) and
   [#1329](https://github.com/OmniLayer/omnicore/pull/1329), plus a docs page on
   reducing transaction fees. All seven PRs are still open upstream.
+- Five more of Antony's fixes were also opened upstream on 11 Dec 2026 -
+  [#1335](https://github.com/OmniLayer/omnicore/pull/1335) (empty fee cache),
+  [#1336](https://github.com/OmniLayer/omnicore/pull/1336) (NFT DB range
+  overlap), [#1337](https://github.com/OmniLayer/omnicore/pull/1337) (the
+  reducing-fees docs), [#1338](https://github.com/OmniLayer/omnicore/pull/1338)
+  (minimum relay fee for reference outputs) and
+  [#1339](https://github.com/OmniLayer/omnicore/pull/1339) (refusing sends
+  with inactive address types) - and are merged here. All twelve upstream
+  PRs above were verified still open on 11 Dec 2026.
+- The 11 Dec 2026 upstream-issue fixes merged into `maintained` (verified
+  in the `maintained` git log): the empty fee-cache return (upstream issue
+  #1334) and the NFT DB range-overlap fix (#1333); fixes for upstream
+  issues #201, #1051, #19 (oversized DEx/STM amounts behind
+  `FEATURE_AMOUNTBOUNDS`), #665, #618 and #833 (specific invalid reasons),
+  #244, #951, #927 and #841 (block-hash addressing for
+  `omni_listblocktransactions`, batch `omni_gettransactions`), #1277
+  (initial OMNI crowdsale in `omni_getcrowdsale`), #165 and #264 (Omni RPC
+  outcome logging under `-debug=rpc`); the authority-rotation change
+  (height-gated activation, deactivation and alert authorization behind
+  `AUTHORITY_ROTATION_BLOCK`); the #906 funded-send fix (pre-selected coins
+  only, signed with the wallet's own signing path); the 999,999 activation
+  sentinel replacement (upstream PR
+  [#1331](https://github.com/OmniLayer/omnicore/pull/1331), also still open
+  upstream); and the send-to-many Class C size-check fix (PR #28 in this
+  repo). New RPC and REST surface landed the same day, including
+  `omni_getactivemarkets`, `omni_getaddresstxhistory` and Omni endpoints
+  under REST.
+- The privacy work in `contrib/mastercoin/`: milestones M1-M8 (PRs #12-#32
+  in this repo), from the shielded-layer proof of concept through M4.1
+  wiring, M5 blinded DEX relay, M6 smart properties, M7 unified proxy
+  stack, and M8 BTC/XMR adaptor-swap cryptography, the Rust XMR swap port
+  and the Bitcoin L1 lock script.
+- A GitHub Sponsors funding file (`.github/FUNDING.yml`, PR #37 in this
+  repo).
 
-Proven (11 Dec 2026, at `b3f96767b`):
+Proven (11 Dec 2026, at `19d903c0f`, the current `maintained` head):
 
-- [Linux CI](https://github.com/voantony/mastercoin-core/actions/runs/48738066996)
-  passed on Ubuntu 24.04 with BDB 5.3: build, `make check`, and all 14 Omni
-  functional tests.
-- Local headless builds without BDB pass on GCC 13.4, 14.4 and 15.3: 758 of
-  758 unit tests (one, `script_assets_test`, is skipped unless
-  `DIR_UNIT_TEST_DATA` is set), and 13 of the 14 Omni functional tests, with
-  `omni_freedexspec.py` skipped because it needs the legacy BDB wallet.
+- [Linux CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006582)
+  passed on `maintained` at that head (conclusion: success, verified via
+  the GitHub API): build, `make check`, and the Omni functional tests.
+- The Shielded Layer CI and Mastercoin-Qt GUI CI runs on the same head
+  also concluded success
+  ([Shielded Layer CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006578),
+  [Mastercoin-Qt GUI CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006593)).
+- Earlier (11 Dec 2026, at `b3f96767b`): local headless builds without BDB
+  passed on GCC 13.4, 14.4 and 15.3: 758 of 758 unit tests (one,
+  `script_assets_test`, is skipped unless `DIR_UNIT_TEST_DATA` is set),
+  and 13 of the 14 Omni functional tests, with `omni_freedexspec.py`
+  skipped because it needs the legacy BDB wallet.
 
 Not proven yet:
 
-- A mainnet replay comparing `maintained` with `v0.12.0.1`. Until that is
-  done, consensus compatibility with `v0.12.0.1` is not confirmed.
+- A mainnet replay comparing `maintained` with `v0.12.0.1`. The Stage 0
+  replay is under way (reindexing on the Mac), but until it finishes,
+  consensus compatibility with `v0.12.0.1` is not confirmed.
 - Windows and macOS builds.
-- GUI builds. Only headless builds have been tested.
 
 There are no releases or binaries yet.
 
