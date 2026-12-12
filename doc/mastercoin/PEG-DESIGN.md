@@ -1,0 +1,655 @@
+# Pegged currencies: hardened Phase A / Phase B design (bonded redemption fund)
+
+Status: design specification, for implementation. No code in this document's
+change. It is the blue-team counterpart to the red-team pass on the design
+settled in issue #38 of this repository, and it answers, one by one, the
+breaks in the seeded break list for that pass and every attack in the
+adversarial map posted on #38 (2026-12-12). Where a break cannot be closed,
+this document says so in §11 ("Known residuals") instead of designing around
+it silently. A participant who reads §11 and buys in anyway has taken a
+disclosed, priced risk. That is the standard this design is written to.
+
+Source note: the red-team report `doc/mastercoin/PEG-REDTEAM.md` (branch
+`muse/20261211-2254-peg-redteam`) had **not** landed when this document was
+written — the branch was checked on the remote at the start of the run and
+again before writing. This document therefore answers the seeded break list
+(items (a)–(g) below) plus the full adversarial map from #38. If the red-team
+report lands with additional confirmed breaks, they are to be answered in a
+follow-up revision of this document before implementation starts; §11 lists
+the residuals this document already concedes.
+
+## 1. The design as settled (recap, normative)
+
+- A **pegged property** is a managed property created with transaction type
+  54 (`MSC_TYPE_CREATE_PROPERTY_MANUAL`) carrying a new **peg flag** (§3).
+  The mechanism is bond-agnostic: any eligible property (§4.2) may be bonded,
+  and no bond asset is blessed in the protocol.
+- The issuer posts a **bond**: units of the bond property locked in a new
+  tally reserve (§6). The protocol — not the issuer's promise — enforces
+  redemption out of that reserve while it lasts.
+- New transaction types (§5): bond deposit (57), issue-against-bond (58),
+  redeem request (59), bond withdraw (60), price attestation (61, Phase B),
+  oracle-set update (62, Phase B). Type 55 (grant) is **rejected** on flagged
+  properties; flagged supply changes only through type 58 and redemption.
+- **Phase A (in-kind):** redemption pays a fixed ratio of the bond property.
+  No price feed exists in Phase A; coverage is 100% by construction.
+- **Phase B (USD parity):** the pegged unit targets 1 USD. Price enters
+  through t-of-n oracle attestations: a standalone heartbeat (§8) keeps a
+  current price on-chain, and redemption settlement uses that price. Phase B
+  adds exactly this and nothing else to Phase A.
+- **Failure rule (both phases, from day one):** issuance freezes when
+  coverage falls below the property's buffer; redemption is always open and
+  pays every redeemer in an epoch the same pro-rata terms,
+  `min(par, bond share)` (§7). No seniority, no auctions, no first-come
+  advantage inside an epoch.
+- **DLCs are the bond operator's off-protocol BTC hedge only** (§10). They
+  are not a protocol guarantee, not collateral the protocol can seize, and
+  not a redemption path for holders.
+
+## 2. Parameters Antony decides
+
+These are per-property at flag time unless noted. Values below are
+**RECOMMENDATION**s, not silent decisions; the implementing change must not
+ship different defaults without Antony's sign-off.
+
+| Parameter | Meaning | RECOMMENDATION |
+|---|---|---|
+| `coverage_buffer_bps` | Phase B issuance threshold | 12000 (120%) for a volatile bond asset; 10000 is the hard floor the code must reject below |
+| `epoch_blocks` | Redemption epoch length | 6 blocks (~1 hour) |
+| `staleness_blocks` (N) | Max age of last valid attestation for issuance | 144 blocks (~1 day) |
+| `withdraw_delay_blocks` | Bond-withdrawal timelock | 144 blocks (~1 day) |
+| `min_redeem` | Minimum redemption size (base units) | Set per property at flag time; code requires > 0. For a 1-USD unit with 8 decimals, 100000000 (1 unit) |
+| `attest_window_blocks` | Window in which t attestations form one price | 6 blocks |
+| Feature activation block | `PEGGED_FEATURE_BLOCK`, mainnet | `NEVER_ACTIVATED_BLOCK` until Antony sets a height via the activation machinery (§9) |
+
+## 3. The peg flag on type 54
+
+Type 54's existing payload (ecosystem, property type, previous property id,
+then the five null-terminated strings category / subcategory / name / url /
+data, per `interpret_CreatePropertyManaged` in `src/omnicore/tx.cpp`) gains
+an **optional trailing block**, present only when the peg feature is active
+(§9) and bytes remain after the fifth string. Old payloads without the block
+create ordinary managed properties, exactly as today. A trailing block when
+the feature is not active makes the transaction invalid.
+
+Trailing block, in order, all integers big-endian as elsewhere in the packet
+format (the existing `SwapByteOrder16/32/64` convention):
+
+| Field | Type | Notes |
+|---|---|---|
+| `peg_flag` | uint8 | Must be 1; any other value with trailing bytes present is invalid |
+| `peg_mode` | uint8 | 1 = Phase A (in-kind), 2 = Phase B (USD parity). Immutable after creation |
+| `bond_property` | uint32 | Property id of the bond asset (§4.2 eligibility) |
+| `ratio_num` | uint64 | Phase A: bond base-units paid per `ratio_den` pegged base-units |
+| `ratio_den` | uint64 | Must be > 0. Phase B: both ratio fields must be 0 |
+| `coverage_buffer_bps` | uint16 | Phase B only; ≥ 10000. Phase A: must be 0 (100% by construction) |
+| `epoch_blocks` | uint16 | > 0 |
+| `min_redeem` | uint64 | > 0, in pegged base-units |
+| `withdraw_delay_blocks` | uint16 | > 0 |
+| `oracle_threshold` (t) | uint8 | Phase B only; 1 ≤ t ≤ `oracle_count` |
+| `oracle_count` (n) | uint8 | Phase B only; t ≤ n ≤ 15 |
+| oracle addresses | n × string | Null-terminated address strings, mirroring type 54's string style. Phase A: n = 0 and no strings |
+
+Validation at creation: the sender becomes issuer as today; `bond_property`
+must exist, must not equal the new property's id, and must satisfy §4.2.
+A flagged property is `manual` (managed) as today, plus the restrictions of
+§4.1 for its whole life. The flag and every field above are stored in the
+property's `CMPSPInfo::Entry` (§9.2) and are immutable except the oracle set
+(§8.4, timelocked) — in particular the ratio, buffer, epoch length and bond
+property can never be changed after creation. An issuer who wants different
+terms creates a new property; holders of the old one keep the terms they
+bought.
+
+## 4. Issuer powers, cut down exactly
+
+The issuer is the most dangerous actor in this design (#38 adversarial map).
+The leash is the following restriction table, enforced in the logic-math
+layer for every transaction naming a flagged property. Anything not listed
+behaves as it does today for unflagged properties.
+
+### 4.1 Restriction table for flagged properties
+
+| Tx | On a flagged property |
+|---|---|
+| 55 grant | **Invalid.** Supply enters only via 58, against locked bond |
+| 56 revoke | Valid **only** against the issuer's own free `BALANCE` of the flagged property. It can never touch `BOND_RESERVE`, `REDEEM_RESERVE`, or any other address's balance. (Type 56 itself is unchanged for unflagged properties — "leave 56 alone" in #38 means the type is not redesigned; its reach on flagged properties is what is restricted.) Revoking own free balance only ever raises coverage, so the remaining power is harmless |
+| 70 change issuer | Valid, but: the bond does not move. `BOND_RESERVE` stays on the depositing addresses (§6); the new issuer inherits the redemption obligation and may deposit additional bond, and pending withdrawal requests by the old issuer are cancelled by the change. There is no way to change issuer and take the bond in the same step |
+| 71 enable freezing | **Invalid** on flagged properties. A flagged property can never have freezing enabled. This removes the freeze weapon against redeemers entirely rather than policing its use |
+| 72 disable freezing | Invalid (moot — freezing can never be on) |
+| 185 freeze / 186 unfreeze | Invalid on flagged properties (freezing is never enabled, so 185 already fails today; this line makes the intent explicit and testable) |
+| Protocol settlement (§7) | Freeze state — of any other property, of the issuer, of the redeemer — **never blocks a settlement credit or debit**. Settlement is a protocol-internal tally move, not a send from the issuer. A payout credits the redeemer's `BALANCE` even if that address is frozen for the *bond* property by that property's own issuer; the credit lands, onward sending is that property's business. The bond escrow can therefore not be bricked by freezing the issuer, the escrow, or the redeemers — including by an outside issuer of the bond property freezing the depositing address, because settlement debits `BOND_RESERVE`, and the freeze check applies to sends from `BALANCE`, not to protocol reserve debits. Implementations must not route settlement through the ordinary send path |
+
+### 4.2 Bond eligibility — the self-bonding break
+
+An issuer who bonds a property they themselves can inflate holds both sides
+of the peg. Rules at flag time and at every deposit:
+
+1. `bond_property != ` the flagged property itself.
+2. The bond property must not itself be a flagged pegged property (no
+   recursive peg collateral in Phase A or B).
+3. The bond property must be either (i) a **fixed-supply** property (type
+   50 — its supply cannot be inflated by anyone), or (ii) a managed property
+   whose issuer is **not** the flagged property's issuer and not its
+   delegate. A managed property the same issuer controls is ineligible even
+   if it is "a different asset": same key, same inflation power.
+4. USDT (property #31) is not special-cased in code — it fails or passes by
+   the rules above like anything else — but §11 records why it is a bad
+   bond in practice (dead mint/redemption pipeline on this chain, external
+   freeze power over the escrow addresses).
+
+Residual collusion between two distinct issuers is real and is disclosed in
+§11; the protocol cannot distinguish colluding keys from honest ones.
+
+### 4.3 Insider exit
+
+The issuer (and delegate) may hold and redeem the flagged property like
+anyone else — banning them would need identity the protocol does not have —
+but they get **no timing advantage the protocol can remove**:
+
+- Their redeem requests enter the same epoch queue and settle on the epoch's
+  single factor (§7). There is no instant-redemption path for anyone.
+- Bond withdrawal is timelocked (§5, type 60) and can only ever take the
+  **excess above the coverage requirement after all pending epochs settle**.
+  An issuer who sees trouble coming cannot pull the bond ahead of queued
+  redeemers: pending epochs have first claim on the reserve, by
+  construction, because withdrawal executes against the post-settlement
+  state.
+- Issuance freeze is automatic on coverage (§7.3), not an issuer decision,
+  so there is no freeze announcement to front-run — the state that freezes
+  issuance is the same public state everyone reads.
+
+What remains — the issuer *knows* first that they intend to stop supporting
+the peg, and can sell on the open market before that is public — is an
+information advantage, not a protocol one. §11 discloses it; epochs, pro
+rata and heartbeats compress timing advantages, and nothing compresses
+information advantages except disclosure.
+
+## 5. New transaction types
+
+Common packet header as today: uint16 transaction version, uint16 type,
+then the fields below, big-endian. All amounts are uint64 base units on the
+wire and must fit the int64 tally range (§6.1) after parsing. Every type
+below is invalid before the peg feature activates (§9), invalid on
+unflagged properties (except as noted), and invalid with trailing garbage
+bytes beyond its layout.
+
+### Type 57 — Bond deposit
+
+| Field | Type |
+|---|---|
+| `property` | uint32 (the flagged property) |
+| `amount` | uint64 (bond base-units to lock) |
+
+Sender: any address (in practice the issuer or a bond operator; deposits are
+a gift to the fund if anyone else makes one — the protocol does not need to
+care who tops the fund up). Effect: `amount` of the Entry's `bond_property`
+moves from the sender's `BALANCE` to the sender's `BOND_RESERVE` (§6);
+`Entry.bond_total += amount`. The bond property must still satisfy §4.2 at
+deposit time (an oracle-set-style change of the bond property's issuer to
+the flagged issuer after flagging makes further deposits invalid; existing
+bond is not confiscated — it stays redeemable-against, which only helps
+holders).
+
+### Type 58 — Issue against bond
+
+| Field | Type |
+|---|---|
+| `property` | uint32 (flagged) |
+| `amount` | uint64 (pegged base-units to issue, to the sender) |
+
+Sender: issuer or delegate only. This replaces type 55 for flagged
+properties. Validity, checked against post-issuance state:
+
+- Phase A: `bond_total ≥ ratio × (supply + amount)` under §6.1 arithmetic —
+  the new units are fully backed at the fixed ratio before they exist.
+- Phase B: heartbeat fresh (§8.3) **and** post-issuance coverage
+  `bond_value ≥ coverage_buffer × (supply + amount)` (§7.3).
+- Resulting supply must not overflow int64.
+
+### Type 59 — Redeem request
+
+| Field | Type |
+|---|---|
+| `property` | uint32 (flagged) |
+| `amount` | uint64 (pegged base-units to redeem) |
+
+Sender: any holder. Effect: `amount` moves from sender's `BALANCE` to
+sender's `REDEEM_RESERVE` and a queue entry `(property, sender, amount,
+epoch)` is recorded for the **current epoch** (§7.1). If the sender already
+has an entry in the current epoch, the amounts merge into it — one entry
+per (property, address, epoch), which is the aggregation rule of §7.4.
+`amount < Entry.min_redeem` is invalid (dust rule, §7.4), except that a
+request for the sender's *entire* remaining balance is valid even below the
+minimum, so nobody is trapped in dust they can never redeem.
+Cancellation: a second form of this type is **not** introduced; instead a
+redeem request may be cancelled by a type 59 with `amount = 0` naming the
+property, valid only before the final block of the epoch, returning the full
+queued amount from `REDEEM_RESERVE` to `BALANCE`. After the final block
+begins, requests are binding — see the boundary residual in §11.
+
+### Type 60 — Bond withdraw
+
+| Field | Type |
+|---|---|
+| `property` | uint32 (flagged) |
+| `amount` | uint64 |
+| `action` | uint8: 0 = request, 1 = execute, 2 = cancel |
+
+Sender: the address that deposited the bond being withdrawn (withdrawals
+return bond only to its depositing address, only from that address's own
+`BOND_RESERVE` tranche). Request records `(property, sender, amount,
+executable_block = current + withdraw_delay_blocks)`; only one pending
+request per (property, sender) — a new request replaces and re-timelocks.
+Execute is valid only at or after `executable_block`, only if no redemption
+epoch is currently open with queued requests for this property, and only
+for the **excess**: after the withdrawal, Phase A requires
+`bond_total − amount ≥ ratio × supply`; Phase B requires post-withdrawal
+coverage ≥ buffer at the last attested price, with a fresh heartbeat. If
+the excess is smaller than `amount`, execute pays the excess (partial
+execute) rather than failing — the requester asked for bond back, not for
+an all-or-nothing. Cancel removes the request. A type 70 issuer change
+cancels all pending requests (§4.1).
+
+### Type 61 — Price attestation (Phase B heartbeat)
+
+| Field | Type |
+|---|---|
+| `property` | uint32 (flagged, mode 2) |
+| `price` | uint64 (USD price of one whole bond unit, scaled by 10^8) |
+| `bond_amount_hint` | uint64 — must be 0; reserved, non-zero is invalid |
+
+Sender: one of the Entry's oracle addresses. This is a standalone
+transaction, not an attachment to a redeem request — that is the fix for
+the Phase B pricing hole (§8). Semantics in §8.2. Attestations carry no
+fee beyond the ordinary Bitcoin transaction fee and move no balances.
+
+### Type 62 — Oracle-set update (Phase B)
+
+| Field | Type |
+|---|---|
+| `property` | uint32 (flagged, mode 2) |
+| `oracle_threshold` | uint8 |
+| `oracle_count` | uint8 |
+| oracle addresses | n × null-terminated string |
+
+Sender: issuer or delegate only. The new set **takes effect
+`withdraw_delay_blocks` after inclusion**, never immediately; until then the
+old set's attestations govern. This timelock is what stops an issuer from
+swapping in a captured oracle set and printing a price in the same window.
+The pending set and its effective block are Entry state (§9.2).
+
+## 6. State: the bond tally, arithmetic, and reorg discipline
+
+### 6.1 Checked 128-bit arithmetic (seeded break (c))
+
+All peg math is done in unsigned 128-bit intermediates (`unsigned __int128`
+or the codebase's equivalent), in exactly this order, everywhere — parser,
+logic-math, and RPC display code alike:
+
+1. Reject negative or > `INT64_MAX` inputs first. Tally amounts are int64
+   (`CMPTally` balance records); wire uint64 values above `INT64_MAX` are
+   invalid, never wrapped.
+2. **Multiply before dividing.** Every product (`bond_total × amount`,
+   `ratio_num × amount`, `price × bond_total`, `coverage_bps × supply`, …)
+   is computed in 128-bit. Two int64-range operands multiply to < 2^126, so
+   the intermediate cannot overflow; an implementation that multiplies in
+   64-bit is non-conformant even if its tests pass on small numbers.
+3. Divide once, **floor** (truncate toward zero). 
+4. Range-check the quotient back into int64 before any tally update; a
+   quotient above `INT64_MAX` makes the transaction invalid, never clamped.
+5. **Rounding dust accrues to the fund.** Floor division at settlement pays
+   the redeemer the floor; the fractional remainder simply stays in
+   `BOND_RESERVE`. No dust is minted, burned, or paid to the issuer. Over
+   many redemptions the fund keeps the crumbs — the safe direction.
+
+### 6.2 The bond tally reserve (seeded break (f))
+
+`src/omnicore/tally.h` gains two tally types, appended before
+`TALLY_TYPE_COUNT`:
+
+- `BOND_RESERVE = 5` — bond property units locked as a redemption fund,
+  held on the depositing address's tally for the **bond** property id.
+- `REDEEM_RESERVE = 6` — flagged units queued for redemption in the open
+  epoch, held on the redeemer's tally for the **flagged** property id.
+
+Appending (not inserting) keeps the numeric values of the existing five
+tally types unchanged. `getMoneyReserved()` must include both new reserves
+so existing "available vs reserved" callers stay honest.
+
+**Reorg safety:** these are ordinary tally balances. They are updated only
+inside block processing, persisted through the same tally persistence as
+every other balance, and rolled back by the same disconnect/reorg path —
+there is no side database of bond state that a reorg could leave stale.
+The epoch queue (§7.1) is likewise derived state: entries are created by
+type 59 during block processing and settled or un-settled deterministically
+from the block sequence, so a reorg across an epoch boundary replays to
+exactly the pre-boundary state. Any implementation that caches the queue
+outside the block-processing state must rebuild it on reorg the way tallies
+are rebuilt; a queue that survives a disconnect is a consensus bug.
+
+**Consensus hash:** `GenerateConsensusString(const CMPTally&, …)` in
+`src/omnicore/consensushash.cpp` gains both new reserves, extending the
+stage-1 balances format from
+`address|propertyid|balance|selloffer_reserve|accept_reserve|metadex_reserve`
+to `…|metadex_reserve|bond_reserve|redeem_reserve`, and a record is no
+longer "empty" if either new reserve is non-zero. This changes consensus
+hash values from the activation block onward — which is precisely why it
+must ship inside the feature activation (§9), never before it. A new stage
+also hashes, per flagged property, `propertyid|bond_total|last_price|
+last_attestation_block` so the Phase B price state is checkpoint-visible,
+ordered by property id like stage 6.
+
+## 7. Redemption epochs and the pro-rata rule
+
+### 7.1 Epochs (seeded break (a))
+
+Redemption is **batched by epoch**, not settled per transaction. Epoch `e`
+of a property covers blocks `[creation_block + e×epoch_blocks, … +
+epoch_blocks − 1]` (epochs are per-property, anchored at the creation
+block so properties do not share boundaries). Type 59 requests during epoch
+`e` queue. **Settlement happens in the first block of epoch `e+1`**, as
+part of that block's processing, before any of that block's transactions
+are applied, using the state at the **close of epoch `e`** (fund and supply
+after the last block of `e`).
+
+Unit-fairness vs value-fairness, honestly: pro rata in bond units stops a
+*queue* run — nobody gains by being earlier in the epoch, because everyone
+in the epoch gets the identical factor. It does not stop a *value* run when
+the bond asset's price is falling between epochs: a holder who redeems in
+epoch `e` locks epoch `e`'s factor, and if the bond falls, epoch `e+1`'s
+factor is worse. Epochs compress that advantage to at most one epoch of
+timing (RECOMMENDATION: ~1 hour) — they do not abolish it. §11 says this
+again as a residual, because it is one.
+
+### 7.2 Settlement math
+
+At epoch close, for flagged property with supply `S` (total issued,
+including `REDEEM_RESERVE` — queued units are not burned until settlement),
+fund `B` (`bond_total`, bond base-units), and queued total `Q`:
+
+- Phase A par for amount `a`: `par(a) = a × ratio_num / ratio_den` (§6.1).
+- Phase B par for amount `a`: the bond units whose attested USD value is
+  `a` pegged units at 1 USD: `par(a) = a × 10^8 / last_price` (§6.1;
+  `last_price` is USD per whole bond unit × 10^8, amounts in base units —
+  implementations must keep the divisibility scaling of both properties in
+  this formula and unit-test it; the formula as written assumes both
+  amounts are first normalised to whole units by their property
+  divisibility, then the result converted back to bond base-units, floor).
+- Each queued request `i` of amount `a_i` is paid
+  `pay_i = min(par(a_i), B × a_i / S)` (§6.1 order: the 128-bit product
+  `B × a_i`, floor-divided by `S`).
+  Because every `pay_i` uses the same `B` and `S`, the factor is identical
+  for the whole epoch, `Σ pay_i ≤ B` holds by construction, and settlement
+  can never overdraw the fund. If `B = 0`, every `pay_i = 0` and the queued
+  units are still burned at settlement — the claim is extinguished at its
+  pro-rata value, which is zero; holders are warned of exactly this in §11.
+- Settlement debits `B` (from depositing addresses' `BOND_RESERVE` in
+  deposit order — the order is observable but value-irrelevant since the
+  asset is fungible), credits each `pay_i` to the redeemer's `BALANCE` of
+  the bond property, burns each `a_i` (debit `REDEEM_RESERVE`, reduce
+  supply), and reduces `Entry.bond_total` by `Σ pay_i`.
+
+Settlement is protocol-internal: no transaction, no fee, no issuer action,
+and no freeze check (§4.1) can block, delay, or reorder it. A fee spike or
+a hostile miner can delay a *request* reaching the queue; it cannot censor
+a *payout* that is already queued (§7.4).
+
+### 7.3 Coverage and the issuance freeze
+
+Phase B coverage at any moment: `cov = (last_price × B) / (10^8 × S)`
+compared in basis points via §6.1 (multiply first). Rules:
+
+- Type 58 is valid only if **post-issuance** coverage ≥ `coverage_buffer_bps`
+  and the heartbeat is fresh (§8.3). Issuance therefore *opens* only above
+  the buffer.
+- Between 100% and the buffer: no new issuance; redemption continues at
+  par. The peg is intact but the cushion is gone — said in those words in
+  any user-facing text.
+- Below 100%: redemption continues at the pro-rata factor (< par). There is
+  no freeze of redemption, ever, in either phase. The failure is loud: the
+  factor is computable by anyone from public state.
+
+Phase A has no coverage ratio to compute: type 58's full-backing check
+(§5) *is* the coverage rule, and redemption at the fixed ratio can only
+fall below par if bond leaves the fund outside redemption — which §4 and
+§5 make impossible except by pro-rata settlement itself. (Bond *withdrawal*
+of excess is not an exception: excess is defined as what is above full
+backing.)
+
+### 7.4 Fee spikes, dust, and aggregation (seeded break (e))
+
+- **Seniority under fee spikes:** none exists at payout time — settlement
+  needs no transaction (§7.2). At request time, a spike prices out small
+  redeemers first; the mitigations are the epoch window itself (a request
+  has `epoch_blocks` blocks to land, not one) and aggregation below. The
+  residual — a sustained spike longer than an epoch still delays entry —
+  is §11 material, not hidden.
+- **Minimum size:** `min_redeem` (§3) makes dust-redemption griefing cost
+  real money: an attacker cannot fill an epoch queue with thousands of
+  zero-value entries, because each entry requires locking ≥ `min_redeem`
+  (whole-balance exception aside, and that exception is bounded by the
+  attacker's own balance).
+- **Aggregation:** one queue entry per (property, address, epoch) (§5,
+  type 59). Queue size is bounded by the number of *addresses* holding the
+  property, not the number of transactions, so settlement work per epoch
+  is bounded and an attacker cannot inflate it by splitting requests —
+  splitting across *addresses* costs one funded address per entry and is
+  disclosed as the bound it is.
+
+## 8. Phase B oracles: the heartbeat (seeded break (d))
+
+The original sketch had price enter only inside the redeem transaction.
+That is a pricing hole: between redemptions the protocol knows no price,
+so the coverage ratio — a dollar comparison — cannot be evaluated at
+issuance time, which is when it matters. The fix is a standing heartbeat.
+
+### 8.1 Oracle set
+
+Registered at flag time (§3), changed only by type 62 with a timelock
+(§5). Oracles are ordinary addresses; an oracle's attestation is valid
+because the transaction is signed by that address — the same trust in
+signatures the rest of the protocol uses. No oracle key can move funds.
+
+### 8.2 Attestation semantics
+
+- Type 61 transactions from distinct oracle addresses for the same property
+  within `attest_window_blocks` (RECOMMENDATION: 6) form one **attestation
+  round**. When a round reaches **t** distinct oracles, the round's price
+  is the **median** of its t-or-more prices, `Entry.last_price` is set to
+  that median, and `Entry.last_attestation_block` is set to the block in
+  which the round completed.
+- Median, not mean: a single wild attestation inside a round moves the
+  median by at most one position. A round whose median differs from the
+  previous `last_price` by more than 50% is accepted (prices do crash) but
+  does **not** unfreeze issuance until a second consecutive round confirms
+  a price within 10% of it — a circuit breaker on issuance only; redemption
+  settles at the latest accepted price, because freezing redemption is the
+  one thing this design never does.
+- MetaDEx prices are **never** an input. Painting the bond property's
+  MetaDEx price ahead of an attestation (adversarial map, #38) buys the
+  painter nothing: oracles attest off-chain prices, and the protocol reads
+  only oracle transactions.
+- Individual attestations below threshold are stored only as the pending
+  round (derived state, §6.2 reorg rules) and have no effect alone.
+
+### 8.3 Staleness bound
+
+Issuance (type 58, Phase B) is valid only if
+`current_block − last_attestation_block ≤ staleness_blocks`
+(RECOMMENDATION: N = 144). Silence is a liveness attack on issuance, and
+the design lets it succeed *there* — frozen issuance is the safe failure.
+Redemption settlement in a stale epoch: settlement is **deferred**, not
+repriced — queued requests stay in `REDEEM_RESERVE`, epoch after epoch,
+until a fresh round lands, and then settle at that fresh price on the
+terms of §7.2 with the fund and supply at the close of the epoch in which
+the fresh round landed. Requests may still be cancelled while deferred
+(the cancel rule of §5 applies until the final block of the settling
+epoch). Holders are told plainly (§11): a dead oracle set means a frozen
+peg — no issuance, no settlement — until the issuer rotates the set by
+type 62 (timelocked) or oracles resume. There is no emergency price and no
+admin override; inventing one would hand the issuer the price, which is
+worse.
+
+### 8.4 What oracles can and cannot do
+
+A bribed or compromised t-of-n can print a wrong price. The bounds on the
+damage: a too-high price overpays redeemers in that epoch, bounded by the
+fund itself (`Σ pay_i ≤ B` always — the fund can be drained early but never
+overdrawn, and later redeemers' loss is the pro-rata rule working as
+specified, in public, in one epoch, after which the price is visible to
+everyone); a too-low price underpays one epoch's redeemers, who could have
+cancelled before the final block. A few basis points of sustained bias
+skims every redemption and is **not** detectable by the protocol — only by
+comparing attested prices to public markets, which anyone can do because
+every attestation is on-chain. §11 carries this as a residual. t-of-n
+distributes the trust; it does not remove it.
+
+## 9. Activation, storage, and DB format
+
+### 9.1 Activation via the rules machinery
+
+- New feature id in `src/omnicore/rules.h`: `FEATURE_PEGGED = 22` (the next
+  unused id after `FEATURE_AMOUNTBOUNDS = 21`).
+- `CMastercoinRules` gains `PEGGED_FEATURE_BLOCK`: mainnet
+  `NEVER_ACTIVATED_BLOCK`, testnet `NEVER_ACTIVATED_BLOCK`, regtest `0` —
+  mirroring how `FEES_FEATURE_BLOCK` etc. are staged per chain in
+  `rules.cpp`.
+- Activation uses the existing feature-activation transaction path
+  (`ActivateFeature` in `rules.cpp`, tx types 65533–65535 family): the
+  existing notice rule applies unchanged — no activation within the next
+  2048 blocks, none further than the allowed notice range — and a minimum
+  client version carrying this spec is set in the activation, so nodes too
+  old to know the new tally types never try to follow the post-activation
+  consensus hash.
+- Before activation, every new transaction type is invalid and the type 54
+  trailing block is invalid; the consensus-hash format (§6.2) switches at
+  the activation block, not at the software release.
+
+### 9.2 DB format note
+
+`CMPSPInfo::Entry` (`src/omnicore/dbspinfo.h`) gains, appended at the **end**
+of the existing `SERIALIZE_METHODS` list (after `historicalDelegates`):
+`peg_flag` (bool), `peg_mode` (uint8), `bond_property` (uint32),
+`ratio_num` / `ratio_den` (uint64), `coverage_buffer_bps` (uint16),
+`epoch_blocks` (uint16), `min_redeem` (uint64),
+`withdraw_delay_blocks` (uint16), `bond_total` (int64),
+`last_price` (uint64), `last_attestation_block` (int32),
+the oracle address list, and the pending oracle set with its effective
+block. Following the NFT precedent noted in #38, **this bumps the DB
+format**: appending fields changes the serialisation of every Entry, so a
+node upgraded to this code cannot read a pre-upgrade SP database in place.
+The implementing change must therefore ship with the same treatment as
+past format bumps in this codebase — a versioned DB check that refuses to
+start on an old-format database with a clear message, and a documented
+**reindex from genesis** (or an offline migration tool, if one is written)
+as the upgrade path. This is a real cost, charged to every node operator,
+and it is stated here rather than discovered at release. Epoch queue
+entries and pending attestation rounds are runtime/derived state (§6.2),
+not new LevelDB stores.
+
+## 10. The DLC hedge — operator-side, not a protocol guarantee (seeded break (g))
+
+A DLC is a two-party contract; it cannot pay a bearer <redacted> from
+locked BTC (#38, accepted correction). In this design DLCs appear in
+exactly one place: the bond operator may hedge the bond asset's USD
+exposure with DLCs whose oracle family overlaps the Phase B attestation
+set, rolled at maturity. The protocol cannot see the hedge, cannot verify
+it, and does not price it into coverage — coverage counts only bond
+actually locked in `BOND_RESERVE`.
+
+Roll gaps are the known failure: a DLC that matures in a volatile window
+may find no counterparty willing to roll at the old terms, or at any
+terms, exactly when the hedge is most needed; the operator can also simply
+under-hedge and pocket the difference. The mitigations are operational,
+not protocol: staggered tranches (e.g. two DLCs offset by half a term, so
+only half the hedge can gap at once), maturities kept away from known
+event windows, and published hedge attestations so the market can price
+the operator's honesty. None of that is enforceable here, and this
+document states the required wording for any user-facing material:
+
+> The DLC hedge is operator-side and is NOT a protocol guarantee. The
+> protocol guarantees only this: redemption pays the pro-rata share of the
+> bond actually locked on-chain, on the terms of §7. Whether the operator
+> hedged, and whether the hedge performed, does not change what the
+> protocol pays.
+
+## 11. Known residuals — what still breaks, disclosed rather than fixed
+
+1. **Cross-epoch value runs remain.** Epochs + pro rata remove intra-epoch
+   advantage; a falling bond asset still pays earlier epochs better than
+   later ones (§7.1). One epoch of timing advantage is the compressed
+   residue, not zero.
+2. **Epoch-boundary knowledge.** Requests are binding only from the final
+   block of an epoch (§5); a request in that block is placed knowing
+   almost the whole epoch's fund and supply. Deposits and withdrawals
+   executing in the same block still move the factor, so the knowledge is
+   not perfect — but it is an advantage, it is the large holder's and the
+   issuer's most of all, and it is disclosed here rather than designed
+   away with machinery (commit–reveal redemption) whose complexity would
+   be its own attack surface.
+3. **Information advantages are not compressed.** The issuer knows first;
+   the large holder can engineer a freeze scare, buy cheap from panicked
+   holders on the market, and redeem at the protocol factor. Pro rata
+   makes the *payout* fair; it does nothing about the trade *around* it.
+   The design goal is no **free** nefariousness: every advantage costs
+   the attacker something, happens in public, and is written down here
+   before it happens in the wild.
+4. **Oracle bias and bribery.** t-of-n + median bounds a single round's
+   damage to the fund (§8.4); small sustained bias is undetectable by the
+   protocol, and a dead oracle set freezes the peg (§8.3). Both are
+   priced risks of Phase B. Phase A has neither, which is why Phase A
+   ships first.
+5. **Bond-asset failure is total.** If the bond property goes to zero
+   (its issuer fails, its own peg breaks, its market vanishes), the
+   pro-rata factor goes to zero with it and queued redemptions burn at
+   zero (§7.2). The protocol fails loudly — the factor is public — and
+   pays nothing. Bond choice is the holder's due diligence; §4.2 only
+   removes the *protocol's own* reflexive traps (self-bonding, recursive
+   pegs). USDT specifically: a Tether freeze of a depositing address does
+   not block settlement (§4.1), but Tether ending support — as it already
+   has on this chain — strands the bond's off-chain value regardless of
+   anything this protocol does.
+6. **The hedge may not be there.** §10: roll gaps and under-hedging are
+   invisible to the protocol. Holders who price the peg as if hedged are
+   pricing a promise this document does not make.
+7. **Miner ordering and censorship.** Ten-minute blocks blunt
+   high-frequency games only. A miner can still order requests within the
+   final epoch block (§11.2) and a sustained fee/censorship regime can
+   delay requests past an epoch (§7.4). Payouts already queued cannot be
+   censored.
+8. **New-code risk is the catastrophic one.** A new tally reserve, a new
+   Entry format, six new parsers: this protocol's last critical bug lived
+   for years in exactly such fresh surface. The mitigations are process,
+   and they are requirements on the implementing change, not hopes:
+   regtest-first activation (§9.1), the full existing test suite plus new
+   unit tests for §6.1 arithmetic at int64 boundary values, epoch
+   settlement at boundary blocks, and reorg across an epoch boundary;
+   and independent review of the parser diffs before any mainnet
+   activation height is proposed.
+9. **Upgrade cost.** The DB format bump (§9.2) charges every node a
+   reindex. There is no way to add Entry state without it in this
+   codebase's serialisation scheme; the cost is accepted and disclosed.
+
+## 12. Implementation checklist (for the follow-up code change)
+
+1. `tally.h`: append `BOND_RESERVE`, `REDEEM_RESERVE`; extend
+   `getMoneyReserved()`.
+2. `dbspinfo.h`: append the §9.2 Entry fields; DB version check + reindex
+   path.
+3. `tx.cpp` / `tx.h`: parsers and logic-math for types 57–62; type 54
+   trailing block; restriction table §4.1 in the 55/56/70/71/72/185 paths
+   for flagged properties; new tx type constants 57–62 in `omnicore.h`
+   (the 57–62 range is unused today — verified against `MSC_TYPE_*`).
+4. `consensushash.cpp`: stage-1 format extension + bond/price stage (§6.2).
+5. `rules.h` / `rules.cpp`: `FEATURE_PEGGED = 22`, `PEGGED_FEATURE_BLOCK`
+   per chain, activation through the existing machinery.
+6. Block processing: epoch settlement hook at first block of each epoch
+   (§7.2), withdrawal execution checks, oracle-set effectuation,
+   attestation round completion — all inside block connect/disconnect so
+   §6.2's reorg discipline holds.
+7. RPC: create-payload helpers for 57–62 and the 54 trailing block;
+   read-only display of coverage, epoch queue, last attestation age.
+8. Tests: §11.8's list, plus §6.1 boundary arithmetic and §8.3 staleness
+   deferral.
+
+*End of spec.*
