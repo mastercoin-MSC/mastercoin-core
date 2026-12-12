@@ -63,6 +63,23 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 9. **Ship the closest two or three.** Behind clean, dated activations on
    their own feature branches — never directly on `maintained`.
    Gate: per-feature design + activation review by Antony.
+9a. **First activations chosen (Antony, 11 Dec 2026): Non-Fungible Tokens
+   (types 5/201) and Delegated Issuance (types 73/74).** Both are fully
+   implemented on `maintained` and gated only by `NEVER_ACTIVATED`
+   mainnet entries; the NFT pair is features 16 + 20 (20 is the
+   RPC-layer issuance gate), delegated issuance is feature 17. Send To
+   Many (type 7 / feature 19) is explicitly excluded. Regtest drill +
+   mainnet runbook: job 20261211-1548 on branch
+   `muse/20261211-1548-activation-drill` — drill outcome (2026-12-12):
+   PASSED on regtest. Stock build passed `omni_delegation`,
+   `omni_nonfungibletokens`, `omni_deactivation`; the gated-regtest
+   drill build passed the new `omni_activation_drill` test (both sides
+   of each gate proven, incl. deactivation rollback of feature 17).
+   Runbook: `doc/mastercoin/ACTIVATION-RUNBOOK.md`. The mainnet
+   activation transactions themselves wait on the authority rotation
+   (new multisig whitelisted in `activation.cpp`) and are broadcast by
+   Antony as a separate effort. Gate: drill passed on regtest;
+   mainnet broadcast is Antony's, after the rotation release ships.
 
 ## Phase 4 — Privacy layer
 
