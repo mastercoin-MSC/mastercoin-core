@@ -13,11 +13,21 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 2. **Stage 0 replay proof.** MacBook mainnet replay of `maintained`
    capturing `omni_getconsensushash` values as the consensus oracle.
    Gate: replay completes; hashes published with the release notes.
-   Owner: Muse (Mac lane). In progress (~22% at adoption).
+   Owner: Muse (Mac lane). In progress — reached block 577,372 on
+   11 Dec 2026; the node then died on the GetCoin/txindex reparse bug
+   (see Known issues) and is completing a full `-reindex` before
+   resuming to tip.
 3. **Core 32.1 port.** Branch `port/core-v32.1` (Stage 1 CMake landed,
    de927bbe). Stages gated on the port plan: green builds, full suites,
    scripted regtest scenario matching the Stage 0 baseline, zero diff in
    rules.cpp activations. Owner: Muse workstream 3.
+
+**Known issues.** GetCoin txindex fallback: an Omni reparse after
+`-startclean` cannot fetch long-spent inputs (the fallback in
+`src/omnicore/omnicore.cpp` consults Omni_TXDB only, never Bitcoin
+Core's `g_txindex`) and aborts at the block-250,000 checkpoint; fix in
+progress (Fast Lane job 20261211-1859); workaround is a full Bitcoin
+`-reindex`.
 
 ## Phase 1 — Retire the dead-feature overhang
 
@@ -53,16 +63,24 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 
 ## Phase 3 — The whitepaper, completed
 
+Real mainnet activation broadcasts wait on the re-issued
+feature-activation authority (see `doc/mastercoin/authority-rotation.md`).
+
 8. **Whitepaper feature audit.** Inventory what the original Mastercoin
    whitepaper promised against what already exists in the tree (much may
    already be implemented): savings/reversible sends, rate-limited
-   addresses, data feeds, pegged currencies, bets/CFDs. Spec sketches:
-   Gemini workstream (task-exchange notes). Owner: Gemini (specs),
-   Muse (tree audit). Gate: audit table published; each feature marked
+   addresses, data feeds, pegged currencies, bets/CFDs. Audit complete
+   11 Dec 2026 (3 exists / 2 partial / 5 missing); publication pending
+   merge of `doc/mastercoin/WHITEPAPER-AUDIT.md` from branch
+   `muse/20261211-1310-whitepaper-audit`. Owner: Muse (tree audit).
+   Gate: audit table published; each feature marked
    exists / partial / missing with file references.
-9. **Ship the closest two or three.** Behind clean, dated activations on
-   their own feature branches — never directly on `maintained`.
-   Gate: per-feature design + activation review by Antony.
+9. **Ship the two approved 11 Dec 2026: NFTs (transaction types 5/201)
+   and delegated issuance (types 73/74).** Behind clean, dated
+   activations on their own feature branches — never directly on
+   `maintained`. Send To Many is explicitly excluded pending upstream's
+   coordinated disclosure. Gate: per-feature design + activation
+   review by Antony.
 
 ## Phase 4 — Privacy layer
 
@@ -70,9 +88,11 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
     Omni send, move the claim off-chain, peg out for settlement.
     OMNILAB-EVAL.md §1 verdict: the OmniBOLT codebase is rejected (its
     settlement is type 7, never activated on mainnet; its LND fork is
-    frozen at v0.14.2 since Aug 2023) — the live candidates are the
-    shielded federation pool (LAYER-NOTE recommendation) and RGB as
-    fallback. Gate: Antony's review of PR #12's open questions.
+    frozen at v0.14.2 since Aug 2023). Implemented as the Privacy
+    Foundation PoC on `maintained` (PRIVACY-FOUNDATION.md Milestones
+    1–8; M4.1 wiring merged via PR #23, 48-byte pool-bound L1 anchors);
+    the shielded federation pool is the shipped design. Gate:
+    production-hardening review before any real-funds use.
 
 ## Phase 5 — Issuers and exchange
 
@@ -91,20 +111,23 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 12. **DEX, in evidence order.** (a) Metadex UX on existing consensus;
     (b) atomic swaps (no activation needed) — **BTC ↔ XMR cross-chain
     adaptor swaps** (cryptographic core in PR #26, `poc/xmr_swap.py`).
-    Remaining deliverables for live Bitcoin Signet ↔ Monero Stagenet
-    swaps (**Owner: Muse**):
-    - **BTC L2 peg-in bridge** (2-of-3 P2SH BTC peg + `nLockTime`
-      unilateral refund) or direct Bitcoin L1 Taproot/P2WSH lock script;
+    Delivered: cryptographic core (PR #26, `poc/xmr_swap.py`); Rust
+    port with byte-for-byte Python parity (PR #31,
+    `poc-rs/src/xmr_swap.rs`); direct Bitcoin L1 P2WSH lock script
+    binding the same adaptor secret, 144-block CSV refund (PR #32,
+    `poc-rs/src/btc_lock.rs`) — the L1 route was chosen over the 2-of-3
+    peg bridge. Remaining (**Owner: Muse**):
     - **Monero `monero-wallet-rpc` integration** (2-party Ed25519 lock
       output `S_lock = S_maker + T_ed`, confirmation verification, and
-      secret `t` extraction from confirmed Monero spend);
-    - **Rust port** of `xmr_swap.py` into `rust/crates/` / `poc-rs`
-      (constant-time Ed25519 + secp256k1 DLEQ/adaptor) + DEX relay swap
-      negotiation.
+      secret `t` extraction from confirmed Monero spend) against a
+      stagenet node on the Lenovo (Stage C, in progress);
+    - **Live orchestration** and the end-to-end Signet ↔ Stagenet
+      acceptance run with abort/refund proof (Stage D), gated on the
+      M8 security audit (Fast Lane job 20261211-1757).
     Gate: end-to-end Signet ↔ Stagenet atomic swap + abort/refund proof.
     (c) external venue routes (e.g. Hyperliquid) — DEFERRED by Antony
-    until the DEX design review (Gemini) has been presented; do not let
-    a bridged listing lock the architecture by sunk cost.
+    (Q5-A, 11 Dec 2026) until Phase 2 and Steps 12a/12b have shipped;
+    do not let a bridged listing lock the architecture by sunk cost.
 
 ## Rust-first architecture policy (adopted 11 Dec 2026)
 
@@ -124,6 +147,9 @@ v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 ## Standing gates
 
 - Nothing merges to `maintained` without verification on its current
-  head and Antony's tap. Consensus-touching work only on feature
+  head. Merges touching `src/`, consensus, or CI/release configuration
+  require Antony's tap; PRs confined to `contrib/mastercoin/` with zero
+  `src/` changes may merge on green suites without a per-merge tap
+  (rule adopted 11 Dec 2026). Consensus-touching work only on feature
   branches. No public disclosure material outside the coordinated
   process.
