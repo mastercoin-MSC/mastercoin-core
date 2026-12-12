@@ -50,9 +50,12 @@ In outline:
   never built — savings/reversible sends, rate-limited addresses, pegged
   currencies, bets/CFDs, and distributed e-commerce. That unbuilt half is
   now in active design: protocol escrow and reversible sends and
-  rate-limited addresses and bets are being specced, and pegged currencies
-  are open for discussion in
-  [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38).
+  rate-limited addresses and bets are being specced. Pegged currencies
+  have a settled design direction in
+  [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38) —
+  a bonded redemption fund with a pro-rata failure rule, phased in-kind
+  first and oracle-priced second, with the risks enumerated in the open —
+  and are going through red-team/blue-team passes toward a full spec.
   Shipping follows behind clean activations.
 - **Privacy.** A private transfer layer that pegs in and out of Omni is
   built as a proof of concept (milestones M1–M8 in `contrib/mastercoin/`),
