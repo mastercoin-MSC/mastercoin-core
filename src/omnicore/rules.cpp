@@ -357,10 +357,22 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK;
     MSC_STOV1_BLOCK = NEVER_ACTIVATED_BLOCK;
     MSC_ANYDATA_BLOCK = 0;
-    MSC_NONFUNGIBLE_BLOCK = 0;
-    MSC_DELEGATED_ISSUANCE_BLOCK = 0;
+    // Activation drill variant (job 20261211-1548, branch
+    // muse/20261211-1548-activation-drill only; never for `maintained`):
+    // stock regtest pre-activates the NFT and delegated-issuance features
+    // at block 0, which makes an end-to-end feature-activation drill
+    // impossible (ActivateFeature refuses a feature that is already live).
+    // On this drill branch the regtest entries start gated, exactly like
+    // mainnet, so activation transactions for FEATURE_NONFUNGIBLE (16),
+    // FEATURE_DELEGATEDISSUANCE (17) and FEATURE_NFTS (20) can be broadcast
+    // and mined on regtest and the before/after behaviour proven. This
+    // changes regtest consensus parameters only; mainnet and testnet
+    // parameters above are untouched, and FEATURE_SEND_TO_MANY (19) is
+    // deliberately not part of the drill.
+    MSC_NONFUNGIBLE_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_DELEGATED_ISSUANCE_BLOCK = NEVER_ACTIVATED_BLOCK;
     MSC_SEND_TO_MANY_BLOCK = 0;
-    MSC_NFT_BLOCK = 0;
+    MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     DEXMATH_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;

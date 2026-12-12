@@ -360,6 +360,7 @@ BASE_SCRIPTS = [
     'omni_dexversionsspec.py',
     'omni_feecache.py',
     'omni_delegation.py',
+    'omni_activation_drill.py',  # drill build only (gated regtest); see the test header
     'omni_nonfungibletokens.py',
     'omni_safeaddress.py',
     'omni_referenceamount.py',
