@@ -5,6 +5,16 @@ Mastercoin Core is [Antony Vo](https://github.com/voantony)'s maintained fork of
 Omni Layer protocol on Bitcoin. Mastercoin is the protocol's original name,
 from 2013. The desktop wallet is called Mastercoin-Qt.
 
+Mastercoin invented tokens on Bitcoin — and the world's largest stablecoin
+began life as one of its properties. This fork is the protocol's forward
+implementation: the same chain, the same assets and the same consensus rules
+as Omni, with the future turned back on. Upstream maintains what was built;
+Mastercoin is building what was only promised — privacy by default, atomic
+swaps with Monero, and the commerce features the 2013 whitepaper specified
+and nobody shipped. The destination is the one Tether proved from this
+protocol and then vacated: stablecoins that settle on Bitcoin — private and
+self-custodial this time, instead of surveilled and freezable.
+
 This fork was `voantony/omnicore` until 11 Dec 2026; the old URL redirects here.
 
 The software keeps its Omni technical names, so wallets, scripts and upstream
@@ -34,11 +44,22 @@ In outline:
   builder that need no consensus changes, plus wallet fee estimation that
   understands Class C sizing. The evaluation behind these is in
   [doc/mastercoin/OMNILAB-EVAL.md](doc/mastercoin/OMNILAB-EVAL.md).
-- **The whitepaper, completed.** An audit of the 2013 promises against
-  what is already in this tree, then shipping the closest features behind
-  clean activations.
-- **Privacy.** A private transfer layer that pegs in and out of Omni
-  (design draft in PR #12), and better tooling for token issuers.
+- **The whitepaper, completed.** The audit is published
+  ([doc/mastercoin/WHITEPAPER-AUDIT.md](doc/mastercoin/WHITEPAPER-AUDIT.md)):
+  of the ten promised features, three exist, two are partial, and five were
+  never built — savings/reversible sends, rate-limited addresses, pegged
+  currencies, bets/CFDs, and distributed e-commerce. That unbuilt half is
+  now in active design: protocol escrow and reversible sends and
+  rate-limited addresses and bets are being specced, and pegged currencies
+  are open for discussion in
+  [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38).
+  Shipping follows behind clean activations.
+- **Privacy.** A private transfer layer that pegs in and out of Omni is
+  built as a proof of concept (milestones M1–M8 in `contrib/mastercoin/`),
+  and BTC↔XMR atomic swaps are in development
+  ([#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30)) —
+  the same adaptor-signature machinery that later enables DLC-collateralised
+  designs. Plus better tooling for token issuers.
 
 ### Call for contributors
 
@@ -152,6 +173,8 @@ issue [here](https://github.com/mastercoin-MSC/mastercoin-core/issues).
 
 Donations help fund building out this Mastercoin fork, including the desktop
 wallet. They are optional.
+
+**GitHub Sponsors:** [github.com/sponsors/voantony](https://github.com/sponsors/voantony)
 
 **Venmo:** `@Antony-Vo` ([venmo.com/u/Antony-Vo](https://venmo.com/u/Antony-Vo), US)
 
