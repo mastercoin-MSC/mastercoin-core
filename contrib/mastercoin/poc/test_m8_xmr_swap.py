@@ -14,6 +14,10 @@ from . import crypto, pq_kem
 from .v2 import HybridShieldedAddress, try_decrypt_envelope_pq
 from .wallet import ShieldedWallet
 from .xmr_swap import (
+    ED_G,
+    ED_IDENTITY,
+    ED_L,
+    CrossCurveDLEQProof,
     XMRMastercoinSwapEngine,
     XMRSwapSpec,
     adaptor_complete,
@@ -25,6 +29,7 @@ from .xmr_swap import (
     ed_equal,
     ed_mul_g,
     ed_point_to_bytes,
+    ed_scalar_mul,
     generate_adaptor_secret,
     prove_cross_curve_dleq,
     verify_completed_adaptor_sig,
@@ -150,6 +155,239 @@ class TestMilestone8XMRAdaptorSwap(unittest.TestCase):
         )
         assert dec_ref
         self.assertEqual((dec_ref[0], dec_ref[1], dec_ref[3]), (10_000_000_000, 1, b"xmr-swap:refund"))
+
+
+def _rfc8032_expand_secret(secret: bytes) -> int:
+    """RFC 8032 section 5.1.5: SHA-512 the seed, clamp the first half."""
+    h = hashlib.sha512(secret).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a
+
+
+# RFC 8032 section 7.1 test vectors (Ed25519): (name, secret, public, message, signature)
+_RFC8032_VECTORS = [
+    (
+        "TEST 1",
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "",
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    ),
+    (
+        "TEST 2",
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "72",
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    ),
+    (
+        "TEST 3",
+        "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        "af82",
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+        "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    ),
+    (
+        "TEST SHA(abc)",
+        "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42",
+        "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b589"
+        "09351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704",
+    ),
+]
+
+
+class TestRFC8032KnownAnswers(unittest.TestCase):
+    """Ed25519 arithmetic vs the RFC 8032 section 7.1 test vectors.
+
+    xmr_swap.py implements point arithmetic only (no EdDSA sign/verify), so
+    each vector is checked two ways with the module's own arithmetic:
+    (a) key derivation — the clamped expanded secret times the basepoint
+        must equal the vector public key;
+    (b) the RFC verification equation [S]B = R + [H(R || A || M)]A must
+        hold for the vector signature, with S < L.
+    """
+
+    def test_basepoint_and_identity_encodings(self) -> None:
+        # RFC 8032 section 5.1: basepoint compressed encoding starts 0x58, rest 0x66.
+        self.assertEqual(
+            ed_point_to_bytes(ED_G).hex(),
+            "5866666666666666666666666666666666666666666666666666666666666666",
+        )
+        self.assertEqual(ed_point_to_bytes(ED_IDENTITY), b"\x01" + b"\x00" * 31)
+        self.assertTrue(ed_equal(ed_mul_g(ED_L), ED_IDENTITY))
+        self.assertTrue(ed_equal(ed_mul_g(0), ED_IDENTITY))
+
+    def test_rfc8032_key_derivation_vectors(self) -> None:
+        for name, secret, public, _msg, _sig in _RFC8032_VECTORS:
+            with self.subTest(vector=name):
+                a = _rfc8032_expand_secret(bytes.fromhex(secret))
+                self.assertEqual(ed_point_to_bytes(ed_mul_g(a)).hex(), public)
+
+    def test_rfc8032_signature_equation_vectors(self) -> None:
+        for name, _secret, public, message, signature in _RFC8032_VECTORS:
+            with self.subTest(vector=name):
+                pk = bytes.fromhex(public)
+                msg = bytes.fromhex(message)
+                sig = bytes.fromhex(signature)
+                r_enc, s = sig[:32], int.from_bytes(sig[32:], "little")
+                self.assertLess(s, ED_L)
+                k = int.from_bytes(hashlib.sha512(r_enc + pk + msg).digest(), "little")
+                lhs = ed_scalar_mul(s)
+                rhs = ed_add(ed_bytes_to_point(r_enc), ed_scalar_mul(k, ed_bytes_to_point(pk)))
+                self.assertTrue(ed_equal(lhs, rhs))
+
+
+class TestEd25519EncodingEdges(unittest.TestCase):
+    def test_identity_round_trip(self) -> None:
+        enc = ed_point_to_bytes(ED_IDENTITY)
+        self.assertTrue(ed_equal(ed_bytes_to_point(enc), ED_IDENTITY))
+
+    def test_rejects_wrong_length(self) -> None:
+        with self.assertRaises(ValueError):
+            ed_bytes_to_point(b"\x00" * 31)
+        with self.assertRaises(ValueError):
+            ed_bytes_to_point(b"\x00" * 33)
+
+    def test_rejects_non_canonical_and_invalid_encodings(self) -> None:
+        # 0xff * 32 masks to y = 2**255 - 1 >= p: not a field element.
+        with self.assertRaises(ValueError):
+            ed_bytes_to_point(b"\xff" * 32)
+
+    def test_scalar_reduction_semantics(self) -> None:
+        # The Ed layer reduces scalars mod L rather than rejecting them
+        # (audit finding F12); the DLEQ prover is the layer that range-checks.
+        self.assertTrue(ed_equal(ed_mul_g(ED_L + 1), ED_G))
+        self.assertTrue(ed_equal(ed_scalar_mul(ED_L + 12345), ed_mul_g(12345)))
+
+    def test_ed_mul_g_high_bit_scalars_do_not_crash(self) -> None:
+        # Regression for audit finding F1: scalars whose reduction mod L has
+        # bit 252 set (k in [2**252, L)) used to raise IndexError because the
+        # precomputed table had only 252 entries.
+        for k in (1 << 252, ED_L - 1, ED_L - 2):
+            with self.subTest(k_bits=k.bit_length()):
+                self.assertTrue(ed_equal(ed_mul_g(k), ed_scalar_mul(k)))
+
+
+class TestCrossCurveDLEQNegative(unittest.TestCase):
+    ROUNDS = 32  # verifier floor; keeps the negative suite fast
+
+    def _proof(self, t: int, context: bytes = b"neg-ctx"):
+        return prove_cross_curve_dleq(t, context=context, rounds=self.ROUNDS)
+
+    def test_mismatched_secrets_rejected(self) -> None:
+        t1, _, _ = generate_adaptor_secret()
+        _t2, t2_secp, t2_ed = generate_adaptor_secret()
+        t1_secp, t1_ed, proof = self._proof(t1)
+        # Proof made for t1 must not verify against t2's points on either curve.
+        self.assertFalse(verify_cross_curve_dleq(t2_secp, t1_ed, proof, context=b"neg-ctx"))
+        self.assertFalse(verify_cross_curve_dleq(t1_secp, t2_ed, proof, context=b"neg-ctx"))
+
+    def test_tampered_response_rejected(self) -> None:
+        t, _, _ = generate_adaptor_secret()
+        t_secp, t_ed, proof = self._proof(t)
+        bad = CrossCurveDLEQProof(
+            rounds=proof.rounds,
+            r_secp=proof.r_secp,
+            r_ed=proof.r_ed,
+            responses=[proof.responses[0] + 1] + list(proof.responses[1:]),
+        )
+        self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, bad, context=b"neg-ctx"))
+
+    def test_tampered_commitment_rejected(self) -> None:
+        t, _, _ = generate_adaptor_secret()
+        t_secp, t_ed, proof = self._proof(t)
+        flipped = bytes([proof.r_secp[0][0] ^ 1]) + proof.r_secp[0][1:]
+        bad = CrossCurveDLEQProof(
+            rounds=proof.rounds,
+            r_secp=[flipped] + list(proof.r_secp[1:]),
+            r_ed=proof.r_ed,
+            responses=proof.responses,
+        )
+        self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, bad, context=b"neg-ctx"))
+
+    def test_replay_against_different_context_rejected(self) -> None:
+        # The implementation DOES bind the caller-supplied context into the
+        # Fiat-Shamir challenge, so a proof replayed under another swap
+        # context must fail (the engine passes swap_id as the context).
+        t, _, _ = generate_adaptor_secret()
+        t_secp, t_ed, proof = self._proof(t, context=b"swap-A")
+        self.assertTrue(verify_cross_curve_dleq(t_secp, t_ed, proof, context=b"swap-A"))
+        self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, proof, context=b"swap-B"))
+        self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, proof, context=b""))
+
+    def test_round_floor_and_response_range_enforced(self) -> None:
+        t, _, _ = generate_adaptor_secret()
+        t_secp, t_ed, proof = self._proof(t)
+        low = CrossCurveDLEQProof(
+            rounds=16,
+            r_secp=proof.r_secp[:16],
+            r_ed=proof.r_ed[:16],
+            responses=proof.responses[:16],
+        )
+        self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, low, context=b"neg-ctx"))
+        oor = CrossCurveDLEQProof(
+            rounds=proof.rounds,
+            r_secp=proof.r_secp,
+            r_ed=proof.r_ed,
+            responses=[(1 << 251) + 5] + list(proof.responses[1:]),
+        )
+        self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, oor, context=b"neg-ctx"))
+
+    def test_garbage_points_return_false_not_crash(self) -> None:
+        t, _, _ = generate_adaptor_secret()
+        t_secp, t_ed, proof = self._proof(t)
+        self.assertFalse(verify_cross_curve_dleq(b"\xff" * 33, t_ed, proof, context=b"neg-ctx"))
+        self.assertFalse(verify_cross_curve_dleq(t_secp, b"\xff" * 32, proof, context=b"neg-ctx"))
+
+    def test_prove_rejects_out_of_range_secret(self) -> None:
+        for bad_t in (0, -1, 1 << 192):
+            with self.subTest(bad_t=bad_t):
+                with self.assertRaises(ValueError):
+                    prove_cross_curve_dleq(bad_t, rounds=self.ROUNDS)
+
+
+class TestAdaptorSignatureNegative(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sk = 98765432109876543210987654321
+        self.pk = crypto.point_to_bytes(crypto.mul_G(self.sk))
+        self.msg = b"adaptor-negative-msg"
+        self.t, self.t_secp, _ = generate_adaptor_secret()
+        self.pre_sig = adaptor_pre_sign(self.sk, self.t_secp, self.msg)
+
+    def test_extract_with_tampered_signature_does_not_yield_secret(self) -> None:
+        completed = adaptor_complete(self.pre_sig, self.t, self.t_secp)
+        tampered = crypto.SchnorrProof(
+            r_point=completed.r_point, s=(completed.s + 1) % crypto.N
+        )
+        # The completed-signature verifier rejects the tampered signature...
+        self.assertFalse(verify_completed_adaptor_sig(self.pk, self.msg, tampered))
+        # ...and extraction from it must not yield the real adaptor secret.
+        # NOTE (audit finding F2): adaptor_extract itself performs no
+        # validation — callers must verify first, as the swap engine does.
+        self.assertNotEqual(adaptor_extract(self.pre_sig, tampered), self.t)
+
+    def test_complete_with_wrong_secret_fails_verification(self) -> None:
+        wrong = adaptor_complete(self.pre_sig, self.t + 1, self.t_secp)
+        self.assertFalse(verify_completed_adaptor_sig(self.pk, self.msg, wrong))
+
+    def test_pre_verify_binds_message_and_adaptor_point(self) -> None:
+        self.assertTrue(adaptor_pre_verify(self.pk, self.t_secp, self.msg, self.pre_sig))
+        self.assertFalse(adaptor_pre_verify(self.pk, self.t_secp, b"other-msg", self.pre_sig))
+        _t2, t2_secp, _ = generate_adaptor_secret()
+        self.assertFalse(adaptor_pre_verify(self.pk, t2_secp, self.msg, self.pre_sig))
+
+    def test_garbage_points_return_false_not_crash(self) -> None:
+        self.assertFalse(adaptor_pre_verify(self.pk, b"\xff" * 33, self.msg, self.pre_sig))
+        bad_sig = crypto.SchnorrProof(r_point=b"\xff" * 33, s=5)
+        self.assertFalse(verify_completed_adaptor_sig(self.pk, self.msg, bad_sig))
 
 
 if __name__ == "__main__":

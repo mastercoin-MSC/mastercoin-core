@@ -134,10 +134,13 @@ def ed_equal(p: EdPoint, q: EdPoint) -> bool:
     return ed_point_to_bytes(p) == ed_point_to_bytes(q)
 
 
-# Precomputed power-of-2 tables for fast Ed25519 basepoint mul
+# Precomputed power-of-2 tables for fast Ed25519 basepoint mul.
+# 253 entries: ED_L < 2**253, so a reduced scalar k % ED_L can have bit 252
+# set; a 252-entry table made ed_mul_g raise IndexError for such scalars
+# (e.g. k = ED_L - 1 or k = 2**252) — crash-on-edge-input fix, M8 audit F1.
 _ED_G_POW2: List[EdPoint] = []
 _cur_ed = ED_G
-for _ in range(252):
+for _ in range(253):
     _ED_G_POW2.append(_cur_ed)
     _cur_ed = ed_double(_cur_ed)
 
