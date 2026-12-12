@@ -15,6 +15,17 @@ and nobody shipped. The destination is the one Tether proved from this
 protocol and then vacated: stablecoins that settle on Bitcoin — private and
 self-custodial this time, instead of surveilled and freezable.
 
+> "The original vision was to take Bitcoin and build on top of it. People
+> who I know who do computer science would recognize the analogy of building
+> protocols on top of each other. For instance, we have ethernet, which is a
+> pretty low-level communication protocol and on top of that we run TCP/IP
+> and on top of that, we run HTTP."
+> — J.R. Willett, inventor of Mastercoin
+
+That was the HTTP era — everything in the clear. And now, the natural
+progression is HTTPS: the same layer, the same assets, the same chain
+underneath — private by default.
+
 This fork was `voantony/omnicore` until 11 Dec 2026; the old URL redirects here.
 
 The software keeps its Omni technical names, so wallets, scripts and upstream
