@@ -48,6 +48,7 @@
 #include <fs.h>
 #include <key_io.h>
 #include <init.h>
+#include <index/txindex.h>
 #include <validation.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -143,6 +144,11 @@ CMPNonFungibleTokensDB* mastercore::pDbNFT;
 COmniAddressDB* mastercore::pDbAddress;
 //! LevelDB snapshot based storage for coins cache
 COmniCoinsCache* mastercore::pCoinsCache;
+
+//! Chainstate manager captured in mastercore_init; used by mastercore::GetCoin's
+//! Bitcoin Core txindex fallback to resolve a block hash to a block height.
+//! Not owned; the NodeContext outlives all Omni parsing.
+static ChainstateManager* g_omni_chainman = nullptr;
 
 //! In-memory collection of DEx offers
 OfferMap mastercore::my_offers;
@@ -1588,6 +1594,7 @@ int mastercore_init(node::NodeContext& node)
     {
         LOCK(node.chainman->GetMutex());
         auto& activeChain = node.chainman->ActiveChainstate();
+        g_omni_chainman = node.chainman.get();
         pCoinsCache = new COmniCoinsCache(activeChain.CoinsDB(), data_dir / "OMNI_coinscache", fWipe);
         if (!CheckOmniDatabaseOpened(pCoinsCache, data_dir / "OMNI_coinscache")) return 1;
         omniValidationInterface = std::make_shared<COmniValidationInterface>();
@@ -1901,6 +1908,35 @@ bool GetCoin(const COutPoint& outpoint, Coin& coin)
             return true;
         }
     }
+    // Double miss: neither the coins cache nor Omni's own transaction DB
+    // could serve this input. This happens when Omni persistence was wiped
+    // (e.g. -startclean) and an early block spends outputs created long
+    // before the reparse, which Omni_TXDB no longer knows. Fall back to
+    // Bitcoin Core's transaction index, if enabled, to reconstruct the
+    // coin. Input retrieval only; no consensus behaviour changes, and the
+    // txindex is consulted only on this double-miss path.
+    if (g_txindex) {
+        uint256 blockHash;
+        CTransactionRef indexedTx;
+        if (g_txindex->FindTx(outpoint.hash, blockHash, indexedTx) && indexedTx &&
+            indexedTx->vout.size() > outpoint.n && g_omni_chainman != nullptr) {
+            int indexedHeight = 0;
+            {
+                LOCK(cs_main);
+                const CBlockIndex* pindex = g_omni_chainman->m_blockman.LookupBlockIndex(blockHash);
+                if (pindex != nullptr) {
+                    indexedHeight = pindex->nHeight;
+                }
+            }
+            if (indexedHeight > 0) {
+                coin = Coin{indexedTx->vout[outpoint.n], indexedHeight, false};
+                return true;
+            }
+        }
+    }
+    PrintToLog("%s(): ERROR: failed to get input %s:%u - not in coins cache, Omni_TXDB or %s\n",
+               __func__, outpoint.hash.ToString(), outpoint.n,
+               g_txindex ? "the Bitcoin Core txindex" : "a Bitcoin Core txindex (txindex not enabled)");
     return false;
 }
 
