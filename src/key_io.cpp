@@ -103,8 +103,21 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
     uint160 hash;
     error_str = "";
 
-    // Note this will be false if it is a valid Bech32 address for a different network
-    bool is_bech32 = (ToLower(str.substr(0, params.Bech32HRP().size())) == params.Bech32HRP());
+    // Note this will be false if it is a valid Bech32 address for a different network.
+    // QSB addresses ("qs1...", "qst1...", "qsrt1...") are also Bech32 and must
+    // take the Bech32 branch below.
+    std::string strLower = ToLower(str);
+    bool is_bech32 = (strLower.substr(0, params.Bech32HRP().size()) == params.Bech32HRP());
+    if (!is_bech32) {
+        // QSB address prefixes, per network
+        static const std::string qsPrefixes[] = {"qs1", "qst1", "qsrt1"};
+        for (const std::string& prefix : qsPrefixes) {
+            if (strLower.compare(0, prefix.size(), prefix) == 0) {
+                is_bech32 = true;
+                break;
+            }
+        }
+    }
 
     if (!is_bech32 && DecodeBase58Check(str, data, 21)) {
         // base58-encoded Bitcoin addresses.
@@ -152,6 +165,29 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
         }
         // Bech32 decoding
         if (dec.hrp != params.Bech32HRP()) {
+            // Not the chain's standard HRP — check for a QSB address ("qs1"/"qst1"/"qsrt1").
+            std::string expectedQsbHrp;
+            const std::string& chainHrp = params.Bech32HRP();
+            if (chainHrp == "bc") {
+                expectedQsbHrp = "qs";
+            } else if (chainHrp == "tb") {
+                expectedQsbHrp = "qst";
+            } else {
+                expectedQsbHrp = "qsrt";
+            }
+            if (dec.hrp == expectedQsbHrp && dec.encoding == bech32::Encoding::BECH32 && dec.data[0] == 0) {
+                std::vector<unsigned char> qsbData;
+                qsbData.reserve(((dec.data.size() - 1) * 5) / 8);
+                if (ConvertBits<5, 8, false>([&](unsigned char c) { qsbData.push_back(c); }, dec.data.begin() + 1, dec.data.end())) {
+                    if (qsbData.size() == 20) {
+                        uint160 qsbHash;
+                        std::copy(qsbData.begin(), qsbData.end(), qsbHash.begin());
+                        return QSBHash(qsbHash);
+                    }
+                }
+                error_str = "Invalid QSB address program size";
+                return CNoDestination();
+            }
             error_str = "Invalid prefix for Bech32 address";
             return CNoDestination();
         }
@@ -212,32 +248,6 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
         } else {
             error_str = strprintf("Invalid padding in Bech32 data section");
             return CNoDestination();
-        }
-    }
-
-    // QSB Bech32 address: "qs1..." (mainnet), "qst1..." (testnet), "qsrt1..." (regtest)
-    data.clear();
-    auto qsbBech = bech32::Decode(str);
-    if (qsbBech.second.size() > 0) {
-        // Determine the expected QSB HRP for this network
-        std::string expectedHrp;
-        const std::string& bech32hrp = params.Bech32HRP();
-        if (bech32hrp == "bc") {
-            expectedHrp = "qs";
-        } else if (bech32hrp == "tb") {
-            expectedHrp = "qst";
-        } else {
-            expectedHrp = "qsrt";
-        }
-        if (qsbBech.first == expectedHrp && qsbBech.second[0] == 0) {
-            data.reserve(((qsbBech.second.size() - 1) * 5) / 8);
-            if (ConvertBits<5, 8, false>([&](unsigned char c) { data.push_back(c); }, qsbBech.second.begin() + 1, qsbBech.second.end())) {
-                if (data.size() == 20) {
-                    uint160 qsbHash;
-                    std::copy(data.begin(), data.end(), qsbHash.begin());
-                    return QSBHash(qsbHash);
-                }
-            }
         }
     }
 

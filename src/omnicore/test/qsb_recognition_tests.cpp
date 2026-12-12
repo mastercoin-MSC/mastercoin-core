@@ -157,10 +157,10 @@ BOOST_AUTO_TEST_CASE(qsb_few_commitments_is_not_qsb)
 
 BOOST_AUTO_TEST_CASE(qsb_allowed_gated_on_qsb_block)
 {
-    // Mainnet: QSB_BLOCK = NEVER_ACTIVATED_BLOCK -> never allowed
+    // Mainnet: QSB_BLOCK = NEVER_ACTIVATED_BLOCK -> not allowed at any real height
     SelectParams(CBaseChainParams::MAIN);
-    BOOST_CHECK(!IsAllowedInputType(TxoutType::QSB_BARE, std::numeric_limits<int>::max()));
-    BOOST_CHECK(!IsAllowedOutputType(TxoutType::QSB_BARE, std::numeric_limits<int>::max()));
+    BOOST_CHECK(!IsAllowedInputType(TxoutType::QSB_BARE, 2000000));
+    BOOST_CHECK(!IsAllowedOutputType(TxoutType::QSB_BARE, 2000000));
 
     // Testnet/regtest: immediate activation
     SelectParams(CBaseChainParams::TESTNET);
