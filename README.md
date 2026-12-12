@@ -166,7 +166,7 @@ A port to Bitcoin Core 32.1 is planned and will start from `maintained`.
 
 ## Security
 
-Report security issues privately to security [at] antonyvo.com. Do not open a
+Report security issues privately to antonyvo [at] mastercoin.org. Do not open a
 public issue for them. See [SECURITY.md](SECURITY.md).
 
 For fork problems that are not security issues (branches, CI, docs), open an

@@ -9,7 +9,7 @@ https://github.com/mastercoin-MSC/mastercoin-core/releases
 
 ## Reporting a Vulnerability
 
-To report security issues please send an email to security [at] antonyvo.com.
+To report security issues please send an email to antonyvo [at] mastercoin.org.
 
 The following GPG key may be used to communicate sensitive information to developers:
 
