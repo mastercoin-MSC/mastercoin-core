@@ -2,7 +2,7 @@
 
 **Status:** Design specification — no implementation, no consensus activation decision, and no `src/` changes in this document. Decisions marked **OPEN** require maintainer sign-off before any Tier 2 consensus implementation begins.  
 **Tracking issue:** #213  
-**Companion:** [WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md) (§10, DAC / voting shares), [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md), [PEG-DESIGN.md](PEG-DESIGN.md), [REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md), [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md).
+**Companion:** [WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md) (§10, DAC / voting shares), [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md), [PEG-DESIGN.md](PEG-DESIGN.md), [design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md), [design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md).
 
 ---
 
@@ -33,7 +33,7 @@ Every mechanism below maps directly onto existing Mastercoin Core primitives:
 3. **Generic on-chain anchoring is already live (`MSC_TYPE_ANYDATA = 200`):** `MSC_ANYDATA_BLOCK = 0` on mainnet, testnet, and regtest (`src/omnicore/rules.cpp`). Class C `OP_RETURN` payloads fit up to 80 bytes (4-byte `"omni"` marker + 4-byte version/type header + up to **72 bytes** of data) — more than enough for compact proposal commitments and on-chain ballots.
 4. **Reserved IDs & zero collisions:**
    - `src/omnicore/rules.h` defines `FEATURE_CLASS_C = 1` through `FEATURE_AMOUNTBOUNDS = 21`.
-   - Design specs reserve `FEATURE_PEGGED = 22` (`PEG-DESIGN.md`), `FEATURE_SAVINGS = 23` (`REVERSIBLE-SENDS.md`), and `FEATURE_RATELIMIT = 24` (`RATE-LIMITED-ADDRESSES.md`).
+   - Design specs reserve `FEATURE_PEGGED = 22` (`PEG-DESIGN.md`), `FEATURE_SAVINGS = 23` (`design/REVERSIBLE-SENDS.md`), and `FEATURE_RATELIMIT = 24` (`design/RATE-LIMITED-ADDRESSES.md`).
    - Tier 2 voting therefore reserves **`FEATURE_VOTING = 25`**.
    - Transaction types `80–82` are completely unused in `src/omnicore/omnicore.h` (existing ranges: `0–28`, `31`, `40`, `50–56`, `57–62` [pegs], `70–74`, `185–186`, `200–201`, `65533–65535`).
 5. **Gasless UX (`mastercoin-sponsor`) & Privacy (`mastercoin-shielded`):** Tier 1 supports gasless off-chain signed ballots (so retail shareholders need **0 BTC and 0 MSC** to vote) and defines a clear privacy path for shielded pool holders (§6).
@@ -61,7 +61,7 @@ All Tier 1 `AnyData` payloads begin with the 4-byte magic `0x4D 0x43 0x56 0x54` 
 | 6 | 4 | `u32` BE | `property_id` | Target Omni property ID (`>= 1`) |
 | 10 | 4 | `u32` BE | `snapshot_height` | Bitcoin block height used to compute voting weight (`<= proposal_block`) |
 | 14 | 4 | `u32` BE | `close_height` | Final Bitcoin block height (inclusive) accepting votes (`> proposal_block`) |
-| 18 | 1 | `u8` | `options_count` | Number of ballot choices (`2..=16`; index `0 = Abstain`, `1 = Yes/Option 1`, `2 = No/Option 2`, …) |
+| 18 | 1 | `u8` | `options_count` | Number of non-abstain ballot choices (`2..=16`; ballot index `0 = Abstain`, `1..=options_count` = Option 1 / Yes, Option 2 / No, …) |
 | 19 | 2 | `u16` BE | `quorum_bps` | Minimum participating weight in basis points of eligible supply (`0..=10000`) |
 | 21 | 2 | `u16` BE | `threshold_bps` | Winning threshold in basis points of non-abstain votes (`5001..=10000`, e.g., `5001` = simple majority, `6667` = 2/3 supermajority) |
 | 23 | 1 | `u8` | `flags` | Bit `0`: `1` = allow off-chain signed ballots; Bit `1`: `1` = include `METADEX_RESERVE` + `SELLOFFER_RESERVE` in snapshot weight; Bits `2..7`: reserved (`0`) |
@@ -83,21 +83,21 @@ All Tier 1 `AnyData` payloads begin with the 4-byte magic `0x4D 0x43 0x56 0x54` 
 | 4 | 1 | `u8` | `version` | `1` |
 | 5 | 1 | `u8` | `opcode` | `0x02` (`PROPOSAL_VOTE`) |
 | 6 | 32 | bytes | `proposal_id` | 32-byte raw txid of the target `PROPOSAL_CREATE` tx |
-| 38 | 1 | `u8` | `choice` | Ballot choice index (`0..options_count`) |
+| 38 | 1 | `u8` | `choice` | Ballot choice index (`0..=options_count`, where `0 = Abstain` and `1..=options_count` select an active option) |
 
 - **Voter address:** Canonical Omni sender address of the transaction (`strSender`).
 - **Vote replacement:** If the same address casts multiple valid votes before `close_height`, the **latest confirmed on-chain vote** (highest `(block_height, tx_index)`) supersedes earlier votes. An on-chain vote always supersedes an off-chain signed ballot from the same address.
 
 ### 3.2 Gasless Off-Chain Signed Ballots (Zero BTC / Zero MSC UX)
 
-When `flags & 0x01 != 0`, shareholders can vote with **zero L1 fee** by signing a deterministic domain-separated digest with their Bitcoin key (secp256k1 ECDSA/Schnorr or BIP-322):
+When `flags & 0x01 != 0`, shareholders can vote with **zero L1 fee** by signing a deterministic, length-prefixed domain-separated digest with their Bitcoin key (secp256k1 ECDSA/Schnorr or BIP-322):
 
 ```text
 ballot_digest = SHA256(
     "Mastercoin:DACVote:v1" ||
-    network_tag ||          // "mainnet" | "testnet" | "signet" | "regtest"
+    len_u8(network_tag) || network_tag ||          // "mainnet" | "testnet" | "signet" | "regtest"
     proposal_id (32B) ||
-    voter_address_utf8 ||
+    len_u8(voter_address_utf8) || voter_address_utf8 ||
     choice (u8) ||
     nonce (u64 BE)
 )
