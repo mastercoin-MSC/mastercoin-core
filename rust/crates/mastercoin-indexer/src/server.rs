@@ -884,7 +884,15 @@ fn dispatch_omni_method(
             };
             let filter_pid = if params.len() == 2 {
                 match params[1].as_u32() {
-                    Some(p) => Some(p),
+                    Some(p) => {
+                        let Some(prop) = state.properties.get(&p) else {
+                            return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
+                        };
+                        if prop.property_type != crate::state::PROPERTY_TYPE_NONFUNGIBLE {
+                            return (500, rpc_err(id_json, -8, "Property is not non-fungible"));
+                        }
+                        Some(p)
+                    }
                     None => return (500, rpc_err(id_json, -32602, "propertyid must be a u32")),
                 }
             } else {

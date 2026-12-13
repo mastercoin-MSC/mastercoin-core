@@ -1199,11 +1199,37 @@ mod tests {
                 && r4[6].valid
         );
 
-        // Block 5: BondWithdraw Execute on #5 now succeeds (height 5 >= 3+2); Alice cancels RedeemRequest
+        // Block 5: BondWithdraw Execute MUST fail while Alice's redemption is pending;
+        // once Alice cancels her RedeemRequest, Execute succeeds (leaving 400M >= 300M coverage)!
+        // Also test: over-withdrawal below coverage fails, BondWithdraw Cancel works,
+        // fungible txs (SimpleSend/Revoke/MetaDexTrade) fail on NFT #4, valid SetNonFungibleData(issuer=1),
+        // and OracleSetUpdate (Type 62) on Phase B peg #6.
         let r5 = idx.connect_block(
             5,
             "b5".into(),
             &[
+                // Blocked by Alice's pending redemption!
+                ptx(
+                    "t22_blocked",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Execute,
+                    },
+                ),
+                // Alice cancels RedeemRequest
+                ptx(
+                    "t23",
+                    &alice,
+                    None,
+                    OmniPayload::RedeemRequest {
+                        property_id: 5,
+                        amount: 0,
+                    },
+                ),
+                // Now BondWithdraw Execute succeeds (400M reserve >= 300M supply)
                 ptx(
                     "t22",
                     &issuer,
@@ -1214,21 +1240,108 @@ mod tests {
                         action: BondWithdrawAction::Execute,
                     },
                 ),
+                // Request withdrawing 200M (would leave 200M < 300M supply), then Cancel
                 ptx(
-                    "t23",
-                    &alice,
+                    "t24",
+                    &issuer,
                     None,
-                    OmniPayload::RedeemRequest {
+                    OmniPayload::BondWithdraw {
                         property_id: 5,
-                        amount: 0,
+                        amount: 200_000_000,
+                        action: BondWithdrawAction::Request,
+                    },
+                ),
+                // Fungible txs must be rejected on NFT #4
+                ptx(
+                    "t25",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::SimpleSend {
+                        property_id: 4,
+                        amount: 1,
+                    },
+                ),
+                ptx(
+                    "t26",
+                    &issuer,
+                    None,
+                    OmniPayload::Revoke {
+                        property_id: 4,
+                        amount: 1,
+                        memo: String::new(),
+                    },
+                ),
+                // Valid issuer_data update on NFT #4 [3..=4]
+                ptx(
+                    "t27",
+                    &issuer,
+                    None,
+                    OmniPayload::SetNonFungibleData {
+                        property_id: 4,
+                        token_start: 3,
+                        token_end: 4,
+                        issuer: 1,
+                        data: "verified-gen1".into(),
+                    },
+                ),
+                // OracleSetUpdate (Type 62) on Phase B peg #6
+                ptx(
+                    "t28",
+                    &issuer,
+                    None,
+                    OmniPayload::OracleSetUpdate {
+                        property_id: 6,
+                        oracle_threshold: 1,
+                        oracles: vec![oracle1.clone()],
                     },
                 ),
             ],
         );
-        assert!(r5[0].valid && r5[1].valid);
+        assert!(
+            !r5[0].valid
+                && r5[1].valid
+                && r5[2].valid
+                && r5[3].valid
+                && !r5[4].valid
+                && !r5[5].valid
+                && r5[6].valid
+                && r5[7].valid
+        );
         assert_eq!(idx.state.pegs[&5].bond_reserve, 400_000_000);
         assert_eq!(idx.state.balance_of(&alice, 5), 300_000_000);
         assert_eq!(idx.state.reserved_of(&alice, 5), 0);
+        assert_eq!(idx.state.pegs[&6].oracle_attestations.len(), 1); // oracle2 pruned!
+
+        // Block 7: Timelock passed for 200M withdrawal on #5, but Execute MUST fail (200M < 300M supply),
+        // then Cancel succeeds!
+        let r7 = idx.connect_block(
+            7,
+            "b7".into(),
+            &[
+                ptx(
+                    "t29",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Execute,
+                    },
+                ),
+                ptx(
+                    "t30",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Cancel,
+                    },
+                ),
+            ],
+        );
+        assert!(!r7[0].valid && r7[1].valid);
+        assert!(idx.state.pegs[&5].pending_withdraw.is_none());
 
         // Verify MSCSNAP2 binary snapshot roundtrip preserves NFT ranges, Pegs, and state_hash
         let snap2 = idx.state.to_snapshot_bytes();
@@ -1236,6 +1349,16 @@ mod tests {
         let restored = OmniState::from_snapshot_bytes(&snap2).expect("restore MSCSNAP2");
         assert_eq!(restored, idx.state);
         assert_eq!(restored.state_hash(), idx.state.state_hash());
+
+        // Verify MSCSNAP1 backwards compatibility (empty state with v1 magic + valid SHA-256)
+        let empty_v2 = OmniState::new(Network::Regtest).to_snapshot_bytes();
+        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0) and 32B checksum
+        let mut v1_body = empty_v2[..empty_v2.len() - 40].to_vec();
+        v1_body[7] = b'1';
+        let v1_digest = mastercoin_wire::hash::sha256(&v1_body);
+        v1_body.extend_from_slice(&v1_digest);
+        let restored_v1 = OmniState::from_snapshot_bytes(&v1_body).expect("restore MSCSNAP1");
+        assert_eq!(restored_v1, OmniState::new(Network::Regtest));
 
         // Corrupted overlapping NFT range in a validly-checksummed MSCSNAP2 snapshot must be rejected
         let mut bad_nft_state = idx.state.clone();
@@ -1256,7 +1379,20 @@ mod tests {
             None,
         );
         assert_eq!(st1, 200, "{}", resp1);
-        assert!(resp1.contains("\"holderdata\":\"alice-note\""), "{}", resp1);
+        assert!(
+            resp1.contains("\"holderdata\":\"alice-note\"")
+                && resp1.contains("\"issuerdata\":\"verified-gen1\""),
+            "{}",
+            resp1
+        );
+
+        let (st_bad_nft, resp_bad_nft) = dispatch_jsonrpc(
+            &format!("{{\"id\":4,\"method\":\"omni_getnonfungibletokens\",\"params\":[\"{}\",3]}}", alice),
+            &shared,
+            None,
+        );
+        assert_eq!(st_bad_nft, 500);
+        assert!(resp_bad_nft.contains("-8"), "{}", resp_bad_nft);
 
         let (st2, resp2) = dispatch_jsonrpc(
             "{\"id\":2,\"method\":\"omni_getnonfungibletokendata\",\"params\":[4,4,4]}",
@@ -1275,7 +1411,7 @@ mod tests {
         assert!(
             resp3.contains("\"mode\":\"phase_b\"")
                 && resp3.contains("\"bond_property\":3")
-                && resp3.contains("\"attestation_count\":2"),
+                && resp3.contains("\"attestation_count\":1"),
             "{}",
             resp3
         );

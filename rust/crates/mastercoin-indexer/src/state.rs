@@ -442,8 +442,12 @@ impl OmniState {
                 property_id,
                 amount,
             } => {
-                if !self.properties.contains_key(property_id) {
-                    return Err(format!("property #{} does not exist", property_id));
+                let prop = self
+                    .properties
+                    .get(property_id)
+                    .ok_or_else(|| format!("property #{} does not exist", property_id))?;
+                if prop.property_type == PROPERTY_TYPE_NONFUNGIBLE {
+                    return Err("SimpleSend is invalid for non-fungible properties".to_string());
                 }
                 if *amount == 0 || *amount > MAX_INT_8_BYTES {
                     return Err("SimpleSend amount out of range".to_string());
@@ -477,7 +481,10 @@ impl OmniState {
                             && self
                                 .properties
                                 .get(pid)
-                                .map(|p| p.ecosystem == *ecosystem)
+                                .map(|p| {
+                                    p.ecosystem == *ecosystem
+                                        && p.property_type != PROPERTY_TYPE_NONFUNGIBLE
+                                })
                                 .unwrap_or(false)
                     })
                     .map(|((_, pid), &bal)| (*pid, bal))
@@ -495,8 +502,12 @@ impl OmniState {
                 property_id,
                 outputs,
             } => {
-                if !self.properties.contains_key(property_id) {
-                    return Err(format!("property #{} does not exist", property_id));
+                let prop = self
+                    .properties
+                    .get(property_id)
+                    .ok_or_else(|| format!("property #{} does not exist", property_id))?;
+                if prop.property_type == PROPERTY_TYPE_NONFUNGIBLE {
+                    return Err("SendToMany is invalid for non-fungible properties".to_string());
                 }
                 if outputs.is_empty() {
                     return Err("SendToMany has empty outputs".to_string());
@@ -633,16 +644,33 @@ impl OmniState {
                 prop.total_tokens = next_total;
                 let recip = tx.reference.as_deref().unwrap_or(tx.sender.as_str());
                 if is_nft {
-                    self.nft_ranges
-                        .entry(*property_id)
-                        .or_default()
-                        .push(NonFungibleRange {
-                            start: prev_total + 1,
+                    let ranges = self.nft_ranges.entry(*property_id).or_default();
+                    let new_start = prev_total + 1;
+                    if let Some(last) = ranges.last_mut() {
+                        if last.end.checked_add(1) == Some(new_start)
+                            && last.owner == recip
+                            && last.issuer_data == *info
+                            && last.holder_data.is_empty()
+                        {
+                            last.end = next_total;
+                        } else {
+                            ranges.push(NonFungibleRange {
+                                start: new_start,
+                                end: next_total,
+                                owner: recip.to_string(),
+                                issuer_data: info.clone(),
+                                holder_data: String::new(),
+                            });
+                        }
+                    } else {
+                        ranges.push(NonFungibleRange {
+                            start: new_start,
                             end: next_total,
                             owner: recip.to_string(),
                             issuer_data: info.clone(),
                             holder_data: String::new(),
                         });
+                    }
                 }
                 self.credit(recip, *property_id, *amount)?;
                 Ok(())
@@ -659,6 +687,9 @@ impl OmniState {
                     .properties
                     .get(property_id)
                     .ok_or_else(|| format!("property #{} does not exist", property_id))?;
+                if prop.property_type == PROPERTY_TYPE_NONFUNGIBLE {
+                    return Err("Revoke is invalid for non-fungible properties".to_string());
+                }
                 if !prop.managed || prop.issuer != tx.sender {
                     return Err("Revoke requires managed property and issuer sender".to_string());
                 }
@@ -668,6 +699,9 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::ChangeIssuer { property_id } => {
+                if self.pegs.contains_key(property_id) {
+                    return Err("ChangeIssuer is prohibited on pegged properties".to_string());
+                }
                 let new_issuer = tx
                     .reference
                     .clone()
@@ -683,6 +717,9 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::EnableFreezing { property_id } => {
+                if self.pegs.contains_key(property_id) {
+                    return Err("EnableFreezing is prohibited on pegged properties".to_string());
+                }
                 let prop = self
                     .properties
                     .get_mut(property_id)
@@ -694,6 +731,9 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::DisableFreezing { property_id } => {
+                if self.pegs.contains_key(property_id) {
+                    return Err("DisableFreezing is prohibited on pegged properties".to_string());
+                }
                 let prop = self
                     .properties
                     .get_mut(property_id)
@@ -706,6 +746,9 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::AddDelegate { property_id } => {
+                if self.pegs.contains_key(property_id) {
+                    return Err("AddDelegate is prohibited on pegged properties".to_string());
+                }
                 let del = tx
                     .reference
                     .clone()
@@ -721,6 +764,9 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::RemoveDelegate { property_id } => {
+                if self.pegs.contains_key(property_id) {
+                    return Err("RemoveDelegate is prohibited on pegged properties".to_string());
+                }
                 let del = tx
                     .reference
                     .as_deref()
@@ -830,6 +876,11 @@ impl OmniState {
                     .ok_or_else(|| {
                         format!("distribution property #{} does not exist", distribution_property)
                     })?;
+                if p_send.property_type == PROPERTY_TYPE_NONFUNGIBLE
+                    || p_dist.property_type == PROPERTY_TYPE_NONFUNGIBLE
+                {
+                    return Err("SendToOwners is invalid for non-fungible properties".to_string());
+                }
                 if p_send.ecosystem != p_dist.ecosystem {
                     return Err("SendToOwners cross-ecosystem distribution is invalid".to_string());
                 }
@@ -1068,7 +1119,7 @@ impl OmniState {
                 token_start,
                 token_end,
             } => {
-                if *token_start == 0 || *token_start > *token_end {
+                if *token_start == 0 || *token_start > *token_end || *token_end > MAX_INT_8_BYTES {
                     return Err("SendNonFungible invalid token range".to_string());
                 }
                 let prop = self
@@ -1084,7 +1135,7 @@ impl OmniState {
                 let recip = tx
                     .reference
                     .as_deref()
-                    .ok_or("SendNonFungible missing reference output")?
+                    .unwrap_or(tx.sender.as_str())
                     .to_string();
                 let count = (*token_end - *token_start)
                     .checked_add(1)
@@ -1112,7 +1163,7 @@ impl OmniState {
                 issuer,
                 data,
             } => {
-                if *token_start == 0 || *token_start > *token_end {
+                if *token_start == 0 || *token_start > *token_end || *token_end > MAX_INT_8_BYTES {
                     return Err("SetNonFungibleData invalid token range".to_string());
                 }
                 if *issuer != 0 && *issuer != 1 {
@@ -1166,6 +1217,12 @@ impl OmniState {
                     return Err("IssuanceManagedPegged invalid property_type".to_string());
                 }
                 peg.validate().map_err(|e| e.to_string())?;
+                if self.pegs.contains_key(&peg.bond_property) {
+                    return Err(
+                        "IssuanceManagedPegged bond_property cannot be another pegged property"
+                            .to_string(),
+                    );
+                }
                 let bond_prop = self
                     .properties
                     .get(&peg.bond_property)
@@ -1174,6 +1231,27 @@ impl OmniState {
                     })?;
                 if bond_prop.ecosystem != *ecosystem {
                     return Err("IssuanceManagedPegged bond_property wrong ecosystem".to_string());
+                }
+                if bond_prop.property_type == PROPERTY_TYPE_NONFUNGIBLE {
+                    return Err("IssuanceManagedPegged bond_property cannot be non-fungible".to_string());
+                }
+                if bond_prop.managed && bond_prop.issuer == tx.sender {
+                    return Err(
+                        "IssuanceManagedPegged bond_property cannot be self-issued managed property"
+                            .to_string(),
+                    );
+                }
+                if bond_prop.freezing_enabled {
+                    return Err(
+                        "IssuanceManagedPegged bond_property cannot have freezing enabled"
+                            .to_string(),
+                    );
+                }
+                if peg.mode == PegMode::PhaseA && bond_prop.property_type != *property_type {
+                    return Err(
+                        "IssuanceManagedPegged Phase A requires bond_property divisibility parity"
+                            .to_string(),
+                    );
                 }
                 let pid = self.allocate_property_id(*ecosystem)?;
                 self.properties.insert(
@@ -1263,33 +1341,7 @@ impl OmniState {
                     .pegs
                     .get(property_id)
                     .ok_or("IssueAgainstBond property is not pegged")?;
-                match peg.config.mode {
-                    PegMode::PhaseA => {
-                        // Phase A coverage: next_total * ratio_num <= bond_reserve * ratio_den
-                        let req = (next_total as u128) * (peg.config.ratio_num as u128);
-                        let cap = (peg.bond_reserve as u128) * (peg.config.ratio_den as u128);
-                        if req > cap {
-                            return Err("IssueAgainstBond exceeds Phase A bond coverage".to_string());
-                        }
-                    }
-                    PegMode::PhaseB => {
-                        let mut prices: Vec<u64> =
-                            peg.oracle_attestations.values().map(|a| a.price).collect();
-                        if prices.len() < peg.config.oracle_threshold as usize {
-                            return Err("IssueAgainstBond Phase B missing oracle quorum".to_string());
-                        }
-                        prices.sort_unstable();
-                        let median_price = prices[prices.len() / 2] as u128;
-                        let bond_usd = ((peg.bond_reserve as u128) * median_price) / 100_000_000u128;
-                        let req = (next_total as u128) * (peg.config.coverage_buffer_bps as u128);
-                        let cap = bond_usd * 10_000u128;
-                        if req > cap {
-                            return Err(
-                                "IssueAgainstBond exceeds Phase B buffered bond coverage".to_string(),
-                            );
-                        }
-                    }
-                }
+                check_peg_coverage(peg, next_total, peg.bond_reserve)?;
                 self.properties.get_mut(property_id).unwrap().total_tokens = next_total;
                 let recip = tx.reference.as_deref().unwrap_or(tx.sender.as_str());
                 self.credit(recip, *property_id, *amount)?;
@@ -1348,11 +1400,14 @@ impl OmniState {
                 amount,
                 action,
             } => {
-                let prop = self
-                    .properties
-                    .get(property_id)
-                    .ok_or_else(|| format!("property #{} does not exist", property_id))?;
-                if prop.issuer != tx.sender {
+                let (total_tokens, issuer_matches) = {
+                    let prop = self
+                        .properties
+                        .get(property_id)
+                        .ok_or_else(|| format!("property #{} does not exist", property_id))?;
+                    (prop.total_tokens, prop.issuer == tx.sender)
+                };
+                if !issuer_matches {
                     return Err("BondWithdraw sender is not pegged property issuer".to_string());
                 }
                 let (bond_prop, delay) = {
@@ -1388,6 +1443,12 @@ impl OmniState {
                     BondWithdrawAction::Execute => {
                         let pw = {
                             let peg = self.pegs.get(property_id).unwrap();
+                            if !peg.pending_redemptions.is_empty() {
+                                return Err(
+                                    "BondWithdraw Execute blocked while redemptions are pending"
+                                        .to_string(),
+                                );
+                            }
                             peg.pending_withdraw
                                 .clone()
                                 .ok_or("BondWithdraw Execute: no pending withdrawal")?
@@ -1398,10 +1459,19 @@ impl OmniState {
                                 pw.execute_after_height
                             ));
                         }
-                        let peg = self.pegs.get_mut(property_id).unwrap();
-                        if pw.amount > peg.bond_reserve {
-                            return Err("BondWithdraw Execute exceeds current bond_reserve".to_string());
+                        {
+                            let peg = self.pegs.get(property_id).unwrap();
+                            if pw.amount > peg.bond_reserve {
+                                return Err(
+                                    "BondWithdraw Execute exceeds current bond_reserve".to_string(),
+                                );
+                            }
+                            let post_reserve = peg.bond_reserve - pw.amount;
+                            if total_tokens > 0 {
+                                check_peg_coverage(peg, total_tokens, post_reserve)?;
+                            }
                         }
+                        let peg = self.pegs.get_mut(property_id).unwrap();
                         peg.bond_reserve -= pw.amount;
                         peg.pending_withdraw = None;
                         self.credit(&tx.sender, bond_prop, pw.amount)?;
@@ -1495,6 +1565,11 @@ impl OmniState {
             .properties
             .get(&prop_desired)
             .ok_or("property_desired does not exist")?;
+        if p_sale.property_type == PROPERTY_TYPE_NONFUNGIBLE
+            || p_des.property_type == PROPERTY_TYPE_NONFUNGIBLE
+        {
+            return Err("MetaDexTrade is invalid for non-fungible properties".to_string());
+        }
         if p_sale.ecosystem != p_des.ecosystem {
             return Err("cross-ecosystem MetaDexTrade is invalid".to_string());
         }
@@ -1601,7 +1676,7 @@ impl OmniState {
     }
 
     /// Serialize the full deterministic `OmniState` into a portable binary snapshot
-    /// (`MSCSNAP1` header + little-endian canonical fields + trailing 32-byte SHA-256 checksum).
+    /// (`MSCSNAP2` header + little-endian canonical fields + trailing 32-byte SHA-256 checksum).
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         fn write_str(out: &mut Vec<u8>, s: &str) {
             let bytes = s.as_bytes();
@@ -2043,7 +2118,7 @@ impl OmniState {
                     let owner = r.read_str()?;
                     let issuer_data = r.read_str()?;
                     let holder_data = r.read_str()?;
-                    if start == 0 || start > end || start <= prev_end {
+                    if start == 0 || start > end || end > MAX_INT_8_BYTES || start <= prev_end {
                         return Err(format!(
                             "invalid or overlapping NFT range [{}..={}] for #{} in snapshot",
                             start, end, pid
@@ -2188,6 +2263,37 @@ impl OmniState {
     }
 }
 
+/// Verify that `reserve` satisfies pegged-currency coverage for `total_tokens`
+/// (Phase A fixed ratio, or Phase B conservative lower-median oracle quorum with buffer bps).
+fn check_peg_coverage(peg: &PegState, total_tokens: u64, reserve: u64) -> Result<(), String> {
+    match peg.config.mode {
+        PegMode::PhaseA => {
+            let req = (total_tokens as u128) * (peg.config.ratio_num as u128);
+            let cap = (reserve as u128) * (peg.config.ratio_den as u128);
+            if req > cap {
+                return Err("peg coverage insufficient for Phase A bond ratio".to_string());
+            }
+            Ok(())
+        }
+        PegMode::PhaseB => {
+            let mut prices: Vec<u64> = peg.oracle_attestations.values().map(|a| a.price).collect();
+            if prices.len() < peg.config.oracle_threshold as usize {
+                return Err("Phase B missing oracle quorum".to_string());
+            }
+            prices.sort_unstable();
+            // Conservative lower median prevents a single high outlier in an even quorum from inflating capacity
+            let median_price = prices[(prices.len() - 1) / 2] as u128;
+            let bond_usd = ((reserve as u128) * median_price) / 100_000_000u128;
+            let req = (total_tokens as u128) * (peg.config.coverage_buffer_bps as u128);
+            let cap = bond_usd * 10_000u128;
+            if req > cap {
+                return Err("peg coverage insufficient for Phase B buffered bond ratio".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Split and update all NFT token ranges covering `[req_start..=req_end]`, verifying
 /// complete contiguous coverage (and optional `required_owner`), then canonically
 /// coalesce adjacent ranges with identical `(owner, issuer_data, holder_data)`.
@@ -2202,6 +2308,7 @@ where
     F: FnMut(&mut NonFungibleRange),
 {
     let mut cursor = req_start;
+    let mut covered = false;
     for r in ranges.iter() {
         if r.end < cursor {
             continue;
@@ -2218,12 +2325,12 @@ where
             }
         }
         if r.end >= req_end {
-            cursor = req_end.saturating_add(1);
+            covered = true;
             break;
         }
-        cursor = r.end.saturating_add(1);
+        cursor = r.end + 1;
     }
-    if cursor <= req_end {
+    if !covered {
         return Err(format!(
             "NFT range [{}..={}] is not fully covered (missing token {})",
             req_start, req_end, cursor
