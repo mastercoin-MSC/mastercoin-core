@@ -276,6 +276,7 @@ MASTERCOIN_RPC_AUTH="your_rpc_user:your_rpc_pass" \
     --pool 127.0.0.1:18700 \
     --pool-admin-token <64HEX> \
     --peg-address <BRIDGE_SIGNET_ADDR> \
+    --state-file bridge_state.json \
     --assets 0,1,31 --min-conf 1 \
     --btc-deposit <DAVID_DEPOSIT_TB1Q>=<DAVID_MSCS1_ADDR> \
     --btc-deposit <ANTONY_DEPOSIT_TB1Q>=<ANTONY_MSCS1_ADDR>

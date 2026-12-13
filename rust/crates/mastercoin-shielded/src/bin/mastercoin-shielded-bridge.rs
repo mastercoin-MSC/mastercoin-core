@@ -15,14 +15,15 @@ fn usage() -> &'static str {
 USAGE:\n\
   mastercoin-shielded-bridge status --omni-rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge watch  --omni-rpc <host:port> --pool <host:port> --pool-admin-token <64hex>\n\
-                                    --peg-address <l1_addr> [--assets 0,1,31] [--min-conf 1]\n\
-                                    [--start-height <H>] [--poll-secs 10] [--once]\n\
+                                    --peg-address <l1_addr> [--state-file <path>] [--assets 0,1,31]\n\
+                                    [--min-conf 1] [--start-height <H>] [--poll-secs 10] [--once]\n\
                                     [--btc-deposit <l1_addr>=<mscs1...>]...\n\
                                     [--omni-intent <sender_l1_addr>=<mscs1...>]...\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge --help\n\n\
 NOTES:\n\
   - Asset ID 0 is native Bitcoin / Signet sBTC (works with QSB Config A spends & pruned nodes).\n\
+  - Use --state-file <path> for crash-proof restarts (atomic fsync + SHA-256 integrity check).\n\
   - RPC auth may also be supplied via MASTERCOIN_RPC_AUTH=\"user:pass\" env var.\n"
 }
 
@@ -181,6 +182,16 @@ fn main() -> ExitCode {
             let mut watcher =
                 L1BridgeWatcher::new(client, pool, pool_tok, peg_addr, &assets, min_conf);
 
+            if let Some(state_path) = flag_val(&args, "--state-file") {
+                watcher = match watcher.with_state_file(state_path) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        eprintln!("error loading bridge state file: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+
             for spec in flag_vals(&args, "--btc-deposit") {
                 match parse_intent_pair(&spec, "--btc-deposit") {
                     Ok((addr, dest)) => watcher.register_btc_deposit_address(addr, dest),
@@ -204,10 +215,11 @@ fn main() -> ExitCode {
                 match watcher.scan_and_mint_pegins(start_height) {
                     Ok((minted, reorged)) => {
                         println!(
-                            "{{\"ok\":true,\"scanned_height\":{},\"minted\":{},\"reorg_detected\":{}}}",
+                            "{{\"ok\":true,\"scanned_height\":{},\"minted\":{},\"reorg_detected\":{},\"minted_total\":{}}}",
                             watcher.last_scanned_height.unwrap_or(start_height),
                             minted,
-                            reorged
+                            reorged,
+                            watcher.minted_txids.len()
                         );
                     }
                     Err(e) => {

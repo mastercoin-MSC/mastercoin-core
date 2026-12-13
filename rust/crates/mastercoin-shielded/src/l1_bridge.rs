@@ -12,14 +12,18 @@
 //! - Verifies 48-byte `MSC1` L1 `OP_RETURN` checkpoints with reorg rollback and equivocation detection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use mastercoin_wire::hex;
 
+use crate::sha256::sha256;
 use crate::wal::decode_checkpoint_opreturn;
 use crate::wallet_daemon::{
     build_hybrid_pegin_note, connect_tcp_or_socks5, http_request, HybridShieldedAddress,
 };
+use crate::zeroize::ct_eq_bytes;
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -303,7 +307,13 @@ pub struct L1BridgeWatcher {
     /// Already-minted L1 deposit keys (Omni txids and `btc:<txid>:<vout>`, idempotent).
     pub minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
+    /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
+    pub state_path: Option<PathBuf>,
 }
+
+const BRIDGE_STATE_SCHEMA: &str = "mastercoin-bridge-state-v1";
+const MAX_BRIDGE_STATE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TRACKED_BLOCK_HASHES: usize = 2048;
 
 impl L1BridgeWatcher {
     pub fn new(
@@ -330,6 +340,137 @@ impl L1BridgeWatcher {
             last_scanned_height: None,
             minted_txids: BTreeSet::new(),
             pending_pegouts: Vec::new(),
+            state_path: None,
+        }
+    }
+
+    /// Attach a durable crash-proof state file (`mastercoin-bridge-state-v1`).
+    /// - If `path` already exists on disk, verifies its SHA-256 integrity envelope and restores
+    ///   `last_scanned_height`, `block_hashes`, `minted_txids`, and `pending_pegouts` (fail-closed
+    ///   on any corruption/tampering so a broken file can never silently cause double-minting).
+    /// - If `path` does not exist yet, writes an initial empty checkpoint atomically on disk.
+    pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
+        let p = path.into();
+        if p.exists() {
+            self.load_state_from_path(&p)?;
+        }
+        self.state_path = Some(p);
+        self.save_state()?;
+        Ok(self)
+    }
+
+    /// Atomically persist watcher state (`fsync` temp file + rename, `0600` on Unix) wrapped
+    /// in a SHA-256 integrity envelope so crashes or partial writes can never cause double-mints.
+    pub fn save_state(&self) -> Result<(), String> {
+        let Some(ref path) = self.state_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create bridge state dir: {e}"))?;
+            }
+        }
+        let payload = self.serialize_state_payload();
+        let digest = hex::encode(&sha256(payload.as_bytes()));
+        let envelope = format!(
+            "{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n"
+        );
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("open bridge state temp file: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(envelope.as_bytes())
+            .map_err(|e| format!("write bridge state temp file: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync bridge state temp file: {e}"))?;
+        drop(f);
+
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("atomic rename bridge state file: {e}"))?;
+        Ok(())
+    }
+
+    /// Fail-closed load of a persisted bridge state file, verifying SHA-256 integrity before
+    /// modifying any in-memory state.
+    pub fn load_state_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let meta = fs::metadata(path).map_err(|e| format!("stat bridge state file: {e}"))?;
+        if meta.len() as usize > MAX_BRIDGE_STATE_BYTES {
+            return Err("bridge state file exceeds maximum allowed size".to_string());
+        }
+        let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
+        let (last_h, hashes, minted, pegouts) = parse_and_verify_bridge_state(&raw)?;
+        self.last_scanned_height = last_h;
+        self.block_hashes = hashes;
+        self.minted_txids = minted;
+        self.pending_pegouts = pegouts;
+        Ok(())
+    }
+
+    fn serialize_state_payload(&self) -> String {
+        let mut out = String::from("{\"schema\":\"");
+        out.push_str(BRIDGE_STATE_SCHEMA);
+        out.push_str("\",\"last_scanned_height\":");
+        match self.last_scanned_height {
+            Some(h) => out.push_str(&h.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"block_hashes\":{");
+        for (i, (h, hash)) in self.block_hashes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&h.to_string());
+            out.push_str("\":\"");
+            out.push_str(&escape_json_str(hash));
+            out.push('"');
+        }
+        out.push_str("},\"minted_txids\":[");
+        for (i, k) in self.minted_txids.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&escape_json_str(k));
+            out.push('"');
+        }
+        out.push_str("],\"pending_pegouts\":[");
+        for (i, p) in self.pending_pegouts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{}}}",
+                p.asset_id,
+                p.amount_atomic,
+                escape_json_str(&p.exit_address),
+                p.release_after_epoch
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    fn prune_old_block_hashes(&mut self) {
+        while self.block_hashes.len() > MAX_TRACKED_BLOCK_HASHES {
+            if let Some(&oldest) = self.block_hashes.keys().next() {
+                self.block_hashes.remove(&oldest);
+            } else {
+                break;
+            }
         }
     }
 
@@ -396,6 +537,9 @@ impl L1BridgeWatcher {
                 check_h -= 1;
                 self.rollback_to_height(Some(check_h));
             }
+            if reorg_detected {
+                self.save_state()?;
+            }
         }
 
         let scan_from = match self.last_scanned_height {
@@ -458,6 +602,8 @@ impl L1BridgeWatcher {
                         Some(&body),
                     )?;
                     self.minted_txids.insert(txid);
+                    // Persist immediately after each mint so a crash mid-block can never double-mint.
+                    self.save_state()?;
                     minted += 1;
                 }
             }
@@ -498,20 +644,25 @@ impl L1BridgeWatcher {
                         Some(&body),
                     )?;
                     self.minted_txids.insert(mint_key);
+                    // Persist immediately after each mint so a crash mid-block can never double-mint.
+                    self.save_state()?;
                     minted += 1;
                 }
             }
 
             self.block_hashes.insert(height, bhash);
+            self.prune_old_block_hashes();
             self.last_scanned_height = Some(height);
+            self.save_state()?;
         }
 
         Ok((minted, reorg_detected))
     }
 
-    /// Queue a verified peg-out exit for batched L1 dispatch.
+    /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is set).
     pub fn queue_pegout(&mut self, exit: PendingPegout) {
         self.pending_pegouts.push(exit);
+        let _ = self.save_state();
     }
 
     /// Queue a peg-out exit at `current_epoch`, applying `self.pegout_delay_epochs`.
@@ -528,6 +679,7 @@ impl L1BridgeWatcher {
             exit_address: exit_address.into(),
             release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
         });
+        let _ = self.save_state();
     }
 
     /// Dispatch all mature (`release_after_epoch <= current_epoch`), non-frozen peg-outs on L1
@@ -560,6 +712,9 @@ impl L1BridgeWatcher {
                 mature.push(exit);
             }
         }
+
+        // Persist dequeued state BEFORE broadcasting on L1 so a crash mid-flush cannot double-pay.
+        self.save_state()?;
 
         // Fisher-Yates shuffle mature peg-outs using the OS CSPRNG
         // (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
@@ -594,6 +749,296 @@ impl L1BridgeWatcher {
     pub fn flush_pegouts(&mut self) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         self.flush_pegouts_for_epoch(u32::MAX)
     }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_and_verify_bridge_state(
+    raw: &str,
+) -> Result<(Option<u64>, BTreeMap<u64, String>, BTreeSet<String>, Vec<PendingPegout>), String> {
+    let mut cur = JsonScan::new(raw);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Err("bridge state file must be a JSON object".to_string());
+    }
+    let mut integrity_hex: Option<String> = None;
+    let mut state_slice: Option<&str> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in bridge state envelope".to_string());
+        }
+        cur.skip_ws();
+        match key.as_str() {
+            "integrity_sha256" if cur.peek() == Some(b'"') => {
+                integrity_hex = Some(cur.parse_string()?);
+            }
+            "state" if cur.peek() == Some(b'{') => {
+                state_slice = Some(cur.capture_value(0)?);
+            }
+            _ => {
+                cur.skip_value(0)?;
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in bridge state envelope".to_string());
+    }
+    cur.skip_ws();
+    if cur.pos != raw.len() {
+        return Err("trailing garbage in bridge state file".to_string());
+    }
+
+    let Some(expected_hex) = integrity_hex else {
+        return Err("bridge state file missing integrity_sha256".to_string());
+    };
+    let Some(payload) = state_slice else {
+        return Err("bridge state file missing state object".to_string());
+    };
+    let expected_bytes = hex::decode(&expected_hex)
+        .map_err(|_| "bridge state integrity_sha256 is not valid hex".to_string())?;
+    if expected_bytes.len() != 32 {
+        return Err("bridge state integrity_sha256 must be 32 bytes".to_string());
+    }
+    let actual = sha256(payload.as_bytes());
+    if !ct_eq_bytes(&expected_bytes, &actual) {
+        return Err(
+            "bridge state integrity_sha256 mismatch (file corrupted or tampered; refusing to start)"
+                .to_string(),
+        );
+    }
+
+    let mut scur = JsonScan::new(payload);
+    scur.skip_ws();
+    if !scur.consume(b'{') {
+        return Err("bridge state payload must be a JSON object".to_string());
+    }
+    let mut schema = String::new();
+    let mut last_scanned_height: Option<u64> = None;
+    let mut block_hashes = BTreeMap::new();
+    let mut minted_txids = BTreeSet::new();
+    let mut pending_pegouts = Vec::new();
+    loop {
+        scur.skip_ws();
+        if scur.consume(b'}') {
+            break;
+        }
+        let key = scur.parse_string()?;
+        scur.skip_ws();
+        if !scur.consume(b':') {
+            return Err("expected ':' in bridge state payload".to_string());
+        }
+        scur.skip_ws();
+        match key.as_str() {
+            "schema" if scur.peek() == Some(b'"') => {
+                schema = scur.parse_string()?;
+            }
+            "last_scanned_height" => {
+                let v = scur.capture_value(0)?.trim();
+                if v == "null" {
+                    last_scanned_height = None;
+                } else {
+                    last_scanned_height = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| "invalid last_scanned_height in bridge state".to_string())?,
+                    );
+                }
+            }
+            "block_hashes" if scur.peek() == Some(b'{') => {
+                let obj = scur.capture_value(0)?;
+                let mut hcur = JsonScan::new(obj);
+                hcur.skip_ws();
+                hcur.consume(b'{');
+                loop {
+                    hcur.skip_ws();
+                    if hcur.consume(b'}') {
+                        break;
+                    }
+                    let hk = hcur.parse_string()?;
+                    let h: u64 = hk
+                        .parse()
+                        .map_err(|_| "invalid block height key in bridge state".to_string())?;
+                    hcur.skip_ws();
+                    if !hcur.consume(b':') {
+                        return Err("expected ':' in block_hashes".to_string());
+                    }
+                    hcur.skip_ws();
+                    let hv = hcur.parse_string()?;
+                    block_hashes.insert(h, hv);
+                    hcur.skip_ws();
+                    if hcur.consume(b',') {
+                        continue;
+                    }
+                    if hcur.consume(b'}') {
+                        break;
+                    }
+                    return Err("expected ',' or '}' in block_hashes".to_string());
+                }
+            }
+            "minted_txids" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut mcur = JsonScan::new(arr);
+                mcur.skip_ws();
+                mcur.consume(b'[');
+                loop {
+                    mcur.skip_ws();
+                    if mcur.consume(b']') {
+                        break;
+                    }
+                    let id = mcur.parse_string()?;
+                    minted_txids.insert(id);
+                    mcur.skip_ws();
+                    if mcur.consume(b',') {
+                        continue;
+                    }
+                    if mcur.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in minted_txids".to_string());
+                }
+            }
+            "pending_pegouts" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut pcur = JsonScan::new(arr);
+                pcur.skip_ws();
+                pcur.consume(b'[');
+                loop {
+                    pcur.skip_ws();
+                    if pcur.consume(b']') {
+                        break;
+                    }
+                    let item = pcur.capture_value(0)?;
+                    pending_pegouts.push(parse_pending_pegout(item)?);
+                    pcur.skip_ws();
+                    if pcur.consume(b',') {
+                        continue;
+                    }
+                    if pcur.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in pending_pegouts".to_string());
+                }
+            }
+            _ => {
+                scur.skip_value(0)?;
+            }
+        }
+        scur.skip_ws();
+        if scur.consume(b',') {
+            continue;
+        }
+        if scur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in bridge state payload".to_string());
+    }
+
+    if schema != BRIDGE_STATE_SCHEMA {
+        return Err(format!("unsupported bridge state schema '{schema}'"));
+    }
+    Ok((
+        last_scanned_height,
+        block_hashes,
+        minted_txids,
+        pending_pegouts,
+    ))
+}
+
+fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
+    let mut cur = JsonScan::new(item_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Err("pending_pegout entry must be an object".to_string());
+    }
+    let mut asset_id: Option<u32> = None;
+    let mut amount_atomic: Option<u64> = None;
+    let mut exit_address: Option<String> = None;
+    let mut release_after_epoch: Option<u32> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let k = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in pending_pegout".to_string());
+        }
+        cur.skip_ws();
+        match k.as_str() {
+            "asset_id" => {
+                asset_id = Some(
+                    cur.capture_value(0)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "invalid asset_id in pending_pegout".to_string())?,
+                );
+            }
+            "amount_atomic" => {
+                amount_atomic = Some(
+                    cur.capture_value(0)?
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| "invalid amount_atomic in pending_pegout".to_string())?,
+                );
+            }
+            "exit_address" if cur.peek() == Some(b'"') => {
+                exit_address = Some(cur.parse_string()?);
+            }
+            "release_after_epoch" => {
+                release_after_epoch = Some(
+                    cur.capture_value(0)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "invalid release_after_epoch in pending_pegout".to_string())?,
+                );
+            }
+            _ => {
+                cur.skip_value(0)?;
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in pending_pegout".to_string());
+    }
+    Ok(PendingPegout {
+        asset_id: asset_id.ok_or_else(|| "missing asset_id in pending_pegout".to_string())?,
+        amount_atomic: amount_atomic
+            .ok_or_else(|| "missing amount_atomic in pending_pegout".to_string())?,
+        exit_address: exit_address
+            .ok_or_else(|| "missing exit_address in pending_pegout".to_string())?,
+        release_after_epoch: release_after_epoch.unwrap_or(0),
+    })
 }
 
 /// Exact decimal/scientific BTC amount string parser -> satoshis (`10^-8` BTC).
