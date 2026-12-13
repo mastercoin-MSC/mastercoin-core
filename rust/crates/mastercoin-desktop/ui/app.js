@@ -22,12 +22,16 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = typeof body === "string" ? body : JSON.stringify(body);
     }
-    const resp = await fetch(path, opts);
-    const text = await resp.text();
     try {
-      return { ok: resp.ok, status: resp.status, data: JSON.parse(text) };
-    } catch (_) {
-      return { ok: resp.ok, status: resp.status, data: text };
+      const resp = await fetch(path, opts);
+      const text = await resp.text();
+      try {
+        return { ok: resp.ok, status: resp.status, data: JSON.parse(text) };
+      } catch (_) {
+        return { ok: resp.ok, status: resp.status, data: text };
+      }
+    } catch (err) {
+      return { ok: false, status: 0, data: { ok: false, error: "Network error: " + String(err) } };
     }
   }
 
@@ -190,6 +194,10 @@
         recip = JSON.parse(dest);
       } catch (_) {
         $("out-studio-send").textContent = "Shielded rail requires a valid recipient address JSON (spend_pk, x25519_pk, mlkem768_ek).";
+        return;
+      }
+      if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
+        $("out-studio-send").textContent = "Shielded rail requires a JSON object with spend_pk, x25519_pk, and mlkem768_ek.";
         return;
       }
       const batched = $("opt-batched").checked;
@@ -501,8 +509,9 @@
     $("out-sh-state").textContent = pretty(res.data);
   });
   $("btn-sh-cover").addEventListener("click", async () => {
-    $("out-sh-state").textContent = "Proving & queueing uniform 2-output cover traffic…";
-    const res = await api("POST", "/api/v1/shielded/cover", {});
+    const assetId = parseInt($("sh-asset").value, 10) || 1;
+    $("out-sh-state").textContent = "Proving & queueing uniform 2-output cover traffic for asset #" + assetId + "…";
+    const res = await api("POST", "/api/v1/shielded/cover", { asset_id: assetId });
     $("out-sh-state").textContent = pretty(res.data);
   });
   $("btn-sh-audit").addEventListener("click", async () => {
@@ -520,13 +529,22 @@
       $("out-sh-send").textContent = "Invalid recipient address JSON.";
       return;
     }
+    if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
+      $("out-sh-send").textContent = "Recipient must be a JSON object with spend_pk, x25519_pk, and mlkem768_ek.";
+      return;
+    }
+    const amount = parseInt($("sh-amount").value, 10) || 0;
+    if (amount <= 0) {
+      $("out-sh-send").textContent = "Enter a positive transfer amount.";
+      return;
+    }
     const batched = $("sh-batched").checked;
     const payload = {
       spend_pk: recip.spend_pk || "",
       x25519_pk: recip.x25519_pk || "",
       mlkem768_ek: recip.mlkem768_ek || "",
       asset_id: parseInt($("sh-asset").value, 10) || 1,
-      amount: parseInt($("sh-amount").value, 10) || 0,
+      amount,
       memo: $("sh-memo").value || "",
       batched,
     };
@@ -544,6 +562,10 @@
       recip = JSON.parse($("cm-priv-recipient").value.trim());
     } catch (_) {
       $("out-cm-priv-pay").textContent = "Enter a valid merchant Shielded Address JSON (spend_pk, x25519_pk, mlkem768_ek).";
+      return;
+    }
+    if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
+      $("out-cm-priv-pay").textContent = "Merchant address must be a JSON object (spend_pk, x25519_pk, mlkem768_ek).";
       return;
     }
     const amount = parseInt($("cm-priv-amount").value, 10) || 0;
@@ -569,18 +591,29 @@
   });
 
   $("btn-cm-cover").addEventListener("click", async () => {
-    $("out-cm-priv-pay").textContent = "Proving & queueing uniform 2-output cover traffic…";
-    const res = await api("POST", "/api/v1/shielded/cover", {});
+    const assetId = parseInt($("cm-priv-asset").value, 10) || 1;
+    $("out-cm-priv-pay").textContent = "Proving & queueing uniform 2-output cover traffic for asset #" + assetId + "…";
+    const res = await api("POST", "/api/v1/shielded/cover", { asset_id: assetId });
     $("out-cm-priv-pay").textContent = pretty(res.data);
   });
 
   $("btn-cm-priv-escrow").addEventListener("click", async () => {
+    const propId = parseInt($("cm-esc-prop").value, 10);
+    const amount = parseInt($("cm-esc-amt").value, 10);
+    if (!Number.isInteger(propId) || propId <= 0) {
+      $("out-cm-priv-escrow").textContent = "Enter a positive Property ID.";
+      return;
+    }
+    if (!Number.isInteger(amount) || amount <= 0) {
+      $("out-cm-priv-escrow").textContent = "Enter a positive escrow amount.";
+      return;
+    }
     const payload = {
       buyer_pubkey: $("cm-esc-buyer").value.trim(),
       seller_pubkey: $("cm-esc-seller").value.trim(),
       agent_pubkey: $("cm-esc-agent").value.trim(),
-      property_id: parseInt($("cm-esc-prop").value, 10) || 1,
-      amount: parseInt($("cm-esc-amt").value, 10) || 100000000,
+      property_id: propId,
+      amount,
       network: $("cm-esc-net").value || "regtest",
     };
     const nonce = $("cm-esc-nonce").value.trim();

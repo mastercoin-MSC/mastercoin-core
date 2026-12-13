@@ -69,16 +69,18 @@ pub fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
             ) -> i32;
         }
         const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let status = unsafe {
-            BCryptGenRandom(
-                core::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status != 0 {
-            return Err(format!("BCryptGenRandom failed: status=0x{:x}", status));
+        for chunk in buf.chunks_mut(u32::MAX as usize) {
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status != 0 {
+                return Err(format!("BCryptGenRandom failed: status=0x{:x}", status));
+            }
         }
         Ok(())
     }
@@ -117,14 +119,11 @@ pub fn random_envelope_nonce() -> Result<[u8; 16], String> {
     Err("OS CSPRNG returned all-zero envelope nonce".to_string())
 }
 
-/// Computes the deterministic domain-separated tweak scalar for `(base_pubkey, trade_nonce, role)`.
-///
-/// Binding `base_pubkey` inside the hash prevents related-key collisions across participants.
-pub fn derive_trade_tweak(
+fn derive_trade_tweak_and_pubkey(
     base_pubkey: &[u8; 33],
     trade_nonce: &[u8; 32],
     role: EscrowRole,
-) -> Result<[u8; 32], String> {
+) -> Result<([u8; 32], [u8; 33]), String> {
     if is_all_zero(trade_nonce) {
         return Err("trade_nonce must be non-zero to prevent static key reuse".to_string());
     }
@@ -139,11 +138,22 @@ pub fn derive_trade_tweak(
     for ctr in 0u8..=255 {
         pre[66] = ctr;
         let cand = tagged_hash("Mastercoin/PrivateEscrowKey/v1", &pre);
-        if tweak_compressed_pubkey_add(base_pubkey, &cand).is_ok() {
-            return Ok(cand);
+        if let Ok(pk) = tweak_compressed_pubkey_add(base_pubkey, &cand) {
+            return Ok((cand, pk));
         }
     }
     Err("failed to derive valid secp256k1 tweak scalar".to_string())
+}
+
+/// Computes the deterministic domain-separated tweak scalar for `(base_pubkey, trade_nonce, role)`.
+///
+/// Binding `base_pubkey` inside the hash prevents related-key collisions across participants.
+pub fn derive_trade_tweak(
+    base_pubkey: &[u8; 33],
+    trade_nonce: &[u8; 32],
+    role: EscrowRole,
+) -> Result<[u8; 32], String> {
+    derive_trade_tweak_and_pubkey(base_pubkey, trade_nonce, role).map(|(tweak, _)| tweak)
 }
 
 /// Non-interactively derives a fresh per-trade ephemeral compressed public key `P' = P + t*G`.
@@ -152,8 +162,7 @@ pub fn derive_ephemeral_escrow_pubkey(
     trade_nonce: &[u8; 32],
     role: EscrowRole,
 ) -> Result<[u8; 33], String> {
-    let tweak = derive_trade_tweak(base_pubkey, trade_nonce, role)?;
-    tweak_compressed_pubkey_add(base_pubkey, &tweak)
+    derive_trade_tweak_and_pubkey(base_pubkey, trade_nonce, role).map(|(_, pk)| pk)
 }
 
 /// Derives the matching per-trade ephemeral secret key `d' = (d + t) mod n` for signing.
@@ -167,6 +176,14 @@ pub fn derive_ephemeral_escrow_seckey(
     let res = base_sk.tweak_add(&tweak);
     zeroize_slice(&mut tweak);
     res
+}
+
+fn network_domain_byte(network: Network) -> u8 {
+    match network {
+        Network::Mainnet => 0,
+        Network::Testnet => 1,
+        Network::Regtest => 2,
+    }
 }
 
 /// Unlinkable per-trade 2-of-3 P2SH escrow session derived from fresh ephemeral keys.
@@ -222,9 +239,10 @@ impl PrivateEscrowSession {
         };
         let escrow_script = topology.to_escrow_script(network)?;
 
-        let mut id_pre = [0u8; 32 + 20];
-        id_pre[..32].copy_from_slice(&trade_nonce);
-        id_pre[32..52].copy_from_slice(&escrow_script.script_hash);
+        let mut id_pre = [0u8; 1 + 32 + 20];
+        id_pre[0] = network_domain_byte(network);
+        id_pre[1..33].copy_from_slice(&trade_nonce);
+        id_pre[33..53].copy_from_slice(&escrow_script.script_hash);
         let trade_id = tagged_hash("Mastercoin/PrivateTradeId/v1", &id_pre);
 
         Ok(Self {
@@ -303,7 +321,9 @@ pub fn private_receipt_commitment(
     buf[36..44].copy_from_slice(&amount.to_be_bytes());
     buf[44] = outcome as u8;
     buf[45..77].copy_from_slice(salt);
-    Ok(tagged_hash("Mastercoin/PrivateReceipt/v1", &buf))
+    let out = tagged_hash("Mastercoin/PrivateReceipt/v1", &buf);
+    zeroize_slice(&mut buf);
+    Ok(out)
 }
 
 /// Authenticated encrypted off-chain commerce envelope (invoice, delivery proof, or dispute memo).
@@ -317,10 +337,19 @@ pub struct PrivateCommerceEnvelope {
     pub mac: [u8; 32],
 }
 
-fn derive_commerce_keys(shared_secret: &[u8; 32], nonce: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
-    let mut pre = [0u8; 48];
-    pre[..32].copy_from_slice(shared_secret);
-    pre[32..48].copy_from_slice(nonce);
+fn derive_commerce_keys(
+    shared_secret: &[u8; 32],
+    sender_pubkey: &[u8; 33],
+    recipient_pubkey: &[u8; 33],
+    nonce: &[u8; 16],
+) -> ([u8; 32], [u8; 32]) {
+    // Bind directional (sender_pubkey, recipient_pubkey) so Alice->Bob and Bob->Alice
+    // never share a keystream even if both sides choose the same nonce.
+    let mut pre = [0u8; 32 + 33 + 33 + 16];
+    pre[0..32].copy_from_slice(shared_secret);
+    pre[32..65].copy_from_slice(sender_pubkey);
+    pre[65..98].copy_from_slice(recipient_pubkey);
+    pre[98..114].copy_from_slice(nonce);
     let k_enc = tagged_hash("Mastercoin/CommerceEnc/v1", &pre);
     let k_mac = tagged_hash("Mastercoin/CommerceMac/v1", &pre);
     zeroize_slice(&mut pre);
@@ -383,7 +412,7 @@ pub fn encrypt_commerce_memo(
     }
     let sender_pubkey = sender_sk.compressed_pubkey();
     let mut ss = sender_sk.ecdh_shared_secret(recipient_pubkey)?;
-    let (mut k_enc, mut k_mac) = derive_commerce_keys(&ss, &nonce);
+    let (mut k_enc, mut k_mac) = derive_commerce_keys(&ss, &sender_pubkey, recipient_pubkey, &nonce);
     let ciphertext = xor_keystream(&k_enc, &nonce, plaintext);
     let mac = compute_envelope_mac(
         &k_mac,
@@ -437,7 +466,12 @@ pub fn decrypt_commerce_memo(
     }
 
     let mut ss = recipient_sk.ecdh_shared_secret(&envelope.sender_pubkey)?;
-    let (mut k_enc, mut k_mac) = derive_commerce_keys(&ss, &envelope.nonce);
+    let (mut k_enc, mut k_mac) = derive_commerce_keys(
+        &ss,
+        &envelope.sender_pubkey,
+        &envelope.recipient_pubkey,
+        &envelope.nonce,
+    );
     let expected_mac = compute_envelope_mac(
         &k_mac,
         envelope.version,
@@ -623,6 +657,12 @@ mod tests {
         let dec = decrypt_commerce_memo(&seller, &env).unwrap();
         assert_eq!(dec.as_slice(), invoice);
 
+        // Bidirectional encryption with identical nonce MUST derive distinct keystreams!
+        let rev = encrypt_commerce_memo(&seller, &buyer.compressed_pubkey(), nonce, invoice)
+            .unwrap();
+        assert_ne!(env.ciphertext, rev.ciphertext);
+        assert_eq!(decrypt_commerce_memo(&buyer, &rev).unwrap().as_slice(), invoice);
+
         // Wrong recipient rejected.
         assert!(decrypt_commerce_memo(&eavesdropper, &env).is_err());
 
@@ -640,6 +680,18 @@ mod tests {
         assert!(encrypt_commerce_memo(&buyer, &seller.compressed_pubkey(), [0u8; 16], invoice).is_err());
         let big = vec![0x42u8; MAX_COMMERCE_MEMO_BYTES + 1];
         assert!(encrypt_commerce_memo(&buyer, &seller.compressed_pubkey(), nonce, &big).is_err());
+    }
+
+    #[test]
+    fn cross_network_sessions_produce_distinct_trade_ids() {
+        let a = test_sk(1).compressed_pubkey();
+        let b = test_sk(2).compressed_pubkey();
+        let c = test_sk(3).compressed_pubkey();
+        let nonce = [0x99u8; 32];
+        let s_main = PrivateEscrowSession::derive_2of3(a, b, c, nonce, Network::Mainnet).unwrap();
+        let s_reg = PrivateEscrowSession::derive_2of3(a, b, c, nonce, Network::Regtest).unwrap();
+        assert_ne!(s_main.trade_id, s_reg.trade_id);
+        assert_ne!(s_main.escrow_script.address, s_reg.escrow_script.address);
     }
 
     #[test]
