@@ -45,6 +45,23 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Canonical shielded asset ID for native Bitcoin / Signet sBTC (matches `OMNI_PROPERTY_BTC = 0`).
+pub const BTC_ASSET_ID: u32 = 0;
+
+/// Maximum valid Bitcoin supply in satoshis (21,000,000 BTC).
+const MAX_BTC_SATS: u64 = 2_100_000_000_000_000;
+
+/// Parsed native Bitcoin / Signet sBTC deposit output (including QSB Config A spends)
+/// discovered in a confirmed block via `getblock <hash> 2` (works on pruned nodes without `-txindex`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeBtcDeposit {
+    pub txid: String,
+    pub vout: u32,
+    pub deposit_address: String,
+    pub amount_sat: u64,
+    pub block_height: u64,
+}
+
 /// Parsed Omni Type-0 SimpleSend transaction returned by `omni_gettransaction`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OmniSimpleSendTx {
@@ -139,6 +156,15 @@ impl OmniRpcClient {
         extract_json_str(&resp, "result").ok_or_else(|| format!("missing getblockhash: {resp}"))
     }
 
+    /// Fetch a confirmed block with full decoded transactions (`getblock <hash> 2`).
+    /// Works on pruned nodes (`-prune=550`) without requiring `-txindex=1`.
+    pub fn get_block_verbose_tx(&self, block_hash: &str) -> Result<String, String> {
+        if block_hash.len() != 64 || !block_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid 64-hex block hash".to_string());
+        }
+        self.call_raw("getblock", &format!(r#"["{block_hash}",2]"#))
+    }
+
     pub fn omni_list_block_transactions(&self, height: u64) -> Result<Vec<String>, String> {
         let resp = self.call_raw("omni_listblocktransactions", &format!("[{height}]"))?;
         Ok(extract_json_string_array(&resp, "result"))
@@ -173,6 +199,8 @@ impl OmniRpcClient {
         property_id: u32,
         amount_atomic: u64,
     ) -> Result<String, String> {
+        validate_safe_rpc_str(from_address, "from_address")?;
+        validate_safe_rpc_str(to_address, "to_address")?;
         let whole = amount_atomic / 100_000_000;
         let frac = amount_atomic % 100_000_000;
         let amt_str = format!("{whole}.{frac:08}");
@@ -180,6 +208,33 @@ impl OmniRpcClient {
         let resp = self.call_raw("omni_send", &params)?;
         extract_json_str(&resp, "result").ok_or_else(|| format!("missing omni_send txid: {resp}"))
     }
+
+    /// Broadcast a native Bitcoin / Signet sBTC (`BTC_ASSET_ID = 0`) peg-out via `sendtoaddress`.
+    pub fn send_to_address_btc(&self, to_address: &str, amount_sat: u64) -> Result<String, String> {
+        validate_safe_rpc_str(to_address, "to_address")?;
+        if amount_sat == 0 || amount_sat > MAX_BTC_SATS {
+            return Err(format!("invalid BTC peg-out amount_sat: {amount_sat}"));
+        }
+        let whole = amount_sat / 100_000_000;
+        let frac = amount_sat % 100_000_000;
+        let amt_str = format!("{whole}.{frac:08}");
+        let params = format!(r#"["{to_address}","{amt_str}"]"#);
+        let resp = self.call_raw("sendtoaddress", &params)?;
+        extract_json_str(&resp, "result")
+            .ok_or_else(|| format!("missing sendtoaddress txid: {resp}"))
+    }
+}
+
+fn validate_safe_rpc_str(val: &str, name: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 256
+        || val
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || b == b'"' || b == b'\\')
+    {
+        return Err(format!("invalid characters in {name}"));
+    }
+    Ok(())
 }
 
 /// Split an arbitrary atomic amount into canonical power-of-10 denominations (up to `max_chunks`
@@ -235,14 +290,17 @@ pub struct L1BridgeWatcher {
     pub pegout_delay_epochs: u32,
     /// When true, splits mature peg-outs into canonical power-of-10 denominations before broadcast.
     pub canonical_split_enabled: bool,
-    /// Map of L1 sender address -> recipient `HybridShieldedAddress` registered for peg-in.
+    /// Map of L1 sender address -> recipient `HybridShieldedAddress` registered for Omni peg-in.
     pub pegin_intents: BTreeMap<String, HybridShieldedAddress>,
+    /// Map of L1 native BTC/sBTC deposit address -> recipient `HybridShieldedAddress` for
+    /// `BTC_ASSET_ID = 0` peg-ins (works for both classical and QSB Config A L1 spends!).
+    pub btc_deposit_intents: BTreeMap<String, HybridShieldedAddress>,
     /// Issuer-frozen L1 exit addresses (blocked at peg-out without freezing the bridge reserve).
     pub frozen_exit_addresses: BTreeSet<String>,
     /// Active-chain block hashes tracked for reorg detection.
     pub block_hashes: BTreeMap<u64, String>,
     pub last_scanned_height: Option<u64>,
-    /// Already-minted L1 deposit txids (idempotent).
+    /// Already-minted L1 deposit keys (Omni txids and `btc:<txid>:<vout>`, idempotent).
     pub minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
 }
@@ -266,6 +324,7 @@ impl L1BridgeWatcher {
             pegout_delay_epochs: 0,
             canonical_split_enabled: false,
             pegin_intents: BTreeMap::new(),
+            btc_deposit_intents: BTreeMap::new(),
             frozen_exit_addresses: BTreeSet::new(),
             block_hashes: BTreeMap::new(),
             last_scanned_height: None,
@@ -274,7 +333,7 @@ impl L1BridgeWatcher {
         }
     }
 
-    /// Register a user's `HybridShieldedAddress` for incoming L1 deposits from `l1_sender_address`.
+    /// Register a user's `HybridShieldedAddress` for incoming L1 Omni deposits from `l1_sender_address`.
     pub fn register_pegin_intent(
         &mut self,
         l1_sender_address: impl Into<String>,
@@ -282,6 +341,19 @@ impl L1BridgeWatcher {
     ) {
         self.pegin_intents
             .insert(l1_sender_address.into(), shielded_dest);
+    }
+
+    /// Register a dedicated L1 Bitcoin / Signet sBTC deposit address (e.g. `tb1q...` or `qsbt1...`)
+    /// mapped to a recipient's `HybridShieldedAddress` (`mscs1...`) for native `BTC_ASSET_ID = 0` peg-ins.
+    /// Any confirmed non-coinbase L1 transaction (including QSB Config A spends!) paying
+    /// `l1_deposit_address` automatically mints a Hybrid PQ shielded sBTC note for `shielded_dest`.
+    pub fn register_btc_deposit_address(
+        &mut self,
+        l1_deposit_address: impl Into<String>,
+        shielded_dest: HybridShieldedAddress,
+    ) {
+        self.btc_deposit_intents
+            .insert(l1_deposit_address.into(), shielded_dest);
     }
 
     /// Roll back tracked block hashes strictly above `height` on L1 chain reorganization.
@@ -298,8 +370,9 @@ impl L1BridgeWatcher {
         }
     }
 
-    /// Reorg-safe incremental scan of `omnicored` blocks, minting confirmed peg-in deposits
-    /// into `ShieldedPoolServer` via `POST /v2/pegin`. Returns `(newly_minted_count, reorg_detected)`.
+    /// Reorg-safe incremental scan of `mastercoind`/`omnicored` blocks, minting confirmed
+    /// Omni SimpleSend AND native Bitcoin/sBTC (`BTC_ASSET_ID = 0`) peg-in deposits into
+    /// `ShieldedPoolServer` via `POST /v2/pegin`. Returns `(newly_minted_count, reorg_detected)`.
     pub fn scan_and_mint_pegins(&mut self, start_if_empty: u64) -> Result<(usize, bool), String> {
         let tip = self.rpc.get_block_count()?;
         let mut reorg_detected = false;
@@ -330,51 +403,105 @@ impl L1BridgeWatcher {
             None => start_if_empty,
         };
         let mut minted = 0usize;
+        let scan_omni = self.allowed_assets.iter().any(|&a| a != BTC_ASSET_ID);
+        let scan_btc = self.allowed_assets.contains(&BTC_ASSET_ID)
+            && !self.btc_deposit_intents.is_empty();
+        let btc_deposit_addrs: BTreeSet<String> = if scan_btc {
+            self.btc_deposit_intents.keys().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
 
         for height in scan_from..=tip {
             let bhash = self.rpc.get_block_hash(height)?;
-            let txids = self.rpc.omni_list_block_transactions(height)?;
-            for txid in txids {
-                if self.minted_txids.contains(&txid) {
-                    continue;
+            let confs = tip.saturating_sub(height).saturating_add(1);
+
+            if scan_omni {
+                let txids = self.rpc.omni_list_block_transactions(height)?;
+                for txid in txids {
+                    if self.minted_txids.contains(&txid) {
+                        continue;
+                    }
+                    let tx = self.rpc.omni_get_transaction(&txid)?;
+                    if !tx.valid
+                        || tx.reference_address != self.peg_address
+                        || tx.property_id == BTC_ASSET_ID
+                        || !self.allowed_assets.contains(&tx.property_id)
+                        || tx.amount_atomic == 0
+                    {
+                        continue;
+                    }
+                    let tx_confs = if tip >= height { confs } else { tx.confirmations };
+                    if tx_confs < self.min_confirmations {
+                        continue;
+                    }
+                    let Some(dest) = self.pegin_intents.get(&tx.sending_address) else {
+                        continue;
+                    };
+                    let (c, p, env) = build_hybrid_pegin_note(
+                        dest,
+                        tx.property_id,
+                        tx.amount_atomic,
+                        format!("l1-pegin:{}", &tx.txid[..tx.txid.len().min(16)]).as_bytes(),
+                    )?;
+                    let body = format!(
+                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                        hex::encode(&c),
+                        hex::encode(&p),
+                        hex::encode(&env)
+                    );
+                    let _ = http_request(
+                        &self.pool_addr,
+                        "POST",
+                        "/v2/pegin",
+                        Some(&self.pool_admin_token_hex),
+                        Some(&body),
+                    )?;
+                    self.minted_txids.insert(txid);
+                    minted += 1;
                 }
-                let tx = self.rpc.omni_get_transaction(&txid)?;
-                if !tx.valid
-                    || tx.reference_address != self.peg_address
-                    || !self.allowed_assets.contains(&tx.property_id)
-                    || tx.amount_atomic == 0
-                {
-                    continue;
-                }
-                let confs = if tip >= height { tip - height + 1 } else { tx.confirmations };
-                if confs < self.min_confirmations {
-                    continue;
-                }
-                let Some(dest) = self.pegin_intents.get(&tx.sending_address) else {
-                    continue;
-                };
-                let (c, p, env) = build_hybrid_pegin_note(
-                    dest,
-                    tx.property_id,
-                    tx.amount_atomic,
-                    format!("l1-pegin:{}", &tx.txid[..tx.txid.len().min(16)]).as_bytes(),
-                )?;
-                let body = format!(
-                    r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
-                    hex::encode(&c),
-                    hex::encode(&p),
-                    hex::encode(&env)
-                );
-                let _ = http_request(
-                    &self.pool_addr,
-                    "POST",
-                    "/v2/pegin",
-                    Some(&self.pool_admin_token_hex),
-                    Some(&body),
-                )?;
-                self.minted_txids.insert(txid);
-                minted += 1;
             }
+
+            if scan_btc && confs >= self.min_confirmations {
+                let block_json = self.rpc.get_block_verbose_tx(&bhash)?;
+                let deposits = parse_native_btc_deposits(&block_json, &btc_deposit_addrs, height)?;
+                for dep in deposits {
+                    let mint_key = format!("btc:{}:{}", dep.txid, dep.vout);
+                    if self.minted_txids.contains(&mint_key) {
+                        continue;
+                    }
+                    let Some(dest) = self.btc_deposit_intents.get(&dep.deposit_address) else {
+                        continue;
+                    };
+                    let (c, p, env) = build_hybrid_pegin_note(
+                        dest,
+                        BTC_ASSET_ID,
+                        dep.amount_sat,
+                        format!(
+                            "btc-pegin:{}:{}",
+                            &dep.txid[..dep.txid.len().min(16)],
+                            dep.vout
+                        )
+                        .as_bytes(),
+                    )?;
+                    let body = format!(
+                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                        hex::encode(&c),
+                        hex::encode(&p),
+                        hex::encode(&env)
+                    );
+                    let _ = http_request(
+                        &self.pool_addr,
+                        "POST",
+                        "/v2/pegin",
+                        Some(&self.pool_admin_token_hex),
+                        Some(&body),
+                    )?;
+                    self.minted_txids.insert(mint_key);
+                    minted += 1;
+                }
+            }
+
             self.block_hashes.insert(height, bhash);
             self.last_scanned_height = Some(height);
         }
@@ -404,8 +531,9 @@ impl L1BridgeWatcher {
     }
 
     /// Dispatch all mature (`release_after_epoch <= current_epoch`), non-frozen peg-outs on L1
-    /// via `omni_send`, applying optional canonical denomination splitting and Fisher-Yates
-    /// shuffling to decorrelate L1 broadcast order and amounts from L2 epochs.
+    /// via `sendtoaddress` (for `BTC_ASSET_ID = 0`) or `omni_send` (for Mastercoin properties),
+    /// applying optional canonical denomination splitting and Fisher-Yates shuffling to
+    /// decorrelate L1 broadcast order and amounts from L2 epochs.
     pub fn flush_pegouts_for_epoch(
         &mut self,
         current_epoch: u32,
@@ -446,12 +574,17 @@ impl L1BridgeWatcher {
 
         let mut sent = Vec::with_capacity(mature.len());
         for exit in mature {
-            let txid = self.rpc.omni_send(
-                &self.peg_address,
-                &exit.exit_address,
-                exit.asset_id,
-                exit.amount_atomic,
-            )?;
+            let txid = if exit.asset_id == BTC_ASSET_ID {
+                self.rpc
+                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
+            } else {
+                self.rpc.omni_send(
+                    &self.peg_address,
+                    &exit.exit_address,
+                    exit.asset_id,
+                    exit.amount_atomic,
+                )?
+            };
             sent.push(txid);
         }
         Ok((sent, blocked))
@@ -460,6 +593,635 @@ impl L1BridgeWatcher {
     /// Convenience wrapper flushing all peg-outs immediately (`current_epoch = u32::MAX`).
     pub fn flush_pegouts(&mut self) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         self.flush_pegouts_for_epoch(u32::MAX)
+    }
+}
+
+/// Exact decimal/scientific BTC amount string parser -> satoshis (`10^-8` BTC).
+/// Zero floating-point arithmetic; rejects negatives, NaN, overflow, > 21M BTC, and sub-satoshi fractions.
+pub fn parse_btc_decimal_to_sats(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return None;
+    }
+    let (mantissa, exp10): (&str, i32) = match s.find(['e', 'E']) {
+        Some(idx) => {
+            let e_str = &s[idx + 1..];
+            let e_val: i32 = e_str.parse().ok()?;
+            if !(-18..=18).contains(&e_val) {
+                return None;
+            }
+            (&s[..idx], e_val)
+        }
+        None => (s, 0),
+    };
+    let (whole_s, frac_s) = match mantissa.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (w, f)
+        }
+        None => (mantissa, ""),
+    };
+    if whole_s.is_empty() && frac_s.is_empty() {
+        return None;
+    }
+    if !whole_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Strip leading zeros from digits, track decimal point shift: value = digits * 10^(exp10 - frac_s.len())
+    let mut digits = String::with_capacity(whole_s.len() + frac_s.len());
+    digits.push_str(whole_s);
+    digits.push_str(frac_s);
+    // Target is satoshis = value * 10^8 => shift = 8 + exp10 - frac_s.len()
+    let shift: i32 = 8i32.checked_add(exp10)?.checked_sub(frac_s.len() as i32)?;
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    if shift >= 0 {
+        let mut val: u128 = trimmed.parse().ok()?;
+        for _ in 0..shift {
+            val = val.checked_mul(10)?;
+            if val > MAX_BTC_SATS as u128 {
+                return None;
+            }
+        }
+        let sat = u64::try_from(val).ok()?;
+        if sat > MAX_BTC_SATS {
+            return None;
+        }
+        Some(sat)
+    } else {
+        let drop = (-shift) as usize;
+        if drop > trimmed.len() {
+            // Non-zero sub-satoshi remainder (cannot represent fractional satoshis safely)
+            return None;
+        }
+        let (hi, lo) = trimmed.split_at(trimmed.len() - drop);
+        if lo.bytes().any(|b| b != b'0') {
+            return None;
+        }
+        if hi.is_empty() {
+            return Some(0);
+        }
+        let sat: u64 = hi.parse().ok()?;
+        if sat > MAX_BTC_SATS {
+            return None;
+        }
+        Some(sat)
+    }
+}
+
+/// Parse native Bitcoin / Signet sBTC deposit outputs matching `deposit_addresses` from a
+/// Bitcoin Core `getblock <hash> 2` JSON response.
+/// - Skips coinbase transactions (unmatured block subsidy).
+/// - Uses a depth-bounded pure-Rust JSON scanner (no external crates, safe against nested keys).
+pub fn parse_native_btc_deposits(
+    block_json: &str,
+    deposit_addresses: &BTreeSet<String>,
+    height: u64,
+) -> Result<Vec<NativeBtcDeposit>, String> {
+    if deposit_addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cur = JsonScan::new(block_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Err("getblock JSON must be an object".to_string());
+    }
+    let mut tx_array_slice: Option<&str> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in getblock JSON".to_string());
+        }
+        cur.skip_ws();
+        if key == "result" && cur.peek() == Some(b'{') {
+            let res_slice = cur.capture_value(0)?;
+            tx_array_slice = extract_tx_array_from_block_obj(res_slice)?;
+        } else if key == "tx" && cur.peek() == Some(b'[') {
+            tx_array_slice = Some(cur.capture_value(0)?);
+        } else {
+            cur.skip_value(0)?;
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in getblock JSON".to_string());
+    }
+
+    let Some(tx_arr) = tx_array_slice else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut tcur = JsonScan::new(tx_arr);
+    tcur.skip_ws();
+    if !tcur.consume(b'[') {
+        return Err("tx field must be a JSON array".to_string());
+    }
+    loop {
+        tcur.skip_ws();
+        if tcur.consume(b']') {
+            break;
+        }
+        let tx_slice = tcur.capture_value(0)?;
+        parse_single_tx_deposits(tx_slice, deposit_addresses, height, &mut out)?;
+        tcur.skip_ws();
+        if tcur.consume(b',') {
+            continue;
+        }
+        if tcur.consume(b']') {
+            break;
+        }
+        return Err("expected ',' or ']' in block tx array".to_string());
+    }
+    Ok(out)
+}
+
+fn extract_tx_array_from_block_obj(obj_json: &str) -> Result<Option<&str>, String> {
+    let mut cur = JsonScan::new(obj_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Err("block result must be a JSON object".to_string());
+    }
+    let mut found = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in block result".to_string());
+        }
+        cur.skip_ws();
+        if key == "tx" && cur.peek() == Some(b'[') {
+            found = Some(cur.capture_value(0)?);
+        } else {
+            cur.skip_value(0)?;
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in block result".to_string());
+    }
+    Ok(found)
+}
+
+fn parse_single_tx_deposits(
+    tx_json: &str,
+    deposit_addresses: &BTreeSet<String>,
+    height: u64,
+    out: &mut Vec<NativeBtcDeposit>,
+) -> Result<(), String> {
+    let mut cur = JsonScan::new(tx_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Ok(());
+    }
+    let mut txid = String::new();
+    let mut is_coinbase = false;
+    let mut vout_slice: Option<&str> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in tx object".to_string());
+        }
+        cur.skip_ws();
+        match key.as_str() {
+            "txid" if cur.peek() == Some(b'"') => {
+                txid = cur.parse_string()?;
+            }
+            "vin" if cur.peek() == Some(b'[') => {
+                let vin_raw = cur.capture_value(0)?;
+                if vin_contains_coinbase(vin_raw)? {
+                    is_coinbase = true;
+                }
+            }
+            "vout" if cur.peek() == Some(b'[') => {
+                vout_slice = Some(cur.capture_value(0)?);
+            }
+            _ => {
+                cur.skip_value(0)?;
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in tx object".to_string());
+    }
+
+    if is_coinbase
+        || txid.len() != 64
+        || !txid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(());
+    }
+    let Some(vouts_raw) = vout_slice else {
+        return Ok(());
+    };
+    let mut vcur = JsonScan::new(vouts_raw);
+    vcur.skip_ws();
+    if !vcur.consume(b'[') {
+        return Err("vout must be an array".to_string());
+    }
+    loop {
+        vcur.skip_ws();
+        if vcur.consume(b']') {
+            break;
+        }
+        let vout_obj = vcur.capture_value(0)?;
+        if let Some((n, amount_sat, addr)) = parse_single_vout(vout_obj)? {
+            if amount_sat > 0 && deposit_addresses.contains(&addr) {
+                out.push(NativeBtcDeposit {
+                    txid: txid.clone(),
+                    vout: n,
+                    deposit_address: addr,
+                    amount_sat,
+                    block_height: height,
+                });
+            }
+        }
+        vcur.skip_ws();
+        if vcur.consume(b',') {
+            continue;
+        }
+        if vcur.consume(b']') {
+            break;
+        }
+        return Err("expected ',' or ']' in vout array".to_string());
+    }
+    Ok(())
+}
+
+fn vin_contains_coinbase(vin_json: &str) -> Result<bool, String> {
+    let mut cur = JsonScan::new(vin_json);
+    cur.skip_ws();
+    if !cur.consume(b'[') {
+        return Ok(false);
+    }
+    loop {
+        cur.skip_ws();
+        if cur.consume(b']') {
+            break;
+        }
+        if cur.peek() == Some(b'{') {
+            let item = cur.capture_value(0)?;
+            let mut icur = JsonScan::new(item);
+            icur.skip_ws();
+            icur.consume(b'{');
+            loop {
+                icur.skip_ws();
+                if icur.consume(b'}') {
+                    break;
+                }
+                let k = icur.parse_string()?;
+                icur.skip_ws();
+                if !icur.consume(b':') {
+                    return Err("expected ':' in vin object".to_string());
+                }
+                icur.skip_ws();
+                icur.skip_value(0)?;
+                if k == "coinbase" {
+                    return Ok(true);
+                }
+                icur.skip_ws();
+                if icur.consume(b',') {
+                    continue;
+                }
+                if icur.consume(b'}') {
+                    break;
+                }
+                return Err("expected ',' or '}' in vin object".to_string());
+            }
+        } else {
+            cur.skip_value(0)?;
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b']') {
+            break;
+        }
+        return Err("expected ',' or ']' in vin array".to_string());
+    }
+    Ok(false)
+}
+
+fn parse_single_vout(vout_json: &str) -> Result<Option<(u32, u64, String)>, String> {
+    let mut cur = JsonScan::new(vout_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Ok(None);
+    }
+    let mut n: Option<u32> = None;
+    let mut amount_sat: Option<u64> = None;
+    let mut addr: Option<String> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in vout object".to_string());
+        }
+        cur.skip_ws();
+        match key.as_str() {
+            "n" => {
+                let raw = cur.capture_value(0)?;
+                n = raw.trim().parse::<u32>().ok();
+            }
+            "value" => {
+                let raw = cur.capture_value(0)?;
+                let trimmed = raw.trim().trim_matches('"');
+                amount_sat = parse_btc_decimal_to_sats(trimmed);
+            }
+            "scriptPubKey" if cur.peek() == Some(b'{') => {
+                let spk = cur.capture_value(0)?;
+                addr = extract_spk_address(spk)?;
+            }
+            _ => {
+                cur.skip_value(0)?;
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in vout object".to_string());
+    }
+    match (n, amount_sat, addr) {
+        (Some(idx), Some(sats), Some(a)) => Ok(Some((idx, sats, a))),
+        _ => Ok(None),
+    }
+}
+
+fn extract_spk_address(spk_json: &str) -> Result<Option<String>, String> {
+    let mut cur = JsonScan::new(spk_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Ok(None);
+    }
+    let mut addr: Option<String> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in scriptPubKey".to_string());
+        }
+        cur.skip_ws();
+        match key.as_str() {
+            "address" if cur.peek() == Some(b'"') => {
+                addr = Some(cur.parse_string()?);
+            }
+            "addresses" if cur.peek() == Some(b'[') => {
+                let arr = cur.capture_value(0)?;
+                if addr.is_none() {
+                    let mut acur = JsonScan::new(arr);
+                    acur.skip_ws();
+                    acur.consume(b'[');
+                    acur.skip_ws();
+                    if acur.peek() == Some(b'"') {
+                        let first = acur.parse_string()?;
+                        acur.skip_ws();
+                        if acur.consume(b']') {
+                            addr = Some(first);
+                        }
+                    }
+                }
+            }
+            _ => {
+                cur.skip_value(0)?;
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in scriptPubKey".to_string());
+    }
+    Ok(addr)
+}
+
+const MAX_JSON_SCAN_DEPTH: usize = 32;
+
+struct JsonScan<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScan<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn consume(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if !self.consume(b'"') {
+            return Err("expected JSON string".to_string());
+        }
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err("unterminated JSON escape".to_string());
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\u escape".to_string());
+                            }
+                            let hex_str = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "invalid \\u escape".to_string())?;
+                            let cp = u16::from_str_radix(hex_str, 16)
+                                .map_err(|_| "invalid hex in \\u escape".to_string())?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(cp as u32) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err("invalid JSON escape sequence".to_string()),
+                    }
+                }
+                c if c < 0x20 => return Err("control character in JSON string".to_string()),
+                _ => {
+                    let start = self.pos - 1;
+                    while self.pos < self.bytes.len() {
+                        let nb = self.bytes[self.pos];
+                        if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| "invalid utf8 in JSON string".to_string())?;
+                    out.push_str(s);
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn capture_value(&mut self, depth: usize) -> Result<&'a str, String> {
+        self.skip_ws();
+        let start = self.pos;
+        self.skip_value(depth)?;
+        Ok(&self.src[start..self.pos])
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_SCAN_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws();
+                    if self.consume(b'}') {
+                        return Ok(());
+                    }
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    if !self.consume(b':') {
+                        return Err("expected ':' in JSON object".to_string());
+                    }
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.consume(b',') {
+                        continue;
+                    }
+                    if self.consume(b'}') {
+                        return Ok(());
+                    }
+                    return Err("expected ',' or '}' in JSON object".to_string());
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws();
+                    if self.consume(b']') {
+                        return Ok(());
+                    }
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.consume(b',') {
+                        continue;
+                    }
+                    if self.consume(b']') {
+                        return Ok(());
+                    }
+                    return Err("expected ',' or ']' in JSON array".to_string());
+                }
+            }
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(())
+            }
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("unexpected token in JSON".to_string()),
+        }
     }
 }
 
