@@ -4540,6 +4540,13 @@ mod tests {
             }
         });
 
+        let qsb_backup_path = std::env::temp_dir()
+            .join("qsb-backup.dat")
+            .to_string_lossy()
+            .into_owned();
+        let qsb_backup_json = crate::ux::escape_json(&qsb_backup_path);
+        let qsb_expected = qsb_backup_json.clone();
+
         let qsb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let qsb_addr = qsb_listener.local_addr().unwrap();
         thread::spawn(move || {
@@ -4548,7 +4555,7 @@ mod tests {
                 let n = s.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 assert!(req.contains("backupwallet"));
-                assert!(req.contains("/tmp/qsb-backup.dat"));
+                assert!(req.contains(&qsb_expected), "expected {qsb_expected} in {req}");
                 let body = r#"{"result":null,"error":null}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -4675,12 +4682,16 @@ mod tests {
             .unwrap();
             assert_eq!(st, 400, "expected 400 for {bad}");
         }
+        let happy_qsb_req = format!(
+            r#"{{"destination":"{}","confirm":true}}"#,
+            qsb_backup_json
+        );
         let (st, q_body) = http_forward(
             srv.listen_addr,
             "POST",
             "/api/v1/qsb/backup",
             &[],
-            Some(r#"{"destination":"/tmp/qsb-backup.dat","confirm":true}"#),
+            Some(&happy_qsb_req),
         )
         .unwrap();
         assert_eq!(st, 200);
