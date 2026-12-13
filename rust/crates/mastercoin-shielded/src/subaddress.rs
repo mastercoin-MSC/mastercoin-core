@@ -25,6 +25,14 @@
 //!     derive `mlkem768_dk_i` on-demand, run **1 ML-KEM-768 decapsulation**, verify MAC and
 //!     `note_pk`, and derive `note_sk = spend_sk + m_i + tweak` (100% compatible with
 //!     Triptych + Bulletproofs + Surjection `ShieldedPool` spends).
+//!
+//! - **Post-quantum security boundary**:
+//!   Note payload confidentiality (`asset_id`, `amount`, `total_blinding`, `memo`) and stealth
+//!   `note_pk` derivation are protected against "harvest now, decrypt later" (HNDL) adversaries
+//!   by FIPS 203 ML-KEM-768 (`ss_pq` mixed into `ss_hybrid`). The O(1) scanning shortcut
+//!   (`C_i = view_sk * D_i` and `masked_key_id`) relies on classical secp256k1 hardness: a
+//!   future CRQC that also obtained a public subaddress could recover `view_sk` and link
+//!   recipient metadata tags, while still remaining unable to decrypt any note payload.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -39,7 +47,7 @@ use crate::secp256k1::{
     random_scalar_from_urandom, scalar_mul_ct, AffinePoint, Scalar,
 };
 use crate::triptych::compute_triptych_nullifier;
-use crate::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes, SecretScalar};
+use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, SecretScalar};
 
 const BECH32_ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
@@ -387,6 +395,7 @@ pub fn encrypt_subaddress_note_envelope(
         r,
         &mlkem_msg,
     );
+    zeroize_u64s(&mut r.0);
     zeroize_bytes(&mut mlkem_msg);
     res
 }
@@ -418,7 +427,13 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
     let r_pub = r_pt.to_bytes();
     let mut s_classical = s_pt.to_bytes();
 
-    let (mut ss_pq, mlkem_ct) = mlkem768_encaps(&recipient.mlkem768_ek, mlkem_msg)?;
+    let (mut ss_pq, mlkem_ct) = match mlkem768_encaps(&recipient.mlkem768_ek, mlkem_msg) {
+        Ok(pair) => pair,
+        Err(e) => {
+            zeroize_bytes(&mut s_classical);
+            return Err(e);
+        }
+    };
 
     let key_id = subaddr_key_id(&recipient.spend_pk);
     let mut pad = subaddr_key_id_pad(&s_classical, &r_pub);
@@ -558,8 +573,8 @@ impl fmt::Debug for SubaddressViewKey {
 }
 
 impl SubaddressViewKey {
-    /// Reconstruct a read-only view key from its exported components (validating `spend_pk` and
-    /// `view_sk != 0`) and precompute the default lookahead table.
+    /// Reconstruct a read-only view key from its exported components (validating `spend_pk`,
+    /// `view_sk != 0`, and non-zero `view_prf_key`) and precompute the default lookahead table.
     pub fn from_parts(
         spend_pk: [u8; 33],
         view_sk: Scalar,
@@ -568,6 +583,9 @@ impl SubaddressViewKey {
         validate_compressed_secp256k1(&spend_pk, "spend_pk")?;
         if view_sk == Scalar::ZERO {
             return Err("view_sk must be non-zero".into());
+        }
+        if view_prf_key.iter().all(|&b| b == 0) {
+            return Err("view_prf_key cannot be all zeros".into());
         }
         let mut vk = Self {
             spend_pk,
@@ -592,6 +610,10 @@ impl SubaddressViewKey {
 
     pub fn registered_subaddress_count(&self) -> usize {
         self.registered_count
+    }
+
+    pub fn lookup_table_bucket_count(&self) -> usize {
+        self.key_id_index.len()
     }
 
     /// Derive `(m_i, D_i, C_i)` for `index` without generating ML-KEM-768 keys (fast path for
@@ -628,23 +650,30 @@ impl SubaddressViewKey {
 
     /// Register a single [`SubaddressIndex`] in the O(1) scan table (idempotent, capped by
     /// [`MAX_LOOKAHEAD_ENTRIES`]).
+    ///
+    /// Maintains the strict invariant that `account_watermarks[major]` equals the contiguous
+    /// registered prefix `[0..wm)`, so sparse out-of-order registrations never cause
+    /// `precompute_lookahead` or `expand_account_gap` to skip unregistered indices.
     pub fn register_index(&mut self, index: SubaddressIndex) -> Result<(), String> {
         let (_m_i, d_pt, _c_pt) = self.derive_curve_keys(index)?;
         let kid = subaddr_key_id(&d_pt.to_bytes());
-        let bucket = self.key_id_index.entry(kid).or_default();
-        if !bucket.contains(&index) {
+        let already_present = self
+            .key_id_index
+            .get(&kid)
+            .is_some_and(|bucket| bucket.contains(&index));
+        if !already_present {
+            // Check cap BEFORE touching HashMap so rejected calls never leak empty buckets.
             if self.registered_count >= MAX_LOOKAHEAD_ENTRIES {
                 return Err(format!(
                     "subaddress lookahead table reached max cap ({MAX_LOOKAHEAD_ENTRIES})"
                 ));
             }
-            bucket.push(index);
+            self.key_id_index.entry(kid).or_default().push(index);
             self.registered_count += 1;
         }
-        let next_minor = index.minor.saturating_add(1);
         let wm = self.account_watermarks.entry(index.major).or_insert(0);
-        if next_minor > *wm {
-            *wm = next_minor;
+        if index.minor == *wm {
+            *wm = wm.saturating_add(1);
         }
         Ok(())
     }
@@ -705,6 +734,7 @@ impl SubaddressViewKey {
         &mut self,
         expected_note_pk: &[u8; 33],
         envelope: &[u8],
+        expand_gap: bool,
     ) -> Option<(DecryptedSubaddressNote, Scalar, Scalar)> {
         let min_len = SUBADDR_ENVELOPE_HEADER_BYTES + ENVELOPE_BLOCK_SIZE;
         if envelope.len() < min_len
@@ -741,7 +771,10 @@ impl SubaddressViewKey {
         }
         zeroize_bytes(&mut pad);
 
-        let candidates = self.key_id_index.get(&candidate_kid)?.clone();
+        let Some(candidates) = self.key_id_index.get(&candidate_kid).cloned() else {
+            zeroize_bytes(&mut s_classical);
+            return None;
+        };
 
         for idx in candidates {
             let Ok((m_i, d_pt, c_pt)) = self.derive_curve_keys(idx) else {
@@ -822,7 +855,9 @@ impl SubaddressViewKey {
             let memo = pt[46..46 + memo_len].to_vec();
             zeroize_bytes(&mut pt);
 
-            self.expand_account_gap(idx);
+            if expand_gap && amount > 0 {
+                self.expand_account_gap(idx);
+            }
             return Some((
                 DecryptedSubaddressNote {
                     index: idx,
@@ -841,13 +876,14 @@ impl SubaddressViewKey {
     }
 
     /// Attempt to decrypt an incoming Envelope v3 note for any tracked subaddress.
-    /// Automatically expands the matched account's lookahead window by `gap_limit`.
+    /// Automatically expands the matched account's lookahead window by `gap_limit` when `amount > 0`.
     pub fn try_decrypt_note(
         &mut self,
         expected_note_pk: &[u8; 33],
         envelope: &[u8],
     ) -> Option<DecryptedSubaddressNote> {
-        let (note, _m_i, _stealth_tweak) = self.try_decrypt_inner(expected_note_pk, envelope)?;
+        let (note, _m_i, _stealth_tweak) =
+            self.try_decrypt_inner(expected_note_pk, envelope, true)?;
         Some(note)
     }
 }
@@ -873,33 +909,74 @@ impl fmt::Debug for SubaddressWallet {
     }
 }
 
+fn derive_root_keys_from_seed(seed: &[u8; 32]) -> (SecretScalar, [u8; 33], SecretScalar, SecretBytes<32>) {
+    let mut spend_sk = hash_scalar(b"Mastercoin:WalletSpend:v2", &[seed]);
+    if spend_sk == Scalar::ZERO {
+        spend_sk = Scalar::ONE;
+    }
+    let spend_pk = mul_g_ct(spend_sk).to_bytes();
+    let spend_secret = SecretScalar::new(spend_sk);
+    zeroize_u64s(&mut spend_sk.0);
+
+    let mut view_sk = hash_scalar(b"Mastercoin:SubaddrView:v1", &[seed]);
+    if view_sk == Scalar::ZERO {
+        view_sk = Scalar::ONE;
+    }
+    let view_secret = SecretScalar::new(view_sk);
+    zeroize_u64s(&mut view_sk.0);
+
+    let mut prf_in = Vec::with_capacity(28 + 32);
+    prf_in.extend_from_slice(b"Mastercoin:SubaddrPQSeed:v1");
+    prf_in.extend_from_slice(seed);
+    let mut view_prf_key = sha3_256(&prf_in);
+    zeroize_bytes(&mut prf_in);
+    let prf_secret = SecretBytes::new(view_prf_key);
+    zeroize_bytes(&mut view_prf_key);
+
+    (spend_secret, spend_pk, view_secret, prf_secret)
+}
+
 impl SubaddressWallet {
+    /// Deterministically derive a single [`ShieldedSubaddress`] directly from a 32-byte seed
+    /// without precomputing the 200-entry scanning lookahead table (fast path for one-shot CLI use).
+    pub fn derive_subaddress_from_seed(
+        seed: &[u8; 32],
+        index: SubaddressIndex,
+    ) -> Result<ShieldedSubaddress, String> {
+        let (_spend_secret, spend_pk, view_secret, prf_secret) = derive_root_keys_from_seed(seed);
+        let spend_pt = validate_compressed_secp256k1(&spend_pk, "spend_pk")?;
+        let m_i = derive_subaddr_tweak(view_secret.expose(), index);
+        let d_pt = point_add(spend_pt, mul_g_ct(m_i));
+        if d_pt.infinity {
+            return Err(format!("subaddress {index} produced spend point at infinity"));
+        }
+        let c_pt = scalar_mul_ct(view_secret.expose(), d_pt);
+        if c_pt.infinity {
+            return Err(format!("subaddress {index} produced view point at infinity"));
+        }
+        let (mlkem768_ek, mut mlkem768_dk) =
+            derive_subaddr_mlkem768_keypair(prf_secret.as_bytes(), index);
+        zeroize_bytes(&mut mlkem768_dk);
+        Ok(ShieldedSubaddress {
+            spend_pk: d_pt.to_bytes(),
+            view_pk: c_pt.to_bytes(),
+            mlkem768_ek,
+        })
+    }
+
     /// Deterministically derive a parent [`SubaddressWallet`] from a 32-byte wallet seed
     /// (shares the exact `spend_sk` derivation domain `"Mastercoin:WalletSpend:v2"` with
     /// `ShieldedWallet::from_seed`).
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, String> {
-        let mut spend_sk = hash_scalar(b"Mastercoin:WalletSpend:v2", &[seed]);
-        if spend_sk == Scalar::ZERO {
-            spend_sk = Scalar::ONE;
-        }
-        let spend_pk = mul_g_ct(spend_sk).to_bytes();
-
-        let mut view_sk = hash_scalar(b"Mastercoin:SubaddrView:v1", &[seed]);
-        if view_sk == Scalar::ZERO {
-            view_sk = Scalar::ONE;
-        }
-
-        let mut prf_in = Vec::with_capacity(28 + 32);
-        prf_in.extend_from_slice(b"Mastercoin:SubaddrPQSeed:v1");
-        prf_in.extend_from_slice(seed);
-        let mut view_prf_key = sha3_256(&prf_in);
-        zeroize_bytes(&mut prf_in);
-
-        let view = SubaddressViewKey::from_parts(spend_pk, view_sk, view_prf_key)?;
-        zeroize_bytes(&mut view_prf_key);
+        let (spend_secret, spend_pk, view_secret, prf_secret) = derive_root_keys_from_seed(seed);
+        let view = SubaddressViewKey::from_parts(
+            spend_pk,
+            view_secret.expose(),
+            *prf_secret.as_bytes(),
+        )?;
 
         Ok(Self {
-            spend_sk: SecretScalar::new(spend_sk),
+            spend_sk: spend_secret,
             view,
             next_minor_by_account: BTreeMap::new(),
         })
@@ -936,11 +1013,11 @@ impl SubaddressWallet {
             .get(&account)
             .copied()
             .unwrap_or(1);
-        let idx = SubaddressIndex::new(account, next_minor);
-        let addr = self.subaddress(idx)?;
         let bumped = next_minor
             .checked_add(1)
             .ok_or_else(|| format!("subaddress index overflow on account {account}"))?;
+        let idx = SubaddressIndex::new(account, next_minor);
+        let addr = self.subaddress(idx)?;
         self.next_minor_by_account.insert(account, bumped);
         Ok((idx, addr))
     }
@@ -967,6 +1044,10 @@ impl SubaddressWallet {
         self.view.registered_subaddress_count()
     }
 
+    pub fn lookup_table_bucket_count(&self) -> usize {
+        self.view.lookup_table_bucket_count()
+    }
+
     /// Scan a single pool note `(pool_index, commitment, note_pk, envelope)` and, if addressed to
     /// any tracked subaddress of this wallet, verify its Pedersen commitment and derive its full
     /// spendable `note_sk = spend_sk + m_i + stealth_tweak` and Triptych nullifier.
@@ -978,7 +1059,8 @@ impl SubaddressWallet {
         envelope: &[u8],
         spent_nullifiers: &BTreeSet<[u8; 33]>,
     ) -> Option<OwnedSubaddressNote> {
-        let (dec, m_i, stealth_tweak) = self.view.try_decrypt_inner(expected_note_pk, envelope)?;
+        let (dec, m_i, stealth_tweak) =
+            self.view.try_decrypt_inner(expected_note_pk, envelope, false)?;
         if dec.amount == 0 {
             return None;
         }
@@ -994,6 +1076,8 @@ impl SubaddressWallet {
         if !ct_eq_bytes(&mul_g_ct(note_sk).to_bytes(), expected_note_pk) {
             return None;
         }
+        // Only expand account gap AFTER amount, commitment, and spend key are all verified.
+        self.view.expand_account_gap(dec.index);
         let nullifier = compute_triptych_nullifier(note_sk).to_bytes();
         let spent = spent_nullifiers.contains(&nullifier);
         Some(OwnedSubaddressNote {
@@ -1139,5 +1223,82 @@ mod tests {
             );
             env[pos] ^= 0x01;
         }
+    }
+
+    #[test]
+    fn qa_regression_sparse_watermark_gap_expansion_and_cap_invariants() {
+        let seed = [0x44u8; 32];
+        let mut wallet = SubaddressWallet::from_seed(&seed).unwrap();
+        let sender_view = wallet.export_view_key().unwrap();
+
+        // 1. Direct seed derivation matches full SubaddressWallet derivation byte-for-byte
+        let direct = SubaddressWallet::derive_subaddress_from_seed(&seed, SubaddressIndex::new(3, 17))
+            .unwrap();
+        assert_eq!(direct, sender_view.derive_subaddress(SubaddressIndex::new(3, 17)).unwrap());
+
+        // 2. All-zero view_prf_key rejected by SubaddressViewKey::from_parts
+        let valid_spend = mul_g_ct(Scalar::ONE).to_bytes();
+        assert!(SubaddressViewKey::from_parts(valid_spend, Scalar::ONE, [0u8; 32]).is_err());
+
+        // 3. Sparse registration of (0, 100) and (5, 10) MUST NOT corrupt contiguous watermarks:
+        //    - gap expansion on (0, 45) must still register (0, 50..66)
+        //    - precompute_lookahead(6, 110) must still register (0, 66..100) and (5, 0..10)
+        let _sparse_a = wallet.subaddress(SubaddressIndex::new(0, 100)).unwrap();
+        let _sparse_b = wallet.subaddress(SubaddressIndex::new(5, 10)).unwrap();
+        let addr_45 = sender_view.derive_subaddress(SubaddressIndex::new(0, 45)).unwrap();
+        let addr_55 = sender_view.derive_subaddress(SubaddressIndex::new(0, 55)).unwrap();
+        let addr_5_3 = sender_view.derive_subaddress(SubaddressIndex::new(5, 3)).unwrap();
+
+        // Mismatched commitment on (0, 45) MUST NOT expand gap
+        let bl_bad = Scalar::from_be_bytes_exact(&[0x55; 32]).unwrap();
+        let (pk45_bad, env45_bad) =
+            encrypt_subaddress_note_envelope(&addr_45, 3, 100, bl_bad, b"bad-comm").unwrap();
+        let wrong_comm = pedersen_commit_asset(999, bl_bad, 3).to_bytes();
+        let before_bad = wallet.registered_subaddress_count();
+        assert!(wallet
+            .scan_pool_note(0, &wrong_comm, &pk45_bad, &env45_bad, &BTreeSet::new())
+            .is_none());
+        assert_eq!(
+            wallet.registered_subaddress_count(),
+            before_bad,
+            "mismatched commitment must not expand account gap"
+        );
+
+        // Valid payment to (0, 45) expands gap across (0, 50..66) EVEN THOUGH (0, 100) was sparsely registered!
+        let good_comm = pedersen_commit_asset(100, bl_bad, 3).to_bytes();
+        let got45 = wallet
+            .scan_pool_note(1, &good_comm, &pk45_bad, &env45_bad, &BTreeSet::new())
+            .expect("valid (0, 45) payment");
+        assert_eq!(got45.subaddress, SubaddressIndex::new(0, 45));
+
+        let (pk55, env55) =
+            encrypt_subaddress_note_envelope(&addr_55, 3, 200, bl_bad, b"in-gap-55").unwrap();
+        let comm55 = pedersen_commit_asset(200, bl_bad, 3).to_bytes();
+        let got55 = wallet
+            .scan_pool_note(2, &comm55, &pk55, &env55, &BTreeSet::new())
+            .expect("(0, 55) must NOT be skipped after sparse (0, 100)");
+        assert_eq!(got55.subaddress, SubaddressIndex::new(0, 55));
+
+        // precompute_lookahead(6, 110) must NOT skip (5, 0..10) after sparse (5, 10)!
+        wallet.precompute_lookahead(6, 110).unwrap();
+        let (pk_5_3, env_5_3) =
+            encrypt_subaddress_note_envelope(&addr_5_3, 3, 300, bl_bad, b"acct5-idx3").unwrap();
+        let comm_5_3 = pedersen_commit_asset(300, bl_bad, 3).to_bytes();
+        let got_5_3 = wallet
+            .scan_pool_note(3, &comm_5_3, &pk_5_3, &env_5_3, &BTreeSet::new())
+            .expect("(5, 3) must NOT be skipped after sparse (5, 10)");
+        assert_eq!(got_5_3.subaddress, SubaddressIndex::new(5, 3));
+
+        // 4. Cap invariant: rejecting register_index at MAX_LOOKAHEAD_ENTRIES must NOT grow key_id_index map
+        wallet.view.registered_count = MAX_LOOKAHEAD_ENTRIES;
+        let buckets_before = wallet.lookup_table_bucket_count();
+        for k in 10_000..10_032u32 {
+            assert!(wallet.view.register_index(SubaddressIndex::new(99, k)).is_err());
+        }
+        assert_eq!(
+            wallet.lookup_table_bucket_count(),
+            buckets_before,
+            "rejected register_index calls leaked empty buckets into key_id_index"
+        );
     }
 }

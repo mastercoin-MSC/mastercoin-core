@@ -57,12 +57,30 @@ fn read_os_random_32() -> [u8; 32] {
     b
 }
 
+struct ZeroizingBuf(Vec<u8>);
+
+impl ZeroizingBuf {
+    fn from_str(s: &str) -> Self {
+        Self(s.as_bytes().to_vec())
+    }
+
+    fn as_str(&self) -> Result<&str, String> {
+        std::str::from_utf8(&self.0).map_err(|_| "invalid UTF-8 in CLI secret".to_string())
+    }
+}
+
+impl Drop for ZeroizingBuf {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
 fn cmd_subaddress(args: &[String]) -> Result<(), String> {
     let mut account: Option<u32> = None;
     let mut index: Option<u32> = None;
-    let mut seed_hex: Option<String> = None;
+    let mut seed_hex: Option<ZeroizingBuf> = None;
     let mut wallet_file: Option<String> = None;
-    let mut passphrase: Option<String> = None;
+    let mut passphrase: Option<ZeroizingBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -89,7 +107,7 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
                 }
                 i += 1;
                 let v = args.get(i).ok_or_else(|| "missing value for --seed-hex".to_string())?;
-                seed_hex = Some(v.clone());
+                seed_hex = Some(ZeroizingBuf::from_str(v));
             }
             "--wallet-file" => {
                 if wallet_file.is_some() {
@@ -109,7 +127,7 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "missing value for --passphrase".to_string())?;
-                passphrase = Some(v.clone());
+                passphrase = Some(ZeroizingBuf::from_str(v));
             }
             other => return Err(format!("unknown flag '{other}' for subaddress")),
         }
@@ -118,48 +136,29 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
 
     let account = account.unwrap_or(0);
     let index = index.unwrap_or(1);
+    let idx = SubaddressIndex::new(account, index);
 
-    let wallet_res = match (seed_hex, wallet_file) {
-        (Some(sh), Some(_)) => {
-            let mut b = sh.into_bytes();
-            zeroize_bytes(&mut b);
-            if let Some(p) = passphrase {
-                let mut pb = p.into_bytes();
-                zeroize_bytes(&mut pb);
-            }
+    let sub = match (seed_hex, wallet_file) {
+        (Some(_), Some(_)) => {
             return Err("provide either --seed-hex or --wallet-file, not both".into());
         }
         (Some(sh), None) => {
-            if let Some(p) = passphrase {
-                let mut pb = p.into_bytes();
-                zeroize_bytes(&mut pb);
-                let mut b = sh.into_bytes();
-                zeroize_bytes(&mut b);
+            if passphrase.is_some() {
                 return Err("--passphrase can only be used with --wallet-file".into());
             }
-            let parsed = parse_strict_hex32(&sh, "--seed-hex");
-            let mut b = sh.into_bytes();
-            zeroize_bytes(&mut b);
-            let mut seed = parsed?;
-            let w = SubaddressWallet::from_seed(&seed);
+            let mut seed = parse_strict_hex32(sh.as_str()?, "--seed-hex")?;
+            let derived = SubaddressWallet::derive_subaddress_from_seed(&seed, idx);
             zeroize_bytes(&mut seed);
-            w
+            derived?
         }
         (None, Some(wf)) => {
             let pass = passphrase
                 .ok_or_else(|| "--wallet-file requires --passphrase".to_string())?;
-            let stored = load_encrypted_wallet(&PathBuf::from(&wf), &pass)
-                .map_err(|e| format!("error loading encrypted wallet: {e}"));
-            let mut pb = pass.into_bytes();
-            zeroize_bytes(&mut pb);
-            let stored = stored?;
-            SubaddressWallet::from_seed(stored.seed.as_bytes())
+            let stored = load_encrypted_wallet(&PathBuf::from(&wf), pass.as_str()?)
+                .map_err(|e| format!("error loading encrypted wallet: {e}"))?;
+            SubaddressWallet::derive_subaddress_from_seed(stored.seed.as_bytes(), idx)?
         }
         (None, None) => {
-            if let Some(p) = passphrase {
-                let mut pb = p.into_bytes();
-                zeroize_bytes(&mut pb);
-            }
             return Err(
                 "subaddress requires --seed-hex <64hex> or --wallet-file <path> --passphrase <str>"
                     .into(),
@@ -167,9 +166,6 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let mut wallet = wallet_res?;
-    let idx = SubaddressIndex::new(account, index);
-    let sub = wallet.subaddress(idx)?;
     let encoded = sub.encode_unified()?;
     println!(
         "{{\"version\":2,\"account\":{},\"index\":{},\"address\":\"{}\",\"spend_pk\":\"{}\",\"view_pk\":\"{}\"}}",

@@ -341,4 +341,56 @@ fn test_subaddress_cli_derive_and_verify_smoke() {
         .output()
         .unwrap();
     assert!(!bad_flag.status.success());
+
+    // 4. Encrypted --wallet-file + --passphrase derives identical subaddress as --seed-hex,
+    //    and combining --seed-hex + --wallet-file is rejected
+    let seed_bytes = sha256(b"cli-subaddr-seed");
+    let wf_path = std::env::temp_dir().join("mc_subaddr_cli_test.mcw");
+    let _ = std::fs::remove_file(&wf_path);
+    mastercoin_shielded::wallet_store::save_encrypted_wallet(
+        &wf_path,
+        &seed_bytes,
+        "127.0.0.1:18700",
+        "test-passphrase-123",
+        10_000,
+    )
+    .expect("save encrypted wallet");
+
+    let out_wf = Command::new(bin)
+        .args([
+            "subaddress",
+            "--wallet-file",
+            wf_path.to_str().unwrap(),
+            "--passphrase",
+            "test-passphrase-123",
+            "--account",
+            "0",
+            "--index",
+            "1",
+        ])
+        .output()
+        .expect("run subaddress CLI with --wallet-file");
+    assert!(
+        out_wf.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_wf.stderr)
+    );
+    let swf = String::from_utf8(out_wf.stdout).unwrap();
+    assert!(swf.contains(addr1), "wallet-file output must match seed-hex address");
+
+    let both_err = Command::new(bin)
+        .args([
+            "subaddress",
+            "--seed-hex",
+            &seed_hex,
+            "--wallet-file",
+            wf_path.to_str().unwrap(),
+            "--passphrase",
+            "test-passphrase-123",
+        ])
+        .output()
+        .unwrap();
+    assert!(!both_err.status.success());
+
+    let _ = std::fs::remove_file(&wf_path);
 }
