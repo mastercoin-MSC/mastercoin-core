@@ -1,8 +1,8 @@
 # Mastercoin Whitepaper Audit — promised features vs `main`
 
-**Baseline L1 audit:** `2026-12-11` (`20261211-1310-muse-mastercoin-whitepaper-audit`, [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) Phase 3) against `src/omnicore/` @ `abb7cace4157515efb04b1caf79eb47680225e73` (line-number citations in the baseline findings below refer to that snapshot).  
-**Updated against `main`:** `2026-12-13` — cross-referenced with the canonical v2 specification ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §4) and all Phase 2/3 implementations and design specs merged on `main`.  
-**Method:** source audit of `src/omnicore/` (`tx.cpp`, `omnicore.h`, `rules.{h,cpp}`, `rpctx.cpp`), `test/functional/omni_*.py`, the 11-crate `std`-only Rust workspace under `rust/crates/`, and the normative protocol specifications in `doc/mastercoin/`.
+- **Baseline L1 audit:** `2026-12-11` (`20261211-1310-muse-mastercoin-whitepaper-audit`, [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) Phase 3) against `src/omnicore/` @ `abb7cace4157515efb04b1caf79eb47680225e73` (line-number citations in the baseline findings below refer to that snapshot).
+- **Updated against `main`:** `2026-12-13` — cross-referenced with the canonical v2 specification ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §4) and all Phase 2/3 implementations and design specs merged on `main`.
+- **Method:** source audit of `src/omnicore/` (`tx.cpp`, `omnicore.h`, `rules.{h,cpp}`, `rpctx.cpp`), `test/functional/omni_*.py`, the 11-crate `std`-only Rust workspace under `rust/crates/`, and the normative protocol specifications in `doc/mastercoin/`.
 
 ## Sources for the promised feature list
 
@@ -84,7 +84,8 @@ freezing (types 71/72/185/186), delegates (types 73/74 — delegated issuance re
 
 *(Current status on `main`: Paired with `mastercoin-issuer` (`rust/crates/mastercoin-issuer`) for
 non-custodial CLI issuance, grant/revoke, freeze/unfreeze, and compliance reporting, plus private
-L2 circulation with programmable, time-boxed disclosure rules in `mastercoin-shielded`.)*
+L2 circulation in `mastercoin-shielded` with auditor view-key disclosure and programmable,
+time-boxed disclosure rules specified in [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4.)*
 
 ### 5. Pegged currencies — Baseline MISSING -> SPECIFIED (L1 Bonded Redemption Fund, Draft PR #79)
 In `v0.12.0.1`, the 2012 paper's currency-stabilization/peg machinery was unimplemented: the string
@@ -107,7 +108,7 @@ original Exodus sale pioneered and MaidSafe's 2014 sale ran on.
 
 ### 7. Bets / CFDs & prediction markets — Baseline MISSING -> L1 RETIRED, SPECIFIED on L2
 `MSC_TYPE_OFFER_ACCEPT_A_BET = 40` (omnicore.h:71) has a consensus-table row (rules.cpp:80) with
-`MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK` across mainnet, testnet, and regtest (rules.cpp:257,307,358)
+`MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK` across mainnet, testnet, and regtest (rules.cpp:257,307,357)
 and no interpreter, bet logic, or RPC.
 
 *(Current status on `main`: L1 `FEATURE_BETTING` / Type 40 is permanently retired in
@@ -137,12 +138,13 @@ Release Funds and Leave Feedback) have no enum entries, interpreters, consensus 
 
 *(Current status on `main`: Deliberately placed on **L2 Only** so product listings and customer
 invoices never bloat Bitcoin L1 or expose merchant/buyer graphs. Built in `std`-only Rust and
-verified end-to-end on live regtest (`contrib/mastercoin/tools/regtest_rust_e2e.py`):
+covered by workspace integration tests (`cargo test`, incl. `wot_cli_e2e.rs`), Qt GUI tests, and
+live regtest E2E (`contrib/mastercoin/tools/regtest_rust_e2e.py`):
 `mastercoin-escrow` (2-of-3 / 3-of-5 BIP-67 multisig escrow, partial-split dispute rulings,
 pre-signed `nLockTime` buyer refunds, encrypted sessions, Private Web-of-Trust `wot.rs` & passport
 bundles, and live `MSC` `#1` arbitrator bond verification), `mastercoin-sponsor` (gasless token
-payments), `mastercoin-desktop`, and the **Mastercoin-Qt Commerce** tab (`Alt+9`). Specified in
-[COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md).)*
+payments & live operator bond attestation), `mastercoin-desktop`, and the **Mastercoin-Qt Commerce**
+tab (`Alt+9`). Specified in [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md).)*
 
 ### 10. DAC / voting shares — Baseline PARTIAL -> LIVE (STO) + SPECIFIED (Tier 1 & Tier 2 Voting)
 On mainnet today, the dividend half of the DAC vision works via `Send To Owners` (type 3,
