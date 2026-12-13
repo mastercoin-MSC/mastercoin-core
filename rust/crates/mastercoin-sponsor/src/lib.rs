@@ -119,7 +119,7 @@ mod tests {
                 1_700_000_005,
             )
             .expect("finalize 1");
-        assert_eq!(fin1.chained_change_vout, Some(2));
+        assert_eq!(fin1.chained_change_vout, Some(1));
 
         // --- Transfer 2: Back-to-back P2SH-P2WPKH user immediately spends chained sponsor change! ---
         let prep2 = relay
@@ -219,9 +219,9 @@ mod tests {
 
         let mut tampered =
             Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
-        // Attacker tries to redirect sponsor change to recipient
-        tampered.outputs[1].value += 10_000;
-        tampered.outputs[2].value -= 10_000;
+        // Attacker tries to redirect 10,000 sat from sponsor change (vout[1]) to recipient (vout[2])
+        tampered.outputs[1].value -= 10_000;
+        tampered.outputs[2].value += 10_000;
         sign_p2pkh_input(&mut tampered, 0, &user_sk).unwrap();
 
         let err = relay.finalize(

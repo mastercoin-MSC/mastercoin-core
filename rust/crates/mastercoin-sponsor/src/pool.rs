@@ -164,13 +164,18 @@ impl SponsorPool {
         &mut self,
         lease: &SponsorLease,
         final_tx: &Transaction,
+        sponsor_change_spk: &[u8],
         change_kind: SpendingKind,
     ) -> Option<SponsorUtxo> {
         self.total_sponsored_txs += 1;
         self.total_sponsored_sats += lease.sponsor_cost_sats;
 
         if lease.change_sats > 0 {
-            let change_vout = (final_tx.outputs.len() - 1) as u32;
+            let change_vout = final_tx
+                .outputs
+                .iter()
+                .position(|o| o.value == lease.change_sats && o.script_pubkey == sponsor_change_spk)?
+                as u32;
             let chained = SponsorUtxo {
                 outpoint: OutPoint {
                     txid: final_tx.txid_bytes(),

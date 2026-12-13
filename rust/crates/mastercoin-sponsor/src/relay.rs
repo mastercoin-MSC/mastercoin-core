@@ -327,9 +327,12 @@ impl GaslessRelay {
         }
 
         // 5. Commit lease & chain sponsor change UTXO immediately for next gasless user
+        let change_spk = self.sponsor_change_address.script_pubkey();
         let chained = {
             let mut guard = self.inner.lock().unwrap();
-            guard.pool.commit_finalized(&lease, &tx, self.sponsor_kind)
+            guard
+                .pool
+                .commit_finalized(&lease, &tx, &change_spk, self.sponsor_kind)
         };
 
         Ok(FinalizeResponse {

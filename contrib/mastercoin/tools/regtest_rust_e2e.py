@@ -547,7 +547,7 @@ def main() -> int:
         )
         assert fin_st == 200, f"finalize failed: {fin_st} {fin_text}"
         fin_json = json.loads(fin_text)
-        assert fin_json["broadcasted"] is True and fin_json["chained_change_vout"] == 2, fin_json
+        assert fin_json["broadcasted"] is True and fin_json["chained_change_vout"] == 1, fin_json
 
         rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
         st, u_final = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers)
