@@ -141,7 +141,7 @@ verified end-to-end against live `omnicored -regtest` via
 7. **Fuzzing & continuous adversarial QA — DONE (ongoing).** Omni
    libFuzzer targets (`src/test/fuzz/omni_{payload,script,parse_tx}.cpp`),
    seed corpus generator (`contrib/mastercoin/tools/gen_omni_fuzz_corpus.py`),
-   and C++ parser/fuzz hardening (open for maintainer review in PR #117).
+   and C++ parser/fuzz hardening (PR #117).
 
 ## Phase 3 — L1 protocol upgrades & whitepaper completion (next)
 
