@@ -203,6 +203,10 @@ def main() -> int:
             stderr=subprocess.PIPE,
         )
         wait_for_rpc(backend_url, backend_headers)
+        # Support both --disable-wallet (returns -32601) and default wallet-enabled omnicored builds
+        cw_st, cw_res = rpc_call(backend_url, "createwallet", ["regtest"], headers=backend_headers)
+        if cw_res.get("error") and cw_res["error"].get("code") != -32601:
+            raise RuntimeError(f"unexpected createwallet error: {cw_st} {cw_res}")
 
         # 2. Hash API keys & start mastercoin-proxy
         rw_hash = subprocess.check_output(

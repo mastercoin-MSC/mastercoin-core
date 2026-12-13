@@ -387,6 +387,24 @@ fn test_phase2_class_c_offline_tx_and_proxy_live_regtest_e2e() {
     let fee_b58 = fee_addr.to_base58();
     let recipient_b58 = recipient_addr.to_base58();
 
+    // If `omnicored` was built WITH wallet support (default `maintained` build), `omni_gettransaction`
+    // requires a loaded wallet unless `-disablewallet` is active (otherwise returning RPC -18).
+    // If `omnicored` was built with `--disable-wallet`, `createwallet` returns -32601 (Method not found)
+    // and `omni_gettransaction` works without a wallet. Support both build configurations seamlessly:
+    if let Ok((cw_status, cw_body)) = post_rpc_basic(
+        node.rpc_addr,
+        "/",
+        r#"{"jsonrpc":"1.0","id":"cw","method":"createwallet","params":["regtest"]}"#,
+    ) {
+        if !cw_body.contains("-32601") {
+            assert_eq!(
+                cw_status, 200,
+                "createwallet failed on wallet-enabled omnicored: {}",
+                cw_body
+            );
+        }
+    }
+
     // Block 1 coinbase (50 BTC) -> sender_b58; Block 2 coinbase (50 BTC) -> fee_b58;
     // plus 100 blocks to miner_addr so both coinbase UTXOs reach 100-block maturity.
     node.admin_rpc(

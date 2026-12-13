@@ -318,9 +318,17 @@
                   <input id="sw-sender" class="mono-input" type="text" value="mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H" required />
                 </div>
                 <div class="field-group">
-                  <label for="sw-utxo">Dust Anchor (<code>txid:vout:sats</code>)</label>
-                  <input id="sw-utxo" class="mono-input" type="text" value="15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b:2:1638" required />
+                  <label for="sw-sender-kind">Script Type</label>
+                  <select id="sw-sender-kind">
+                    <option value="p2pkh">P2PKH (Legacy · 1,638 sat anchor)</option>
+                    <option value="p2sh-p2wpkh">P2SH-P2WPKH (Wrapped SegWit · 1,620 sat anchor)</option>
+                  </select>
                 </div>
+              </div>
+
+              <div class="field-group">
+                <label for="sw-utxo">Dust Anchor (<code>txid:vout:sats</code>)</label>
+                <input id="sw-utxo" class="mono-input" type="text" value="15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b:2:1638" required />
               </div>
 
               <div class="fee-banner">

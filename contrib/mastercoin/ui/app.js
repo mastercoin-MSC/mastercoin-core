@@ -299,7 +299,9 @@
   async function prepareGaslessSwap(cancelPair) {
     const errBox = document.getElementById("sw-error");
     errBox.hidden = true;
-    await fetchSwapQuote();
+    if (!cancelPair) {
+      await fetchSwapQuote();
+    }
 
     const sellProp = parseInt(document.getElementById("sw-sell-prop").value, 10);
     const buyProp = parseInt(document.getElementById("sw-buy-prop").value, 10);
@@ -310,6 +312,8 @@
       parseFloat(document.getElementById("sw-buy-amt").value || "0") * 1e8
     );
     const sender = document.getElementById("sw-sender").value.trim();
+    const kindEl = document.getElementById("sw-sender-kind");
+    const senderKind = kindEl ? kindEl.value : "p2pkh";
     const utxoParts = document.getElementById("sw-utxo").value.trim().split(":");
     const txid = utxoParts[0] || "";
     const vout = parseInt(utxoParts[1] || "2", 10);
@@ -324,7 +328,7 @@
           sender_txid: txid,
           sender_vout: vout,
           sender_value_sats: sats,
-          sender_kind: "p2pkh",
+          sender_kind: senderKind,
           property_for_sale: sellProp,
           amount_for_sale: cancelPair ? 0 : sellWillets,
           property_desired: buyProp,

@@ -272,7 +272,7 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
             }
         }
         ("POST", "/api/v1/sponsor/finalize") => {
-            let req = match parse_finalize_json(body) {
+            let req = match parse_finalize_json(body, relay.proxy_client.is_some()) {
                 Ok(r) => r,
                 Err(e) => return write_json_error(&mut stream, 400, &e),
             };
@@ -351,16 +351,35 @@ fn handle_dex_quote(relay: &GaslessRelay, query: &str) -> Result<String, String>
         }
     }
 
-    let (counter_orders, live_book) = match &relay.proxy_client {
+    let (counter_orders, live_book, div_sale, div_desired) = match &relay.proxy_client {
         Some(client) => {
             // Makers on the counter-book are selling `buy_prop` and desiring `sell_prop`
             let ob_resp = client.get_orderbook(buy_prop, Some(sell_prop))?;
-            if ob_resp.status_code != 200 {
-                return Err(format!("omni_getorderbook returned HTTP {}", ob_resp.status_code));
+            if ob_resp.status_code != 200 || ob_resp.body.contains("\"error\":{") {
+                return Err(format!(
+                    "omni_getorderbook failed (HTTP {}): {}",
+                    ob_resp.status_code,
+                    ob_resp.body.trim()
+                ));
             }
-            (parse_orderbook_json(&ob_resp.body, true, true), true)
+            let buy_div = client
+                .get_property(buy_prop)
+                .ok()
+                .and_then(|r| extract_json_bool(&r.body, "divisible"))
+                .unwrap_or(true);
+            let sell_div = client
+                .get_property(sell_prop)
+                .ok()
+                .and_then(|r| extract_json_bool(&r.body, "divisible"))
+                .unwrap_or(true);
+            (
+                parse_orderbook_json(&ob_resp.body, buy_div, sell_div),
+                true,
+                sell_div,
+                buy_div,
+            )
         }
-        None => (Vec::new(), false),
+        None => (Vec::new(), false, true, true),
     };
 
     let q = simulate_metadex_swap(
@@ -369,8 +388,8 @@ fn handle_dex_quote(relay: &GaslessRelay, query: &str) -> Result<String, String>
         buy_prop,
         min_buy_amt,
         &counter_orders,
-        true,
-        true,
+        div_sale,
+        div_desired,
     )?;
 
     Ok(format!(
@@ -627,11 +646,11 @@ fn parse_prepare_swap_json(body: &str) -> Result<PrepareSwapRequest, String> {
     })
 }
 
-fn parse_finalize_json(body: &str) -> Result<FinalizeRequest, String> {
+fn parse_finalize_json(body: &str, default_broadcast: bool) -> Result<FinalizeRequest, String> {
     let lease_id = extract_json_str(body, "lease_id").ok_or("missing lease_id")?;
     let user_signed_tx_hex =
         extract_json_str(body, "user_signed_tx_hex").ok_or("missing user_signed_tx_hex")?;
-    let broadcast = extract_json_bool(body, "broadcast").unwrap_or(false);
+    let broadcast = extract_json_bool(body, "broadcast").unwrap_or(default_broadcast);
     Ok(FinalizeRequest {
         lease_id,
         user_signed_tx_hex,
