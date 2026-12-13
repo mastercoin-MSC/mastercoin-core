@@ -47,7 +47,7 @@ alongside them.
 | **Mainnet L1 consensus** | Omni `v0.12.0.1` | 100% compatible with Omni `v0.12.0.1` (new L1 activations stay parked at `NEVER_ACTIVATED_BLOCK` until explicitly activated) |
 | **Desktop GUI (`mastercoin-qt`)** | Classic Bitcoin/Omni tabs only (`omnicore-qt`) | **Mastercoin-Qt** (`mastercoin-qt`, alias `omnicore-qt`): adds **Quantum (QSB)** (`Alt+0`), **Shielded** (`Alt+8`), **Commerce** (`Alt+9`), and **0-Download Light Mode** (`-light`), `MCW1` encrypted backup/restore, QSB address/tx inspection, and zero-JSON address copy/paste |
 | **Quantum-Safe Bitcoin (QSB)** | Not supported | Built-in QSB Config A support on regtest/testnet/signet: `qs1`/`qst1`/`qsrt1` addresses, JSON-free `qsb1`/`qsbt1`/`qsbrt1` payment codes, durable AES-256-CBC encrypted `wallet.dat` persistence, public-only GPU grind export + crash-proof Colab/CLI checkpoint resume |
-| **Privacy Layer** | None (all L1 transfers in the clear) | Hybrid Post-Quantum Shielded Layer (`ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych`), Monero-style `mscs1...` PQ subaddresses, Tor/SOCKS5 2-of-3 operator quorum, and `MSC1` L1 checkpoint anchors |
+| **Privacy Layer** | None (all L1 transfers in the clear) | Hybrid Post-Quantum Shielded Layer (`ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych`), Monero-style `msc1...` PQ subaddresses, Tor/SOCKS5 2-of-3 operator quorum, and `MSC1` L1 checkpoint anchors |
 | **Commerce & Tooling (`rust/`)** | None | `std`-only Rust workspace (zero external `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot BIP-340/341/350), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-swap` (pair-agnostic `SwapLeg` atomic swaps: XMR flagship + BTC/UTXO, EVM, and Ed25519 chains), `mastercoin-mcp`, and `mastercoin-desktop` |
 
 This is experimental software. Use it on mainnet at your own risk.
@@ -96,7 +96,7 @@ In outline:
   ([doc/mastercoin/DAC-VOTING-DESIGN.md](doc/mastercoin/DAC-VOTING-DESIGN.md)).
 - **Beyond the whitepaper: post-quantum, private, cross-chain.** Hybrid
   post-quantum shielded transfers (`ML-KEM-768 + X25519`, Triptych rings,
-  64-bit Bulletproofs, `mscs1...` PQ subaddresses, and programmable
+  64-bit Bulletproofs, `msc1...` PQ subaddresses, and programmable
   time-boxed compliance disclosure in `mastercoin-shielded`), Quantum-Safe
   Bitcoin (`QSB`) L1 spend authorization, BitVM `1-of-N` bridge
   verification ([doc/mastercoin/BITVM-BRIDGE.md](doc/mastercoin/BITVM-BRIDGE.md)),

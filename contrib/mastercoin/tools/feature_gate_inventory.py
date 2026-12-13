@@ -242,8 +242,8 @@ MAINNET_NEVER_DISPOSITIONS = {
     },
     "QSB_ID_V2_BLOCK": {
         "status": "PLANNED",
-        "target": "QSB Class C sender rule (#162/#179)",
-        "rationale": "Height-gated QSB v2 Class C sender attribution rule for 2-helper quantum-safe token spends.",
+        "target": "QSB audit remediation (#118 H-2 / #179)",
+        "rationale": "Height-gated switch of QSB Omni destination identity (QSBHash) from commitment-only Hash160 (v1) to full-script Hash160 (v2).",
     },
     "WITNESS_V0_BLOCK": {
         "status": "PLANNED",

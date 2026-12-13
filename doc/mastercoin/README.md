@@ -9,7 +9,7 @@ Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-t
 - **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — Canonical Mastercoin v2 Protocol Specification.
 - **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 execution plan, `MSC` value-proposition thesis, and standing merge/activation gates.
 - **[WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md)** — Source audit of all 10 capabilities promised in *The Second Bitcoin Whitepaper* against `src/omnicore/`, with links to every shipped or specified completion.
-- **[FEATURE-GATES.md](FEATURE-GATES.md)** — Machine-verified inventory of all 33 `src/omnicore/rules.{h,cpp}` activation gates (`python3 contrib/mastercoin/tools/feature_gate_inventory.py --check`).
+- **[FEATURE-GATES.md](FEATURE-GATES.md)** — Machine-verified inventory of all 33 `src/omnicore/rules.{h,cpp}` activation gates (`python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`).
 - **[authority-rotation.md](authority-rotation.md)** — Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for feature activations, deactivations, and alerts.
 
 ## 2. L1 Protocol Extensions & Whitepaper Completions
@@ -23,7 +23,7 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 
 ## 3. L2 Privacy, Post-Quantum & Desktop UX
 
-- **[PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md)** — Hybrid Post-Quantum Shielded Layer (`mastercoin-shielded`: `ML-KEM-768 + X25519`, 64-bit Bulletproofs, Triptych rings, `mscs1...` PQ subaddresses, programmable time-boxed disclosure rules, and 48-byte `"MSC1"` L1 anchors).
+- **[PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md)** — Hybrid Post-Quantum Shielded Layer (`mastercoin-shielded`: `ML-KEM-768 + X25519`, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed disclosure rules, and 48-byte `"MSC1"` L1 anchors).
 - **[PRIVACY-HARDENING-AUDIT.md](PRIVACY-HARDENING-AUDIT.md)** — Adversarial cryptography and operator-quorum audit checklist for `mastercoin-shielded`.
 - **[QSB-ADOPTION.md](QSB-ADOPTION.md)** — Quantum-Safe Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) bare-script spend authorization, `qs1`/`qsb1` addressing, and multi-GPU grinding. Runbooks: [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md).
 - **[DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md)** — User & operator guide for **Mastercoin-Qt** (Quantum, Shielded, Commerce, and 0-Download Light Mode) and `mastercoin-desktop`.

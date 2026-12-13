@@ -40,7 +40,7 @@ activation transaction (or a code change) sets a real height.
 | NULLDATA_BLOCK | FEATURE_CLASS_C (1) | 395000 | 0 | 0 | ACTIVE (block 395000) | src/omnicore/rules.h:132 |
 | PUBKEYHASH_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:126 |
 | QSB_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB milestone (#41/#65)) | src/omnicore/rules.h:138 |
-| QSB_ID_V2_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB Class C sender rule (#162/#179)) | src/omnicore/rules.h:140 |
+| QSB_ID_V2_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB audit remediation (#118 H-2 / #179)) | src/omnicore/rules.h:140 |
 | SCRIPTHASH_BLOCK | — | 322000 | 0 | 0 | ACTIVE (block 322000) | src/omnicore/rules.h:128 |
 | SPCROWDCROSSOVER_FEATURE_BLOCK | FEATURE_SPCROWDCROSSOVER (7) | 395000 | 0 | NEVER (INT_MAX) | ACTIVE (block 395000) | src/omnicore/rules.h:178 |
 | TRADEALLPAIRS_FEATURE_BLOCK | FEATURE_TRADEALLPAIRS (8) | 438500 | 0 | NEVER (INT_MAX) | ACTIVE (block 438500) | src/omnicore/rules.h:180 |
@@ -64,7 +64,7 @@ activation transaction (or a code change) sets a real height.
 | MSC_STOV1_BLOCK | PLANNED | Phase 3/5 | Cross-property Send-to-Owners v1 distributions. |
 | NONFUNGIBLETOKEN_ISSUER_DATA | PLANNED | Phase 3 | Restrict NFT issuer-data updates to the property issuer (companion to FEATURE_NONFUNGIBLE). |
 | QSB_BLOCK | PLANNED | QSB milestone (#41/#65) | Quantum-Safe Bitcoin bare script spend authorization. |
-| QSB_ID_V2_BLOCK | PLANNED | QSB Class C sender rule (#162/#179) | Height-gated QSB v2 Class C sender attribution rule for 2-helper quantum-safe token spends. |
+| QSB_ID_V2_BLOCK | PLANNED | QSB audit remediation (#118 H-2 / #179) | Height-gated switch of QSB Omni destination identity (QSBHash) from commitment-only Hash160 (v1) to full-script Hash160 (v2). |
 | WITNESS_V0_BLOCK | PLANNED | Phase 2/3 L1 friction | Native SegWit (bc1q) support to reduce L1 transaction vsize and fees. |
 | WITNESS_V1_BLOCK | PLANNED | Phase 2/3 L1 friction | Taproot (bc1p) support to reduce L1 transaction vsize and fees. |
 

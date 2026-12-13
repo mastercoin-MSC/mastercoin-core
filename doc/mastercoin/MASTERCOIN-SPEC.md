@@ -67,12 +67,12 @@ Every consensus constant and design reservation across `src/omnicore/rules.h`, `
 | `19` | `FEATURE_SEND_TO_MANY` (`MSC_SEND_TO_MANY_BLOCK`) | `NEVER` | **BUILT (Gated)** | Type 7 batched sends; gated on `FEATURE_AMOUNTBOUNDS` (`rules.h:53`) |
 | `20` | `FEATURE_NFTS` (`MSC_NFT_BLOCK`) | `NEVER` | **BUILT (Gated)** | Companion NFT activation gate (`rules.h:55`, Regtest active) |
 | `21` | `FEATURE_AMOUNTBOUNDS` | `NEVER` | **BUILT (Gated)** | Reject `> INT64_MAX` amounts in DEx & STM (`rules.h:57`) |
-| `22` | `FEATURE_PEGGED` (`MSC_PEGGED_BLOCK`) | `NEVER` | **SPECIFIED** | Bonded redemption pegged currencies ([PEG-DESIGN.md](PEG-DESIGN.md), Draft PR #79) |
+| `22` | `FEATURE_PEGGED` (`PEGGED_FEATURE_BLOCK`) | `NEVER` | **SPECIFIED** | Bonded redemption pegged currencies ([PEG-DESIGN.md](PEG-DESIGN.md), Draft PR #79) |
 | `23` | `FEATURE_SAVINGS` (`MSC_SAVINGS_BLOCK`) | `NEVER` | **SPECIFIED** | L1 Savings & Reversible Sends ([design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)) |
 | `24` | `FEATURE_RATELIMIT` (`MSC_RATELIMIT_BLOCK`) | `NEVER` | **SPECIFIED** | L1 Rolling-Window Rate-Limited Addresses ([design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)) |
 | `25` | `FEATURE_VOTING` (`MSC_VOTING_BLOCK`) | `NEVER` | **SPECIFIED** | Optional Tier 2 binding DAC governance ([DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
 | — | `WITNESS_V0_BLOCK` / `WITNESS_V1_BLOCK` | `NEVER` | **BUILT (Gated)** | Native SegWit (`bc1q`) & Taproot (`bc1p`) L1 senders/recipients (`rules.cpp:243-244`) |
-| — | `QSB_BLOCK` / `QSB_ID_V2_BLOCK` | `NEVER` | **BUILT (Gated)** | Quantum-Safe Bitcoin spend authorization & Class C sender rule ([QSB-ADOPTION.md](QSB-ADOPTION.md)) |
+| — | `QSB_BLOCK` / `QSB_ID_V2_BLOCK` | `NEVER` | **BUILT (Gated)** | `QSB_BLOCK`: Quantum-Safe Bitcoin spend authorization & 2-helper Class C sender rule; `QSB_ID_V2_BLOCK`: full-script `QSBHash` v2 destination identity ([QSB-ADOPTION.md](QSB-ADOPTION.md)) |
 | — | `AUTHORITY_ROTATION_BLOCK` | `NEVER` | **BUILT (Gated)** | Steward activation/alert multisig rotation ([authority-rotation.md](authority-rotation.md)) |
 
 ### 3.2 Transaction Type Registry (`0..65535`)
@@ -96,7 +96,7 @@ Every consensus constant and design reservation across `src/omnicore/rules.h`, `
 | `70–72`, `185–186` | `CHANGE_ISSUER`, `ENABLE/DISABLE_FREEZING`, `FREEZE/UNFREEZE` | **LIVE** (`323230`) | Managed issuer rotation and compliance freezing |
 | `73`, `74` | `MSC_TYPE_ADD_DELEGATE`, `REMOVE_DELEGATE` | **BUILT (Gated)** | Delegated managed minting (`FEATURE_DELEGATEDISSUANCE = 17`) |
 | `80–82` | `PROPOSAL_CREATE`, `PROPOSAL_VOTE`, `PROPOSAL_EXECUTE` | **SPECIFIED** | Optional Tier 2 binding DAC governance (`FEATURE_VOTING = 25`, [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
-| `200` | `MSC_TYPE_ANYDATA` | **LIVE** (`0`) | Generic up-to-72-byte Class C data payload (`tx.cpp:998`) |
+| `200` | `MSC_TYPE_ANYDATA` | **LIVE** (`0`) | Generic up-to-72-byte Class C data payload (`tx.cpp:1031`) |
 | `65533–65535` | `DEACTIVATION`, `ACTIVATION`, `ALERT` | **LIVE** (`0`) | Protocol administration messages ([authority-rotation.md](authority-rotation.md)) |
 
 *(Legacy enum placeholders `2` Restricted Send, `15` Automatic Dispensary, `31` Notification, and `52` Promote Property remain inactive historical identifiers in `omnicore.h`.)*
@@ -146,7 +146,7 @@ Normative specifications: [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md), [PRIVA
   - **Confidential Amounts & Asset Graph:** Pedersen value commitments paired with 64-bit Bulletproof range proofs (`shielded_v2.rs`) hiding values and property IDs inside a unified multi-asset anonymity pool.
   - **Sender Anonymity:** Triptych logarithmic-size linkable ring proofs (`triptych.rs`) with recency-weighted decoy sampling and shuffled epoch batching over Tor/SOCKS5 (`ShieldedPoolServer`, 2-of-3 operator quorum).
   - **Harvest-Now-Decrypt-Later Post-Quantum Envelopes:** Hybrid **NIST FIPS 203 `ML-KEM-768` + `X25519`** note encryption (`pq_kem.rs`) so recorded ciphertexts remain confidential even against a future cryptographically relevant quantum computer (CRQC).
-  - **Monero-Style PQ Unified Subaddresses (`mscs1...`):** JSON-free, checksummed Bech32m-style subaddresses allowing users and merchants to issue unlinkable per-counterparty/per-invoice receiving addresses from a single `MCW1` encrypted wallet seed (`Mastercoin-Qt` Shielded tab `Alt+8` & `mastercoin-desktop`).
+  - **Monero-Style PQ Unified Subaddresses (`msc1...`):** JSON-free, checksummed Bech32m unified subaddresses (`subaddress.rs`, `SHIELDED_SUBADDR_HRP = "msc"`) allowing users and merchants to issue unlinkable per-counterparty/per-invoice receiving addresses from a single `MCW1` encrypted wallet seed (`Mastercoin-Qt` Shielded tab `Alt+8` & `mastercoin-desktop`).
 - **Programmable, Time-Boxed Compliance Disclosure:** Supersedes permanent static view keys with scoped, revocable, time-boxed disclosure capabilities (`PRIVACY-FOUNDATION.md` §2.4) so regulated stablecoin issuers and corporate treasurers can satisfy lawful audits without exposing global user history.
 - **L1 Anchoring & Honest Custody Boundary:** Every epoch anchors a 48-byte `"MSC1"` commitment on Bitcoin L1 (`wal.rs`) alongside Guix-backed operator attestation receipts. Pre-signed `nLockTime` unilateral L1 exits protect un-admitted peg-ins; once funds circulate in-pool, safety relies on the 2-of-3 operator quorum verified by per-transfer ZK solvency proofs (with BitVM §5.6 providing the trust-minimized upgrade path).
 
@@ -155,11 +155,11 @@ Normative specifications: [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md), [PRIVA
 Normative specifications: [QSB-ADOPTION.md](QSB-ADOPTION.md), [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md).
 
 - **Threat Addressed:** Standard Bitcoin ECDSA/Schnorr reveals the raw elliptic-curve public key on spend (or at rest in P2TR/reused P2PKH), allowing a sufficiently fast quantum attacker to derive the private key via Shor's algorithm and hijack an in-flight transaction or exposed balance.
-- **Mechanism:** Hash-based bare-script post-quantum spend authorization (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) binding the full spending transaction template via hardened `QSBHash`.
+- **Mechanism:** Hash-based bare-script post-quantum spend authorization (`QSB_BLOCK`), with `QSB_ID_V2_BLOCK` gating the full-script `QSBHash` v2 Omni destination identity (`ExtractOmniDestination`).
 - **Shipped Tooling (`main`, gated at `NEVER_ACTIVATED_BLOCK` on mainnet):**
   - Bech32 QSB addresses (`qs1` / `qst1` / `qsrt1`) and JSON-free `qsb1...` payment codes.
   - Durable AES-256-CBC encrypted `wallet.dat` persistence (SQLite & BDB) and dedicated **Mastercoin-Qt Quantum (QSB)** tab (`Alt+0`).
-  - **2-helper Class C spend flow** preserving deterministic Mastercoin sender attribution under `QSB_ID_V2_BLOCK`.
+  - **2-helper Config A Class C spend flow** preserving deterministic Mastercoin sender attribution under `QSB_BLOCK`.
   - **Public-only Multi-GPU Fleet Grinder (`contrib/mastercoin/qsb/`):** Exports public-only grind bundles (zero private key exposure) with sharded multi-GPU partitioning and crash-proof Colab/CLI checkpoint resume.
 
 ### 5.3 Pair-Agnostic Cross-Chain Atomic Swaps (`mastercoin-swap`)
@@ -219,6 +219,6 @@ To eliminate external `crates.io` supply-chain attacks and ensure reproducible o
 ## 6. Verification, Reproducibility & Security Posture
 
 1. **Stage 0 Mainnet Consensus Oracle:** Full mainnet replay of `main` against `v0.12.0.1` capturing `omni_getconsensushash` checkpoints ([REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) Phase 0). `mastercoin-indexer` is differentially tested against `omnicored` state hashes.
-2. **Continuous Fuzzing & Differential Suites:** C++ libFuzzer targets (`src/test/fuzz/omni_{payload,script,parse_tx}.cpp`, [fuzzing-omni.md](fuzzing-omni.md)) + Rust adversarial fuzz/property tests across `mastercoin-wire`, `mastercoin-shielded`, and `mastercoin-swap`.
+2. **Continuous Fuzzing & Differential Suites:** C++ libFuzzer targets (`src/test/fuzz/omni_{payload_parse,script_parse,parse_tx}.cpp`, [fuzzing-omni.md](fuzzing-omni.md)) + Rust adversarial fuzz/property tests across `mastercoin-wire`, `mastercoin-shielded`, and `mastercoin-swap`.
 3. **Full-Stack Live Non-Custodial Regtest E2E:** `contrib/mastercoin/tools/regtest_rust_e2e.py` exercises `omnicored` + `mastercoin-proxy` + `mastercoin-issuer` + `mastercoin-tx` (incl. Taproot `bcrt1p`) + `mastercoin-sponsor` (gasless send, live MetaDEx swap, live `MSC` `#1` operator bond check) + `mastercoin-indexer` end-to-end in ~10 seconds.
 4. **Reproducible Builds:** Guix deterministic build pipeline and independent builder attestation ([reproducible-build.md](reproducible-build.md), issues #62, #211).
