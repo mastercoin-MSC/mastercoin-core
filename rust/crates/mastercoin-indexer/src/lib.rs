@@ -11,7 +11,9 @@ pub mod state;
 
 pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
-pub use state::{IndexedTxResult, MetaDexOrder, OmniState, PropertyInfo, ReorgSafeIndexer};
+pub use state::{
+    CrowdsaleInfo, IndexedTxResult, MetaDexOrder, OmniState, PropertyInfo, ReorgSafeIndexer,
+};
 
 #[cfg(test)]
 mod tests {
@@ -361,5 +363,243 @@ mod tests {
         chunked.extend_from_slice(b"\r\n0\r\n\r\n");
         let assembled = decode_chunked_bytes(&chunked).expect("decode split UTF-8 chunks");
         assert_eq!(String::from_utf8(assembled).unwrap(), "a€");
+    }
+
+    #[test]
+    fn test_sto_crowdsale_metadex_cancels_and_snapshot_roundtrip() {
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest).encode();
+        let alice = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
+        let bob = Address::p2tr_from_xonly(&[0x44; 32], Network::Regtest).encode();
+        let carol = Address::p2tr_from_xonly(&[0x55; 32], Network::Regtest).encode();
+
+        let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            ParsedOmniTx {
+                txid: txid.to_string(),
+                sender: sender.to_string(),
+                reference: reference.map(|s| s.to_string()),
+                stm_outputs: BTreeMap::new(),
+                payload,
+            }
+        };
+
+        // Block 1: Issue fixed #3 (1000 units) and fixed #4 (1000 units)
+        let r1 = idx.connect_block(
+            1,
+            "h1".into(),
+            &[
+                ptx(
+                    "t1",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceFixed {
+                        ecosystem: 1,
+                        property_type: 1,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "Eq".into(),
+                        name: "Shares".into(),
+                        url: String::new(),
+                        data: String::new(),
+                        amount: 1000,
+                    },
+                ),
+                ptx(
+                    "t2",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceFixed {
+                        ecosystem: 1,
+                        property_type: 1,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "Div".into(),
+                        name: "Dividend".into(),
+                        url: String::new(),
+                        data: String::new(),
+                        amount: 1000,
+                    },
+                ),
+            ],
+        );
+        assert!(r1.iter().all(|r| r.valid));
+
+        // Block 2: Distribute Shares (#3): Alice=2, Bob=1, Carol=1 (total eligible = 4, issuer keeps 996)
+        // Then STO 10 units of Dividend (#4) to holders of Shares (#3):
+        // Exact shares: Alice = floor(10*2/4)=5, Bob = floor(10*1/4)=2, Carol = floor(10*1/4)=2
+        // Remainder = 1 -> goes to top holder (Alice: 5+1=6)!
+        let r2 = idx.connect_block(
+            2,
+            "h2".into(),
+            &[
+                ptx(
+                    "t3",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::SimpleSend {
+                        property_id: 3,
+                        amount: 2,
+                    },
+                ),
+                ptx(
+                    "t4",
+                    &issuer,
+                    Some(&bob),
+                    OmniPayload::SimpleSend {
+                        property_id: 3,
+                        amount: 1,
+                    },
+                ),
+                ptx(
+                    "t5",
+                    &issuer,
+                    Some(&carol),
+                    OmniPayload::SimpleSend {
+                        property_id: 3,
+                        amount: 1,
+                    },
+                ),
+                ptx(
+                    "t6",
+                    &issuer,
+                    None,
+                    OmniPayload::SendToOwners {
+                        property_id: 4,
+                        amount: 10,
+                        distribution_property: 3,
+                    },
+                ),
+            ],
+        );
+        assert!(r2.iter().all(|r| r.valid));
+        assert_eq!(idx.state.balance_of(&issuer, 4), 990);
+        assert_eq!(idx.state.balance_of(&alice, 4), 6);
+        assert_eq!(idx.state.balance_of(&bob, 4), 2);
+        assert_eq!(idx.state.balance_of(&carol, 4), 2);
+
+        // Block 3: Crowdsale #5 (Type 51), duplicate rejected, then CloseCrowdsale (Type 53)
+        let cs_payload = OmniPayload::IssuanceVariable {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Crowd".into(),
+            subcategory: "Sale".into(),
+            name: "CrowdToken".into(),
+            url: String::new(),
+            data: String::new(),
+            property_id_desired: 3,
+            amount_per_unit: 100_000_000,
+            deadline: 1_900_000_000,
+            early_bonus: 5,
+            issuer_percentage: 10,
+        };
+        let r3 = idx.connect_block(
+            3,
+            "h3".into(),
+            &[
+                ptx("t7", &issuer, None, cs_payload.clone()),
+                // Duplicate active crowdsale by same issuer in same ecosystem must fail
+                ptx("t8", &issuer, None, cs_payload),
+                // Non-issuer cannot close crowdsale
+                ptx(
+                    "t9",
+                    &alice,
+                    None,
+                    OmniPayload::CloseCrowdsale { property_id: 5 },
+                ),
+            ],
+        );
+        assert!(r3[0].valid);
+        assert!(!r3[1].valid);
+        assert!(!r3[2].valid);
+        assert!(idx.state.crowdsales[&5].active);
+
+        // Block 4: MetaDEx resting orders at 2 different prices, cancel-price (Type 26) cancels only 1:2,
+        // leaving 1:3 resting, then close crowdsale #5, then snapshot roundtrip!
+        let r4 = idx.connect_block(
+            4,
+            "h4".into(),
+            &[
+                ptx(
+                    "t10",
+                    &issuer,
+                    None,
+                    OmniPayload::MetaDexTrade {
+                        property_for_sale: 4,
+                        amount_for_sale: 100,
+                        property_desired: 3,
+                        amount_desired: 200, // price 2:1
+                    },
+                ),
+                ptx(
+                    "t11",
+                    &issuer,
+                    None,
+                    OmniPayload::MetaDexTrade {
+                        property_for_sale: 4,
+                        amount_for_sale: 50,
+                        property_desired: 3,
+                        amount_desired: 150, // price 3:1
+                    },
+                ),
+                // Cancel exact rational price 200/100 == 2/1 via reduced ratio 2/1
+                ptx(
+                    "t12",
+                    &issuer,
+                    None,
+                    OmniPayload::MetaDexCancelPrice {
+                        property_for_sale: 4,
+                        amount_for_sale: 1,
+                        property_desired: 3,
+                        amount_desired: 2,
+                    },
+                ),
+                ptx(
+                    "t13",
+                    &issuer,
+                    None,
+                    OmniPayload::CloseCrowdsale { property_id: 5 },
+                ),
+            ],
+        );
+        assert!(r4.iter().all(|r| r.valid));
+        assert!(!idx.state.crowdsales[&5].active);
+        assert_eq!(idx.state.metadex_orders.len(), 1);
+        assert_eq!(idx.state.reserved_of(&issuer, 4), 50);
+        assert_eq!(idx.state.balance_of(&issuer, 4), 940);
+
+        // Binary snapshot roundtrip must preserve exact OmniState & state_hash
+        let snap_bytes = idx.state.to_snapshot_bytes();
+        let restored = OmniState::from_snapshot_bytes(&snap_bytes).expect("restore snapshot");
+        assert_eq!(restored, idx.state);
+        assert_eq!(restored.state_hash(), idx.state.state_hash());
+
+        // Tampered byte must be rejected by SHA-256 checksum
+        let mut tampered = snap_bytes.clone();
+        tampered[12] ^= 0x01;
+        assert!(OmniState::from_snapshot_bytes(&tampered).is_err());
+
+        // Truncated snapshot & wrong magic must be rejected
+        assert!(OmniState::from_snapshot_bytes(&snap_bytes[..20]).is_err());
+        let mut bad_magic = snap_bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(OmniState::from_snapshot_bytes(&bad_magic).is_err());
+
+        // Block 5: MetaDexCancelEcosystem (Type 28) on restored indexer clears remaining resting order
+        let mut resumed = ReorgSafeIndexer::from_state(restored, 16);
+        let r5 = resumed.connect_block(
+            5,
+            "h5".into(),
+            &[ptx(
+                "t14",
+                &issuer,
+                None,
+                OmniPayload::MetaDexCancelEcosystem { ecosystem: 1 },
+            )],
+        );
+        assert!(r5[0].valid);
+        assert!(resumed.state.metadex_orders.is_empty());
+        assert_eq!(resumed.state.reserved_of(&issuer, 4), 0);
+        assert_eq!(resumed.state.balance_of(&issuer, 4), 990);
     }
 }

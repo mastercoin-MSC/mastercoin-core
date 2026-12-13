@@ -15,7 +15,9 @@ Usage:
   mastercoin-indexer sync \\
       --rpc <host:port> --rpc-user <user> --rpc-pass <pass> \\
       --network <mainnet|testnet|regtest> \\
-      [--from-height <h>] [--to-height <h>] [--verify-omnicored]
+      [--from-height <h>] [--to-height <h>] \\
+      [--load-snapshot <path>] [--save-snapshot <path>] \\
+      [--verify-omnicored]
 "
     );
 }
@@ -25,8 +27,10 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
     let mut rpc_user: Option<String> = None;
     let mut rpc_pass: Option<String> = None;
     let mut network = Network::Regtest;
-    let mut from_height: u32 = 1;
+    let mut from_height: Option<u32> = None;
     let mut to_height: Option<u32> = None;
+    let mut load_snapshot: Option<String> = None;
+    let mut save_snapshot: Option<String> = None;
     let mut verify_omnicored = false;
 
     let mut i = 0;
@@ -65,11 +69,12 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
             }
             "--from-height" => {
                 i += 1;
-                from_height = args
-                    .get(i)
-                    .ok_or("missing --from-height")?
-                    .parse()
-                    .map_err(|_| "invalid --from-height")?;
+                from_height = Some(
+                    args.get(i)
+                        .ok_or("missing --from-height")?
+                        .parse()
+                        .map_err(|_| "invalid --from-height")?,
+                );
             }
             "--to-height" => {
                 i += 1;
@@ -79,6 +84,14 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
                         .parse()
                         .map_err(|_| "invalid --to-height")?,
                 );
+            }
+            "--load-snapshot" => {
+                i += 1;
+                load_snapshot = Some(args.get(i).ok_or("missing --load-snapshot")?.clone());
+            }
+            "--save-snapshot" => {
+                i += 1;
+                save_snapshot = Some(args.get(i).ok_or("missing --save-snapshot")?.clone());
             }
             "--verify-omnicored" => verify_omnicored = true,
             other => return Err(format!("unknown flag '{}'", other)),
@@ -95,15 +108,50 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         Some(h) => h,
         None => client.get_block_count()?,
     };
-    if from_height > tip {
-        return Err(format!("from-height {} > tip {}", from_height, tip));
+
+    let mut indexer = if let Some(ref path) = load_snapshot {
+        let raw = std::fs::read(path)
+            .map_err(|e| format!("failed to read snapshot '{}': {}", path, e))?;
+        let state = mastercoin_indexer::OmniState::from_snapshot_bytes(&raw)?;
+        if state.network != network {
+            return Err(format!(
+                "snapshot network {:?} does not match --network {:?}",
+                state.network, network
+            ));
+        }
+        ReorgSafeIndexer::from_state(state, 64)
+    } else {
+        ReorgSafeIndexer::new(network, 64)
+    };
+
+    let start_height = match from_height {
+        Some(h) => h,
+        None if load_snapshot.is_some() => indexer
+            .state
+            .tip_height
+            .checked_add(1)
+            .ok_or("snapshot tip_height overflow")?,
+        None => 1,
+    };
+    if load_snapshot.is_none() && start_height > tip {
+        return Err(format!("from-height {} > tip {}", start_height, tip));
     }
 
-    let mut indexer = ReorgSafeIndexer::new(network, 64);
-    for h in from_height..=tip {
-        let hash = client.get_block_hash(h)?;
-        let txs = client.fetch_block_omni_txs(&hash, network)?;
-        indexer.connect_block(h, hash, &txs);
+    if start_height <= tip {
+        for h in start_height..=tip {
+            let hash = client.get_block_hash(h)?;
+            let txs = client.fetch_block_omni_txs(&hash, network)?;
+            indexer.connect_block(h, hash, &txs);
+        }
+    }
+
+    if let Some(ref path) = save_snapshot {
+        let bytes = indexer.state.to_snapshot_bytes();
+        let tmp_path = format!("{}.tmp.{}", path, std::process::id());
+        std::fs::write(&tmp_path, &bytes)
+            .map_err(|e| format!("failed to write temp snapshot '{}': {}", tmp_path, e))?;
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("failed to commit snapshot '{}': {}", path, e))?;
     }
 
     let mut verified_balances = 0usize;

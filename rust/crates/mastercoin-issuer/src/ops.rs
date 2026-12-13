@@ -582,4 +582,104 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn test_issuer_pegged_currency_lifecycle_builders() {
+        use mastercoin_wire::{BondWithdrawAction, PegConfig, PegMode};
+
+        let issuer_sk = sk(45);
+        let issuer_addr =
+            Address::p2tr_from_xonly(&issuer_sk.taproot_output_xonly(), Network::Regtest);
+        let funding = IssuerFunding::new(
+            vec![UtxoInput {
+                outpoint: OutPoint::from_display_hex(&"cd".repeat(32), 0).unwrap(),
+                value_sats: 100_000,
+                kind: SpendingKind::P2tr,
+                secret_key: Some(issuer_sk),
+            }],
+            vec![],
+            issuer_addr,
+            5,
+        );
+
+        let peg_cfg = PegConfig {
+            mode: PegMode::PhaseA,
+            bond_property: 1,
+            ratio_num: 1,
+            ratio_den: 1,
+            coverage_buffer_bps: 0,
+            epoch_blocks: 144,
+            min_redeem: 10_000_000,
+            withdraw_delay_blocks: 1008,
+            oracle_threshold: 0,
+            oracles: vec![],
+        };
+        let t54 = issue_pegged_property(1, 2, "Fin", "Peg", "PegUSD", "", "", peg_cfg, &funding)
+            .expect("issue_pegged_property");
+        assert!(t54.signed);
+
+        let t57 = deposit_bond(5, 500_000_000, &funding).expect("deposit_bond");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&t57.payload_hex).unwrap()).unwrap(),
+            OmniPayload::BondDeposit {
+                property_id: 5,
+                amount: 500_000_000
+            }
+        );
+
+        let t58 = issue_against_bond(5, 250_000_000, &funding).expect("issue_against_bond");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&t58.payload_hex).unwrap()).unwrap(),
+            OmniPayload::IssueAgainstBond {
+                property_id: 5,
+                amount: 250_000_000
+            }
+        );
+
+        let t59 = redeem_request(5, 100_000_000, &funding).expect("redeem_request");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&t59.payload_hex).unwrap()).unwrap(),
+            OmniPayload::RedeemRequest {
+                property_id: 5,
+                amount: 100_000_000
+            }
+        );
+
+        let t60 = withdraw_bond(5, 50_000_000, BondWithdrawAction::Request, &funding)
+            .expect("withdraw_bond");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&t60.payload_hex).unwrap()).unwrap(),
+            OmniPayload::BondWithdraw {
+                property_id: 5,
+                amount: 50_000_000,
+                action: BondWithdrawAction::Request
+            }
+        );
+
+        let t61 = attest_price(5, 100_000_000, 250_000_000, &funding).expect("attest_price");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&t61.payload_hex).unwrap()).unwrap(),
+            OmniPayload::PriceAttestation {
+                property_id: 5,
+                price: 100_000_000,
+                backed_supply: 250_000_000
+            }
+        );
+
+        let t62 = update_oracle_set(
+            5,
+            1,
+            vec!["mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string()],
+            &funding,
+        )
+        .expect("update_oracle_set");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&t62.payload_hex).unwrap()).unwrap(),
+            OmniPayload::OracleSetUpdate {
+                property_id: 5,
+                oracle_threshold: 1,
+                oracles: vec!["mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string()]
+            }
+        );
+    }
 }
