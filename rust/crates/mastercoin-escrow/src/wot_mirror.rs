@@ -7,20 +7,21 @@
 //!   blinded trade proofs, and Blind Schnorr anonymous reviews).
 //! - Clients verify every cryptographic signature locally before inserting into [`WotGraph`]:
 //!   a compromised mirror CANNOT forge a vouch, receipt, review, or revocation.
-//! - RFC 7686 fail-closed: `.onion` mirror addresses strictly require a loopback SOCKS5 proxy
-//!   (`ATYP = 0x03` remote domain resolution) and never leak `.onion` lookups to clearnet DNS.
+//! - RFC 7686 fail-closed: `.onion` (and bare `onion`) mirror addresses strictly require a
+//!   loopback SOCKS5 proxy (`ATYP = 0x03` remote domain resolution) and never leak `.onion`
+//!   lookups to clearnet DNS.
 //!
 //! Zero external dependencies (`std` + workspace crates only).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
@@ -30,15 +31,23 @@ use crate::wot::{AttestationKind, WotGraph};
 use crate::wot_store::{
     escape_json, field_unique_array, field_unique_bool, field_unique_str, field_unique_u64,
     parse_and_verify_artifact_fields, parse_json_root_object, parse_verified_artifact_json,
-    JsonVal, WotArtifact, MAX_STORE_FILE_BYTES,
+    JsonVal, WotArtifact,
 };
 
 /// Maximum total verified artifacts held in a single mirror feed.
 pub const MAX_MIRROR_FEED_ITEMS: usize = 16_384;
 /// Number of slots reserved exclusively for emergency revocations once non-revocation capacity fills.
 pub const MIRROR_REVOCATION_RESERVE: usize = 2_048;
-/// Per-signer artifact cap on a mirror so one Sybil cannot exhaust the shared feed.
+/// Maximum persisted mirror feed file size (32 MiB), comfortably holding 16,384 artifacts.
+pub const MAX_MIRROR_FEED_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Byte budget reserved exclusively for emergency revocations inside the 32 MiB mirror feed cap.
+const MIRROR_REVOCATION_BYTE_RESERVE: usize = 4 * 1024 * 1024;
+/// Maximum JSON payload bytes across all entries (leaves room for JSON wrapper + commas).
+const MAX_MIRROR_FEED_PAYLOAD_BYTES: usize = MAX_MIRROR_FEED_FILE_BYTES - (256 * 1024);
+/// Per-signer non-revocation artifact cap so one Sybil cannot exhaust the shared feed.
 pub const MAX_MIRROR_ITEMS_PER_SIGNER: usize = 64;
+/// Dedicated per-signer revocation cap so normal activity / blind reviews never block revocations.
+pub const MAX_MIRROR_REVOCATIONS_PER_SIGNER: usize = 64;
 /// Maximum HTTP request header bytes accepted by the mirror server.
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 /// Maximum HTTP request body bytes accepted by `POST /wot/submit`.
@@ -53,20 +62,33 @@ pub const MAX_FEED_LIMIT: usize = 512;
 const MAX_CONCURRENT_CONNS: usize = 64;
 /// Maximum sequential pages fetched in a single `sync_into_graph` call.
 const MAX_SYNC_PAGES: usize = 64;
-/// Socket read/write timeout on the mirror server.
+/// Total end-to-end request deadline on the mirror server (blocks Slowloris thread pinning).
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
-/// Socket connect/read/write timeout on the mirror client.
+/// Total end-to-end request/response deadline on the mirror client.
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Undo record allowing exact rollback of an appended feed entry if atomic persistence fails.
+#[derive(Debug, Clone)]
+struct PushUndo {
+    digest: [u8; 32],
+    signer: [u8; 33],
+    is_rev: bool,
+    added_bytes: usize,
+}
 
 /// In-memory append-only state for a WOT mirror feed.
 #[derive(Debug, Default)]
 struct MirrorFeedState {
     /// Canonical verified artifact JSON strings in append order (`seq = index`).
     entries: Vec<String>,
+    /// Cumulative byte size of `entries` plus separating commas.
+    total_payload_bytes: usize,
     /// SHA-256 digest of each canonical artifact JSON for O(log N) deduplication.
     digests: BTreeSet<[u8; 32]>,
-    /// Per-signer submission count (Sybil flood cap).
-    signer_counts: BTreeMap<[u8; 33], usize>,
+    /// Per-signer non-revocation submission count (Sybil flood cap).
+    non_rev_signer_counts: BTreeMap<[u8; 33], usize>,
+    /// Dedicated per-signer emergency revocation count (isolated from normal quota).
+    rev_signer_counts: BTreeMap<[u8; 33], usize>,
 }
 
 impl MirrorFeedState {
@@ -77,7 +99,7 @@ impl MirrorFeedState {
         )
     }
 
-    fn push_verified(&mut self, artifact: WotArtifact) -> Result<(u64, usize), (u16, String)> {
+    fn push_verified(&mut self, artifact: WotArtifact) -> Result<(u64, usize, PushUndo), (u16, String)> {
         let canonical = artifact.to_json();
         let digest = sha256(canonical.as_bytes());
         if self.digests.contains(&digest) {
@@ -92,35 +114,74 @@ impl MirrorFeedState {
             return Err((429, "mirror feed capacity reached".to_string()));
         }
 
+        let added_bytes = canonical.len() + usize::from(!self.entries.is_empty());
+        let next_bytes = self.total_payload_bytes.saturating_add(added_bytes);
+        let non_rev_byte_cap =
+            MAX_MIRROR_FEED_PAYLOAD_BYTES.saturating_sub(MIRROR_REVOCATION_BYTE_RESERVE);
+        if next_bytes > MAX_MIRROR_FEED_PAYLOAD_BYTES
+            || (!is_rev && next_bytes > non_rev_byte_cap)
+        {
+            return Err((429, "mirror feed byte capacity reached".to_string()));
+        }
+
         let signer = artifact.signer_pubkey();
-        let count = self.signer_counts.get(&signer).copied().unwrap_or(0);
-        if count >= MAX_MIRROR_ITEMS_PER_SIGNER {
+        let (counts, cap) = if is_rev {
+            (&mut self.rev_signer_counts, MAX_MIRROR_REVOCATIONS_PER_SIGNER)
+        } else {
+            (&mut self.non_rev_signer_counts, MAX_MIRROR_ITEMS_PER_SIGNER)
+        };
+        let count = counts.get(&signer).copied().unwrap_or(0);
+        if count >= cap {
             return Err((
                 429,
-                format!(
-                    "per-signer mirror quota ({}) reached",
-                    MAX_MIRROR_ITEMS_PER_SIGNER
-                ),
+                format!("per-signer mirror quota ({}) reached", cap),
             ));
         }
 
         let seq = self.entries.len() as u64;
         self.entries.push(canonical);
+        self.total_payload_bytes = next_bytes;
         self.digests.insert(digest);
-        self.signer_counts.insert(signer, count + 1);
-        Ok((seq, self.entries.len()))
+        counts.insert(signer, count + 1);
+        Ok((
+            seq,
+            self.entries.len(),
+            PushUndo {
+                digest,
+                signer,
+                is_rev,
+                added_bytes,
+            },
+        ))
     }
 
-    fn load_from_path(path: &Path) -> Result<Self, String> {
-        let f = File::open(path).map_err(|e| format!("open mirror feed: {}", e))?;
+    fn rollback_last(&mut self, undo: PushUndo) {
+        self.entries.pop();
+        self.total_payload_bytes = self.total_payload_bytes.saturating_sub(undo.added_bytes);
+        self.digests.remove(&undo.digest);
+        let counts = if undo.is_rev {
+            &mut self.rev_signer_counts
+        } else {
+            &mut self.non_rev_signer_counts
+        };
+        if let Some(c) = counts.get_mut(&undo.signer) {
+            if *c <= 1 {
+                counts.remove(&undo.signer);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+
+    fn load_from_file(f: File) -> Result<Self, String> {
         let mut raw = Vec::new();
-        f.take((MAX_STORE_FILE_BYTES + 1) as u64)
+        f.take((MAX_MIRROR_FEED_FILE_BYTES + 1) as u64)
             .read_to_end(&mut raw)
             .map_err(|e| format!("read mirror feed: {}", e))?;
-        if raw.len() > MAX_STORE_FILE_BYTES {
+        if raw.len() > MAX_MIRROR_FEED_FILE_BYTES {
             return Err(format!(
                 "mirror feed file exceeds {} byte cap",
-                MAX_STORE_FILE_BYTES
+                MAX_MIRROR_FEED_FILE_BYTES
             ));
         }
         let text =
@@ -152,11 +213,11 @@ impl MirrorFeedState {
 }
 
 fn save_feed_json_atomic(path: &Path, json: &str) -> Result<(), String> {
-    if json.len() > MAX_STORE_FILE_BYTES {
+    if json.len() > MAX_MIRROR_FEED_FILE_BYTES {
         return Err(format!(
             "mirror feed snapshot {} bytes exceeds {} byte cap",
             json.len(),
-            MAX_STORE_FILE_BYTES
+            MAX_MIRROR_FEED_FILE_BYTES
         ));
     }
     if let Some(parent) = path.parent() {
@@ -221,8 +282,12 @@ impl WotMirrorServer {
         }
 
         let initial_state = match persist_path.as_ref() {
-            Some(p) if p.exists() => MirrorFeedState::load_from_path(p)?,
-            _ => MirrorFeedState::default(),
+            Some(p) => match File::open(p) {
+                Ok(f) => MirrorFeedState::load_from_file(f)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => MirrorFeedState::default(),
+                Err(e) => return Err(format!("open mirror feed '{}': {}", p.display(), e)),
+            },
+            None => MirrorFeedState::default(),
         };
 
         let listener = TcpListener::bind(bind_addr)
@@ -264,7 +329,12 @@ impl WotMirrorServer {
                         let ac = Arc::clone(&active_conns);
                         let _ = thread::spawn(move || {
                             let _guard = ConnGuard(ac);
-                            handle_mirror_conn(stream, &st, &pl, pp.as_deref().map(PathBuf::as_path));
+                            handle_mirror_conn(
+                                stream,
+                                &st,
+                                &pl,
+                                pp.as_deref().map(PathBuf::as_path),
+                            );
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -329,24 +399,54 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
+fn parse_strict_usize(s: &str) -> Result<usize, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid unsigned integer".to_string());
+    }
+    s.parse::<usize>()
+        .map_err(|_| "unsigned integer overflow".to_string())
+}
+
+fn parse_strict_u64(s: &str) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid unsigned integer".to_string());
+    }
+    s.parse::<u64>()
+        .map_err(|_| "unsigned integer overflow".to_string())
+}
+
+fn remaining_until(deadline: Instant) -> Result<Duration, (u16, String)> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| (408, "request deadline exceeded".to_string()))
+}
+
+fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest, (u16, String)> {
+    let max_header_buf = MAX_HTTP_HEADER_BYTES + 4;
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
         if let Some(pos) = find_crlfcrlf(&buf) {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err((431, "HTTP headers exceed cap".to_string()));
+            }
             break pos;
         }
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+        if buf.len() >= max_header_buf {
             return Err((431, "HTTP headers exceed cap".to_string()));
         }
+        let rem = remaining_until(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        // Bound the socket read slice directly so zero drained bytes are ever dropped.
+        let max_read = (max_header_buf - buf.len()).min(tmp.len());
         let n = stream
-            .read(&mut tmp)
+            .read(&mut tmp[..max_read])
             .map_err(|e| (400, format!("read request: {}", e)))?;
         if n == 0 {
             return Err((400, "unexpected EOF reading HTTP headers".to_string()));
         }
-        let take = n.min(MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len()) + 4);
-        buf.extend_from_slice(&tmp[..take]);
+        buf.extend_from_slice(&tmp[..n]);
     };
 
     let header_bytes = &buf[..header_end];
@@ -356,13 +456,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     let req_line = lines
         .next()
         .ok_or_else(|| (400, "empty HTTP request".to_string()))?;
-    let mut parts = req_line.split_whitespace();
+    let mut parts = req_line.split(' ');
     let method = parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| (400, "missing HTTP method".to_string()))?
         .to_string();
     let target = parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| (400, "missing HTTP target".to_string()))?
         .to_string();
     let version = parts
@@ -389,8 +491,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
             if content_length.is_some() {
                 return Err((400, "duplicate Content-Length header".to_string()));
             }
-            let len = vtrim
-                .parse::<usize>()
+            let len = parse_strict_usize(vtrim)
                 .map_err(|_| (400, "invalid Content-Length".to_string()))?;
             if len > MAX_MIRROR_REQUEST_BODY_BYTES {
                 return Err((
@@ -410,17 +511,16 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     let mut body = Vec::with_capacity(want_len);
     if buf.len() > body_start {
         let extra = &buf[body_start..];
-        if extra.len() > want_len {
-            body.extend_from_slice(&extra[..want_len]);
-        } else {
-            body.extend_from_slice(extra);
-        }
+        let copy_n = extra.len().min(want_len);
+        body.extend_from_slice(&extra[..copy_n]);
     }
+    let mut chunk = [0u8; 4096];
     while body.len() < want_len {
-        let need = want_len - body.len();
-        let mut chunk = vec![0u8; need.min(4096)];
+        let rem = remaining_until(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        let need = (want_len - body.len()).min(chunk.len());
         let n = stream
-            .read(&mut chunk)
+            .read(&mut chunk[..need])
             .map_err(|e| (400, format!("read request body: {}", e)))?;
         if n == 0 {
             return Err((400, "truncated HTTP request body".to_string()));
@@ -459,6 +559,7 @@ fn status_reason(code: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
@@ -484,7 +585,7 @@ fn parse_feed_query(query: Option<&str>) -> Result<(u64, usize), String> {
                             return Err("duplicate 'since' parameter".to_string());
                         }
                         since = Some(
-                            v.parse::<u64>()
+                            parse_strict_u64(v)
                                 .map_err(|_| "invalid 'since' parameter".to_string())?,
                         );
                     }
@@ -492,8 +593,7 @@ fn parse_feed_query(query: Option<&str>) -> Result<(u64, usize), String> {
                         if limit.is_some() {
                             return Err("duplicate 'limit' parameter".to_string());
                         }
-                        let parsed = v
-                            .parse::<usize>()
+                        let parsed = parse_strict_usize(v)
                             .map_err(|_| "invalid 'limit' parameter".to_string())?;
                         if parsed == 0 || parsed > MAX_FEED_LIMIT {
                             return Err(format!("'limit' must be in 1..={}", MAX_FEED_LIMIT));
@@ -514,10 +614,11 @@ fn handle_mirror_conn(
     persist_lock: &Mutex<()>,
     persist_path: Option<&Path>,
 ) {
+    let deadline = Instant::now() + SERVER_IO_TIMEOUT;
     let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
 
-    let req = match read_http_request(&mut stream) {
+    let req = match read_http_request(&mut stream, deadline) {
         Ok(r) => r,
         Err((code, msg)) => {
             let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&msg));
@@ -566,7 +667,9 @@ fn handle_mirror_conn(
             Ok((since, limit)) => match state.lock() {
                 Ok(guard) => {
                     let total = guard.entries.len() as u64;
-                    let start = (since as usize).min(guard.entries.len());
+                    let start = usize::try_from(since)
+                        .unwrap_or(guard.entries.len())
+                        .min(guard.entries.len());
                     let end = start.saturating_add(limit).min(guard.entries.len());
                     let slice = guard.entries[start..end].join(",");
                     drop(guard);
@@ -591,7 +694,7 @@ fn handle_mirror_conn(
                     "{\"ok\":false,\"error\":\"unexpected query parameters\"}".to_string(),
                 )
             } else {
-                // Verify JSON + cryptography BEFORE acquiring the state mutex!
+                // Verify JSON + cryptography BEFORE acquiring any lock!
                 let body_str = match std::str::from_utf8(&req.body) {
                     Ok(s) => s,
                     Err(_) => {
@@ -613,28 +716,45 @@ fn handle_mirror_conn(
                     }
                 };
 
-                let mut snapshot_to_write: Option<String> = None;
-                let push_res = match state.lock() {
-                    Ok(mut guard) => {
-                        let r = guard.push_verified(verified);
-                        if r.is_ok() && persist_path.is_some() {
-                            snapshot_to_write = Some(guard.snapshot_json());
+                // Serialize concurrent submissions via `persist_lock` when persistence is enabled
+                // so snapshots written to disk are strictly monotonic (zero stale-overwrite race)
+                // and `GET /wot/feed` / `GET /wot/health` never block on disk I/O.
+                let submit_res: Result<(u64, usize), (u16, String)> = if let Some(path) = persist_path
+                {
+                    match persist_lock.lock() {
+                        Err(_) => Err((500, "mirror persist lock poisoned".to_string())),
+                        Ok(_io_guard) => {
+                            let pushed = match state.lock() {
+                                Ok(mut guard) => guard
+                                    .push_verified(verified)
+                                    .map(|(seq, total, undo)| (seq, total, undo, guard.snapshot_json())),
+                                Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+                            };
+                            match pushed {
+                                Ok((seq, total, undo, snap)) => {
+                                    if let Err(e) = save_feed_json_atomic(path, &snap) {
+                                        if let Ok(mut guard) = state.lock() {
+                                            guard.rollback_last(undo);
+                                        }
+                                        Err((500, format!("persist mirror feed failed: {}", e)))
+                                    } else {
+                                        Ok((seq, total))
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            }
                         }
-                        r
                     }
-                    Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+                } else {
+                    match state.lock() {
+                        Ok(mut guard) => guard
+                            .push_verified(verified)
+                            .map(|(seq, total, _undo)| (seq, total)),
+                        Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+                    }
                 };
 
-                // Persist outside the main state lock (serialized via persist_lock).
-                if let (Ok(_), Some(path), Some(snap)) =
-                    (&push_res, persist_path, snapshot_to_write)
-                {
-                    if let Ok(_io_guard) = persist_lock.lock() {
-                        let _ = save_feed_json_atomic(path, &snap);
-                    }
-                }
-
-                match push_res {
+                match submit_res {
                     Ok((seq, total)) => (
                         200,
                         format!("{{\"ok\":true,\"seq\":{},\"total\":{}}}", seq, total),
@@ -713,7 +833,7 @@ pub struct WotMirrorClient {
 
 impl WotMirrorClient {
     /// Creates a mirror client for `mirror_addr` (`host:port` or `[::1]:port`), optionally routed
-    /// through a loopback SOCKS5 proxy (required whenever `host` ends in `.onion`).
+    /// through a loopback SOCKS5 proxy (required whenever `host` is `.onion` / `onion`).
     pub fn new(mirror_addr: &str, socks5_proxy: Option<SocketAddr>) -> Result<Self, String> {
         let (host, port) = parse_host_port(mirror_addr)?;
         if let Some(proxy) = socks5_proxy {
@@ -783,6 +903,7 @@ impl WotMirrorClient {
         path_and_query: &str,
         body: Option<&str>,
     ) -> Result<(u16, String), String> {
+        let deadline = Instant::now() + CLIENT_IO_TIMEOUT;
         let mut stream = self.connect()?;
         let host_header = if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.port)
@@ -809,10 +930,26 @@ impl WotMirrorClient {
             .map_err(|e| format!("send HTTP request: {}", e))?;
 
         let mut raw = Vec::new();
-        stream
-            .take((MAX_MIRROR_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("read HTTP response: {}", e))?;
+        let mut chunk = [0u8; 4096];
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| "mirror HTTP response deadline exceeded".to_string())?;
+            let _ = stream.set_read_timeout(Some(rem));
+            let cap_left = (MAX_MIRROR_RESPONSE_BYTES + 1).saturating_sub(raw.len());
+            if cap_left == 0 {
+                break;
+            }
+            let to_read = cap_left.min(chunk.len());
+            let n = stream
+                .read(&mut chunk[..to_read])
+                .map_err(|e| format!("read HTTP response: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
         if raw.len() > MAX_MIRROR_RESPONSE_BYTES {
             return Err(format!(
                 "mirror HTTP response exceeds {} byte cap",
@@ -820,20 +957,23 @@ impl WotMirrorClient {
             ));
         }
 
-        let header_end =
-            find_crlfcrlf(&raw).ok_or_else(|| "malformed HTTP response (missing header end)".to_string())?;
+        let header_end = find_crlfcrlf(&raw)
+            .ok_or_else(|| "malformed HTTP response (missing header end)".to_string())?;
         let head_str = std::str::from_utf8(&raw[..header_end])
             .map_err(|_| "non-UTF-8 HTTP response headers".to_string())?;
         let mut lines = head_str.split("\r\n");
         let status_line = lines
             .next()
             .ok_or_else(|| "empty HTTP response".to_string())?;
-        let mut sp = status_line.split_whitespace();
+        let mut sp = status_line.split(' ');
         let proto = sp.next().ok_or("missing HTTP response version")?;
-        if !proto.starts_with("HTTP/1.") {
+        if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
             return Err("unsupported HTTP response version".to_string());
         }
         let code_str = sp.next().ok_or("missing HTTP status code")?;
+        if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid HTTP status code".to_string());
+        }
         let status = code_str
             .parse::<u16>()
             .map_err(|_| "invalid HTTP status code".to_string())?;
@@ -850,8 +990,7 @@ impl WotMirrorClient {
                         return Err("duplicate Content-Length in response".to_string());
                     }
                     expected_len = Some(
-                        val.trim()
-                            .parse::<usize>()
+                        parse_strict_usize(val.trim())
                             .map_err(|_| "invalid response Content-Length".to_string())?,
                     );
                 }
@@ -878,8 +1017,7 @@ impl WotMirrorClient {
         let (status, body) = self.http_request("GET", "/wot/health", None)?;
         let root = parse_json_root_object(&body)?;
         if status != 200 || field_unique_bool(&root, "ok")? != Some(true) {
-            let err = field_unique_str(&root, "error")?
-                .unwrap_or("mirror health check failed");
+            let err = field_unique_str(&root, "error")?.unwrap_or("mirror health check failed");
             return Err(format!("mirror error (HTTP {}): {}", status, err));
         }
         let feed_len = field_unique_u64(&root, "feed_len")?.ok_or("missing feed_len")?;
@@ -917,6 +1055,9 @@ impl WotMirrorClient {
         }
         let next_since = field_unique_u64(&root, "next_since")?.ok_or("missing next_since")?;
         let total = field_unique_u64(&root, "total")?.ok_or("missing total")?;
+        if next_since > total {
+            return Err("malicious mirror returned next_since > total".to_string());
+        }
         let arr = field_unique_array(&root, "artifacts")?
             .ok_or_else(|| "missing 'artifacts' array in feed response".to_string())?;
         if arr.len() > MAX_FEED_LIMIT {
@@ -1027,9 +1168,8 @@ impl WotMirrorClient {
 }
 
 fn is_onion_host(host: &str) -> bool {
-    host.trim_end_matches('.')
-        .to_ascii_lowercase()
-        .ends_with(".onion")
+    let norm = host.trim_end_matches('.').to_ascii_lowercase();
+    norm == "onion" || norm.ends_with(".onion")
 }
 
 fn parse_host_port(addr: &str) -> Result<(String, u16), String> {
@@ -1037,22 +1177,29 @@ fn parse_host_port(addr: &str) -> Result<(String, u16), String> {
     if s.is_empty() {
         return Err("mirror address cannot be empty".to_string());
     }
-    if s.bytes()
-        .any(|b| b <= 0x20 || b == b'/' || b == b'?' || b == b'#' || b == b'@')
-    {
-        return Err("mirror address contains invalid URL/control characters".to_string());
-    }
     let (host, port_str) = if let Some(rest) = s.strip_prefix('[') {
         let (h, p) = rest
             .split_once("]:")
             .ok_or_else(|| "IPv6 mirror address must use [host]:port format".to_string())?;
+        h.parse::<Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 address inside [...]".to_string())?;
         (h, p)
     } else {
-        s.rsplit_once(':')
-            .ok_or_else(|| "mirror address must be in host:port format".to_string())?
+        let (h, p) = s
+            .rsplit_once(':')
+            .ok_or_else(|| "mirror address must be in host:port format".to_string())?;
+        if h.is_empty()
+            || h.len() > 253
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return Err("invalid mirror hostname (ASCII alphanumeric, '-', '.' only)".to_string());
+        }
+        (h, p)
     };
-    if host.is_empty() || host.len() > 253 {
-        return Err("mirror host must be 1..=253 bytes".to_string());
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid mirror port".to_string());
     }
     let port = port_str
         .parse::<u16>()
@@ -1108,7 +1255,7 @@ fn connect_via_socks5(proxy: SocketAddr, host: &str, port: u16) -> Result<TcpStr
         return Err(format!("socks5 connect rejected (rep=0x{:02x})", head[1]));
     }
     let drain_len = match head[3] {
-        0x01 => 4 + 2, // IPv4 + port
+        0x01 => 4 + 2,  // IPv4 + port
         0x04 => 16 + 2, // IPv6 + port
         0x03 => {
             let mut dlen = [0u8; 1];
@@ -1232,9 +1379,13 @@ mod tests {
 
     #[test]
     fn onion_mirror_fails_closed_without_socks5_and_succeeds_over_socks5() {
-        // 1. Fail closed without SOCKS5 (both lowercase and uppercase/trailing-dot)
+        // 1. Fail closed without SOCKS5 (lowercase, uppercase, trailing dot, bare "onion", control chars)
         assert!(WotMirrorClient::new("wotmirrorxyz.onion:80", None).is_err());
         assert!(WotMirrorClient::new("WOTMIRRORXYZ.ONION.:80", None).is_err());
+        assert!(WotMirrorClient::new("onion:80", None).is_err());
+        assert!(WotMirrorClient::new("hidden.onion\x7f:80", None).is_err());
+        assert!(WotMirrorClient::new("127.0.0.1:+80", None).is_err());
+        assert!(WotMirrorClient::new("[not-an-ipv6]:80", None).is_err());
         // Non-loopback SOCKS5 rejected
         assert!(WotMirrorClient::new(
             "wotmirrorxyz.onion:80",
@@ -1299,8 +1450,14 @@ mod tests {
     }
 
     #[test]
-    fn mirror_rejects_forged_and_oversized_submissions() {
-        let server = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+    fn mirror_rejects_forged_and_oversized_and_handles_large_headers_and_revocation_quota() {
+        let mut rnd = [0u8; 6];
+        fill_os_random(&mut rnd).unwrap();
+        let feed_path =
+            std::env::temp_dir().join(format!("mc_wot_mirror_{}.json", hex::encode(&rnd)));
+
+        let server =
+            WotMirrorServer::bind("127.0.0.1:0".parse().unwrap(), Some(feed_path.clone())).unwrap();
         let addr = server.local_addr();
 
         // 1. Forged signature rejected with 400
@@ -1341,10 +1498,76 @@ mod tests {
         s2.read_to_string(&mut resp2).unwrap();
         assert!(resp2.starts_with("HTTP/1.1 413 "), "got: {}", resp2);
 
-        // Feed remains untouched
-        let client = WotMirrorClient::new(&addr.to_string(), None).unwrap();
-        assert_eq!(client.health().unwrap().0, 0);
+        // 3. BLOCKER 4 regression: headers near MAX_HTTP_HEADER_BYTES (~7700 bytes) + valid body
+        // must NOT drop body bytes and must return 200 OK!
+        let valid_json = card.to_ingest_json();
+        let pad_header = format!("X-Pad: {}\r\n", "a".repeat(7500));
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        let req3 = format!(
+            "POST /wot/submit HTTP/1.1\r\nHost: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr,
+            pad_header,
+            valid_json.len(),
+            valid_json
+        );
+        s3.write_all(req3.as_bytes()).unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 200 "), "got: {}", resp3);
 
+        // 4. Restart mirror from persisted feed_path -> verifies atomic persistence survived!
         server.shutdown();
+        let server2 =
+            WotMirrorServer::bind("127.0.0.1:0".parse().unwrap(), Some(feed_path.clone())).unwrap();
+        let client2 = WotMirrorClient::new(&server2.local_addr().to_string(), None).unwrap();
+        assert_eq!(client2.health().unwrap().0, 1);
+
+        // 5. MEDIUM 2 regression: separate revocation quota lets a signer publish an emergency
+        // revocation even after exhausting MAX_MIRROR_ITEMS_PER_SIGNER (64) normal items!
+        let mut state = MirrorFeedState::default();
+        let issuer_sk = sk(82);
+        for i in 0..MAX_MIRROR_ITEMS_PER_SIGNER {
+            let subj = sk(100 + (i as u8));
+            let v = WotAttestation::create_signed(
+                &issuer_sk,
+                subj.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 50 },
+                1_000 + i as u64,
+                [0u8; 32],
+            )
+            .unwrap();
+            assert!(state.push_verified(WotArtifact::Attestation(v)).is_ok());
+        }
+        // 65th normal vouch hits 429
+        let extra_v = WotAttestation::create_signed(
+            &issuer_sk,
+            sk(200).compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 50 },
+            2_000,
+            [0u8; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            state.push_verified(WotArtifact::Attestation(extra_v)).unwrap_err().0,
+            429
+        );
+        // Emergency revocation from the same signer STILL succeeds via dedicated revocation quota!
+        let emer_rev = WotAttestation::create_signed(
+            &issuer_sk,
+            sk(200).compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Revoke {
+                reason_hash: sha256(b"urgent"),
+            },
+            2_001,
+            [0u8; 32],
+        )
+        .unwrap();
+        assert!(state.push_verified(WotArtifact::Attestation(emer_rev)).is_ok());
+
+        server2.shutdown();
+        let _ = fs::remove_file(&feed_path);
     }
 }

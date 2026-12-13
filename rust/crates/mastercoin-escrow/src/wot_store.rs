@@ -23,8 +23,8 @@ use crate::wot::{
 pub const MAX_BUNDLE_BYTES: usize = 512 * 1024;
 /// Maximum number of artifacts in a single portable passport bundle.
 pub const MAX_BUNDLE_ARTIFACTS: usize = 1_024;
-/// Maximum local persistent WOT store file size (4 MiB).
-pub const MAX_STORE_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum local persistent WOT store file size (32 MiB).
+pub const MAX_STORE_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum JSON nesting depth accepted by the strict parser.
 const MAX_JSON_DEPTH: usize = 16;
 
@@ -516,30 +516,38 @@ pub(crate) fn field_unique_bool(
 
 pub(crate) fn parse_pubkey_hex(s: &str, label: &str) -> Result<[u8; 33], String> {
     let t = s.trim();
-    if t.len() != 66 {
-        return Err(format!("{} must be 33-byte compressed pubkey (66 hex chars)", label));
+    if t.len() != 66 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{} must be 33-byte compressed pubkey (66 hex chars)",
+            label
+        ));
     }
     let raw = hex::decode(t).map_err(|_| format!("invalid hex for {}", label))?;
-    let mut out = [0u8; 33];
-    out.copy_from_slice(&raw);
-    Ok(out)
+    raw.try_into()
+        .map_err(|_| format!("{} decoded length mismatch", label))
 }
 
 pub(crate) fn parse_hex_32(s: &str, label: &str) -> Result<[u8; 32], String> {
     let t = s.trim();
-    if t.len() != 64 {
+    if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{} must be 32 bytes (64 hex chars)", label));
     }
     let raw = hex::decode(t).map_err(|_| format!("invalid hex for {}", label))?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&raw);
-    Ok(out)
+    raw.try_into()
+        .map_err(|_| format!("{} decoded length mismatch", label))
 }
 
 pub(crate) fn parse_der_sig_hex(s: &str, label: &str) -> Result<Vec<u8>, String> {
     let t = s.trim();
-    if t.len() < 16 || t.len() > 144 || t.len() % 2 != 0 {
-        return Err(format!("{} must be a BIP-66 DER signature (16..=144 hex chars)", label));
+    if t.len() < 16
+        || t.len() > 144
+        || t.len() % 2 != 0
+        || !t.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "{} must be a BIP-66 DER signature (16..=144 hex chars)",
+            label
+        ));
     }
     hex::decode(t).map_err(|_| format!("invalid hex for {}", label))
 }
@@ -789,50 +797,64 @@ pub fn parse_verified_artifact_json(json: &str) -> Result<WotArtifact, String> {
 
 /// Exports a portable, self-carried "Passport Bundle" JSON for `(subject_pubkey, role)`.
 ///
-/// Includes the subject's `IdentityCard`, all attestations about them, their blinded trade
-/// proofs, and verified anonymous reviews (capped at `MAX_BUNDLE_ARTIFACTS`).
+/// Includes the subject's `IdentityCard`, attestations about them, blinded trade proofs, and
+/// verified anonymous reviews (bounded by both `MAX_BUNDLE_ARTIFACTS` and `MAX_BUNDLE_BYTES`).
 pub fn export_passport_bundle_json(
     graph: &WotGraph,
     subject_pubkey: &[u8; 33],
     role: WotRole,
 ) -> String {
+    let prefix = format!(
+        "{{\"schema\":\"mastercoin-wot-bundle-v1\",\"subject_pubkey\":\"{}\",\"role\":\"{}\",\"artifacts\":[",
+        hex::encode(subject_pubkey),
+        role.as_str(),
+    );
+    let suffix = "]}";
+    let mut used_bytes = prefix.len() + suffix.len();
     let mut items: Vec<String> = Vec::new();
+    let mut try_push = |json: String| -> bool {
+        if items.len() >= MAX_BUNDLE_ARTIFACTS {
+            return false;
+        }
+        let extra = json.len() + usize::from(!items.is_empty());
+        if used_bytes.saturating_add(extra) > MAX_BUNDLE_BYTES {
+            return false;
+        }
+        used_bytes += extra;
+        items.push(json);
+        true
+    };
+
     for card in graph.cards() {
         if &card.identity_pubkey == subject_pubkey && card.role == role {
-            items.push(card.to_ingest_json());
+            if !try_push(card.to_ingest_json()) {
+                break;
+            }
         }
     }
     for att in graph.attestations() {
         if &att.subject_pubkey == subject_pubkey && att.role == role {
-            if items.len() >= MAX_BUNDLE_ARTIFACTS {
+            if !try_push(att.to_json()) {
                 break;
             }
-            items.push(att.to_json());
         }
     }
     for proof in graph.receipts() {
         if &proof.subject_pubkey == subject_pubkey && proof.subject_role == role {
-            if items.len() >= MAX_BUNDLE_ARTIFACTS {
+            if !try_push(proof.to_json()) {
                 break;
             }
-            items.push(proof.to_json());
         }
     }
     for rev in graph.reviews() {
         if &rev.token.subject_pubkey == subject_pubkey && rev.token.subject_role == role {
-            if items.len() >= MAX_BUNDLE_ARTIFACTS {
+            if !try_push(rev.to_json()) {
                 break;
             }
-            items.push(rev.to_json());
         }
     }
 
-    format!(
-        "{{\"schema\":\"mastercoin-wot-bundle-v1\",\"subject_pubkey\":\"{}\",\"role\":\"{}\",\"artifacts\":[{}]}}",
-        hex::encode(subject_pubkey),
-        role.as_str(),
-        items.join(",")
-    )
+    format!("{}{}{}", prefix, items.join(","), suffix)
 }
 
 /// Ingests either a single signed [`WotArtifact`] JSON object OR a portable `mastercoin-wot-bundle-v1`
@@ -973,6 +995,20 @@ pub fn save_wot_graph(path: &Path, graph: &WotGraph) -> Result<(), String> {
 /// Loads a [`WotGraph`] from `path`, strictly validating and re-verifying every cryptographic signature.
 pub fn load_wot_graph(path: &Path) -> Result<WotGraph, String> {
     let f = File::open(path).map_err(|e| format!("open WOT store: {}", e))?;
+    load_wot_graph_from_file(f)
+}
+
+/// Loads `path` if it exists, or returns a fresh empty [`WotGraph`] if `path` does not exist yet.
+/// Permission and other I/O errors are surfaced rather than masked as an empty graph.
+pub fn load_or_new_wot_graph(path: &Path) -> Result<WotGraph, String> {
+    match File::open(path) {
+        Ok(f) => load_wot_graph_from_file(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WotGraph::new()),
+        Err(e) => Err(format!("open WOT store: {}", e)),
+    }
+}
+
+fn load_wot_graph_from_file(f: File) -> Result<WotGraph, String> {
     let mut raw = Vec::new();
     f.take((MAX_STORE_FILE_BYTES + 1) as u64)
         .read_to_end(&mut raw)
@@ -991,6 +1027,7 @@ pub fn load_wot_graph(path: &Path) -> Result<WotGraph, String> {
     }
 
     let mut graph = WotGraph::new();
+    let mut seed_keys = std::collections::BTreeSet::new();
     if let Some(seeds) = field_unique_array(&root, "trusted_seeds")? {
         for item in seeds {
             let JsonVal::Object(sf) = item else {
@@ -1005,28 +1042,44 @@ pub fn load_wot_graph(path: &Path) -> Result<WotGraph, String> {
                 return Err("seed weight must be in 1..=100".to_string());
             }
             graph.add_trusted_seed(pk, w as u8)?;
+            seed_keys.insert(pk);
         }
     }
 
     if let Some(artifacts) = field_unique_array(&root, "artifacts")? {
+        // Parse and cryptographically verify all artifacts up front, then insert in dependency
+        // order (seed attestations -> other attestations -> cards/receipts/reviews) so hop-1 peers
+        // with >32 entries older than a seed's vouch timestamp never hit the untrusted actor cap.
+        let mut seed_attestations = Vec::new();
+        let mut other_attestations = Vec::new();
+        let mut remaining = Vec::new();
         for item in artifacts {
             let JsonVal::Object(af) = item else {
                 return Err("artifacts entry must be a JSON object".to_string());
             };
-            let art = parse_and_verify_artifact_fields(af)?;
+            match parse_and_verify_artifact_fields(af)? {
+                WotArtifact::Attestation(att) => {
+                    if seed_keys.contains(&att.issuer_pubkey) {
+                        seed_attestations.push(att);
+                    } else {
+                        other_attestations.push(att);
+                    }
+                }
+                other => remaining.push(other),
+            }
+        }
+        for att in seed_attestations {
+            graph.insert_verified_attestation(att)?;
+        }
+        for att in other_attestations {
+            graph.insert_verified_attestation(att)?;
+        }
+        for art in remaining {
             art.insert_verified_into(&mut graph)?;
         }
     }
 
     Ok(graph)
-}
-
-/// Loads `path` if it exists, or returns a fresh empty [`WotGraph`] if `path` does not exist yet.
-pub fn load_or_new_wot_graph(path: &Path) -> Result<WotGraph, String> {
-    if !path.exists() {
-        return Ok(WotGraph::new());
-    }
-    load_wot_graph(path)
 }
 
 pub(crate) fn escape_json(s: &str) -> String {
@@ -1198,5 +1251,64 @@ mod tests {
             .evaluate(seller_sk.compressed_pubkey(), WotRole::Seller)
             .unwrap();
         assert_eq!(ev2, ev);
+    }
+
+    #[test]
+    fn rejects_0x_prefixed_hex_without_panicking_and_reloads_hop1_older_attestations() {
+        // BLOCKER 1 regression: "0x" + 64 hex = 66 chars must return Err, never panic.
+        let bad_pk = format!("0x{}", "aa".repeat(32));
+        assert!(parse_pubkey_hex(&bad_pk, "pubkey").is_err());
+        let bad_32 = format!("0x{}", "bb".repeat(31));
+        assert!(parse_hex_32(&bad_32, "hash").is_err());
+        let bad_sig = format!("0x{}", "30".repeat(30));
+        assert!(parse_der_sig_hex(&bad_sig, "sig").is_err());
+
+        let malicious_json = format!(
+            "{{\"kind\":\"card\",\"version\":1,\"identity_pubkey\":\"{}\",\"role\":\"seller\",\"display_name\":\"x\",\"fee_bps\":0,\"issued_at\":1,\"signature\":\"{}\"}}",
+            bad_pk,
+            "30".repeat(32)
+        );
+        assert!(parse_verified_artifact_json(&malicious_json).is_err());
+
+        // BLOCKER 3 regression: hop-1 peer has 35 attestations at t=1000..1034, while seed vouch
+        // has newer timestamp t=2000; saving and reloading must succeed without hitting the
+        // 32-entry untrusted quota!
+        let seed_sk = sk(91);
+        let peer_sk = sk(92);
+        let mut graph = WotGraph::new();
+        graph.add_trusted_seed(seed_sk.compressed_pubkey(), 100).unwrap();
+        let seed_vouch = WotAttestation::create_signed(
+            &seed_sk,
+            peer_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            AttestationKind::Vouch { weight: 100 },
+            2_000,
+            [0u8; 32],
+        )
+        .unwrap();
+        graph.ingest_attestation(seed_vouch).unwrap();
+
+        for i in 0u8..35 {
+            let subj = sk(100 + i);
+            let att = WotAttestation::create_signed(
+                &peer_sk,
+                subj.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 80 },
+                1_000 + i as u64,
+                [0u8; 32],
+            )
+            .unwrap();
+            graph.ingest_attestation(att).unwrap();
+        }
+        assert_eq!(graph.attestations().len(), 36);
+
+        let mut rnd = [0u8; 6];
+        fill_os_random(&mut rnd).unwrap();
+        let path = std::env::temp_dir().join(format!("mc_wot_order_{}.json", hex::encode(&rnd)));
+        save_wot_graph(&path, &graph).unwrap();
+        let reloaded = load_wot_graph(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(reloaded.attestations().len(), 36);
     }
 }

@@ -79,8 +79,8 @@ fn print_usage() {
          \x20            (--nonce-wif <wif> | --nonce-wif-file <path>) --blinded-challenge <64hex>\n\
          \x20 blind-review --issuer <66hex> --subject <66hex> --role <role> --token-id <64hex>\n\
          \x20              (--reviewer-wif <wif> | --reviewer-wif-file <path>)\n\
-         \x20              --blind-r <66hex> --blind-s <64hex> --alpha <64hex> --rating <1..5>\n\
-         \x20              [--comment <str> | --comment-hash <64hex>] [--timestamp <u64>]\n\
+         \x20              --blind-r <66hex> --blind-s <64hex> (--alpha <64hex> | --alpha-file <path>)\n\
+         \x20              --rating <1..5> [--comment <str> | --comment-hash <64hex>] [--timestamp <u64>]\n\
          \x20 seed-add --store <path> --pubkey <66hex> [--weight <1..100>]\n\
          \x20 seed-remove --store <path> --pubkey <66hex>\n\
          \x20 ingest --store <path> --file <artifact_or_bundle.json>\n\
@@ -174,9 +174,11 @@ fn load_secret_key_from_flags(
         (None, Some(path)) => {
             let f = File::open(path).map_err(|e| format!("open {}: {}", file_flag, e))?;
             let mut raw = Vec::new();
-            f.take(256)
-                .read_to_end(&mut raw)
-                .map_err(|e| format!("read {}: {}", file_flag, e))?;
+            let read_res = f.take(256).read_to_end(&mut raw);
+            if let Err(e) = read_res {
+                zeroize_bytes(&mut raw);
+                return Err(format!("read {}: {}", file_flag, e));
+            }
             let res = std::str::from_utf8(&raw)
                 .map_err(|_| format!("{} is not valid UTF-8", file_flag))
                 .and_then(|s| {
@@ -197,6 +199,37 @@ fn load_secret_key_from_flags(
     }
 }
 
+fn load_bytes_32_secret_from_flags(
+    flags: &BTreeMap<String, String>,
+    val_flag: &str,
+    file_flag: &str,
+) -> Result<[u8; 32], String> {
+    match (flags.get(val_flag), flags.get(file_flag)) {
+        (Some(_), Some(_)) => Err(format!(
+            "specify only one of '{}' or '{}'",
+            val_flag, file_flag
+        )),
+        (Some(v), None) => parse_bytes_32(v, val_flag),
+        (None, Some(path)) => {
+            let f = File::open(path).map_err(|e| format!("open {}: {}", file_flag, e))?;
+            let mut raw = Vec::new();
+            if let Err(e) = f.take(256).read_to_end(&mut raw) {
+                zeroize_bytes(&mut raw);
+                return Err(format!("read {}: {}", file_flag, e));
+            }
+            let res = std::str::from_utf8(&raw)
+                .map_err(|_| format!("{} is not valid UTF-8", file_flag))
+                .and_then(|s| parse_bytes_32(s, file_flag));
+            zeroize_bytes(&mut raw);
+            res
+        }
+        (None, None) => Err(format!(
+            "missing required '{}' or '{}'",
+            val_flag, file_flag
+        )),
+    }
+}
+
 fn parse_network(s: Option<&str>) -> Result<(Network, &'static str), String> {
     match s.unwrap_or("mainnet").trim().to_ascii_lowercase().as_str() {
         "mainnet" | "main" => Ok((Network::Mainnet, "mainnet")),
@@ -211,24 +244,24 @@ fn parse_network(s: Option<&str>) -> Result<(Network, &'static str), String> {
 
 fn parse_pubkey_33(s: &str, label: &str) -> Result<[u8; 33], String> {
     let t = s.trim();
-    if t.len() != 66 {
+    if t.len() != 66 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{} must be 66 hex chars (33 bytes)", label));
     }
     let bytes = hex::decode(t).map_err(|_| format!("invalid hex for {}", label))?;
-    let mut out = [0u8; 33];
-    out.copy_from_slice(&bytes);
-    Ok(out)
+    bytes
+        .try_into()
+        .map_err(|_| format!("{} decoded length mismatch", label))
 }
 
 fn parse_bytes_32(s: &str, label: &str) -> Result<[u8; 32], String> {
     let t = s.trim();
-    if t.len() != 64 {
+    if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{} must be 64 hex chars (32 bytes)", label));
     }
     let bytes = hex::decode(t).map_err(|_| format!("invalid hex for {}", label))?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
+    bytes
+        .try_into()
+        .map_err(|_| format!("{} decoded length mismatch", label))
 }
 
 fn now_unix_secs() -> Result<u64, String> {
@@ -568,6 +601,7 @@ fn cmd_blind_review(args: &[String]) -> Result<(), String> {
             "--blind-r",
             "--blind-s",
             "--alpha",
+            "--alpha-file",
             "--rating",
             "--comment",
             "--comment-hash",
@@ -582,13 +616,13 @@ fn cmd_blind_review(args: &[String]) -> Result<(), String> {
         load_secret_key_from_flags(&flags, "--reviewer-wif", "--reviewer-wif-file")?;
     let blind_r = parse_pubkey_33(req_flag(&flags, "--blind-r")?, "--blind-r")?;
     let blind_s = parse_bytes_32(req_flag(&flags, "--blind-s")?, "--blind-s")?;
-    let mut alpha = parse_bytes_32(req_flag(&flags, "--alpha")?, "--alpha")?;
     let rating = req_flag(&flags, "--rating")?
         .trim()
         .parse::<u8>()
         .map_err(|_| "invalid --rating (expected 1..=5)".to_string())?;
     let comment_hash = parse_hash_or_text(&flags, "--comment", "--comment-hash")?;
     let ts = parse_timestamp(&flags)?;
+    let mut alpha = load_bytes_32_secret_from_flags(&flags, "--alpha", "--alpha-file")?;
 
     let tok_res = BlindReviewToken::finalize_unblinded(
         issuer,
@@ -636,7 +670,9 @@ fn cmd_seed_remove(args: &[String]) -> Result<(), String> {
     let pk = parse_pubkey_33(req_flag(&flags, "--pubkey")?, "--pubkey")?;
     let mut graph = load_or_new_wot_graph(&store_path)?;
     let removed = graph.remove_trusted_seed(&pk);
-    save_wot_graph(&store_path, &graph)?;
+    if removed {
+        save_wot_graph(&store_path, &graph)?;
+    }
     println!(
         "{{\"ok\":true,\"removed\":{},\"total_seeds\":{}}}",
         removed,
