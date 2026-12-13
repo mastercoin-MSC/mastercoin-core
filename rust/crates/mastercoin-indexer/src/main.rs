@@ -108,11 +108,18 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
 
     let mut verified_balances = 0usize;
     if verify_omnicored {
-        // Verify every indexed (address, property_id) balance & reserved amount against omnicored
-        let mut keys: Vec<(String, u32)> = indexer.state.balances.keys().cloned().collect();
+        // Bidirectional parity check: collect all (address, property_id) pairs from both
+        // indexer.state AND omnicored's omni_getallbalancesforid for every indexed property.
+        let mut keys: std::collections::BTreeSet<(String, u32)> =
+            indexer.state.balances.keys().cloned().collect();
         for k in indexer.state.reserved.keys() {
-            if !keys.contains(k) {
-                keys.push(k.clone());
+            keys.insert(k.clone());
+        }
+        for &pid in indexer.state.properties.keys() {
+            if pid >= 3 {
+                for (addr, _bal, _res) in client.omni_get_all_balances_for_id(pid)? {
+                    keys.insert((addr, pid));
+                }
             }
         }
         for (addr, pid) in keys {

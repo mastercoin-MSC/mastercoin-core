@@ -78,16 +78,16 @@ impl BitcoinRpcClient {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let body_bytes = &raw[header_end + 4..];
-        let body_str = std::str::from_utf8(body_bytes)
-            .map_err(|_| "non-UTF8 JSON body from RPC".to_string())?;
-        let decoded_body = if header_str
+        let is_chunked = header_str
             .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-        {
-            decode_chunked(body_str)?
+            .contains("transfer-encoding: chunked");
+        let assembled_bytes = if is_chunked {
+            decode_chunked_bytes(body_bytes)?
         } else {
-            body_str.to_string()
+            body_bytes.to_vec()
         };
+        let decoded_body = String::from_utf8(assembled_bytes)
+            .map_err(|_| "non-UTF8 JSON body from RPC".to_string())?;
 
         if status_code != 200 {
             return Err(format!(
@@ -97,7 +97,7 @@ impl BitcoinRpcClient {
                 decoded_body.trim()
             ));
         }
-        if let Some(err_val) = extract_json_raw(&decoded_body, "error") {
+        if let Some(err_val) = extract_top_level_json_raw(&decoded_body, "error") {
             if !err_val.starts_with("null") {
                 return Err(format!("RPC {} error: {}", method, decoded_body.trim()));
             }
@@ -136,10 +136,36 @@ impl BitcoinRpcClient {
             "omni_getbalance",
             &format!("[\"{}\",{}]", address, property_id),
         )?;
-        let res_obj = extract_json_raw(&resp, "result").ok_or("missing result in omni_getbalance")?;
-        let bal = extract_json_str(res_obj, "balance").ok_or("missing balance in omni_getbalance")?;
-        let reserved = extract_json_str(res_obj, "reserved").unwrap_or_else(|| "0".to_string());
+        let res_obj = extract_top_level_json_raw(&resp, "result")
+            .ok_or("missing result in omni_getbalance")?;
+        let bal = extract_top_level_json_str(res_obj, "balance")
+            .ok_or("missing balance in omni_getbalance")?;
+        let reserved =
+            extract_top_level_json_str(res_obj, "reserved").unwrap_or_else(|| "0".to_string());
         Ok((bal, reserved))
+    }
+
+    /// Query `omnicored`'s `omni_getallbalancesforid(property_id)` for bidirectional parity verification.
+    pub fn omni_get_all_balances_for_id(
+        &self,
+        property_id: u32,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        let resp = self.call("omni_getallbalancesforid", &format!("[{}]", property_id))?;
+        let arr_rest = extract_top_level_json_raw(&resp, "result")
+            .ok_or("missing result in omni_getallbalancesforid")?
+            .strip_prefix('[')
+            .ok_or("omni_getallbalancesforid result is not an array")?;
+        let mut out = Vec::new();
+        for obj in iter_json_array_objects(arr_rest)? {
+            let addr = extract_top_level_json_str(obj, "address")
+                .ok_or("missing address in omni_getallbalancesforid")?;
+            let bal = extract_top_level_json_str(obj, "balance")
+                .ok_or("missing balance in omni_getallbalancesforid")?;
+            let res =
+                extract_top_level_json_str(obj, "reserved").unwrap_or_else(|| "0".to_string());
+            out.push((addr, bal, res));
+        }
+        Ok(out)
     }
 }
 
@@ -192,7 +218,9 @@ pub fn parse_getblock_v3_omni_txs(
             continue;
         };
 
-        if let Some(parsed) = parse_class_c_tx(&tx, sender_addr.encode(), network)? {
+        // Malformed or truncated `"omni"` OP_RETURN payloads are non-fatal (skip like omnicored)
+        // so an arbitrary on-chain OP_RETURN can never halt block synchronization.
+        if let Ok(Some(parsed)) = parse_class_c_tx(&tx, sender_addr.encode(), network) {
             out.push(parsed);
         }
     }
@@ -346,23 +374,30 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn decode_chunked(body: &str) -> Result<String, String> {
-    let mut out = String::new();
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body on raw bytes (RFC 9112 §7.1),
+/// stripping optional `;ext=val` chunk extensions and preserving multi-byte UTF-8 sequences
+/// split across chunk boundaries.
+pub fn decode_chunked_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
     let mut rest = body;
     loop {
-        let Some((size_line, after)) = rest.split_once("\r\n") else {
-            break;
+        let Some(crlf) = find_subslice(rest, b"\r\n") else {
+            return Err("unterminated chunked size line".to_string());
         };
-        let size = usize::from_str_radix(size_line.trim(), 16)
-            .map_err(|_| "invalid chunked encoding size".to_string())?;
+        let size_line = std::str::from_utf8(&rest[..crlf])
+            .map_err(|_| "non-UTF8 chunk size line".to_string())?;
+        let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex_size, 16)
+            .map_err(|_| format!("invalid chunked encoding size '{}'", hex_size))?;
+        let after = &rest[crlf + 2..];
         if size == 0 {
             break;
         }
-        if after.len() < size {
-            return Err("truncated chunked response".to_string());
+        if after.len() < size + 2 || &after[size..size + 2] != b"\r\n" {
+            return Err("truncated or malformed chunked response".to_string());
         }
-        out.push_str(&after[..size]);
-        rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+        out.extend_from_slice(&after[..size]);
+        rest = &after[size + 2..];
     }
     Ok(out)
 }

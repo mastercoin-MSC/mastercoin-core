@@ -290,4 +290,76 @@ mod tests {
             true
         );
     }
+
+    #[test]
+    fn test_qa_regressions_change_after_recipient_malformed_omni_and_utf8_chunked() {
+        use crate::rpc::decode_chunked_bytes;
+        use mastercoin_wire::hex;
+
+        // 1. HIGH-1: [OP_RETURN, recipient, sender_change] must select recipient (omnicore.cpp:1114-1125)
+        let sender = Address::p2wpkh_from_pubkey(&[0x02; 33], Network::Regtest);
+        let recip = Address::p2tr_from_xonly(&[0x55; 32], Network::Regtest);
+        let tx = make_tx(
+            &OmniPayload::SimpleSend {
+                property_id: 3,
+                amount: 100,
+            },
+            vec![
+                TxOut {
+                    value: 990,
+                    script_pubkey: recip.script_pubkey(),
+                },
+                TxOut {
+                    value: 50_000,
+                    script_pubkey: sender.script_pubkey(),
+                },
+            ],
+        );
+        let parsed = parse_class_c_tx(&tx, sender.encode(), Network::Regtest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(recip.encode().as_str()));
+
+        // 2. HIGH-2: Malformed "omni" OP_RETURN in getblock(v3) must be skipped, not halt sync
+        let bad_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: [0x22; 32],
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: 0,
+                // OP_RETURN + push 6 bytes: "omni" + 2 truncated garbage bytes
+                script_pubkey: vec![0x6a, 0x06, b'o', b'm', b'n', b'i', 0x00, 0x00],
+            }],
+            lock_time: 0,
+        };
+        let spk_hex = hex::encode(&sender.script_pubkey());
+        let block_json = format!(
+            "{{\"result\":{{\"tx\":[{{\"vin\":[{{\"prevout\":{{\"scriptPubKey\":{{\"hex\":\"{}\"}}}}}}],\"hex\":\"{}\"}},{{\"vin\":[{{\"prevout\":{{\"scriptPubKey\":{{\"hex\":\"{}\"}}}}}}],\"hex\":\"{}\"}}]}} }}",
+            spk_hex,
+            hex::encode(&bad_tx.serialize()),
+            spk_hex,
+            hex::encode(&tx.serialize()),
+        );
+        let parsed_txs = parse_getblock_v3_omni_txs(&block_json, Network::Regtest)
+            .expect("malformed omni OP_RETURN must not halt block sync");
+        assert_eq!(parsed_txs.len(), 1);
+        assert_eq!(parsed_txs[0].reference.as_deref(), Some(recip.encode().as_str()));
+
+        // 3. HIGH-3: Multi-byte UTF-8 ("€" = E2 82 AC) split across chunk boundaries + chunk extension
+        let mut chunked = Vec::new();
+        chunked.extend_from_slice(b"2;ext=1\r\n");
+        chunked.extend_from_slice(&[b'a', 0xe2]);
+        chunked.extend_from_slice(b"\r\n2\r\n");
+        chunked.extend_from_slice(&[0x82, 0xac]);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let assembled = decode_chunked_bytes(&chunked).expect("decode split UTF-8 chunks");
+        assert_eq!(String::from_utf8(assembled).unwrap(), "a€");
+    }
 }

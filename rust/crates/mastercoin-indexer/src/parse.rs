@@ -168,7 +168,7 @@ pub fn parse_class_c_tx(
     };
     let payload = OmniPayload::decode(&raw_payload).map_err(|e| e.to_string())?;
 
-    let mut reference: Option<String> = None;
+    let mut non_exodus_outputs: Vec<String> = Vec::new();
     let mut stm_outputs = BTreeMap::new();
     for (vout_idx, txo) in tx.outputs.iter().enumerate() {
         if let Some(addr) = script_pubkey_to_address(&txo.script_pubkey, network) {
@@ -179,9 +179,27 @@ pub fn parse_class_c_tx(
             if vout_idx <= u8::MAX as usize {
                 stm_outputs.insert(vout_idx as u8, encoded.clone());
             }
-            reference = Some(encoded);
+            non_exodus_outputs.push(encoded);
         }
     }
+
+    // Exact parity with `src/omnicore/omnicore.cpp:1096-1126`:
+    // If there are >= 2 non-Exodus spendable outputs, ignore the first output paying `sender`
+    // as BTC change (`changeRemoved = true`), then pick the highest-vout remaining output.
+    let reference = if non_exodus_outputs.len() <= 1 {
+        non_exodus_outputs.into_iter().next()
+    } else {
+        let mut change_removed = false;
+        let mut selected: Option<String> = None;
+        for addr in non_exodus_outputs {
+            if !change_removed && addr == sender {
+                change_removed = true;
+                continue;
+            }
+            selected = Some(addr);
+        }
+        selected
+    };
 
     Ok(Some(ParsedOmniTx {
         txid: tx.txid_hex(),
