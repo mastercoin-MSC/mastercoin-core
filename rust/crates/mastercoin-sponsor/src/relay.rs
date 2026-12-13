@@ -175,10 +175,14 @@ impl GaslessRelay {
             .map_err(|e| format!("invalid sender_address: {}", e))?;
         let recipient_addr = Address::parse(&req.recipient_address)
             .map_err(|e| format!("invalid recipient_address: {}", e))?;
-        let relay_is_main = self.network == Network::Mainnet;
-        if (sender_addr.network == Network::Mainnet) != relay_is_main
-            || (recipient_addr.network == Network::Mainnet) != relay_is_main
-        {
+        let addr_matches_net = |a: &Address| {
+            if a.is_witness() {
+                a.network == self.network
+            } else {
+                (a.network == Network::Mainnet) == (self.network == Network::Mainnet)
+            }
+        };
+        if !addr_matches_net(&sender_addr) || !addr_matches_net(&recipient_addr) {
             return Err("sender and recipient addresses must match relay network".to_string());
         }
 

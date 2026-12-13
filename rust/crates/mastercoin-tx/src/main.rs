@@ -954,8 +954,11 @@ fn cmd_build_send_nft(args: &[String]) -> Result<(), String> {
 
     let start = token_start.ok_or("--start is required")?;
     let end = token_end.ok_or("--end is required")?;
-    if start == 0 || end < start {
-        return Err("NFT token range requires 1 <= start <= end".to_string());
+    if start == 0 || end < start || end > i64::MAX as u64 {
+        return Err(format!(
+            "NFT token range requires 1 <= start <= end <= {}",
+            i64::MAX
+        ));
     }
     let built = build_class_c_tx(&BuildClassCRequest {
         payload: OmniPayload::SendNonFungible {
@@ -1075,8 +1078,11 @@ fn cmd_build_set_nft_data(args: &[String]) -> Result<(), String> {
 
     let start = token_start.ok_or("--start is required")?;
     let end = token_end.ok_or("--end is required")?;
-    if start == 0 || end < start {
-        return Err("NFT token range requires 1 <= start <= end".to_string());
+    if start == 0 || end < start || end > i64::MAX as u64 {
+        return Err(format!(
+            "NFT token range requires 1 <= start <= end <= {}",
+            i64::MAX
+        ));
     }
     let data_str = data.ok_or("--data is required")?;
     if data_str.contains('\0') {

@@ -244,9 +244,9 @@ impl Address {
         if matches!(
             lower_prefix.as_deref(),
             Some("bc1q") | Some("tb1q") | Some("bcrt")
-        ) || (s.len() >= 3
-            && (s[..3].eq_ignore_ascii_case("bc1") || s[..3].eq_ignore_ascii_case("tb1")))
-        {
+        ) || s.get(..3).map_or(false, |p| {
+            p.eq_ignore_ascii_case("bc1") || p.eq_ignore_ascii_case("tb1")
+        }) {
             return try_decode_bech32_v0(s);
         }
 
@@ -427,9 +427,11 @@ mod tests {
         assert!(rt_str.starts_with("bcrt1q"));
         assert_eq!(Address::parse(&rt_str).unwrap(), rt);
 
-        // Reject mixed case, bad checksum, and witness v1 (Bech32m)
+        // Reject mixed case, bad checksum, witness v1 (Bech32m), and multi-byte UTF-8 without panicking
         assert!(Address::parse("bc1Qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_err());
         assert!(Address::parse("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5").is_err());
         assert!(Address::parse("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0").is_err());
+        assert!(Address::parse("a€").is_err());
+        assert!(Address::parse("🦀bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_err());
     }
 }
