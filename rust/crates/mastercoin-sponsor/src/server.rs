@@ -3,6 +3,7 @@
 //! - Exposes `/healthz`, `/api/v1/status`, `/api/v1/sponsor/prepare`, `/api/v1/sponsor/finalize`,
 //!   `/api/v1/escrow/draft`, and `/api/v1/treasury/report`
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -93,6 +94,9 @@ pub fn spawn_sponsor_server(
                     if shutdown_bg.load(Ordering::SeqCst) {
                         break;
                     }
+                    // macOS/BSD inherit O_NONBLOCK from the listener; restore blocking mode so
+                    // per-connection SO_RCVTIMEO/SO_SNDTIMEO deadlines work portably.
+                    let _ = stream.set_nonblocking(false);
                     let acquired = loop {
                         let cur = active_conns.load(Ordering::Acquire);
                         if cur >= MAX_CONCURRENT_CONNS {
@@ -118,10 +122,16 @@ pub fn spawn_sponsor_server(
                         active: Arc::clone(&active_conns),
                     };
                     let relay_conn = Arc::clone(&relay);
-                    thread::spawn(move || {
-                        let _conn_guard = guard;
-                        let _ = handle_connection(stream, &relay_conn);
-                    });
+                    let spawn_res = thread::Builder::new()
+                        .name("sponsor-http".to_string())
+                        .spawn(move || {
+                            let _conn_guard = guard;
+                            let _ = handle_connection(stream, &relay_conn);
+                        });
+                    if spawn_res.is_err() {
+                        // `guard` was moved into the closure and dropped here, releasing the slot.
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -144,6 +154,27 @@ struct HttpRequest {
     method: String,
     target: String,
     body: String,
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, (u16, String)> {
@@ -173,6 +204,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, (u16
                 return Err((400, "incomplete HTTP request headers".to_string()));
             }
             Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -206,7 +238,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, (u16
             .ok_or_else(|| (400, "malformed HTTP method".to_string()))?;
         let target = parts
             .next()
-            .filter(|t| t.starts_with('/') && !t.bytes().any(|b| b < 0x20 || b == 0x7f))
+            .filter(|t| t.starts_with('/') && t.bytes().all(|b| (0x21..=0x7e).contains(&b)))
             .ok_or_else(|| (400, "malformed HTTP request target".to_string()))?;
         let version = parts
             .next()
@@ -225,7 +257,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, (u16
             let (name, value) = line
                 .split_once(':')
                 .ok_or_else(|| (400, "malformed HTTP header".to_string()))?;
-            if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            if name.is_empty() || !name.bytes().all(is_http_tchar) {
                 return Err((400, "invalid HTTP header name".to_string()));
             }
             if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -235,7 +267,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, (u16
                 if parsed_content_length.is_some() {
                     return Err((400, "duplicate Content-Length header".to_string()));
                 }
-                let raw_val = value.trim();
+                let raw_val = value.trim_matches(|c| c == ' ' || c == '\t');
                 if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
                     return Err((400, "invalid Content-Length header".to_string()));
                 }
@@ -271,6 +303,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, (u16
         let n = match stream.read(&mut chunk[..want]) {
             Ok(0) => return Err((400, "truncated HTTP request body".to_string())),
             Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -1254,6 +1287,7 @@ impl<'a> JsonParser<'a> {
         self.pos += 1; // '{'
         self.skip_ws();
         let mut fields: Vec<(String, JsonValue)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(JsonValue::Object(fields));
@@ -1264,7 +1298,7 @@ impl<'a> JsonParser<'a> {
                 return Err("expected JSON object key string".to_string());
             }
             let key = self.parse_string()?;
-            if fields.iter().any(|(existing, _)| existing == &key) {
+            if !seen_keys.insert(key.clone()) {
                 return Err(format!("duplicate JSON key '{}'", key));
             }
             self.skip_ws();

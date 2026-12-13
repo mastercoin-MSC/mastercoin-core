@@ -1254,6 +1254,151 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for {}, got {}", bad_q, r);
         }
 
+        // 12. Non-OWS whitespace (\x0b vertical tab) in Content-Length rejected with 400
+        let vt_cl = http_raw(
+            srv.listen_addr,
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: \x0b2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(vt_cl.starts_with("HTTP/1.1 400"), "{}", vt_cl);
+
         srv.stop();
+    }
+
+    #[test]
+    fn qa_followup_bech32_quota_case_mixed_kind_p2tr_and_quota_edge_cases() {
+        use mastercoin_tx::{sign_p2tr_keypath_input, PrevOut};
+
+        // 1. SponsorPolicy::validate rejects window_secs == 0
+        let mut bad_policy = SponsorPolicy::default();
+        bad_policy.window_secs = 0;
+        assert!(bad_policy.validate().is_err());
+
+        // 2. SenderQuotaTracker edge cases: max_txs == 0 does not insert/evict; window_secs == 0 rejected; now_unix == 0 works
+        let mut tracker = SenderQuotaTracker::default();
+        assert!(tracker.check_and_record("alice", 100, 0, 3600).is_err());
+        assert_eq!(tracker.tracked_senders(), 0);
+        assert!(tracker.check_and_record("alice", 100, 1, 0).is_err());
+        assert_eq!(tracker.tracked_senders(), 0);
+        tracker.check_and_record("alice", 0, 1, 60).expect("now_unix == 0 first tx");
+        assert!(
+            tracker.check_and_record("alice", 0, 1, 60).is_err(),
+            "now_unix == 0 must still enforce quota"
+        );
+
+        // 3. Bech32 uppercase vs lowercase shares a single canonical quota bucket
+        let (relay_q, _sk) = make_relay(vec![3], 1);
+        let segwit_sk = test_key(71);
+        let segwit_addr =
+            Address::p2wpkh_from_pubkey(&segwit_sk.compressed_pubkey(), Network::Regtest);
+        let recip_addr =
+            Address::p2pkh_from_pubkey(&test_key(72).compressed_pubkey(), Network::Regtest);
+        let lower = segwit_addr.encode();
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+        let prep_lower = relay_q.prepare(
+            &PrepareRequest {
+                sender_address: lower,
+                sender_txid: "a1".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 1_638,
+                sender_kind: SpendingKind::P2wpkh,
+                property_id: 3,
+                amount: 100_000,
+                recipient_address: recip_addr.to_base58(),
+            },
+            1_700_000_000,
+        );
+        assert!(prep_lower.is_ok());
+        let prep_upper = relay_q.prepare(
+            &PrepareRequest {
+                sender_address: upper,
+                sender_txid: "a2".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 1_638,
+                sender_kind: SpendingKind::P2wpkh,
+                property_id: 3,
+                amount: 100_000,
+                recipient_address: recip_addr.to_base58(),
+            },
+            1_700_000_005,
+        );
+        assert!(
+            prep_upper.is_err(),
+            "uppercase Bech32 must not bypass sender quota"
+        );
+
+        // 4. Mixed-kind sponsor UTXO (sponsor_kind=P2pkh, UTXO kind=P2wpkh) + P2TR user succeeds
+        let sponsor_sk = test_key(98);
+        let sponsor_p2wpkh_addr =
+            Address::p2wpkh_from_pubkey(&sponsor_sk.compressed_pubkey(), Network::Regtest);
+        let mixed_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk,
+            SpendingKind::P2pkh,
+            vec![SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0x88; 32],
+                    vout: 0,
+                },
+                value_sats: 150_000,
+                kind: SpendingKind::P2wpkh,
+            }],
+            SponsorPolicy {
+                allowed_properties: vec![3],
+                fee_rate_sat_vb: 5,
+                max_sponsor_cost_sats: 10_000,
+                max_txs_per_sender: 5,
+                window_secs: 3600,
+                lease_ttl_secs: 120,
+            },
+            None,
+        )
+        .unwrap();
+
+        let p2tr_user_sk = test_key(73);
+        let p2tr_user_addr =
+            Address::p2tr_from_xonly(&p2tr_user_sk.taproot_output_xonly(), Network::Regtest);
+        let p2tr_recip_addr =
+            Address::p2tr_from_xonly(&test_key(74).taproot_output_xonly(), Network::Regtest);
+
+        let prep = mixed_relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: p2tr_user_addr.encode(),
+                    sender_txid: "b1".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 990,
+                    sender_kind: SpendingKind::P2tr,
+                    property_id: 3,
+                    amount: 50_000_000,
+                    recipient_address: p2tr_recip_addr.encode(),
+                },
+                1_700_000_200,
+            )
+            .expect("prepare mixed-kind sponsor + P2TR user");
+        let mut tx =
+            Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
+        let prevouts = [
+            PrevOut {
+                value_sats: 990,
+                script_pubkey: p2tr_user_addr.script_pubkey(),
+            },
+            PrevOut {
+                value_sats: 150_000,
+                script_pubkey: sponsor_p2wpkh_addr.script_pubkey(),
+            },
+        ];
+        sign_p2tr_keypath_input(&mut tx, 0, &prevouts, &p2tr_user_sk).unwrap();
+        let fin = mixed_relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep.lease_id,
+                    user_signed_tx_hex: hex::encode(&tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_205,
+            )
+            .expect("finalize mixed-kind sponsor + P2TR user");
+        assert!(!fin.raw_tx_hex.is_empty());
     }
 }

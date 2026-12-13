@@ -47,6 +47,9 @@ impl SponsorPolicy {
         if self.max_txs_per_sender == 0 {
             return Err("max_txs_per_sender must be >= 1".to_string());
         }
+        if self.window_secs == 0 {
+            return Err("window_secs must be >= 1".to_string());
+        }
         if self.lease_ttl_secs == 0 {
             return Err("lease_ttl_secs must be >= 1".to_string());
         }
@@ -75,12 +78,20 @@ impl SenderQuotaTracker {
         max_txs: u32,
         window_secs: u64,
     ) -> Result<(), String> {
-        let cutoff = now_unix.saturating_sub(window_secs);
+        if window_secs == 0 {
+            return Err("window_secs must be >= 1".to_string());
+        }
+        if max_txs == 0 {
+            return Err(format!(
+                "sender {} exceeded gasless quota (0 txs per {}s)",
+                sender, window_secs
+            ));
+        }
 
         // Prune expired senders when at capacity so random-address floods cannot OOM the relay.
         if !self.history.contains_key(sender) && self.history.len() >= MAX_TRACKED_SENDERS {
             self.history.retain(|_, v| {
-                v.retain(|&ts| ts > cutoff);
+                v.retain(|&ts| now_unix.saturating_sub(ts) < window_secs);
                 !v.is_empty()
             });
             if self.history.len() >= MAX_TRACKED_SENDERS {
@@ -96,7 +107,7 @@ impl SenderQuotaTracker {
         }
 
         let timestamps = self.history.entry(sender.to_string()).or_default();
-        timestamps.retain(|&ts| ts > cutoff);
+        timestamps.retain(|&ts| now_unix.saturating_sub(ts) < window_secs);
         if timestamps.len() >= max_txs as usize {
             return Err(format!(
                 "sender {} exceeded gasless quota ({} txs per {}s)",

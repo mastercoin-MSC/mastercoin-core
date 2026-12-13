@@ -60,7 +60,7 @@ fn parse_strict_u64(s: &str, label: &str) -> Result<u64, String> {
 
 fn load_wif_from_file(path: &str) -> Result<SecretKey, String> {
     let f = File::open(path).map_err(|_| "failed to open --sponsor-wif-file".to_string())?;
-    let mut raw = Vec::new();
+    let mut raw = Vec::with_capacity(MAX_WIF_FILE_BYTES + 1);
     let read_res = f.take((MAX_WIF_FILE_BYTES + 1) as u64).read_to_end(&mut raw);
     if read_res.is_err() {
         zeroize_bytes(&mut raw);

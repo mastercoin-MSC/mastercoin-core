@@ -136,13 +136,8 @@ impl GaslessRelay {
         proxy_client: Option<ProxyRpcClient>,
     ) -> Result<Self, String> {
         policy.validate()?;
-        let pubkey = sponsor_key.compressed_pubkey();
-        let sponsor_change_address = match sponsor_kind {
-            SpendingKind::P2pkh => Address::p2pkh_from_pubkey(&pubkey, network),
-            SpendingKind::P2shP2wpkh => Address::p2sh_p2wpkh_from_pubkey(&pubkey, network),
-            SpendingKind::P2wpkh => Address::p2wpkh_from_pubkey(&pubkey, network),
-            SpendingKind::P2tr => Address::p2tr_from_xonly(&sponsor_key.taproot_output_xonly(), network),
-        };
+        let sponsor_change_address =
+            sponsor_address_for_kind(&sponsor_key, sponsor_kind, network);
         Ok(Self {
             network,
             sponsor_key,
@@ -266,8 +261,9 @@ impl GaslessRelay {
         }
 
         let mut guard = self.lock_inner()?;
+        let canonical_sender = sender_addr.encode();
         guard.quotas.check_and_record(
-            &req.sender_address,
+            &canonical_sender,
             now_unix,
             self.policy.max_txs_per_sender,
             self.policy.window_secs,
@@ -441,8 +437,9 @@ impl GaslessRelay {
         }
 
         let mut guard = self.lock_inner()?;
+        let canonical_sender = sender_addr.encode();
         guard.quotas.check_and_record(
-            &req.sender_address,
+            &canonical_sender,
             now_unix,
             self.policy.max_txs_per_sender,
             self.policy.window_secs,
@@ -618,8 +615,9 @@ impl GaslessRelay {
         }
 
         let mut guard = self.lock_inner()?;
+        let canonical_sender = sender_addr.encode();
         guard.quotas.check_and_record(
-            &req.sender_address,
+            &canonical_sender,
             now_unix,
             self.policy.max_txs_per_sender,
             self.policy.window_secs,
@@ -741,6 +739,11 @@ impl GaslessRelay {
         }
 
         // 2. Cryptographic verification of user's signature on vin[0]
+        // Derive vin[1]'s scriptPubKey from `lease.sponsor_utxo.kind` (not `self.sponsor_kind`),
+        // since mixed-kind sponsor UTXOs are supported via `--utxo txid:vout:sats:kind`.
+        let sponsor_input_spk =
+            sponsor_address_for_kind(&self.sponsor_key, lease.sponsor_utxo.kind, self.network)
+                .script_pubkey();
         let prevouts = [
             PrevOut {
                 value_sats: lease.sender_value_sats,
@@ -748,7 +751,7 @@ impl GaslessRelay {
             },
             PrevOut {
                 value_sats: lease.sponsor_utxo.value_sats,
-                script_pubkey: self.sponsor_change_address.script_pubkey(),
+                script_pubkey: sponsor_input_spk,
             },
         ];
         if let Err(e) = verify_user_vin0_signature_with_prevouts(
@@ -832,6 +835,20 @@ impl GaslessRelay {
             chained_change_vout: chained.map(|u| u.outpoint.vout),
             broadcasted,
         })
+    }
+}
+
+fn sponsor_address_for_kind(
+    sponsor_key: &SecretKey,
+    kind: SpendingKind,
+    network: Network,
+) -> Address {
+    let pubkey = sponsor_key.compressed_pubkey();
+    match kind {
+        SpendingKind::P2pkh => Address::p2pkh_from_pubkey(&pubkey, network),
+        SpendingKind::P2shP2wpkh => Address::p2sh_p2wpkh_from_pubkey(&pubkey, network),
+        SpendingKind::P2wpkh => Address::p2wpkh_from_pubkey(&pubkey, network),
+        SpendingKind::P2tr => Address::p2tr_from_xonly(&sponsor_key.taproot_output_xonly(), network),
     }
 }
 
