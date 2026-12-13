@@ -95,6 +95,43 @@ impl ProxyRpcClient {
         self.call("estimatesmartfee", &format!("[{}]", conf_target))
     }
 
+    pub fn get_orderbook(
+        &self,
+        property_for_sale: u32,
+        property_desired: Option<u32>,
+    ) -> Result<RpcRawResponse, String> {
+        match property_desired {
+            Some(des) => self.call(
+                "omni_getorderbook",
+                &format!("[{},{}]", property_for_sale, des),
+            ),
+            None => self.call("omni_getorderbook", &format!("[{}]", property_for_sale)),
+        }
+    }
+
+    pub fn get_active_markets(&self) -> Result<RpcRawResponse, String> {
+        self.call("omni_getactivemarkets", "[]")
+    }
+
+    pub fn get_trade_history_for_pair(
+        &self,
+        property_a: u32,
+        property_b: u32,
+        count: u32,
+    ) -> Result<RpcRawResponse, String> {
+        self.call(
+            "omni_gettradehistoryforpair",
+            &format!("[{},{},{}]", property_a, property_b, count),
+        )
+    }
+
+    pub fn list_pending_transactions(&self, address: Option<&str>) -> Result<RpcRawResponse, String> {
+        match address {
+            Some(a) => self.call("omni_listpendingtransactions", &format!("[\"{}\"]", a)),
+            None => self.call("omni_listpendingtransactions", "[]"),
+        }
+    }
+
     /// Broadcast a signed raw transaction via `sendrawtransaction` (never retried by proxy).
     pub fn send_raw_transaction(&self, raw_tx_hex: &str) -> Result<RpcRawResponse, String> {
         self.call("sendrawtransaction", &format!("[\"{}\"]", raw_tx_hex))

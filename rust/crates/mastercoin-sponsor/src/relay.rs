@@ -41,6 +41,23 @@ pub struct PrepareRequest {
 }
 
 #[derive(Debug, Clone)]
+pub struct PrepareSwapRequest {
+    pub sender_address: String,
+    pub sender_txid: String,
+    pub sender_vout: u32,
+    pub sender_value_sats: u64,
+    pub sender_kind: SpendingKind,
+    pub property_for_sale: u32,
+    /// When `cancel_pair` is false, base-units (willets) of `property_for_sale` to offer.
+    pub amount_for_sale: u64,
+    pub property_desired: u32,
+    /// When `cancel_pair` is false, minimum base-units (willets) of `property_desired` desired.
+    pub amount_desired: u64,
+    /// If true, builds Type 27 `MetaDexCancelPair` instead of Type 25 `MetaDexTrade`.
+    pub cancel_pair: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PrepareResponse {
     pub lease_id: String,
     pub unsigned_tx_hex: String,
@@ -228,6 +245,140 @@ impl GaslessRelay {
             req.sender_value_sats,
             req.property_id,
             req.amount,
+            sponsor_utxo,
+            built.tx,
+            fee_sats,
+            built.change_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        );
+
+        Ok(PrepareResponse {
+            lease_id: lease.lease_id,
+            unsigned_tx_hex,
+            payload_hex,
+            fee_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        })
+    }
+
+    /// Phase 1 (MetaDEx): Validate pair whitelist, lease a sponsor UTXO, and return an unsigned
+    /// Class C Type 25 (`MetaDexTrade`) or Type 27 (`MetaDexCancelPair`) draft.
+    ///
+    /// Returns a dust-preservation output back to `sender_address` (`vout[2]`) so the zero-BTC
+    /// user retains a spendable `vin[0]` dust anchor for subsequent gasless actions while the
+    /// sponsor pays only the pure Bitcoin miner fee.
+    pub fn prepare_swap(
+        &self,
+        req: &PrepareSwapRequest,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, String> {
+        if req.property_for_sale == req.property_desired {
+            return Err("property_for_sale and property_desired must be distinct".to_string());
+        }
+        if !self.policy.is_property_allowed(req.property_for_sale) {
+            return Err(format!(
+                "property_for_sale {} is not whitelisted for gasless sponsorship",
+                req.property_for_sale
+            ));
+        }
+        if !self.policy.is_property_allowed(req.property_desired) {
+            return Err(format!(
+                "property_desired {} is not whitelisted for gasless sponsorship",
+                req.property_desired
+            ));
+        }
+
+        let payload = if req.cancel_pair {
+            OmniPayload::MetaDexCancelPair {
+                property_for_sale: req.property_for_sale,
+                property_desired: req.property_desired,
+            }
+        } else {
+            if req.amount_for_sale == 0 || req.amount_desired == 0 {
+                return Err("amount_for_sale and amount_desired must be > 0".to_string());
+            }
+            OmniPayload::MetaDexTrade {
+                property_for_sale: req.property_for_sale,
+                amount_for_sale: req.amount_for_sale,
+                property_desired: req.property_desired,
+                amount_desired: req.amount_desired,
+            }
+        };
+
+        let sender_addr = Address::parse(&req.sender_address)
+            .map_err(|e| format!("invalid sender_address: {}", e))?;
+        let relay_is_main = self.network == Network::Mainnet;
+        if (sender_addr.network == Network::Mainnet) != relay_is_main {
+            return Err("sender_address must match relay network".to_string());
+        }
+
+        let sender_outpoint = OutPoint::from_display_hex(&req.sender_txid, req.sender_vout)
+            .map_err(|e| format!("invalid sender outpoint: {}", e))?;
+
+        let mut guard = self.inner.lock().unwrap();
+        guard.quotas.check_and_record(
+            &req.sender_address,
+            now_unix,
+            self.policy.max_txs_per_sender,
+            self.policy.window_secs,
+        )?;
+
+        let sponsor_utxo = guard
+            .pool
+            .acquire_utxo(now_unix, self.policy.max_sponsor_cost_sats)?;
+
+        // Return dust anchor back to sender_addr so sender retains a vin[0] UTXO
+        let build_res = build_class_c_tx(&BuildClassCRequest {
+            payload,
+            recipient: Some(sender_addr.clone()),
+            sender_inputs: vec![UtxoInput {
+                outpoint: sender_outpoint,
+                value_sats: req.sender_value_sats,
+                kind: req.sender_kind,
+                secret_key: None,
+            }],
+            fee_inputs: vec![UtxoInput {
+                outpoint: sponsor_utxo.outpoint.clone(),
+                value_sats: sponsor_utxo.value_sats,
+                kind: sponsor_utxo.kind,
+                secret_key: None,
+            }],
+            change_address: self.sponsor_change_address.clone(),
+            fee_rate_sat_vb: self.policy.fee_rate_sat_vb,
+            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+            reference_amount_sats: None,
+        });
+
+        let built = match build_res {
+            Ok(b) => b,
+            Err(e) => {
+                guard.pool.return_utxo(sponsor_utxo);
+                return Err(e);
+            }
+        };
+
+        let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
+        if sponsor_cost_sats > self.policy.max_sponsor_cost_sats {
+            guard.pool.return_utxo(sponsor_utxo);
+            return Err(format!(
+                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat",
+                sponsor_cost_sats, self.policy.max_sponsor_cost_sats
+            ));
+        }
+
+        let expires_at_unix = now_unix + self.policy.lease_ttl_secs;
+        let unsigned_tx_hex = hex::encode(&built.tx.serialize());
+        let payload_hex = built.payload_hex.clone();
+        let fee_sats = built.fee_sats;
+
+        let lease = guard.pool.insert_lease(
+            sender_addr,
+            req.sender_kind,
+            req.sender_value_sats,
+            req.property_for_sale,
+            req.amount_for_sale,
             sponsor_utxo,
             built.tx,
             fee_sats,

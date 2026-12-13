@@ -9,16 +9,18 @@
 //! - Built-in HTTP server hosting the Vanilla HTML/CSS/JS Commerce & Community Dollar Desk
 //!   (Gasless Pay, 2-of-3 / 3-of-5 Protected Escrow Checkout, and Live Reserve & Fee Pool).
 
+pub mod dex;
 pub mod policy;
 pub mod pool;
 pub mod relay;
 pub mod server;
 
+pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
 pub use policy::{SenderQuotaTracker, SponsorPolicy};
 pub use pool::{SponsorLease, SponsorPool, SponsorUtxo};
 pub use relay::{
     verify_unchanged_skeleton, verify_user_vin0_signature, FinalizeRequest, FinalizeResponse,
-    GaslessRelay, PrepareRequest, PrepareResponse,
+    GaslessRelay, PrepareRequest, PrepareResponse, PrepareSwapRequest,
 };
 pub use server::{spawn_sponsor_server, RunningSponsorServer};
 
@@ -308,8 +310,140 @@ mod tests {
         let es_resp = http_raw(srv.listen_addr, &req);
         assert!(es_resp.starts_with("HTTP/1.1 200 OK"), "{}", es_resp);
         assert!(es_resp.contains("\"quorum\":\"2-of-3\""));
-        assert!(es_resp.contains("\"payload_type\":\"Type 7 SendToMany\""));
+        assert!(es_resp.contains("\"payload_type\":\"Chained Type 0 SimpleSend\""));
+
+        // 4. Serves GET /api/v1/dex/quote
+        let dex_q = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/dex/quote?sell_property=3&buy_property=1&sell_amount=500000000&min_buy_amount=100000000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(dex_q.starts_with("HTTP/1.1 200 OK"), "{}", dex_q);
+        assert!(dex_q.contains("\"resting_remainder_for_sale\":500000000"));
 
         srv.stop();
+    }
+
+    #[test]
+    fn metadex_128bit_quote_and_gasless_swap_and_cancel() {
+        // 1. Parse omni_getorderbook JSON and verify 128-bit multi-level matching + slippage bps
+        let sample_rpc = r#"{"result":[
+            {"address":"mMaker1","txid":"1111","amountremaining":"10.00000000","amounttofill":"20.00000000"},
+            {"address":"mMaker2","txid":"2222","amountremaining":"10.00000000","amounttofill":"25.00000000"}
+        ]}"#;
+        let book = parse_orderbook_json(sample_rpc, true, true);
+        assert_eq!(book.len(), 2);
+
+        // Taker offers 50 cUSD (#3) wanting >= 15 OMNI (#1) (limit <= 3.33 cUSD/OMNI).
+        // Crosses both levels: pays 20 + 25 = 45 cUSD, receives 20 OMNI, 5 cUSD rests on book!
+        // Best ask = 2.00 cUSD/OMNI; avg paid = 45/20 = 2.25 cUSD/OMNI -> +12.50% = 1250 bps impact.
+        let quote = simulate_metadex_swap(
+            3,
+            50_00000000,
+            1,
+            15_00000000,
+            &book,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(quote.matched_orders, 2);
+        assert_eq!(quote.estimated_fill_desired, 20_00000000);
+        assert_eq!(quote.immediate_spent_for_sale, 45_00000000);
+        assert_eq!(quote.resting_remainder_for_sale, 5_00000000);
+        assert_eq!(quote.price_impact_bps, 1250);
+
+        // 2. Non-custodial 2-phase Gasless Type 25 MetaDexTrade + Type 27 MetaDexCancelPair
+        let (relay, _sk) = make_relay(vec![1, 3], 10);
+        let user_sk = test_key(25);
+        let user_addr = Address::p2pkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+
+        // Unwhitelisted desired property (#99) rejected
+        assert!(relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "ab".repeat(32),
+                    sender_vout: 2,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 25_00000000,
+                    property_desired: 99,
+                    amount_desired: 10_00000000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+
+        // Whitelisted #3 -> #1 gasless swap preserves user's 1,638-sat dust anchor at vout[2]!
+        let prep_swap = relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "ab".repeat(32),
+                    sender_vout: 2,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 25_00000000,
+                    property_desired: 1,
+                    amount_desired: 10_00000000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .expect("prepare gasless swap");
+        assert_eq!(prep_swap.sponsor_cost_sats, prep_swap.fee_sats);
+
+        let mut swap_tx =
+            Transaction::deserialize(&hex::decode(&prep_swap.unsigned_tx_hex).unwrap()).unwrap();
+        // Verify vout[2] returns the 1,638-sat dust anchor back to user_addr
+        assert_eq!(swap_tx.outputs[2].script_pubkey, user_addr.script_pubkey());
+        assert_eq!(swap_tx.outputs[2].value, 1_638);
+
+        sign_p2pkh_input(&mut swap_tx, 0, &user_sk).unwrap();
+        let fin_swap = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep_swap.lease_id,
+                    user_signed_tx_hex: hex::encode(&swap_tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_005,
+            )
+            .expect("finalize gasless swap");
+
+        // User immediately uses their returned vout[2] dust anchor to gaslessly cancel pair (Type 27)!
+        let prep_cancel = relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: fin_swap.txid,
+                    sender_vout: 2,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 0,
+                    property_desired: 1,
+                    amount_desired: 0,
+                    cancel_pair: true,
+                },
+                1_700_000_010,
+            )
+            .expect("prepare gasless cancel-pair");
+        let mut cancel_tx =
+            Transaction::deserialize(&hex::decode(&prep_cancel.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut cancel_tx, 0, &user_sk).unwrap();
+        relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep_cancel.lease_id,
+                    user_signed_tx_hex: hex::encode(&cancel_tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_015,
+            )
+            .expect("finalize gasless cancel-pair");
     }
 }
