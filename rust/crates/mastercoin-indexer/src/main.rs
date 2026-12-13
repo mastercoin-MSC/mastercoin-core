@@ -329,15 +329,17 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if serve_user.is_some() != serve_pass.is_some() {
-        return Err("--serve-user and --serve-pass must both be provided together".to_string());
-    }
-
     let client = BitcoinRpcClient::new(
         rpc_addr.ok_or("--rpc is required")?,
         &rpc_user.ok_or("--rpc-user is required")?,
         &rpc_pass.ok_or("--rpc-pass is required")?,
     );
+    let cfg = ServerConfig::new(
+        listen,
+        serve_user.as_deref(),
+        serve_pass.as_deref(),
+        Some(client.clone()),
+    )?;
     let live_tip = client.get_block_count()?;
 
     let indexer = if let Some(ref path) = load_snapshot {
@@ -419,12 +421,6 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let cfg = ServerConfig::new(
-        listen,
-        serve_user.as_deref(),
-        serve_pass.as_deref(),
-        Some(client),
-    );
     let res = run_http_server(listener, shared, cfg, Arc::clone(&shutdown));
     shutdown.store(true, Ordering::Relaxed);
     res

@@ -1,15 +1,16 @@
 //! Standalone `std`-only HTTP/1.1 + JSON-RPC server for `mastercoin-indexer serve`.
 //!
 //! Serves read-only `omni_*` JSON-RPC methods directly from the deterministic in-memory
-//! `OmniState`, optionally forwards allowlisted Bitcoin L1 RPCs to upstream `bitcoind`,
-//! and provides `GET /healthz` for readiness probes.
+//! `OmniState`, optionally forwards allowlisted Bitcoin L1 RPCs to upstream `bitcoind`
+//! using strictly re-serialized canonical JSON-RPC bodies, and provides `GET /healthz`
+//! for readiness probes.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::rpc::{
     base64_encode, extract_top_level_json_raw, extract_top_level_json_str, find_subslice,
@@ -20,6 +21,7 @@ use crate::state::{OmniState, PropertyInfo, ReorgSafeIndexer};
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_CONCURRENT_CONNS: usize = 64;
+const TOTAL_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Bitcoin L1 RPC methods allowed to pass through to upstream `bitcoind` so
 /// `mastercoin-proxy` / `mastercoin-sponsor` can target `mastercoin-indexer serve`
@@ -49,25 +51,46 @@ impl ServerConfig {
         serve_user: Option<&str>,
         serve_pass: Option<&str>,
         upstream: Option<BitcoinRpcClient>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let expected_auth = match (serve_user, serve_pass) {
-            (Some(u), Some(p)) if !u.is_empty() => {
+            (None, None) => None,
+            (Some(u), Some(p)) => {
+                if u.is_empty() {
+                    return Err("--serve-user must not be empty".to_string());
+                }
+                if u.contains(':') {
+                    return Err("--serve-user must not contain ':'".to_string());
+                }
+                if p.is_empty() {
+                    return Err("--serve-pass must not be empty".to_string());
+                }
                 let creds = format!("{}:{}", u, p);
                 Some(format!("Basic {}", base64_encode(creds.as_bytes())))
             }
-            _ => None,
+            _ => {
+                return Err("--serve-user and --serve-pass must both be provided together".to_string());
+            }
         };
-        Self {
+        Ok(Self {
             listen,
             expected_auth,
             upstream,
-        }
+        })
+    }
+}
+
+/// RAII guard guaranteeing `active_conns` is decremented even if a handler panics.
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// Synchronize `indexer` to `client`'s current tip, automatically rolling back via
-/// `rollback_to_before` if a chain reorg is detected. Returns the number of newly
-/// connected blocks.
+/// `rollback_to_before` if a chain reorg is detected and verifying parent-hash continuity
+/// before connecting every block. Returns the number of newly connected blocks.
 pub fn sync_indexer_once(
     shared: &Arc<RwLock<ReorgSafeIndexer>>,
     client: &BitcoinRpcClient,
@@ -117,13 +140,22 @@ pub fn sync_indexer_once(
     let mut connected = 0u32;
     for h in start_h..=live_tip {
         let hash = client.get_block_hash(h)?;
-        let txs = client.fetch_block_omni_txs(&hash, network)?;
+        let (prev_hash, txs) = client.fetch_block_omni_txs_with_prev(&hash, network)?;
         let mut guard = shared.write().map_err(|_| "indexer lock poisoned")?;
-        // Verify sequential height before connecting
-        if guard.state.tip_height + 1 == h {
-            guard.connect_block(h, hash, &txs);
-            connected += 1;
+        if guard.state.tip_height + 1 != h {
+            break;
         }
+        // Verify strict parent-hash continuity so a mid-loop reorg can never silently corrupt state
+        if guard.state.tip_height > 0 && !guard.state.tip_hash.is_empty() {
+            if prev_hash.as_deref() != Some(guard.state.tip_hash.as_str()) {
+                return Err(format!(
+                    "mid-sync reorg detected at height {}: expected parent {} got {:?}",
+                    h, guard.state.tip_hash, prev_hash
+                ));
+            }
+        }
+        guard.connect_block(h, hash, &txs);
+        connected += 1;
     }
     Ok(connected)
 }
@@ -146,6 +178,7 @@ pub fn run_http_server(
                 let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CONNS {
                     active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                     let _ = write_http_response(
                         &mut stream,
                         503,
@@ -157,10 +190,10 @@ pub fn run_http_server(
                 }
                 let shared_c = Arc::clone(&shared);
                 let cfg_c = config.clone();
-                let conns_c = Arc::clone(&active_conns);
+                let guard = ConnGuard(Arc::clone(&active_conns));
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     let _ = handle_connection(stream, &shared_c, &cfg_c);
-                    conns_c.fetch_sub(1, Ordering::AcqRel);
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -179,8 +212,8 @@ fn handle_connection(
     shared: &Arc<RwLock<ReorgSafeIndexer>>,
     config: &ServerConfig,
 ) -> Result<(), String> {
+    let deadline = Instant::now() + TOTAL_REQUEST_DEADLINE;
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut buf = Vec::with_capacity(4096);
@@ -199,10 +232,30 @@ fn handle_connection(
             );
             return Ok(());
         }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = write_http_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                "{\"error\":\"request deadline exceeded\"}",
+                None,
+            );
+            return Ok(());
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         let n = match stream.read(&mut tmp) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    "{\"error\":\"read timeout\"}",
+                    None,
+                );
+                return Ok(());
+            }
         };
         buf.extend_from_slice(&tmp[..n]);
     };
@@ -227,10 +280,31 @@ fn handle_connection(
     let path = req_parts.next().unwrap_or("/");
 
     let mut content_length: usize = 0;
+    let mut seen_content_length = false;
     let mut auth_header: Option<&str> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                let _ = write_http_response(
+                    &mut stream,
+                    501,
+                    "Not Implemented",
+                    "{\"error\":\"Transfer-Encoding is not supported\"}",
+                    None,
+                );
+                return Ok(());
+            } else if k.eq_ignore_ascii_case("content-length") {
+                if seen_content_length {
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"duplicate Content-Length header\"}",
+                        None,
+                    );
+                    return Ok(());
+                }
+                seen_content_length = true;
                 match v.trim().parse::<usize>() {
                     Ok(len) if len <= MAX_HTTP_BODY_BYTES => content_length = len,
                     Ok(_) => {
@@ -310,10 +384,30 @@ fn handle_connection(
 
     let body_start = header_end + 4;
     while buf.len() - body_start < content_length {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = write_http_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                "{\"error\":\"request deadline exceeded\"}",
+                None,
+            );
+            return Ok(());
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         let n = match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    "{\"error\":\"read timeout\"}",
+                    None,
+                );
+                return Ok(());
+            }
         };
         let need = content_length - (buf.len() - body_start);
         let take = n.min(need);
@@ -345,7 +439,7 @@ fn handle_connection(
         }
     };
 
-    let (status, resp_body) = dispatch_jsonrpc(body_str, body_bytes, shared, config.upstream.as_ref());
+    let (status, resp_body) = dispatch_jsonrpc(body_str, shared, config.upstream.as_ref());
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -359,19 +453,16 @@ fn handle_connection(
 }
 
 /// Dispatch a single JSON-RPC request against `OmniState` (for `omni_*` methods) or
-/// forward allowlisted Bitcoin Core RPCs to `upstream`.
+/// forward allowlisted Bitcoin Core RPCs to `upstream` using a strictly re-serialized
+/// canonical JSON-RPC payload.
 pub fn dispatch_jsonrpc(
     body_str: &str,
-    body_bytes: &[u8],
     shared: &Arc<RwLock<ReorgSafeIndexer>>,
     upstream: Option<&BitcoinRpcClient>,
 ) -> (u16, String) {
     let trimmed = body_str.trim();
-    if !trimmed.starts_with('{') {
-        return (
-            400,
-            rpc_err("null", -32700, "Parse error: expected JSON object"),
-        );
+    if let Err(e) = validate_jsonrpc_object(trimmed) {
+        return (400, rpc_err("null", -32700, &format!("Parse error: {}", e)));
     }
     let id_json = extract_id_token(trimmed);
     let Some(method) = extract_top_level_json_str(trimmed, "method") else {
@@ -392,9 +483,24 @@ pub fn dispatch_jsonrpc(
 
     if FORWARD_ALLOWLIST.contains(&method.as_str()) {
         if let Some(client) = upstream {
-            return match client.forward_raw(body_bytes) {
+            let raw_params = match extract_raw_params_slice(trimmed) {
+                Ok(p) => p,
+                Err(e) => return (400, rpc_err(&id_json, -32602, &e)),
+            };
+            // Always re-serialize a canonical JSON-RPC request so upstream bitcoind can
+            // never parse a different method than the one checked against FORWARD_ALLOWLIST.
+            let canonical_body = format!(
+                "{{\"jsonrpc\":\"1.0\",\"id\":{},\"method\":\"{}\",\"params\":{}}}",
+                id_json,
+                json_escape(&method),
+                raw_params
+            );
+            return match client.forward_raw(canonical_body.as_bytes()) {
                 Ok((st, resp)) => (st, resp),
-                Err(e) => (502, rpc_err(&id_json, -32603, &format!("upstream RPC error: {}", e))),
+                Err(e) => (
+                    502,
+                    rpc_err(&id_json, -32603, &format!("upstream RPC error: {}", e)),
+                ),
             };
         }
     }
@@ -403,6 +509,132 @@ pub fn dispatch_jsonrpc(
         404,
         rpc_err(&id_json, -32601, &format!("Method not found: {}", method)),
     )
+}
+
+/// Strictly validate that `s` is a single balanced JSON object `{...}` with zero trailing
+/// garbage, no backslash escapes inside top-level key names (blocking `\u006dethod` smuggling),
+/// and no duplicate top-level keys.
+fn validate_jsonrpc_object(s: &str) -> Result<(), String> {
+    if !s.starts_with('{') {
+        return Err("expected JSON object".to_string());
+    }
+    let mut depth: usize = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut str_start: Option<usize> = None;
+    let mut str_has_escape = false;
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut expecting_key = false;
+    let mut closed_at: Option<usize> = None;
+
+    for (idx, ch) in s.char_indices() {
+        if closed_at.is_some() {
+            if !ch.is_whitespace() {
+                return Err("unexpected trailing data after JSON object".to_string());
+            }
+            continue;
+        }
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+                str_has_escape = true;
+            } else if ch == '"' {
+                in_str = false;
+                if let Some(start) = str_start.take() {
+                    if str_has_escape {
+                        return Err("escaped characters in top-level JSON keys are not allowed".to_string());
+                    }
+                    let key = &s[start..idx];
+                    if !seen_keys.insert(key) {
+                        return Err(format!("duplicate top-level JSON key '{}'", key));
+                    }
+                    expecting_key = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                str_has_escape = false;
+                if depth == 1 && expecting_key {
+                    str_start = Some(idx + 1);
+                }
+            }
+            '{' => {
+                depth += 1;
+                if depth == 1 {
+                    expecting_key = true;
+                }
+            }
+            '[' => depth += 1,
+            ',' => {
+                if depth == 1 {
+                    expecting_key = true;
+                }
+            }
+            '}' => {
+                if depth == 0 {
+                    return Err("unbalanced '}'".to_string());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    closed_at = Some(idx);
+                }
+            }
+            ']' => {
+                if depth == 0 {
+                    return Err("unbalanced ']'".to_string());
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if in_str || depth != 0 || closed_at.is_none() {
+        return Err("unterminated JSON object".to_string());
+    }
+    Ok(())
+}
+
+/// Extract the exact balanced `[...]` slice for `"params"` (defaulting to `"[]"` when absent).
+fn extract_raw_params_slice(obj: &str) -> Result<&str, String> {
+    let Some(rest) = extract_top_level_json_raw(obj, "params") else {
+        return Ok("[]");
+    };
+    let s = rest.trim_start();
+    if !s.starts_with('[') {
+        return Err("params must be a JSON array".to_string());
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else {
+            match ch {
+                '"' => in_str = true,
+                '[' | '{' => depth += 1,
+                ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(&s[..=idx]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Err("unterminated params array".to_string())
 }
 
 fn dispatch_omni_method(
@@ -447,9 +679,10 @@ fn dispatch_omni_method(
             if !state.properties.contains_key(&pid) {
                 return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
             }
-            let bal = state.balance_of(addr, pid);
+            let raw_bal = state.balance_of(addr, pid);
             let res = state.reserved_of(addr, pid);
-            let frz = if state.is_frozen(addr, pid) { bal } else { 0 };
+            let is_frz = state.is_frozen(addr, pid);
+            let (bal, frz) = if is_frz { (0, raw_bal) } else { (raw_bal, 0) };
             let obj = format!(
                 "{{\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
                 state.format_balance(pid, bal),
@@ -486,9 +719,10 @@ fn dispatch_omni_method(
                     .get(&pid)
                     .map(|p| p.name.as_str())
                     .unwrap_or("");
-                let bal = state.balance_of(addr, pid);
+                let raw_bal = state.balance_of(addr, pid);
                 let res = state.reserved_of(addr, pid);
-                let frz = if state.is_frozen(addr, pid) { bal } else { 0 };
+                let is_frz = state.is_frozen(addr, pid);
+                let (bal, frz) = if is_frz { (0, raw_bal) } else { (raw_bal, 0) };
                 items.push(format!(
                     "{{\"propertyid\":{},\"name\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
                     pid,
@@ -526,9 +760,10 @@ fn dispatch_omni_method(
             }
             let mut items = Vec::with_capacity(addrs.len());
             for addr in addrs {
-                let bal = state.balance_of(&addr, pid);
+                let raw_bal = state.balance_of(&addr, pid);
                 let res = state.reserved_of(&addr, pid);
-                let frz = if state.is_frozen(&addr, pid) { bal } else { 0 };
+                let is_frz = state.is_frozen(&addr, pid);
+                let (bal, frz) = if is_frz { (0, raw_bal) } else { (raw_bal, 0) };
                 items.push(format!(
                     "{{\"address\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
                     json_escape(&addr),
@@ -576,9 +811,17 @@ fn dispatch_omni_method(
             let Some(pid_sale) = params[0].as_u32() else {
                 return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
             };
+            if !state.properties.contains_key(&pid_sale) {
+                return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
+            }
             let pid_desired = if params.len() == 2 {
                 match params[1].as_u32() {
-                    Some(v) => Some(v),
+                    Some(v) => {
+                        if !state.properties.contains_key(&v) {
+                            return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
+                        }
+                        Some(v)
+                    }
                     None => {
                         return (
                             500,
@@ -750,7 +993,15 @@ fn extract_id_token(obj: &str) -> String {
         let mut esc = false;
         for ch in after_q.chars() {
             if esc {
-                out.push(ch);
+                match ch {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
                 esc = false;
             } else if ch == '\\' {
                 esc = true;
@@ -781,11 +1032,15 @@ fn extract_params_array(obj: &str) -> Result<Vec<JsonParam>, String> {
     let Some(mut inner) = s.strip_prefix('[') else {
         return Err("params must be a JSON array".to_string());
     };
+    inner = inner.trim_start();
+    if inner.starts_with(']') {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     loop {
         inner = inner.trim_start();
         if inner.starts_with(']') {
-            return Ok(out);
+            return Err("trailing comma in params array".to_string());
         }
         if inner.starts_with('"') {
             let mut val = String::new();
@@ -797,6 +1052,8 @@ fn extract_params_array(obj: &str) -> Result<Vec<JsonParam>, String> {
                         '"' => val.push('"'),
                         '\\' => val.push('\\'),
                         '/' => val.push('/'),
+                        'b' => val.push('\x08'),
+                        'f' => val.push('\x0c'),
                         'n' => val.push('\n'),
                         'r' => val.push('\r'),
                         't' => val.push('\t'),

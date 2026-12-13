@@ -711,7 +711,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let cfg = ServerConfig::new(addr, Some("rpcuser"), Some("rpcpass"), None);
+        // Empty user/pass or ':' in user must be rejected
+        assert!(ServerConfig::new(addr, Some(""), Some("pw"), None).is_err());
+        assert!(ServerConfig::new(addr, Some("u:1"), Some("pw"), None).is_err());
+        assert!(ServerConfig::new(addr, Some("user"), Some(""), None).is_err());
+        assert!(ServerConfig::new(addr, Some("user"), None, None).is_err());
+        let cfg = ServerConfig::new(addr, Some("rpcuser"), Some("rpcpass"), None).unwrap();
 
         let srv_shared = Arc::clone(&shared);
         let srv_shutdown = Arc::clone(&shutdown);
@@ -733,11 +738,21 @@ mod tests {
         assert!(hz.starts_with("HTTP/1.1 200 OK"), "{}", hz);
         assert!(hz.contains("\"tip_height\":10"), "{}", hz);
 
-        // 2. POST without auth rejected with 401
+        // 2. POST without auth rejected with 401; HTTP smuggling rejected (400 / 501)
         let unauth = http_call(
             "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"omni_getinfo\"}",
         );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"), "{}", unauth);
+
+        let dup_cl = http_call(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(dup_cl.starts_with("HTTP/1.1 400 Bad Request"), "{}", dup_cl);
+
+        let te_chunked = http_call(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        );
+        assert!(te_chunked.starts_with("HTTP/1.1 501 Not Implemented"), "{}", te_chunked);
 
         // 3. Authenticated JSON-RPC client calls all omni_* methods
         let client = BitcoinRpcClient::new(addr, "rpcuser", "rpcpass");
@@ -769,33 +784,73 @@ mod tests {
         let sh = client.call("omni_getstatehash", "[]").unwrap();
         assert!(sh.contains("\"tip_height\":10") && sh.contains("\"state_hash\":\""), "{}", sh);
 
-        // 4. Negative cases: unknown method (-32601), bad params (-32602), unknown property (-8)
+        // 4. Negative & adversarial security cases:
+        // 4a. Unicode-escaped key & duplicate "method" key allowlist bypass MUST be rejected with 400
+        let (st_esc, resp_esc) = dispatch_jsonrpc(
+            "{\"\\u006dethod\":\"stop\",\"method\":\"getblockcount\",\"params\":[]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st_esc, 400, "{}", resp_esc);
+        assert!(resp_esc.contains("-32700"), "{}", resp_esc);
+
+        let (st_dup, resp_dup) = dispatch_jsonrpc(
+            "{\"method\":\"stop\",\"method\":\"getblockcount\",\"params\":[]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st_dup, 400, "{}", resp_dup);
+        assert!(resp_dup.contains("-32700"), "{}", resp_dup);
+
+        // 4b. Disallowed admin RPC ("stop") & unknown omni_* (-32601)
+        let (st_stop, resp_stop) = dispatch_jsonrpc(
+            "{\"id\":7,\"method\":\"stop\",\"params\":[]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st_stop, 404);
+        assert!(resp_stop.contains("-32601"), "{}", resp_stop);
+
         let (st_u, resp_u) = dispatch_jsonrpc(
             "{\"id\":9,\"method\":\"omni_nonexistent\",\"params\":[]}",
-            b"",
             &shared,
             None,
         );
         assert_eq!(st_u, 404);
         assert!(resp_u.contains("-32601") && resp_u.contains("\"id\":9"), "{}", resp_u);
 
+        // 4c. Bad params (-32602), trailing comma, and unknown property (-8)
         let (st_p, resp_p) = dispatch_jsonrpc(
             "{\"id\":\"abc\",\"method\":\"omni_getbalance\",\"params\":[\"only_one\"]}",
-            b"",
             &shared,
             None,
         );
         assert_eq!(st_p, 500);
         assert!(resp_p.contains("-32602") && resp_p.contains("\"id\":\"abc\""), "{}", resp_p);
 
+        let (st_tc, resp_tc) = dispatch_jsonrpc(
+            "{\"id\":3,\"method\":\"omni_getproperty\",\"params\":[3,]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st_tc, 400);
+        assert!(resp_tc.contains("-32602"), "{}", resp_tc);
+
         let (st_np, resp_np) = dispatch_jsonrpc(
             "{\"id\":2,\"method\":\"omni_getproperty\",\"params\":[999]}",
-            b"",
             &shared,
             None,
         );
         assert_eq!(st_np, 500);
         assert!(resp_np.contains("-8"), "{}", resp_np);
+
+        let (st_ob, resp_ob) = dispatch_jsonrpc(
+            "{\"id\":4,\"method\":\"omni_getorderbook\",\"params\":[999]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st_ob, 500);
+        assert!(resp_ob.contains("-8"), "{}", resp_ob);
 
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();

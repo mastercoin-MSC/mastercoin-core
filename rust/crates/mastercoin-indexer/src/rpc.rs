@@ -183,8 +183,22 @@ impl BitcoinRpcClient {
         block_hash: &str,
         network: Network,
     ) -> Result<Vec<ParsedOmniTx>, String> {
+        let (_prev, txs) = self.fetch_block_omni_txs_with_prev(block_hash, network)?;
+        Ok(txs)
+    }
+
+    /// Fetch block `block_hash` at verbosity 3 and return `(previousblockhash, txs)` so
+    /// callers can verify strict parent-hash continuity before connecting the block.
+    pub fn fetch_block_omni_txs_with_prev(
+        &self,
+        block_hash: &str,
+        network: Network,
+    ) -> Result<(Option<String>, Vec<ParsedOmniTx>), String> {
         let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
-        parse_getblock_v3_omni_txs(&resp, network)
+        let prev = extract_top_level_json_raw(&resp, "result")
+            .and_then(|res| extract_top_level_json_str(res, "previousblockhash"));
+        let txs = parse_getblock_v3_omni_txs(&resp, network)?;
+        Ok((prev, txs))
     }
 
     /// Query `omnicored`'s `omni_getbalance(address, property_id)` for differential verification.
@@ -450,11 +464,14 @@ pub fn decode_chunked_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if after.len() < size + 2 || &after[size..size + 2] != b"\r\n" {
+        let Some(need) = size.checked_add(2) else {
+            return Err("chunked size overflow".to_string());
+        };
+        if after.len() < need || &after[size..need] != b"\r\n" {
             return Err("truncated or malformed chunked response".to_string());
         }
         out.extend_from_slice(&after[..size]);
-        rest = &after[size + 2..];
+        rest = &after[need..];
     }
     Ok(out)
 }
