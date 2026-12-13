@@ -773,6 +773,24 @@ fn cmd_mirror_submit(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn parse_strict_cli_u64(s: &str, flag: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {} (expected non-negative integer)", flag));
+    }
+    t.parse::<u64>()
+        .map_err(|_| format!("invalid {} (u64 overflow)", flag))
+}
+
+fn parse_strict_cli_usize(s: &str, flag: &str) -> Result<usize, String> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {} (expected positive integer)", flag));
+    }
+    t.parse::<usize>()
+        .map_err(|_| format!("invalid {} (integer overflow)", flag))
+}
+
 fn cmd_mirror_sync(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
@@ -801,10 +819,7 @@ fn cmd_mirror_sync(args: &[String]) -> Result<(), String> {
             // Preserve exact single-mirror JSON output when --cursors and --min-mirrors are omitted.
             if !flags.contains_key("--cursors") && !flags.contains_key("--min-mirrors") {
                 let since = match flags.get("--since") {
-                    Some(s) => s
-                        .trim()
-                        .parse::<u64>()
-                        .map_err(|_| "invalid --since (expected u64)".to_string())?,
+                    Some(s) => parse_strict_cli_u64(s, "--since")?,
                     None => 0,
                 };
                 let client = WotMirrorClient::new(m, socks5)?;
@@ -821,10 +836,7 @@ fn cmd_mirror_sync(args: &[String]) -> Result<(), String> {
     };
 
     let min_mirrors = match flags.get("--min-mirrors") {
-        Some(s) => s
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| "invalid --min-mirrors (expected positive integer)".to_string())?,
+        Some(s) => parse_strict_cli_usize(s, "--min-mirrors")?,
         None => 1,
     };
 
@@ -834,10 +846,7 @@ fn cmd_mirror_sync(args: &[String]) -> Result<(), String> {
         None => {
             let mut book = MirrorCursorBook::new();
             if let Some(since_str) = flags.get("--since") {
-                let since = since_str
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| "invalid --since (expected u64)".to_string())?;
+                let since = parse_strict_cli_u64(since_str, "--since")?;
                 for m in &mirrors {
                     book.set(m, since)?;
                 }

@@ -151,7 +151,12 @@ fn main() {
                     eprintln!("missing value for --wot-store");
                     std::process::exit(2);
                 });
-                cfg.wot_store = Some(PathBuf::from(v));
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    eprintln!("--wot-store path cannot be empty");
+                    std::process::exit(2);
+                }
+                cfg.wot_store = Some(PathBuf::from(trimmed));
             }
             "--wot-mirrors" => {
                 let v = args.next().unwrap_or_else(|| {
@@ -168,8 +173,9 @@ fn main() {
                     eprintln!("missing value for --socks5");
                     std::process::exit(2);
                 });
-                cfg.socks5_proxy = Some(v.parse::<SocketAddr>().unwrap_or_else(|e| {
-                    eprintln!("invalid --socks5 '{}': {}", v, e);
+                let trimmed = v.trim();
+                cfg.socks5_proxy = Some(trimmed.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --socks5 '{}': {}", trimmed, e);
                     std::process::exit(2);
                 }));
             }

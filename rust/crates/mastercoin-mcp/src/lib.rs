@@ -1288,13 +1288,21 @@ fn tool_commerce_wot_summary(cfg: &McpConfig) -> (bool, String) {
         Ok(g) => g,
         Err(e) => return (true, format!("load WOT store failed: {}", e)),
     };
+    let mut unique_mirrors = std::collections::BTreeSet::new();
+    for m in &cfg.wot_mirrors {
+        if let Ok(c) = WotMirrorClient::new(m, cfg.socks5_proxy) {
+            unique_mirrors.insert(c.canonical_key());
+        } else {
+            unique_mirrors.insert(m.trim().to_ascii_lowercase());
+        }
+    }
     let out = obj(vec![
         ("ok", Json::Bool(true)),
         ("read_only", Json::Bool(true)),
         ("store_configured", Json::Bool(cfg.wot_store.is_some())),
         (
             "wot_mirrors_configured",
-            Json::Number(cfg.wot_mirrors.len() as f64),
+            Json::Number(unique_mirrors.len() as f64),
         ),
         ("socks5_configured", Json::Bool(cfg.socks5_proxy.is_some())),
         (
@@ -1405,10 +1413,18 @@ fn tool_commerce_wot_evaluate(args: &Json, cfg: &McpConfig) -> (bool, String) {
 
     let min_mirrors = match args.get("min_mirrors") {
         None | Some(Json::Null) => 1usize,
-        Some(v) => match parse_strict_u32(v, 1, MAX_TRACKED_MIRRORS as u32, "min_mirrors") {
-            Ok(n) => n as usize,
-            Err(e) => return (true, e),
-        },
+        Some(v) => {
+            if !sync_mirrors {
+                return (
+                    true,
+                    "parameter 'min_mirrors' requires 'sync_mirrors': true".to_string(),
+                );
+            }
+            match parse_strict_u32(v, 1, MAX_TRACKED_MIRRORS as u32, "min_mirrors") {
+                Ok(n) => n as usize,
+                Err(e) => return (true, e),
+            }
+        }
     };
 
     let mut graph = match load_cfg_wot_graph(cfg) {
@@ -2085,13 +2101,23 @@ mod tests {
         // Store on disk MUST remain untouched (strictly read-only!)
         assert_eq!(std::fs::read(&store_path).unwrap(), store_before);
 
-        // 9. Adversarial "0x"-prefixed pubkey and invalid min_mirrors rejected cleanly
+        // 9. Adversarial "0x"-prefixed pubkey and min_mirrors without sync_mirrors rejected cleanly
         let bad_pk_call = format!(
             r#"{{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{{"name":"commerce_wot_evaluate","arguments":{{"pubkey":"0x{}","role":"seller"}}}}}}"#,
             "aa".repeat(32)
         );
         let r_bad_pk = handle_mcp_line(&bad_pk_call, &cfg).unwrap();
         assert!(r_bad_pk.contains("\"isError\":true"), "r_bad_pk: {r_bad_pk}");
+
+        let bad_min_call = format!(
+            r#"{{"jsonrpc":"2.0","id":47,"method":"tools/call","params":{{"name":"commerce_wot_evaluate","arguments":{{"pubkey":"{}","role":"seller","min_mirrors":2}}}}}}"#,
+            hex::encode(&seller_sk.compressed_pubkey())
+        );
+        let r_bad_min = handle_mcp_line(&bad_min_call, &cfg).unwrap();
+        assert!(
+            r_bad_min.contains("\"isError\":true") && r_bad_min.contains("sync_mirrors"),
+            "r_bad_min: {r_bad_min}"
+        );
 
         m1.shutdown();
         m2.shutdown();
