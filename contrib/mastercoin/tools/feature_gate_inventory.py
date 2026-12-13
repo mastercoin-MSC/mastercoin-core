@@ -240,6 +240,11 @@ MAINNET_NEVER_DISPOSITIONS = {
         "target": "QSB milestone (#41/#65)",
         "rationale": "Quantum-Safe Bitcoin bare script spend authorization.",
     },
+    "QSB_ID_V2_BLOCK": {
+        "status": "PLANNED",
+        "target": "QSB Class C sender rule (#162/#179)",
+        "rationale": "Height-gated QSB v2 Class C sender attribution rule for 2-helper quantum-safe token spends.",
+    },
     "WITNESS_V0_BLOCK": {
         "status": "PLANNED",
         "target": "Phase 2/3 L1 friction",
