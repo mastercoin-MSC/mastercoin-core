@@ -93,7 +93,7 @@ Phase 0 release gate. Once the Stage 0 consensus-hash oracle lands, the
 standalone Rust L1 indexer in Phase 5 is the primary exit from the
 perpetual Bitcoin Core fork tax.)*
 
-## Phase 1 — Retire the dead-feature overhang (complete)
+## Phase 1 — Retire the dead-feature overhang (dispositions merged; C++ enforcement in PR #125)
 
 3. **Sentinel cleanup & formal disposition registry — DONE.** PR #13
    replaced the block-999999 placeholders with `NEVER_ACTIVATED_BLOCK`
@@ -105,7 +105,8 @@ perpetual Bitcoin Core fork tax.)*
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
      abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
      ID 9 — permanently off on mainnet by principle: no trade tax).
-     Mainnet `ActivateFeature()` refusal enforced in PR #125 (`#123`).
+     Mainnet `ActivateFeature()` refusal is open for maintainer review
+     in PR #125 (`#123`).
    - **Planned (13):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
      `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
      `FEATURE_DELEGATEDISSUANCE` (17), `FEATURE_NONFUNGIBLE_ISSUER`
@@ -140,7 +141,7 @@ verified end-to-end against live `omnicored -regtest` via
 7. **Fuzzing & continuous adversarial QA — DONE (ongoing).** Omni
    libFuzzer targets (`src/test/fuzz/omni_{payload,script,parse_tx}.cpp`),
    seed corpus generator (`contrib/mastercoin/tools/gen_omni_fuzz_corpus.py`),
-   and C++ parser/fuzz hardening (PR #117).
+   and C++ parser/fuzz hardening (open for maintainer review in PR #117).
 
 ## Phase 3 — L1 protocol upgrades & whitepaper completion (next)
 
@@ -158,7 +159,8 @@ maintainer height decision. Activation sequence:
 9. **Quantum-Safe Bitcoin (QSB) spend authorization (issues #41, #65).**
    Core QSB recognition, Bech32 addressing (`qs1`/`qst1`/`qsrt1`), and
    wallet/pregen/RPC tooling are landed on `maintained` (PRs #108,
-   #110), with full-script `QSBHash` security hardening in PR #97.
+   #110), with full-script `QSBHash` security hardening open for
+   maintainer review in PR #97.
    Gate: complete pre-mainnet security & consensus audit (issue #118)
    and execute the first on-chain QSB milestone (#65).
 10. **L1 fee friction & approved feature activations.**
@@ -214,7 +216,8 @@ maintainer height decision. Activation sequence:
     - **(b) BTC/OMNI ↔ XMR adaptor swaps (`mastercoin-swap`):**
       cross-curve DLEQ, Taproot/P2WSH adaptor scripts, hardened 128-
       round CT proofs, and Monero RPC integration merged on `maintained`
-      (PRs #98, #99, #103; audit in `doc/mastercoin/M8-SECURITY-AUDIT.md`).
+      (PRs #74, #76, #98, #103; audit in
+      `doc/mastercoin/M8-SECURITY-AUDIT.md`).
       **Remaining gate:** live Signet ↔ Stagenet end-to-end atomic swap
       + abort/refund acceptance run (issue #30).
     - **(c) External venue routes (e.g. Hyperliquid):** deferred until
