@@ -138,6 +138,13 @@ impl DesktopConfig {
                 MAX_TRACKED_MIRRORS
             ));
         }
+        if let (Some(store_p), Some(cur_p)) = (&self.wot_store_path, &self.wot_cursors_path) {
+            if store_p == cur_p {
+                return Err(
+                    "--wot-store and --wot-cursors must point to different files".to_string(),
+                );
+            }
+        }
         for m in &self.wot_mirrors {
             WotMirrorClient::new(m, self.socks5_proxy)
                 .map_err(|e| format!("invalid --wot-mirrors entry '{}': {}", m, e))?;
@@ -1373,30 +1380,41 @@ fn handle_wot_mirrors(
     write_http(stream, 200, "application/json", json.as_bytes())
 }
 
-fn merge_verified_graph_artifacts(dst: &mut WotGraph, src: &WotGraph) {
+fn merge_verified_graph_delta(dst: &mut WotGraph, t0: &WotGraph, staged: &WotGraph) {
     let seed_keys: std::collections::BTreeSet<[u8; 33]> = dst
         .trusted_seeds()
         .into_iter()
         .map(|(pk, _)| pk)
         .collect();
-    for att in src.attestations() {
-        if seed_keys.contains(&att.issuer_pubkey) {
-            let _ = dst.insert_verified_attestation(att.clone());
+    let t0_atts = t0.attestations();
+    let t0_cards = t0.cards();
+    let t0_receipts = t0.receipts();
+    let t0_reviews = t0.reviews();
+
+    for att in staged.attestations() {
+        if !t0_atts.contains(&att) && seed_keys.contains(&att.issuer_pubkey) {
+            let _ = dst.insert_verified_attestation(att);
         }
     }
-    for att in src.attestations() {
-        if !seed_keys.contains(&att.issuer_pubkey) {
-            let _ = dst.insert_verified_attestation(att.clone());
+    for att in staged.attestations() {
+        if !t0_atts.contains(&att) && !seed_keys.contains(&att.issuer_pubkey) {
+            let _ = dst.insert_verified_attestation(att);
         }
     }
-    for card in src.cards() {
-        let _ = dst.insert_verified_card(card.clone());
+    for card in staged.cards() {
+        if !t0_cards.contains(&card) {
+            let _ = dst.insert_verified_card(card);
+        }
     }
-    for proof in src.receipts() {
-        let _ = dst.insert_verified_blinded_trade(proof.clone());
+    for proof in staged.receipts() {
+        if !t0_receipts.contains(&proof) {
+            let _ = dst.insert_verified_blinded_trade(proof);
+        }
     }
-    for rev in src.reviews() {
-        let _ = dst.insert_verified_anonymous_review(rev.clone());
+    for rev in staged.reviews() {
+        if !t0_reviews.contains(&rev) {
+            let _ = dst.insert_verified_anonymous_review(rev);
+        }
     }
 }
 
@@ -1448,69 +1466,56 @@ fn handle_wot_mirror_sync(
         }
     };
 
-    // Single-flight mirror sync; never holds graph/cursor locks across Tor/network I/O.
-    let _sync_guard = match wot_state.sync_lock.lock() {
-        Ok(g) => g,
-        Err(_) => return write_json_error(stream, 500, "internal WOT sync lock poisoned"),
-    };
+    // Single-flight mirror sync; never holds graph/cursor locks across Tor/network I/O or socket writes.
+    let sync_result: Result<String, (u16, String)> = (|| {
+        let _sync_guard = wot_state
+            .sync_lock
+            .lock()
+            .map_err(|_| (500u16, "internal WOT sync lock poisoned".to_string()))?;
 
-    let (mut staged_graph, mut staged_cursors) = {
-        let wg = match lock_wot(&wot_state.graph) {
-            Ok(g) => g,
-            Err(e) => return write_json_error(stream, 500, &e),
+        let (t0_graph, mut staged_cursors) = {
+            let wg = lock_wot(&wot_state.graph).map_err(|e| (500u16, e))?;
+            let cg = lock_cursors(&wot_state.cursors).map_err(|e| (500u16, e))?;
+            (wg.clone(), cg.clone())
         };
-        let cg = match lock_cursors(&wot_state.cursors) {
-            Ok(g) => g,
-            Err(e) => return write_json_error(stream, 500, &e),
-        };
-        (wg.clone(), cg.clone())
-    };
+        let mut staged_graph = t0_graph.clone();
 
-    let report = match sync_mirrors_into_graph(
-        &cfg.wot_mirrors,
-        cfg.socks5_proxy,
-        &mut staged_graph,
-        &mut staged_cursors,
-        min_mirrors,
-    ) {
-        Ok(r) => r,
-        Err(e) => return write_json_error(stream, 502, &format!("WOT mirror sync failed: {}", e)),
-    };
+        let report = sync_mirrors_into_graph(
+            &cfg.wot_mirrors,
+            cfg.socks5_proxy,
+            &mut staged_graph,
+            &mut staged_cursors,
+            min_mirrors,
+        )
+        .map_err(|e| (502u16, format!("WOT mirror sync failed: {}", e)))?;
 
-    // Commit atomically under locks while preserving any concurrent /seed or /ingest mutations.
-    {
-        let mut wg = match lock_wot(&wot_state.graph) {
-            Ok(g) => g,
-            Err(e) => return write_json_error(stream, 500, &e),
-        };
-        let mut cg = match lock_cursors(&wot_state.cursors) {
-            Ok(g) => g,
-            Err(e) => return write_json_error(stream, 500, &e),
-        };
-        let mut candidate_graph = wg.clone();
-        merge_verified_graph_artifacts(&mut candidate_graph, &staged_graph);
-        if let Err(e) = persist_wot_if_configured(cfg, &candidate_graph) {
-            return write_json_error(
-                stream,
-                500,
-                &format!("failed to persist WOT store after mirror sync: {}", e),
-            );
-        }
-        *wg = candidate_graph;
-        if let Some(ref cpath) = cfg.wot_cursors_path {
-            if let Err(e) = save_mirror_cursors(cpath, &staged_cursors) {
-                return write_json_error(
-                    stream,
-                    500,
-                    &format!("failed to persist WOT mirror cursors: {}", e),
-                );
+        // Commit only newly synced delta artifacts and changed cursors under locks.
+        {
+            let mut wg = lock_wot(&wot_state.graph).map_err(|e| (500u16, e))?;
+            let mut cg = lock_cursors(&wot_state.cursors).map_err(|e| (500u16, e))?;
+            if report.total_accepted > 0 {
+                let mut candidate_graph = wg.clone();
+                merge_verified_graph_delta(&mut candidate_graph, &t0_graph, &staged_graph);
+                persist_wot_if_configured(cfg, &candidate_graph)
+                    .map_err(|e| (500u16, format!("failed to persist WOT store after mirror sync: {}", e)))?;
+                *wg = candidate_graph;
+            }
+            if *cg != staged_cursors {
+                if let Some(ref cpath) = cfg.wot_cursors_path {
+                    save_mirror_cursors(cpath, &staged_cursors)
+                        .map_err(|e| (500u16, format!("failed to persist WOT mirror cursors: {}", e)))?;
+                }
+                *cg = staged_cursors;
             }
         }
-        *cg = staged_cursors;
-    }
 
-    let json = report.to_json();
-    write_http(stream, 200, "application/json", json.as_bytes())
+        Ok(report.to_json())
+    })();
+
+    match sync_result {
+        Ok(json) => write_http(stream, 200, "application/json", json.as_bytes()),
+        Err((code, msg)) => write_json_error(stream, code, &msg),
+    }
 }
 
 fn handle_l1_rpc(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Result<(), String> {
@@ -3860,6 +3865,11 @@ mod tests {
         ok_onion.socks5_proxy = Some("127.0.0.1:9050".parse().unwrap());
         ok_onion.wot_mirrors = vec!["revocation.onion:80".to_string()];
         assert!(ok_onion.validate().is_ok());
+
+        let mut colliding = DesktopConfig::default();
+        colliding.wot_store_path = Some(PathBuf::from("/tmp/same.json"));
+        colliding.wot_cursors_path = Some(PathBuf::from("/tmp/same.json"));
+        assert!(colliding.validate().is_err());
 
         // 2. Spin up 2 live loopback WOT mirrors
         let m1 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();

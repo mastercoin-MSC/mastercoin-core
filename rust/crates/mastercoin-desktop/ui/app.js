@@ -917,17 +917,23 @@
   });
 
   $("btn-wot-mirror-sync").addEventListener("click", async () => {
+    const btn = $("btn-wot-mirror-sync");
     const rawMin = $("wot-mirror-min").value.trim();
     const minMirrors = rawMin === "" ? 1 : Number(rawMin);
     if (!Number.isInteger(minMirrors) || minMirrors < 1 || minMirrors > 64) {
       $("out-wot-mirrors").textContent = "Min Healthy Mirrors must be an integer in 1..=64.";
       return;
     }
+    btn.disabled = true;
     $("out-wot-mirrors").textContent = "Syncing incremental WOT feeds across configured mirrors…";
-    const res = await api("POST", "/api/v1/commerce/wot/mirror-sync", {
-      min_mirrors: minMirrors,
-    });
-    $("out-wot-mirrors").textContent = pretty(res.data);
+    try {
+      const res = await api("POST", "/api/v1/commerce/wot/mirror-sync", {
+        min_mirrors: minMirrors,
+      });
+      $("out-wot-mirrors").textContent = pretty(res.data);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Transparent Public L1 Fallback (Opt-In)

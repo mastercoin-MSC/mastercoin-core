@@ -282,7 +282,12 @@ fn main() {
         println!("  Tor SOCKS5:      socks5h://{}", socks5);
     }
     if !cfg.wot_mirrors.is_empty() {
-        println!("  WOT Mirrors:     {} configured", cfg.wot_mirrors.len());
+        let unique: std::collections::BTreeSet<String> = cfg
+            .wot_mirrors
+            .iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .collect();
+        println!("  WOT Mirrors:     {} configured", unique.len());
     }
     println!("Press Ctrl+C to stop.");
 
