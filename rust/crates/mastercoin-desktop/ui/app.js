@@ -646,7 +646,8 @@
 
   $("btn-wot-seed-add").addEventListener("click", async () => {
     const pubkey = $("wot-seed-pubkey").value.trim();
-    const weight = parseInt($("wot-seed-weight").value, 10);
+    const wRaw = $("wot-seed-weight").value.trim();
+    const weight = wRaw === "" ? NaN : Number(wRaw);
     if (!pubkey) {
       $("out-wot-eval").textContent = "Enter a 66-hex trusted seed pubkey first.";
       return;

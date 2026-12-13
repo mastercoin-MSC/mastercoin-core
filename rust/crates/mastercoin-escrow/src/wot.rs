@@ -11,13 +11,14 @@
 //!   compromised or rogue participants can be revoked across the trust graph.
 //! - **Sybil-resistant blinded trade proofs ([`BlindedTradeProof`])**: Counterparties sign
 //!   blinded `receipt_commitment` hashes (hiding exact amounts and items); [`WotGraph::evaluate`]
-//!   weights only receipts signed by counterparties reachable in your local WOT graph, so
-//!   self-farmed throwaway receipts score `0`.
+//!   weights only receipts signed by counterparties reachable in your local WOT graph, caps
+//!   combined `vouch + receipts` per hop-1 peer at `<= 50`, and separates happy vs disputed trades.
 //! - **Anti-retaliation anonymous reviews ([`BlindReviewToken`] + [`AnonymousReview`])**:
 //!   Built on secp256k1 Blind Schnorr signatures binding a one-time throwaway
 //!   `reviewer_ephemeral_pubkey` and `token_id`. Proves a review came from a real settled trade
 //!   while preventing even the issuer (seller or arbiter) from linking the review back to the
-//!   specific buyer or invoice, and preventing relays from tampering with ratings.
+//!   specific buyer or invoice, preventing self-issued positive stuffing, and preventing relays
+//!   from tampering with ratings.
 
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +45,10 @@ pub const MAX_WOT_CARDS: usize = 4_096;
 pub const MAX_WOT_ATTESTATIONS: usize = 16_384;
 pub const MAX_WOT_RECEIPTS: usize = 16_384;
 pub const MAX_WOT_REVIEWS: usize = 16_384;
+/// Per-untrusted-actor entry cap to prevent Sybil table flooding.
+pub const MAX_UNTRUSTED_ENTRIES_PER_ACTOR: usize = 32;
+/// Maximum identity cards serialized in `summary_json()` to bound HTTP response size.
+pub const MAX_SUMMARY_CARDS: usize = 256;
 
 /// Role scope for identity cards, vouches, revocations, and evaluations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +58,17 @@ pub enum WotRole {
     Arbiter = 2,
     PoolOperator = 3,
     SponsorRelay = 4,
+}
+
+fn truncate_err_token(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars().take(48) {
+        out.push(ch);
+    }
+    if s.chars().count() > 48 {
+        out.push_str("...");
+    }
+    out
 }
 
 impl WotRole {
@@ -73,7 +89,7 @@ impl WotRole {
             "sponsor_relay" | "sponsor" | "relay" => Ok(WotRole::SponsorRelay),
             other => Err(format!(
                 "unsupported WOT role '{}' (expected seller, arbiter, pool_operator, or sponsor_relay)",
-                other
+                truncate_err_token(other)
             )),
         }
     }
@@ -95,6 +111,9 @@ fn validate_onion_endpoint(ep: &str) -> Result<(), String> {
     }
     let host = match ep.rsplit_once(':') {
         Some((h, port_str)) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid port in onion_endpoint".to_string());
+            }
             let port: u16 = port_str
                 .parse()
                 .map_err(|_| "invalid port in onion_endpoint".to_string())?;
@@ -106,15 +125,21 @@ fn validate_onion_endpoint(ep: &str) -> Result<(), String> {
         None => ep,
     };
     let lower = host.to_ascii_lowercase();
-    if !lower.ends_with(".onion")
-        || lower.len() <= ".onion".len()
-        || lower.starts_with('.')
-        || lower.contains("..")
-        || !lower
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
+    if !lower.ends_with(".onion") || lower.len() <= ".onion".len() {
         return Err("onion_endpoint must be a valid .onion hostname (optional :port)".to_string());
+    }
+    for label in lower.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(
+                "onion_endpoint must be a valid .onion hostname (optional :port)".to_string(),
+            );
+        }
     }
     Ok(())
 }
@@ -547,11 +572,11 @@ impl BlindReviewToken {
         blind_schnorr_blind_challenge(issuer_pubkey, issuer_r, &digest, alpha, beta)
     }
 
-    /// Issuer step 2: signs `blinded_c` with a single-use sequential nonce `nonce_sk` without ever
+    /// Issuer step 2: signs `blinded_c` by consuming single-use `nonce_sk` by value without ever
     /// learning `token_id`, `reviewer_ephemeral_pubkey`, or `r_prime`.
     pub fn issue_blind_signature(
         issuer_sk: &SecretKey,
-        nonce_sk: &SecretKey,
+        nonce_sk: SecretKey,
         blinded_c: &[u8; 32],
     ) -> Result<[u8; 32], String> {
         issuer_sk.blind_schnorr_sign(nonce_sk, blinded_c)
@@ -619,7 +644,7 @@ pub struct AnonymousReview {
     /// Optional SHA-256 hash of an off-chain review body.
     pub comment_hash: [u8; 32],
     pub issued_at: u64,
-    /// DER ECDSA signature by `token.reviewer_ephemeral_pubkey` binding the rating & comment.
+    /// DER ECDSA signature by `token.reviewer_ephemeral_pubkey` binding the full proof & rating.
     pub review_signature: Vec<u8>,
 }
 
@@ -638,13 +663,16 @@ impl AnonymousReview {
     }
 
     pub fn signing_digest(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(140);
+        let mut buf = Vec::with_capacity(256);
         buf.extend_from_slice(ANON_REVIEW_DOMAIN);
         buf.push(self.version);
         buf.extend_from_slice(&self.token.issuer_pubkey);
         buf.extend_from_slice(&self.token.subject_pubkey);
         buf.push(self.token.subject_role as u8);
         buf.extend_from_slice(&self.token.token_id);
+        buf.extend_from_slice(&self.token.reviewer_ephemeral_pubkey);
+        buf.extend_from_slice(&self.token.blind_r);
+        buf.extend_from_slice(&self.token.blind_s);
         buf.push(self.rating);
         buf.extend_from_slice(&self.comment_hash);
         buf.extend_from_slice(&self.issued_at.to_be_bytes());
@@ -734,12 +762,15 @@ pub struct TrustEvaluation {
     pub hop1_revoke_count: usize,
     pub hop2_revoke_count: usize,
     pub total_blinded_receipts: usize,
-    /// Only blinded receipts signed by counterparties trusted in this local WOT graph.
+    /// Unique blinded trade commitments signed by counterparties trusted in this local WOT graph.
     pub wot_weighted_receipts: usize,
+    pub happy_wot_receipts: usize,
+    pub disputed_wot_receipts: usize,
     pub verified_anon_reviews: usize,
-    /// Anonymous reviews whose blind token was issued by a trusted seed/peer or the subject.
+    /// Anonymous reviews whose blind token was issued by an independent WOT-trusted issuer
+    /// (`issuer != subject`), immune to untrusted Sybil spam and self-issued stuffing.
     pub wot_weighted_anon_reviews: usize,
-    /// Average anonymous review rating in tenths (e.g. `45` = `4.5 / 5.0`), or `0` if none.
+    /// Average rating in tenths (`10..=50`) strictly over `wot_weighted_anon_reviews`, or `0` if none.
     pub anon_rating_avg_tenths: u16,
     pub card_display_name: Option<String>,
     pub card_onion_endpoint: Option<String>,
@@ -763,6 +794,7 @@ impl TrustEvaluation {
                 "\"hop2_vouch_count\":{},\"hop2_vouch_weight\":{},",
                 "\"hop1_revoke_count\":{},\"hop2_revoke_count\":{},",
                 "\"total_blinded_receipts\":{},\"wot_weighted_receipts\":{},",
+                "\"happy_wot_receipts\":{},\"disputed_wot_receipts\":{},",
                 "\"verified_anon_reviews\":{},\"wot_weighted_anon_reviews\":{},",
                 "\"anon_rating_avg_tenths\":{},",
                 "\"display_name\":{},\"onion_endpoint\":{}}}"
@@ -781,6 +813,8 @@ impl TrustEvaluation {
             self.hop2_revoke_count,
             self.total_blinded_receipts,
             self.wot_weighted_receipts,
+            self.happy_wot_receipts,
+            self.disputed_wot_receipts,
             self.verified_anon_reviews,
             self.wot_weighted_anon_reviews,
             self.anon_rating_avg_tenths,
@@ -802,8 +836,9 @@ pub struct WotGraph {
     cards: HashMap<([u8; 33], WotRole), IdentityCard>,
     /// Latest verified attestation per `(issuer_pubkey, subject_pubkey, role)`.
     attestations: HashMap<([u8; 33], [u8; 33], WotRole), WotAttestation>,
-    /// Verified blinded trade proofs deduplicated by `(subject_pubkey, subject_role, receipt_commitment)`.
-    receipts: HashMap<([u8; 33], WotRole, [u8; 32]), BlindedTradeProof>,
+    /// Verified blinded trade proofs keyed by `(subject_pubkey, subject_role, counterparty_pubkey, receipt_commitment)`
+    /// so an untrusted attacker cannot front-run a trusted counterparty's commitment.
+    receipts: HashMap<([u8; 33], WotRole, [u8; 33], [u8; 32]), BlindedTradeProof>,
     /// Verified anonymous reviews deduplicated by `(issuer_pubkey, token_id)`.
     reviews: HashMap<([u8; 33], [u8; 32]), AnonymousReview>,
 }
@@ -836,18 +871,103 @@ impl WotGraph {
         out
     }
 
-    /// Verifies and ingests a signed [`IdentityCard`], replacing older cards for `(pubkey, role)`.
+    /// Returns active trusted seeds, excluding any seed revoked in any role by another trusted seed.
+    fn compute_active_seeds(&self) -> HashMap<[u8; 33], u8> {
+        let mut revoked_seeds: HashSet<[u8; 33]> = HashSet::new();
+        for (&(issuer, subject, _role), att) in &self.attestations {
+            if self.trusted_seeds.contains_key(&issuer)
+                && self.trusted_seeds.contains_key(&subject)
+                && matches!(att.kind, AttestationKind::Revoke { .. })
+            {
+                revoked_seeds.insert(subject);
+            }
+        }
+        self.trusted_seeds
+            .iter()
+            .filter(|(pk, _)| !revoked_seeds.contains(*pk))
+            .map(|(&pk, &w)| (pk, w))
+            .collect()
+    }
+
+    /// Returns all actors currently trusted (active root seeds + non-revoked hop-1 peers in any role).
+    fn compute_all_trusted_actors(&self) -> HashSet<[u8; 33]> {
+        let active_seeds = self.compute_active_seeds();
+        let mut revoked: HashSet<[u8; 33]> = HashSet::new();
+        let mut trusted: HashSet<[u8; 33]> = active_seeds.keys().copied().collect();
+
+        for (&(issuer, subject, _role), att) in &self.attestations {
+            if !active_seeds.contains_key(&issuer) {
+                continue;
+            }
+            match att.kind {
+                AttestationKind::Revoke { .. } => {
+                    revoked.insert(subject);
+                }
+                AttestationKind::Vouch { .. } => {
+                    trusted.insert(subject);
+                }
+            }
+        }
+        for pk in revoked {
+            if !active_seeds.contains_key(&pk) {
+                trusted.remove(&pk);
+            }
+        }
+        trusted
+    }
+
+    /// Verifies and ingests a signed [`IdentityCard`], requiring strictly newer `created_at` to replace.
+    ///
+    /// Evicts the oldest untrusted card when full so Sybil flooding cannot block trusted actors.
     pub fn ingest_card(&mut self, card: IdentityCard) -> Result<(), String> {
         if !card.verify()? {
             return Err("IdentityCard signature verification failed".to_string());
         }
+        self.insert_verified_card(card)
+    }
+
+    /// Inserts an already-verified [`IdentityCard`] (caller MUST have called `card.verify()?`).
+    pub fn insert_verified_card(&mut self, card: IdentityCard) -> Result<(), String> {
         let key = (card.identity_pubkey, card.role);
         if let Some(existing) = self.cards.get(&key) {
-            if card.created_at < existing.created_at {
-                return Err("stale IdentityCard (older than existing card)".to_string());
+            if card.created_at <= existing.created_at {
+                return Err(
+                    "stale IdentityCard (created_at must be strictly newer than existing card)"
+                        .to_string(),
+                );
             }
-        } else if self.cards.len() >= MAX_WOT_CARDS {
-            return Err(format!("IdentityCard cap ({}) reached", MAX_WOT_CARDS));
+            self.cards.insert(key, card);
+            return Ok(());
+        }
+
+        let trusted = self.compute_all_trusted_actors();
+        let actor_trusted = trusted.contains(&card.identity_pubkey);
+        if !actor_trusted {
+            let count = self
+                .cards
+                .keys()
+                .filter(|(pk, _)| *pk == card.identity_pubkey)
+                .count();
+            if count >= MAX_UNTRUSTED_ENTRIES_PER_ACTOR {
+                return Err("untrusted identity card quota exceeded for pubkey".to_string());
+            }
+        }
+        if self.cards.len() >= MAX_WOT_CARDS {
+            let victim = self
+                .cards
+                .iter()
+                .filter(|((pk, _), _)| !trusted.contains(pk))
+                .min_by_key(|(k, c)| (c.created_at, k.0, k.1 as u8))
+                .map(|(k, _)| *k);
+            if actor_trusted {
+                if let Some(vk) = victim {
+                    self.cards.remove(&vk);
+                } else {
+                    return Err(format!("IdentityCard cap ({}) reached", MAX_WOT_CARDS));
+                }
+            } else {
+                return Err(format!("IdentityCard cap ({}) reached", MAX_WOT_CARDS));
+            }
         }
         self.cards.insert(key, card);
         Ok(())
@@ -857,10 +977,17 @@ impl WotGraph {
     ///
     /// Newer timestamps supersede older attestations from the same `(issuer, subject, role)`;
     /// on equal timestamp, `Revoke` always takes precedence over `Vouch` (fail-safe).
+    /// When at capacity, untrusted attestations are evicted to guarantee trusted seeds/peers
+    /// can always publish emergency revocations.
     pub fn ingest_attestation(&mut self, att: WotAttestation) -> Result<(), String> {
         if !att.verify()? {
             return Err("WotAttestation signature verification failed".to_string());
         }
+        self.insert_verified_attestation(att)
+    }
+
+    /// Inserts an already-verified [`WotAttestation`] (caller MUST have called `att.verify()?`).
+    pub fn insert_verified_attestation(&mut self, att: WotAttestation) -> Result<(), String> {
         let key = (att.issuer_pubkey, att.subject_pubkey, att.role);
         if let Some(existing) = self.attestations.get(&key) {
             if att.issued_at < existing.issued_at {
@@ -874,11 +1001,44 @@ impl WotGraph {
                     "cannot overwrite Revoke with Vouch at the same timestamp".to_string(),
                 );
             }
-        } else if self.attestations.len() >= MAX_WOT_ATTESTATIONS {
-            return Err(format!(
-                "WotAttestation cap ({}) reached",
-                MAX_WOT_ATTESTATIONS
-            ));
+            self.attestations.insert(key, att);
+            return Ok(());
+        }
+
+        let trusted = self.compute_all_trusted_actors();
+        let actor_trusted = trusted.contains(&att.issuer_pubkey);
+        if !actor_trusted {
+            let count = self
+                .attestations
+                .keys()
+                .filter(|(issuer, _, _)| *issuer == att.issuer_pubkey)
+                .count();
+            if count >= MAX_UNTRUSTED_ENTRIES_PER_ACTOR {
+                return Err("untrusted attestation quota exceeded for issuer".to_string());
+            }
+        }
+        if self.attestations.len() >= MAX_WOT_ATTESTATIONS {
+            let victim = self
+                .attestations
+                .iter()
+                .filter(|((issuer, _, _), _)| !trusted.contains(issuer))
+                .min_by_key(|(k, a)| (a.issued_at, k.0, k.1, k.2 as u8))
+                .map(|(k, _)| *k);
+            if actor_trusted {
+                if let Some(vk) = victim {
+                    self.attestations.remove(&vk);
+                } else {
+                    return Err(format!(
+                        "WotAttestation cap ({}) reached",
+                        MAX_WOT_ATTESTATIONS
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "WotAttestation cap ({}) reached",
+                    MAX_WOT_ATTESTATIONS
+                ));
+            }
         }
         self.attestations.insert(key, att);
         Ok(())
@@ -889,19 +1049,58 @@ impl WotGraph {
         if !proof.verify()? {
             return Err("BlindedTradeProof signature verification failed".to_string());
         }
+        self.insert_verified_blinded_trade(proof)
+    }
+
+    /// Inserts an already-verified [`BlindedTradeProof`] (caller MUST have called `proof.verify()?`).
+    pub fn insert_verified_blinded_trade(
+        &mut self,
+        proof: BlindedTradeProof,
+    ) -> Result<(), String> {
         let key = (
             proof.subject_pubkey,
             proof.subject_role,
+            proof.counterparty_pubkey,
             proof.receipt_commitment,
         );
         if self.receipts.contains_key(&key) {
-            return Err("duplicate BlindedTradeProof receipt_commitment".to_string());
+            return Err("duplicate BlindedTradeProof for counterparty and commitment".to_string());
+        }
+
+        let trusted = self.compute_all_trusted_actors();
+        let actor_trusted = trusted.contains(&proof.counterparty_pubkey);
+        if !actor_trusted {
+            let count = self
+                .receipts
+                .keys()
+                .filter(|(_, _, cp, _)| *cp == proof.counterparty_pubkey)
+                .count();
+            if count >= MAX_UNTRUSTED_ENTRIES_PER_ACTOR {
+                return Err("untrusted blinded receipt quota exceeded for counterparty".to_string());
+            }
         }
         if self.receipts.len() >= MAX_WOT_RECEIPTS {
-            return Err(format!(
-                "BlindedTradeProof cap ({}) reached",
-                MAX_WOT_RECEIPTS
-            ));
+            let victim = self
+                .receipts
+                .iter()
+                .filter(|((_, _, cp, _), _)| !trusted.contains(cp))
+                .min_by_key(|(k, p)| (p.issued_at, k.0, k.1 as u8, k.2, k.3))
+                .map(|(k, _)| *k);
+            if actor_trusted {
+                if let Some(vk) = victim {
+                    self.receipts.remove(&vk);
+                } else {
+                    return Err(format!(
+                        "BlindedTradeProof cap ({}) reached",
+                        MAX_WOT_RECEIPTS
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "BlindedTradeProof cap ({}) reached",
+                    MAX_WOT_RECEIPTS
+                ));
+            }
         }
         self.receipts.insert(key, proof);
         Ok(())
@@ -912,57 +1111,115 @@ impl WotGraph {
         if !review.verify()? {
             return Err("AnonymousReview verification failed".to_string());
         }
+        self.insert_verified_anonymous_review(review)
+    }
+
+    /// Inserts an already-verified [`AnonymousReview`] (caller MUST have called `review.verify()?`).
+    pub fn insert_verified_anonymous_review(
+        &mut self,
+        review: AnonymousReview,
+    ) -> Result<(), String> {
         let key = (review.token.issuer_pubkey, review.token.token_id);
         if self.reviews.contains_key(&key) {
             return Err("duplicate AnonymousReview token_id for issuer".to_string());
         }
+
+        let trusted = self.compute_all_trusted_actors();
+        let actor_trusted = trusted.contains(&review.token.issuer_pubkey);
+        if !actor_trusted {
+            let count = self
+                .reviews
+                .keys()
+                .filter(|(issuer, _)| *issuer == review.token.issuer_pubkey)
+                .count();
+            if count >= MAX_UNTRUSTED_ENTRIES_PER_ACTOR {
+                return Err("untrusted anonymous review quota exceeded for issuer".to_string());
+            }
+        }
         if self.reviews.len() >= MAX_WOT_REVIEWS {
-            return Err(format!("AnonymousReview cap ({}) reached", MAX_WOT_REVIEWS));
+            let victim = self
+                .reviews
+                .iter()
+                .filter(|((issuer, _), _)| !trusted.contains(issuer))
+                .min_by_key(|(k, r)| (r.issued_at, k.0, k.1))
+                .map(|(k, _)| *k);
+            if actor_trusted {
+                if let Some(vk) = victim {
+                    self.reviews.remove(&vk);
+                } else {
+                    return Err(format!("AnonymousReview cap ({}) reached", MAX_WOT_REVIEWS));
+                }
+            } else {
+                return Err(format!("AnonymousReview cap ({}) reached", MAX_WOT_REVIEWS));
+            }
         }
         self.reviews.insert(key, review);
         Ok(())
     }
 
-    /// Returns a map of hop-1 trusted peers (`pubkey -> effective weight 1..=100`) reachable from
-    /// `self.trusted_seeds` via non-revoked vouches in `role` or `WotRole::Arbiter`.
-    fn compute_hop1_trusted_peers(&self, target_role: WotRole) -> HashMap<[u8; 33], u8> {
-        let mut revoked: HashSet<[u8; 33]> = HashSet::new();
-        let mut acc: HashMap<[u8; 33], u32> = HashMap::new();
+    /// Returns hop-1 trusted peers (`pubkey -> effective weight 1..=100`) reachable from
+    /// `active_seeds` via non-revoked vouches in `target_role` or `WotRole::Arbiter`.
+    ///
+    /// Security invariants:
+    /// - Any peer revoked by an active seed in **any** role is disqualified as a hop-1 introducer.
+    /// - A single seed vouching for the same peer in multiple roles takes `max`, never sums.
+    fn compute_hop1_trusted_peers(
+        &self,
+        active_seeds: &HashMap<[u8; 33], u8>,
+        target_role: WotRole,
+    ) -> HashMap<[u8; 33], u8> {
+        let mut revoked_any_role: HashSet<[u8; 33]> = HashSet::new();
+        let mut per_seed_best: HashMap<([u8; 33], [u8; 33]), u32> = HashMap::new();
 
         for (&(issuer, subject, role), att) in &self.attestations {
-            let Some(&seed_w) = self.trusted_seeds.get(&issuer) else {
+            let Some(&seed_w) = active_seeds.get(&issuer) else {
                 continue;
             };
+            if matches!(att.kind, AttestationKind::Revoke { .. }) {
+                revoked_any_role.insert(subject);
+                continue;
+            }
             if role != target_role && role != WotRole::Arbiter {
                 continue;
             }
-            match att.kind {
-                AttestationKind::Revoke { .. } => {
-                    revoked.insert(subject);
-                }
-                AttestationKind::Vouch { weight } => {
-                    let eff = ((seed_w as u32) * (weight as u32)) / 100;
-                    let entry = acc.entry(subject).or_insert(0);
-                    *entry = (*entry).saturating_add(eff.max(1));
+            if let AttestationKind::Vouch { weight } = att.kind {
+                let eff = (((seed_w as u32) * (weight as u32)) / 100).max(1);
+                let entry = per_seed_best.entry((issuer, subject)).or_insert(0);
+                if eff > *entry {
+                    *entry = eff;
                 }
             }
         }
 
+        let mut acc: HashMap<[u8; 33], u32> = HashMap::new();
+        for ((_seed, subject), best_eff) in per_seed_best {
+            if revoked_any_role.contains(&subject) || self.trusted_seeds.contains_key(&subject) {
+                continue;
+            }
+            let e = acc.entry(subject).or_insert(0);
+            *e = (*e).saturating_add(best_eff);
+        }
+
         acc.into_iter()
-            .filter(|(pk, _)| !revoked.contains(pk) && !self.trusted_seeds.contains_key(pk))
             .map(|(pk, w)| (pk, w.min(100) as u8))
             .collect()
     }
 
     /// Evaluates `(subject_pubkey, role)` locally using 2-hop Web-of-Trust scoring, hard seed
-    /// revocation overrides, Sybil-filtered blinded trade receipts, and blind-signed reviews.
-    pub fn evaluate(&self, subject_pubkey: [u8; 33], role: WotRole) -> Result<TrustEvaluation, String> {
+    /// revocation overrides, per-introducer caps, Sybil-filtered blinded trade receipts, and
+    /// independent blind-signed reviews.
+    pub fn evaluate(
+        &self,
+        subject_pubkey: [u8; 33],
+        role: WotRole,
+    ) -> Result<TrustEvaluation, String> {
         validate_compressed_pubkey(&subject_pubkey)?;
 
         let seed_weight = self.trusted_seeds.get(&subject_pubkey).copied();
         let is_trusted_seed = seed_weight.is_some();
 
-        let hop1_peers = self.compute_hop1_trusted_peers(role);
+        let active_seeds = self.compute_active_seeds();
+        let hop1_peers = self.compute_hop1_trusted_peers(&active_seeds, role);
 
         let mut revoked_by_seed = false;
         let mut hop1_vouch_count = 0usize;
@@ -972,82 +1229,176 @@ impl WotGraph {
         let mut hop2_vouch_weight = 0u32;
         let mut hop2_revoke_count = 0usize;
 
+        // Track combined positive and negative influence per hop-1 peer so no single compromised
+        // peer can unilaterally forge TRUSTED (>= 60) or slash an honest subject unboundedly.
+        let mut hop1_peer_pos: HashMap<[u8; 33], u32> = HashMap::new();
+        let mut hop1_peer_neg: HashMap<[u8; 33], u32> = HashMap::new();
+
         for (&(issuer, subject, att_role), att) in &self.attestations {
-            if subject != subject_pubkey || att_role != role {
+            if subject != subject_pubkey {
                 continue;
             }
-            if let Some(&sw) = self.trusted_seeds.get(&issuer) {
+            // Any trusted seed revoking `subject` in `role` (or revoking another trusted seed in any role) triggers seed revocation.
+            if let Some(&sw) = active_seeds.get(&issuer) {
+                if att_role != role {
+                    continue;
+                }
                 match att.kind {
                     AttestationKind::Vouch { weight } => {
                         hop1_vouch_count += 1;
-                        let eff = ((sw as u32) * (weight as u32)) / 100;
-                        hop1_vouch_weight = hop1_vouch_weight.saturating_add(eff.max(1));
+                        let eff = (((sw as u32) * (weight as u32)) / 100).max(1);
+                        hop1_vouch_weight = hop1_vouch_weight.saturating_add(eff);
                     }
                     AttestationKind::Revoke { .. } => {
                         revoked_by_seed = true;
                         hop1_revoke_count += 1;
                     }
                 }
+            } else if self.trusted_seeds.contains_key(&issuer)
+                && is_trusted_seed
+                && att_role == role
+                && matches!(att.kind, AttestationKind::Revoke { .. })
+            {
+                revoked_by_seed = true;
+                hop1_revoke_count += 1;
             } else if let Some(&peer_w) = hop1_peers.get(&issuer) {
+                if att_role != role {
+                    continue;
+                }
                 match att.kind {
                     AttestationKind::Vouch { weight } => {
                         hop2_vouch_count += 1;
-                        // Attenuate hop-2 endorsements by 50% and cap each introducer at 50
-                        // so a single compromised peer cannot dominate the score.
-                        let raw = ((peer_w as u32) * (weight as u32)) / 200;
-                        hop2_vouch_weight = hop2_vouch_weight.saturating_add(raw.clamp(1, 50));
+                        let raw = (((peer_w as u32) * (weight as u32)) / 200).clamp(1, 50);
+                        let e = hop1_peer_pos.entry(issuer).or_insert(0);
+                        *e = (*e).saturating_add(raw).min(50);
+                        hop2_vouch_weight = hop2_vouch_weight.saturating_add(raw);
                     }
                     AttestationKind::Revoke { .. } => {
                         hop2_revoke_count += 1;
+                        let pen = (((peer_w as u32) * 40) / 100).clamp(1, 40);
+                        let e = hop1_peer_neg.entry(issuer).or_insert(0);
+                        *e = (*e).saturating_add(pen).min(40);
                     }
                 }
             }
         }
 
-        // Blinded trade receipts: count raw vs WOT-trusted counterparties (kills Sybil farming).
-        let mut total_blinded_receipts = 0usize;
-        let mut wot_weighted_receipts = 0usize;
-        let mut happy_wot_receipts = 0usize;
-        for (&(subj, subj_role, _), proof) in &self.receipts {
+        // Blinded trade receipts: deduplicate by `receipt_commitment` during evaluation so one
+        // trade is counted at most once, preferring trusted counterparties over untrusted ones.
+        let mut all_commitments: HashSet<[u8; 32]> = HashSet::new();
+        // commitment -> (tier: 2=active_seed, 1=hop1_peer; counterparty_pk; outcome)
+        let mut best_trusted_by_comm: HashMap<[u8; 32], (u8, [u8; 33], ReceiptOutcome)> =
+            HashMap::new();
+        for (&(subj, subj_role, cp, comm), proof) in &self.receipts {
             if subj != subject_pubkey || subj_role != role {
                 continue;
             }
-            total_blinded_receipts += 1;
-            let cp_trusted = self.trusted_seeds.contains_key(&proof.counterparty_pubkey)
-                || hop1_peers.contains_key(&proof.counterparty_pubkey);
-            if cp_trusted {
-                wot_weighted_receipts += 1;
-                if proof.outcome == ReceiptOutcome::HappyPath {
-                    happy_wot_receipts += 1;
+            all_commitments.insert(comm);
+            let tier = if active_seeds.contains_key(&cp) {
+                2u8
+            } else if hop1_peers.contains_key(&cp) {
+                1u8
+            } else {
+                0u8
+            };
+            if tier > 0 {
+                let replace = match best_trusted_by_comm.get(&comm) {
+                    None => true,
+                    Some(&(prev_tier, prev_cp, _)) => {
+                        tier > prev_tier || (tier == prev_tier && cp < prev_cp)
+                    }
+                };
+                if replace {
+                    best_trusted_by_comm.insert(comm, (tier, cp, proof.outcome));
                 }
             }
         }
 
-        // Anonymous blind-signed reviews: deduplicated by token_id, weighted when issuer is trusted.
+        let total_blinded_receipts = all_commitments.len();
+        let wot_weighted_receipts = best_trusted_by_comm.len();
+        let mut happy_wot_receipts = 0usize;
+        let mut disputed_wot_receipts = 0usize;
+        let mut seed_receipt_bonus = 0u32;
+        let mut seed_dispute_penalty: HashMap<[u8; 33], u32> = HashMap::new();
+        let mut peer_receipt_bonus: HashMap<[u8; 33], u32> = HashMap::new();
+
+        for (tier, cp, outcome) in best_trusted_by_comm.into_values() {
+            match outcome {
+                ReceiptOutcome::HappyPath => {
+                    happy_wot_receipts += 1;
+                    if tier == 2 {
+                        seed_receipt_bonus = seed_receipt_bonus.saturating_add(5).min(25);
+                    } else {
+                        // Each hop-1 peer's receipts add at most +10 AND combined with their
+                        // vouch stay capped at <= 50 (prevents single-peer TRUSTED forgery).
+                        let pb = peer_receipt_bonus.entry(cp).or_insert(0);
+                        if *pb < 10 {
+                            let add = (10 - *pb).min(5);
+                            *pb += add;
+                            let total_p = hop1_peer_pos.entry(cp).or_insert(0);
+                            *total_p = (*total_p).saturating_add(add).min(50);
+                        }
+                    }
+                }
+                ReceiptOutcome::DisputeBuyer | ReceiptOutcome::TimeoutRefund => {
+                    disputed_wot_receipts += 1;
+                    if tier == 2 {
+                        let pen = seed_dispute_penalty.entry(cp).or_insert(0);
+                        *pen = (*pen).saturating_add(15).min(30);
+                    } else {
+                        let peer_w = hop1_peers.get(&cp).copied().unwrap_or(0) as u32;
+                        let pen = (((peer_w * 15) / 100).max(1)).min(15);
+                        let e = hop1_peer_neg.entry(cp).or_insert(0);
+                        *e = (*e).saturating_add(pen).min(40);
+                    }
+                }
+                ReceiptOutcome::DisputeSeller | ReceiptOutcome::DisputeSplit => {
+                    disputed_wot_receipts += 1;
+                }
+            }
+        }
+
+        // Anonymous blind-signed reviews:
+        // - `anon_rating_avg_tenths` and `wot_weighted_anon_reviews` count ONLY independent,
+        //   WOT-trusted issuers (`issuer != subject`), immune to Sybil spam & self-stuffing.
+        // - Self-issued tokens (`issuer == subject`) may ONLY apply bounded negative penalty
+        //   for ratings <= 2 (preserving direct buyer-seller anti-retaliation).
         let mut verified_anon_reviews = 0usize;
         let mut wot_weighted_anon_reviews = 0usize;
-        let mut rating_sum = 0u64;
-        let mut low_rating_penalty = 0u32;
+        let mut trusted_rating_sum = 0u64;
+        let mut seed_review_penalty: HashMap<[u8; 33], u32> = HashMap::new();
+        let mut self_review_penalty = 0u32;
+
         for rev in self.reviews.values() {
             if rev.token.subject_pubkey != subject_pubkey || rev.token.subject_role != role {
                 continue;
             }
             verified_anon_reviews += 1;
-            rating_sum += rev.rating as u64;
-            let issuer_trusted = self.trusted_seeds.contains_key(&rev.token.issuer_pubkey)
-                || hop1_peers.contains_key(&rev.token.issuer_pubkey)
-                || (rev.token.issuer_pubkey == subject_pubkey
-                    && (is_trusted_seed || hop1_vouch_count > 0 || hop2_vouch_count > 0));
-            if issuer_trusted {
-                wot_weighted_anon_reviews += 1;
+            let issuer = rev.token.issuer_pubkey;
+            if issuer == subject_pubkey {
                 if rev.rating <= 2 {
-                    low_rating_penalty = low_rating_penalty.saturating_add(15);
+                    self_review_penalty = self_review_penalty.saturating_add(15).min(30);
+                }
+            } else if active_seeds.contains_key(&issuer) {
+                wot_weighted_anon_reviews += 1;
+                trusted_rating_sum += rev.rating as u64;
+                if rev.rating <= 2 {
+                    let e = seed_review_penalty.entry(issuer).or_insert(0);
+                    *e = (*e).saturating_add(15).min(30);
+                }
+            } else if let Some(&peer_w) = hop1_peers.get(&issuer) {
+                wot_weighted_anon_reviews += 1;
+                trusted_rating_sum += rev.rating as u64;
+                if rev.rating <= 2 {
+                    let pen = (((peer_w as u32) * 15) / 100).clamp(1, 15);
+                    let e = hop1_peer_neg.entry(issuer).or_insert(0);
+                    *e = (*e).saturating_add(pen).min(40);
                 }
             }
         }
 
-        let anon_rating_avg_tenths = if verified_anon_reviews > 0 {
-            ((rating_sum * 10) / (verified_anon_reviews as u64)) as u16
+        let anon_rating_avg_tenths = if wot_weighted_anon_reviews > 0 {
+            ((trusted_rating_sum * 10) / (wot_weighted_anon_reviews as u64)) as u16
         } else {
             0
         };
@@ -1060,15 +1411,40 @@ impl WotGraph {
                 s += sw as i32;
             }
             s += hop1_vouch_weight.min(100) as i32;
-            s += hop2_vouch_weight.min(60) as i32;
-            // Each WOT-weighted happy blinded receipt adds +5 (capped at +25).
-            s += ((happy_wot_receipts as u32) * 5).min(25) as i32;
-            // Hop-2 revocations apply a heavy penalty (-50 each); negative trusted anon reviews -15.
-            s -= (hop2_revoke_count as i32) * 50;
-            s -= low_rating_penalty as i32;
+            // Sum per-peer capped hop-2 contributions (each peer <= 50; combined hop-2 capped at 60).
+            let hop2_combined_pos: u32 = hop1_peer_pos
+                .values()
+                .copied()
+                .fold(0u32, u32::saturating_add)
+                .min(60);
+            s += hop2_combined_pos as i32;
+            s += seed_receipt_bonus as i32;
+
+            let total_seed_dispute_pen: u32 = seed_dispute_penalty
+                .values()
+                .copied()
+                .fold(0u32, u32::saturating_add);
+            let total_seed_rev_pen: u32 = seed_review_penalty
+                .values()
+                .copied()
+                .fold(0u32, u32::saturating_add);
+            let total_peer_neg: u32 = hop1_peer_neg
+                .values()
+                .copied()
+                .fold(0u32, u32::saturating_add);
+
+            s -= total_seed_dispute_pen as i32;
+            s -= total_seed_rev_pen as i32;
+            s -= self_review_penalty as i32;
+            // Hop-2 peers cannot unilaterally revoke the user's own trusted_seed.
+            if is_trusted_seed {
+                s -= total_peer_neg.min(50) as i32;
+            } else {
+                s -= total_peer_neg as i32;
+            }
 
             let clamped = s.clamp(0, 100) as u8;
-            let v = if hop2_revoke_count > 0 && clamped < 20 {
+            let v = if !is_trusted_seed && hop2_revoke_count > 0 && clamped < 20 {
                 TrustVerdict::Revoked
             } else if clamped >= 60 {
                 TrustVerdict::Trusted
@@ -1096,12 +1472,33 @@ impl WotGraph {
             hop2_revoke_count,
             total_blinded_receipts,
             wot_weighted_receipts,
+            happy_wot_receipts,
+            disputed_wot_receipts,
             verified_anon_reviews,
             wot_weighted_anon_reviews,
             anon_rating_avg_tenths,
             card_display_name: card.map(|c| c.display_name.clone()),
             card_onion_endpoint: card.and_then(|c| c.onion_endpoint.clone()),
         })
+    }
+
+    /// Lightweight O(1) JSON status counts for mutation endpoints (`seed`, `ingest`).
+    pub fn counts_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"ok\":true,",
+                "\"trusted_seed_count\":{},",
+                "\"identity_card_count\":{},",
+                "\"attestation_count\":{},",
+                "\"blinded_receipt_count\":{},",
+                "\"anonymous_review_count\":{}}}"
+            ),
+            self.trusted_seeds.len(),
+            self.cards.len(),
+            self.attestations.len(),
+            self.receipts.len(),
+            self.reviews.len(),
+        )
     }
 
     pub fn summary_json(&self) -> String {
@@ -1111,19 +1508,32 @@ impl WotGraph {
             .map(|(pk, w)| format!("{{\"pubkey\":\"{}\",\"weight\":{}}}", hex::encode(&pk), w))
             .collect();
         let mut cards_vec: Vec<&IdentityCard> = self.cards.values().collect();
-        cards_vec.sort_by_key(|c| (c.identity_pubkey, c.role as u8));
-        let cards_json: Vec<String> = cards_vec.into_iter().map(IdentityCard::to_json).collect();
+        // Show newest cards first, capped at MAX_SUMMARY_CARDS to bound HTTP response size.
+        cards_vec.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.identity_pubkey.cmp(&b.identity_pubkey))
+                .then_with(|| (a.role as u8).cmp(&(b.role as u8)))
+        });
+        let total_cards = cards_vec.len();
+        let cards_json: Vec<String> = cards_vec
+            .into_iter()
+            .take(MAX_SUMMARY_CARDS)
+            .map(IdentityCard::to_json)
+            .collect();
         format!(
             concat!(
                 "{{\"ok\":true,",
                 "\"trusted_seeds\":[{}],",
                 "\"identity_cards\":[{}],",
+                "\"identity_card_count\":{},",
                 "\"attestation_count\":{},",
                 "\"blinded_receipt_count\":{},",
                 "\"anonymous_review_count\":{}}}"
             ),
             seeds.join(","),
             cards_json.join(","),
+            total_cards,
             self.attestations.len(),
             self.receipts.len(),
             self.reviews.len(),
@@ -1159,6 +1569,59 @@ mod tests {
         SecretKey::from_bytes(b, Network::Regtest).unwrap()
     }
 
+    fn sk_u32(seed: u32) -> SecretKey {
+        let mut b = [0u8; 32];
+        b[28..32].copy_from_slice(&seed.to_be_bytes());
+        SecretKey::from_bytes(b, Network::Regtest).unwrap()
+    }
+
+    fn make_anon_review(
+        issuer_sk: &SecretKey,
+        subject_pk: [u8; 33],
+        role: WotRole,
+        nonce_seed: u32,
+        reviewer_seed: u32,
+        token_label: &[u8],
+        rating: u8,
+        issued_at: u64,
+    ) -> AnonymousReview {
+        let nonce_sk = sk_u32(nonce_seed);
+        let issuer_r = nonce_sk.compressed_pubkey();
+        let reviewer_eph = sk_u32(reviewer_seed);
+        let token_id = sha256(token_label);
+        let mut alpha = [0u8; 32];
+        alpha[31] = 61;
+        let mut beta = [0u8; 32];
+        beta[31] = 73;
+
+        let (r_prime, blinded_c) = BlindReviewToken::prepare_blind_request(
+            &issuer_sk.compressed_pubkey(),
+            &subject_pk,
+            role,
+            &token_id,
+            &reviewer_eph.compressed_pubkey(),
+            &issuer_r,
+            &alpha,
+            &beta,
+        )
+        .unwrap();
+        let blind_s =
+            BlindReviewToken::issue_blind_signature(issuer_sk, nonce_sk, &blinded_c).unwrap();
+        let tok = BlindReviewToken::finalize_unblinded(
+            issuer_sk.compressed_pubkey(),
+            subject_pk,
+            role,
+            token_id,
+            reviewer_eph.compressed_pubkey(),
+            r_prime,
+            &blind_s,
+            &alpha,
+        )
+        .unwrap();
+        AnonymousReview::create_signed(&reviewer_eph, tok, rating, sha256(token_label), issued_at)
+            .unwrap()
+    }
+
     #[test]
     fn identity_card_validates_onion_and_rejects_tampering() {
         let seller = sk(10);
@@ -1181,18 +1644,35 @@ mod tests {
         tampered.display_name = "Impostor Shop".to_string();
         assert!(!tampered.verify().unwrap());
 
-        // Non-.onion endpoint rejected
-        assert!(IdentityCard::create_signed(
-            &seller,
-            WotRole::Seller,
-            "Bad".to_string(),
-            Some("clearnet.example.com:80".to_string()),
-            None,
-            0,
-            None,
-            1_750_000_000,
-        )
-        .is_err());
+        // Non-.onion, +port, and leading/trailing hyphen endpoints rejected
+        for bad_ep in [
+            "clearnet.example.com:80",
+            "shop123.onion:+80",
+            "-.onion",
+            "-bad.onion:80",
+            "bad-.onion:80",
+            "shop123.onion:0",
+        ] {
+            assert!(
+                IdentityCard::create_signed(
+                    &seller,
+                    WotRole::Seller,
+                    "Bad".to_string(),
+                    Some(bad_ep.to_string()),
+                    None,
+                    0,
+                    None,
+                    1_750_000_000,
+                )
+                .is_err(),
+                "should reject onion endpoint: {bad_ep}"
+            );
+        }
+
+        // Equal-timestamp overwrite rejected in WotGraph
+        let mut g = WotGraph::new();
+        g.ingest_card(card.clone()).unwrap();
+        assert!(g.ingest_card(card).is_err());
     }
 
     #[test]
@@ -1207,7 +1687,6 @@ mod tests {
         let mut g = WotGraph::new();
         g.add_trusted_seed(my_seed.compressed_pubkey(), 100).unwrap();
 
-        // Register pseudonymous Seller & Arbiter cards
         let seller_card = IdentityCard::create_signed(
             &seller,
             WotRole::Seller,
@@ -1242,7 +1721,7 @@ mod tests {
         assert_eq!(arb_as_seller.verdict, TrustVerdict::Untrusted);
         assert_eq!(arb_as_seller.score, 0);
 
-        // 2. Trusted Arbiter vouches for Private Seller (hop-2, attenuated 50%)
+        // 2. Trusted Arbiter vouches for Private Seller (hop-2, attenuated 50% -> 45)
         let v_seller = WotAttestation::create_signed(
             &arbiter,
             seller.compressed_pubkey(),
@@ -1254,7 +1733,7 @@ mod tests {
         .unwrap();
         g.ingest_attestation(v_seller).unwrap();
 
-        // Add 3 blinded happy-path receipts from our trusted seed/arbiter -> boosts score into TRUSTED
+        // Add 3 blinded happy-path receipts from our trusted seed -> boosts score into TRUSTED
         for i in 1u8..=3 {
             let comm = private_receipt_commitment(
                 &[i; 32],
@@ -1279,11 +1758,12 @@ mod tests {
         let s_eval = g.evaluate(seller.compressed_pubkey(), WotRole::Seller).unwrap();
         assert_eq!(s_eval.hop2_vouch_count, 1);
         assert_eq!(s_eval.wot_weighted_receipts, 3);
-        assert_eq!(s_eval.score, 60); // 45 (hop2) + 15 (3*5)
+        assert_eq!(s_eval.happy_wot_receipts, 3);
+        assert_eq!(s_eval.score, 60); // 45 (hop2) + 15 (3*5 seed receipts)
         assert_eq!(s_eval.verdict, TrustVerdict::Trusted);
         assert_eq!(s_eval.card_display_name.as_deref(), Some("Private Goods"));
 
-        // 3. Sybil farming check: unknown attacker self-farms receipts + vouches from sock puppets -> score MUST stay 0!
+        // 3. Sybil farming check: unknown attacker self-farms receipts + vouches -> score MUST stay 0!
         let sybil_vouch = WotAttestation::create_signed(
             &sybil_sock1,
             sybil_attacker.compressed_pubkey(),
@@ -1353,73 +1833,256 @@ mod tests {
     }
 
     #[test]
-    fn blind_signed_anonymous_review_anti_retaliation_and_double_spend_rejection() {
+    fn blind_signed_anonymous_review_anti_retaliation_and_sybil_stuffing_blocked() {
         let arbiter = sk(20);
         let seller = sk(21);
-        let reviewer_eph = sk(22);
-        let issuer_nonce = sk(23);
+        let sybil = sk(22);
 
-        let token_id = sha256(b"unique-trade-review-token-42");
-        let mut alpha = [0u8; 32];
-        alpha[31] = 61;
-        let mut beta = [0u8; 32];
-        beta[31] = 73;
-
-        // 1. Buyer prepares blinded challenge (arbiter never learns token_id or reviewer_eph)
-        let (r_prime, blinded_c) = BlindReviewToken::prepare_blind_request(
-            &arbiter.compressed_pubkey(),
-            &seller.compressed_pubkey(),
-            WotRole::Seller,
-            &token_id,
-            &reviewer_eph.compressed_pubkey(),
-            &issuer_nonce.compressed_pubkey(),
-            &alpha,
-            &beta,
-        )
-        .unwrap();
-
-        // 2. Arbiter blind-signs sequentially with single-use nonce
-        let blind_s =
-            BlindReviewToken::issue_blind_signature(&arbiter, &issuer_nonce, &blinded_c).unwrap();
-
-        // 3. Buyer unblinds into a valid, unlinkable BlindReviewToken
-        let tok = BlindReviewToken::finalize_unblinded(
-            arbiter.compressed_pubkey(),
+        let rev_arb = make_anon_review(
+            &arbiter,
             seller.compressed_pubkey(),
             WotRole::Seller,
-            token_id,
-            reviewer_eph.compressed_pubkey(),
-            r_prime,
-            &blind_s,
-            &alpha,
-        )
-        .unwrap();
-        assert!(tok.verify().unwrap());
-
-        // 4. Buyer posts an honest 2-star anonymous review over Tor; relay cannot tamper with rating!
-        let review = AnonymousReview::create_signed(
-            &reviewer_eph,
-            tok,
+            100,
+            200,
+            b"honest-arbiter-review-1",
             2,
-            sha256(b"slow shipping"),
             1_750_000_500,
-        )
-        .unwrap();
-        assert!(review.verify().unwrap());
+        );
+        assert!(rev_arb.verify().unwrap());
 
-        let mut tampered_rating = review.clone();
+        let mut tampered_rating = rev_arb.clone();
         tampered_rating.rating = 5;
         assert!(!tampered_rating.verify().unwrap());
 
-        // 5. Ingest into WOT graph where arbiter is a trusted seed; duplicate token_id rejected
         let mut g = WotGraph::new();
         g.add_trusted_seed(arbiter.compressed_pubkey(), 100).unwrap();
-        g.ingest_anonymous_review(review.clone()).unwrap();
-        assert!(g.ingest_anonymous_review(review).is_err());
+        g.ingest_anonymous_review(rev_arb.clone()).unwrap();
+        // Duplicate token_id rejected
+        assert!(g.ingest_anonymous_review(rev_arb).is_err());
+
+        // B1 Attack A: Untrusted Sybil tries to stuff 5-star reviews -> MUST NOT affect avg or weighted count
+        let rev_sybil = make_anon_review(
+            &sybil,
+            seller.compressed_pubkey(),
+            WotRole::Seller,
+            101,
+            201,
+            b"sybil-5-star",
+            5,
+            1_750_000_501,
+        );
+        g.ingest_anonymous_review(rev_sybil).unwrap();
+
+        // B1 Attack B: Seller self-issues 5-star review -> MUST NOT inflate avg or weighted count
+        let rev_self_5 = make_anon_review(
+            &seller,
+            seller.compressed_pubkey(),
+            WotRole::Seller,
+            102,
+            202,
+            b"self-5-star-stuffing",
+            5,
+            1_750_000_502,
+        );
+        g.ingest_anonymous_review(rev_self_5).unwrap();
 
         let eval = g.evaluate(seller.compressed_pubkey(), WotRole::Seller).unwrap();
-        assert_eq!(eval.verified_anon_reviews, 1);
-        assert_eq!(eval.wot_weighted_anon_reviews, 1);
-        assert_eq!(eval.anon_rating_avg_tenths, 20); // 2.0 / 5.0
+        assert_eq!(eval.verified_anon_reviews, 3);
+        assert_eq!(eval.wot_weighted_anon_reviews, 1); // ONLY the independent trusted arbiter!
+        assert_eq!(eval.anon_rating_avg_tenths, 20); // Strictly 2.0 / 5.0!
+    }
+
+    #[test]
+    fn single_compromised_hop1_peer_cannot_forge_trusted_or_revoke_seed() {
+        let seed = sk(30);
+        let compromised_peer = sk(31);
+        let attacker = sk(32);
+
+        let mut g = WotGraph::new();
+        g.add_trusted_seed(seed.compressed_pubkey(), 100).unwrap();
+
+        // Seed vouches for peer (weight 100)
+        g.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed,
+                compromised_peer.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Vouch { weight: 100 },
+                1_000,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // B2 Attack A: Compromised hop-1 peer vouches 100 + submits 5 happy receipts for attacker
+        g.ingest_attestation(
+            WotAttestation::create_signed(
+                &compromised_peer,
+                attacker.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 100 },
+                1_010,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for i in 1u8..=5 {
+            let comm = private_receipt_commitment(
+                &[i; 32],
+                1,
+                100_000_000,
+                ReceiptOutcome::HappyPath,
+                &[i + 40; 32],
+            )
+            .unwrap();
+            g.ingest_blinded_trade(
+                BlindedTradeProof::create_signed(
+                    &compromised_peer,
+                    attacker.compressed_pubkey(),
+                    WotRole::Seller,
+                    comm,
+                    2,
+                    ReceiptOutcome::HappyPath,
+                    1_020 + i as u64,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let att_eval = g.evaluate(attacker.compressed_pubkey(), WotRole::Seller).unwrap();
+        assert!(att_eval.score <= 50, "single hop-1 peer exceeded 50: {}", att_eval.score);
+        assert_ne!(att_eval.verdict, TrustVerdict::Trusted);
+
+        // B2 Attack B: Compromised hop-1 peer tries to revoke + 1-star-spam the user's own trusted_seed
+        g.ingest_attestation(
+            WotAttestation::create_signed(
+                &compromised_peer,
+                seed.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"grief"),
+                },
+                1_050,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for i in 0u32..5 {
+            let rev = make_anon_review(
+                &compromised_peer,
+                seed.compressed_pubkey(),
+                WotRole::Seller,
+                300 + i,
+                400 + i,
+                format!("grief-token-{i}").as_bytes(),
+                1,
+                1_060 + i as u64,
+            );
+            g.ingest_anonymous_review(rev).unwrap();
+        }
+        let seed_eval = g.evaluate(seed.compressed_pubkey(), WotRole::Seller).unwrap();
+        assert_ne!(seed_eval.verdict, TrustVerdict::Revoked);
+        assert!(seed_eval.score >= 50, "seed score slashed too far: {}", seed_eval.score);
+    }
+
+    #[test]
+    fn frontrun_blinded_receipt_and_cross_role_seed_revocation_are_handled_safely() {
+        let seed = sk(40);
+        let peer = sk(41);
+        let seller = sk(42);
+        let attacker = sk(43);
+
+        let mut g = WotGraph::new();
+        g.add_trusted_seed(seed.compressed_pubkey(), 100).unwrap();
+
+        // M2: Untrusted attacker front-runs a receipt_commitment before trusted seed submits it
+        let comm = private_receipt_commitment(
+            &[0x77; 32],
+            1,
+            100_000_000,
+            ReceiptOutcome::HappyPath,
+            &[0x88; 32],
+        )
+        .unwrap();
+        g.ingest_blinded_trade(
+            BlindedTradeProof::create_signed(
+                &attacker,
+                seller.compressed_pubkey(),
+                WotRole::Seller,
+                comm,
+                2,
+                ReceiptOutcome::HappyPath,
+                1_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // Genuine trusted proof for same commitment MUST still be accepted and counted!
+        g.ingest_blinded_trade(
+            BlindedTradeProof::create_signed(
+                &seed,
+                seller.compressed_pubkey(),
+                WotRole::Seller,
+                comm,
+                2,
+                ReceiptOutcome::HappyPath,
+                1_001,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ev = g.evaluate(seller.compressed_pubkey(), WotRole::Seller).unwrap();
+        assert_eq!(ev.total_blinded_receipts, 1);
+        assert_eq!(ev.wot_weighted_receipts, 1);
+
+        // M1: Seed vouches for peer as Arbiter (60) + Seller (60) -> max 60 (not 120!)
+        g.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed,
+                peer.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Vouch { weight: 60 },
+                1_000,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        g.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed,
+                peer.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 60 },
+                1_000,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let active_seeds = g.compute_active_seeds();
+        let peers = g.compute_hop1_trusted_peers(&active_seeds, WotRole::Seller);
+        assert_eq!(peers.get(&peer.compressed_pubkey()), Some(&60));
+
+        // Seed revokes peer in Seller role -> peer is disqualified as hop-1 introducer in ALL roles
+        g.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed,
+                peer.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"compromised-key"),
+                },
+                1_050,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let peers_after = g.compute_hop1_trusted_peers(&active_seeds, WotRole::Arbiter);
+        assert!(!peers_after.contains_key(&peer.compressed_pubkey()));
     }
 }
