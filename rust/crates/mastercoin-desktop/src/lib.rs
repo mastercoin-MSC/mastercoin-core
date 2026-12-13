@@ -425,7 +425,7 @@ fn handle_connection(
             proxy_sponsor(&mut stream, cfg, "GET", &full, None)
         }
         ("GET", "/api/v1/commerce/operator-bond") => {
-            if query.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            if query.bytes().any(|b| b <= b' ' || b >= 0x7f) {
                 return write_json_error(&mut stream, 400, "invalid query string");
             }
             let full = if query.is_empty() {
@@ -436,7 +436,7 @@ fn handle_connection(
             proxy_sponsor(&mut stream, cfg, "GET", &full, None)
         }
         ("GET", "/api/v1/commerce/balance") => {
-            if query.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            if query.bytes().any(|b| b <= b' ' || b >= 0x7f) {
                 return write_json_error(&mut stream, 400, "invalid query string");
             }
             let full = if query.is_empty() {
@@ -2146,6 +2146,13 @@ mod tests {
         assert!(sp.contains("\"available_utxos\":4"));
 
         // 4b. Opt-in MSC (#1) operator bond & live balance proxy routes
+        let (st, js) = http_forward(srv.listen_addr, "GET", "/app.js", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(js.contains("/api/v1/commerce/operator-bond?address="));
+        assert!(js.contains("/api/v1/commerce/balance?address="));
+        assert!(js.contains("&property="), "balance lookup must use mastercoin-sponsor's property= param");
+        assert!(!js.contains("&property_id="), "balance lookup must not send property_id=");
+
         let (st, bond_resp) = http_forward(
             srv.listen_addr,
             "GET",
@@ -2160,13 +2167,22 @@ mod tests {
         let (st, bal_resp) = http_forward(
             srv.listen_addr,
             "GET",
-            "/api/v1/commerce/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property_id=1",
+            "/api/v1/commerce/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property=1",
             &[],
             None,
         )
         .unwrap();
         assert_eq!(st, 200);
         assert!(bal_resp.contains("\"ok\":true"));
+
+        // Invalid query chars (DEL / non-ASCII) MUST be rejected with 400
+        for bad_path in [
+            "/api/v1/commerce/operator-bond?address=abc\x7fdef",
+            "/api/v1/commerce/balance?address=abc\u{0080}def",
+        ] {
+            let (st_bad, _) = http_forward(srv.listen_addr, "GET", bad_path, &[], None).unwrap();
+            assert_eq!(st_bad, 400, "expected 400 for invalid query in {bad_path}");
+        }
 
         // 5. L1 read-only allowlist blocks wallet RPCs, allows omni_getinfo + Phase 3 read-only RPCs
         let (st, denied) = http_forward(

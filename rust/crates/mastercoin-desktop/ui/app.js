@@ -739,8 +739,8 @@
       $("out-cm-bal").textContent = "Enter a Bitcoin address first.";
       return;
     }
-    if (!Number.isInteger(propId) || propId < 1) {
-      $("out-cm-bal").textContent = "Property ID must be a positive integer.";
+    if (!Number.isInteger(propId) || propId < 1 || propId > 4294967295) {
+      $("out-cm-bal").textContent = "Property ID must be an integer between 1 and 4294967295.";
       return;
     }
     $("out-cm-bal").textContent = "Querying live on-chain balance…";
@@ -748,7 +748,7 @@
       "GET",
       "/api/v1/commerce/balance?address=" +
         encodeURIComponent(addr) +
-        "&property_id=" +
+        "&property=" +
         encodeURIComponent(String(propId))
     );
     $("out-cm-bal").textContent = pretty(res.data);
