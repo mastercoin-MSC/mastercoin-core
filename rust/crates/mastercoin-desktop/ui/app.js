@@ -66,6 +66,20 @@
     const pill = $("global-status");
     pill.textContent = up + "/3 local daemons online";
     pill.className = "pill " + (up === 3 ? "ok" : "warn");
+
+    const torBadge = $("svc-tor-badge");
+    if (torBadge && s.tor_socks5) {
+      if (s.tor_socks5.configured && s.tor_socks5.reachable) {
+        torBadge.textContent = "Tor SOCKS5: Active (" + s.tor_socks5.addr + ")";
+        torBadge.className = "badge emerald";
+      } else if (s.tor_socks5.configured) {
+        torBadge.textContent = "Tor SOCKS5: Configured (" + s.tor_socks5.addr + " offline)";
+        torBadge.className = "badge amber";
+      } else {
+        torBadge.textContent = "Tor SOCKS5: Not Configured (--socks5)";
+        torBadge.className = "badge cyan";
+      }
+    }
   }
 
   // Unified Send Studio — Live Security & Cost Receipt
@@ -90,6 +104,7 @@
       require_quantum_safe: $("opt-require-pq").checked,
       source_is_shielded: $("opt-source-shielded").checked,
       escrow_2of3: $("opt-escrow").checked,
+      batched_epoch: $("opt-batched").checked,
       auditor_label: $("opt-auditor").value.trim(),
     };
     const res = await api("POST", "/api/v1/estimate", payload);
@@ -128,7 +143,9 @@
     if (e.blocked_by_quantum_guard) {
       sendBtn.textContent = "Blocked by Quantum-Safe Guard";
     } else if (e.mode === "shielded_pq") {
-      sendBtn.textContent = "Prove & Send Privately (0 vB)";
+      sendBtn.textContent = $("opt-batched").checked
+        ? "Prove & Queue in Shuffled Epoch (0 vB)"
+        : "Prove & Send Privately (0 vB)";
     } else if (e.mode === "qsb_l1") {
       sendBtn.textContent = "Prepare Quantum-Safe L1 Spend";
     } else if (e.mode === "gasless_l1") {
@@ -138,10 +155,10 @@
     }
   }
 
-  document.querySelectorAll(".rail-card").forEach((card) => {
+  document.querySelectorAll("#rail-selector .rail-card").forEach((card) => {
     card.addEventListener("click", () => {
       currentMode = card.getAttribute("data-mode");
-      document.querySelectorAll(".rail-card").forEach((c) => {
+      document.querySelectorAll("#rail-selector .rail-card").forEach((c) => {
         c.classList.toggle("active", c === card);
       });
       applySelectedContactAddress();
@@ -149,7 +166,7 @@
     });
   });
 
-  ["send-fee-rate", "opt-require-pq", "opt-source-shielded", "opt-escrow", "opt-auditor"].forEach((id) => {
+  ["send-fee-rate", "opt-require-pq", "opt-batched", "opt-source-shielded", "opt-escrow", "opt-auditor"].forEach((id) => {
     $(id).addEventListener("input", refreshEstimate);
     $(id).addEventListener("change", refreshEstimate);
   });
@@ -175,7 +192,10 @@
         $("out-studio-send").textContent = "Shielded rail requires a valid recipient address JSON (spend_pk, x25519_pk, mlkem768_ek).";
         return;
       }
-      $("out-studio-send").textContent = "Generating 64-bit Bulletproof + Triptych proof and submitting to shielded pool…";
+      const batched = $("opt-batched").checked;
+      $("out-studio-send").textContent = batched
+        ? "Generating 64-bit Bulletproof + Triptych proof and queueing in shuffled epoch batch…"
+        : "Generating 64-bit Bulletproof + Triptych proof and submitting to shielded pool…";
       const res = await api("POST", "/api/v1/shielded/send", {
         spend_pk: recip.spend_pk || "",
         x25519_pk: recip.x25519_pk || "",
@@ -183,6 +203,7 @@
         asset_id: assetId,
         amount,
         memo: $("send-memo").value || "",
+        batched,
       });
       $("out-studio-send").textContent = pretty(res.data);
     } else if (currentMode === "qsb_l1") {
@@ -479,6 +500,11 @@
     const res = await api("POST", "/api/v1/shielded/sync", {});
     $("out-sh-state").textContent = pretty(res.data);
   });
+  $("btn-sh-cover").addEventListener("click", async () => {
+    $("out-sh-state").textContent = "Proving & queueing uniform 2-output cover traffic…";
+    const res = await api("POST", "/api/v1/shielded/cover", {});
+    $("out-sh-state").textContent = pretty(res.data);
+  });
   $("btn-sh-audit").addEventListener("click", async () => {
     if (!window.confirm("Export read-only incoming auditor view key? It grants visibility of incoming notes/memos without spend authority.")) {
       return;
@@ -494,6 +520,7 @@
       $("out-sh-send").textContent = "Invalid recipient address JSON.";
       return;
     }
+    const batched = $("sh-batched").checked;
     const payload = {
       spend_pk: recip.spend_pk || "",
       x25519_pk: recip.x25519_pk || "",
@@ -501,13 +528,71 @@
       asset_id: parseInt($("sh-asset").value, 10) || 1,
       amount: parseInt($("sh-amount").value, 10) || 0,
       memo: $("sh-memo").value || "",
+      batched,
     };
-    $("out-sh-send").textContent = "Proving 64-bit Bulletproof + Triptych transfer…";
+    $("out-sh-send").textContent = batched
+      ? "Proving 64-bit Bulletproof + Triptych transfer for shuffled epoch batch…"
+      : "Proving 64-bit Bulletproof + Triptych transfer…";
     const res = await api("POST", "/api/v1/shielded/send", payload);
     $("out-sh-send").textContent = pretty(res.data);
   });
 
-  // Commerce & Swap
+  // Private Commerce & Settlement (Default)
+  $("btn-cm-priv-pay").addEventListener("click", async () => {
+    let recip;
+    try {
+      recip = JSON.parse($("cm-priv-recipient").value.trim());
+    } catch (_) {
+      $("out-cm-priv-pay").textContent = "Enter a valid merchant Shielded Address JSON (spend_pk, x25519_pk, mlkem768_ek).";
+      return;
+    }
+    const amount = parseInt($("cm-priv-amount").value, 10) || 0;
+    if (amount <= 0) {
+      $("out-cm-priv-pay").textContent = "Enter a positive payment amount.";
+      return;
+    }
+    const batched = $("cm-priv-batched").checked;
+    const payload = {
+      spend_pk: recip.spend_pk || "",
+      x25519_pk: recip.x25519_pk || "",
+      mlkem768_ek: recip.mlkem768_ek || "",
+      asset_id: parseInt($("cm-priv-asset").value, 10) || 1,
+      amount,
+      memo: $("cm-priv-memo").value || "",
+      batched,
+    };
+    $("out-cm-priv-pay").textContent = batched
+      ? "Proving private checkout payment & queueing in shuffled epoch batch…"
+      : "Proving private checkout payment…";
+    const res = await api("POST", "/api/v1/shielded/send", payload);
+    $("out-cm-priv-pay").textContent = pretty(res.data);
+  });
+
+  $("btn-cm-cover").addEventListener("click", async () => {
+    $("out-cm-priv-pay").textContent = "Proving & queueing uniform 2-output cover traffic…";
+    const res = await api("POST", "/api/v1/shielded/cover", {});
+    $("out-cm-priv-pay").textContent = pretty(res.data);
+  });
+
+  $("btn-cm-priv-escrow").addEventListener("click", async () => {
+    const payload = {
+      buyer_pubkey: $("cm-esc-buyer").value.trim(),
+      seller_pubkey: $("cm-esc-seller").value.trim(),
+      agent_pubkey: $("cm-esc-agent").value.trim(),
+      property_id: parseInt($("cm-esc-prop").value, 10) || 1,
+      amount: parseInt($("cm-esc-amt").value, 10) || 100000000,
+      network: $("cm-esc-net").value || "regtest",
+    };
+    const nonce = $("cm-esc-nonce").value.trim();
+    if (nonce) {
+      payload.trade_nonce = nonce;
+    }
+    $("out-cm-priv-escrow").textContent = "Deriving fresh unlinkable per-trade ephemeral 2-of-3 escrow…";
+    const res = await api("POST", "/api/v1/commerce/private-escrow", payload);
+    $("out-cm-priv-escrow").textContent = pretty(res.data);
+  });
+
+  // Transparent Public L1 Fallback (Opt-In)
   $("btn-cm-status").addEventListener("click", async () => {
     $("out-cm-status").textContent = "Querying local sponsor relay…";
     const res = await api("GET", "/api/v1/commerce/status");

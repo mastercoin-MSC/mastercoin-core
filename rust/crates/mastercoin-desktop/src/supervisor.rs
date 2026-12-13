@@ -118,15 +118,19 @@ impl ManagedDaemons {
         if !tcp_reachable(cfg.shielded_addr) {
             if let Some(bin) = find_sibling_binary("mastercoin-shielded-wallet") {
                 let tok = cfg.shielded_token_hex.as_deref().unwrap_or("");
-                match Command::new(&bin)
-                    .args([
-                        "--bind",
-                        &cfg.shielded_addr.to_string(),
-                        "--pool",
-                        &pool_addr.to_string(),
-                        "--token-hex",
-                        tok,
-                    ])
+                let mut cmd = Command::new(&bin);
+                cmd.args([
+                    "--bind",
+                    &cfg.shielded_addr.to_string(),
+                    "--pool",
+                    &pool_addr.to_string(),
+                    "--token-hex",
+                    tok,
+                ]);
+                if let Some(socks5) = cfg.socks5_proxy {
+                    cmd.args(["--socks5", &socks5.to_string()]);
+                }
+                match cmd
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -134,9 +138,12 @@ impl ManagedDaemons {
                 {
                     Ok(child) => {
                         println!(
-                            "  [managed] started mastercoin-shielded-wallet (pid {}) on {}",
+                            "  [managed] started mastercoin-shielded-wallet (pid {}) on {}{}",
                             child.id(),
-                            cfg.shielded_addr
+                            cfg.shielded_addr,
+                            cfg.socks5_proxy
+                                .map(|s| format!(" via SOCKS5 {}", s))
+                                .unwrap_or_default(),
                         );
                         children.push(("mastercoin-shielded-wallet".to_string(), child));
                     }

@@ -653,6 +653,65 @@ impl SecretKey {
         sig[32..].copy_from_slice(&s.to_be_bytes());
         Ok(sig)
     }
+
+    /// Derive an additive tweaked secret key `d' = (d + tweak) mod n` (BIP-32 / stealth style).
+    /// Matches [`tweak_compressed_pubkey_add`] non-interactively so counterparties can derive
+    /// fresh per-trade pubkeys from a static pubkey while only the key holder derives `d'`.
+    pub fn tweak_add(&self, tweak: &[u8; 32]) -> Result<Self, String> {
+        let t = U256::from_be_bytes(tweak);
+        if t.is_zero() || t.cmp_u256(&N) != std::cmp::Ordering::Less {
+            return Err("tweak scalar out of range [1, n-1]".to_string());
+        }
+        let d = U256::from_be_bytes(&self.bytes);
+        let d_prime = U256::add_mod(d, t, N);
+        if d_prime.is_zero() {
+            return Err("tweaked secret key reduced to zero".to_string());
+        }
+        let mut out_bytes = d_prime.to_be_bytes();
+        let res = Self {
+            bytes: out_bytes,
+            compressed: self.compressed,
+            network: self.network,
+        };
+        for b in &mut out_bytes {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(res)
+    }
+
+    /// Compute a domain-separated secp256k1 ECDH shared secret `tagged_hash("Mastercoin/ECDH/v1", d * Q)`.
+    pub fn ecdh_shared_secret(&self, peer_pubkey: &[u8; 33]) -> Result<[u8; 32], String> {
+        let peer_pt = Point::from_compressed(peer_pubkey)?;
+        let d = U256::from_be_bytes(&self.bytes);
+        let mut shared_compressed = peer_pt
+            .mul_scalar(d)
+            .to_compressed()
+            .ok_or_else(|| "ECDH shared point at infinity".to_string())?;
+        let secret = tagged_hash("Mastercoin/ECDH/v1", &shared_compressed);
+        for b in &mut shared_compressed {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(secret)
+    }
+}
+
+/// Derive a tweaked compressed public key `P' = P + tweak * G` non-interactively.
+/// Rejects off-curve inputs, out-of-range tweaks, and the point at infinity.
+pub fn tweak_compressed_pubkey_add(
+    pubkey: &[u8; 33],
+    tweak: &[u8; 32],
+) -> Result<[u8; 33], String> {
+    let t = U256::from_be_bytes(tweak);
+    if t.is_zero() || t.cmp_u256(&N) != std::cmp::Ordering::Less {
+        return Err("tweak scalar out of range [1, n-1]".to_string());
+    }
+    let p = Point::from_compressed(pubkey)?;
+    let tg = Point::generator().mul_scalar(t);
+    p.add(&tg)
+        .to_compressed()
+        .ok_or_else(|| "tweaked public key is point at infinity".to_string())
 }
 
 /// BIP-340 / BIP-341 tagged SHA-256 hash: `SHA256(SHA256(tag) || SHA256(tag) || data)`.

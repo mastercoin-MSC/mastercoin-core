@@ -20,6 +20,7 @@ fn usage() {
            --shielded-addr <127.0.0.1:port>  Local mastercoin-shielded-wallet (default: 127.0.0.1:18710)\n\
            --shielded-token <64hex>          Bearer token for mastercoin-shielded-wallet (kept server-side)\n\
            --pool-addr <127.0.0.1:port>      Shielded pool address for --managed wallet (default: 127.0.0.1:18700)\n\
+           --socks5 <127.0.0.1:port>         Optional local Tor SOCKS5 proxy forwarded to managed shielded wallet\n\
            --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
            --managed                         Auto-start local sibling daemons with an auto-generated loopback token\n\
            --open                            Open the desktop UI in the default browser\n\
@@ -103,6 +104,16 @@ fn main() {
                     std::process::exit(2);
                 });
             }
+            "--socks5" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --socks5");
+                    std::process::exit(2);
+                });
+                cfg.socks5_proxy = Some(v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --socks5 '{}': {}", v, e);
+                    std::process::exit(2);
+                }));
+            }
             "--sponsor-addr" => {
                 let v = args.next().unwrap_or_else(|| {
                     eprintln!("missing value for --sponsor-addr");
@@ -154,6 +165,9 @@ fn main() {
         }
     );
     println!("  Sponsor Relay:   http://{}", cfg.sponsor_addr);
+    if let Some(socks5) = cfg.socks5_proxy {
+        println!("  Tor SOCKS5:      socks5h://{}", socks5);
+    }
     println!("Press Ctrl+C to stop.");
 
     if should_open {
