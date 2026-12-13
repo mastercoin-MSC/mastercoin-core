@@ -478,7 +478,7 @@ fn test_live_wallet_daemon_subaddress_http_e2e() {
         .to_string();
     assert_ne!(bob_0_1, bob_2_5);
 
-    // Negative /wallet/subaddress checks (strict JSON validation)
+    // Negative /wallet/subaddress checks (strict JSON validation, incl. QA parser regressions)
     for bad_body in [
         r#"{"bogus":1}"#,
         r#"{"account":4294967296}"#,
@@ -486,6 +486,9 @@ fn test_live_wallet_daemon_subaddress_http_e2e() {
         r#"{"account":-1}"#,
         r#"{"account":"0"}"#,
         r#"{"account":0,"account":1}"#,
+        r#"{"\u+061ccount":0}"#,
+        r#"{"account":[1,2}}"#,
+        r#"{"account":not_json}"#,
         r#"{not-json"#,
     ] {
         let err = http_request(
@@ -528,18 +531,27 @@ fn test_live_wallet_daemon_subaddress_http_e2e() {
         "subaddress peg-in must emit Envelope v3"
     );
 
-    // Combining address + account on /wallet/pegin-payload is rejected
-    let bad_pegin = http_request(
-        &alice_srv.bind_addr,
-        "POST",
-        "/wallet/pegin-payload",
-        Some(&alice_tok_hex),
-        Some(&format!(
-            r#"{{"asset_id":3,"amount":500,"address":"{bob_0_1}","account":0}}"#
-        )),
-    )
-    .expect_err("combining address and account must fail");
-    assert!(bad_pegin.contains("400"), "got {bad_pegin}");
+    // Combining address + account or sending unknown fields on /wallet/pegin-payload MUST be rejected
+    for bad_pegin_body in [
+        format!(r#"{{"asset_id":3,"amount":500,"address":"{bob_0_1}","account":0}}"#),
+        format!(r#"{{"asset_id":3,"amount":500,"recipient":"{bob_0_1}"}}"#),
+        r#"{"asset_id":3,"amount":500,"acct":2,"idx":5}"#.to_string(),
+        r#"{"asset_id":3,"amount":500,"junk":[1,2}}"#.to_string(),
+        r#"{"asset_id":3,"amount":500,"memo":"\u+041"}"#.to_string(),
+    ] {
+        let bad_pegin = http_request(
+            &alice_srv.bind_addr,
+            "POST",
+            "/wallet/pegin-payload",
+            Some(&alice_tok_hex),
+            Some(&bad_pegin_body),
+        )
+        .expect_err(&format!("expected 400 for {bad_pegin_body}"));
+        assert!(
+            bad_pegin.contains("400"),
+            "expected 400 for {bad_pegin_body}, got {bad_pegin}"
+        );
+    }
 
     // Submit Alice's subaddress peg-in + 3 decoy peg-ins into the live pool
     let pegin_c = json_str_field(&pegin_resp, "commitment").unwrap();
@@ -705,7 +717,65 @@ fn test_live_wallet_daemon_subaddress_http_e2e() {
         "bob_subs2: {bob_subs2}"
     );
 
-    // 6. Export Bob's read-only audit key via HTTP and confirm SubaddressViewKey decrypts BOTH notes
+    // 6. QA regression: Bob sends cover traffic -> MUST emit uniform Envelope v3 outputs,
+    //    preserve Account 2 balance (200) + Account 0 balance (100), and remain auditor-visible!
+    let pre_cover_len = { pool_srv.state.lock().unwrap().notes.len() };
+    let cover_resp = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/cover",
+        Some(&bob_tok_hex),
+        Some(r#"{"asset_id":3}"#),
+    )
+    .expect("Bob Envelope v3 cover traffic");
+    assert!(cover_resp.contains(r#""cover":true"#), "cover_resp: {cover_resp}");
+
+    http_request(
+        &pool_srv.bind_addr,
+        "POST",
+        "/v2/epoch/flush",
+        Some(&admin_hex),
+        Some("{}"),
+    )
+    .expect("flush cover epoch");
+
+    {
+        let st = pool_srv.state.lock().unwrap();
+        assert_eq!(st.notes.len(), pre_cover_len + 2);
+        assert_eq!(
+            st.notes[pre_cover_len].envelope_bytes[0], ENV_VERSION_SUBADDR_V3,
+            "cover output 0 must be Envelope v3"
+        );
+        assert_eq!(
+            st.notes[pre_cover_len + 1].envelope_bytes[0], ENV_VERSION_SUBADDR_V3,
+            "cover output 1 must be Envelope v3"
+        );
+    }
+
+    let bob_sync3 = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/sync",
+        Some(&bob_tok_hex),
+        Some("{}"),
+    )
+    .expect("Bob sync after cover");
+    assert!(bob_sync3.contains(r#""3":300"#), "bob_sync3: {bob_sync3}");
+    let bob_subs3 = http_request(
+        &bob_srv.bind_addr,
+        "GET",
+        "/wallet/subaddresses",
+        Some(&bob_tok_hex),
+        None,
+    )
+    .expect("Bob subaddresses after cover");
+    assert!(
+        bob_subs3.contains(r#""0":{"3":100}"#) && bob_subs3.contains(r#""2":{"3":200}"#),
+        "cover traffic must preserve per-account balances: {bob_subs3}"
+    );
+
+    // 7. Export Bob's read-only audit key via HTTP and confirm SubaddressViewKey decrypts
+    //    both original notes AND the new Envelope v3 cover note on (2, 0)
     let bob_ak = http_request(
         &bob_srv.bind_addr,
         "GET",
@@ -731,17 +801,61 @@ fn test_live_wallet_daemon_subaddress_http_e2e() {
         let st = pool_srv.state.lock().unwrap();
         for rec in &st.notes {
             if let Some(dec) = auditor_vk.try_decrypt_note(&rec.note_pk, &rec.envelope_bytes) {
-                audited_sum += dec.amount;
-                audited_indices.insert(dec.index);
+                if dec.amount > 0 {
+                    audited_sum += dec.amount;
+                    audited_indices.insert(dec.index);
+                }
             }
         }
     }
-    assert_eq!(audited_sum, 300);
+    // 200 (2, 5) + 100 (0, 1) + 200 cover self-send (2, 0) = 500 gross incoming decrypted
+    assert_eq!(audited_sum, 500);
     assert!(audited_indices.contains(&SubaddressIndex::new(2, 5)));
     assert!(audited_indices.contains(&SubaddressIndex::new(0, 1)));
+    assert!(audited_indices.contains(&SubaddressIndex::new(2, 0)));
 
     alice_srv.stop();
     bob_srv.stop();
     pool_srv.stop();
 }
+
+#[test]
+fn test_unified_recipient_decode_does_not_shadow_v2_errors() {
+    use mastercoin_shielded::keccak::sha3_256;
+    use mastercoin_shielded::subaddress::SHIELDED_SUBADDR_PAYLOAD_BYTES;
+    use mastercoin_shielded::wallet_daemon::ShieldedRecipient;
+
+    // Build a syntactically valid 1255-byte (v2-length) payload with a VALID v2 checksum,
+    // but an unsupported version byte (99) so v2 validation rejects it on version.
+    let mut wire = vec![0u8; SHIELDED_SUBADDR_PAYLOAD_BYTES];
+    wire[0] = 99;
+    let mut pre = Vec::from(&b"Mastercoin:ShieldedSubaddr:v2:"[..]);
+    pre.extend_from_slice(&wire);
+    let h = sha3_256(&pre);
+    wire.extend_from_slice(&h[..4]);
+
+    // Encode with Bech32 alphabet
+    const ALPHA: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let mut out = String::from("msc1");
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &b in &wire {
+        acc = (acc << 8) | (b as u32);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHA[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHA[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+
+    let err = ShieldedRecipient::decode_unified(&out).expect_err("version 99 must fail");
+    assert!(
+        err.contains("unsupported shielded subaddress version 99"),
+        "expected v2 version error without v1 length shadowing, got: {err}"
+    );
+}
+
 

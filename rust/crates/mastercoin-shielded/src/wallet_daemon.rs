@@ -40,7 +40,7 @@ use crate::subaddress::{
     SubaddressWallet, ENV_VERSION_SUBADDR_V3,
 };
 use crate::triptych::compute_triptych_nullifier;
-use crate::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes, SecretScalar};
+use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, SecretScalar};
 
 pub const ENV_VERSION_HYBRID_PQ: u8 = 2;
 const ENVELOPE_BLOCK_SIZE: usize = 80;
@@ -70,7 +70,8 @@ impl ShieldedRecipient {
             Err(v2_err) => match HybridShieldedAddress::decode_unified(raw) {
                 Ok(prim) => Ok(Self::Primary(prim)),
                 Err(v1_err) => {
-                    if v2_err.contains("checksum mismatch")
+                    if (v1_err.contains("decoded length") && !v2_err.contains("decoded length"))
+                        || v2_err.contains("checksum mismatch")
                         || v2_err.contains("invalid secp256k1")
                         || v2_err.contains("ML-KEM")
                     {
@@ -812,17 +813,34 @@ impl ShieldedWallet {
     /// Generate and queue a valid full-note dummy self-send + 0-willet blinded change output into
     /// `/v2/epoch/submit` as cover traffic. Always emits a uniform 2-output M2 transfer (zero
     /// output-count distinguishability, zero 1-willet dust fragmentation) and preserves 100% of
-    /// the sender's net balance once the epoch flushes.
+    /// the sender's net balance once the epoch flushes. When covering a subaddress note, emits
+    /// uniform Envelope v3 outputs back to that account's `(major, 0)` subaddress so the Envelope
+    /// v3 anonymity set, per-account balance, and `SubaddressViewKey` auditability are preserved.
     pub fn send_cover_traffic(&mut self, asset_id: u32) -> Result<String, String> {
         self.sync_from_pool()?;
-        let note_amount = self
+        let (note_amount, note_subaddr) = self
             .owned_notes
             .iter()
             .find(|n| !n.spent && n.asset_id == asset_id && n.amount > 0)
-            .map(|n| n.amount)
+            .map(|n| (n.amount, n.subaddress))
             .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
-        let self_addr = self.address();
-        self.send_private_batched(&self_addr, asset_id, note_amount, b"cover")
+        if let Some(sub_idx) = note_subaddr {
+            let cover_sub = self
+                .subaddresses
+                .as_mut()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?
+                .subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
+            self.send_private_recipient(
+                &ShieldedRecipient::Subaddress(cover_sub),
+                asset_id,
+                note_amount,
+                b"cover",
+                true,
+            )
+        } else {
+            let self_addr = self.address();
+            self.send_private_batched(&self_addr, asset_id, note_amount, b"cover")
+        }
     }
 
     fn send_private_recipient_to_path(
@@ -1246,24 +1264,36 @@ fn handle_wallet_http(
         let sub_fields = match w.export_subaddress_view_key() {
             Ok(sub_vk) => {
                 let mut vsk = sub_vk.view_sk_bytes();
-                let vsk_hex = hex::encode(&vsk);
+                let mut vsk_hex = hex::encode(&vsk).into_bytes();
                 zeroize_bytes(&mut vsk);
-                let prf_hex = hex::encode(sub_vk.view_prf_key_bytes());
-                format!(
+                let mut prf_hex = hex::encode(sub_vk.view_prf_key_bytes()).into_bytes();
+                let formatted = format!(
                     r#","subaddress_view_sk":"{}","subaddress_view_prf_key":"{}""#,
-                    vsk_hex, prf_hex
-                )
+                    String::from_utf8_lossy(&vsk_hex),
+                    String::from_utf8_lossy(&prf_hex)
+                );
+                zeroize_bytes(&mut vsk_hex);
+                zeroize_bytes(&mut prf_hex);
+                formatted
             }
             Err(_) => String::new(),
         };
+        let mut x25519_hex = hex::encode(ak.x25519_sk_bytes()).into_bytes();
+        let mut mlkem_hex = hex::encode(ak.mlkem768_dk_bytes()).into_bytes();
         let resp = format!(
             r#"{{"spend_pk":"{}","x25519_sk":"{}","mlkem768_dk":"{}"{}}}"#,
             hex::encode(&ak.spend_pk),
-            hex::encode(ak.x25519_sk_bytes()),
-            hex::encode(ak.mlkem768_dk_bytes()),
+            String::from_utf8_lossy(&x25519_hex),
+            String::from_utf8_lossy(&mlkem_hex),
             sub_fields
         );
+        zeroize_bytes(&mut x25519_hex);
+        zeroize_bytes(&mut mlkem_hex);
+        let mut sub_fields_bytes = sub_fields.into_bytes();
+        zeroize_bytes(&mut sub_fields_bytes);
         write_wallet_json(stream, "200 OK", &resp);
+        let mut resp_bytes = resp.into_bytes();
+        zeroize_bytes(&mut resp_bytes);
         return;
     }
 
@@ -1403,6 +1433,19 @@ fn handle_wallet_http(
                 return;
             }
         };
+        for k in fields.keys() {
+            if !matches!(
+                k.as_str(),
+                "asset_id" | "amount" | "memo" | "address" | "account" | "index"
+            ) {
+                write_wallet_error(
+                    stream,
+                    "400 Bad Request",
+                    &format!("unknown field '{k}' in /wallet/pegin-payload"),
+                );
+                return;
+            }
+        }
         let (Some(aid_raw), Some(amt_raw)) = (fields.get("asset_id"), fields.get("amount")) else {
             write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing asset_id or amount"}"#);
             return;
@@ -1446,11 +1489,12 @@ fn handle_wallet_http(
             return;
         }
 
-        let bl = random_scalar_from_urandom();
+        let mut bl = random_scalar_from_urandom();
         let enc_res = if let Some(addr_raw) = fields.get("address") {
             let addr_str = match parse_strict_json_string(addr_raw, "address") {
                 Ok(s) => s,
                 Err(e) => {
+                    zeroize_u64s(&mut bl.0);
                     write_wallet_error(stream, "400 Bad Request", &e);
                     return;
                 }
@@ -1463,6 +1507,7 @@ fn handle_wallet_http(
                     encrypt_subaddress_note_envelope(&sub, aid_u32, amt, bl, memo_str.as_bytes())
                 }
                 Err(e) => {
+                    zeroize_u64s(&mut bl.0);
                     write_wallet_error(stream, "400 Bad Request", &e);
                     return;
                 }
@@ -1473,6 +1518,7 @@ fn handle_wallet_http(
                 Some(raw) => match parse_strict_json_u32(raw, "account") {
                     Ok(v) => v,
                     Err(e) => {
+                        zeroize_u64s(&mut bl.0);
                         write_wallet_error(stream, "400 Bad Request", &e);
                         return;
                     }
@@ -1483,6 +1529,7 @@ fn handle_wallet_http(
                 Some(raw) => match parse_strict_json_u32(raw, "index") {
                     Ok(v) => v,
                     Err(e) => {
+                        zeroize_u64s(&mut bl.0);
                         write_wallet_error(stream, "400 Bad Request", &e);
                         return;
                     }
@@ -1504,6 +1551,7 @@ fn handle_wallet_http(
         match enc_res {
             Ok((note_pk, env)) => {
                 let commit = pedersen_commit_asset(amt, bl, aid_u32);
+                zeroize_u64s(&mut bl.0);
                 let resp = format!(
                     r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
                     hex::encode(&commit.to_bytes()),
@@ -1512,7 +1560,10 @@ fn handle_wallet_http(
                 );
                 write_wallet_json(stream, "200 OK", &resp);
             }
-            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
+            Err(e) => {
+                zeroize_u64s(&mut bl.0);
+                write_wallet_error(stream, "400 Bad Request", &e);
+            }
         }
         return;
     }
@@ -1520,9 +1571,54 @@ fn handle_wallet_http(
     write_wallet_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
 }
 
+fn is_valid_json_number(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    if i < b.len() && b[i] == b'-' {
+        i += 1;
+    }
+    if i >= b.len() {
+        return false;
+    }
+    if b[i] == b'0' {
+        i += 1;
+    } else if matches!(b[i], b'1'..=b'9') {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
 /// Strictly parse a flat JSON object (`{"k": v, ...}`) into raw value slices, rejecting
-/// malformed syntax, trailing garbage, and duplicate keys.
+/// malformed syntax, mismatched brackets, invalid literals, trailing garbage, and duplicate keys.
 fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, String>, String> {
+    const MAX_JSON_NESTING: usize = 32;
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let skip_ws = |idx: &mut usize| {
@@ -1547,7 +1643,9 @@ fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, String>, Strin
                 }
                 b'"' => {
                     *idx += 1;
-                    return Ok(input[start..*idx].to_string());
+                    let tok = &input[start..*idx];
+                    let _ = parse_strict_json_string(tok, "string")?;
+                    return Ok(tok.to_string());
                 }
                 c if c < 0x20 => return Err("unescaped control character in JSON string".to_string()),
                 _ => *idx += 1,
@@ -1587,35 +1685,66 @@ fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, String>, Strin
         }
         let val = if bytes[i] == b'"' {
             parse_str_token(&mut i)?
-        } else {
+        } else if matches!(bytes[i], b'{' | b'[') {
             let start = i;
-            let mut depth = 0usize;
+            let mut stack: Vec<u8> = Vec::new();
             while i < bytes.len() {
                 match bytes[i] {
                     b'"' => {
                         let _ = parse_str_token(&mut i)?;
                     }
-                    b'{' | b'[' => {
-                        depth += 1;
+                    b'{' => {
+                        if stack.len() >= MAX_JSON_NESTING {
+                            return Err("JSON nesting depth exceeded".to_string());
+                        }
+                        stack.push(b'}');
+                        i += 1;
+                    }
+                    b'[' => {
+                        if stack.len() >= MAX_JSON_NESTING {
+                            return Err("JSON nesting depth exceeded".to_string());
+                        }
+                        stack.push(b']');
                         i += 1;
                     }
                     b'}' | b']' => {
-                        if depth == 0 {
+                        let Some(expected) = stack.pop() else {
+                            return Err("unexpected closing delimiter in JSON value".to_string());
+                        };
+                        if bytes[i] != expected {
+                            return Err("mismatched JSON delimiter".to_string());
+                        }
+                        i += 1;
+                        if stack.is_empty() {
                             break;
                         }
-                        depth -= 1;
-                        i += 1;
                     }
-                    b',' if depth == 0 => break,
+                    c if c < 0x20 && !matches!(c, b'\t' | b'\r' | b'\n') => {
+                        return Err("unescaped control character in JSON value".to_string());
+                    }
                     _ => i += 1,
                 }
             }
-            if depth != 0 {
+            if !stack.is_empty() {
                 return Err("unterminated nested JSON value".to_string());
             }
-            let raw = input[start..i].trim();
+            input[start..i].to_string()
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                if bytes[i] < 0x20 {
+                    return Err("control character in JSON literal".to_string());
+                }
+                i += 1;
+            }
+            let raw = &input[start..i];
             if raw.is_empty() {
                 return Err(format!("empty JSON value for '{key}'"));
+            }
+            if raw != "true" && raw != "false" && raw != "null" && !is_valid_json_number(raw) {
+                return Err(format!("invalid JSON literal for '{key}'"));
             }
             raw.to_string()
         };
@@ -1667,6 +1796,9 @@ fn parse_strict_json_string(raw: &str, field: &str) -> Result<String, String> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
+        if (ch as u32) < 0x20 {
+            return Err(format!("invalid {field}: unescaped control character"));
+        }
         if ch != '\\' {
             out.push(ch);
             continue;
@@ -1690,6 +1822,9 @@ fn parse_strict_json_string(raw: &str, field: &str) -> Result<String, String> {
                         return Err(format!("invalid {field}: truncated unicode escape"));
                     };
                     hex_buf.push(h);
+                }
+                if !hex_buf.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("invalid {field}: invalid unicode escape"));
                 }
                 let code = u32::from_str_radix(&hex_buf, 16)
                     .map_err(|_| format!("invalid {field}: invalid unicode escape"))?;

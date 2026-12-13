@@ -822,7 +822,12 @@
 
   if ($("btn-sh-new-subaddr")) {
     $("btn-sh-new-subaddr").addEventListener("click", async () => {
-      const acctRaw = ($("sh-subaddr-account") && $("sh-subaddr-account").value.trim()) || "0";
+      const acctEl = $("sh-subaddr-account");
+      if (acctEl && acctEl.validity && acctEl.validity.badInput) {
+        $("out-sh-subaddrs").textContent = "Account must be a non-negative integer (0..4294967295).";
+        return;
+      }
+      const acctRaw = (acctEl && acctEl.value.trim()) || "0";
       if (!/^\d+$/.test(acctRaw)) {
         $("out-sh-subaddrs").textContent = "Account must be a non-negative integer (0..4294967295).";
         return;
