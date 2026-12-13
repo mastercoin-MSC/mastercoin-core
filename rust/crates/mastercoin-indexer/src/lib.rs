@@ -7,10 +7,12 @@
 
 pub mod parse;
 pub mod rpc;
+pub mod server;
 pub mod state;
 
 pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
+pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
     CrowdsaleInfo, IndexedTxResult, MetaDexOrder, OmniState, PropertyInfo, ReorgSafeIndexer,
 };
@@ -639,5 +641,163 @@ mod tests {
         assert_eq!(resumed.state.metadex_orders.len(), 1); // only Bob's remains
         assert_eq!(resumed.state.reserved_of(&issuer, 4), 0);
         assert_eq!(resumed.state.balance_of(&issuer, 4), 990);
+    }
+
+    #[test]
+    fn test_http_jsonrpc_server_all_omni_methods_auth_and_errors() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, RwLock};
+        use std::time::Duration;
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest).encode();
+        let alice = Address::p2tr_from_xonly(&[0x44; 32], Network::Regtest).encode();
+
+        let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            ParsedOmniTx {
+                txid: txid.to_string(),
+                sender: sender.to_string(),
+                reference: reference.map(|s| s.to_string()),
+                stm_outputs: BTreeMap::new(),
+                payload,
+            }
+        };
+        idx.connect_block(
+            10,
+            "00".repeat(32),
+            &[
+                ptx(
+                    "t1",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceManaged {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "USD".into(),
+                        name: "ServeUSD".into(),
+                        url: "https://example.org".into(),
+                        data: "quote\"test".into(),
+                    },
+                ),
+                ptx(
+                    "t2",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::Grant {
+                        property_id: 3,
+                        amount: 250_000_000,
+                        info: String::new(),
+                    },
+                ),
+                ptx(
+                    "t3",
+                    &alice,
+                    None,
+                    OmniPayload::MetaDexTrade {
+                        property_for_sale: 3,
+                        amount_for_sale: 50_000_000,
+                        property_desired: 1,
+                        amount_desired: 100_000_000,
+                    },
+                ),
+            ],
+        );
+
+        let shared = Arc::new(RwLock::new(idx));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = ServerConfig::new(addr, Some("rpcuser"), Some("rpcpass"), None);
+
+        let srv_shared = Arc::clone(&shared);
+        let srv_shutdown = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            let _ = run_http_server(listener, srv_shared, cfg, srv_shutdown);
+        });
+
+        let http_call = |raw_req: &str| -> String {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. GET /healthz succeeds without auth
+        let hz = http_call("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(hz.starts_with("HTTP/1.1 200 OK"), "{}", hz);
+        assert!(hz.contains("\"tip_height\":10"), "{}", hz);
+
+        // 2. POST without auth rejected with 401
+        let unauth = http_call(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"omni_getinfo\"}",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"), "{}", unauth);
+
+        // 3. Authenticated JSON-RPC client calls all omni_* methods
+        let client = BitcoinRpcClient::new(addr, "rpcuser", "rpcpass");
+        let info = client.call("omni_getinfo", "[]").unwrap();
+        assert!(info.contains("\"block\":10") && info.contains("\"mastercoin_indexer\":true"), "{}", info);
+
+        let (bal, res) = client.omni_get_balance(&alice, 3).unwrap();
+        assert_eq!(bal, "2.00000000");
+        assert_eq!(res, "0.50000000");
+
+        let by_id = client.omni_get_all_balances_for_id(3).unwrap();
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0], (alice.clone(), "2.00000000".into(), "0.50000000".into()));
+
+        let by_addr = client
+            .call("omni_getallbalancesforaddress", &format!("[\"{}\"]", alice))
+            .unwrap();
+        assert!(by_addr.contains("\"propertyid\":3") && by_addr.contains("\"name\":\"ServeUSD\""), "{}", by_addr);
+
+        let prop = client.call("omni_getproperty", "[3]").unwrap();
+        assert!(prop.contains("\"name\":\"ServeUSD\"") && prop.contains("quote\\\"test"), "{}", prop);
+
+        let list = client.call("omni_listproperties", "[]").unwrap();
+        assert!(list.contains("\"propertyid\":1") && list.contains("\"propertyid\":3"), "{}", list);
+
+        let book = client.call("omni_getorderbook", "[3,1]").unwrap();
+        assert!(book.contains("\"amountremaining\":\"0.50000000\"") && book.contains("\"status\":\"open\""), "{}", book);
+
+        let sh = client.call("omni_getstatehash", "[]").unwrap();
+        assert!(sh.contains("\"tip_height\":10") && sh.contains("\"state_hash\":\""), "{}", sh);
+
+        // 4. Negative cases: unknown method (-32601), bad params (-32602), unknown property (-8)
+        let (st_u, resp_u) = dispatch_jsonrpc(
+            "{\"id\":9,\"method\":\"omni_nonexistent\",\"params\":[]}",
+            b"",
+            &shared,
+            None,
+        );
+        assert_eq!(st_u, 404);
+        assert!(resp_u.contains("-32601") && resp_u.contains("\"id\":9"), "{}", resp_u);
+
+        let (st_p, resp_p) = dispatch_jsonrpc(
+            "{\"id\":\"abc\",\"method\":\"omni_getbalance\",\"params\":[\"only_one\"]}",
+            b"",
+            &shared,
+            None,
+        );
+        assert_eq!(st_p, 500);
+        assert!(resp_p.contains("-32602") && resp_p.contains("\"id\":\"abc\""), "{}", resp_p);
+
+        let (st_np, resp_np) = dispatch_jsonrpc(
+            "{\"id\":2,\"method\":\"omni_getproperty\",\"params\":[999]}",
+            b"",
+            &shared,
+            None,
+        );
+        assert_eq!(st_np, 500);
+        assert!(resp_np.contains("-8"), "{}", resp_np);
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
     }
 }
