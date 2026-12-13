@@ -119,23 +119,48 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
                 state.network, network
             ));
         }
+        if state.tip_height > tip {
+            return Err(format!(
+                "snapshot tip_height {} > target tip {}",
+                state.tip_height, tip
+            ));
+        }
+        if state.tip_height > 0 && !state.tip_hash.is_empty() {
+            let live_hash = client.get_block_hash(state.tip_height)?;
+            if live_hash != state.tip_hash {
+                return Err(format!(
+                    "snapshot tip_hash mismatch at height {} (reorg or wrong chain): snapshot={} live={}",
+                    state.tip_height, state.tip_hash, live_hash
+                ));
+            }
+        }
         ReorgSafeIndexer::from_state(state, 64)
     } else {
         ReorgSafeIndexer::new(network, 64)
     };
 
-    let start_height = match from_height {
-        Some(h) => h,
-        None if load_snapshot.is_some() => indexer
+    let start_height = if load_snapshot.is_some() {
+        let expected_next = indexer
             .state
             .tip_height
             .checked_add(1)
-            .ok_or("snapshot tip_height overflow")?,
-        None => 1,
+            .ok_or("snapshot tip_height overflow")?;
+        if let Some(h) = from_height {
+            if h != expected_next {
+                return Err(format!(
+                    "--from-height {} conflicts with loaded snapshot tip_height {} (expected {})",
+                    h, indexer.state.tip_height, expected_next
+                ));
+            }
+        }
+        expected_next
+    } else {
+        let h = from_height.unwrap_or(1);
+        if h > tip {
+            return Err(format!("from-height {} > tip {}", h, tip));
+        }
+        h
     };
-    if load_snapshot.is_none() && start_height > tip {
-        return Err(format!("from-height {} > tip {}", start_height, tip));
-    }
 
     if start_height <= tip {
         for h in start_height..=tip {
@@ -150,8 +175,10 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         let tmp_path = format!("{}.tmp.{}", path, std::process::id());
         std::fs::write(&tmp_path, &bytes)
             .map_err(|e| format!("failed to write temp snapshot '{}': {}", tmp_path, e))?;
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("failed to commit snapshot '{}': {}", path, e))?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to commit snapshot '{}': {}", path, e));
+        }
     }
 
     let mut verified_balances = 0usize;

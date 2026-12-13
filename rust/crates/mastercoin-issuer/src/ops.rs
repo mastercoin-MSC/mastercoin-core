@@ -426,6 +426,9 @@ pub fn withdraw_bond(
     if property_id == 0 {
         return Err("property_id must be > 0".to_string());
     }
+    if matches!(action, mastercoin_wire::BondWithdrawAction::Request) && amount == 0 {
+        return Err("withdraw_bond Request requires amount > 0".to_string());
+    }
     if amount > MAX_INT_8_BYTES {
         return Err("withdraw_bond amount exceeds MAX_INT_8_BYTES".to_string());
     }
@@ -614,9 +617,14 @@ mod tests {
             oracle_threshold: 0,
             oracles: vec![],
         };
-        let t54 = issue_pegged_property(1, 2, "Fin", "Peg", "PegUSD", "", "", peg_cfg, &funding)
+        let t54 = issue_pegged_property(1, 2, "Fin", "Peg", "PegUSD", "", "", peg_cfg.clone(), &funding)
             .expect("issue_pegged_property");
         assert!(t54.signed);
+        assert!(matches!(
+            OmniPayload::decode(&hex::decode(&t54.payload_hex).unwrap()).unwrap(),
+            OmniPayload::IssuanceManagedPegged { ref name, ref peg, .. } if name == "PegUSD" && *peg == peg_cfg
+        ));
+        assert!(withdraw_bond(5, 0, BondWithdrawAction::Request, &funding).is_err());
 
         let t57 = deposit_bond(5, 500_000_000, &funding).expect("deposit_bond");
         assert_eq!(

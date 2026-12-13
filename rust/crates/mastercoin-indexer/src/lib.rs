@@ -424,10 +424,17 @@ mod tests {
         );
         assert!(r1.iter().all(|r| r.valid));
 
-        // Block 2: Distribute Shares (#3): Alice=2, Bob=1, Carol=1 (total eligible = 4, issuer keeps 996)
+        // Seed issuer with 10_000 OMNI (#1) to cover v1 STO transfer fees (1000 willets/receiver)
+        idx.state.balances.insert((issuer.clone(), 1), 10_000);
+
+        // Block 2: Distribute Shares (#3): Alice=2, Bob=1 (placed into MetaDEx reserve!), Carol=1
+        // (total eligible = 4 including Bob's reserved share; issuer keeps 996 and is excluded).
         // Then STO 10 units of Dividend (#4) to holders of Shares (#3):
-        // Exact shares: Alice = floor(10*2/4)=5, Bob = floor(10*1/4)=2, Carol = floor(10*1/4)=2
-        // Remainder = 1 -> goes to top holder (Alice: 5+1=6)!
+        // Omni Core DivideAndRoundUp (src/omnicore/sto.cpp:74-104):
+        //   Alice = ceil(10*2/4) = 5 (rem=5)
+        //   Bob   = ceil(10*1/4) = 3 (rem=2)  [Bob < Carol lexicographically or check order]
+        //   Carol = min(2, ceil(10*1/4)=3) = 2 (rem=0)
+        // Plus v1 STO transfer fee = 1000 * 3 = 3000 OMNI (#1) debited from issuer!
         let r2 = idx.connect_block(
             2,
             "h2".into(),
@@ -448,6 +455,18 @@ mod tests {
                     OmniPayload::SimpleSend {
                         property_id: 3,
                         amount: 1,
+                    },
+                ),
+                // Bob puts his 1 share of #3 into MetaDEx reserve (must still count for STO!)
+                ptx(
+                    "t4b",
+                    &bob,
+                    None,
+                    OmniPayload::MetaDexTrade {
+                        property_for_sale: 3,
+                        amount_for_sale: 1,
+                        property_desired: 4,
+                        amount_desired: 500,
                     },
                 ),
                 ptx(
@@ -472,10 +491,17 @@ mod tests {
             ],
         );
         assert!(r2.iter().all(|r| r.valid));
+        assert_eq!(idx.state.balance_of(&issuer, 1), 7_000); // 10_000 - 3*1000 fee
         assert_eq!(idx.state.balance_of(&issuer, 4), 990);
-        assert_eq!(idx.state.balance_of(&alice, 4), 6);
-        assert_eq!(idx.state.balance_of(&bob, 4), 2);
-        assert_eq!(idx.state.balance_of(&carol, 4), 2);
+        assert_eq!(idx.state.balance_of(&alice, 4), 5);
+        // Between Bob and Carol (tied at balance 1), lexicographically smaller address gets 3, other gets 2
+        let (first_tied, second_tied) = if bob < carol {
+            (&bob, &carol)
+        } else {
+            (&carol, &bob)
+        };
+        assert_eq!(idx.state.balance_of(first_tied, 4), 3);
+        assert_eq!(idx.state.balance_of(second_tied, 4), 2);
 
         // Block 3: Crowdsale #5 (Type 51), duplicate rejected, then CloseCrowdsale (Type 53)
         let cs_payload = OmniPayload::IssuanceVariable {
@@ -498,7 +524,7 @@ mod tests {
             "h3".into(),
             &[
                 ptx("t7", &issuer, None, cs_payload.clone()),
-                // Duplicate active crowdsale by same issuer in same ecosystem must fail
+                // Duplicate active crowdsale by same issuer must fail
                 ptx("t8", &issuer, None, cs_payload),
                 // Non-issuer cannot close crowdsale
                 ptx(
@@ -515,7 +541,7 @@ mod tests {
         assert!(idx.state.crowdsales[&5].active);
 
         // Block 4: MetaDEx resting orders at 2 different prices, cancel-price (Type 26) cancels only 1:2,
-        // leaving 1:3 resting, then close crowdsale #5, then snapshot roundtrip!
+        // leaving 1:3 resting (+ Bob's order), then close crowdsale #5, then snapshot roundtrip!
         let r4 = idx.connect_block(
             4,
             "h4".into(),
@@ -564,7 +590,7 @@ mod tests {
         );
         assert!(r4.iter().all(|r| r.valid));
         assert!(!idx.state.crowdsales[&5].active);
-        assert_eq!(idx.state.metadex_orders.len(), 1);
+        assert_eq!(idx.state.metadex_orders.len(), 2); // Bob's + issuer's 3:1
         assert_eq!(idx.state.reserved_of(&issuer, 4), 50);
         assert_eq!(idx.state.balance_of(&issuer, 4), 940);
 
@@ -573,6 +599,18 @@ mod tests {
         let restored = OmniState::from_snapshot_bytes(&snap_bytes).expect("restore snapshot");
         assert_eq!(restored, idx.state);
         assert_eq!(restored.state_hash(), idx.state.state_hash());
+
+        // Validly-checksummed snapshot with corrupted semantic invariant (amount_for_sale == 0)
+        // must be rejected on load (preventing division-by-zero panic in apply_metadex_trade).
+        let mut bad_state = idx.state.clone();
+        bad_state
+            .metadex_orders
+            .values_mut()
+            .next()
+            .unwrap()
+            .amount_for_sale = 0;
+        let bad_snap = bad_state.to_snapshot_bytes();
+        assert!(OmniState::from_snapshot_bytes(&bad_snap).is_err());
 
         // Tampered byte must be rejected by SHA-256 checksum
         let mut tampered = snap_bytes.clone();
@@ -585,7 +623,7 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(OmniState::from_snapshot_bytes(&bad_magic).is_err());
 
-        // Block 5: MetaDexCancelEcosystem (Type 28) on restored indexer clears remaining resting order
+        // Block 5: MetaDexCancelEcosystem (Type 28) on restored indexer clears issuer's remaining order
         let mut resumed = ReorgSafeIndexer::from_state(restored, 16);
         let r5 = resumed.connect_block(
             5,
@@ -598,7 +636,7 @@ mod tests {
             )],
         );
         assert!(r5[0].valid);
-        assert!(resumed.state.metadex_orders.is_empty());
+        assert_eq!(resumed.state.metadex_orders.len(), 1); // only Bob's remains
         assert_eq!(resumed.state.reserved_of(&issuer, 4), 0);
         assert_eq!(resumed.state.balance_of(&issuer, 4), 990);
     }

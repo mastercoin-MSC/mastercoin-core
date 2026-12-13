@@ -302,7 +302,9 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
             }
             "--oracle" => {
                 i += 1;
-                oracles.push(args.get(i).ok_or("missing --oracle")?.clone());
+                let addr = args.get(i).ok_or("missing --oracle")?;
+                Address::parse(addr).map_err(|e| format!("invalid --oracle '{}': {}", addr, e))?;
+                oracles.push(addr.clone());
             }
             "--action" => {
                 i += 1;

@@ -731,48 +731,73 @@ impl OmniState {
                 if p_send.ecosystem != p_dist.ecosystem {
                     return Err("SendToOwners cross-ecosystem distribution is invalid".to_string());
                 }
+                let fee_property: u32 = if p_send.ecosystem == 2 { 2 } else { 1 };
                 if self.is_frozen(&tx.sender, *property_id) {
                     return Err("SendToOwners sender is frozen".to_string());
                 }
-                // Collect eligible holders of distribution_property (excluding sender, matching omnicore)
-                let mut holders: Vec<(String, u64)> = self
-                    .balances
-                    .iter()
-                    .filter(|((addr, pid), &bal)| {
-                        pid == distribution_property && bal > 0 && addr != &tx.sender
-                    })
-                    .map(|((addr, _), &bal)| (addr.clone(), bal))
+                // Aggregate eligible holdings (available + MetaDEx reserved, excluding sender;
+                // matches src/omnicore/sto.cpp:50-66).
+                let mut eligible_map: BTreeMap<String, u64> = BTreeMap::new();
+                for ((addr, pid), &bal) in &self.balances {
+                    if pid == distribution_property && bal > 0 && addr != &tx.sender {
+                        let e = eligible_map.entry(addr.clone()).or_insert(0);
+                        *e = e.checked_add(bal).ok_or("SendToOwners holder balance overflow")?;
+                    }
+                }
+                for ((addr, pid), &res) in &self.reserved {
+                    if pid == distribution_property && res > 0 && addr != &tx.sender {
+                        let e = eligible_map.entry(addr.clone()).or_insert(0);
+                        *e = e.checked_add(res).ok_or("SendToOwners holder reserve overflow")?;
+                    }
+                }
+                let mut holders: Vec<(String, u64)> = eligible_map
+                    .into_iter()
+                    .filter(|(_, b)| *b > 0)
                     .collect();
                 if holders.is_empty() {
                     return Err("SendToOwners has no eligible holders".to_string());
                 }
                 // Deterministic ordering: highest balance first, then lexicographical address tie-break
+                // (matches OwnerAddrType::reverse_iterator in src/omnicore/sto.cpp:74).
                 holders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
                 let total_eligible: u128 = holders.iter().map(|(_, b)| *b as u128).sum();
-                let mut shares: Vec<(String, u64)> = Vec::with_capacity(holders.len());
-                let mut distributed: u64 = 0;
+                let mut receivers: Vec<(String, u64)> = Vec::new();
+                let mut sent_so_far: u64 = 0;
                 for (addr, bal) in &holders {
-                    let share = (((*amount as u128) * (*bal as u128)) / total_eligible) as u64;
-                    distributed = distributed
-                        .checked_add(share)
-                        .ok_or("SendToOwners share sum overflow")?;
-                    shares.push((addr.clone(), share));
-                }
-                // Distribute integer division remainder (+1 willet each) to top holders
-                let mut rem = *amount - distributed;
-                for (_, share) in &mut shares {
-                    if rem == 0 {
+                    if sent_so_far >= *amount {
                         break;
                     }
-                    *share += 1;
-                    rem -= 1;
-                }
-                self.debit(&tx.sender, *property_id, *amount)?;
-                for (addr, share) in shares {
-                    if share > 0 {
-                        self.credit(&addr, *property_id, share)?;
+                    // DivideAndRoundUp(amount * bal, total_eligible), matching src/omnicore/sto.cpp:79
+                    let num = (*amount as u128) * (*bal as u128);
+                    let should_receive = ((num + total_eligible - 1) / total_eligible) as u64;
+                    let remaining = *amount - sent_so_far;
+                    let will_receive = should_receive.min(remaining);
+                    if will_receive == 0 {
+                        break;
                     }
+                    sent_so_far += will_receive;
+                    receivers.push((addr.clone(), will_receive));
+                }
+                if receivers.is_empty() {
+                    return Err("SendToOwners produced zero receivers".to_string());
+                }
+
+                // STO transfer fee parity (src/omnicore/tx.cpp:1449-1484):
+                // v0 (same property): 1 willet/owner; v1 (cross-property): 1000 willets/owner.
+                let fee_per_owner: u64 = if distribution_property == property_id {
+                    1
+                } else {
+                    1_000
+                };
+                let transfer_fee = fee_per_owner
+                    .checked_mul(receivers.len() as u64)
+                    .ok_or("SendToOwners fee overflow")?;
+
+                self.debit(&tx.sender, fee_property, transfer_fee)?;
+                self.debit(&tx.sender, *property_id, sent_so_far)?;
+                for (addr, share) in receivers {
+                    self.credit(&addr, *property_id, share)?;
                 }
                 Ok(())
             }
@@ -879,12 +904,13 @@ impl OmniState {
                 if desired_prop.ecosystem != *ecosystem {
                     return Err("IssuanceVariable property_id_desired wrong ecosystem".to_string());
                 }
+                // Omni Core allows at most one active crowdsale per issuer (src/omnicore/tx.cpp:2267)
                 if self
                     .crowdsales
                     .values()
-                    .any(|cs| cs.active && cs.issuer == tx.sender && cs.ecosystem == *ecosystem)
+                    .any(|cs| cs.active && cs.issuer == tx.sender)
                 {
-                    return Err("issuer already has an active crowdsale in ecosystem".to_string());
+                    return Err("issuer already has an active crowdsale".to_string());
                 }
                 let pid = self.allocate_property_id(*ecosystem)?;
                 self.properties.insert(
@@ -1290,6 +1316,12 @@ impl OmniState {
             };
             let freezing_enabled = r.read_bool()?;
             let total_tokens = r.read_u64()?;
+            if (ecosystem != 1 && ecosystem != 2)
+                || (property_type != 1 && property_type != 2)
+                || total_tokens > MAX_INT_8_BYTES
+            {
+                return Err(format!("invalid property #{} invariants in snapshot", pid));
+            }
             if properties
                 .insert(
                     pid,
@@ -1327,6 +1359,12 @@ impl OmniState {
             let early_bonus = r.read_u8()?;
             let issuer_percentage = r.read_u8()?;
             let active = r.read_bool()?;
+            if (ecosystem != 1 && ecosystem != 2)
+                || amount_per_unit == 0
+                || amount_per_unit > MAX_INT_8_BYTES
+            {
+                return Err(format!("invalid crowdsale #{} invariants in snapshot", pid));
+            }
             if crowdsales
                 .insert(
                     pid,
@@ -1354,6 +1392,9 @@ impl OmniState {
             let addr = r.read_str()?;
             let pid = r.read_u32()?;
             let bal = r.read_u64()?;
+            if bal == 0 || bal > MAX_INT_8_BYTES {
+                return Err("balance out of range in snapshot".to_string());
+            }
             if balances.insert((addr, pid), bal).is_some() {
                 return Err("duplicate balance entry in snapshot".to_string());
             }
@@ -1365,6 +1406,9 @@ impl OmniState {
             let addr = r.read_str()?;
             let pid = r.read_u32()?;
             let res = r.read_u64()?;
+            if res == 0 || res > MAX_INT_8_BYTES {
+                return Err("reserved balance out of range in snapshot".to_string());
+            }
             if reserved.insert((addr, pid), res).is_some() {
                 return Err("duplicate reserved entry in snapshot".to_string());
             }
@@ -1392,6 +1436,21 @@ impl OmniState {
             let property_desired = r.read_u32()?;
             let amount_desired = r.read_u64()?;
             let remaining_for_sale = r.read_u64()?;
+            if property_for_sale == 0
+                || property_desired == 0
+                || property_for_sale == property_desired
+                || amount_for_sale == 0
+                || amount_for_sale > MAX_INT_8_BYTES
+                || amount_desired == 0
+                || amount_desired > MAX_INT_8_BYTES
+                || remaining_for_sale == 0
+                || remaining_for_sale > amount_for_sale
+            {
+                return Err(format!(
+                    "invalid MetaDEx order seq {} invariants in snapshot",
+                    seq
+                ));
+            }
             if metadex_orders
                 .insert(
                     seq,
