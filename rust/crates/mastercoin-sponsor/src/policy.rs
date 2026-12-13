@@ -58,7 +58,10 @@ impl SponsorPolicy {
     }
 }
 
-/// Per-sender sliding-window quota tracker.
+/// Maximum distinct sender addresses tracked in memory (prevents OOM via address rotation).
+pub const MAX_TRACKED_SENDERS: usize = 16_384;
+
+/// Per-sender sliding-window quota tracker with bounded memory.
 #[derive(Debug, Default)]
 pub struct SenderQuotaTracker {
     history: HashMap<String, Vec<u64>>,
@@ -73,6 +76,25 @@ impl SenderQuotaTracker {
         window_secs: u64,
     ) -> Result<(), String> {
         let cutoff = now_unix.saturating_sub(window_secs);
+
+        // Prune expired senders when at capacity so random-address floods cannot OOM the relay.
+        if !self.history.contains_key(sender) && self.history.len() >= MAX_TRACKED_SENDERS {
+            self.history.retain(|_, v| {
+                v.retain(|&ts| ts > cutoff);
+                !v.is_empty()
+            });
+            if self.history.len() >= MAX_TRACKED_SENDERS {
+                if let Some(oldest_key) = self
+                    .history
+                    .iter()
+                    .min_by_key(|(_, v)| v.last().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.history.remove(&oldest_key);
+                }
+            }
+        }
+
         let timestamps = self.history.entry(sender.to_string()).or_default();
         timestamps.retain(|&ts| ts > cutoff);
         if timestamps.len() >= max_txs as usize {
@@ -83,5 +105,9 @@ impl SenderQuotaTracker {
         }
         timestamps.push(now_unix);
         Ok(())
+    }
+
+    pub fn tracked_senders(&self) -> usize {
+        self.history.len()
     }
 }
