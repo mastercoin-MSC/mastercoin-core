@@ -11,6 +11,7 @@ enum TallyType {
     ACCEPT_RESERVE = 2,
     PENDING = 3,
     METADEX_RESERVE = 4,
+    SAVINGS_RESERVE = 5,
     TALLY_TYPE_COUNT
 };
 
