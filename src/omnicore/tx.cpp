@@ -16,6 +16,7 @@
 #include <omnicore/parsing.h>
 #include <omnicore/peg.h>
 #include <omnicore/rules.h>
+#include <omnicore/savings.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
 #include <omnicore/nftdb.h>
@@ -168,6 +169,12 @@ bool CMPTransaction::interpret_Transaction()
 
         case MSC_TYPE_SEND_TO_MANY:
             return interpret_SendToMany();
+
+        case MSC_TYPE_SAVINGS_MARK:
+            return interpret_SavingsMark();
+
+        case MSC_TYPE_SAVINGS_COMPROMISED:
+            return interpret_SavingsCompromised();
 
         case MSC_TYPE_TRADE_OFFER:
             return interpret_TradeOffer();
@@ -1447,6 +1454,12 @@ int CMPTransaction::interpretPacket()
 
         case MSC_TYPE_SEND_TO_MANY:
             return logicMath_SendToMany();
+
+        case MSC_TYPE_SAVINGS_MARK:
+            return logicMath_SavingsMark();
+
+        case MSC_TYPE_SAVINGS_COMPROMISED:
+            return logicMath_SavingsCompromised();
 
         case MSC_TYPE_TRADE_OFFER:
             return logicMath_TradeOffer();
