@@ -20,6 +20,7 @@
 #include <omnicore/mdex.h>
 #include <omnicore/mempool.h>
 #include <omnicore/notifications.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/rpcrequirements.h>
@@ -3272,6 +3273,135 @@ static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
     return response;
 }
 
+
+//! Builds the omni_getratelimit response object for one mark. Caller holds cs_tally.
+static UniValue RateLimitMarkToJSON(const std::string& address, uint32_t propertyId, const RateLimitMark& mark, int currentBlock)
+{
+    const bool divisible = isPropertyDivisible(propertyId);
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("address", address);
+    response.pushKV("limited", true);
+    response.pushKV("propertyid", (uint64_t) propertyId);
+    response.pushKV("divisible", divisible);
+    response.pushKV("cap", FormatMP(propertyId, mark.cap));
+    response.pushKV("windowblocks", (uint64_t) mark.window_blocks);
+    response.pushKV("removaldelay", (uint64_t) mark.removal_delay);
+    response.pushKV("markedblock", mark.marked_block);
+
+    const int64_t cutoff = static_cast<int64_t>(currentBlock) - static_cast<int64_t>(mark.window_blocks);
+    int64_t spentInWindow = 0;
+    int earliestSpentBlock = 0;
+    for (const auto& entry : mark.spent_by_block) {
+        if (static_cast<int64_t>(entry.first) > cutoff && entry.second > 0) {
+            if (earliestSpentBlock == 0) earliestSpentBlock = entry.first;
+            spentInWindow += entry.second;
+        }
+    }
+    response.pushKV("spent_in_window", FormatMP(propertyId, spentInWindow));
+    response.pushKV("remaining_budget", FormatMP(propertyId, std::max<int64_t>(0, mark.cap - spentInWindow)));
+    if (earliestSpentBlock > 0) {
+        response.pushKV("next_budget_release_block", (int64_t) earliestSpentBlock + (int64_t) mark.window_blocks);
+    } else {
+        response.pushKV("next_budget_release_block", UniValue());
+    }
+
+    if (mark.pending_change.has_value()) {
+        const PendingRateLimitChange& pending = mark.pending_change.value();
+        UniValue pendingObj(UniValue::VOBJ);
+        pendingObj.pushKV("type", pending.is_removal ? "remove" : "loosen");
+        if (!pending.is_removal) {
+            pendingObj.pushKV("new_cap", FormatMP(propertyId, pending.new_cap));
+            pendingObj.pushKV("new_windowblocks", (uint64_t) pending.new_window);
+        } else {
+            pendingObj.pushKV("new_cap", UniValue());
+            pendingObj.pushKV("new_windowblocks", UniValue());
+        }
+        pendingObj.pushKV("announced_block", pending.announced_block);
+        pendingObj.pushKV("effective_block", pending.effective_block);
+        pendingObj.pushKV("blocks_remaining", std::max(0, pending.effective_block - currentBlock));
+        response.pushKV("pending_change", pendingObj);
+    } else {
+        response.pushKV("pending_change", UniValue());
+    }
+
+    return response;
+}
+
+static UniValue omni_getratelimit(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getratelimit",
+       "\nReturns the rate-limit mark for an address and property, if any.\n",
+       {
+           {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to check\n"},
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "limited", "whether the address is rate-limited for this property"},
+               {RPCResult::Type::NUM, "propertyid", "the property identifier"},
+           },
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getratelimit", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" 3")
+           + HelpExampleRpc("omni_getratelimit", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", 3")
+       }
+    }.Check(request);
+
+    std::string address = ParseAddress(request.params[0]);
+    uint32_t propertyId = ParsePropertyId(request.params[1]);
+
+    EnsureNotProcessingBlock();
+    RequireExistingProperty(propertyId);
+
+    LOCK(cs_tally);
+    const auto it = mapRateLimits.find(RateLimitKey(address, propertyId));
+    if (it == mapRateLimits.end()) {
+        UniValue response(UniValue::VOBJ);
+        response.pushKV("address", address);
+        response.pushKV("limited", false);
+        response.pushKV("propertyid", (uint64_t) propertyId);
+        response.pushKV("divisible", isPropertyDivisible(propertyId));
+        return response;
+    }
+
+    return RateLimitMarkToJSON(address, propertyId, it->second, GetHeight());
+}
+
+static UniValue omni_listratelimits(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_listratelimits",
+       "\nLists rate-limit marks, optionally only those for one address.\n",
+       {
+           {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "only list marks for this address\n"},
+       },
+       RPCResult{
+           RPCResult::Type::ARR, "", "",
+           {
+               {RPCResult::Type::OBJ, "", "", {}},
+           },
+       },
+       RPCExamples{
+           HelpExampleCli("omni_listratelimits", "")
+           + HelpExampleRpc("omni_listratelimits", "")
+       }
+    }.Check(request);
+
+    std::string addressFilter = (request.params.size() > 0 && !ParseText(request.params[0]).empty()) ? ParseAddress(request.params[0]) : "";
+
+    EnsureNotProcessingBlock();
+
+    UniValue response(UniValue::VARR);
+    const int currentBlock = GetHeight();
+    LOCK(cs_tally);
+    for (const auto& entry : mapRateLimits) {
+        if (!addressFilter.empty() && entry.first.first != addressFilter) continue;
+        response.push_back(RateLimitMarkToJSON(entry.first.first, entry.first.second, entry.second, currentBlock));
+    }
+
+    return response;
+}
+
 static const CRPCCommand commands[] =
 { //  category                             name                            actor (function)               argNames
   //  ------------------------------------ ------------------------------- ------------------------------ ----------
@@ -3309,6 +3439,8 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_getbalanceshash",           &omni_getbalanceshash,            {"propertyid"} },
     { "omni layer (data retrieval)", "omni_getnonfungibletokens",      &omni_getnonfungibletokens,       {"address", "propertyid"} },
     { "omni layer (data retrieval)", "omni_getnonfungibletokendata",   &omni_getnonfungibletokendata,    {"propertyid", "tokenidstart", "tokenidend"} },
+    { "omni layer (data retrieval)", "omni_getratelimit",              &omni_getratelimit,               {"address", "propertyid"} },
+    { "omni layer (data retrieval)", "omni_listratelimits",            &omni_listratelimits,             {"address"} },
     { "omni layer (data retrieval)", "omni_getnonfungibletokenranges", &omni_getnonfungibletokenranges,  {"propertyid"} },
 #ifdef ENABLE_WALLET
     { "omni layer (data retrieval)", "omni_listtransactions",          &omni_listtransactions,           {"address", "count", "skip", "startblock", "endblock"} },

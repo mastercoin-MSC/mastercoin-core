@@ -793,6 +793,59 @@ static UniValue omni_createpayload_anydata(const JSONRPCRequest& request)
     return HexStr(payload.begin(), payload.end());
 }
 
+
+static UniValue omni_createpayload_ratelimitmark(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_ratelimitmark",
+       "\nCreates the payload to mark an address as rate-limited for a property (Type 12).\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
+           {"cap", RPCArg::Type::STR, RPCArg::Optional::NO, "the maximum amount spendable within the rolling window\n"},
+           {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the rolling window length in blocks\n"},
+           {"removaldelay", RPCArg::Type::NUM, RPCArg::Optional::NO, "the delay in blocks before a loosening or removal takes effect\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_ratelimitmark", "3 \"100\" 1000 1008")
+           + HelpExampleRpc("omni_createpayload_ratelimitmark", "3, \"100\", 1000, 1008")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t cap = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
+    uint32_t windowBlocks = request.params[2].getInt<uint32_t>();
+    uint32_t removalDelay = request.params[3].getInt<uint32_t>();
+
+    std::vector<unsigned char> payload = CreatePayload_RateLimitMark(propertyId, static_cast<uint64_t>(cap), windowBlocks, removalDelay);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_ratelimitremove(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_ratelimitremove",
+       "\nCreates the payload to schedule removal of a rate-limit mark for a property (Type 14).\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_ratelimitremove", "3")
+           + HelpExampleRpc("omni_createpayload_ratelimitremove", "3")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+
+    std::vector<unsigned char> payload = CreatePayload_RateLimitRemove(propertyId);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
 static const CRPCCommand commands[] =
 { //  category                         name                                      actor (function)                         okSafeMode
   //  -------------------------------- ----------------------------------------- ---------------------------------------- ----------
@@ -818,6 +871,8 @@ static const CRPCCommand commands[] =
     { "omni layer (payload creation)", "omni_createpayload_freeze",              &omni_createpayload_freeze,              {"toaddress", "propertyid", "amount"} },
     { "omni layer (payload creation)", "omni_createpayload_unfreeze",            &omni_createpayload_unfreeze,            {"toaddress", "propertyid", "amount"} },
     { "omni layer (payload creation)", "omni_createpayload_adddelegate",         &omni_createpayload_adddelegate,         {"propertyid"} },
+    { "omni layer (payload creation)", "omni_createpayload_ratelimitmark",   &omni_createpayload_ratelimitmark,   {"propertyid", "cap", "windowblocks", "removaldelay"} },
+    { "omni layer (payload creation)", "omni_createpayload_ratelimitremove", &omni_createpayload_ratelimitremove, {"propertyid"} },
     { "omni layer (payload creation)", "omni_createpayload_removedelegate",      &omni_createpayload_removedelegate,      {"propertyid"} },
     { "omni layer (payload creation)", "omni_createpayload_anydata",             &omni_createpayload_anydata,             {"data"} },
     { "omni layer (payload creation)", "omni_createpayload_sendnonfungible",     &omni_createpayload_sendnonfungible,     {"propertyid", "tokenstart", "tokenend"} },

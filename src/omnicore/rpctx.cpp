@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <omnicore/createpayload.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/dex.h>
 #include <omnicore/errors.h>
 #include <omnicore/nftdb.h>
@@ -2441,6 +2442,130 @@ static UniValue trade_MP(const JSONRPCRequest& request)
     throw JSONRPCError(RPC_TYPE_ERROR, "Invalid action (1,2,3,4 only)");
 }
 
+
+static UniValue omni_sendratelimitmark(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendratelimitmark",
+       "\nMarks the sender address as rate-limited for a property (Type 12).\n"
+       "\nNote: wallets should warn before marking an address that holds NFTs, as NFT sends count against a mark by token count.\n",
+       {
+           {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to mark\n"},
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
+           {"cap", RPCArg::Type::STR, RPCArg::Optional::NO, "the maximum amount spendable within the rolling window\n"},
+           {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the rolling window length in blocks\n"},
+           {"removaldelay", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "the delay in blocks before a loosening or removal takes effect (default 1008)\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendratelimitmark", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" 3 \"100\" 1000")
+           + HelpExampleRpc("omni_sendratelimitmark", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", 3, \"100\", 1000")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_RATELIMIT, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Rate-limited addresses not activated");
+    }
+
+    std::string fromAddress = ParseAddress(request.params[0]);
+    uint32_t propertyId = ParsePropertyId(request.params[1]);
+    int64_t cap = ParseAmount(request.params[2], isPropertyDivisible(propertyId));
+    uint32_t windowBlocks = request.params[3].getInt<uint32_t>();
+    uint32_t removalDelay = (request.params.size() > 4) ? request.params[4].getInt<uint32_t>() : 1008;
+    std::string redeemAddress = (request.params.size() > 5 && !ParseText(request.params[5]).empty()) ? ParseOmniAddress(request.params[5]) : "";
+
+    EnsureNotProcessingBlock();
+    RequireExistingProperty(propertyId);
+
+    std::vector<unsigned char> payload = CreatePayload_RateLimitMark(propertyId, static_cast<uint64_t>(cap), windowBlocks, removalDelay);
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    uint256 txid;
+    std::string rawHex;
+    int result = WalletTxBuilder(fromAddress, "", redeemAddress, 0, payload, txid, rawHex, autoCommit, pwallet.get());
+
+    if (result != 0) {
+        throw JSONRPCError(result, error_str(result));
+    } else {
+        if (!autoCommit) {
+            return rawHex;
+        } else {
+            return txid.GetHex();
+        }
+    }
+}
+
+static UniValue omni_sendratelimitremove(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendratelimitremove",
+       "\nSchedules removal of the sender address's rate-limit mark for a property (Type 14).\n"
+       "\nThe removal takes effect after the mark's removal delay.\n",
+       {
+           {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the marked address\n"},
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendratelimitremove", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" 3")
+           + HelpExampleRpc("omni_sendratelimitremove", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", 3")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_RATELIMIT, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Rate-limited addresses not activated");
+    }
+
+    std::string fromAddress = ParseAddress(request.params[0]);
+    uint32_t propertyId = ParsePropertyId(request.params[1]);
+    std::string redeemAddress = (request.params.size() > 2 && !ParseText(request.params[2]).empty()) ? ParseOmniAddress(request.params[2]) : "";
+
+    EnsureNotProcessingBlock();
+    RequireExistingProperty(propertyId);
+
+    {
+        LOCK(cs_tally);
+        const auto it = mapRateLimits.find(RateLimitKey(fromAddress, propertyId));
+        if (it == mapRateLimits.end()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "No active rate-limit mark for this address and property");
+        }
+        if (it->second.pending_change.has_value()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "A pending rate-limit change is already queued for this address and property");
+        }
+    }
+
+    std::vector<unsigned char> payload = CreatePayload_RateLimitRemove(propertyId);
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    uint256 txid;
+    std::string rawHex;
+    int result = WalletTxBuilder(fromAddress, "", redeemAddress, 0, payload, txid, rawHex, autoCommit, pwallet.get());
+
+    if (result != 0) {
+        throw JSONRPCError(result, error_str(result));
+    } else {
+        if (!autoCommit) {
+            return rawHex;
+        } else {
+            return txid.GetHex();
+        }
+    }
+}
+
 static const CRPCCommand commands[] =
 { //  category                             name                            actor (function)               okSafeMode
   //  ------------------------------------ ------------------------------- ------------------------------ ----------
@@ -2472,6 +2597,8 @@ static const CRPCCommand commands[] =
     { "omni layer (transaction creation)", "omni_senddisablefreezing",     &omni_senddisablefreezing,     {"fromaddress", "propertyid"} },
     { "omni layer (transaction creation)", "omni_sendfreeze",              &omni_sendfreeze,              {"fromaddress", "toaddress", "propertyid", "amount"} },
     { "omni layer (transaction creation)", "omni_sendunfreeze",            &omni_sendunfreeze,            {"fromaddress", "toaddress", "propertyid", "amount"} },
+    { "omni layer (transaction creation)", "omni_sendratelimitmark",       &omni_sendratelimitmark,       {"fromaddress", "propertyid", "cap", "windowblocks", "removaldelay", "redeemaddress"} },
+    { "omni layer (transaction creation)", "omni_sendratelimitremove",     &omni_sendratelimitremove,     {"fromaddress", "propertyid", "redeemaddress"} },
     { "omni layer (transaction creation)", "omni_sendadddelegate",         &omni_sendadddelegate,         {"fromaddress", "propertyid", "delegateaddress"} },
     { "omni layer (transaction creation)", "omni_sendremovedelegate",      &omni_sendremovedelegate,      {"fromaddress", "propertyid", "delegateaddress"} },
     { "omni layer (transaction creation)", "omni_sendanydata",             &omni_sendanydata,             {"fromaddress", "data", "toaddress"} },
