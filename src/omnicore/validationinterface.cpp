@@ -27,6 +27,7 @@
 #include <omnicore/peg.h>
 #include <omnicore/pending.h>
 #include <omnicore/rules.h>
+#include <omnicore/savings.h>
 #include <omnicore/seedblocks.h>
 #include <omnicore/sp.h>
 #include <omnicore/tx.h>
@@ -322,6 +323,7 @@ void COmniValidationInterface::BeginProcessTx(const CBlockIndex* pindex)
     if (IsFeatureActivated(FEATURE_PEGGED, pindex->nHeight)) {
         ProcessPegEpochSettlement(pindex->nHeight, pindex->GetBlockHash());
     }
+    ProcessSavingsBlockBegin(pindex->nHeight);
 }
 
 // it performs cleanup and other functions
