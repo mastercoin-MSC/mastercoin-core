@@ -57,6 +57,8 @@ const uint16_t FEATURE_NFTS = 20;
 const uint16_t FEATURE_AMOUNTBOUNDS = 21;
 //! Feature identifier to enable protocol-level pegged currencies (PEG-DESIGN.md, types 57-62 & type 54 peg flag)
 const uint16_t FEATURE_PEGGED = 22;
+/** Feature ID to enable savings addresses and reversible sends */
+const uint16_t FEATURE_SAVINGS = 23;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
@@ -171,6 +173,14 @@ public:
     int MSC_SEND_TO_MANY_BLOCK;
     //! Block to enable NFTs
     int MSC_NFT_BLOCK;
+    //! Block to enable savings addresses and reversible sends (Types 10, 11 and Simple Send v1)
+    int MSC_SAVINGS_BLOCK;
+    //! Minimum reversal window (blocks) for a savings mark
+    uint32_t SAVINGS_MIN_WINDOW;
+    //! Maximum reversal window (blocks) for a savings mark
+    uint32_t SAVINGS_MAX_WINDOW;
+    //! Minimum delay (blocks) for loosening/removing a savings mark or rotating its guardian
+    uint32_t SAVINGS_CHANGE_MIN_DELAY;
 
     //! Block to deactivate crowdsale participations when "granting tokens"
     int GRANTEFFECTS_FEATURE_BLOCK;
