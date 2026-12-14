@@ -272,6 +272,38 @@ bool CMPTransaction::interpret_TransactionType()
 /** Tx 1 */
 bool CMPTransaction::interpret_SimpleSend()
 {
+    if (version == MP_TX_PKT_V1) {
+        // Type 0 v1 reversible send: strict 20-byte packet, so trailing
+        // garbage cannot create malleable duplicate encodings
+        // (REVERSIBLE-SENDS s.4.3).
+        if (pkt_size != 20) {
+            PrintToLog("%s: rejected: invalid packet size %d (expected 20)\n", __func__, pkt_size);
+            return false;
+        }
+        memcpy(&property, &pkt[4], 4);
+        SwapByteOrder32(property);
+        memcpy(&nValue, &pkt[8], 8);
+        SwapByteOrder64(nValue);
+        nNewValue = nValue;
+        memcpy(&savings_window_blocks, &pkt[16], 4);
+        SwapByteOrder32(savings_window_blocks);
+
+        // Special case: if can't find the receiver -- assume send to self!
+        // logicMath_SimpleSendReversible rejects self-sends (including an
+        // omitted reference output) with PKT_ERROR_SAVINGS -35 (s.4.3).
+        if (receiver.empty()) {
+            receiver = sender;
+        }
+
+        if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
+            PrintToLog("\t        property: %d (%s)\n", property, strMPProperty(property));
+            PrintToLog("\t           value: %s\n", FormatMP(property, nValue));
+            PrintToLog("\t  window_blocks: %u\n", savings_window_blocks);
+        }
+
+        return true;
+    }
+
     if (pkt_size < 16) {
         return false;
     }
@@ -1353,6 +1385,10 @@ int CMPTransaction::logicHelper_CrowdsaleParticipation()
 /** Tx 0 */
 int CMPTransaction::logicMath_SimpleSend()
 {
+    if (version == MP_TX_PKT_V1) {
+        return logicMath_SimpleSendReversible();
+    }
+
     if (!IsTransactionTypeAllowed(block, property, type, version)) {
         PrintToLog("%s(): rejected: type %d or version %d not permitted for property %d at block %d\n",
                 __func__,
@@ -1397,6 +1433,110 @@ int CMPTransaction::logicMath_SimpleSend()
 
     // Is there an active crowdsale running from this recipient?
     logicHelper_CrowdsaleParticipation();
+
+    return 0;
+}
+
+/** Tx 0 v1: reversible Simple Send (REVERSIBLE-SENDS s.4.3).
+ *
+ *  The amount moves from the sender's BALANCE into the sender's
+ *  SAVINGS_RESERVE and a PendingReversibleSend is created; the receiver
+ *  is credited only when the send finalizes (ProcessSavingsBlockBegin,
+ *  clawback or early finalization). Crowdsale participation is NOT
+ *  triggered for reversible sends (s.4.3).
+ */
+int CMPTransaction::logicMath_SimpleSendReversible()
+{
+    const CConsensusParams& params = ConsensusParams();
+
+    if (block < params.MSC_SAVINGS_BLOCK) {
+        PrintToLog("%s(): rejected: FEATURE_SAVINGS not active at block %d\n", __func__, block);
+        return (PKT_ERROR_SAVINGS -22);
+    }
+
+    if (isPropertyNonFungible(property)) {
+        PrintToLog("%s(): rejected: property %d is of type non-fungible\n", __func__, property);
+        return (PKT_ERROR_NFT -21);
+    }
+
+    if (nValue <= 0 || MAX_INT_8_BYTES < nValue) {
+        PrintToLog("%s(): rejected: value out of range or zero: %d", __func__, nValue);
+        return (PKT_ERROR_SEND -23);
+    }
+
+    if (!IsPropertyIdValid(property)) {
+        PrintToLog("%s(): rejected: property %d does not exist\n", __func__, property);
+        return (PKT_ERROR_SEND -24);
+    }
+
+    if (savings_window_blocks < params.SAVINGS_MIN_WINDOW || params.SAVINGS_MAX_WINDOW < savings_window_blocks) {
+        PrintToLog("%s(): rejected: window_blocks %u out of range [%u, %u]\n", __func__, savings_window_blocks, params.SAVINGS_MIN_WINDOW, params.SAVINGS_MAX_WINDOW);
+        return (PKT_ERROR_SAVINGS -24);
+    }
+
+    // A reversible send to self (including an omitted reference output,
+    // which interpret_SimpleSend maps to the sender) is meaningless and
+    // would waste pending-send slots (s.4.3).
+    if (receiver == sender) {
+        PrintToLog("%s(): rejected: reversible send to self\n", __func__);
+        return (PKT_ERROR_SAVINGS -35);
+    }
+
+    std::map<std::string, SavingsMark>::const_iterator itMark = mapSavingsMarks.find(sender);
+    if (itMark != mapSavingsMarks.end() && itMark->second.compromised) {
+        PrintToLog("%s(): rejected: sender %s is marked COMPROMISED\n", __func__, sender);
+        return (PKT_ERROR_SAVINGS -25);
+    }
+
+    unsigned int nPendingFromSender = 0;
+    for (std::map<uint256, PendingReversibleSend>::const_iterator it = mapPendingReversibleSends.begin(); it != mapPendingReversibleSends.end(); ++it) {
+        if (it->second.sender == sender) {
+            ++nPendingFromSender;
+        }
+    }
+    if (nPendingFromSender >= MAX_PENDING_SENDS_PER_ADDRESS) {
+        PrintToLog("%s(): rejected: sender %s already has %u pending reversible sends\n", __func__, sender, nPendingFromSender);
+        return (PKT_ERROR_SAVINGS -32);
+    }
+
+    int64_t nBalance = GetTokenBalance(sender, property, BALANCE);
+    if (nBalance < (int64_t) nValue) {
+        PrintToLog("%s(): rejected: sender %s has insufficient balance of property %d [%s < %s]\n",
+                __func__,
+                sender,
+                property,
+                FormatMP(property, nBalance),
+                FormatMP(property, nValue));
+        return (PKT_ERROR_SEND -25);
+    }
+
+    // ------------------------------------------
+
+    // Snapshot the guardian and the effective window at creation time:
+    // a marked sender uses its mark's guardian and can extend, but never
+    // shorten, its mark's window for a specific send (s.4.3); an unmarked
+    // sender is self-reversible with the packet's window.
+    std::string guardian = sender;
+    uint32_t effectiveWindow = savings_window_blocks;
+    if (itMark != mapSavingsMarks.end()) {
+        guardian = itMark->second.guardian;
+        effectiveWindow = std::max(itMark->second.window_blocks, savings_window_blocks);
+    }
+
+    assert(update_tally_map(sender, property, -nValue, BALANCE));
+    assert(update_tally_map(sender, property, nValue, SAVINGS_RESERVE));
+
+    PendingReversibleSend pending;
+    pending.txid = txid;
+    pending.sender = sender;
+    pending.receiver = receiver;
+    pending.guardian = guardian;
+    pending.property_id = property;
+    pending.amount = nValue;
+    pending.created_block = block;
+    pending.created_tx_idx = tx_idx;
+    pending.expiry_block = block + (int) effectiveWindow;
+    mapPendingReversibleSends[txid] = pending;
 
     return 0;
 }
