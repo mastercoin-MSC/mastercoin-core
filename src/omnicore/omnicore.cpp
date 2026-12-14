@@ -29,6 +29,7 @@
 #include <omnicore/mempool.h>
 #include <omnicore/notifications.h>
 #include <omnicore/parsing.h>
+#include <omnicore/savings.h>
 #include <omnicore/pending.h>
 #include <omnicore/persistence.h>
 #include <omnicore/qsb/qsb_wallet.h>
@@ -1402,6 +1403,7 @@ void clear_all_state()
     ClearActivations();
     ClearAlerts();
     ClearFreezeState();
+    ClearSavingsState();
 
     // LevelDB based storage
     pDbSpInfo->Clear();
