@@ -43,6 +43,7 @@ OMNICORE_H = \
   omnicore/rpctxobject.h \
   omnicore/rpcvalues.h \
   omnicore/rules.h \
+  omnicore/savings.h \
   omnicore/script.h \
   omnicore/seedblocks.h \
   omnicore/sp.h \
@@ -105,6 +106,7 @@ OMNICORE_CPP = \
   omnicore/rpctxobject.cpp \
   omnicore/rpcvalues.cpp \
   omnicore/rules.cpp \
+  omnicore/savings.cpp \
   omnicore/script.cpp \
   omnicore/seedblocks.cpp \
   omnicore/sp.cpp \
