@@ -15,6 +15,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/rules.h>
+#include <omnicore/savings.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
 #include <omnicore/nftdb.h>
@@ -161,6 +162,12 @@ bool CMPTransaction::interpret_Transaction()
 
         case MSC_TYPE_SEND_TO_MANY:
             return interpret_SendToMany();
+
+        case MSC_TYPE_SAVINGS_MARK:
+            return interpret_SavingsMark();
+
+        case MSC_TYPE_SAVINGS_COMPROMISED:
+            return interpret_SavingsCompromised();
 
         case MSC_TYPE_TRADE_OFFER:
             return interpret_TradeOffer();
@@ -1181,6 +1188,12 @@ int CMPTransaction::interpretPacket()
 
         case MSC_TYPE_SEND_TO_MANY:
             return logicMath_SendToMany();
+
+        case MSC_TYPE_SAVINGS_MARK:
+            return logicMath_SavingsMark();
+
+        case MSC_TYPE_SAVINGS_COMPROMISED:
+            return logicMath_SavingsCompromised();
 
         case MSC_TYPE_TRADE_OFFER:
             return logicMath_TradeOffer();
@@ -3233,4 +3246,416 @@ int CMPTransaction::logicMath_Alert()
     DoWarning({alert_text, alert_text});
 
     return 0;
+}
+
+/** Tx 10 */
+bool CMPTransaction::interpret_SavingsMark()
+{
+    // Strict payload length (REVERSIBLE-SENDS s.4.1): exactly 10 bytes, so
+    // trailing garbage cannot create malleable duplicate encodings.
+    if (pkt_size != 10) {
+        PrintToLog("%s: rejected: invalid packet size %d (expected 10)\n", __func__, pkt_size);
+        return false;
+    }
+
+    memcpy(&savings_subaction, &pkt[4], 1);
+    memcpy(&savings_window_blocks, &pkt[5], 4);
+    SwapByteOrder32(savings_window_blocks);
+    memcpy(&savings_flags, &pkt[9], 1);
+
+    if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
+        PrintToLog("\t      subaction: %d\n", savings_subaction);
+        PrintToLog("\t  window_blocks: %u\n", savings_window_blocks);
+        PrintToLog("\t          flags: %d\n", savings_flags);
+    }
+
+    return true;
+}
+
+/** Tx 11 */
+bool CMPTransaction::interpret_SavingsCompromised()
+{
+    if (pkt_size < 5) {
+        PrintToLog("%s: rejected: invalid packet size %d\n", __func__, pkt_size);
+        return false;
+    }
+
+    memcpy(&savings_subaction, &pkt[4], 1);
+
+    if (savings_subaction == 1 || savings_subaction == 3) {
+        // CLAWBACK_SEND / EARLY_FINALIZE: fixed 37 bytes (REVERSIBLE-SENDS s.4.2)
+        if (pkt_size != 37) {
+            PrintToLog("%s: rejected: invalid packet size %d (expected 37)\n", __func__, pkt_size);
+            return false;
+        }
+        memcpy(&savings_target_txid, &pkt[5], 32);
+        return true;
+    }
+
+    if (savings_subaction == 2) {
+        // COMPROMISED_SWEEP: virtual reference address, encoded exactly as in
+        // interpret_FreezeTokens (26 bytes with a 20-byte hash, 38 bytes with
+        // a 32-byte witness program).
+        if (pkt_size != 26 && pkt_size != 38) {
+            PrintToLog("%s: rejected: invalid packet size %d (expected 26 or 38)\n", __func__, pkt_size);
+            return false;
+        }
+
+        unsigned char address_version;
+        memcpy(&address_version, &pkt[5], 1);
+
+        if (pkt_size == 26) {
+            if (address_version == WITNESS_V0_BYTE && block < ConsensusParams().WITNESS_V0_BLOCK) {
+                PrintToLog("%s: bech32 is not activated at %d\n", __func__, block);
+                return false;
+            }
+            uint160 address_hash160;
+            memcpy(&address_hash160, &pkt[6], 20);
+            savings_target_address = HashToAddress(address_version, address_hash160);
+        } else {
+            uint256 hash;
+            memcpy(&hash, &pkt[6], 32);
+            if (address_version == WITNESS_V0_BYTE) {
+                if (block < ConsensusParams().WITNESS_V0_BLOCK) {
+                    PrintToLog("%s: bech32 is not activated at %d\n", __func__, block);
+                    return false;
+                }
+                savings_target_address = EncodeDestination(WitnessV0ScriptHash(hash));
+            } else if (address_version == WITNESS_V1_BYTE) {
+                if (block < ConsensusParams().WITNESS_V1_BLOCK) {
+                    PrintToLog("%s: bech32m is not activated at %d\n", __func__, block);
+                    return false;
+                }
+                savings_target_address = EncodeDestination(WitnessV1Taproot(XOnlyPubKey{hash}));
+            }
+        }
+
+        if (savings_target_address.empty()) {
+            PrintToLog("%s: no address in version: %d\n", __func__, address_version);
+            return false;
+        }
+
+        CTxDestination targetAddress = DecodeDestination(savings_target_address);
+        if (!IsValidDestination(targetAddress)) {
+            PrintToLog("%s: address is not valid: %s\n", __func__, savings_target_address);
+            return false;
+        }
+
+        return true;
+    }
+
+    // Unknown subaction: parsing succeeds; logicMath_SavingsCompromised
+    // rejects it with PKT_ERROR_SAVINGS -23 (REVERSIBLE-SENDS s.4.4).
+    return true;
+}
+
+/** Tx 10 */
+int CMPTransaction::logicMath_SavingsMark()
+{
+    const CConsensusParams& params = ConsensusParams();
+
+    if (block < params.MSC_SAVINGS_BLOCK) {
+        PrintToLog("%s(): rejected: FEATURE_SAVINGS not active at block %d\n", __func__, block);
+        return (PKT_ERROR_SAVINGS -22);
+    }
+
+    if (savings_flags != 0) {
+        PrintToLog("%s(): rejected: non-zero reserved flags %d\n", __func__, savings_flags);
+        return (PKT_ERROR_SAVINGS -23);
+    }
+
+    std::map<std::string, SavingsMark>::iterator itMark = mapSavingsMarks.find(sender);
+    const bool hasMark = (itMark != mapSavingsMarks.end());
+
+    if (hasMark && itMark->second.compromised) {
+        PrintToLog("%s(): rejected: sender %s is marked COMPROMISED\n", __func__, sender);
+        return (PKT_ERROR_SAVINGS -25);
+    }
+
+    switch (savings_subaction) {
+    case 1: { // SET_OR_TIGHTEN
+        const std::string guardian = receiver.empty() ? sender : receiver;
+
+        std::map<std::string, SavingsMark>::const_iterator itGuardian = mapSavingsMarks.find(guardian);
+        if (itGuardian != mapSavingsMarks.end() && itGuardian->second.compromised) {
+            PrintToLog("%s(): rejected: guardian %s is marked COMPROMISED\n", __func__, guardian);
+            return (PKT_ERROR_SAVINGS -25);
+        }
+
+        if (savings_window_blocks < params.SAVINGS_MIN_WINDOW || params.SAVINGS_MAX_WINDOW < savings_window_blocks) {
+            PrintToLog("%s(): rejected: window_blocks %u out of range [%u, %u]\n", __func__, savings_window_blocks, params.SAVINGS_MIN_WINDOW, params.SAVINGS_MAX_WINDOW);
+            return (PKT_ERROR_SAVINGS -24);
+        }
+
+        if (!hasMark) {
+            SavingsMark mark;
+            mark.guardian = guardian;
+            mark.window_blocks = savings_window_blocks;
+            mark.marked_block = block;
+            mark.compromised = false;
+            mapSavingsMarks[sender] = mark;
+            return 0;
+        }
+
+        // Tightening or equal only; a guardian change or a shorter window is
+        // a loosening and must go through subaction 2 (s.4.1).
+        if (guardian != itMark->second.guardian || savings_window_blocks < itMark->second.window_blocks) {
+            PrintToLog("%s(): rejected: guardian change or loosening requires subaction 2\n", __func__);
+            return (PKT_ERROR_SAVINGS -31);
+        }
+
+        itMark->second.window_blocks = savings_window_blocks;
+        itMark->second.pending_change.reset();
+        return 0;
+    }
+    case 2: { // REQUEST_CHANGE_OR_REMOVE
+        if (!hasMark) {
+            PrintToLog("%s(): rejected: sender %s has no savings mark\n", __func__, sender);
+            return (PKT_ERROR_SAVINGS -27);
+        }
+
+        if (itMark->second.pending_change) {
+            PrintToLog("%s(): rejected: a pending change already exists for %s\n", __func__, sender);
+            return (PKT_ERROR_SAVINGS -30);
+        }
+
+        PendingSavingsChange change;
+        change.announced_block = block;
+        change.effective_block = block + std::max((int) itMark->second.window_blocks, (int) params.SAVINGS_CHANGE_MIN_DELAY);
+
+        if (savings_window_blocks == 0) {
+            change.is_removal = true;
+        } else {
+            if (savings_window_blocks < params.SAVINGS_MIN_WINDOW || params.SAVINGS_MAX_WINDOW < savings_window_blocks) {
+                PrintToLog("%s(): rejected: window_blocks %u out of range [%u, %u]\n", __func__, savings_window_blocks, params.SAVINGS_MIN_WINDOW, params.SAVINGS_MAX_WINDOW);
+                return (PKT_ERROR_SAVINGS -24);
+            }
+
+            const std::string newGuardian = receiver.empty() ? sender : receiver;
+            std::map<std::string, SavingsMark>::const_iterator itGuardian = mapSavingsMarks.find(newGuardian);
+            if (itGuardian != mapSavingsMarks.end() && itGuardian->second.compromised) {
+                PrintToLog("%s(): rejected: new guardian %s is marked COMPROMISED\n", __func__, newGuardian);
+                return (PKT_ERROR_SAVINGS -25);
+            }
+
+            // At least one of a guardian change or a loosening must hold,
+            // otherwise subaction 1 is the correct vehicle (s.4.1).
+            if (newGuardian == itMark->second.guardian && savings_window_blocks >= itMark->second.window_blocks) {
+                PrintToLog("%s(): rejected: no guardian change and no loosening; use subaction 1\n", __func__);
+                return (PKT_ERROR_SAVINGS -31);
+            }
+
+            change.is_removal = false;
+            change.new_guardian = newGuardian;
+            change.new_window = savings_window_blocks;
+        }
+
+        itMark->second.pending_change = change;
+        return 0;
+    }
+    case 3: { // CANCEL_PENDING_CHANGE
+        if (savings_window_blocks != 0) {
+            PrintToLog("%s(): rejected: window_blocks must be 0 for subaction 3\n", __func__);
+            return (PKT_ERROR_SAVINGS -23);
+        }
+
+        std::string target = sender;
+        if (!receiver.empty() && receiver != sender) {
+            // A guardian cancels the pending change on its ward's mark.
+            std::map<std::string, SavingsMark>::iterator itTarget = mapSavingsMarks.find(receiver);
+            if (itTarget == mapSavingsMarks.end()) {
+                PrintToLog("%s(): rejected: target %s has no savings mark\n", __func__, receiver);
+                return (PKT_ERROR_SAVINGS -27);
+            }
+            if (itTarget->second.guardian != sender) {
+                PrintToLog("%s(): rejected: sender %s is not the guardian of %s\n", __func__, sender, receiver);
+                return (PKT_ERROR_SAVINGS -26);
+            }
+            target = receiver;
+        }
+
+        std::map<std::string, SavingsMark>::iterator itTarget = mapSavingsMarks.find(target);
+        if (itTarget == mapSavingsMarks.end()) {
+            PrintToLog("%s(): rejected: target %s has no savings mark\n", __func__, target);
+            return (PKT_ERROR_SAVINGS -27);
+        }
+        if (itTarget->second.compromised) {
+            PrintToLog("%s(): rejected: target %s is marked COMPROMISED\n", __func__, target);
+            return (PKT_ERROR_SAVINGS -25);
+        }
+        if (!itTarget->second.pending_change) {
+            PrintToLog("%s(): rejected: no pending change to cancel for %s\n", __func__, target);
+            return (PKT_ERROR_SAVINGS -30);
+        }
+
+        itTarget->second.pending_change.reset();
+        return 0;
+    }
+    default:
+        PrintToLog("%s(): rejected: invalid subaction %d\n", __func__, savings_subaction);
+        return (PKT_ERROR_SAVINGS -23);
+    }
+}
+
+/** Tx 11 */
+int CMPTransaction::logicMath_SavingsCompromised()
+{
+    if (block < ConsensusParams().MSC_SAVINGS_BLOCK) {
+        PrintToLog("%s(): rejected: FEATURE_SAVINGS not active at block %d\n", __func__, block);
+        return (PKT_ERROR_SAVINGS -22);
+    }
+
+    std::map<std::string, SavingsMark>::const_iterator itSender = mapSavingsMarks.find(sender);
+    if (itSender != mapSavingsMarks.end() && itSender->second.compromised) {
+        PrintToLog("%s(): rejected: sender %s is marked COMPROMISED\n", __func__, sender);
+        return (PKT_ERROR_SAVINGS -25);
+    }
+
+    if (savings_subaction == 1 || savings_subaction == 3) {
+        std::map<uint256, PendingReversibleSend>::iterator itPending = mapPendingReversibleSends.find(savings_target_txid);
+        if (itPending == mapPendingReversibleSends.end() || itPending->second.expiry_block <= block) {
+            PrintToLog("%s(): rejected: pending reversible send not found or expired\n", __func__);
+            return (PKT_ERROR_SAVINGS -28);
+        }
+
+        // Copy the record: the map entry is erased below.
+        const PendingReversibleSend pending = itPending->second;
+
+        if (savings_subaction == 1) { // CLAWBACK_SEND
+            if (sender != pending.sender && sender != pending.guardian) {
+                PrintToLog("%s(): rejected: sender %s is neither the sender nor the guardian of the pending send\n", __func__, sender);
+                return (PKT_ERROR_SAVINGS -26);
+            }
+
+            // Funds return to the pending sender's own BALANCE; the reference
+            // output is ignored and funds never redirect (s.4.2).
+            assert(update_tally_map(pending.sender, pending.property_id, -pending.amount, SAVINGS_RESERVE));
+            assert(update_tally_map(pending.sender, pending.property_id, pending.amount, BALANCE));
+            mapPendingReversibleSends.erase(itPending);
+            return 0;
+        }
+
+        // EARLY_FINALIZE: guardian only (s.4.2).
+        if (sender != pending.guardian) {
+            PrintToLog("%s(): rejected: sender %s is not the guardian of the pending send\n", __func__, sender);
+            return (PKT_ERROR_SAVINGS -26);
+        }
+
+        if (isAddressFrozen(pending.sender, pending.property_id)) {
+            PrintToLog("%s(): rejected: pending sender %s is frozen for property %u\n", __func__, pending.sender, pending.property_id);
+            return (PKT_ERROR_SAVINGS -34);
+        }
+
+        assert(update_tally_map(pending.sender, pending.property_id, -pending.amount, SAVINGS_RESERVE));
+        assert(update_tally_map(pending.receiver, pending.property_id, pending.amount, BALANCE));
+        mapPendingReversibleSends.erase(itPending);
+        return 0;
+    }
+
+    if (savings_subaction == 2) { // COMPROMISED_SWEEP
+        const std::string& target = savings_target_address;
+
+        std::map<std::string, SavingsMark>::iterator itTarget = mapSavingsMarks.find(target);
+        if (itTarget == mapSavingsMarks.end()) {
+            PrintToLog("%s(): rejected: target %s has no savings mark\n", __func__, target);
+            return (PKT_ERROR_SAVINGS -27);
+        }
+
+        // A sweep requires a distinct guardian: in self-guardian mode the
+        // holder of the compromised key IS the address, and an instant sweep
+        // would bypass the reversal window entirely (s.4.2 step 2).
+        if (itTarget->second.guardian == target) {
+            PrintToLog("%s(): rejected: target %s is self-guardian; sweep requires a distinct guardian\n", __func__, target);
+            return (PKT_ERROR_SAVINGS -27);
+        }
+
+        if (sender != itTarget->second.guardian) {
+            PrintToLog("%s(): rejected: sender %s is not the guardian of %s\n", __func__, sender, target);
+            return (PKT_ERROR_SAVINGS -26);
+        }
+
+        const std::string recovery = receiver.empty() ? sender : receiver;
+        if (recovery == target) {
+            PrintToLog("%s(): rejected: recovery destination equals the compromised address\n", __func__);
+            return (PKT_ERROR_SAVINGS -33);
+        }
+        std::map<std::string, SavingsMark>::const_iterator itRecovery = mapSavingsMarks.find(recovery);
+        if (itRecovery != mapSavingsMarks.end() && itRecovery->second.compromised) {
+            PrintToLog("%s(): rejected: recovery destination %s is marked COMPROMISED\n", __func__, recovery);
+            return (PKT_ERROR_SAVINGS -33);
+        }
+
+        // Collect the sweepable properties of the target (sorted propertyId
+        // order via CMPTally's internal std::map) before moving any funds.
+        std::vector<uint32_t> vecProperties;
+        std::unordered_map<std::string, CMPTally>::iterator itTally = mp_tally_map.find(target);
+        if (itTally != mp_tally_map.end()) {
+            CMPTally& tally = itTally->second;
+            tally.init();
+            uint32_t propertyId;
+            while (0 != (propertyId = tally.next())) {
+                if (tally.getMoney(propertyId, BALANCE) <= 0) continue;
+                if (isAddressFrozen(target, propertyId)) continue;
+                if (isPropertyNonFungible(propertyId)) continue;
+                vecProperties.push_back(propertyId);
+            }
+        }
+
+        // A follow-up sweep on an already-COMPROMISED address is permitted
+        // only while sweepable balance remains (s.4.2 step 1).
+        if (itTarget->second.compromised && vecProperties.empty()) {
+            PrintToLog("%s(): rejected: target %s already COMPROMISED with no sweepable balance\n", __func__, target);
+            return (PKT_ERROR_SAVINGS -27);
+        }
+
+        // (a) Cancel all pending reversible sends from the target, in txid
+        // order (std::map<uint256, ...> iteration), returning their amounts
+        // from SAVINGS_RESERVE to the target's BALANCE.
+        for (std::map<uint256, PendingReversibleSend>::iterator it = mapPendingReversibleSends.begin(); it != mapPendingReversibleSends.end();) {
+            if (it->second.sender == target) {
+                assert(update_tally_map(target, it->second.property_id, -it->second.amount, SAVINGS_RESERVE));
+                assert(update_tally_map(target, it->second.property_id, it->second.amount, BALANCE));
+                it = mapPendingReversibleSends.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // (b) Cancel any pending savings-mark change on the target.
+        itTarget->second.pending_change.reset();
+
+        // (c) Cross-feature hook: when FEATURE_RATELIMIT is active, cancel any
+        // pending rate-limit removal/loosening on the target (RATE-LIMITED-
+        // ADDRESSES.md s.4). The rate-limit state module is not yet on this
+        // branch; hook lands with the rate-limited-addresses integration.
+
+        // (d) Sweep the target's available balances to the recovery address.
+        // Re-read the tally: step (a) may have credited BALANCE.
+        itTally = mp_tally_map.find(target);
+        if (itTally != mp_tally_map.end()) {
+            CMPTally& tally = itTally->second;
+            vecProperties.clear();
+            tally.init();
+            uint32_t propertyId;
+            while (0 != (propertyId = tally.next())) {
+                if (tally.getMoney(propertyId, BALANCE) <= 0) continue;
+                if (isAddressFrozen(target, propertyId)) continue;
+                if (isPropertyNonFungible(propertyId)) continue;
+                vecProperties.push_back(propertyId);
+            }
+            for (std::vector<uint32_t>::const_iterator itProp = vecProperties.begin(); itProp != vecProperties.end(); ++itProp) {
+                const int64_t avail = tally.getMoney(*itProp, BALANCE);
+                if (avail <= 0) continue;
+                assert(update_tally_map(target, *itProp, -avail, BALANCE));
+                assert(update_tally_map(recovery, *itProp, avail, BALANCE));
+            }
+        }
+
+        // (e) Retire the address.
+        itTarget->second.compromised = true;
+        return 0;
+    }
+
+    PrintToLog("%s(): rejected: invalid subaction %d\n", __func__, savings_subaction);
+    return (PKT_ERROR_SAVINGS -23);
 }
