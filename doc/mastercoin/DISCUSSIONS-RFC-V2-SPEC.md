@@ -10,7 +10,7 @@
 
 Welcome to **Mastercoin Core** (`mastercoin-MSC/mastercoin-core`).
 
-Mastercoin invented user-issued tokens, crowdsales, and decentralized token orderbooks on Bitcoin in 2013 (`GENESIS_BLOCK = 249498`), later branded Omni Layer. This repository is the maintained forward implementation of the protocol: **the same Bitcoin chain, the same property IDs, and Omni Core `v0.12.0.1`-compatible mainnet L1 consensus rules**, paired with a modern, zero-dependency (`std`-only) Rust L2 privacy, cross-chain atomic-swap, and commerce stack.
+Mastercoin invented user-issued tokens, crowdsales, and decentralized token orderbooks on Bitcoin in 2013 (`GENESIS_BLOCK = 249498`), later branded Omni Layer. This repository is the maintained forward implementation of the protocol: **the same Bitcoin chain, the same property IDs, and a target of 100% mainnet L1 consensus compatibility with Omni Core `v0.12.0.1`** (proven only when the Stage 0 replay reaches tip), paired with a modern, zero-dependency (`std`-only) Rust L2 privacy, cross-chain atomic-swap, and commerce stack.
 
 We have just published the canonical **Mastercoin v2 Protocol Specification** and opened the repository for public protocol review and outside contributors:
 
@@ -38,7 +38,8 @@ On economics (`MASTERCOIN-SPEC.md` §2): `MSC` (`#1`) has fixed 2013 Exodus supp
 
 We want reviewers looking at real code and honest boundaries — not vaporware claims:
 
-- **Live on Bitcoin Mainnet today:** Core L1 issuance (`50–56`, `70–72`, `185–186`), crowdsales, `Send-To-Owners` dividends (`3`), `DEx`/`MetaDEx` (`20/22`, `25–28`), and `AnyData` (`200`); plus L2 convention-variant 2-of-3 multisig escrow (`mastercoin-escrow`), offline Class C/Taproot transaction signing (`mastercoin-tx`), gasless fee sponsorship (`mastercoin-sponsor`), RPC firewall (`mastercoin-proxy`), and Tier 1 zero-consensus `AnyData` (`MCVT` v1) DAC snapshot voting (`mastercoin-indexer`, `mastercoin-tx`).
+- **Live on Bitcoin Mainnet today:** Core L1 issuance (`50–56`, `70–72`, `185–186`), crowdsales, `Send-To-Owners` dividends (`3`), `DEx`/`MetaDEx` (`20/22`, `25–28`), and `AnyData` (`200`).
+- **Built and CI-tested on `main` (not a live network):** L2 convention-variant 2-of-3 multisig escrow (`mastercoin-escrow`), offline Class C/Taproot transaction signing (`mastercoin-tx`), gasless fee sponsorship (`mastercoin-sponsor`), RPC firewall (`mastercoin-proxy`), and Tier 1 zero-consensus `AnyData` (`MCVT` v1) DAC snapshot voting (`mastercoin-indexer`, `mastercoin-tx`).
 - **Upstream L1 Hardening & Public Disclosures Merged on `main`:**
   - Replaced all 12 mainnet block-`999999` (~late April 2027) unactivated feature sentinels with `NEVER_ACTIVATED_BLOCK` (`INT_MAX`) so unactivated or deactivated features cannot silently turn on at block `999,999` ([`OmniLayer/omnicore#1330`](https://github.com/OmniLayer/omnicore/issues/1330), upstream PR [`#1331`](https://github.com/OmniLayer/omnicore/pull/1331)).
   - Fixed three `SendToMany` consensus/crash bugs (zero-amount assertion abort reachable via Test Ecosystem bypass, `> INT64_MAX` sign-flip, and multi-entry `uint64_t` wraparound) plus silent Class B fallback past the Class C payload cap ([`OmniLayer/omnicore#1340`](https://github.com/OmniLayer/omnicore/pull/1340), [`#1341`](https://github.com/OmniLayer/omnicore/pull/1341)).
@@ -52,8 +53,8 @@ We want reviewers looking at real code and honest boundaries — not vaporware c
   - **L1 Guardian-Reversible Savings & Rate-Limited Addresses (`FEATURE_SAVINGS = 23`, `FEATURE_RATELIMIT = 24`):** Specified in [`design/REVERSIBLE-SENDS.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/REVERSIBLE-SENDS.md) and [`design/RATE-LIMITED-ADDRESSES.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md) (L2 vault PoC in `contrib/mastercoin/poc/vault.py`).
   - **BitVM `1-of-N` Bridge & Challenger Watchers:** Specified in [`BITVM-BRIDGE.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/BITVM-BRIDGE.md) and [`BITVM-WATCHER-DESIGN.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/BITVM-WATCHER-DESIGN.md) ([#59](https://github.com/mastercoin-MSC/mastercoin-core/issues/59)).
 - **Not Proven Yet (Pre-Release Gates):**
-  - **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1` (`-reindex` done; catching up past block 651,728 toward tip before publishing `omni_getcurrentconsensushash` checkpoints).
-  - **Independent second-builder Guix verification** ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before cutting the first tagged release.
+  - **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1` (`-reindex` done; the replay node's Omni parse reached block 808,419 as of 14 Dec 2026 and is still catching up toward tip before publishing `omni_getcurrentconsensushash` checkpoints).
+  - **Full multi-architecture Guix verification:** an independent second builder matched the x86_64 Guix hashes 3/3 on 13 Dec 2026 ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)); aarch64 and win64 second-builder attestations are still outstanding before cutting the first tagged release.
 
 ---
 
@@ -77,5 +78,5 @@ You do not need to ask permission or compile 10-year-old C++ dependencies to get
   `cargo test --release --manifest-path rust/Cargo.toml`  
   *(Zero `crates.io` dependencies — works offline out of the box.)*
 - **Pick up a Starter Task:** Browse [`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue) and [`CONTRIBUTING.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md).
-- **Attest Reproducible Guix Binaries:** Run a second-builder Guix verification and post your `SHA256SUMS` diff on [#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211).
+- **Attest Reproducible Guix Binaries:** x86_64 second-builder attestation matched 3/3 on 13 Dec 2026; aarch64 and win64 still need a second builder — run the Guix verification and post your `SHA256SUMS` diff on [#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211).
 - **Security Issues:** Please never post exploitable vulnerabilities publicly — use [`SECURITY.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/SECURITY.md) (`antonyvo [at] mastercoin.org` or GitHub private vulnerability reporting).

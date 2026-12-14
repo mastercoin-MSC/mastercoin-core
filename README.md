@@ -217,11 +217,15 @@ v2 stack.
 **Not proven yet (pre-release gates):**
 
 - **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1`
-  (`-reindex` complete; network catch-up passed block 651,728 of 979,904
-  headers as of 12 Dec 2026 — consensus parity to chain tip is not confirmed
-  until catch-up finishes).
-- **Independent second-builder Guix attestation**
-  ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before
+  (`-reindex` complete; the replay node's Omni parse reached block 808,419
+  (Bitcoin blocks 808,437 of 980,093 headers) as of 14 Dec 2026, verified
+  live via `omni_getinfo` — consensus parity to chain tip is not confirmed
+  until the parse reaches tip).
+- **Full multi-architecture Guix attestation:** an independent second builder
+  matched the primary builder's x86_64 Guix hashes 3/3 on 13 Dec 2026
+  ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211),
+  [#62](https://github.com/mastercoin-MSC/mastercoin-core/issues/62)); the
+  aarch64 and win64 second-builder attestations are still outstanding before
   tagging the first public release.
 
 ---
