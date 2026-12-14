@@ -30,6 +30,7 @@
 #include <omnicore/notifications.h>
 #include <omnicore/parsing.h>
 #include <omnicore/peg.h>
+#include <omnicore/savings.h>
 #include <omnicore/pending.h>
 #include <omnicore/persistence.h>
 #include <omnicore/qsb/qsb_wallet.h>
@@ -1410,6 +1411,7 @@ void clear_all_state()
     ClearAlerts();
     ClearFreezeState();
     ClearPegRuntimeState();
+    ClearSavingsState();
 
     // LevelDB based storage
     pDbSpInfo->Clear();

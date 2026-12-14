@@ -58,6 +58,9 @@ extern std::map<std::string, SavingsMark> mapSavingsMarks;
 extern std::map<uint256, PendingReversibleSend> mapPendingReversibleSends;
 
 /** Clears all savings state (savings marks and pending reversible sends). */
+/** Applies savings block-boundary processing at the start of a block (REVERSIBLE-SENDS s.5.3). */
+void ProcessSavingsBlockBegin(int nBlock);
+
 void ClearSavingsState();
 
 }
