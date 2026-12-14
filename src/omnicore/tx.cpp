@@ -14,6 +14,7 @@
 #include <omnicore/notifications.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
@@ -219,6 +220,12 @@ bool CMPTransaction::interpret_Transaction()
 
         case MSC_TYPE_REMOVE_DELEGATE:
             return interpret_RemoveDelegate();
+
+        case MSC_TYPE_RATELIMITED_MARK:
+            return interpret_RateLimitMark();
+
+        case MSC_TYPE_RATELIMITED_REMOVE:
+            return interpret_RateLimitRemove();
 
         case OMNICORE_MESSAGE_TYPE_DEACTIVATION:
             return interpret_Deactivation();
@@ -1028,6 +1035,51 @@ bool CMPTransaction::interpret_RemoveDelegate()
     return true;
 }
 
+/** Tx 12 */
+bool CMPTransaction::interpret_RateLimitMark()
+{
+    // Exact size enforced to prevent trailing-byte malleability
+    // (RATE-LIMITED-ADDRESSES.md, section 4.1)
+    if (pkt_size != 24) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&rate_limit_cap, &pkt[8], 8);
+    SwapByteOrder64(rate_limit_cap);
+    memcpy(&rate_limit_window, &pkt[16], 4);
+    SwapByteOrder32(rate_limit_window);
+    memcpy(&rate_limit_removal_delay, &pkt[20], 4);
+    SwapByteOrder32(rate_limit_removal_delay);
+
+    if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
+        PrintToLog("\t        property: %d (%s)\n", property, strMPProperty(property));
+        PrintToLog("\t             cap: %d\n", rate_limit_cap);
+        PrintToLog("\t          window: %d\n", rate_limit_window);
+        PrintToLog("\t   removal delay: %d\n", rate_limit_removal_delay);
+    }
+
+    return true;
+}
+
+/** Tx 14 */
+bool CMPTransaction::interpret_RateLimitRemove()
+{
+    // Exact size enforced to prevent trailing-byte malleability
+    // (RATE-LIMITED-ADDRESSES.md, section 4.2)
+    if (pkt_size != 8) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+
+    if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
+        PrintToLog("\t        property: %d (%s)\n", property, strMPProperty(property));
+    }
+
+    return true;
+}
+
 /** Tx 200 */
 bool CMPTransaction::interpret_AnyData()
 {
@@ -1239,6 +1291,12 @@ int CMPTransaction::interpretPacket()
 
         case MSC_TYPE_REMOVE_DELEGATE:
             return logicMath_RemoveDelegate();
+
+        case MSC_TYPE_RATELIMITED_MARK:
+            return logicMath_RateLimitMark();
+
+        case MSC_TYPE_RATELIMITED_REMOVE:
+            return logicMath_RateLimitRemove();
 
         case MSC_TYPE_ANYDATA:
             return logicMath_AnyData();
@@ -2724,6 +2782,155 @@ int CMPTransaction::logicMath_EnableFreezing()
     }
 
     enableFreezing(property, liveBlock);
+
+    return 0;
+}
+
+/** Tx 12 */
+int CMPTransaction::logicMath_RateLimitMark()
+{
+    if (pindex == nullptr) {
+        PrintToLog("%s(): ERROR: block %d not in the active chain\n", __func__, block);
+        return (PKT_ERROR_RATELIMIT -20);
+    }
+
+    if (!IsTransactionTypeAllowed(block, property, type, version)) {
+        PrintToLog("%s(): rejected: type %d or version %d not permitted for property %d at block %d\n",
+                __func__,
+                type,
+                version,
+                property,
+                block);
+        return (PKT_ERROR_RATELIMIT -22);
+    }
+
+    if (!IsPropertyIdValid(property)) {
+        PrintToLog("%s(): rejected: property %d does not exist\n", __func__, property);
+        return (PKT_ERROR_RATELIMIT -24);
+    }
+
+    if (rate_limit_cap < 1 || rate_limit_cap > MAX_INT_8_BYTES) {
+        PrintToLog("%s(): rejected: rate-limit cap %d out of range for property %d\n", __func__, rate_limit_cap, property);
+        return (PKT_ERROR_RATELIMIT -23);
+    }
+
+    const CConsensusParams& params = ConsensusParams();
+
+    if (rate_limit_window < params.RATELIMIT_MIN_WINDOW || rate_limit_window > params.RATELIMIT_MAX_WINDOW) {
+        PrintToLog("%s(): rejected: rate-limit window %d out of range [%d, %d] for property %d\n",
+                __func__,
+                rate_limit_window,
+                params.RATELIMIT_MIN_WINDOW,
+                params.RATELIMIT_MAX_WINDOW,
+                property);
+        return (PKT_ERROR_RATELIMIT -25);
+    }
+
+    if (rate_limit_removal_delay < params.RATELIMIT_REMOVAL_DELAY_MIN || rate_limit_removal_delay > params.RATELIMIT_REMOVAL_DELAY_MAX) {
+        PrintToLog("%s(): rejected: rate-limit removal delay %d out of range [%d, %d] for property %d\n",
+                __func__,
+                rate_limit_removal_delay,
+                params.RATELIMIT_REMOVAL_DELAY_MIN,
+                params.RATELIMIT_REMOVAL_DELAY_MAX,
+                property);
+        return (PKT_ERROR_RATELIMIT -25);
+    }
+
+    const RateLimitKey key(sender, property);
+    auto it = mapRateLimits.find(key);
+
+    if (it == mapRateLimits.end()) {
+        // No active mark: the new mark takes effect immediately
+        RateLimitMark mark;
+        mark.cap = static_cast<int64_t>(rate_limit_cap);
+        mark.window_blocks = rate_limit_window;
+        mark.removal_delay = rate_limit_removal_delay;
+        mark.marked_block = block;
+        mapRateLimits[key] = mark;
+        return 0;
+    }
+
+    RateLimitMark& mark = it->second;
+
+    // Loosening (higher cap, shorter window, or shorter removal
+    // delay) is scheduled through pending_change and only takes
+    // effect after the mark's current removal_delay has elapsed;
+    // first announcement wins.
+    const bool loosening = static_cast<int64_t>(rate_limit_cap) > mark.cap
+            || rate_limit_window < mark.window_blocks
+            || rate_limit_removal_delay < mark.removal_delay;
+
+    if (loosening) {
+        if (mark.pending_change.has_value()) {
+            PrintToLog("%s(): rejected: a pending rate-limit change already exists for %s and property %d\n", __func__, sender, property);
+            return (PKT_ERROR_RATELIMIT -26);
+        }
+
+        PendingRateLimitChange change;
+        change.is_removal = false;
+        change.new_cap = static_cast<int64_t>(rate_limit_cap);
+        change.new_window = rate_limit_window;
+        change.new_removal_delay = rate_limit_removal_delay;
+        change.announced_block = block;
+        change.effective_block = block + static_cast<int>(mark.removal_delay);
+        mark.pending_change = change;
+        return 0;
+    }
+
+    // Tighten or re-affirm: applies immediately, lengthening the
+    // removal delay included, and cancels any pending change.
+    mark.cap = static_cast<int64_t>(rate_limit_cap);
+    mark.window_blocks = rate_limit_window;
+    mark.removal_delay = rate_limit_removal_delay;
+    mark.pending_change.reset();
+    PruneRateLimitWindow(mark, block);
+
+    return 0;
+}
+
+/** Tx 14 */
+int CMPTransaction::logicMath_RateLimitRemove()
+{
+    if (pindex == nullptr) {
+        PrintToLog("%s(): ERROR: block %d not in the active chain\n", __func__, block);
+        return (PKT_ERROR_RATELIMIT -20);
+    }
+
+    if (!IsTransactionTypeAllowed(block, property, type, version)) {
+        PrintToLog("%s(): rejected: type %d or version %d not permitted for property %d at block %d\n",
+                __func__,
+                type,
+                version,
+                property,
+                block);
+        return (PKT_ERROR_RATELIMIT -22);
+    }
+
+    const RateLimitKey key(sender, property);
+    auto it = mapRateLimits.find(key);
+
+    if (it == mapRateLimits.end()) {
+        PrintToLog("%s(): rejected: %s has no active rate limit for property %d\n", __func__, sender, property);
+        return (PKT_ERROR_RATELIMIT -27);
+    }
+
+    RateLimitMark& mark = it->second;
+
+    if (mark.pending_change.has_value()) {
+        PrintToLog("%s(): rejected: a pending rate-limit change already exists for %s and property %d\n", __func__, sender, property);
+        return (PKT_ERROR_RATELIMIT -26);
+    }
+
+    // Removal is scheduled; the current mark remains fully enforced
+    // until the effective block (RATE-LIMITED-ADDRESSES.md, 4.2).
+    PendingRateLimitChange change;
+    change.is_removal = true;
+    change.new_cap = 0;
+    change.new_window = 0;
+    change.new_removal_delay = mark.removal_delay;
+    change.announced_block = block;
+    change.effective_block = block + static_cast<int>(mark.removal_delay);
+    mark.pending_change = change;
 
     return 0;
 }

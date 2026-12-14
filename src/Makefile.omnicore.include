@@ -4,6 +4,7 @@ OMNICORE_H = \
   omnicore/consensushash.h \
   omnicore/convert.h \
   omnicore/createpayload.h \
+  omnicore/ratelimit.h \
   omnicore/createtx.h \
   omnicore/dbaddress.h \
   omnicore/dbbase.h \
@@ -62,6 +63,7 @@ OMNICORE_CPP = \
   omnicore/consensushash.cpp \
   omnicore/convert.cpp \
   omnicore/createpayload.cpp \
+  omnicore/ratelimit.cpp \
   omnicore/createtx.cpp \
   omnicore/dbaddress.cpp \
   omnicore/dbbase.cpp \
