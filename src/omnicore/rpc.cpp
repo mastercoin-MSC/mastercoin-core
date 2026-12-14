@@ -2712,7 +2712,7 @@ static UniValue omni_getaddresstxhistory(const JSONRPCRequest& request)
            {"count", RPCArg::Type::NUM, RPCArg::DefaultHint{"10"}, "show at most n transactions"},
            {"skip", RPCArg::Type::NUM, RPCArg::DefaultHint{"0"}, "skip the first n transactions"},
            {"startblock", RPCArg::Type::NUM, RPCArg::DefaultHint{"0"}, "first block to begin the search"},
-           {"endblock", RPCArg::Type::NUM, RPCArg::DefaultHint{"999999999"}, "last block to include in the search"},
+           {"endblock", RPCArg::Type::NUM, RPCArg::DefaultHint{"999999999"}, "last block to include in the search (the scanned block range is limited to 100000 blocks per request; page through longer histories with explicit startblock/endblock ranges)"},
        },
        RPCResult{
            RPCResult::Type::ARR, "", "",
@@ -2761,6 +2761,23 @@ static UniValue omni_getaddresstxhistory(const JSONRPCRequest& request)
     int64_t nEndBlock = 999999999;
     if (request.params.size() > 4) nEndBlock = request.params[4].getInt<int64_t>();
     if (nEndBlock < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative end block");
+
+    if (nEndBlock < nStartBlock) throw JSONRPCError(RPC_INVALID_PARAMETER, "End block is before start block");
+
+    // Re-audit L1 (job 20261211-1904): the scan below reads every address
+    // index entry in [startblock, endblock], so an unbounded range lets a
+    // local RPC caller force a full-history scan per request. Bound the
+    // scanned window to MAX_TXHISTORY_SCAN_BLOCKS blocks per request and
+    // require callers to page through longer histories in explicit block
+    // ranges. When endblock is left at its default, the window is measured
+    // against the current chain tip, so the default call keeps working on
+    // chains shorter than the limit.
+    static constexpr int64_t MAX_TXHISTORY_SCAN_BLOCKS = 100000;
+    const bool endBlockDefaulted = request.params.size() <= 4;
+    const int64_t nScanEndBlock = endBlockDefaulted ? std::min<int64_t>(nEndBlock, GetHeight()) : nEndBlock;
+    if (nScanEndBlock >= nStartBlock && nScanEndBlock - nStartBlock + 1 > MAX_TXHISTORY_SCAN_BLOCKS) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Block range too wide for omni_getaddresstxhistory: at most 100000 blocks per request; narrow startblock/endblock to page through the history");
+    }
 
     EnsureNotProcessingBlock();
 

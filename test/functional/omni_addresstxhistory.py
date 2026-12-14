@@ -12,7 +12,7 @@ index based omni_getaddresstxhistory must return that history instead.
 from test_framework.address import key_to_p2pkh
 from test_framework.key import ECKey
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 
 class OmniAddressTxHistoryTest(BitcoinTestFramework):
@@ -99,6 +99,18 @@ class OmniAddressTxHistoryTest(BitcoinTestFramework):
         assert creation_tx in sender_txids
         assert send_to_recipient in sender_txids
         assert send_to_foreign in sender_txids
+
+        # Re-audit L1 regression (job 20261211-1904): the scanned block
+        # range is bounded per request. An explicit range wider than the
+        # limit is rejected instead of forcing a full-history scan, a
+        # reversed range is rejected, and a range within the limit (and
+        # the default call, measured against the chain tip) still works.
+        assert_raises_rpc_error(-8, "Block range too wide",
+                                node1.omni_getaddresstxhistory, foreign, 10, 0, 0, 200000)
+        assert_raises_rpc_error(-8, "End block is before start block",
+                                node1.omni_getaddresstxhistory, foreign, 10, 0, 10, 5)
+        bounded = node1.omni_getaddresstxhistory(foreign, 10, 0, 0, 1000)
+        assert send_to_foreign in [h["txid"] for h in bounded]
 
 
 if __name__ == '__main__':
