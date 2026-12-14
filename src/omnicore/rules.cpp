@@ -90,6 +90,10 @@ std::vector<TransactionRestriction> CConsensusParams::GetRestrictions() const
         { MSC_TYPE_BOND_WITHDRAW,             MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
         { MSC_TYPE_PRICE_ATTESTATION,         MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
         { MSC_TYPE_ORACLE_SET_UPDATE,         MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
+
+        { MSC_TYPE_SAVINGS_MARK,              MP_TX_PKT_V0,  true,    MSC_SAVINGS_BLOCK },
+        { MSC_TYPE_SAVINGS_COMPROMISED,       MP_TX_PKT_V0,  true,    MSC_SAVINGS_BLOCK },
+        { MSC_TYPE_SIMPLE_SEND,               MP_TX_PKT_V1,  false,   MSC_SAVINGS_BLOCK },
     };
 
     return vTxRestrictions;
@@ -269,6 +273,10 @@ CMainConsensusParams::CMainConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = NEVER_ACTIVATED_BLOCK;
     MSC_SEND_TO_MANY_BLOCK = NEVER_ACTIVATED_BLOCK;
     MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_SAVINGS_BLOCK = NEVER_ACTIVATED_BLOCK;
+    SAVINGS_MIN_WINDOW = 6;
+    SAVINGS_MAX_WINDOW = 12960;
+    SAVINGS_CHANGE_MIN_DELAY = 144;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = 394500;
     DEXMATH_FEATURE_BLOCK = 395000;
@@ -326,6 +334,10 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = 0;
     MSC_SEND_TO_MANY_BLOCK = 0;
     MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_SAVINGS_BLOCK = NEVER_ACTIVATED_BLOCK;
+    SAVINGS_MIN_WINDOW = 6;
+    SAVINGS_MAX_WINDOW = 12960;
+    SAVINGS_CHANGE_MIN_DELAY = 144;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = 0;
     DEXMATH_FEATURE_BLOCK = 0;
@@ -383,6 +395,10 @@ CSigNetConsensusParams::CSigNetConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = 0;
     MSC_SEND_TO_MANY_BLOCK = 0;
     MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_SAVINGS_BLOCK = NEVER_ACTIVATED_BLOCK;
+    SAVINGS_MIN_WINDOW = 6;
+    SAVINGS_MAX_WINDOW = 12960;
+    SAVINGS_CHANGE_MIN_DELAY = 144;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = 0;
     DEXMATH_FEATURE_BLOCK = 0;
@@ -438,6 +454,10 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = 0;
     MSC_SEND_TO_MANY_BLOCK = 0;
     MSC_NFT_BLOCK = 0;
+    MSC_SAVINGS_BLOCK = 0;
+    SAVINGS_MIN_WINDOW = 1;
+    SAVINGS_MAX_WINDOW = 12960;
+    SAVINGS_CHANGE_MIN_DELAY = 5;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     DEXMATH_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
@@ -712,6 +732,9 @@ bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClient
         case FEATURE_PEGGED:
             MutableConsensusParams().PEGGED_FEATURE_BLOCK = activationBlock;
         break;
+        case FEATURE_SAVINGS:
+            MutableConsensusParams().MSC_SAVINGS_BLOCK = activationBlock;
+        break;
         default:
             supported = false;
         break;
@@ -807,6 +830,9 @@ bool DeactivateFeature(uint16_t featureId, int transactionBlock)
         case FEATURE_PEGGED:
             MutableConsensusParams().PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
         break;
+        case FEATURE_SAVINGS:
+            MutableConsensusParams().MSC_SAVINGS_BLOCK = NEVER_ACTIVATED_BLOCK;
+        break;
         default:
             return false;
         break;
@@ -846,6 +872,7 @@ std::string GetFeatureName(uint16_t featureId)
         case FEATURE_NFTS: return "Activate NFT transactions";
         case FEATURE_AMOUNTBOUNDS: return "Reject oversized token amounts";
         case FEATURE_PEGGED: return "Protocol-level pegged currencies";
+        case FEATURE_SAVINGS: return "Savings addresses and reversible sends";
 
         default: return "Unknown feature";
     }
@@ -916,6 +943,9 @@ bool IsFeatureActivated(uint16_t featureId, int transactionBlock)
         break;
         case FEATURE_PEGGED:
             activationBlock = params.PEGGED_FEATURE_BLOCK;
+        break;
+        case FEATURE_SAVINGS:
+            activationBlock = params.MSC_SAVINGS_BLOCK;
         break;
         default:
             return false;

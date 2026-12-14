@@ -124,6 +124,7 @@ enum TransactionType {
 #define PKT_ERROR_ANYDATA     (-84000)
 #define PKT_ERROR_NFT         (-85000)
 #define PKT_ERROR_SEND_MANY   (-86000)
+#define PKT_ERROR_SAVINGS     (-88000)
 
 #define OMNI_PROPERTY_BTC       0
 #define OMNI_PROPERTY_MSC       1

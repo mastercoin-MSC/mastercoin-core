@@ -13,6 +13,7 @@ enum TallyType {
     METADEX_RESERVE = 4,
     BOND_RESERVE = 5,
     REDEEM_RESERVE = 6,
+    SAVINGS_RESERVE = 7,
     TALLY_TYPE_COUNT
 };
 
