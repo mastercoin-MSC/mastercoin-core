@@ -1555,6 +1555,33 @@ int CMPTransaction::logicMath_SendToOwners()
 
     // ------------------------------------------
 
+    // Rate-limit checks (RATE-LIMITED-ADDRESSES.md, sections 7 and
+    // 7.1): the distribution amount counts against (sender, property)
+    // and the STO transfer fee counts against (sender, feeProperty).
+    // When both are the same property, the combined debit is checked
+    // once. All checks run before any balance mutation, so a rejected
+    // STO leaves all state untouched.
+    if (feeProperty == property) {
+        if (!CheckRateLimit(sender, property, (int64_t) nValue + transferFee, block)) {
+            PrintToLog("%s(): rejected: send to owners of %s of property %d plus fee from %s exceeds the rate limit\n",
+                    __func__,
+                    FormatMP(property, nValue),
+                    property,
+                    sender);
+            return (PKT_ERROR_RATELIMIT -28);
+        }
+    } else {
+        if (!CheckRateLimit(sender, property, nValue, block) ||
+            !CheckRateLimit(sender, feeProperty, transferFee, block)) {
+            PrintToLog("%s(): rejected: send to owners of %s of property %d (or its fee) from %s exceeds the rate limit\n",
+                    __func__,
+                    FormatMP(property, nValue),
+                    property,
+                    sender);
+            return (PKT_ERROR_RATELIMIT -28);
+        }
+    }
+
     assert(update_tally_map(sender, feeProperty, -transferFee, BALANCE));
     if (version == MP_TX_PKT_V0) {
         // v0 - do not credit the subtracted fee to any tally (ie burn the tokens)
@@ -1587,6 +1614,14 @@ int CMPTransaction::logicMath_SendToOwners()
 
     // sent_so_far must equal nValue here
     assert(sent_so_far == (int64_t)nValue);
+
+    // Record the counted spends now that all debits succeeded.
+    if (feeProperty == property) {
+        RecordRateLimitSpend(sender, property, (int64_t) nValue + transferFee, block);
+    } else {
+        RecordRateLimitSpend(sender, property, nValue, block);
+        RecordRateLimitSpend(sender, feeProperty, transferFee, block);
+    }
 
     // Number of tokens has changed, update fee distribution thresholds
     if (version == MP_TX_PKT_V0) NotifyTotalTokensChanged(OMNI_PROPERTY_MSC, block); // fee was burned
@@ -1622,6 +1657,40 @@ int CMPTransaction::logicMath_SendAll()
         return (PKT_ERROR_SEND_ALL -54);
     }
 
+    // Rate-limit pre-pass (RATE-LIMITED-ADDRESSES.md, sections 7 and
+    // 7.2): Send All is atomic -- if the full available balance of any
+    // eligible property would breach the sender's rate limit, reject
+    // the whole transaction before moving any tokens. The pre-pass
+    // mirrors the eligibility filters of the move loop below; init()
+    // resets the tally iterator, so the move loop re-iterates cleanly.
+    {
+        uint32_t prePropertyId = ptally->init();
+        while (0 != (prePropertyId = ptally->next())) {
+            if (ecosystem == OMNI_PROPERTY_MSC && isTestEcosystemProperty(prePropertyId)) {
+                continue;
+            }
+            if (ecosystem == OMNI_PROPERTY_TMSC && isMainEcosystemProperty(prePropertyId)) {
+                continue;
+            }
+            if (isAddressFrozen(sender, prePropertyId)) {
+                continue;
+            }
+            if (IsFeatureActivated(FEATURE_NONFUNGIBLE_ISSUER, block)) {
+                if (isPropertyNonFungible(prePropertyId)) {
+                    continue;
+                }
+            }
+            int64_t preMoneyAvailable = ptally->getMoney(prePropertyId, BALANCE);
+            if (preMoneyAvailable > 0 && !CheckRateLimit(sender, prePropertyId, preMoneyAvailable, block)) {
+                PrintToLog("%s(): rejected: send all from %s would exceed the rate limit for property %d\n",
+                        __func__,
+                        sender,
+                        prePropertyId);
+                return (PKT_ERROR_RATELIMIT -28);
+            }
+        }
+    }
+
     uint32_t propertyId = ptally->init();
     int numberOfPropertiesSent = 0;
 
@@ -1654,6 +1723,7 @@ int CMPTransaction::logicMath_SendAll()
             assert(update_tally_map(sender, propertyId, -moneyAvailable, BALANCE));
             assert(update_tally_map(receiver, propertyId, moneyAvailable, BALANCE));
             pDbTransactionList->recordSendAllSubRecord(txid, block, numberOfPropertiesSent, propertyId, moneyAvailable);
+            RecordRateLimitSpend(sender, propertyId, moneyAvailable, block);
         }
     }
 
@@ -1730,6 +1800,18 @@ int CMPTransaction::logicMath_SendNonFungible()
         return (PKT_ERROR_NFT -33);
     }
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, section 7, Type 5):
+    // NFT sends count by token count (amount = end - start + 1), after
+    // the ownership check and before any balance mutation.
+    if (!CheckRateLimit(sender, property, amount, block)) {
+        PrintToLog("%s(): rejected: non-fungible send of %s tokens of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, amount),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     // ------------------------------------------
 
     // Special case: if can't find the receiver -- assume send to self!
@@ -1742,6 +1824,9 @@ int CMPTransaction::logicMath_SendNonFungible()
     assert(update_tally_map(receiver, property, amount, BALANCE));
     bool success = pDbNFT->MoveNonFungibleTokens(property,nonfungible_token_start,nonfungible_token_end,sender,receiver);
     assert(success);
+
+    // Record the counted spend now that the move succeeded.
+    RecordRateLimitSpend(sender, property, amount, block);
 
     return 0;
 }
@@ -2071,8 +2156,26 @@ int CMPTransaction::logicMath_MetaDExTrade()
 
     // ------------------------------------------
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, sections 7 and
+    // 7.4): upfront for the full amount for sale, before MetaDEx_ADD
+    // (which matches incrementally via x_Trade before reserving the
+    // remainder, so a later check could not be atomic).
+    if (!CheckRateLimit(sender, property, nNewValue, block)) {
+        PrintToLog("%s(): rejected: MetaDEx trade of %s of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, nNewValue),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     pDbTradeList->recordNewTrade(txid, sender, property, desired_property, block, tx_idx);
     int rc = MetaDEx_ADD(sender, property, nNewValue, block, desired_property, desired_value, txid, tx_idx);
+    if (rc == 0) {
+        // Record the counted spend: the full amount left BALANCE,
+        // either filled by x_Trade or moved to METADEX_RESERVE.
+        RecordRateLimitSpend(sender, property, nNewValue, block);
+    }
     return rc;
 }
 
@@ -2667,6 +2770,20 @@ int CMPTransaction::logicMath_RevokeTokens()
         return (PKT_ERROR_TOKENS -25);
     }
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, section 7, Type
+    // 56): a revoke debits the sender's BALANCE, so it counts against
+    // the sender's rate limit for the property; checked before the
+    // debit. An issuer who wants unrestricted revokes does not
+    // rate-limit the issuing address.
+    if (!CheckRateLimit(sender, property, nValue, block)) {
+        PrintToLog("%s(): rejected: revoke of %s of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, nValue),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     // ------------------------------------------
 
     std::vector<int64_t> dataPt;
@@ -2676,6 +2793,7 @@ int CMPTransaction::logicMath_RevokeTokens()
     sp.update_block = blockHash;
 
     assert(update_tally_map(sender, property, -nValue, BALANCE));
+    RecordRateLimitSpend(sender, property, nValue, block);
     assert(pDbSpInfo->updateSP(property, sp, block));
 
     NotifyTotalTokensChanged(property, block);
