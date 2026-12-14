@@ -10,6 +10,7 @@
 #include <omnicore/mdex.h>
 #include <omnicore/log.h>
 #include <omnicore/parse_string.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/sp.h>
 
 #include <arith_uint256.h>
@@ -260,6 +261,42 @@ uint256 GetConsensusHash()
             if (msc_debug_consensus_hash) PrintToLog("Adding property to consensus hash: %s\n", dataStr);
             hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
         }
+    }
+
+
+    // Rate-limit state (RATE-LIMITED-ADDRESSES.md, section 6): iterate
+    // mapRateLimits in its deterministic (address, propertyId) order.
+    // Writes 0 bytes when the map is empty, so consensus hashes are
+    // unchanged while FEATURE_RATELIMIT is inactive.
+    // Placeholders: "RATELIMIT|address|propertyid|cap|windowblocks|removaldelay|markedblock|haspending|isremoval|newcap|newwindow|newremovaldelay|effectiveblock|b1:a1,b2:a2,..."
+    for (const auto& entry : mapRateLimits) {
+        const RateLimitMark& mark = entry.second;
+        int hasPending = mark.pending_change.has_value() ? 1 : 0;
+        int isRemoval = 0;
+        int64_t newCap = 0;
+        uint32_t newWindow = 0;
+        uint32_t newRemovalDelay = 0;
+        int effectiveBlock = 0;
+        if (mark.pending_change.has_value()) {
+            isRemoval = mark.pending_change->is_removal ? 1 : 0;
+            newCap = mark.pending_change->new_cap;
+            newWindow = mark.pending_change->new_window;
+            newRemovalDelay = mark.pending_change->new_removal_delay;
+            effectiveBlock = mark.pending_change->effective_block;
+        }
+        std::string spent;
+        for (const auto& spentEntry : mark.spent_by_block) {
+            if (!spent.empty()) spent.append(",");
+            spent.append(strprintf("%d:%lld", spentEntry.first, static_cast<long long>(spentEntry.second)));
+        }
+        std::string dataStr = strprintf("RATELIMIT|%s|%u|%lld|%u|%u|%d|%d|%d|%lld|%u|%u|%d|%s",
+                entry.first.first, entry.first.second,
+                static_cast<long long>(mark.cap), mark.window_blocks, mark.removal_delay,
+                mark.marked_block, hasPending, isRemoval,
+                static_cast<long long>(newCap), newWindow, newRemovalDelay,
+                effectiveBlock, spent);
+        if (msc_debug_consensus_hash) PrintToLog("Adding rate-limit data to consensus hash: %s\n", dataStr);
+        hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
     }
 
     // extract the final result and return the hash
