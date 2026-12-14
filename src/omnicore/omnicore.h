@@ -60,6 +60,7 @@ enum TransactionType {
   MSC_TYPE_SAVINGS_MARK               = 10,
   MSC_TYPE_SAVINGS_COMPROMISED        = 11,
   MSC_TYPE_RATELIMITED_MARK           = 12,
+  MSC_TYPE_RATELIMITED_REMOVE         = 14,
   MSC_TYPE_AUTOMATIC_DISPENSARY       = 15,
   MSC_TYPE_TRADE_OFFER                = 20,
   MSC_TYPE_ACCEPT_OFFER_BTC           = 22,
@@ -118,6 +119,7 @@ enum TransactionType {
 #define PKT_ERROR_ANYDATA     (-84000)
 #define PKT_ERROR_NFT         (-85000)
 #define PKT_ERROR_SEND_MANY   (-86000)
+#define PKT_ERROR_RATELIMIT   (-89000)
 
 #define OMNI_PROPERTY_BTC       0
 #define OMNI_PROPERTY_MSC       1

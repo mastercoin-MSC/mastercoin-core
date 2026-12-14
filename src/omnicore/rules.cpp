@@ -83,6 +83,9 @@ std::vector<TransactionRestriction> CConsensusParams::GetRestrictions() const
         { MSC_TYPE_NONFUNGIBLE_DATA,          MP_TX_PKT_V0,  false,   MSC_NONFUNGIBLE_BLOCK  },
 
         { MSC_TYPE_SEND_TO_MANY,              MP_TX_PKT_V0,  false,   MSC_SEND_TO_MANY_BLOCK  },
+
+        { MSC_TYPE_RATELIMITED_MARK,          MP_TX_PKT_V0,  false,   MSC_RATELIMIT_BLOCK },
+        { MSC_TYPE_RATELIMITED_REMOVE,        MP_TX_PKT_V0,  false,   MSC_RATELIMIT_BLOCK },
     };
 
     return vTxRestrictions;
@@ -262,6 +265,11 @@ CMainConsensusParams::CMainConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = NEVER_ACTIVATED_BLOCK;
     MSC_SEND_TO_MANY_BLOCK = NEVER_ACTIVATED_BLOCK;
     MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_RATELIMIT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    RATELIMIT_MIN_WINDOW = 6;
+    RATELIMIT_MAX_WINDOW = 52560;
+    RATELIMIT_REMOVAL_DELAY_MIN = 144;
+    RATELIMIT_REMOVAL_DELAY_MAX = 4320;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = 394500;
     DEXMATH_FEATURE_BLOCK = 395000;
@@ -318,6 +326,11 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = 0;
     MSC_SEND_TO_MANY_BLOCK = 0;
     MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_RATELIMIT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    RATELIMIT_MIN_WINDOW = 6;
+    RATELIMIT_MAX_WINDOW = 52560;
+    RATELIMIT_REMOVAL_DELAY_MIN = 144;
+    RATELIMIT_REMOVAL_DELAY_MAX = 4320;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = 0;
     DEXMATH_FEATURE_BLOCK = 0;
@@ -374,6 +387,11 @@ CSigNetConsensusParams::CSigNetConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = 0;
     MSC_SEND_TO_MANY_BLOCK = 0;
     MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_RATELIMIT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    RATELIMIT_MIN_WINDOW = 6;
+    RATELIMIT_MAX_WINDOW = 52560;
+    RATELIMIT_REMOVAL_DELAY_MIN = 144;
+    RATELIMIT_REMOVAL_DELAY_MAX = 4320;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = 0;
     DEXMATH_FEATURE_BLOCK = 0;
@@ -429,6 +447,11 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     MSC_DELEGATED_ISSUANCE_BLOCK = 0;
     MSC_SEND_TO_MANY_BLOCK = 0;
     MSC_NFT_BLOCK = 0;
+    MSC_RATELIMIT_BLOCK = 0;
+    RATELIMIT_MIN_WINDOW = 1;
+    RATELIMIT_MAX_WINDOW = 52560;
+    RATELIMIT_REMOVAL_DELAY_MIN = 1;
+    RATELIMIT_REMOVAL_DELAY_MAX = 4320;
     // Other feature activations:
     GRANTEFFECTS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     DEXMATH_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
@@ -699,6 +722,9 @@ bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClient
         case FEATURE_AMOUNTBOUNDS:
             MutableConsensusParams().AMOUNTBOUNDS_FEATURE_BLOCK = activationBlock;
         break;
+        case FEATURE_RATELIMIT:
+            MutableConsensusParams().MSC_RATELIMIT_BLOCK = activationBlock;
+        break;
         default:
             supported = false;
         break;
@@ -791,6 +817,9 @@ bool DeactivateFeature(uint16_t featureId, int transactionBlock)
         case FEATURE_AMOUNTBOUNDS:
             MutableConsensusParams().AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
         break;
+        case FEATURE_RATELIMIT:
+            MutableConsensusParams().MSC_RATELIMIT_BLOCK = NEVER_ACTIVATED_BLOCK;
+        break;
         default:
             return false;
         break;
@@ -829,6 +858,7 @@ std::string GetFeatureName(uint16_t featureId)
         case FEATURE_SEND_TO_MANY: return "Activate send-to-many transactions";
         case FEATURE_NFTS: return "Activate NFT transactions";
         case FEATURE_AMOUNTBOUNDS: return "Reject oversized token amounts";
+        case FEATURE_RATELIMIT: return "Rate-limited addresses";
 
         default: return "Unknown feature";
     }
@@ -896,6 +926,9 @@ bool IsFeatureActivated(uint16_t featureId, int transactionBlock)
         break;
         case FEATURE_AMOUNTBOUNDS:
             activationBlock = params.AMOUNTBOUNDS_FEATURE_BLOCK;
+        break;
+        case FEATURE_RATELIMIT:
+            activationBlock = params.MSC_RATELIMIT_BLOCK;
         break;
         default:
             return false;

@@ -51,6 +51,7 @@ std::string mastercore::strTransactionType(uint16_t txType)
         case MSC_TYPE_SAVINGS_MARK: return "Savings";
         case MSC_TYPE_SAVINGS_COMPROMISED: return "Savings COMPROMISED";
         case MSC_TYPE_RATELIMITED_MARK: return "Rate-Limiting";
+        case MSC_TYPE_RATELIMITED_REMOVE: return "Remove Rate-Limiting";
         case MSC_TYPE_AUTOMATIC_DISPENSARY: return "Automatic Dispensary";
         case MSC_TYPE_TRADE_OFFER: return "DEx Sell Offer";
         case MSC_TYPE_METADEX_TRADE: return "MetaDEx trade";
