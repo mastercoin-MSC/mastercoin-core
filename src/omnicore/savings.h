@@ -10,6 +10,10 @@
 
 namespace mastercore
 {
+/** Maximum concurrent pending reversible sends per sender address
+ *  (REVERSIBLE-SENDS: consensus constant bounding COMPROMISED_SWEEP cost). */
+const unsigned int MAX_PENDING_SENDS_PER_ADDRESS = 256;
+
 /** A pending change (or removal) of a savings mark, announced with
  *  MSC_TYPE_SAVINGS_MARK subaction 2 and applied at effective_block.
  *  See doc/mastercoin/design/REVERSIBLE-SENDS.md section 5.2.
