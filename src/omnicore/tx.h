@@ -219,6 +219,7 @@ private:
      * Logic and "effects"
      */
     int logicMath_SimpleSend();
+    int logicMath_SimpleSendReversible();
     int logicMath_SendToOwners();
     int logicMath_SendAll();
     int logicMath_SendNonFungible();
