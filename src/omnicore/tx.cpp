@@ -1435,11 +1435,26 @@ int CMPTransaction::logicMath_SimpleSend()
         return (PKT_ERROR_SEND -25);
     }
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, section 7, Type 0):
+    // after the balance check and before any balance mutation, so a
+    // rejected send leaves all state untouched.
+    if (!CheckRateLimit(sender, property, nValue, block)) {
+        PrintToLog("%s(): rejected: send of %s of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, nValue),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -30);
+    }
+
     // ------------------------------------------
 
     // Move the tokens
     assert(update_tally_map(sender, property, -nValue, BALANCE));
     assert(update_tally_map(receiver, property, nValue, BALANCE));
+
+    // Record the counted spend now that the debit succeeded.
+    RecordRateLimitSpend(sender, property, nValue, block);
 
     // Is there an active crowdsale running from this recipient?
     logicHelper_CrowdsaleParticipation();
