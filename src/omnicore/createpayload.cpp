@@ -107,6 +107,42 @@ std::vector<unsigned char> CreatePayload_SimpleSend(uint32_t propertyId, uint64_
     return payload;
 }
 
+std::vector<unsigned char> CreatePayload_RateLimitMark(uint32_t propertyId, uint64_t cap, uint32_t windowBlocks)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageType = 12;
+    uint16_t messageVer = 0;
+    SwapByteOrder16(messageType);
+    SwapByteOrder16(messageVer);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(cap);
+    SwapByteOrder32(windowBlocks);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, cap);
+    PUSH_BACK_BYTES(payload, windowBlocks);
+
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_RateLimitRemove(uint32_t propertyId)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageType = 14;
+    uint16_t messageVer = 0;
+    SwapByteOrder16(messageType);
+    SwapByteOrder16(messageVer);
+    SwapByteOrder32(propertyId);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+
+    return payload;
+}
+
 std::vector<unsigned char> CreatePayload_SendAll(uint8_t ecosystem)
 {
     std::vector<unsigned char> payload;
