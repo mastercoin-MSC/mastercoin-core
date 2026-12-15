@@ -11,7 +11,7 @@ All of it lives directly in the per-network data directory (for example `~/.omni
 | `MP_tradelist` | `CMPTradeList` | MetaDEx trade history |
 | `MP_stolist` | `CMPSTOList` | Send-to-owners distributions |
 | `MP_txlist` | `CMPTxList` | Parsed Omni transaction index |
-| `MP_spinfo` | `CMPSPInfo` | Property (smart property) records |
+| `MP_spinfo` | `CMPSPInfo` | Property (Mastercoin asset) records |
 | `Omni_TXDB` | `COmniTransactionDB` | Transaction lookup database |
 | `OMNI_feecache` | `COmniFeeCache` | Fee distribution cache |
 | `OMNI_feehistory` | `COmniFeeHistory` | Historical fee data |

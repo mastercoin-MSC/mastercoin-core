@@ -249,7 +249,7 @@ directly on top of the v2 Note + Nullifier + Multi-Asset + Multi-Input foundatio
     per-user and read-only.
 
 ### 3.3 Distributed Exchange (Atomic Shielded DEX)
-- **Whitepaper goal**: Trustless exchange between MSC/BTC and Smart Properties.
+- **Whitepaper goal**: Trustless exchange between MSC/BTC and Mastercoin assets.
 - **Shielded design**: **Atomic Multi-Asset Shielded Swaps** directly using `ShieldedTransferV2`:
   - Maker holds Asset A (`v_A * H_A + r_1 * G`) and wants Asset B (`v_B * H_B`).
   - Taker holds Asset B (`v_B * H_B + r_3 * G`) and wants Asset A (`v_A * H_A`).
@@ -438,12 +438,12 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     caller-supplied `(r_a, r_v)` blindings for exact Hybrid PQ envelope parity, and
     cross-implementation depth-32 Merkle root verification (Rust == Python byte-for-byte).
   - **Shielded DEX Intent/RFQ Matching Relay** (`poc/dex_relay.py`): matches
-    complementary Maker/Taker swap intents (MSC ↔ USDT ↔ Smart Properties) and settles
+    complementary Maker/Taker swap intents (MSC ↔ USDT ↔ Mastercoin assets) and settles
     them atomically in a single **Blinded M2 transfer** with $O(1)$ decoy rings,
     1-of-K Asset Surjection Proofs (hiding both amounts and asset IDs), 64-bit
     Bulletproofs, and Hybrid PQ envelopes (1,229 B for one-block memos) that chain cleanly into subsequent spends.
 - **Milestone 6 (merged to `main` / `maintained`, PR #20)**:
-  - **Fixed & Managed Smart Properties + Issuer Compliance** (`poc/smart_property.py`):
+  - **Fixed & Managed Mastercoin assets + Issuer Compliance** (`poc/smart_property.py`):
     completes all four original Mastercoin whitepaper pillars — fixed-supply genesis
     Hybrid PQ minting, Schnorr-authenticated managed Grant/Revoke with auditable supply
     caps, issuer Freeze/Unfreeze at peg-out without freezing the bridge reserve, and
@@ -453,7 +453,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
   - **Phase A Cryptographic Core (`poc/xmr_swap.py`, `test_m8_xmr_swap.py`)**: pure-Python
     RFC 8032 Ed25519 arithmetic, zero modular-wrap `secp256k1 ↔ Ed25519` Cross-Curve DLEQ
     proofs, secp256k1 Schnorr adaptor signatures, and `XMRMastercoinSwapEngine` settling
-    any L2 Confidential Asset (BTC/USDT/MSC/Smart Properties) into a Blinded + Hybrid PQ
+    any L2 Confidential Asset (BTC/USDT/MSC/Mastercoin assets) into a Blinded + Hybrid PQ
     stealth note with zero Monero multisig custody and zero forced MSC fees.
   - **Next: Live Bitcoin Signet ↔ Monero Stagenet Execution (Owner: Muse)**:
     1. **BTC L2 peg-in bridge** (2-of-3 P2SH BTC peg + `nLockTime` unilateral refund) or
@@ -479,12 +479,12 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
   - **PQ security boundary**: note payload confidentiality (`asset_id`, `amount`, `total_blinding`, `memo`) and stealth `note_pk` derivation are protected against harvest-now-decrypt-later (HNDL) adversaries by FIPS 203 ML-KEM-768; the `O(1)` lookup shortcut (`C_i = view_sk * D_i` and `masked_key_id`) relies on classical secp256k1 hardness (a future CRQC that also obtained a public subaddress could recover `view_sk` to link recipient metadata tags, while still unable to decrypt any payload).
   - **CLI**: `mastercoin-shielded-wallet subaddress` and `mastercoin-shielded-wallet subaddress-verify`.
 - **Zero-Knowledge Shielded Adaptor Swaps & Non-Custodial 2-Party In-Pool DEX (`mastercoin-shielded::swap_lock` + `mastercoin-swap::shielded_leg`)**:
-  - **All shielded assets supported (`sBTC = 0`, `sMSC = 1`, `sUSDT = 31`, Smart Properties `#N`) with zero plaintext leakage**: unlike the Milestone 8 Python PoC (`XMRSwapSpec`), `ShieldedAdaptorLockM2` (`POST /v2/swap/lock`, `/v2/swap/claim`, `/v2/swap/refund`, `GET /v2/swap/<id>`) binds `T_secp = t * G` directly into a `Mastercoin:Balance:v1` Schnorr adaptor pre-signature (`AdaptorBalancePreSig`) over a full M2 transfer (Triptych decoy rings + 64-bit Bulletproofs + 1-of-K Blinded Asset Surjection + Hybrid-PQ `msc1...` primary or Envelope v3 subaddress outputs), leaking neither `asset_id` nor `amount` to the pool.
+  - **All shielded assets supported (`sBTC = 0`, `sMSC = 1`, `sUSDT = 31`, Mastercoin assets `#N`) with zero plaintext leakage**: unlike the Milestone 8 Python PoC (`XMRSwapSpec`), `ShieldedAdaptorLockM2` (`POST /v2/swap/lock`, `/v2/swap/claim`, `/v2/swap/refund`, `GET /v2/swap/<id>`) binds `T_secp = t * G` directly into a `Mastercoin:Balance:v1` Schnorr adaptor pre-signature (`AdaptorBalancePreSig`) over a full M2 transfer (Triptych decoy rings + 64-bit Bulletproofs + 1-of-K Blinded Asset Surjection + Hybrid-PQ `msc1...` primary or Envelope v3 subaddress outputs), leaking neither `asset_id` nor `amount` to the pool.
   - **Zero-trust Taker verification & disjoint timelocks**: Taker independently verifies all M2 ZK proofs and decrypts their Hybrid-PQ `msc1...` output envelope to check `C_out == amount * H_{asset_id} + blinding * G` before locking XMR/BTC/Omni/LTC; `POST /v2/swap/lock` immediately reserves Maker's canonical Triptych nullifiers in the durable WAL (`WAL_REC_SWAP_LOCK..WAL_REC_EPOCH_ADVANCE`), and `claim` (`epoch < refund_epoch`) vs. `refund` (`epoch >= refund_epoch`) occupy strictly disjoint epoch windows.
   - **All pair combinations (`SwapSession` + `MakerSwapServer` + `mastercoin-swap` CLI)**:
     1. Raw L1 BTC ↔ XMR (`BitcoinTaprootLeg` ↔ `MoneroAdapterLeg`)
-    2. L1 Mastercoin / Omni Token (`MSC`, `USDT`, Smart Properties) ↔ XMR (`OmniPropertyLeg` ↔ `MoneroAdapterLeg`, `--omni-property-id`)
-    3. Any Shielded Asset (`sBTC = 0`, `sMSC = 1`, `sUSDT = 31`, Smart Properties) ↔ XMR (`ShieldedPoolLeg` ↔ `MoneroAdapterLeg`, `--shielded-pool --shielded-asset-id`)
+    2. L1 Mastercoin / Omni Token (`MSC`, `USDT`, Mastercoin assets) ↔ XMR (`OmniPropertyLeg` ↔ `MoneroAdapterLeg`, `--omni-property-id`)
+    3. Any Shielded Asset (`sBTC = 0`, `sMSC = 1`, `sUSDT = 31`, Mastercoin assets) ↔ XMR (`ShieldedPoolLeg` ↔ `MoneroAdapterLeg`, `--shielded-pool --shielded-asset-id`)
     4. Cross-layer submarine swaps (`BitcoinTaprootLeg` / `OmniPropertyLeg` / `UtxoTaprootLeg` `LTC` ↔ `ShieldedPoolLeg`) breaking L1 peg-in/peg-out linkability
     5. Non-custodial 2-party in-pool Shielded ↔ Shielded atomic DEX swaps (`execute_2party_shielded_dex_swap` / `mastercoin-swap shielded-dex-swap`: 2-round Schnorr balance aggregation + independent Triptych proofs where neither wallet reveals `note_sk` or blindings).
 

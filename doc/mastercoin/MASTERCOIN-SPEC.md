@@ -46,6 +46,15 @@ Mastercoin (`MSC`, property `#1`; `TMSC`, property `#2`) preserves its fixed 201
 
 ---
 
+### 2.1 Terminology: Mastercoin assets
+
+- **Mastercoin asset(s):** the prose name for any property issued or held on the Mastercoin layer, including `MSC` itself.
+- **Shielded Mastercoin asset(s):** a Mastercoin asset held privately in the shielded pool, used when privacy matters.
+- **Property / properties:** kept in technical and spec text, to match property IDs and RPC names.
+- `MSC` (property `#1`) is the native Mastercoin asset. "MSC token(s)" is never used for other assets.
+
+---
+
 ## 3. Canonical L1 Protocol Registries
 
 Every consensus constant and design reservation across `src/omnicore/rules.h`, `src/omnicore/rules.cpp`, `src/omnicore/omnicore.h`, and `doc/mastercoin/` is reconciled below so no feature branch ever collides on IDs or wire prefixes.

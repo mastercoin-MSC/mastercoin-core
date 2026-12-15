@@ -91,7 +91,7 @@ no flag overrides it.
 ## Paying for the grind
 
 Grind work is outsourced to providers who sell GPU search time. The payment rail proposed for
-this use-case is **Grind Credits**, a Mastercoin-layer asset priced in MSC: providers hold
+this use-case is **Grind Credits**, a Mastercoin asset priced in MSC: providers hold
 Credits and redeem them against verified grind work. See the use-case document for what a
 Credit honestly is — a claim on grind capacity at fixed terms, redeemable against your packet
 when you present it. The searches themselves are bound to your vault and cannot be precomputed
