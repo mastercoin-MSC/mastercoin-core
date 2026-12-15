@@ -2441,6 +2441,282 @@ static UniValue trade_MP(const JSONRPCRequest& request)
     throw JSONRPCError(RPC_TYPE_ERROR, "Invalid action (1,2,3,4 only)");
 }
 
+static UniValue omni_sendsavingsmark(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendsavingsmark",
+       "\nMarks an address as a savings address (Type 10).\n"
+       "\nThe guardian address is carried as the transaction's reference output; an empty guardian means self-guardianship.\n"
+       "\nNote: wallets should warn before marking an address that holds NFTs (see REVERSIBLE-SENDS s.9.4).\n",
+       {
+           {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to mark\n"},
+           {"guardianaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the guardian address (empty string for self-guardianship)\n"},
+           {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the reversal window in blocks\n"},
+           {"subaction", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "1 = mark/change (default), 2 = schedule loosening/removal, 3 = remove\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendsavingsmark", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" \"\" 1008")
+           + HelpExampleRpc("omni_sendsavingsmark", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", \"\", 1008")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_SAVINGS, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Savings addresses not activated");
+    }
+
+    std::string fromAddress = ParseAddress(request.params[0]);
+    std::string guardianAddress = ParseText(request.params[1]).empty() ? "" : ParseOmniAddress(request.params[1]);
+    uint32_t windowBlocks = request.params[2].getInt<uint32_t>();
+    uint8_t subAction = (request.params.size() > 3) ? static_cast<uint8_t>(request.params[3].getInt<int>()) : 1;
+    std::string redeemAddress = (request.params.size() > 4 && !ParseText(request.params[4]).empty()) ? ParseOmniAddress(request.params[4]) : "";
+
+    EnsureNotProcessingBlock();
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsMark(subAction, windowBlocks, 0);
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    uint256 txid;
+    std::string rawHex;
+    int result = WalletTxBuilder(fromAddress, guardianAddress, redeemAddress, 0, payload, txid, rawHex, autoCommit, pwallet.get());
+
+    if (result != 0) {
+        throw JSONRPCError(result, error_str(result));
+    } else {
+        if (!autoCommit) {
+            return rawHex;
+        } else {
+            return txid.GetHex();
+        }
+    }
+}
+
+static UniValue omni_sendsavingsclawback(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendsavingsclawback",
+       "\nClaws back a pending reversible send (Type 11, subaction 1).\n",
+       {
+           {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the sender or guardian address\n"},
+           {"targettxid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "the transaction id of the pending reversible send\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendsavingsclawback", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" \"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+           + HelpExampleRpc("omni_sendsavingsclawback", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", \"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_SAVINGS, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Savings addresses not activated");
+    }
+
+    std::string fromAddress = ParseAddress(request.params[0]);
+    std::string targetTxid = request.params[1].get_str();
+    std::string redeemAddress = (request.params.size() > 2 && !ParseText(request.params[2]).empty()) ? ParseOmniAddress(request.params[2]) : "";
+
+    EnsureNotProcessingBlock();
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsCompromisedTxid(1, targetTxid);
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    uint256 txid;
+    std::string rawHex;
+    int result = WalletTxBuilder(fromAddress, "", redeemAddress, 0, payload, txid, rawHex, autoCommit, pwallet.get());
+
+    if (result != 0) {
+        throw JSONRPCError(result, error_str(result));
+    } else {
+        if (!autoCommit) {
+            return rawHex;
+        } else {
+            return txid.GetHex();
+        }
+    }
+}
+
+static UniValue omni_sendsavingscompromised(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendsavingscompromised",
+       "\nDeclares a savings address compromised and sweeps its funds to the recovery address (Type 11, subaction 2).\n"
+       "\nThe recovery address is carried as the transaction's reference output. NFTs are not swept in v1 (REVERSIBLE-SENDS s.9.4): wallets must warn first.\n",
+       {
+           {"guardianaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the guardian address of the compromised savings address\n"},
+           {"targetaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the compromised savings address\n"},
+           {"recoveryaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to sweep the funds to\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendsavingscompromised", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" \"3M9qvHKtgARhqcMtM5cRT9VaiDJ5PSfQGY\" \"37FaKponF7zqoMLUjEiko25pDiuVH5YLEa\"")
+           + HelpExampleRpc("omni_sendsavingscompromised", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", \"3M9qvHKtgARhqcMtM5cRT9VaiDJ5PSfQGY\", \"37FaKponF7zqoMLUjEiko25pDiuVH5YLEa\"")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_SAVINGS, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Savings addresses not activated");
+    }
+
+    std::string guardianAddress = ParseAddress(request.params[0]);
+    std::string targetAddress = ParseAddress(request.params[1]);
+    std::string recoveryAddress = ParseOmniAddress(request.params[2]);
+    std::string redeemAddress = (request.params.size() > 3 && !ParseText(request.params[3]).empty()) ? ParseOmniAddress(request.params[3]) : "";
+
+    EnsureNotProcessingBlock();
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsCompromisedSweep(targetAddress);
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    uint256 txid;
+    std::string rawHex;
+    int result = WalletTxBuilder(guardianAddress, recoveryAddress, redeemAddress, 0, payload, txid, rawHex, autoCommit, pwallet.get());
+
+    if (result != 0) {
+        throw JSONRPCError(result, error_str(result));
+    } else {
+        if (!autoCommit) {
+            return rawHex;
+        } else {
+            return txid.GetHex();
+        }
+    }
+}
+
+static UniValue omni_sendsavingsfinalize(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendsavingsfinalize",
+       "\nFinalizes a pending reversible send early (Type 11, subaction 3; guardian only).\n",
+       {
+           {"guardianaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the guardian address of the pending send\n"},
+           {"targettxid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "the transaction id of the pending reversible send\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendsavingsfinalize", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" \"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+           + HelpExampleRpc("omni_sendsavingsfinalize", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", \"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_SAVINGS, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Savings addresses not activated");
+    }
+
+    std::string guardianAddress = ParseAddress(request.params[0]);
+    std::string targetTxid = request.params[1].get_str();
+    std::string redeemAddress = (request.params.size() > 2 && !ParseText(request.params[2]).empty()) ? ParseOmniAddress(request.params[2]) : "";
+
+    EnsureNotProcessingBlock();
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsCompromisedTxid(3, targetTxid);
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    uint256 txid;
+    std::string rawHex;
+    int result = WalletTxBuilder(guardianAddress, "", redeemAddress, 0, payload, txid, rawHex, autoCommit, pwallet.get());
+
+    if (result != 0) {
+        throw JSONRPCError(result, error_str(result));
+    } else {
+        if (!autoCommit) {
+            return rawHex;
+        } else {
+            return txid.GetHex();
+        }
+    }
+}
+
+static UniValue omni_sendreversible(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendreversible",
+       "\nCreate and broadcast a reversible simple send transaction (Type 0, version 1).\n"
+       "\nThe amount stays pending and clawback-able by the sender or its guardian until windowblocks have passed.\n",
+       {
+           {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to send from\n"},
+           {"toaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address of the receiver\n"},
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens to send\n"},
+           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount to send\n"},
+           {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the reversal window in blocks\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+           {"referenceamount", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "a bitcoin amount that is sent to the receiver (minimal by default)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendreversible", "\"3M9qvHKtgARhqcMtM5cRT9VaiDJ5PSfQGY\" \"37FaKponF7zqoMLUjEiko25pDiuVH5YLEa\" 1 \"100.0\" 1008")
+           + HelpExampleRpc("omni_sendreversible", "\"3M9qvHKtgARhqcMtM5cRT9VaiDJ5PSfQGY\", \"37FaKponF7zqoMLUjEiko25pDiuVH5YLEa\", 1, \"100.0\", 1008")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_SAVINGS, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Savings addresses not activated");
+    }
+
+    std::string fromAddress = ParseAddress(request.params[0]);
+    std::string toAddress = ParseOmniAddress(request.params[1]);
+    uint32_t propertyId = ParsePropertyId(request.params[2]);
+    int64_t amount = ParseAmount(request.params[3], isPropertyDivisible(propertyId));
+    uint32_t windowBlocks = request.params[4].getInt<uint32_t>();
+    std::string redeemAddress = (request.params.size() > 5 && !ParseText(request.params[5]).empty()) ? ParseOmniAddress(request.params[5]) : "";
+    int64_t referenceAmount = (request.params.size() > 6) ? ParseAmount(request.params[6], true) : 0;
+
+    EnsureNotProcessingBlock();
+    RequireExistingProperty(propertyId);
+    RequireBalance(fromAddress, propertyId, amount);
+    RequireSaneReferenceAmount(referenceAmount);
+
+    std::vector<unsigned char> payload = CreatePayload_ReversibleSend(propertyId, static_cast<uint64_t>(amount), windowBlocks);
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    uint256 txid;
+    std::string rawHex;
+    int result = WalletTxBuilder(fromAddress, toAddress, redeemAddress, referenceAmount, payload, txid, rawHex, autoCommit, pwallet.get());
+
+    if (result != 0) {
+        throw JSONRPCError(result, error_str(result));
+    } else {
+        if (!autoCommit) {
+            return rawHex;
+        } else {
+            return txid.GetHex();
+        }
+    }
+}
+
 static const CRPCCommand commands[] =
 { //  category                             name                            actor (function)               okSafeMode
   //  ------------------------------------ ------------------------------- ------------------------------ ----------
@@ -2474,6 +2750,11 @@ static const CRPCCommand commands[] =
     { "omni layer (transaction creation)", "omni_sendunfreeze",            &omni_sendunfreeze,            {"fromaddress", "toaddress", "propertyid", "amount"} },
     { "omni layer (transaction creation)", "omni_sendadddelegate",         &omni_sendadddelegate,         {"fromaddress", "propertyid", "delegateaddress"} },
     { "omni layer (transaction creation)", "omni_sendremovedelegate",      &omni_sendremovedelegate,      {"fromaddress", "propertyid", "delegateaddress"} },
+    { "omni layer (transaction creation)", "omni_sendsavingsmark",       &omni_sendsavingsmark,       {"fromaddress", "guardianaddress", "windowblocks", "subaction", "redeemaddress"} },
+    { "omni layer (transaction creation)", "omni_sendsavingsclawback",    &omni_sendsavingsclawback,    {"fromaddress", "targettxid", "redeemaddress"} },
+    { "omni layer (transaction creation)", "omni_sendsavingscompromised", &omni_sendsavingscompromised, {"guardianaddress", "targetaddress", "recoveryaddress", "redeemaddress"} },
+    { "omni layer (transaction creation)", "omni_sendsavingsfinalize",    &omni_sendsavingsfinalize,    {"guardianaddress", "targettxid", "redeemaddress"} },
+    { "omni layer (transaction creation)", "omni_sendreversible",         &omni_sendreversible,         {"fromaddress", "toaddress", "propertyid", "amount", "windowblocks", "redeemaddress", "referenceamount"} },
     { "omni layer (transaction creation)", "omni_sendanydata",             &omni_sendanydata,             {"fromaddress", "data", "toaddress"} },
     { "hidden",                            "omni_senddeactivation",        &omni_senddeactivation,        {"fromaddress", "featureid"} },
     { "hidden",                            "omni_sendactivation",          &omni_sendactivation,          {"fromaddress", "featureid", "block", "minclientversion"} },
