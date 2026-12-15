@@ -73,7 +73,7 @@ from a tax on anyone's trades:
 
 1. **Bond collateral for consensus pegs.** An issuer of a pegged asset
    must lock eligible fixed-supply collateral
-   (`doc/mastercoin/PEG-DESIGN.md` §4.2), and MSC is that collateral:
+   (`doc/mastercoin/PEG-DESIGN.md` §4.2), and MSC is the canonical such collateral:
    an issuer cannot print its own bond and dilute the guarantee, so
    every live peg is structural demand to hold MSC for the peg's
    lifetime.
