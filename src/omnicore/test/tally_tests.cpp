@@ -16,6 +16,7 @@ BOOST_AUTO_TEST_CASE(empty_tally)
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, ACCEPT_RESERVE));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, PENDING));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, METADEX_RESERVE));
+    BOOST_CHECK_EQUAL(0, tally.getMoney(0, SAVINGS_RESERVE));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, BOND_RESERVE));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, REDEEM_RESERVE));
     // TallyType out of range:
