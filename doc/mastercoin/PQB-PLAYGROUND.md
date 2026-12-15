@@ -12,12 +12,14 @@ licence), adopted into Mastercoin Core with attribution ([#65 runbook](QSB-SIGNE
 > **Status of this page:** milestone 1 of the playground. The playground signet is **not public
 > yet**. The URLs below are placeholders until the maintainer publishes them:
 >
-> | placeholder | what it is |
+> | planned URL (interim) | what it is |
 > |---|---|
-> | `<EXPLORER_URL>` | block explorer (web) |
-> | `<EXPLORER_API>` | the explorer's esplora-compatible REST API |
-> | `<FAUCET_URL>` | the playground faucet |
+> | `https://signet.antonyvo.com` (`<EXPLORER_URL>`) | block explorer (web) |
+> | `https://signet-api.antonyvo.com` (`<EXPLORER_API>`) | the explorer's esplora-compatible REST API |
+> | `https://faucet.antonyvo.com` (`<FAUCET_URL>`) | the playground faucet |
 > | `<SIGNET_CHALLENGE>` | the playground signet's challenge script (public) |
+>
+> The hostnames are interim: they move to `signet.` / `signet-api.` / `faucet.mastercoin.org` later.
 
 ## Why a separate signet
 

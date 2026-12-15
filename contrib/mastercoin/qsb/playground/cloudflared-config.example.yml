@@ -1,5 +1,8 @@
 # cloudflared config TEMPLATE for the PQB signet playground. Not live.
-# Going live needs Antony's yes: a Cloudflare account step, a hostname, and the tunnel itself.
+# Hostnames (approved by the maintainer as the interim plan): signet.antonyvo.com (explorer UI),
+# signet-api.antonyvo.com (explorer API) and faucet.antonyvo.com. They move to
+# signet./signet-api./faucet.mastercoin.org later, once mastercoin.org is on the Cloudflare account.
+# Creating the tunnel, the DNS records and any public exposure waits for the maintainer's final go.
 # Fill the <...> placeholders, save as %USERPROFILE%\.cloudflared\config.yml (Windows)
 # or ~/.cloudflared/config.yml (WSL/Linux).
 #
@@ -14,13 +17,13 @@ credentials-file: <PATH_TO>/.cloudflared/<TUNNEL_UUID>.json   # created by "clou
 
 ingress:
   # Esplora REST API (Blockstream electrs --http-addr). Strangers' esplora_sync.py and POST /tx use this.
-  - hostname: <API_HOSTNAME>          # e.g. signet-api.<your-domain>
+  - hostname: signet-api.antonyvo.com   # later: signet-api.mastercoin.org
     service: http://127.0.0.1:3002
-  # Esplora web UI (static build pointed at https://<API_HOSTNAME>).
-  - hostname: <EXPLORER_HOSTNAME>     # e.g. signet.<your-domain>
+  # Esplora web UI (static build pointed at https://signet-api.antonyvo.com).
+  - hostname: signet.antonyvo.com       # later: signet.mastercoin.org
     service: http://127.0.0.1:5000
   # Faucet (faucet.py serve --trust-cf-header).
-  - hostname: <FAUCET_HOSTNAME>       # e.g. faucet.<your-domain>
+  - hostname: faucet.antonyvo.com       # later: faucet.mastercoin.org
     service: http://127.0.0.1:8124
   # Everything else: 404. Keep this last.
   - service: http_status:404

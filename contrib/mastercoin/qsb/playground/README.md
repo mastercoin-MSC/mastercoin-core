@@ -91,6 +91,15 @@ The choice is the maintainer's.
 
 ## Hosting on vo-lenovo behind a Cloudflare Tunnel (template only)
 
+**Hostnames (interim, approved):** `signet.antonyvo.com` (explorer UI), `signet-api.antonyvo.com`
+(explorer API) and `faucet.antonyvo.com`. mastercoin.org is not on the Cloudflare account yet, so the
+hostnames move to `signet.` / `signet-api.` / `faucet.mastercoin.org` later. Creating the tunnel or DNS
+records, and any public exposure, waits for the maintainer's final go.
+
+**Always-on, low priority:** the maintainer approved running the node, explorer and tunnel on
+vo-lenovo around the clock, at low priority, tunnel-only, with the GPU going to OCV jobs first
+(none of these services uses the GPU).
+
 Chosen direction: run on vo-lenovo and publish only HTTPS through a Cloudflare Tunnel,
 so the home IP stays hidden and no inbound port is opened.
 
@@ -101,7 +110,7 @@ so the home IP stays hidden and no inbound port is opened.
 - **cloudflared:** Windows service or inside WSL; either works. Use
   `cloudflared-config.example.yml`. Steps, for when the maintainer says go:
   `cloudflared tunnel login` (Cloudflare account, domain on Cloudflare) →
-  `cloudflared tunnel create pqb-playground` → `cloudflared tunnel route dns pqb-playground <hostname>`
+  `cloudflared tunnel create pqb-playground` → `cloudflared tunnel route dns pqb-playground <hostname>` (signet / signet-api / faucet .antonyvo.com)
   for each hostname → fill the config → `cloudflared service install`.
 - **Keep WSL running:** WSL2 shuts its VM down when idle. Start the stack from a
   Windows logon task (`wsl -d Ubuntu -- bash -lc '...'`) or similar; vo-lenovo already
