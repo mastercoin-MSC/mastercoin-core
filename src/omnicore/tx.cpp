@@ -4637,6 +4637,16 @@ int CMPTransaction::logicMath_SavingsCompromised()
         // ADDRESSES.md s.4). The rate-limit state module is not yet on this
         // branch; hook lands with the rate-limited-addresses integration.
 
+        // (c2) OPEN-4 rate-limit bypass (REVERSIBLE-SENDS s.12, decided):
+        // a guardian COMPROMISED_SWEEP evacuates the target WITHOUT being
+        // trapped by the target's own rate limit - the balance moves in
+        // (a) above and (d) below must never be routed through
+        // CheckRateLimit / RecordRateLimitSpend when the rate-limit
+        // module (feature/rate-limited-addresses) integrates. Verified
+        // at this commit: no rate-limit calls exist anywhere in this
+        // branch's savings path, so the bypass holds by construction;
+        // this marker is the integration hook that preserves it.
+
         // (d) Sweep the target's available balances to the recovery address.
         // Re-read the tally: step (a) may have credited BALANCE.
         itTally = mp_tally_map.find(target);
