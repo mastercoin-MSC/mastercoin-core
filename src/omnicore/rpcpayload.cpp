@@ -1131,6 +1131,135 @@ static UniValue omni_createpayload_oraclesetupdate(const JSONRPCRequest& request
     return HexStr(payload.begin(), payload.end());
 }
 
+static UniValue omni_createpayload_savingsmark(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_savingsmark",
+       "\nCreates the payload to mark, change or unmark a savings address (Type 10).\n",
+       {
+           {"subaction", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 = mark/change (tightening immediate), 2 = schedule loosening/removal, 3 = remove (windowblocks must be 0)\n"},
+           {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the reversal window in blocks (0 only for subaction 3)\n"},
+           {"flags", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "reserved flags byte (default 0)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_savingsmark", "1 1008")
+           + HelpExampleRpc("omni_createpayload_savingsmark", "1, 1008")
+       }
+    }.Check(request);
+
+    uint8_t subAction = static_cast<uint8_t>(request.params[0].getInt<int>());
+    uint32_t windowBlocks = request.params[1].getInt<uint32_t>();
+    uint8_t flags = 0;
+    if (request.params.size() > 2 && !request.params[2].isNull()) {
+        flags = static_cast<uint8_t>(request.params[2].getInt<int>());
+    }
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsMark(subAction, windowBlocks, flags);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_savingsclawback(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_savingsclawback",
+       "\nCreates the payload to claw back a pending reversible send (Type 11, subaction 1).\n",
+       {
+           {"targettxid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "the transaction id of the pending reversible send\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_savingsclawback", "\"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+           + HelpExampleRpc("omni_createpayload_savingsclawback", "\"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+       }
+    }.Check(request);
+
+    std::string targetTxid = request.params[0].get_str();
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsCompromisedTxid(1, targetTxid);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_savingscompromised(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_savingscompromised",
+       "\nCreates the payload to declare a savings address compromised and sweep it (Type 11, subaction 2).\n",
+       {
+           {"targetaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the compromised savings address\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_savingscompromised", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\"")
+           + HelpExampleRpc("omni_createpayload_savingscompromised", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\"")
+       }
+    }.Check(request);
+
+    std::string targetAddress = ParseAddress(request.params[0]);
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsCompromisedSweep(targetAddress);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_savingsfinalize(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_savingsfinalize",
+       "\nCreates the payload to finalize a pending reversible send early (Type 11, subaction 3).\n",
+       {
+           {"targettxid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "the transaction id of the pending reversible send\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_savingsfinalize", "\"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+           + HelpExampleRpc("omni_createpayload_savingsfinalize", "\"1075dbfa59c8878b69638b65afda7d8c3b47d35bd010e2a828a94ea4d3f41c90\"")
+       }
+    }.Check(request);
+
+    std::string targetTxid = request.params[0].get_str();
+
+    std::vector<unsigned char> payload = CreatePayload_SavingsCompromisedTxid(3, targetTxid);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_reversiblesend(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_reversiblesend",
+       "\nCreates the payload for a reversible simple send (Type 0, version 1).\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens to send\n"},
+           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount to send\n"},
+           {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the reversal window in blocks\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_reversiblesend", "1 \"100.0\" 1008")
+           + HelpExampleRpc("omni_createpayload_reversiblesend", "1, \"100.0\", 1008")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
+    uint32_t windowBlocks = request.params[2].getInt<uint32_t>();
+
+    std::vector<unsigned char> payload = CreatePayload_ReversibleSend(propertyId, static_cast<uint64_t>(amount), windowBlocks);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
+static const CRPCCommand commands[] =
+{ //  category                         name                                      actor (function)                         okSafeMode
+
 static const CRPCCommand commands[] =
 { //  category                         name                                      actor (function)                         okSafeMode
   //  -------------------------------- ----------------------------------------- ---------------------------------------- ----------
@@ -1167,6 +1296,11 @@ static const CRPCCommand commands[] =
     { "omni layer (payload creation)", "omni_createpayload_bondwithdraw",        &omni_createpayload_bondwithdraw,        {"propertyid", "amount", "action"} },
     { "omni layer (payload creation)", "omni_createpayload_priceattestation",    &omni_createpayload_priceattestation,    {"propertyid", "price", "backedsupply"} },
     { "omni layer (payload creation)", "omni_createpayload_oraclesetupdate",     &omni_createpayload_oraclesetupdate,     {"propertyid", "oraclethreshold", "oracles"} },
+    { "omni layer (payload creation)", "omni_createpayload_savingsmark",        &omni_createpayload_savingsmark,        {"subaction", "windowblocks", "flags"} },
+    { "omni layer (payload creation)", "omni_createpayload_savingsclawback",    &omni_createpayload_savingsclawback,    {"targettxid"} },
+    { "omni layer (payload creation)", "omni_createpayload_savingscompromised", &omni_createpayload_savingscompromised, {"targetaddress"} },
+    { "omni layer (payload creation)", "omni_createpayload_savingsfinalize",    &omni_createpayload_savingsfinalize,    {"targettxid"} },
+    { "omni layer (payload creation)", "omni_createpayload_reversiblesend",     &omni_createpayload_reversiblesend,     {"propertyid", "amount", "windowblocks"} },
 };
 
 void RegisterOmniPayloadCreationRPCCommands(CRPCTable &tableRPC)

@@ -161,6 +161,27 @@ std::vector<unsigned char> CreatePayload_SavingsCompromisedSweep(const std::stri
     return payload;
 }
 
+
+std::vector<unsigned char> CreatePayload_ReversibleSend(uint32_t propertyId, uint64_t amount, uint32_t windowBlocks)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 1;
+    uint16_t messageType = 0;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+    SwapByteOrder32(windowBlocks);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    PUSH_BACK_BYTES(payload, windowBlocks);
+
+    return payload;
+}
+
 std::vector<unsigned char> CreatePayload_SendAll(uint8_t ecosystem)
 {
     std::vector<unsigned char> payload;
