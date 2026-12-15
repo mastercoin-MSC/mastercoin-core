@@ -286,6 +286,11 @@ public:
     std::string getTypeString() const { return strTransactionType(getType()); }
     unsigned int getProperty() const { return property; }
     unsigned short getVersion() const { return version; }
+    uint8_t getSavingsSubaction() const { return savings_subaction; }
+    uint32_t getSavingsWindowBlocks() const { return savings_window_blocks; }
+    uint8_t getSavingsFlags() const { return savings_flags; }
+    uint256 getSavingsTargetTxid() const { return savings_target_txid; }
+    std::string getSavingsTargetAddress() const { return savings_target_address; }
     unsigned short getPropertyType() const { return prop_type; }
     uint64_t getFeePaid() const { return tx_fee_paid; }
     std::string getSender() const { return sender; }
