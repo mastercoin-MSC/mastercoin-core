@@ -8,10 +8,10 @@
 //!   * MGF1-SHA256 (FIPS 205 §10.2 H_msg building block), cross-checked
 //!     against an independent Python/hashlib implementation.
 //!
-//! NOT yet implemented (next slice, gated on embedding the official
-//! FIPS 205 / ACVP KAT vectors first): ADRS, the SHA2 hash functions
-//! F/H/T_l/T_k/PRF/PRF_msg/H_msg, WOTS+, FORS, XMSS, the hypertree, and
-//! keygen/sign/verify. McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
+//! Slice 4b part 1 adds ADRS (section 4.2) and the SHA-256 tweakable
+//! hashes F/H/T_l/PRF (section 11.2), cross-checked against Python
+//! hashlib. NOT yet implemented: PRF_msg/H_msg (HMAC/MGF1 composition),
+//! WOTS+, FORS, XMSS, the hypertree, and keygen/sign/verify. McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
 //! made the default scheme until sign/verify passes those KATs.
 
 use crate::hash::sha256;
@@ -69,6 +69,102 @@ pub fn mgf1_sha256(seed: &[u8], out_len: usize) -> Vec<u8> {
     out
 }
 
+
+/// FIPS 205 section 4.2 address (ADRS): a 32-byte value identifying the
+/// exact position of an address-dependent hash call. Layout (all words
+/// big-endian): bytes 0..4 layer address, 4..16 tree address (96 bits),
+/// 16..20 type, 20..24 keypair address, 24..28 chain address / tree
+/// height, 28..32 hash address / tree index (meanings of the last two
+/// words depend on the type).
+pub mod adrs_type {
+    pub const WOTS_HASH: u32 = 0;
+    pub const WOTS_PK: u32 = 1;
+    pub const TREE: u32 = 2;
+    pub const FORS_TREE: u32 = 3;
+    pub const FORS_ROOTS: u32 = 4;
+    pub const WOTS_PRF: u32 = 5;
+    pub const FORS_PRF: u32 = 6;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Adrs(pub [u8; 32]);
+
+impl Adrs {
+    pub fn new() -> Self { Adrs([0u8; 32]) }
+    fn set_word(&mut self, off: usize, v: u32) { self.0[off..off + 4].copy_from_slice(&v.to_be_bytes()); }
+    fn word(&self, off: usize) -> u32 { u32::from_be_bytes(self.0[off..off + 4].try_into().unwrap()) }
+    pub fn set_layer(&mut self, v: u32) { self.set_word(0, v); }
+    pub fn layer(&self) -> u32 { self.word(0) }
+    /// Tree address is 96 bits; values are taken modulo 2^96.
+    pub fn set_tree(&mut self, v: u128) { self.0[4..16].copy_from_slice(&v.to_be_bytes()[4..16]); }
+    pub fn tree(&self) -> u128 { let mut b = [0u8; 16]; b[4..16].copy_from_slice(&self.0[4..16]); u128::from_be_bytes(b) }
+    /// Setting the type zeroes the three type-dependent words, as
+    /// FIPS 205 section 4.2 requires of setTypeAddress.
+    pub fn set_type(&mut self, v: u32) { self.set_word(16, v); self.0[20..32].copy_from_slice(&[0u8; 12]); }
+    pub fn adrs_type(&self) -> u32 { self.word(16) }
+    pub fn set_keypair(&mut self, v: u32) { self.set_word(20, v); }
+    pub fn keypair(&self) -> u32 { self.word(20) }
+    pub fn set_chain(&mut self, v: u32) { self.set_word(24, v); }
+    pub fn set_tree_height(&mut self, v: u32) { self.set_word(24, v); }
+    pub fn chain(&self) -> u32 { self.word(24) }
+    pub fn set_hash(&mut self, v: u32) { self.set_word(28, v); }
+    pub fn set_tree_index(&mut self, v: u32) { self.set_word(28, v); }
+    pub fn hash_addr(&self) -> u32 { self.word(28) }
+    pub fn to_bytes(&self) -> [u8; 32] { self.0 }
+    /// Compressed ADRS (FIPS 205 section 11.2, SHA2 sets): 22 bytes =
+    /// ADRS[3] || ADRS[8..16] || ADRS[19] || ADRS[20..32].
+    pub fn compressed(&self) -> [u8; 22] {
+        let mut out = [0u8; 22];
+        out[0] = self.0[3];
+        out[1..9].copy_from_slice(&self.0[8..16]);
+        out[9] = self.0[19];
+        out[10..22].copy_from_slice(&self.0[20..32]);
+        out
+    }
+}
+
+/// Shared prefix for the SHA-256 tweakable hashes at n = 16:
+/// PK.seed || toByte(0, 64 - n) || ADRS^c (one full 64-byte block).
+fn sha256_prefix(pk_seed: &[u8; SLH_N], adrs: &Adrs) -> Vec<u8> {
+    let mut v = Vec::with_capacity(64 + 22);
+    v.extend_from_slice(pk_seed);
+    v.extend_from_slice(&[0u8; 64 - SLH_N]);
+    v.extend_from_slice(&adrs.compressed());
+    v
+}
+
+fn trunc16(digest: [u8; 32]) -> [u8; SLH_N] { digest[..SLH_N].try_into().unwrap() }
+
+/// F (FIPS 205 section 11.2): Trunc_n(SHA-256(prefix || M1)), M1 is n bytes.
+pub fn hash_f(pk_seed: &[u8; SLH_N], adrs: &Adrs, m1: &[u8; SLH_N]) -> [u8; SLH_N] {
+    let mut v = sha256_prefix(pk_seed, adrs);
+    v.extend_from_slice(m1);
+    trunc16(sha256(&v))
+}
+
+/// H (FIPS 205 section 11.2): Trunc_n(SHA-256(prefix || M1 || M2)).
+pub fn hash_h(pk_seed: &[u8; SLH_N], adrs: &Adrs, m1: &[u8; SLH_N], m2: &[u8; SLH_N]) -> [u8; SLH_N] {
+    let mut v = sha256_prefix(pk_seed, adrs);
+    v.extend_from_slice(m1);
+    v.extend_from_slice(m2);
+    trunc16(sha256(&v))
+}
+
+/// T_l (FIPS 205 section 11.2): Trunc_n(SHA-256(prefix || M)), M is l*n bytes.
+pub fn hash_t(pk_seed: &[u8; SLH_N], adrs: &Adrs, m: &[u8]) -> [u8; SLH_N] {
+    assert!(m.len() % SLH_N == 0 && !m.is_empty());
+    let mut v = sha256_prefix(pk_seed, adrs);
+    v.extend_from_slice(m);
+    trunc16(sha256(&v))
+}
+
+/// PRF (FIPS 205 section 11.2): Trunc_n(SHA-256(prefix || SK.seed)).
+pub fn prf(pk_seed: &[u8; SLH_N], sk_seed: &[u8; SLH_N], adrs: &Adrs) -> [u8; SLH_N] {
+    let mut v = sha256_prefix(pk_seed, adrs);
+    v.extend_from_slice(sk_seed);
+    trunc16(sha256(&v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +205,53 @@ mod tests {
         let long = mgf1_sha256(b"seed", 64);
         assert_eq!(&long[..32], &short[..]);
         assert_eq!(mgf1_sha256(b"seed", 0).len(), 0);
+    }
+
+    #[test]
+    fn adrs_layout_and_compression_match_fips205() {
+        let mut a = Adrs::new();
+        a.set_layer(0);
+        a.set_tree(0);
+        a.set_type(adrs_type::WOTS_HASH);
+        a.set_keypair(7);
+        a.set_chain(12);
+        a.set_hash(5);
+        assert_eq!(encode_hex(&a.to_bytes()), "0000000000000000000000000000000000000000000000070000000c00000005");
+        assert_eq!(encode_hex(&a.compressed()), "00000000000000000000000000070000000c00000005");
+        let mut b = Adrs::new();
+        b.set_layer(6);
+        b.set_tree(12345);
+        b.set_type(adrs_type::TREE);
+        b.set_tree_height(9);
+        b.set_tree_index(77);
+        assert_eq!(encode_hex(&b.to_bytes()), "000000060000000000000000000030390000000200000000000000090000004d");
+        assert_eq!(encode_hex(&b.compressed()), "0600000000000030390200000000000000090000004d");
+        // set_type clears the type-dependent words (FIPS 205 setTypeAddress).
+        b.set_type(adrs_type::FORS_TREE);
+        assert_eq!(b.chain(), 0);
+        assert_eq!(b.hash_addr(), 0);
+    }
+
+    #[test]
+    fn sha256_tweakable_hashes_match_python_hashlib() {
+        // Vectors generated independently with Python hashlib using the
+        // FIPS 205 section 11.2 formulas at n = 16 (prefix = PK.seed ||
+        // 48 zero bytes || ADRS^c). PK.seed = 0..16, SK.seed = 16..32,
+        // ADRS = layer 0, tree 0, WOTS_HASH, keypair 7, chain 12, hash 5.
+        let pk: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let sk: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let mut a = Adrs::new();
+        a.set_type(adrs_type::WOTS_HASH);
+        a.set_keypair(7);
+        a.set_chain(12);
+        a.set_hash(5);
+        assert_eq!(encode_hex(&hash_f(&pk, &a, &[0xaa; SLH_N])), "084ce9456062dee61f2eab54a16cedf7");
+        assert_eq!(encode_hex(&prf(&pk, &sk, &a)), "d1f5087297d96524dbbea565dde35a63");
+        assert_eq!(encode_hex(&hash_h(&pk, &a, &[0x11; SLH_N], &[0x22; SLH_N])), "e6e840fb969acec93dce3d0b2808e5d7");
+        let mut m = Vec::new();
+        m.extend_from_slice(&[0x01; SLH_N]);
+        m.extend_from_slice(&[0x02; SLH_N]);
+        m.extend_from_slice(&[0x03; SLH_N]);
+        assert_eq!(encode_hex(&hash_t(&pk, &a, &m)), "d62ba5dcd5d0a37d7c5a5be68d674efd");
     }
 }
