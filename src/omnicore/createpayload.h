@@ -10,6 +10,7 @@ std::vector<unsigned char> CreatePayload_SimpleSend(uint32_t propertyId, uint64_
 std::vector<unsigned char> CreatePayload_SavingsMark(uint8_t subAction, uint32_t windowBlocks, uint8_t flags);
 std::vector<unsigned char> CreatePayload_SavingsCompromisedTxid(uint8_t subAction, const std::string& targetTxidHex);
 std::vector<unsigned char> CreatePayload_SavingsCompromisedSweep(const std::string& address);
+std::vector<unsigned char> CreatePayload_ReversibleSend(uint32_t propertyId, uint64_t amount, uint32_t windowBlocks);
 std::vector<unsigned char> CreatePayload_SendAll(uint8_t ecosystem);
 std::vector<unsigned char> CreatePayload_SendNonFungible(uint32_t propertyId, uint64_t tokenStart, uint64_t tokenEnd);
 std::vector<unsigned char> CreatePayload_SendToMany(uint32_t propertyId, std::vector<std::tuple<uint8_t, uint64_t>> outputValues);
