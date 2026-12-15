@@ -1,0 +1,26 @@
+# cloudflared config TEMPLATE for the PQB signet playground. Not live.
+# Going live needs Antony's yes: a Cloudflare account step, a hostname, and the tunnel itself.
+# Fill the <...> placeholders, save as %USERPROFILE%\.cloudflared\config.yml (Windows)
+# or ~/.cloudflared/config.yml (WSL/Linux).
+#
+# What goes through the tunnel (HTTPS only):
+#   explorer UI, explorer API (esplora REST incl. POST /tx), faucet.
+# What NEVER goes through the tunnel:
+#   node RPC (38332). It stays bound to 127.0.0.1. Do not add an ingress rule for it.
+# P2P (38333) is not exposed. A raw-TCP P2P route is an optional later decision (see README).
+
+tunnel: <TUNNEL_UUID>
+credentials-file: <PATH_TO>/.cloudflared/<TUNNEL_UUID>.json   # created by "cloudflared tunnel create"; keep it private
+
+ingress:
+  # Esplora REST API (Blockstream electrs --http-addr). Strangers' esplora_sync.py and POST /tx use this.
+  - hostname: <API_HOSTNAME>          # e.g. signet-api.<your-domain>
+    service: http://127.0.0.1:3002
+  # Esplora web UI (static build pointed at https://<API_HOSTNAME>).
+  - hostname: <EXPLORER_HOSTNAME>     # e.g. signet.<your-domain>
+    service: http://127.0.0.1:5000
+  # Faucet (faucet.py serve --trust-cf-header).
+  - hostname: <FAUCET_HOSTNAME>       # e.g. faucet.<your-domain>
+    service: http://127.0.0.1:8124
+  # Everything else: 404. Keep this last.
+  - service: http_status:404
