@@ -1414,6 +1414,21 @@ int CMPTransaction::logicMath_SimpleSend()
         return (PKT_ERROR_SEND -24);
     }
 
+    // REVERSIBLE-SENDS (interception matrix, s.7): a Simple Send (v0) from
+    // a savings-marked address does not credit the receiver immediately; it
+    // is intercepted into the sender's SAVINGS_RESERVE as a pending
+    // reversible send under the mark's window, reusing the v1 engine.
+    // Crowdsale participation is suppressed for intercepted sends (s.7.1),
+    // self-sends are rejected, and a COMPROMISED sender is rejected --
+    // all inherited from logicMath_SimpleSendReversible().
+    {
+        std::map<std::string, SavingsMark>::const_iterator itMark = mapSavingsMarks.find(sender);
+        if (itMark != mapSavingsMarks.end()) {
+            savings_window_blocks = itMark->second.window_blocks;
+            return logicMath_SimpleSendReversible();
+        }
+    }
+
     int64_t nBalance = GetTokenBalance(sender, property, BALANCE);
     if (nBalance < (int64_t) nValue) {
         PrintToLog("%s(): rejected: sender %s has insufficient balance of property %d [%s < %s]\n",
