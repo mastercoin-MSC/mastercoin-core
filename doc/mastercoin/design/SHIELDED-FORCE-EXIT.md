@@ -2,8 +2,8 @@
 
 **PROPOSAL — not shipped, not reviewed, not activated.**
 
-**Status:** Design outline (sub-job -a of the #306 design series: research and
-outline). The shielded pool itself is not activated. Nothing in this document
+**Status:** Design in progress (sub-job -a: research and outline; sub-job
+-b: Q1/Q2 proposals in §4). The shielded pool itself is not activated. Nothing in this document
 is implemented unless a section explicitly says it exists in code today, with
 a file reference.
 **QA owner:** Muse Code is the QA owner for this design and for any
@@ -129,33 +129,129 @@ none is a drop-in.
 
 ## 4. Open questions
 
-Each question is stated as in #306. All are **Status: TODO**; candidate
-approaches are findings from §2–§3, not decisions.
+Q1 and Q2 are worked to proposal level below (sub-job -b). Q3 and Q4 remain
+**Status: TODO**; their candidate approaches are findings from §2–§3, not
+decisions.
 
 ### Q1. Exit with zero quorum cooperation
 
 *Question (from #306): how does a user exit with zero quorum cooperation,
 including if the operators have disappeared or turned malicious?*
-**Status: TODO**
+**Status: PROPOSAL (sub-job -b) — not shipped, not reviewed, not activated.**
 
-Candidate approaches found:
+#### Proposal: refresh-time pre-signed exit, extended at every transfer
 
-- Per-transfer pre-signed exit chains (Ark-shaped): every in-pool transfer
-  produces, at transfer time, a pre-signed L1 exit for the recipient against
-  the current reserve structure. Open problem: refresh needs operator
-  co-signing while the quorum is alive, and the exit's validity after
-  further transfers/sweeps is unproven — this is the §2 degradation in a new
-  form.
-- Anchor-based self-service exit: user proves note ownership and
-  non-spenditure against the last `MSC1`-anchored state root and claims
-  from the reserve under a timelock, with the claim itself anchored on L1.
-  Open problem: Bitcoin Script cannot verify the pool's ZK proofs today;
-  the BitVM line (#59) is the only in-repo path that could, and per §1 it
-  is not this exit.
-- Emergency-key fallback (federation pattern, §3): honest labelling —
-  this is a weaker guarantee than "unilateral" and would need Antony's
-  explicit acceptance as the stated limit, as #307's invariant-with-limits
-  framing allows.
+The only exit that needs no quorum cooperation *at exit time* is one whose
+authorization was completed *before* the quorum died. This proposal therefore
+moves all cooperation to the moments the quorum is demonstrably alive —
+peg-in and every in-pool transfer — and makes the exit itself a unilateral
+broadcast. It generalizes the peg-in refund that already exists (§2) instead
+of inventing a new trust object.
+
+**What the user must keep in advance.** At peg-in, and again at every
+in-pool transfer that pays them, the recipient's wallet must obtain and
+durably store an *exit package* before the transfer is treated as final:
+
+1. A fully pre-signed L1 transaction (the *exit transaction*) spending a
+   specifically identified reserve UTXO (or a defined tranche of one, see
+   below) to an L1 address the recipient controls, carrying the Omni
+   Type-0 SimpleSend payload that pays out the note's property and amount.
+   The quorum's signatures on it are collected at refresh time, while the
+   quorum is alive; the recipient's own signature can be added at exit time
+   or pre-applied, so broadcasting needs nobody else.
+2. The exit transaction is timelocked (`nLockTime` at a height safely after
+   the epoch in which the transfer settles, following the existing peg-in
+   refund pattern in `PRIVACY-FOUNDATION.md` §2.4.4), so it cannot race the
+   pool's normal operation while the quorum is healthy.
+3. The note's opening data (commitment opening, nullifier secret, and the
+   epoch/state root the note was created under), which the wallet already
+   needs to spend the note in-pool, plus the Merkle path of the note
+   commitment in the anchored note tree. This is what ties the exit package
+   to a specific anchored state (see Q2 for how it is spent).
+
+If the wallet does not hold a complete, verified exit package for a note,
+the wallet must warn that the note is *exit-uncovered*: covered only while
+the quorum lives. Accepting an uncovered note is a user-visible risk
+decision, never a silent default. This honesty rule is part of the proposal,
+not an implementation detail.
+
+**What the user broadcasts on L1.** When the quorum is dead (defined
+objectively: no new `MSC1` checkpoint anchored for a stated number of
+blocks, or a checkpoint the wallet cannot verify), the user waits for the
+exit transaction's `nLockTime`, then broadcasts it as-is. No operator
+signature, message, or server response is involved at this point. The
+transaction is authorized the way any pre-signed Bitcoin transaction is:
+the signatures were complete in advance, and the timelock is the only gate.
+
+**How the payout amount is established.** The amount and property ID are
+fixed inside the pre-signed SimpleSend payload at refresh time — they are
+exactly the amount and property of the note the package was issued for, as
+agreed by the quorum when it co-signed the transfer. The user cannot inflate
+them (any edit invalidates the quorum signatures), and the quorum cannot
+reduce them after the fact. Where a reserve UTXO backs many notes, the
+reserve must be structured at sweep time into per-note or fixed-tranche
+UTXOs so that one note's exit transaction spends an output whose value
+matches its claim; a shared, co-mingled reserve UTXO cannot support
+per-note pre-signed exits, because the first exit broadcast would consume
+the backing of every other note sharing that UTXO. This reserve-tranching
+requirement is a *new commitment* the pool does not make today (§2: sweeps
+today consolidate into a rotating reserve), and it is the proposal's main
+structural cost.
+
+**Scope limit, stated plainly.** This construction gives a true unilateral
+exit only for notes whose exit package was issued and not yet superseded:
+an un-circulated peg-in (already true today) and any note whose last
+transfer included a refresh. A note changes hands *without* a refresh only
+if a sender and recipient bypass the transfer protocol — inside the
+protocol, a transfer that does not produce the recipient's exit package
+does not settle. The residual degradation from §2 is therefore narrowed,
+not eliminated by magic: it survives exactly where a refresh was skipped,
+failed, or was issued against a reserve UTXO that a later sweep moved
+early. Sweeps must therefore never move a tranche UTXO before the
+`nLockTime` of the exit transaction spending it has passed *and* a
+replacement package has been issued — the existing §2.4.4 item 3 sweep
+discipline, strengthened from operational practice to a protocol rule,
+with admissions halted while any tranche is in an inconsistent state.
+
+#### Alternatives considered
+
+- **Anchor-based self-service exit** (prove note ownership against the
+  last `MSC1` state root and claim from the reserve under a timelock, with
+  Bitcoin Script adjudicating): *rejected for this proposal.* Bitcoin
+  Script cannot verify the pool's ZK membership/non-spenditure proofs
+  today, so the "claim" would in practice be adjudicated by whoever holds
+  reserve keys — the quorum again. The only in-repo path to on-chain proof
+  verification is the BitVM line (#59), which §1 excludes as this exit; it
+  remains a possible later upgrade that could replace the pre-signing
+  machinery, not a dependency this design may silently assume.
+- **Emergency-key fallback** (a separate timelocked key set, Liquid-style,
+  §3): *deferred, not adopted.* It is strictly weaker than the invariant in
+  #307 amendment 4 — it replaces trust in the quorum with trust in the
+  emergency holders — and it fails the "operators turned malicious" case
+  if the sets overlap. It is retained in §5 as a decision for Antony only
+  if he accepts that weaker guarantee as the disclosed limit.
+- **Do nothing beyond today's peg-in refund**: *rejected.* It leaves every
+  circulated balance hostage to quorum liveness, which is the gap #306
+  exists to close.
+
+#### Open risks (Q1)
+
+- **Reserve tranching cost.** Per-note/tranche UTXOs increase reserve UTXO
+  count, sweep fees, and L1 footprint, and may leak tranche structure
+  (privacy cost is Q3's section, -c).
+- **Refresh liveness coupling.** Making settlement conditional on exit
+  package delivery couples transfer finality to the recipient's wallet
+  being able to verify and store the package; offline recipients need a
+  deferred-acceptance flow this sub-job does not specify.
+- **Stale-package double-claim.** A superseded exit transaction and its
+  replacement both exist by construction; the timelock/sweep discipline
+  above is the only thing preventing an old package from being broadcast
+  against a tranche that was legitimately re-issued. This needs a formal
+  state argument in the -d adversarial review.
+- **Quorum mis-issuance.** A malicious quorum *while alive* can issue exit
+  packages against under-backed tranches; the ZK solvency proof constrains
+  aggregate backing, not per-tranche assignment. Per-tranche anchoring of
+  package issuance is an open sub-problem.
 
 ### Q2. Proving no unspent notes remain after escaping
 
@@ -163,21 +259,114 @@ Candidate approaches found:
 instruments they could spend after escaping?*
 **Status: TODO**
 
-Candidate approaches found:
+**Status: PROPOSAL (sub-job -b) — not shipped, not reviewed, not activated.**
 
-- Nullifier publication: the exit publishes the nullifiers of every note
-  being escaped, so any later in-pool spend of the same notes is detectable
-  and rejectable against the anchored nullifier set. Open problems: forcing
-  *completeness* (the user revealing all their notes, not a subset) and the
-  interaction with notes received after the last anchored epoch.
-- Whole-balance exit only: an escape must consume the user's entire pool
-  balance under one identity commitment, making subset-hiding impossible by
-  construction. Open problem: the pool deliberately has no single identity
-  per user (subaddresses are unlinkable, `MASTERCOIN-SPEC.md` §5.1), so
-  "entire balance" is not currently well-defined.
-- Bonded exit: the escape posts a bond slashable if a double-spend of an
-  escaped note appears within a challenge window. Open problem: slashing
-  needs an adjudicator (see Q1, anchor-based approach).
+First, a correction to the question's framing that the design must be
+honest about: *no* exit can prove a negative about instruments the pool
+cannot enumerate. The pool deliberately gives a user no single identity —
+subaddresses are unlinkable (`MASTERCOIN-SPEC.md` §5.1) — so "the user
+holds nothing else" is unprovable in general. What *can* be achieved, and
+what this proposal targets, is narrower and sufficient: **an escaped note
+can never be spent again, and an exit cannot be replayed or inflated** —
+so a user who keeps other notes gains nothing by escaping; those other
+notes are simply other notes, spendable only on their own terms, exactly
+as if the exit had never happened. Double-recovery, not continued
+participation, is the harm Q2 must prevent.
+
+#### Proposal: exit consumes the note, publicly and irreversibly
+
+1. **Nullifier revelation at exit.** The Q1 exit transaction carries, in
+   its OP_RETURN payload (or a companion anchor transaction broadcast with
+   it), the nullifier of every note it escapes. Nullifiers are already the
+   pool's spend-detection primitive in-pool; publishing them on L1 extends
+   the same check to the exit path. When the pool next anchors an epoch
+   (`MSC1`, §2), the anchored state must exclude — and any live or
+   returning operator must reject spends against — every nullifier that
+   has appeared in a confirmed L1 exit. A note whose nullifier is
+   published is dead in both worlds: spent on L1 by the exit, unspendable
+   in-pool by the nullifier set.
+2. **One package, one spend.** Each exit package (Q1) spends a specific
+   tranche UTXO exactly once; Bitcoin consensus itself prevents the same
+   package from paying out twice. A replacement package issued at a later
+   transfer spends a *different* tranche and publishes the *new* note's
+   nullifier, so package chains cannot be mixed to double-claim one note:
+   the claim is bound to (tranche UTXO, nullifier) as a pair, and either
+   half being consumed kills the claim.
+3. **Partial balances.** Exits are per-note (equivalently per-tranche),
+   never whole-balance. A user may escape one note and keep others; the
+   kept notes were never part of the escaped claim, so no completeness
+   proof over the user's holdings is required for soundness. Partial
+   *amounts* of a single note are not supported: a note escapes whole or
+   not at all, matching the pool's note model and avoiding change notes
+   that would need fresh exit packages issued by a possibly-dead quorum.
+4. **Notes received but not yet known to the user.** A note paid to one of
+   the user's subaddresses that the user's wallet has not yet scanned is
+   unaffected by any exit the user makes: it was never in an exit package
+   the user holds, its nullifier is unpublished, and it remains spendable
+   in-pool (or exitable after a refresh) if the quorum returns. If the
+   quorum never returns, such a note is exit-uncovered — the same
+   disclosed limit as Q1's skipped-refresh case, and the reason wallet
+   scanning state must be part of any future exit UX warning.
+5. **If the user lies.** The lies available are: publishing a nullifier
+   for a note they do not own (they cannot — a valid exit package exists
+   only for the note's holder, and the package's pre-signed payout pays
+   the holder's L1 address, so the lie spends someone else's exit only to
+   that person's address, while burning the note — griefing at most, and
+   only by someone who already holds the package, i.e. the holder);
+   broadcasting an exit and then attempting an in-pool spend of the same
+   note (rejected by the nullifier rule above once the exit confirms, and
+   detectable before confirmation because the exit transaction is public
+   in the mempool — operators and watchers can freeze the note's in-pool
+   spend on sight of its nullifier in an unconfirmed exit); and inflating
+   the amount (impossible without invalidating the quorum signatures,
+   Q1). The one lie that *works* is timing: broadcasting the exit while
+   racing an in-pool spend in the same block window, before either is
+   visible to the other system. The mitigation is ordering discipline, not
+   cryptography: in-pool spends of a note are final only after the spend's
+   epoch anchors, and an exit whose nullifier appears in an L1 block at or
+   before that anchor height wins; this race and its window are stated
+   here as a disclosed limit for the -d review to attack.
+
+#### Alternatives considered
+
+- **Whole-balance exit only** (one identity commitment per user, escape
+  consumes everything): *rejected.* It would make completeness provable
+  by construction, but only by abolishing unlinkable subaddresses — a
+  core privacy property of the pool (§5.1) — to solve a problem the
+  per-note nullifier rule already reduces to a bounded race. The privacy
+  loss is certain; the soundness gain is not needed.
+- **Bonded exit** (bond slashable on post-escape double-spend):
+  *rejected.* Slashing needs an adjudicator who can seize the bond on
+  evidence; on Bitcoin L1 today that adjudicator is again a key holder,
+  reintroducing the trusted party Q1 removed — and a bond sized to deter
+  must approach the note's value, doubling the capital a user must lock
+  to hold shielded funds.
+- **Completeness proof over a committed note set** (ZK proof that the
+  published nullifiers are *all* nullifiers derivable from the user's
+  keys): *deferred as research.* It is the only approach that answers the
+  question as literally posed, but it requires a key-derivation
+  commitment the pool does not have and a circuit that does not exist in
+  the codebase; listing it as the design would be overclaiming. If -d or
+  later work wants it, it is an addition to, not a substitute for, the
+  nullifier rule.
+
+#### Open risks (Q2)
+
+- **Nullifier publication is a privacy cost** (it links the exit to the
+  note's future non-spendability and shrinks anonymity sets); quantified
+  in Q3 (-c), not here.
+- **Returning-quorum reconciliation.** Operators who come back after exits
+  occurred must import L1-published nullifiers before resuming spends;
+  the resumption state machine is Q4 (-c). Until specified, assume the
+  pool must not resume in-pool spends for *any* note of an exited epoch
+  without that import.
+- **Unanchored-epoch notes.** Notes created after the last `MSC1` anchor
+  have nullifiers no anchored state knows; their exit still publishes the
+  nullifier on L1, but in-pool rejection depends on watchers seeing the
+  exit — a monitoring assumption, stated plainly.
+- **The same-block race** in item 5 above is bounded by the ordering rule
+  but not eliminated; -d must either tighten it or carry it as a
+  disclosed limit in the final decisions list.
 
 ### Q3. What an escape reveals publicly (privacy cost)
 
@@ -241,8 +430,9 @@ Candidate approaches / facts to build on:
 ## 6. What is left (for sub-jobs -b/-c/-d)
 
 - This sub-job (-a): branch, worktree, reading, and this outline. Done.
-- TODO (-b): work Q1 and Q2 to construction level (message flows, exact
-  transactions/proofs, failure cases).
+- Sub-job (-b): Q1 and Q2 worked to proposal level (pre-signed exit
+  packages with reserve tranching; per-note nullifier publication).
+  Done — see §4 Q1/Q2.
 - TODO (-c): work Q3 and Q4 (privacy-cost accounting per approach; reorg
   and resumption state machine), and remove the TODO markers section by
   section as they land.
