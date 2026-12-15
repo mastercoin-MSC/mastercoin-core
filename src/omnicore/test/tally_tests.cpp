@@ -16,12 +16,13 @@ BOOST_AUTO_TEST_CASE(empty_tally)
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, ACCEPT_RESERVE));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, PENDING));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, METADEX_RESERVE));
-    // TallyType out of range:
-    BOOST_CHECK_EQUAL(0, tally.getMoney(0, static_cast<TallyType>(5)));
+    BOOST_CHECK_EQUAL(0, tally.getMoney(0, SAVINGS_RESERVE));
+    // TallyType out of range (SAVINGS_RESERVE = 5 is the last valid type):
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, static_cast<TallyType>(6)));
+    BOOST_CHECK_EQUAL(0, tally.getMoney(0, static_cast<TallyType>(7)));
     // TallyType out of range:
-    BOOST_CHECK(!tally.updateMoney(0, 1, static_cast<TallyType>(5)));
     BOOST_CHECK(!tally.updateMoney(0, 1, static_cast<TallyType>(6)));
+    BOOST_CHECK(!tally.updateMoney(0, 1, static_cast<TallyType>(7)));
 
     BOOST_CHECK_EQUAL(0, tally.init());
     BOOST_CHECK_EQUAL(0, tally.next());
