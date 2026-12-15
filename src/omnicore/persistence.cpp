@@ -11,6 +11,7 @@
 #include <omnicore/log.h>
 #include <omnicore/mdex.h>
 #include <omnicore/rules.h>
+#include <omnicore/savings.h>
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
 #include <omnicore/utilsbitcoin.h>
@@ -60,6 +61,8 @@ static char const * const statePrefix[NUM_FILETYPES] = {
     "globals",
     "crowdsales",
     "mdexorders",
+    "pegstate",
+    "savings",
 };
 
 static bool is_state_prefix(std::string const &str)
@@ -90,20 +93,24 @@ static int write_msc_balances(std::ofstream& file, CHash256& hasher)
             int64_t acceptReserved = (*iter).second.getMoney(propertyId, ACCEPT_RESERVE);
             int64_t metadexReserved = (*iter).second.getMoney(propertyId, METADEX_RESERVE);
 
+            int64_t savingsReserved = (*iter).second.getMoney(propertyId, SAVINGS_RESERVE);
+
             // we don't allow 0 balances to read in, so if we don't write them
             // it makes things match up better between persisted state and processed state
-            if (0 == balance && 0 == sellReserved && 0 == acceptReserved && 0 == metadexReserved) {
+            if (0 == balance && 0 == sellReserved && 0 == acceptReserved && 0 == metadexReserved &&
+                0 == savingsReserved) {
                 continue;
             }
 
             emptyWallet = false;
 
-            lineOut.append(strprintf("%d:%d,%d,%d,%d;",
+            lineOut.append(strprintf("%d:%d,%d,%d,%d,%d;",
                     propertyId,
                     balance,
                     sellReserved,
                     acceptReserved,
-                    metadexReserved));
+                    metadexReserved,
+                    savingsReserved));
         }
 
         if (false == emptyWallet) {
@@ -215,10 +222,11 @@ static int input_msc_balances_string(const std::string& s)
         boost::split(curProperty, *iter, boost::is_any_of(":"), boost::token_compress_on);
         if (curProperty.size() != 2) return -1;
 
-        // "balance,sellreserved,acceptreserved,metadexreserved"
+        // "balance,sellreserved,acceptreserved,metadexreserved[,savingsreserved]"
+        // Accept legacy 4-column records (savings reserve defaults to 0) as well as current 5-column records.
         std::vector<std::string> curBalance;
         boost::split(curBalance, curProperty[1], boost::is_any_of(","), boost::token_compress_on);
-        if (curBalance.size() != 4) return -1;
+        if (curBalance.size() != 4 && curBalance.size() != 5) return -1;
 
         uint32_t propertyId = boost::lexical_cast<uint32_t>(curProperty[0]);
 
@@ -226,11 +234,13 @@ static int input_msc_balances_string(const std::string& s)
         int64_t sellReserved = boost::lexical_cast<int64_t>(curBalance[1]);
         int64_t acceptReserved = boost::lexical_cast<int64_t>(curBalance[2]);
         int64_t metadexReserved = boost::lexical_cast<int64_t>(curBalance[3]);
+        int64_t savingsReserved = (curBalance.size() == 5) ? boost::lexical_cast<int64_t>(curBalance[4]) : 0;
 
         if (balance) update_tally_map(strAddress, propertyId, balance, BALANCE);
         if (sellReserved) update_tally_map(strAddress, propertyId, sellReserved, SELLOFFER_RESERVE);
         if (acceptReserved) update_tally_map(strAddress, propertyId, acceptReserved, ACCEPT_RESERVE);
         if (metadexReserved) update_tally_map(strAddress, propertyId, metadexReserved, METADEX_RESERVE);
+        if (savingsReserved) update_tally_map(strAddress, propertyId, savingsReserved, SAVINGS_RESERVE);
     }
 
     return 0;
@@ -399,6 +409,194 @@ static int input_mp_mdexorder_string(const std::string& s)
     return 0;
 }
 
+{
+    std::vector<std::string> vstr;
+    boost::split(vstr, s, boost::is_any_of(","), boost::token_compress_off);
+    if (vstr.empty()) return -1;
+
+    try {
+        if (vstr[0] == "B") {
+            if (vstr.size() != 4 || vstr[2].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const std::string& address = vstr[2];
+            const int64_t amount = boost::lexical_cast<int64_t>(vstr[3]);
+            if (amount <= 0) return -1;
+            if (!g_peg_bond_tranches.emplace(std::make_pair(propertyId, address), amount).second) return -1;
+            return 0;
+        }
+        if (vstr[0] == "R") {
+            if (vstr.size() != 5 || vstr[3].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const uint64_t epoch = boost::lexical_cast<uint64_t>(vstr[2]);
+            const std::string& address = vstr[3];
+            const int64_t amount = boost::lexical_cast<int64_t>(vstr[4]);
+            if (amount <= 0) return -1;
+            if (!g_peg_redeem_queue.emplace(PegRedeemKey{propertyId, epoch, address}, amount).second) return -1;
+            return 0;
+        }
+        if (vstr[0] == "W") {
+            if (vstr.size() != 5 || vstr[2].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const std::string& address = vstr[2];
+            const int64_t amount = boost::lexical_cast<int64_t>(vstr[3]);
+            const int32_t execBlock = boost::lexical_cast<int32_t>(vstr[4]);
+            if (amount <= 0) return -1;
+            if (!g_peg_withdraw_queue.emplace(std::make_pair(propertyId, address), PegWithdrawRequest{amount, execBlock}).second) return -1;
+            return 0;
+        }
+        if (vstr[0] == "O") {
+            if (vstr.size() != 6 || vstr[3].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const int32_t firstBlock = boost::lexical_cast<int32_t>(vstr[2]);
+            const std::string& oracleAddr = vstr[3];
+            const uint64_t price = boost::lexical_cast<uint64_t>(vstr[4]);
+            const uint64_t backedSupply = boost::lexical_cast<uint64_t>(vstr[5]);
+            auto it = g_peg_oracle_rounds.find(propertyId);
+            if (it == g_peg_oracle_rounds.end()) {
+                PegOracleRound round;
+                round.first_block = firstBlock;
+                round.attestations.emplace(oracleAddr, std::make_pair(price, backedSupply));
+                g_peg_oracle_rounds.emplace(propertyId, std::move(round));
+            } else {
+                if (it->second.first_block != firstBlock) return -1;
+                if (!it->second.attestations.emplace(oracleAddr, std::make_pair(price, backedSupply)).second) return -1;
+            }
+            return 0;
+        }
+    } catch (const boost::bad_lexical_cast&) {
+        return -1;
+    }
+
+    return -1;
+}
+
+static int write_savings_state(std::ofstream& file, CHash256& hasher)
+{
+    // M| records: savings marks (std::map iteration is deterministic, by address)
+    for (const auto& entry : mapSavingsMarks) {
+        const SavingsMark& mark = entry.second;
+        bool hasPending = mark.pending_change.has_value();
+        const PendingSavingsChange& pending = hasPending ? *mark.pending_change : PendingSavingsChange();
+        std::string lineOut = strprintf("M|%s|%s|%u|%d|%d|%d|%d|%s|%u|%d|%d",
+                entry.first,
+                mark.guardian,
+                mark.window_blocks,
+                mark.marked_block,
+                mark.compromised ? 1 : 0,
+                hasPending ? 1 : 0,
+                pending.is_removal ? 1 : 0,
+                pending.new_guardian,
+                pending.new_window,
+                pending.announced_block,
+                pending.effective_block);
+        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        file << lineOut << std::endl;
+    }
+
+    // P| records: pending reversible sends (std::map iteration is deterministic, by txid)
+    for (const auto& entry : mapPendingReversibleSends) {
+        const PendingReversibleSend& send = entry.second;
+        std::string lineOut = strprintf("P|%s|%s|%s|%s|%u|%d|%d|%u|%d",
+                send.txid.ToString(),
+                send.sender,
+                send.receiver,
+                send.guardian,
+                send.property_id,
+                send.amount,
+                send.created_block,
+                send.created_tx_idx,
+                send.expiry_block);
+        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        file << lineOut << std::endl;
+    }
+
+    return 0;
+}
+
+static int input_savings_string(const std::string& s)
+{
+    std::vector<std::string> vstr;
+    boost::split(vstr, s, boost::is_any_of("|"), boost::token_compress_off);
+    if (vstr.empty()) return -1;
+
+    if (vstr[0] == "M") {
+        // M|address|guardian|window|markedBlock|compromised|hasPending|isRemoval|newGuardian|newWindow|announcedBlock|effectiveBlock
+        if (vstr.size() != 12) return -1;
+        SavingsMark mark;
+        mark.guardian = vstr[2];
+        mark.window_blocks = boost::lexical_cast<uint32_t>(vstr[3]);
+        mark.marked_block = boost::lexical_cast<int>(vstr[4]);
+        mark.compromised = boost::lexical_cast<unsigned int>(vstr[5]) != 0;
+        if (boost::lexical_cast<unsigned int>(vstr[6]) != 0) {
+            PendingSavingsChange pending;
+            pending.is_removal = boost::lexical_cast<unsigned int>(vstr[7]) != 0;
+            pending.new_guardian = vstr[8];
+            pending.new_window = boost::lexical_cast<uint32_t>(vstr[9]);
+            pending.announced_block = boost::lexical_cast<int>(vstr[10]);
+            pending.effective_block = boost::lexical_cast<int>(vstr[11]);
+            mark.pending_change = pending;
+        }
+        mapSavingsMarks[vstr[1]] = mark;
+        return 0;
+    }
+
+    if (vstr[0] == "P") {
+        // P|txid|sender|receiver|guardian|propertyId|amount|createdBlock|createdTxIdx|expiryBlock
+        if (vstr.size() != 10) return -1;
+        PendingReversibleSend send;
+        send.txid = uint256S(vstr[1]);
+        send.sender = vstr[2];
+        send.receiver = vstr[3];
+        send.guardian = vstr[4];
+        send.property_id = boost::lexical_cast<uint32_t>(vstr[5]);
+        send.amount = boost::lexical_cast<int64_t>(vstr[6]);
+        send.created_block = boost::lexical_cast<int>(vstr[7]);
+        send.created_tx_idx = boost::lexical_cast<unsigned int>(vstr[8]);
+        send.expiry_block = boost::lexical_cast<int>(vstr[9]);
+        mapPendingReversibleSends[send.txid] = send;
+        return 0;
+    }
+
+    return -1;
+}
+
+// Verifies the spec s.5.2 sum invariant after balances + savings have loaded:
+// for every (address, property), the sum of pending-send amounts from that
+// address equals its SAVINGS_RESERVE tally (and vice versa).
+static bool verify_savings_reserve_invariant()
+{
+    std::map<std::pair<std::string, uint32_t>, int64_t> sums;
+    for (const auto& entry : mapPendingReversibleSends) {
+        sums[std::make_pair(entry.second.sender, entry.second.property_id)] += entry.second.amount;
+    }
+    for (const auto& entry : sums) {
+        int64_t reserved = 0;
+        auto it = mp_tally_map.find(entry.first.first);
+        if (it != mp_tally_map.end()) {
+            reserved = it->second.getMoney(entry.first.second, SAVINGS_RESERVE);
+        }
+        if (reserved != entry.second) {
+            PrintToLog("Savings persistence: SAVINGS_RESERVE invariant violated for %s property %u (pending sum %d, reserved %d)\n",
+                    entry.first.first, entry.first.second, entry.second, reserved);
+            return false;
+        }
+    }
+    for (auto& entry : mp_tally_map) {
+        CMPTally& tally = entry.second;
+        tally.init();
+        uint32_t propertyId = 0;
+        while (0 != (propertyId = tally.next())) {
+            int64_t reserved = tally.getMoney(propertyId, SAVINGS_RESERVE);
+            if (reserved != 0 && sums.find(std::make_pair(entry.first, propertyId)) == sums.end()) {
+                PrintToLog("Savings persistence: SAVINGS_RESERVE invariant violated for %s property %u (reserved %d, no pending sends)\n",
+                        entry.first, propertyId, reserved);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static int write_state_file(const CBlockIndex* pBlockIndex, int what)
 {
     auto fileName = strprintf("%s-%s.dat", statePrefix[what], pBlockIndex->GetBlockHash().ToString());
@@ -435,6 +633,12 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
 
         case FILETYPE_MDEXORDERS:
             result = write_mp_metadex(file, hasher);
+            break;
+
+            break;
+
+        case FILETYPE_SAVINGS:
+            result = write_savings_state(file, hasher);
             break;
     }
 
@@ -525,6 +729,7 @@ int PersistInMemoryState(const CBlockIndex* pBlockIndex)
     write_state_file(pBlockIndex, FILETYPE_GLOBALS);
     write_state_file(pBlockIndex, FILETYPE_CROWDSALES);
     write_state_file(pBlockIndex, FILETYPE_MDEXORDERS);
+    write_state_file(pBlockIndex, FILETYPE_SAVINGS);
 
     // clean-up the directory
     prune_state_files(pBlockIndex);
@@ -576,6 +781,14 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
             // ...
             metadex.clear();
             inputLineFunc = input_mp_mdexorder_string;
+            break;
+
+            break;
+
+        case FILETYPE_SAVINGS:
+            mapSavingsMarks.clear();
+            mapPendingReversibleSends.clear();
+            inputLineFunc = input_savings_string;
             break;
 
         default:
@@ -637,6 +850,11 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
             PrintToLog("File %s loaded, but failed hash validation!\n", filename);
             res = -1;
         }
+    }
+
+    if (what == FILETYPE_SAVINGS && res == 0 && !verify_savings_reserve_invariant()) {
+        PrintToLog("Savings persistence: invariant check failed for %s\n", filename);
+        res = -1;
     }
 
     PrintToLog("%s(%s), loaded lines= %d, res= %d\n", __FUNCTION__, filename, lines, res);
