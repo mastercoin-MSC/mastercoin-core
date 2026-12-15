@@ -13,6 +13,7 @@
 #include <omnicore/peg.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
+#include <omnicore/savings.h>
 #include <omnicore/utilsbitcoin.h>
 
 #include <arith_uint256.h>
@@ -160,6 +161,14 @@ std::string GenerateConsensusString(const uint32_t propertyId, const std::string
  *   "%d|%d|%d|%d|%d" - "propertyid|propertyiddesired|deadline|usertokens|issuertokens"
  *
  * Note: ordered by property ID.
+ *
+ * ---STAGE 7 - SAVINGS STATE---
+ * Format specifiers & placeholders:
+ *   "SAVINGS_MARK|%s|%s|%u|%d|%d|%d|%d|%s|%u|%d" - "address|guardian|window|marked_block|compromised|has_pending|is_removal|new_guardian|new_window|effective_block"
+ *   "SAVINGS_PENDING|%s|%s|%s|%s|%u|%d|%d|%u|%d" - "txid|sender|receiver|guardian|propertyid|amount|created_block|created_tx_idx|expiry_block"
+ *
+ * Note: marks ordered lexicographically by address; pending sends ordered
+ * ascending by txid. Zero writes when both maps are empty (feature inactive).
  *
  * ---STAGE 6 - PROPERTIES---
  * Format specifiers & placeholders:
@@ -330,6 +339,45 @@ uint256 GetConsensusHash()
         }
     }
 
+    // Stage 8 - Savings State (REVERSIBLE-SENDS s.6; Stage 7 is the peg stage
+    // above, appended after it so both stages write zero bytes while their
+    // features are inactive): active savings marks
+    // (std::map natural order = lexicographic by address), then pending
+    // reversible sends (ordered ascending by arith_uint256(txid)).
+    // When both maps are empty - guaranteed while FEATURE_SAVINGS has never
+    // activated - this stage writes zero bytes, so the consensus hash is
+    // bit-for-bit identical to maintained.
+    for (std::map<std::string, SavingsMark>::const_iterator it = mapSavingsMarks.begin(); it != mapSavingsMarks.end(); ++it) {
+        const SavingsMark& mark = it->second;
+        bool hasPending = mark.pending_change.has_value();
+        bool isRemoval = hasPending && mark.pending_change->is_removal;
+        std::string dataStr = strprintf("SAVINGS_MARK|%s|%s|%u|%d|%d|%d|%d|%s|%u|%d",
+                it->first, mark.guardian, mark.window_blocks, mark.marked_block,
+                mark.compromised ? 1 : 0, hasPending ? 1 : 0, isRemoval ? 1 : 0,
+                hasPending ? mark.pending_change->new_guardian : "",
+                hasPending ? mark.pending_change->new_window : 0,
+                hasPending ? mark.pending_change->effective_block : 0);
+        if (msc_debug_consensus_hash) PrintToLog("Adding savings mark to consensus hash: %s\n", dataStr);
+        hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+    }
+    {
+        std::vector<std::pair<arith_uint256, std::string> > vecPending;
+        for (std::map<uint256, PendingReversibleSend>::const_iterator it = mapPendingReversibleSends.begin(); it != mapPendingReversibleSends.end(); ++it) {
+            const PendingReversibleSend& pending = it->second;
+            std::string dataStr = strprintf("SAVINGS_PENDING|%s|%s|%s|%s|%u|%d|%d|%u|%d",
+                    pending.txid.GetHex(), pending.sender, pending.receiver, pending.guardian,
+                    pending.property_id, pending.amount, pending.created_block,
+                    pending.created_tx_idx, pending.expiry_block);
+            vecPending.emplace_back(UintToArith256(pending.txid), dataStr);
+        }
+        std::sort(vecPending.begin(), vecPending.end());
+        for (std::vector<std::pair<arith_uint256, std::string> >::iterator it = vecPending.begin(); it != vecPending.end(); ++it) {
+            const std::string& dataStr = it->second;
+            if (msc_debug_consensus_hash) PrintToLog("Adding pending reversible send to consensus hash: %s\n", dataStr);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+    }
+
     // extract the final result and return the hash
     uint256 consensusHash;
     hasher.Finalize(consensusHash.begin());
@@ -392,6 +440,28 @@ uint256 GetBalancesHash(const uint32_t hashPropertyId)
             std::string dataStr = GenerateConsensusString(tally, address, propertyId, includePeg);
             if (dataStr.empty()) continue;
             if (msc_debug_consensus_hash) PrintToLog("Adding data to balances hash: %s\n", dataStr);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+    }
+
+    // Stage 7b for balances hash (REVERSIBLE-SENDS s.6.4): pending reversible
+    // sends matching hashPropertyId only, ordered ascending by txid; no
+    // writes when there are none, so the hash is unchanged while inactive.
+    {
+        std::vector<std::pair<arith_uint256, std::string> > vecPending;
+        for (std::map<uint256, PendingReversibleSend>::const_iterator it = mapPendingReversibleSends.begin(); it != mapPendingReversibleSends.end(); ++it) {
+            const PendingReversibleSend& pending = it->second;
+            if (pending.property_id != hashPropertyId) continue;
+            std::string dataStr = strprintf("SAVINGS_PENDING|%s|%s|%s|%s|%u|%d|%d|%u|%d",
+                    pending.txid.GetHex(), pending.sender, pending.receiver, pending.guardian,
+                    pending.property_id, pending.amount, pending.created_block,
+                    pending.created_tx_idx, pending.expiry_block);
+            vecPending.emplace_back(UintToArith256(pending.txid), dataStr);
+        }
+        std::sort(vecPending.begin(), vecPending.end());
+        for (std::vector<std::pair<arith_uint256, std::string> >::iterator it = vecPending.begin(); it != vecPending.end(); ++it) {
+            const std::string& dataStr = it->second;
+            if (msc_debug_consensus_hash) PrintToLog("Adding pending reversible send to balances hash: %s\n", dataStr);
             hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
         }
     }
