@@ -2,7 +2,7 @@
 #define BITCOIN_OMNICORE_MEMPOOL_H
 
 #include <coins.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <uint256.h>
 
 #include <stdint.h>

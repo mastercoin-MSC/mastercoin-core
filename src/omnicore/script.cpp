@@ -9,10 +9,11 @@
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <script/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <serialize.h>
 #include <util/strencodings.h>
 
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -105,6 +106,17 @@ bool GetScriptPushes(const CScript& script, std::vector<std::string>& vstrRet, b
  * @param vSolutionsRet[out]  The extracted public keys or hashes
  * @return True if a standard script was found
  */
+// Core 32.1 removed the template-matching placeholder opcodes from
+// script/script.h. SafeSolver below is Omni's own copy of the pre-32.1 Solver
+// template matcher and still uses them as pattern markers (they never appear
+// in real scripts). Values are exactly those the maintained (24.1) tree
+// defines in script/script.h: OP_SMALLINTEGER = 0xfa, OP_PUBKEYS = 0xfb,
+// OP_PUBKEYHASH = 0xfd, OP_PUBKEY = 0xfe.
+static constexpr opcodetype OP_SMALLINTEGER = static_cast<opcodetype>(0xfa);
+static constexpr opcodetype OP_PUBKEYS = static_cast<opcodetype>(0xfb);
+static constexpr opcodetype OP_PUBKEYHASH = static_cast<opcodetype>(0xfd);
+static constexpr opcodetype OP_PUBKEY = static_cast<opcodetype>(0xfe);
+
 bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std::vector<unsigned char> >& vSolutionsRet)
 {
     // Templates
@@ -305,18 +317,18 @@ CTxDestination DecodeOmniDestination(const std::string& address)
 
 std::string EncodeOmniDestination(const CTxDestination& dest)
 {
-    Span<const unsigned char> span;
+    std::span<const unsigned char> span;
     std::vector<unsigned char> data{0};
     auto encoding = bech32::Encoding::BECH32;
     if (auto id = std::get_if<WitnessV0KeyHash>(&dest)) {
-        span = Span{id->begin(), id->end()};
+        span = std::span{id->begin(), id->end()};
     } else
     if (auto id = std::get_if<WitnessV0ScriptHash>(&dest)) {
-        span = Span{id->begin(), id->end()};
+        span = std::span{id->begin(), id->end()};
     } else
     if (auto id = std::get_if<WitnessV1Taproot>(&dest)) {
         data[0] = 1;
-        span = Span{id->begin(), id->end()};
+        span = std::span{id->begin(), id->end()};
         encoding = bech32::Encoding::BECH32M;
     } else
         return {};

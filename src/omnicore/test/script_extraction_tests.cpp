@@ -3,6 +3,7 @@
 #include <base58.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <test/util/common.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 

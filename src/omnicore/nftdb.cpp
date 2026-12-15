@@ -35,7 +35,7 @@ struct NFTKey : BaseKey {
     int64_t tokenIdEnd = 0;
 
     SERIALIZE_METHODS(NFTKey, obj) {
-        READWRITEAS(BaseKey, obj);
+        READWRITE(AsBase<BaseKey>(obj));
         READWRITE(obj.tokenIdStart);
         READWRITE(obj.tokenIdEnd);
     }

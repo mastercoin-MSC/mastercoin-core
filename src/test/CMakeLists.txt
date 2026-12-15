@@ -140,7 +140,52 @@ add_executable(test_bitcoin
   validation_tests.cpp
   validationinterface_tests.cpp
   versionbits_tests.cpp
+  ../omnicore/test/alert_tests.cpp
+  ../omnicore/test/change_issuer_tests.cpp
+  ../omnicore/test/checkpoint_tests.cpp
+  ../omnicore/test/create_payload_tests.cpp
+  ../omnicore/test/create_tx_tests.cpp
+  ../omnicore/test/crowdsale_participation_tests.cpp
+  ../omnicore/test/dex_purchase_tests.cpp
+  ../omnicore/test/encoding_b_tests.cpp
+  ../omnicore/test/encoding_c_tests.cpp
+  ../omnicore/test/exodus_tests.cpp
+  ../omnicore/test/iterator_tests.cpp
+  ../omnicore/test/lock_tests.cpp
+  ../omnicore/test/marker_tests.cpp
+  ../omnicore/test/mbstring_tests.cpp
+  ../omnicore/test/nftdb_tests.cpp
+  ../omnicore/test/obfuscation_tests.cpp
+  ../omnicore/test/output_restriction_tests.cpp
+  ../omnicore/test/params_tests.cpp
+  ../omnicore/test/parsing_a_tests.cpp
+  ../omnicore/test/parsing_b_tests.cpp
+  ../omnicore/test/parsing_c_tests.cpp
+  ../omnicore/test/rounduint64_tests.cpp
+  ../omnicore/test/rules_txs_tests.cpp
+  ../omnicore/test/script_dust_tests.cpp
+  ../omnicore/test/script_extraction_tests.cpp
+  ../omnicore/test/script_safeaddress_tests.cpp
+  ../omnicore/test/script_solver_tests.cpp
+  ../omnicore/test/sender_bycontribution_tests.cpp
+  ../omnicore/test/sender_firstin_tests.cpp
+  ../omnicore/test/strtoint64_tests.cpp
+  ../omnicore/test/swapbyteorder_tests.cpp
+  ../omnicore/test/tally_tests.cpp
+  ../omnicore/test/uint256_extensions_tests.cpp
+  ../omnicore/test/utils_tx.cpp
+  ../omnicore/test/version_tests.cpp
 )
+
+# Omni: funded_send_tests.cpp is a wallet test (interfaces::Wallet,
+# CreateFundedTransaction is ENABLE_WALLET-gated in wallettxbuilder.h, and
+# Core 32 removed the legacy SPKM APIs it uses). Build it only in wallet-on
+# builds, mirroring the upstream gating of src/wallet/test below. It is
+# also the known tolerated-abort file on the maintained baseline. Porting it
+# to the descriptor-wallet APIs is a recorded decision item (2056 gap list).
+if(ENABLE_WALLET)
+  target_sources(test_bitcoin PRIVATE ../omnicore/test/funded_send_tests.cpp)
+endif()
 
 include(TargetDataSources)
 target_json_data_sources(test_bitcoin
@@ -164,6 +209,7 @@ add_windows_application_manifest(test_bitcoin)
 target_link_libraries(test_bitcoin
   core_interface
   test_util
+  leveldb
   bitcoin_cli
   bitcoin_node
   bitcoin_consensus

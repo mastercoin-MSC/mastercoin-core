@@ -12,7 +12,7 @@
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/version.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <node/interface_ui.h>
 
 #include <stdint.h>

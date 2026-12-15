@@ -12,8 +12,10 @@
 #include <chainparams.h>
 #include <key_io.h>
 #include <stdexcept>
-#include <shutdown.h>
 #include <sync.h>
+#include <node/abort.h>
+#include <node/context.h>
+#include <util/translation.h>
 
 #include <stdint.h>
 #include <string>
@@ -58,7 +60,11 @@ void MayAbortNode(const std::string& message)
     if (!gArgs.GetBoolArg("-overrideforcedshutdown", false)) {
         fs::path persistPath = gArgs.GetDataDirNet() / "MP_persist";
         if (fs::exists(persistPath)) fs::remove_all(persistPath); // prevent the node being restarted without a reparse after forced shutdown
-        AbortNode(message);
+        if (omniValidationInterface) {
+            if (auto* nc = omniValidationInterface->GetNodeContext()) {
+                node::AbortNode(nc->shutdown_request, nc->exit_status, Untranslated(message), nc->warnings.get());
+            }
+        }
     }
 }
 
@@ -70,6 +76,8 @@ struct DataVisitor
     std::vector<unsigned char> operator()(const WitnessV0ScriptHash& witnessScriptHash) const { return {witnessScriptHash.begin(), witnessScriptHash.end()}; }
     std::vector<unsigned char> operator()(const WitnessV0KeyHash& witnessKeyHash) const { return {witnessKeyHash.begin(), witnessKeyHash.end()}; }
     std::vector<unsigned char> operator()(const WitnessV1Taproot& witnessTaproot) const { return {witnessTaproot.begin(), witnessTaproot.end()}; }
+    std::vector<unsigned char> operator()(const PubKeyDestination& pubKeyDest) const { return {}; }
+    std::vector<unsigned char> operator()(const PayToAnchor& anchor) const { return {}; }
     std::vector<unsigned char> operator()(const WitnessUnknown& witnessUnknown) const { return {}; }
 };
 
@@ -105,22 +113,22 @@ std::optional<std::pair<unsigned int, uint256>> AddressToUint(const std::string&
 
 bool MainNet()
 {
-    return Params().NetworkIDString() == "main";
+    return Params().GetChainTypeString() == "main";
 }
 
 bool TestNet()
 {
-    return Params().NetworkIDString() == "test";
+    return Params().GetChainTypeString() == "test";
 }
 
 bool RegTest()
 {
-    return Params().NetworkIDString() == "regtest";
+    return Params().GetChainTypeString() == "regtest";
 }
 
 bool UnitTest()
 {
-    return Params().NetworkIDString() == "unittest";
+    return Params().GetChainTypeString() == "unittest";
 }
 
 bool isNonMainNet()

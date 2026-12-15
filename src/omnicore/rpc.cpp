@@ -49,6 +49,7 @@
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <rpc/server.h>
+#include <rpc/server_util.h>
 #include <rpc/util.h>
 #include <tinyformat.h>
 #include <txmempool.h>
@@ -188,9 +189,9 @@ bool BalanceToJSON(const std::string& address, uint32_t property, UniValue& bala
 }
 
 // display the non-fungible tokens owned by an address for a property
-UniValue omni_getnonfungibletokens(const JSONRPCRequest& request)
+RPCMethod omni_getnonfungibletokens()
 {
-    RPCHelpMan{"omni_getnonfungibletokens",
+    return RPCMethod{"omni_getnonfungibletokens",
        "\nReturns the non-fungible tokens for a given address. Optional property ID filter.\n",
        {
            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "the address"},
@@ -218,7 +219,10 @@ UniValue omni_getnonfungibletokens(const JSONRPCRequest& request)
            HelpExampleCli("omni_getnonfungibletokens", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\" 1")
            + HelpExampleRpc("omni_getnonfungibletokens", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\", 1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     EnsureNotProcessingBlock();
     if (!IsFeatureActivated(FEATURE_NFTS, GetHeight())) {
@@ -256,12 +260,14 @@ UniValue omni_getnonfungibletokens(const JSONRPCRequest& request)
     }
 
     return propertyRanges;
+},
+    };
 }
 
 // provides all data for a specific token
-UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
+RPCMethod omni_getnonfungibletokendata()
 {
-    RPCHelpMan{"omni_getnonfungibletokendata",
+    return RPCMethod{"omni_getnonfungibletokendata",
        "\nReturns owner and all data set in a non-fungible token. If looking\n"
        "up a single token on tokenidstart can be specified only.\n",
        {
@@ -285,7 +291,10 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
            HelpExampleCli("omni_getnonfungibletokendata", "1 10 20")
            + HelpExampleRpc("omni_getnonfungibletokendata", "1, 10, 20")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     EnsureNotProcessingBlock();
     if (!IsFeatureActivated(FEATURE_NFTS, GetHeight())) {
@@ -352,12 +361,14 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
     }
 
     return result;
+},
+    };
 }
 
 // displays all the ranges and their addresses for a property
-UniValue omni_getnonfungibletokenranges(const JSONRPCRequest& request)
+RPCMethod omni_getnonfungibletokenranges()
 {
-    RPCHelpMan{"omni_getnonfungibletokenranges",
+    return RPCMethod{"omni_getnonfungibletokenranges",
        "\nReturns the ranges and their addresses for a non-fungible token property.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the property identifier"},
@@ -378,7 +389,10 @@ UniValue omni_getnonfungibletokenranges(const JSONRPCRequest& request)
            HelpExampleCli("omni_getnonfungibletokenranges", "1")
            + HelpExampleRpc("omni_getnonfungibletokenranges", "1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     EnsureNotProcessingBlock();
     if (!IsFeatureActivated(FEATURE_NFTS, GetHeight())) {
@@ -410,12 +424,14 @@ UniValue omni_getnonfungibletokenranges(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
 // Obtains details of a fee distribution
-static UniValue omni_getfeedistribution(const JSONRPCRequest& request)
+static RPCMethod omni_getfeedistribution()
 {
-    RPCHelpMan{"omni_getfeedistribution",
+    return RPCMethod{"omni_getfeedistribution",
        "\nGet the details for a fee distribution.\n",
        {
            {"distributionid", RPCArg::Type::NUM, RPCArg::Optional::NO, "(number, required) the distribution to obtain details for"},
@@ -441,7 +457,10 @@ static UniValue omni_getfeedistribution(const JSONRPCRequest& request)
            HelpExampleCli("omni_getfeedistribution", "1")
            + HelpExampleRpc("omni_getfeedistribution", "1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     int id = request.params[0].getInt<int>();
 
@@ -474,13 +493,15 @@ static UniValue omni_getfeedistribution(const JSONRPCRequest& request)
     }
     response.pushKV("recipients", recipients);
     return response;
+},
+    };
 }
 
 // Obtains all fee distributions for a property
 // TODO : Split off code to populate a fee distribution object into a separate function
-static UniValue omni_getfeedistributions(const JSONRPCRequest& request)
+static RPCMethod omni_getfeedistributions()
 {
-    RPCHelpMan{"omni_getfeedistributions",
+    return RPCMethod{"omni_getfeedistributions",
        "\nGet the details of all fee distributions for a property.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the property id to retrieve distributions for"},
@@ -509,7 +530,10 @@ static UniValue omni_getfeedistributions(const JSONRPCRequest& request)
            HelpExampleCli("omni_getfeedistributions", "1")
            + HelpExampleRpc("omni_getfeedistributions", "1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     EnsureNotProcessingBlock();
     uint32_t prop = ParsePropertyId(request.params[0]);
@@ -549,12 +573,14 @@ static UniValue omni_getfeedistributions(const JSONRPCRequest& request)
         response.push_back(responseObj);
     }
     return response;
+},
+    };
 }
 
 // Obtains the trigger value for fee distribution for a/all properties
-static UniValue omni_getfeetrigger(const JSONRPCRequest& request)
+static RPCMethod omni_getfeetrigger()
 {
-    RPCHelpMan{"omni_getfeetrigger",
+    return RPCMethod{"omni_getfeetrigger",
        "\nReturns the amount of fees required in the cache to trigger distribution.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "filter the results on this property id"},
@@ -573,7 +599,10 @@ static UniValue omni_getfeetrigger(const JSONRPCRequest& request)
            HelpExampleCli("omni_getfeetrigger", "3")
            + HelpExampleRpc("omni_getfeetrigger", "3")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = 0;
     if (0 < request.params.size()) {
@@ -602,6 +631,8 @@ static UniValue omni_getfeetrigger(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
 #ifdef ENABLE_WALLET
@@ -610,11 +641,10 @@ using namespace wallet;
 
 // Provides the fee share the wallet (or specific address) will receive from fee distributions
 #ifdef ENABLE_WALLET
-static UniValue omni_getfeeshare(const JSONRPCRequest& request)
+static RPCMethod omni_getfeeshare()
 {
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
 
-    RPCHelpMan{"omni_getfeeshare",
+    return RPCMethod{"omni_getfeeshare",
        "\nReturns the percentage share of fees distribution applied to the wallet (default) or address (if supplied).\n",
        {
            {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "retrieve the fee share for the supplied address"},
@@ -634,7 +664,11 @@ static UniValue omni_getfeeshare(const JSONRPCRequest& request)
            HelpExampleCli("omni_getfeeshare", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\" 1")
            + HelpExampleRpc("omni_getfeeshare", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\", 1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+
 
     std::string address;
     uint8_t ecosystem = 1;
@@ -684,13 +718,15 @@ static UniValue omni_getfeeshare(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 #endif
 
 // Provides the current values of the fee cache
-static UniValue omni_getfeecache(const JSONRPCRequest& request)
+static RPCMethod omni_getfeecache()
 {
-    RPCHelpMan{"omni_getfeecache",
+    return RPCMethod{"omni_getfeecache",
        "\nReturns the amount of fees cached for distribution.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "filter the results on this property id"},
@@ -709,7 +745,10 @@ static UniValue omni_getfeecache(const JSONRPCRequest& request)
            HelpExampleCli("omni_getfeecache", "31")
            + HelpExampleRpc("omni_getfeecache", "31")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = 0;
     if (0 < request.params.size()) {
@@ -743,12 +782,14 @@ static UniValue omni_getfeecache(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
 // generate a list of seed blocks based on the data in LevelDB
-static UniValue omni_getseedblocks(const JSONRPCRequest& request)
+static RPCMethod omni_getseedblocks()
 {
-    RPCHelpMan{"omni_getseedblocks",
+    return RPCMethod{"omni_getseedblocks",
        "\nReturns a list of blocks containing Omni transactions for use in seed block filtering.\n",
        {
            {"startblock", RPCArg::Type::NUM, RPCArg::Optional::NO, "the first block to look for Omni transactions (inclusive)"},
@@ -764,7 +805,10 @@ static UniValue omni_getseedblocks(const JSONRPCRequest& request)
            HelpExampleCli("omni_getseedblocks", "290000 300000")
            + HelpExampleRpc("omni_getseedblocks", "290000, 300000")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     int startHeight = request.params[0].getInt<int>();
     int endHeight = request.params[1].getInt<int>();
@@ -780,12 +824,14 @@ static UniValue omni_getseedblocks(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
 // obtain the payload for a transaction
-static UniValue omni_getpayload(const JSONRPCRequest& request)
+static RPCMethod omni_getpayload()
 {
-    RPCHelpMan{"omni_getpayload",
+    return RPCMethod{"omni_getpayload",
        "\nGet the payload for an Omni transaction.\n",
        {
            {"txid", RPCArg::Type::STR, RPCArg::Optional::NO, "the hash of the transaction to retrieve payload"},
@@ -801,7 +847,10 @@ static UniValue omni_getpayload(const JSONRPCRequest& request)
            HelpExampleCli("omni_getpayload", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
            + HelpExampleRpc("omni_getpayload", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint256 txid = ParseHashV(request.params[0], "txid");
 
@@ -822,13 +871,15 @@ static UniValue omni_getpayload(const JSONRPCRequest& request)
     payloadObj.pushKV("payload", mp_obj.getPayload());
     payloadObj.pushKV("payloadsize", mp_obj.getPayloadSize());
     return payloadObj;
+},
+    };
 }
 
 // determine whether to automatically commit transactions
 #ifdef ENABLE_WALLET
-static UniValue omni_setautocommit(const JSONRPCRequest& request)
+static RPCMethod omni_setautocommit()
 {
-    RPCHelpMan{"omni_setautocommit",
+    return RPCMethod{"omni_setautocommit",
        "\nSets the global flag that determines whether transactions are automatically committed and broadcast.\n",
        {
            {"flag", RPCArg::Type::BOOL, RPCArg::Optional::NO, "the flag"},
@@ -840,21 +891,23 @@ static UniValue omni_setautocommit(const JSONRPCRequest& request)
            HelpExampleCli("omni_setautocommit", "false")
            + HelpExampleRpc("omni_setautocommit", "false")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     autoCommit = request.params[0].get_bool();
     return autoCommit;
+},
+    };
 }
 #endif
 
 // display the tally map & the offer/accept list(s)
-static UniValue mscrpc(const JSONRPCRequest& request)
+static RPCMethod mscrpc()
 {
-#ifdef ENABLE_WALLET
-    auto [pwallet, _] = GetWalletFromContextForJSONRPCRequest(request);
-#endif
 
-    RPCHelpMan{"mscrpc",
+    return RPCMethod{"mscrpc",
         "\nReturns the number of blocks in the longest block chain.\n",
         {},
         RPCResult{
@@ -864,7 +917,13 @@ static UniValue mscrpc(const JSONRPCRequest& request)
             HelpExampleCli("mscrpc", "")
             + HelpExampleRpc("mscrpc", "")
         }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [pwallet, _] = GetWalletFromContextForJSONRPCRequest(request);
+#endif
+
 
     int extra = 0, extra2 = 0, extra3 = 0;
     if (0 < request.params.size()) extra = atoi(request.params[0].get_str());
@@ -1016,12 +1075,14 @@ static UniValue mscrpc(const JSONRPCRequest& request)
     }
 
     return GetHeight();
+},
+    };
 }
 
 // display an MP balance via RPC
-static UniValue omni_getbalance(const JSONRPCRequest& request)
+static RPCMethod omni_getbalance()
 {
-    RPCHelpMan{"omni_getbalance",
+    return RPCMethod{"omni_getbalance",
        "\nReturns the token balance for a given address and property.\n",
        {
            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "the address"},
@@ -1039,7 +1100,10 @@ static UniValue omni_getbalance(const JSONRPCRequest& request)
            HelpExampleCli("omni_getbalance", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\" 1")
            + HelpExampleRpc("omni_getbalance", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\", 1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     std::string address = ParseAddress(request.params[0]);
     uint32_t propertyId = ParsePropertyId(request.params[1]);
@@ -1051,11 +1115,13 @@ static UniValue omni_getbalance(const JSONRPCRequest& request)
     BalanceToJSON(address, propertyId, balanceObj, isPropertyDivisible(propertyId));
 
     return balanceObj;
+},
+    };
 }
 
-static UniValue omni_getallbalancesforid(const JSONRPCRequest& request)
+static RPCMethod omni_getallbalancesforid()
 {
-    RPCHelpMan{"omni_getallbalancesforid",
+    return RPCMethod{"omni_getallbalancesforid",
        "\nReturns a list of token balances for a given currency or property identifier.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the property identifier"},
@@ -1076,7 +1142,10 @@ static UniValue omni_getallbalancesforid(const JSONRPCRequest& request)
            HelpExampleCli("omni_getallbalancesforid", "1")
            + HelpExampleRpc("omni_getallbalancesforid", "1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
@@ -1111,11 +1180,13 @@ static UniValue omni_getallbalancesforid(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getallbalancesforaddress(const JSONRPCRequest& request)
+static RPCMethod omni_getallbalancesforaddress()
 {
-    RPCHelpMan{"omni_getallbalancesforaddress",
+    return RPCMethod{"omni_getallbalancesforaddress",
        "\nReturns a list of all token balances for a given address.\n",
        {
            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "the address"},
@@ -1137,7 +1208,10 @@ static UniValue omni_getallbalancesforaddress(const JSONRPCRequest& request)
            HelpExampleCli("omni_getallbalancesforaddress", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\"")
            + HelpExampleRpc("omni_getallbalancesforaddress", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     std::string address = ParseAddress(request.params[0]);
 
@@ -1171,6 +1245,8 @@ static UniValue omni_getallbalancesforaddress(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
 /** Returns all addresses that may be mine. */
@@ -1199,11 +1275,10 @@ static std::set<std::string> getWalletAddresses(const JSONRPCRequest& request, b
 }
 
 #ifdef ENABLE_WALLET
-static UniValue omni_getwalletbalances(const JSONRPCRequest& request)
+static RPCMethod omni_getwalletbalances()
 {
-    auto [pwallet, _] = GetWalletFromContextForJSONRPCRequest(request);
 
-    RPCHelpMan{"omni_getwalletbalances",
+    return RPCMethod{"omni_getwalletbalances",
        "\nReturns a list of the total token balances of the whole wallet.\n",
        {
            {"includewatchonly", RPCArg::Type::BOOL, RPCArg::DefaultHint{"false"}, "include balances of watchonly addresses"},
@@ -1225,7 +1300,11 @@ static UniValue omni_getwalletbalances(const JSONRPCRequest& request)
            HelpExampleCli("omni_getwalletbalances", "")
            + HelpExampleRpc("omni_getwalletbalances", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+    auto [pwallet, _] = GetWalletFromContextForJSONRPCRequest(request);
+
 
     bool fIncludeWatchOnly = false;
     if (request.params.size() > 0) {
@@ -1306,14 +1385,14 @@ static UniValue omni_getwalletbalances(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getwalletaddressbalances(const JSONRPCRequest& request)
+static RPCMethod omni_getwalletaddressbalances()
 {
 
-    auto [pwallet, _] = GetWalletFromContextForJSONRPCRequest(request);
-
-    RPCHelpMan{"omni_getwalletaddressbalances",
+    return RPCMethod{"omni_getwalletaddressbalances",
        "\nReturns a list of all token balances for every wallet address.\n",
        {
            {"includewatchonly", RPCArg::Type::BOOL, RPCArg::DefaultHint{"false"}, "include balances of watchonly addresses"},
@@ -1342,7 +1421,12 @@ static UniValue omni_getwalletaddressbalances(const JSONRPCRequest& request)
            HelpExampleCli("omni_getwalletaddressbalances", "")
            + HelpExampleRpc("omni_getwalletaddressbalances", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
+    auto [pwallet, _] = GetWalletFromContextForJSONRPCRequest(request);
+
 
     bool fIncludeWatchOnly = false;
     if (request.params.size() > 0) {
@@ -1394,12 +1478,14 @@ static UniValue omni_getwalletaddressbalances(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 #endif
 
-static UniValue omni_getproperty(const JSONRPCRequest& request)
+static RPCMethod omni_getproperty()
 {
-    RPCHelpMan{"omni_getproperty",
+    return RPCMethod{"omni_getproperty",
        "\nReturns details for about the tokens or smart property to lookup.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens or property"},
@@ -1428,7 +1514,10 @@ static UniValue omni_getproperty(const JSONRPCRequest& request)
            HelpExampleCli("omni_getproperty", "3")
            + HelpExampleRpc("omni_getproperty", "3")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
@@ -1454,11 +1543,13 @@ static UniValue omni_getproperty(const JSONRPCRequest& request)
     response.pushKV("totaltokens", strTotalTokens);
 
     return response;
+},
+    };
 }
 
-static UniValue omni_listproperties(const JSONRPCRequest& request)
+static RPCMethod omni_listproperties()
 {
-    RPCHelpMan{"omni_listproperties",
+    return RPCMethod{"omni_listproperties",
        "\nLists all tokens or smart properties. To get the total number of tokens, please use omni_getproperty.\n",
        {},
        RPCResult{
@@ -1484,7 +1575,10 @@ static UniValue omni_listproperties(const JSONRPCRequest& request)
            HelpExampleCli("omni_listproperties", "")
            + HelpExampleRpc("omni_listproperties", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     EnsureNotProcessingBlock();
 
@@ -1503,11 +1597,13 @@ static UniValue omni_listproperties(const JSONRPCRequest& request)
         }
     }
     return response;
+},
+    };
 }
 
-static UniValue omni_getcrowdsale(const JSONRPCRequest& request)
+static RPCMethod omni_getcrowdsale()
 {
-    RPCHelpMan{"omni_getcrowdsale",
+    return RPCMethod{"omni_getcrowdsale",
        "\nReturns information about a crowdsale.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the crowdsale"},
@@ -1550,7 +1646,10 @@ static UniValue omni_getcrowdsale(const JSONRPCRequest& request)
            HelpExampleCli("omni_getcrowdsale", "3 true")
            + HelpExampleRpc("omni_getcrowdsale", "3, true")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     bool showVerbose = (request.params.size() > 1) ? request.params[1].get_bool() : false;
@@ -1651,11 +1750,13 @@ static UniValue omni_getcrowdsale(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getactivecrowdsales(const JSONRPCRequest& request)
+static RPCMethod omni_getactivecrowdsales()
 {
-    RPCHelpMan{"omni_getactivecrowdsales",
+    return RPCMethod{"omni_getactivecrowdsales",
        "\nLists currently active crowdsales.\n",
        {},
        RPCResult{
@@ -1679,7 +1780,10 @@ static UniValue omni_getactivecrowdsales(const JSONRPCRequest& request)
            HelpExampleCli("omni_getactivecrowdsales", "")
            + HelpExampleRpc("omni_getactivecrowdsales", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     UniValue response(UniValue::VARR);
 
@@ -1720,11 +1824,13 @@ static UniValue omni_getactivecrowdsales(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getgrants(const JSONRPCRequest& request)
+static RPCMethod omni_getgrants()
 {
-    RPCHelpMan{"omni_getgrants",
+    return RPCMethod{"omni_getgrants",
        "\nReturns information about granted and revoked units of managed tokens.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the managed tokens to lookup"},
@@ -1756,7 +1862,10 @@ static UniValue omni_getgrants(const JSONRPCRequest& request)
            HelpExampleCli("omni_getgrants", "31")
            + HelpExampleRpc("omni_getgrants", "31")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
@@ -1804,11 +1913,13 @@ static UniValue omni_getgrants(const JSONRPCRequest& request)
     response.pushKV("issuances", issuancetxs);
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getorderbook(const JSONRPCRequest& request)
+static RPCMethod omni_getorderbook()
 {
-    RPCHelpMan{"omni_getorderbook",
+    return RPCMethod{"omni_getorderbook",
        "\nList active offers on the distributed token exchange.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "filter orders by property identifier for sale"},
@@ -1840,7 +1951,10 @@ static UniValue omni_getorderbook(const JSONRPCRequest& request)
            HelpExampleCli("omni_getorderbook", "2")
            + HelpExampleRpc("omni_getorderbook", "2")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     bool filterDesired = (request.params.size() > 1);
     uint32_t propertyIdForSale = ParsePropertyId(request.params[0]);
@@ -1876,17 +1990,14 @@ static UniValue omni_getorderbook(const JSONRPCRequest& request)
     UniValue response(UniValue::VARR);
     MetaDexObjectsToJSON(vecMetaDexObjects, response);
     return response;
+},
+    };
 }
 
-static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
+static RPCMethod omni_gettradehistoryforaddress()
 {
-#ifdef ENABLE_WALLET
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
-#else
-    std::unique_ptr<interfaces::Wallet> pWallet;
-#endif
 
-    RPCHelpMan{"omni_gettradehistoryforaddress",
+    return RPCMethod{"omni_gettradehistoryforaddress",
        "\nRetrieves the history of orders on the distributed exchange for the supplied address.\n"
        "\nNote:\n"
        "The documentation only covers the output for a trade, but there are also cancel transactions with different properties.\n",
@@ -1938,7 +2049,15 @@ static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
            HelpExampleCli("omni_gettradehistoryforaddress", "\"1MCHESTptvd2LnNp7wmr2sGTpRomteAkq8\"")
            + HelpExampleRpc("omni_gettradehistoryforaddress", "\"1MCHESTptvd2LnNp7wmr2sGTpRomteAkq8\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
 
     std::string address = ParseAddress(request.params[0]);
     uint64_t count = (request.params.size() > 1) ? request.params[1].getInt<int64_t>() : 10;
@@ -1974,11 +2093,13 @@ static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_gettradehistoryforpair(const JSONRPCRequest& request)
+static RPCMethod omni_gettradehistoryforpair()
 {
-    RPCHelpMan{"omni_gettradehistoryforpair",
+    return RPCMethod{"omni_gettradehistoryforpair",
        "\nRetrieves the history of trades on the distributed token exchange for the specified market.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the first side of the traded pair"},
@@ -2007,7 +2128,10 @@ static UniValue omni_gettradehistoryforpair(const JSONRPCRequest& request)
            HelpExampleCli("omni_gettradehistoryforpair", "1 12 500")
            + HelpExampleRpc("omni_gettradehistoryforpair", "1, 12, 500")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     // obtain property identifiers for pair & check valid parameters
     uint32_t propertyIdSideA = ParsePropertyId(request.params[0]);
@@ -2024,11 +2148,13 @@ static UniValue omni_gettradehistoryforpair(const JSONRPCRequest& request)
     UniValue response(UniValue::VARR);
     pDbTradeList->getTradesForPair(propertyIdSideA, propertyIdSideB, response, count);
     return response;
+},
+    };
 }
 
-static UniValue omni_getactivedexsells(const JSONRPCRequest& request)
+static RPCMethod omni_getactivedexsells()
 {
-    RPCHelpMan{"omni_getactivedexsells",
+    return RPCMethod{"omni_getactivedexsells",
        "\nReturns currently active offers on the distributed exchange.\n",
        {
            {"address", RPCArg::Type::STR, RPCArg::DefaultHint{"include any"}, "address filter"},
@@ -2065,7 +2191,10 @@ static UniValue omni_getactivedexsells(const JSONRPCRequest& request)
            HelpExampleCli("omni_getactivedexsells", "")
            + HelpExampleRpc("omni_getactivedexsells", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     std::string addressFilter;
 
@@ -2153,11 +2282,13 @@ static UniValue omni_getactivedexsells(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
+static RPCMethod omni_listblocktransactions()
 {
-    RPCHelpMan{"omni_listblocktransactions",
+    return RPCMethod{"omni_listblocktransactions",
        "\nLists all Omni transactions in a block.\n",
        {
            {"index", RPCArg::Type::NUM, RPCArg::Optional::NO, "the block height or block index"},
@@ -2172,7 +2303,10 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
         HelpExampleCli("omni_listblocktransactions", "279007")
         + HelpExampleRpc("omni_listblocktransactions", "279007")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     int blockHeight = request.params[0].getInt<int>();
 
@@ -2183,7 +2317,7 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
     CBlock block;
     {
         auto* pBlockIndex = GetActiveChain()[blockHeight];
-        if (!pBlockIndex || !node::ReadBlockFromDisk(block, pBlockIndex, Params().GetConsensus())) {
+        if (!pBlockIndex || !EnsureAnyChainman(request.context).m_blockman.ReadBlock(block, *pBlockIndex)) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read block from disk");
         }
     }
@@ -2193,7 +2327,7 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
     // now we want to loop through each of the transactions in the block and run against CMPTxList::exists
     // those that return positive add to our response array
     for(const auto& tx : block.vtx) {
-        if (pDbTransactionList->existsMPTX(tx->GetHash())) {
+        if (pDbTransactionList->existsMPTX(tx->GetHash().ToUint256())) {
             // later we can add a verbose flag to decode here, but for now callers can send returned txids into gettransaction_MP
             // add the txid into the response as it's an MP transaction
             response.push_back(tx->GetHash().GetHex());
@@ -2201,11 +2335,13 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
+static RPCMethod omni_listblockstransactions()
 {
-    RPCHelpMan{"omni_listblocktransactions",
+    return RPCMethod{"omni_listblocktransactions",
        "\nLists all Omni transactions in a given range of blocks.\n",
        {
            {"firstblock", RPCArg::Type::NUM, RPCArg::Optional::NO, "the index of the first block to consider"},
@@ -2221,7 +2357,10 @@ static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
            HelpExampleCli("omni_listblocktransactions", "279007 300000")
            + HelpExampleRpc("omni_listblocktransactions", "279007, 300000")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     int blockFirst = request.params[0].getInt<int>();
     int blockLast = request.params[1].getInt<int>();
@@ -2235,17 +2374,14 @@ static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 
-static UniValue omni_gettransaction(const JSONRPCRequest& request)
+static RPCMethod omni_gettransaction()
 {
-#ifdef ENABLE_WALLET
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
-#else
-    std::unique_ptr<interfaces::Wallet> pWallet;
-#endif
 
-    RPCHelpMan{"omni_gettransaction",
+    return RPCMethod{"omni_gettransaction",
        "\nGet detailed information about an Omni transaction.\n",
        {
            {"txid", RPCArg::Type::STR, RPCArg::Optional::NO, "the hash of the transaction to lookup"},
@@ -2265,14 +2401,22 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
                {RPCResult::Type::NUM, "version", "the transaction version"},
                {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
                {RPCResult::Type::STR, "type", "the transaction type as string"},
-               {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
+               {RPCResult::Type::OBJ_DYN, "", "other transaction type specific properties"},
            }
        },
        RPCExamples{
            HelpExampleCli("omni_gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
            + HelpExampleRpc("omni_gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
 
     uint256 hash = ParseHashV(request.params[0], "txid");
 
@@ -2287,14 +2431,15 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
     if (populateResult != 0) PopulateFailure(populateResult);
 
     return txobj;
+},
+    };
 }
 
 #ifdef ENABLE_WALLET
-static UniValue omni_listtransactions(const JSONRPCRequest& request)
+static RPCMethod omni_listtransactions()
 {
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
 
-    RPCHelpMan{"omni_listtransactions",
+    return RPCMethod{"omni_listtransactions",
        "\nList wallet transactions, optionally filtered by an address and block boundaries.\n",
        {
            {"address", RPCArg::Type::STR, RPCArg::DefaultHint{"\"*\""}, "address filter"},
@@ -2318,7 +2463,7 @@ static UniValue omni_listtransactions(const JSONRPCRequest& request)
                    {RPCResult::Type::BOOL, "valid", "whether the transaction is valid"},
                    {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
                    {RPCResult::Type::STR, "type", "the transaction type as string"},
-                   {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
+                   {RPCResult::Type::OBJ_DYN, "", "other transaction type specific properties"},
                }},
            }
        },
@@ -2326,7 +2471,11 @@ static UniValue omni_listtransactions(const JSONRPCRequest& request)
            HelpExampleCli("omni_listtransactions", "")
            + HelpExampleRpc("omni_listtransactions", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+
 
     // obtains parameters - default all wallet addresses & last 10 transactions
     std::string addressParam;
@@ -2369,18 +2518,15 @@ static UniValue omni_listtransactions(const JSONRPCRequest& request)
     }
 
     return response;
+},
+    };
 }
 #endif
 
-static UniValue omni_listpendingtransactions(const JSONRPCRequest& request)
+static RPCMethod omni_listpendingtransactions()
 {
-#ifdef ENABLE_WALLET
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
-#else
-    std::unique_ptr<interfaces::Wallet> pWallet;
-#endif
 
-    RPCHelpMan{"omni_listpendingtransactions",
+    return RPCMethod{"omni_listpendingtransactions",
        "\nReturns a list of unconfirmed Omni transactions, pending in the memory pool.\n"
        "\nAn optional filter can be provided to only include transactions which involve the given address.\n"
        "\nNote: the validity of pending transactions is uncertain, and the state of the memory pool may "
@@ -2402,7 +2548,7 @@ static UniValue omni_listpendingtransactions(const JSONRPCRequest& request)
                    {RPCResult::Type::NUM, "version", "the transaction version"},
                    {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
                    {RPCResult::Type::STR, "type", "the transaction type as string"},
-                   {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
+                   {RPCResult::Type::OBJ_DYN, "", "other transaction type specific properties"},
                }},
            }
        },
@@ -2410,7 +2556,15 @@ static UniValue omni_listpendingtransactions(const JSONRPCRequest& request)
            HelpExampleCli("omni_listpendingtransactions", "")
            + HelpExampleRpc("omni_listpendingtransactions", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
 
     std::string filterAddress;
     if (request.params.size() > 0) {
@@ -2429,11 +2583,13 @@ static UniValue omni_listpendingtransactions(const JSONRPCRequest& request)
     }
 
     return result;
+},
+    };
 }
 
-static UniValue omni_getinfo(const JSONRPCRequest& request)
+static RPCMethod omni_getinfo()
 {
-    RPCHelpMan{"omni_getinfo",
+    return RPCMethod{"omni_getinfo",
        "Returns various state information of the client and protocol.\n",
        {},
        RPCResult{
@@ -2463,7 +2619,10 @@ static UniValue omni_getinfo(const JSONRPCRequest& request)
            HelpExampleCli("omni_getinfo", "")
            + HelpExampleRpc("omni_getinfo", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     UniValue infoResponse(UniValue::VOBJ);
 
@@ -2516,11 +2675,13 @@ static UniValue omni_getinfo(const JSONRPCRequest& request)
     infoResponse.pushKV("alerts", alerts);
 
     return infoResponse;
+},
+    };
 }
 
-static UniValue omni_getactivations(const JSONRPCRequest& request)
+static RPCMethod omni_getactivations()
 {
-    RPCHelpMan{"omni_getactivations",
+    return RPCMethod{"omni_getactivations",
        "Returns pending and completed feature activations.\n",
        {},
        RPCResult{
@@ -2552,7 +2713,10 @@ static UniValue omni_getactivations(const JSONRPCRequest& request)
            HelpExampleCli("omni_getactivations", "")
            + HelpExampleRpc("omni_getactivations", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     UniValue response(UniValue::VOBJ);
 
@@ -2585,17 +2749,14 @@ static UniValue omni_getactivations(const JSONRPCRequest& request)
     response.pushKV("completedactivations", arrayCompletedActivations);
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getsto(const JSONRPCRequest& request)
+static RPCMethod omni_getsto()
 {
-#ifdef ENABLE_WALLET
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
-#else
-    std::unique_ptr<interfaces::Wallet> pWallet;
-#endif
 
-    RPCHelpMan{"omni_getsto",
+    return RPCMethod{"omni_getsto",
        "\nGet information and recipients of a send-to-owners transaction.\n",
        {
            {"txid", RPCArg::Type::STR, RPCArg::Optional::NO, "the hash of the transaction to lookup"},
@@ -2632,7 +2793,15 @@ static UniValue omni_getsto(const JSONRPCRequest& request)
            HelpExampleCli("omni_getsto", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\" \"*\"")
            + HelpExampleRpc("omni_getsto", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\", \"*\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
 
     uint256 hash = ParseHashV(request.params[0], "txid");
     std::string filterAddress;
@@ -2649,17 +2818,14 @@ static UniValue omni_getsto(const JSONRPCRequest& request)
     if (populateResult != 0) PopulateFailure(populateResult);
 
     return txobj;
+},
+    };
 }
 
-static UniValue omni_gettrade(const JSONRPCRequest& request)
+static RPCMethod omni_gettrade()
 {
-#ifdef ENABLE_WALLET
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
-#else
-    std::unique_ptr<interfaces::Wallet> pWallet;
-#endif
 
-    RPCHelpMan{"omni_gettrade",
+    return RPCMethod{"omni_gettrade",
        "\nGet detailed information and trade matches for orders on the distributed token exchange.\n"
        "\nNote:\n"
        "The documentation only covers the output for a trade, but there are also cancel transactions with different properties.\n",
@@ -2706,7 +2872,15 @@ static UniValue omni_gettrade(const JSONRPCRequest& request)
            HelpExampleCli("omni_gettrade", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
            + HelpExampleRpc("omni_gettrade", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
 
     uint256 hash = ParseHashV(request.params[0], "txid");
 
@@ -2721,11 +2895,13 @@ static UniValue omni_gettrade(const JSONRPCRequest& request)
     if (populateResult != 0) PopulateFailure(populateResult);
 
     return txobj;
+},
+    };
 }
 
-static UniValue omni_getcurrentconsensushash(const JSONRPCRequest& request)
+static RPCMethod omni_getcurrentconsensushash()
 {
-    RPCHelpMan{"omni_getcurrentconsensushash",
+    return RPCMethod{"omni_getcurrentconsensushash",
        "\nReturns the consensus hash for all balances for the current block.\n",
        {},
        RPCResult{
@@ -2740,7 +2916,10 @@ static UniValue omni_getcurrentconsensushash(const JSONRPCRequest& request)
            HelpExampleCli("omni_getcurrentconsensushash", "")
            + HelpExampleRpc("omni_getcurrentconsensushash", "")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     auto* pblockindex = GetActiveChain().Tip();
     uint256 blockHash = pblockindex->GetBlockHash();
@@ -2752,11 +2931,13 @@ static UniValue omni_getcurrentconsensushash(const JSONRPCRequest& request)
     response.pushKV("consensushash", consensusHash.GetHex());
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getmetadexhash(const JSONRPCRequest& request)
+static RPCMethod omni_getmetadexhash()
 {
-    RPCHelpMan{"omni_getmetadexhash",
+    return RPCMethod{"omni_getmetadexhash",
        "\nReturns a hash of the current state of the MetaDEx (default) or orderbook.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "hash orderbook (only trades selling propertyid)"},
@@ -2774,7 +2955,10 @@ static UniValue omni_getmetadexhash(const JSONRPCRequest& request)
            HelpExampleCli("omni_getmetadexhash", "3")
            + HelpExampleRpc("omni_getmetadexhash", "3")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = 0;
     EnsureNotProcessingBlock();
@@ -2794,11 +2978,13 @@ static UniValue omni_getmetadexhash(const JSONRPCRequest& request)
     response.pushKV("metadexhash", metadexHash.GetHex());
 
     return response;
+},
+    };
 }
 
-static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
+static RPCMethod omni_getbalanceshash()
 {
-    RPCHelpMan{"omni_getbalanceshash",
+    return RPCMethod{"omni_getbalanceshash",
         "omni_getbalanceshash propertyid\n",
         {
             {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the property to hash balances for"},
@@ -2816,7 +3002,10 @@ static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
             HelpExampleCli("omni_getbalanceshash", "31")
             + HelpExampleRpc("omni_getbalanceshash", "31")
         }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     EnsureNotProcessingBlock();
@@ -2833,75 +3022,77 @@ static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
     response.pushKV("balanceshash", balancesHash.GetHex());
 
     return response;
+},
+    };
 }
 
 static const CRPCCommand commands[] =
 { //  category                             name                            actor (function)               argNames
   //  ------------------------------------ ------------------------------- ------------------------------ ----------
-    { "omni layer (data retrieval)", "omni_getinfo",                   &omni_getinfo,                    {} },
-    { "omni layer (data retrieval)", "omni_getactivations",            &omni_getactivations,             {} },
-    { "omni layer (data retrieval)", "omni_getallbalancesforid",       &omni_getallbalancesforid,        {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_getbalance",                &omni_getbalance,                 {"address", "propertyid"} },
-    { "omni layer (data retrieval)", "omni_gettransaction",            &omni_gettransaction,             {"txid"} },
-    { "omni layer (data retrieval)", "omni_getproperty",               &omni_getproperty,                {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_listproperties",            &omni_listproperties,             {} },
-    { "omni layer (data retrieval)", "omni_getcrowdsale",              &omni_getcrowdsale,               {"propertyid", "verbose"} },
-    { "omni layer (data retrieval)", "omni_getgrants",                 &omni_getgrants,                  {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_getactivedexsells",         &omni_getactivedexsells,          {"address"} },
-    { "omni layer (data retrieval)", "omni_getactivecrowdsales",       &omni_getactivecrowdsales,        {} },
-    { "omni layer (data retrieval)", "omni_getorderbook",              &omni_getorderbook,               {"propertyid", "propertyid"} },
-    { "omni layer (data retrieval)", "omni_gettrade",                  &omni_gettrade,                   {"txid"} },
-    { "omni layer (data retrieval)", "omni_getsto",                    &omni_getsto,                     {"txid", "recipientfilter"} },
-    { "omni layer (data retrieval)", "omni_listblocktransactions",     &omni_listblocktransactions,      {"index"} },
-    { "omni layer (data retrieval)", "omni_listblockstransactions",    &omni_listblockstransactions,     {"firstblock", "lastblock"} },
-    { "omni layer (data retrieval)", "omni_listpendingtransactions",   &omni_listpendingtransactions,    {"address"} },
-    { "omni layer (data retrieval)", "omni_getallbalancesforaddress",  &omni_getallbalancesforaddress,   {"address"} },
-    { "omni layer (data retrieval)", "omni_gettradehistoryforaddress", &omni_gettradehistoryforaddress,  {"address", "count", "propertyid"} },
-    { "omni layer (data retrieval)", "omni_gettradehistoryforpair",    &omni_gettradehistoryforpair,     {"propertyid", "propertyidsecond", "count"} },
-    { "omni layer (data retrieval)", "omni_getcurrentconsensushash",   &omni_getcurrentconsensushash,    {} },
-    { "omni layer (data retrieval)", "omni_getpayload",                &omni_getpayload,                 {"txid"} },
-    { "omni layer (data retrieval)", "omni_getseedblocks",             &omni_getseedblocks,              {"startblock", "endblock"} },
-    { "omni layer (data retrieval)", "omni_getmetadexhash",            &omni_getmetadexhash,             {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_getfeecache",               &omni_getfeecache,                {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_getfeetrigger",             &omni_getfeetrigger,              {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_getfeedistribution",        &omni_getfeedistribution,         {"distributionid"} },
-    { "omni layer (data retrieval)", "omni_getfeedistributions",       &omni_getfeedistributions,        {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_getbalanceshash",           &omni_getbalanceshash,            {"propertyid"} },
-    { "omni layer (data retrieval)", "omni_getnonfungibletokens",      &omni_getnonfungibletokens,       {"address", "propertyid"} },
-    { "omni layer (data retrieval)", "omni_getnonfungibletokendata",   &omni_getnonfungibletokendata,    {"propertyid", "tokenidstart", "tokenidend"} },
-    { "omni layer (data retrieval)", "omni_getnonfungibletokenranges", &omni_getnonfungibletokenranges,  {"propertyid"} },
+    { "omni layer (data retrieval)", &omni_getinfo },
+    { "omni layer (data retrieval)", &omni_getactivations },
+    { "omni layer (data retrieval)", &omni_getallbalancesforid },
+    { "omni layer (data retrieval)", &omni_getbalance },
+    { "omni layer (data retrieval)", &omni_gettransaction },
+    { "omni layer (data retrieval)", &omni_getproperty },
+    { "omni layer (data retrieval)", &omni_listproperties },
+    { "omni layer (data retrieval)", &omni_getcrowdsale },
+    { "omni layer (data retrieval)", &omni_getgrants },
+    { "omni layer (data retrieval)", &omni_getactivedexsells },
+    { "omni layer (data retrieval)", &omni_getactivecrowdsales },
+    { "omni layer (data retrieval)", &omni_getorderbook },
+    { "omni layer (data retrieval)", &omni_gettrade },
+    { "omni layer (data retrieval)", &omni_getsto },
+    { "omni layer (data retrieval)", &omni_listblocktransactions },
+    { "omni layer (data retrieval)", &omni_listblockstransactions },
+    { "omni layer (data retrieval)", &omni_listpendingtransactions },
+    { "omni layer (data retrieval)", &omni_getallbalancesforaddress },
+    { "omni layer (data retrieval)", &omni_gettradehistoryforaddress },
+    { "omni layer (data retrieval)", &omni_gettradehistoryforpair },
+    { "omni layer (data retrieval)", &omni_getcurrentconsensushash },
+    { "omni layer (data retrieval)", &omni_getpayload },
+    { "omni layer (data retrieval)", &omni_getseedblocks },
+    { "omni layer (data retrieval)", &omni_getmetadexhash },
+    { "omni layer (data retrieval)", &omni_getfeecache },
+    { "omni layer (data retrieval)", &omni_getfeetrigger },
+    { "omni layer (data retrieval)", &omni_getfeedistribution },
+    { "omni layer (data retrieval)", &omni_getfeedistributions },
+    { "omni layer (data retrieval)", &omni_getbalanceshash },
+    { "omni layer (data retrieval)", &omni_getnonfungibletokens },
+    { "omni layer (data retrieval)", &omni_getnonfungibletokendata },
+    { "omni layer (data retrieval)", &omni_getnonfungibletokenranges },
 #ifdef ENABLE_WALLET
-    { "omni layer (data retrieval)", "omni_listtransactions",          &omni_listtransactions,           {"address", "count", "skip", "startblock", "endblock"} },
-    { "omni layer (data retrieval)", "omni_getfeeshare",               &omni_getfeeshare,                {"address", "ecosystem"} },
-    { "omni layer (configuration)",  "omni_setautocommit",             &omni_setautocommit,              {"flag"}  },
-    { "omni layer (data retrieval)", "omni_getwalletbalances",         &omni_getwalletbalances,          {"includewatchonly"} },
-    { "omni layer (data retrieval)", "omni_getwalletaddressbalances",  &omni_getwalletaddressbalances,   {"includewatchonly"} },
+    { "omni layer (data retrieval)", &omni_listtransactions },
+    { "omni layer (data retrieval)", &omni_getfeeshare },
+    { "omni layer (configuration)", &omni_setautocommit },
+    { "omni layer (data retrieval)", &omni_getwalletbalances },
+    { "omni layer (data retrieval)", &omni_getwalletaddressbalances },
 #endif
-    { "hidden",                      "mscrpc",                         &mscrpc,                          {"extra", "extra2", "extra3"}  },
+    { "hidden", &mscrpc },
 
     /* deprecated: */
-    { "hidden",                      "getinfo_MP",                     &omni_getinfo,                    {}  },
-    { "hidden",                      "getbalance_MP",                  &omni_getbalance,                 {"address", "propertyid"} },
-    { "hidden",                      "getallbalancesforaddress_MP",    &omni_getallbalancesforaddress,   {"address"} },
-    { "hidden",                      "getallbalancesforid_MP",         &omni_getallbalancesforid,        {"propertyid"} },
-    { "hidden",                      "getproperty_MP",                 &omni_getproperty,                {"propertyid"} },
-    { "hidden",                      "listproperties_MP",              &omni_listproperties,             {} },
-    { "hidden",                      "getcrowdsale_MP",                &omni_getcrowdsale,               {"propertyid", "verbose"} },
-    { "hidden",                      "getgrants_MP",                   &omni_getgrants,                  {"propertyid"} },
-    { "hidden",                      "getactivedexsells_MP",           &omni_getactivedexsells,          {"address"} },
-    { "hidden",                      "getactivecrowdsales_MP",         &omni_getactivecrowdsales,        {} },
-    { "hidden",                      "getsto_MP",                      &omni_getsto,                     {"txid", "recipientfilter"} },
-    { "hidden",                      "getorderbook_MP",                &omni_getorderbook,               {"propertyid", "propertyiddesired"} },
-    { "hidden",                      "gettrade_MP",                    &omni_gettrade,                   {"txid"} },
-    { "hidden",                      "gettransaction_MP",              &omni_gettransaction,             {"txid"} },
-    { "hidden",                      "listblocktransactions_MP",       &omni_listblocktransactions,      {"index"} },
+    { "hidden", &omni_getinfo },
+    { "hidden", &omni_getbalance },
+    { "hidden", &omni_getallbalancesforaddress },
+    { "hidden", &omni_getallbalancesforid },
+    { "hidden", &omni_getproperty },
+    { "hidden", &omni_listproperties },
+    { "hidden", &omni_getcrowdsale },
+    { "hidden", &omni_getgrants },
+    { "hidden", &omni_getactivedexsells },
+    { "hidden", &omni_getactivecrowdsales },
+    { "hidden", &omni_getsto },
+    { "hidden", &omni_getorderbook },
+    { "hidden", &omni_gettrade },
+    { "hidden", &omni_gettransaction },
+    { "hidden", &omni_listblocktransactions },
 #ifdef ENABLE_WALLET
-    { "hidden",                      "listtransactions_MP",            &omni_listtransactions,           {"address", "count", "skip", "startblock", "endblock"} },
+    { "hidden", &omni_listtransactions },
 #endif
 };
 
 void RegisterOmniDataRetrievalRPCCommands(CRPCTable &tableRPC)
 {
-    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
+    for (unsigned int vcidx = 0; vcidx < std::size(commands); vcidx++)
         tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
 }

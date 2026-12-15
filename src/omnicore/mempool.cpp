@@ -62,14 +62,14 @@ static void AddAddressIndexToMempool(CTransactionRef tx, CCoinsViewCache& view)
     auto time = GetTime();
     std::vector<addressDeltaMap::iterator> inserted;
 
-    const uint256& txhash = tx->GetHash();
+    const uint256 txhash = tx->GetHash().ToUint256();
     for (unsigned int j = 0; j < tx->vin.size(); j++) {
         const auto& prevout = tx->vin[j].prevout;
-        const auto& output = view.GetOutputFor(tx->vin[j]);
+        const auto& output = view.AccessCoin(prevout).out;
         if (auto result = ScriptToUint(output.scriptPubKey)) {
             auto& [index, address] = *result;
             CMempoolAddressDeltaKey key{index, address, txhash, j, 1};
-            CMempoolAddressDelta delta{time, output.nValue * -1, prevout.hash, prevout.n};
+            CMempoolAddressDelta delta{time, output.nValue * -1, prevout.hash.ToUint256(), prevout.n};
             if (auto [it, ins] = mapAddress.emplace(key, delta); ins) {
                 inserted.push_back(it);
             }
@@ -108,10 +108,10 @@ static void AddSpentIndexToMempool(CTransactionRef tx, CCoinsViewCache& view)
     LOCK(cs_mempool);
     std::vector<mapSpentIndex::iterator> inserted;
 
-    const uint256& txhash = tx->GetHash();
+    const uint256 txhash = tx->GetHash().ToUint256();
     for (unsigned int j = 0; j < tx->vin.size(); j++) {
         const auto& prevout = tx->vin[j].prevout;
-        const auto& output = view.GetOutputFor(tx->vin[j]);
+        const auto& output = view.AccessCoin(prevout).out;
         const auto& outValue = output.nValue;
         const auto& scriptPubKey = output.scriptPubKey;
         uint256 addressHash;
@@ -119,22 +119,27 @@ static void AddSpentIndexToMempool(CTransactionRef tx, CCoinsViewCache& view)
         unsigned int addressType;
         std::vector<unsigned char> addressBytes(32);
 
+        // Core 32.1 removed CScript::IsPayToPubkeyHash/IsPayToPubkey/
+        // IsPayToWitnessPubkeyHash; Solver() (script/solver.h, already
+        // included via omnicore/mempool.h) is the in-tree replacement and
+        // returns the same hash/pubkey bytes in vSolutions[0].
+        std::vector<std::vector<unsigned char>> vSolutions;
+        const TxoutType scriptType = Solver(scriptPubKey, vSolutions);
         if (scriptPubKey.IsPayToScriptHash()) {
             std::copy(scriptPubKey.begin() + 2, scriptPubKey.begin() + 22, addressBytes.begin());
             addressHash = uint256(addressBytes);
             addressType = 2;
-        } else if (scriptPubKey.IsPayToPubkeyHash()) {
-            std::copy(scriptPubKey.begin() + 3, scriptPubKey.begin() + 23, addressBytes.begin());
+        } else if (scriptType == TxoutType::PUBKEYHASH) {
+            std::copy(vSolutions[0].begin(), vSolutions[0].end(), addressBytes.begin());
             addressHash = uint256(addressBytes);
             addressType = 1;
-        } else if (scriptPubKey.IsPayToPubkey()) {
-            std::vector<unsigned char> pubkeyBytes(scriptPubKey.begin() + 1, scriptPubKey.end()-1);
-            uint160 hashBytes = Hash160(pubkeyBytes);
+        } else if (scriptType == TxoutType::PUBKEY) {
+            uint160 hashBytes = Hash160(vSolutions[0]);
             std::copy(hashBytes.begin(), hashBytes.end(), addressBytes.begin());
             addressHash = uint256(addressBytes);
             addressType = 1;
-        } else if (scriptPubKey.IsPayToWitnessPubkeyHash()) {
-            std::copy(scriptPubKey.begin() + 2, scriptPubKey.end(), addressBytes.begin());
+        } else if (scriptType == TxoutType::WITNESS_V0_KEYHASH) {
+            std::copy(vSolutions[0].begin(), vSolutions[0].end(), addressBytes.begin());
             addressHash = uint256(addressBytes);
             addressType = 4;
         } else if (scriptPubKey.IsWitnessProgram(version, addressBytes)) {
@@ -145,7 +150,7 @@ static void AddSpentIndexToMempool(CTransactionRef tx, CCoinsViewCache& view)
             addressType = 0;
         }
 
-        CSpentIndexKey key = CSpentIndexKey{prevout.hash, prevout.n};
+        CSpentIndexKey key = CSpentIndexKey{prevout.hash.ToUint256(), prevout.n};
         CSpentIndexValue value = CSpentIndexValue{txhash, j, -1, outValue, addressType, addressHash};
 
         if (auto [it, ins] = mapSpent.emplace(key, value); ins) {
@@ -195,7 +200,7 @@ bool GetAddressIndexFromMempool(const std::vector<std::pair<uint256, unsigned>>&
 void AddTransactionToMempool(const CTransactionRef& tx)
 {
     LOCK(cs_mempool);
-    mapMempool.insert_or_assign(tx->GetHash(), tx);
+    mapMempool.insert_or_assign(tx->GetHash().ToUint256(), tx);
     if (fAddressIndex) {
         CCoinsViewCacheOnly view;
         FillTxInputCache(*tx, view);
@@ -207,10 +212,10 @@ void AddTransactionToMempool(const CTransactionRef& tx)
 void RemoveTransactionFromMempool(const CTransactionRef& tx)
 {
     LOCK(cs_mempool);
-    mapMempool.erase(tx->GetHash());
+    mapMempool.erase(tx->GetHash().ToUint256());
     if (fAddressIndex) {
-        RemoveSpentIndexFromMempool(tx->GetHash());
-        RemoveAddressIndexFromMempool(tx->GetHash());
+        RemoveSpentIndexFromMempool(tx->GetHash().ToUint256());
+        RemoveAddressIndexFromMempool(tx->GetHash().ToUint256());
     }
 }
 

@@ -5,7 +5,7 @@
 
 #include <base58.h>
 #include <clientversion.h>
-#include <fs.h>
+#include <util/fs.h>
 #include <key_io.h>
 #include <serialize.h>
 #include <streams.h>
@@ -200,7 +200,7 @@ struct CUpdatePropertyKey : CBasePropertyKey {
     uint32_t block = ~0u;
 
     SERIALIZE_METHODS(CUpdatePropertyKey, obj) {
-        READWRITEAS(CBasePropertyKey, obj);
+        READWRITE(AsBase<CBasePropertyKey>(obj));
         READWRITE(Using<BigEndian32Inv>(obj.block));
     }
 };

@@ -5,7 +5,7 @@
 #include <key_io.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 

@@ -6,7 +6,7 @@
 #include <key_io.h>
 #include <pubkey.h>
 #include <script/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 #include <string>
+#include <span>
 #include <vector>
 
 BOOST_FIXTURE_TEST_SUITE(omnicore_encoding_b_tests, BasicTestingSetup)
@@ -87,13 +88,13 @@ BOOST_AUTO_TEST_CASE(class_b_maidsafe)
 
     TxoutType outtypeA;
     BOOST_CHECK(GetOutputType(scriptPubKeyA, outtypeA));
-    BOOST_CHECK_EQUAL(outtypeA, TxoutType::MULTISIG);
+    BOOST_CHECK(outtypeA == TxoutType::MULTISIG);
     TxoutType outtypeB;
     BOOST_CHECK(GetOutputType(scriptPubKeyB, outtypeB));
-    BOOST_CHECK_EQUAL(outtypeB, TxoutType::MULTISIG);
+    BOOST_CHECK(outtypeB == TxoutType::MULTISIG);
     TxoutType outtypeC;
     BOOST_CHECK(GetOutputType(scriptPubKeyC, outtypeC));
-    BOOST_CHECK_EQUAL(outtypeC, TxoutType::PUBKEYHASH);
+    BOOST_CHECK(outtypeC == TxoutType::PUBKEYHASH);
 
     std::vector<std::string> vstrSolutions;
     BOOST_CHECK(GetScriptPushes(scriptPubKeyA, vstrSolutions));
@@ -147,16 +148,16 @@ BOOST_AUTO_TEST_CASE(class_b_tetherus)
 
     TxoutType outtypeA;
     BOOST_CHECK(GetOutputType(scriptPubKeyA, outtypeA));
-    BOOST_CHECK_EQUAL(outtypeA, TxoutType::MULTISIG);
+    BOOST_CHECK(outtypeA == TxoutType::MULTISIG);
     TxoutType outtypeB;
     BOOST_CHECK(GetOutputType(scriptPubKeyB, outtypeB));
-    BOOST_CHECK_EQUAL(outtypeB, TxoutType::MULTISIG);
+    BOOST_CHECK(outtypeB == TxoutType::MULTISIG);
     TxoutType outtypeC;
     BOOST_CHECK(GetOutputType(scriptPubKeyC, outtypeC));
-    BOOST_CHECK_EQUAL(outtypeC, TxoutType::MULTISIG);
+    BOOST_CHECK(outtypeC == TxoutType::MULTISIG);
     TxoutType outtypeD;
     BOOST_CHECK(GetOutputType(scriptPubKeyD, outtypeD));
-    BOOST_CHECK_EQUAL(outtypeD, TxoutType::PUBKEYHASH);
+    BOOST_CHECK(outtypeD == TxoutType::PUBKEYHASH);
 
     std::vector<std::string> vstrSolutions;
     BOOST_CHECK(GetScriptPushes(scriptPubKeyA, vstrSolutions));
@@ -165,19 +166,19 @@ BOOST_AUTO_TEST_CASE(class_b_tetherus)
     BOOST_CHECK_EQUAL(vstrSolutions.size(), 9);
 
     // Vout 0
-    BOOST_CHECK_EQUAL(vstrSolutions[0], HexStr(pubKey.begin(), pubKey.end()));
+    BOOST_CHECK_EQUAL(vstrSolutions[0], HexStr(std::span<const uint8_t>(pubKey.begin(), pubKey.end())));
     BOOST_CHECK_EQUAL(vstrSolutions[1].substr(2, 62),
             "f88f01791557f6d57e6b7ddf86d2de2117e6cc4ba325a4e309d4a1a55015d7");
     BOOST_CHECK_EQUAL(vstrSolutions[2].substr(2, 62),
             "a94f47f4c3b8c36876399f19ecd61cf452248330fa5da9a1947d6dc7a189a1");
     // Vout 1
-    BOOST_CHECK_EQUAL(vstrSolutions[3], HexStr(pubKey.begin(), pubKey.end()));
+    BOOST_CHECK_EQUAL(vstrSolutions[3], HexStr(std::span<const uint8_t>(pubKey.begin(), pubKey.end())));
     BOOST_CHECK_EQUAL(vstrSolutions[4].substr(2, 62),
             "6d7e7235fc2c6769e351196c9ccdc4c804184b5bb9b210f27d3f0a613654fe");
     BOOST_CHECK_EQUAL(vstrSolutions[5].substr(2, 62),
             "8991cff7cc6d93c266615d2a9223cef4d7b11c05c16b0cec12a90ee7b39cf8");
     // Vout 2
-    BOOST_CHECK_EQUAL(vstrSolutions[6], HexStr(pubKey.begin(), pubKey.end()));
+    BOOST_CHECK_EQUAL(vstrSolutions[6], HexStr(std::span<const uint8_t>(pubKey.begin(), pubKey.end())));
     BOOST_CHECK_EQUAL(vstrSolutions[7].substr(2, 62),
             "29b3e0919adc41a316aad4f41444d9bf3a9b639550f2aa735676ffff25ba38");
     BOOST_CHECK_EQUAL(vstrSolutions[8].substr(2, 62),

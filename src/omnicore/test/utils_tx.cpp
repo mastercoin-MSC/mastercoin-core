@@ -8,7 +8,7 @@
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <util/strencodings.h>
 #include <test/util/setup_common.h>
 

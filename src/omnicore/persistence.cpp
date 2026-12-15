@@ -16,12 +16,15 @@
 #include <omnicore/utilsbitcoin.h>
 
 #include <chain.h>
-#include <fs.h>
+#include <util/fs.h>
 #include <hash.h>
+#include <logging.h>
+#include <span>
 #include <validation.h>
 #include <tinyformat.h>
 #include <uint256.h>
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/lexical_cast.hpp>
@@ -108,7 +111,7 @@ static int write_msc_balances(std::ofstream& file, CHash256& hasher)
 
         if (false == emptyWallet) {
             // add the line to the hash
-            hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+            hasher.Write(std::span<const unsigned char>((const unsigned char*)lineOut.c_str(), lineOut.length()));
 
             // write the line
             file << lineOut << std::endl;
@@ -156,7 +159,7 @@ static int write_globals_state(std::ofstream& file, CHash256& hasher)
             nextTestSPID);
 
     // add the line to the hash
-    hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+    hasher.Write(std::span<const unsigned char>((const unsigned char*)lineOut.c_str(), lineOut.length()));
 
     // write the line
     file << lineOut << std::endl;
@@ -255,7 +258,7 @@ static int input_mp_offers_string(const std::string& s)
     uint32_t prop_desired = boost::lexical_cast<uint32_t>(vstr[i++]);
     int64_t minFee = boost::lexical_cast<int64_t>(vstr[i++]);
     uint8_t blocktimelimit = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
-    uint256 txid = uint256S(vstr[i++]);
+    uint256 txid = uint256::FromHex(vstr[i++]).value();
 
     // TODO: should this be here? There are usually no sanity checks..
     if (OMNI_PROPERTY_BTC != prop_desired) return -1;
@@ -296,7 +299,7 @@ static int input_mp_accepts_string(const std::string& s)
     txidStr = vstr[i++];
 
     const std::string combo = STR_ACCEPT_ADDR_PROP_ADDR_COMBO(sellerAddr, buyerAddr, prop);
-    CMPAccept newAccept(amountOriginal, amountRemaining, nBlock, blocktimelimit, prop, offerOriginal, btcDesired, uint256S(txidStr));
+    CMPAccept newAccept(amountOriginal, amountRemaining, nBlock, blocktimelimit, prop, offerOriginal, btcDesired, uint256::FromHex(txidStr).value());
     if (my_accepts.insert(std::make_pair(combo, newAccept)).second) {
         return 0;
     } else {
@@ -359,7 +362,7 @@ static int input_mp_crowdsale_string(const std::string& s)
             vals.push_back(boost::lexical_cast<int64_t>(*it));
         }
 
-        uint256 txHash = uint256S(entryData[0]);
+        uint256 txHash = uint256::FromHex(entryData[0]).value();
         newCrowdsale.insertDatabase(txHash, vals);
     }
 
@@ -388,7 +391,7 @@ static int input_mp_mdexorder_string(const std::string& s)
     uint32_t desired_property = boost::lexical_cast<uint32_t>(vstr[i++]);
     uint8_t subaction = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
     unsigned int idx = boost::lexical_cast<unsigned int>(vstr[i++]);
-    uint256 txid = uint256S(vstr[i++]);
+    uint256 txid = uint256::FromHex(vstr[i++]).value();
     int64_t amount_remaining = boost::lexical_cast<int64_t>(vstr[i++]);
 
     CMPMetaDEx mdexObj(addr, block, property, amount_forsale, desired_property,
@@ -403,7 +406,7 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
 {
     auto fileName = strprintf("%s-%s.dat", statePrefix[what], pBlockIndex->GetBlockHash().ToString());
     fs::path path = pathStateFiles / fileName.c_str();
-    const std::string strFile = path.string();
+    const std::string strFile = fs::PathToString(path);
 
     std::ofstream file;
     file.open(strFile.c_str());
@@ -456,7 +459,7 @@ static void prune_state_files(const CBlockIndex* topIndex)
     fs::directory_iterator dIter(pathStateFiles);
     fs::directory_iterator endIter;
     for (; dIter != endIter; ++dIter) {
-        std::string fName = dIter->path().empty() ? "<invalid>" : (*--dIter->path().end()).string();
+        std::string fName = dIter->path().empty() ? "<invalid>" : fs::PathToString(*--dIter->path().end());
         if (!fs::is_regular_file(dIter->status())) {
             // skip funny business
             PrintToLog("Non-regular file found in persistence directory : %s\n", fName);
@@ -467,7 +470,7 @@ static void prune_state_files(const CBlockIndex* topIndex)
         boost::split(vstr, fName, boost::is_any_of("-."), boost::token_compress_on);
         if (vstr.size() == 3 && is_state_prefix(vstr[0]) && boost::equals(vstr[2], "dat")) {
             uint256 blockHash;
-            blockHash.SetHex(vstr[1]);
+            blockHash = uint256::FromHex(vstr[1]).value();
             statefulBlockHashes.insert(blockHash);
         } else {
             PrintToLog("None state file found in persistence directory : %s\n", fName);
@@ -583,14 +586,14 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
     }
 
     if (msc_debug_persistence) {
-        LogPrintf("Loading %s ... \n", filename);
+        LogInfo("Loading %s ... \n", filename);
         PrintToLog("%s(%s), line %d, file: %s\n", __FUNCTION__, filename, __LINE__, __FILE__);
     }
 
     std::ifstream file;
     file.open(filename.c_str());
     if (!file.is_open()) {
-        if (msc_debug_persistence) LogPrintf("%s(%s): file not found, line %d, file: %s\n", __FUNCTION__, filename, __LINE__, __FILE__);
+        if (msc_debug_persistence) LogInfo("%s(%s): file not found, line %d, file: %s\n", __FUNCTION__, filename, __LINE__, __FILE__);
         return -1;
     }
 
@@ -613,7 +616,7 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
 
         // update hash?
         if (verifyHash) {
-            hasher.Write((unsigned char*)line.c_str(), line.length());
+            hasher.Write(std::span<const unsigned char>((const unsigned char*)line.c_str(), line.length()));
         }
 
         if (inputLineFunc) {
@@ -640,7 +643,7 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
     }
 
     PrintToLog("%s(%s), loaded lines= %d, res= %d\n", __FUNCTION__, filename, lines, res);
-    LogPrintf("%s(): file: %s , loaded lines= %d, res= %d\n", __FUNCTION__, filename, lines, res);
+    LogInfo("%s(): file: %s , loaded lines= %d, res= %d\n", __FUNCTION__, filename, lines, res);
 
     return res;
 }
@@ -664,7 +667,7 @@ int LoadMostRelevantInMemoryState()
     for (int i = 0; i < NUM_FILETYPES; ++i) {
         auto fileName = strprintf("%s-%s.dat", statePrefix[i], spWatermark.ToString());
         fs::path path = pathStateFiles / fileName.c_str();
-        if (RestoreInMemoryState(path.string(), i, true) < 0) {
+        if (RestoreInMemoryState(fs::PathToString(path), i, true) < 0) {
             PrintToConsole("Found a state inconsistency, reindex is needed...\n");
             return -1;
         }

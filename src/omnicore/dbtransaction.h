@@ -3,7 +3,7 @@
 
 #include <omnicore/dbbase.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <primitives/transaction.h>
 #include <uint256.h>
 

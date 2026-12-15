@@ -7,7 +7,7 @@
 #include <omnicore/uint256_extensions.h>
 #include <omnicore/walletutils.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <interfaces/wallet.h>
 #include <uint256.h>
 #include <util/strencodings.h>

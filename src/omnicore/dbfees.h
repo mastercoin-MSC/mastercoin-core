@@ -4,7 +4,7 @@
 #include <omnicore/dbbase.h>
 #include <omnicore/log.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <stdint.h>
 #include <set>
 #include <string>

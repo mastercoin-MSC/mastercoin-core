@@ -1,15 +1,27 @@
 #include <omnicore/script.h>
 
 #include <script/script.h>
+#include <policy/policy.h>
 #include <test/util/setup_common.h>
-#include <util/system.h>
+#include <test/util/common.h>
+#include <common/args.h>
+#include <common/system.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <vector>
 
 /** To be set in the tests. */
-extern unsigned nMaxDatacarrierBytes;
+// Core 32 port (slice40): there is no nMaxDatacarrierBytes global anymore;
+// OmniCore_Encode_ClassC / the solver read the -datacarriersize arg via gArgs.
+static unsigned GetMaxDatacarrierBytes()
+{
+    return static_cast<unsigned>(gArgs.GetIntArg("-datacarriersize", MAX_OP_RETURN_RELAY));
+}
+static void SetMaxDatacarrierBytes(unsigned n)
+{
+    gArgs.ForceSetArg("-datacarriersize", std::to_string(n));
+}
 
 BOOST_FIXTURE_TEST_SUITE(omnicore_script_solver_tests, BasicTestingSetup)
 
@@ -31,7 +43,7 @@ static void CheckOutputType(const CScript& script, TxoutType outTypeExpected)
 BOOST_AUTO_TEST_CASE(solve_op_return_test)
 {
     // Store initial data carrier size
-    unsigned nMaxDatacarrierBytesOriginal = nMaxDatacarrierBytes;
+    unsigned nMaxDatacarrierBytesOriginal = GetMaxDatacarrierBytes();
 
     // Empty data script without payload
     CScript scriptNoData;
@@ -56,32 +68,32 @@ BOOST_AUTO_TEST_CASE(solve_op_return_test)
     CheckOutputType(scriptExtreme, TxoutType::NULL_DATA);
 
     // Tests with different data carrier size settings following ...
-    nMaxDatacarrierBytes = 0;
+    SetMaxDatacarrierBytes(0);
     CheckOutputType(scriptNoData, TxoutType::NULL_DATA);
     CheckOutputType(scriptDefault, TxoutType::NULL_DATA);
     CheckOutputType(scriptLarge, TxoutType::NULL_DATA);
     CheckOutputType(scriptExtreme, TxoutType::NULL_DATA);
 
-    nMaxDatacarrierBytes = 40;
+    SetMaxDatacarrierBytes(40);
     CheckOutputType(scriptNoData, TxoutType::NULL_DATA);
     CheckOutputType(scriptDefault, TxoutType::NULL_DATA);
     CheckOutputType(scriptLarge, TxoutType::NULL_DATA);
     CheckOutputType(scriptExtreme, TxoutType::NULL_DATA);
 
-    nMaxDatacarrierBytes = 120;
+    SetMaxDatacarrierBytes(120);
     CheckOutputType(scriptNoData, TxoutType::NULL_DATA);
     CheckOutputType(scriptDefault, TxoutType::NULL_DATA);
     CheckOutputType(scriptLarge, TxoutType::NULL_DATA);
     CheckOutputType(scriptExtreme, TxoutType::NULL_DATA);
 
-    nMaxDatacarrierBytes = 2500;
+    SetMaxDatacarrierBytes(2500);
     CheckOutputType(scriptNoData, TxoutType::NULL_DATA);
     CheckOutputType(scriptDefault, TxoutType::NULL_DATA);
     CheckOutputType(scriptLarge, TxoutType::NULL_DATA);
     CheckOutputType(scriptExtreme, TxoutType::NULL_DATA);
 
     // Restore original data carrier size settings
-    nMaxDatacarrierBytes = nMaxDatacarrierBytesOriginal;
+    SetMaxDatacarrierBytes(nMaxDatacarrierBytesOriginal);
 }
 
 

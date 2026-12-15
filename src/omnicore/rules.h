@@ -1,7 +1,7 @@
 #ifndef BITCOIN_OMNICORE_RULES_H
 #define BITCOIN_OMNICORE_RULES_H
 
-#include <script/standard.h>
+#include <script/solver.h>
 #include <uint256.h>
 
 #include <stdint.h>

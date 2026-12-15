@@ -2,11 +2,13 @@
 #include <omnicore/log.h>
 
 #include <chainparamsbase.h>
-#include <fs.h>
+#include <util/fs.h>
+#include <util/fs_helpers.h>
 #include <logging.h>
 #include <optional>
 #include <streams.h>
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 #include <util/time.h>
 
 #include <assert.h>
@@ -122,12 +124,12 @@ static void DebugLogInit()
     assert(fileout == nullptr);
 
     fs::path pathDebug = GetLogPath();
-    fileout = fopen(pathDebug.string().c_str(), "a");
+    fileout = fopen(fs::PathToString(pathDebug).c_str(), "a");
 
     if (fileout) {
         setbuf(fileout, nullptr); // Unbuffered
     } else {
-        PrintToConsole("Failed to open debug log file: %s\n", pathDebug.string());
+        PrintToConsole("Failed to open debug log file: %s\n", fs::PathToString(pathDebug));
     }
 }
 
@@ -283,19 +285,20 @@ void ShrinkDebugLog()
     if (!fs::exists(pathLog) || fs::file_size(pathLog) <= LOG_SHRINKSIZE) {
         return;
     }
-    const auto fileStr = pathLog.string();
-    AutoFile autoFile(fopen(fileStr.c_str(), "r"));
-    if (auto file = autoFile.Get()) {
+    const auto fileStr = fs::PathToString(pathLog);
+    // Core 32.1: AutoFile no longer exposes Get(); raw FILE* handles preserve
+    // the previous behaviour (AutoFile served only as an RAII fclose wrapper here).
+    if (FILE* file = fopen(fileStr.c_str(), "r")) {
         // Restart the file with some of the end
         std::string pch;
         pch.resize(LOG_BUFFERSIZE);
         fseek(file, -LOG_BUFFERSIZE, SEEK_END);
         int nBytes = fread(pch.data(), 1, LOG_BUFFERSIZE, file);
-        autoFile.fclose();
+        fclose(file);
 
-        AutoFile reOpen(fopen(fileStr.c_str(), "w"));
-        if (auto file = reOpen.Get()) {
-            fwrite(pch.data(), 1, nBytes, file);
+        if (FILE* outFile = fopen(fileStr.c_str(), "w")) {
+            fwrite(pch.data(), 1, nBytes, outFile);
+            fclose(outFile);
         }
     }
 }

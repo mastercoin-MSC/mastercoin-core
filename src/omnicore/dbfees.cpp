@@ -47,7 +47,7 @@ struct CDisTresholdKey : CPropertyBaseKey {
     static constexpr uint8_t prefix = 'd';
 
     SERIALIZE_METHODS(CDisTresholdKey, obj) {
-        READWRITEAS(CPropertyBaseKey, obj);
+        READWRITE(AsBase<CPropertyBaseKey>(obj));
     }
 };
 
@@ -56,7 +56,7 @@ struct CCacheAmountKey : CPropertyBaseKey {
     uint32_t block = ~0u;
 
     SERIALIZE_METHODS(CCacheAmountKey, obj) {
-        READWRITEAS(CPropertyBaseKey, obj);
+        READWRITE(AsBase<CPropertyBaseKey>(obj));
         READWRITE(Using<BigEndian32Inv>(obj.block));
     }
 };
@@ -288,7 +288,7 @@ struct CDistributionPropertyKey : CPropertyBaseKey {
     uint32_t id = 0;
 
     SERIALIZE_METHODS(CDistributionPropertyKey, obj) {
-        READWRITEAS(CPropertyBaseKey, obj);
+        READWRITE(AsBase<CPropertyBaseKey>(obj));
         READWRITE(Using<Varint>(obj.id));
     }
 };

@@ -6,7 +6,7 @@
 #include <omnicore/errors.h>
 #include <omnicore/log.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <uint256.h>
 #include <tinyformat.h>
 

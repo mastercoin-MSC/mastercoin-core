@@ -11,7 +11,7 @@
 #include <primitives/transaction.h>
 #include <random.h>
 #include <script/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <test/util/setup_common.h>
 
 #include <stdint.h>
@@ -23,6 +23,12 @@
 #include <boost/test/unit_test.hpp>
 
 using namespace mastercore;
+
+static FastRandomContext& test_rng()
+{
+    thread_local FastRandomContext rng;
+    return rng;
+}
 
 BOOST_FIXTURE_TEST_SUITE(omnicore_sender_bycontribution_tests, TestingSetup)
 
@@ -337,7 +343,7 @@ BOOST_AUTO_TEST_CASE(sender_selection_mixed_test)
         std::vector<CTxOut> vouts;
         for (unsigned n = 0; n < nOutputs; ++n) {
             CScript scriptPubKey;
-            if (GetRand(2) == 0) {
+            if (test_rng().randrange(2) == 0) {
                 scriptPubKey = GetScriptForDestination(createRandomKeyId());
             } else {
                 scriptPubKey = GetScriptForDestination(createRandomScriptId());
@@ -411,7 +417,7 @@ static PKHash createRandomKeyId()
     std::vector<unsigned char> vch;
     vch.reserve(20);
     for (int i = 0; i < 20; ++i) {
-        vch.push_back(static_cast<unsigned char>(GetRand(256)));
+        vch.push_back(static_cast<unsigned char>(test_rng().randrange(256)));
     }
     return PKHash(uint160(vch));
 }
@@ -422,7 +428,7 @@ static ScriptHash createRandomScriptId()
     std::vector<unsigned char> vch;
     vch.reserve(20);
     for (int i = 0; i < 20; ++i) {
-        vch.push_back(static_cast<unsigned char>(GetRand(256)));
+        vch.push_back(static_cast<unsigned char>(test_rng().randrange(256)));
     }
     return ScriptHash(uint160(vch));
 }

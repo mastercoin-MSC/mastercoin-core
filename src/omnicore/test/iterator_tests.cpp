@@ -30,7 +30,7 @@ struct CTestAscOrder : CTestAscKey {
     uint32_t i2 = ~0u; // desc
 
     SERIALIZE_METHODS(CTestAscOrder, obj) {
-        READWRITEAS(CTestAscKey, obj);
+        READWRITE(AsBase<CTestAscKey>(obj));
         READWRITE(Using<BigEndian32Inv>(obj.i2));
     }
 };
@@ -48,7 +48,7 @@ struct CTestDescOrder : CTestDescKey {
     uint32_t i2 = 0; // asc
 
     SERIALIZE_METHODS(CTestDescOrder, obj) {
-        READWRITEAS(CTestDescKey, obj);
+        READWRITE(AsBase<CTestDescKey>(obj));
         READWRITE(Using<BigEndian32>(obj.i2));
     }
 };

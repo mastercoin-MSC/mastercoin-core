@@ -30,15 +30,10 @@ using namespace wallet;
 extern std::pair<std::shared_ptr<CWallet>, std::unique_ptr<interfaces::Wallet>> GetWalletFromContextForJSONRPCRequest(const JSONRPCRequest& request);
 #endif
 
-static UniValue omni_decodetransaction(const JSONRPCRequest& request)
+static RPCMethod omni_decodetransaction()
 {
-#ifdef ENABLE_WALLET
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
-#else
-    std::unique_ptr<interfaces::Wallet> pWallet;
-#endif
 
-    RPCHelpMan{"omni_decodetransaction",
+    return RPCMethod{"omni_decodetransaction",
        "\nDecodes an Omni transaction.\n"
        "\nIf the inputs of the transaction are not in the chain, then they must be provided, because "
        "the transaction inputs are used to identify the sender of a transaction.\n"
@@ -70,14 +65,21 @@ static UniValue omni_decodetransaction(const JSONRPCRequest& request)
                {RPCResult::Type::NUM, "version", "the transaction version"},
                {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
                {RPCResult::Type::STR, "type", "the transaction type as string"},
-               {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
            }
        },
        RPCExamples{
            HelpExampleCli("omni_decodetransaction", "\"010000000163af14ce6d477e1c793507e32a5b7696288fa89705c0d02a3f66beb3c5b8afee0100000000ffffffff02ac020000000000004751210261ea979f6a06f9dafe00fb1263ea0aca959875a7073556a088cdfadcd494b3752102a3fd0a8a067e06941e066f78d930bfc47746f097fcd3f7ab27db8ddf37168b6b52ae22020000000000001976a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac00000000\" \"[{\\\"txid\\\":\\\"eeafb8c5b3be663f2ad0c00597a88f2896765b2ae30735791c7e476dce14af63\\\",\\\"vout\\\":1,\\\"scriptPubKey\\\":\\\"76a9149084c0bd89289bc025d0264f7f23148fb683d56c88ac\\\",\\\"value\\\":0.0001123}]\"")
            + HelpExampleRpc("omni_decodetransaction", "\"010000000163af14ce6d477e1c793507e32a5b7696288fa89705c0d02a3f66beb3c5b8afee0100000000ffffffff02ac020000000000004751210261ea979f6a06f9dafe00fb1263ea0aca959875a7073556a088cdfadcd494b3752102a3fd0a8a067e06941e066f78d930bfc47746f097fcd3f7ab27db8ddf37168b6b52ae22020000000000001976a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac00000000\", [{\"txid\":\"eeafb8c5b3be663f2ad0c00597a88f2896765b2ae30735791c7e476dce14af63\",\"vout\":1,\"scriptPubKey\":\"76a9149084c0bd89289bc025d0264f7f23148fb683d56c88ac\",\"value\":0.0001123}]")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
 
     std::vector<PrevTxsEntry> prevTxsParsed;
     CTransaction tx = ParseTransaction(request.params[0]);
@@ -97,11 +99,13 @@ static UniValue omni_decodetransaction(const JSONRPCRequest& request)
     if (populateResult != 0) PopulateFailure(populateResult);
 
     return txObj;
+},
+    };
 }
 
-static UniValue omni_createrawtx_opreturn(const JSONRPCRequest& request)
+static RPCMethod omni_createrawtx_opreturn()
 {
-    RPCHelpMan{"omni_createrawtx_opreturn",
+    return RPCMethod{"omni_createrawtx_opreturn",
        "\nAdds a payload with class C (op-return) encoding to the transaction.\n"
        "\nIf no raw transaction is provided, a new transaction is created.\n"
        "\nIf the data encoding fails, then the transaction is not modified.\n",
@@ -116,7 +120,10 @@ static UniValue omni_createrawtx_opreturn(const JSONRPCRequest& request)
            HelpExampleCli("omni_createrawtx_opreturn", "\"01000000000000000000\" \"00000000000000020000000006dac2c0\"")
            + HelpExampleRpc("omni_createrawtx_opreturn", "\"01000000000000000000\", \"00000000000000020000000006dac2c0\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     CMutableTransaction tx = ParseMutableTransaction(request.params[0]);
     std::vector<unsigned char> payload = ParseHexV(request.params[1], "payload");
@@ -127,17 +134,14 @@ static UniValue omni_createrawtx_opreturn(const JSONRPCRequest& request)
             .build();
 
     return EncodeHexTx(CTransaction(tx));
+},
+    };
 }
 
-static UniValue omni_createrawtx_multisig(const JSONRPCRequest& request)
+static RPCMethod omni_createrawtx_multisig()
 {
-#ifdef ENABLE_WALLET
-    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
-#else
-    std::unique_ptr<interfaces::Wallet> pWallet;
-#endif
 
-    RPCHelpMan{"omni_createrawtx_multisig",
+    return RPCMethod{"omni_createrawtx_multisig",
        "\nAdds a payload with class B (bare-multisig) encoding to the transaction.\n"
        "\nIf no raw transaction is provided, a new transaction is created.\n"
        "\nIf the data encoding fails, then the transaction is not modified.\n",
@@ -154,7 +158,15 @@ static UniValue omni_createrawtx_multisig(const JSONRPCRequest& request)
            HelpExampleCli("omni_createrawtx_multisig", "\"0100000001a7a9402ecd77f3c9f745793c9ec805bfa2e14b89877581c734c774864247e6f50400000000ffffffff01aa0a0000000000001976a9146d18edfe073d53f84dd491dae1379f8fb0dfe5d488ac00000000\" \"00000000000000020000000000989680\" \"1LifmeXYHeUe2qdKWBGVwfbUCMMrwYtoMm\" \"0252ce4bdd3ce38b4ebbc5a6e1343608230da508ff12d23d85b58c964204c4cef3\"")
            + HelpExampleRpc("omni_createrawtx_multisig", "\"0100000001a7a9402ecd77f3c9f745793c9ec805bfa2e14b89877581c734c774864247e6f50400000000ffffffff01aa0a0000000000001976a9146d18edfe073d53f84dd491dae1379f8fb0dfe5d488ac00000000\", \"00000000000000020000000000989680\", \"1LifmeXYHeUe2qdKWBGVwfbUCMMrwYtoMm\", \"0252ce4bdd3ce38b4ebbc5a6e1343608230da508ff12d23d85b58c964204c4cef3\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+#ifdef ENABLE_WALLET
+    auto [wallet, pWallet] = GetWalletFromContextForJSONRPCRequest(request);
+#else
+    std::unique_ptr<interfaces::Wallet> pWallet;
+#endif
+
 
     CMutableTransaction tx = ParseMutableTransaction(request.params[0]);
     std::vector<unsigned char> payload = ParseHexV(request.params[1], "payload");
@@ -167,11 +179,13 @@ static UniValue omni_createrawtx_multisig(const JSONRPCRequest& request)
             .build();
 
     return EncodeHexTx(CTransaction(tx));
+},
+    };
 }
 
-static UniValue omni_createrawtx_input(const JSONRPCRequest& request)
+static RPCMethod omni_createrawtx_input()
 {
-    RPCHelpMan{"omni_createrawtx_input",
+    return RPCMethod{"omni_createrawtx_input",
        "\nAdds a transaction input to the transaction.\n"
        "\nIf no raw transaction is provided, a new transaction is created.\n",
        {
@@ -186,7 +200,10 @@ static UniValue omni_createrawtx_input(const JSONRPCRequest& request)
            HelpExampleCli("omni_createrawtx_input", "\"01000000000000000000\" \"b006729017df05eda586df9ad3f8ccfee5be340aadf88155b784d1fc0e8342ee\" 0")
            + HelpExampleRpc("omni_createrawtx_input", "\"01000000000000000000\", \"b006729017df05eda586df9ad3f8ccfee5be340aadf88155b784d1fc0e8342ee\", 0")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     CMutableTransaction tx = ParseMutableTransaction(request.params[0]);
     uint256 txid = ParseHashV(request.params[1], "txid");
@@ -198,11 +215,13 @@ static UniValue omni_createrawtx_input(const JSONRPCRequest& request)
             .build();
 
     return EncodeHexTx(CTransaction(tx));
+},
+    };
 }
 
-static UniValue omni_createrawtx_reference(const JSONRPCRequest& request)
+static RPCMethod omni_createrawtx_reference()
 {
-    RPCHelpMan{"omni_createrawtx_reference",
+    return RPCMethod{"omni_createrawtx_reference",
        "\nAdds a reference output to the transaction.\n"
        "\nIf no raw transaction is provided, a new transaction is created.\n"
        "\nThe output value is set to at least the dust threshold.\n",
@@ -218,7 +237,10 @@ static UniValue omni_createrawtx_reference(const JSONRPCRequest& request)
            HelpExampleCli("omni_createrawtx_reference", "\"0100000001a7a9402ecd77f3c9f745793c9ec805bfa2e14b89877581c734c774864247e6f50400000000ffffffff03aa0a0000000000001976a9146d18edfe073d53f84dd491dae1379f8fb0dfe5d488ac5c0d0000000000004751210252ce4bdd3ce38b4ebbc5a6e1343608230da508ff12d23d85b58c964204c4cef3210294cc195fc096f87d0f813a337ae7e5f961b1c8a18f1f8604a909b3a5121f065b52aeaa0a0000000000001976a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac00000000\" \"1CE8bBr1dYZRMnpmyYsFEoexa1YoPz2mfB\" 0.005")
            + HelpExampleRpc("omni_createrawtx_reference", "\"0100000001a7a9402ecd77f3c9f745793c9ec805bfa2e14b89877581c734c774864247e6f50400000000ffffffff03aa0a0000000000001976a9146d18edfe073d53f84dd491dae1379f8fb0dfe5d488ac5c0d0000000000004751210252ce4bdd3ce38b4ebbc5a6e1343608230da508ff12d23d85b58c964204c4cef3210294cc195fc096f87d0f813a337ae7e5f961b1c8a18f1f8604a909b3a5121f065b52aeaa0a0000000000001976a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac00000000\", \"1CE8bBr1dYZRMnpmyYsFEoexa1YoPz2mfB\", 0.005")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     CMutableTransaction tx = ParseMutableTransaction(request.params[0]);
     std::string destination = ParseAddress(request.params[1]);
@@ -230,11 +252,13 @@ static UniValue omni_createrawtx_reference(const JSONRPCRequest& request)
             .build();
 
     return EncodeHexTx(CTransaction(tx));
+},
+    };
 }
 
-static UniValue omni_createrawtx_change(const JSONRPCRequest& request)
+static RPCMethod omni_createrawtx_change()
 {
-    RPCHelpMan{"omni_createrawtx_change",
+    return RPCMethod{"omni_createrawtx_change",
        "\nAdds a change output to the transaction.\n"
        "\nThe provided inputs are not added to the transaction, but only used to "
        "determine the change. It is assumed that the inputs were previously added, "
@@ -270,7 +294,10 @@ static UniValue omni_createrawtx_change(const JSONRPCRequest& request)
            HelpExampleCli("omni_createrawtx_change", "\"0100000001b15ee60431ef57ec682790dec5a3c0d83a0c360633ea8308fbf6d5fc10a779670400000000ffffffff025c0d00000000000047512102f3e471222bb57a7d416c82bf81c627bfcd2bdc47f36e763ae69935bba4601ece21021580b888ff56feb27f17f08802ebed26258c23697d6a462d43fc13b565fda2dd52aeaa0a0000000000001976a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac00000000\" \"[{\\\"txid\\\":\\\"6779a710fcd5f6fb0883ea3306360c3ad8c0a3c5de902768ec57ef3104e65eb1\\\",\\\"vout\\\":4,\\\"scriptPubKey\\\":\\\"76a9147b25205fd98d462880a3e5b0541235831ae959e588ac\\\",\\\"value\\\":0.00068257}]\" \"1CE8bBr1dYZRMnpmyYsFEoexa1YoPz2mfB\" 0.00003500 1")
            + HelpExampleRpc("omni_createrawtx_change", "\"0100000001b15ee60431ef57ec682790dec5a3c0d83a0c360633ea8308fbf6d5fc10a779670400000000ffffffff025c0d00000000000047512102f3e471222bb57a7d416c82bf81c627bfcd2bdc47f36e763ae69935bba4601ece21021580b888ff56feb27f17f08802ebed26258c23697d6a462d43fc13b565fda2dd52aeaa0a0000000000001976a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac00000000\", [{\"txid\":\"6779a710fcd5f6fb0883ea3306360c3ad8c0a3c5de902768ec57ef3104e65eb1\",\"vout\":4,\"scriptPubKey\":\"76a9147b25205fd98d462880a3e5b0541235831ae959e588ac\",\"value\":0.00068257}], \"1CE8bBr1dYZRMnpmyYsFEoexa1YoPz2mfB\", 0.00003500, 1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     CMutableTransaction tx = ParseMutableTransaction(request.params[0]);
     std::vector<PrevTxsEntry> prevTxsParsed = ParsePrevTxs(request.params[1]);
@@ -288,22 +315,24 @@ static UniValue omni_createrawtx_change(const JSONRPCRequest& request)
             .build();
 
     return EncodeHexTx(CTransaction(tx));
+},
+    };
 }
 
 static const CRPCCommand commands[] =
 { //  category                         name                          actor (function)             okSafeMode
   //  -------------------------------- ----------------------------- ---------------------------- ----------
-    { "omni layer (raw transactions)", "omni_decodetransaction",     &omni_decodetransaction,     {"rawtx", "prevtxs", "height"} },
-    { "omni layer (raw transactions)", "omni_createrawtx_opreturn",  &omni_createrawtx_opreturn,  {"rawtx", "payload"} },
-    { "omni layer (raw transactions)", "omni_createrawtx_multisig",  &omni_createrawtx_multisig,  {"rawtx", "payload", "seed", "redeemkey"} },
-    { "omni layer (raw transactions)", "omni_createrawtx_input",     &omni_createrawtx_input,     {"rawtx", "txid", "n"} },
-    { "omni layer (raw transactions)", "omni_createrawtx_reference", &omni_createrawtx_reference, {"rawtx", "destination", "referenceamount"} },
-    { "omni layer (raw transactions)", "omni_createrawtx_change",    &omni_createrawtx_change,    {"rawtx", "prevtxs", "destination", "fee", "position"} },
+    { "omni layer (raw transactions)", &omni_decodetransaction },
+    { "omni layer (raw transactions)", &omni_createrawtx_opreturn },
+    { "omni layer (raw transactions)", &omni_createrawtx_multisig },
+    { "omni layer (raw transactions)", &omni_createrawtx_input },
+    { "omni layer (raw transactions)", &omni_createrawtx_reference },
+    { "omni layer (raw transactions)", &omni_createrawtx_change },
 
 };
 
 void RegisterOmniRawTransactionRPCCommands(CRPCTable &tableRPC)
 {
-    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
+    for (unsigned int vcidx = 0; vcidx < std::size(commands); vcidx++)
         tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
 }

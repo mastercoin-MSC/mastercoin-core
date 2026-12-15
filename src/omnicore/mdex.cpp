@@ -433,7 +433,7 @@ void CMPMetaDEx::saveOffer(std::ofstream& file, CHash256 &hasher) const
     );
 
     // add the line to the hash
-    hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+    hasher.Write(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(lineOut.data()), lineOut.size()));
 
     // write the line
     file << lineOut << std::endl;

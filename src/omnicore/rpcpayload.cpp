@@ -16,9 +16,9 @@
 
 using namespace mastercore;
 
-static UniValue omni_createpayload_simplesend(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_simplesend()
 {
-    RPCHelpMan{"omni_createpayload_simplesend",
+    return RPCMethod{"omni_createpayload_simplesend",
        "\nCreate the payload for a simple send transaction.",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens to send\n"},
@@ -31,19 +31,24 @@ static UniValue omni_createpayload_simplesend(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_simplesend", "1 \"100.0\"")
            + HelpExampleRpc("omni_createpayload_simplesend", "1, \"100.0\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
 
     std::vector<unsigned char> payload = CreatePayload_SimpleSend(propertyId, amount);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_sendall(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_sendall()
 {
-    RPCHelpMan{"omni_createpayload_sendall",
+    return RPCMethod{"omni_createpayload_sendall",
        "\nCreate the payload for a send all transaction.\n",
        {
            {"ecosystem", RPCArg::Type::NUM, RPCArg::Optional::NO, "the ecosystem of the tokens to send (1 for main ecosystem, 2 for test ecosystem)\n"},
@@ -55,18 +60,23 @@ static UniValue omni_createpayload_sendall(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_sendall", "2")
            + HelpExampleRpc("omni_createpayload_sendall", "2")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint8_t ecosystem = ParseEcosystem(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_SendAll(ecosystem);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-UniValue omni_createpayload_sendnonfungible(const JSONRPCRequest& request)
+RPCMethod omni_createpayload_sendnonfungible()
 {
-    RPCHelpMan{"omni_createpayload_sendnonfungible",
+    return RPCMethod{"omni_createpayload_sendnonfungible",
        "\nCreate the payload for a non-fungible send transaction.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens to send"},
@@ -80,7 +90,10 @@ UniValue omni_createpayload_sendnonfungible(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_sendnonfungible", "70 1 1000")
            + HelpExampleRpc("omni_createpayload_sendnonfungible", "70, 1, 1000")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     int64_t tokenStart = request.params[1].getInt<int64_t>(); // non-fungible tokens are indivisible only
@@ -90,14 +103,16 @@ UniValue omni_createpayload_sendnonfungible(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_SendNonFungible(propertyId, tokenStart, tokenEnd);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
 
 // sets data for a specific token
-static UniValue omni_createpayload_setnonfungibledata(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_setnonfungibledata()
 {
-    RPCHelpMan{"omni_createpayload_setnonfungibledata",
+    return RPCMethod{"omni_createpayload_setnonfungibledata",
         "Create the payload for a non-fungible token set data transaction\n",
         {
             {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the property identifier"},
@@ -113,7 +128,10 @@ static UniValue omni_createpayload_setnonfungibledata(const JSONRPCRequest& requ
             HelpExampleCli("omni_createpayload_setnonfungibledata", "70 50 60 true \"string data\"")
             + HelpExampleRpc("omni_createpayload_setnonfungibledata", "70, 50, 60, true, \"string data\"")
         }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     uint64_t tokenStart = request.params[1].getInt<int64_t>();
@@ -125,12 +143,14 @@ static UniValue omni_createpayload_setnonfungibledata(const JSONRPCRequest& requ
 
     std::vector<unsigned char> payload = CreatePayload_SetNonFungibleData(propertyId,  tokenStart, tokenEnd, issuer, data);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_sendtomany(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_sendtomany()
 {
-    RPCHelpMan{"omni_createpayload_sendtomany",
+    return RPCMethod{"omni_createpayload_sendtomany",
        "\nCreate the payload for a send-to-many transaction.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -153,7 +173,10 @@ static UniValue omni_createpayload_sendtomany(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_sendtomany", "1 '[{\"output\": 2, \"amount\": \"10.5\"}, {\"output\": 3, \"amount\": \"0.5\"}]'")
            + HelpExampleRpc("omni_createpayload_sendtomany", "1, '[{\"output\": 2, \"amount\": \"10.5\"}, {\"output\": 3, \"amount\": \"0.5\"}]'")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     std::vector<std::tuple<uint8_t, uint64_t>> outputValues;
@@ -162,8 +185,8 @@ static UniValue omni_createpayload_sendtomany(const JSONRPCRequest& request)
         const UniValue& input = request.params[1][idx];
         const UniValue& o = input.get_obj();
 
-        const UniValue& uvOutput = find_value(o, "output");
-        const UniValue& uvAmount = find_value(o, "amount");
+        const UniValue& uvOutput = o.find_value( "output");
+        const UniValue& uvAmount = o.find_value( "amount");
 
         uint8_t output = ParseStmOutputIndex(uvOutput);
         uint64_t amount = ParseAmount(uvAmount, isPropertyDivisible(propertyId));
@@ -175,12 +198,14 @@ static UniValue omni_createpayload_sendtomany(const JSONRPCRequest& request)
         propertyId,
         outputValues);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_dexsell(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_dexsell()
 {
-    RPCHelpMan{"omni_createpayload_dexsell",
+    return RPCMethod{"omni_createpayload_dexsell",
        "\nCreate a payload to place, update or cancel a sell offer on the traditional distributed OMNI/BTC exchange.\n",
        {
            {"propertyidforsale", RPCArg::Type::NUM, RPCArg::Optional::NO, " the identifier of the tokens to list for sale (must be 1 for OMN or 2 for TOMN)\n"},
@@ -197,7 +222,10 @@ static UniValue omni_createpayload_dexsell(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_dexsell", "1 \"1.5\" \"0.75\" 25 \"0.0005\" 1")
            + HelpExampleRpc("omni_createpayload_dexsell", "1, \"1.5\", \"0.75\", 25, \"0.0005\", 1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyIdForSale = ParsePropertyId(request.params[0]);
     uint8_t action = ParseDExAction(request.params[5]);
@@ -216,12 +244,14 @@ static UniValue omni_createpayload_dexsell(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_DExSell(propertyIdForSale, amountForSale, amountDesired, paymentWindow, minAcceptFee, action);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_dexaccept(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_dexaccept()
 {
-    RPCHelpMan{"omni_createpayload_dexaccept",
+    return RPCMethod{"omni_createpayload_dexaccept",
        "\nCreate the payload for an accept offer for the specified token and amount.\n"
         "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -235,19 +265,24 @@ static UniValue omni_createpayload_dexaccept(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_dexaccept", "1 \"15.0\"")
            + HelpExampleRpc("omni_createpayload_dexaccept", "1, \"15.0\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
 
     std::vector<unsigned char> payload = CreatePayload_DExAccept(propertyId, amount);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_sto(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_sto()
 {
-    RPCHelpMan{"omni_createpayload_sto",
+    return RPCMethod{"omni_createpayload_sto",
        "\nCreates the payload for a send-to-owners transaction.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -262,7 +297,10 @@ static UniValue omni_createpayload_sto(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_sto", "3 \"5000\"")
            + HelpExampleRpc("omni_createpayload_sto", "3, \"5000\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
@@ -270,12 +308,14 @@ static UniValue omni_createpayload_sto(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_SendToOwners(propertyId, amount, distributionPropertyId);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_issuancefixed(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_issuancefixed()
 {
-    RPCHelpMan{"omni_createpayload_issuancefixed",
+    return RPCMethod{"omni_createpayload_issuancefixed",
        "\nCreates the payload for a new tokens issuance with fixed supply.\n",
        {
            {"ecosystem", RPCArg::Type::NUM, RPCArg::Optional::NO, "the ecosystem to create the tokens in (1 for main ecosystem, 2 for test ecosystem)\n"},
@@ -295,7 +335,10 @@ static UniValue omni_createpayload_issuancefixed(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_issuancefixed", "2 1 0 \"Companies\" \"Bitcoin Mining\" \"Quantum Miner\" \"\" \"\" \"1000000\"")
            + HelpExampleRpc("omni_createpayload_issuancefixed", "2, 1, 0, \"Companies\", \"Bitcoin Mining\", \"Quantum Miner\", \"\", \"\", \"1000000\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint8_t ecosystem = ParseEcosystem(request.params[0]);
     uint16_t type = ParsePropertyType(request.params[1]);
@@ -311,12 +354,14 @@ static UniValue omni_createpayload_issuancefixed(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_IssuanceFixed(ecosystem, type, previousId, category, subcategory, name, url, data, amount);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_issuancecrowdsale(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_issuancecrowdsale()
 {
-    RPCHelpMan{"omni_createpayload_issuancecrowdsale",
+    return RPCMethod{"omni_createpayload_issuancecrowdsale",
        "\nCreates the payload for a new tokens issuance with crowdsale.\n",
        {
            {"ecosystem", RPCArg::Type::NUM, RPCArg::Optional::NO, "the ecosystem to create the tokens in (1 for main ecosystem, 2 for test ecosystem)\n"},
@@ -340,7 +385,10 @@ static UniValue omni_createpayload_issuancecrowdsale(const JSONRPCRequest& reque
            HelpExampleCli("omni_createpayload_issuancecrowdsale", "2 1 0 \"Companies\" \"Bitcoin Mining\" \"Quantum Miner\" \"\" \"\" 2 \"100\" 1483228800 30 2")
            + HelpExampleRpc("omni_createpayload_issuancecrowdsale", "2, 1, 0, \"Companies\", \"Bitcoin Mining\", \"Quantum Miner\", \"\", \"\", 2, \"100\", 1483228800, 30, 2")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint8_t ecosystem = ParseEcosystem(request.params[0]);
     uint16_t type = ParsePropertyType(request.params[1]);
@@ -361,12 +409,14 @@ static UniValue omni_createpayload_issuancecrowdsale(const JSONRPCRequest& reque
 
     std::vector<unsigned char> payload = CreatePayload_IssuanceVariable(ecosystem, type, previousId, category, subcategory, name, url, data, propertyIdDesired, numTokens, deadline, earlyBonus, issuerPercentage);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_issuancemanaged(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_issuancemanaged()
 {
-    RPCHelpMan{"omni_createpayload_issuancemanaged",
+    return RPCMethod{"omni_createpayload_issuancemanaged",
        "\nCreates the payload for a new tokens issuance with manageable supply.\n",
        {
            {"ecosystem", RPCArg::Type::NUM, RPCArg::Optional::NO, "the ecosystem to create the tokens in (1 for main ecosystem, 2 for test ecosystem)\n"},
@@ -385,7 +435,10 @@ static UniValue omni_createpayload_issuancemanaged(const JSONRPCRequest& request
            HelpExampleCli("omni_createpayload_issuancemanaged", "2 1 0 \"Companies\" \"Bitcoin Mining\" \"Quantum Miner\" \"\" \"\"")
            + HelpExampleRpc("omni_createpayload_issuancemanaged", "2, 1, 0, \"Companies\", \"Bitcoin Mining\", \"Quantum Miner\", \"\", \"\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint8_t ecosystem = ParseEcosystem(request.params[0]);
     uint16_t type = ParseManagedPropertyType(request.params[1]);
@@ -400,12 +453,14 @@ static UniValue omni_createpayload_issuancemanaged(const JSONRPCRequest& request
 
     std::vector<unsigned char> payload = CreatePayload_IssuanceManaged(ecosystem, type, previousId, category, subcategory, name, url, data);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_closecrowdsale(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_closecrowdsale()
 {
-    RPCHelpMan{"omni_createpayload_closecrowdsale",
+    return RPCMethod{"omni_createpayload_closecrowdsale",
        "\nCreates the payload to manually close a crowdsale.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the crowdsale to close\n"},
@@ -417,18 +472,23 @@ static UniValue omni_createpayload_closecrowdsale(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_closecrowdsale", "70")
            + HelpExampleRpc("omni_createpayload_closecrowdsale", "70")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_CloseCrowdsale(propertyId);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_grant(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_grant()
 {
-    RPCHelpMan{"omni_createpayload_grant",
+    return RPCMethod{"omni_createpayload_grant",
        "\nCreates the payload to issue or grant new units of managed tokens.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -443,7 +503,10 @@ static UniValue omni_createpayload_grant(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_grant", "51 \"7000\"")
            + HelpExampleRpc("omni_createpayload_grant", "51, \"7000\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
@@ -451,12 +514,14 @@ static UniValue omni_createpayload_grant(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_Grant(propertyId, amount, info);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_revoke(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_revoke()
 {
-    RPCHelpMan{"omni_createpayload_revoke",
+    return RPCMethod{"omni_createpayload_revoke",
        "\nCreates the payload to revoke units of managed tokens.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -471,7 +536,10 @@ static UniValue omni_createpayload_revoke(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_revoke", "51 \"100\"")
            + HelpExampleRpc("omni_createpayload_revoke", "51, \"100\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
@@ -479,12 +547,14 @@ static UniValue omni_createpayload_revoke(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_Revoke(propertyId, amount, memo);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_changeissuer(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_changeissuer()
 {
-    RPCHelpMan{"omni_createpayload_changeissuer",
+    return RPCMethod{"omni_createpayload_changeissuer",
        "\nCreats the payload to change the issuer on record of the given tokens.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
@@ -496,18 +566,23 @@ static UniValue omni_createpayload_changeissuer(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_changeissuer", "3")
            + HelpExampleRpc("omni_createpayload_changeissuer", "3")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_ChangeIssuer(propertyId);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_trade(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_trade()
 {
-    RPCHelpMan{"omni_createpayload_trade",
+    return RPCMethod{"omni_createpayload_trade",
        "\nCreates the payload to place a trade offer on the distributed token exchange.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -523,7 +598,10 @@ static UniValue omni_createpayload_trade(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_trade", "31 \"250.0\" 1 \"10.0\"")
            + HelpExampleRpc("omni_createpayload_trade", "31, \"250.0\", 1, \"10.0\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyIdForSale = ParsePropertyId(request.params[0]);
     int64_t amountForSale = ParseAmount(request.params[1], isPropertyDivisible(propertyIdForSale));
@@ -535,12 +613,14 @@ static UniValue omni_createpayload_trade(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_MetaDExTrade(propertyIdForSale, amountForSale, propertyIdDesired, amountDesired);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_canceltradesbyprice(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_canceltradesbyprice()
 {
-    RPCHelpMan{"omni_createpayload_canceltradesbyprice",
+    return RPCMethod{"omni_createpayload_canceltradesbyprice",
        "\nCreates the payload to cancel offers on the distributed token exchange with the specified price.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -556,7 +636,10 @@ static UniValue omni_createpayload_canceltradesbyprice(const JSONRPCRequest& req
            HelpExampleCli("omni_createpayload_canceltradesbyprice", "31 \"100.0\" 1 \"5.0\"")
            + HelpExampleRpc("omni_createpayload_canceltradesbyprice", "31, \"100.0\", 1, \"5.0\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyIdForSale = ParsePropertyId(request.params[0]);
     int64_t amountForSale = ParseAmount(request.params[1], isPropertyDivisible(propertyIdForSale));
@@ -567,12 +650,14 @@ static UniValue omni_createpayload_canceltradesbyprice(const JSONRPCRequest& req
 
     std::vector<unsigned char> payload = CreatePayload_MetaDExCancelPrice(propertyIdForSale, amountForSale, propertyIdDesired, amountDesired);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_canceltradesbypair(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_canceltradesbypair()
 {
-    RPCHelpMan{"omni_createpayload_canceltradesbypair",
+    return RPCMethod{"omni_createpayload_canceltradesbypair",
        "\nCreates the payload to cancel all offers on the distributed token exchange with the given currency pair.\n",
        {
            {"propertyidforsale", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens listed for sale\n"},
@@ -585,7 +670,10 @@ static UniValue omni_createpayload_canceltradesbypair(const JSONRPCRequest& requ
            HelpExampleCli("omni_createpayload_canceltradesbypair", "1 31")
            + HelpExampleRpc("omni_createpayload_canceltradesbypair", "1, 31")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyIdForSale = ParsePropertyId(request.params[0]);
     uint32_t propertyIdDesired = ParsePropertyId(request.params[1]);
@@ -594,12 +682,14 @@ static UniValue omni_createpayload_canceltradesbypair(const JSONRPCRequest& requ
 
     std::vector<unsigned char> payload = CreatePayload_MetaDExCancelPair(propertyIdForSale, propertyIdDesired);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_cancelalltrades(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_cancelalltrades()
 {
-    RPCHelpMan{"omni_createpayload_cancelalltrades",
+    return RPCMethod{"omni_createpayload_cancelalltrades",
        "\nCreates the payload to cancel all offers on the distributed token exchange.\n",
        {
            {"ecosystem", RPCArg::Type::NUM, RPCArg::Optional::NO, "the ecosystem of the offers to cancel (1 for main ecosystem, 2 for test ecosystem)\n"},
@@ -611,18 +701,23 @@ static UniValue omni_createpayload_cancelalltrades(const JSONRPCRequest& request
            HelpExampleCli("omni_createpayload_cancelalltrades", "1")
            + HelpExampleRpc("omni_createpayload_cancelalltrades", "1")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint8_t ecosystem = ParseEcosystem(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_MetaDExCancelEcosystem(ecosystem);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_enablefreezing(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_enablefreezing()
 {
-    RPCHelpMan{"omni_createpayload_enablefreezing",
+    return RPCMethod{"omni_createpayload_enablefreezing",
        "\nCreates the payload to enable address freezing for a centrally managed property.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
@@ -634,18 +729,23 @@ static UniValue omni_createpayload_enablefreezing(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_enablefreezing", "3")
            + HelpExampleRpc("omni_createpayload_enablefreezing", "3")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_EnableFreezing(propertyId);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_disablefreezing(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_disablefreezing()
 {
-    RPCHelpMan{"omni_createpayload_disablefreezing",
+    return RPCMethod{"omni_createpayload_disablefreezing",
        "\nCreates the payload to disable address freezing for a centrally managed property.\n"
        "\nIMPORTANT NOTE:  Disabling freezing for a property will UNFREEZE all frozen addresses for that property!",
        {
@@ -658,18 +758,23 @@ static UniValue omni_createpayload_disablefreezing(const JSONRPCRequest& request
            HelpExampleCli("omni_createpayload_disablefreezing", "3")
            + HelpExampleRpc("omni_createpayload_disablefreezing", "3")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_DisableFreezing(propertyId);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_freeze(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_freeze()
 {
-    RPCHelpMan{"omni_createpayload_freeze",
+    return RPCMethod{"omni_createpayload_freeze",
        "\nCreates the payload to freeze an address for a centrally managed token.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -684,7 +789,10 @@ static UniValue omni_createpayload_freeze(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_freeze", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" 1 \"100\"")
            + HelpExampleRpc("omni_createpayload_freeze", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", 1, \"100\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     std::string refAddress = ParseAddress(request.params[0]);
     uint32_t propertyId = ParsePropertyId(request.params[1]);
@@ -692,12 +800,14 @@ static UniValue omni_createpayload_freeze(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_FreezeTokens(propertyId, amount, refAddress);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_unfreeze(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_unfreeze()
 {
-    RPCHelpMan{"omni_createpayload_unfreeze",
+    return RPCMethod{"omni_createpayload_unfreeze",
        "\nCreates the payload to unfreeze an address for a centrally managed token.\n"
        "\nNote: if the server is not synchronized, amounts are considered as divisible, even if the token may have indivisible units!\n",
        {
@@ -712,7 +822,10 @@ static UniValue omni_createpayload_unfreeze(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_unfreeze", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" 1 \"100\"")
            + HelpExampleRpc("omni_createpayload_unfreeze", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", 1, \"100\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     std::string refAddress = ParseAddress(request.params[0]);
     uint32_t propertyId = ParsePropertyId(request.params[1]);
@@ -720,12 +833,14 @@ static UniValue omni_createpayload_unfreeze(const JSONRPCRequest& request)
 
     std::vector<unsigned char> payload = CreatePayload_UnfreezeTokens(propertyId, amount, refAddress);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_adddelegate(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_adddelegate()
 {
-    RPCHelpMan{"omni_createpayload_adddelegate",
+    return RPCMethod{"omni_createpayload_adddelegate",
        "\nCreates the payload to add a delegate for the issuance of tokens of a managed property.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
@@ -737,19 +852,24 @@ static UniValue omni_createpayload_adddelegate(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_adddelegate", "21")
            + HelpExampleRpc("omni_createpayload_adddelegate", "21")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_AddDelegate(propertyId);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
 
-static UniValue omni_createpayload_removedelegate(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_removedelegate()
 {
-    RPCHelpMan{"omni_createpayload_removedelegate",
+    return RPCMethod{"omni_createpayload_removedelegate",
        "\nCreates the payload to remove a delegate for the issuance of tokens of a managed property.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the identifier of the tokens\n"},
@@ -761,18 +881,23 @@ static UniValue omni_createpayload_removedelegate(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_removedelegate", "21")
            + HelpExampleRpc("omni_createpayload_removedelegate", "21")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
 
     std::vector<unsigned char> payload = CreatePayload_RemoveDelegate(propertyId);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
-static UniValue omni_createpayload_anydata(const JSONRPCRequest& request)
+static RPCMethod omni_createpayload_anydata()
 {
-    RPCHelpMan{"omni_createpayload_anydata",
+    return RPCMethod{"omni_createpayload_anydata",
        "\nCreates the payload to embed arbitrary data.\n",
        {
            {"data", RPCArg::Type::STR, RPCArg::Optional::NO, "the hex-encoded data\n"},
@@ -784,48 +909,53 @@ static UniValue omni_createpayload_anydata(const JSONRPCRequest& request)
            HelpExampleCli("omni_createpayload_anydata", "\"646578782032303230\"")
            + HelpExampleRpc("omni_createpayload_anydata", "\"646578782032303230\"")
        }
-    }.Check(request);
+    ,
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+    {
+
 
     std::vector<unsigned char> data = ParseHexV(request.params[0], "data");
 
     std::vector<unsigned char> payload = CreatePayload_AnyData(data);
 
-    return HexStr(payload.begin(), payload.end());
+    return HexStr(payload);
+},
+    };
 }
 
 static const CRPCCommand commands[] =
 { //  category                         name                                      actor (function)                         okSafeMode
   //  -------------------------------- ----------------------------------------- ---------------------------------------- ----------
-    { "omni layer (payload creation)", "omni_createpayload_simplesend",          &omni_createpayload_simplesend,          {"propertyid", "amount"} },
-    { "omni layer (payload creation)", "omni_createpayload_sendall",             &omni_createpayload_sendall,             {"ecosystem"} },
-    { "omni layer (payload creation)", "omni_createpayload_sendtomany",          &omni_createpayload_sendtomany,          {"propertyid", "mapping"} },
-    { "omni layer (payload creation)", "omni_createpayload_dexsell",             &omni_createpayload_dexsell,             {"propertyidforsale", "amountforsale", "amountdesired", "paymentwindow", "minacceptfee", "action"} },
-    { "omni layer (payload creation)", "omni_createpayload_dexaccept",           &omni_createpayload_dexaccept,           {"propertyid", "amount"} },
-    { "omni layer (payload creation)", "omni_createpayload_sto",                 &omni_createpayload_sto,                 {"propertyid", "amount", "distributionproperty"} },
-    { "omni layer (payload creation)", "omni_createpayload_grant",               &omni_createpayload_grant,               {"propertyid", "amount", "memo"} },
-    { "omni layer (payload creation)", "omni_createpayload_revoke",              &omni_createpayload_revoke,              {"propertyid", "amount", "memo"} },
-    { "omni layer (payload creation)", "omni_createpayload_changeissuer",        &omni_createpayload_changeissuer,        {"propertyid"} },
-    { "omni layer (payload creation)", "omni_createpayload_trade",               &omni_createpayload_trade,               {"propertyidforsale", "amountforsale", "propertiddesired", "amountdesired"} },
-    { "omni layer (payload creation)", "omni_createpayload_issuancefixed",       &omni_createpayload_issuancefixed,       {"ecosystem", "type", "previousid", "category", "subcategory", "name", "url", "data", "amount"} },
-    { "omni layer (payload creation)", "omni_createpayload_issuancecrowdsale",   &omni_createpayload_issuancecrowdsale,   {"ecosystem", "type", "previousid", "category", "subcategory", "name", "url", "data", "propertyiddesired", "tokensperunit", "deadline", "earlybonus", "issuerpercentage"} },
-    { "omni layer (payload creation)", "omni_createpayload_issuancemanaged",     &omni_createpayload_issuancemanaged,     {"ecosystem", "type", "previousid", "category", "subcategory", "name", "url", "data"} },
-    { "omni layer (payload creation)", "omni_createpayload_closecrowdsale",      &omni_createpayload_closecrowdsale,      {"propertyid"} },
-    { "omni layer (payload creation)", "omni_createpayload_canceltradesbyprice", &omni_createpayload_canceltradesbyprice, {"propertyidforsale", "amountforsale", "propertiddesired", "amountdesired"} },
-    { "omni layer (payload creation)", "omni_createpayload_canceltradesbypair",  &omni_createpayload_canceltradesbypair,  {"propertyidforsale", "propertiddesired"} },
-    { "omni layer (payload creation)", "omni_createpayload_cancelalltrades",     &omni_createpayload_cancelalltrades,     {"ecosystem"} },
-    { "omni layer (payload creation)", "omni_createpayload_enablefreezing",      &omni_createpayload_enablefreezing,      {"propertyid"} },
-    { "omni layer (payload creation)", "omni_createpayload_disablefreezing",     &omni_createpayload_disablefreezing,     {"propertyid"} },
-    { "omni layer (payload creation)", "omni_createpayload_freeze",              &omni_createpayload_freeze,              {"toaddress", "propertyid", "amount"} },
-    { "omni layer (payload creation)", "omni_createpayload_unfreeze",            &omni_createpayload_unfreeze,            {"toaddress", "propertyid", "amount"} },
-    { "omni layer (payload creation)", "omni_createpayload_adddelegate",         &omni_createpayload_adddelegate,         {"propertyid"} },
-    { "omni layer (payload creation)", "omni_createpayload_removedelegate",      &omni_createpayload_removedelegate,      {"propertyid"} },
-    { "omni layer (payload creation)", "omni_createpayload_anydata",             &omni_createpayload_anydata,             {"data"} },
-    { "omni layer (payload creation)", "omni_createpayload_sendnonfungible",     &omni_createpayload_sendnonfungible,     {"propertyid", "tokenstart", "tokenend"} },
-    { "omni layer (payload creation)", "omni_createpayload_setnonfungibledata",  &omni_createpayload_setnonfungibledata,  {"propertyid", "tokenstart", "tokenend", "issuer", "data"} },
+    { "omni layer (payload creation)", &omni_createpayload_simplesend },
+    { "omni layer (payload creation)", &omni_createpayload_sendall },
+    { "omni layer (payload creation)", &omni_createpayload_sendtomany },
+    { "omni layer (payload creation)", &omni_createpayload_dexsell },
+    { "omni layer (payload creation)", &omni_createpayload_dexaccept },
+    { "omni layer (payload creation)", &omni_createpayload_sto },
+    { "omni layer (payload creation)", &omni_createpayload_grant },
+    { "omni layer (payload creation)", &omni_createpayload_revoke },
+    { "omni layer (payload creation)", &omni_createpayload_changeissuer },
+    { "omni layer (payload creation)", &omni_createpayload_trade },
+    { "omni layer (payload creation)", &omni_createpayload_issuancefixed },
+    { "omni layer (payload creation)", &omni_createpayload_issuancecrowdsale },
+    { "omni layer (payload creation)", &omni_createpayload_issuancemanaged },
+    { "omni layer (payload creation)", &omni_createpayload_closecrowdsale },
+    { "omni layer (payload creation)", &omni_createpayload_canceltradesbyprice },
+    { "omni layer (payload creation)", &omni_createpayload_canceltradesbypair },
+    { "omni layer (payload creation)", &omni_createpayload_cancelalltrades },
+    { "omni layer (payload creation)", &omni_createpayload_enablefreezing },
+    { "omni layer (payload creation)", &omni_createpayload_disablefreezing },
+    { "omni layer (payload creation)", &omni_createpayload_freeze },
+    { "omni layer (payload creation)", &omni_createpayload_unfreeze },
+    { "omni layer (payload creation)", &omni_createpayload_adddelegate },
+    { "omni layer (payload creation)", &omni_createpayload_removedelegate },
+    { "omni layer (payload creation)", &omni_createpayload_anydata },
+    { "omni layer (payload creation)", &omni_createpayload_sendnonfungible },
+    { "omni layer (payload creation)", &omni_createpayload_setnonfungibledata },
 };
 
 void RegisterOmniPayloadCreationRPCCommands(CRPCTable &tableRPC)
 {
-    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
+    for (unsigned int vcidx = 0; vcidx < std::size(commands); vcidx++)
         tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
 }

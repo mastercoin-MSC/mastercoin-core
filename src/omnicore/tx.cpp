@@ -20,6 +20,7 @@
 #include <omnicore/nftdb.h>
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/version.h>
+#include <node/interface_ui.h>
 
 #include <consensus/amount.h>
 #include <base58.h>
@@ -36,7 +37,6 @@
 
 using namespace mastercore;
 
-extern void DoWarning(const bilingual_str& warning);
 
 /** Returns a label for the given transaction type. */
 std::string mastercore::strTransactionType(uint16_t txType)
@@ -3171,7 +3171,7 @@ int CMPTransaction::logicMath_Alert()
     }
 
     // we have a new alert, fire a notify event if needed
-    DoWarning({alert_text, alert_text});
+    InitWarning({alert_text, alert_text});
 
     return 0;
 }

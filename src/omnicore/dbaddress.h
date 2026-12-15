@@ -3,8 +3,9 @@
 
 #include <omnicore/dbbase.h>
 
-#include <fs.h>
-#include <script/standard.h>
+#include <util/fs.h>
+#include <script/solver.h>
+#include <consensus/amount.h>
 #include <uint256.h>
 
 #include <stdint.h>
@@ -70,7 +71,7 @@ struct CAddressUnspentValue {
 
     SERIALIZE_METHODS(CAddressUnspentValue, obj) {
         READWRITE(obj.satoshis);
-        READWRITEAS(CScriptBase, obj.script);
+        READWRITE(AsBase<CScriptBase>(obj.script));
         READWRITE(obj.blockHeight);
         READWRITE(obj.coinBase);
     }

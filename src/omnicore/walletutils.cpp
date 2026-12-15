@@ -14,10 +14,10 @@
 #include <node/context.h>
 #include <key_io.h>
 #include <validation.h>
-#include <policy/fees_args.h>
+#include <policy/fees/block_policy_estimator.h>
 #include <policy/policy.h>
 #include <pubkey.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <sync.h>
 #include <txmempool.h>
 #include <uint256.h>

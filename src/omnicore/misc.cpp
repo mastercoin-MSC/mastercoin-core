@@ -11,6 +11,8 @@
 #include <script/descriptor.h>
 #include <validation.h>
 #include <util/strencodings.h>
+#include <sync.h>
+#include <crypto/hex_base.h>
 
 #include <omnicore/dbaddress.h>
 #include <omnicore/mempool.h>
@@ -38,7 +40,7 @@ bool getAddressesFromParams(const UniValue& params, std::vector<std::pair<uint25
         addresses.emplace_back(result->second, result->first);
     } else if (params[0].isObject()) {
 
-        UniValue addressValues = find_value(params[0].get_obj(), "addresses");
+        UniValue addressValues = params[0].get_obj().find_value("addresses");
         if (!addressValues.isArray()) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Addresses is expected to be an array");
         }
@@ -90,9 +92,10 @@ bool getAddressFromIndex(const int &type, const uint256 &hash, std::string &addr
     return true;
 }
 
-UniValue getaddressdeltas(const JSONRPCRequest& request)
+static RPCMethod getaddressdeltas()
 {
-    RPCHelpMan{"getaddressdeltas",
+    return RPCMethod{
+        "getaddressdeltas",
         "\nReturns all changes for an address (requires addressindex to be enabled).\n",
         {
             {"Input params", RPCArg::Type::OBJ, RPCArg::Optional::NO, "Json object",
@@ -102,9 +105,9 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
                             {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "The address"},
                         }
                     },
-                    {"start", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "The start block height"},
-                    {"end", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "The end block height"},
-                    {"chainInfo", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED_NAMED_ARG, "Include chain info in results, only applies if start and end specified"},
+                    {"start", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "The start block height"},
+                    {"end", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "The end block height"},
+                    {"chainInfo", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Include chain info in results, only applies if start and end specified"},
                 }
             }
         },
@@ -128,16 +131,16 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
             + HelpExampleRpc("getaddressdeltas", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"]}")
             + HelpExampleRpc("getaddressdeltas", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"], \"start\": 5000, \"end\": 5500, \"chainInfo\": true}")
         },
-    }.Check(request);
-
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
 
-    UniValue startValue = find_value(request.params[0].get_obj(), "start");
-    UniValue endValue = find_value(request.params[0].get_obj(), "end");
+    UniValue startValue = request.params[0].get_obj().find_value("start");
+    UniValue endValue = request.params[0].get_obj().find_value("end");
 
-    UniValue chainInfo = find_value(request.params[0].get_obj(), "chainInfo");
+    UniValue chainInfo = request.params[0].get_obj().find_value("chainInfo");
     bool includeChainInfo = false;
     if (chainInfo.isBool()) {
         includeChainInfo = chainInfo.get_bool();
@@ -224,12 +227,13 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
             return result;
         }
     }
-    return deltas;
+    return deltas;        },
+    };
 }
-
-UniValue getaddressbalance(const JSONRPCRequest& request)
+static RPCMethod getaddressbalance()
 {
-    RPCHelpMan{"getaddressbalance",
+    return RPCMethod{
+        "getaddressbalance",
         "\nReturns the balance for an address(es) (requires addressindex to be enabled).\n",
         {
             {"addresses", RPCArg::Type::ARR, RPCArg::Optional::NO, "The addresses",
@@ -249,8 +253,8 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
             HelpExampleCli("getaddressbalance", "'{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"]}'")
             + HelpExampleRpc("getaddressbalance", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"]}")
         },
-    }.Check(request);
-
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
@@ -289,12 +293,13 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
     result.pushKV("received", received);
     result.pushKV("immature", immature);
 
-    return result;
+    return result;        },
+    };
 }
-
-UniValue getaddressutxos(const JSONRPCRequest& request)
+static RPCMethod getaddressutxos()
 {
-    RPCHelpMan{"getaddressutxos",
+    return RPCMethod{
+        "getaddressutxos",
         "\nReturns all unspent outputs for an address (requires addressindex to be enabled).\n",
         {
             {"Input params", RPCArg::Type::OBJ, RPCArg::Optional::NO, "Json object",
@@ -304,7 +309,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
                             {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "The address"},
                         }
                     },
-                    {"chainInfo", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED_NAMED_ARG, "Include chain info with results"},
+                    {"chainInfo", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Include chain info with results"},
                 }
             }
         },
@@ -329,15 +334,15 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
             + HelpExampleRpc("getaddressutxos", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"]}")
             + HelpExampleRpc("getaddressutxos", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"], \"chainInfo\": true}")
         },
-    }.Check(request);
-
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
 
     bool includeChainInfo = false;
     if (request.params[0].isObject()) {
-        UniValue chainInfo = find_value(request.params[0].get_obj(), "chainInfo");
+        UniValue chainInfo = request.params[0].get_obj().find_value("chainInfo");
         if (chainInfo.isBool()) {
             includeChainInfo = chainInfo.get_bool();
         }
@@ -372,7 +377,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
         output.pushKV("address", address);
         output.pushKV("txid", it->first.txhash.GetHex());
         output.pushKV("outputIndex", (int)it->first.index);
-        output.pushKV("script", HexStr(it->second.script.begin(), it->second.script.end()));
+        output.pushKV("script", HexStr(it->second.script));
         output.pushKV("satoshis", it->second.satoshis);
         output.pushKV("height", it->second.blockHeight);
         output.pushKV("coinbase", it->second.coinBase);
@@ -389,12 +394,13 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
         return result;
     } else {
         return utxos;
-    }
+    }        },
+    };
 }
-
-UniValue getaddressmempool(const JSONRPCRequest& request)
+static RPCMethod getaddressmempool()
 {
-    RPCHelpMan{"getaddressmempool",
+    return RPCMethod{
+        "getaddressmempool",
         "\nReturns all mempool deltas for an address (requires addressindex to be enabled).\n",
         {
             {"addresses", RPCArg::Type::ARR, RPCArg::Optional::NO, "The addresses",
@@ -422,8 +428,8 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
             HelpExampleCli("getaddressmempool", "'{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"]}'")
             + HelpExampleRpc("getaddressmempool", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"]}")
         },
-    }.Check(request);
-
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
@@ -465,12 +471,13 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
         result.push_back(delta);
     }
 
-    return result;
+    return result;        },
+    };
 }
-
-UniValue getblockhashes(const JSONRPCRequest& request)
+static RPCMethod getblockhashes()
 {
-    RPCHelpMan{"getblockhashes",
+    return RPCMethod{
+        "getblockhashes",
         "\nReturns array of hashes of blocks within the timestamp range provided.\n",
         {
             {"high", RPCArg::Type::NUM, RPCArg::Optional::NO, "The newer block timestamp"},
@@ -494,8 +501,8 @@ UniValue getblockhashes(const JSONRPCRequest& request)
             + HelpExampleCli("getblockhashes", "1231614698 1231024505 '{\"noOrphans\":false, \"logicalTimes\":true}'")
             + HelpExampleRpc("getblockhashes", "1231614698, 1231024505")
         },
-    }.Check(request);
-
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
@@ -507,8 +514,8 @@ UniValue getblockhashes(const JSONRPCRequest& request)
 
     if (request.params.size() > 2) {
         if (request.params[2].isObject()) {
-            UniValue noOrphans = find_value(request.params[2].get_obj(), "noOrphans");
-            UniValue returnLogical = find_value(request.params[2].get_obj(), "logicalTimes");
+            UniValue noOrphans = request.params[2].get_obj().find_value("noOrphans");
+            UniValue returnLogical = request.params[2].get_obj().find_value("logicalTimes");
 
             if (noOrphans.isBool())
                 fActiveOnly = noOrphans.get_bool();
@@ -538,12 +545,13 @@ UniValue getblockhashes(const JSONRPCRequest& request)
         }
     }
 
-    return result;
+    return result;        },
+    };
 }
-
-UniValue getspentinfo(const JSONRPCRequest& request)
+static RPCMethod getspentinfo()
 {
-    RPCHelpMan{"getspentinfo",
+    return RPCMethod{
+        "getspentinfo",
         "\nReturns the txid and index where an output is spent.\n",
         {
             {"data", RPCArg::Type::OBJ, RPCArg::Optional::NO, "Transaction data",
@@ -558,21 +566,21 @@ UniValue getspentinfo(const JSONRPCRequest& request)
             {
                 {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
                 {RPCResult::Type::NUM, "index", "The spending input index"},
-                {RPCResult::Type::ELISION, "", ""},
+                {RPCResult::Type::ANY, "", "", {}, RPCResultOptions{false, HelpElisionSkip{}}},
             }
         },
         RPCExamples{
             HelpExampleCli("getspentinfo", "'{\"txid\": \"0437cd7f8525ceed2324359c2d0ba26006d92d856a9c20fa0241106ee5a597c9\", \"index\": 0}'")
             + HelpExampleRpc("getspentinfo", "{\"txid\": \"0437cd7f8525ceed2324359c2d0ba26006d92d856a9c20fa0241106ee5a597c9\", \"index\": 0}")
         },
-    }.Check(request);
-
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
 
-    UniValue txidValue = find_value(request.params[0].get_obj(), "txid");
-    UniValue indexValue = find_value(request.params[0].get_obj(), "index");
+    UniValue txidValue = request.params[0].get_obj().find_value("txid");
+    UniValue indexValue = request.params[0].get_obj().find_value("index");
 
     if (!txidValue.isStr() || !indexValue.isNum()) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid txid or index");
@@ -590,12 +598,13 @@ UniValue getspentinfo(const JSONRPCRequest& request)
     obj.pushKV("index", (int)value.inputIndex);
     obj.pushKV("height", value.blockHeight);
 
-    return obj;
+    return obj;        },
+    };
 }
-
-UniValue getaddresstxids(const JSONRPCRequest& request)
+static RPCMethod getaddresstxids()
 {
-    RPCHelpMan{"getaddresstxids",
+    return RPCMethod{
+        "getaddresstxids",
         "\nReturns the txids for an address(es) (requires addressindex to be enabled).\n",
         {
             {"Input params", RPCArg::Type::OBJ, RPCArg::Optional::NO, "Json object",
@@ -605,8 +614,8 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
                             {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "The address"},
                         }
                     },
-                    {"start", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "The start block height"},
-                    {"end", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "The end block height"},
+                    {"start", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "The start block height"},
+                    {"end", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "The end block height"},
                 }
             }
         },
@@ -614,7 +623,7 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
             RPCResult::Type::ARR, "", "",
             {
                 {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
-                {RPCResult::Type::ELISION, "", ""},
+                {RPCResult::Type::ANY, "", "", {}, RPCResultOptions{false, HelpElisionSkip{}}},
             },
         },
         RPCExamples{
@@ -623,8 +632,8 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
             + HelpExampleRpc("getaddresstxids", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"]}")
             + HelpExampleRpc("getaddresstxids", "{\"addresses\": [\"1AMHv5kQ2gG5mLUbhhpLErjuuhk1r53tJ2\"], \"start\": 5000, \"end\": 5500}")
         },
-    }.Check(request);
-
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
@@ -639,8 +648,8 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
     int start = 0;
     int end = 0;
     if (request.params[0].isObject()) {
-        UniValue startValue = find_value(request.params[0].get_obj(), "start");
-        UniValue endValue = find_value(request.params[0].get_obj(), "end");
+        UniValue startValue = request.params[0].get_obj().find_value("start");
+        UniValue endValue = request.params[0].get_obj().find_value("end");
         if (startValue.isNum() && endValue.isNum()) {
             start = startValue.getInt<int>();
             end = endValue.getInt<int>();
@@ -683,12 +692,13 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
         }
     }
 
-    return result;
+    return result;        },
+    };
 }
-
-static UniValue clearmempool(const JSONRPCRequest& request)
+static RPCMethod clearmempool()
 {
-    RPCHelpMan("clearmempool",
+    return RPCMethod{
+        "clearmempool",
         "\nClears the memory pool and returns a list of the removed transactions.\n",
         {},
         {
@@ -701,12 +711,16 @@ static UniValue clearmempool(const JSONRPCRequest& request)
         RPCExamples{
             HelpExampleCli("clearmempool", "")
             + HelpExampleRpc("clearmempool", "")
-        }
-    ).Check(request);
-
+        },
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     auto& context = EnsureAnyNodeContext(request.context);
     if (auto& mempool = context.mempool) {
-        mempool->clear();
+        // CTxMemPool::clear() was removed in Core 32.1. TrimToSize(0) is the
+        // in-tree replacement for evicting every entry: src/test/util/txmempool.cpp
+        // clears pools this way. TrimToSize requires mempool.cs (txmempool.h).
+        LOCK(mempool->cs);
+        mempool->TrimToSize(0);
     }
 
     auto vtxid = ClearMempool();
@@ -714,12 +728,13 @@ static UniValue clearmempool(const JSONRPCRequest& request)
     for (const uint256& hash : vtxid)
         removed.push_back(hash.ToString());
 
-    return removed;
+    return removed;        },
+    };
 }
-
-static UniValue omni_encodeaddress(const JSONRPCRequest& request)
+static RPCMethod omni_encodeaddress()
 {
-    RPCHelpMan{"omni_encodeaddress",
+    return RPCMethod{
+        "omni_encodeaddress",
         "\nReturns the omni address which corresponds to bitcoin one.\n"
         "\nThe function is useful to convert bitcoin address to receive Omni tokens.\n"
         "\nWARNING: Do not use this function to convert destination address (i.e. when you send tokens)\n"
@@ -733,9 +748,9 @@ static UniValue omni_encodeaddress(const JSONRPCRequest& request)
         RPCExamples{
             HelpExampleCli("omni_encodeaddress", "bc1q09vm5lfy0j5reeulh4x5752q25uqqvz34hufdl")
             + HelpExampleRpc("omni_encodeaddress", "bc1q09vm5lfy0j5reeulh4x5752q25uqqvz34hufdl")
-        }
-    }.Check(request);
-
+        },
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     auto dest = DecodeDestination(request.params[0].get_str());
     if (!IsValidDestination(dest)) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address is not valid");
@@ -743,12 +758,13 @@ static UniValue omni_encodeaddress(const JSONRPCRequest& request)
     if (dest.index() < 3) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address needs to be bech32");
     }
-    return EncodeOmniDestination(dest);
+    return EncodeOmniDestination(dest);        },
+    };
 }
-
-static UniValue omni_decodeaddress(const JSONRPCRequest& request)
+static RPCMethod omni_decodeaddress()
 {
-    RPCHelpMan{"omni_decodeaddress",
+    return RPCMethod{
+        "omni_decodeaddress",
         "\nReturns the bitcoin address which corresponds to omni one.\n"
         "\nThe function is useful to get btc address for omni encoded address.\n"
         "\nWARNING: Do not use this function to convert destination address (i.e. when you send tokens)\n"
@@ -762,34 +778,32 @@ static UniValue omni_decodeaddress(const JSONRPCRequest& request)
         RPCExamples{
             HelpExampleCli("omni_decodeaddress", "o1q09vm5lfy0j5reeulh4x5752q25uqqvz34hufdl")
             + HelpExampleRpc("omni_decodeaddress", "o1q09vm5lfy0j5reeulh4x5752q25uqqvz34hufdl")
-        }
-    }.Check(request);
-
+        },
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
     auto dest = DecodeOmniDestination(request.params[0].get_str());
     if (!IsValidDestination(dest)) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address is not valid or not bech32");
     }
-    return EncodeDestination(dest);
+    return EncodeDestination(dest);        },
+    };
 }
-
 void RegisterOmniMiscRPCCommands(CRPCTable &t)
 {
-// clang-format off
     static const CRPCCommand commands[] =
-    { //  category              name                      actor (function)         argNames
-        { "blockchain",         "clearmempool",           &clearmempool,           {} },
-        { "util",               "getaddresstxids",        &getaddresstxids,        {"addresses"} },
-        { "util",               "getaddressdeltas",       &getaddressdeltas,       {"addresses"} },
-        { "util",               "getaddressbalance",      &getaddressbalance,      {"addresses"} },
-        { "util",               "getaddressutxos",        &getaddressutxos,        {"addresses"} },
-        { "util",               "getaddressmempool",      &getaddressmempool,      {"addresses"} },
-        { "util",               "getblockhashes",         &getblockhashes,         {"high","low","options"} },
-        { "util",               "getspentinfo",           &getspentinfo,           {"argument"} },
-        { "util",               "omni_encodeaddress",     &omni_encodeaddress,     {"address"} },
-        { "util",               "omni_decodeaddress",     &omni_decodeaddress,     {"address"} },
+    {
+        { "blockchain", &clearmempool },
+        { "util", &getaddresstxids },
+        { "util", &getaddressdeltas },
+        { "util", &getaddressbalance },
+        { "util", &getaddressutxos },
+        { "util", &getaddressmempool },
+        { "util", &getblockhashes },
+        { "util", &getspentinfo },
+        { "util", &omni_encodeaddress },
+        { "util", &omni_decodeaddress },
     };
-// clang-format on
 
-    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
-        t.appendCommand(commands[vcidx].name, &commands[vcidx]);
+    for (const auto& c : commands)
+        t.appendCommand(c.name, &c);
 }

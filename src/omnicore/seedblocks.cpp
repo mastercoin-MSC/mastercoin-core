@@ -5518,7 +5518,7 @@ bool SkipBlock(int nBlock)
     static const std::set<int> blockList = GetBlockList();
 
     // Scan all non mainnet blocks:
-    if (Params().NetworkIDString() != "main") {
+    if (Params().GetChainTypeString() != "main") {
         return false;
     }
     // Scan all blocks, which are not in the list:

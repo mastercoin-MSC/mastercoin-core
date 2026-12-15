@@ -82,7 +82,7 @@ void CMPCrowd::saveCrowdSale(std::ofstream& file, const std::string& addr, CHash
     }
 
     // add the line to the hash
-    hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+    hasher.Write(std::span<const unsigned char>((const unsigned char*)lineOut.c_str(), lineOut.length()));
 
     // write the line
     file << lineOut << std::endl;

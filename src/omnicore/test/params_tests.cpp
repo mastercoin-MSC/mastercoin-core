@@ -41,16 +41,16 @@ BOOST_AUTO_TEST_CASE(ecosystem_restrictions_main)
 
 BOOST_AUTO_TEST_CASE(ecosystem_restrictions_test)
 {
-    SelectParams(CBaseChainParams::TESTNET);
+    SelectParams(ChainType::TESTNET);
     BOOST_CHECK(!IsTransactionTypeAllowed(0, OMNI_PROPERTY_MSC, MSC_TYPE_OFFER_ACCEPT_A_BET, MP_TX_PKT_V0));
     BOOST_CHECK(IsTransactionTypeAllowed(0, OMNI_PROPERTY_TMSC, MSC_TYPE_OFFER_ACCEPT_A_BET, MP_TX_PKT_V0));
     // Restore original
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(update_feature_network)
 {
-    const std::string& network = Params().NetworkIDString();
+    const std::string& network = Params().GetChainTypeString();
 
     int oldActivationBlock = ConsensusParams(network).MSC_BET_BLOCK;
     int newActivationBlock = 123;

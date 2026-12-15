@@ -13,7 +13,7 @@
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
 #include <key_io.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <thread>
 #include <validation.h>
 #include <wallet/coincontrol.h>

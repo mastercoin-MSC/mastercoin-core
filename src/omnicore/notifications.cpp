@@ -5,7 +5,8 @@
 #include <omnicore/version.h>
 
 #include <validation.h>
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 #include <node/interface_ui.h>
 
 #include <stdint.h>

@@ -36,31 +36,31 @@ BOOST_AUTO_TEST_CASE(exodus_crowdsale_address_mainnet)
 
 BOOST_AUTO_TEST_CASE(exodus_address_testnet)
 {
-    SelectParams(CBaseChainParams::TESTNET);
+    SelectParams(ChainType::TESTNET);
 
     BOOST_CHECK(CTxDestination(DecodeDestination("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv")) ==
                 ExodusAddress());
     BOOST_CHECK(!(CTxDestination(DecodeDestination("moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP")) ==
                 ExodusAddress()));
 
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(exodus_address_regtest)
 {
-    SelectParams(CBaseChainParams::REGTEST);
+    SelectParams(ChainType::REGTEST);
 
     BOOST_CHECK(CTxDestination(DecodeDestination("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv")) ==
                 ExodusAddress());
     BOOST_CHECK(!(CTxDestination(DecodeDestination("moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP")) ==
                 ExodusAddress()));
 
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(exodus_crowdsale_address_testnet)
 {
-    SelectParams(CBaseChainParams::TESTNET);
+    SelectParams(ChainType::TESTNET);
 
     BOOST_CHECK(CTxDestination(DecodeDestination("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv")) ==
                 ExodusCrowdsaleAddress(0));
@@ -79,12 +79,12 @@ BOOST_AUTO_TEST_CASE(exodus_crowdsale_address_testnet)
     BOOST_CHECK(!(CTxDestination(DecodeDestination("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv")) ==
                 ExodusCrowdsaleAddress(std::numeric_limits<int>::max())));
 
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(exodus_crowdsale_address_regtest)
 {
-    SelectParams(CBaseChainParams::REGTEST);
+    SelectParams(ChainType::REGTEST);
 
     BOOST_CHECK(CTxDestination(DecodeDestination("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv")) ==
                 ExodusCrowdsaleAddress(0));
@@ -103,7 +103,7 @@ BOOST_AUTO_TEST_CASE(exodus_crowdsale_address_regtest)
     BOOST_CHECK(!(CTxDestination(DecodeDestination("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv")) ==
                 ExodusCrowdsaleAddress(std::numeric_limits<int>::max())));
 
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 

@@ -13,7 +13,7 @@
 #include <key_io.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
@@ -227,7 +227,7 @@ BOOST_AUTO_TEST_CASE(trimmed_op_return)
         CMPTransaction metaTx;
         BOOST_CHECK(ParseTransaction(view, dummyTx, nBlock, 1, metaTx) == 0);
         BOOST_CHECK_EQUAL(metaTx.getSender(), "3LzuqJs1deHYeFyJz5JXqrZXpuMk3GBEX2");
-        BOOST_CHECK_EQUAL(metaTx.getPayload(), HexStr(vchFiller.begin(), vchFiller.end()));
+        BOOST_CHECK_EQUAL(metaTx.getPayload(), HexStr(std::span<const uint8_t>(vchFiller.begin(), vchFiller.end())));
         BOOST_CHECK_EQUAL(metaTx.getPayload().size() / 2, MAX_PACKETS * PACKET_SIZE);
     }
 }

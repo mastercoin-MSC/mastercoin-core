@@ -4,7 +4,7 @@
 #include <omnicore/errors.h>
 #include <omnicore/log.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <primitives/transaction.h>
 #include <uint256.h>
 #include <tinyformat.h>
@@ -57,7 +57,7 @@ struct CMutableTransactionCompression {
     FORMATTER_METHODS(CMutableTransaction, obj) {
         READWRITE(Using<VectorFormatter<TxInCompression>>(obj.vin));
         READWRITE(Using<VectorFormatter<TxOutCompression>>(obj.vout));
-        READWRITE(Using<VarintSigned>(obj.nVersion));
+        READWRITE(Using<Varint>(obj.version));
         READWRITE(Using<Varint>(obj.nLockTime));
     }
 };
@@ -78,7 +78,7 @@ struct CTxInfoValue : CTxBlockValue {
     CMutableTransaction tx;
 
     SERIALIZE_METHODS(CTxInfoValue, obj) {
-        READWRITEAS(CTxBlockValue, obj);
+        READWRITE(AsBase<CTxBlockValue>(obj));
         READWRITE(Using<CMutableTransactionCompression>(obj.tx));
     }
 };
@@ -91,7 +91,7 @@ void COmniTransactionDB::RecordTransaction(const CTransaction& tx, int block, ui
     // invert negative values to compressed it
     uint32_t processResult = processingResult < 0 ? -processingResult : 0;
     CTxInfoValue value{block, posInBlock, processResult, CMutableTransaction{tx}};
-    Write(CTxInfoKey{tx.GetHash()}, value);
+    Write(CTxInfoKey{tx.GetHash().ToUint256()}, value);
     ++nWritten;
 }
 
@@ -142,6 +142,6 @@ bool COmniTransactionDB::GetTransaction(const uint256& txid, CTransactionRef& tx
     }
     blockHeight = value.blockHeight;
     tx = MakeTransactionRef(std::move(value.tx));
-    assert(txid == tx->GetHash());
+    assert(txid == tx->GetHash().ToUint256());
     return true;
 }

@@ -6,7 +6,9 @@
 
 class CScript;
 
-#include <script/standard.h>
+#include <script/solver.h>
+
+#include <addresstype.h>
 
 /** Determines the minimum output amount to be spent by an output. */
 int64_t OmniGetDustThreshold(const CScript& scriptPubKey);

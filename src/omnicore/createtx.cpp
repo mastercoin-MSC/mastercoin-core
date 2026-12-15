@@ -9,7 +9,7 @@
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <uint256.h>
 
 #include <stdint.h>
@@ -19,7 +19,7 @@
 
 /** Creates a new previous output entry. */
 PrevTxsEntry::PrevTxsEntry(const uint256& txid, uint32_t nOut, int64_t nValue, const CScript& scriptPubKey)
-  : outPoint(txid, nOut), txOut(nValue, scriptPubKey)
+  : outPoint(Txid::FromUint256(txid), nOut), txOut(nValue, scriptPubKey)
 {
 }
 
@@ -46,7 +46,7 @@ TxBuilder& TxBuilder::addInput(const COutPoint& outPoint)
 /** Adds a transaction input to the transaction. */
 TxBuilder& TxBuilder::addInput(const uint256& txid, uint32_t nOut)
 {
-    COutPoint outPoint(txid, nOut);
+    COutPoint outPoint(Txid::FromUint256(txid), nOut);
 
     return addInput(outPoint);
 }
@@ -82,7 +82,11 @@ TxBuilder& TxBuilder::addChange(const CTxDestination& destination, const CCoinsV
 
     CScript scriptPubKey = GetScriptForDestination(destination);
 
-    int64_t txChange = view.GetValueIn(tx) - tx.GetValueOut() - txFee;
+    int64_t valueIn = 0;
+    for (const auto& input : tx.vin) {
+        valueIn += view.AccessCoin(input.prevout).out.nValue;
+    }
+    int64_t txChange = valueIn - tx.GetValueOut() - txFee;
     int64_t minValue = OmniGetDustThreshold(scriptPubKey);
 
     if (txChange < minValue) {

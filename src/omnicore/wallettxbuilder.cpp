@@ -24,7 +24,7 @@
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <script/sign.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <sync.h>
 #include <txmempool.h>
 #include <uint256.h>

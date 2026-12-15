@@ -2,7 +2,7 @@
 #include <omnicore/rules.h>
 
 #include <chainparams.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
@@ -44,10 +44,10 @@ BOOST_AUTO_TEST_CASE(input_scripthash)
 
 BOOST_AUTO_TEST_CASE(input_scripthash_testnet)
 {
-    SelectParams(CBaseChainParams::TESTNET);
+    SelectParams(ChainType::TESTNET);
     BOOST_CHECK(IsAllowedInputType(TxoutType::SCRIPTHASH, 0));
     BOOST_CHECK(IsAllowedInputType(TxoutType::SCRIPTHASH, std::numeric_limits<int>::max()));
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(input_multisig)
@@ -92,10 +92,10 @@ BOOST_AUTO_TEST_CASE(output_scripthash)
 
 BOOST_AUTO_TEST_CASE(output_scripthash_testnet)
 {
-    SelectParams(CBaseChainParams::TESTNET);
+    SelectParams(ChainType::TESTNET);
     BOOST_CHECK(IsAllowedOutputType(TxoutType::SCRIPTHASH, 0));
     BOOST_CHECK(IsAllowedOutputType(TxoutType::SCRIPTHASH, std::numeric_limits<int>::max()));
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(output_multisig)
@@ -116,10 +116,10 @@ BOOST_AUTO_TEST_CASE(output_nulldata)
 
 BOOST_AUTO_TEST_CASE(output_nulldata_testnet)
 {
-    SelectParams(CBaseChainParams::TESTNET);
+    SelectParams(ChainType::TESTNET);
     BOOST_CHECK(IsAllowedOutputType(TxoutType::NULL_DATA, 0));
     BOOST_CHECK(IsAllowedOutputType(TxoutType::NULL_DATA, std::numeric_limits<int>::max()));
-    SelectParams(CBaseChainParams::MAIN);
+    SelectParams(ChainType::MAIN);
 }
 
 

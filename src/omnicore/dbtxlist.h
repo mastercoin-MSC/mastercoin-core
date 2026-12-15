@@ -5,7 +5,7 @@
 #include <omnicore/dbbase.h>
 #include <omnicore/nftdb.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <uint256.h>
 
 #include <stdint.h>

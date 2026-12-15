@@ -9,10 +9,13 @@ class CTransaction;
 #include <node/blockstorage.h>
 #include <node/context.h>
 #include <policy/feerate.h>
-#include <script/standard.h>
+#include <addresstype.h>
+#include <coins.h>
+#include <script/solver.h>
 #include <sync.h>
 #include <uint256.h>
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 
 #include <univalue.h>
 
@@ -198,9 +201,8 @@ bool FillTxInputCache(const CTransaction& tx, CCoinsViewCache& view);
 
 class CCoinsViewCacheOnly : public CCoinsViewCache
 {
-    static CCoinsView noBase;
 public:
-    CCoinsViewCacheOnly() : CCoinsViewCache(&noBase) {}
+    CCoinsViewCacheOnly() : CCoinsViewCache(&CoinsViewEmpty::Get()) {}
 };
 
 namespace mastercore

@@ -9,7 +9,10 @@ class CScript;
 class CTxOut;
 class uint256;
 
-#include <script/standard.h>
+#include <script/solver.h>
+
+#include <addresstype.h>
+#include <primitives/transaction.h>
 
 #include <stdint.h>
 #include <string>

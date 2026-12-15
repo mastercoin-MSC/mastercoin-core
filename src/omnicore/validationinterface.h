@@ -48,6 +48,7 @@ public:
 
 class COmniValidationInterface : public CValidationInterface {
     CChainIndex chain;
+    node::NodeContext* node_context = nullptr;
     std::set<uint256> txsToDelete;
     bool disconnectInitiated = false;
     std::atomic_bool initialBlockDownload = false, processingBlock = false;
@@ -61,6 +62,8 @@ class COmniValidationInterface : public CValidationInterface {
     void EndProcessTx(const CBlockIndex* pindex, unsigned int countMP);
 
 public:
+    explicit COmniValidationInterface(node::NodeContext* nc = nullptr) : node_context(nc) {}
+    node::NodeContext* GetNodeContext() const { return node_context; }
     /**
      * Initialize tip and sync to it if needed
      */
@@ -80,7 +83,7 @@ public:
      *
      * Called on a background thread.
      */
-    void TransactionAddedToMempool(const CTransactionRef& tx, uint64_t mempool_sequence) override;
+    void TransactionAddedToMempool(const NewMempoolTransactionInfo& tx, uint64_t mempool_sequence) override;
     /**
      * Notifies listeners of a transaction leaving mempool.
      * - TransactionRemovedFromMempool(tx1 from block A)
@@ -97,7 +100,7 @@ public:
      * Notifies listeners of a block being connected.
      * Called on a background thread.
      */
-    void BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex) override;
+    void BlockConnected(const kernel::ChainstateRole& role, const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex) override;
     /**
      * Notifies listeners of a block being disconnected
      *

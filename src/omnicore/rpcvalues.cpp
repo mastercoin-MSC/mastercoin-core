@@ -265,8 +265,8 @@ std::vector<PrevTxsEntry> ParsePrevTxs(const UniValue& value)
         const UniValue& prevOut = p.get_obj();
 
         uint256 txid = ParseHashO(prevOut, "txid");
-        UniValue outputIndex = find_value(prevOut, "vout");
-        UniValue outputValue = find_value(prevOut, "value");
+        UniValue outputIndex = prevOut.find_value("vout");
+        UniValue outputValue = prevOut.find_value("value");
         std::vector<unsigned char> pkData(ParseHexO(prevOut, "scriptPubKey"));
 
         uint32_t nOut = ParseOutputIndex(outputIndex);

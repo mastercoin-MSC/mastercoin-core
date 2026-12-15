@@ -18,7 +18,8 @@ class CTransaction;
 class COmniCoinsCache : public CDBBase
 {
     CCoinsViewDB& coinsDB;
-    const leveldb::Snapshot* snapshot = nullptr;
+    // Core 32.1 port: no LevelDB snapshot member - CCoinsViewDB encapsulates
+    // its database (protected m_db, no raw leveldb access). See coinscache.cpp.
     std::unordered_map<COutPoint, Coin, SaltedOutpointHasher> cacheCoins;
 
     /** Release old snapshot and take new one. */

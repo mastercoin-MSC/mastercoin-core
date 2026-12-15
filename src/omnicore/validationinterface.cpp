@@ -4,7 +4,8 @@
 #include <chain.h>
 #include <key_io.h>
 #include <node/interface_ui.h>
-#include <shutdown.h>
+#include <init.h>
+#include <node/context.h>
 #include <undo.h>
 #include <validation.h>
 
@@ -98,7 +99,7 @@ private:
     /** Returns the estimated remaining time in milliseconds. */
     int64_t estimateRemainingTime(double progress) const
     {
-        int64_t timeSinceStart = GetTimeMillis() - m_timeStart;
+        int64_t timeSinceStart = GetTime<std::chrono::milliseconds>().count() - m_timeStart;
 
         double timeRemaining = 3600000.0; // 1 hour
         if (progress > 0.0 && timeSinceStart > 0) {
@@ -127,7 +128,7 @@ private:
 
 public:
     ProgressReporter(const CBlockIndex* pblockFirst, const CBlockIndex* pblockLast)
-        : m_pblockFirst(pblockFirst), m_pblockLast(pblockLast), m_timeStart(GetTimeMillis())
+        : m_pblockFirst(pblockFirst), m_pblockLast(pblockLast), m_timeStart(GetTime<std::chrono::milliseconds>().count())
     {
     }
 
@@ -136,9 +137,9 @@ public:
     {
         int nLastBlock = m_pblockLast->nHeight;
         int nCurrentBlock = pblockNow->nHeight;
-        unsigned int nFirst = m_pblockFirst->nChainTx;
-        unsigned int nCurrent = pblockNow->nChainTx;
-        unsigned int nLast = m_pblockLast->nChainTx;
+        unsigned int nFirst = m_pblockFirst->m_chain_tx_count;
+        unsigned int nCurrent = pblockNow->m_chain_tx_count;
+        unsigned int nLast = m_pblockLast->m_chain_tx_count;
 
         double dProgress = 100.0 * (nCurrent - nFirst) / (nLast - nFirst);
         int64_t nRemainingTime = estimateRemainingTime(dProgress);
@@ -176,7 +177,7 @@ void COmniValidationInterface::RewindDBsState(const CBlockIndex* pindex)
         auto pblock = std::make_shared<CBlock>();
         // sync txsToDelete to best_state_block
         while (pindex && pindex->nHeight >= block) {
-            if (!node::ReadBlockFromDisk(*pblock, pindex, Params().GetConsensus())) {
+            if (!node_context->chainman->m_blockman.ReadBlock(*pblock, *pindex)) {
                 throw std::runtime_error("RewindDBsState: Cannot read block to rewind");
             }
             BlockDisconnected(pblock, pindex);
@@ -225,7 +226,7 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
     auto nFirstBlock = pFirstBlock->nHeight;
     auto nLastBlock = pLastBlock->nHeight;
 
-    if (node::fPruneMode && nLastBlock - nFirstBlock >= MIN_BLOCKS_TO_KEEP) {
+    if ((node_context && node_context->chainman->m_blockman.IsPruneMode()) && nLastBlock - nFirstBlock >= MIN_BLOCKS_TO_KEEP) {
         throw std::runtime_error("Cannot recover in prune mode, needs restart with -reindex");
     }
 
@@ -240,7 +241,7 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
 
     for (nBlock = nFirstBlock; nBlock <= nLastBlock; ++nBlock)
     {
-        if (ShutdownRequested()) {
+        if (node_context && ShutdownRequested(*node_context)) {
             PrintToLog("Shutdown requested, stop scan at block %d of %d\n", nBlock, nLastBlock);
             break;
         }
@@ -264,7 +265,7 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
 
         if (!seedBlockFilterEnabled || !SkipBlock(nBlock)) {
             CBlock block;
-            if (!node::ReadBlockFromDisk(block, pblockindex, Params().GetConsensus())) break;
+            if (!node_context->chainman->m_blockman.ReadBlock(block, *pblockindex)) break;
 
             for(const auto& tx : block.vtx) {
                 if (ProcessTransaction(view, *tx, nTxNum, pblockindex)) ++nTxsFoundInBlock;
@@ -410,9 +411,9 @@ void COmniValidationInterface::UpdatedBlockTip(const CBlockIndex* , const CBlock
     initialBlockDownload.store(fInitialDownload, std::memory_order_release);
 }
 
-void COmniValidationInterface::TransactionAddedToMempool(const CTransactionRef& tx, uint64_t mempool_sequence)
+void COmniValidationInterface::TransactionAddedToMempool(const NewMempoolTransactionInfo& tx, uint64_t mempool_sequence)
 {
-    AddTransactionToMempool(tx);
+    AddTransactionToMempool(tx.info.m_tx);
 }
 
 void COmniValidationInterface::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence)
@@ -420,7 +421,7 @@ void COmniValidationInterface::TransactionRemovedFromMempool(const CTransactionR
     RemoveTransactionFromMempool(tx);
 }
 
-void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex)
+void COmniValidationInterface::BlockConnected(const kernel::ChainstateRole&, const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex)
 {
     LOCK(cs_tally);
 
@@ -461,15 +462,17 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
             const CTransaction &tx = *(block->vtx[i]);
             for (unsigned int j = 0; j < tx.vin.size(); j++) {
                 const CTxIn& input = tx.vin[j];
-                const CTxOut& prevout = view.GetOutputFor(input);
+                const auto coin = view.GetCoin(input.prevout);
+                const CTxOut emptyOut;
+                const CTxOut& prevout = coin ? coin->out : emptyOut;
 
                 if (auto result = ScriptToUint(prevout.scriptPubKey)) {
                     auto& [index, address] = *result;
-                    addressIndex.emplace_back(CAddressIndexKey{index, address, pindex->nHeight, i, tx.GetHash(), j, true}, prevout.nValue * -1);
+                    addressIndex.emplace_back(CAddressIndexKey{index, address, pindex->nHeight, i, tx.GetHash().ToUint256(), j, true}, prevout.nValue * -1);
 
                     // remove address from unspent index
-                    addressUnspentIndex.emplace_back(CAddressUnspentKey{index, address, input.prevout.hash, input.prevout.n}, CAddressUnspentValue{});
-                    spentIndex.emplace_back(CSpentIndexKey{input.prevout.hash, input.prevout.n}, CSpentIndexValue{tx.GetHash(), j, pindex->nHeight, prevout.nValue, index, address});
+                    addressUnspentIndex.emplace_back(CAddressUnspentKey{index, address, input.prevout.hash.ToUint256(), input.prevout.n}, CAddressUnspentValue{});
+                    spentIndex.emplace_back(CSpentIndexKey{input.prevout.hash.ToUint256(), input.prevout.n}, CSpentIndexValue{tx.GetHash().ToUint256(), j, pindex->nHeight, prevout.nValue, index, address});
                 }
             }
 
@@ -480,9 +483,9 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
                 if (auto result = ScriptToUint(out.scriptPubKey)) {
                     auto& [index, address] = *result;
                     // record receiving activity
-                    addressIndex.emplace_back(CAddressIndexKey{index, address, pindex->nHeight, i, tx.GetHash(), k}, out.nValue);
+                    addressIndex.emplace_back(CAddressIndexKey{index, address, pindex->nHeight, i, tx.GetHash().ToUint256(), k}, out.nValue);
                     // record unspent output
-                    addressUnspentIndex.emplace_back(CAddressUnspentKey{index, address, tx.GetHash(), k}, CAddressUnspentValue{out.nValue, out.scriptPubKey, pindex->nHeight, isTxCoinBase});
+                    addressUnspentIndex.emplace_back(CAddressUnspentKey{index, address, tx.GetHash().ToUint256(), k}, CAddressUnspentValue{out.nValue, out.scriptPubKey, pindex->nHeight, isTxCoinBase});
                 }
             }
         }
@@ -532,12 +535,12 @@ void COmniValidationInterface::BlockDisconnected(const std::shared_ptr<const CBl
 
     for (auto i = 0u; i < block->vtx.size(); ++i) {
         auto& tx = block->vtx[i];
-        txsToDelete.insert(tx->GetHash());
+        txsToDelete.insert(tx->GetHash().ToUint256());
         pCoinsCache->Uncache({tx->GetHash(), i});
     }
 
     CBlockUndo blockUndo;
-    if (node::UndoReadFromDisk(blockUndo, pindex)) {
+    if (node_context->chainman->m_blockman.ReadBlockUndo(blockUndo, *pindex)) {
         for (auto i = 1u; i < block->vtx.size(); i++) {
             const CTransaction &tx = *(block->vtx[i]);
             CTxUndo &txundo = blockUndo.vtxundo.at(i - 1);
@@ -560,23 +563,23 @@ void COmniValidationInterface::BlockDisconnected(const std::shared_ptr<const CBl
             if (auto result = ScriptToUint(out.scriptPubKey)) {
                 auto& [index, address] = *result;
                 // undo receiving activity
-                addressIndexToDelete.emplace_back(CAddressIndexKey{index, address, pindex->nHeight, unsigned(i), tx.GetHash(), unsigned(k), false}, 0);
+                addressIndexToDelete.emplace_back(CAddressIndexKey{index, address, pindex->nHeight, unsigned(i), tx.GetHash().ToUint256(), unsigned(k), false}, 0);
                 // undo unspent index
-                addressUnspentIndexToUpdate.emplace_back(CAddressUnspentKey{index, address, tx.GetHash(), unsigned(k)}, CAddressUnspentValue{});
+                addressUnspentIndexToUpdate.emplace_back(CAddressUnspentKey{index, address, tx.GetHash().ToUint256(), unsigned(k)}, CAddressUnspentValue{});
             }
         }
         const bool isTxCoinBase = tx.IsCoinBase();
         for (int j = tx.vin.size() - 1; j >= 0; j--) {
             const CTxIn& input = tx.vin[j];
             CSpentIndexValue spend;
-            if (pDbAddress->ReadSpentIndex({input.prevout.hash, input.prevout.n}, spend)) {
+            if (pDbAddress->ReadSpentIndex({input.prevout.hash.ToUint256(), input.prevout.n}, spend)) {
                 // undo spending activity
-                addressIndexToDelete.emplace_back(CAddressIndexKey{spend.addressType, spend.addressHash, pindex->nHeight, unsigned(i), tx.GetHash(), unsigned(j), true}, 0);
+                addressIndexToDelete.emplace_back(CAddressIndexKey{spend.addressType, spend.addressHash, pindex->nHeight, unsigned(i), tx.GetHash().ToUint256(), unsigned(j), true}, 0);
                 // restore unspent index
-                addressUnspentIndexToUpdate.emplace_back(CAddressUnspentKey{spend.addressType, spend.addressHash, input.prevout.hash, input.prevout.n},
+                addressUnspentIndexToUpdate.emplace_back(CAddressUnspentKey{spend.addressType, spend.addressHash, input.prevout.hash.ToUint256(), input.prevout.n},
                                                         CAddressUnspentValue{spend.satoshis, GetScriptFromIndex(spend.addressType, spend.addressHash), spend.blockHeight, isTxCoinBase});
             }
-            spentIndexToUdpdate.emplace_back(CSpentIndexKey{input.prevout.hash, input.prevout.n}, CSpentIndexValue{});
+            spentIndexToUdpdate.emplace_back(CSpentIndexKey{input.prevout.hash.ToUint256(), input.prevout.n}, CSpentIndexValue{});
         }
     }
 }

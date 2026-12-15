@@ -1,7 +1,8 @@
 #include <omnicore/notifications.h>
 #include <omnicore/version.h>
 
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 #include <test/util/setup_common.h>
 #include <tinyformat.h>
 

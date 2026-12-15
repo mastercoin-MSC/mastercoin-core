@@ -5,7 +5,7 @@
 #include <omnicore/log.h>
 #include <omnicore/omnicore.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <serialize.h>
 #include <uint256.h>
 

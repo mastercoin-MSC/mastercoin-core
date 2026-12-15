@@ -7,7 +7,11 @@ namespace interfaces {
 class Wallet;
 } // namespace interfaces
 
-#include <script/standard.h>
+#include <script/solver.h>
+
+#include <addresstype.h>
+#include <consensus/amount.h>
+#include <primitives/transaction.h>
 
 #include <string>
 

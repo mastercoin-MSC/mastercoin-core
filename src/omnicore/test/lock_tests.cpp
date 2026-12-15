@@ -18,12 +18,18 @@ namespace locker
     RecursiveMutex cs_number;
 }
 
+static FastRandomContext& thread_local_rng()
+{
+    thread_local FastRandomContext rng;
+    return rng;
+}
+
 static void plusOneThread(int nIterations)
 {
     for (int i = 0; i < nIterations; ++i) {
         LOCK(locker::cs_number);
         int n = number::n;
-        int nSleep = GetRand(10);
+        int nSleep = static_cast<int>(thread_local_rng().randrange(10));
         UninterruptibleSleep(std::chrono::milliseconds{nSleep});
         number::n = n + 1;
     }

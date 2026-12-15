@@ -1,6 +1,7 @@
 #ifndef BITCOIN_OMNICORE_DEX_H
 #define BITCOIN_OMNICORE_DEX_H
 
+#include <span>
 #include <omnicore/log.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/tx.h>
@@ -90,7 +91,7 @@ public:
         );
 
         // add the line to the hash
-        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        hasher.Write(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(lineOut.data()), lineOut.size()));
 
         // write the line
         file << lineOut << std::endl;
@@ -198,7 +199,7 @@ public:
                 offer_txid.ToString());
 
         // add the line to the hash
-        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        hasher.Write(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(lineOut.data()), lineOut.size()));
 
         // write the line
         file << lineOut << std::endl;

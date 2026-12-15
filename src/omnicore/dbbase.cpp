@@ -1,8 +1,11 @@
 #include <omnicore/dbbase.h>
 #include <omnicore/log.h>
 
-#include <fs.h>
-#include <util/system.h>
+#include <util/fs.h>
+#include <util/fs_helpers.h>
+#include <util/time.h>
+#include <common/args.h>
+#include <common/system.h>
 
 #include <leveldb/db.h>
 #include <leveldb/filter_policy.h>
@@ -29,14 +32,14 @@ CDBBase::CDBBase()
 leveldb::Status CDBBase::Open(const fs::path& path, bool fWipe)
 {
     if (fWipe) {
-        if (msc_debug_persistence) PrintToLog("Wiping LevelDB in %s\n", path.string());
-        leveldb::DestroyDB(path.string(), options);
+        if (msc_debug_persistence) PrintToLog("Wiping LevelDB in %s\n", fs::PathToString(path));
+        leveldb::DestroyDB(fs::PathToString(path), options);
     }
     TryCreateDirectories(path);
-    if (msc_debug_persistence) PrintToLog("Opening LevelDB in %s\n", path.string());
+    if (msc_debug_persistence) PrintToLog("Opening LevelDB in %s\n", fs::PathToString(path));
 
     leveldb::DB* db;
-    auto status = leveldb::DB::Open(options, path.string(), &db);
+    auto status = leveldb::DB::Open(options, fs::PathToString(path), &db);
     if (status.ok()) {
         pdb.reset(db);
     }
@@ -51,7 +54,7 @@ void CDBBase::Clear()
     unsigned int n = 0;
     CDBWriteBatch batch;
     CDBaseIterator it{NewIterator()};
-    int64_t nTimeStart = GetTimeMicros();
+    int64_t nTimeStart = GetTime<std::chrono::microseconds>().count();
 
     for (; it; ++it) {
         batch.Delete(it.Key());
@@ -62,7 +65,7 @@ void CDBBase::Clear()
     nWritten = 0;
     bool status = WriteBatch(batch);
 
-    int64_t nTime = GetTimeMicros() - nTimeStart;
+    int64_t nTime = GetTime<std::chrono::microseconds>().count() - nTimeStart;
     if (msc_debug_persistence)
         PrintToLog("Removed %d entries: %s [%.3f ms/entry, %.3f ms total]\n",
             n, status ? "OK" : "NOK", (n > 0 ? (0.001 * nTime / n) : 0), 0.001 * nTime);

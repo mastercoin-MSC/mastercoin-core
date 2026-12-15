@@ -9,13 +9,14 @@
 #include <leveldb/write_batch.h>
 
 #include <clientversion.h>
-#include <fs.h>
+#include <util/fs.h>
 #include <streams.h>
 
 #include <assert.h>
 #include <functional>
 #include <memory>
 #include <stddef.h>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <variant>
@@ -46,6 +47,8 @@ using BigEndian32Inv = CustomUintInvFormatter<BigEndian32>;
 using BigEndian64Inv = CustomUintInvFormatter<BigEndian64>;
 using VarintSigned = VarIntFormatter<VarIntMode::NONNEGATIVE_SIGNED>;
 
+// Core 32.1 removed the SER_* constants from serialize.h. OMNI_SER_DISK keeps the historical SER_DISK value (1 << 1); no Omni serializer branches on GetType(), so the stored tag is inert - recorded in the job gap list.
+inline constexpr int OMNI_SER_DISK = (1 << 1);
 class CStringWriter
 {
     const int m_type;
@@ -63,7 +66,7 @@ public:
         return *this;
     }
 
-    void write(Span<const std::byte> src)
+    void write(std::span<const std::byte> src)
     {
         m_data.append((const char*)src.data(), src.size());
     }
@@ -77,10 +80,10 @@ class CStringReader
 {
     const int m_type;
     const int m_version;
-    Span<const char> m_data;
+    std::span<const char> m_data;
 
 public:
-    CStringReader(int type, int version, Span<const char> data)
+    CStringReader(int type, int version, std::span<const char> data)
         : m_type(type), m_version(version), m_data(data) {}
 
     template<typename T>
@@ -90,7 +93,7 @@ public:
         return (*this);
     }
 
-    void read(Span<std::byte> dst)
+    void read(std::span<std::byte> dst)
     {
         if (dst.size() == 0) {
             return;
@@ -123,7 +126,7 @@ template<typename T>
 bool StringToValue(const std::string_view& s, T& value)
 {
     try {
-        CStringReader{SER_DISK, CLIENT_VERSION, s} >> value;
+        CStringReader{OMNI_SER_DISK, CLIENT_VERSION, s} >> value;
     } catch (const std::exception&) {
         return false;
     }
@@ -137,7 +140,7 @@ std::string ValueToString(const T& value)
         return value;
     } else {
         std::string s;
-        CStringWriter{SER_DISK, CLIENT_VERSION, s} << value;
+        CStringWriter{OMNI_SER_DISK, CLIENT_VERSION, s} << value;
         return s;
     }
 }
@@ -150,7 +153,7 @@ std::string KeyToString(const T& key)
     } else {
         std::string s;
         static_assert(sizeof(T::prefix) == 1, "Prefix needs to be 1 byte");
-        CStringWriter{SER_DISK, CLIENT_VERSION, s} << T::prefix << key;
+        CStringWriter{OMNI_SER_DISK, CLIENT_VERSION, s} << T::prefix << key;
         return s;
     }
 }
@@ -161,7 +164,7 @@ bool StringToKey(const std::string_view& s, T& key)
     auto prefix = T::prefix;
     static_assert(sizeof(T::prefix) == 1, "Prefix needs to be 1 byte");
     try {
-        CStringReader{SER_DISK, CLIENT_VERSION, s} >> prefix >> key;
+        CStringReader{OMNI_SER_DISK, CLIENT_VERSION, s} >> prefix >> key;
     } catch (const std::exception&) {
         return false;
     }
@@ -346,7 +349,7 @@ template<typename T, typename S>
 CPartialKey PartialKey(S&& subkey)
 {
     std::string s;
-    CStringWriter{SER_DISK, CLIENT_VERSION, s} << T::prefix << std::forward<S>(subkey);
+    CStringWriter{OMNI_SER_DISK, CLIENT_VERSION, s} << T::prefix << std::forward<S>(subkey);
     return CPartialKey{std::move(s)};
 }
 

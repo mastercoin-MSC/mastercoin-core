@@ -6,7 +6,7 @@
 #include <omnicore/log.h>
 #include <omnicore/persistence.h>
 
-#include <fs.h>
+#include <util/fs.h>
 #include <stdint.h>
 
 enum NonFungibleStorage : uint8_t

@@ -78,7 +78,7 @@ int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntr
         return MP_TX_IS_NOT_OMNI_PROTOCOL;
     }
 
-    const uint256& txid = tx.GetHash();
+    const uint256 txid = tx.GetHash().ToUint256();
     confirmations = 1 + GetHeight() - blockHeight;
 
     // DEx BTC payment needs special handling since it's not actually an Omni message - handle and return
@@ -730,7 +730,7 @@ int populateRPCSendAllSubSends(const uint256& txid, UniValue& subSends)
  */
 int populateRPCDExPurchases(const CTransaction& wtx, UniValue& purchases, std::string filterAddress, interfaces::Wallet *iWallet)
 {
-    int numberOfPurchases = pDbTransactionList->getNumberOfSubRecords(wtx.GetHash());
+    int numberOfPurchases = pDbTransactionList->getNumberOfSubRecords(wtx.GetHash().ToUint256());
     if (numberOfPurchases <= 0) {
         PrintToLog("TXLISTDB Error: Transaction %s parsed as a DEx payment but could not locate purchases in txlistdb.\n", wtx.GetHash().GetHex());
         return -1;
@@ -739,7 +739,7 @@ int populateRPCDExPurchases(const CTransaction& wtx, UniValue& purchases, std::s
         UniValue purchaseObj(UniValue::VOBJ);
         std::string buyer, seller;
         uint64_t vout, nValue, propertyId;
-        pDbTransactionList->getPurchaseDetails(wtx.GetHash(), purchaseNumber, &buyer, &seller, &vout, &propertyId, &nValue);
+        pDbTransactionList->getPurchaseDetails(wtx.GetHash().ToUint256(), purchaseNumber, &buyer, &seller, &vout, &propertyId, &nValue);
         if (!filterAddress.empty() && buyer != filterAddress && seller != filterAddress) continue; // filter requested & doesn't match
         bool bIsMine = false;
         if (IsMyAddress(buyer, iWallet) || IsMyAddress(seller, iWallet)) bIsMine = true;

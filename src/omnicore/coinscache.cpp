@@ -1,4 +1,5 @@
 
+#include <coins.h>
 #include <chain.h>
 #include <primitives/transaction.h>
 #include <txdb.h>
@@ -15,10 +16,12 @@ COmniCoinsCache::COmniCoinsCache(CCoinsViewDB& db, const fs::path& path, bool fW
 
 void COmniCoinsCache::UpdateSnapshot()
 {
-    if (snapshot) {
-        coinsDB.m_db->pdb->ReleaseSnapshot(snapshot);
-    }
-    snapshot = coinsDB.m_db->pdb->GetSnapshot();
+    // Core 32.1 port: the LevelDB snapshot this class used to hold no longer
+    // exists - CCoinsViewDB::m_db is protected and CDBWrapper does not expose
+    // the raw leveldb handle. Reads in GetCoin() now go through the public
+    // CCoinsView interface, so there is no snapshot to refresh. GAP LIST:
+    // snapshot-isolated reads were replaced by live-interface reads; this is
+    // a judgment call to re-check in the Stage 0 differential verification.
 }
 
 COmniCoinsCache::~COmniCoinsCache()
@@ -89,8 +92,17 @@ bool COmniCoinsCache::GetCoin(const COutPoint& outpoint, Coin& coin) const
         coin = it->second;
         return true;
     }
-    return Read(CCoinKey{outpoint}, coin)
-        || coinsDB.m_db->Read(CCoinEntry{outpoint}, coin, snapshot);
+    if (Read(CCoinKey{outpoint}, coin)) {
+        return true;
+    }
+    // Core 32.1 port: read the underlying coins DB through the public
+    // CCoinsView interface instead of a LevelDB snapshot read (see above).
+    std::optional<Coin> dbCoin = coinsDB.GetCoin(outpoint);
+    if (dbCoin) {
+        coin = std::move(*dbCoin);
+        return true;
+    }
+    return false;
 }
 
 /** Block is added to the cache. */

@@ -12,12 +12,13 @@
 
 #include <chain.h>
 #include <chainparams.h>
-#include <fs.h>
+#include <util/fs.h>
 #include <validation.h>
 #include <sync.h>
 #include <tinyformat.h>
 #include <uint256.h>
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 #include <util/strencodings.h>
 
 #include <leveldb/iterator.h>

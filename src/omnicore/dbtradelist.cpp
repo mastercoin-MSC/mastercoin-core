@@ -12,8 +12,7 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <consensus/amount.h>
-#include <fs.h>
-#include <reverse_iterator.h>
+#include <util/fs.h>
 #include <uint256.h>
 #include <util/strencodings.h>
 #include <validation.h>
@@ -304,8 +303,8 @@ void CMPTradeList::getTradesForPair(uint32_t propertyIdSideA, uint32_t propertyI
     if (vecResponse.size() > count) {
         vecResponse.resize(count);
     }
-    for (auto& [_, value] : reverse_iterate(vecResponse)) {
-        responseArray.push_back(std::move(value));
+    for (auto it = vecResponse.rbegin(); it != vecResponse.rend(); ++it) {
+        responseArray.push_back(std::move(it->second));
     }
 }
 

@@ -44,23 +44,25 @@
 #include <base58.h>
 #include <chainparams.h>
 #include <coins.h>
+#include <policy/policy.h>
 #include <core_io.h>
-#include <fs.h>
+#include <util/fs.h>
+#include <util/fs_helpers.h>
 #include <key_io.h>
 #include <init.h>
 #include <validation.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
-#include <script/standard.h>
-#include <shutdown.h>
+#include <script/solver.h>
 #include <sync.h>
 #include <tinyformat.h>
 #include <uint256.h>
 #include <node/blockstorage.h>
 #include <node/context.h>
 #include <node/interface_ui.h>
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 #include <util/strencodings.h>
 #include <util/time.h>
 #include <validationinterface.h>
@@ -166,7 +168,6 @@ std::set<uint32_t> global_wallet_property_list;
 //! Set of addresses owned by the wallet
 std::set<std::string> wallet_addresses;
 
-extern void DoWarning(const bilingual_str& warning);
 
 bool fOmniSafeAddresses = false;
 
@@ -550,7 +551,7 @@ static int64_t calculate_devmsc(unsigned int nTime)
 int64_t calculate_and_update_devmsc(unsigned int nTime, int block)
 {
     // Allow disable of Dev MSC for fee cache test on regtest only
-    if (Params().NetworkIDString() == CBaseChainParams::REGTEST && gArgs.GetBoolArg("-disabledevmsc", false)) {
+    if (Params().GetChainType() == ChainType::REGTEST && gArgs.GetBoolArg("-disabledevmsc", false)) {
         return 0;
     }
 
@@ -713,7 +714,7 @@ int mastercore::GetEncodingClass(const CTransaction& tx, int nBlock)
     bool examineClosely = false;
     for (unsigned int n = 0; n < tx.vout.size(); ++n) {
         const CTxOut& output = tx.vout[n];
-        std::string strSPB = HexStr(output.scriptPubKey.begin(), output.scriptPubKey.end());
+        std::string strSPB = HexStr(output.scriptPubKey);
         if (strSPB != strClassAB) { // not an exodus marker
             if (nBlock < 395000) { // class C not enabled yet, no need to search for marker bytes
                 continue;
@@ -826,6 +827,54 @@ bool FillTxInputCache(const CTransaction& tx, CCoinsViewCache& view)
 // RETURNS: 0 if parsed a MP TX
 // RETURNS: < 0 if a non-MP-TX or invalid
 // RETURNS: >0 if 1 or more payments have been made
+// ExtractDestinations was removed from Bitcoin Core after v24.1 (it is not
+// present in the Core 32.1 tree). The implementation below replicates the
+// removed Core function exactly, on top of the Core 32.1 Solver, which has
+// the same signature and solution layout: for MULTISIG outputs, vSolutions
+// holds the required-signature count in the first element, followed by the
+// public keys, followed by the total key count. This is a mechanical port
+// of the previous interface, per Antony's 2026-12-14 decision to
+// reimplement destination extraction over the 32.1 Solver solutions.
+static bool ExtractDestinations(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<CTxDestination>& addressRet, int& nRequiredRet)
+{
+    addressRet.clear();
+    std::vector<std::vector<unsigned char> > vSolutions;
+    typeRet = Solver(scriptPubKey, vSolutions);
+    if (typeRet == TxoutType::NONSTANDARD) {
+        return false;
+    } else if (typeRet == TxoutType::NULL_DATA) {
+        // This is data, not addresses
+        return false;
+    }
+
+    if (typeRet == TxoutType::MULTISIG)
+    {
+        nRequiredRet = vSolutions.front()[0];
+        for (unsigned int i = 1; i < vSolutions.size()-1; i++)
+        {
+            CPubKey pubKey(vSolutions[i]);
+            if (!pubKey.IsValid())
+                continue;
+
+            CTxDestination address = PKHash(pubKey);
+            addressRet.push_back(address);
+        }
+
+        if (addressRet.empty())
+            return false;
+    }
+    else
+    {
+        nRequiredRet = 1;
+        CTxDestination address;
+        if (!ExtractDestination(scriptPubKey, address))
+           return false;
+        addressRet.push_back(address);
+    }
+
+    return true;
+}
+
 static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransaction& wtx, int nBlock, unsigned int idx, CMPTransaction& mp_tx, unsigned int nTime)
 {
     assert(bRPConly == mp_tx.isRpcOnly());
@@ -836,7 +885,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
         return -1; // No Exodus/Omni marker, thus not a valid Omni transaction
     }
 
-    mp_tx.Set(wtx.GetHash(), nBlock, idx, nTime);
+    mp_tx.Set(wtx.GetHash().ToUint256(), nBlock, idx, nTime);
 
     if (!bRPConly || msc_debug_parser_readonly) {
         PrintToLog("____________________________________________________________________________________________________________________________________\n");
@@ -849,7 +898,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
 
     bool forceOverride = true;
     bool isCoinbase = wtx.IsCoinBase();
-    const uint256& txid = wtx.GetHash();
+    const Txid& txid = wtx.GetHash();
     for (size_t i = 0; i < wtx.vout.size(); ++i)
         view.AddCoin(COutPoint(txid, i), Coin(wtx.vout[i], nBlock, isCoinbase), forceOverride);
 
@@ -929,7 +978,10 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
         }
     }
 
-    inAll = view.GetValueIn(wtx);
+    inAll = 0;
+    for (const auto& input : wtx.vin) {
+        inAll += view.AccessCoin(input.prevout).out.nValue;
+    }
 
     int64_t outAll = wtx.GetValueOut();
     int64_t txFee = inAll - outAll; // miner fee
@@ -1162,7 +1214,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
                 }
                 if (msc_debug_parser) {
                     if (!packet.empty()) {
-                        std::string strPacket = HexStr(packet.begin(), packet.end());
+                        std::string strPacket = HexStr(packet);
                         PrintToLog("packet #%d: %s\n", mdata_count, strPacket);
                     }
                 }
@@ -1172,7 +1224,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
 
             // ### FINALIZE CLASS B ###
             for (unsigned int m = 0; m < mdata_count; ++m) { // now decode mastercoin packets
-                if (msc_debug_parser) PrintToLog("m=%d: %s\n", m, HexStr(packets[m], PACKET_SIZE + packets[m]));
+                if (msc_debug_parser) PrintToLog("m=%d: %s\n", m, HexStr(std::span<const unsigned char>(packets[m], PACKET_SIZE)));
 
                 // check to ensure the sequence numbers are sequential and begin with 01 !
                 if (1 + m != packets[m][0]) {
@@ -1246,8 +1298,8 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
     }
 
     // ### SET MP TX INFO ###
-    if (msc_debug_verbose) PrintToLog("single_pkt: %s\n", HexStr(single_pkt, packet_size + single_pkt));
-    mp_tx.Set(strSender, strReference, 0, wtx.GetHash(), nBlock, idx, (unsigned char *)&single_pkt, packet_size, omniClass, (inAll-outAll));
+    if (msc_debug_verbose) PrintToLog("single_pkt: %s\n", HexStr(std::span<const unsigned char>(single_pkt, packet_size)));
+    mp_tx.Set(strSender, strReference, 0, wtx.GetHash().ToUint256(), nBlock, idx, (unsigned char *)&single_pkt, packet_size, omniClass, (inAll-outAll));
 
     // TODO: the following is a bit awful
     // Provide a hint for DEx payments
@@ -1288,7 +1340,7 @@ static bool HandleDExPayments(const CTransaction& tx, int nBlock, const std::str
             if (msc_debug_parser_dex) PrintToLog("payment #%d %s %s\n", count, strAddress, FormatIndivisibleMP(tx.vout[n].nValue));
 
             // check everything and pay BTC for the property we are buying here...
-            if (0 == DEx_payment(tx.GetHash(), n, strAddress, strSender, tx.vout[n].nValue, nBlock)) ++count;
+            if (0 == DEx_payment(tx.GetHash().ToUint256(), n, strAddress, strSender, tx.vout[n].nValue, nBlock)) ++count;
         }
     }
 
@@ -1444,8 +1496,8 @@ int mastercore_init(node::NodeContext& node)
 {
     LOCK(cs_tally);
 
-    PrintToConsole("Initializing Omni Core v%s [%s]\n", OmniCoreVersion(), Params().NetworkIDString());
-    PrintToLog("\nInitializing Omni Core v%s [%s]\n", OmniCoreVersion(), Params().NetworkIDString());
+    PrintToConsole("Initializing Omni Core v%s [%s]\n", OmniCoreVersion(), Params().GetChainTypeString().c_str());
+    PrintToLog("\nInitializing Omni Core v%s [%s]\n", OmniCoreVersion(), Params().GetChainTypeString().c_str());
     PrintToLog("Startup time: %s\n", FormatISO8601DateTime(GetTime()));
 
     InitDebugLogLevels();
@@ -1463,7 +1515,7 @@ int mastercore_init(node::NodeContext& node)
     }
 
     bool startClean = false;
-    bool fWipe = node::fReindex;
+    bool fWipe = gArgs.GetBoolArg("-reindex", false);
     const auto& data_dir = gArgs.GetDataDirNet();
     // check for --startclean option and delete MP_ folders if present
     if (gArgs.GetBoolArg("-startclean", false)) {
@@ -1492,11 +1544,11 @@ int mastercore_init(node::NodeContext& node)
     TryCreateDirectories(pathStateFiles);
 
     if (!pDbAddress->ReadFlag("addressindex", fAddressIndex)) {
-        fAddressIndex = gArgs.GetBoolArg("-experimental-btc-balances", DEFAULT_ADDRINDEX);
+        fAddressIndex = gArgs.GetBoolArg("-experimental-btc-balances", false);
         pDbAddress->WriteFlag("addressindex", fAddressIndex);
     }
 
-    if (fAddressIndex != gArgs.GetBoolArg("-experimental-btc-balances", DEFAULT_ADDRINDEX)) {
+    if (fAddressIndex != gArgs.GetBoolArg("-experimental-btc-balances", false)) {
         PrintToConsole("You need to rebuild the database using -reindex-chainstate to change -experimental-btc-balances\n");
     }
 
@@ -1534,14 +1586,14 @@ int mastercore_init(node::NodeContext& node)
         std::string strAlert("INCONSISTENT DB DETECTED! IF YOU ARE USING AN OVERLAY DB, YOU MAY NEED TO REPROCESS"
                              "ALL OMNI LAYER TRANSACTIONS TO AVOID INCONSISTENCIES!");
         AddAlert("omnicore", ALERT_CLIENT_VERSION_EXPIRY, std::numeric_limits<uint32_t>::max(), strAlert);
-        DoWarning({strAlert, strAlert});
+        InitWarning({strAlert, strAlert});
     }
 
     {
         LOCK(node.chainman->GetMutex());
         auto& activeChain = node.chainman->ActiveChainstate();
         pCoinsCache = new COmniCoinsCache(activeChain.CoinsDB(), data_dir / "OMNI_coinscache", fWipe);
-        omniValidationInterface = std::make_shared<COmniValidationInterface>();
+        omniValidationInterface = std::make_shared<COmniValidationInterface>(&node);
 
         // empty blockchain or prior last record
         auto tip = activeChain.m_chain.Tip();
@@ -1594,7 +1646,7 @@ int mastercore_init(node::NodeContext& node)
 
     fOmniSafeAddresses = gArgs.GetBoolArg("-omnisafeaddresses", MainNet());
 
-    RegisterSharedValidationInterface(omniValidationInterface);
+    if (node.chainman && node.chainman->m_options.signals) node.chainman->m_options.signals->RegisterSharedValidationInterface(omniValidationInterface);
 
     PrintToConsole("Omni Core initialization completed\n");
 
@@ -1689,7 +1741,7 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
         // NOTE1: Every incoming TX is checked, not just MP-ones because:
         // if for some reason the incoming TX doesn't pass our parser validation steps successfully, I'd still want to clear pending amounts for that TX.
         // NOTE2: Plus I wanna clear the amount before that TX is parsed by our protocol, in case we ever consider pending amounts in internal calculations.
-        PendingDelete(tx.GetHash());
+        PendingDelete(tx.GetHash().ToUint256());
     }
 
     int nBlock = pBlockIndex->nHeight;
@@ -1725,7 +1777,7 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
             if (interp_ret != PKT_ERROR - 2) {
                 pCoinsCache->AddInputs(tx.vin);
                 bool bValid = (0 <= interp_ret);
-                pDbTransactionList->recordTX(tx.GetHash(), bValid, nBlock, mp_obj.getType(), mp_obj.getNewAmount());
+                pDbTransactionList->recordTX(tx.GetHash().ToUint256(), bValid, nBlock, mp_obj.getType(), mp_obj.getNewAmount());
                 pDbTransaction->RecordTransaction(tx, nBlock, idx, interp_ret);
             }
             fFoundTx |= (interp_ret == 0);
@@ -1756,7 +1808,7 @@ bool mastercore::UseEncodingClassC(size_t nDataSize)
     if (!IsAllowedOutputType(TxoutType::NULL_DATA, nBlockNow)) {
         fDataEnabled = false;
     }
-    return nTotalSize <= nMaxDatacarrierBytes && fDataEnabled;
+    return nTotalSize <= static_cast<size_t>(gArgs.GetIntArg("-datacarriersize", MAX_OP_RETURN_RELAY)) && fDataEnabled;
 }
 
 /**
@@ -1834,7 +1886,7 @@ bool GetCoin(const COutPoint& outpoint, Coin& coin)
     }
     int blockHeight;
     CTransactionRef tx;
-    if (GetTransaction(outpoint.hash, tx, blockHeight)) {
+    if (GetTransaction(outpoint.hash.ToUint256(), tx, blockHeight)) {
         if (tx->vout.size() > outpoint.n) {
             coin = Coin{tx->vout[outpoint.n], blockHeight, false};
             coin.nHeight == 0 && (coin.nHeight = MEMPOOL_HEIGHT);
@@ -1844,4 +1896,4 @@ bool GetCoin(const COutPoint& outpoint, Coin& coin)
     return false;
 }
 
-CCoinsView CCoinsViewCacheOnly::noBase;
+// Core 32.1 port: noBase removed; CCoinsViewCacheOnly uses CoinsViewEmpty::Get() (omnicore.h).

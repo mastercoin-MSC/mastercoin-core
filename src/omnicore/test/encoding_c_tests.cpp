@@ -3,6 +3,8 @@
 #include <omnicore/script.h>
 
 #include <script/script.h>
+#include <common/args.h>
+#include <policy/policy.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
@@ -13,17 +15,25 @@
 #include <utility>
 #include <vector>
 
-// Is reset to a norm value in each test
-extern unsigned nMaxDatacarrierBytes;
+// Core 32 port (slice40): there is no nMaxDatacarrierBytes global anymore;
+// OmniCore_Encode_ClassC / the solver read the -datacarriersize arg via gArgs.
+static unsigned GetMaxDatacarrierBytes()
+{
+    return static_cast<unsigned>(gArgs.GetIntArg("-datacarriersize", MAX_OP_RETURN_RELAY));
+}
+static void SetMaxDatacarrierBytes(unsigned n)
+{
+    gArgs.ForceSetArg("-datacarriersize", std::to_string(n));
+}
 
 BOOST_FIXTURE_TEST_SUITE(omnicore_encoding_c_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(class_c_marker)
 {
     // Store initial data carrier size
-    unsigned nMaxDatacarrierBytesOriginal = nMaxDatacarrierBytes;
+    unsigned nMaxDatacarrierBytesOriginal = GetMaxDatacarrierBytes();
 
-    nMaxDatacarrierBytes = 40; // byte
+    SetMaxDatacarrierBytes(40); // byte
 
     std::vector<unsigned char> vchMarker;
     vchMarker.push_back(0x6f); // "o"
@@ -69,32 +79,32 @@ BOOST_AUTO_TEST_CASE(class_c_marker)
     BOOST_CHECK_EQUAL(HexStr(vchEmbeddedPayload), HexStr(vchPayload));
 
     // Restore original data carrier size settings
-    nMaxDatacarrierBytes = nMaxDatacarrierBytesOriginal;
+    SetMaxDatacarrierBytes(nMaxDatacarrierBytesOriginal);
 }
 
 BOOST_AUTO_TEST_CASE(class_c_with_empty_payload)
 {
     // Store initial data carrier size
-    unsigned nMaxDatacarrierBytesOriginal = nMaxDatacarrierBytes;
+    unsigned nMaxDatacarrierBytesOriginal = GetMaxDatacarrierBytes();
 
     const std::vector<unsigned char> vchEmptyPayload;
     BOOST_CHECK_EQUAL(vchEmptyPayload.size(), 0);
 
     // Even less than the size of the marker
-    nMaxDatacarrierBytes = 0; // byte
+    SetMaxDatacarrierBytes(0); // byte
 
     std::vector<std::pair<CScript, int64_t> > vecOutputs;
     BOOST_CHECK(!OmniCore_Encode_ClassC(vchEmptyPayload, vecOutputs));
     BOOST_CHECK_EQUAL(vecOutputs.size(), 0);
 
     // Exactly the size of the marker
-    nMaxDatacarrierBytes = 4; // byte
+    SetMaxDatacarrierBytes(4); // byte
 
     BOOST_CHECK(OmniCore_Encode_ClassC(vchEmptyPayload, vecOutputs));
     BOOST_CHECK_EQUAL(vecOutputs.size(), 1);
 
     // Restore original data carrier size settings
-    nMaxDatacarrierBytes = nMaxDatacarrierBytesOriginal;
+    SetMaxDatacarrierBytes(nMaxDatacarrierBytesOriginal);
 }
 
 

@@ -1,3 +1,4 @@
+#include <boost/signals2/signal.hpp>
 // Copyright (c) 2010 Satoshi Nakamoto
 // Copyright (c) 2012-present The Bitcoin Core developers
 // Distributed under the MIT software license, see the accompanying
@@ -22,6 +23,11 @@ class CClientUIInterface
 {
 public:
     /** Flags for CClientUIInterface::ThreadSafeMessageBox */
+    /** Omni Core state changed. */
+    boost::signals2::signal<void (void)> OmniStateChanged;
+    /** Omni Core pending transactions changed. */
+    boost::signals2::signal<void (bool)> OmniPendingChanged;
+    boost::signals2::signal<void (void)> OmniStateInvalidated;
     enum MessageBoxFlags : uint32_t {
         ICON_INFORMATION    = 0,
         ICON_WARNING        = (1U << 0),

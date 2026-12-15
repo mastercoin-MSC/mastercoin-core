@@ -1,9 +1,11 @@
 #ifndef BITCOIN_OMNICORE_LOG_H
 #define BITCOIN_OMNICORE_LOG_H
 
-#include <util/system.h>
+#include <common/args.h>
+#include <common/system.h>
 #include <tinyformat.h>
 
+#include <sstream>
 #include <string>
 
 /** Prints to the log file. */
@@ -62,6 +64,18 @@ extern bool msc_debug_consensus_hash_every_transaction;
 extern bool msc_debug_fees;
 extern bool msc_debug_nftdb;
 
+// Core 32.1 port: tfm::format() requires a compile-time format string
+// (FormatStringCheck/consteval) in the bundled tinyformat, but Omni's
+// PrintToLog/PrintToConsole take a runtime format string. Route those
+// through tfm::vformat(), which accepts a runtime format string.
+template<typename... Args>
+static inline std::string OmniRuntimeFormat(const char* fmt, const Args&... args)
+{
+    std::ostringstream oss;
+    tfm::vformat(oss, fmt, tfm::makeFormatList(args...));
+    return oss.str();
+}
+
 /* When we switch to C++11, this can be switched to variadic templates instead
  * of this macro-based construction (see tinyformat.h).
  */
@@ -69,7 +83,7 @@ extern bool msc_debug_nftdb;
     template<TINYFORMAT_ARGTYPES(n)>                                            \
     static inline int PrintToLog(const char* format, TINYFORMAT_VARARGS(n))     \
     {                                                                           \
-        return LogFilePrint(tfm::format(format, TINYFORMAT_PASSARGS(n)));       \
+        return LogFilePrint(OmniRuntimeFormat(format, TINYFORMAT_PASSARGS(n)));       \
     }                                                                           \
     template<TINYFORMAT_ARGTYPES(n)>                                            \
     static inline int PrintToLog(TINYFORMAT_VARARGS(n))                         \
@@ -79,7 +93,7 @@ extern bool msc_debug_nftdb;
     template<TINYFORMAT_ARGTYPES(n)>                                            \
     static inline int PrintToConsole(const char* format, TINYFORMAT_VARARGS(n)) \
     {                                                                           \
-        return ConsolePrint(tfm::format(format, TINYFORMAT_PASSARGS(n)));       \
+        return ConsolePrint(OmniRuntimeFormat(format, TINYFORMAT_PASSARGS(n)));       \
     }                                                                           \
     template<TINYFORMAT_ARGTYPES(n)>                                            \
     static inline int PrintToConsole(TINYFORMAT_VARARGS(n))                     \

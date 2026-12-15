@@ -5,10 +5,12 @@
 #include <omnicore/parsing.h>
 
 #include <base58.h>
+#include <policy/policy.h>
+#include <common/args.h>
 #include <pubkey.h>
 #include <random.h>
 #include <script/script.h>
-#include <script/standard.h>
+#include <script/solver.h>
 #include <util/strencodings.h>
 
 #include <stdint.h>
@@ -52,7 +54,7 @@ bool OmniCore_Encode_ClassB(const std::string& senderAddress, const CPubKey& red
             vchFakeKey.insert(vchFakeKey.begin(), 0x02); // Prepend a public key prefix
             vchFakeKey.resize(33);
             CPubKey pubKey;
-            unsigned char chRandom = static_cast<unsigned char>(GetRand(256));
+            unsigned char chRandom = static_cast<unsigned char>(FastRandomContext().randbits(8));
             for (int j = 0; j < 256 ; j++) { // Fix ECDSA coordinate
                 vchFakeKey[32] = chRandom;
                 pubKey = CPubKey(vchFakeKey);
@@ -91,6 +93,7 @@ bool OmniCore_Encode_ClassC(const std::vector<unsigned char>& vchPayload,
     std::vector<unsigned char> vchOmBytes = GetOmMarker();
     vchData.insert(vchData.end(), vchOmBytes.begin(), vchOmBytes.end());
     vchData.insert(vchData.end(), vchPayload.begin(), vchPayload.end());
+    const unsigned int nMaxDatacarrierBytes = static_cast<unsigned int>(gArgs.GetIntArg("-datacarriersize", MAX_OP_RETURN_RELAY));
     if (vchData.size() > nMaxDatacarrierBytes) { return false; }
 
     CScript script;
