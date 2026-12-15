@@ -50,7 +50,7 @@ when the job ends is a nonce and four small integers.
    to arbitrate.
 
 Payment rides the Mastercoin layer as Grind Credits (see the use-case document): a
-Mastercoin-layer asset priced in MSC, redeemable against verified grind work. Credits are a
+Mastercoin asset priced in MSC, redeemable against verified grind work. Credits are a
 claim on grind capacity at fixed terms; they are not claims on precomputed solutions, because
 the searches are bound to each buyer's vault and cannot be done in advance for a buyer who does
 not yet exist.

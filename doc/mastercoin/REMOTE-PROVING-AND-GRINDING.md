@@ -7,7 +7,7 @@ them before writing code, and to preserve the reasoning behind the Grind
 Credits structure while it is fresh.
 
 Terminology follows the asset taxonomy in
-[PQB-USE-CASE.md](PQB-USE-CASE.md): a Mastercoin-layer asset is any property
+[PQB-USE-CASE.md](PQB-USE-CASE.md): a Mastercoin asset is any property
 issued on the Mastercoin layer; quantum BTC (a QSB vault) is a Bitcoin-layer
 UTXO the layer recognizes but does not issue.
 
@@ -76,7 +76,7 @@ working reference for what a secret-free grind job looks like.
 ## 4. Grind Credits — the decision record
 
 Grind Credits are the payment and scheduling asset for outsourced grind
-work: a Mastercoin-layer asset whose redemption is a claim on grind capacity
+work: a Mastercoin asset whose redemption is a claim on grind capacity
 at stated terms. The structure below was settled on 14 December 2026 from a
 stage-by-stage analysis of the PQB grind, and is recorded here because the
 reasoning is the valuable part.

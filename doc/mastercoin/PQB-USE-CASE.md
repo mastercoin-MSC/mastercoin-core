@@ -15,7 +15,7 @@ Two parties, one asset.
 - **Vault owners** hold bitcoin they want protected against a future quantum computer. With only the consensus rules already live, they can lock it so that spending requires hash secrets a quantum computer cannot break. But creating a spend requires a large search — roughly 2⁴⁶ hash evaluations per stage, three stages per spend.
 - **Independent providers** own GPUs. They sell that search as a service.
 
-The owner never shares a secret. The provider never learns anything that could spend a satoshi. The payment between them rides the Mastercoin layer itself: **Grind Credits, a Mastercoin-layer asset priced in MSC**, sold by providers and redeemed by owners against grind work performed and verified.
+The owner never shares a secret. The provider never learns anything that could spend a satoshi. The payment between them rides the Mastercoin layer itself: **Grind Credits, a Mastercoin asset priced in MSC**, sold by providers and redeemed by owners against grind work performed and verified.
 
 This is, to our knowledge, the **first commercial use-case** of the protocol's quantum-safe layer: the protocol makes the spend type consensus-valid; PQB-style clients make it operable; a marketplace makes it affordable.
 
@@ -34,7 +34,7 @@ The exported packet says so itself: every packet carries a `contains_no_secret` 
 
 ## 3. The payment rail: Grind Credits
 
-**Grind Credits are a Mastercoin-layer asset.** Providers buy or earn Credits; owners redeem Credits against verified grind work. The flow:
+**Grind Credits are a Mastercoin asset.** Providers buy or earn Credits; owners redeem Credits against verified grind work. The flow:
 
 1. An owner funds a vault and exports a packet.
 2. A provider accepts the job, staking or spending Credits per unit of search.
@@ -43,7 +43,7 @@ The exported packet says so itself: every packet carries a `contains_no_secret` 
 
 The design intent: Credits store **payment and a claim on capacity**, never secret material. There is no secret in the work being paid for, so there is no secret to escrow. Honest status: the asset structure — issuance, pricing, redemption mechanics — is still being designed, and section 5 explains the design question that decides its shape. A working regtest-stage demo exists; the credit rail does not yet. The arrangement is non-custodial throughout: no party takes custody of user funds, and nothing in it is a fee-charging privacy relay.
 
-**A note on asset types.** The Mastercoin layer holds more than one kind of asset, and the words are not interchangeable. **MSC** is the base token of the Mastercoin layer (property #1) — the layer’s own money. A **Mastercoin-layer asset** is any other property issued on the layer, under its own rules; Grind Credits are one, a pegged stablecoin would be another. **Shielded BTC** is a Mastercoin-layer asset: bitcoin deposited into the shielded pool, held as a private note on the layer, with ordinary authorization. **Quantum BTC** is the exception: a QSB vault is a Bitcoin-layer UTXO under hash-based, quantum-safe authorization — the Mastercoin layer recognizes and parses it, but the bitcoin never becomes a layer property. **Quantum shielded BTC** is a Mastercoin-layer asset again: a shielded pool note whose spend authorization is hash-based — shielded and quantum-safe at once, the end state the conversion work produces. Grind Credits are a Mastercoin-layer asset: a credit stores payment and a claim on grind capacity, never secret material and never a claim on precomputed work. What credits are priced in is a separate question, open from day one — MSC, a layer stablecoin, shielded BTC, or any asset the market settles on. Allowing MSC to convert into the asset is an available design option that would pull utility into MSC; it is not a requirement and not the assumed starting point.
+**A note on asset types.** The Mastercoin layer holds more than one kind of asset, and the words are not interchangeable. **MSC** is the base token of the Mastercoin layer (property #1) — the layer’s own money. A **Mastercoin asset** is any property issued on the layer, under its own rules — MSC is one, the first and the layer's native asset; Grind Credits are another, a pegged stablecoin would be another. **Shielded BTC** is a Mastercoin asset: bitcoin deposited into the shielded pool, held as a private note on the layer, with ordinary authorization. **Quantum BTC** is the exception: a QSB vault is a Bitcoin-layer UTXO under hash-based, quantum-safe authorization — the Mastercoin layer recognizes and parses it, but the bitcoin never becomes a layer property. **Quantum shielded BTC** is a Mastercoin asset again: a shielded pool note whose spend authorization is hash-based — shielded and quantum-safe at once, the end state the conversion work produces. Grind Credits are a Mastercoin asset: a credit stores payment and a claim on grind capacity, never secret material and never a claim on precomputed work. What credits are priced in is a separate question, open from day one — MSC, a layer stablecoin, shielded BTC, or any asset the market settles on. Allowing MSC to convert into the asset is an available design option that would pull utility into MSC; it is not a requirement and not the assumed starting point.
 
 ## 4. The two roles, as the guides document them
 

@@ -102,7 +102,7 @@ python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \
 
 ## 5. Mainnet Today: At-Rest Quantum Hygiene & Hash-Only Recovery Binding (`MCQR`)
 
-Even before `QSB_BLOCK` activates on mainnet — and even under a conservative post-algebraic threat model where **ECC, RSA, and structured lattices** are all treated with caution ([HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md)) — you can protect mainnet `MSC` and Smart Property holdings today using `mastercoin-tx`:
+Even before `QSB_BLOCK` activates on mainnet — and even under a conservative post-algebraic threat model where **ECC, RSA, and structured lattices** are all treated with caution ([HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md)) — you can protect mainnet `MSC` and Mastercoin asset holdings today using `mastercoin-tx`:
 
 1. **Enforce At-Rest Key Hygiene (`--quantum-safe-hygiene`):**
    - Never park long-term treasury or reserve balances in Taproot (`bc1p...`, which exposes a raw 32-byte elliptic-curve public key on-chain at rest) or reuse a spent address as `--change`.
