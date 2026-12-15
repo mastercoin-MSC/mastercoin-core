@@ -3,7 +3,8 @@
 **PROPOSAL — not shipped, not reviewed, not activated.**
 
 **Status:** Design in progress (sub-job -a: research and outline; sub-job
--b: Q1/Q2 proposals in §4). The shielded pool itself is not activated. Nothing in this document
+-b: Q1/Q2 proposals in §4; sub-job -c: Q3/Q4 proposals and consolidation.
+Adversarial self-review, sub-job -d, is still to come.) The shielded pool itself is not activated. Nothing in this document
 is implemented unless a section explicitly says it exists in code today, with
 a file reference.
 **QA owner:** Muse Code is the QA owner for this design and for any
@@ -129,9 +130,11 @@ none is a drop-in.
 
 ## 4. Open questions
 
-Q1 and Q2 are worked to proposal level below (sub-job -b). Q3 and Q4 remain
-**Status: TODO**; their candidate approaches are findings from §2–§3, not
-decisions.
+All four questions are worked to proposal level below (Q1/Q2 in sub-job
+-b, Q3/Q4 in sub-job -c). Proposals are consistent with the #307
+amendment 4 invariant — a way out that never requires the operators to
+cooperate or to still exist — and each section states where that
+invariant is achieved, narrowed, or not achieved.
 
 ### Q1. Exit with zero quorum cooperation
 
@@ -257,8 +260,6 @@ with admissions halted while any tranche is in an inconsistent state.
 
 *Question (from #306): how does the exit prove the user holds no unspent
 instruments they could spend after escaping?*
-**Status: TODO**
-
 **Status: PROPOSAL (sub-job -b) — not shipped, not reviewed, not activated.**
 
 First, a correction to the question's framing that the design must be
@@ -372,53 +373,219 @@ participation, is the harm Q2 must prevent.
 
 *Question (from #306): exactly what does an escape reveal publicly, and
 what is the privacy cost of exiting?*
-**Status: TODO**
+**Status: PROPOSAL (sub-job -c) — not shipped, not reviewed, not activated.**
 
-Candidate approaches / facts to quantify:
+An escape is an L1 event; a cooperative peg-out is also an L1 event, but a
+batched and quorum-mediated one. The honest comparison is therefore
+escape-vs-peg-out, item by item. Under the Q1/Q2 construction, a public
+observer of L1 learns from an escape:
 
-- A pre-signed-refund escape (un-admitted peg-in, exists today) links the
-  L1 deposit and the refund publicly — the deposit was never private on L1.
-- Any circulated-balance escape will at minimum reveal: that an escape
-  happened, its amount or amount range (unless the reserve payout is
-  denominated in fixed tranches), the epoch/state root it claims against,
-  and the nullifiers from Q2 — each of which shrinks the anonymity set for
-  users who remain in the pool.
-- Fixed-denomination exit tranches and batched escape windows are the
-  standard mitigations found in the prior art; their cost (delay, change
-  handling) is unquantified. TODO: state the anonymity-set cost per escape
-  under each Q1 approach, in the same disclosed-limit style as
-  `PRIVACY-FOUNDATION.md` §2.4.4.
+- **That an escape happened, and when.** The exit transaction is a public
+  Bitcoin transaction spending a known reserve tranche UTXO. A cooperative
+  peg-out reveals the same fact, but blended into a quorum batch with
+  other peg-outs; an escape stands alone and is labelled by its form as
+  an escape, which additionally reveals that the user judged the quorum
+  dead or untrustworthy at that time.
+- **The exact amount and property.** The SimpleSend payload is plaintext
+  on L1, as it is for any peg-out; unlike a batched peg-out, there is no
+  aggregation to hide which amount belongs to which payout. The reserve
+  tranche structure (Q1) makes this worse if tranche sizes are
+  note-exact: the tranche size itself is the amount. *Mitigation adopted
+  in this proposal:* tranches are issued in a small set of fixed
+  denominations, and a note's backing may span several tranches, so an
+  escape reveals a sum of standard denominations rather than a unique
+  fingerprinting amount — at the cost of more UTXOs and a change problem
+  for non-standard amounts (a note larger than the largest tranche is
+  split; a note not expressible in tranches cannot be fully packaged and
+  is exit-uncovered for the remainder, disclosed under Q1's warning rule).
+- **The destination L1 address.** The payout address is public, as with
+  any peg-out. Unlike a peg-out — where the user hands the address to the
+  quorum privately — the escape's address is chosen at package issuance
+  time (it is inside the pre-signed transaction), so it may be old by
+  exit time; wallets should rotate package payout addresses at every
+  refresh, and this design treats a reused payout address across packages
+  as a wallet bug, because reuse links the user's successive notes
+  publicly.
+- **The note's nullifier** (Q2). Publishing it links the escape to one
+  specific in-pool note's death. It does not reveal the note's history,
+  sender, or prior transfers (the nullifier is unlinkable to the note
+  commitment without the note secret), but it does shrink the anonymity
+  set of *remaining* users by one note per escape: after k escapes from
+  an epoch, observers know k of that epoch's notes are gone, and any
+  future in-pool spend is known not to be one of them.
+- **The epoch/state root claimed against.** The package was issued under
+  a specific anchored epoch, so the escape reveals a lower bound on when
+  the user entered or last received in the pool (the package issuance
+  epoch), though not which note in that epoch was theirs.
+- **What it does not reveal:** the user's identity beyond their chosen L1
+  payout address, their other notes or balances (Q2 exits are per-note),
+  their counterparties, or any in-pool transfer history. No other user's
+  privacy is directly spent by an escape except the anonymity-set
+  shrinkage above.
+
+**Proposal.** Accept the leakage above as the disclosed cost of exiting,
+in the same disclosed-limit style as `PRIVACY-FOUNDATION.md` §2.4.4, with
+three binding mitigations: fixed-denomination tranches (amount
+coarsening), payout-address rotation at every refresh (no cross-note
+linkage by address), and wallet UX that states the leakage before the
+user broadcasts — an escape is a one-way public act and must never be a
+silent default. Privacy while the quorum lives is unchanged; the escape
+path is priced as an emergency exit, not a private one.
+
+#### Alternatives considered
+
+- **Batched escape windows** (escapes only take effect in periodic
+  cohorts, so escapers share an anonymity set): *deferred.* It helps
+  only if several users escape in the same window — precisely what does
+  not happen in the common single-user quorum-death case — and it delays
+  an exit whose entire point is that waiting is what the user cannot do.
+  It may be added later as a wallet option for non-urgent exits.
+- **Shielded payout** (exit to a fresh shielded address on another
+  system, or re-entry into a successor pool): *rejected for this design.*
+  It moves the trust problem to the receiving system and cannot be
+  specified against code that exists in this repo today.
+- **Hiding the nullifier** (commit to it now, reveal later): *rejected.*
+  Q2's double-spend protection depends on the nullifier being public at
+  exit time; deferring revelation reopens the race Q2 closed.
+
+#### Open risks (Q3)
+
+- Fixed denominations coarsen but do not hide amounts; a determined
+  observer with tranche-issuance timing can still narrow an escape to a
+  small set of candidate notes per epoch. No number is claimed here —
+  quantifying the anonymity-set cost per epoch size is left as an
+  explicit analysis task, and until it exists this section must not be
+  cited as a privacy guarantee.
+- Mass exit (Q4) collapses the anonymity set for the last users out;
+  the final escaper from an epoch exits with effectively no set left.
+  This is inherent to any per-note exit and is disclosed, not solved.
+- Payout-address hygiene depends on wallet implementations this design
+  does not control; the rotation rule is a requirement on them, not a
+  property of the protocol.
 
 ### Q4. Reorg behaviour and resuming normal pool activity
 
 *Question (from #306): what is the reorg behaviour, and how does normal
 pool activity resume after an escape?*
-**Status: TODO**
+**Status: PROPOSAL (sub-job -c) — not shipped, not reviewed, not activated.**
 
-Candidate approaches / facts to build on:
+#### Proposal: escapes are final only at the pool's existing finality depth
 
-- Existing machinery to reuse: `l1_bridge.rs` already does reorg rollback
-  for peg-ins and `MSC1` checkpoint verification with equivocation
-  detection; `wal.rs` gives an append-only transcript an escape protocol
-  can be journalled into.
-- Open problems: an escape claim anchored in a reorged-out block; a reserve
-  payout that confirms while the pool continues operating against a state
-  root that included the escaped notes (double-count risk until the next
-  epoch checkpoint excludes them); whether the pool must pause admissions
-  (as it already does when sweep confirmation lags, §2) while an escape is
-  in its challenge window; and how operators who return after an outage
-  reconcile escapes that happened while they were gone.
+The design reuses the finality and rollback machinery that already exists
+rather than inventing a second one: `l1_bridge.rs` already applies a
+confirmation finality rule with reorg rollback to peg-ins and verifies
+`MSC1` checkpoints with equivocation detection, and `wal.rs` provides the
+append-only transcript. Escapes are journalled into the same transcript
+and obey the same depth rule.
 
-## 5. Decisions Antony would need to make
+- **Escape transaction reorged out.** Until an exit transaction reaches
+  the pool's finality depth, the escaped note is in a *limbo* state: its
+  nullifier is published (mempool or shallow block), in-pool spends of it
+  are suspended (Q2), but the exit is not yet final. If the transaction
+  is reorged out and does not reappear, the limbo lifts when the tranche
+  UTXO is again unspent at finality depth and the note returns to normal
+  in-pool spendability — the user's position is exactly as before the
+  attempt, because nothing else about the note changed. If it reappears
+  and reaches depth, the exit is final and the note is dead (Q2).
+- **MSC1 anchor reorged.** An anchor that is reorged out is treated the
+  way `l1_bridge.rs` already treats checkpoint reorgs: state derived from
+  it is rolled back to the last anchor that survives at depth, and any
+  exit package issued under the dead epoch is superseded — its tranche
+  was selected under a state root that no longer stands, so the package
+  must be re-issued at the next refresh against the surviving state. A
+  user whose only package was under a reorged-out epoch is temporarily
+  exit-uncovered; this is disclosed under Q1's warning rule, and package
+  issuance must therefore prefer epochs already at finality depth.
+- **Conflicting spends.** The two conflict pairs are (exit transaction vs.
+  a sweep of the same tranche) and (exit vs. an in-pool spend of the same
+  note). The first is decided by Bitcoin consensus: whichever transaction
+  confirms at depth first spends the tranche, and the Q1 sweep discipline
+  (never sweep a tranche before its exit `nLockTime` plus re-issuance)
+  exists to make this conflict unreachable in honest operation; if it
+  happens anyway, the loser is simply an invalid spend of a spent UTXO
+  and the note falls back to the surviving claim. The second is decided
+  by Q2's ordering rule (an exit nullifier visible at or before the
+  spend's anchor height wins). No new adjudicator is introduced for
+  either pair.
+- **Resuming normal activity after an escape.** When operators return —
+  or were never gone and an escape happened anyway — resumption is a
+  defined sequence, not a restart: (1) import every L1 exit at finality
+  depth into the nullifier set and mark the corresponding tranches spent;
+  (2) verify the reserve still satisfies the ZK solvency statement
+  against the post-exit state (escapes reduce both backing and claims by
+  the same amount, so a solvent pool stays solvent — if it does not,
+  that is evidence of mis-issuance, Q1's open risk, and admissions stay
+  halted); (3) anchor a fresh `MSC1` epoch committing to the post-exit
+  state root, which is the point at which the escape becomes part of the
+  pool's own history rather than an external event; (4) only then resume
+  admissions and in-pool transfers. Until step (3), admissions are paused
+  — the same pause the pool already applies when sweep confirmation lags
+  (§2) — while in-pool transfers among existing notes may continue, since
+  they do not change aggregate claims.
+- **Remaining users.** A user who does not escape is unaffected in
+  balance and in note validity; their exit packages remain valid against
+  their tranches, which an honest resumption never sweeps early. Their
+  only costs are the Q3 anonymity-set shrinkage and the admissions pause.
+- **Mass exit.** If most or all users escape, the sequence above still
+  applies per exit; the pool drains tranche by tranche and the solvency
+  check in step (2) is run against the residual state. Two limits are
+  stated plainly: L1 fee pressure during a mass exit is a real cost no
+  part of this design removes (all escapers are broadcasting individual
+  L1 transactions in the same window), and if the reserve's non-tranche
+  portion was sized assuming few escapes, late escapers may find their
+  tranche intact but the pool's operational reserve gone — their exit
+  still pays, because the tranche *is* their backing, but no pool
+  remains to resume. A fully drained pool is a legitimate end state of
+  quorum death, not a failure of the exit.
+
+#### Alternatives considered
+
+- **Immediate finality on first confirmation** (shorter limbo):
+  *rejected.* It would let a shallow reorg resurrect a spent note or kill
+  a live one, and it diverges from the finality rule peg-ins already use,
+  creating two notions of "confirmed" in one bridge.
+- **Pool-wide freeze during any escape's limbo** (halt transfers as well
+  as admissions): *rejected as disproportionate.* One user's exit would
+  become a denial-of-service lever against every other user; the
+  nullifier suspension already isolates the affected note.
+- **Operator-vouched resumption** (quorum signs a "resumed" statement
+  users must trust): *rejected.* Resumption must be verifiable from L1
+  (exit imports + a fresh anchor), because the scenario being designed
+  for is precisely one where the quorum's word is in doubt.
+
+#### Open risks (Q4)
+
+- The limbo state's in-pool suspension depends on operators/watchers
+  seeing the unconfirmed exit; a partitioned operator can miss it (the
+  Q2 monitoring assumption, restated for the reorg case).
+- Re-issuance of packages after an anchor reorg needs a refresh round
+  with a live quorum; after quorum *death* plus a deep reorg, a user can
+  be left with only a superseded package. Deep reorgs are outside the
+  pool's existing finality assumptions, but the composition of the two
+  failures is named here for the -d review rather than assumed away.
+- The mass-exit fee dynamics are asserted, not modelled; a fee-spike
+  scenario in which exit `nLockTime`s expire into an unaffordable fee
+  market needs analysis before any implementation.
+
+## 5. Summary
+
+| Question | Proposal (one line) | Biggest risk | Status |
+|---|---|---|---|
+| Q1 — exit with zero quorum cooperation | Refresh-time pre-signed exit packages at peg-in and every transfer, spending fixed-denomination reserve tranches under `nLockTime`; exit is a unilateral broadcast | Reserve tranching cost; stale-package double-claim if sweep discipline fails | PROPOSAL (-b) |
+| Q2 — no unspent notes after escaping | Per-note nullifier publication on L1 bound to the (tranche UTXO, nullifier) pair; whole-note exits only; no completeness proof over holdings | Same-block race between an exit broadcast and an in-pool spend, bounded by an ordering rule, not eliminated | PROPOSAL (-b) |
+| Q3 — privacy cost of exiting | Accept disclosed L1 leakage (fact, amount in fixed denominations, payout address, nullifier, epoch) with tranche denomination coarsening and payout-address rotation at every refresh | Anonymity-set shrinkage per escape, unquantified; mass exit collapses the set for the last users out | PROPOSAL (-c) |
+| Q4 — reorgs and resumption | Escapes final only at the pool's existing finality depth; limbo state with nullifier suspension; resumption = import exits, re-verify solvency, fresh `MSC1` anchor, then resume admissions | Returning-quorum reconciliation depends on watchers seeing unconfirmed exits; mass-exit fee dynamics unmodelled | PROPOSAL (-c) |
+
+## 6. Open decisions for Antony
 
 1. Guarantee level: is a true unilateral exit (no third-party key holders)
    a hard requirement, or is an emergency-key fallback with its limit
    disclosed (Q1) acceptable as the stated invariant?
 2. Scope of the first specification: circulated balances only, or also a
    re-specification of the existing un-admitted peg-in refund path?
-3. Whole-balance-only escapes (Q2) vs. partial escapes with published
-   nullifiers — this trades a protocol restriction against a
-   completeness proof problem.
+3. Ratify or overturn the Q2 choice made in this proposal: per-note
+   escapes with published nullifiers (whole-balance-only was rejected
+   because it would abolish unlinkable subaddresses).
 4. Privacy budget: what public leakage per escape (Q3) is acceptable, and
    are fixed-denomination tranches / batched escape windows acceptable
    costs?
@@ -427,19 +594,18 @@ Candidate approaches / facts to build on:
 6. Sequencing vs. the BitVM line (#59): specify this exit independently
    now, or only up to the interface a later BitVM adjudicator would fill?
 
-## 6. What is left (for sub-jobs -b/-c/-d)
+## 7. What is left (for sub-job -d)
 
-- This sub-job (-a): branch, worktree, reading, and this outline. Done.
+- Sub-job (-a): branch, worktree, reading, and the outline. Done.
 - Sub-job (-b): Q1 and Q2 worked to proposal level (pre-signed exit
-  packages with reserve tranching; per-note nullifier publication).
-  Done — see §4 Q1/Q2.
-- TODO (-c): work Q3 and Q4 (privacy-cost accounting per approach; reorg
-  and resumption state machine), and remove the TODO markers section by
-  section as they land.
-- TODO (-d): adversarial self-review against the #299 standard, decisions
-  list finalized for Antony, doc ready to open as a PR (opening the PR is
-  not part of this job series' authorization).
+  packages with reserve tranching; per-note nullifier publication). Done.
+- Sub-job (-c): Q3 and Q4 worked to proposal level (privacy-cost
+  accounting; reorg and resumption sequence), plus this consolidation
+  pass over the whole document. Done.
+- Sub-job (-d): adversarial self-review against the #299 standard,
+  decisions list finalized for Antony, doc ready to open as a PR
+  (opening the PR is not part of this job series' authorization).
 
 ---
 
-*End of outline. PROPOSAL — not shipped, not reviewed, not activated.*
+*PROPOSAL — not shipped, not reviewed, not activated.*
