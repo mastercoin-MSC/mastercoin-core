@@ -8,8 +8,8 @@ use mastercoin_tx::{
     audit_tx_quantum_exposure, build_class_c_tx, build_pq_recovery_bind_tx,
     build_send_to_many_with_hygiene, build_simple_send_with_hygiene, sign_p2pkh_input,
     sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
-    BuildSendToManyRequest, BuildSimpleSendRequest, PrevOut, QuantumHygienePolicy, SecretKey,
-    SendToManyRecipient, SpendingKind, UtxoInput,
+    BuildSendToManyRequest, BuildSimpleSendRequest, BuiltTransaction, PrevOut,
+    QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::pq_hash::{
@@ -31,6 +31,11 @@ fn usage() {
 Usage:
   mastercoin-tx derive-address --wif <wif> [--network <mainnet|testnet|regtest>]
   mastercoin-tx payload simple-send --property <id> --amount <willets>
+  mastercoin-tx payload grant --property <id> --amount <willets> [--memo <str>]
+  mastercoin-tx payload revoke --property <id> --amount <willets> [--memo <str>]
+  mastercoin-tx payload freeze --property <id> --amount <willets> --to <address>
+  mastercoin-tx payload unfreeze --property <id> --amount <willets> --to <address>
+  mastercoin-tx payload close-crowdsale --property <id>
   mastercoin-tx payload proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>]
   mastercoin-tx payload proposal-vote --proposal-id <64hex> --choice <0..16>
   mastercoin-tx payload offchain-vote-digest --network <mainnet|testnet|signet|regtest> --proposal-id <64hex> --voter <address> --choice <0..16> --nonce <u64>
@@ -47,6 +52,11 @@ Usage:
       --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--allow-large-op-return] [--quantum-safe-hygiene]
   mastercoin-tx build-add-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-remove-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-grant --property <id> --amount <willets> [--memo <str>] [--to <address>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-revoke --property <id> --amount <willets> [--memo <str>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-freeze --property <id> --amount <willets> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-unfreeze --property <id> --amount <willets> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-close-crowdsale --property <id> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-send-nft --property <id> --start <u64> --end <u64> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-swap ...
@@ -142,6 +152,66 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("grant") => {
+            let payload = parse_grant_payload_args(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("revoke") => {
+            let payload = parse_revoke_payload_args(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("freeze") => {
+            let payload = parse_freeze_payload_args(&args[1..], true)?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("unfreeze") => {
+            let payload = parse_freeze_payload_args(&args[1..], false)?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("close-crowdsale") => {
+            let payload = parse_close_crowdsale_payload_args(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
         Some("proposal-create") => {
             let (payload, _) = parse_proposal_create_args(&args[1..], false)?;
             let raw = payload.encode();
@@ -183,7 +253,7 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: mastercoin-tx payload <simple-send | proposal-create | proposal-vote | offchain-vote-digest | decode> ..."
+            "usage: mastercoin-tx payload <simple-send | grant | revoke | freeze | unfreeze | close-crowdsale | proposal-create | proposal-vote | offchain-vote-digest | decode> ..."
                 .to_string(),
         ),
     }
@@ -962,6 +1032,613 @@ fn cmd_build_delegate(args: &[String], add: bool) -> Result<(), String> {
         min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         reference_amount_sats: None,
     })?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+/// Consensus range checks shared by the Grant (Type 55) / Revoke (Type 56) CLI paths,
+/// matching `src/omnicore/tx.cpp` (`logicMath_GrantTokens` / `logicMath_RevokeTokens`).
+fn validate_managed_token_args(
+    op: &str,
+    property_id: u32,
+    amount: u64,
+    memo: &str,
+) -> Result<(), String> {
+    if property_id == 0 {
+        return Err(format!("{} property_id must be >= 1", op));
+    }
+    if amount == 0 || amount > i64::MAX as u64 {
+        return Err(format!("{} amount must be in 1..={}", op, i64::MAX));
+    }
+    if memo.contains('\0') {
+        return Err(format!("{} --memo cannot contain NUL bytes", op));
+    }
+    Ok(())
+}
+
+fn parse_grant_payload_args(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut memo = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount u64")?,
+                );
+            }
+            "--memo" => {
+                i += 1;
+                memo = args.get(i).ok_or("missing --memo")?.clone();
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let property_id = property_id.ok_or("--property is required")?;
+    let amount = amount.ok_or("--amount is required")?;
+    validate_managed_token_args("grant", property_id, amount, &memo)?;
+    Ok(OmniPayload::Grant {
+        property_id,
+        amount,
+        info: memo,
+    })
+}
+
+fn parse_revoke_payload_args(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut memo = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount u64")?,
+                );
+            }
+            "--memo" => {
+                i += 1;
+                memo = args.get(i).ok_or("missing --memo")?.clone();
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let property_id = property_id.ok_or("--property is required")?;
+    let amount = amount.ok_or("--amount is required")?;
+    validate_managed_token_args("revoke", property_id, amount, &memo)?;
+    Ok(OmniPayload::Revoke {
+        property_id,
+        amount,
+        memo,
+    })
+}
+
+/// Type 55 Grant builder. `--to` omitted means self-grant (no reference output;
+/// `interpret_GrantTokens` in `src/omnicore/tx.cpp` grants to the sender when the
+/// receiver is empty). With `--fee-utxo` sponsorship an explicit `--to` is required
+/// so sponsor change is never selected as `strReference`.
+fn build_grant_tx(args: &[String]) -> Result<BuiltTransaction, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut memo = String::new();
+    let mut recipient: Option<Address> = None;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount")?,
+                );
+            }
+            "--memo" => {
+                i += 1;
+                memo = args.get(i).ok_or("missing --memo")?.clone();
+            }
+            "--to" => {
+                i += 1;
+                recipient = Some(
+                    Address::parse(args.get(i).ok_or("missing --to")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let property_id = property_id.ok_or("--property is required")?;
+    let amount = amount.ok_or("--amount is required")?;
+    validate_managed_token_args("grant", property_id, amount, &memo)?;
+    build_class_c_tx(&BuildClassCRequest {
+        payload: OmniPayload::Grant {
+            property_id,
+            amount,
+            info: memo,
+        },
+        recipient,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })
+}
+
+fn cmd_build_grant(args: &[String]) -> Result<(), String> {
+    let built = build_grant_tx(args)?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+/// Type 56 Revoke builder. Revoked tokens always burn from the sender, so there is
+/// no reference output and no `--to` flag.
+fn build_revoke_tx(args: &[String]) -> Result<BuiltTransaction, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut memo = String::new();
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount")?,
+                );
+            }
+            "--memo" => {
+                i += 1;
+                memo = args.get(i).ok_or("missing --memo")?.clone();
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let property_id = property_id.ok_or("--property is required")?;
+    let amount = amount.ok_or("--amount is required")?;
+    validate_managed_token_args("revoke", property_id, amount, &memo)?;
+    build_class_c_tx(&BuildClassCRequest {
+        payload: OmniPayload::Revoke {
+            property_id,
+            amount,
+            memo,
+        },
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })
+}
+
+fn cmd_build_revoke(args: &[String]) -> Result<(), String> {
+    let built = build_revoke_tx(args)?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+/// Consensus range checks for the Freeze (Type 185) / Unfreeze (Type 186) CLI paths.
+/// Unlike Grant/Revoke (`validate_managed_token_args`), `amount` may be zero: Core
+/// documents it as currently unused (`rpctx.cpp` `omni_sendfreeze`, whose own example
+/// passes `"0"`), and `logicMath_FreezeTokens` in `src/omnicore/tx.cpp` performs no
+/// amount bounds check.
+fn validate_freeze_args(op: &str, property_id: u32, amount: u64) -> Result<(), String> {
+    if property_id == 0 {
+        return Err(format!("{} property_id must be >= 1", op));
+    }
+    if amount > i64::MAX as u64 {
+        return Err(format!("{} amount must be in 0..={}", op, i64::MAX));
+    }
+    Ok(())
+}
+
+/// Build a Type 185/186 payload for `--to <address>`, failing closed when the target
+/// is the Exodus burn marker (either network): freezing the protocol burn address is
+/// never meaningful, mirroring the fail-closed Exodus guard on Class C reference outputs.
+fn freeze_payload_for_target(
+    freeze: bool,
+    property_id: u32,
+    amount: u64,
+    to: &str,
+) -> Result<OmniPayload, String> {
+    let op = if freeze { "freeze" } else { "unfreeze" };
+    validate_freeze_args(op, property_id, amount)?;
+    if to == EXODUS_MAINNET_STR || to == EXODUS_TESTNET_STR {
+        return Err(format!(
+            "Exodus burn address cannot be the {} target (freezing the protocol burn marker is never meaningful)",
+            op
+        ));
+    }
+    if freeze {
+        OmniPayload::freeze_tokens_for_address(property_id, amount, to).map_err(|e| e.to_string())
+    } else {
+        OmniPayload::unfreeze_tokens_for_address(property_id, amount, to)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn parse_freeze_payload_args(args: &[String], freeze: bool) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut to: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount u64")?,
+                );
+            }
+            "--to" => {
+                i += 1;
+                to = Some(args.get(i).ok_or("missing --to")?.clone());
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    freeze_payload_for_target(
+        freeze,
+        property_id.ok_or("--property is required")?,
+        amount.ok_or("--amount is required")?,
+        &to.ok_or("--to is required")?,
+    )
+}
+
+fn parse_close_crowdsale_payload_args(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let property_id = property_id.ok_or("--property is required")?;
+    if property_id == 0 {
+        return Err("close-crowdsale property_id must be >= 1".to_string());
+    }
+    Ok(OmniPayload::CloseCrowdsale { property_id })
+}
+
+/// Type 185/186 Freeze/Unfreeze builder. These are virtual-reference types: the target
+/// address is embedded in the payload and `interpret_FreezeTokens` in `src/omnicore/tx.cpp`
+/// explicitly ignores reference outputs, so — like Core's `omni_sendfreeze`
+/// (`rpctx.cpp`: "no ref address is sent to WalletTxBuilder as the ref address is
+/// contained within the payload") — no reference output is created and `--fee-utxo`
+/// sponsor change can never be misread as `strReference` (MASTERCOIN-SPEC.md §3.4).
+fn build_freeze_tx(args: &[String], freeze: bool) -> Result<BuiltTransaction, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut to: Option<String> = None;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount")?,
+                );
+            }
+            "--to" => {
+                i += 1;
+                to = Some(args.get(i).ok_or("missing --to")?.clone());
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let payload = freeze_payload_for_target(
+        freeze,
+        property_id.ok_or("--property is required")?,
+        amount.ok_or("--amount is required")?,
+        &to.ok_or("--to is required")?,
+    )?;
+    build_class_c_tx(&BuildClassCRequest {
+        payload,
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })
+}
+
+fn cmd_build_freeze(args: &[String], freeze: bool) -> Result<(), String> {
+    let built = build_freeze_tx(args, freeze)?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+/// Type 53 CloseCrowdsale builder. The crowdsale issuer closes their own sale, so there
+/// is no reference output and no `--to` flag (like Revoke).
+fn build_close_crowdsale_tx(args: &[String]) -> Result<BuiltTransaction, String> {
+    let mut property_id: Option<u32> = None;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let property_id = property_id.ok_or("--property is required")?;
+    if property_id == 0 {
+        return Err("close-crowdsale property_id must be >= 1".to_string());
+    }
+    build_class_c_tx(&BuildClassCRequest {
+        payload: OmniPayload::CloseCrowdsale { property_id },
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })
+}
+
+fn cmd_build_close_crowdsale(args: &[String]) -> Result<(), String> {
+    let built = build_close_crowdsale_tx(args)?;
     let raw_hex = hex::encode(&built.tx.serialize());
     println!(
         "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
@@ -2184,6 +2861,11 @@ fn main() -> ExitCode {
         "build-send-to-many" => cmd_build_send_to_many(&args[2..]),
         "build-add-delegate" => cmd_build_delegate(&args[2..], true),
         "build-remove-delegate" => cmd_build_delegate(&args[2..], false),
+        "build-grant" => cmd_build_grant(&args[2..]),
+        "build-revoke" => cmd_build_revoke(&args[2..]),
+        "build-freeze" => cmd_build_freeze(&args[2..], true),
+        "build-unfreeze" => cmd_build_freeze(&args[2..], false),
+        "build-close-crowdsale" => cmd_build_close_crowdsale(&args[2..]),
         "build-send-nft" => cmd_build_send_nft(&args[2..]),
         "build-set-nft-data" => cmd_build_set_nft_data(&args[2..]),
         "build-swap" => cmd_build_swap(&args[2..]),
@@ -2606,5 +3288,505 @@ mod tests {
             "a".repeat(9_000),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn test_grant_and_revoke_cli_builders() {
+        let issuer_sk = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
+        let recip_sk = SecretKey::from_bytes([0x32; 32], Network::Regtest).unwrap();
+        let change_sk = SecretKey::from_bytes([0x33; 32], Network::Regtest).unwrap();
+        let sponsor_sk = SecretKey::from_bytes([0x34; 32], Network::Regtest).unwrap();
+        let recip_addr =
+            Address::p2wpkh_from_pubkey(&recip_sk.compressed_pubkey(), Network::Regtest);
+        let change_addr =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest);
+        let recip_str = recip_addr.encode();
+        let change_str = change_addr.encode();
+        let issuer_utxo = format!("{}:0:200000:p2wpkh:{}", "44".repeat(32), issuer_sk.to_wif());
+        let sponsor_utxo =
+            format!("{}:1:200000:p2wpkh:{}", "45".repeat(32), sponsor_sk.to_wif());
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+
+        // 1. `payload grant` / `payload revoke` encode Type 55 / 56 and decode round-trip.
+        let grant_payload = parse_grant_payload_args(&s(&[
+            "--property", "7", "--amount", "1000", "--memo", "grant note",
+        ]))
+        .unwrap();
+        assert_eq!(
+            grant_payload,
+            OmniPayload::Grant {
+                property_id: 7,
+                amount: 1000,
+                info: "grant note".to_string(),
+            }
+        );
+        let grant_enc = grant_payload.encode();
+        assert_eq!(&grant_enc[0..4], &[0x00, 0x00, 0x00, 0x37]);
+        assert_eq!(OmniPayload::decode(&grant_enc).unwrap(), grant_payload);
+        cmd_payload(&s(&[
+            "grant", "--property", "7", "--amount", "1000", "--memo", "grant note",
+        ]))
+        .unwrap();
+
+        let revoke_payload =
+            parse_revoke_payload_args(&s(&["--property", "7", "--amount", "250"])).unwrap();
+        assert_eq!(
+            revoke_payload,
+            OmniPayload::Revoke {
+                property_id: 7,
+                amount: 250,
+                memo: String::new(),
+            }
+        );
+        let revoke_enc = revoke_payload.encode();
+        assert_eq!(&revoke_enc[0..4], &[0x00, 0x00, 0x00, 0x38]);
+        assert_eq!(OmniPayload::decode(&revoke_enc).unwrap(), revoke_payload);
+        cmd_payload(&s(&["revoke", "--property", "7", "--amount", "250"])).unwrap();
+
+        // 2. `build-grant --to`: signed tx, payload round-trips, recipient is the
+        //    highest vout with BTC change at a lower vout (MASTERCOIN-SPEC.md §3.4).
+        let built = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--memo", "grant note", "--to",
+            &recip_str, "--utxo", &issuer_utxo, "--change", &change_str, "--rate", "5",
+        ]))
+        .unwrap();
+        assert!(built.signed);
+        assert!(built.reference_sats > 0);
+        assert_eq!(built.tx.outputs.len(), 3);
+        assert_eq!(built.tx.outputs[1].script_pubkey, change_addr.script_pubkey());
+        assert_eq!(built.tx.outputs[2].script_pubkey, recip_addr.script_pubkey());
+        let (opret_vout, extracted) = extract_tx_omni_class_c_payload(&built.tx).unwrap();
+        assert_eq!(opret_vout, 0);
+        assert_eq!(OmniPayload::decode(&extracted).unwrap(), grant_payload);
+        cmd_build_grant(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &recip_str, "--utxo", &issuer_utxo,
+            "--change", &change_str, "--rate", "5",
+        ]))
+        .unwrap();
+
+        // 3. Self-grant (`--to` omitted): OP_RETURN + change only, matching
+        //    `interpret_GrantTokens` (empty receiver grants to the sender).
+        let self_grant = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--utxo", &issuer_utxo, "--change",
+            &change_str, "--rate", "5",
+        ]))
+        .unwrap();
+        assert!(self_grant.signed);
+        assert_eq!(self_grant.reference_sats, 0);
+        assert_eq!(self_grant.tx.outputs.len(), 2);
+        assert_eq!(
+            self_grant.tx.outputs[1].script_pubkey,
+            change_addr.script_pubkey()
+        );
+        let (_, self_extracted) = extract_tx_omni_class_c_payload(&self_grant.tx).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&self_extracted).unwrap(),
+            OmniPayload::Grant {
+                property_id: 7,
+                amount: 1000,
+                info: String::new(),
+            }
+        );
+
+        // 4. `build-revoke`: OP_RETURN + change only, Type 56 payload round-trips.
+        let revoked = build_revoke_tx(&s(&[
+            "--property", "7", "--amount", "250", "--memo", "burn", "--utxo", &issuer_utxo,
+            "--change", &change_str, "--rate", "5",
+        ]))
+        .unwrap();
+        assert!(revoked.signed);
+        assert_eq!(revoked.reference_sats, 0);
+        assert_eq!(revoked.tx.outputs.len(), 2);
+        assert_eq!(revoked.tx.outputs[1].script_pubkey, change_addr.script_pubkey());
+        let (_, revoke_extracted) = extract_tx_omni_class_c_payload(&revoked.tx).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&revoke_extracted).unwrap(),
+            OmniPayload::Revoke {
+                property_id: 7,
+                amount: 250,
+                memo: "burn".to_string(),
+            }
+        );
+        cmd_build_revoke(&s(&[
+            "--property", "7", "--amount", "250", "--utxo", &issuer_utxo, "--change",
+            &change_str, "--rate", "5",
+        ]))
+        .unwrap();
+
+        // 5. Gasless sponsorship: explicit `--to` + `--fee-utxo` keeps the recipient
+        //    last; self-grant + `--fee-utxo` is rejected so sponsor change is never
+        //    misread as `strReference`.
+        let sponsored = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &recip_str, "--utxo", &issuer_utxo,
+            "--fee-utxo", &sponsor_utxo, "--change", &change_str, "--rate", "5",
+        ]))
+        .unwrap();
+        assert!(sponsored.signed);
+        assert_eq!(sponsored.tx.outputs.len(), 3);
+        assert_eq!(
+            sponsored.tx.outputs[2].script_pubkey,
+            recip_addr.script_pubkey()
+        );
+        let sponsored_revoke = build_revoke_tx(&s(&[
+            "--property", "7", "--amount", "250", "--utxo", &issuer_utxo, "--fee-utxo",
+            &sponsor_utxo, "--change", &change_str, "--rate", "5",
+        ]))
+        .unwrap();
+        assert!(sponsored_revoke.signed);
+        assert!(build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--utxo", &issuer_utxo, "--fee-utxo",
+            &sponsor_utxo, "--change", &change_str, "--rate", "5",
+        ]))
+        .is_err());
+
+        // 6. Exodus cannot be a Class C reference recipient (both networks).
+        for exodus in [EXODUS_MAINNET_STR, EXODUS_TESTNET_STR] {
+            let err = build_grant_tx(&s(&[
+                "--property", "7", "--amount", "1000", "--to", exodus, "--utxo", &issuer_utxo,
+                "--change", &change_str, "--rate", "5",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("Exodus"), "got: {err}");
+        }
+
+        // 7. Unknown flags, missing values, `--to` on revoke, and consensus range
+        //    violations all fail closed with clear errors.
+        assert!(build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--bogus", "1", "--utxo", &issuer_utxo,
+            "--change", &change_str, "--rate", "5",
+        ]))
+        .is_err());
+        assert!(build_revoke_tx(&s(&[
+            "--property", "7", "--amount", "250", "--to", &recip_str, "--utxo", &issuer_utxo,
+            "--change", &change_str, "--rate", "5",
+        ]))
+        .is_err());
+        assert!(cmd_payload(&s(&["grant", "--property", "7", "--bogus"])).is_err());
+        assert!(parse_grant_payload_args(&s(&["--property"])).is_err());
+        assert!(parse_revoke_payload_args(&s(&["--property", "7", "--amount"])).is_err());
+        assert!(build_grant_tx(&s(&[
+            "--property",
+            "7",
+            "--amount",
+            "1000",
+            "--memo",
+            "with\0nul",
+            "--utxo",
+            &issuer_utxo,
+            "--change",
+            &change_str,
+            "--rate",
+            "5",
+        ]))
+        .is_err());
+        assert!(build_grant_tx(&s(&[
+            "--property",
+            "0",
+            "--amount",
+            "1000",
+            "--utxo",
+            &issuer_utxo,
+            "--change",
+            &change_str,
+            "--rate",
+            "5",
+        ]))
+        .is_err());
+        assert!(build_revoke_tx(&s(&[
+            "--property", "7", "--amount", "0", "--utxo", &issuer_utxo, "--change", &change_str,
+            "--rate", "5",
+        ]))
+        .is_err());
+        // Oversize memo exceeds the Class C OP_RETURN relay limit.
+        assert!(build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--memo", &"m".repeat(200), "--utxo",
+            &issuer_utxo, "--change", &change_str, "--rate", "5",
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn test_freeze_unfreeze_close_crowdsale_cli_builders() {
+        let issuer_sk = SecretKey::from_bytes([0x41; 32], Network::Regtest).unwrap();
+        let target_sk = SecretKey::from_bytes([0x42; 32], Network::Regtest).unwrap();
+        let change_sk = SecretKey::from_bytes([0x43; 32], Network::Regtest).unwrap();
+        let sponsor_sk = SecretKey::from_bytes([0x44; 32], Network::Regtest).unwrap();
+        let target_addr =
+            Address::p2wpkh_from_pubkey(&target_sk.compressed_pubkey(), Network::Regtest);
+        let change_addr =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest);
+        let target_str = target_addr.encode();
+        let change_str = change_addr.encode();
+        // Mainnet P2PKH target exercises the legacy 21-byte `[version || hash160]` path.
+        let legacy_target = "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh";
+        let issuer_utxo = format!("{}:0:200000:p2wpkh:{}", "55".repeat(32), issuer_sk.to_wif());
+        let sponsor_utxo =
+            format!("{}:1:200000:p2wpkh:{}", "56".repeat(32), sponsor_sk.to_wif());
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+
+        // 1. `payload freeze` / `payload unfreeze` encode Types 185/186 and decode round-trip.
+        let freeze_payload = parse_freeze_payload_args(
+            &s(&["--property", "7", "--amount", "1000", "--to", &target_str]),
+            true,
+        )
+        .unwrap();
+        match &freeze_payload {
+            OmniPayload::FreezeTokens {
+                property_id,
+                amount,
+                address_bytes,
+            } => {
+                assert_eq!(*property_id, 7);
+                assert_eq!(*amount, 1000);
+                assert_eq!(
+                    *address_bytes,
+                    target_addr.to_omni_address_bytes().to_vec()
+                );
+            }
+            other => panic!("expected FreezeTokens, got {:?}", other),
+        }
+        let freeze_enc = freeze_payload.encode();
+        assert_eq!(&freeze_enc[0..4], &[0x00, 0x00, 0x00, 0xB9]);
+        assert_eq!(OmniPayload::decode(&freeze_enc).unwrap(), freeze_payload);
+        cmd_payload(&s(&[
+            "freeze", "--property", "7", "--amount", "1000", "--to", &target_str,
+        ]))
+        .unwrap();
+
+        // Legacy P2PKH target: 21-byte `[0x00 || hash160]` encoding.
+        let legacy_freeze = parse_freeze_payload_args(
+            &s(&["--property", "7", "--amount", "0", "--to", legacy_target]),
+            true,
+        )
+        .unwrap();
+        match &legacy_freeze {
+            OmniPayload::FreezeTokens {
+                amount,
+                address_bytes,
+                ..
+            } => {
+                assert_eq!(*amount, 0);
+                assert_eq!(address_bytes.len(), 21);
+                assert_eq!(address_bytes[0], 0x00);
+            }
+            other => panic!("expected FreezeTokens, got {:?}", other),
+        }
+        assert_eq!(
+            OmniPayload::decode(&legacy_freeze.encode()).unwrap(),
+            legacy_freeze
+        );
+
+        let unfreeze_payload = parse_freeze_payload_args(
+            &s(&["--property", "7", "--amount", "1000", "--to", &target_str]),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            unfreeze_payload,
+            OmniPayload::UnfreezeTokens {
+                property_id: 7,
+                amount: 1000,
+                ..
+            }
+        ));
+        let unfreeze_enc = unfreeze_payload.encode();
+        assert_eq!(&unfreeze_enc[0..4], &[0x00, 0x00, 0x00, 0xBA]);
+        assert_eq!(
+            OmniPayload::decode(&unfreeze_enc).unwrap(),
+            unfreeze_payload
+        );
+        cmd_payload(&s(&[
+            "unfreeze", "--property", "7", "--amount", "1000", "--to", &target_str,
+        ]))
+        .unwrap();
+
+        // 2. `payload close-crowdsale` encodes Type 53 and decodes round-trip.
+        let close_payload = parse_close_crowdsale_payload_args(&s(&["--property", "9"])).unwrap();
+        assert_eq!(
+            close_payload,
+            OmniPayload::CloseCrowdsale { property_id: 9 }
+        );
+        let close_enc = close_payload.encode();
+        assert_eq!(close_enc, hex::decode("0000003500000009").unwrap());
+        assert_eq!(OmniPayload::decode(&close_enc).unwrap(), close_payload);
+        cmd_payload(&s(&["close-crowdsale", "--property", "9"])).unwrap();
+
+        // 3. `build-freeze`: signed tx, OP_RETURN + change only (no reference output:
+        //    Types 185/186 are virtual-reference, target lives in the payload), so the
+        //    change output at vout 1 can never be misread as `strReference` (§3.4).
+        let built = build_freeze_tx(
+            &s(&[
+                "--property", "7", "--amount", "1000", "--to", &target_str, "--utxo",
+                &issuer_utxo, "--change", &change_str, "--rate", "5",
+            ]),
+            true,
+        )
+        .unwrap();
+        assert!(built.signed);
+        assert_eq!(built.reference_sats, 0);
+        assert_eq!(built.tx.outputs.len(), 2);
+        assert_eq!(built.tx.outputs[0].value, 0);
+        assert_eq!(
+            built.tx.outputs[1].script_pubkey,
+            change_addr.script_pubkey()
+        );
+        let (opret_vout, extracted) = extract_tx_omni_class_c_payload(&built.tx).unwrap();
+        assert_eq!(opret_vout, 0);
+        assert_eq!(OmniPayload::decode(&extracted).unwrap(), freeze_payload);
+        cmd_build_freeze(
+            &s(&[
+                "--property", "7", "--amount", "1000", "--to", &target_str, "--utxo",
+                &issuer_utxo, "--change", &change_str, "--rate", "5",
+            ]),
+            true,
+        )
+        .unwrap();
+
+        // 4. `build-unfreeze` with `--fee-utxo` sponsorship: both inputs signed,
+        //    still OP_RETURN + change only.
+        let sponsored = build_freeze_tx(
+            &s(&[
+                "--property", "7", "--amount", "1000", "--to", &target_str, "--utxo",
+                &issuer_utxo, "--fee-utxo", &sponsor_utxo, "--change", &change_str,
+                "--rate", "5",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert!(sponsored.signed);
+        assert_eq!(sponsored.tx.inputs.len(), 2);
+        assert_eq!(sponsored.reference_sats, 0);
+        assert_eq!(sponsored.tx.outputs.len(), 2);
+        assert_eq!(
+            sponsored.tx.outputs[1].script_pubkey,
+            change_addr.script_pubkey()
+        );
+        let (_, sponsored_extracted) = extract_tx_omni_class_c_payload(&sponsored.tx).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&sponsored_extracted).unwrap(),
+            unfreeze_payload
+        );
+        cmd_build_freeze(
+            &s(&[
+                "--property", "7", "--amount", "1000", "--to", &target_str, "--utxo",
+                &issuer_utxo, "--change", &change_str, "--rate", "5",
+            ]),
+            false,
+        )
+        .unwrap();
+
+        // 5. `build-close-crowdsale`: OP_RETURN + change only, Type 53 round-trips.
+        let closed = build_close_crowdsale_tx(&s(&[
+            "--property", "9", "--utxo", &issuer_utxo, "--change", &change_str, "--rate",
+            "5",
+        ]))
+        .unwrap();
+        assert!(closed.signed);
+        assert_eq!(closed.reference_sats, 0);
+        assert_eq!(closed.tx.outputs.len(), 2);
+        assert_eq!(closed.tx.outputs[1].script_pubkey, change_addr.script_pubkey());
+        let (_, closed_extracted) = extract_tx_omni_class_c_payload(&closed.tx).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&closed_extracted).unwrap(),
+            close_payload
+        );
+        cmd_build_close_crowdsale(&s(&[
+            "--property", "9", "--utxo", &issuer_utxo, "--change", &change_str, "--rate",
+            "5",
+        ]))
+        .unwrap();
+
+        // 6. Exodus can never be a freeze/unfreeze target (both networks).
+        for exodus in [EXODUS_MAINNET_STR, EXODUS_TESTNET_STR] {
+            for freeze in [true, false] {
+                let err = build_freeze_tx(
+                    &s(&[
+                        "--property", "7", "--amount", "1000", "--to", exodus, "--utxo",
+                        &issuer_utxo, "--change", &change_str, "--rate", "5",
+                    ]),
+                    freeze,
+                )
+                .unwrap_err();
+                assert!(err.contains("Exodus"), "got: {err}");
+                assert!(parse_freeze_payload_args(
+                    &s(&["--property", "7", "--amount", "1000", "--to", exodus]),
+                    freeze,
+                )
+                .is_err());
+            }
+        }
+
+        // 7. Unknown flags, missing values, `--to` on close-crowdsale, invalid
+        //    addresses, and consensus range violations all fail closed.
+        assert!(build_freeze_tx(
+            &s(&[
+                "--property", "7", "--amount", "1000", "--to", &target_str, "--bogus", "1",
+                "--utxo", &issuer_utxo, "--change", &change_str, "--rate", "5",
+            ]),
+            true,
+        )
+        .is_err());
+        assert!(build_close_crowdsale_tx(&s(&[
+            "--property", "9", "--to", &target_str, "--utxo", &issuer_utxo, "--change",
+            &change_str, "--rate", "5",
+        ]))
+        .is_err());
+        assert!(cmd_payload(&s(&["freeze", "--property", "7", "--bogus"])).is_err());
+        assert!(cmd_payload(&s(&["close-crowdsale", "--property", "9", "--to", "x"])).is_err());
+        assert!(parse_freeze_payload_args(&s(&["--property", "7", "--amount", "1000"]), true)
+            .is_err());
+        assert!(parse_freeze_payload_args(&s(&["--property", "7", "--to", &target_str]), true)
+            .is_err());
+        assert!(parse_close_crowdsale_payload_args(&s(&["--property"])).is_err());
+        assert!(build_freeze_tx(
+            &s(&[
+                "--property", "7", "--amount", "1000", "--to", "not-an-address", "--utxo",
+                &issuer_utxo, "--change", &change_str, "--rate", "5",
+            ]),
+            false,
+        )
+        .is_err());
+        assert!(build_freeze_tx(
+            &s(&[
+                "--property", "0", "--amount", "1000", "--to", &target_str, "--utxo",
+                &issuer_utxo, "--change", &change_str, "--rate", "5",
+            ]),
+            true,
+        )
+        .is_err());
+        assert!(build_close_crowdsale_tx(&s(&[
+            "--property", "0", "--utxo", &issuer_utxo, "--change", &change_str, "--rate",
+            "5",
+        ]))
+        .is_err());
+        assert!(build_freeze_tx(
+            &s(&[
+                "--property",
+                "7",
+                "--amount",
+                &format!("{}", u64::MAX),
+                "--to",
+                &target_str,
+                "--utxo",
+                &issuer_utxo,
+                "--change",
+                &change_str,
+                "--rate",
+                "5",
+            ]),
+            true,
+        )
+        .is_err());
+
+        // 8. Zero amount is accepted (Core documents the freeze amount as unused).
+        let zero_amt = build_freeze_tx(
+            &s(&[
+                "--property", "7", "--amount", "0", "--to", &target_str, "--utxo",
+                &issuer_utxo, "--change", &change_str, "--rate", "5",
+            ]),
+            true,
+        )
+        .unwrap();
+        assert!(zero_amt.signed);
     }
 }
