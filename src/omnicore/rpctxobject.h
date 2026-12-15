@@ -23,6 +23,8 @@ int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntr
 void populateRPCTypeInfo(CMPTransaction& mp_obj, UniValue& txobj, uint32_t txType, bool extendedDetails, std::string extendedDetailsFilter, int confirmations, interfaces::Wallet* iWallet = nullptr);
 
 void populateRPCTypeSimpleSend(CMPTransaction& omniObj, UniValue& txobj);
+void populateRPCTypeSavingsMark(CMPTransaction& omniObj, UniValue& txobj);
+void populateRPCTypeSavingsCompromised(CMPTransaction& omniObj, UniValue& txobj);
 void populateRPCTypeSendToMany(CMPTransaction& omniObj, UniValue& txobj);
 void populateRPCTypeSendToOwners(CMPTransaction& omniObj, UniValue& txobj, bool extendedDetails, std::string extendedDetailsFilter, interfaces::Wallet* iWallet = nullptr);
 void populateRPCTypeSendAll(CMPTransaction& omniObj, UniValue& txobj, int confirmations);

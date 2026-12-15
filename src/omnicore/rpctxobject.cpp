@@ -19,6 +19,7 @@
 #include <omnicore/parsing.h>
 #include <omnicore/pending.h>
 #include <omnicore/script.h>
+#include <omnicore/savings.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
 #include <omnicore/tx.h>
@@ -194,6 +195,12 @@ void populateRPCTypeInfo(CMPTransaction& mp_obj, UniValue& txobj, uint32_t txTyp
         case MSC_TYPE_SIMPLE_SEND:
             populateRPCTypeSimpleSend(mp_obj, txobj);
             break;
+        case MSC_TYPE_SAVINGS_MARK:
+            populateRPCTypeSavingsMark(mp_obj, txobj);
+            break;
+        case MSC_TYPE_SAVINGS_COMPROMISED:
+            populateRPCTypeSavingsCompromised(mp_obj, txobj);
+            break;
         case MSC_TYPE_SEND_TO_OWNERS:
             populateRPCTypeSendToOwners(mp_obj, txobj, extendedDetails, extendedDetailsFilter, iWallet);
             break;
@@ -281,6 +288,8 @@ bool showRefForTx(uint32_t txType)
 {
     switch (txType) {
         case MSC_TYPE_SIMPLE_SEND: return true;
+        case MSC_TYPE_SAVINGS_MARK: return true;
+        case MSC_TYPE_SAVINGS_COMPROMISED: return true;
         case MSC_TYPE_SEND_TO_MANY: return false;
         case MSC_TYPE_SEND_TO_OWNERS: return false;
         case MSC_TYPE_TRADE_OFFER: return false;
@@ -337,6 +346,24 @@ void populateRPCTypeSimpleSend(CMPTransaction& omniObj, UniValue& txobj)
         txobj.pushKV("propertyid", (uint64_t)propertyId);
         txobj.pushKV("divisible", isPropertyDivisible(propertyId));
         txobj.pushKV("amount", FormatMP(propertyId, omniObj.getAmount()));
+        if (omniObj.getVersion() == MP_TX_PKT_V1) {
+            // Type 0 v1 reversible send (REVERSIBLE-SENDS s.9.3): report the
+            // packet window and, while the send is still pending, its expiry
+            // block and status from the live pending-sends map. Once a send
+            // resolves, its record is erased from mapPendingReversibleSends
+            // and the resolved outcome (finalized / clawed_back / swept) is
+            // not derivable from live state alone; the spec (s.5 note on
+            // historical indexing) makes that index optional, so no status
+            // is fabricated here for resolved sends.
+            txobj.pushKV("reversible", true);
+            txobj.pushKV("windowblocks", (uint64_t)omniObj.getSavingsWindowBlocks());
+            LOCK(cs_tally);
+            std::map<uint256, PendingReversibleSend>::const_iterator itPending = mapPendingReversibleSends.find(omniObj.getHash());
+            if (itPending != mapPendingReversibleSends.end()) {
+                txobj.pushKV("expiryblock", (uint64_t)itPending->second.expiry_block);
+                txobj.pushKV("reversible_status", "pending");
+            }
+        }
     }
 }
 
@@ -783,4 +810,41 @@ int populateRPCDExPurchases(const CTransaction& wtx, UniValue& purchases, std::s
         purchases.push_back(purchaseObj);
     }
     return purchases.size();
+}
+
+void populateRPCTypeSavingsMark(CMPTransaction& omniObj, UniValue& txobj)
+{
+    // Type 10 (REVERSIBLE-SENDS s.4.1 / s.9.3 decode): the reference
+    // address, when present, is the guardian address.
+    txobj.pushKV("subaction", (uint64_t)omniObj.getSavingsSubaction());
+    std::string subactionName = "unknown";
+    if (omniObj.getSavingsSubaction() == 1) subactionName = "SET_OR_TIGHTEN";
+    else if (omniObj.getSavingsSubaction() == 2) subactionName = "REQUEST_CHANGE_OR_REMOVE";
+    else if (omniObj.getSavingsSubaction() == 3) subactionName = "CANCEL_PENDING_CHANGE";
+    txobj.pushKV("subactionname", subactionName);
+    txobj.pushKV("windowblocks", (uint64_t)omniObj.getSavingsWindowBlocks());
+    txobj.pushKV("flags", (uint64_t)omniObj.getSavingsFlags());
+    if (!omniObj.getReceiver().empty()) {
+        txobj.pushKV("guardianaddress", TryEncodeOmniAddress(omniObj.getReceiver()));
+    }
+}
+
+void populateRPCTypeSavingsCompromised(CMPTransaction& omniObj, UniValue& txobj)
+{
+    // Type 11 (REVERSIBLE-SENDS s.4.2 / s.9.3 decode).
+    txobj.pushKV("subaction", (uint64_t)omniObj.getSavingsSubaction());
+    std::string subactionName = "unknown";
+    if (omniObj.getSavingsSubaction() == 1) subactionName = "CLAWBACK_SEND";
+    else if (omniObj.getSavingsSubaction() == 2) subactionName = "COMPROMISED_SWEEP";
+    else if (omniObj.getSavingsSubaction() == 3) subactionName = "EARLY_FINALIZE";
+    txobj.pushKV("subactionname", subactionName);
+    if (omniObj.getSavingsSubaction() == 1 || omniObj.getSavingsSubaction() == 3) {
+        txobj.pushKV("targettxid", omniObj.getSavingsTargetTxid().GetHex());
+    }
+    if (omniObj.getSavingsSubaction() == 2) {
+        txobj.pushKV("targetaddress", TryEncodeOmniAddress(omniObj.getSavingsTargetAddress()));
+        if (!omniObj.getReceiver().empty()) {
+            txobj.pushKV("recoveryaddress", TryEncodeOmniAddress(omniObj.getReceiver()));
+        }
+    }
 }
