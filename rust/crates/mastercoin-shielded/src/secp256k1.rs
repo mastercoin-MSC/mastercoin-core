@@ -99,6 +99,7 @@ fn add_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     let mut out = [0u64; 4];
     let mut borrow = 0u128;
@@ -150,6 +151,97 @@ pub fn to_be_bytes(limbs: &[u64; 4]) -> [u8; 32] {
     out
 }
 
+/// Zeroize a byte slice with volatile writes + compiler fence so the optimizer cannot elide it.
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Zeroize a u64 limb slice with volatile writes + compiler fence.
+#[inline(never)]
+pub fn zeroize_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+///
+/// Uses Win32 `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) on Windows
+/// (`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`) and `/dev/urandom` on
+/// Unix / non-Windows platforms, keeping the crate zero-dependency.
+#[cfg(windows)]
+pub fn fill_os_random(buf: &mut [u8]) {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    for chunk in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `chunk` is a valid mutable slice whose length fits in `u32`,
+        // and `h_algorithm` is NULL as required by `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert!(
+            status >= 0,
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fill_os_random(buf: &mut [u8]) {
+    use std::fs::File;
+    use std::io::Read;
+    if buf.is_empty() {
+        return;
+    }
+    let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
+    f.read_exact(buf).expect("failed to read /dev/urandom");
+}
+
+/// Branchless sub_u256 without conditional branches.
+#[inline(always)]
+fn sub_u256_ct(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        out[i] = d2;
+        borrow = (b1 as u64) | (b2 as u64);
+    }
+    (out, borrow)
+}
+
+#[inline(always)]
+fn ct_select_u256_limbs(choice: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [
+        ct_select_u64(choice, a[0], b[0]),
+        ct_select_u64(choice, a[1], b[1]),
+        ct_select_u64(choice, a[2], b[2]),
+        ct_select_u64(choice, a[3], b[3]),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // FieldElement mod P
 // ---------------------------------------------------------------------------
@@ -182,7 +274,6 @@ impl Fe {
     #[inline(always)]
     pub fn ct_is_zero(self) -> u64 {
         let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
-        // Collapse non-zero to bit 63 = 1, then invert.
         let nz = (or_all | or_all.wrapping_neg()) >> 63;
         nz ^ 1
     }
@@ -211,29 +302,28 @@ impl Fe {
     #[inline]
     pub fn add(self, rhs: Fe) -> Fe {
         let (s, carry) = add_u256(&self.0, &rhs.0);
-        let (r, borrow) = sub_u256(&s, &P);
-        // Reduce iff carry == true OR s >= P (borrow == false).
-        let reduce = (carry as u64) | ((!borrow) as u64);
+        let (r, borrow) = sub_u256_ct(&s, &P);
+        let reduce = (carry as u64) | (borrow ^ 1);
         ct_select_fe(reduce, Fe(r), Fe(s))
     }
 
     #[inline]
     pub fn sub(self, rhs: Fe) -> Fe {
-        let (d, borrow) = sub_u256(&self.0, &rhs.0);
+        let (d, borrow) = sub_u256_ct(&self.0, &rhs.0);
         let (r, _) = add_u256(&d, &P);
-        ct_select_fe(borrow as u64, Fe(r), Fe(d))
+        ct_select_fe(borrow, Fe(r), Fe(d))
     }
 
     #[inline]
     pub fn neg(self) -> Fe {
-        let (r, _) = sub_u256(&P, &self.0);
+        let (r, _) = sub_u256_ct(&P, &self.0);
         ct_select_fe(self.ct_is_zero(), Fe::ZERO, Fe(r))
     }
 
     #[inline]
     pub fn mul(self, rhs: Fe) -> Fe {
         let t = mul_u256_wide(&self.0, &rhs.0);
-        // Reduce 512-bit t mod P using 2^256 === P_COMPLEMENT (mod P)
+        // Reduce 512-bit t mod P using 2^256 === P_COMPLEMENT (mod P), branchlessly.
         let c = P_COMPLEMENT as u128;
         let mut acc = [0u64; 5];
         let mut carry = 0u128;
@@ -255,14 +345,14 @@ impl Fe {
             out[i] = vi as u64;
             carry2 = vi >> 64;
         }
-        if carry2 > 0 {
-            let (s, _) = add_u256(&out, &[P_COMPLEMENT * (carry2 as u64), 0, 0, 0]);
-            out = s;
-        }
-        while cmp_u256(&out, &P) != std::cmp::Ordering::Less {
-            let (s, _) = sub_u256(&out, &P);
-            out = s;
-        }
+        // Unconditional third fold for carry2 (0 or 1).
+        let (s3, c3) = add_u256(&out, &[P_COMPLEMENT.wrapping_mul(carry2 as u64), 0, 0, 0]);
+        out = s3;
+        // Two branchless conditional subtractions of P suffice since out < 2P.
+        let (r1, b1) = sub_u256_ct(&out, &P);
+        out = ct_select_u256_limbs((c3 as u64) | (b1 ^ 1), r1, out);
+        let (r2, b2) = sub_u256_ct(&out, &P);
+        out = ct_select_u256_limbs(b2 ^ 1, r2, out);
         Fe(out)
     }
 
@@ -330,12 +420,9 @@ impl Scalar {
     }
 
     pub fn from_be_bytes_mod_n(bytes: &[u8; 32]) -> Self {
-        let mut limbs = from_be_bytes(bytes);
-        while cmp_u256(&limbs, &N) != std::cmp::Ordering::Less {
-            let (s, _) = sub_u256(&limbs, &N);
-            limbs = s;
-        }
-        Scalar(limbs)
+        let limbs = from_be_bytes(bytes);
+        let (r, b) = sub_u256_ct(&limbs, &N);
+        Scalar(ct_select_u256_limbs(b ^ 1, r, limbs))
     }
 
     pub fn from_be_bytes_exact(bytes: &[u8; 32]) -> Option<Self> {
@@ -352,64 +439,78 @@ impl Scalar {
     }
 
     pub fn is_zero(self) -> bool {
-        self.0 == [0, 0, 0, 0]
+        let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        or_all == 0
     }
 
     pub fn add(self, rhs: Scalar) -> Scalar {
         let (s, carry) = add_u256(&self.0, &rhs.0);
-        if carry || cmp_u256(&s, &N) != std::cmp::Ordering::Less {
-            let (r, _) = sub_u256(&s, &N);
-            Scalar(r)
-        } else {
-            Scalar(s)
-        }
+        let (r, borrow) = sub_u256_ct(&s, &N);
+        let reduce = (carry as u64) | (borrow ^ 1);
+        Scalar(ct_select_u256_limbs(reduce, r, s))
     }
 
     pub fn sub(self, rhs: Scalar) -> Scalar {
-        let (d, borrow) = sub_u256(&self.0, &rhs.0);
-        if borrow {
-            let (r, _) = add_u256(&d, &N);
-            Scalar(r)
-        } else {
-            Scalar(d)
-        }
+        let (d, borrow) = sub_u256_ct(&self.0, &rhs.0);
+        let (r, _) = add_u256(&d, &N);
+        Scalar(ct_select_u256_limbs(borrow, r, d))
     }
 
     pub fn mul(self, rhs: Scalar) -> Scalar {
         let t = mul_u256_wide(&self.0, &rhs.0);
-        // Reduce 512-bit t mod N using 2^256 === N_COMPLEMENT (129-bit, 3 limbs).
-        // Repeatedly fold limbs 4..8 into limbs 0..4 until upper limbs are 0.
-        let mut acc = [0u64; 8];
-        acc.copy_from_slice(&t);
-        while acc[4] != 0 || acc[5] != 0 || acc[6] != 0 || acc[7] != 0 {
-            let mut next = [0u64; 8];
-            next[0..4].copy_from_slice(&acc[0..4]);
-            for i in 0..4 {
-                let hi = acc[i + 4] as u128;
-                if hi == 0 {
-                    continue;
-                }
-                let mut carry = 0u128;
-                for j in 0..3 {
-                    let prod = hi * (N_COMPLEMENT[j] as u128) + (next[i + j] as u128) + carry;
-                    next[i + j] = prod as u64;
-                    carry = prod >> 64;
-                }
-                let mut k = i + 3;
-                while carry > 0 {
-                    let s = (next[k] as u128) + carry;
-                    next[k] = s as u64;
-                    carry = s >> 64;
-                    k += 1;
-                }
+        // Fixed-iteration branchless reduction mod N using 2^256 === N_COMPLEMENT (< 2^129).
+        // Fold 1: t[0..4] + t[4..8] * N_COMPLEMENT -> fits in 7 limbs (acc1[0..7], < 2^386).
+        let mut acc1 = [0u64; 8];
+        acc1[0..4].copy_from_slice(&t[0..4]);
+        for i in 0..4 {
+            let hi = t[i + 4] as u128;
+            let mut carry = 0u128;
+            for j in 0..3 {
+                let prod = hi * (N_COMPLEMENT[j] as u128) + (acc1[i + j] as u128) + carry;
+                acc1[i + j] = prod as u64;
+                carry = prod >> 64;
             }
-            acc = next;
+            for k in (i + 3)..8 {
+                let s = (acc1[k] as u128) + carry;
+                acc1[k] = s as u64;
+                carry = s >> 64;
+            }
         }
-        let mut out = [acc[0], acc[1], acc[2], acc[3]];
-        while cmp_u256(&out, &N) != std::cmp::Ordering::Less {
-            let (s, _) = sub_u256(&out, &N);
-            out = s;
+        // Fold 2: acc1[0..4] + acc1[4..7] * N_COMPLEMENT -> fits in 5 limbs (acc2[0..5], acc2[4] < 10).
+        let mut acc2 = [0u64; 6];
+        acc2[0..4].copy_from_slice(&acc1[0..4]);
+        for i in 0..3 {
+            let hi = acc1[i + 4] as u128;
+            let mut carry = 0u128;
+            for j in 0..3 {
+                let prod = hi * (N_COMPLEMENT[j] as u128) + (acc2[i + j] as u128) + carry;
+                acc2[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            for k in (i + 3)..6 {
+                let s = (acc2[k] as u128) + carry;
+                acc2[k] = s as u64;
+                carry = s >> 64;
+            }
         }
+        // Fold 3: acc2[0..4] + acc2[4] * N_COMPLEMENT -> < 2^256 + 10*2^129 < 2*N (carry3 in {0,1}).
+        let mut out = [acc2[0], acc2[1], acc2[2], acc2[3]];
+        let hi = acc2[4] as u128;
+        let mut carry = 0u128;
+        for j in 0..3 {
+            let prod = hi * (N_COMPLEMENT[j] as u128) + (out[j] as u128) + carry;
+            out[j] = prod as u64;
+            carry = prod >> 64;
+        }
+        let s3 = (out[3] as u128) + carry;
+        out[3] = s3 as u64;
+        let carry3 = (s3 >> 64) as u64;
+
+        // Two branchless conditional subtractions of N guarantee out < N.
+        let (r1, b1) = sub_u256_ct(&out, &N);
+        out = ct_select_u256_limbs(carry3 | (b1 ^ 1), r1, out);
+        let (r2, b2) = sub_u256_ct(&out, &N);
+        out = ct_select_u256_limbs(b2 ^ 1, r2, out);
         Scalar(out)
     }
 
@@ -634,8 +735,8 @@ impl JacPoint {
         ct_select_jac(is_inf, JacPoint::INFINITY, res)
     }
 
-    /// Branchless constant-time complete Jacobian addition (eliminates all exceptional-case
-    /// branches: infinity, equal points, and inverse points).
+    /// Branchless constant-time complete Jacobian addition (eliminates ctz(k) infinity
+    /// early-return and all equal/inverse exceptional-case branches).
     #[inline]
     pub fn add_ct(self, rhs: JacPoint) -> JacPoint {
         let z1_zero = self.z.ct_is_zero();
@@ -664,10 +765,8 @@ impl JacPoint {
         let doubled = self.double_ct();
         let u_eq = u1.ct_eq(u2);
         let s_eq = s1.ct_eq(s2);
-        // When u1 == u2: if s1 == s2 -> doubled, else -> INFINITY.
         let eq_case = ct_select_jac(s_eq, doubled, JacPoint::INFINITY);
         let mut out = ct_select_jac(u_eq, eq_case, general);
-        // Handle identity operands branchlessly.
         out = ct_select_jac(z2_zero, self, out);
         out = ct_select_jac(z1_zero, rhs, out);
         out
@@ -918,64 +1017,13 @@ pub fn compute_nullifier(note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {
     scalar_mul_ct(note_sk, hash_point_for_nullifier(note_pk))
 }
 
-/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
-///
-/// Uses Win32 `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) on Windows
-/// (`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`) and `/dev/urandom` on
-/// Unix / non-Windows platforms, keeping the crate zero-dependency.
-#[cfg(windows)]
-pub fn fill_os_random(buf: &mut [u8]) {
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-
-    #[link(name = "bcrypt")]
-    extern "system" {
-        fn BCryptGenRandom(
-            h_algorithm: *mut core::ffi::c_void,
-            pb_buffer: *mut u8,
-            cb_buffer: u32,
-            dw_flags: u32,
-        ) -> i32;
-    }
-
-    for chunk in buf.chunks_mut(u32::MAX as usize) {
-        // SAFETY: `chunk` is a valid mutable slice whose length fits in `u32`,
-        // and `h_algorithm` is NULL as required by `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
-        let status = unsafe {
-            BCryptGenRandom(
-                core::ptr::null_mut(),
-                chunk.as_mut_ptr(),
-                chunk.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        assert!(
-            status >= 0,
-            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
-            status as u32
-        );
-    }
-}
-
-#[cfg(not(windows))]
-pub fn fill_os_random(buf: &mut [u8]) {
-    use std::fs::File;
-    use std::io::Read;
-    if buf.is_empty() {
-        return;
-    }
-    let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
-    f.read_exact(buf).expect("failed to read /dev/urandom");
-}
-
-/// Sample a uniform non-zero secp256k1 scalar from the OS CSPRNG
-/// (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
 pub fn random_scalar_from_urandom() -> Scalar {
     let mut buf = [0u8; 32];
     loop {
         fill_os_random(&mut buf);
         let s = Scalar::from_be_bytes_mod_n(&buf);
         if !s.is_zero() {
-            crate::zeroize::zeroize_bytes(&mut buf);
+            zeroize_bytes(&mut buf);
             return s;
         }
     }
