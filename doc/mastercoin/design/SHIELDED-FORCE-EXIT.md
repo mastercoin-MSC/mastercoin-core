@@ -4,7 +4,7 @@
 
 **Status:** Design in progress (sub-job -a: research and outline; sub-job
 -b: Q1/Q2 proposals in §4; sub-job -c: Q3/Q4 proposals and consolidation.
-Adversarial self-review, sub-job -d, is still to come.) The shielded pool itself is not activated. Nothing in this document
+Adversarial self-review, sub-job -d, is complete: see SHIELDED-FORCE-EXIT-REVIEW.md - verdict: not design-complete yet (attacks A1/A5 fail the design as written, fixes specified). The shielded pool itself is not activated. Nothing in this document
 is implemented unless a section explicitly says it exists in code today, with
 a file reference.
 **QA owner:** Muse Code is the QA owner for this design and for any
