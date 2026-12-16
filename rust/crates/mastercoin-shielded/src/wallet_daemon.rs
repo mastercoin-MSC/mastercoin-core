@@ -36,7 +36,8 @@ use crate::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use crate::subaddress::{
-    encrypt_subaddress_note_envelope, ShieldedNetwork, ShieldedSubaddress, SubaddressIndex,
+    encrypt_subaddress_note_envelope, encrypt_subaddress_note_envelope_with_psk,
+    ShieldedNetwork, ShieldedSubaddress, SubaddressIndex,
     SubaddressViewKey, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
 };
 use crate::timing::{
@@ -513,6 +514,9 @@ pub struct ShieldedWallet {
     persistent_path: Option<std::path::PathBuf>,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
+    /// Optional pre-shared key (issue #271 PR-2) bound into v3 subaddress note envelopes
+    /// on send and required to decrypt them on scan. None = PSK off (byte-identical legacy).
+    psk: Option<[u8; 32]>,
     pub owned_notes: Vec<OwnedNote>,
     /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
     pub synced_note_count: usize,
@@ -525,6 +529,9 @@ impl Drop for ShieldedWallet {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.pq_kp.x25519_sk);
         zeroize_bytes(&mut self.pq_kp.mlkem768_dk);
+        if let Some(p) = self.psk.as_mut() {
+            zeroize_bytes(p);
+        }
     }
 }
 
@@ -552,6 +559,7 @@ impl ShieldedWallet {
             network: ShieldedNetwork::Mainnet,
             persistent_path: None,
             socks5_proxy: None,
+            psk: None,
             owned_notes: Vec::new(),
             synced_note_count: 0,
             cached_ring_points: Vec::new(),
@@ -566,6 +574,25 @@ impl ShieldedWallet {
     pub fn with_network(mut self, network: ShieldedNetwork) -> Self {
         self.network = network;
         self
+    }
+
+    /// The configured pre-shared key (issue #271 PR-2), if any.
+    pub fn psk(&self) -> Option<&[u8; 32]> {
+        self.psk.as_ref()
+    }
+
+    /// Configure the pre-shared key (issue #271 PR-2). The all-zero PSK is
+    /// rejected: the envelope wrappers fail closed on it, so accepting it
+    /// here would silently break every PSK-bound send/scan.
+    pub fn set_psk(&mut self, psk: [u8; 32]) -> Result<(), String> {
+        if psk == [0u8; 32] {
+            return Err("psk must not be all zero".to_string());
+        }
+        if let Some(old) = self.psk.as_mut() {
+            zeroize_bytes(old);
+        }
+        self.psk = Some(psk);
+        Ok(())
     }
 
     pub fn persistent_path(&self) -> Option<&std::path::Path> {
@@ -771,13 +798,15 @@ impl ShieldedWallet {
                 continue;
             }
             if rec.envelope_bytes.first().copied() == Some(ENV_VERSION_SUBADDR_V3) {
+                let psk = self.psk;
                 if let Some(sub_w) = self.subaddresses.as_mut() {
-                    if let Some(owned_sub) = sub_w.scan_pool_note(
+                    if let Some(owned_sub) = sub_w.scan_pool_note_with_psk(
                         idx,
                         &rec.commitment,
                         &rec.note_pk,
                         &rec.envelope_bytes,
                         spent_nullifiers,
+                        psk.as_ref(),
                     ) {
                         self.owned_notes.push(OwnedNote {
                             pool_index: owned_sub.pool_index,
@@ -1064,6 +1093,7 @@ impl ShieldedWallet {
         // with uniform envelope version across both outputs so neither output count nor envelope
         // version leaks which output is payment vs. change.
         let mut out_specs = Vec::with_capacity(2);
+        let psk = self.psk;
         let build_out = |target: &ShieldedRecipient,
                          val: u64,
                          m: &[u8]|
@@ -1076,7 +1106,7 @@ impl ShieldedWallet {
                     encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)?
                 }
                 ShieldedRecipient::Subaddress(sub) => {
-                    encrypt_subaddress_note_envelope(sub, asset_id, val, total_bl, m)?
+                    encrypt_subaddress_note_envelope_with_psk(sub, asset_id, val, total_bl, m, psk.as_ref())?
                 }
             };
             Ok(BlindedOutputSpecM2 {
@@ -1219,6 +1249,7 @@ impl ShieldedWallet {
             }
         };
 
+        let psk = self.psk;
         let build_out = |target: &ShieldedRecipient,
                          val: u64,
                          m: &[u8]|
@@ -1231,7 +1262,7 @@ impl ShieldedWallet {
                     encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)
                 }
                 ShieldedRecipient::Subaddress(sub) => {
-                    encrypt_subaddress_note_envelope(sub, asset_id, val, total_bl, m)
+                    encrypt_subaddress_note_envelope_with_psk(sub, asset_id, val, total_bl, m, psk.as_ref())
                 }
             };
             zeroize_u64s(&mut total_bl.0);
@@ -1396,13 +1427,15 @@ impl ShieldedWallet {
         let empty_spent = BTreeSet::new();
         for out in outputs {
             if out.envelope_bytes.first().copied() == Some(ENV_VERSION_SUBADDR_V3) {
+                let psk = self.psk;
                 if let Some(sub_w) = self.subaddresses.as_mut() {
-                    if let Some(owned) = sub_w.scan_pool_note(
+                    if let Some(owned) = sub_w.scan_pool_note_with_psk(
                         0,
                         &out.commitment,
                         &out.note_pk,
                         &out.envelope_bytes,
                         &empty_spent,
+                        psk.as_ref(),
                     ) {
                         if owned.asset_id == expected_asset_id && owned.amount == expected_amount {
                             return true;
@@ -1599,6 +1632,7 @@ impl ShieldedWallet {
         let (ring_indices, secret_pos_in_ring) =
             select_decoy_ring_recency_weighted(snapshot_len, real_idx, decoy_ring_size)?;
 
+        let psk = self.psk;
         let build_out = |target: &ShieldedRecipient,
                          val: u64,
                          m: &[u8]|
@@ -1611,7 +1645,7 @@ impl ShieldedWallet {
                     encrypt_hybrid_note_envelope(addr, send_asset_id, val, total_bl, m)
                 }
                 ShieldedRecipient::Subaddress(sub) => {
-                    encrypt_subaddress_note_envelope(sub, send_asset_id, val, total_bl, m)
+                    encrypt_subaddress_note_envelope_with_psk(sub, send_asset_id, val, total_bl, m, psk.as_ref())
                 }
             };
             zeroize_u64s(&mut total_bl.0);
@@ -2283,12 +2317,16 @@ fn dispatch_wallet_http_inner(
                 let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
                 w.network
             };
+            let psk = {
+                let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                w.psk
+            };
             match ShieldedRecipient::decode_unified_for_network(&addr_str, expected_net) {
                 Ok(ShieldedRecipient::Primary(addr)) => {
                     encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
                 }
                 Ok(ShieldedRecipient::Subaddress(sub)) => {
-                    encrypt_subaddress_note_envelope(&sub, aid_u32, amt, bl, memo_str.as_bytes())
+                    encrypt_subaddress_note_envelope_with_psk(&sub, aid_u32, amt, bl, memo_str.as_bytes(), psk.as_ref())
                 }
                 Err(e) => {
                     zeroize_u64s(&mut bl.0);
@@ -2322,7 +2360,7 @@ fn dispatch_wallet_http_inner(
             };
             match w.subaddress(SubaddressIndex::new(account, index)) {
                 Ok(sub) => {
-                    encrypt_subaddress_note_envelope(&sub, aid_u32, amt, bl, memo_str.as_bytes())
+                    encrypt_subaddress_note_envelope_with_psk(&sub, aid_u32, amt, bl, memo_str.as_bytes(), w.psk.as_ref())
                 }
                 Err(e) => Err(e),
             }

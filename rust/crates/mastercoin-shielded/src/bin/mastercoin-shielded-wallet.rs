@@ -26,6 +26,7 @@ USAGE:\n\
                              [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                              [--wallet-file <path> [--passphrase <str> | env MASTERCOIN_SHIELDED_PASSPHRASE]]\n\
                              [--socks5 <127.0.0.1:9050>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
+                             [--psk-file <path>] (32 raw bytes or 64 hex chars; binds v3 subaddress envelopes, default: off)\n\
                              [--response-pad-ms <MS>] [--sync-pad-ms <MS>] [--send-pad-ms <MS>] [--response-tick-ms <MS>]\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
@@ -54,6 +55,33 @@ fn parse_strict_hex32(s: &str, label: &str) -> Result<[u8; 32], String> {
     let out: [u8; 32] = raw
         .try_into()
         .map_err(|_| format!("invalid {label} length"))?;
+    Ok(out)
+}
+
+/// Load a pre-shared key (issue #271 PR-2) from `--psk-file`: exactly 32 raw
+/// bytes, or 64 ASCII hex chars (a single trailing newline is tolerated).
+/// Fails closed on any other shape and on the all-zero PSK; the file bytes
+/// are zeroized before returning.
+fn load_psk_file(path: &str) -> Result<[u8; 32], String> {
+    let mut raw = std::fs::read(path).map_err(|e| format!("cannot read --psk-file '{path}': {e}"))?;
+    while matches!(raw.last(), Some(b'\n') | Some(b'\r')) {
+        raw.pop();
+    }
+    let out = if raw.len() == 64 && raw.iter().all(|c| c.is_ascii_hexdigit()) {
+        let text = std::str::from_utf8(&raw).map_err(|_| "invalid --psk-file (not UTF-8 hex)".to_string())?;
+        parse_strict_hex32(text, "--psk-file")?
+    } else if raw.len() == 32 {
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&raw);
+        a
+    } else {
+        zeroize_bytes(&mut raw);
+        return Err("invalid --psk-file (expected 32 raw bytes or 64 hex chars)".to_string());
+    };
+    zeroize_bytes(&mut raw);
+    if out == [0u8; 32] {
+        return Err("invalid --psk-file (all-zero PSK is not allowed)".to_string());
+    }
     Ok(out)
 }
 
@@ -387,6 +415,22 @@ fn main() -> ExitCode {
     };
     wallet = wallet.with_network(network);
 
+    if let Some(pf) = flag_val(&args, "--psk-file") {
+        let mut psk = match load_psk_file(&pf) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = wallet.set_psk(psk) {
+            zeroize_bytes(&mut psk);
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        zeroize_bytes(&mut psk);
+    }
+
     let mut timing = WalletTimingPolicy::default();
     if let Some(s) = flag_val(&args, "--response-pad-ms") {
         match s.parse::<u64>() {
@@ -454,5 +498,39 @@ fn main() -> ExitCode {
     );
     loop {
         thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_psk_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("mcw-psk-test-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn psk_file_hex_and_raw_roundtrip() {
+        let key = [7u8; 32];
+        let hex_path = tmp_psk_path("hex");
+        std::fs::write(&hex_path, format!("{}\n", hex::encode(&key))).unwrap();
+        assert_eq!(load_psk_file(hex_path.to_str().unwrap()).unwrap(), key);
+        let raw_path = tmp_psk_path("raw");
+        std::fs::write(&raw_path, key).unwrap();
+        assert_eq!(load_psk_file(raw_path.to_str().unwrap()).unwrap(), key);
+        let _ = std::fs::remove_file(hex_path);
+        let _ = std::fs::remove_file(raw_path);
+    }
+
+    #[test]
+    fn psk_file_rejects_bad_shape_and_zero() {
+        let bad_path = tmp_psk_path("bad");
+        std::fs::write(&bad_path, b"too short").unwrap();
+        assert!(load_psk_file(bad_path.to_str().unwrap()).is_err());
+        let zero_path = tmp_psk_path("zero");
+        std::fs::write(&zero_path, [0u8; 32]).unwrap();
+        assert!(load_psk_file(zero_path.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_file(bad_path);
+        let _ = std::fs::remove_file(zero_path);
     }
 }
