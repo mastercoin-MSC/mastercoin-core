@@ -227,6 +227,15 @@ before it is merged:
 4. **Approval from at least one human reviewer** who is neither the author
    nor the maintainer.
 
+**Exception — inert changes only.** A consensus change whose mainnet
+activation remains parked (activation height at `NEVER_ACTIVATED_BLOCK`,
+fail-closed defaults) may merge on maintainer approval without the
+outside-human approval in item 4, provided the PR states on its face that
+the exception was used and why no outside reviewer was available. The
+exception never applies to an activation, a change to live consensus
+rules, or a change to the activation mechanism itself — those always
+require the outside human, with no exception and no time limit.
+
 Docs, tooling, the explorer, and the playground keep the normal process
 described above.
 
