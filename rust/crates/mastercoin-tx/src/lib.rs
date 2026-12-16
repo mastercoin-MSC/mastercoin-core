@@ -21,7 +21,8 @@ pub use crypto::{
     EcdsaAdaptorSig, SecretKey, ECDSA_ADAPTOR_DLEQ_TAG,
 };
 pub use wallet_quantum::{
-    parse_wallet_import, scan_wallet_entries, scan_wallet_import, WalletEntry,
+    build_migration_plan, parse_wallet_import, plan_wallet_migration_import, scan_wallet_entries,
+    scan_wallet_import, McqrBindPlan, MigrationPlan, SweepSkeleton, WalletEntry,
     WalletEntryReport, WalletQuantumReport,
 };
 pub use quantum_hygiene::{

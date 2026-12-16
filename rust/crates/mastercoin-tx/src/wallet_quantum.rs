@@ -550,6 +550,197 @@ pub fn scan_wallet_import(text: &str) -> Result<WalletQuantumReport, String> {
     scan_wallet_entries(&entries)
 }
 
+
+// ---------- unsigned migration plan (slice 3) ----------
+//
+// The migration half of the scanner. Everything here is an UNSIGNED
+// artifact: a sweep skeleton is a plan (inputs, one destination output,
+// total) for the holder's own wallet software to assemble and sign; this
+// crate never signs it, never broadcasts it, and makes no network call.
+// The MCQR bind artifact is likewise a plan: the binding root is the
+// holder's own post-quantum material, which this tool must never
+// fabricate, so the artifact names the address and the exact builder the
+// holder runs next (`build-pq-recovery-bind`) instead of a built tx.
+
+/// One unsigned sweep skeleton for a single exposed UTXO.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SweepSkeleton {
+    pub from_address: String,
+    pub txid: String,
+    pub vout: u32,
+    pub sats: u64,
+    pub destination: String,
+    /// Always true: skeletons carry no signatures, ever.
+    pub unsigned: bool,
+}
+
+/// One MCQR bind plan artifact for an unbound hashed-at-rest entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McqrBindPlan {
+    pub address: String,
+    pub builder: &'static str,
+    pub note: &'static str,
+}
+
+/// The full unsigned migration plan derived from a scan report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationPlan {
+    pub destination: String,
+    pub sweeps: Vec<SweepSkeleton>,
+    /// Exposed entries that cannot be swept yet (missing outpoint data).
+    pub incomplete: Vec<String>,
+    pub binds: Vec<McqrBindPlan>,
+    pub sweep_total_sats: u64,
+}
+
+impl MigrationPlan {
+    pub fn to_json(&self) -> String {
+        let sweeps: Vec<String> = self
+            .sweeps
+            .iter()
+            .map(|s| {
+                format!(
+                    "{{\"from_address\":\"{}\",\"txid\":\"{}\",\"vout\":{},\"sats\":{},\"destination\":\"{}\",\"unsigned\":true}}",
+                    json_escape(&s.from_address),
+                    json_escape(&s.txid),
+                    s.vout,
+                    s.sats,
+                    json_escape(&s.destination)
+                )
+            })
+            .collect();
+        let incomplete: Vec<String> = self
+            .incomplete
+            .iter()
+            .map(|a| format!("\"{}\"", json_escape(a)))
+            .collect();
+        let binds: Vec<String> = self
+            .binds
+            .iter()
+            .map(|b| {
+                format!(
+                    "{{\"address\":\"{}\",\"builder\":\"{}\",\"note\":\"{}\"}}",
+                    json_escape(&b.address),
+                    b.builder,
+                    b.note
+                )
+            })
+            .collect();
+        format!(
+            "{{\"destination\":\"{}\",\"sweeps\":[{}],\"incomplete\":[{}],\"binds\":[{}],\"sweep_total_sats\":{},\"unsigned\":true}}",
+            json_escape(&self.destination),
+            sweeps.join(","),
+            incomplete.join(","),
+            binds.join(","),
+            self.sweep_total_sats
+        )
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str("wallet migration plan (UNSIGNED skeletons only; no keys, no network, never broadcasts)\n");
+        for s in &self.sweeps {
+            out.push_str(&format!(
+                "sweep {}:{} ({} sats) from {} -> {}\n",
+                s.txid, s.vout, s.sats, s.from_address, s.destination
+            ));
+        }
+        for a in &self.incomplete {
+            out.push_str(&format!(
+                "incomplete: exposed entry at {a} lacks txid/vout/sats; re-import with outpoint data to sweep\n"
+            ));
+        }
+        for b in &self.binds {
+            out.push_str(&format!("bind: {} via {} ({})\n", b.address, b.builder, b.note));
+        }
+        out.push_str(&format!("sweep_total_sats={}\n", self.sweep_total_sats));
+        out
+    }
+}
+
+/// Build the unsigned migration plan for a scan report.
+///
+/// The destination is always user-supplied (never derived from any seed)
+/// and is validated fail-closed: it must parse, must be hashed-at-rest
+/// (a P2TR / exposed destination would defeat the sweep), and must not be
+/// one of the exposed addresses in the scanned set.
+pub fn build_migration_plan(
+    report: &WalletQuantumReport,
+    destination: &str,
+) -> Result<MigrationPlan, String> {
+    let dest_addr = Address::parse(destination)
+        .map_err(|e| format!("invalid destination '{destination}': {e}"))?;
+    let dest_posture = classify_address_quantum_posture(&dest_addr);
+    if !matches!(
+        dest_posture,
+        ScriptQuantumPosture::HashedAtRest160 | ScriptQuantumPosture::ScriptHashedAtRest256
+    ) {
+        return Err(format!(
+            "destination '{destination}' is not hashed-at-rest (posture {}); sweeping to an exposed destination defeats the migration",
+            dest_posture.as_str()
+        ));
+    }
+    if report
+        .entries
+        .iter()
+        .any(|e| e.address == destination && e.posture == ScriptQuantumPosture::ExposedKeyAtRest)
+    {
+        return Err(format!(
+            "destination '{destination}' is itself an exposed entry in the scanned set"
+        ));
+    }
+    let mut sweeps = Vec::new();
+    let mut incomplete = Vec::new();
+    let mut binds = Vec::new();
+    let mut sweep_total_sats = 0u64;
+    for e in &report.entries {
+        match e.posture {
+            ScriptQuantumPosture::ExposedKeyAtRest => {
+                match (&e.txid, e.vout, e.sats) {
+                    (Some(txid), Some(vout), Some(sats)) => {
+                        sweep_total_sats = sweep_total_sats.saturating_add(sats);
+                        sweeps.push(SweepSkeleton {
+                            from_address: e.address.clone(),
+                            txid: txid.clone(),
+                            vout,
+                            sats,
+                            destination: destination.to_string(),
+                            unsigned: true,
+                        });
+                    }
+                    _ => incomplete.push(e.address.clone()),
+                }
+            }
+            ScriptQuantumPosture::HashedAtRest160 | ScriptQuantumPosture::ScriptHashedAtRest256 => {
+                if !e.mcqr_bound {
+                    binds.push(McqrBindPlan {
+                        address: e.address.clone(),
+                        builder: "build-pq-recovery-bind",
+                        note: "holder supplies own PQ recovery root + fee inputs in wallet tooling; this plan fabricates no binding material",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(MigrationPlan {
+        destination: destination.to_string(),
+        sweeps,
+        incomplete,
+        binds,
+        sweep_total_sats,
+    })
+}
+
+/// End-to-end: parse an import, scan it, and build the migration plan.
+pub fn plan_wallet_migration_import(
+    text: &str,
+    destination: &str,
+) -> Result<MigrationPlan, String> {
+    let report = scan_wallet_import(text)?;
+    build_migration_plan(&report, destination)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +835,65 @@ mod tests {
         let rep = scan_wallet_import(&json).unwrap();
         assert_eq!(rep.entries[0].posture, ScriptQuantumPosture::UnknownScript);
         assert_eq!(rep.entries[0].severity_rank, 1);
+    }
+
+    #[test]
+    fn migration_plan_sweeps_exposed_and_binds_unbound() {
+        let (p2pkh, p2wpkh, p2tr) = addrs();
+        let txid = "bb".repeat(32);
+        let json = format!(
+            "[{{\"address\":\"{p2tr}\",\"txid\":\"{txid}\",\"vout\":1,\"sats\":4000}},{{\"address\":\"{p2pkh}\",\"sats\":1000}}]"
+        );
+        let plan = plan_wallet_migration_import(&json, &p2wpkh).unwrap();
+        assert_eq!(plan.sweeps.len(), 1);
+        assert_eq!(plan.sweeps[0].from_address, p2tr);
+        assert_eq!(plan.sweeps[0].sats, 4000);
+        assert!(plan.sweeps[0].unsigned);
+        assert_eq!(plan.sweep_total_sats, 4000);
+        // Unbound hashed p2pkh entry gets a bind plan; destination itself is not in the set.
+        assert_eq!(plan.binds.len(), 1);
+        assert_eq!(plan.binds[0].address, p2pkh);
+        let j = plan.to_json();
+        assert!(j.contains("\"unsigned\":true"));
+        assert!(!j.contains("signature"));
+        assert!(plan.to_text().contains("UNSIGNED"));
+    }
+
+    #[test]
+    fn migration_plan_rejects_exposed_destination_and_incomplete_is_listed() {
+        let (p2pkh, _, p2tr) = addrs();
+        // Exposed entry without outpoint data -> incomplete, not a skeleton.
+        let json = format!("[{{\"address\":\"{p2tr}\",\"sats\":10}}]");
+        let rep = scan_wallet_import(&json).unwrap();
+        let plan = build_migration_plan(&rep, &p2pkh).unwrap();
+        assert!(plan.sweeps.is_empty());
+        assert_eq!(plan.incomplete, vec![p2tr.clone()]);
+        // P2TR destination is exposed-at-rest: fail closed.
+        let err = build_migration_plan(&rep, &p2tr).unwrap_err();
+        assert!(err.contains("not hashed-at-rest"), "got: {err}");
+    }
+
+    #[test]
+    fn migration_code_has_no_signing_broadcast_or_network_paths() {
+        // Static check: the migration/scanner module must contain no
+        // signing, broadcast, or network call sites. (Words like "sign"
+        // appear in prose, so check for call-shaped tokens.)
+        let src = include_str!("wallet_quantum.rs");
+        // Tokens are assembled at runtime so this test's own source does
+        // not trip the check.
+        let forbidden: Vec<String> = vec![
+            format!("Tcp{}", "Stream"),
+            format!("Udp{}", "Socket"),
+            format!("req{}", "west"),
+            format!("sendraw{}", "transaction"),
+            format!("sign{}(", "_input"),
+            format!(".{}(", "sign"),
+        ];
+        for f in &forbidden {
+            assert!(
+                !src.contains(f.as_str()),
+                "wallet_quantum.rs must not contain '{f}'"
+            );
+        }
     }
 }
