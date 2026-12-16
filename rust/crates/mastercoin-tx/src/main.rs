@@ -9,6 +9,7 @@ use mastercoin_tx::{
     build_send_to_many_with_hygiene, build_simple_send_with_hygiene, sign_p2pkh_input,
     sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
     BuildSendToManyRequest, BuildSimpleSendRequest, BuiltTransaction, PrevOut,
+    parser_reference_address,
     QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
@@ -3291,6 +3292,46 @@ mod tests {
     }
 
     #[test]
+    fn test_grant_mainnet_witness_recipient_rejected() {
+        // PR #338 review: on mainnet the parser ignores witness outputs
+        // (WITNESS_V0/V1 are NEVER_ACTIVATED_BLOCK), so a bc1q/bc1p --to
+        // would silently credit the issuer/sponsor instead. Regtest bech32
+        // recipients stay allowed.
+        let issuer_sk = SecretKey::from_bytes([0x41; 32], Network::Mainnet).unwrap();
+        let recip_sk = SecretKey::from_bytes([0x42; 32], Network::Mainnet).unwrap();
+        let issuer_addr =
+            Address::p2sh_p2wpkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Mainnet);
+        let bc1q = Address::p2wpkh_from_pubkey(&recip_sk.compressed_pubkey(), Network::Mainnet);
+        let bc1p = Address::p2tr_from_xonly(&recip_sk.taproot_output_xonly(), Network::Mainnet);
+        let utxo = format!("{}:0:200000:p2sh-p2wpkh:{}", "46".repeat(32), issuer_sk.to_wif());
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        for to in [bc1q.encode(), bc1p.encode()] {
+            let err = build_grant_tx(&s(&[
+                "--property", "7", "--amount", "1000", "--to", &to, "--utxo", &utxo,
+                "--change", &issuer_addr.encode(), "--rate", "5",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("reference check failed"), "got: {err}");
+        }
+        let r_issuer = SecretKey::from_bytes([0x41; 32], Network::Regtest).unwrap();
+        let r_recip = SecretKey::from_bytes([0x42; 32], Network::Regtest).unwrap();
+        let r_issuer_addr =
+            Address::p2wpkh_from_pubkey(&r_issuer.compressed_pubkey(), Network::Regtest);
+        let r_recip_addr =
+            Address::p2wpkh_from_pubkey(&r_recip.compressed_pubkey(), Network::Regtest);
+        let r_utxo = format!("{}:0:200000:p2wpkh:{}", "47".repeat(32), r_issuer.to_wif());
+        let built = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &r_recip_addr.encode(), "--utxo",
+            &r_utxo, "--change", &r_issuer_addr.encode(), "--rate", "5",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parser_reference_address(&built.tx.outputs, Some(&r_issuer_addr), Network::Regtest),
+            Some(r_recip_addr)
+        );
+    }
+
+    #[test]
     fn test_grant_and_revoke_cli_builders() {
         let issuer_sk = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
         let recip_sk = SecretKey::from_bytes([0x32; 32], Network::Regtest).unwrap();
@@ -3302,6 +3343,9 @@ mod tests {
             Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest);
         let recip_str = recip_addr.encode();
         let change_str = change_addr.encode();
+        let issuer_addr =
+            Address::p2wpkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Regtest);
+        let issuer_str = issuer_addr.encode();
         let issuer_utxo = format!("{}:0:200000:p2wpkh:{}", "44".repeat(32), issuer_sk.to_wif());
         let sponsor_utxo =
             format!("{}:1:200000:p2wpkh:{}", "45".repeat(32), sponsor_sk.to_wif());
@@ -3364,11 +3408,21 @@ mod tests {
         ]))
         .unwrap();
 
-        // 3. Self-grant (`--to` omitted): OP_RETURN + change only, matching
-        //    `interpret_GrantTokens` (empty receiver grants to the sender).
-        let self_grant = build_grant_tx(&s(&[
+        // 3. Self-grant (`--to` omitted) with --change to a DIFFERENT address
+        //    is now rejected: the parser's single reference candidate would be
+        //    the change address, so it would receive the grant (PR #338 review).
+        let err = build_grant_tx(&s(&[
             "--property", "7", "--amount", "1000", "--utxo", &issuer_utxo, "--change",
             &change_str, "--rate", "5",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("reference check failed"), "got: {err}");
+        assert!(err.contains(&change_str), "got: {err}");
+        //    Self-grant with --change back to the issuer: OP_RETURN + change
+        //    only, and the parser reference is the issuer itself.
+        let self_grant = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--utxo", &issuer_utxo, "--change",
+            &issuer_str, "--rate", "5",
         ]))
         .unwrap();
         assert!(self_grant.signed);
@@ -3376,7 +3430,11 @@ mod tests {
         assert_eq!(self_grant.tx.outputs.len(), 2);
         assert_eq!(
             self_grant.tx.outputs[1].script_pubkey,
-            change_addr.script_pubkey()
+            issuer_addr.script_pubkey()
+        );
+        assert_eq!(
+            parser_reference_address(&self_grant.tx.outputs, Some(&issuer_addr), Network::Regtest),
+            Some(issuer_addr.clone())
         );
         let (_, self_extracted) = extract_tx_omni_class_c_payload(&self_grant.tx).unwrap();
         assert_eq!(

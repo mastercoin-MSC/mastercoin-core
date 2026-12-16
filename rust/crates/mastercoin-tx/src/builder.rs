@@ -20,7 +20,7 @@ use mastercoin_wire::script::{
 };
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, output_size_for_script, InputType};
-use mastercoin_wire::{Address, AddressKind, OmniPayload};
+use mastercoin_wire::{Address, AddressKind, Network, OmniPayload};
 
 use crate::crypto::SecretKey;
 use crate::sighash::{
@@ -47,6 +47,158 @@ fn is_exodus_address(addr: &Address) -> bool {
         | AddressKind::P2wsh(_)
         | AddressKind::P2tr(_) => false,
     }
+}
+
+
+/// Which address a Class C build intends the Omni parser to credit, checked
+/// against the reference the parser will actually compute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceIntent {
+    /// Payload-target types (revoke, freeze, unfreeze, close-crowdsale, ...):
+    /// the target is in the payload and no reference output is added, so a
+    /// change output being selected as the reference changes nothing.
+    Skip,
+    /// Reference-bearing types: the parser reference must be this address.
+    Recipient(Address),
+    /// Grant without an explicit recipient: `interpret_GrantTokens`
+    /// (`src/omnicore/tx.cpp:901-929`) credits the sender when the receiver
+    /// is empty, so the parser reference must be the sender (or empty).
+    SelfGrant,
+}
+
+/// Decode a standard scriptPubKey back into its `Address`, mirroring
+/// `ExtractOmniDestination` for the output types this builder emits
+/// (P2PKH, P2SH, P2WPKH, P2WSH, P2TR). Anything else (OP_RETURN, bare
+/// multisig, ...) has no destination and returns `None`.
+pub fn address_from_script_pubkey(script: &[u8], network: Network) -> Option<Address> {
+    let kind = if script.len() == 25 && script[0] == 0x76 && script[1] == 0xa9 && script[2] == 0x14 && script[23] == 0x88 && script[24] == 0xac {
+        let mut h = [0u8; 20]; h.copy_from_slice(&script[3..23]); AddressKind::P2pkh(h)
+    } else if script.len() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87 {
+        let mut h = [0u8; 20]; h.copy_from_slice(&script[2..22]); AddressKind::P2sh(h)
+    } else if script.len() == 22 && script[0] == 0x00 && script[1] == 0x14 {
+        let mut h = [0u8; 20]; h.copy_from_slice(&script[2..22]); AddressKind::P2wpkh(h)
+    } else if script.len() == 34 && script[0] == 0x00 && script[1] == 0x20 {
+        let mut h = [0u8; 32]; h.copy_from_slice(&script[2..34]); AddressKind::P2wsh(h)
+    } else if script.len() == 34 && script[0] == 0x51 && script[1] == 0x20 {
+        let mut h = [0u8; 32]; h.copy_from_slice(&script[2..34]); AddressKind::P2tr(h)
+    } else {
+        return None;
+    };
+    Some(Address { network, kind })
+}
+
+/// Compute the Class B/C reference address exactly as the Omni parser does:
+/// outputs are collected in vout order when their type is allowed at the
+/// block and they carry a non-Exodus destination
+/// (`src/omnicore/omnicore.cpp:1008-1031`); a single candidate is the
+/// reference, otherwise the first output paying the sender is skipped as
+/// change and the LAST remaining candidate is the reference
+/// (`src/omnicore/omnicore.cpp:1127-1163`). On mainnet, witness v0/v1
+/// outputs are not allowed (`WITNESS_V0_BLOCK`/`WITNESS_V1_BLOCK` are
+/// `NEVER_ACTIVATED_BLOCK`, `src/omnicore/rules.cpp:250-251`, and
+/// `IsAllowedOutputType` at `rules.cpp:579-602`), so P2WPKH/P2WSH/P2TR
+/// outputs are invisible to the parser there; they are allowed from
+/// block 0 on testnet/signet/regtest (`rules.cpp:309-310, 366-367,
+/// 421-422`).
+pub fn parser_reference_address(
+    outputs: &[TxOut],
+    sender: Option<&Address>,
+    network: Network,
+) -> Option<Address> {
+    let mut candidates: Vec<Address> = Vec::new();
+    for out in outputs {
+        if let Some(addr) = address_from_script_pubkey(&out.script_pubkey, network) {
+            if is_exodus_address(&addr) {
+                continue;
+            }
+            if network == Network::Mainnet && addr.is_witness() {
+                continue;
+            }
+            candidates.push(addr);
+        }
+    }
+    match candidates.len() {
+        0 => None,
+        1 => candidates.into_iter().next(),
+        _ => {
+            let mut reference: Option<Address> = None;
+            let mut change_removed = false;
+            for addr in candidates {
+                // Compare by scriptPubKey, not by Address equality: the
+                // network tag can differ for the same script (a sender
+                // derived from a WIF key is tagged Testnet, while the same
+                // regtest address entered by a user is tagged Regtest).
+                if !change_removed
+                    && sender.map_or(false, |s| addr.script_pubkey() == s.script_pubkey())
+                {
+                    change_removed = true;
+                } else {
+                    reference = Some(addr);
+                }
+            }
+            reference
+        }
+    }
+}
+
+/// Derive the Omni sender address (address of the first sender input) from
+/// that input's secret key and spending kind, the same derivation
+/// `derive_prevouts_from_inputs` uses for its scriptPubKey. `None` when the
+/// first sender input carries no key (unsigned build).
+fn sender_address(sender_inputs: &[UtxoInput]) -> Option<Address> {
+    let first = sender_inputs.first()?;
+    let sk = first.secret_key.as_ref()?;
+    let prevouts = derive_prevouts_from_inputs(&[first]).ok()?;
+    address_from_script_pubkey(&prevouts[0].script_pubkey, sk.network)
+}
+
+/// Reject a build whose parser-computed reference differs from the intended
+/// recipient, naming the address that would actually receive the tokens.
+fn enforce_reference_intent(
+    intent: &ReferenceIntent,
+    outputs: &[TxOut],
+    sender_inputs: &[UtxoInput],
+    change_address: &Address,
+) -> Result<(), String> {
+    let _ = change_address;
+    let intended = match intent {
+        ReferenceIntent::Skip => return Ok(()),
+        ReferenceIntent::Recipient(addr) => addr.clone(),
+        ReferenceIntent::SelfGrant => {
+            let sender = sender_address(sender_inputs).ok_or_else(|| {
+                "cannot verify self-grant reference: the sender address cannot be derived from the first sender UTXO (it carries no secret key); use a signed sender UTXO or pass an explicit recipient".to_string()
+            })?;
+            // Decode outputs in the change address's network so the error
+            // names addresses as the user entered them (the WIF-derived
+            // sender may be tagged Testnet for a regtest build).
+            let receiver = parser_reference_address(outputs, Some(&sender), change_address.network);
+            if receiver.is_none()
+                || receiver
+                    .as_ref()
+                    .map_or(false, |r| r.script_pubkey() == sender.script_pubkey())
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "reference check failed: a self-grant with this change output would credit {} instead of the sender {} (reference identification mirrors src/omnicore/omnicore.cpp:1008-1031 and 1127-1163)",
+                receiver.unwrap().encode(),
+                sender.encode()
+            ));
+        }
+    };
+    let sender = sender_address(sender_inputs);
+    let receiver = parser_reference_address(outputs, sender.as_ref(), intended.network);
+    if receiver
+        .as_ref()
+        .map_or(false, |r| r.script_pubkey() == intended.script_pubkey())
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "reference check failed: the Omni parser would credit {} instead of the intended recipient {} (reference identification mirrors src/omnicore/omnicore.cpp:1008-1031 and 1127-1163; on mainnet, witness outputs are invisible to the parser until WITNESS_V0/V1 activation, src/omnicore/rules.cpp:250-251)",
+        receiver.map(|r| r.encode()).unwrap_or_else(|| "<no reference output>".to_string()),
+        intended.encode()
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +343,7 @@ fn build_op_return_tx(
     fee_rate_sat_vb: u64,
     min_relay_fee_sat_kvb: u64,
     reference_amount_sats: Option<u64>,
+    reference_intent: &ReferenceIntent,
 ) -> Result<BuiltTransaction, String> {
     if sender_inputs.is_empty() {
         return Err("at least one sender UTXO is required".to_string());
@@ -333,6 +486,8 @@ fn build_op_return_tx(
         lock_time: 0,
     };
 
+    enforce_reference_intent(reference_intent, &tx.outputs, sender_inputs, change_address)?;
+
     let has_signed_p2tr = all_inputs
         .iter()
         .any(|u| u.kind == SpendingKind::P2tr && u.secret_key.is_some());
@@ -420,6 +575,23 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
         _ => {}
     }
 
+    let reference_intent = match &req.payload {
+        OmniPayload::Grant { .. } => match &req.recipient {
+            Some(rcpt) => ReferenceIntent::Recipient(rcpt.clone()),
+            None => ReferenceIntent::SelfGrant,
+        },
+        OmniPayload::SimpleSend { .. }
+        | OmniPayload::SendAll { .. }
+        | OmniPayload::SendNonFungible { .. }
+        | OmniPayload::DexAccept { .. }
+        | OmniPayload::ChangeIssuer { .. }
+        | OmniPayload::AddDelegate { .. }
+        | OmniPayload::RemoveDelegate { .. } => ReferenceIntent::Recipient(
+            req.recipient.clone().expect("recipient presence enforced above"),
+        ),
+        _ => ReferenceIntent::Skip,
+    };
+
     let payload_bytes = req.payload.encode();
     let op_return_script =
         omni_class_c_script(&payload_bytes, true).map_err(|e| e.to_string())?;
@@ -433,6 +605,7 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
         req.fee_rate_sat_vb,
         req.min_relay_fee_sat_kvb,
         req.reference_amount_sats,
+        &reference_intent,
     )
 }
 
@@ -736,6 +909,7 @@ pub fn build_checkpoint_tx_funded(
         fee_rate_sat_vb,
         min_relay_fee_sat_kvb,
         None,
+        &ReferenceIntent::Skip,
     )
 }
 
@@ -1043,6 +1217,91 @@ mod tests {
             parse_msc1_checkpoint_script(&ckpt.tx.outputs[0].script_pubkey),
             Some((7, root))
         );
+    }
+
+    #[test]
+    fn test_grant_reference_recipient_matrix() {
+        // PR #338 review matrix: who the parser credits for build-grant.
+        // Mainnet P2SH-P2WPKH addresses are parser-visible (non-witness).
+        let issuer = Address::p2sh_p2wpkh_from_pubkey(&test_key(41, Network::Mainnet).compressed_pubkey(), Network::Mainnet);
+        let other = Address::p2sh_p2wpkh_from_pubkey(&test_key(42, Network::Mainnet).compressed_pubkey(), Network::Mainnet);
+        let sponsor = Address::p2sh_p2wpkh_from_pubkey(&test_key(43, Network::Mainnet).compressed_pubkey(), Network::Mainnet);
+        let input = |seed: u8, byte: u8| UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[byte; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2shP2wpkh,
+            secret_key: Some(test_key(seed, Network::Mainnet)),
+        };
+        let grant = |recipient: Option<Address>, fee_inputs: Vec<UtxoInput>, change_address: Address| {
+            build_class_c_tx(&BuildClassCRequest {
+                payload: OmniPayload::Grant { property_id: 7, amount: 1000, info: String::new() },
+                recipient,
+                sender_inputs: vec![input(41, 0x61)],
+                fee_inputs,
+                change_address,
+                fee_rate_sat_vb: 5,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            })
+        };
+        let receiver = |built: &BuiltTransaction| {
+            parser_reference_address(&built.tx.outputs, Some(&issuer), Network::Mainnet)
+        };
+        // no --to, --change <issuer>: succeeds, receiver is the issuer.
+        let built = grant(None, vec![], issuer.clone()).unwrap();
+        assert_eq!(receiver(&built), Some(issuer.clone()));
+        // no --to, --change <other>: rejected (change would receive).
+        let err = grant(None, vec![], other.clone()).unwrap_err();
+        assert!(err.contains("reference check failed") && err.contains(&other.encode()), "got: {err}");
+        // --to <issuer> --change <other>: rejected (change would receive).
+        let err = grant(Some(issuer.clone()), vec![], other.clone()).unwrap_err();
+        assert!(err.contains("reference check failed") && err.contains(&other.encode()), "got: {err}");
+        // --to <issuer> --fee-utxo <sponsor> --change <sponsor>: rejected.
+        let err = grant(Some(issuer.clone()), vec![input(43, 0x62)], sponsor.clone()).unwrap_err();
+        assert!(err.contains("reference check failed") && err.contains(&sponsor.encode()), "got: {err}");
+        // --to <issuer> --fee-utxo <sponsor> --change <issuer>: succeeds.
+        let built = grant(Some(issuer.clone()), vec![input(43, 0x62)], issuer.clone()).unwrap();
+        assert_eq!(receiver(&built), Some(issuer.clone()));
+        // --to <other recipient> normal grant: succeeds, receiver is other.
+        let built = grant(Some(other.clone()), vec![], issuer.clone()).unwrap();
+        assert_eq!(receiver(&built), Some(other.clone()));
+        // mainnet --to bc1q... (P2WPKH) and taproot --to: rejected (parser-invisible).
+        let bc1q = Address::p2wpkh_from_pubkey(&test_key(42, Network::Mainnet).compressed_pubkey(), Network::Mainnet);
+        assert!(grant(Some(bc1q), vec![], issuer.clone()).is_err());
+        let bc1p = Address::p2tr_from_xonly(&test_key(42, Network::Mainnet).taproot_output_xonly(), Network::Mainnet);
+        assert!(grant(Some(bc1p), vec![], issuer.clone()).is_err());
+        // the same bech32 --to on regtest: succeeds, receiver is the recipient.
+        let r_issuer_sk = test_key(41, Network::Regtest);
+        let r_issuer = Address::p2sh_p2wpkh_from_pubkey(&r_issuer_sk.compressed_pubkey(), Network::Regtest);
+        let r_recip = Address::p2wpkh_from_pubkey(&test_key(42, Network::Regtest).compressed_pubkey(), Network::Regtest);
+        let built = build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::Grant { property_id: 7, amount: 1000, info: String::new() },
+            recipient: Some(r_recip.clone()),
+            sender_inputs: vec![UtxoInput {
+                outpoint: OutPoint::from_display_hex(&hex::encode(&[0x63u8; 32]), 0).unwrap(),
+                value_sats: 100_000,
+                kind: SpendingKind::P2shP2wpkh,
+                secret_key: Some(r_issuer_sk),
+            }],
+            fee_inputs: vec![],
+            change_address: r_issuer.clone(),
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        }).unwrap();
+        assert_eq!(parser_reference_address(&built.tx.outputs, Some(&r_issuer), Network::Regtest), Some(r_recip));
+        // revoke with --change <other>: still succeeds (target is in the payload).
+        let built = build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::Revoke { property_id: 7, amount: 250, memo: String::new() },
+            recipient: None,
+            sender_inputs: vec![input(41, 0x61)],
+            fee_inputs: vec![],
+            change_address: other.clone(),
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        }).unwrap();
+        assert!(built.signed);
     }
 
     #[test]
