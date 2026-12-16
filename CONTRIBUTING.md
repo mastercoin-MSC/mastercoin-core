@@ -208,6 +208,28 @@ follow the same rules as any other PR, plus:
    has read. Review and understand every change before submitting it, keep
    each PR to one logical change, and expect unreviewed bulk PRs to be closed.
 
+Consensus review rule
+---------------------
+
+Consensus code is held to a higher bar than the rest of the repository,
+because most changes here are written and checked with AI tools and the
+automated QA is itself AI (see
+[How this code is made](README.md#how-this-code-is-made)).
+
+Any change that touches how Mastercoin state is computed from the chain
+(parsing, validation, balances, or activation) needs all of the following
+before it is merged:
+
+1. **A spec section** in [`doc/mastercoin/MASTERCOIN-SPEC.md`](doc/mastercoin/MASTERCOIN-SPEC.md)
+   that describes the behavior.
+2. **Tests derived from the spec**, not only from the implementation.
+3. **A signet run**, with the result reported in the PR.
+4. **Approval from at least one human reviewer** who is neither the author
+   nor the maintainer.
+
+Docs, tooling, the explorer, and the playground keep the normal process
+described above.
+
 Stalled PRs
 -----------
 
