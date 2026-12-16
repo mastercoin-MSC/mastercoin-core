@@ -12,7 +12,10 @@
 //! hashes F/H/T_l/PRF (section 11.2), cross-checked against Python
 //! hashlib. Slice 4b part 2 adds PRF_msg/H_msg (section 11.2 HMAC/MGF1
 //! composition), likewise cross-checked against Python hmac/hashlib.
-//! NOT yet implemented: WOTS+, FORS, XMSS, the hypertree, and
+//! Slice 4b part 3 adds WOTS+ (section 5: chain, pkGen, sign,
+//! pkFromSig, with the base-2^b message + checksum digits), cross-
+//! checked against an independent Python/hashlib implementation.
+//! NOT yet implemented: FORS, XMSS, the hypertree, and SLH-DSA
 //! keygen/sign/verify. McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
 //! made the default scheme until sign/verify passes those KATs.
 
@@ -196,6 +199,137 @@ pub fn hash_msg(r: &[u8; SLH_N], pk_seed: &[u8; SLH_N], pk_root: &[u8; SLH_N], m
     mgf1_sha256(&seed, SLH_M)
 }
 
+/// Build a WOTS+ ADRS from a base address: set the type (which zeroes
+/// the type-dependent words, per FIPS 205 section 4.2), then restore
+/// the keypair address and set the chain address. Layer and tree are
+/// inherited from `base`.
+fn wots_adrs(base: &Adrs, adrs_typ: u32, chain: u32) -> Adrs {
+    let kp = base.keypair();
+    let mut a = *base;
+    a.set_type(adrs_typ);
+    a.set_keypair(kp);
+    a.set_chain(chain);
+    a
+}
+
+/// The WOTS+ secret chain element for chain `i` (FIPS 205 section 5,
+/// steps shared by wots_pkGen and wots_sign): PRF under a WOTS_PRF
+/// address with hash address 0.
+fn wots_sk(pk_seed: &[u8; SLH_N], sk_seed: &[u8; SLH_N], base: &Adrs, i: u32) -> [u8; SLH_N] {
+    let a = wots_adrs(base, adrs_type::WOTS_PRF, i);
+    prf(pk_seed, sk_seed, &a)
+}
+
+/// chain(X, s, e, PK.seed, ADRS) (FIPS 205 Algorithm 4): apply F `e`
+/// times starting at hash address `s`. Returns X unchanged when
+/// e == 0. Panics if s + e exceeds w - 1, as the algorithm requires.
+pub fn wots_chain(
+    pk_seed: &[u8; SLH_N],
+    base: &Adrs,
+    chain_idx: u32,
+    x: &[u8; SLH_N],
+    s: u32,
+    e: u32,
+) -> [u8; SLH_N] {
+    assert!(s + e <= SLH_W - 1, "chain range exceeds w - 1");
+    let mut tmp = *x;
+    let mut a = wots_adrs(base, adrs_type::WOTS_HASH, chain_idx);
+    for j in s..s + e {
+        a.set_hash(j);
+        tmp = hash_f(pk_seed, &a, &tmp);
+    }
+    tmp
+}
+
+/// Message + checksum digits for WOTS+ (FIPS 205 Algorithm 6 steps
+/// 4-11): the n-byte message as len1 base-w digits (most-significant
+/// nibble first, lg_w = 4), followed by the len2 checksum digits.
+/// csum = sum(w - 1 - msg[i]); the checksum is shifted left by
+/// 8 - ((len2 * lg_w) mod 8) = 4 bits before its base-w encoding.
+pub fn wots_msg_digits(msg: &[u8; SLH_N]) -> [u8; SLH_LEN] {
+    let mut out = [0u8; SLH_LEN];
+    for (i, byte) in msg.iter().enumerate() {
+        out[2 * i] = byte >> 4;
+        out[2 * i + 1] = byte & 0x0f;
+    }
+    let csum: u32 = out[..SLH_LEN1]
+        .iter()
+        .map(|&d| (SLH_W - 1) - d as u32)
+        .sum();
+    let shifted = csum << 4;
+    let bytes = shifted.to_be_bytes();
+    // base_2b over the 2-byte big-endian checksum encoding, len2 digits.
+    let nibbles = [bytes[2] >> 4, bytes[2] & 0x0f, bytes[3] >> 4];
+    out[SLH_LEN1..].copy_from_slice(&nibbles);
+    out
+}
+
+/// Compress the len WOTS+ chain tops into the WOTS+ public key with
+/// T_len under a WOTS_PK address (shared by wots_pkgen / pkFromSig).
+fn wots_pk_from_tops(pk_seed: &[u8; SLH_N], base: &Adrs, tops: &[[u8; SLH_N]]) -> [u8; SLH_N] {
+    let a = wots_adrs(base, adrs_type::WOTS_PK, 0);
+    let mut m = Vec::with_capacity(SLH_LEN * SLH_N);
+    for t in tops {
+        m.extend_from_slice(t);
+    }
+    hash_t(pk_seed, &a, &m)
+}
+
+/// wots_pkGen (FIPS 205 Algorithm 5): the WOTS+ public key for the
+/// keypair address carried by `base` (layer/tree/keypair).
+pub fn wots_pkgen(pk_seed: &[u8; SLH_N], sk_seed: &[u8; SLH_N], base: &Adrs) -> [u8; SLH_N] {
+    let mut tops = [[0u8; SLH_N]; SLH_LEN];
+    for i in 0..SLH_LEN {
+        let sk = wots_sk(pk_seed, sk_seed, base, i as u32);
+        tops[i] = wots_chain(pk_seed, base, i as u32, &sk, 0, SLH_W - 1);
+    }
+    wots_pk_from_tops(pk_seed, base, &tops)
+}
+
+/// wots_sign (FIPS 205 Algorithm 6): len * n bytes of signature.
+pub fn wots_sign(
+    msg: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+    sk_seed: &[u8; SLH_N],
+    base: &Adrs,
+) -> Vec<u8> {
+    let digits = wots_msg_digits(msg);
+    let mut sig = Vec::with_capacity(SLH_LEN * SLH_N);
+    for i in 0..SLH_LEN {
+        let sk = wots_sk(pk_seed, sk_seed, base, i as u32);
+        let v = wots_chain(pk_seed, base, i as u32, &sk, 0, digits[i] as u32);
+        sig.extend_from_slice(&v);
+    }
+    sig
+}
+
+/// wots_pkFromSig (FIPS 205 Algorithm 7): recover the WOTS+ public
+/// key from a signature. Returns None if `sig` is not len * n bytes.
+pub fn wots_pk_from_sig(
+    sig: &[u8],
+    msg: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+    base: &Adrs,
+) -> Option<[u8; SLH_N]> {
+    if sig.len() != SLH_LEN * SLH_N {
+        return None;
+    }
+    let digits = wots_msg_digits(msg);
+    let mut tops = [[0u8; SLH_N]; SLH_LEN];
+    for i in 0..SLH_LEN {
+        let chunk: [u8; SLH_N] = sig[i * SLH_N..(i + 1) * SLH_N].try_into().unwrap();
+        tops[i] = wots_chain(
+            pk_seed,
+            base,
+            i as u32,
+            &chunk,
+            digits[i] as u32,
+            (SLH_W - 1) - digits[i] as u32,
+        );
+    }
+    Some(wots_pk_from_tops(pk_seed, base, &tops))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +441,59 @@ mod tests {
             encode_hex(&hash_msg(&r, &pk_seed, &pk_root, b"")),
             "9bcc2f2fb64510c60a6a4643f94d6978e15040d8b3f9c9e564abeab85587"
         );
+    }
+
+    #[test]
+    fn wots_chain_and_digits_match_python_hashlib() {
+        // Vectors generated independently with Python hashlib using the
+        // FIPS 205 section 5 + 11.2 formulas: PK.seed = 0..16,
+        // keypair 7, chain 12, X = 0xaa * 16.
+        let pk: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let mut base = Adrs::new();
+        base.set_keypair(7);
+        assert_eq!(
+            encode_hex(&wots_chain(&pk, &base, 12, &[0xaa; SLH_N], 0, 15)),
+            "0a4ddbe79d75de3d4de63374313a808a"
+        );
+        assert_eq!(
+            encode_hex(&wots_chain(&pk, &base, 12, &[0xaa; SLH_N], 3, 5)),
+            "d0f8380ccd6ef427b50d945500d97213"
+        );
+        // e == 0 is the identity (Algorithm 4 step 1).
+        assert_eq!(wots_chain(&pk, &base, 12, &[0xaa; SLH_N], 9, 0), [0xaa; SLH_N]);
+        // Digits for M = 0..16: nibbles (0, i) for i in 0..16, then the
+        // checksum csum = 480 - 120 = 360, shifted <<4 = 0x1680, whose
+        // first three nibbles are 1, 6, 8.
+        let msg: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let digits = wots_msg_digits(&msg);
+        assert_eq!(&digits[..4], &[0, 0, 0, 1]);
+        assert_eq!(&digits[SLH_LEN1..], &[1, 6, 8]);
+    }
+
+    #[test]
+    fn wots_pkgen_sign_pkfromsig_match_python_hashlib() {
+        // PK.seed = 0..16, SK.seed = 16..32, keypair 7, M = 0..16.
+        // Expected values from the independent Python implementation.
+        let pk: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let sk: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let msg: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let mut base = Adrs::new();
+        base.set_keypair(7);
+        let wots_pk = wots_pkgen(&pk, &sk, &base);
+        assert_eq!(encode_hex(&wots_pk), "b189cab70b18eb6d54d2a2575dc4c20a");
+        let sig = wots_sign(&msg, &pk, &sk, &base);
+        assert_eq!(sig.len(), SLH_LEN * SLH_N);
+        assert_eq!(
+            encode_hex(&sig[..48]),
+            "2575ef89ebb28b103619456e78470fa2e33f3aaa2d04e61435ca8cb5852e1e87\
+             8393d9739c05f0f19a4ceea9f226f968"
+        );
+        assert_eq!(encode_hex(&sig[sig.len() - 16..]), "f924c37f0f713c221e796ab311884c2e");
+        // pkFromSig recovers exactly the pkGen public key, and rejects
+        // a wrong-length signature and a different message.
+        assert_eq!(wots_pk_from_sig(&sig, &msg, &pk, &base), Some(wots_pk));
+        assert_eq!(wots_pk_from_sig(&sig[..32], &msg, &pk, &base), None);
+        let other: [u8; SLH_N] = core::array::from_fn(|i| 32 + i as u8);
+        assert_ne!(wots_pk_from_sig(&sig, &other, &pk, &base), Some(wots_pk));
     }
 }
