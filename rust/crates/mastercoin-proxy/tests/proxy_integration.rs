@@ -204,6 +204,16 @@ fn test_proxy_end_to_end_security_and_error_codes() {
     assert!(body.contains("-32601"));
     assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
 
+    // 6b. Dropped-until-cached crowdsale read -> -32601, never hits backend (#341 ruling)
+    let (st, _, body) = post_rpc(
+        addr,
+        Some(read_key),
+        r#"{"jsonrpc":"2.0","id":8,"method":"omni_getcrowdsale","params":[1]}"#,
+    );
+    assert_eq!(st, 200);
+    assert!(body.contains("-32601"));
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+
     // 7. Read-only key calling sendrawtransaction -> 403 Forbidden
     let tx_hex = minimal_valid_tx_hex();
     let send_body = format!(

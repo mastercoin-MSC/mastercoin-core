@@ -5,7 +5,7 @@
 
 use crate::config::KeyClass;
 
-/// Exact-match read-only allowlist (43 methods).
+/// Exact-match read-only allowlist (42 methods).
 pub const READ_ALLOWLIST: &[&str] = &[
     // Bitcoin Core chain & fee reads
     "getblockchaininfo",
@@ -52,7 +52,9 @@ pub const READ_ALLOWLIST: &[&str] = &[
     "omni_getpqrecovery",
     "omni_verifypqclaim",
     // Omni crowdsale, grant, NFT range & balance-hash non-wallet reads (#239)
-    "omni_getcrowdsale",
+    // NOTE: `omni_getcrowdsale` deliberately excluded until the Exodus result
+    // is cached (PR #341 ruling): it triggers a full Exodus-range rescan that
+    // keeps running after the proxy times out (resource amplification).
     "omni_getactivecrowdsales",
     "omni_getgrants",
     "omni_getnonfungibletokenranges",
@@ -79,7 +81,7 @@ mod tests {
 
     #[test]
     fn test_exact_allowlist_and_wallet_exclusions() {
-        assert_eq!(READ_ALLOWLIST.len(), 43);
+        assert_eq!(READ_ALLOWLIST.len(), 42);
         assert_eq!(BROADCAST_ALLOWLIST.len(), 1);
 
         // Included reads (including estimatesmartfee, NFT/peg, MetaDEx/DEx, DAC voting, MCQR recovery, and crowdsale/grant reads)
@@ -102,7 +104,6 @@ mod tests {
             "omni_getproposal",
             "omni_getpqrecovery",
             "omni_verifypqclaim",
-            "omni_getcrowdsale",
             "omni_getactivecrowdsales",
             "omni_getgrants",
             "omni_getnonfungibletokenranges",
@@ -137,6 +138,9 @@ mod tests {
             "omni_gettransactions",
             "omni_getaddresstxhistory",
             "omni_getsto",
+            // Dropped until the Exodus result is cached (PR #341 ruling): full
+            // Exodus-range rescan keeps running after the proxy times out.
+            "omni_getcrowdsale",
             "omni_send",
             "omni_funded_send",
             "omni_sendissuancefixed",
@@ -158,5 +162,16 @@ mod tests {
                 forbidden
             );
         }
+    }
+
+    #[test]
+    fn test_getcrowdsale_refused_until_cached() {
+        // PR #341 ruling: `omni_getcrowdsale` stays refused (uncached
+        // Exodus-range rescan) while the sibling crowdsale read stays allowed.
+        assert_eq!(classify_method("omni_getcrowdsale"), None);
+        assert_eq!(
+            classify_method("omni_getactivecrowdsales"),
+            Some(KeyClass::Read)
+        );
     }
 }
