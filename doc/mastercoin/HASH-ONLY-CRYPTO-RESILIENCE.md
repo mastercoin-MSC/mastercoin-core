@@ -148,7 +148,7 @@ OKM = HMAC-SHA256(key = PRK, msg = "expand\x01")
   verifier (`verify_public_authorization`) does not check nullifier derivation and must
   never gate settlement alone — that check lives in `verify_with_openings` / the future
   STARK relation — and cross-bundle WOTS+ leaf reuse is a settlement-layer tracking duty
-  (used `(owner_pq_root, leaf_index)` pairs), not a bundle-local guarantee. It is wire/reference only: no activation, no `mastercoin-shielded` or consensus changes; STARK value proofs remain future work.
+  (used `(owner_pq_root, leaf_index)` pairs), not a bundle-local guarantee. It is wire/reference only: no activation, no `mastercoin-shielded` or consensus changes; STARK value proofs remain future work. The relation is now specified as a design spec in [SHIELDED-V3-STARK.md](SHIELDED-V3-STARK.md) (issue #271, job 20261215-0830; spec only, no implementation or activation).
 
 To eliminate the Tier-2/Tier-3 Pedersen discrete-log forgery vector (`log_G(H_asset)`), the reserved `shielded v3` upgrade target ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §4.2) is pinned strictly to **hash-only assumptions** (dropping lattice `ML-DSA`):
 
