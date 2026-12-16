@@ -38,16 +38,27 @@ Signet only. No real BTC. Nothing here is deployed; going public needs the maint
 # 1. Build (see doc/build-unix.md). You need mastercoind/omnicored, mastercoin-cli and bitcoin-util in src/.
 # 2. Create the signing key and node.conf (once per chain):
 contrib/mastercoin/qsb/playground/signet_up.sh init
-# 3. Start the producer node and mine:
+# 3. Start the producer node:
 contrib/mastercoin/qsb/playground/signet_up.sh start
-contrib/mastercoin/qsb/playground/signet_up.sh mine 110     # first block is backdated, so ~110 blocks come fast (coinbase maturity)
-contrib/mastercoin/qsb/playground/signet_up.sh mine         # then keep producing (~10 min average, signet retargeting)
+# On the live playground, ongoing block production is handled by the miner
+# service (pqb-miner.service), which mines one block about every 10 minutes.
+# Do not start a second manual miner (signet_up.sh mine) while that service runs.
 # 4. Faucet:
 CLI="src/mastercoin-cli -datadir=$HOME/.mastercoin-pqb-playground/node -conf=$HOME/.mastercoin-pqb-playground/node/node.conf"
 python3 contrib/mastercoin/qsb/playground/faucet.py --cli "$CLI" --state ~/.mastercoin-pqb-playground/faucet-state.json serve
 # 5. Public config for users:
 contrib/mastercoin/qsb/playground/signet_up.sh join-config
 ```
+
+Two things that look like faults but are not:
+
+- The "ready" count reported by `qsbpoolstatus` can flicker between 0 and 5 while
+  the pregenerated pool refills. A momentary 0 does not mean the pool is broken;
+  wait and check again.
+- The faucet allows one claim per client IP per day, and every request made
+  locally on the host shows up as 127.0.0.1, so all local claims share that one
+  daily allowance. Testing locally more than once a day will hit the limit;
+  that is expected, not a faucet fault.
 
 The script refuses `PG_NETWORK` other than `signet`, refuses `-main`/`-testnet`/`-chain=...`
 arguments, refuses a node.conf without `signetchallenge` (which would join the global signet),
