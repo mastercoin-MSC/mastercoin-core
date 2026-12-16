@@ -432,6 +432,60 @@ fn combine_subaddr_hybrid_ss(
     out
 }
 
+/// PSK-aware variant of [`combine_subaddr_hybrid_ss`] (issue #271 PR-2, slice 4b).
+///
+/// With `psk: None` the output is byte-identical to [`combine_subaddr_hybrid_ss`].
+/// With `psk: Some(..)` the hybrid secret is derived through
+/// `mastercoin_wire::pq_hash::derive_psk_hybrid_key` with the FULL v3
+/// transcript as context (`R || masked_key_id || ct_M || D_i || C_i`
+/// = 33 + 8 + 1088 + 33 + 33 = 1195 bytes), satisfying the Gemini guardrail
+/// that the context must never be a static label: its length is enforced to
+/// be at least `MLKEM768_CT_BYTES + 64` so a secrets-only/static context
+/// call is impossible. A wrong PSK yields a different hybrid secret, so
+/// envelope MAC verification fails closed.
+fn combine_subaddr_hybrid_ss_psk(
+    s_classical: &[u8; 33],
+    ss_pq: &[u8; 32],
+    r_pub: &[u8; 33],
+    masked_key_id: &[u8; SUBADDR_KEY_ID_BYTES],
+    mlkem_ct: &[u8],
+    spend_pk: &[u8; 33],
+    view_pk: &[u8; 33],
+    psk: Option<&[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    let psk = match psk {
+        None => {
+            return Ok(combine_subaddr_hybrid_ss(
+                s_classical, ss_pq, r_pub, mlkem_ct, spend_pk, view_pk,
+            ))
+        }
+        Some(k) => k,
+    };
+    let mut context =
+        Vec::with_capacity(33 + SUBADDR_KEY_ID_BYTES + mlkem_ct.len() + 33 + 33);
+    context.extend_from_slice(r_pub);
+    context.extend_from_slice(masked_key_id);
+    context.extend_from_slice(mlkem_ct);
+    context.extend_from_slice(spend_pk);
+    context.extend_from_slice(view_pk);
+    if context.len() < MLKEM768_CT_BYTES + 64 {
+        zeroize_bytes(&mut context);
+        return Err(
+            "PSK subaddr context too short: full v3 transcript required (>= MLKEM768_CT_BYTES + 64)"
+                .into(),
+        );
+    }
+    let out = mastercoin_wire::pq_hash::derive_psk_hybrid_key(
+        s_classical,
+        ss_pq,
+        Some(psk),
+        &context,
+    )
+    .map_err(|e| e.to_string());
+    zeroize_bytes(&mut context);
+    out
+}
+
 fn subaddr_envelope_mac(
     mac_key: &[u8; 32],
     r_pub: &[u8; 33],
@@ -511,7 +565,7 @@ pub fn encrypt_subaddress_note_envelope(
     }
     let mut mlkem_msg = [0u8; 32];
     fill_os_random(&mut mlkem_msg);
-    let res = encrypt_subaddress_note_envelope_deterministic(
+    let res = encrypt_subaddress_note_envelope_deterministic_with_psk(
         recipient,
         asset_id,
         amount,
@@ -519,6 +573,39 @@ pub fn encrypt_subaddress_note_envelope(
         memo,
         r,
         &mlkem_msg,
+        None,
+    );
+    zeroize_u64s(&mut r.0);
+    zeroize_bytes(&mut mlkem_msg);
+    res
+}
+
+/// PSK-aware variant of [`encrypt_subaddress_note_envelope`] (issue #271 PR-2).
+/// `psk: None` is byte-identical to [`encrypt_subaddress_note_envelope`];
+/// a receiver without the same PSK cannot decrypt (MAC fails closed).
+pub fn encrypt_subaddress_note_envelope_with_psk(
+    recipient: &ShieldedSubaddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+    psk: Option<&[u8; 32]>,
+) -> Result<([u8; 33], Vec<u8>), String> {
+    let mut r = random_scalar_from_urandom();
+    if r == Scalar::ZERO {
+        r = Scalar::ONE;
+    }
+    let mut mlkem_msg = [0u8; 32];
+    fill_os_random(&mut mlkem_msg);
+    let res = encrypt_subaddress_note_envelope_deterministic_with_psk(
+        recipient,
+        asset_id,
+        amount,
+        total_blinding,
+        memo,
+        r,
+        &mlkem_msg,
+        psk,
     );
     zeroize_u64s(&mut r.0);
     zeroize_bytes(&mut mlkem_msg);
@@ -535,6 +622,31 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
     memo: &[u8],
     ephemeral_r: Scalar,
     mlkem_msg: &[u8; 32],
+) -> Result<([u8; 33], Vec<u8>), String> {
+    encrypt_subaddress_note_envelope_deterministic_with_psk(
+        recipient,
+        asset_id,
+        amount,
+        total_blinding,
+        memo,
+        ephemeral_r,
+        mlkem_msg,
+        None,
+    )
+}
+
+/// PSK-aware deterministic variant of [`encrypt_subaddress_note_envelope`]
+/// (issue #271 PR-2). `psk: None` is byte-identical to
+/// [`encrypt_subaddress_note_envelope_deterministic`].
+pub fn encrypt_subaddress_note_envelope_deterministic_with_psk(
+    recipient: &ShieldedSubaddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+    ephemeral_r: Scalar,
+    mlkem_msg: &[u8; 32],
+    psk: Option<&[u8; 32]>,
 ) -> Result<([u8; 33], Vec<u8>), String> {
     if memo.len() > MAX_MEMO_BYTES {
         return Err(format!("memo exceeds max length ({MAX_MEMO_BYTES} bytes)"));
@@ -568,14 +680,23 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
     }
     zeroize_bytes(&mut pad);
 
-    let mut ss_hybrid = combine_subaddr_hybrid_ss(
+    let mut ss_hybrid = match combine_subaddr_hybrid_ss_psk(
         &s_classical,
         &ss_pq,
         &r_pub,
+        &masked_key_id,
         &mlkem_ct,
         &recipient.spend_pk,
         &recipient.view_pk,
-    );
+        psk,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            zeroize_bytes(&mut s_classical);
+            zeroize_bytes(&mut ss_pq);
+            return Err(e);
+        }
+    };
     zeroize_bytes(&mut s_classical);
     zeroize_bytes(&mut ss_pq);
 
@@ -873,6 +994,16 @@ impl SubaddressViewKey {
         envelope: &[u8],
         expand_gap: bool,
     ) -> Option<(DecryptedSubaddressNote, Scalar, Scalar)> {
+        self.try_decrypt_inner_psk(expected_note_pk, envelope, expand_gap, None)
+    }
+
+    fn try_decrypt_inner_psk(
+        &mut self,
+        expected_note_pk: &[u8; 33],
+        envelope: &[u8],
+        expand_gap: bool,
+        psk: Option<&[u8; 32]>,
+    ) -> Option<(DecryptedSubaddressNote, Scalar, Scalar)> {
         let min_len = SUBADDR_ENVELOPE_HEADER_BYTES + ENVELOPE_BLOCK_SIZE;
         if envelope.len() < min_len
             || envelope.len() > MAX_SUBADDR_ENVELOPE_BYTES
@@ -929,14 +1060,22 @@ impl SubaddressViewKey {
                 continue;
             };
 
-            let mut ss_hybrid = combine_subaddr_hybrid_ss(
+            let mut ss_hybrid = match combine_subaddr_hybrid_ss_psk(
                 &s_classical,
                 &ss_pq,
                 &r_pub,
+                &masked_key_id,
                 mlkem_ct,
                 &d_bytes,
                 &c_bytes,
-            );
+                psk,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    zeroize_bytes(&mut ss_pq);
+                    continue;
+                }
+            };
             zeroize_bytes(&mut ss_pq);
 
             let mut mac_in = Vec::with_capacity(30 + 32);
@@ -1021,6 +1160,20 @@ impl SubaddressViewKey {
     ) -> Option<DecryptedSubaddressNote> {
         let (note, _m_i, _stealth_tweak) =
             self.try_decrypt_inner(expected_note_pk, envelope, true)?;
+        Some(note)
+    }
+
+    /// PSK-aware variant of [`Self::try_decrypt_note`] (issue #271 PR-2).
+    /// Envelopes sealed with a PSK decrypt only with the same PSK; a wrong
+    /// or missing PSK fails closed at MAC verification.
+    pub fn try_decrypt_note_with_psk(
+        &mut self,
+        expected_note_pk: &[u8; 33],
+        envelope: &[u8],
+        psk: Option<&[u8; 32]>,
+    ) -> Option<DecryptedSubaddressNote> {
+        let (note, _m_i, _stealth_tweak) =
+            self.try_decrypt_inner_psk(expected_note_pk, envelope, true, psk)?;
         Some(note)
     }
 }
@@ -1192,8 +1345,29 @@ impl SubaddressWallet {
         envelope: &[u8],
         spent_nullifiers: &BTreeSet<[u8; 33]>,
     ) -> Option<OwnedSubaddressNote> {
-        let (dec, m_i, stealth_tweak) =
-            self.view.try_decrypt_inner(expected_note_pk, envelope, false)?;
+        self.scan_pool_note_with_psk(
+            pool_index,
+            commitment,
+            expected_note_pk,
+            envelope,
+            spent_nullifiers,
+            None,
+        )
+    }
+
+    /// PSK-aware variant of [`Self::scan_pool_note`] (issue #271 PR-2).
+    pub fn scan_pool_note_with_psk(
+        &mut self,
+        pool_index: usize,
+        commitment: &[u8; 33],
+        expected_note_pk: &[u8; 33],
+        envelope: &[u8],
+        spent_nullifiers: &BTreeSet<[u8; 33]>,
+        psk: Option<&[u8; 32]>,
+    ) -> Option<OwnedSubaddressNote> {
+        let (dec, m_i, stealth_tweak) = self
+            .view
+            .try_decrypt_inner_psk(expected_note_pk, envelope, false, psk)?;
         if dec.amount == 0 {
             return None;
         }
@@ -1308,6 +1482,50 @@ mod tests {
         bad_ek.mlkem768_ek[0] = 0xff;
         bad_ek.mlkem768_ek[1] |= 0x0f;
         assert!(bad_ek.encode_unified().is_err());
+    }
+
+    #[test]
+    fn subaddress_psk_envelope_roundtrip_and_fail_closed() {
+        let mut bob = SubaddressWallet::from_seed(&[0x42; 32]).unwrap();
+        let mut auditor = bob.export_view_key().unwrap();
+        let (idx, addr) = bob.next_receiving_subaddress(0).unwrap();
+        let bl = Scalar::from_be_bytes_exact(&[0x24; 32]).unwrap();
+        let psk = [0xA5u8; 32];
+        let wrong = [0x5Au8; 32];
+
+        // None == legacy: byte-identical envelope for same deterministic inputs is
+        // covered by combine fallthrough; here the random APIs must interop.
+        let (pk0, env0) = encrypt_subaddress_note_envelope(&addr, 3, 123_456, bl, b"no psk").unwrap();
+        let dec0 = auditor.try_decrypt_note(&pk0, &env0).unwrap();
+        assert_eq!(dec0.index, idx);
+        assert_eq!(dec0.amount, 123_456);
+        assert!(auditor.try_decrypt_note_with_psk(&pk0, &env0, Some(&psk)).is_none());
+
+        // PSK round-trip via view key and via wallet scan
+        let (pk1, env1) =
+            encrypt_subaddress_note_envelope_with_psk(&addr, 3, 777, bl, b"psk memo", Some(&psk))
+                .unwrap();
+        assert_ne!(pk1, pk0);
+        let dec1 = auditor
+            .try_decrypt_note_with_psk(&pk1, &env1, Some(&psk))
+            .unwrap();
+        assert_eq!(dec1.index, idx);
+        assert_eq!(dec1.amount, 777);
+        assert_eq!(dec1.memo, b"psk memo");
+        // PSK envelope fails closed without PSK and with wrong PSK
+        assert!(auditor.try_decrypt_note(&pk1, &env1).is_none());
+        assert!(auditor.try_decrypt_note_with_psk(&pk1, &env1, Some(&wrong)).is_none());
+        assert!(auditor
+            .try_decrypt_note_with_psk(&pk1, &env1, Some(&[0u8; 32]))
+            .is_none());
+        let comm = pedersen_commit_asset(777, bl, 3).to_bytes();
+        let owned = bob
+            .scan_pool_note_with_psk(0, &comm, &pk1, &env1, &BTreeSet::new(), Some(&psk))
+            .unwrap();
+        assert_eq!(owned.subaddress, idx);
+        assert!(bob
+            .scan_pool_note(0, &comm, &pk1, &env1, &BTreeSet::new())
+            .is_none());
     }
 
     #[test]
