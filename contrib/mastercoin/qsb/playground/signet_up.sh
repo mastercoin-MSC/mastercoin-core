@@ -141,7 +141,9 @@ cmd_init() {
     -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -rpcport="$BOOT_RPC_PORT" -daemon >/dev/null
   wait_rpc bcli
 
-  bcli createwallet signer >/dev/null
+  # Legacy (BDB) wallet: an SQLite descriptor wallet records the regtest network magic and
+  # will not load on the custom signet ("Data is not in recognized format").
+  bcli -named createwallet wallet_name=signer descriptors=false >/dev/null
   local addr pubkey
   addr="$(bcli -rpcwallet=signer getnewaddress signet-block-signer bech32)"
   pubkey="$(bcli -rpcwallet=signer getaddressinfo "$addr" | json_field pubkey)"
