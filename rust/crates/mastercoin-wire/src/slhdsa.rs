@@ -15,7 +15,9 @@
 //! Slice 4b part 3 adds WOTS+ (section 5: chain, pkGen, sign,
 //! pkFromSig, with the base-2^b message + checksum digits), cross-
 //! checked against an independent Python/hashlib implementation.
-//! NOT yet implemented: FORS, XMSS, the hypertree, and SLH-DSA
+//! Slice 4b part 4 adds FORS (section 6: skGen, sign, pkFromSig and
+//! pkGen over k = 14 trees of height a = 12), likewise cross-checked.
+//! NOT yet implemented: XMSS, the hypertree, and SLH-DSA
 //! keygen/sign/verify. McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
 //! made the default scheme until sign/verify passes those KATs.
 
@@ -495,5 +497,221 @@ mod tests {
         assert_eq!(wots_pk_from_sig(&sig[..32], &msg, &pk, &base), None);
         let other: [u8; SLH_N] = core::array::from_fn(|i| 32 + i as u8);
         assert_ne!(wots_pk_from_sig(&sig, &other, &pk, &base), Some(wots_pk));
+    }
+}
+
+/// Build a FORS ADRS from a base address: set the type (zeroing the
+/// type-dependent words), then restore the keypair address. Layer and
+/// tree are inherited from `base` (same pattern as `wots_adrs`, but
+/// FORS types carry no chain address at this step).
+fn fors_adrs(base: &Adrs, adrs_typ: u32) -> Adrs {
+    let kp = base.keypair();
+    let mut a = *base;
+    a.set_type(adrs_typ);
+    a.set_keypair(kp);
+    a
+}
+
+/// fors_skGen (FIPS 205 Algorithm 8's secret generation, section 6):
+/// PRF under a FORS_PRF address whose tree index is the GLOBAL leaf
+/// index (tree * 2^a + leaf within tree).
+pub fn fors_sk_gen(
+    pk_seed: &[u8; SLH_N],
+    sk_seed: &[u8; SLH_N],
+    base: &Adrs,
+    idx: u32,
+) -> [u8; SLH_N] {
+    let mut a = fors_adrs(base, adrs_type::FORS_PRF);
+    a.set_tree_index(idx);
+    prf(pk_seed, sk_seed, &a)
+}
+
+/// Root of the FORS subtree of tree `t` covering local leaves
+/// [first, first + 2^height) (the recursive node of FIPS 205
+/// section 6): a leaf is F over its generated secret under a
+/// FORS_TREE address (height 0, global tree index); an internal node
+/// is H over its children under a FORS_TREE address with tree height
+/// `height` and tree index t * 2^(a - height) + (first >> height).
+fn fors_subtree_root(
+    pk_seed: &[u8; SLH_N],
+    sk_seed: &[u8; SLH_N],
+    base: &Adrs,
+    t: u32,
+    first: u32,
+    height: u32,
+) -> [u8; SLH_N] {
+    if height == 0 {
+        let global = t * (1 << SLH_A) + first;
+        let sk = fors_sk_gen(pk_seed, sk_seed, base, global);
+        let mut a = fors_adrs(base, adrs_type::FORS_TREE);
+        a.set_tree_height(0);
+        a.set_tree_index(global);
+        return hash_f(pk_seed, &a, &sk);
+    }
+    let left = fors_subtree_root(pk_seed, sk_seed, base, t, first, height - 1);
+    let right = fors_subtree_root(
+        pk_seed,
+        sk_seed,
+        base,
+        t,
+        first + (1 << (height - 1)),
+        height - 1,
+    );
+    let mut a = fors_adrs(base, adrs_type::FORS_TREE);
+    a.set_tree_height(height);
+    a.set_tree_index(t * (1 << (SLH_A - height)) + (first >> height));
+    hash_h(pk_seed, &a, &left, &right)
+}
+
+/// The k FORS leaf indices from the message digest (FIPS 205
+/// section 6): the first k*a bits of `md`, most-significant bit
+/// first, split into k chunks of a bits each.
+pub fn fors_msg_indices(md: &[u8]) -> [u32; SLH_K as usize] {
+    assert!(md.len() * 8 >= (SLH_K * SLH_A) as usize);
+    let mut out = [0u32; SLH_K as usize];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut v: u32 = 0;
+        for j in 0..SLH_A {
+            let p = i * SLH_A as usize + j as usize;
+            let bit = (md[p / 8] >> (7 - (p % 8))) & 1;
+            v = (v << 1) | bit as u32;
+        }
+        *slot = v;
+    }
+    out
+}
+
+/// fors_sign (FIPS 205 Algorithm 8): k * (1 + a) * n bytes — for each
+/// tree, the leaf secret for the md-selected leaf followed by the a
+/// authentication-path nodes (subtree roots of the sibling subtrees,
+/// bottom-up).
+pub fn fors_sign(
+    md: &[u8],
+    pk_seed: &[u8; SLH_N],
+    sk_seed: &[u8; SLH_N],
+    base: &Adrs,
+) -> Vec<u8> {
+    let idxs = fors_msg_indices(md);
+    let mut sig = Vec::with_capacity(SLH_K as usize * (1 + SLH_A as usize) * SLH_N);
+    for t in 0..SLH_K {
+        let idx = idxs[t as usize];
+        sig.extend_from_slice(&fors_sk_gen(
+            pk_seed,
+            sk_seed,
+            base,
+            t * (1 << SLH_A) + idx,
+        ));
+        for j in 0..SLH_A {
+            let sib_first = ((idx >> (j + 1)) << (j + 1)) + ((1 - ((idx >> j) & 1)) << j);
+            sig.extend_from_slice(&fors_subtree_root(
+                pk_seed, sk_seed, base, t, sib_first, j,
+            ));
+        }
+    }
+    sig
+}
+
+/// Compress the k FORS tree roots into the FORS public key with
+/// T_k under a FORS_ROOTS address (shared by fors_pkgen / pkFromSig).
+fn fors_pk_from_roots(pk_seed: &[u8; SLH_N], base: &Adrs, roots: &[[u8; SLH_N]]) -> [u8; SLH_N] {
+    let a = fors_adrs(base, adrs_type::FORS_ROOTS);
+    let mut m = Vec::with_capacity(SLH_K as usize * SLH_N);
+    for r in roots {
+        m.extend_from_slice(r);
+    }
+    hash_t(pk_seed, &a, &m)
+}
+
+/// The FORS public key for the keypair address carried by `base`:
+/// the root of every one of the k trees, compressed with T_k.
+pub fn fors_pkgen(pk_seed: &[u8; SLH_N], sk_seed: &[u8; SLH_N], base: &Adrs) -> [u8; SLH_N] {
+    let mut roots = [[0u8; SLH_N]; SLH_K as usize];
+    for t in 0..SLH_K {
+        roots[t as usize] = fors_subtree_root(pk_seed, sk_seed, base, t, 0, SLH_A);
+    }
+    fors_pk_from_roots(pk_seed, base, &roots)
+}
+
+/// fors_pkFromSig (FIPS 205 Algorithm 9): recover the FORS public
+/// key from a signature. Returns None if `sig` is not
+/// k * (1 + a) * n bytes.
+pub fn fors_pk_from_sig(
+    sig: &[u8],
+    md: &[u8],
+    pk_seed: &[u8; SLH_N],
+    base: &Adrs,
+) -> Option<[u8; SLH_N]> {
+    let per = (1 + SLH_A as usize) * SLH_N;
+    if sig.len() != SLH_K as usize * per {
+        return None;
+    }
+    let idxs = fors_msg_indices(md);
+    let mut roots = [[0u8; SLH_N]; SLH_K as usize];
+    for t in 0..SLH_K {
+        let idx = idxs[t as usize];
+        let chunk = &sig[t as usize * per..(t as usize + 1) * per];
+        let sk: [u8; SLH_N] = chunk[..SLH_N].try_into().unwrap();
+        let mut a = fors_adrs(base, adrs_type::FORS_TREE);
+        a.set_tree_height(0);
+        a.set_tree_index(t * (1 << SLH_A) + idx);
+        let mut node = hash_f(pk_seed, &a, &sk);
+        for j in 0..SLH_A {
+            let auth: [u8; SLH_N] =
+                chunk[(1 + j as usize) * SLH_N..(2 + j as usize) * SLH_N].try_into().unwrap();
+            let mut ha = fors_adrs(base, adrs_type::FORS_TREE);
+            ha.set_tree_height(j + 1);
+            ha.set_tree_index(t * (1 << (SLH_A - j - 1)) + (idx >> (j + 1)));
+            node = if (idx >> j) & 1 == 0 {
+                hash_h(pk_seed, &ha, &node, &auth)
+            } else {
+                hash_h(pk_seed, &ha, &auth, &node)
+            };
+        }
+        roots[t as usize] = node;
+    }
+    Some(fors_pk_from_roots(pk_seed, base, &roots))
+}
+
+#[cfg(test)]
+mod fors_tests {
+    use super::*;
+    use crate::hex::encode as encode_hex;
+
+    #[test]
+    fn fors_sign_pkfromsig_match_python_hashlib() {
+        // Vectors generated independently with Python hashlib using the
+        // FIPS 205 section 6 + 11.2 formulas at n = 16, a = 12, k = 14:
+        // PK.seed = 0..16, SK.seed = 16..32, keypair 7, md = 0..30.
+        let pk: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let sk: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let mut base = Adrs::new();
+        base.set_keypair(7);
+        let md: Vec<u8> = (0u8..30).collect();
+        let idxs = fors_msg_indices(&md);
+        assert_eq!(&idxs[..4], &[0, 258, 48, 1029]);
+        assert_eq!(
+            encode_hex(&fors_sk_gen(&pk, &sk, &base, 0)),
+            "8a5a34f2c9e7e46408472a4b03ff510e"
+        );
+        assert_eq!(
+            encode_hex(&fors_sk_gen(&pk, &sk, &base, 5 * 4096 + 1234)),
+            "9a5310c1773480db3f155b209ced8fa5"
+        );
+        let sig = fors_sign(&md, &pk, &sk, &base);
+        assert_eq!(sig.len(), SLH_K as usize * (1 + SLH_A as usize) * SLH_N);
+        assert_eq!(
+            encode_hex(&sig[..48]),
+            "8a5a34f2c9e7e46408472a4b03ff510e1aa3c7ea8deb27752b32d33f0df474216b17ec4945a31370bff6d3360e37fe66"
+        );
+        assert_eq!(encode_hex(&sig[sig.len() - 16..]), "27ad49bd03fddee03d49d6779066dfb3");
+        let fors_pk = fors_pkgen(&pk, &sk, &base);
+        assert_eq!(encode_hex(&fors_pk), "0f74e88ea5319575231bf3d9ed7e4d39");
+        // pkFromSig recovers exactly the pkGen public key for two
+        // different digests, and rejects a wrong-length signature.
+        assert_eq!(fors_pk_from_sig(&sig, &md, &pk, &base), Some(fors_pk));
+        let md2: Vec<u8> = (30u8..60).collect();
+        let sig2 = fors_sign(&md2, &pk, &sk, &base);
+        assert_eq!(fors_pk_from_sig(&sig2, &md2, &pk, &base), Some(fors_pk));
+        assert_eq!(fors_pk_from_sig(&sig[..32], &md, &pk, &base), None);
     }
 }
