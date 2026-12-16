@@ -338,6 +338,8 @@ reserving a clean upgrade path to post-quantum soundness and spend authorization
 | **v2** (`shielded_v2.rs`, `v2.py`) | **Hybrid ML-KEM-768 + X25519 (1,229 B, block-padded)** | **64-bit Bulletproofs + Confidential Assets** | Multi-input; Triptych $O(\log N)$ for power-of-two anonymity sets ≥ 2, linear ring otherwise | **Active foundation** |
 | **v3** *(reserved)* | Hybrid ML-KEM-768 + X25519 | **Hash-based ZK (STARKs)** | **PQ spend auth (ML-DSA / SLH-DSA)** + Poseidon/SHA-3 Merkle | **Pre-CRQC migration target** |
 
+**Optional PSK hardening (PR-2, shipped on branch `muse/20261215-0828-271-pr2-psk`, not merged):** v2 and v3 hybrid note encryption can additionally mix an optional 256-bit pre-shared key into the envelope KDF when the operator configures `--psk-file` (see HASH-ONLY-CRYPTO-RESILIENCE.md S4.1). The PSK is off by default and no-PSK envelopes are byte-identical to the pre-PR-2 format; with a PSK configured, confidentiality holds on HMAC-SHA256 / SHAKE256 alone even if both X25519 and ML-KEM-768 fall.
+
 **In-pool migration path (`MIGRATE_V2_TO_V3`)**: Before a CRQC arrives, users spend
 their v2 notes inside the pool (proving classical v2 ring/Triptych + Bulletproofs) and
 mint v3 PQ-spend-authenticated notes in a single L2 transition—without pegging out to

@@ -140,7 +140,7 @@ OKM = HMAC-SHA256(key = PRK, msg = "expand\x01")
 
 - Security holds if **at least one** of `(X25519, ML-KEM-768, 256-bit symmetric PSK)` remains unbroken.
 - Counterparties, enterprise desks, or private stablecoin co-ops that configure a 256-bit out-of-band `psk` retain 128-bit quantum confidentiality (Grover bound on `HMAC-SHA256` / `SHAKE256`) even under full **Tier-3 simultaneous ECC + lattice collapse**.
-- **PR-2 wiring:** Plumbs `--psk-file` into `mastercoin-shielded` (`pq_kem.rs` + `poc-rs` mirror) once active `mastercoin-shielded` PRs (#263/#265/#268) merge.
+- **PR-2 wiring (shipped on branch, not merged):** the prerequisite `mastercoin-shielded` PRs (#263/#265/#268) merged 14 Dec 2026, and the wiring is implemented on branch `muse/20261215-0828-271-pr2-psk`: optional 256-bit `--psk-file` plumbed into `mastercoin-shielded` envelope v2 (`pq_kem.rs`) and v3 subaddress envelopes (`subaddress.rs`), the wallet CLI loader and the daemon PSK path, with the `contrib/mastercoin/poc-rs` mirror kept in parity. The PSK combiner context is always the full transcript, never a static label, and the shielded wrapper rejects contexts shorter than ML-KEM-768 ciphertext + 64 bytes. PSK is off by default; with no PSK configured, envelope behaviour is byte-identical to before PR-2.
 
 ### 4.2 Pinning `shielded v3` Strictly to Hash-Only Soundness
 
