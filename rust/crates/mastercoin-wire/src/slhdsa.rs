@@ -852,3 +852,174 @@ mod xmss_tests {
         assert_eq!(xmss_pk_from_sig(&sig[..32], &msg, &pk, &base, 173), None);
     }
 }
+
+// ---------------------------------------------------------------------
+// Hypertree (FIPS 205 section 8): d = 7 XMSS layers of height h' = 9
+// over the 2^63 leaves of the full tree. idx_tree carries the low
+// h - h' = 54 bits of the leaf index; each layer consumes the low h'
+// bits for its leaf and shifts the rest up to the next layer's tree.
+// ---------------------------------------------------------------------
+
+/// One XMSS signature inside a hypertree signature: (len + h') * n.
+pub const SLH_XMSS_SIG_BYTES: usize = (SLH_LEN + SLH_H_PRIME as usize) * SLH_N;
+/// A full hypertree signature: d * (len + h') * n bytes.
+pub const SLH_HT_SIG_BYTES: usize = SLH_D as usize * SLH_XMSS_SIG_BYTES;
+
+/// ht_PKgen (FIPS 205 Algorithm 13): the hypertree public key is the
+/// XMSS public key of the top layer (layer d - 1) at tree 0.
+pub fn ht_pkgen(pk_seed: &[u8; SLH_N], sk_seed: &[u8; SLH_N]) -> [u8; SLH_N] {
+    let mut base = Adrs::new();
+    base.set_layer(SLH_D - 1);
+    base.set_tree(0);
+    xmss_pkgen(pk_seed, sk_seed, &base)
+}
+
+/// ht_sign (FIPS 205 Algorithm 14): sign the n-byte message `msg`
+/// (the FORS public key in SLH-DSA) at leaf (idx_tree, idx_leaf),
+/// producing d XMSS signatures, bottom layer first. Each layer signs
+/// the root recovered from the layer below. Panics if idx_leaf >=
+/// 2^h' or idx_tree >= 2^(h - h').
+pub fn ht_sign(
+    msg: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+    sk_seed: &[u8; SLH_N],
+    idx_tree: u64,
+    idx_leaf: u32,
+) -> Vec<u8> {
+    assert!(idx_leaf < (1 << SLH_H_PRIME), "HT leaf index out of range");
+    assert!(idx_tree < (1u64 << (SLH_H - SLH_H_PRIME)), "HT tree index out of range");
+    let mut base = Adrs::new();
+    base.set_layer(0);
+    base.set_tree(idx_tree as u128);
+    let mut sig = xmss_sign(msg, pk_seed, sk_seed, &base, idx_leaf);
+    let mut root = xmss_pk_from_sig(&sig, msg, pk_seed, &base, idx_leaf)
+        .expect("xmss_pk_from_sig on a fresh xmss_sign output");
+    let mut tree = idx_tree;
+    let mut leaf = idx_leaf;
+    for j in 1..SLH_D {
+        leaf = (tree & ((1u64 << SLH_H_PRIME) - 1)) as u32;
+        tree >>= SLH_H_PRIME;
+        base.set_layer(j);
+        base.set_tree(tree as u128);
+        let layer_sig = xmss_sign(&root, pk_seed, sk_seed, &base, leaf);
+        if j < SLH_D - 1 {
+            root = xmss_pk_from_sig(&layer_sig, &root, pk_seed, &base, leaf)
+                .expect("xmss_pk_from_sig on a fresh xmss_sign output");
+        }
+        sig.extend_from_slice(&layer_sig);
+    }
+    debug_assert_eq!(sig.len(), SLH_HT_SIG_BYTES);
+    let _ = leaf;
+    sig
+}
+
+/// ht_pkFromSig (FIPS 205 Algorithm 15, returning the recovered root
+/// instead of a boolean): walk the d XMSS signatures bottom-up and
+/// return the recovered hypertree root. Returns None if `sig` is not
+/// d * (len + h') * n bytes or an index is out of range. Callers
+/// compare the result against PK.root (see ht_verify).
+pub fn ht_pk_from_sig(
+    sig: &[u8],
+    msg: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+    idx_tree: u64,
+    idx_leaf: u32,
+) -> Option<[u8; SLH_N]> {
+    if sig.len() != SLH_HT_SIG_BYTES
+        || idx_leaf >= (1 << SLH_H_PRIME)
+        || idx_tree >= (1u64 << (SLH_H - SLH_H_PRIME))
+    {
+        return None;
+    }
+    let mut base = Adrs::new();
+    base.set_layer(0);
+    base.set_tree(idx_tree as u128);
+    let mut node = xmss_pk_from_sig(
+        &sig[..SLH_XMSS_SIG_BYTES],
+        msg,
+        pk_seed,
+        &base,
+        idx_leaf,
+    )?;
+    let mut tree = idx_tree;
+    for j in 1..SLH_D {
+        let leaf = (tree & ((1u64 << SLH_H_PRIME) - 1)) as u32;
+        tree >>= SLH_H_PRIME;
+        base.set_layer(j);
+        base.set_tree(tree as u128);
+        let chunk = &sig[j as usize * SLH_XMSS_SIG_BYTES..(j as usize + 1) * SLH_XMSS_SIG_BYTES];
+        node = xmss_pk_from_sig(chunk, &node, pk_seed, &base, leaf)?;
+    }
+    Some(node)
+}
+
+/// ht_verify (FIPS 205 Algorithm 15): true iff the hypertree
+/// signature recovers exactly `pk_root`.
+pub fn ht_verify(
+    sig: &[u8],
+    msg: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+    pk_root: &[u8; SLH_N],
+    idx_tree: u64,
+    idx_leaf: u32,
+) -> bool {
+    ht_pk_from_sig(sig, msg, pk_seed, idx_tree, idx_leaf) == Some(*pk_root)
+}
+
+#[cfg(test)]
+mod ht_tests {
+    use super::*;
+    use crate::hex::encode as encode_hex;
+
+    #[test]
+    fn ht_pkgen_and_layer0_match_python_hashlib() {
+        // Vectors generated independently with Python hashlib using
+        // the FIPS 205 section 8 + 11.2 formulas at n = 16, h = 63,
+        // d = 7, h' = 9: PK.seed = 0..16, SK.seed = 16..32,
+        // msg = 0..16, idx_tree = 0x123456789AB, idx_leaf = 173.
+        // The Python implementation was itself sanity-checked
+        // against the section 7 XMSS vectors above before use.
+        let pk: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let sk: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let msg: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let root = ht_pkgen(&pk, &sk);
+        assert_eq!(encode_hex(&root), "a0e14f4722b8a32c27f353d31771a86f");
+        let sig = ht_sign(&msg, &pk, &sk, 0x123456789AB, 173);
+        assert_eq!(sig.len(), SLH_HT_SIG_BYTES);
+        // Layer 0 of the hypertree signature is exactly the XMSS
+        // signature under (layer 0, tree = idx_tree).
+        assert_eq!(encode_hex(&sig[..48]), "c87f795ede1291c6b84fdf9d0a0b04ee9c81f54866d8ae400ed22ed997a304a8ca2918f6aec014f0100530f0e192a67c");
+        assert_eq!(
+            encode_hex(&sig[SLH_LEN * SLH_N..(SLH_LEN + 1) * SLH_N]),
+            "151cd7aefa7c1d4c0ca64a6bf4868882"
+        );
+        assert_eq!(
+            encode_hex(&sig[SLH_XMSS_SIG_BYTES - SLH_N..SLH_XMSS_SIG_BYTES]),
+            "2ae31f2722da9660c91e4802e0018392"
+        );
+    }
+
+    #[test]
+    fn ht_sign_verify_roundtrip() {
+        let pk: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let sk: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let msg: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let root = ht_pkgen(&pk, &sk);
+        for (idx_tree, idx_leaf) in [(0u64, 0u32), (0x123456789AB, 173), ((1u64 << 54) - 1, 511)] {
+            let sig = ht_sign(&msg, &pk, &sk, idx_tree, idx_leaf);
+            assert_eq!(sig.len(), SLH_HT_SIG_BYTES);
+            assert!(ht_verify(&sig, &msg, &pk, &root, idx_tree, idx_leaf));
+            assert_eq!(
+                ht_pk_from_sig(&sig, &msg, &pk, idx_tree, idx_leaf),
+                Some(root)
+            );
+        }
+        // Wrong message, wrong leaf, and truncated signature all fail.
+        let sig = ht_sign(&msg, &pk, &sk, 7, 9);
+        let other: [u8; SLH_N] = core::array::from_fn(|i| 255 - i as u8);
+        assert!(!ht_verify(&sig, &other, &pk, &root, 7, 9));
+        assert!(!ht_verify(&sig, &msg, &pk, &root, 7, 10));
+        assert!(!ht_verify(&sig[..sig.len() - 16], &msg, &pk, &root, 7, 9));
+        assert_eq!(ht_pk_from_sig(&sig[..32], &msg, &pk, 7, 9), None);
+    }
+}
