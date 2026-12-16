@@ -10,11 +10,13 @@
 //!
 //! Slice 4b part 1 adds ADRS (section 4.2) and the SHA-256 tweakable
 //! hashes F/H/T_l/PRF (section 11.2), cross-checked against Python
-//! hashlib. NOT yet implemented: PRF_msg/H_msg (HMAC/MGF1 composition),
-//! WOTS+, FORS, XMSS, the hypertree, and keygen/sign/verify. McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
+//! hashlib. Slice 4b part 2 adds PRF_msg/H_msg (section 11.2 HMAC/MGF1
+//! composition), likewise cross-checked against Python hmac/hashlib.
+//! NOT yet implemented: WOTS+, FORS, XMSS, the hypertree, and
+//! keygen/sign/verify. McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
 //! made the default scheme until sign/verify passes those KATs.
 
-use crate::hash::sha256;
+use crate::hash::{hmac_sha256, sha256};
 
 /// Security parameter (output length of the hash functions), bytes.
 pub const SLH_N: usize = 16;
@@ -165,6 +167,35 @@ pub fn prf(pk_seed: &[u8; SLH_N], sk_seed: &[u8; SLH_N], adrs: &Adrs) -> [u8; SL
     trunc16(sha256(&v))
 }
 
+/// PRF_msg (FIPS 205 section 11.2, SHA2 instantiation):
+/// Trunc_n(HMAC-SHA-256(key = SK.prf, data = opt_rand || M)).
+/// `opt_rand` is n bytes in the deterministic and hedged variants
+/// alike (opt_rand = PK.seed for the deterministic variant).
+pub fn prf_msg(sk_prf: &[u8; SLH_N], opt_rand: &[u8], msg: &[u8]) -> [u8; SLH_N] {
+    let mut data = Vec::with_capacity(opt_rand.len() + msg.len());
+    data.extend_from_slice(opt_rand);
+    data.extend_from_slice(msg);
+    trunc16(hmac_sha256(sk_prf, &data))
+}
+
+/// H_msg (FIPS 205 section 11.2, SHA2 instantiation): the m-byte
+/// message digest consumed by FORS and the hypertree.
+/// H_msg(R, PK.seed, PK.root, M) =
+///   MGF1-SHA-256(R || PK.seed || SHA-256(R || PK.seed || PK.root || M), m)
+pub fn hash_msg(r: &[u8; SLH_N], pk_seed: &[u8; SLH_N], pk_root: &[u8; SLH_N], msg: &[u8]) -> Vec<u8> {
+    let mut inner_in = Vec::with_capacity(3 * SLH_N + msg.len());
+    inner_in.extend_from_slice(r);
+    inner_in.extend_from_slice(pk_seed);
+    inner_in.extend_from_slice(pk_root);
+    inner_in.extend_from_slice(msg);
+    let inner = sha256(&inner_in);
+    let mut seed = Vec::with_capacity(2 * SLH_N + 32);
+    seed.extend_from_slice(r);
+    seed.extend_from_slice(pk_seed);
+    seed.extend_from_slice(&inner);
+    mgf1_sha256(&seed, SLH_M)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +284,28 @@ mod tests {
         m.extend_from_slice(&[0x02; SLH_N]);
         m.extend_from_slice(&[0x03; SLH_N]);
         assert_eq!(encode_hex(&hash_t(&pk, &a, &m)), "d62ba5dcd5d0a37d7c5a5be68d674efd");
+    }
+
+    #[test]
+    fn prf_msg_and_h_msg_match_python_hmac_hashlib() {
+        // Vectors generated independently with Python hmac/hashlib using
+        // the FIPS 205 section 11.2 formulas at n = 16, m = 30:
+        // SK.prf = 16..32, opt_rand = 32..48, R = 0..16,
+        // PK.seed = 16..32, PK.root = 32..48,
+        // M = b"mastercoin slhdsa test message".
+        let sk_prf: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let opt_rand: [u8; SLH_N] = core::array::from_fn(|i| 32 + i as u8);
+        let msg = b"mastercoin slhdsa test message";
+        assert_eq!(encode_hex(&prf_msg(&sk_prf, &opt_rand, msg)), "23f146593345c9a5a5db9365dfc84f37");
+        let r: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let pk_seed: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let pk_root: [u8; SLH_N] = core::array::from_fn(|i| 32 + i as u8);
+        let digest = hash_msg(&r, &pk_seed, &pk_root, msg);
+        assert_eq!(digest.len(), SLH_M);
+        assert_eq!(encode_hex(&digest), "61ce033a4b33d06c5a7c56897b731fe7fef2520752308858ea35f2043518");
+        assert_eq!(
+            encode_hex(&hash_msg(&r, &pk_seed, &pk_root, b"")),
+            "9bcc2f2fb64510c60a6a4643f94d6978e15040d8b3f9c9e564abeab85587"
+        );
     }
 }
