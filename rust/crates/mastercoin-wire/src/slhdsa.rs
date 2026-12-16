@@ -17,8 +17,10 @@
 //! checked against an independent Python/hashlib implementation.
 //! Slice 4b part 4 adds FORS (section 6: skGen, sign, pkFromSig and
 //! pkGen over k = 14 trees of height a = 12), likewise cross-checked.
-//! NOT yet implemented: XMSS, the hypertree, and SLH-DSA
-//! keygen/sign/verify. McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
+//! Slice 4b part 5 adds XMSS (section 7: node, sign, pkFromSig over
+//! a tree of height 9), likewise cross-checked. NOT yet implemented:
+//! the hypertree and SLH-DSA keygen/sign/verify.
+//! McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
 //! made the default scheme until sign/verify passes those KATs.
 
 use crate::hash::{hmac_sha256, sha256};
@@ -713,5 +715,140 @@ mod fors_tests {
         let sig2 = fors_sign(&md2, &pk, &sk, &base);
         assert_eq!(fors_pk_from_sig(&sig2, &md2, &pk, &base), Some(fors_pk));
         assert_eq!(fors_pk_from_sig(&sig[..32], &md, &pk, &base), None);
+    }
+}
+
+/// Build a TREE ADRS from a base address (FIPS 205 section 7): set the
+/// type (zeroing the type-dependent words), then set tree height and
+/// tree index. Layer and tree are inherited from `base`.
+fn xmss_tree_adrs(base: &Adrs, height: u32, idx: u32) -> Adrs {
+    let mut a = *base;
+    a.set_type(adrs_type::TREE);
+    a.set_tree_height(height);
+    a.set_tree_index(idx);
+    a
+}
+
+/// xmss_node (FIPS 205 Algorithm 10): the root of the XMSS subtree of
+/// height `height` whose leftmost leaf is leaf `idx * 2^height` —
+/// equivalently the node at (height, idx) in the tree carried by
+/// `base` (layer/tree). A leaf is the WOTS+ public key for keypair
+/// `idx`; an internal node is H over its children under a TREE
+/// address with that height and index.
+pub fn xmss_node(
+    pk_seed: &[u8; SLH_N],
+    sk_seed: &[u8; SLH_N],
+    base: &Adrs,
+    idx: u32,
+    height: u32,
+) -> [u8; SLH_N] {
+    if height == 0 {
+        let mut leaf = *base;
+        leaf.set_keypair(idx);
+        return wots_pkgen(pk_seed, sk_seed, &leaf);
+    }
+    let left = xmss_node(pk_seed, sk_seed, base, 2 * idx, height - 1);
+    let right = xmss_node(pk_seed, sk_seed, base, 2 * idx + 1, height - 1);
+    hash_h(pk_seed, &xmss_tree_adrs(base, height, idx), &left, &right)
+}
+
+/// XMSS public key: the root of the full tree of height h' (the
+/// xmss_node at (h', 0)).
+pub fn xmss_pkgen(pk_seed: &[u8; SLH_N], sk_seed: &[u8; SLH_N], base: &Adrs) -> [u8; SLH_N] {
+    xmss_node(pk_seed, sk_seed, base, 0, SLH_H_PRIME)
+}
+
+/// xmss_sign (FIPS 205 Algorithm 11): (len + h') * n bytes =
+/// the WOTS+ signature for leaf `idx` followed by the h' auth-path
+/// nodes, bottom level first. Panics if idx >= 2^h'.
+pub fn xmss_sign(
+    msg: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+    sk_seed: &[u8; SLH_N],
+    base: &Adrs,
+    idx: u32,
+) -> Vec<u8> {
+    assert!(idx < (1 << SLH_H_PRIME), "XMSS leaf index out of range");
+    let mut sig = Vec::with_capacity((SLH_LEN + SLH_H_PRIME as usize) * SLH_N);
+    let mut leaf = *base;
+    leaf.set_keypair(idx);
+    sig.extend_from_slice(&wots_sign(msg, pk_seed, sk_seed, &leaf));
+    for j in 0..SLH_H_PRIME {
+        let k = (idx >> j) ^ 1;
+        sig.extend_from_slice(&xmss_node(pk_seed, sk_seed, base, k, j));
+    }
+    sig
+}
+
+/// xmss_pkFromSig (FIPS 205 Algorithm 12): recover the XMSS root
+/// from a signature. Returns None if `sig` is not (len + h') * n
+/// bytes or idx >= 2^h'.
+pub fn xmss_pk_from_sig(
+    sig: &[u8],
+    msg: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+    base: &Adrs,
+    idx: u32,
+) -> Option<[u8; SLH_N]> {
+    if sig.len() != (SLH_LEN + SLH_H_PRIME as usize) * SLH_N || idx >= (1 << SLH_H_PRIME) {
+        return None;
+    }
+    let mut leaf = *base;
+    leaf.set_keypair(idx);
+    let mut node = wots_pk_from_sig(&sig[..SLH_LEN * SLH_N], msg, pk_seed, &leaf)?;
+    for j in 0..SLH_H_PRIME {
+        let auth: [u8; SLH_N] = sig[(SLH_LEN + j as usize) * SLH_N..(SLH_LEN + j as usize + 1) * SLH_N]
+            .try_into()
+            .unwrap();
+        let a = xmss_tree_adrs(base, j + 1, idx >> (j + 1));
+        node = if (idx >> j) & 1 == 0 {
+            hash_h(pk_seed, &a, &node, &auth)
+        } else {
+            hash_h(pk_seed, &a, &auth, &node)
+        };
+    }
+    Some(node)
+}
+
+#[cfg(test)]
+mod xmss_tests {
+    use super::*;
+    use crate::hex::encode as encode_hex;
+
+    #[test]
+    fn xmss_sign_pkfromsig_match_python_hashlib() {
+        // Vectors generated independently with Python hashlib using the
+        // FIPS 205 section 7 + 11.2 formulas at n = 16, h' = 9:
+        // PK.seed = 0..16, SK.seed = 16..32, layer 3, tree 5,
+        // msg = 0..16, leaf idx = 173. The Python implementation was
+        // itself sanity-checked against the section 6 FORS vectors
+        // above (skGen + pkGen) before generating these.
+        let pk: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let sk: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let mut base = Adrs::new();
+        base.set_layer(3);
+        base.set_tree(5);
+        let msg: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        let root = xmss_pkgen(&pk, &sk, &base);
+        assert_eq!(encode_hex(&root), "22528476ad4bfe671d0c394cd983ad8d");
+        let sig = xmss_sign(&msg, &pk, &sk, &base, 173);
+        assert_eq!(sig.len(), (SLH_LEN + SLH_H_PRIME as usize) * SLH_N);
+        assert_eq!(
+            encode_hex(&sig[..48]),
+            "c6d23793a9969129ef2f4a792d9a7d42cd696e435e2655f5a2e34b666abd8985c4e91d2bd1df5e9ad0451067c59f6b19"
+        );
+        assert_eq!(
+            encode_hex(&sig[SLH_LEN * SLH_N..(SLH_LEN + 1) * SLH_N]),
+            "862f594d8639c1bbdcdd80679f95204f"
+        );
+        assert_eq!(encode_hex(&sig[sig.len() - 16..]), "c906d27f402bfb6a7261d483b8868167");
+        // pkFromSig recovers exactly the pkGen root for edge and
+        // interior leaves, and rejects a wrong-length signature.
+        assert_eq!(xmss_pk_from_sig(&sig, &msg, &pk, &base, 173), Some(root));
+        for idx in [0u32, 511] {
+            let s = xmss_sign(&msg, &pk, &sk, &base, idx);
+            assert_eq!(xmss_pk_from_sig(&s, &msg, &pk, &base, idx), Some(root));
+        }
+        assert_eq!(xmss_pk_from_sig(&sig[..32], &msg, &pk, &base, 173), None);
     }
 }
