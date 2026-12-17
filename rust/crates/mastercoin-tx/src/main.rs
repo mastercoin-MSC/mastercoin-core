@@ -22,6 +22,7 @@ use mastercoin_wire::vote::{
     offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
     FLAG_ALLOW_OFFCHAIN_BALLOTS, FLAG_INCLUDE_RESERVES,
 };
+use mastercoin_wire::mcpq1::Mcpq1Keystore;
 use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
 
 fn usage() {
@@ -54,9 +55,9 @@ Usage:
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-vote --proposal-id <64hex> --choice <0..16> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx pq-keygen (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>]
-  mastercoin-tx pq-sign (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --msg-hash <64hex>
+  mastercoin-tx pq-sign (--keystore <path> | (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx>) --msg-hash <64hex>
   mastercoin-tx pq-verify --root <64hex> --msg-hash <64hex> --sig <hex>
-  mastercoin-tx pq-sign-claim (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address>
+  mastercoin-tx pq-sign-claim (--keystore <path> | (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx>) --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address>
   mastercoin-tx pq-verify-claim --root <64hex> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address> --sig <hex>
   mastercoin-tx build-pq-recovery-bind --pq-root <64hex> [--scheme <wots-merkle|slh-dsa|qsb-sha256>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx audit-quantum --tx <raw_tx_hex>
@@ -1606,6 +1607,7 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
+    let mut keystore: Option<String> = None;
     let mut seed: Option<ZeroizingSeed> = None;
     let mut saw_seed_flag = false;
     let mut height: u8 = 6;
@@ -1614,6 +1616,14 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--keystore" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --keystore")?;
+                if s.starts_with("--") {
+                    return Err("missing --keystore path".to_string());
+                }
+                keystore = Some(s.clone());
+            }
             "--seed-file" => {
                 if saw_seed_flag {
                     return Err("specify only one of --seed-file or --seed-hex".to_string());
@@ -1667,9 +1677,38 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let mh = msg_hash.ok_or("--msg-hash is required")?;
+    if let Some(ks_path) = keystore {
+        // MCPQ1 reserve-ahead path (job 20261214-2139 step 3): the leaf is
+        // chosen by the keystore's persisted counter, never by the caller,
+        // and the counter is persisted BEFORE the signature exists.
+        if saw_seed_flag {
+            return Err("--keystore is mutually exclusive with --seed-file/--seed-hex".to_string());
+        }
+        if leaf.is_some() {
+            return Err("--leaf must not be given with --keystore (the keystore reserves the leaf)".to_string());
+        }
+        let mut ks = Mcpq1Keystore::load(std::path::Path::new(&ks_path))
+            .map_err(|e| format!("invalid --keystore: {}", e))?;
+        let ks_height = ks.height();
+        let (reserved, root, sig) = ks
+            .reserve_and_sign(&mh)
+            .map_err(|e| format!("keystore sign failed: {}", e))?;
+        let sig_bytes = sig.to_bytes();
+        println!(
+            "{{\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\",\"keystore\":true,\"depletion_warning\":{},\"next_leaf\":{}}}",
+            hex::encode(&root),
+            ks_height,
+            reserved.leaf,
+            sig_bytes.len(),
+            hex::encode(&sig_bytes),
+            reserved.depletion_warning,
+            ks.next_leaf()
+        );
+        return Ok(());
+    }
     let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
     let leaf_idx = leaf.ok_or("--leaf is required")?;
-    let mh = msg_hash.ok_or("--msg-hash is required")?;
     let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
     drop(seed);
     let sig = kp.sign_at_leaf(leaf_idx, &mh).map_err(|e| e.to_string())?;
@@ -1792,6 +1831,7 @@ fn validate_mcqr_claim_inputs<'a>(
 }
 
 fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
+    let mut keystore: Option<String> = None;
     let mut seed: Option<ZeroizingSeed> = None;
     let mut saw_seed_flag = false;
     let mut height: u8 = 6;
@@ -1804,6 +1844,14 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--keystore" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --keystore")?;
+                if s.starts_with("--") {
+                    return Err("missing --keystore path".to_string());
+                }
+                keystore = Some(s.clone());
+            }
             "--seed-file" => {
                 if saw_seed_flag {
                     return Err("specify only one of --seed-file or --seed-hex".to_string());
@@ -1886,8 +1934,6 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
         i += 1;
     }
 
-    let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
-    let leaf_idx = leaf.ok_or("--leaf is required")?;
     let net_str = network.ok_or("--network is required")?;
     let sender_str = sender.ok_or("--sender is required")?;
     let cutoff = cutoff_height.ok_or("--cutoff-height is required")?;
@@ -1895,12 +1941,35 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
 
     let (canonical_net, clean_sender, clean_dest, claim_digest) =
         validate_mcqr_claim_inputs(&net_str, &sender_str, cutoff, &dest_str)?;
-    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
-    drop(seed);
-    let sig = kp
-        .sign_at_leaf(leaf_idx, &claim_digest)
-        .map_err(|e| e.to_string())?;
-    if !verify_hash_merkle_signature(&kp.root(), &claim_digest, &sig) {
+    let (kp_root, kp_height, leaf_idx, sig) = if let Some(ks_path) = keystore {
+        // MCPQ1 reserve-ahead path (job 20261214-2139 step 3): leaf chosen by
+        // the keystore's persisted counter, persisted BEFORE signing.
+        if saw_seed_flag {
+            return Err("--keystore is mutually exclusive with --seed-file/--seed-hex".to_string());
+        }
+        if leaf.is_some() {
+            return Err("--leaf must not be given with --keystore (the keystore reserves the leaf)".to_string());
+        }
+        let mut ks = Mcpq1Keystore::load(std::path::Path::new(&ks_path))
+            .map_err(|e| format!("invalid --keystore: {}", e))?;
+        let ks_height = ks.height();
+        let (reserved, root, sig) = ks
+            .reserve_and_sign(&claim_digest)
+            .map_err(|e| format!("keystore sign failed: {}", e))?;
+        (root, ks_height, reserved.leaf, sig)
+    } else {
+        let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
+        let leaf_idx = leaf.ok_or("--leaf is required")?;
+        let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
+        drop(seed);
+        let root = kp.root();
+        let h = kp.height();
+        let sig = kp
+            .sign_at_leaf(leaf_idx, &claim_digest)
+            .map_err(|e| e.to_string())?;
+        (root, h, leaf_idx, sig)
+    };
+    if !verify_hash_merkle_signature(&kp_root, &claim_digest, &sig) {
         return Err("internal self-verify failed on MCQR emergency claim signature".to_string());
     }
     let sig_bytes = sig.to_bytes();
@@ -1914,8 +1983,8 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
         cutoff,
         esc_dest,
         hex::encode(&claim_digest),
-        hex::encode(&kp.root()),
-        kp.height(),
+        hex::encode(&kp_root),
+        kp_height,
         leaf_idx,
         sig_bytes.len(),
         sig_hex,

@@ -26,7 +26,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::WireError;
 use crate::hash::hmac_sha256;
-use crate::pq_hash::{ct_eq_32, zeroize_bytes, MAX_HASH_MERKLE_HEIGHT, MIN_HASH_MERKLE_HEIGHT};
+use crate::pq_hash::{
+    ct_eq_32, verify_hash_merkle_signature, zeroize_bytes, HashMerkleKeypair, HashMerkleSignature,
+    MAX_HASH_MERKLE_HEIGHT, MIN_HASH_MERKLE_HEIGHT,
+};
 
 /// 5-byte protocol magic `"MCPQ1"`.
 pub const MCPQ1_MAGIC: [u8; 5] = *b"MCPQ1";
@@ -289,6 +292,35 @@ impl Mcpq1Keystore {
         Self::parse(path, &bytes)
     }
 
+    /// The 32-byte Merkle root of this keystore's tree (the public key
+    /// committed on-chain for scheme 0x01). Recomputed from the seed
+    /// inside this crate; the seed itself never leaves the crate.
+    pub fn root(&self) -> Result<[u8; 32], WireError> {
+        Ok(HashMerkleKeypair::from_seed(self.seed, self.height)?.root())
+    }
+
+    /// Reserve-ahead signing: reserve the next leaf FIRST (the incremented
+    /// counter is durably persisted by [`Mcpq1Keystore::reserve`] before any
+    /// signature is computed), then sign `msg_hash` at exactly that leaf.
+    /// A crash between the two steps wastes the leaf; it can never be
+    /// reused, because the persisted counter has already moved past it.
+    /// Returns the reservation, the tree root, and the signature.
+    pub fn reserve_and_sign(
+        &mut self,
+        msg_hash: &[u8; 32],
+    ) -> Result<(ReservedLeaf, [u8; 32], HashMerkleSignature), WireError> {
+        let reserved = self.reserve()?;
+        let kp = HashMerkleKeypair::from_seed(self.seed, self.height)?;
+        let root = kp.root();
+        let sig = kp.sign_at_leaf(reserved.leaf, msg_hash)?;
+        if !verify_hash_merkle_signature(&root, msg_hash, &sig) {
+            return Err(WireError::InvalidPayload(
+                "MCPQ1 reserve_and_sign self-verify failed".into(),
+            ));
+        }
+        Ok((reserved, root, sig))
+    }
+
     /// Reserve the next leaf. The incremented counter is durably persisted
     /// (tmp + fsync + rename + dir fsync) BEFORE this returns, so a crash
     /// after reservation wastes the leaf instead of ever reusing it.
@@ -406,6 +438,29 @@ mod tests {
         assert_eq!(ks2.next_leaf(), 2);
         let r2 = ks2.reserve().unwrap();
         assert_eq!(r2.leaf, 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reserve_and_sign_advances_persisted_counter_and_verifies() {
+        let path = temp_path("sign");
+        let mut ks =
+            Mcpq1Keystore::create(&path, uuid(), McpqPurpose::McqrL1Recovery, 4, seed()).unwrap();
+        let msg = [7u8; 32];
+        let (r0, root, sig0) = ks.reserve_and_sign(&msg).unwrap();
+        assert_eq!(r0.leaf, 0);
+        assert!(verify_hash_merkle_signature(&root, &msg, &sig0));
+        assert_eq!(root, ks.root().unwrap());
+        drop(ks);
+        // The reservation was persisted before signing: after a reload the
+        // next signature uses leaf 1, never leaf 0 again.
+        let mut ks2 = Mcpq1Keystore::load(&path).unwrap();
+        assert_eq!(ks2.next_leaf(), 1);
+        let (r1, root2, sig1) = ks2.reserve_and_sign(&msg).unwrap();
+        assert_eq!(r1.leaf, 1);
+        assert_eq!(root2, root);
+        assert!(verify_hash_merkle_signature(&root2, &msg, &sig1));
+        assert_ne!(sig0.to_bytes(), sig1.to_bytes());
         let _ = std::fs::remove_file(&path);
     }
 
