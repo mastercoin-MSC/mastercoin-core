@@ -1,6 +1,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/nftdb.h>
 
+#include <algorithm>
 #include <stdint.h>
 #include <string>
 #include <utility>
@@ -95,12 +96,51 @@ BOOST_AUTO_TEST_CASE(nftdb_test_sequence)
      * - Move the individual non-fungible token 500 of prop 50 from 'Alice' to 'Bob'
      * - Check that the move was successful
      * - Check that the owner of token ID 500 of prop 50 is 'Bob'
-     * - TODO: Check that address 'Alice' now owns 1-499 and 501-2000 via dump
-     * - TODO: Check that address 'Bob' now owns 500 and 2001-3000 via dump
+     * - Check that address 'Alice' now owns exactly the ranges 1-499 and 501-2000
+     * - Check that address 'Bob' now owns exactly the range 500-500
+     *   (2001-3000 was moved from 'Bob' to 'Charles' in Test D and merged
+     *   with 3001-4000 in Test E, so 'Charles' owns 2001-4000)
+     * - Check that the full range map for prop 50 reflects the split
      */
     BOOST_CHECK_EQUAL("Alice", UITDb->GetNonFungibleTokenValue(50, 500, NonFungibleStorage::RangeIndex));
     BOOST_CHECK(UITDb->MoveNonFungibleTokens(50, 500, 500, "Alice", "Bob"));
     BOOST_CHECK_EQUAL("Bob", UITDb->GetNonFungibleTokenValue(50, 500, NonFungibleStorage::RangeIndex));
+
+    // Exact post-split ownership (issue #242): the single-token move must
+    // split Alice's contiguous 1-2000 range into 1-499 and 501-2000.
+    using TokenRanges = std::vector<std::pair<int64_t, int64_t>>;
+    const TokenRanges aliceAfterF{{1, 499}, {501, 2000}};
+    const TokenRanges bobAfterF{{500, 500}};
+    const TokenRanges charlesAfterF{{2001, 4000}};
+    // The DB iterators yield ranges in LevelDB key order (little-endian
+    // int64 key bytes), not numeric range order, so compare exact sets:
+    // sort both sides before comparing. No range may be added, dropped,
+    // merged or split without failing these checks.
+    auto sortedRanges = [](TokenRanges ranges) {
+        std::sort(ranges.begin(), ranges.end());
+        return ranges;
+    };
+    auto addressRanges = [&UITDb, &sortedRanges](const std::string& address) {
+        return sortedRanges(UITDb->GetAddressNonFungibleTokens(50, address).at(50));
+    };
+    BOOST_CHECK(sortedRanges(aliceAfterF) == addressRanges("Alice"));
+    BOOST_CHECK(sortedRanges(bobAfterF) == addressRanges("Bob"));
+    BOOST_CHECK(sortedRanges(charlesAfterF) == addressRanges("Charles"));
+
+    using OwnedRanges = std::vector<std::pair<std::string, std::pair<int64_t, int64_t>>>;
+    const OwnedRanges allAfterF{
+        {"Alice", {1, 499}},
+        {"Bob", {500, 500}},
+        {"Alice", {501, 2000}},
+        {"Charles", {2001, 4000}},
+    };
+    auto sortedOwned = [](OwnedRanges ranges) {
+        std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.second, a.first) < std::tie(b.second, b.first);
+        });
+        return ranges;
+    };
+    BOOST_CHECK(sortedOwned(allAfterF) == sortedOwned(UITDb->GetNonFungibleTokenRanges(50)));
 
     /* Test G:
      * - Check that the owner of token ID 2300 of prop 50 is 'Charles'
@@ -115,6 +155,15 @@ BOOST_AUTO_TEST_CASE(nftdb_test_sequence)
     BOOST_CHECK_EQUAL("Charles", UITDb->GetNonFungibleTokenValueInRange(50, 2300, 2400));
     BOOST_CHECK(UITDb->MoveNonFungibleTokens(50, 2300, 2400, "Charles", "Bob"));
     BOOST_CHECK_EQUAL("Bob", UITDb->GetNonFungibleTokenValueInRange(50, 2300, 2400));
+
+    // Post-Test-G exact ownership (issue #242): moving 2300-2400 out of
+    // Charles's 2001-4000 range splits it into 2001-2299 and 2401-4000,
+    // and Bob gains a second, non-contiguous range.
+    const TokenRanges bobAfterG{{500, 500}, {2300, 2400}};
+    const TokenRanges charlesAfterG{{2001, 2299}, {2401, 4000}};
+    BOOST_CHECK(sortedRanges(bobAfterG) == addressRanges("Bob"));
+    BOOST_CHECK(sortedRanges(charlesAfterG) == addressRanges("Charles"));
+    BOOST_CHECK(sortedRanges(aliceAfterF) == addressRanges("Alice"));
 }
 
 BOOST_AUTO_TEST_CASE(nftdb_change_data_overlap_and_max_id)
