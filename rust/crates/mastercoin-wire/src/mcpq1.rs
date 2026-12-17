@@ -321,6 +321,22 @@ impl Mcpq1Keystore {
         Ok((reserved, root, sig))
     }
 
+    /// Reserve-ahead keypair access for callers whose message digest is
+    /// computed inside a library constructor (e.g. the WoT artifact
+    /// constructors in `mastercoin-escrow`, which sign at an explicit leaf).
+    /// The leaf is reserved FIRST (persisted by [`Mcpq1Keystore::reserve`]
+    /// before this returns), then the keypair for this keystore's tree is
+    /// built in-process; the caller must sign at exactly `reserved.leaf`
+    /// and no other. A crash after reservation wastes the leaf; it is never
+    /// reused. The seed itself is never exposed.
+    pub fn reserve_and_keypair(
+        &mut self,
+    ) -> Result<(ReservedLeaf, HashMerkleKeypair), WireError> {
+        let reserved = self.reserve()?;
+        let kp = HashMerkleKeypair::from_seed(self.seed, self.height)?;
+        Ok((reserved, kp))
+    }
+
     /// Reserve the next leaf. The incremented counter is durably persisted
     /// (tmp + fsync + rename + dir fsync) BEFORE this returns, so a crash
     /// after reservation wastes the leaf instead of ever reusing it.
@@ -491,6 +507,28 @@ mod tests {
         bytes2.truncate(64); // truncation also fails closed
         std::fs::write(&path, &bytes2).unwrap();
         assert!(Mcpq1Keystore::load(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reserve_and_keypair_persists_reservation_and_matches_root() {
+        let path = temp_path("rakp");
+        let mut ks = Mcpq1Keystore::create(&path, uuid(), McpqPurpose::WotAttestation, 3, seed())
+            .unwrap();
+        let root = ks.root().unwrap();
+        let (r0, kp0) = ks.reserve_and_keypair().unwrap();
+        assert_eq!(r0.leaf, 0);
+        assert_eq!(kp0.root(), root);
+        let sig = kp0.sign_at_leaf(r0.leaf, &[9u8; 32]).unwrap();
+        assert!(verify_hash_merkle_signature(&root, &[9u8; 32], &sig));
+        drop(ks);
+        // Reservation was persisted before the keypair was handed out:
+        // after a reload the next reservation is leaf 1, never leaf 0.
+        let mut ks2 = Mcpq1Keystore::load(&path).unwrap();
+        assert_eq!(ks2.next_leaf(), 1);
+        let (r1, kp1) = ks2.reserve_and_keypair().unwrap();
+        assert_eq!(r1.leaf, 1);
+        assert_eq!(kp1.root(), root);
         let _ = std::fs::remove_file(&path);
     }
 

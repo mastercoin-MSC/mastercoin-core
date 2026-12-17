@@ -26,6 +26,7 @@ use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
+use mastercoin_wire::mcpq1::{Mcpq1Keystore, McpqPurpose};
 use mastercoin_wire::pq_hash::{HashMerkleKeypair, ZeroizingSeed};
 
 fn main() {
@@ -104,27 +105,27 @@ fn print_usage() {
          \x20               --file <artifact.json>\n\
          \x20 mirror-sync --store <path> (--mirror <host:port> | --mirrors <m1,m2,...>)\n\
          \x20             [--socks5 <127.0.0.1:9050>] [--since <u64> | --cursors <path>] [--min-mirrors <N>]\n\
-         \x20 pq-bind (--wif <wif> | --wif-file <path>) (--pq-seed-file <path> | --pq-seed-hex <64hex>)\n\
+         \x20 pq-bind (--wif <wif> | --wif-file <path>) (--pq-keystore <path> | --pq-seed-file <path> | --pq-seed-hex <64hex>)\n\
          \x20         [--pq-height <1..10>] [--pq-leaf <u32>] --role <role> [--timestamp <u64>]\n\
          \x20 pq-rotate [--wif <wif> | --wif-file <path> | --pubkey <66hex>]\n\
-         \x20           (--prev-pq-seed-file <path> | --prev-pq-seed-hex <64hex>) [--prev-pq-height <1..10>] --prev-pq-leaf <u32>\n\
-         \x20           (--new-pq-seed-file <path> | --new-pq-seed-hex <64hex>) [--new-pq-height <1..10>] [--new-pq-leaf <u32>]\n\
+         \x20           (--prev-pq-keystore <path> | --prev-pq-seed-file <path> | --prev-pq-seed-hex <64hex>) [--prev-pq-height <1..10>] [--prev-pq-leaf <u32>]\n\
+         \x20           (--new-pq-keystore <path> | --new-pq-seed-file <path> | --new-pq-seed-hex <64hex>) [--new-pq-height <1..10>] [--new-pq-leaf <u32>]\n\
          \x20           --role <role> [--timestamp <u64>]\n\
          \x20 pq-vouch [--wif <wif> | --wif-file <path> | --issuer <66hex>]\n\
-         \x20          (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32>\n\
+         \x20          (--pq-keystore <path> | --pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] [--pq-leaf <u32>]\n\
          \x20          --subject <66hex> [--subject-pq-root <64hex>] --role <role> --weight <1..100>\n\
          \x20          [--note <str> | --note-hash <64hex>] [--timestamp <u64>]\n\
          \x20 pq-revoke [--wif <wif> | --wif-file <path> | --issuer <66hex>]\n\
-         \x20           (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32>\n\
+         \x20           (--pq-keystore <path> | --pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] [--pq-leaf <u32>]\n\
          \x20           --subject <66hex> [--subject-pq-root <64hex>] --role <role>\n\
          \x20           [--reason <str> | --reason-hash <64hex>] [--timestamp <u64>]\n\
          \x20 bond-delegate (--wif <wif> | --wif-file <path>)\n\
-         \x20               [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
+         \x20               [--pq-keystore <path> | --pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
          \x20               --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
          \x20               --operator <66hex> --role <role> --share-bps <1..10000>\n\
          \x20               [--timestamp <u64>] [--expires-at <u64>]\n\
          \x20 bond-revoke [--wif <wif> | --wif-file <path> | --bond-pubkey <66hex>]\n\
-         \x20             [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
+         \x20             [--pq-keystore <path> | --pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
          \x20             --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
          \x20             --operator <66hex> --role <role> [--timestamp <u64>]\n\
          \x20 bond-credit --file <delegation.json> [--revocation-file <revocation.json>]\n\
@@ -964,6 +965,73 @@ fn load_pq_keypair_from_flags(
     Ok(Some(kp))
 }
 
+/// Resolve the PQ keypair + signing leaf for a signing subcommand.
+///
+/// With `--<prefix>keystore <path>` (MCPQ1 reserve-ahead state, job
+/// 20261214-2139 step 3): the seed/height/leaf flags are forbidden, the
+/// keystore's purpose must equal `purpose`, and the leaf is the keystore's
+/// reserved next leaf — reserved and persisted BEFORE any signature is
+/// computed, so a crash wastes the leaf instead of reusing it.
+/// Without a keystore, the legacy stateless seed+leaf path is used
+/// (kept for pq-keygen/test flows; `leaf_required`/`leaf_default` mirror
+/// each subcommand's previous behaviour).
+#[allow(clippy::too_many_arguments)]
+fn load_pq_keypair_and_leaf(
+    flags: &BTreeMap<String, String>,
+    file_flag: &str,
+    hex_flag: &str,
+    height_flag: &str,
+    leaf_flag: &str,
+    keystore_flag: &str,
+    purpose: McpqPurpose,
+    required: bool,
+    leaf_required: bool,
+    leaf_default: u32,
+) -> Result<Option<(HashMerkleKeypair, u32)>, String> {
+    if let Some(ks_path) = flags.get(keystore_flag) {
+        for f in [file_flag, hex_flag, height_flag, leaf_flag] {
+            if flags.contains_key(f) {
+                return Err(format!(
+                    "'{}' is mutually exclusive with '{}' (the keystore reserves the leaf)",
+                    f, keystore_flag
+                ));
+            }
+        }
+        let mut ks = Mcpq1Keystore::load(Path::new(ks_path))
+            .map_err(|e| format!("invalid {}: {}", keystore_flag, e))?;
+        if ks.purpose() != purpose {
+            return Err(format!(
+                "{} purpose mismatch: keystore is for a different domain (expected {:?})",
+                keystore_flag, purpose
+            ));
+        }
+        let (reserved, kp) = ks
+            .reserve_and_keypair()
+            .map_err(|e| format!("keystore reserve failed: {}", e))?;
+        return Ok(Some((kp, reserved.leaf)));
+    }
+    let kp = load_pq_keypair_from_flags(flags, file_flag, hex_flag, height_flag, required)?;
+    let Some(kp) = kp else {
+        if flags.contains_key(leaf_flag) {
+            return Err(format!(
+                "'{}' requires '{}' or '{}'",
+                leaf_flag, file_flag, hex_flag
+            ));
+        }
+        return Ok(None);
+    };
+    let leaf = match flags.get(leaf_flag) {
+        Some(v) => parse_strict_cli_u32(v, leaf_flag)?,
+        None => {
+            if leaf_required {
+                return Err(format!("missing required option '{}'", leaf_flag));
+            }
+            leaf_default
+        }
+    };
+    Ok(Some((kp, leaf)))
+}
+
 fn parse_strict_cli_u32(s: &str, flag: &str) -> Result<u32, String> {
     let t = s.trim();
     if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
@@ -1012,23 +1080,25 @@ fn cmd_pq_bind(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-keystore",
             "--role",
             "--timestamp",
         ],
     )?;
     let sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
-    let kp = load_pq_keypair_from_flags(
+    let (kp, pq_leaf) = load_pq_keypair_and_leaf(
         &flags,
         "--pq-seed-file",
         "--pq-seed-hex",
         "--pq-height",
+        "--pq-leaf",
+        "--pq-keystore",
+        McpqPurpose::WotAttestation,
         true,
+        false,
+        0,
     )?
     .ok_or_else(|| "missing PQ seed".to_string())?;
-    let pq_leaf = match flags.get("--pq-leaf") {
-        Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
-        None => 0,
-    };
     let role = WotRole::parse(req_flag(&flags, "--role")?)?;
     let bound_at = parse_timestamp(&flags)?;
     let binding = PqIdentityBinding::create_initial_at_leaf(&sk, &kp, pq_leaf, role, bound_at)?;
@@ -1047,37 +1117,47 @@ fn cmd_pq_rotate(args: &[String]) -> Result<(), String> {
             "--prev-pq-seed-hex",
             "--prev-pq-height",
             "--prev-pq-leaf",
+            "--prev-pq-keystore",
             "--new-pq-seed-file",
             "--new-pq-seed-hex",
             "--new-pq-height",
             "--new-pq-leaf",
+            "--new-pq-keystore",
             "--role",
             "--timestamp",
         ],
     )?;
     let (opt_sk, pk) =
         load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--pubkey")?;
-    let prev_kp = load_pq_keypair_from_flags(
+    // Keystore mode reserves on BOTH keystores (prev signs the rotation,
+    // new signs as the incoming key); each reservation is persisted before
+    // any signature is computed, so a crash wastes both leaves.
+    let (prev_kp, prev_leaf) = load_pq_keypair_and_leaf(
         &flags,
         "--prev-pq-seed-file",
         "--prev-pq-seed-hex",
         "--prev-pq-height",
+        "--prev-pq-leaf",
+        "--prev-pq-keystore",
+        McpqPurpose::WotAttestation,
         true,
+        true,
+        0,
     )?
     .ok_or_else(|| "missing previous PQ seed".to_string())?;
-    let prev_leaf = parse_strict_cli_u32(req_flag(&flags, "--prev-pq-leaf")?, "--prev-pq-leaf")?;
-    let new_kp = load_pq_keypair_from_flags(
+    let (new_kp, new_leaf) = load_pq_keypair_and_leaf(
         &flags,
         "--new-pq-seed-file",
         "--new-pq-seed-hex",
         "--new-pq-height",
+        "--new-pq-leaf",
+        "--new-pq-keystore",
+        McpqPurpose::WotAttestation,
         true,
+        false,
+        0,
     )?
     .ok_or_else(|| "missing new PQ seed".to_string())?;
-    let new_leaf = match flags.get("--new-pq-leaf") {
-        Some(s) => parse_strict_cli_u32(s, "--new-pq-leaf")?,
-        None => 0,
-    };
     let role = WotRole::parse(req_flag(&flags, "--role")?)?;
     let bound_at = parse_timestamp(&flags)?;
     let binding = PqIdentityBinding::create_rotation_at_leaves(
@@ -1105,6 +1185,7 @@ fn cmd_pq_vouch(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-keystore",
             "--subject",
             "--subject-pq-root",
             "--role",
@@ -1116,15 +1197,19 @@ fn cmd_pq_vouch(args: &[String]) -> Result<(), String> {
     )?;
     let (opt_sk, issuer_pk) =
         load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--issuer")?;
-    let kp = load_pq_keypair_from_flags(
+    let (kp, pq_leaf) = load_pq_keypair_and_leaf(
         &flags,
         "--pq-seed-file",
         "--pq-seed-hex",
         "--pq-height",
+        "--pq-leaf",
+        "--pq-keystore",
+        McpqPurpose::WotAttestation,
         true,
+        true,
+        0,
     )?
     .ok_or_else(|| "missing PQ seed".to_string())?;
-    let pq_leaf = parse_strict_cli_u32(req_flag(&flags, "--pq-leaf")?, "--pq-leaf")?;
     let subject_pk = parse_pubkey_33(req_flag(&flags, "--subject")?, "--subject")?;
     let subject_pq_root = match flags.get("--subject-pq-root") {
         Some(s) => Some(parse_bytes_32(s, "--subject-pq-root")?),
@@ -1167,6 +1252,7 @@ fn cmd_pq_revoke(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-keystore",
             "--subject",
             "--subject-pq-root",
             "--role",
@@ -1177,15 +1263,19 @@ fn cmd_pq_revoke(args: &[String]) -> Result<(), String> {
     )?;
     let (opt_sk, issuer_pk) =
         load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--issuer")?;
-    let kp = load_pq_keypair_from_flags(
+    let (kp, pq_leaf) = load_pq_keypair_and_leaf(
         &flags,
         "--pq-seed-file",
         "--pq-seed-hex",
         "--pq-height",
+        "--pq-leaf",
+        "--pq-keystore",
+        McpqPurpose::WotAttestation,
         true,
+        true,
+        0,
     )?
     .ok_or_else(|| "missing PQ seed".to_string())?;
-    let pq_leaf = parse_strict_cli_u32(req_flag(&flags, "--pq-leaf")?, "--pq-leaf")?;
     let subject_pk = parse_pubkey_33(req_flag(&flags, "--subject")?, "--subject")?;
     let subject_pq_root = match flags.get("--subject-pq-root") {
         Some(s) => Some(parse_bytes_32(s, "--subject-pq-root")?),
@@ -1220,6 +1310,7 @@ fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-keystore",
             "--network",
             "--bond-address",
             "--operator",
@@ -1230,19 +1321,21 @@ fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
         ],
     )?;
     let sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
-    let opt_kp = load_pq_keypair_from_flags(
+    let opt_kp_leaf = load_pq_keypair_and_leaf(
         &flags,
         "--pq-seed-file",
         "--pq-seed-hex",
         "--pq-height",
+        "--pq-leaf",
+        "--pq-keystore",
+        McpqPurpose::WotBondDelegation,
         false,
+        false,
+        0,
     )?;
-    if opt_kp.is_none() && flags.contains_key("--pq-leaf") {
-        return Err("'--pq-leaf' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
-    }
-    let pq_leaf = match flags.get("--pq-leaf") {
-        Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
-        None => 0,
+    let (opt_kp, pq_leaf) = match opt_kp_leaf {
+        Some((kp, leaf)) => (Some(kp), leaf),
+        None => (None, 0),
     };
     let network = req_flag(&flags, "--network")?;
     let bond_addr = req_flag(&flags, "--bond-address")?.to_string();
@@ -1286,6 +1379,7 @@ fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-keystore",
             "--network",
             "--bond-address",
             "--operator",
@@ -1295,19 +1389,21 @@ fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
     )?;
     let (opt_sk, bond_pk) =
         load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--bond-pubkey")?;
-    let opt_kp = load_pq_keypair_from_flags(
+    let opt_kp_leaf = load_pq_keypair_and_leaf(
         &flags,
         "--pq-seed-file",
         "--pq-seed-hex",
         "--pq-height",
+        "--pq-leaf",
+        "--pq-keystore",
+        McpqPurpose::WotBondDelegation,
         false,
+        false,
+        0,
     )?;
-    if opt_kp.is_none() && flags.contains_key("--pq-leaf") {
-        return Err("'--pq-leaf' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
-    }
-    let pq_leaf = match flags.get("--pq-leaf") {
-        Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
-        None => 0,
+    let (opt_kp, pq_leaf) = match opt_kp_leaf {
+        Some((kp, leaf)) => (Some(kp), leaf),
+        None => (None, 0),
     };
     let network = req_flag(&flags, "--network")?;
     let bond_addr = req_flag(&flags, "--bond-address")?.to_string();

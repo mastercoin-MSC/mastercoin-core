@@ -820,6 +820,92 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
     );
 }
 
+
+#[test]
+fn wot_cli_pq_keystore_reserve_ahead_no_leaf_reuse() {
+    use mastercoin_wire::mcpq1::{Mcpq1Keystore, McpqPurpose};
+
+    let dir = TempDir::new("pq_keystore");
+    let kg = run_ok(&["keygen", "--network", "regtest"]);
+    let wif = json_str_field(&kg, "wif");
+    let wif_file = dir.0.join("id.wif");
+    fs::write(&wif_file, format!("{wif}\n")).unwrap();
+
+    // Synthetic test seed only (never a live key).
+    let mut seed = [0u8; 32];
+    for (i, b) in seed.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_add(0x41);
+    }
+    let mut uuid = [0u8; 16];
+    uuid[0] = 0x4d;
+    uuid[15] = 0x07;
+    let ks_path = dir.0.join("wot.mcpq1");
+    let ks = Mcpq1Keystore::create(&ks_path, uuid, McpqPurpose::WotAttestation, 2, seed).unwrap();
+    let expected_root = mastercoin_wire::hex::encode(&ks.root().unwrap());
+    drop(ks);
+
+    let bind = |ts: &str| {
+        run_ok(&[
+            "pq-bind",
+            "--wif-file",
+            wif_file.to_str().unwrap(),
+            "--pq-keystore",
+            ks_path.to_str().unwrap(),
+            "--role",
+            "arbiter",
+            "--timestamp",
+            ts,
+        ])
+    };
+    let b1 = bind("1700001000");
+    let b2 = bind("1700001001");
+    assert_eq!(json_str_field(&b1, "pq_root"), expected_root);
+    assert_eq!(json_str_field(&b2, "pq_root"), expected_root);
+    assert_ne!(
+        json_str_field(&b1, "pq_signature"),
+        json_str_field(&b2, "pq_signature"),
+        "two keystore pq-bind invocations must never reuse a leaf"
+    );
+    let ks = Mcpq1Keystore::load(&ks_path).unwrap();
+    assert_eq!(ks.next_leaf(), 2, "each bind must reserve exactly one leaf");
+    drop(ks);
+
+    // Keystore + explicit leaf is rejected (the keystore owns the leaf).
+    let out = Command::new(bin())
+        .args([
+            "pq-bind",
+            "--wif-file",
+            wif_file.to_str().unwrap(),
+            "--pq-keystore",
+            ks_path.to_str().unwrap(),
+            "--pq-leaf",
+            "0",
+            "--role",
+            "arbiter",
+        ])
+        .output()
+        .expect("spawn mastercoin-wot");
+    assert!(!out.status.success(), "keystore + --pq-leaf must fail");
+
+    // A bond-purpose keystore is rejected for a WoT attestation command.
+    let bond_path = dir.0.join("bond.mcpq1");
+    let _bks =
+        Mcpq1Keystore::create(&bond_path, uuid, McpqPurpose::WotBondDelegation, 2, seed).unwrap();
+    let out = Command::new(bin())
+        .args([
+            "pq-bind",
+            "--wif-file",
+            wif_file.to_str().unwrap(),
+            "--pq-keystore",
+            bond_path.to_str().unwrap(),
+            "--role",
+            "arbiter",
+        ])
+        .output()
+        .expect("spawn mastercoin-wot");
+    assert!(!out.status.success(), "wrong-purpose keystore must fail");
+}
+
 #[test]
 fn wot_cli_bond_credit_reports_share_then_revocation_zeroes() {
     // Wave 3B: `bond-credit` CLI subcommand — ingests a BondDelegationProof
