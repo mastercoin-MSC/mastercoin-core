@@ -1093,6 +1093,18 @@ fn dispatch_omni_method(
             let Some(height) = params[0].as_u32() else {
                 return (500, rpc_err(id_json, -32602, "height must be a u32"));
             };
+            // Issue #396: a height above the indexed tip is an error, not an
+            // empty list -- clients cannot otherwise tell "no Omni
+            // transactions in this block" apart from "this block doesn't
+            // exist yet". Matches `omnicored`, whose
+            // `omni_listblocktransactions` runs `RequireHeightInChain`,
+            // throwing RPC_INVALID_PARAMETER (-8) "Block height out of range".
+            if height > state.tip_height {
+                return (
+                    500,
+                    rpc_err(id_json, -8, "Block height out of range"),
+                );
+            }
             let items: Vec<String> = state
                 .block_txs
                 .get(&height)
@@ -2304,6 +2316,37 @@ mod history_rpc_tests {
             assert_eq!(st, 500, "got: {body}");
             assert!(body.contains("-32602"), "got: {body}");
         }
+
+        // Issue #396: omni_listblocktransactions above the tip (120) errors
+        // with -8 like `omnicored`; at the tip and below it still answers,
+        // with an empty list for a block with no Omni transactions.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblocktransactions",
+            &[JsonParam::Num("121".to_string())],
+            "8a",
+            &state,
+        );
+        assert_eq!(st, 500, "got: {body}");
+        assert!(body.contains("-8"), "got: {body}");
+        assert!(body.contains("Block height out of range"), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_listblocktransactions",
+            &[JsonParam::Num("120".to_string())],
+            "8b",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_listblocktransactions",
+            &[JsonParam::Num("105".to_string())],
+            "8c",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_issue) && body.contains(&tx_send), "got: {body}");
 
         // omni_listblockstransactions over [105, 106]: ascending block, then position order.
         let (st, body) = dispatch_omni_method(
