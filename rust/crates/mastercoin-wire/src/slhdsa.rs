@@ -1023,3 +1023,200 @@ mod ht_tests {
         assert_eq!(ht_pk_from_sig(&sig[..32], &msg, &pk, 7, 9), None);
     }
 }
+
+// ---------------------------------------------------------------------
+// SLH-DSA top level (FIPS 205 section 9, Algorithms 21-24, internal
+// functions with explicit seed/opt_rand inputs so every step is
+// deterministic and KAT-testable; the pure/randomized external
+// variants differ only in how SK.seed/SK.prf/PK.seed and opt_rand are
+// sampled, which is the caller's responsibility in this std-only
+// crate). Parameter set: SLH-DSA-SHA2-128s (n=16, h=63, d=7, h'=9,
+// a=12, k=14, lg_w=4, m=30).
+// ---------------------------------------------------------------------
+
+/// FORS signature size: k * (1 + a) * n = 2912 bytes.
+pub const SLH_FORS_SIG_BYTES: usize = SLH_K as usize * (1 + SLH_A as usize) * SLH_N;
+
+/// Split the m-byte H_msg digest (FIPS 205 Algorithms 22/24): the
+/// first ceil(k*a/8) bytes are the FORS message digest md, the next
+/// ceil((h - h')/8) bytes encode idx_tree (taken mod 2^(h - h')), and
+/// the last ceil(h'/8) bytes encode idx_leaf (mod 2^h').
+pub fn slh_digest_split(digest: &[u8]) -> (Vec<u8>, u64, u32) {
+    assert_eq!(digest.len(), SLH_M, "H_msg digest must be m bytes");
+    let md_len = ((SLH_K * SLH_A) as usize).div_ceil(8);
+    let tree_len = ((SLH_H - SLH_H_PRIME) as usize).div_ceil(8);
+    let md = digest[..md_len].to_vec();
+    let mut idx_tree: u64 = 0;
+    for &b in &digest[md_len..md_len + tree_len] {
+        idx_tree = (idx_tree << 8) | b as u64;
+    }
+    idx_tree &= (1u64 << (SLH_H - SLH_H_PRIME)) - 1;
+    let mut idx_leaf: u32 = 0;
+    for &b in &digest[md_len + tree_len..] {
+        idx_leaf = (idx_leaf << 8) | b as u32;
+    }
+    idx_leaf &= (1u32 << SLH_H_PRIME) - 1;
+    (md, idx_tree, idx_leaf)
+}
+
+/// slh_keygen_internal (FIPS 205 Algorithm 21) with the three secret
+/// seeds supplied explicitly: SK = SK.seed || SK.prf || PK.seed ||
+/// PK.root (4n bytes), PK = PK.seed || PK.root (2n bytes), where
+/// PK.root = ht_PKgen(PK.seed, SK.seed).
+pub fn slh_keygen_internal(
+    sk_seed: &[u8; SLH_N],
+    sk_prf: &[u8; SLH_N],
+    pk_seed: &[u8; SLH_N],
+) -> ([u8; SLH_SK_BYTES], [u8; SLH_PK_BYTES]) {
+    let pk_root = ht_pkgen(pk_seed, sk_seed);
+    let mut sk = [0u8; SLH_SK_BYTES];
+    sk[..SLH_N].copy_from_slice(sk_seed);
+    sk[SLH_N..2 * SLH_N].copy_from_slice(sk_prf);
+    sk[2 * SLH_N..3 * SLH_N].copy_from_slice(pk_seed);
+    sk[3 * SLH_N..].copy_from_slice(&pk_root);
+    let mut pk = [0u8; SLH_PK_BYTES];
+    pk[..SLH_N].copy_from_slice(pk_seed);
+    pk[SLH_N..].copy_from_slice(&pk_root);
+    (sk, pk)
+}
+
+/// slh_sign_internal (FIPS 205 Algorithm 22) with an explicit
+/// `opt_rand` (n bytes): the deterministic variant passes PK.seed,
+/// the hedged variant passes fresh randomness. Signature layout:
+/// R (n) || FORS sig (k*(1+a)*n) || HT sig (d*(len+h')*n) = 7,856
+/// bytes.
+pub fn slh_sign_internal(msg: &[u8], sk: &[u8; SLH_SK_BYTES], opt_rand: &[u8]) -> Vec<u8> {
+    assert_eq!(opt_rand.len(), SLH_N, "opt_rand must be n bytes");
+    let sk_seed: [u8; SLH_N] = sk[..SLH_N].try_into().unwrap();
+    let sk_prf: [u8; SLH_N] = sk[SLH_N..2 * SLH_N].try_into().unwrap();
+    let pk_seed: [u8; SLH_N] = sk[2 * SLH_N..3 * SLH_N].try_into().unwrap();
+    let pk_root: [u8; SLH_N] = sk[3 * SLH_N..].try_into().unwrap();
+    let r = prf_msg(&sk_prf, opt_rand, msg);
+    let digest = hash_msg(&r, &pk_seed, &pk_root, msg);
+    let (md, idx_tree, idx_leaf) = slh_digest_split(&digest);
+    let mut base = Adrs::new();
+    base.set_layer(0);
+    base.set_tree(idx_tree as u128);
+    base.set_keypair(idx_leaf);
+    let fors_sig = fors_sign(&md, &pk_seed, &sk_seed, &base);
+    let fors_pk = fors_pk_from_sig(&fors_sig, &md, &pk_seed, &base)
+        .expect("fors_pk_from_sig on a fresh fors_sign output");
+    let ht_sig = ht_sign(&fors_pk, &pk_seed, &sk_seed, idx_tree, idx_leaf);
+    let mut sig = Vec::with_capacity(SLH_SIG_BYTES);
+    sig.extend_from_slice(&r);
+    sig.extend_from_slice(&fors_sig);
+    sig.extend_from_slice(&ht_sig);
+    debug_assert_eq!(sig.len(), SLH_SIG_BYTES);
+    sig
+}
+
+/// slh_verify_internal (FIPS 205 Algorithm 24): recover the FORS
+/// public key from the digest-selected indices, then ht_verify it
+/// against PK.root. Any malformed length fails closed.
+pub fn slh_verify_internal(msg: &[u8], sig: &[u8], pk: &[u8; SLH_PK_BYTES]) -> bool {
+    if sig.len() != SLH_SIG_BYTES {
+        return false;
+    }
+    let pk_seed: [u8; SLH_N] = pk[..SLH_N].try_into().unwrap();
+    let pk_root: [u8; SLH_N] = pk[SLH_N..].try_into().unwrap();
+    let r: [u8; SLH_N] = sig[..SLH_N].try_into().unwrap();
+    let fors_sig = &sig[SLH_N..SLH_N + SLH_FORS_SIG_BYTES];
+    let ht_sig = &sig[SLH_N + SLH_FORS_SIG_BYTES..];
+    let digest = hash_msg(&r, &pk_seed, &pk_root, msg);
+    let (md, idx_tree, idx_leaf) = slh_digest_split(&digest);
+    let mut base = Adrs::new();
+    base.set_layer(0);
+    base.set_tree(idx_tree as u128);
+    base.set_keypair(idx_leaf);
+    let Some(fors_pk) = fors_pk_from_sig(fors_sig, &md, &pk_seed, &base) else {
+        return false;
+    };
+    ht_verify(ht_sig, &fors_pk, &pk_seed, &pk_root, idx_tree, idx_leaf)
+}
+
+#[cfg(test)]
+mod slh_tests {
+    use super::*;
+    use crate::hex::encode as encode_hex;
+
+    fn test_keys() -> ([u8; SLH_SK_BYTES], [u8; SLH_PK_BYTES]) {
+        let sk_seed: [u8; SLH_N] = core::array::from_fn(|i| 16 + i as u8);
+        let sk_prf: [u8; SLH_N] = core::array::from_fn(|i| 32 + i as u8);
+        let pk_seed: [u8; SLH_N] = core::array::from_fn(|i| i as u8);
+        slh_keygen_internal(&sk_seed, &sk_prf, &pk_seed)
+    }
+
+    #[test]
+    fn slh_digest_split_known_values() {
+        // digest = 0..30; expected values computed independently
+        // (Python int.from_bytes over the FIPS 205 Algorithm 22
+        // split: md = bytes 0..21, idx_tree = bytes 21..28 taken
+        // mod 2^54, idx_leaf = bytes 28..30 taken mod 2^9).
+        let digest: Vec<u8> = (0u8..30).collect();
+        let (md, idx_tree, idx_leaf) = slh_digest_split(&digest);
+        assert_eq!(encode_hex(&md), "000102030405060708090a0b0c0d0e0f1011121314");
+        assert_eq!(idx_tree, 0x15161718191a1b);
+        assert_eq!(idx_leaf, 29);
+    }
+
+    #[test]
+    fn slh_keygen_layout_and_root() {
+        let (sk, pk) = test_keys();
+        assert_eq!(sk.len(), SLH_SK_BYTES);
+        assert_eq!(pk.len(), SLH_PK_BYTES);
+        // PK.root inside SK and PK is exactly ht_PKgen's output for
+        // the section 8 KAT seeds (see ht_tests).
+        assert_eq!(encode_hex(&pk[SLH_N..]), "a0e14f4722b8a32c27f353d31771a86f");
+        assert_eq!(&sk[3 * SLH_N..], &pk[SLH_N..]);
+        assert_eq!(&sk[2 * SLH_N..3 * SLH_N], &pk[..SLH_N]);
+    }
+
+    #[test]
+    fn slh_sign_verify_roundtrip_and_determinism() {
+        let (sk, pk) = test_keys();
+        let pk_seed: [u8; SLH_N] = pk[..SLH_N].try_into().unwrap();
+        let msg = b"mastercoin slh-dsa section 9 roundtrip";
+        // Deterministic variant: opt_rand = PK.seed.
+        let sig = slh_sign_internal(msg, &sk, &pk_seed);
+        assert_eq!(sig.len(), SLH_SIG_BYTES);
+        assert_eq!(sig.len(), 7856);
+        assert!(slh_verify_internal(msg, &sig, &pk));
+        // Same inputs, byte-identical signature.
+        assert_eq!(sig, slh_sign_internal(msg, &sk, &pk_seed));
+        // Hedged variant: a different opt_rand still verifies, and
+        // produces a different R (hence a different signature).
+        let opt_rand: [u8; SLH_N] = core::array::from_fn(|i| 0xA0 + i as u8);
+        let sig2 = slh_sign_internal(msg, &sk, &opt_rand);
+        assert!(slh_verify_internal(msg, &sig2, &pk));
+        assert_ne!(sig, sig2);
+    }
+
+    #[test]
+    fn slh_verify_rejects_tampering() {
+        let (sk, pk) = test_keys();
+        let pk_seed: [u8; SLH_N] = pk[..SLH_N].try_into().unwrap();
+        let msg = b"tamper target";
+        let sig = slh_sign_internal(msg, &sk, &pk_seed);
+        assert!(slh_verify_internal(msg, &sig, &pk));
+        // Wrong message and wrong public key fail.
+        assert!(!slh_verify_internal(b"tamper target!", &sig, &pk));
+        let (_, pk2) = slh_keygen_internal(
+            &[7u8; SLH_N],
+            &[8u8; SLH_N],
+            &[9u8; SLH_N],
+        );
+        assert!(!slh_verify_internal(msg, &sig, &pk2));
+        // One flipped byte in each signature region fails: R, the
+        // FORS signature, and the hypertree signature.
+        for pos in [0usize, SLH_N + 100, SLH_SIG_BYTES - 1] {
+            let mut bad = sig.clone();
+            bad[pos] ^= 0x01;
+            assert!(!slh_verify_internal(msg, &bad, &pk), "flip at {pos}");
+        }
+        // Truncated and extended signatures fail closed.
+        assert!(!slh_verify_internal(msg, &sig[..sig.len() - 1], &pk));
+        let mut long = sig.clone();
+        long.push(0);
+        assert!(!slh_verify_internal(msg, &long, &pk));
+    }
+}
