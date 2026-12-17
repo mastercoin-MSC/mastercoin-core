@@ -96,6 +96,12 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
     let state_file = unique_state_path("restart");
     let _ = fs::remove_file(&state_file);
 
+    // David's delayed peg-out, encrypted to David (recipient-only): the
+    // bridge state file must never contain the plaintext destination.
+    let delayed_exit = david
+        .build_encrypted_exit(&pool_id, BTC_ASSET_ID, 50_000, "tb1qdelayedexit")
+        .unwrap();
+
     // 1. First process scans block 400 -> mints 1 note + queues a delayed peg-out
     {
         let mut w1 = L1BridgeWatcher::new(
@@ -115,13 +121,19 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         assert!(!reorged);
         assert_eq!(pool.state.lock().unwrap().notes.len(), 1);
 
-        w1.queue_pegout(PendingPegout {
-            asset_id: BTC_ASSET_ID,
-            amount_atomic: 50_000,
-            exit_address: "tb1qdelayedexit".to_string(),
-            release_after_epoch: 5,
-        });
+        w1.queue_pegout(PendingPegout::from_encrypted_exit(
+            pool_id,
+            &delayed_exit,
+            5,
+        ))
+        .unwrap();
         assert!(state_file.is_file());
+        let raw_state = fs::read_to_string(&state_file).unwrap();
+        assert!(
+            !raw_state.contains("tb1qdelayedexit"),
+            "bridge state must not contain the plaintext exit address"
+        );
+        assert!(raw_state.contains(&hex::encode(&delayed_exit.exit_commitment)));
     }
 
     // 2. Second fresh process loads same state_file -> MUST NOT double-mint even if start_if_empty=400!
@@ -141,7 +153,24 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         assert_eq!(w2.last_scanned_height, Some(400));
         assert_eq!(w2.minted_txids.len(), 1);
         assert_eq!(w2.pending_pegouts.len(), 1);
-        assert_eq!(w2.pending_pegouts[0].exit_address, "tb1qdelayedexit");
+        assert_eq!(
+            w2.pending_pegouts[0].exit_commitment,
+            delayed_exit.exit_commitment
+        );
+        assert_eq!(
+            w2.pending_pegouts[0].exit_envelope,
+            delayed_exit.exit_envelope
+        );
+        assert_eq!(w2.pending_pegouts[0].claimed_exit_address, None);
+        // The persisted envelope still decrypts for David after restart.
+        let restored = mastercoin_shielded::shielded_v2::ShieldedExitV2 {
+            asset_id: w2.pending_pegouts[0].asset_id,
+            amount: w2.pending_pegouts[0].amount_atomic,
+            exit_commitment: w2.pending_pegouts[0].exit_commitment,
+            exit_envelope: w2.pending_pegouts[0].exit_envelope.clone(),
+        };
+        let (restored_addr, _) = david.decrypt_encrypted_exit(&pool_id, &restored).unwrap();
+        assert_eq!(restored_addr, "tb1qdelayedexit");
 
         let (minted_again, reorged) = w2.scan_and_mint_pegins(400).unwrap();
         assert_eq!(minted_again, 0, "restarted watcher must NEVER double-mint");
@@ -158,7 +187,15 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
 
     // 4. Tampering with 1 byte of the persisted state file MUST fail closed!
     let orig = fs::read_to_string(&state_file).unwrap();
-    let tampered = orig.replacen("tb1qdelayedexit", "tb1qattacker999", 1);
+    assert!(
+        !orig.contains("tb1qdelayedexit"),
+        "persisted bridge state must stay destination-blind"
+    );
+    let commit_hex = hex::encode(&delayed_exit.exit_commitment);
+    let mut flipped = commit_hex.clone().into_bytes();
+    flipped[0] = if flipped[0] == b'0' { b'1' } else { b'0' };
+    let flipped = String::from_utf8(flipped).unwrap();
+    let tampered = orig.replacen(&commit_hex, &flipped, 1);
     assert_ne!(orig, tampered);
     fs::write(&state_file, &tampered).unwrap();
 
