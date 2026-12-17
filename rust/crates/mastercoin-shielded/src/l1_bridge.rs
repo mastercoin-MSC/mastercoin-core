@@ -3023,9 +3023,12 @@ mod queue_guard_tests {
         assert!(w.pending_pegouts.is_empty());
         // A well-formed exit still queues normally (with verified reserve
         // behind it, per the turnstile invariant).
-        w.credit_reserve(1, 500);
+        w.credit_reserve(1, "mint-txid-malformed", 100, 500);
         assert!(w.queue_pegout(exit(1, 500)).is_ok());
         assert_eq!(w.pending_pegouts.len(), 1);
+    }
+
+    #[test]
     fn forged_balance_without_reserve_cannot_queue_exit() {
         // Tier-2 binding break scenario: an in-pool balance exists with NO L1
         // reserve behind it (reserve_credited is zero). Any exit must be rejected.
