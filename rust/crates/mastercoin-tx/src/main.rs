@@ -44,12 +44,12 @@ Usage:
   mastercoin-tx estimate-fee --inputs <p2wpkh|p2sh-p2wpkh|p2pkh[,...]> --rate <sat/vB> [--payload-bytes <n>]
   mastercoin-tx build-send \\
       --property <id> --amount <willets> --to <address> \\
-      --utxo <txid:vout:sats:kind[:wif]> [--utxo ...] \\
-      [--fee-utxo <txid:vout:sats:kind[:wif]>] \\
+      --utxo <txid:vout:sats:kind[:wif[:address]]> [--utxo ...] \\
+      [--fee-utxo <txid:vout:sats:kind[:wif[:address]]>] \\
       --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>] [--quantum-safe-hygiene]
   mastercoin-tx build-send-to-many \\
       --property <id> --to <address:willets> [--to <address:willets> ...] \\
-      --utxo <txid:vout:sats:kind[:wif]> [--fee-utxo <...>] \\
+      --utxo <txid:vout:sats:kind[:wif[:address]]> [--fee-utxo <...>] \\
       --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--allow-large-op-return] [--quantum-safe-hygiene]
   mastercoin-tx build-add-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-remove-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
@@ -79,9 +79,9 @@ Usage:
 
 fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
     let parts: Vec<&str> = spec.split(':').collect();
-    if parts.len() != 4 && parts.len() != 5 {
+    if parts.len() < 4 || parts.len() > 6 {
         return Err(format!(
-            "invalid --utxo '{}' (expected txid:vout:sats:kind[:wif])",
+            "invalid --utxo '{}' (expected txid:vout:sats:kind[:wif[:address]])",
             spec
         ));
     }
@@ -96,8 +96,17 @@ fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
         .parse::<u64>()
         .map_err(|_| format!("invalid sats '{}'", parts[2]))?;
     let kind = SpendingKind::from_str_name(parts[3])?;
-    let secret_key = if parts.len() == 5 && !parts[4].is_empty() {
+    let secret_key = if parts.len() >= 5 && !parts[4].is_empty() {
         Some(SecretKey::from_wif(parts[4])?)
+    } else {
+        None
+    };
+    // Optional prevout address (`txid:vout:sats:kind::address` when no WIF).
+    // For the first sender UTXO this identifies the Omni sender on unsigned
+    // builds so the Class C reference check can mirror the parser's
+    // sender-based change skipping instead of degrading or failing closed.
+    let address = if parts.len() == 6 && !parts[5].is_empty() {
+        Some(Address::parse(parts[5]).map_err(|e| e.to_string())?)
     } else {
         None
     };
@@ -106,6 +115,7 @@ fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
         value_sats,
         kind,
         secret_key,
+        address,
     })
 }
 
@@ -3329,6 +3339,78 @@ mod tests {
             parser_reference_address(&built.tx.outputs, Some(&r_issuer_addr), Network::Regtest),
             Some(r_recip_addr)
         );
+    }
+
+    #[test]
+    fn test_unsigned_grant_and_send_attacks_refused() {
+        // PR #338 QA (b5387c0b0f FAIL) U1/U4/U6 at the CLI layer: an unsigned
+        // build whose --to is the sender must not silently credit --change.
+        // The sender is declared via the UTXO spec address part
+        // (`txid:vout:sats:kind::address`); with no WIF and no address,
+        // ambiguous reference builds fail closed.
+        let issuer_sk = SecretKey::from_bytes([0x51; 32], Network::Mainnet).unwrap();
+        let other_sk = SecretKey::from_bytes([0x52; 32], Network::Mainnet).unwrap();
+        let issuer_addr =
+            Address::p2sh_p2wpkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Mainnet);
+        let other_addr =
+            Address::p2sh_p2wpkh_from_pubkey(&other_sk.compressed_pubkey(), Network::Mainnet);
+        let issuer_str = issuer_addr.encode();
+        let other_str = other_addr.encode();
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        let unsigned4 = format!("{}:0:200000:p2sh-p2wpkh", "51".repeat(32));
+        let declared6 = format!("{}:0:200000:p2sh-p2wpkh::{}", "51".repeat(32), issuer_str);
+        // parse_utxo_spec: the address part is carried onto the input.
+        let parsed = parse_utxo_spec(&declared6).unwrap();
+        assert!(parsed.secret_key.is_none());
+        assert_eq!(parsed.address, Some(issuer_addr.clone()));
+        // U1 (no sender info): refused instead of crediting --change.
+        let err = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &issuer_str, "--utxo", &unsigned4,
+            "--change", &other_str, "--rate", "5",
+        ])).unwrap_err();
+        assert!(err.contains("reference check failed"), "got: {err}");
+        // U1 (sender declared): refused, naming the change address.
+        let err = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &issuer_str, "--utxo", &declared6,
+            "--change", &other_str, "--rate", "5",
+        ])).unwrap_err();
+        assert!(err.contains("reference check failed") && err.contains(&other_str), "got: {err}");
+        // U4: unsigned build-send --to sender --change other: refused.
+        assert!(cmd_build_send(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &issuer_str, "--utxo", &declared6,
+            "--change", &other_str, "--rate", "5",
+        ])).is_err());
+        // U6 (regtest): grant --to issuer with sponsor fee UTXO and sponsor change.
+        let r_issuer_sk = SecretKey::from_bytes([0x53; 32], Network::Regtest).unwrap();
+        let r_sponsor_sk = SecretKey::from_bytes([0x54; 32], Network::Regtest).unwrap();
+        let r_issuer =
+            Address::p2sh_p2wpkh_from_pubkey(&r_issuer_sk.compressed_pubkey(), Network::Regtest);
+        let r_sponsor =
+            Address::p2sh_p2wpkh_from_pubkey(&r_sponsor_sk.compressed_pubkey(), Network::Regtest);
+        let r_declared = format!("{}:0:200000:p2sh-p2wpkh::{}", "53".repeat(32), r_issuer.encode());
+        let r_fee = format!("{}:1:200000:p2sh-p2wpkh", "54".repeat(32));
+        let err = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &r_issuer.encode(), "--utxo",
+            &r_declared, "--fee-utxo", &r_fee, "--change", &r_sponsor.encode(), "--rate", "5",
+        ])).unwrap_err();
+        assert!(err.contains("reference check failed") && err.contains(&r_sponsor.encode()), "got: {err}");
+        // Legitimate unsigned grant to a third party, change to the sender.
+        let built = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--to", &other_str, "--utxo", &declared6,
+            "--change", &issuer_str, "--rate", "5",
+        ])).unwrap();
+        assert!(!built.signed);
+        assert_eq!(
+            parser_reference_address(&built.tx.outputs, Some(&issuer_addr), Network::Mainnet),
+            Some(other_addr)
+        );
+        // Legitimate unsigned self-grant, change to the issuer.
+        let built = build_grant_tx(&s(&[
+            "--property", "7", "--amount", "1000", "--utxo", &declared6, "--change",
+            &issuer_str, "--rate", "5",
+        ])).unwrap();
+        assert!(!built.signed);
+        assert_eq!(built.reference_sats, 0);
     }
 
     #[test]

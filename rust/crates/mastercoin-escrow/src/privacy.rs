@@ -591,6 +591,7 @@ mod tests {
             value_sats: 50_000,
             kind: SpendingKind::P2pkh,
             secret_key: Some(buyer_base.clone()),
+            address: None,
         };
         let funded = build_funding_tx(
             &terms,

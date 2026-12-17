@@ -583,6 +583,7 @@ mod tests {
                 value_sats: 100_000,
                 kind: SpendingKind::P2wpkh,
                 secret_key: Some(issuer_sk),
+                address: None,
             }],
             vec![],
             issuer_addr,
@@ -645,6 +646,7 @@ mod tests {
                 value_sats: 100_000,
                 kind: SpendingKind::P2tr,
                 secret_key: Some(issuer_sk),
+                address: None,
             }],
             vec![],
             issuer_addr,
@@ -761,6 +763,7 @@ mod tests {
             value_sats: 120_000,
             kind: SpendingKind::P2wpkh,
             secret_key: Some(sk_val),
+            address: None,
         };
 
         // 1. StrictAtRest rejects sender-to-change reuse on mint/freeze/change_issuer

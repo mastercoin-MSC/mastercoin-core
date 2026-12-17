@@ -77,6 +77,7 @@ fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
         value_sats,
         kind,
         secret_key,
+        address: None,
     })
 }
 

@@ -147,6 +147,7 @@ mod tests {
             value_sats: 50_000,
             kind: SpendingKind::P2pkh,
             secret_key: Some(buyer_sk.clone()),
+            address: None,
         };
         let funded = build_funding_tx(
             &terms,
@@ -218,6 +219,7 @@ mod tests {
             value_sats: 15_000,
             kind: SpendingKind::P2shP2wpkh,
             secret_key: Some(fee_sk.clone()),
+            address: None,
         };
 
         // Leg 1: Escrow holds only Omni dust (1620 sat), fee_utxo funds both legs
@@ -580,6 +582,7 @@ mod tests {
             value_sats: 50_000,
             kind: SpendingKind::P2pkh,
             secret_key: None,
+            address: None,
         };
         assert!(build_funding_tx(
             &terms,
@@ -599,6 +602,7 @@ mod tests {
             value_sats: 21_200, // 20_000 ref + ~1_100 fee -> remaining < 546 dust -> no change output!
             kind: SpendingKind::P2pkh,
             secret_key: Some(b_sk),
+            address: None,
         };
         let funded_no_change = build_funding_tx(
             &terms,

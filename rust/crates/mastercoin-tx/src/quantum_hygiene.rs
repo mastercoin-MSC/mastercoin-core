@@ -429,6 +429,7 @@ mod tests {
             value_sats: 50_000,
             kind: SpendingKind::P2wpkh,
             secret_key: None,
+            address: None,
         };
         let err = enforce_builder_quantum_hygiene(
             QuantumHygienePolicy::StrictAtRest,

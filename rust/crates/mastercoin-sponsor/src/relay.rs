@@ -1374,6 +1374,10 @@ impl GaslessRelay {
         let amount = req.amount;
         let sender_value_sats = req.sender_value_sats;
         let sender_kind = req.sender_kind;
+        // Unsigned draft: declare the sender address on vin[0] so the
+        // builder's Class C reference check mirrors the parser's
+        // sender-based change skipping (the sponsor never holds the WIF).
+        let sender_input_addr = sender_addr.clone();
 
         self.execute_guarded_prepare(
             intent_id,
@@ -1396,12 +1400,14 @@ impl GaslessRelay {
                         value_sats: sender_value_sats,
                         kind: sender_kind,
                         secret_key: None,
+                        address: Some(sender_input_addr.clone()),
                     }],
                     fee_inputs: vec![UtxoInput {
                         outpoint: utxo.outpoint.clone(),
                         value_sats: utxo.value_sats,
                         kind: utxo.kind,
                         secret_key: None,
+                        address: None,
                     }],
                     change_address: change_addr.clone(),
                     fee_rate_sat_vb: fee_rate_vb,
@@ -1617,12 +1623,14 @@ impl GaslessRelay {
                         value_sats: sender_value_sats,
                         kind: sender_kind,
                         secret_key: None,
+                        address: None,
                     }],
                     fee_inputs: vec![UtxoInput {
                         outpoint: utxo.outpoint.clone(),
                         value_sats: utxo.value_sats,
                         kind: utxo.kind,
                         secret_key: None,
+                        address: None,
                     }],
                     change_address: change_addr.clone(),
                     fee_rate_sat_vb: fee_rate_vb,
@@ -1850,12 +1858,14 @@ impl GaslessRelay {
                         value_sats: sender_value_sats,
                         kind: sender_kind,
                         secret_key: None,
+                        address: Some(sender_addr_ref.clone()),
                     }],
                     fee_inputs: vec![UtxoInput {
                         outpoint: utxo.outpoint.clone(),
                         value_sats: utxo.value_sats,
                         kind: utxo.kind,
                         secret_key: None,
+                        address: None,
                     }],
                     change_address: change_addr.clone(),
                     fee_rate_sat_vb: fee_rate_vb,

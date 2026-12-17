@@ -791,6 +791,7 @@ pub fn build_l1_simple_send_impl(params_json: &str) -> Result<String, String> {
             value_sats,
             kind,
             secret_key,
+            address: None,
         }],
         fee_inputs: Vec::new(),
         change_address,
