@@ -46,8 +46,8 @@ fn preimage() -> [u8; 32] {
     sha256(b"execution-test-preimage")
 }
 
-fn lock(preimage_hash: [u8; 32], refund_locktime: u32) -> OmniP2shLockDescriptor {
-    OmniP2shLockDescriptor::new(
+fn lock(preimage_hash: [u8; 32], refund_locktime: u32) -> OmniP2shSpendLockDescriptor {
+    OmniP2shSpendLockDescriptor::new(
         key(b"taker").compressed_pubkey(),
         key(b"maker").compressed_pubkey(),
         preimage_hash,
