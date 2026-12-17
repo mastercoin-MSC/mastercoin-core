@@ -982,7 +982,9 @@ fn test_use_case_7_shielded_sbtc_to_litecoin_taproot_utxo_leg() {
 
 #[test]
 fn test_use_case_8_adversarial_qa_regressions_e2e() {
-    use mastercoin_shielded::shielded_v2::ShieldedExitV2;
+    use mastercoin_shielded::shielded_v2::{
+        ShieldedExitV2, EXIT_ENVELOPE_VERSION, MIN_EXIT_ENVELOPE_BYTES,
+    };
     use mastercoin_shielded::swap_lock::{
         dex_party_round1_prepare, verify_dex_party_public_half, verify_shielded_adaptor_lock,
     };
@@ -1183,11 +1185,17 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     );
 
     // [BLOCKING-8.1] Non-empty L1 exits inside a swap lock branch MUST be rejected!
+    // The exit uses the encrypted wire shape (commitment + structurally
+    // valid envelope, no plaintext destination), so the rejection below
+    // is the lock's no-L1-exits rule itself, not an envelope-format error.
     let mut bad_exit_lock = lock.clone();
+    let mut bad_envelope = vec![0u8; MIN_EXIT_ENVELOPE_BYTES];
+    bad_envelope[0] = EXIT_ENVELOPE_VERSION;
     bad_exit_lock.claim_tx_unsigned.exits.push(ShieldedExitV2 {
         asset_id: BTC_ASSET_ID,
         amount: 1_000,
-        exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
+        exit_commitment: [0xABu8; 32],
+        exit_envelope: bad_envelope,
     });
     let ring_pts = pool.state.lock().unwrap().ring_points().unwrap();
     assert!(

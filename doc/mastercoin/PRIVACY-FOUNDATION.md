@@ -76,7 +76,7 @@ outputs, and assets in a single transaction.
   `bulletproof_64` is a 688-byte 64-bit IPA range proof over base `asset_tag` (which is
   `H_asset` in M1, and generalizes seamlessly to blinded `H_asset + r_a*G` + surjection
   proofs for hidden-asset mode in M2).
-- `exits: Vec<ShieldedExitV2>` — `(asset_id, amount, exit_address)` for peg-out burns.
+- `exits: Vec<ShieldedExitV2>` — `(asset_id, amount, exit_commitment, exit_envelope)` for peg-out burns (wire V2 v3 / M2 0x23: the L1 destination is encrypted to the exiting user in `exit_envelope`, never plaintext).
 - `balance_proof: SchnorrProof` — proves knowledge of `dr` over the aggregated balance point.
 
 ### 2.3 L1 `OP_RETURN` State-Root Checkpoints
