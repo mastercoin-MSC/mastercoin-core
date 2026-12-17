@@ -4,6 +4,7 @@
 //! and future standalone Rust indexers.
 
 pub mod address;
+pub mod mcpq1;
 pub mod base58;
 pub mod dust;
 pub mod error;
@@ -26,6 +27,7 @@ pub use dust::{
     DEFAULT_MIN_RELAY_TX_FEE_SAT_PER_KVB,
 };
 pub use error::WireError;
+pub use mcpq1::{Mcpq1Keystore, McpqPurpose, ReservedLeaf, MCPQ1_MAGIC, MCPQ1_RECORD_LEN, MCPQ1_VERSION};
 pub use payload::OmniPayload;
 pub use peg::{BondWithdrawAction, PegConfig, PegMode, MAX_PEG_ORACLES, MIN_COVERAGE_BUFFER_BPS};
 pub use pq_hash::{
