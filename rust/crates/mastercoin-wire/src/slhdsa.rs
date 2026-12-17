@@ -18,10 +18,13 @@
 //! Slice 4b part 4 adds FORS (section 6: skGen, sign, pkFromSig and
 //! pkGen over k = 14 trees of height a = 12), likewise cross-checked.
 //! Slice 4b part 5 adds XMSS (section 7: node, sign, pkFromSig over
-//! a tree of height 9), likewise cross-checked. NOT yet implemented:
-//! the hypertree and SLH-DSA keygen/sign/verify.
+//! a tree of height 9), likewise cross-checked. Later slices add the
+//! hypertree (section 8) and SLH-DSA keygen/sign/verify (section 9,
+//! internal deterministic forms), roundtrip- and tamper-tested with
+//! the hypertree root pinned to the section 8 cross-check value.
 //! McqrScheme::SlhDsaSha2_128s (0x02) must NOT be
-//! made the default scheme until sign/verify passes those KATs.
+//! made the default scheme until sign/verify passes the official
+//! FIPS 205 / ACVP known-answer vectors (still not in hand).
 
 use crate::hash::{hmac_sha256, sha256};
 

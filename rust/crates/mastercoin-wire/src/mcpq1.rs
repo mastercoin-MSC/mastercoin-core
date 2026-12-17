@@ -42,7 +42,8 @@ const DOMAIN_MCPQ1_TAG: &[u8] = b"Mastercoin:MCPQ1:Tag:v1";
 
 /// Mandatory 1-byte purpose domain embedded in a keystore (job step 4:
 /// domain separation). The same seed under two purposes is two unrelated
-/// keystores; the CLI layer derives the Merkle pubseed/root per purpose.
+/// keystores; the Merkle pubseed/root are derived per purpose inside
+/// `HashMerkleKeypair::from_seed_with_purpose`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum McpqPurpose {
@@ -296,7 +297,7 @@ impl Mcpq1Keystore {
     /// committed on-chain for scheme 0x01). Recomputed from the seed
     /// inside this crate; the seed itself never leaves the crate.
     pub fn root(&self) -> Result<[u8; 32], WireError> {
-        Ok(HashMerkleKeypair::from_seed(self.seed, self.height)?.root())
+        Ok(HashMerkleKeypair::from_seed_with_purpose(self.seed, self.height, self.purpose as u8)?.root())
     }
 
     /// Reserve-ahead signing: reserve the next leaf FIRST (the incremented
@@ -310,7 +311,7 @@ impl Mcpq1Keystore {
         msg_hash: &[u8; 32],
     ) -> Result<(ReservedLeaf, [u8; 32], HashMerkleSignature), WireError> {
         let reserved = self.reserve()?;
-        let kp = HashMerkleKeypair::from_seed(self.seed, self.height)?;
+        let kp = HashMerkleKeypair::from_seed_with_purpose(self.seed, self.height, self.purpose as u8)?;
         let root = kp.root();
         let sig = kp.sign_at_leaf(reserved.leaf, msg_hash)?;
         if !verify_hash_merkle_signature(&root, msg_hash, &sig) {
@@ -333,7 +334,7 @@ impl Mcpq1Keystore {
         &mut self,
     ) -> Result<(ReservedLeaf, HashMerkleKeypair), WireError> {
         let reserved = self.reserve()?;
-        let kp = HashMerkleKeypair::from_seed(self.seed, self.height)?;
+        let kp = HashMerkleKeypair::from_seed_with_purpose(self.seed, self.height, self.purpose as u8)?;
         Ok((reserved, kp))
     }
 
@@ -532,6 +533,23 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn same_seed_different_purpose_keystores_have_different_roots() {
+        // Job step 4 regression: before slice 12 the keystore ignored its
+        // purpose when deriving the tree, so an MCQR keystore and a WoT
+        // keystore over the same seed shared one root.
+        let p1 = temp_path("purpose-root-l1");
+        let p2 = temp_path("purpose-root-wot");
+        let ks1 = Mcpq1Keystore::create(&p1, uuid(), McpqPurpose::McqrL1Recovery, 4, seed())
+            .unwrap();
+        let ks2 = Mcpq1Keystore::create(&p2, uuid(), McpqPurpose::WotAttestation, 4, seed())
+            .unwrap();
+        assert_ne!(ks1.root().unwrap(), ks2.root().unwrap());
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
     #[test]
     fn purpose_roundtrip_all_domains() {
         for (tag, purpose) in [

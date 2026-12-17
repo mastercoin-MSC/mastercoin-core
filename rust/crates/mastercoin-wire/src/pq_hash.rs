@@ -525,6 +525,10 @@ pub struct HashMerkleKeypair {
     master_seed: [u8; 32],
     pub_seed: [u8; 32],
     height: u8,
+    /// Purpose domain this tree was derived under (`None` = the legacy
+    /// pre-purpose derivation, kept byte-identical for existing MCQR
+    /// bindings; `Some` = purpose-separated derivation, job step 4).
+    purpose: Option<u8>,
     /// Flat level-by-level Merkle tree nodes (`levels[0]` = `2^h` leaves, `levels[h][0]` = `root`).
     levels: Vec<Vec<[u8; 32]>>,
     next_leaf: u32,
@@ -555,7 +559,54 @@ impl HashMerkleKeypair {
 
     /// Deterministically derive a `2^height`-leaf `WOTS+-SHA256` Merkle tree from a non-zero
     /// 32-byte `master_seed`, scrubbing temporary `leaf_sk` buffers and early-error `master_seed`.
-    pub fn from_seed(mut master_seed: [u8; 32], height: u8) -> Result<Self, WireError> {
+    ///
+    /// This is the LEGACY derivation (no purpose domain): the exact bytes
+    /// are preserved so roots committed before purpose separation stay
+    /// reproducible. New production signing goes through
+    /// [`HashMerkleKeypair::from_seed_with_purpose`] (via the MCPQ1
+    /// keystore), where the purpose is mandatory.
+    pub fn from_seed(master_seed: [u8; 32], height: u8) -> Result<Self, WireError> {
+        Self::from_seed_internal(master_seed, height, None)
+    }
+
+    /// Purpose-separated derivation (job 20261214-2139 step 4): the
+    /// mandatory 1-byte purpose (`0x01 = MCQR_L1_RECOVERY`,
+    /// `0x02 = WOT_ATTESTATION`, `0x03 = WOT_BOND_DELEGATION`, matching
+    /// `McpqPurpose`) is embedded in BOTH the pubseed derivation and the
+    /// per-leaf secret derivation, so the same master seed under two
+    /// purposes yields two unrelated trees with different roots, and a
+    /// signature made under one purpose can never verify against the
+    /// other purpose's root. This removes the
+    /// `HASH-ONLY-CRYPTO-RESILIENCE.md` section 3.4 option of signing WoT
+    /// artifacts directly with an L1 MCQR HashMerkle keypair: the keys
+    /// are now cryptographically distinct, not just conventionally.
+    pub fn from_seed_with_purpose(
+        master_seed: [u8; 32],
+        height: u8,
+        purpose: u8,
+    ) -> Result<Self, WireError> {
+        if !(0x01..=0x03).contains(&purpose) {
+            return Err(WireError::InvalidPayload(format!(
+                "HashMerkle purpose 0x{purpose:02x} out of range 0x01..=0x03"
+            )));
+        }
+        Self::from_seed_internal(master_seed, height, Some(purpose))
+    }
+
+    /// [`ZeroizingSeed`] variant of [`HashMerkleKeypair::from_seed_with_purpose`].
+    pub fn from_zeroizing_seed_with_purpose(
+        seed: &ZeroizingSeed,
+        height: u8,
+        purpose: u8,
+    ) -> Result<Self, WireError> {
+        Self::from_seed_with_purpose(*seed.as_bytes(), height, purpose)
+    }
+
+    fn from_seed_internal(
+        mut master_seed: [u8; 32],
+        height: u8,
+        purpose: Option<u8>,
+    ) -> Result<Self, WireError> {
         if ct_eq_32(&master_seed, &[0u8; 32]) {
             zeroize_bytes(&mut master_seed);
             return Err(WireError::InvalidPayload(
@@ -569,12 +620,20 @@ impl HashMerkleKeypair {
                 height, MIN_HASH_MERKLE_HEIGHT, MAX_HASH_MERKLE_HEIGHT
             )));
         }
-        let pub_seed = hmac_sha256(&master_seed, DOMAIN_MERKLE_PUBSEED);
+        let pub_seed = match purpose {
+            None => hmac_sha256(&master_seed, DOMAIN_MERKLE_PUBSEED),
+            Some(p) => {
+                let mut info = Vec::with_capacity(DOMAIN_MERKLE_PUBSEED.len() + 1);
+                info.extend_from_slice(DOMAIN_MERKLE_PUBSEED);
+                info.push(p);
+                hmac_sha256(&master_seed, &info)
+            }
+        };
         let num_leaves = 1usize << height;
         let mut leaves = Vec::with_capacity(num_leaves);
         for idx in 0..num_leaves {
             let leaf_u32 = idx as u32;
-            let mut leaf_sk = derive_merkle_leaf_sk(&master_seed, leaf_u32);
+            let mut leaf_sk = derive_merkle_leaf_sk(&master_seed, leaf_u32, purpose);
             let wots_res = WotsPlusSecretKey::from_seeds(leaf_sk, pub_seed, leaf_u32);
             zeroize_bytes(&mut leaf_sk);
             let wots_sk = match wots_res {
@@ -608,6 +667,7 @@ impl HashMerkleKeypair {
             master_seed,
             pub_seed,
             height,
+            purpose,
             levels,
             next_leaf: 0,
         })
@@ -627,6 +687,12 @@ impl HashMerkleKeypair {
 
     pub fn pub_seed(&self) -> [u8; 32] {
         self.pub_seed
+    }
+
+    /// Purpose domain this tree was derived under, if any (see
+    /// [`HashMerkleKeypair::from_seed_with_purpose`]).
+    pub fn purpose(&self) -> Option<u8> {
+        self.purpose
     }
 
     /// 32-byte pure-hash Merkle public key root (committed on-chain in `MCQR` v1 `pq_root`).
@@ -661,7 +727,7 @@ impl HashMerkleKeypair {
                 self.max_signatures()
             )));
         }
-        let mut leaf_sk = derive_merkle_leaf_sk(&self.master_seed, leaf_index);
+        let mut leaf_sk = derive_merkle_leaf_sk(&self.master_seed, leaf_index, self.purpose);
         let wots_sig = sign_wots_internal(&leaf_sk, &self.pub_seed, leaf_index, msg_hash);
         zeroize_bytes(&mut leaf_sk);
 
@@ -683,11 +749,22 @@ impl HashMerkleKeypair {
     }
 }
 
-fn derive_merkle_leaf_sk(master_seed: &[u8; 32], leaf_index: u32) -> [u8; 32] {
-    let mut info = [0u8; 35];
-    info[..31].copy_from_slice(DOMAIN_MERKLE_LEAF_SK);
-    info[31..35].copy_from_slice(&leaf_index.to_be_bytes());
-    hmac_sha256(master_seed, &info)
+fn derive_merkle_leaf_sk(master_seed: &[u8; 32], leaf_index: u32, purpose: Option<u8>) -> [u8; 32] {
+    match purpose {
+        None => {
+            let mut info = [0u8; 35];
+            info[..31].copy_from_slice(DOMAIN_MERKLE_LEAF_SK);
+            info[31..35].copy_from_slice(&leaf_index.to_be_bytes());
+            hmac_sha256(master_seed, &info)
+        }
+        Some(p) => {
+            let mut info = [0u8; 36];
+            info[..31].copy_from_slice(DOMAIN_MERKLE_LEAF_SK);
+            info[31] = p;
+            info[32..36].copy_from_slice(&leaf_index.to_be_bytes());
+            hmac_sha256(master_seed, &info)
+        }
+    }
 }
 
 /// Verify a [`HashMerkleSignature`] against a 32-byte `expected_root` using only `SHA-256`.
@@ -973,6 +1050,44 @@ pub fn mcqr_claim_digest(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn purpose_separation_changes_pubseed_root_and_blocks_cross_verify() {
+        // Job step 4: same seed, two purposes = two unrelated trees.
+        let seed = [0x42u8; 32];
+        let msg = [0x07u8; 32];
+        let l1 = HashMerkleKeypair::from_seed_with_purpose(seed, 4, 0x01).unwrap();
+        let wot = HashMerkleKeypair::from_seed_with_purpose(seed, 4, 0x02).unwrap();
+        let bond = HashMerkleKeypair::from_seed_with_purpose(seed, 4, 0x03).unwrap();
+        assert_ne!(l1.pub_seed(), wot.pub_seed());
+        assert_ne!(l1.root(), wot.root());
+        assert_ne!(l1.root(), bond.root());
+        assert_ne!(wot.root(), bond.root());
+        assert_eq!(l1.purpose(), Some(0x01));
+        // Deterministic per purpose.
+        let wot2 = HashMerkleKeypair::from_seed_with_purpose(seed, 4, 0x02).unwrap();
+        assert_eq!(wot.root(), wot2.root());
+        // A signature under one purpose verifies only against its own root.
+        let mut wot_signer = HashMerkleKeypair::from_seed_with_purpose(seed, 4, 0x02).unwrap();
+        let sig = wot_signer.sign_next(&msg).unwrap();
+        assert!(verify_hash_merkle_signature(&wot.root(), &msg, &sig));
+        assert!(!verify_hash_merkle_signature(&l1.root(), &msg, &sig));
+        // Out-of-range purposes are refused.
+        assert!(HashMerkleKeypair::from_seed_with_purpose(seed, 4, 0x00).is_err());
+        assert!(HashMerkleKeypair::from_seed_with_purpose(seed, 4, 0x04).is_err());
+    }
+
+    #[test]
+    fn legacy_from_seed_derivation_is_unchanged() {
+        // The pre-purpose derivation must stay byte-identical so roots
+        // committed before purpose separation remain reproducible.
+        let kp = HashMerkleKeypair::from_seed([0x42u8; 32], 4).unwrap();
+        assert_eq!(kp.purpose(), None);
+        assert_eq!(
+            crate::hex::encode(&kp.root()),
+            "86c8e411d42ccfe35cd48dc8e098ac0ce13c341746a72ba7d145b5656691e965"
+        );
+    }
+
     use super::*;
     use crate::hash::sha256;
     use crate::script::{omni_class_c_script, MAX_OP_RETURN_RELAY};
