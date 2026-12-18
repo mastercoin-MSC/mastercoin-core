@@ -112,5 +112,30 @@ class OmniRateLimit(BitcoinTestFramework):
         assert_equal(node.omni_getbalance(recipient, 3)['balance'], '300')
 
 
+        # Section 9.3 protect-all-holdings: a second property held by the
+        # holder, then markall marks every held property; a second markall
+        # call skips the already-marked properties.
+        node.omni_sendissuancemanaged(issuer, 1, 1, 0, "TestCat2", "TestSubCat2", "TestProperty2", "TestURL", "TestData")
+        self.generatetoaddress(node, 1, coinbase)
+        node.omni_sendgrant(issuer, holder, 4, "500")
+        self.generatetoaddress(node, 1, coinbase)
+        assert_equal(node.omni_getbalance(holder, 4)['balance'], '500')
+
+        result = node.omni_sendratelimitmarkall(holder, 10, 5)
+        marked_ids = sorted(entry['propertyid'] for entry in result['marked'])
+        assert_equal(marked_ids, [3, 4])
+        assert_equal(result['skipped'], [])
+        self.generatetoaddress(node, 1, coinbase)
+        assert_equal(node.omni_getratelimit(holder, 3)['limited'], True)
+        assert_equal(node.omni_getratelimit(holder, 4)['limited'], True)
+        # Default cap equals the amount held at mark time.
+        assert_equal(node.omni_getratelimit(holder, 4)['cap'], '500')
+
+        result = node.omni_sendratelimitmarkall(holder, 10, 5)
+        assert_equal(result['marked'], [])
+        skipped_ids = sorted(entry['propertyid'] for entry in result['skipped'])
+        assert_equal(skipped_ids, [3, 4])
+
+
 if __name__ == '__main__':
     OmniRateLimit().main()

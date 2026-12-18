@@ -7,6 +7,8 @@
 #include <memory>
 #include <omnicore/createpayload.h>
 #include <omnicore/ratelimit.h>
+
+#include <set>
 #include <omnicore/dex.h>
 #include <omnicore/errors.h>
 #include <omnicore/nftdb.h>
@@ -2443,6 +2445,24 @@ static UniValue trade_MP(const JSONRPCRequest& request)
 }
 
 
+
+//! Counts the non-fungible tokens held by an address across all NFT
+//! properties (design doc RATE-LIMITED-ADDRESSES.md, section 9.3).
+static int64_t CountAddressNFTTokens(const std::string& address)
+{
+    if (pDbNFT == nullptr) {
+        return 0;
+    }
+    int64_t count = 0;
+    const auto rangesByProperty = pDbNFT->GetAddressNonFungibleTokens(0, address);
+    for (const auto& propRanges : rangesByProperty) {
+        for (const auto& range : propRanges.second) {
+            count += (range.second - range.first) + 1;
+        }
+    }
+    return count;
+}
+
 static UniValue omni_sendratelimitmark(const JSONRPCRequest& request)
 {
     auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
@@ -2457,6 +2477,7 @@ static UniValue omni_sendratelimitmark(const JSONRPCRequest& request)
            {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the rolling window length in blocks\n"},
            {"removaldelay", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "the delay in blocks before a loosening or removal takes effect (default 1008)\n"},
            {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+           {"forcenft", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "proceed even though the address holds NFTs; NFT sends count against a mark by token count (section 9.3 warning)\n"},
        },
        RPCResult{
            RPCResult::Type::STR_HEX, "hash", "the hex-encoded transaction hash"
@@ -2481,6 +2502,15 @@ static UniValue omni_sendratelimitmark(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
     RequireExistingProperty(propertyId);
 
+    // Section 9.3 wallet warning: refuse to broadcast a mark from an
+    // address holding NFTs unless the caller explicitly acknowledges
+    // that NFT sends count against the mark by token count.
+    bool forceNft = (request.params.size() > 6 && !request.params[6].isNull()) ? request.params[6].get_bool() : false;
+    int64_t nftTokens = CountAddressNFTTokens(fromAddress);
+    if (nftTokens > 0 && !forceNft) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Address %s holds %d non-fungible token(s). NFT sends count against a rate-limit mark by token count, so this mark would also limit NFT sends from this address. Re-run with forcenft=true to acknowledge and proceed.", fromAddress, nftTokens));
+    }
+
     std::vector<unsigned char> payload = CreatePayload_RateLimitMark(propertyId, static_cast<uint64_t>(cap), windowBlocks, removalDelay);
 
     if (wallet) {
@@ -2500,6 +2530,165 @@ static UniValue omni_sendratelimitmark(const JSONRPCRequest& request)
             return txid.GetHex();
         }
     }
+}
+
+
+static UniValue omni_sendratelimitmarkall(const JSONRPCRequest& request)
+{
+    auto [wallet, pwallet] = GetWalletFromContextForJSONRPCRequest(request);
+
+    RPCHelpMan{"omni_sendratelimitmarkall",
+       "\nProtect all holdings: marks the sender address as rate-limited (Type 12) for every property it holds.\n"
+       "\nOne Type 12 transaction is created per held property. Properties that already have an active mark are skipped and reported.\n"
+       "If no cap is given, each property's cap defaults to the amount currently held, so no more than the current holdings can leave the address within one window.\n"
+       "\nNote: NFT properties are included; NFT sends count against a mark by token count (section 9.3).\n",
+       {
+           {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::NO, "the address to protect\n"},
+           {"windowblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "the rolling window length in blocks\n"},
+           {"removaldelay", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "the delay in blocks before a loosening or removal takes effect (default 1008)\n"},
+           {"cap", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "cap for every property, formatted according to each property's divisibility (default: amount currently held per property)\n"},
+           {"redeemaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an address that can spend the transaction dust (sender by default)\n"},
+           {"forcenft", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "proceed even though the address holds NFTs (see note in the description)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::ARR, "marked", "properties marked by this call",
+                   {{RPCResult::Type::OBJ, "", "",
+                       {
+                           {RPCResult::Type::NUM, "propertyid", "the identifier of the tokens"},
+                           {RPCResult::Type::STR, "txid", "the transaction hash (raw transaction hex when not auto-committing)"},
+                       }}}},
+               {RPCResult::Type::ARR, "skipped", "properties not marked by this call",
+                   {{RPCResult::Type::OBJ, "", "",
+                       {
+                           {RPCResult::Type::NUM, "propertyid", "the identifier of the tokens"},
+                           {RPCResult::Type::STR, "reason", "why the property was not marked"},
+                       }}}},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_sendratelimitmarkall", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\" 1000")
+           + HelpExampleRpc("omni_sendratelimitmarkall", "\"3HTHRxu3aSDV4deakjC7VmsiUp7c6dfbvs\", 1000")
+       }
+    }.Check(request);
+
+    if (!IsFeatureActivated(FEATURE_RATELIMIT, GetHeight())) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Rate-limited addresses not activated");
+    }
+
+    std::string fromAddress = ParseAddress(request.params[0]);
+    uint32_t windowBlocks = request.params[1].getInt<uint32_t>();
+    uint32_t removalDelay = (request.params.size() > 2 && !request.params[2].isNull()) ? request.params[2].getInt<uint32_t>() : 1008;
+    bool hasCap = (request.params.size() > 3 && !request.params[3].isNull());
+    std::string redeemAddress = (request.params.size() > 4 && !request.params[4].isNull() && !ParseText(request.params[4]).empty()) ? ParseOmniAddress(request.params[4]) : "";
+    bool forceNft = (request.params.size() > 5 && !request.params[5].isNull()) ? request.params[5].get_bool() : false;
+
+    EnsureNotProcessingBlock();
+
+    // NFT holdings per property: drives the section 9.3 warning and the
+    // default cap for NFT properties (token count held).
+    std::map<uint32_t, int64_t> nftTokensByProperty;
+    int64_t totalNftTokens = 0;
+    if (pDbNFT != nullptr) {
+        const auto rangesByProperty = pDbNFT->GetAddressNonFungibleTokens(0, fromAddress);
+        for (const auto& propRanges : rangesByProperty) {
+            int64_t n = 0;
+            for (const auto& range : propRanges.second) {
+                n += (range.second - range.first) + 1;
+            }
+            if (n > 0) {
+                nftTokensByProperty[propRanges.first] = n;
+                totalNftTokens += n;
+            }
+        }
+    }
+    if (totalNftTokens > 0 && !forceNft) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Address %s holds %d non-fungible token(s). Protect-all-holdings also marks NFT properties, and NFT sends count against a mark by token count. Re-run with forcenft=true to acknowledge and proceed.", fromAddress, totalNftTokens));
+    }
+
+    struct MarkTarget { uint32_t propertyId; int64_t cap; };
+    std::vector<MarkTarget> targets;
+    UniValue skipped(UniValue::VARR);
+    {
+        LOCK(cs_tally);
+        CMPTally* tally = getTally(fromAddress);
+        if (tally == nullptr) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Address not found");
+        }
+        std::set<uint32_t> seen;
+        tally->init();
+        uint32_t propertyId = 0;
+        while (0 != (propertyId = tally->next())) {
+            seen.insert(propertyId);
+            int64_t available = GetAvailableTokenBalance(fromAddress, propertyId);
+            auto nftIt = nftTokensByProperty.find(propertyId);
+            int64_t nftCount = (nftIt != nftTokensByProperty.end()) ? nftIt->second : 0;
+            if (available <= 0 && nftCount <= 0) {
+                continue;
+            }
+            if (mapRateLimits.count(RateLimitKey{fromAddress, propertyId}) > 0) {
+                UniValue entry(UniValue::VOBJ);
+                entry.pushKV("propertyid", (uint64_t) propertyId);
+                entry.pushKV("reason", "already has an active rate-limit mark");
+                skipped.push_back(entry);
+                continue;
+            }
+            int64_t cap = hasCap ? ParseAmount(request.params[3], isPropertyDivisible(propertyId))
+                                 : (available > 0 ? available : nftCount);
+            if (cap <= 0) {
+                UniValue entry(UniValue::VOBJ);
+                entry.pushKV("propertyid", (uint64_t) propertyId);
+                entry.pushKV("reason", "cap is zero");
+                skipped.push_back(entry);
+                continue;
+            }
+            targets.push_back(MarkTarget{propertyId, cap});
+        }
+        // NFT properties held only as tokens (no fungible tally balance).
+        for (const auto& kv : nftTokensByProperty) {
+            if (seen.count(kv.first) > 0) {
+                continue;
+            }
+            if (mapRateLimits.count(RateLimitKey{fromAddress, kv.first}) > 0) {
+                UniValue entry(UniValue::VOBJ);
+                entry.pushKV("propertyid", (uint64_t) kv.first);
+                entry.pushKV("reason", "already has an active rate-limit mark");
+                skipped.push_back(entry);
+                continue;
+            }
+            int64_t cap = hasCap ? ParseAmount(request.params[3], isPropertyDivisible(kv.first)) : kv.second;
+            if (cap > 0) {
+                targets.push_back(MarkTarget{kv.first, cap});
+            }
+        }
+    }
+
+    if (wallet) {
+        wallet->BlockUntilSyncedToCurrentChain();
+    }
+
+    UniValue marked(UniValue::VARR);
+    for (const auto& target : targets) {
+        std::vector<unsigned char> payload = CreatePayload_RateLimitMark(target.propertyId, static_cast<uint64_t>(target.cap), windowBlocks, removalDelay);
+        uint256 txid;
+        std::string rawHex;
+        int result = WalletTxBuilder(fromAddress, "", redeemAddress, 0, payload, txid, rawHex, autoCommit, pwallet.get());
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("propertyid", (uint64_t) target.propertyId);
+        if (result != 0) {
+            entry.pushKV("reason", error_str(result));
+            skipped.push_back(entry);
+        } else {
+            entry.pushKV("txid", autoCommit ? txid.GetHex() : rawHex);
+            marked.push_back(entry);
+        }
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("marked", marked);
+    response.pushKV("skipped", skipped);
+    return response;
 }
 
 static UniValue omni_sendratelimitremove(const JSONRPCRequest& request)
@@ -2597,7 +2786,8 @@ static const CRPCCommand commands[] =
     { "omni layer (transaction creation)", "omni_senddisablefreezing",     &omni_senddisablefreezing,     {"fromaddress", "propertyid"} },
     { "omni layer (transaction creation)", "omni_sendfreeze",              &omni_sendfreeze,              {"fromaddress", "toaddress", "propertyid", "amount"} },
     { "omni layer (transaction creation)", "omni_sendunfreeze",            &omni_sendunfreeze,            {"fromaddress", "toaddress", "propertyid", "amount"} },
-    { "omni layer (transaction creation)", "omni_sendratelimitmark",       &omni_sendratelimitmark,       {"fromaddress", "propertyid", "cap", "windowblocks", "removaldelay", "redeemaddress"} },
+    { "omni layer (transaction creation)", "omni_sendratelimitmark",       &omni_sendratelimitmark,       {"fromaddress", "propertyid", "cap", "windowblocks", "removaldelay", "redeemaddress", "forcenft"} },
+    { "omni layer (transaction creation)", "omni_sendratelimitmarkall",    &omni_sendratelimitmarkall,    {"fromaddress", "windowblocks", "removaldelay", "cap", "redeemaddress", "forcenft"} },
     { "omni layer (transaction creation)", "omni_sendratelimitremove",     &omni_sendratelimitremove,     {"fromaddress", "propertyid", "redeemaddress"} },
     { "omni layer (transaction creation)", "omni_sendadddelegate",         &omni_sendadddelegate,         {"fromaddress", "propertyid", "delegateaddress"} },
     { "omni layer (transaction creation)", "omni_sendremovedelegate",      &omni_sendremovedelegate,      {"fromaddress", "propertyid", "delegateaddress"} },
