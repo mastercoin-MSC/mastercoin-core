@@ -41,7 +41,7 @@ use crate::json::{obj, parse_json, Json};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const COLAB_NOTEBOOK_URL: &str =
-    "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
+    "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/main/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
 
 pub(crate) const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "preimage",
@@ -657,6 +657,22 @@ fn tool_definitions() -> Vec<Json> {
             ),
         ),
         tool_def(
+            "omni_get_active_markets",
+            "List all active MetaDEx markets (property pairs with live offers) via omni_getactivemarkets (read-only).",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "omni_get_orderbook",
+            "Query the MetaDEx orderbook for a property offered for sale, optionally filtered to a desired property, via omni_getorderbook (read-only).",
+            schema_obj(
+                vec![
+                    ("property_id", prop_num("Omni property ID for sale (1..=4294967295)")),
+                    ("property_id_desired", prop_num("Optional desired Omni property ID filter (1..=4294967295)")),
+                ],
+                vec!["property_id"],
+            ),
+        ),
+        tool_def(
             "commerce_wot_summary",
             "Read-only summary of the local Private Web-of-Trust (WOT) store configured via --wot-store (trusted seeds, verified cards, attestations, blinded trade proofs, and anonymous reviews).",
             schema_obj(vec![], vec![]),
@@ -708,6 +724,8 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "omni_get_nfts" => tool_omni_get_nfts(args, cfg),
         "omni_list_proposals" => tool_omni_list_proposals(args, cfg),
         "omni_get_proposal" => tool_omni_get_proposal(args, cfg),
+        "omni_get_active_markets" => tool_omni_get_active_markets(cfg),
+        "omni_get_orderbook" => tool_omni_get_orderbook(args, cfg),
         "commerce_wot_summary" => tool_commerce_wot_summary(cfg),
         "commerce_wot_verify_passport" => tool_commerce_wot_verify_passport(args),
         "commerce_wot_evaluate" => tool_commerce_wot_evaluate(args, cfg),
@@ -1616,6 +1634,38 @@ fn tool_omni_get_proposal(args: &Json, cfg: &McpConfig) -> (bool, String) {
     match rpc_call(cfg, "omni_getproposal", &params) {
         Ok(raw) => (false, raw),
         Err(e) => (true, format!("omni_getproposal failed: {}", e)),
+    }
+}
+
+fn tool_omni_get_active_markets(cfg: &McpConfig) -> (bool, String) {
+    match rpc_call(cfg, "omni_getactivemarkets", "[]") {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_getactivemarkets failed: {}", e)),
+    }
+}
+
+fn tool_omni_get_orderbook(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(v) = args.get("property_id") else {
+        return (true, "missing required parameter 'property_id'".to_string());
+    };
+    let property_id = match parse_strict_u32(v, 1, u32::MAX, "property_id") {
+        Ok(n) => n,
+        Err(e) => return (true, e),
+    };
+    let mut param_items = vec![Json::Number(property_id as f64)];
+    if let Some(v) = args.get("property_id_desired") {
+        if !matches!(v, Json::Null) {
+            let desired = match parse_strict_u32(v, 1, u32::MAX, "property_id_desired") {
+                Ok(n) => n,
+                Err(e) => return (true, e),
+            };
+            param_items.push(Json::Number(desired as f64));
+        }
+    }
+    let params = Json::Array(param_items).to_json_string();
+    match rpc_call(cfg, "omni_getorderbook", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_getorderbook failed: {}", e)),
     }
 }
 
@@ -2586,6 +2636,98 @@ mod tests {
         )
         .unwrap();
         assert!(r_bad_pid.contains("\"isError\":true"), "r_bad_pid: {r_bad_pid}");
+
+        rpc_thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_mcp_metadex_orderbook_tools_and_validation() {
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+        let rpc_thread = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = rpc_listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains(r#""method":"omni_getactivemarkets""#)
+                        && req.contains(r#""params":[]"#)
+                    {
+                        r#"{"result":[{"propertyid":3,"propertyiddesired":1}],"error":null,"id":1}"#
+                            .to_string()
+                    } else if req.contains(r#""method":"omni_getorderbook""#)
+                        && req.contains(r#""params":[3]"#)
+                    {
+                        r#"{"result":[{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","unitprice":"0.00005000"}],"error":null,"id":1}"#
+                            .to_string()
+                    } else if req.contains(r#""method":"omni_getorderbook""#)
+                        && req.contains(r#""params":[3,1]"#)
+                    {
+                        r#"{"result":[{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","unitprice":"0.00006000"}],"error":null,"id":1}"#
+                            .to_string()
+                    } else {
+                        r#"{"result":null,"error":{"code":-32602,"message":"unexpected params"},"id":1}"#
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = McpConfig::default();
+        cfg.rpc_addr = rpc_addr;
+
+        // tools/list advertises both new tools
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":70,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(list_resp.contains("omni_get_active_markets"), "list: {list_resp}");
+        assert!(list_resp.contains("omni_get_orderbook"), "list: {list_resp}");
+
+        // 1. omni_get_active_markets dispatches omni_getactivemarkets with []
+        let r1 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"omni_get_active_markets","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r1.contains("\"isError\":false") && r1.contains("propertyiddesired"), "r1: {r1}");
+
+        // 2. omni_get_orderbook with property_id only
+        let r2 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":3}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r2.contains("\"isError\":false") && r2.contains("0.00005000"), "r2: {r2}");
+
+        // 3. omni_get_orderbook with property_id + property_id_desired
+        let r3 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":3,"property_id_desired":1}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r3.contains("\"isError\":false") && r3.contains("0.00006000"), "r3: {r3}");
+
+        // 4. Validation failures never reach the RPC mock
+        for (id, args) in [
+            (74, r#"{"property_id":0}"#),
+            (75, r#"{"property_id":1.5}"#),
+            (76, r#"{"property_id":-3}"#),
+            (77, r#"{"property_id":3,"property_id_desired":0}"#),
+            (78, r#"{}"#),
+        ] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"omni_get_orderbook","arguments":{args}}}}}"#
+            );
+            let r_bad = handle_mcp_line(&req, &cfg).unwrap();
+            assert!(r_bad.contains("\"isError\":true"), "args {args}: {r_bad}");
+        }
 
         rpc_thread.join().unwrap();
     }
