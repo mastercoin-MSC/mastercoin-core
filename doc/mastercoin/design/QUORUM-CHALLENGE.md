@@ -12,6 +12,13 @@ assuming a quorum is the answer"). Base: `design/306-force-exit-complete`
 active-malice hardening + BitVM claim-track evaluation");
 `doc/mastercoin/design/FORCE-EXIT.md` confirmed present at that HEAD
 (1,256 lines). Job branch: `muse/20261217-306-quorum-challenge`.
+**Second-verdict corrections (18 Dec 2026):** narrowed to answer
+DeepSeek's independent second verdict (`306-SECOND-VERDICT.md`,
+draft PR #445, findings F-Q1–F-Q3, F-A3, F-S1–F-S2). The MIXED
+headline is unchanged; Q2b, Q6, §5.2 and §5.3 no longer claim
+more than the exhibited objects support. Where a gap was closed
+only downstream in `REGISTRY-SPEC.md` (draft PR #422), the exact
+section is cited; where it remains open, this document says so.
 Citation convention, because both documents number from §1:
 §-citations are to `FORCE-EXIT.md` unless another file is named
 — *except* references in the forms §3.0–§3.5, §5.1–§5.3, and any
@@ -77,7 +84,13 @@ each surviving function hangs on.
   tag as nullifier), 64-bit Bulletproofs, asset surjection, Schnorr
   balance proof, zero trusted setup (§10.3; `PRIVACY-FOUNDATION.md`
   §2). Bitcoin Script has no opcodes for this arithmetic (§10.3,
-  B-full discussion).
+  B-full discussion). Load-bearing within A-PROOF, stated
+  explicitly because §5.3 below hangs on it: **each note has
+  exactly one canonical nullifier, a deterministic function of its
+  spend secret.** A stack admitting a second nullifier formula for
+  one note (this repository's closed dual-nullifier double-spend,
+  `PRIVACY-HARDENING-AUDIT.md` P4-F3/P4-F7) is outside A-PROOF as
+  used here.
 - **A-DENOM.** Fixed denominations with batched vault creation are
   the design's stated direction (§5; §8 decision 3, "ruling 3"
   below), with parameters not yet set (§6 item 6; §8 decision 4).
@@ -102,7 +115,7 @@ points against a design round 2 already abandoned.
 |---|---|---|
 | Q1 | **Backing co-custody:** vault spends need operator signatures. §5 form (superseded): 2-of-3 operators *alone*, OR holder after CLTV. §9.3 form: holder key AND 2-of-3 operator keys; no operator-only path ever. | §5 (superseded); §9.3 path 1; §12 item 1 |
 | Q2a | **Peg-in backing attestation:** standing behind "this note is backed by BTC". Baseline form: peg-in to the federation 2-of-3 P2SH reserve / bridge wallet, swept on a schedule. §9.3 form: depositor funds the vault script directly; operators never hold peg-in funds. | §3; §2.4.4 items 1–3 as cited in §3, §5 item 1; §9.3 (peg-in paragraph); §12 item 2 |
-| Q2b | **Issuance / unique assignment:** admitting a note and binding (note commitment ↔ one vault outpoint) so one vault cannot back two notes. Operators admit or refuse; the binding lives in the anchored state root; wallet-side inclusion-proof verification is specified as new work. | §7 "Mis-issuance while alive (A9)"; §9.3 (refusal of admission); §9.6 first bullet; §12 item 4 |
+| Q2b | **Issuance / unique assignment:** admitting a note and binding (note commitment ↔ one vault outpoint): *vault→note* direction (one vault cannot be shown as two notes), *note→vault* direction (one note cannot be shown as two vaults), and the (vault, commitment, nullifier) triple jointly. Operators admit or refuse; the binding lives in the anchored state root; wallet-side inclusion-proof verification is specified as new work. §3.2 grades the directions separately; they do not share a verdict. | §7 "Mis-issuance while alive (A9)"; §9.3 (refusal of admission); §9.6 first bullet; §12 item 4 |
 | Q3 | **Cooperative peg-out and denomination split:** live exit before `CLTV_T`, ordinary peg-out, splitting/re-denomination — all via the cooperative path. | §9.3 path 1 ("Every live spend — transfer rotation, ordinary peg-out, denomination split"); §11.1 R-A1 |
 | Q4 | **Transfer finalisation / rotation co-signing:** re-binding backing to a transferee. §5/§6 form: re-bound exit at transfer finalisation while quorum is alive. §9.4 form: rotation — vault spent via path 1 (sender + operators) into a fresh same-denomination vault naming the recipient; intra-epoch fallback is decrementing pre-signed cooperative exits. | §5; §6 item 2; §9.4; §12 item 3 |
 | Q5 | **Pre-signed template co-signing:** operators pre-sign peg-out / same-holder re-vault templates at each binding (holder countersigns at use); optional per-vault 3-of-3 ephemeral operator keys under a key-deletion assumption. | §9.2 Fact 1; §9.3 (templates paragraph); §9.7 first bullet; §12 item 5; §11.1 R-A6 |
@@ -160,7 +173,16 @@ ship and not a redesign of §9–§12.
   any destination (exit), or to several smaller-denomination NQ
   vaults plus change (split), publishing the note nullifier in the
   exit transaction so the §5/§9.5 (vault, nullifier) pair rule keeps
-  its meaning for any pool or watcher that later imports it.
+  its meaning for any pool or watcher that later imports it. That
+  meaning is conditional, and NQ does not enforce the condition:
+  nothing binds the *published* nullifier to the vault's committed
+  `C` (§3.2), so the pair rule works only if the holder publishes
+  the note's true canonical nullifier (A-PROOF, §1). An exit
+  publishing a foreign or wrong nullifier leaves the true nullifier
+  unspent, and "exit then re-present in a resumed pool" (the first
+  double-claim direction §9.5 names) is then not defeated by the
+  import rule §9.5 relies on. Binding the published nullifier to
+  `C` is residue (§5.2), not an NQ property.
 
 NQ deliberately keeps everything in §9.3 that is not a quorum
 signature: segregation, fixed denominations, NUMS internal key,
@@ -259,14 +281,36 @@ output key is then a BIP-341 commitment to `T(C, P_H)`: to present
 the *same* vault as backing a second commitment `C' ≠ C`, an
 attacker must exhibit a tree `T(C', ·)` with the same Taproot
 merkle root — a hash collision against the Taproot commitment, not
-a signature forgery and not an operator's permission. The note
-opening names one outpoint (as §9.6 acceptance already requires:
-"the vault outpoint, verified unspent on L1"), redemption/exit
-spends that outpoint under the pair rule, so supply accounting is
+a signature forgery and not an operator's permission. That proves
+the **vault→note direction only**: one vault cannot be shown as
+two different notes — the direction §9.6 names ("the anchored root
+commits to one binding per vault"). The note opening names one
+outpoint (as §9.6 acceptance already requires: "the vault outpoint,
+verified unspent on L1"), and redemption/exit spends that outpoint
+under the pair rule, so supply accounting against *inflation* is
 per-vault: an attacker who funds *two* vaults committing the same
 `C` has funded two denominations of real BTC and can exit each
-once — over-funding with their own money, not inflation. While the
-vault is unspent, the chain sees a 32-byte P2TR key; `C` is
+once with their own money — no unbacked note is created. That
+answers inflation; it does **not** answer the second uniqueness
+failure mode, **double-assignment / double-sale**: one note `C`
+(one spend secret, one canonical nullifier) committed in two
+vaults and handed to two recipients, each of whom pays believing
+they hold the unique note. In NQ's rotation-only base (§3.0) that
+attack is excluded only because bearer circulation without
+rotation is excluded; wherever off-chain circulation is the point
+(§3.5; the ordering layer's whole purpose), the same `C` *can*
+circulate against two vaults and the **note→vault direction**
+(one note cannot be shown as two vaults) is live — and the
+commitment-in-vault exhibit does not prove it. (Corroboration
+that the gap is real, not a reading artefact: the sibling-lineage
+`FORCE-EXIT-416-AUDIT.md` finds the build's binding keyed "on the
+vault only", i.e. one note → many vaults, F2.) Nor does the
+exhibit bind the **(vault, `C`, nullifier) triple**: `T(C, P_H)`
+binds `C` to the vault and an exit publishes a (vault, nullifier)
+pair, but nothing in NQ binds the published nullifier to `C` — a
+property the quorum supplied implicitly through its nullifier-set
+bookkeeping (Q7), which NQ deletes (consequence in §3.0, exit
+item). While the vault is unspent, the chain sees a 32-byte P2TR key; `C` is
 revealed to each successive recipient inside the note opening
 (they recompute the output key before accepting — T4, §9.3/§9.6),
 not to the public, until a script-path spend reveals the leaf,
@@ -283,12 +327,17 @@ enforced by hash binding instead of operator bookkeeping. What the
 exhibit does *not* do, and must not be read as doing: it does not
 make two off-chain claims on the *note* impossible to *utter* — a
 sender can still hand copies of a note opening to two people. It
-makes only one of them able to rotate or exit the vault (UTXO
-single-spend), and acceptance-finality for the other is the Q7
-question, answered in §3.5. **Q2b as assignment-to-backing:
-inherited, replaced by the Taproot commitment above. The committee
-signature was never the binding object; at best it attested
-bookkeeping that a hash commitment makes checkable.**
+makes only one of them able to rotate or exit *a given* vault
+(UTXO single-spend), and acceptance-finality for the other is the
+Q7 question, answered in §3.5. **Q2b, vault→note direction:
+inherited, replaced by the Taproot commitment above. The
+note→vault direction and the (vault, commitment, nullifier)
+binding are not replaced by it: they move to §5.2's surviving
+surface as part of the ordering/admission function. The committee
+signature was never the binding object for the direction that is
+inherited; at best it attested bookkeeping that a hash commitment
+makes checkable — and for the residue directions, bookkeeping of
+exactly that kind is what §5.2's function must still supply.**
 
 ### 3.3 Q4 (rotation) and Q5 (templates): the sender is already a signer; templates lose their quorum reason to exist
 
@@ -347,14 +396,22 @@ checked by the §3.2 parser rule, and "aggregate solvency" is the
 conjunction of per-vault checks.
 *Exhibit:* the turnstile becomes a trivial parser identity over
 the vault set: `sum over unspent denomination-D vaults` versus
-`count of live notes of denomination D`, with the
-§3.2 commitment-in-vault binding making the two sets
-pair explicitly instead of only in aggregate — strictly stronger
-than the "aggregate ZK solvency constrains aggregate backing, not
-per-vault assignment" position §7/§9.6 record as an open
-sub-problem (A9). No operator needs to compute or attest the
-identity for a wallet to check its own conjunct. **Q8: inherited
-(per-vault parser checks replace aggregate attestation).**
+`count of live notes of denomination D`. The §3.2
+commitment-in-vault binding pairs each vault to at most one
+commitment (vault→note); it pairs the two sets *bijectively* only
+once the note→vault direction is also enforced, and that
+direction is §5.2 residue, not part of this exhibit — so the
+strictly-stronger-than-aggregate pairing is claimed here only
+conditional on §5.2's admission function, not as a
+commitment-in-vault property. With that condition the pairing is
+strictly stronger than the "aggregate ZK solvency constrains
+aggregate backing, not per-vault assignment" position §7/§9.6
+record as an open sub-problem (A9); without it, a wallet can still
+check its own conjunct (its vault exists, is unspent, commits its
+`C`), which is all the per-vault replacement needs. No operator
+needs to compute or attest the identity for a wallet to check its
+own conjunct. **Q8: inherited (per-vault parser checks replace
+aggregate attestation; exact set-pairing conditional on §5.2).**
 
 **Q6.** A quorum-signed checkpoint does two things an unsigned
 `MSC1` anchor does not: it attributes the root to the operator
@@ -384,8 +441,18 @@ retained, the root is not so derivable; that remainder belongs to
 Q7 and is priced in §3.5 — but note that what survives there is
 "someone must publish attributable roots", not "2-of-3 vault
 keyholders must sign them". **Q6 as a quorum-signature function:
-inherited. (An attributable-publication residue survives only
-inside Q7; see §5.2.)**
+inherited conditional on the fixed-derivation item** (§6 item 3:
+the parser-derived root's fixed derivation, including how "all
+unspent vaults" are enumerated, is open spec work — an item this
+evaluation commissions, not an object it exhibits).
+Downstream status, recorded so the condition is not mistaken for
+discharged: `REGISTRY-SPEC.md` §1.2 (draft PR #422) specifies a
+fixed derivation for state carried *in registry batches*
+(state components §1.2.2, deposit admission §1.3.2); NQ's
+chain-scan enumeration of unmarked P2TR vaults — a public vault
+marker, or a served set (§4.1 item 2 below) — is **not specified
+there or anywhere else**. (An attributable-publication residue
+survives only inside Q7; see §5.2.)**
 
 **Q9.** Resumption exists because a *pool* must reconcile its
 off-chain books with exits that happened while it was down
@@ -582,6 +649,20 @@ NQ (§5: "live note count *per denomination*"); NQ does not change
 that term, and no construction in this evaluation recovers the
 pooled design's cross-denomination ambiguity.
 
+**Stated in anonymity-bar language (batched, denomination-uniform
+publication with no added linkability — the constraint the
+downstream registry was asked to enforce): NQ's publication is
+not batched or denomination-uniform by construction.** NQ
+publishes per-vault funding and rotation transactions as holders
+act; fixed denominations (A-DENOM) make vault *values* uniform,
+but nothing in NQ makes their *publication* batched or uniform —
+batching is untrusted coordination with the unbatched fallback
+always available (§4.3 item 3 below), and an unbatched rotation
+adds the deterministic L1 link priced in item 1 above. This is
+disclosed as a cost throughout this section (NQ is nowhere claimed
+anonymous); it is recorded here in bar language so the gap the
+registry must close is named in the same terms as the bar.
+
 ### 4.2 Per-note on-chain footprint versus pooled backing
 
 Measured anchors (kept with their labels): legacy pooled peg-in
@@ -716,13 +797,13 @@ which is a market bound, not a protocol window.
 |---|---|---|---|
 | Q1 | Backing co-custody (§9.3 path 1) | **INHERITED** | One holder `CHECKSIG` Tapscript leaf under a NUMS internal key (§3.0, §3.1) |
 | Q2a | Peg-in backing attestation | **INHERITED** | Parser rule over the vault outpoint: value = `D`, unspent, output key recomputed from NUMS + presented tree (§3.2) |
-| Q2b | Unique (commitment ↔ vault) assignment | **INHERITED** | Commitment-in-vault: script tree `T(C, P_H)`; BIP-341 output key binds `C`; second assignment needs a Taproot hash collision (§3.2) |
+| Q2b | Unique (commitment ↔ vault) assignment | **Vault→note: INHERITED. Note→vault + (vault, `C`, nullifier): surviving surface (§5.2)** | Vault→note: commitment-in-vault, script tree `T(C, P_H)`; showing one vault as two notes needs a Taproot hash collision (§3.2). Note→vault (double-assignment/double-sale) and nullifier↔`C` binding: no holder-only object exhibited; part of the ordering/admission function (§3.2, §5.2) |
 | Q3 | Cooperative peg-out / denomination split | **INHERITED** | Same holder leaf; split = holder spend into smaller-denomination vaults + change (§3.1) |
 | Q4 | Rotation co-signing | **INHERITED** | Sender-only rotation (§9.2 Fact 3 carried to its conclusion); recipient verifies the rotation tx, §9.4's rule re-aimed (§3.3) |
 | Q5 | Pre-signed template co-signing | **INHERITED (vacated)** | Deletion; holder signs at use time (§3.3). R-A6 leaves with it |
-| Q6 | Quorum-signed checkpoints | **INHERITED as a quorum function** | Parser-derived roots over L1-visible state + anyone-broadcast `MSC1` anchor; attribution needs one signer per statement (§3.4) |
+| Q6 | Quorum-signed checkpoints | **INHERITED conditional on the fixed-derivation item** (§6 item 3) | Parser-derived roots over L1-visible state + anyone-broadcast `MSC1` anchor; attribution needs one signer per statement (§3.4). Batch-carried derivation specified downstream (`REGISTRY-SPEC.md` §1.2); NQ chain-scan vault enumeration **not yet specified** |
 | Q7 | Shared state / ordering for final off-chain shielded transfers | **LOAD-BEARING as a function; INHERITED as a quorum** | No holder-only object exists under A-SCRIPT+A-BTC+A-PROOF+A-LIVE (§3.5 proof). Satisfied by Bitcoin ordering (rotation), by #336-pattern consensus (out of scope), or by a keyless registry (§5.2) |
-| Q8 | Aggregate solvency attestation | **INHERITED** | Per-vault parser checks; aggregate = conjunction under Q2b binding (§3.4) |
+| Q8 | Aggregate solvency attestation | **INHERITED** (exact set-pairing conditional on §5.2) | Per-vault parser checks; aggregate = conjunction; vault→note pairing by `T(C, P_H)`, bijective pairing needs §5.2's note→vault enforcement (§3.4) |
 | Q9 | Quorum resumption operation | **INHERITED (dissolved)** | Per-wallet chain rescan under the pair rule (§3.4) |
 | Q10 | Batching coordination | **INHERITED as trust** | Joint transactions with per-participant full-output verification; untrusted assembler (§3.4) |
 
@@ -738,9 +819,18 @@ following, and nothing else:
 > them so each nullifier is ordered at most once, (c) serves the
 > note-commitment and nullifier-set data (or proofs against
 > published roots over them) that wallets need to build and verify
-> A-PROOF transfers, and (d) publishes attributable roots over
+> A-PROOF transfers, (d) publishes attributable roots over
 > (a)–(c) often enough that equivocation produces publishable
-> evidence (§9.6 detection standard).
+> evidence (§9.6 detection standard), and (e) **admits notes
+> against backing in the directions §3.2's commitment-in-vault
+> does not cover: enforces note→vault uniqueness (one commitment
+> admitted against at most one vault — the double-assignment /
+> double-sale exclusion) and binds each admitted/published
+> nullifier to its note commitment, completing the (vault,
+> commitment, nullifier) triple.** Item (e) is why the surface is
+> an ordering-*and-admission* function: ordering spent nullifiers
+> cannot exclude a double-sale of a note that was doubly admitted
+> before any nullifier moved.
 
 Properties of that surface, each forced by §3 above and each a
 correction to how the current design bundles it:
@@ -786,6 +876,30 @@ correction to how the current design bundles it:
   enforce what a co-signature synchronises (§9.2 Fact 2), so the
   re-derivation terminates at covenants (A-SCRIPT's named
   primitives), not at a committee.
+- **Both halves fail if A-PROOF's canonical-nullifier content
+  (§1: exactly one canonical nullifier per note) is relaxed.**
+  Every INHERITED verdict that touches spentness (Q2b's pair rule,
+  Q6/Q8's state accounting) and §3.5's proof itself ("same
+  nullifier" is what makes the two payloads a double-spend)
+  presuppose it. Admit a second nullifier formula for one note —
+  the failure this repository already found and closed once
+  (`PRIVACY-HARDENING-AUDIT.md` P4-F3/P4-F7, dual-nullifier
+  double-spend via proof-kind switching) — and Q7's verdict does
+  not merely weaken: *not even a perfect ordering can exclude the
+  double-spend*, because the two spends carry different tags and
+  no ordering sees them as conflicting. Canonical single nullifier
+  per note is therefore a killing assumption for the whole
+  evaluation, not background notation.
+- **The INHERITED half fails in part if A-DENOM (fixed
+  denominations, §1) is relaxed.** Q2a's parser rule ("value
+  exactly `D`") and Q8's solvency identity ("sum over unspent
+  denomination-`D` vaults" against "count of live notes of
+  denomination `D`") are stated over fixed denominations;
+  variable-amount vaults break both replacements as exhibited
+  (backing becomes an amount-attestation problem again, not an
+  existence check) and dissolve the denomination-uniform unit
+  every §4.1 anonymity statement is relative to. Q1/Q3/Q4/Q5 are
+  denomination-agnostic and survive the relaxation.
 - The **LOAD-BEARING** half (Q7) fails — in the direction of full
   INHERITED — if any one of its assumptions is *given up by
   decision*: accept provisional (non-final) off-chain receipts
@@ -802,12 +916,14 @@ correction to how the current design bundles it:
 **One-sentence form, quotable only under the claim boundary
 above:** the 2-of-3 signature quorum over BTC vaults is
 inherited from the federation the pool started as — custody,
-peg-in attestation, unique issuance, rotation, peg-out, and
-solvency all admit holder-only or parser-verifiable objects
-exhibited in §3 above — while exactly one collective function,
-ordering-and-publication for final off-chain shielded transfers,
-is load-bearing under #306's stated assumptions, and it needs no
-keys, no threshold, and no seat in any vault script.
+peg-in attestation, vault→note issuance uniqueness, rotation,
+peg-out, and per-vault solvency all admit holder-only or
+parser-verifiable objects exhibited in §3 above — while exactly
+one collective function, ordering, publication *and admission*
+(note→vault uniqueness and nullifier binding included) for final
+off-chain shielded transfers, is load-bearing under #306's stated
+assumptions, and it needs no keys, no threshold, and no seat in
+any vault script.
 
 ## 6. Decisions this evaluation puts to the maintainer
 
