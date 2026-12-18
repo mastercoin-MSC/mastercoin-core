@@ -14,6 +14,15 @@ Base: `muse/20261217-306-quorum-challenge` on top of
 `b060c007b7720859fe3bbef67b75c4c06f491aad` ("docs: #306
 quorum-assumption challenge — evaluation (MIXED verdict)").
 Job branch: `muse/20261217-306-ordering-challenge`.
+**Second-verdict corrections (18 Dec 2026):** narrowed to answer
+DeepSeek's independent second verdict (`306-SECOND-VERDICT.md`,
+draft PR #445, findings F-O1–F-O4, F-A1–F-A2, F-S1, F-S3). The
+NON-CUSTODIAL headline stands on the full tier; the hash-tier
+safety claim, the "bounded by anchor fees" claim, the §5.2 scope
+claim, the §4 ladder's floor, and the tier-choice framing are
+corrected below. Where a gap was closed only downstream in
+`REGISTRY-SPEC.md` (draft PR #422), the exact section is cited;
+OC as exhibited does not contain those mechanisms.
 Citation convention: §-citations are to `FORCE-EXIT.md` unless
 another file is named; Q-numbers and references in the forms
 "QUORUM §x" are to `QUORUM-CHALLENGE.md`; references marked
@@ -57,14 +66,19 @@ redesigned: adopting anything exhibited below remains a
 maintainer decision (§6 below).
 
 **One-sentence form, quotable only under that boundary:**
-ordering can be made non-custodial *for safety* — the §3
-exhibit reduces every ordering sub-function to labour plus
-liveness, verified against Bitcoin-anchored, validity-carrying
-batches under a deterministic parser fork-choice — at two
-stated prices: receipt finality waits for anchor confirmation
-instead of an orderer's acknowledgement (§1, §4), and data
-availability is either paid for on L1 or supplied by untrusted
-mirrors whose failure delays but cannot falsify (§3.4).
+ordering can be made non-custodial *for safety* **at the full
+on-chain data tier** — the §3 exhibit there reduces every
+ordering sub-function to labour plus liveness, verified against
+Bitcoin-anchored, validity-carrying batches under a
+deterministic parser fork-choice — while **at the hash tier,
+equivocation resolution additionally requires a DA-wait/demotion
+rule that OC does not exhibit** (§3.1, §3.4, §5.1 O4/O5), at two
+further stated prices: receipt finality waits for anchor
+confirmation instead of an orderer's acknowledgement (§1, §4),
+and data availability is either paid for on L1 or supplied by
+untrusted mirrors whose *total* failure delays but cannot
+falsify — whose *selective* failure is precisely the hash-tier
+gap (§3.4).
 
 ---
 
@@ -76,7 +90,10 @@ QUORUM §1's assumption list, adopted unchanged: **A-SCRIPT**
 **A-BTC** (Mastercoin consensus cannot move real BTC; no
 consensus change assumed for #306), **A-PROOF** (the existing
 Triptych / 64-bit Bulletproofs / surjection / Schnorr-balance
-stack, zero trusted setup), **A-DENOM** (fixed denominations,
+stack, zero trusted setup — **including exactly one canonical
+nullifier per note, a deterministic function of its spend
+secret**; OC clause (ii) in §3 is meaningless without it, §5.3
+below), **A-DENOM** (fixed denominations,
 batched vault creation), **A-LIVE** (the exit case assumes no
 live party beyond holder and miner), **A-THREAT** (up to 2-of-3
 operators actively malicious and live from day one, §9.1). Two
@@ -204,16 +221,25 @@ the question §3 below must answer:
 - **O4 (data availability).** *Current:* R-A4 verbatim — "data
   withholding of note/nullifier trees blocks *transfer* proofs
   and challenge construction (never path-2 exit, which is
-  data-light by design)" (§11.1). Safety: **cannot steal,
-  double-spend, or strand backing**; the worst case is a holder
-  who can exit but cannot transfer shielded or prove a binding
-  to a transferee (§9.6). This is the one sub-function that is
-  already liveness-only *for backing* in the current design —
-  provided wallets mirror their own binding data at acceptance
-  (§9.6), without which O4 failure degrades into receipt risk.
-  *Question:* can availability itself be made permissionless
-  (anyone may supply the data, verified against O1's root), and
-  what does guaranteeing it on L1 cost?
+  data-light by design)" (§11.1). Safety for *backing*:
+  **cannot steal or strand vaulted BTC**; the worst case is a
+  holder who can exit but cannot transfer shielded or prove a
+  binding to a transferee (§9.6). One precision an earlier draft
+  of this paragraph got wrong, corrected here because §3 turns
+  on it: **total** withholding (bytes lost to every verifier) is
+  liveness, but **selective** withholding at the hash tier —
+  denying an earlier-anchored batch's bytes to some verifiers
+  while floating a conflicting later batch — is
+  equivocation-by-withholding, a *safety* failure in §1's sense
+  (one note's value made finally acceptable twice, to different
+  verifiers); §3.1/§3.4 construct it. For backing in the
+  *current* design O4 remains liveness-only — provided wallets
+  mirror their own binding data at acceptance (§9.6), without
+  which O4 failure degrades into receipt risk. *Question:* can
+  availability itself be made permissionless (anyone may supply
+  the data, verified against O1's root), what rule keeps
+  selective withholding from forking honest verifiers, and what
+  does guaranteeing availability on L1 cost?
 - **O5 (equivocation).** *Current:* detection without
   resolution (§9.6). Two signed roots for one epoch are
   publishable evidence, but no rule in §9–§12 tells two honest
@@ -237,10 +263,24 @@ circulation against §9.4 — it makes the *note-layer order*
 trustless wherever transfers are anchored, while backing
 safety for the recipient still comes from rotation (or from
 knowingly carrying R-A3 until rotation, §9.4). Any reading of
-§3 below that claims otherwise overclaims. Second, **the exit
-is not an ordering client**: §9.3 path 2 appears in none of
-O1–O5's consumers. §4 below proves that from the design text,
-because the censorship answer depends on it.
+§3 below that claims otherwise overclaims. Second, **admission
+is not ordering**: none of O1–O5 is *issuance/admission* —
+whether an output note entering the ordered state is backed by a
+vault and correctly bound (QUORUM Q2b: note→vault uniqueness and
+the (vault, commitment, nullifier) triple, which
+`QUORUM-CHALLENGE.md` §3.2/§5.2 as corrected assign to the
+admission side of this same surface). OC's clauses (i)–(iii) in
+§3 verify shielded-transfer validity and nullifier freshness;
+they do not check backing or binding, so an assembler can order
+an unbacked or doubly-bound note into the governing state and
+clause (ii) accepts it. **Admission/backing (Q2b) is therefore
+outside this evaluation's NON-CUSTODIAL verdict's scope** — the
+verdict grades ordering of admitted records, and "verified by
+everyone" below means ordering-verified, never
+admission-verified. Third, **the exit is not an ordering
+client**: §9.3 path 2 appears in none of O1–O5's consumers.
+§4 below proves that from the design text, because the
+censorship answer depends on it.
 
 ## 3. Candidates: construction, what it replaces, what it costs, what it assumes
 
@@ -309,9 +349,35 @@ replaces:* the quorum signature as root authentication (O1)
 and the absent tie-break (O5). Under §9.6 the signed
 checkpoint is the evidence and equivocation is detected; under
 (a)+(c) the anchored, replay-verified root *is* the evidence
-and equivocation is **resolved**: two conflicting successors
-cannot both govern, because block order is a public total
-order every parser recomputes identically. This is the one
+and equivocation is **resolved — for verifiers holding the batch
+bytes**: two conflicting successors both of whose bytes a parser
+holds cannot both govern, because block order is a public total
+order every such parser recomputes identically. The qualifier is
+load-bearing at the hash tier, where bytes live off-chain:
+acceptance requires *replaying* the batch (clauses (i)–(iii)),
+so the fork-choice there is a function of (anchor set × bytes
+obtained), not of the anchor set alone. Constructed divergence:
+a publisher anchors valid successor `B1` at height `h` and a
+conflicting valid successor `B2` at `h+1` disagreeing on
+nullifier `J`; verifier `V1` holds `B1`'s bytes and governs by
+`B1`, while `V2`, denied `B1`'s bytes but holding `B2`, cannot
+evaluate `B1` and — replaying "in confirmation order until the
+first valid one" — governs by `B2`. Same anchors, two honest
+parsers, two governing states, and a conflicting spend of `J`
+accepted as final by `V2` that `V1`'s history rejects:
+equivocation-by-withholding (§2, O4). **OC as exhibited
+therefore delivers mechanical equivocation resolution at the
+full tier** (bytes in blocks every parser reads by definition);
+**at the hash tier it requires a DA-wait/demotion rule** — treat
+an unobtained earlier candidate as *unevaluated, not invalid*,
+withhold finality from later siblings until it is obtained or a
+wait expires, and demote on late arrival — **that OC does not
+exhibit.** Downstream status: that rule is specified only in
+`REGISTRY-SPEC.md` §1.5.4 (draft PR #422: `DA_WAIT_BLOCKS = 12`,
+expiry for finality judgements, re-governing with demotion of
+affected receipts — there labelled a disclosed post-finality
+tail unique to the hash tier); it is not part of this evaluation's
+exhibit and must not be read back into it. This is the one
 place Bitcoin itself is the mathematical object — the same
 move `SHIELDED-CONSENSUS-POOL.md` §2.2 makes for native assets
 ("Ordering: Bitcoin block and transaction order"), executed
@@ -335,17 +401,32 @@ batch never becomes governing no matter how early it confirms.
 Two *valid* conflicting successors (each internally sound,
 disagreeing only on which of two double-spends to include) are
 the residual case, and fork-choice handles them exactly as
-Bitcoin handles competing blocks: the earlier-confirmed
-history governs, receipts in the loser were provisional until
-finality depth, and no value is created — the losing recipient
-holds a transfer that never became final, which is §1's
-lemma operating, not a safety breach. Spam (many valid tiny
-batches racing each epoch) is priced by L1 fees, not
-permission: every candidate successor costs its assembler an
-anchor transaction (~154 vB estimate, §3.2), and verifiers
-need only fully replay successors in confirmation order until
-the first valid one — bounded work per epoch, with the bound
-set by how many anchor fees attackers burn.
+Bitcoin handles competing blocks — *for verifiers holding both
+batches' bytes* (the hash-tier availability qualifier above):
+the earlier-confirmed history governs, receipts in the loser
+were provisional until finality depth, and no value is created
+— the losing recipient holds a transfer that never became
+final, which is §1's lemma operating, not a safety breach.
+Spam (many valid tiny batches racing each epoch) is priced by
+L1 fees in *count*, not in *work*: every candidate successor
+costs its assembler an anchor transaction (~154 vB estimate,
+§3.2), and verifiers replay successors in confirmation order
+until the first valid one — but **that replay work is not
+bounded by anchor fees, and an earlier draft's claim that it
+was is withdrawn.** The anchor commits only to
+`batch_hash = SHA256(B_e)`; at the hash tier the batch bytes
+are off-chain and their size is not bounded by the anchor, so
+one ~154 vB anchor can commit verifiers to fetching and
+replaying an arbitrarily large batch of
+Triptych/Bulletproof proofs (§3.3 prices one M2 verify at
+52.6–124.1 ms measured) before its validity is known. OC's
+liveness therefore **depends on a per-batch verification
+budget — batch size/count maxima every verifier enforces —
+which is an open spec item this evaluation does not set**
+(§3.3, §6 item 3); downstream, `REGISTRY-SPEC.md` §1.5.5 with
+the genesis maxima in its §1.2.1 (`BATCH_MAX_TRANSFERS = 128`,
+`BATCH_MAX_BYTES = 1,048,576`) specifies one, but OC as
+exhibited contains no such bound.
 
 *Costs:* one anchor transaction per epoch regardless of batch
 size (hash tier) — identical in count to today's `MSC1`
@@ -354,9 +435,13 @@ anchoring; the extended payload needs a carrier decision
 (i)–(iii) and the fork-choice (new verification code — the
 §12-item-4 binding-proof work's larger sibling, and like it,
 new work, not existing code); recipients accept finality only
-at confirmation depth (§1 lemma). *Verdict for (a) alone:*
-**necessary, not sufficient** — without (c)'s replay it is
-refuted above; with (c) it discharges O1 and O5 fully.
+at confirmation depth (§1 lemma); at the hash tier, a
+DA-wait/demotion rule and a per-batch verification budget
+(above; §3.3). *Verdict for (a) alone:* **necessary, not
+sufficient** — without (c)'s replay it is refuted above; with
+(c) it discharges O1 at both tiers and O5 **fully at the full
+tier, and at the hash tier only once the DA-wait/demotion rule
+is added**.
 
 ### 3.2 Candidate (b): on-chain nullifier anchoring — Bitcoin orders directly
 
@@ -455,7 +540,19 @@ anchoring leaks only epoch timing and batch existence (nullifiers
 themselves are linkable-spend tags designed to be revealed at
 spend, A-PROOF — what leaks additionally is *when* and *how
 many*, the §5 existence-disclosure family, worsened from epoch
-to per-transfer resolution). *New assumptions:* the carrier
+to per-transfer resolution). One further term belongs in this
+accounting and was missing from it: **publisher funding-key
+reuse.** R1 (§5.2) pays each epoch's anchor fee from the
+assembler's own funds; reusing that funding key links epochs
+to one publisher pseudonym — and when a *holder* self-anchors
+a batch of one (the §4 rung-2 recourse), the publisher
+pseudonym *is* a holder pseudonym, linked on L1 to "exactly
+one transfer happened here", a strictly worse leak than epoch
+timing for that holder. Fresh funding keys per self-anchor
+mitigate at wallet-friction cost; OC as exhibited specifies
+neither the mitigation nor its absence. (Downstream,
+`REGISTRY-SPEC.md` §5.6 with §1.4.2 names the same term as
+"publisher anchor-funding reuse".) *New assumptions:* the carrier
 above; parsers enforce first-confirmed-wins over nullifier
 records. *Verdict for (b):* **exhibited per-epoch inside OC**
 (discharging O2/O3 jointly with (c)); **per-transfer exhibited
@@ -518,11 +615,17 @@ already prices a block-scale equivalent at ~74–106 s for
 ~1,100 proofs). This is precisely the DoS surface
 `SHIELDED-CONSENSUS-POOL.md` §4 caps per block for the
 consensus design; at parser level the analogue is a
-per-epoch verification budget — verifiers replay candidate
-successors in confirmation order and stop at the first valid
-one (§3.1), so adversarial replay load is bounded by anchor
-fees burned, but the budget parameter itself is spec work
-(§6 below), and this evaluation does not set it. *New
+**per-batch verification budget** (max transfers/bytes per
+candidate batch, enforced as a validity rule by every
+verifier). Without one, adversarial replay load is *not*
+bounded by anchor fees burned — §3.1: one anchor commits to
+an unbounded off-chain batch — and verifiers falling behind
+cannot determine the governing successor, degrading OC's
+permissionlessness into a de facto availability trust in
+whoever keeps up. **The construction depends on this budget;
+it is an open spec item (§6 item 3 below) and this evaluation
+does not set it.** (Downstream: `REGISTRY-SPEC.md` §1.5.5 /
+§1.2.1, §3.1 above.) *New
 assumptions:* a canonical batch format and replay rules
 (byte-identical across implementations — the dual Python/Rust
 replay already demonstrates the shape, `PRIVACY-FOUNDATION.md`
@@ -539,48 +642,80 @@ commitment and ordering shells.
 | O1 Root commitment | Exhibited *with* (c); refuted alone (§3.1 squatting) | Indirect (root over anchored records) | **Exhibited**: root recomputed by replay | Labour: assembler proposes, verifiers recompute |
 | O2 Sequencing | Exhibited: block order over anchors | **Exhibited**: per-epoch atomic; per-transfer granular | Exhibited: intra-batch duplicates rejected by replay | Labour + selection (censorship, §4) |
 | O3 Nullifier publication | Committed via nullifier-set root in anchor | **Exhibited**: spent set derivable from confirmed batches | Exhibited: replay derives the set; membership = Merkle path vs accepted root | Labour: anyone derives/serves, paths verify |
-| O4 Data availability | Anchors commit but do not carry (32-byte roots) — **refuted as carrier** | Full tier: carries at ~790–906 vB/transfer (est.) | Hash tier: batch served off-chain, hash-verified — falsification impossible, withholding possible | **Tier choice** (below); safety holds at both, liveness differs |
-| O5 Equivocation | **Exhibited**: earliest-valid-successor resolves mechanically | First-confirmed-wins per record | Invalid rivals rejected by replay before fork-choice applies | Resolved, not merely detected — no tie-break trust |
+| O4 Data availability | Anchors commit but do not carry (32-byte roots) — **refuted as carrier** | Full tier: carries at ~790–906 vB/transfer (est.) | Hash tier: batch served off-chain, hash-verified — falsification impossible; total withholding delays, **selective withholding forks** (§3.1) | **Tier choice** (below); safety for ordering **at the full tier**; at the hash tier only with a DA-wait/demotion rule OC does not exhibit |
+| O5 Equivocation | **Exhibited at the full tier**: earliest-valid-successor resolves mechanically; at the hash tier, availability-dependent without a DA-wait/demotion rule (§3.1) | First-confirmed-wins per record | Invalid rivals rejected by replay — *if their bytes are obtained* | Resolved, not merely detected, at the full tier; hash tier conditional (below) |
 
 O4 is the only sub-function where the exhibit offers a *menu*
 instead of a single object, so the tiers are stated exactly:
 
 - **Hash tier (default in the cost table).** Batches live
   off-chain, served by the assembler and any mirror, verified
-  against the anchored `batch_hash`. Safety: a mirror cannot
+  against the anchored `batch_hash`. What a mirror cannot do is
   serve false tree data that verifies (hash + Merkle paths
-  against the accepted root), so R-A4's residue shrinks to its
-  honest core — *someone* must serve the bytes. But that
+  against the accepted root), so R-A4's falsification residue
+  is closed and *someone* must serve the bytes. But that
   someone is now **anyone who kept them**, including the
   transfer parties themselves: every recipient of a batch can
   re-serve it, every sender must hand the recipient their note
   opening directly for the transfer to be spendable at all,
   and holder mirroring (§9.6) already requires wallets to keep
-  their own binding data. The residual trust is therefore
-  *1-of-N availability over everyone who ever received the
-  batch*, not 1-of-3 over named operators — a liveness
-  assumption over an open, self-interested set. The decoy-ring
-  face (QUORUM §4.1 item 2) needs the global commitment list,
-  which the batches collectively are; a wallet assembling
-  rings from batches it has verified needs no server's say-so,
-  only the bytes. Failure mode at this tier: a batch whose
+  their own binding data. **The residual trust at this tier is
+  not liveness-only.** *Total* loss is liveness: a batch whose
   bytes are lost by *every* holder is unreplayable and its
   outputs become unspendable-*as-shielded-transfers* (their
   vaults still exit by path 2, §4 below) — data loss degrades
   liquidity, never backing, exactly R-A4's shape with the
-  trusted set widened to everyone.
+  trusted set widened to everyone. *Selective* withholding is
+  safety: until a DA-wait/demotion rule is added (§3.1),
+  a publisher/mirror set that withholds an earlier batch from
+  some verifiers while serving them a conflicting later batch
+  forks honest parsers on the same anchor set, and 1-of-N
+  availability "eventually" does not repair a receipt already
+  accepted as final on the wrong fork. The decoy-ring face
+  (QUORUM §4.1 item 2) needs the global commitment list, which
+  the batches collectively are; a wallet assembling rings from
+  batches it has verified needs no server's say-so, only the
+  bytes.
 - **Full tier.** Batch bytes are published on L1 (witness
   carrier, ~790–906 vB/transfer estimate, §3.2), inheriting
   Bitcoin's availability wholesale: any future wallet rescans
   the chain and replays from genesis, the
   `SHIELDED-CONSENSUS-POOL.md` Phase-1 posture at parser level.
-  This *closes* O4's availability assumption entirely at the
-  quantified fee and privacy price (every proof public
-  forever; per-transfer timing/count visible — though proof
-  contents remain A-PROOF-private, the §5 existence terms
-  apply in full). Nothing but price argues against it;
-  nothing but price is needed to explain why a deployment
-  might choose the hash tier.
+  This *closes* O4's availability assumption entirely — and
+  with it the §3.1 selective-withholding fork, which is why the
+  full tier is where OC's safety claim is unconditional — at
+  the quantified fee price and a categorical privacy price:
+  every proof public forever, per-transfer timing/count
+  visible, the entire transfer graph permanently published
+  (proof contents remain A-PROOF-private; the graph and the §5
+  existence terms do not). That second price is not a dial
+  setting; see the bar accounting immediately below.
+
+**OC against the anonymity bar (batched, denomination-uniform
+publication, no added linkability), conjunct by conjunct — OC
+as exhibited meets none of the three.** (1) *Batched:* **not
+met.** OC fixes no minimum cardinality, bucket, or cadence
+rule, and §4 makes the batch-of-one self-anchor a first-class
+holder recourse, leaking exact transfer timing/count (§3.2's
+privacy note discloses the leak; disclosing is not meeting the
+conjunct). (2) *Denomination-uniform:* **not met.** A-DENOM
+gives the system fixed denominations, but OC's batch — "an
+ordered list of M2 shielded transfers" (§3) — carries no
+uniformity rule over what a batch may mix or how records are
+shaped. (3) *No added linkability:* **not met at either tier
+as exhibited** — at the hash tier by the timing/count and
+funding-key terms of §3.2's note, at the full tier
+categorically, by permanent publication of the whole transfer
+graph. **If the bar is a hard constraint, the full tier is
+disallowed and the tier choice is architectural, not a price
+dial** (§6 item 2 as corrected): a deployment under the bar
+must take the hash tier *plus* the missing DA-wait/demotion
+rule *plus* batch-composition rules OC does not contain.
+Downstream status: `REGISTRY-SPEC.md` §5.2 (draft PR #422)
+specifies composition rules C1–C6 (denomination, shape and
+order uniformity as validity; cadence and cardinality buckets
+as policy, §5.3 there) — present in that specification, absent
+from this evaluation's exhibit.
 
 No third tier is exhibited, and one popular candidate is
 **refuted**: validity proofs do *not* prove availability. A
@@ -595,7 +730,9 @@ error. OC discharges O4 by choosing a tier, not by proving.
 
 ## 4. The censorship question, answered honestly
 
-With safety discharged, what remains is selection: an
+With safety discharged at the full tier — and at the hash
+tier only once §3.1's DA-wait/demotion rule is supplied —
+what remains is selection: an
 assembler chooses which pending transfers enter its batch, a
 mirror chooses what to serve, and miners choose which anchors
 confirm first. Each censor, their reach, and the holder's
@@ -642,22 +779,39 @@ recourse — no stronger claim than the design supports:
   censor for small denominations, the same denomination floor
   QUORUM §4.2 derives for rotations.
 
-**The recourse ladder, in order of holder cost.** (1) Submit
-to a different assembler/mirror — free to try, unbounded in
-number, none designated. (2) Self-anchor a batch of one
-(per-transfer (b), §3.2) — finality at that anchor's
-confirmation. (3) Rotate the vault on L1 (§9.4; sender-only in
-QUORUM's NQ, holder+operators in §9.3 as written — under §9.3
-a *censoring operator set* can also block this rung, which is
-R-A1, and only QUORUM's unbundling closes it; ordering
+**The recourse ladder, in order of holder cost — stated per
+holder class, because the rungs are not the same ladder for
+both.** (1) Submit to a different assembler/mirror — free to
+try, unbounded in number, none designated. (2) Self-anchor a
+batch of one (per-transfer (b), §3.2) — note-layer finality at
+that anchor's confirmation (hash-tier caveat §3.1). (3) Rotate
+the vault on L1 (§9.4; sender-only in QUORUM's NQ,
+holder+operators in §9.3 as written — under §9.3 a *censoring
+operator set* can also block this rung, which is R-A1, and
+only QUORUM's unbundling closes it; ordering
 non-custodiality must not be cited as closing a custody-bundle
 refusal it does not touch). (4) Exit by §9.3 path 2 — the rung
-that needs no orderer at all, proved next. Rungs 1–2 preserve
-shielded transferability; rung 4 preserves the BTC. A holder
-for whom every rung fails simultaneously is facing miner-level
-censorship (§9.1's excluded case) or total hash-tier data
-loss (§3.4) — and in the data-loss case rung 4 still stands,
-because exit data is holder-mirrored, not batch-served.
+that needs no orderer at all, proved next, **available only to
+the vault-named holder.** Rungs 1–2 preserve shielded
+transferability; rung 4 preserves the BTC *of the holder the
+vault script names*. **For the off-chain transferee — the
+holder class OC exists to serve — there is no rung 4:** their
+note can be final-in-layer (nullifier ordered, rungs 1–2
+complete) while its backing still sits in a vault naming the
+*sender*; if the sender collects the payment and never rotates
+(rung 3 is the sender's act before transfer, not the
+transferee's recourse after it), the transferee's funds are
+**stranded** — no path-2 leaf names their key, no nullifier
+they control re-backs the note, and no orderer is even
+involved. That non-rotating-sender stranding (§2's revocation
+boundary; §9.4's R-A3 exposure) is closed per note only by
+rotation, and no ordering construction in §3 changes it; the
+ladder must not be read as giving every holder a path-2 floor.
+A *vault-named* holder for whom every rung fails simultaneously
+is facing miner-level censorship (§9.1's excluded case) or
+total hash-tier data loss (§3.4) — and in the data-loss case
+rung 4 still stands for them, because exit data is
+holder-mirrored, not batch-served.
 
 **Proof that §9.3 path 2 bypasses the orderer entirely.**
 Path 2 is: "current holder key alone **after `CLTV_T`**… The
@@ -692,16 +846,20 @@ deferred claim layer prices that, gated on D1). In QUORUM's
 NQ exhibit the wait disappears with the cooperative path it
 was ordering against (QUORUM §3.1) — noted as that exhibit's
 property, not §9.3's. (ii) The proof covers the *vault-named*
-holder. An intra-epoch transferee whose vault has not yet
-rotated holds decrementing pre-signed cooperative exits
-(§9.4), not a path-2 leaf naming their key; their no-live-orderer
-recourse is those pre-signed artefacts (countersigned at use,
-§9.3 templates — no live orderer needed at broadcast, but
-raced by previous-holder collusion, R-A3) or demanding
-rotation. Wallets must keep displaying that state as
-provisional (§9.4); OC anchoring makes the *note order* final
-at confirmation but, per §2's revocation boundary, does not
-promote an unrotated transferee into the vault-named holder.
+holder **only — for the off-chain transferee there is no
+rung 4** (ladder above). An intra-epoch transferee whose vault
+has not yet rotated holds decrementing pre-signed cooperative
+exits (§9.4), not a path-2 leaf naming their key; their
+no-live-orderer recourse is those pre-signed artefacts
+(countersigned at use, §9.3 templates — no live orderer needed
+at broadcast, but raced by previous-holder collusion, R-A3)
+or demanding rotation — and a sender who simply never rotates
+strands them outright, with their note final-in-layer and its
+backing unreachable. Wallets must keep displaying that state
+as provisional (§9.4); OC anchoring makes the *note order*
+final at confirmation but, per §2's revocation boundary, does
+not promote an unrotated transferee into the vault-named
+holder.
 
 **Admission censorship** closes the loop: an orderer refusing
 a peg-in note strands nothing, because §9.3 peg-in is
@@ -711,7 +869,7 @@ peg-in funds at any point" (§9.3). Refusal of admission is refusal of
 *shielded circulation*, answered by path 2 (or, in NQ,
 immediate holder spend) — never loss of the BTC.
 
-## 5. Verdict: NON-CUSTODIAL — for safety; the surviving roles are labour and liveness, named exactly
+## 5. Verdict: NON-CUSTODIAL — for safety at the full tier (hash tier conditional, §5.1 O4/O5); the surviving roles are labour and liveness, named exactly
 
 ### 5.1 Per-sub-function verdicts
 
@@ -720,8 +878,8 @@ immediate holder spend) — never loss of the BTC.
 | O1 | State-root commitment | **NON-CUSTODIAL** | Replay-verified root under anchored `batch_hash` (§3, clauses (i)–(iii)); assembler signature deleted from the predicate without loss (§3.3) |
 | O2 | Transfer sequencing | **NON-CUSTODIAL** at confirmation finality | Bitcoin block order over anchors + intra-batch duplicate rejection (§3.1–§3.2). Pre-confirmation finality: trust-forced by §1 lemma (QUORUM §3.5) |
 | O3 | Nullifier-set publication | **NON-CUSTODIAL** | Spent set derived by replay of governing batches; membership by Merkle path against the accepted nullifier-set root (§3.3–§3.4) |
-| O4 | Data availability | **NON-CUSTODIAL for safety at both tiers; liveness tier-dependent** | Hash tier: hash-verified mirroring by anyone, 1-of-N over all batch recipients. Full tier: L1 publication at ~790–906 vB/transfer (est.), assumption closed (§3.4) |
-| O5 | Equivocation resolution | **NON-CUSTODIAL** | Earliest-confirmed *valid* successor governs — deterministic parser fork-choice; detection upgraded to resolution (§3.1) |
+| O4 | Data availability | **NON-CUSTODIAL for safety at the full tier; at the hash tier equivocation resolution requires a DA-wait/demotion rule that OC does not exhibit** | Full tier: L1 publication at ~790–906 vB/transfer (est.), availability assumption closed. Hash tier: hash-verified mirroring by anyone (falsification impossible), but selective withholding forks parsers absent the missing rule (§3.1, §3.4; rule specified downstream only, `REGISTRY-SPEC.md` §1.5.4) |
+| O5 | Equivocation resolution | **NON-CUSTODIAL for safety at the full tier; at the hash tier equivocation resolution requires a DA-wait/demotion rule that OC does not exhibit** | Earliest-confirmed *valid* successor governs — deterministic parser fork-choice over batches whose bytes the parser holds; detection upgraded to resolution where bytes are on L1 (§3.1) |
 
 ### 5.2 The surviving roles, stated exactly
 
@@ -748,7 +906,14 @@ a verifier must trust, is designated, numbered, or thresholded,
 or must be the same party across two consecutive epochs.
 Replacing every R1/R2 performer overnight — or every holder
 performing both for themselves at the §3.2 prices — changes
-no safety property. That is the operational meaning of
+no safety property **within the verdict's scope, i.e. of
+ordering already-admitted records (O1–O5)**. The sentence must
+not be read one word wider: it says nothing about *admission*
+— whether the notes being ordered are backed and uniquely
+bound (QUORUM Q2b residue, §2 above) — because OC's predicate
+never checks it, and a malicious assembler ordering an
+unbacked note into the governing state is not excluded by
+anything in §3. That is the operational meaning of
 NON-CUSTODIAL here, and it is why calling R1 a "sequencer"
 would be a job title for a labourer, not a quorum in disguise:
 the test is not the noun but whether disobeying the role is
@@ -758,14 +923,22 @@ under OC it is.
 What the verdict does **not** say: that the *current* design
 is non-custodial for ordering (it is not — §9.6's signed
 checkpoints plus federation-held trees are exactly the trusted
-form, §2 above); that finality is instant (§1 lemma — it is
+form, §2 above); that the hash tier as exhibited is safe (it
+is not, without the DA-wait/demotion rule — §5.1 O4/O5); that
+admission/backing is verified by anyone (§2: Q2b is outside
+this verdict; an unbacked note validly ordered is validly
+ordered); that finality is instant (§1 lemma — it is
 confirmation-latency finality, with provisional receipts
 before it carrying §9.4's disclosed exposure); that rotation
-becomes unnecessary (§2's revocation boundary); or that
-anything here is built. The verdict is about the *function*:
-trust in an orderer is not forced by any assumption #306
-currently makes. It is a residue of the federation's shape,
-removable at the prices in §3.
+becomes unnecessary (§2's revocation boundary; §4's stranded
+transferee); that OC meets the anonymity bar (§3.4: none of
+its three conjuncts, as exhibited); or that anything here is
+built. The verdict is about the *function*: trust in an
+orderer is not forced by any assumption #306 currently makes
+— the full tier proves that direction. It is a residue of
+the federation's shape, removable at the prices in §3, of
+which the hash tier's missing rules are now itemised rather
+than assumed.
 
 ### 5.3 What would flip the verdict (assumption sensitivity)
 
@@ -791,6 +964,31 @@ removable at the prices in §3.
   lemma as its proof — and the honest name for the trusted
   party would again be an orderer whose acknowledgements are
   settlement, however it is labelled.
+- **The NON-CUSTODIAL half fails if A-PROOF's canonical-nullifier
+  content (§1: exactly one canonical nullifier per note) is
+  relaxed.** Clause (ii) ("every input nullifier is absent from
+  the spent set") excludes a double-spend only because both
+  spends must present the *same* tag; admit a second nullifier
+  formula for one note — the dual-nullifier double-spend this
+  repository found and closed (`PRIVACY-HARDENING-AUDIT.md`
+  P4-F3/P4-F7) — and no ordering, however non-custodial, sees
+  the two spends as conflicting. This assumption was used
+  throughout §3 without being named as killing; it is named
+  now.
+- **The NON-CUSTODIAL half fails at the hash tier if either of
+  two further assumptions — stated as achievements in an
+  earlier draft of §3.1/§3.4, corrected here to assumptions —
+  does not hold:** (a) *batch-byte availability to every
+  verifier*: the bytes of the earliest-anchored candidate must
+  reach every parser, or be waited out under a DA-wait/demotion
+  rule, before later siblings are judged final (failure mode:
+  §3.1's equivocation-by-withholding); (b) *bounded per-batch
+  replay work*: batch maxima must cap verification per
+  candidate (failure mode: §3.1/§3.3's unbounded-batch replay
+  DoS). OC as exhibited assumes (a) and (b); it exhibits
+  neither. At the full tier (a) holds by construction and (b)
+  is bounded by block space, which is exactly the asymmetry
+  §5.1's O4/O5 rows now record.
 - **The NON-CUSTODIAL half fails** if batch replay cannot be
   made canonical across implementations (verifiers deriving
   different roots from one batch would fork O5's rule into
@@ -840,12 +1038,20 @@ this challenge sharpens item 1 of QUORUM §6 and adds:
    ordering machinery that cannot deliver it.
 2. **If non-custodial ordering is ever adopted for
    specification: choose the O4 tier** — hash tier (footprint
-   parity with today, 1-of-N mirroring liveness) or full tier
-   (~790–906 vB/transfer estimate, availability closed) — or
-   hash-by-default with full-tier anchoring as the censorship
-   escalation. The tiers share clauses (i)–(iii); the choice
-   is price, not architecture, and can differ per deployment
-   without forking the acceptance rule.
+   parity with today; safety only with the §3.1
+   DA-wait/demotion rule added) or full tier (~790–906
+   vB/transfer estimate, availability closed, transfer graph
+   permanently public) — or hash-by-default with full-tier
+   anchoring as the censorship escalation. The tiers share
+   clauses (i)–(iii), so *between deployments indifferent to
+   the anonymity bar* the choice is price. **Under the bar
+   (batched, denomination-uniform, no added linkability) it
+   is architectural** (§3.4): the full tier violates the
+   no-added-linkability conjunct categorically and is
+   disallowed, leaving hash-tier-plus-composition-rules as
+   the only bar-conforming shape — the maintainer must say
+   which regime governs before the tier question is even a
+   price question.
 3. **Commission the spec items the exhibits leave open, as one
    batch:** canonical batch serialisation + replay rules with
    cross-implementation test vectors; the extended anchor
