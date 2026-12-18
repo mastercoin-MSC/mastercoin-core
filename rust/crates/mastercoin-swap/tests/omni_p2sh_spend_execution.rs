@@ -512,11 +512,11 @@ fn refund_credits_the_maker() {
     }
 }
 
-/// Passes once a mainnet refund either refuses a witness maker address or credits it.
+/// A mainnet refund either refuses a witness maker address or credits it.
 #[test]
-#[ignore = "known gap: a mainnet refund to a witness address leaves the tokens at the lock address"]
 fn mainnet_refund_to_a_witness_address_credits_the_maker() {
     let network = Network::Mainnet;
     assert_refund_credits_maker(network, p2wpkh(network, b"m"));
+    assert_refund_credits_maker(network, address(network, AddressKind::P2wsh(sha256(b"m"))));
     assert_refund_credits_maker(network, address(network, AddressKind::P2tr(sha256(b"m"))));
 }
