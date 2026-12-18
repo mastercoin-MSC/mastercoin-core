@@ -29,7 +29,7 @@ Drill steps (job 20261218-0821, #306):
       the cooperative path is unspendable by construction.
   (c) construct, sign (holder key only), broadcast and mine the
       force-exit: after the CLTV height the ELSE branch is spent
-      with witness `[holder_sig, preimage, 0x00]`, nLockTime at the
+      with witness `[holder_sig, preimage, ""]` (minimal OP_IF false), nLockTime at the
       vault CLTV, payout + `MCEX||nullifier` OP_RETURN + 1000-sat
       CPFP anchor (mirrors `build_unilateral_exit`).
   (d) assert the BTC arrived at the holder's destination: exact
@@ -146,7 +146,7 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.setup_clean_chain = True
-        self.extra_args = [[], []]
+        self.extra_args = [["-txindex=1"], ["-txindex=1"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -154,7 +154,7 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
     # -- helpers -----------------------------------------------------
 
     def mine(self, n_blocks, address):
-        blocks = self.nodes[0].generatetoaddress(n_blocks, address)
+        blocks = self.nodes[0].generatetoaddress(n_blocks, address, invalid_call=False)
         if self.nodes[1].running:
             self.sync_all()
         return blocks
@@ -164,7 +164,7 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
             tip = self.nodes[0].getblockcount()
             if tip >= target:
                 return tip
-            self.mine(min(2_000, target - tip), address)
+            self.mine(min(200, target - tip), address)
 
     def assert_utxo(self, txid, vout, expected_sats, expected_scriptpubkey):
         out = self.nodes[0].gettxout(txid, vout)
@@ -225,7 +225,8 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         tx.wit.vtxinwit[0].scriptWitness.stack = [
             sig,
             vault["preimage"] if preimage is None else preimage,
-            b"\x00",
+            b"",
+            vault["witness_script"],
         ]
         tx.rehash()
         return tx
@@ -245,7 +246,7 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
             tx, 0, vault["witness_script"], vault["denom"], holder_key
         )[0]
         tx.wit.vtxinwit[0].scriptWitness.stack = (
-            [b""] + op_sigs + [holder_sig, b"\x01"]
+            [b""] + op_sigs + [holder_sig, b"\x01", vault["witness_script"]]
         )
         tx.rehash()
         return tx
@@ -344,7 +345,7 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
             sign_bip143(op_only, 0, exit_vaults[1]["witness_script"],
                         exit_vaults[1]["denom"], k)[0]
             for k in operator_keys[:2]
-        ] + [b"\x01"]
+        ] + [b"\x01", exit_vaults[1]["witness_script"]]
         op_only.rehash()
         self.assert_mempool_reject(op_only, "operator-only sweep")
 
