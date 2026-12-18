@@ -559,6 +559,68 @@ pub struct PendingPegout {
     pub release_after_epoch: u32,
 }
 
+/// Integrity-protected snapshot of the turnstile ledger taken at the moment a
+/// reorg is detected, BEFORE any rollback mutation (Design B, issue #345).
+/// The integrity digest is SHA-256 over the canonical ledger serialization,
+/// the same envelope approach as the durable state file: a heal check against
+/// a corruptible snapshot is not a heal check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerSnapshot {
+    pub minted_txids: BTreeSet<String>,
+    pub pending_pegouts: Vec<PendingPegout>,
+    pub reserve_credited: BTreeMap<u32, u128>,
+    pub exits_dispatched: BTreeMap<u32, u128>,
+    pub integrity_sha256: String,
+}
+
+/// Outcome of the Design B heal check: exactly one of these, never approximate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HealOutcome {
+    Healed,
+    Halt(Vec<String>),
+}
+
+/// Canonical serialization of the four ledger fields compared by the heal check.
+fn canonical_ledger_string(
+    minted: &BTreeSet<String>,
+    pending: &Vec<PendingPegout>,
+    reserve: &BTreeMap<u32, u128>,
+    exits: &BTreeMap<u32, u128>,
+) -> String {
+    let mut out = String::from("mastercoin-ledger-snapshot-v1|minted:");
+    for k in minted { out.push_str(k); out.push(','); }
+    out.push_str("|pending:");
+    for x in pending { out.push_str(&format!("{}:{}:{}:{}", x.asset_id, x.amount_atomic, x.exit_address, x.release_after_epoch)); out.push(','); }
+    out.push_str("|reserve:");
+    for (a, v) in reserve { out.push_str(&format!("{a}={v},")); }
+    out.push_str("|exits:");
+    for (a, v) in exits { out.push_str(&format!("{a}={v},")); }
+    out
+}
+
+/// Pure heal check (Design B): HEALED only on exact entry-for-entry equality of
+/// credits, exits, pending peg-outs and minted deposits between the pre-reorg
+/// snapshot and the post-rescan ledger. Any difference, and any snapshot whose
+/// integrity digest does not verify, is HALT with the differing entries named.
+pub fn heal_check(snapshot: &LedgerSnapshot, minted: &BTreeSet<String>, pending: &Vec<PendingPegout>, reserve: &BTreeMap<u32, u128>, exits: &BTreeMap<u32, u128>) -> HealOutcome {
+    let digest = hex::encode(&sha256(canonical_ledger_string(&snapshot.minted_txids, &snapshot.pending_pegouts, &snapshot.reserve_credited, &snapshot.exits_dispatched).as_bytes()));
+    if digest != snapshot.integrity_sha256 {
+        return HealOutcome::Halt(vec!["snapshot integrity_sha256 mismatch (corrupt snapshot)".to_string()]);
+    }
+    let mut diffs = Vec::new();
+    for k in snapshot.minted_txids.symmetric_difference(minted) { diffs.push(format!("minted_txids entry differs: {k}")); }
+    for (a, v) in snapshot.reserve_credited.iter() {
+        match reserve.get(a) { Some(w) if w == v => {}, Some(w) => diffs.push(format!("reserve_credited[{a}] differs: snapshot {v} vs rescan {w}")), None => diffs.push(format!("reserve_credited[{a}] missing after rescan (snapshot {v})")), }
+    }
+    for (a, v) in reserve.iter() { if !snapshot.reserve_credited.contains_key(a) { diffs.push(format!("reserve_credited[{a}] appeared after rescan ({v})")); } }
+    for (a, v) in snapshot.exits_dispatched.iter() {
+        match exits.get(a) { Some(w) if w == v => {}, Some(w) => diffs.push(format!("exits_dispatched[{a}] differs: snapshot {v} vs rescan {w}")), None => diffs.push(format!("exits_dispatched[{a}] missing after rescan (snapshot {v})")), }
+    }
+    for (a, v) in exits.iter() { if !snapshot.exits_dispatched.contains_key(a) { diffs.push(format!("exits_dispatched[{a}] appeared after rescan ({v})")); } }
+    if snapshot.pending_pegouts != *pending { diffs.push("pending_pegouts differ entry-for-entry".to_string()); }
+    if diffs.is_empty() { HealOutcome::Healed } else { HealOutcome::Halt(diffs) }
+}
+
 /// Automated Rust L1 Bridge Watcher connecting `omnicored` <-> `ShieldedPoolServer`.
 pub struct L1BridgeWatcher {
     pub rpc: OmniRpcClient,
@@ -623,6 +685,11 @@ pub struct L1BridgeWatcher {
     pub reserve_credits: Vec<ReserveCredit>,
     /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
+    /// Design B reorg halt: true from reorg detection until the post-rescan
+    /// ledger provably matches the pre-reorg snapshot exactly.
+    pub reorg_halted: bool,
+    /// Pre-reorg ledger snapshot awaiting the post-rescan heal check.
+    pub pre_reorg_snapshot: Option<LedgerSnapshot>,
     /// Optional outbound pacing / timing-equalization policy for scans and L1 peg-out broadcasts.
     pub timing: BridgeTimingPolicy,
     timing_origin: Instant,
@@ -663,6 +730,8 @@ impl L1BridgeWatcher {
             pegouts_halted: BTreeSet::new(),
             reserve_credits: Vec::new(),
             state_path: None,
+            reorg_halted: false,
+            pre_reorg_snapshot: None,
             timing: BridgeTimingPolicy::disabled(),
             timing_origin: Instant::now(),
         }
@@ -992,6 +1061,12 @@ impl L1BridgeWatcher {
         let mut reorg_detected = false;
 
         if let Some(mut check_h) = self.last_scanned_height {
+            if check_h > tip || self.block_hashes.get(&check_h).map(|stored| self.rpc.get_block_hash(check_h).map(|a| a != *stored).unwrap_or(false)).unwrap_or(false) {
+                if !self.reorg_halted {
+                    self.pre_reorg_snapshot = Some(self.capture_ledger_snapshot());
+                    self.reorg_halted = true;
+                }
+            }
             if check_h > tip {
                 reorg_detected = true;
                 check_h = tip;
@@ -1193,7 +1268,54 @@ impl L1BridgeWatcher {
             self.save_state()?;
         }
 
+        if reorg_detected && self.reorg_halted {
+            match self.evaluate_heal() {
+                HealOutcome::Healed => eprintln!("turnstile reorg heal: HEALED - post-rescan ledger exactly matches pre-reorg snapshot; peg-outs auto-resumed"),
+                HealOutcome::Halt(diffs) => eprintln!("turnstile reorg heal: HALT - peg-outs remain paused; differing entries: {}", diffs.join("; ")),
+            }
+            let _ = self.save_state();
+        }
+
         Ok((minted, reorg_detected))
+    }
+
+    /// Capture the integrity-protected pre-reorg ledger snapshot (Design B).
+    pub fn capture_ledger_snapshot(&self) -> LedgerSnapshot {
+        let digest = hex::encode(&sha256(canonical_ledger_string(&self.minted_txids, &self.pending_pegouts, &self.reserve_credited, &self.exits_dispatched).as_bytes()));
+        LedgerSnapshot { minted_txids: self.minted_txids.clone(), pending_pegouts: self.pending_pegouts.clone(), reserve_credited: self.reserve_credited.clone(), exits_dispatched: self.exits_dispatched.clone(), integrity_sha256: digest }
+    }
+
+    /// Evaluate the heal check against the current (post-rescan) ledger.
+    /// On HEALED the halt clears automatically; on HALT it stays and the
+    /// differing entries are returned for the operator log line.
+    pub fn evaluate_heal(&mut self) -> HealOutcome {
+        let Some(snap) = self.pre_reorg_snapshot.clone() else {
+            return HealOutcome::Halt(vec!["no pre-reorg snapshot recorded".to_string()]);
+        };
+        let outcome = heal_check(&snap, &self.minted_txids, &self.pending_pegouts, &self.reserve_credited, &self.exits_dispatched);
+        if outcome == HealOutcome::Healed {
+            self.reorg_halted = false;
+            self.pre_reorg_snapshot = None;
+            // Rebase adaptation (Design B on the #345 ledger): the rollback
+            // that followed the snapshot may have raised a sticky per-asset
+            // shortfall halt while reserve was transiently rolled back. On an
+            // exact-match heal the reserve is provably restored, so clear
+            // only those halts whose shortfall no longer exists; a genuine
+            // shortfall (dispatched still above reserve) stays halted.
+            let cleared: Vec<u32> = self
+                .pegouts_halted
+                .iter()
+                .copied()
+                .filter(|a| {
+                    self.exits_dispatched.get(a).copied().unwrap_or(0)
+                        <= self.reserve_credited.get(a).copied().unwrap_or(0)
+                })
+                .collect();
+            for a in cleared {
+                self.pegouts_halted.remove(&a);
+            }
+        }
+        outcome
     }
 
     /// Credit verified L1 reserve for `asset_id` (atomic units) from the deposit `txid`
@@ -1242,6 +1364,9 @@ impl L1BridgeWatcher {
     /// before broadcast as defense in depth (e.g. against a tampered or pre-ledger state
     /// file whose pending peg-outs have no reserve behind them).
     pub fn check_turnstile(&self, asset_id: u32, amount_atomic: u64) -> Result<(), String> {
+        if self.reorg_halted {
+            return Err("turnstile: peg-outs PAUSED - reorg rescan in progress or heal check not passed (Design B halt)".to_string());
+        }
         if self.pegouts_halted.contains(&asset_id) {
             return Err(format!(
                 "turnstile: peg-outs for property {asset_id} are halted after a \
@@ -1314,6 +1439,15 @@ impl L1BridgeWatcher {
         &mut self,
         current_epoch: u32,
     ) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
+        if self.reorg_halted {
+            // Design B (job 20261217-1035): while a reorg halt is in force
+            // (rescan in progress, or the heal check failed), NO peg-out may
+            // be broadcast - including exits queued before the reorg, which
+            // bypass check_turnstile because they are already in the queue.
+            // Leave the queue untouched so those exits flush normally once
+            // the halt clears on an exact-match heal.
+            return Ok((Vec::new(), Vec::new()));
+        }
         let queued = std::mem::take(&mut self.pending_pegouts);
         let mut candidates = Vec::new();
         let mut blocked = Vec::new();
@@ -3779,5 +3913,97 @@ mod exit_address_and_turnstile_tests {
         );
         assert!(w.inflight_pegouts.is_empty(), "in-flight clears after a confirmed send");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Design B reorg auto-resume (job 20261217-1035, tests a-e) ---
+    fn healed_watcher() -> L1BridgeWatcher {
+        // Alexis PR #398 scenario setup: deposit of 20 credited, payout of 10 queued.
+        let mut w = watcher();
+        w.minted_txids.insert("deposit-txid-20".to_string());
+        w.credit_reserve(1, "deposit-txid-20", 100, 20);
+        w.queue_pegout(exit(1, 10)).unwrap();
+        w
+    }
+
+    #[test]
+    fn reorg_heal_a_exact_match_auto_resumes() {
+        let mut w = healed_watcher();
+        w.pre_reorg_snapshot = Some(w.capture_ledger_snapshot());
+        w.reorg_halted = true;
+        // Rescan re-mines the same deposit identically: ledger unchanged.
+        assert_eq!(w.evaluate_heal(), HealOutcome::Healed);
+        assert!(!w.reorg_halted);
+        assert!(w.queue_pegout(exit(1, 10)).is_ok(), "peg-outs resume with no operator action");
+    }
+
+    #[test]
+    fn reorg_heal_b_changed_credit_halts() {
+        let mut w = healed_watcher();
+        w.pre_reorg_snapshot = Some(w.capture_ledger_snapshot());
+        w.reorg_halted = true;
+        w.credit_reserve(1, "rescan-extra-credit", 101, 1); // rescan credits a different total
+        match w.evaluate_heal() {
+            HealOutcome::Halt(diffs) => assert!(diffs.iter().any(|d| d.contains("reserve_credited")), "{diffs:?}"),
+            other => panic!("expected Halt, got {other:?}"),
+        }
+        assert!(w.reorg_halted);
+    }
+
+    #[test]
+    fn reorg_heal_c_deposit_not_remined_halts() {
+        let mut w = healed_watcher();
+        w.pre_reorg_snapshot = Some(w.capture_ledger_snapshot());
+        w.reorg_halted = true;
+        // Deposit does NOT come back in the replacement chain.
+        w.minted_txids.remove("deposit-txid-20");
+        w.reserve_credited.insert(1, 0);
+        match w.evaluate_heal() {
+            HealOutcome::Halt(diffs) => assert!(!diffs.is_empty()),
+            other => panic!("expected Halt, got {other:?}"),
+        }
+        assert!(w.reorg_halted);
+    }
+
+    #[test]
+    fn reorg_heal_d_payout_during_rescan_refused() {
+        let mut w = healed_watcher();
+        w.reorg_halted = true;
+        assert!(w.queue_pegout(exit(1, 1)).is_err(), "payout during rescan must be refused/paused");
+    }
+
+    #[test]
+    fn reorg_heal_f_flush_blocked_while_halted() {
+        let mut w = healed_watcher();
+        assert_eq!(w.pending_pegouts.len(), 1, "exit of 10 queued pre-reorg");
+        w.reorg_halted = true;
+        let (txids, blocked) = w.flush_pegouts().unwrap();
+        assert!(txids.is_empty(), "no peg-out may broadcast while halted");
+        assert!(blocked.is_empty());
+        assert_eq!(w.pending_pegouts.len(), 1, "queued exit survives the halt");
+        w.reorg_halted = false;
+        // Once the halt clears the flush must no longer be halt-suppressed:
+        // it proceeds to broadcast. The test watcher points at a dummy RPC
+        // endpoint (127.0.0.1:1), so the broadcast itself fails to connect -
+        // either outcome (a sent txid with a live endpoint, or a connect
+        // error here) proves the exit was attempted, not suppressed.
+        match w.flush_pegouts() {
+            Ok((txids2, _)) => assert_eq!(txids2.len(), 1, "queued exit flushes once the halt clears"),
+            Err(e) => assert!(e.contains("connect"), "expected broadcast attempt after heal, got: {e}"),
+        }
+    }
+
+    #[test]
+    fn reorg_heal_e_corrupted_snapshot_halts() {
+        let mut w = healed_watcher();
+        let mut snap = w.capture_ledger_snapshot();
+        snap.integrity_sha256 = "00".repeat(32);
+        w.pre_reorg_snapshot = Some(snap);
+        w.reorg_halted = true;
+        match w.evaluate_heal() {
+            HealOutcome::Halt(diffs) => assert!(diffs.iter().any(|d| d.contains("integrity")), "{diffs:?}"),
+            other => panic!("expected Halt, got {other:?}"),
+        }
+        assert!(w.reorg_halted);
+
     }
 }
