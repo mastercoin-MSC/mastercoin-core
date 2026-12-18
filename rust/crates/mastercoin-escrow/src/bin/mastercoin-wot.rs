@@ -5,8 +5,8 @@
 //! management, portable Passport Bundle export/import, and Tor-aware Revocation Mirror sync.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,6 +90,8 @@ fn print_usage() {
          \x20               [--token-id <64hex>] [--network mainnet|testnet|regtest]\n\
          \x20 blind-sign (--wif <wif> | --wif-file <path>)\n\
          \x20            (--nonce-wif <wif> | --nonce-wif-file <path>) --blinded-challenge <64hex>\n\
+         \x20            [--nonce-registry <path>] (single-use nonce registry; default\n\
+         \x20            <nonce-wif-file>.used -- required when --nonce-wif is used inline)\n\
          \x20 blind-review --issuer <66hex> --subject <66hex> --role <role> --token-id <64hex>\n\
          \x20              (--reviewer-wif <wif> | --reviewer-wif-file <path>)\n\
          \x20              --blind-r <66hex> --blind-s <64hex> (--alpha <64hex> | --alpha-file <path>)\n\
@@ -623,14 +625,187 @@ fn cmd_blind_sign(args: &[String]) -> Result<(), String> {
             "--nonce-wif",
             "--nonce-wif-file",
             "--blinded-challenge",
+            "--nonce-registry",
         ],
     )?;
     let issuer_sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
     let nonce_sk = load_secret_key_from_flags(&flags, "--nonce-wif", "--nonce-wif-file")?;
     let blinded_c = parse_bytes_32(req_flag(&flags, "--blinded-challenge")?, "--blinded-challenge")?;
+    // LOW-1 (nonce-generation audit, issue #271): a blind-sign nonce is
+    // single-use. Reusing the same nonce key against a second blinded
+    // challenge leaks the issuer key, so the CLI claims the nonce in a
+    // persistent issuer-side registry BEFORE signing and refuses if its
+    // hash is already recorded. Fail-closed: no resolvable registry, no
+    // signature.
+    let registry = resolve_nonce_registry(&flags)?;
+    claim_nonce_single_use(&registry, &nonce_sk)?;
     let blind_s = BlindReviewToken::issue_blind_signature(&issuer_sk, nonce_sk, &blinded_c)?;
     println!("{{\"blind_s\":\"{}\"}}", hex::encode(&blind_s));
     Ok(())
+}
+
+/// Registry path for the single-use blind-sign nonce registry: the explicit
+/// `--nonce-registry` flag wins; with `--nonce-wif-file <path>` the registry
+/// defaults to the sibling file `<path>.used`; with an inline `--nonce-wif`
+/// there is no file anchor, so a registry must be named explicitly.
+fn resolve_nonce_registry(flags: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+    if let Some(p) = flags.get("--nonce-registry") {
+        return Ok(PathBuf::from(p));
+    }
+    if let Some(p) = flags.get("--nonce-wif-file") {
+        return Ok(PathBuf::from(format!("{}.used", p)));
+    }
+    Err(
+        "blind-sign requires a single-use nonce registry: pass --nonce-registry <path> \
+         (with --nonce-wif-file the registry defaults to <nonce-wif-file>.used)"
+            .to_string(),
+    )
+}
+
+/// Registry identity of a nonce: SHA-256 of its canonical WIF encoding. The
+/// registry stores only this hash, never the WIF or the key itself, and the
+/// canonical re-encoding means the same key hashes identically however it
+/// was supplied (inline flag or file).
+fn nonce_registry_hash(nonce_sk: &SecretKey) -> String {
+    hex::encode(&sha256(nonce_sk.to_wif().as_bytes()))
+}
+
+/// True if `hash_hex` already appears as a line in the registry file. A
+/// missing registry file means no nonce has been recorded yet.
+fn nonce_registry_contains(path: &Path, hash_hex: &str) -> Result<bool, String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(contents
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case(hash_hex))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "cannot read nonce registry {}: {}",
+            path.display(),
+            e
+        )),
+    }
+}
+
+/// Append `hash_hex` to the registry and flush it to disk before returning,
+/// so a crash after this point can waste a nonce but can never make a used
+/// nonce look unused.
+fn nonce_registry_record(path: &Path, hash_hex: &str) -> Result<(), String> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("cannot open nonce registry {}: {}", path.display(), e))?;
+    writeln!(f, "{}", hash_hex)
+        .map_err(|e| format!("cannot write nonce registry {}: {}", path.display(), e))?;
+    f.sync_all()
+        .map_err(|e| format!("cannot sync nonce registry {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+/// Claim `nonce_sk` for one signing operation: refuse if its hash is already
+/// in the registry, otherwise record it BEFORE the signature is produced
+/// (record-first is the safe direction: a crash between record and sign
+/// burns the nonce; the reverse order could re-enable reuse after a crash).
+fn claim_nonce_single_use(registry: &Path, nonce_sk: &SecretKey) -> Result<(), String> {
+    let hash_hex = nonce_registry_hash(nonce_sk);
+    if nonce_registry_contains(registry, &hash_hex)? {
+        return Err(format!(
+            "blind-sign refused: this nonce has already been used for a blind signature \
+             (its WIF hash is recorded in the nonce registry {}); reusing a blind-sign \
+             nonce across challenges leaks the issuer key -- generate a fresh nonce \
+             with blind-nonce",
+            registry.display()
+        ));
+    }
+    nonce_registry_record(registry, &hash_hex)
+}
+
+#[cfg(test)]
+mod blind_sign_nonce_registry_tests {
+    use super::*;
+
+    fn temp_registry(tag: &str) -> PathBuf {
+        let mut rnd = [0u8; 6];
+        fill_os_random(&mut rnd).unwrap();
+        std::env::temp_dir().join(format!(
+            "mc_wot_registry_{}_{}.txt",
+            tag,
+            hex::encode(&rnd)
+        ))
+    }
+
+    #[test]
+    fn registry_hash_is_sha256_of_canonical_wif() {
+        let sk = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+        )
+        .unwrap();
+        let h = nonce_registry_hash(&sk);
+        assert_eq!(h.len(), 64);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(h, nonce_registry_hash(&sk), "hash must be deterministic");
+        let other = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU74NMTptX4",
+        )
+        .unwrap();
+        assert_ne!(h, nonce_registry_hash(&other), "distinct keys, distinct hashes");
+    }
+
+    #[test]
+    fn claim_refuses_second_use_of_same_nonce() {
+        let path = temp_registry("reuse");
+        let sk = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+        )
+        .unwrap();
+        claim_nonce_single_use(&path, &sk).unwrap();
+        let err = claim_nonce_single_use(&path, &sk).unwrap_err();
+        assert!(err.contains("already been used"), "err: {}", err);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn registry_records_hashes_only_and_admits_distinct_nonces() {
+        let path = temp_registry("distinct");
+        let a = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+        )
+        .unwrap();
+        let b = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU74NMTptX4",
+        )
+        .unwrap();
+        claim_nonce_single_use(&path, &a).unwrap();
+        claim_nonce_single_use(&path, &b).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains(&a.to_wif()), "registry must not store WIFs");
+        assert!(!contents.contains(&b.to_wif()), "registry must not store WIFs");
+        assert_eq!(contents.lines().count(), 2);
+        assert!(contents
+            .lines()
+            .all(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit())));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn registry_resolution_prefers_flag_then_wif_file_sibling() {
+        let mut flags = BTreeMap::new();
+        flags.insert("--nonce-wif".to_string(), "whatever".to_string());
+        assert!(resolve_nonce_registry(&flags).is_err(), "inline WIF without registry must refuse");
+        flags.insert(
+            "--nonce-wif-file".to_string(),
+            "/tmp/nonce.wif".to_string(),
+        );
+        assert_eq!(
+            resolve_nonce_registry(&flags).unwrap(),
+            PathBuf::from("/tmp/nonce.wif.used")
+        );
+        flags.insert("--nonce-registry".to_string(), "/tmp/reg.txt".to_string());
+        assert_eq!(
+            resolve_nonce_registry(&flags).unwrap(),
+            PathBuf::from("/tmp/reg.txt")
+        );
+    }
 }
 
 fn cmd_blind_review(args: &[String]) -> Result<(), String> {

@@ -179,6 +179,7 @@ fn wot_cli_full_lifecycle_bundle_blind_review_and_mirror_revocation() {
     let blind_r = json_str_field(&req_json, "blind_r");
     let alpha = json_str_field(&req_json, "alpha");
 
+    let lifecycle_registry = dir.0.join("blind-nonce-registry.txt");
     let sign_json = run_ok(&[
         "blind-sign",
         "--wif",
@@ -187,6 +188,8 @@ fn wot_cli_full_lifecycle_bundle_blind_review_and_mirror_revocation() {
         &nonce_wif,
         "--blinded-challenge",
         &blinded_c,
+        "--nonce-registry",
+        lifecycle_registry.to_str().unwrap(),
     ]);
     let blind_s = json_str_field(&sign_json, "blind_s");
 
@@ -1015,4 +1018,100 @@ fn wot_cli_bond_credit_reports_share_then_revocation_zeroes() {
         .output()
         .expect("spawn mastercoin-wot");
     assert!(!out2.status.success(), "revocation as --file must fail");
+}
+
+#[test]
+fn wot_cli_blind_sign_nonce_reuse_is_refused() {
+    // Regression for nonce-audit LOW-1 (issue #271): re-running blind-sign
+    // with the same nonce WIF against a different blinded challenge used to
+    // succeed and would leak the issuer key. The CLI now claims each nonce
+    // in a single-use registry and refuses any second use. On the pre-fix
+    // code this test fails by construction: blind-sign accepted no
+    // --nonce-registry flag and happily signed twice with one nonce.
+    let dir = TempDir::new("nonce_reuse");
+    let registry = dir.0.join("used-nonces.txt");
+    let registry_s = registry.to_str().unwrap().to_string();
+
+    let issuer_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let issuer_wif = json_str_field(&issuer_kg, "wif");
+    let issuer_pk = json_str_field(&issuer_kg, "pubkey");
+    let subject_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let subject_pk = json_str_field(&subject_kg, "pubkey");
+
+    let nonce_json = run_ok(&["blind-nonce", "--network", "regtest"]);
+    let nonce_wif = json_str_field(&nonce_json, "nonce_wif");
+    let issuer_r = json_str_field(&nonce_json, "issuer_r");
+
+    let request = |issuer_r: &str| -> String {
+        run_ok(&[
+            "blind-request",
+            "--issuer",
+            &issuer_pk,
+            "--subject",
+            &subject_pk,
+            "--role",
+            "seller",
+            "--issuer-r",
+            issuer_r,
+            "--network",
+            "regtest",
+        ])
+    };
+    let sign = |nonce_wif: &str, blinded_c: &str| -> Result<String, String> {
+        let out = Command::new(bin())
+            .args([
+                "blind-sign",
+                "--wif",
+                &issuer_wif,
+                "--nonce-wif",
+                nonce_wif,
+                "--blinded-challenge",
+                blinded_c,
+                "--nonce-registry",
+                &registry_s,
+            ])
+            .output()
+            .expect("spawn mastercoin-wot");
+        if out.status.success() {
+            Ok(String::from_utf8(out.stdout).expect("utf8 stdout"))
+        } else {
+            Err(String::from_utf8(out.stderr).expect("utf8 stderr"))
+        }
+    };
+
+    // First use of the nonce signs fine.
+    let req1 = request(&issuer_r);
+    let c1 = json_str_field(&req1, "blinded_challenge");
+    let signed = sign(&nonce_wif, &c1).expect("first blind-sign must succeed");
+    assert!(signed.contains("\"blind_s\""), "signed: {}", signed);
+
+    // The original attack shape: same nonce, DIFFERENT challenge -> refused.
+    let req2 = request(&issuer_r);
+    let c2 = json_str_field(&req2, "blinded_challenge");
+    assert_ne!(c1, c2, "fresh blinding factors must change the challenge");
+    let err = sign(&nonce_wif, &c2).expect_err("nonce reuse must be refused");
+    assert!(err.contains("already been used"), "err: {}", err);
+
+    // Same-challenge replay is refused too: the registry keys on the nonce,
+    // not on the challenge.
+    let err = sign(&nonce_wif, &c1).expect_err("nonce replay must be refused");
+    assert!(err.contains("already been used"), "err: {}", err);
+
+    // Separation: a fresh nonce signs against the same registry.
+    let nonce2_json = run_ok(&["blind-nonce", "--network", "regtest"]);
+    let nonce2_wif = json_str_field(&nonce2_json, "nonce_wif");
+    let issuer_r2 = json_str_field(&nonce2_json, "issuer_r");
+    let req3 = request(&issuer_r2);
+    let c3 = json_str_field(&req3, "blinded_challenge");
+    let signed3 = sign(&nonce2_wif, &c3).expect("fresh nonce must sign");
+    assert!(signed3.contains("\"blind_s\""), "signed3: {}", signed3);
+
+    // Registry hygiene: hashes only, never a WIF; exactly two entries.
+    let contents = fs::read_to_string(&registry).unwrap();
+    assert!(!contents.contains(&nonce_wif), "registry leaked a nonce WIF");
+    assert!(!contents.contains(&nonce2_wif), "registry leaked a nonce WIF");
+    assert_eq!(contents.lines().count(), 2, "registry: {}", contents);
+    assert!(contents
+        .lines()
+        .all(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit())));
 }
