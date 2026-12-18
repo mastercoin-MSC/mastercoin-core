@@ -26,6 +26,7 @@
 #include <omnicore/rpctxobject.h>
 #include <omnicore/rpcvalues.h>
 #include <omnicore/rules.h>
+#include <omnicore/savings.h>
 #include <omnicore/script.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
@@ -1038,6 +1039,8 @@ static UniValue omni_getbalance(const JSONRPCRequest& request)
                {RPCResult::Type::STR_AMOUNT, "balance", "the available balance of the address"},
                {RPCResult::Type::STR_AMOUNT, "reserved", "the amount reserved by sell offers and accepts"},
                {RPCResult::Type::STR_AMOUNT, "frozen", "the amount frozen by the issuer (applies to managed properties only)"},
+               {RPCResult::Type::STR_AMOUNT, "savings_reserved", "the amount in outgoing pending reversible sends (REVERSIBLE-SENDS s.9.3; only present when the savings feature is active or non-zero)"},
+               {RPCResult::Type::STR_AMOUNT, "savings_incoming_pending", "the amount in incoming pending reversible sends, never included in balance (REVERSIBLE-SENDS s.9.3; only present when the savings feature is active or non-zero)"},
            },
        },
        RPCExamples{
@@ -1053,9 +1056,186 @@ static UniValue omni_getbalance(const JSONRPCRequest& request)
     RequireExistingProperty(propertyId);
 
     UniValue balanceObj(UniValue::VOBJ);
-    BalanceToJSON(address, propertyId, balanceObj, isPropertyDivisible(propertyId));
+    bool divisible = isPropertyDivisible(propertyId);
+    BalanceToJSON(address, propertyId, balanceObj, divisible);
+
+    // REVERSIBLE-SENDS s.9.3: expose pending reversible-send amounts as
+    // separate fields; incoming pending amounts are NEVER part of "balance".
+    {
+        LOCK(cs_tally);
+        int64_t nSavingsReserved = 0;
+        int64_t nSavingsIncoming = 0;
+        for (const auto& kv : mapPendingReversibleSends) {
+            const PendingReversibleSend& pending = kv.second;
+            if (pending.property_id != propertyId) continue;
+            if (pending.sender == address) nSavingsReserved += pending.amount;
+            if (pending.receiver == address) nSavingsIncoming += pending.amount;
+        }
+        if (IsFeatureActivated(FEATURE_SAVINGS, GetHeight()) || nSavingsReserved != 0 || nSavingsIncoming != 0) {
+            if (divisible) {
+                balanceObj.pushKV("savings_reserved", FormatDivisibleMP(nSavingsReserved));
+                balanceObj.pushKV("savings_incoming_pending", FormatDivisibleMP(nSavingsIncoming));
+            } else {
+                balanceObj.pushKV("savings_reserved", FormatIndivisibleMP(nSavingsReserved));
+                balanceObj.pushKV("savings_incoming_pending", FormatIndivisibleMP(nSavingsIncoming));
+            }
+        }
+    }
 
     return balanceObj;
+}
+
+
+// REVERSIBLE-SENDS s.9.3: savings mark information for an address
+static UniValue omni_getsavingsinfo(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getsavingsinfo",
+       "\nReturns the savings mark information for a given address (REVERSIBLE-SENDS s.9.3).\n",
+       {
+           {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "the address"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "marked", "whether the address carries a savings mark"},
+               {RPCResult::Type::STR, "guardian", "the guardian address (equals the address for self-reversible mode); empty when unmarked"},
+               {RPCResult::Type::NUM, "windowblocks", "the reversible-send window in blocks; 0 when unmarked"},
+               {RPCResult::Type::NUM, "markedblock", "the block the mark was created in; 0 when unmarked"},
+               {RPCResult::Type::BOOL, "compromised", "whether the address has been marked compromised"},
+               {RPCResult::Type::OBJ, "pendingchange", "a pending mark change or removal, or null",
+               {
+                   {RPCResult::Type::BOOL, "isremoval", "true when the pending change removes the mark"},
+                   {RPCResult::Type::STR, "newguardian", "the guardian after the change (empty for removals)"},
+                   {RPCResult::Type::NUM, "newwindowblocks", "the window after the change"},
+                   {RPCResult::Type::NUM, "announcedblock", "the block the change was announced in"},
+                   {RPCResult::Type::NUM, "effectiveblock", "the block the change takes effect in"},
+               }},
+               {RPCResult::Type::NUM, "pendingoutgoingcount", "the number of pending reversible sends sent from this address"},
+           },
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getsavingsinfo", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\"")
+           + HelpExampleRpc("omni_getsavingsinfo", "\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\"")
+       }
+    }.Check(request);
+
+    std::string address = ParseAddress(request.params[0]);
+
+    EnsureNotProcessingBlock();
+
+    UniValue obj(UniValue::VOBJ);
+    LOCK(cs_tally);
+    std::map<std::string, SavingsMark>::const_iterator itMark = mapSavingsMarks.find(address);
+    bool marked = (itMark != mapSavingsMarks.end());
+    obj.pushKV("marked", marked);
+    if (marked) {
+        const SavingsMark& mark = itMark->second;
+        obj.pushKV("guardian", TryEncodeOmniAddress(mark.guardian));
+        obj.pushKV("windowblocks", static_cast<int64_t>(mark.window_blocks));
+        obj.pushKV("markedblock", static_cast<int64_t>(mark.marked_block));
+        obj.pushKV("compromised", mark.compromised);
+        if (mark.pending_change.has_value()) {
+            UniValue pendingObj(UniValue::VOBJ);
+            pendingObj.pushKV("isremoval", mark.pending_change->is_removal);
+            pendingObj.pushKV("newguardian", TryEncodeOmniAddress(mark.pending_change->new_guardian));
+            pendingObj.pushKV("newwindowblocks", static_cast<int64_t>(mark.pending_change->new_window));
+            pendingObj.pushKV("announcedblock", static_cast<int64_t>(mark.pending_change->announced_block));
+            pendingObj.pushKV("effectiveblock", static_cast<int64_t>(mark.pending_change->effective_block));
+            obj.pushKV("pendingchange", pendingObj);
+        } else {
+            obj.pushKV("pendingchange", UniValue(UniValue::VNULL));
+        }
+    } else {
+        obj.pushKV("guardian", "");
+        obj.pushKV("windowblocks", static_cast<int64_t>(0));
+        obj.pushKV("markedblock", static_cast<int64_t>(0));
+        obj.pushKV("compromised", false);
+        obj.pushKV("pendingchange", UniValue(UniValue::VNULL));
+    }
+    int64_t nPendingOutgoing = 0;
+    for (const auto& kv : mapPendingReversibleSends) {
+        if (kv.second.sender == address) ++nPendingOutgoing;
+    }
+    obj.pushKV("pendingoutgoingcount", nPendingOutgoing);
+
+    return obj;
+}
+
+// REVERSIBLE-SENDS s.9.3: list active pending reversible sends
+static UniValue omni_listpendingsavings(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_listpendingsavings",
+       "\nLists active pending reversible sends (REVERSIBLE-SENDS s.9.3), optionally filtered by address (sender or receiver) and/or property.\n",
+       {
+           {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "only include sends sent from or to this address"},
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "only include sends of this property"},
+       },
+       RPCResult{
+           RPCResult::Type::ARR, "", "",
+           {
+               {RPCResult::Type::OBJ, "", "",
+               {
+                   {RPCResult::Type::STR_HEX, "txid", "the transaction id of the reversible send"},
+                   {RPCResult::Type::STR, "sender", "the sender address"},
+                   {RPCResult::Type::STR, "receiver", "the receiver address"},
+                   {RPCResult::Type::STR, "guardian", "the guardian snapshotted at creation time"},
+                   {RPCResult::Type::NUM, "propertyid", "the property identifier"},
+                   {RPCResult::Type::STR_AMOUNT, "amount", "the amount held in the savings reserve"},
+                   {RPCResult::Type::NUM, "createdblock", "the block the send was created in"},
+                   {RPCResult::Type::NUM, "expiryblock", "the block the send becomes final in"},
+                   {RPCResult::Type::NUM, "blocksremaining", "blocks until expiry (never negative)"},
+                   {RPCResult::Type::STR, "status", "always \"reversible\" for active pending sends"},
+               }},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_listpendingsavings", "")
+           + HelpExampleRpc("omni_listpendingsavings", "")
+       }
+    }.Check(request);
+
+    std::string address;
+    bool filterAddress = false;
+    if (request.params.size() > 0 && !request.params[0].isNull()) {
+        address = ParseAddress(request.params[0]);
+        filterAddress = true;
+    }
+    uint32_t propertyId = 0;
+    bool filterProperty = false;
+    if (request.params.size() > 1 && !request.params[1].isNull()) {
+        propertyId = ParsePropertyId(request.params[1]);
+        filterProperty = true;
+    }
+
+    EnsureNotProcessingBlock();
+
+    UniValue response(UniValue::VARR);
+    int nHeight = GetHeight();
+    LOCK(cs_tally);
+    for (const auto& kv : mapPendingReversibleSends) {
+        const PendingReversibleSend& pending = kv.second;
+        if (filterAddress && pending.sender != address && pending.receiver != address) continue;
+        if (filterProperty && pending.property_id != propertyId) continue;
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("txid", pending.txid.GetHex());
+        obj.pushKV("sender", TryEncodeOmniAddress(pending.sender));
+        obj.pushKV("receiver", TryEncodeOmniAddress(pending.receiver));
+        obj.pushKV("guardian", TryEncodeOmniAddress(pending.guardian));
+        obj.pushKV("propertyid", static_cast<int64_t>(pending.property_id));
+        if (isPropertyDivisible(pending.property_id)) {
+            obj.pushKV("amount", FormatDivisibleMP(pending.amount));
+        } else {
+            obj.pushKV("amount", FormatIndivisibleMP(pending.amount));
+        }
+        obj.pushKV("createdblock", static_cast<int64_t>(pending.created_block));
+        obj.pushKV("expiryblock", static_cast<int64_t>(pending.expiry_block));
+        int64_t nRemaining = static_cast<int64_t>(pending.expiry_block) - static_cast<int64_t>(nHeight);
+        obj.pushKV("blocksremaining", nRemaining > 0 ? nRemaining : static_cast<int64_t>(0));
+        obj.pushKV("status", "reversible");
+        response.push_back(obj);
+    }
+
+    return response;
 }
 
 static UniValue omni_getallbalancesforid(const JSONRPCRequest& request)
@@ -3308,6 +3488,8 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_getfeedistributions",       &omni_getfeedistributions,        {"propertyid"} },
     { "omni layer (data retrieval)", "omni_getbalanceshash",           &omni_getbalanceshash,            {"propertyid"} },
     { "omni layer (data retrieval)", "omni_getnonfungibletokens",      &omni_getnonfungibletokens,       {"address", "propertyid"} },
+    { "omni layer (data retrieval)", "omni_getsavingsinfo",            &omni_getsavingsinfo,             {"address"} },
+    { "omni layer (data retrieval)", "omni_listpendingsavings",        &omni_listpendingsavings,         {"address", "propertyid"} },
     { "omni layer (data retrieval)", "omni_getnonfungibletokendata",   &omni_getnonfungibletokendata,    {"propertyid", "tokenidstart", "tokenidend"} },
     { "omni layer (data retrieval)", "omni_getnonfungibletokenranges", &omni_getnonfungibletokenranges,  {"propertyid"} },
 #ifdef ENABLE_WALLET

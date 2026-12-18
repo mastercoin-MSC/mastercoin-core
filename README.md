@@ -45,10 +45,10 @@ alongside them.
 | --- | --- | --- |
 | **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` in progress) |
 | **Mainnet L1 consensus** | Omni `v0.12.0.1` | 100% compatible with Omni `v0.12.0.1` (new L1 activations stay parked at `NEVER_ACTIVATED_BLOCK` until explicitly activated) |
-| **Desktop GUI (`mastercoin-qt`)** | Classic Bitcoin/Omni tabs only (`omnicore-qt`) | **Mastercoin-Qt** (`mastercoin-qt`, alias `omnicore-qt`): adds **Quantum (QSB)** (`Alt+0`), **Shielded** (`Alt+8`), and **Commerce** (`Alt+9`) tabs, QSB address/tx inspection, and zero-JSON address copy/paste |
+| **Desktop GUI (`mastercoin-qt`)** | Classic Bitcoin/Omni tabs only (`omnicore-qt`) | **Mastercoin-Qt** (`mastercoin-qt`, alias `omnicore-qt`): adds **Quantum (QSB)** (`Alt+0`), **Shielded** (`Alt+8`), **Commerce** (`Alt+9`), and **0-Download Light Mode** (`-light`), `MCW1` encrypted backup/restore, QSB address/tx inspection, and zero-JSON address copy/paste |
 | **Quantum-Safe Bitcoin (QSB)** | Not supported | Built-in QSB Config A support on regtest/testnet/signet: `qs1`/`qst1`/`qsrt1` addresses, JSON-free `qsb1`/`qsbt1`/`qsbrt1` payment codes, durable AES-256-CBC encrypted `wallet.dat` persistence, public-only GPU grind export + crash-proof Colab/CLI checkpoint resume |
-| **Privacy Layer** | None (all L1 transfers in the clear) | Hybrid Post-Quantum Shielded Layer (`ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych`), JSON-free `mscs1...` unified addresses, Tor/SOCKS5 2-of-3 operator quorum, and `MSC1` L1 checkpoint anchors |
-| **Commerce & Tooling (`rust/`)** | None | `std`-only Rust workspace (zero external `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot BIP-340/341/350), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-swap`, `mastercoin-mcp`, and `mastercoin-desktop` |
+| **Privacy Layer** | None (all L1 transfers in the clear) | Hybrid Post-Quantum Shielded Layer (`ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych`), Monero-style `msc1...` PQ subaddresses, Tor/SOCKS5 2-of-3 operator quorum, and `MSC1` L1 checkpoint anchors |
+| **Commerce & Tooling (`rust/`)** | None | `std`-only Rust workspace (zero external `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot BIP-340/341/350), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-swap` (pair-agnostic `SwapLeg` atomic swaps: XMR flagship + BTC/UTXO, EVM, and Ed25519 chains), `mastercoin-mcp`, and `mastercoin-desktop` |
 
 This is experimental software. Use it on mainnet at your own risk.
 
@@ -59,38 +59,52 @@ original whitepaper promised, on the protocol that has been running on
 Bitcoin ever since — and make it cheaper and more private by default than
 it has ever been.
 
-The plan is public and sequenced:
-[doc/mastercoin/REVIVAL-ROADMAP.md](doc/mastercoin/REVIVAL-ROADMAP.md).
+- **Canonical Protocol Specification:** [doc/mastercoin/MASTERCOIN-SPEC.md](doc/mastercoin/MASTERCOIN-SPEC.md) (full L1/L2/Dual architecture, `MSC` `#1` economic model, canonical feature-gate & transaction-type registries, 10/10 whitepaper matrix, and the modern post-whitepaper stack; full subsystem index in [doc/mastercoin/README.md](doc/mastercoin/README.md)).
+- **Sequenced Roadmap:** [doc/mastercoin/REVIVAL-ROADMAP.md](doc/mastercoin/REVIVAL-ROADMAP.md).
+
 In outline:
 
 - **A credible base.** Reproducible (Guix) releases of this tree, a full
-  mainnet replay proving consensus compatibility with `v0.12.0.1`, and a
-  port of the Omni layer to Bitcoin Core 32.1 (`port/core-v32.1`).
-- **No dead activations.** Features that will never ship are being
-  formally retired instead of left parked behind placeholder blocks.
-- **Less friction.** A hardened RPC/ZMQ proxy and an offline transaction
-  builder that need no consensus changes, plus wallet fee estimation that
-  understands Class C sizing. The evaluation behind these is in
-  [doc/mastercoin/OMNILAB-EVAL.md](doc/mastercoin/OMNILAB-EVAL.md).
-- **The whitepaper, completed.** The audit is published
-  ([doc/mastercoin/WHITEPAPER-AUDIT.md](doc/mastercoin/WHITEPAPER-AUDIT.md)):
-  of the ten promised features, three exist, two are partial, and five were
-  never built — savings/reversible sends, rate-limited addresses, pegged
-  currencies, bets/CFDs, and distributed e-commerce. That unbuilt half is
-  now in active design: protocol escrow and reversible sends and
-  rate-limited addresses and bets are being specced. Pegged currencies
-  have a settled design direction in
-  [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38) —
-  a bonded redemption fund with a pro-rata failure rule, phased in-kind
-  first and oracle-priced second, with the risks enumerated in the open —
-  and are going through red-team/blue-team passes toward a full spec.
-  Shipping follows behind clean activations.
-- **Privacy.** A private transfer layer that pegs in and out of Omni is
-  built as a proof of concept (milestones M1–M8 in `contrib/mastercoin/`),
-  and BTC↔XMR atomic swaps are in development
-  ([#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30)) —
-  the same adaptor-signature machinery that later enables DLC-collateralised
-  designs. Plus better tooling for token issuers.
+  mainnet replay proving consensus compatibility with `v0.12.0.1`, a port
+  to Bitcoin Core 32.1 (`port/core-v32.1`), and a standalone `std`-only
+  Rust L1 indexer (`mastercoin-indexer`) to retire the C++ Bitcoin Core
+  fork tax.
+- **No dead activations.** Every activation gate is formally inventoried in
+  [doc/mastercoin/FEATURE-GATES.md](doc/mastercoin/FEATURE-GATES.md);
+  features that will never ship on L1 (`FEATURE_BETTING`, `FEATURE_FEES`)
+  are permanently retired instead of left behind placeholder heights.
+- **Zero-friction onboarding & commerce.** 0-Download Light Mode
+  (`mastercoin-qt -light` & `mastercoin-desktop`) backed by a hardened
+  RPC firewall (`mastercoin-proxy`), an offline Class C/Taproot signer
+  (`mastercoin-tx`), and 2-phase gasless PSBT fee sponsorship + 128-bit
+  MetaDEx swaps (`mastercoin-sponsor`). See
+  [doc/mastercoin/OMNILAB-EVAL.md](doc/mastercoin/OMNILAB-EVAL.md) and
+  [doc/mastercoin/COMMERCE-PRIMITIVES.md](doc/mastercoin/COMMERCE-PRIMITIVES.md).
+- **The 2013 whitepaper, 10/10 accounted for.** All ten capabilities
+  audited in [doc/mastercoin/WHITEPAPER-AUDIT.md](doc/mastercoin/WHITEPAPER-AUDIT.md)
+  are now live on mainnet, built in `rust/`, or specified to wire-format
+  precision: L1 issuance, crowdsales, and MetaDEx/DEx (live); non-custodial
+  2-of-3 e-commerce escrow & Private Web-of-Trust (`mastercoin-escrow`,
+  built); protocol-level bonded pegged currencies
+  ([doc/mastercoin/PEG-DESIGN.md](doc/mastercoin/PEG-DESIGN.md), #38);
+  guardian-reversible savings & rate-limited addresses
+  ([doc/mastercoin/design/REVERSIBLE-SENDS.md](doc/mastercoin/design/REVERSIBLE-SENDS.md),
+  [doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md));
+  L2 adaptor-signature DLC conditional contracts superseding L1 Type 40
+  ([doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md](doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md));
+  and DAC / shareholder voting
+  ([doc/mastercoin/DAC-VOTING-DESIGN.md](doc/mastercoin/DAC-VOTING-DESIGN.md)).
+- **Beyond the whitepaper: post-quantum, private, cross-chain.** Hybrid
+  post-quantum shielded transfers (`ML-KEM-768 + X25519`, Triptych rings,
+  64-bit Bulletproofs, `msc1...` PQ subaddresses, and programmable
+  time-boxed compliance disclosure in `mastercoin-shielded`), Quantum-Safe
+  Bitcoin (`QSB`) L1 spend authorization, BitVM `1-of-N` bridge
+  verification ([doc/mastercoin/BITVM-BRIDGE.md](doc/mastercoin/BITVM-BRIDGE.md)),
+  and pair-agnostic cross-chain atomic swaps (`mastercoin-swap`,
+  [#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30)) —
+  targeting `BTC/MSC ↔ XMR` first via `secp256k1 ↔ ed25519` cross-curve
+  DLEQ adaptor signatures and extensible via `SwapLeg` across Bitcoin/UTXO,
+  EVM, and Ed25519 chains with zero custodial bridges.
 
 ### Call for contributors
 
@@ -117,14 +131,15 @@ The default branch, `main` (formerly `maintained`), is based on upstream
 tagged release. On mainnet it is meant to follow the same consensus rules as the
 latest upstream release, `v0.12.0.1`. That is a goal, not a proven result:
 the Stage 0 mainnet replay that would prove it is still in progress
-(reindexing on the Mac), so consensus compatibility with `v0.12.0.1`
-remains unproven.
+(the Mac replay completed its `-reindex` and is in network catch-up,
+having passed block 651,728 of 979,904 headers as of 12 Dec 2026), so
+consensus compatibility with `v0.12.0.1` remains unproven.
 
 What changed here on top of upstream `develop`:
 
 - `0b0eeba6a` omnicore: keep witness address types disabled on mainnet (plus a test)
 - `e80206aff` `<cstdint>` includes so the tree builds with GCC 15
-- `f4147fec3` Linux CI also runs on pushes to `maintained`
+- `f4147fec3` Linux CI also runs on pushes to `main`
 - `b3f96767b` README-FORK and the fork banner
 - The fixes from the upstream PRs filed from this fork
   [#1323](https://github.com/OmniLayer/omnicore/pull/1323),
@@ -170,7 +185,7 @@ What changed here on top of upstream `develop`:
 - A GitHub Sponsors funding file (`.github/FUNDING.yml`, PR #37 in this
   repo).
 
-Proven (11 Dec 2026, at `19d903c0f`, the current `maintained` head):
+Proven (11 Dec 2026, at `19d903c0f`, the then-current `maintained` head):
 
 - [Linux CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006582)
   passed on `maintained` at that head (conclusion: success, verified via
@@ -182,14 +197,17 @@ Proven (11 Dec 2026, at `19d903c0f`, the current `maintained` head):
 - Earlier (11 Dec 2026, at `b3f96767b`): local headless builds without BDB
   passed on GCC 13.4, 14.4 and 15.3: 758 of 758 unit tests (one,
   `script_assets_test`, is skipped unless `DIR_UNIT_TEST_DATA` is set),
-  and 13 of the 14 Omni functional tests, with `omni_freedexspec.py`
-  skipped because it needs the legacy BDB wallet.
+  and 13 of the then-14 Omni functional tests, with `omni_freedexspec.py`
+  skipped because it needs the legacy BDB wallet (the tree now carries 26
+  `omni_*.py` functional tests; see Testing).
 
 Not proven yet:
 
-- A mainnet replay comparing `maintained` with `v0.12.0.1`. The Stage 0
-  replay is under way (reindexing on the Mac), but until it finishes,
-  consensus compatibility with `v0.12.0.1` is not confirmed.
+- A mainnet replay comparing `main` with `v0.12.0.1`. The Stage 0
+  replay is under way on the Mac (`-reindex` complete; in network catch-up,
+  having passed block 651,728 of 979,904 headers as of 12 Dec 2026), but
+  until it finishes, consensus compatibility with `v0.12.0.1` is not
+  confirmed.
 - Windows and macOS builds.
 
 There are no releases or binaries yet.
@@ -218,10 +236,15 @@ Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
 
     make check
     python3 test/functional/test_runner.py \
-      omni_calculate_fee.py omni_reorg.py omni_clientexpiry.py omni_metadexprices.py \
-      omni_metadexphase3.py omni_stov1.py omni_deactivation.py omni_freeze.py \
-      omni_freedexspec.py omni_dexversionsspec.py omni_feecache.py omni_delegation.py \
-      omni_nonfungibletokens.py omni_safeaddress.py
+      omni_activemarkets.py omni_addresstxhistory.py omni_blocktxbatch.py \
+      omni_calculate_fee.py omni_clientexpiry.py omni_deactivation.py \
+      omni_delegation.py omni_dexversionsspec.py omni_feecache.py \
+      omni_freedexspec.py omni_freeze.py omni_funded_send.py \
+      omni_getcoin_txindex.py omni_metadexphase3.py omni_metadexprices.py \
+      omni_nonfungibletokens.py omni_qsb_address.py omni_qsb_roundtrip.py \
+      omni_referenceamount.py omni_reorg.py omni_rest.py \
+      omni_rpclogging.py omni_safeaddress.py omni_sendtomany_limit.py \
+      omni_signet.py omni_stov1.py
 
 `omni_freedexspec.py` is skipped when the build has no BDB.
 
@@ -229,8 +252,7 @@ Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
 
 - `main` (default): the maintained Core 24.1 + Omni `v0.12.0.1` line described above.
 - `maintained`: legacy transition pointer to `main` (being retired; open new PRs against `main`).
-- `port/core-v32.1`: Bitcoin Core 32.1 CMake port line.
-- `master`: upstream `master` (v0.11.0), unchanged.
+- `port/core-v32.1`: Bitcoin Core 32.1 CMake port line (Stage 1 CMake baseline landed at `de927bbe`).
 
 A port to Bitcoin Core 32.1 is in progress on `port/core-v32.1`.
 

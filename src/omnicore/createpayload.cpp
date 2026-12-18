@@ -10,6 +10,7 @@
 #include <bech32.h>
 #include <chainparams.h>
 #include <util/strencodings.h>
+#include <uint256.h>
 
 #include <stdint.h>
 #include <limits>
@@ -103,6 +104,80 @@ std::vector<unsigned char> CreatePayload_SimpleSend(uint32_t propertyId, uint64_
     PUSH_BACK_BYTES(payload, messageType);
     PUSH_BACK_BYTES(payload, propertyId);
     PUSH_BACK_BYTES(payload, amount);
+
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_SavingsMark(uint8_t subAction, uint32_t windowBlocks, uint8_t flags)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageType = 10;
+    uint16_t messageVer = 0;
+    SwapByteOrder16(messageType);
+    SwapByteOrder16(messageVer);
+    SwapByteOrder32(windowBlocks);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, subAction);
+    PUSH_BACK_BYTES(payload, windowBlocks);
+    PUSH_BACK_BYTES(payload, flags);
+
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_SavingsCompromisedTxid(uint8_t subAction, const std::string& targetTxidHex)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageType = 11;
+    uint16_t messageVer = 0;
+    SwapByteOrder16(messageType);
+    SwapByteOrder16(messageVer);
+    uint256 targetTxid = uint256S(targetTxidHex);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, subAction);
+    payload.insert(payload.end(), targetTxid.begin(), targetTxid.end());
+
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_SavingsCompromisedSweep(const std::string& address)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageType = 11;
+    uint16_t messageVer = 0;
+    uint8_t subAction = 2;
+    SwapByteOrder16(messageType);
+    SwapByteOrder16(messageVer);
+    std::vector<unsigned char> addressBytes = AddressToBytes(address);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, subAction);
+    payload.insert(payload.end(), addressBytes.begin(), addressBytes.end());
+
+    return payload;
+}
+
+
+std::vector<unsigned char> CreatePayload_ReversibleSend(uint32_t propertyId, uint64_t amount, uint32_t windowBlocks)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 1;
+    uint16_t messageType = 0;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+    SwapByteOrder32(windowBlocks);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    PUSH_BACK_BYTES(payload, windowBlocks);
 
     return payload;
 }

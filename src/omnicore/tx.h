@@ -134,6 +134,13 @@ private:
     std::vector<std::tuple<uint8_t, uint64_t>> outputValuesForSTM;
     std::map<uint8_t, std::string> validOutputAddressesForSTM;
 
+    // SavingsMark (Tx 10) and SavingsCompromised (Tx 11)
+    uint8_t savings_subaction;
+    uint32_t savings_window_blocks;
+    uint8_t savings_flags;
+    uint256 savings_target_txid;
+    std::string savings_target_address;
+
     // Alert
     uint16_t alert_type;
     uint32_t alert_expiry;
@@ -183,11 +190,14 @@ private:
     bool interpret_Activation();
     bool interpret_Deactivation();
     bool interpret_Alert();
+    bool interpret_SavingsMark();
+    bool interpret_SavingsCompromised();
 
     /**
      * Logic and "effects"
      */
     int logicMath_SimpleSend();
+    int logicMath_SimpleSendReversible();
     int logicMath_SendToOwners();
     int logicMath_SendAll();
     int logicMath_SendNonFungible();
@@ -216,6 +226,8 @@ private:
     int logicMath_Activation();
     int logicMath_Deactivation();
     int logicMath_Alert();
+    int logicMath_SavingsMark();
+    int logicMath_SavingsCompromised();
 
     /**
      * Logic helpers
@@ -245,6 +257,11 @@ public:
     std::string getTypeString() const { return strTransactionType(getType()); }
     unsigned int getProperty() const { return property; }
     unsigned short getVersion() const { return version; }
+    uint8_t getSavingsSubaction() const { return savings_subaction; }
+    uint32_t getSavingsWindowBlocks() const { return savings_window_blocks; }
+    uint8_t getSavingsFlags() const { return savings_flags; }
+    uint256 getSavingsTargetTxid() const { return savings_target_txid; }
+    std::string getSavingsTargetAddress() const { return savings_target_address; }
     unsigned short getPropertyType() const { return prop_type; }
     uint64_t getFeePaid() const { return tx_fee_paid; }
     std::string getSender() const { return sender; }

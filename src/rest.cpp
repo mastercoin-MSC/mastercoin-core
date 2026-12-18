@@ -19,6 +19,8 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/rpc.h>
 #include <omnicore/rpctxobject.h>
+#include <omnicore/rules.h>
+#include <omnicore/savings.h>
 #include <omnicore/rpcvalues.h>
 #include <omnicore/sp.h>
 #include <omnicore/utilsbitcoin.h>
@@ -1020,6 +1022,31 @@ static bool rest_omni_balance(const std::any& context, HTTPRequest* req, const s
 
     UniValue balanceObj(UniValue::VOBJ);
     BalanceToJSON(address, propertyId, balanceObj, mastercore::isPropertyDivisible(propertyId));
+
+    // REVERSIBLE-SENDS s.9.3: keep REST parity with omni_getbalance -- expose
+    // pending reversible-send amounts as separate fields under the same
+    // condition the RPC uses (feature active, or a pending amount exists);
+    // incoming pending amounts are NEVER part of "balance".
+    {
+        LOCK(cs_tally);
+        int64_t nSavingsReserved = 0;
+        int64_t nSavingsIncoming = 0;
+        for (const auto& kv : mastercore::mapPendingReversibleSends) {
+            const mastercore::PendingReversibleSend& pending = kv.second;
+            if (pending.property_id != propertyId) continue;
+            if (pending.sender == address) nSavingsReserved += pending.amount;
+            if (pending.receiver == address) nSavingsIncoming += pending.amount;
+        }
+        if (mastercore::IsFeatureActivated(mastercore::FEATURE_SAVINGS, mastercore::GetHeight()) || nSavingsReserved != 0 || nSavingsIncoming != 0) {
+            if (mastercore::isPropertyDivisible(propertyId)) {
+                balanceObj.pushKV("savings_reserved", FormatDivisibleMP(nSavingsReserved));
+                balanceObj.pushKV("savings_incoming_pending", FormatDivisibleMP(nSavingsIncoming));
+            } else {
+                balanceObj.pushKV("savings_reserved", FormatIndivisibleMP(nSavingsReserved));
+                balanceObj.pushKV("savings_incoming_pending", FormatIndivisibleMP(nSavingsIncoming));
+            }
+        }
+    }
 
     req->WriteHeader("Content-Type", "application/json");
     req->WriteReply(HTTP_OK, balanceObj.write() + "\n");

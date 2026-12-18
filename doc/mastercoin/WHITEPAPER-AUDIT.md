@@ -94,6 +94,11 @@ features, also on testnet and regtest (rules.cpp:307,358), so it cannot even be 
 tests. There is no interpreter, no bet logic and no RPC. The whitepaper's bet/CFD market was
 never built; only the activation plumbing reserves its slot.
 
+*(Follow-up design spec: L1 `FEATURE_BETTING` / Type 40 is permanently retired on L1; non-custodial
+hedging, parametric insurance, and conditional contracts are instead specified on L2 via
+adaptor-signature DLCs and shielded oracle settlement in
+[L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md).)*
+
 ### 8. Data feeds / oracles — PARTIAL
 The spec's data-stream types (30 Register a Data Stream, 31 Publish Data) were never implemented;
 type 31 was repurposed as `MSC_TYPE_NOTIFICATION` (omnicore.h). What exists is generic data
@@ -115,6 +120,10 @@ mainnet-activated at `MSC_STO_BLOCK = 342650` (rules.cpp:254), pays a property's
 — dividend-style distribution to shareholders works. Governance (proposals, votes, tallying) does
 not exist; the STO v1 variant is additionally never-activated on mainnet (`MSC_STOV1_BLOCK`,
 rules.cpp:258), though enabled on regtest.
+
+*(Follow-up design spec: [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md) specifies both zero-consensus
+Tier 1 snapshot voting via `AnyData` Type 200 + gasless off-chain ballots and optional Tier 2
+binding L1 execution behind `FEATURE_VOTING = 25` at `NEVER_ACTIVATED_BLOCK`.)*
 
 ## Bonus: implemented but never mainnet-activated (the revival's low-hanging fruit)
 

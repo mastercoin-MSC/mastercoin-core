@@ -26,6 +26,7 @@
 #include <omnicore/mempool.h>
 #include <omnicore/pending.h>
 #include <omnicore/rules.h>
+#include <omnicore/savings.h>
 #include <omnicore/seedblocks.h>
 #include <omnicore/sp.h>
 #include <omnicore/tx.h>
@@ -318,6 +319,7 @@ void COmniValidationInterface::BeginProcessTx(const CBlockIndex* pindex)
     // handle any features that go live with this block
     CheckLiveActivations(pindex->nHeight);
     eraseExpiredCrowdsale(pindex);
+    ProcessSavingsBlockBegin(pindex->nHeight);
 }
 
 // it performs cleanup and other functions

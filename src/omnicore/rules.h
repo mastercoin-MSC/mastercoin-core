@@ -5,11 +5,15 @@
 #include <uint256.h>
 
 #include <stdint.h>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace mastercore
 {
+//! Sentinel block height for features that have not been activated
+constexpr int NEVER_ACTIVATED_BLOCK = std::numeric_limits<int>::max();
+
 //! Block to enable the Exodus fundraiser address in regtest mode
 const int MONEYMAN_REGTEST_BLOCK = 101;
 //! Block to enable the Exodus fundraiser address on testnet
@@ -51,6 +55,9 @@ const uint16_t FEATURE_SEND_TO_MANY = 19;
 const uint16_t FEATURE_NFTS = 20;
 //! Feature identifier to reject token amounts above the signed 64-bit range in DEx sell offers and send-to-many transactions
 const uint16_t FEATURE_AMOUNTBOUNDS = 21;
+//! Feature ID 22 is reserved for FEATURE_PEGGED (see doc/mastercoin/PEG-DESIGN.md)
+/** Feature ID to enable savings addresses and reversible sends */
+const uint16_t FEATURE_SAVINGS = 23;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
@@ -165,6 +172,14 @@ public:
     int MSC_SEND_TO_MANY_BLOCK;
     //! Block to enable NFTs
     int MSC_NFT_BLOCK;
+    //! Block to enable savings addresses and reversible sends (Types 10, 11 and Simple Send v1)
+    int MSC_SAVINGS_BLOCK;
+    //! Minimum reversal window (blocks) for a savings mark
+    uint32_t SAVINGS_MIN_WINDOW;
+    //! Maximum reversal window (blocks) for a savings mark
+    uint32_t SAVINGS_MAX_WINDOW;
+    //! Minimum delay (blocks) for loosening/removing a savings mark or rotating its guardian
+    uint32_t SAVINGS_CHANGE_MIN_DELAY;
 
     //! Block to deactivate crowdsale participations when "granting tokens"
     int GRANTEFFECTS_FEATURE_BLOCK;

@@ -35,7 +35,7 @@ int const DONT_STORE_MAINNET_STATE_UNTIL = 770000;
 #define TEST_ECO_PROPERTY_1 (0x80000003UL)
 
 // increment this value to force a refresh of the state (similar to --startclean)
-#define DB_VERSION 9
+#define DB_VERSION 10
 
 // could probably also use: int64_t maxInt64 = std::numeric_limits<int64_t>::max();
 // maximum numeric values from the spec:
@@ -118,6 +118,7 @@ enum TransactionType {
 #define PKT_ERROR_ANYDATA     (-84000)
 #define PKT_ERROR_NFT         (-85000)
 #define PKT_ERROR_SEND_MANY   (-86000)
+#define PKT_ERROR_SAVINGS     (-88000)
 
 #define OMNI_PROPERTY_BTC       0
 #define OMNI_PROPERTY_MSC       1

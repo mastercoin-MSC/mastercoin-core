@@ -29,6 +29,7 @@
 #include <omnicore/mempool.h>
 #include <omnicore/notifications.h>
 #include <omnicore/parsing.h>
+#include <omnicore/savings.h>
 #include <omnicore/pending.h>
 #include <omnicore/persistence.h>
 #include <omnicore/qsb/qsb_wallet.h>
@@ -921,11 +922,40 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
     }
     else
     {
-        // NEW LOGIC - the sender is chosen based on the first vin
+        // NEW LOGIC - the sender is chosen based on the first vin, unless
+        // QSB_BLOCK is active at nBlock and the transaction is a well-formed
+        // single-QSB Config A spend (Issue #162).
+        unsigned int vin_n = 0; // default: the first input
+
+        if (IsAllowedInputType(TxoutType::QSB_BARE, nBlock)) {
+            unsigned int qsb_count = 0;
+            unsigned int qsb_vin_idx = 0;
+            for (unsigned int i = 0; i < wtx.vin.size(); ++i) {
+                const Coin& c = view.AccessCoin(wtx.vin[i].prevout);
+                const CTxOut& out = c.out;
+                assert(!out.IsNull());
+                TxoutType t;
+                if (GetOutputType(out.scriptPubKey, t) && t == TxoutType::QSB_BARE) {
+                    ++qsb_count;
+                    qsb_vin_idx = i;
+                }
+            }
+            if (qsb_count > 1) {
+                // Ambiguous QSB Class C sender: fail closed on >= 2 QSB_BARE inputs.
+                return -111;
+            }
+            if (qsb_count == 1) {
+                // Enforce Config A SIGHASH_SINGLE (z = uint256::ONE) structural layout:
+                // the QSB input index must be >= wtx.vout.size().
+                if (qsb_vin_idx < wtx.vout.size()) {
+                    return -112;
+                }
+                vin_n = qsb_vin_idx;
+            }
+        }
 
         // determine the sender, but invalidate transaction, if the input is not accepted
         {
-            unsigned int vin_n = 0; // the first input
             if (msc_debug_vin) PrintToLog("vin=%d:%s\n", vin_n, ScriptToAsmStr(wtx.vin[vin_n].scriptSig));
 
             const CTxIn& txIn = wtx.vin[vin_n];
@@ -1373,6 +1403,7 @@ void clear_all_state()
     ClearActivations();
     ClearAlerts();
     ClearFreezeState();
+    ClearSavingsState();
 
     // LevelDB based storage
     pDbSpInfo->Clear();
@@ -1509,15 +1540,13 @@ int mastercore_init(node::NodeContext& node)
     InitDebugLogLevels();
     ShrinkDebugLog();
 
-    if (isNonMainNet()) {
-        exodus_address = exodus_testnet;
-    }
+    exodus_address = isNonMainNet() ? exodus_testnet : exodus_mainnet;
 
     // check for --autocommit option and set transaction commit flag accordingly
-    if (!gArgs.GetBoolArg("-autocommit", true)) {
+    autoCommit = gArgs.GetBoolArg("-autocommit", true);
+    if (!autoCommit) {
         PrintToLog("Process was started with --autocommit set to false. "
                    "Created Omni transactions will not be committed to wallet or broadcast.\n");
-        autoCommit = false;
     }
 
     bool startClean = false;
@@ -1694,12 +1723,14 @@ int mastercore_shutdown()
     ShutdownAllQSBWallets();
 #endif
     if (omniValidationInterface) {
+        UnregisterSharedValidationInterface(omniValidationInterface);
         auto blockIndex = GetActiveChain().Tip();
         if (blockIndex && blockIndex->nHeight > ConsensusParams().GENESIS_BLOCK) {
             PersistInMemoryState(blockIndex);
         }
         omniValidationInterface.reset();
     }
+    g_omni_chainman = nullptr;
     if (pDbTransactionList) {
         delete pDbTransactionList;
         pDbTransactionList = nullptr;
