@@ -387,8 +387,24 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         Err(SwapError::InsufficientConfirmations { .. })
     ));
 
-    // Confirm claim tx on-chain, then resume from disk journal after crash!
-    btc_state.lock().unwrap().claim_confs = 1;
+    // F3: a claim below the 6-confirmation sweep floor must not trigger the XMR
+    // sweep on resume, even though the journal was written with btc_min_confs = 1.
+    btc_state.lock().unwrap().claim_confs = 5;
+    assert!(matches!(
+        resume_swap_from_journal(
+            &journal,
+            &swap_id,
+            &btc_rpc,
+            Some(&xmr_rpc),
+            false,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        ),
+        Err(SwapError::InsufficientConfirmations { need: 6, .. })
+    ));
+
+    // Confirm claim tx to the F3 sweep floor, then resume from disk journal after crash!
+    btc_state.lock().unwrap().claim_confs = 6;
     let resumed = resume_swap_from_journal(
         &journal,
         &swap_id,
