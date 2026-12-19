@@ -51,6 +51,7 @@ enum FILETYPES {
   FILETYPE_GLOBALS,
   FILETYPE_CROWDSALES,
   FILETYPE_MDEXORDERS,
+  FILETYPE_SAVINGS,
   NUM_FILETYPES
 };
 
@@ -61,7 +62,6 @@ static char const * const statePrefix[NUM_FILETYPES] = {
     "globals",
     "crowdsales",
     "mdexorders",
-    "pegstate",
     "savings",
 };
 
@@ -407,67 +407,6 @@ static int input_mp_mdexorder_string(const std::string& s)
     if (!MetaDEx_INSERT(mdexObj)) return -1;
 
     return 0;
-}
-
-{
-    std::vector<std::string> vstr;
-    boost::split(vstr, s, boost::is_any_of(","), boost::token_compress_off);
-    if (vstr.empty()) return -1;
-
-    try {
-        if (vstr[0] == "B") {
-            if (vstr.size() != 4 || vstr[2].empty()) return -1;
-            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
-            const std::string& address = vstr[2];
-            const int64_t amount = boost::lexical_cast<int64_t>(vstr[3]);
-            if (amount <= 0) return -1;
-            if (!g_peg_bond_tranches.emplace(std::make_pair(propertyId, address), amount).second) return -1;
-            return 0;
-        }
-        if (vstr[0] == "R") {
-            if (vstr.size() != 5 || vstr[3].empty()) return -1;
-            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
-            const uint64_t epoch = boost::lexical_cast<uint64_t>(vstr[2]);
-            const std::string& address = vstr[3];
-            const int64_t amount = boost::lexical_cast<int64_t>(vstr[4]);
-            if (amount <= 0) return -1;
-            if (!g_peg_redeem_queue.emplace(PegRedeemKey{propertyId, epoch, address}, amount).second) return -1;
-            return 0;
-        }
-        if (vstr[0] == "W") {
-            if (vstr.size() != 5 || vstr[2].empty()) return -1;
-            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
-            const std::string& address = vstr[2];
-            const int64_t amount = boost::lexical_cast<int64_t>(vstr[3]);
-            const int32_t execBlock = boost::lexical_cast<int32_t>(vstr[4]);
-            if (amount <= 0) return -1;
-            if (!g_peg_withdraw_queue.emplace(std::make_pair(propertyId, address), PegWithdrawRequest{amount, execBlock}).second) return -1;
-            return 0;
-        }
-        if (vstr[0] == "O") {
-            if (vstr.size() != 6 || vstr[3].empty()) return -1;
-            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
-            const int32_t firstBlock = boost::lexical_cast<int32_t>(vstr[2]);
-            const std::string& oracleAddr = vstr[3];
-            const uint64_t price = boost::lexical_cast<uint64_t>(vstr[4]);
-            const uint64_t backedSupply = boost::lexical_cast<uint64_t>(vstr[5]);
-            auto it = g_peg_oracle_rounds.find(propertyId);
-            if (it == g_peg_oracle_rounds.end()) {
-                PegOracleRound round;
-                round.first_block = firstBlock;
-                round.attestations.emplace(oracleAddr, std::make_pair(price, backedSupply));
-                g_peg_oracle_rounds.emplace(propertyId, std::move(round));
-            } else {
-                if (it->second.first_block != firstBlock) return -1;
-                if (!it->second.attestations.emplace(oracleAddr, std::make_pair(price, backedSupply)).second) return -1;
-            }
-            return 0;
-        }
-    } catch (const boost::bad_lexical_cast&) {
-        return -1;
-    }
-
-    return -1;
 }
 
 static int write_savings_state(std::ofstream& file, CHash256& hasher)
