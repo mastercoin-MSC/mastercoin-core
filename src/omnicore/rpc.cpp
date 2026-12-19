@@ -41,6 +41,8 @@
 #include <omnicore/walletfetchtxs.h>
 #include <omnicore/walletutils.h>
 
+#include <validationinterface.h>
+
 #include <consensus/amount.h>
 #include <base58.h>
 #include <chainparams.h>
@@ -2965,7 +2967,20 @@ static UniValue omni_getactivations(const JSONRPCRequest& request)
 
     UniValue response(UniValue::VOBJ);
 
+    // Pending activations move to the completed list in
+    // CheckLiveActivations(), called from BlockConnected on the
+    // validation-interface thread. Drain that queue first so a feature
+    // whose activation block is already the chain tip is not still
+    // reported as pending (issue #431). This must run before taking
+    // cs_tally: BlockConnected takes cs_tally, so syncing while holding
+    // it could deadlock.
+    SyncWithValidationInterfaceQueue();
+
     LOCK(cs_tally);
+    // Re-check at the current tip in case the tip advanced through a
+    // path that did not go through BlockConnected. Idempotent: a
+    // completed activation is no longer in the pending list.
+    CheckLiveActivations(GetHeight());
     UniValue arrayPendingActivations(UniValue::VARR);
     std::vector<FeatureActivation> vecPendingActivations = GetPendingActivations();
     for (std::vector<FeatureActivation>::iterator it = vecPendingActivations.begin(); it != vecPendingActivations.end(); ++it) {
