@@ -626,9 +626,10 @@ evidence until tip activation is confirmed.
 
 *Signet (blocked).* The signet daemon peered immediately
 (headers 335,865) and synced throughout the job, reaching block
-**232,467 with `initialblockdownload: true`** at the final check
-(~103k blocks short of tip; full sync plus drills did not fit the
-job's 120-minute budget alongside the build). Deployment state
+**232,467 with `initialblockdownload: true`** when §8 was drafted
+and 237,316 when stopped at job end (~99k blocks short of tip;
+full sync plus drills did not fit the job's 120-minute budget
+alongside the build). Deployment state
 *observed on the synced prefix* — itself signet-chain evidence —
 is: ANYPREVOUT and CHECKTEMPLATEVERIFY active since 106,704,
 OP_CAT active since 193,536, CHECKSIGFROMSTACK and INTERNALKEY
