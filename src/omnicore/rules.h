@@ -85,7 +85,16 @@ struct ConsensusCheckpoint
 {
     int blockHeight;
     uint256 blockHash;
+    //! Consensus hash under the definition in force when the checkpoint
+    //! was recorded (the legacy definition for every checkpoint embedded
+    //! before the Stage 6 extension; see GetLegacyConsensusHash()).
     uint256 consensusHash;
+    //! Consensus hash under the extended definition (GetConsensusHash()),
+    //! or null for checkpoints recorded before the extension. Only a
+    //! checkpoint carrying this value can anchor a state snapshot on its
+    //! own: a legacy-only checkpoint does not commit to the full restored
+    //! property records the extended hash covers.
+    uint256 extendedConsensusHash;
 };
 
 /** A structure to represent a specific transaction checkpoint.

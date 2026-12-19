@@ -51,8 +51,12 @@ bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::
  * Checks the trust anchors of a manifest (spec section 5.1-5.2):
  * version and network, the embedded checkpoint at the cutover height
  * when one exists, and the replay-oracle consensus hash when supplied.
- * A manifest with neither a checkpoint at its height nor an oracle
- * hash is rejected: there is no anchor to verify it against.
+ * A checkpoint at the height always binds the block hash, but only a
+ * checkpoint carrying an extended-definition consensus hash anchors
+ * the state itself: a legacy-only checkpoint does not commit to the
+ * full restored property records. A manifest with neither such a
+ * checkpoint nor an oracle hash is rejected: there is no anchor to
+ * verify it against.
  */
 bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
         const std::vector<ConsensusCheckpoint>& checkpoints,
@@ -62,8 +66,10 @@ bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
 
 /**
  * Verifies a snapshot directory without loading it: manifest, trust
- * anchors, per-file SHA-256, and each payload file's embedded hash.
- * Leaves all node state untouched.
+ * anchors, the claimed (cutover height, block hash) pair resolved
+ * against this node's own active chain (or an embedded checkpoint
+ * beyond the chain tip), per-file SHA-256, and each payload file's
+ * embedded hash. Leaves all node state untouched.
  */
 bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleConsensusHash,
         bool hasOracle, int expectedHeight, SnapshotManifest& manifest, std::string& error);

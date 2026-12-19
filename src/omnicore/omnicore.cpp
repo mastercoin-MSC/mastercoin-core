@@ -1630,9 +1630,27 @@ int mastercore_init(node::NodeContext& node)
         const bool hasOracle = gArgs.IsArgSet("-omnisnapshotoraclehash");
         const uint256 oracleHash = hasOracle ? uint256S(gArgs.GetArg("-omnisnapshotoraclehash", "")) : uint256();
         const int expectedHeight = static_cast<int>(gArgs.GetIntArg("-omnisnapshotcutover", -1));
+        // Snapshot verification resolves the claimed cutover block
+        // against the active chain and computes consensus hashes over
+        // restored state; both read the Omni validation interface's
+        // chain index, which is normally only created below, after the
+        // waterline is known. Create it here with only the chain index
+        // populated from the chainstate tip (no block processing):
+        // without trusted chain data the import would have to take the
+        // manifest's height and block hash on faith. The fresh
+        // interface created below replaces this one and runs the full
+        // Init() unchanged.
+        {
+            LOCK(node.chainman->GetMutex());
+            const CBlockIndex* tip = node.chainman->ActiveChainstate().m_chain.Tip();
+            if (!omniValidationInterface) {
+                omniValidationInterface = std::make_shared<COmniValidationInterface>();
+            }
+            omniValidationInterface->SetChainTip(tip);
+        }
         std::string snapshotError;
         int importedHeight = -1;
-        if (ImportSnapshot(fs::path(snapshotDir), oracleHash, hasOracle, expectedHeight, importedHeight, snapshotError)) {
+        if (ImportSnapshot(fs::u8path(snapshotDir), oracleHash, hasOracle, expectedHeight, importedHeight, snapshotError)) {
             snapshotImported = true;
             nWaterlineBlock = importedHeight;
             PrintToConsole("Loading snapshot state: OK [block %d]\n", nWaterlineBlock);
