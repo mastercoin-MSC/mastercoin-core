@@ -1278,7 +1278,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
                     .to_string()
             } else if body.contains(",true,") {
                 format!(
-                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":2}},"error":null,"id":1}}"#
+                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":12}},"error":null,"id":1}}"#
                 )
             } else {
                 format!(r#"{{"result":"{claim_hex_bg}","error":null,"id":1}}"#)

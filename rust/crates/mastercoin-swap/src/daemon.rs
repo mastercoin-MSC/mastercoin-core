@@ -41,8 +41,8 @@ use crate::journal::{
     SwapPhase, SwapRole,
 };
 use crate::live::{
-    extract_secret_from_confirmed_taproot_tx, poll_xmr_lock_confirmations,
-    sweep_monero_lock_with_secret,
+    effective_btc_sweep_min_confs, extract_secret_from_confirmed_taproot_tx,
+    poll_xmr_lock_confirmations, sweep_monero_lock_with_secret,
 };
 use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
@@ -1410,7 +1410,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                     &rec_snapshot.presig,
                     &rec_snapshot.t_secp,
                     &rec_snapshot.t_ed,
-                    live.btc_min_confs,
+                    // F3: maker sweeps XMR only after the claim clears the sweep
+                    // confirmation floor, regardless of a 1-conf backend config.
+                    effective_btc_sweep_min_confs(live.btc_min_confs),
                     Duration::from_millis(500),
                     Duration::from_secs(30),
                 ) {
