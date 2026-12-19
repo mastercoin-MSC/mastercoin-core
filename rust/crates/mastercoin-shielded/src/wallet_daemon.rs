@@ -35,6 +35,9 @@ use crate::secp256k1::{
 use crate::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
+use crate::shielded_v2::{
+    decrypt_shielded_exit, encrypt_shielded_exit, ShieldedExitV2,
+};
 use crate::subaddress::{
     encrypt_subaddress_note_envelope, ShieldedNetwork, ShieldedSubaddress, SubaddressIndex,
     SubaddressViewKey, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
@@ -326,6 +329,16 @@ impl AuditorViewKey {
     ) -> Option<DecryptedNote> {
         let (note, _tweak) = decrypt_hybrid_envelope_inner(&self.spend_pk, &self.pq_kp, expected_note_pk, envelope)?;
         Some(note)
+    }
+
+    /// Decrypt an encrypted peg-out exit addressed to this view key,
+    /// returning `(exit_address, blinding)` for the bridge claim reveal.
+    pub fn try_decrypt_exit(
+        &self,
+        pool_id: &[u8; 32],
+        exit: &ShieldedExitV2,
+    ) -> Option<(String, [u8; 32])> {
+        decrypt_shielded_exit(&self.pq_kp, pool_id, exit)
     }
 }
 
@@ -637,6 +650,39 @@ impl ShieldedWallet {
             x25519_pk: self.pq_kp.x25519_pk,
             mlkem768_ek: self.pq_kp.mlkem768_ek.clone(),
         }
+    }
+
+    /// Build an encrypted L1 peg-out exit to `l1_exit_address`, encrypted
+    /// to this wallet (recipient-only). Pool and bridge operators see only
+    /// `(asset_id, amount, exit_commitment, exit_envelope)`; claim later by
+    /// decrypting with [`Self::decrypt_encrypted_exit`] and revealing the
+    /// opening to the bridge. No extra local state is needed to claim.
+    pub fn build_encrypted_exit(
+        &self,
+        pool_id: &[u8; 32],
+        asset_id: u32,
+        amount: u64,
+        l1_exit_address: &str,
+    ) -> Result<ShieldedExitV2, String> {
+        encrypt_shielded_exit(
+            &self.pq_kp.x25519_pk,
+            &self.pq_kp.mlkem768_ek,
+            pool_id,
+            asset_id,
+            amount,
+            l1_exit_address,
+        )
+    }
+
+    /// Decrypt one of this wallet's encrypted exits, returning
+    /// `(exit_address, blinding)` for the bridge claim reveal, or `None`
+    /// if the exit is not addressed to this wallet or fails integrity.
+    pub fn decrypt_encrypted_exit(
+        &self,
+        pool_id: &[u8; 32],
+        exit: &ShieldedExitV2,
+    ) -> Option<(String, [u8; 32])> {
+        decrypt_shielded_exit(&self.pq_kp, pool_id, exit)
     }
 
     /// Derive and register a specific PQ-safe Monero-style subaddress `(major, minor)`.

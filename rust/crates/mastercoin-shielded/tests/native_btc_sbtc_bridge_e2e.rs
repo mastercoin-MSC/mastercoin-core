@@ -222,24 +222,49 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
     assert_eq!(david.sync_from_pool().unwrap(), 1);
     assert_eq!(david.balances().get(&BTC_ASSET_ID).copied(), Some(40_000));
 
-    // 9. Native BTC/sBTC peg-out dispatches via `sendtoaddress` (respecting freeze list!)
+    // 9. Native BTC/sBTC peg-out dispatches via `sendtoaddress` (respecting freeze list!).
+    //    Exits queue encrypted; the bridge learns each destination only from
+    //    the exiting user's claim reveal, and frozen reveals are refused.
     watcher.frozen_exit_addresses.insert("tb1qfrozen".to_string());
-    watcher.queue_pegout(PendingPegout {
-        asset_id: BTC_ASSET_ID,
-        amount_atomic: 60_000,
-        exit_address: "tb1qantonyexit".to_string(),
-        release_after_epoch: 0,
-    });
-    watcher.queue_pegout(PendingPegout {
-        asset_id: BTC_ASSET_ID,
-        amount_atomic: 10_000,
-        exit_address: "tb1qfrozen".to_string(),
-        release_after_epoch: 0,
-    });
+    let antony_exit = antony
+        .build_encrypted_exit(&pool_id, BTC_ASSET_ID, 60_000, "tb1qantonyexit")
+        .unwrap();
+    let frozen_exit = david
+        .build_encrypted_exit(&pool_id, BTC_ASSET_ID, 10_000, "tb1qfrozen")
+        .unwrap();
+    watcher
+        .queue_pegout(PendingPegout::from_encrypted_exit(pool_id, &antony_exit, 0))
+        .unwrap();
+    watcher
+        .queue_pegout(PendingPegout::from_encrypted_exit(pool_id, &frozen_exit, 0))
+        .unwrap();
+    // Nothing can be paid before a claim reveal (no destination known).
+    let (sent_pre_claim, _) = watcher.flush_pegouts().unwrap();
+    assert!(sent_pre_claim.is_empty());
+    assert_eq!(watcher.pending_pegouts.len(), 2);
+    // Antony claims successfully; the frozen destination's reveal is refused.
+    let (antony_addr, antony_blinding) =
+        antony.decrypt_encrypted_exit(&pool_id, &antony_exit).unwrap();
+    watcher
+        .reveal_pegout_claim(&antony_exit.exit_commitment, &antony_addr, &antony_blinding)
+        .unwrap();
+    let (frozen_addr, frozen_blinding) =
+        david.decrypt_encrypted_exit(&pool_id, &frozen_exit).unwrap();
+    assert!(
+        watcher
+            .reveal_pegout_claim(&frozen_exit.exit_commitment, &frozen_addr, &frozen_blinding)
+            .is_err(),
+        "frozen exit address reveal must be refused"
+    );
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent.len(), 1);
-    assert_eq!(blocked.len(), 1);
-    assert_eq!(blocked[0].exit_address, "tb1qfrozen");
+    assert!(blocked.is_empty());
+    assert_eq!(watcher.pending_pegouts.len(), 1);
+    assert_eq!(
+        watcher.pending_pegouts[0].exit_commitment,
+        frozen_exit.exit_commitment
+    );
+    assert_eq!(watcher.pending_pegouts[0].claimed_exit_address, None);
     let calls = sent_btc_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].contains(r#"["tb1qantonyexit","0.00060000"]"#), "got: {}", calls[0]);

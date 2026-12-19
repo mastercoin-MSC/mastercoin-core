@@ -299,23 +299,45 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
     assert!(reorged3);
     assert_eq!(watcher.block_hashes.get(&101).unwrap(), "hash_101_reorged");
 
-    // 4. Freeze-safe batched peg-outs: clean address broadcasts, frozen address blocked
-    watcher.queue_pegout(PendingPegout {
-        asset_id: 1,
-        amount_atomic: 10 * 100_000_000,
-        exit_address: "tb1qclean".to_string(),
-        release_after_epoch: 0,
-    });
-    watcher.queue_pegout(PendingPegout {
-        asset_id: 1,
-        amount_atomic: 5 * 100_000_000,
-        exit_address: "tb1qfrozen".to_string(),
-        release_after_epoch: 0,
-    });
+    // 4. Freeze-safe batched peg-outs over encrypted exits: the bridge
+    //    queue holds no destination until each user reveals their claim
+    //    opening; the clean claim broadcasts, the frozen reveal is refused.
+    let clean_exit = alice_wallet
+        .build_encrypted_exit(&pool_id, 1, 10 * 100_000_000, "tb1qclean")
+        .unwrap();
+    let frozen_exit = alice_wallet
+        .build_encrypted_exit(&pool_id, 1, 5 * 100_000_000, "tb1qfrozen")
+        .unwrap();
+    watcher
+        .queue_pegout(PendingPegout::from_encrypted_exit(pool_id, &clean_exit, 0))
+        .unwrap();
+    watcher
+        .queue_pegout(PendingPegout::from_encrypted_exit(pool_id, &frozen_exit, 0))
+        .unwrap();
+    let (sent_pre_claim, _) = watcher.flush_pegouts().unwrap();
+    assert!(sent_pre_claim.is_empty(), "unclaimed exits must not broadcast");
+    let (clean_addr, clean_blinding) =
+        alice_wallet.decrypt_encrypted_exit(&pool_id, &clean_exit).unwrap();
+    watcher
+        .reveal_pegout_claim(&clean_exit.exit_commitment, &clean_addr, &clean_blinding)
+        .unwrap();
+    let (frozen_addr, frozen_blinding) = alice_wallet
+        .decrypt_encrypted_exit(&pool_id, &frozen_exit)
+        .unwrap();
+    assert!(
+        watcher
+            .reveal_pegout_claim(&frozen_exit.exit_commitment, &frozen_addr, &frozen_blinding)
+            .is_err(),
+        "frozen exit address reveal must be refused"
+    );
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent, vec!["tx_pegout_clean".to_string()]);
-    assert_eq!(blocked.len(), 1);
-    assert_eq!(blocked[0].exit_address, "tb1qfrozen");
+    assert!(blocked.is_empty());
+    assert_eq!(watcher.pending_pegouts.len(), 1);
+    assert_eq!(
+        watcher.pending_pegouts[0].exit_commitment,
+        frozen_exit.exit_commitment
+    );
 
     // 5. RustL1AnchorVerifier reorg rollback + equivocation rejection
     let mut anchor_v = RustL1AnchorVerifier::default();

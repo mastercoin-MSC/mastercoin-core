@@ -147,11 +147,30 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     watcher.pegout_delay_epochs = 2;
     watcher.canonical_split_enabled = true;
 
-    // Queue at epoch 1 -> matures at epoch 3
-    watcher.queue_pegout_at_epoch(1, 25_0000_0000, "tb1qbob", 1); // 25 MSC -> [10, 10, 1, 1, 1, 2]
+    // Queue an encrypted exit at epoch 1 -> matures at epoch 3. The bridge
+    // queue holds no destination until Bob reveals his claim opening.
+    let bob = ShieldedWallet::from_seed(&sha256(b"bob-delayed-pegout"), "127.0.0.1:1");
+    let pool_id = sha256(b"delayed-pegout-pool");
+    let exit = bob
+        .build_encrypted_exit(&pool_id, 1, 25_0000_0000, "tb1qbob")
+        .unwrap(); // 25 MSC -> [10, 10, 1, 1, 1, 2]
+    watcher.queue_pegout_at_epoch(pool_id, &exit, 1).unwrap();
+    assert_eq!(watcher.pending_pegouts[0].claimed_exit_address, None);
     let (sent_e2, _) = watcher.flush_pegouts_for_epoch(2).unwrap();
     assert!(sent_e2.is_empty(), "must NOT release before delay expires");
     assert_eq!(watcher.pending_pegouts.len(), 1);
+
+    // Mature but still unclaimed: the bridge has no destination to pay.
+    let (sent_unclaimed, _) = watcher.flush_pegouts_for_epoch(3).unwrap();
+    assert!(sent_unclaimed.is_empty(), "must NOT pay before claim reveal");
+    assert_eq!(watcher.pending_pegouts.len(), 1);
+
+    // Bob decrypts his exit envelope locally and reveals the opening.
+    let (revealed_addr, blinding) = bob.decrypt_encrypted_exit(&pool_id, &exit).unwrap();
+    assert_eq!(revealed_addr, "tb1qbob");
+    watcher
+        .reveal_pegout_claim(&exit.exit_commitment, &revealed_addr, &blinding)
+        .unwrap();
 
     let (sent_e3, _) = watcher.flush_pegouts_for_epoch(3).unwrap();
     assert_eq!(sent_e3.len(), 6, "25 MSC splits into 6 canonical chunks");
@@ -172,7 +191,7 @@ fn test_adversarial_fuzz_wire_parsers_and_crypto_boundaries() {
         rng.fill_bytes(&mut buf);
         if iter % 5 == 0 && len >= 4 {
             // Inject extreme length prefixes to probe OOM allocation guards
-            buf[0] = 0x22;
+            buf[0] = 0x23;
             buf[1] = 0xFF;
             buf[2] = 0xFF;
             buf[3] = 0xFF;
