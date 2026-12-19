@@ -913,7 +913,7 @@ pub fn hybrid_decaps(
 }
 
 // ---------------------------------------------------------------------------
-// PSK hybrid KDF (issue #271 PR-2, poc-rs mirror port)
+// PSK hybrid KDF (issue #271 PR-2, shared mirror implementation)
 // Standalone port of `mastercoin_wire::pq_hash::derive_psk_hybrid_key`
 // (HASH-ONLY-CRYPTO-RESILIENCE.md \u00a74.1): byte-identical construction so
 // poc-rs and the workspace crates derive identical hybrid secrets.
@@ -1056,8 +1056,6 @@ fn combine_hybrid_secret_psk(
     out
 }
 
-
-
 /// PSK-aware variant of [`hybrid_encaps_deterministic`] (issue #271 PR-2).
 /// `psk: None` is byte-identical to [`hybrid_encaps_deterministic`].
 pub fn hybrid_encaps_deterministic_with_psk(
@@ -1137,7 +1135,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn test_psk_hybrid_roundtrip_and_none_identical() {
         // Deterministic keypair via the existing test fixtures pattern:
         let kp = derive_hybrid_pq_keypair(b"mastercoin-psk-test-seed");
@@ -1210,6 +1207,48 @@ mod tests {
         );
         assert!(derive_psk_hybrid_key(&[], &[], None, b"ctx").is_err());
         assert!(derive_psk_hybrid_key(&[0x11u8; 32], &[0x22u8; 32], Some(&[0u8; 32]), b"ctx").is_err());
+
+        // Full-transcript-sized context (v2 shape: 1088 + 32 + 32 = 1152 bytes),
+        // cross-checked with the same independent Python oracle.
+        let mut ctx = vec![0x44u8; MLKEM768_CT_BYTES];
+        ctx.extend_from_slice(&[0x55u8; 32]);
+        ctx.extend_from_slice(&[0x66u8; 32]);
+        let k_transcript = derive_psk_hybrid_key(&[0xaau8; 32], &[0xbbu8; 32], Some(&[0xccu8; 32]), &ctx).unwrap();
+        assert_eq!(
+            hex(&k_transcript),
+            "e63a2b216965fe8b19176c1302206214cad75e7c23d11567fa0804c820d8ac9a"
+        );
+        // Empty classical secret is allowed when another secret input is present.
+        let k_edge = derive_psk_hybrid_key(&[], &[0x22u8; 32], Some(&[0x33u8; 32]), b"").unwrap();
+        assert_eq!(
+            hex(&k_edge),
+            "f900da86008703e4b9011a5581c946fd2f2a2a41833eeab24166fa2deca033d1"
+        );
+    }
+
+    #[test]
+    fn test_psk_short_context_rejected() {
+        // Gemini guardrail regression (issue #271 PR-2): the PSK wrapper must
+        // reject any context shorter than the full v2 transcript, so a
+        // secrets-only or static-label call is impossible.
+        let ss_mlkem = [0x22u8; 32];
+        let ss_x25519 = [0x11u8; 32];
+        let eph_pk = [0x55u8; 32];
+        let recip_pk = [0x66u8; 32];
+        let psk = [0x33u8; 32];
+        let full_ct = vec![0x44u8; MLKEM768_CT_BYTES];
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, &full_ct, &eph_pk, &recip_pk, Some(&psk)).is_ok());
+        // One byte short of a full ML-KEM-768 ciphertext: context = 1151 < 1152.
+        let short_ct = vec![0x44u8; MLKEM768_CT_BYTES - 1];
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, &short_ct, &eph_pk, &recip_pk, Some(&psk)).is_err());
+        // Static version label in place of the transcript must also fail.
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, b"note-v2", &eph_pk, &recip_pk, Some(&psk)).is_err());
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, b"", &eph_pk, &recip_pk, Some(&psk)).is_err());
+        // The guard applies to the PSK path only: None stays byte-identical to legacy.
+        assert_eq!(
+            combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, b"note-v2", &eph_pk, &recip_pk, None).unwrap(),
+            combine_hybrid_secret(&ss_mlkem, &ss_x25519, b"note-v2", &eph_pk, &recip_pk)
+        );
     }
 
     #[test]

@@ -851,53 +851,6 @@ fn combine_hybrid_secret(
     out
 }
 
-/// PSK-aware variant of [`combine_hybrid_secret`] (issue #271 PR-2, slice 4).
-///
-/// With `psk: None` the output is byte-identical to [`combine_hybrid_secret`].
-/// With `psk: Some(..)` the hybrid secret is derived through
-/// `mastercoin_wire::pq_hash::derive_psk_hybrid_key` with the FULL v2
-/// transcript as context (`mlkem_ct || eph_x25519_pk || recipient_x25519_pk`,
-/// 1088 + 32 + 32 = 1152 bytes), satisfying the Gemini guardrail that the
-/// context must never be a static label: its length is enforced to be at
-/// least `MLKEM768_CT_BYTES + 64` so a secrets-only/static context call is
-/// impossible.
-fn combine_hybrid_secret_psk(
-    ss_mlkem: &[u8; 32],
-    ss_x25519: &[u8; 32],
-    mlkem_ct: &[u8],
-    eph_x25519_pk: &[u8; 32],
-    recipient_x25519_pk: &[u8; 32],
-    psk: Option<&[u8; 32]>,
-) -> Result<[u8; 32], String> {
-    let psk = match psk {
-        None => {
-            return Ok(combine_hybrid_secret(
-                ss_mlkem,
-                ss_x25519,
-                mlkem_ct,
-                eph_x25519_pk,
-                recipient_x25519_pk,
-            ))
-        }
-        Some(k) => k,
-    };
-    let mut context = Vec::with_capacity(mlkem_ct.len() + 64);
-    context.extend_from_slice(mlkem_ct);
-    context.extend_from_slice(eph_x25519_pk);
-    context.extend_from_slice(recipient_x25519_pk);
-    if context.len() < MLKEM768_CT_BYTES + 64 {
-        zeroize_bytes_local(&mut context);
-        return Err(
-            "PSK hybrid context too short: full v2 transcript required (>= MLKEM768_CT_BYTES + 64)"
-                .into(),
-        );
-    }
-    let out = mastercoin_wire::pq_hash::derive_psk_hybrid_key(ss_x25519, ss_mlkem, Some(psk), &context)
-        .map_err(|e| e.to_string());
-    zeroize_bytes_local(&mut context);
-    out
-}
-
 pub fn hybrid_encaps_deterministic(
     recipient_x25519_pk: &[u8; 32],
     recipient_mlkem_ek: &[u8],
@@ -957,6 +910,150 @@ pub fn hybrid_decaps(
     zeroize_bytes_local(&mut ss_x25519);
     zeroize_bytes_local(&mut ss_mlkem);
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// PSK hybrid KDF (issue #271 PR-2, shared mirror implementation)
+// Standalone port of `mastercoin_wire::pq_hash::derive_psk_hybrid_key`
+// (HASH-ONLY-CRYPTO-RESILIENCE.md \u00a74.1): byte-identical construction so
+// poc-rs and the workspace crates derive identical hybrid secrets.
+// ---------------------------------------------------------------------------
+
+/// Domain separator for the PSK hybrid KDF (mirrors mastercoin-wire).
+const DOMAIN_PSK_HYBRID_KDF: &[u8] = b"Mastercoin:PSK-Hybrid-KDF:v1";
+
+/// Maximum allowed byte length per input slice in [`derive_psk_hybrid_key`].
+pub const MAX_PSK_HYBRID_INPUT_LEN: usize = 65_536;
+
+fn ct_eq_32_local(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn hmac_sha256_local(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use crate::sha256::Sha256;
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = crate::sha256::sha256(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = [0x36u8; 64];
+    let mut o_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        i_pad[i] ^= k_block[i];
+        o_pad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&i_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&o_pad);
+    outer.update(&inner_hash);
+    outer.finalize()
+}
+
+/// Three-way `HMAC-SHA256` hybrid envelope key combiner; local port of
+/// `mastercoin_wire::pq_hash::derive_psk_hybrid_key` with `String` errors.
+pub fn derive_psk_hybrid_key(
+    classical_ss: &[u8],
+    pq_kem_ss: &[u8],
+    psk: Option<&[u8; 32]>,
+    context: &[u8],
+) -> Result<[u8; 32], String> {
+    if classical_ss.is_empty() && pq_kem_ss.is_empty() && psk.is_none() {
+        return Err(
+            "derive_psk_hybrid_key requires at least one non-empty secret input".into(),
+        );
+    }
+    if classical_ss.len() > MAX_PSK_HYBRID_INPUT_LEN
+        || pq_kem_ss.len() > MAX_PSK_HYBRID_INPUT_LEN
+        || context.len() > MAX_PSK_HYBRID_INPUT_LEN
+    {
+        return Err(format!(
+            "derive_psk_hybrid_key input exceeds {} bytes",
+            MAX_PSK_HYBRID_INPUT_LEN
+        ));
+    }
+    if let Some(k) = psk {
+        if ct_eq_32_local(k, &[0u8; 32]) {
+            return Err("symmetric PSK must not be all-zero".into());
+        }
+    }
+    let mut ikm =
+        Vec::with_capacity(4 + classical_ss.len() + 4 + pq_kem_ss.len() + 33 + 4 + context.len());
+    ikm.extend_from_slice(&(classical_ss.len() as u32).to_be_bytes());
+    ikm.extend_from_slice(classical_ss);
+    ikm.extend_from_slice(&(pq_kem_ss.len() as u32).to_be_bytes());
+    ikm.extend_from_slice(pq_kem_ss);
+    match psk {
+        Some(k) => {
+            ikm.push(0x01);
+            ikm.extend_from_slice(k);
+        }
+        None => {
+            ikm.push(0x00);
+            ikm.extend_from_slice(&[0u8; 32]);
+        }
+    }
+    ikm.extend_from_slice(&(context.len() as u32).to_be_bytes());
+    ikm.extend_from_slice(context);
+    let mut prk = hmac_sha256_local(DOMAIN_PSK_HYBRID_KDF, &ikm);
+    zeroize_bytes_local(&mut ikm);
+    let okm = hmac_sha256_local(&prk, b"expand\x01");
+    zeroize_bytes_local(&mut prk);
+    Ok(okm)
+}
+
+/// PSK-aware variant of [`combine_hybrid_secret`] (issue #271 PR-2, slice 4).
+///
+/// With `psk: None` the output is byte-identical to [`combine_hybrid_secret`].
+/// With `psk: Some(..)` the hybrid secret is derived through
+/// `derive_psk_hybrid_key` (local port of `mastercoin_wire::pq_hash::derive_psk_hybrid_key`) with the FULL v2
+/// transcript as context (`mlkem_ct || eph_x25519_pk || recipient_x25519_pk`,
+/// 1088 + 32 + 32 = 1152 bytes), satisfying the Gemini guardrail that the
+/// context must never be a static label: its length is enforced to be at
+/// least `MLKEM768_CT_BYTES + 64` so a secrets-only/static context call is
+/// impossible.
+fn combine_hybrid_secret_psk(
+    ss_mlkem: &[u8; 32],
+    ss_x25519: &[u8; 32],
+    mlkem_ct: &[u8],
+    eph_x25519_pk: &[u8; 32],
+    recipient_x25519_pk: &[u8; 32],
+    psk: Option<&[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    let psk = match psk {
+        None => {
+            return Ok(combine_hybrid_secret(
+                ss_mlkem,
+                ss_x25519,
+                mlkem_ct,
+                eph_x25519_pk,
+                recipient_x25519_pk,
+            ))
+        }
+        Some(k) => k,
+    };
+    let mut context = Vec::with_capacity(mlkem_ct.len() + 64);
+    context.extend_from_slice(mlkem_ct);
+    context.extend_from_slice(eph_x25519_pk);
+    context.extend_from_slice(recipient_x25519_pk);
+    if context.len() < MLKEM768_CT_BYTES + 64 {
+        zeroize_bytes_local(&mut context);
+        return Err(
+            "PSK hybrid context too short: full v2 transcript required (>= MLKEM768_CT_BYTES + 64)"
+                .into(),
+        );
+    }
+    let out = derive_psk_hybrid_key(ss_x25519, ss_mlkem, Some(psk), &context);
+    zeroize_bytes_local(&mut context);
+    out
 }
 
 /// PSK-aware variant of [`hybrid_encaps_deterministic`] (issue #271 PR-2).
@@ -1038,7 +1135,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn test_psk_hybrid_roundtrip_and_none_identical() {
         // Deterministic keypair via the existing test fixtures pattern:
         let kp = derive_hybrid_pq_keypair(b"mastercoin-psk-test-seed");
@@ -1094,6 +1190,68 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn test_psk_hybrid_kdf_kat() {
+        // Cross-checked against an independent Python hmac/hashlib
+        // implementation of the mastercoin-wire pq_hash construction
+        // (same inputs as the wire crate's domain-separation test).
+        let k_with = derive_psk_hybrid_key(&[0x11u8; 32], &[0x22u8; 32], Some(&[0x33u8; 32]), b"note-v2").unwrap();
+        assert_eq!(
+            hex(&k_with),
+            "4f47d6f8c9b537e7946fc18ed26f08c9a4eedbfc45752054803956942a640c0b"
+        );
+        let k_without = derive_psk_hybrid_key(&[0x11u8; 32], &[0x22u8; 32], None, b"note-v2").unwrap();
+        assert_eq!(
+            hex(&k_without),
+            "d609192feb962b009ad5bdab322a370427e592699ef3ecd10f33155212d50b5e"
+        );
+        assert!(derive_psk_hybrid_key(&[], &[], None, b"ctx").is_err());
+        assert!(derive_psk_hybrid_key(&[0x11u8; 32], &[0x22u8; 32], Some(&[0u8; 32]), b"ctx").is_err());
+
+        // Full-transcript-sized context (v2 shape: 1088 + 32 + 32 = 1152 bytes),
+        // cross-checked with the same independent Python oracle.
+        let mut ctx = vec![0x44u8; MLKEM768_CT_BYTES];
+        ctx.extend_from_slice(&[0x55u8; 32]);
+        ctx.extend_from_slice(&[0x66u8; 32]);
+        let k_transcript = derive_psk_hybrid_key(&[0xaau8; 32], &[0xbbu8; 32], Some(&[0xccu8; 32]), &ctx).unwrap();
+        assert_eq!(
+            hex(&k_transcript),
+            "e63a2b216965fe8b19176c1302206214cad75e7c23d11567fa0804c820d8ac9a"
+        );
+        // Empty classical secret is allowed when another secret input is present.
+        let k_edge = derive_psk_hybrid_key(&[], &[0x22u8; 32], Some(&[0x33u8; 32]), b"").unwrap();
+        assert_eq!(
+            hex(&k_edge),
+            "f900da86008703e4b9011a5581c946fd2f2a2a41833eeab24166fa2deca033d1"
+        );
+    }
+
+    #[test]
+    fn test_psk_short_context_rejected() {
+        // Gemini guardrail regression (issue #271 PR-2): the PSK wrapper must
+        // reject any context shorter than the full v2 transcript, so a
+        // secrets-only or static-label call is impossible.
+        let ss_mlkem = [0x22u8; 32];
+        let ss_x25519 = [0x11u8; 32];
+        let eph_pk = [0x55u8; 32];
+        let recip_pk = [0x66u8; 32];
+        let psk = [0x33u8; 32];
+        let full_ct = vec![0x44u8; MLKEM768_CT_BYTES];
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, &full_ct, &eph_pk, &recip_pk, Some(&psk)).is_ok());
+        // One byte short of a full ML-KEM-768 ciphertext: context = 1151 < 1152.
+        let short_ct = vec![0x44u8; MLKEM768_CT_BYTES - 1];
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, &short_ct, &eph_pk, &recip_pk, Some(&psk)).is_err());
+        // Static version label in place of the transcript must also fail.
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, b"note-v2", &eph_pk, &recip_pk, Some(&psk)).is_err());
+        assert!(combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, b"", &eph_pk, &recip_pk, Some(&psk)).is_err());
+        // The guard applies to the PSK path only: None stays byte-identical to legacy.
+        assert_eq!(
+            combine_hybrid_secret_psk(&ss_mlkem, &ss_x25519, b"note-v2", &eph_pk, &recip_pk, None).unwrap(),
+            combine_hybrid_secret(&ss_mlkem, &ss_x25519, b"note-v2", &eph_pk, &recip_pk)
+        );
+    }
+
+    #[test]
     fn test_x25519_rfc7748_vector() {
         // RFC 7748 Section 6.1 Alice scalar -> pubkey
         let alice_sk: [u8; 32] = [

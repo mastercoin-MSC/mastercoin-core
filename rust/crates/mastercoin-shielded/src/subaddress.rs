@@ -39,8 +39,8 @@ use std::fmt;
 
 use crate::keccak::{sha3_256, shake256};
 use crate::pq_kem::{
-    mlkem768_decaps, mlkem768_encaps, mlkem768_keygen, validate_mlkem768_ek, MLKEM768_CT_BYTES,
-    MLKEM768_EK_BYTES,
+    derive_psk_hybrid_key, mlkem768_decaps, mlkem768_encaps, mlkem768_keygen,
+    validate_mlkem768_ek, MLKEM768_CT_BYTES, MLKEM768_EK_BYTES,
 };
 use crate::secp256k1::{
     fill_os_random, hash_scalar, mul_g_ct, pedersen_commit_asset, point_add,
@@ -436,7 +436,7 @@ fn combine_subaddr_hybrid_ss(
 ///
 /// With `psk: None` the output is byte-identical to [`combine_subaddr_hybrid_ss`].
 /// With `psk: Some(..)` the hybrid secret is derived through
-/// `mastercoin_wire::pq_hash::derive_psk_hybrid_key` with the FULL v3
+/// `crate::pq_kem::derive_psk_hybrid_key` with the FULL v3
 /// transcript as context (`R || masked_key_id || ct_M || D_i || C_i`
 /// = 33 + 8 + 1088 + 33 + 33 = 1195 bytes), satisfying the Gemini guardrail
 /// that the context must never be a static label: its length is enforced to
@@ -475,13 +475,7 @@ fn combine_subaddr_hybrid_ss_psk(
                 .into(),
         );
     }
-    let out = mastercoin_wire::pq_hash::derive_psk_hybrid_key(
-        s_classical,
-        ss_pq,
-        Some(psk),
-        &context,
-    )
-    .map_err(|e| e.to_string());
+    let out = derive_psk_hybrid_key(s_classical, ss_pq, Some(psk), &context);
     zeroize_bytes(&mut context);
     out
 }
@@ -1526,6 +1520,45 @@ mod tests {
         assert!(bob
             .scan_pool_note(0, &comm, &pk1, &env1, &BTreeSet::new())
             .is_none());
+    }
+
+    #[test]
+    fn subaddress_psk_short_context_rejected() {
+        // Gemini guardrail regression (issue #271 PR-2): the v3 PSK wrapper
+        // must reject any context shorter than MLKEM768_CT_BYTES + 64, so a
+        // secrets-only or static-label call is impossible. Full v3 context
+        // is 33 + 8 + 1088 + 33 + 33 = 1195 bytes.
+        let s_classical = [0x11u8; 33];
+        let ss_pq = [0x22u8; 32];
+        let r_pub = [0x33u8; 33];
+        let masked = [0x44u8; SUBADDR_KEY_ID_BYTES];
+        let spend_pk = [0x55u8; 33];
+        let view_pk = [0x66u8; 33];
+        let psk = [0x77u8; 32];
+        let full_ct = vec![0x88u8; MLKEM768_CT_BYTES];
+        assert!(combine_subaddr_hybrid_ss_psk(
+            &s_classical, &ss_pq, &r_pub, &masked, &full_ct, &spend_pk, &view_pk, Some(&psk),
+        )
+        .is_ok());
+        // Truncated ciphertext: context = 33+8+1000+33+33 = 1107 < 1152.
+        let short_ct = vec![0x88u8; 1000];
+        assert!(combine_subaddr_hybrid_ss_psk(
+            &s_classical, &ss_pq, &r_pub, &masked, &short_ct, &spend_pk, &view_pk, Some(&psk),
+        )
+        .is_err());
+        // Static version label in place of the transcript must also fail.
+        assert!(combine_subaddr_hybrid_ss_psk(
+            &s_classical, &ss_pq, &r_pub, &masked, b"note-v3", &spend_pk, &view_pk, Some(&psk),
+        )
+        .is_err());
+        // The guard applies to the PSK path only: None stays byte-identical to legacy.
+        assert_eq!(
+            combine_subaddr_hybrid_ss_psk(
+                &s_classical, &ss_pq, &r_pub, &masked, b"note-v3", &spend_pk, &view_pk, None,
+            )
+            .unwrap(),
+            combine_subaddr_hybrid_ss(&s_classical, &ss_pq, &r_pub, b"note-v3", &spend_pk, &view_pk)
+        );
     }
 
     #[test]

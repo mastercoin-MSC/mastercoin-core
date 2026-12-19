@@ -1116,6 +1116,43 @@ mod tests {
     }
 
     #[test]
+    fn test_psk_hybrid_kdf_kats() {
+        // Known-answer vectors cross-checked against an independent Python
+        // hmac/hashlib implementation of the S4.1 construction. The same
+        // vectors pin the mirrored combiner in pq_kem.rs (mastercoin-shielded
+        // and contrib/mastercoin/poc-rs), so all three implementations must
+        // derive identical hybrid secrets.
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{:02x}", x)).collect()
+        }
+        let k_without = derive_psk_hybrid_key(&[0x11u8; 32], &[0x22u8; 32], None, b"note-v2").unwrap();
+        assert_eq!(
+            hex(&k_without),
+            "d609192feb962b009ad5bdab322a370427e592699ef3ecd10f33155212d50b5e"
+        );
+        let k_with = derive_psk_hybrid_key(&[0x11u8; 32], &[0x22u8; 32], Some(&[0x33u8; 32]), b"note-v2").unwrap();
+        assert_eq!(
+            hex(&k_with),
+            "4f47d6f8c9b537e7946fc18ed26f08c9a4eedbfc45752054803956942a640c0b"
+        );
+        // Full-transcript-sized context (v2 shape: 1088 + 32 + 32 = 1152 bytes).
+        let mut ctx = vec![0x44u8; 1088];
+        ctx.extend_from_slice(&[0x55u8; 32]);
+        ctx.extend_from_slice(&[0x66u8; 32]);
+        let k_transcript = derive_psk_hybrid_key(&[0xaau8; 32], &[0xbbu8; 32], Some(&[0xccu8; 32]), &ctx).unwrap();
+        assert_eq!(
+            hex(&k_transcript),
+            "e63a2b216965fe8b19176c1302206214cad75e7c23d11567fa0804c820d8ac9a"
+        );
+        // Empty classical secret is allowed when another secret input is present.
+        let k_edge = derive_psk_hybrid_key(&[], &[0x22u8; 32], Some(&[0x33u8; 32]), b"").unwrap();
+        assert_eq!(
+            hex(&k_edge),
+            "f900da86008703e4b9011a5581c946fd2f2a2a41833eeab24166fa2deca033d1"
+        );
+    }
+
+    #[test]
     fn test_mcqr_anydata_codec_class_c_fit_and_claim_digest() {
         let root = sha256(b"pq-merkle-root");
         assert!(McqrBinding::new(McqrScheme::HashMerkleWotsSha256, [0u8; 32]).is_err());
