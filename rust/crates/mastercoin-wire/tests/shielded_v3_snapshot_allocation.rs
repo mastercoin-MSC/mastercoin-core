@@ -30,14 +30,14 @@ static ALLOCATOR: LargestRequest = LargestRequest;
 #[test]
 fn hostile_counts_do_not_cause_large_allocations() {
     let header = SettlementRegistryV3::new().to_bytes();
-    let prefix = &header[..header.len() - 4]; // everything before the record count
+    let prefix = &header[..9]; // magic (8) + network (1), right before record count
     let max = u32::MAX.to_be_bytes();
     let one = 1u32.to_be_bytes();
     let zero = [0u8; 4];
     let sighash = [0xaa; 32];
     let padding = [0u8; 64];
 
-    let cases: [(&str, Vec<&[u8]>); 4] = [
+    let cases: [(&str, Vec<&[u8]>); 5] = [
         ("records", vec![&max, &padding]),
         ("nullifiers", vec![&one, &sighash, &max, &padding]),
         ("leaves", vec![&one, &sighash, &zero, &max, &padding]),
@@ -45,6 +45,7 @@ fn hostile_counts_do_not_cause_large_allocations() {
             "outputs",
             vec![&one, &sighash, &zero, &zero, &max, &padding],
         ),
+        ("orphaned_leaves", vec![&zero, &max, &padding]),
     ];
     for (count, parts) in cases {
         let snapshot = [prefix, parts.concat().as_slice()].concat();

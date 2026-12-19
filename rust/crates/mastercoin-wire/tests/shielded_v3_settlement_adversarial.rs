@@ -365,21 +365,35 @@ fn partial_rollback_frees_only_the_dropped_bundles() {
     };
     let (withdraw, withdraw_w) = pool.bundle(&[child], &[], 0, COIN);
 
-    // Drop the payment: its output can no longer be withdrawn, the deposit is untouched.
+    // Drop the payment: its output can no longer be withdrawn, the deposit is untouched,
+    // and its WOTS+ leaf is pinned in `orphaned_leaf_sighashes` (issue #482).
     pool.registry.rollback_to(1).unwrap();
-    assert_eq!(pool.registry, kept);
-    assert_eq!(pool.registry.to_bytes(), kept.to_bytes());
+    assert_eq!(pool.registry.acceptance_len(), kept.acceptance_len());
+    assert_eq!(pool.registry.spent_nullifier_count(), kept.spent_nullifier_count());
+    assert_eq!(pool.registry.used_leaf_count(), kept.used_leaf_count());
+    assert_eq!(pool.registry.used_l1_deposit_count(), kept.used_l1_deposit_count());
+    assert_eq!(pool.registry.accepted_anchor_count(), kept.accepted_anchor_count());
+    assert_eq!(pool.registry.note_count(), kept.note_count());
+    assert_eq!(pool.registry.orphaned_leaf_count(), 1);
+    assert_eq!(
+        pool.registry.orphaned_leaf_sighash(&alice.keys.root(), 0),
+        Some(pay.sighash().unwrap())
+    );
+    let after_rollback = pool.registry.clone();
     assert!(refused(settle_bundle(
         &withdraw,
         &withdraw_w,
         &[],
         &mut pool.registry
     )));
-    assert_eq!(pool.registry, kept);
+    assert_eq!(pool.registry, after_rollback);
 
-    // The identical payment settles again and restores the same state, then the child settles.
+    // The identical payment settles again (keeping the monotonic orphaned-leaf pin),
+    // then the child settles.
     assert!(settle_bundle(&pay, &pay_w, &paid, &mut pool.registry).unwrap());
-    assert_eq!(pool.registry, after_pay);
+    assert_eq!(pool.registry.acceptance_len(), after_pay.acceptance_len());
+    assert_eq!(pool.registry.note_count(), after_pay.note_count());
+    assert_eq!(pool.registry.orphaned_leaf_count(), 1);
     assert!(settle_bundle(&withdraw, &withdraw_w, &[], &mut pool.registry).unwrap());
 
     // Drop a later deposit: the spends before it stay spent, and its L1 output is free again.
@@ -422,4 +436,125 @@ fn a_damaged_snapshot_never_loads_as_a_different_length() {
     let mut longer = snapshot;
     longer.push(0);
     assert!(SettlementRegistryV3::from_bytes(&longer).is_err());
+}
+
+/// Issue #482 (Settlement R1 activation gate): after a rollback, a freed WOTS+ leaf MUST NOT
+/// be accepted under any *different* bundle sighash (same note with different outputs OR a
+/// different note), including across snapshot save/reload and repeated rollbacks, while the
+/// *identical* bundle sighash remains re-settleable.
+#[test]
+fn post_rollback_wots_leaf_cannot_sign_a_different_bundle() {
+    let alice = Owner::new(0x61);
+    let bob = Owner::new(0x62);
+    let carol = Owner::new(0x63);
+    let n1 = alice.note(COIN, 0x81);
+    let n2 = alice.note(COIN, 0x82);
+
+    let mut pool = Pool::new();
+    let pos1 = pool.deposit(&n1);
+    let pos2 = pool.deposit(&n2);
+    let before_spend = pool.registry.acceptance_len();
+
+    // Build all candidate spends against the valid `before_spend` anchor (both deposits live),
+    // so every refusal below is strictly due to the R1 orphaned-leaf guard and NOT an unknown anchor.
+    let out_bob = [bob.note(COIN, 0x83)];
+    let (b1, b1_w) = pool.bundle(
+        &[Spend {
+            owner: &alice,
+            note: &n1,
+            position: pos1,
+            leaf: 0,
+        }],
+        &out_bob,
+        0,
+        0,
+    );
+    let out_carol = [carol.note(COIN, 0x84)];
+    let (b1_prime, b1_prime_w) = pool.bundle(
+        &[Spend {
+            owner: &alice,
+            note: &n1,
+            position: pos1,
+            leaf: 0,
+        }],
+        &out_carol,
+        0,
+        0,
+    );
+    let out_n2 = [carol.note(COIN, 0x85)];
+    let (b2, b2_w) = pool.bundle(
+        &[Spend {
+            owner: &alice,
+            note: &n2,
+            position: pos2,
+            leaf: 0,
+        }],
+        &out_n2,
+        0,
+        0,
+    );
+    let (b1_fresh_leaf, b1_fresh_w) = pool.bundle(
+        &[Spend {
+            owner: &alice,
+            note: &n1,
+            position: pos1,
+            leaf: 1,
+        }],
+        &out_carol,
+        0,
+        0,
+    );
+
+    // 1. Settle B1 = spend(N1, leaf 0, output to Bob).
+    assert!(pool.settle(&b1, &b1_w, &out_bob));
+
+    // 2. Roll back B1.
+    pool.registry.rollback_to(before_spend).unwrap();
+    assert!(!pool.registry.is_leaf_used(&alice.keys.root(), 0));
+    assert_eq!(
+        pool.registry.orphaned_leaf_sighash(&alice.keys.root(), 0),
+        Some(b1.sighash().unwrap())
+    );
+
+    // 3. Adversarial case A: B1' = spend(N1, leaf 0, output to Carol != Bob) — MUST be refused.
+    assert_ne!(b1.sighash().unwrap(), b1_prime.sighash().unwrap());
+    assert!(refused(settle_bundle(
+        &b1_prime,
+        &b1_prime_w,
+        &out_carol,
+        &mut pool.registry
+    )));
+
+    // 4. Adversarial case B: B2 = spend(N2, leaf 0, different note, same freed leaf) — MUST be refused.
+    assert!(refused(settle_bundle(
+        &b2,
+        &b2_w,
+        &out_n2,
+        &mut pool.registry
+    )));
+
+    // 5. Persistence across snapshot save/reload: reloading snapshot MUST NOT wipe the guard.
+    let snap = pool.registry.to_bytes();
+    let mut reloaded = SettlementRegistryV3::from_bytes(&snap).unwrap();
+    assert_eq!(reloaded, pool.registry);
+    assert!(refused(settle_bundle(
+        &b1_prime,
+        &b1_prime_w,
+        &out_carol,
+        &mut reloaded
+    )));
+
+    // 6. Fresh leaf 1 on N1 with Carol output DOES succeed (only freed leaf 0 is pinned).
+    assert!(settle_bundle(&b1_fresh_leaf, &b1_fresh_w, &out_carol, &mut reloaded).unwrap());
+
+    // 7. Identical B1 STILL re-settles cleanly on the original rolled-back registry,
+    //    and a second rollback still blocks B1'.
+    assert!(settle_bundle(&b1, &b1_w, &out_bob, &mut pool.registry).unwrap());
+    pool.registry.rollback_to(before_spend).unwrap();
+    assert!(refused(settle_bundle(
+        &b1_prime,
+        &b1_prime_w,
+        &out_carol,
+        &mut pool.registry
+    )));
 }

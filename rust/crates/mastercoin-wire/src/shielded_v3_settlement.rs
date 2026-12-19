@@ -38,11 +38,14 @@
 //!   bundles: the journal is truncated and all state is rebuilt from the surviving journal,
 //!   so nullifiers, WOTS+ leaves, L1 deposit ids, and anchors from orphaned bundles become
 //!   usable again, and no other bundle's entries are affected.
-//! - Rollback resurrects WOTS+ leaves whose signatures may already be public. Wallets may
-//!   therefore only resubmit the IDENTICAL bundle after a rollback — never a different bundle
-//!   reusing a freed leaf — or a one-time leaf signs two messages and its security collapses.
+//! - Rollback frees a rolled-back bundle's nullifiers, L1 deposit ids, and anchors, and
+//!   removes its WOTS+ leaves from `used_leaves` so the IDENTICAL bundle can re-settle after
+//!   a reorg — while pinning every rolled-back `(owner_pq_root, leaf_index)` to the exact
+//!   `bundle_sighash` it signed in `orphaned_leaf_sighashes` (monotonic across rollbacks and
+//!   persisted in snapshots). Any *different* bundle (distinct sighash) attempting to reuse
+//!   a rolled-back leaf is refused, enforcing the one-time WOTS+ invariant (issue #482).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::WireError;
 use crate::pq_hash::ZeroizingSeed;
@@ -51,11 +54,14 @@ use crate::shielded_v3::{
     MAX_SHIELDED_V3_INPUTS, MAX_SHIELDED_V3_OUTPUTS,
 };
 
-const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG2";
+const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG3";
 
 /// Minimum bytes any journal record can occupy in a snapshot: sighash (32) + nullifier
 /// count (4) + leaf count (4) + output count (4) + L1 flag (1).
 const MIN_SNAPSHOT_RECORD_BYTES: usize = 32 + 4 + 4 + 4 + 1;
+
+/// Exact bytes per persisted orphaned WOTS+ leaf entry: owner_pq_root (32) + leaf_index (4) + sighash (32).
+const ORPHANED_LEAF_ENTRY_BYTES: usize = 32 + 4 + 32;
 
 /// One accepted bundle's contribution to the settlement registry, in acceptance order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +87,10 @@ pub struct SettlementRegistryV3 {
     network: ShieldedV3Network,
     spent_nullifiers: BTreeSet<[u8; 32]>,
     used_leaves: BTreeSet<([u8; 32], u32)>,
+    /// Monotonic post-rollback memory of `(owner_pq_root, leaf_index) -> bundle_sighash` for
+    /// WOTS+ leaves whose bundle was rolled back. Never cleared on rollback and persisted in
+    /// snapshots so a freed leaf can only re-settle the IDENTICAL bundle sighash (issue #482).
+    orphaned_leaf_sighashes: BTreeMap<([u8; 32], u32), [u8; 32]>,
     used_l1_deposits: BTreeSet<L1DepositId>,
     note_frontier: NoteMerkleFrontierV3,
     accepted_anchors: BTreeSet<[u8; 32]>,
@@ -103,6 +113,7 @@ impl SettlementRegistryV3 {
             network,
             spent_nullifiers: BTreeSet::new(),
             used_leaves: BTreeSet::new(),
+            orphaned_leaf_sighashes: BTreeMap::new(),
             used_l1_deposits: BTreeSet::new(),
             note_frontier: NoteMerkleFrontierV3::new(),
             accepted_anchors: BTreeSet::new(),
@@ -126,6 +137,18 @@ impl SettlementRegistryV3 {
 
     pub fn used_leaf_count(&self) -> usize {
         self.used_leaves.len()
+    }
+
+    /// Number of WOTS+ leaves pinned to their previously signed bundle sighash after a rollback.
+    pub fn orphaned_leaf_count(&self) -> usize {
+        self.orphaned_leaf_sighashes.len()
+    }
+
+    /// Returns the bundle sighash that a rolled-back WOTS+ leaf is permanently pinned to, if any.
+    pub fn orphaned_leaf_sighash(&self, owner_pq_root: &[u8; 32], leaf_index: u32) -> Option<[u8; 32]> {
+        self.orphaned_leaf_sighashes
+            .get(&(*owner_pq_root, leaf_index))
+            .copied()
     }
 
     pub fn used_l1_deposit_count(&self) -> usize {
@@ -174,15 +197,26 @@ impl SettlementRegistryV3 {
                 return false;
             }
         }
+        let bundle_sighash = if !bundle.inputs.is_empty() && !self.orphaned_leaf_sighashes.is_empty() {
+            match bundle.sighash() {
+                Ok(h) => Some(h),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
         for inp in &bundle.inputs {
             if self.spent_nullifiers.contains(&inp.nullifier) {
                 return false;
             }
-            if self
-                .used_leaves
-                .contains(&(inp.owner_pq_root, inp.pq_signature.leaf_index))
-            {
+            let leaf_key = (inp.owner_pq_root, inp.pq_signature.leaf_index);
+            if self.used_leaves.contains(&leaf_key) {
                 return false;
+            }
+            if let Some(&pinned_sighash) = self.orphaned_leaf_sighashes.get(&leaf_key) {
+                if bundle_sighash != Some(pinned_sighash) {
+                    return false;
+                }
             }
         }
         true
@@ -240,6 +274,15 @@ impl SettlementRegistryV3 {
                 target_len,
                 self.journal.len()
             )));
+        }
+        // Preserve every rolled-back WOTS+ leaf's signed bundle sighash monotonically so a
+        // freed leaf can only re-settle the IDENTICAL bundle (never a different sighash).
+        for rec in &self.journal[target_len..] {
+            for &leaf in &rec.used_leaves {
+                self.orphaned_leaf_sighashes
+                    .entry(leaf)
+                    .or_insert(rec.sighash);
+            }
         }
         self.journal.truncate(target_len);
         self.spent_nullifiers.clear();
@@ -304,6 +347,12 @@ impl SettlementRegistryV3 {
                     out.extend_from_slice(&id.vout.to_be_bytes());
                 }
             }
+        }
+        out.extend_from_slice(&(self.orphaned_leaf_sighashes.len() as u32).to_be_bytes());
+        for ((root, leaf), sighash) in &self.orphaned_leaf_sighashes {
+            out.extend_from_slice(root);
+            out.extend_from_slice(&leaf.to_be_bytes());
+            out.extend_from_slice(sighash);
         }
         out
     }
@@ -455,6 +504,39 @@ impl SettlementRegistryV3 {
                 output_commitments,
                 l1_deposit,
             });
+        }
+        let n_orphaned = take_u32(bytes, &mut pos)? as usize;
+        if n_orphaned > (bytes.len() - pos) / ORPHANED_LEAF_ENTRY_BYTES {
+            return Err(WireError::InvalidPayload(
+                "SettlementRegistryV3 snapshot orphaned leaf count exceeds remaining bytes".into(),
+            ));
+        }
+        for _ in 0..n_orphaned {
+            let root = take_32(bytes, &mut pos)?;
+            let leaf = take_u32(bytes, &mut pos)?;
+            let sighash = take_32(bytes, &mut pos)?;
+            if reg
+                .orphaned_leaf_sighashes
+                .insert((root, leaf), sighash)
+                .is_some()
+            {
+                return Err(WireError::InvalidPayload(
+                    "SettlementRegistryV3 snapshot repeats an orphaned leaf".into(),
+                ));
+            }
+        }
+        // Reject hand-crafted snapshots where an active journal record uses a leaf under a
+        // different sighash than its orphaned-leaf pin.
+        for rec in &reg.journal {
+            for leaf in &rec.used_leaves {
+                if let Some(&pinned) = reg.orphaned_leaf_sighashes.get(leaf) {
+                    if pinned != rec.sighash {
+                        return Err(WireError::InvalidPayload(
+                            "SettlementRegistryV3 snapshot conflicts between active leaf and orphaned leaf sighash".into(),
+                        ));
+                    }
+                }
+            }
         }
         if pos != bytes.len() {
             return Err(WireError::InvalidPayload(
@@ -1101,7 +1183,7 @@ mod tests {
         // Finding 5 regression: every count is capped / feasibility-checked before allocating.
         fn header(n_records: u32) -> Vec<u8> {
             let mut v = Vec::new();
-            v.extend_from_slice(b"MCS3REG2");
+            v.extend_from_slice(REGISTRY_SNAPSHOT_MAGIC);
             v.push(ShieldedV3Network::Mainnet as u8);
             v.extend_from_slice(&n_records.to_be_bytes());
             v
@@ -1135,6 +1217,37 @@ mod tests {
         // Unknown network id fails closed.
         let mut v = header(0);
         v[8] = 0xFF;
+        assert!(SettlementRegistryV3::from_bytes(&v).is_err());
+
+        // Huge orphaned-leaf count the remaining bytes cannot possibly contain.
+        let mut v = header(0);
+        v.extend_from_slice(&u32::MAX.to_be_bytes());
+        v.extend_from_slice(&[0u8; 40]);
+        assert!(SettlementRegistryV3::from_bytes(&v).is_err());
+
+        // Duplicate orphaned-leaf key in hand-crafted snapshot fails closed.
+        let mut v = header(0);
+        v.extend_from_slice(&2u32.to_be_bytes());
+        for _ in 0..2 {
+            v.extend_from_slice(&[0x11; 32]);
+            v.extend_from_slice(&0u32.to_be_bytes());
+            v.extend_from_slice(&[0x22; 32]);
+        }
+        assert!(SettlementRegistryV3::from_bytes(&v).is_err());
+
+        // Conflicting active-leaf vs orphaned-leaf sighash in hand-crafted snapshot fails closed.
+        let mut v = header(1);
+        v.extend_from_slice(&[0xAA; 32]); // active bundle sighash
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_nf
+        v.extend_from_slice(&1u32.to_be_bytes()); // n_leaves
+        v.extend_from_slice(&[0x11; 32]); // owner_pq_root
+        v.extend_from_slice(&0u32.to_be_bytes()); // leaf_index
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_outs
+        v.push(0); // no L1 deposit
+        v.extend_from_slice(&1u32.to_be_bytes()); // n_orphaned
+        v.extend_from_slice(&[0x11; 32]); // same owner_pq_root
+        v.extend_from_slice(&0u32.to_be_bytes()); // same leaf_index
+        v.extend_from_slice(&[0xBB; 32]); // DIFFERENT sighash
         assert!(SettlementRegistryV3::from_bytes(&v).is_err());
 
         // Bad L1 flag fails closed.
