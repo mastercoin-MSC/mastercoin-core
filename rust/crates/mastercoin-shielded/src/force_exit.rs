@@ -79,12 +79,40 @@
 //!   refuse. Consumers (`wallet_verify_vault`, `verify_spend`,
 //!   `verify_rotation_outputs`, `ExitPackage::new`) re-validate as
 //!   defence in depth.
+//!
+//! Rotation re-binding and reorg rollback (#306 follow-on to the
+//! PR #539 branch, seat job 20261219-1531; this branch is based on
+//! `main`, so the `rotate` / `plan_note_rotation` half below is a
+//! minimal port of that branch's semantics and MUST be reconciled
+//! with #539 before either merges):
+//! - How #539 records a rotation: only in `BindingRegistry`'s live
+//!   leaf/indexes plus a `superseded` audit list (`rotate` replaces
+//!   the leaf in place). There is no block height, no journal
+//!   entry and no undo path, `ExitLedger`'s spent sets are
+//!   append-only, and the anchored checkpoint (`QuorumCheckpoint`
+//!   over the MSC1 root) is epoch-keyed with no fork linkage — so
+//!   on #539 a reorg unwinding the rotation cannot be rolled
+//!   back at all: the pre-rotation vault stays in `superseded`
+//!   (never re-bindable) and the position is stuck until the
+//!   registry is rebuilt from scratch, while an exit imported
+//!   from the orphaned fork stays spent forever.
+//! - Rollback rule enforced here: every re-bind, accepted root
+//!   and spent mark lives only in the `(BindingRegistry,
+//!   ExitLedger)` snapshot journaled at its block height
+//!   (`ForceExitJournal`, `wal::ReorgJournal`), and a reorg
+//!   restores registry and ledger atomically from the surviving
+//!   checkpoint — or is refused (`ReorgTooDeep` and friends,
+//!   state untouched) when it reaches past the journal horizon.
+//!   Callers checkpoint after each processed block and roll back
+//!   before importing anything from the surviving fork.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
 use crate::sha256::{sha256, Sha256};
-use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
+use crate::wal::{
+    decode_checkpoint_opreturn, encode_checkpoint_opreturn, JournalError, ReorgJournal,
+};
 
 /// Parked activation for any consensus/covenant surface (mirrors
 /// `mastercore::NEVER_ACTIVATED_BLOCK` = INT_MAX in src/omnicore/rules.h).
@@ -140,6 +168,28 @@ pub enum ForceExitError {
     StaleCheckpoint,
     /// Operator keys are duplicated or the holder is also an operator.
     DegenerateQuorum,
+    /// Reorg reaches past the journal horizon (or before its first
+    /// checkpoint): refused explicitly, state untouched; the
+    /// caller must resync from a trusted checkpoint.
+    ReorgTooDeep,
+    /// Journal heights must increase strictly; a rollback target
+    /// above the journal tip is not a reorg.
+    JournalOutOfOrder,
+    /// The surviving block hash at the rollback target differs
+    /// from the journaled hash: no surviving checkpoint exists.
+    ReorgHashMismatch,
+}
+
+impl From<JournalError> for ForceExitError {
+    fn from(e: JournalError) -> Self {
+        match e {
+            JournalError::ReorgTooDeep | JournalError::NoCheckpoint => {
+                ForceExitError::ReorgTooDeep
+            }
+            JournalError::OutOfOrderHeight => ForceExitError::JournalOutOfOrder,
+            JournalError::HashMismatch => ForceExitError::ReorgHashMismatch,
+        }
+    }
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -789,6 +839,65 @@ pub fn plan_batched_rotation(
     (ok, bad)
 }
 
+/// A note rotation with its registry half completed (minimal port
+/// of the PR #539 branch; reconcile before either merges).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteRotation {
+    pub rotation: Rotation,
+    pub note_commitment: [u8; 33],
+    pub binding_index: u64,
+    pub new_exit_package: ExitPackage,
+}
+
+/// `plan_rotation` successor carrying the registry half: mints the
+/// fresh exit package against the new vault BEFORE touching the
+/// registry, then moves the live binding via
+/// `BindingRegistry::rotate` (all checks before any mutation), so
+/// a failed rotation moves nothing.
+///
+/// Reorg contract: the registry records no heights. Callers must
+/// journal the pre- and post-rotation `(registry, ledger)` state
+/// with `journal_checkpoint` at the rotation's block height and
+/// use `rollback_force_exit` when a reorg unwinds it; without a
+/// journal checkpoint a rotation cannot be undone (the old vault
+/// stays superseded by design).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_note_rotation(
+    registry: &mut BindingRegistry,
+    ledger: &ExitLedger,
+    note_commitment: &[u8; 33],
+    old: &(Outpoint, VaultDescriptor),
+    new_outpoint: Outpoint,
+    new_holder: [u8; 33],
+    new_preimage: [u8; EXIT_PREIMAGE_LEN],
+    authorizing_holder_pubkey: &[u8; 33],
+) -> FxResult<NoteRotation> {
+    let rotation = plan_rotation(old, new_outpoint, new_holder, sha256(&new_preimage))?;
+    let new_exit_package = ExitPackage::new(
+        new_outpoint,
+        rotation.new_vault.clone(),
+        new_preimage,
+        derive_nullifier(note_commitment, &new_outpoint),
+        *note_commitment,
+    )?;
+    let binding_index = registry.rotate(
+        note_commitment,
+        &old.0,
+        &old.1,
+        &new_outpoint,
+        &rotation.new_vault,
+        &new_holder,
+        authorizing_holder_pubkey,
+        ledger,
+    )?;
+    Ok(NoteRotation {
+        rotation,
+        note_commitment: *note_commitment,
+        binding_index,
+        new_exit_package,
+    })
+}
+
 /// Sender must verify rotation outputs in full before co-signing:
 /// same denomination, recipient vault script, decrementing CLTV.
 /// Blind co-signing is a conformance failure (ss9.4).
@@ -876,6 +985,12 @@ pub struct BindingRegistry {
     /// importers can source the vault's bound note from the registry
     /// instead of trusting a caller-supplied note (round-2 / N1).
     bindings: Vec<([u8; 33], Outpoint, u64)>,
+    /// Superseded (note, vault, denomination) pairs retired by
+    /// `rotate`. Audit history ONLY: never in either live index,
+    /// and a superseded vault may never be bound again — undoing a
+    /// rotation happens only by journal rollback, which restores
+    /// the whole pre-rotation snapshot including this list.
+    superseded: Vec<([u8; 33], Outpoint, u64)>,
     network_tag: u8,
 }
 
@@ -886,8 +1001,17 @@ impl BindingRegistry {
             by_vault: BTreeMap::new(),
             by_note: BTreeMap::new(),
             bindings: Vec::new(),
+            superseded: Vec::new(),
             network_tag,
         }
+    }
+    /// Superseded pairs retired by `rotate`, in rotation order.
+    pub fn superseded_bindings(&self) -> &[([u8; 33], Outpoint, u64)] {
+        &self.superseded
+    }
+    /// Whether this vault's binding was retired by a rotation.
+    pub fn is_superseded_vault(&self, vault_outpoint: &Outpoint) -> bool {
+        self.superseded.iter().any(|(_, v, _)| v == vault_outpoint)
     }
     /// Leaf index of the note's single binding, if it has one.
     pub fn binding_index_for_note(&self, note_commitment: &[u8; 33]) -> Option<u64> {
@@ -953,6 +1077,12 @@ impl BindingRegistry {
                 return Err(ForceExitError::BindingMismatch);
             }
         }
+        // Superseded history must never be live.
+        for (_, vault, _) in &self.superseded {
+            if self.by_vault.contains_key(&(vault.tx_hash, vault.vout)) {
+                return Err(ForceExitError::BindingMismatch);
+            }
+        }
         Ok(())
     }
     pub fn bind(
@@ -968,6 +1098,12 @@ impl BindingRegistry {
         if self.by_vault.contains_key(&key) {
             return Err(ForceExitError::DoubleClaim);
         }
+        // A vault retired by rotation backs nothing ever again in
+        // this registry view; only journal rollback to a
+        // pre-rotation checkpoint can make it live again.
+        if self.is_superseded_vault(vault_outpoint) {
+            return Err(ForceExitError::DoubleClaim);
+        }
         // F1: a note binds to exactly ONE vault. Without this check the
         // same note could be bound to a second vault, and — because the
         // binding leaf commits to the vault outpoint — both binding
@@ -981,6 +1117,78 @@ impl BindingRegistry {
         self.by_vault.insert(key, idx);
         self.by_note.insert(*note_commitment, idx);
         self.bindings.push((*note_commitment, *vault_outpoint, denomination_sats));
+        Ok(idx)
+    }
+    /// Move a note's LIVE binding to its rotated vault (minimal
+    /// port of the PR #539 branch). Every check runs before any
+    /// mutation and the leaf is replaced in place at the note's
+    /// existing index, so no observable state binds the note
+    /// twice or leaves it unbound. Only the OLD vault's holder
+    /// may authorize (`MissingHolderSig` otherwise); a note spent
+    /// in `ledger` cannot rotate (`DoubleClaim`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate(
+        &mut self,
+        note_commitment: &[u8; 33],
+        old_vault_outpoint: &Outpoint,
+        old_vault: &VaultDescriptor,
+        new_vault_outpoint: &Outpoint,
+        new_vault: &VaultDescriptor,
+        expected_new_holder: &[u8; 33],
+        authorizing_holder_pubkey: &[u8; 33],
+        ledger: &ExitLedger,
+    ) -> FxResult<u64> {
+        if ledger.is_note_spent(note_commitment)
+            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, old_vault_outpoint))
+            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
+        {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        let idx = self
+            .binding_index_for_note(note_commitment)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        let (bound_note, bound_vault, bound_denom) = self
+            .bindings
+            .get(idx as usize)
+            .copied()
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if bound_note != *note_commitment
+            || bound_vault != *old_vault_outpoint
+            || bound_denom != old_vault.denomination_sats
+        {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        old_vault.validate()?;
+        if authorizing_holder_pubkey != &old_vault.holder_pubkey {
+            return Err(ForceExitError::MissingHolderSig);
+        }
+        verify_rotation_outputs(
+            old_vault,
+            new_vault,
+            expected_new_holder,
+            &new_vault.exit_preimage_hash,
+        )?;
+        if new_vault.denomination_sats != bound_denom {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        if new_vault_outpoint == old_vault_outpoint {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let new_key = (new_vault_outpoint.tx_hash, new_vault_outpoint.vout);
+        if self.by_vault.contains_key(&new_key) || self.is_superseded_vault(new_vault_outpoint) {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        self.leaves[idx as usize] = binding_leaf(
+            note_commitment,
+            new_vault_outpoint,
+            bound_denom,
+            self.network_tag,
+        );
+        self.by_vault
+            .remove(&(old_vault_outpoint.tx_hash, old_vault_outpoint.vout));
+        self.by_vault.insert(new_key, idx);
+        self.bindings[idx as usize] = (*note_commitment, *new_vault_outpoint, bound_denom);
+        self.superseded.push((bound_note, bound_vault, bound_denom));
         Ok(idx)
     }
     /// Root over the binding leaves padded with per-level zero hashes
@@ -1362,6 +1570,57 @@ impl ExitLedger {
     pub fn is_exit_spent(&self, _op: &Outpoint, nullifier: &[u8; 32]) -> bool {
         self.is_nullifier_spent(nullifier)
     }
+}
+
+// --- Reorg journal: registry + ledger roll back together ---
+//
+// The snapshot pairs the binding registry (live bindings,
+// superseded history, anchored root) with the exit ledger
+// (per-note and per-nullifier spent sets), because a reorg must
+// undo both or neither: restoring the registry alone would leave
+// an orphaned exit's spent mark burning the note against its
+// restored vault, and restoring the ledger alone would leave the
+// re-bound exit importable against a vault the surviving chain
+// never funded — a double-spendable right. `rollback_force_exit`
+// is the only sanctioned undo for a rotation or an imported exit.
+
+/// Journal of `(BindingRegistry, ExitLedger)` snapshots by block
+/// height. Construct with `ReorgJournal::new(horizon_blocks)` or
+/// `ReorgJournal::with_default_horizon()`.
+pub type ForceExitJournal = ReorgJournal<(BindingRegistry, ExitLedger)>;
+
+/// Checkpoint the derived force-exit state after processing the
+/// block at `height` (hash `block_hash`).
+pub fn journal_checkpoint(
+    journal: &mut ForceExitJournal,
+    height: u32,
+    block_hash: [u8; 32],
+    registry: &BindingRegistry,
+    ledger: &ExitLedger,
+) -> FxResult<()> {
+    registry.audit()?;
+    journal
+        .record(height, block_hash, (registry.clone(), ledger.clone()))
+        .map_err(ForceExitError::from)
+}
+
+/// Atomically restore `registry` and `ledger` to the checkpoint
+/// at the surviving `height`/`block_hash`. On any refusal
+/// (`ReorgTooDeep`, `JournalOutOfOrder`, `ReorgHashMismatch`)
+/// both are left exactly as they were.
+pub fn rollback_force_exit(
+    journal: &mut ForceExitJournal,
+    registry: &mut BindingRegistry,
+    ledger: &mut ExitLedger,
+    height: u32,
+    block_hash: &[u8; 32],
+) -> FxResult<()> {
+    let (restored_registry, restored_ledger) =
+        journal.rollback_to(height, block_hash).map_err(ForceExitError::from)?;
+    restored_registry.audit()?;
+    *registry = restored_registry;
+    *ledger = restored_ledger;
+    Ok(())
 }
 
 // --- Template hygiene (ss9.7/12.5) ---

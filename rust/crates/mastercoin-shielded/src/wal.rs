@@ -250,6 +250,127 @@ pub fn recover_wal_truncate(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String
     Ok((records, torn_bytes))
 }
 
+/// Default reorg journal horizon in blocks. Bitcoin reorgs beyond
+/// a handful of blocks are catastrophic events; 100 blocks also
+/// matches the coinbase maturity convention. A reorg reaching
+/// deeper than the horizon is refused explicitly (`ReorgTooDeep`)
+/// so the caller must resync from a trusted checkpoint instead of
+/// silently accepting state it can no longer undo.
+pub const DEFAULT_JOURNAL_HORIZON_BLOCKS: u32 = 100;
+
+/// Why a journal operation was refused. Every variant is explicit:
+/// a refused rollback never mutates the journal or caller state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalError {
+    /// The reorg reaches past the horizon or before the first
+    /// checkpoint: there is no journaled state to restore.
+    ReorgTooDeep,
+    /// Heights must be strictly increasing when checkpointing, and
+    /// a rollback target above the tip is not a reorg.
+    OutOfOrderHeight,
+    /// The journal holds no checkpoints at all.
+    NoCheckpoint,
+    /// The surviving block hash at the target height differs from
+    /// the journaled one: the target block itself was reorged, so
+    /// its checkpoint is not on the surviving chain.
+    HashMismatch,
+}
+
+impl std::fmt::Display for JournalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for JournalError {}
+
+/// Height-indexed snapshot journal for reorg rollback.
+///
+/// The Omni rule this enforces: every credit, accepted root or
+/// spent mark derived from a block rolls back with that block.
+/// Callers checkpoint their full derived state after processing
+/// each block; `rollback_to` returns the snapshot recorded at the
+/// surviving height and truncates everything above it, so state
+/// from orphaned blocks cannot linger as a spendable right.
+/// Checkpoints older than `tip - horizon_blocks` are pruned at
+/// record time, and a rollback deeper than the horizon — or to a
+/// height/hash pair with no surviving checkpoint — is refused
+/// with the journal untouched.
+#[derive(Clone, Debug)]
+pub struct ReorgJournal<S> {
+    horizon_blocks: u32,
+    /// (height, block hash, state snapshot), strictly increasing
+    /// in height.
+    checkpoints: Vec<(u32, [u8; 32], S)>,
+}
+
+impl<S: Clone> ReorgJournal<S> {
+    pub fn new(horizon_blocks: u32) -> Self {
+        Self { horizon_blocks, checkpoints: Vec::new() }
+    }
+    pub fn with_default_horizon() -> Self {
+        Self::new(DEFAULT_JOURNAL_HORIZON_BLOCKS)
+    }
+    pub fn horizon_blocks(&self) -> u32 {
+        self.horizon_blocks
+    }
+    pub fn tip_height(&self) -> Option<u32> {
+        self.checkpoints.last().map(|(h, _, _)| *h)
+    }
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
+    }
+    /// Record the derived state after `height`. Heights must be
+    /// strictly increasing; snapshots at or below
+    /// `height - horizon_blocks` are pruned, bounding memory while
+    /// keeping every rollback inside the horizon possible.
+    pub fn record(
+        &mut self,
+        height: u32,
+        block_hash: [u8; 32],
+        state: S,
+    ) -> Result<(), JournalError> {
+        if let Some(tip) = self.tip_height() {
+            if height <= tip {
+                return Err(JournalError::OutOfOrderHeight);
+            }
+        }
+        self.checkpoints.push((height, block_hash, state));
+        let floor = height.saturating_sub(self.horizon_blocks);
+        self.checkpoints.retain(|(h, _, _)| *h >= floor);
+        Ok(())
+    }
+    /// Roll back to the checkpoint at `height`, which the caller
+    /// asserts is on the surviving chain with hash `block_hash`.
+    /// On success returns that snapshot and truncates all
+    /// checkpoints above it. On any refusal the journal is
+    /// untouched. Rolling back to the current tip with its own
+    /// hash is a no-op success.
+    pub fn rollback_to(
+        &mut self,
+        height: u32,
+        block_hash: &[u8; 32],
+    ) -> Result<S, JournalError> {
+        let tip = self.tip_height().ok_or(JournalError::NoCheckpoint)?;
+        if height > tip {
+            return Err(JournalError::OutOfOrderHeight);
+        }
+        if tip - height > self.horizon_blocks {
+            return Err(JournalError::ReorgTooDeep);
+        }
+        let pos = self
+            .checkpoints
+            .iter()
+            .position(|(h, _, _)| *h == height)
+            .ok_or(JournalError::ReorgTooDeep)?;
+        if &self.checkpoints[pos].1 != block_hash {
+            return Err(JournalError::HashMismatch);
+        }
+        let state = self.checkpoints[pos].2.clone();
+        self.checkpoints.truncate(pos + 1);
+        Ok(state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +444,32 @@ mod tests {
         assert_eq!(tag2, None);
         assert_eq!(ep2, 42);
         assert_eq!(root2, root);
+    }
+
+    #[test]
+    fn test_reorg_journal_rollback_horizon_and_refusals() {
+        let mut j: ReorgJournal<u32> = ReorgJournal::new(10);
+        assert_eq!(j.rollback_to(100, &[1u8; 32]), Err(JournalError::NoCheckpoint));
+        j.record(100, [1u8; 32], 1).unwrap();
+        j.record(105, [2u8; 32], 2).unwrap();
+        j.record(110, [3u8; 32], 3).unwrap();
+        // Non-increasing heights and future rollbacks are refused.
+        assert_eq!(j.record(110, [3u8; 32], 3), Err(JournalError::OutOfOrderHeight));
+        assert_eq!(j.rollback_to(111, &[3u8; 32]), Err(JournalError::OutOfOrderHeight));
+        // Wrong surviving hash at the target: refused, untouched.
+        assert_eq!(j.rollback_to(105, &[9u8; 32]), Err(JournalError::HashMismatch));
+        assert_eq!(j.tip_height(), Some(110));
+        // Depth exactly at the horizon still restores and truncates.
+        assert_eq!(j.rollback_to(100, &[1u8; 32]), Ok(1));
+        assert_eq!(j.tip_height(), Some(100));
+        assert_eq!(j.checkpoint_count(), 1);
+        // Pruning: past the horizon the old snapshot is gone and a
+        // deep rollback is an explicit refusal, never a silent Ok.
+        j.record(200, [4u8; 32], 4).unwrap();
+        assert_eq!(j.checkpoint_count(), 1);
+        assert_eq!(j.rollback_to(100, &[1u8; 32]), Err(JournalError::ReorgTooDeep));
+        assert_eq!(j.tip_height(), Some(200));
+        assert_eq!(ReorgJournal::<u32>::with_default_horizon().horizon_blocks(),
+                   DEFAULT_JOURNAL_HORIZON_BLOCKS);
     }
 }
