@@ -355,6 +355,17 @@ fn partial_rollback_frees_only_the_dropped_bundles() {
         leaf: 0,
     };
     let (pay, pay_w) = pool.bundle(&[spend], &paid, 0, 0);
+    // A different bundle spending the same note with the same leaf (withdrawn instead of
+    // paid to Bob), built now so its anchor is the deposit root the rollback restores:
+    // after the rollback only the leaf tombstone can refuse it.
+    let reuse_spend = Spend {
+        owner: &alice,
+        note: &note,
+        position,
+        leaf: 0,
+    };
+    let (reuse, reuse_w) = pool.bundle(&[reuse_spend], &[], 0, COIN);
+    assert_ne!(reuse.sighash().unwrap(), pay.sighash().unwrap());
     assert!(pool.settle(&pay, &pay_w, &paid));
     let after_pay = pool.registry.clone();
     let child = Spend {
@@ -366,16 +377,48 @@ fn partial_rollback_frees_only_the_dropped_bundles() {
     let (withdraw, withdraw_w) = pool.bundle(&[child], &[], 0, COIN);
 
     // Drop the payment: its output can no longer be withdrawn, the deposit is untouched.
+    // Every journal-derived count returns to the kept state, but the registry is NOT
+    // equal to it any more (#482): the payment's WOTS+ leaf stays tombstoned, because its
+    // signature may already be public.
     pool.registry.rollback_to(1).unwrap();
-    assert_eq!(pool.registry, kept);
-    assert_eq!(pool.registry.to_bytes(), kept.to_bytes());
+    assert_ne!(pool.registry, kept);
+    assert_ne!(pool.registry.to_bytes(), kept.to_bytes());
+    assert_eq!(pool.registry.acceptance_len(), kept.acceptance_len());
+    assert_eq!(
+        pool.registry.spent_nullifier_count(),
+        kept.spent_nullifier_count()
+    );
+    assert_eq!(pool.registry.used_leaf_count(), kept.used_leaf_count());
+    assert_eq!(
+        pool.registry.used_l1_deposit_count(),
+        kept.used_l1_deposit_count()
+    );
+    assert_eq!(
+        pool.registry.accepted_anchor_count(),
+        kept.accepted_anchor_count()
+    );
+    assert_eq!(pool.registry.note_count(), kept.note_count());
+    assert!(!kept.is_leaf_tombstoned(&alice.keys.root(), 0));
+    assert!(pool.registry.is_leaf_tombstoned(&alice.keys.root(), 0));
+    let rolled_back = pool.registry.clone();
     assert!(refused(settle_bundle(
         &withdraw,
         &withdraw_w,
         &[],
         &mut pool.registry
     )));
-    assert_eq!(pool.registry, kept);
+    assert_eq!(pool.registry, rolled_back);
+
+    // The different bundle on the orphaned leaf is refused too (its anchor is known, so
+    // the tombstone is the refusing gate); only the identical payment below may reuse it.
+    assert!(pool.registry.is_anchor_accepted(&reuse.anchor_root));
+    assert!(refused(settle_bundle(
+        &reuse,
+        &reuse_w,
+        &[],
+        &mut pool.registry
+    )));
+    assert_eq!(pool.registry, rolled_back);
 
     // The identical payment settles again and restores the same state, then the child settles.
     assert!(settle_bundle(&pay, &pay_w, &paid, &mut pool.registry).unwrap());

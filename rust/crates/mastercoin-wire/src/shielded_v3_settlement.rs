@@ -32,17 +32,33 @@
 //!   in acceptance order.
 //! - The spent/used sets, the note tree, and the accepted-anchor set are a pure function of
 //!   the journal: replaying the journal in order from an empty registry reproduces exactly
-//!   the same state.
+//!   the same state. The one exception is the WOTS+ leaf tombstone set below, which is
+//!   deliberately NOT a function of the surviving journal.
 //! - A reorg that drops the last `k` accepted bundles is handled by
 //!   [`SettlementRegistryV3::rollback_to`] with the acceptance length from before those
-//!   bundles: the journal is truncated and all state is rebuilt from the surviving journal,
-//!   so nullifiers, WOTS+ leaves, L1 deposit ids, and anchors from orphaned bundles become
-//!   usable again, and no other bundle's entries are affected.
-//! - Rollback resurrects WOTS+ leaves whose signatures may already be public. Wallets may
-//!   therefore only resubmit the IDENTICAL bundle after a rollback — never a different bundle
-//!   reusing a freed leaf — or a one-time leaf signs two messages and its security collapses.
+//!   bundles: the journal is truncated and the journal-derived state is rebuilt from the
+//!   surviving journal, so nullifiers, L1 deposit ids, and anchors from orphaned bundles
+//!   become usable again, and no other bundle's entries are affected.
+//! - WOTS+ leaves are the exception (activation gate #482): a rollback does NOT free a leaf
+//!   whose signature may already be public. Every accepted bundle records a tombstone
+//!   `(owner_pq_root, leaf_index) -> bundle_sighash` for each leaf it consumes, and
+//!   tombstones survive every rollback, including `rollback_to(0)`. After a rollback only
+//!   the IDENTICAL bundle (same sighash, hence the same signed message — re-revealing the
+//!   same WOTS+ signature leaks nothing new) may reuse the leaf; any different bundle
+//!   reusing a tombstoned leaf is refused, because one leaf signing two messages collapses
+//!   the one-time signature's security.
+//! - Deep-reorg / history caveat: tombstones are monotone and never pruned by this
+//!   registry, so a registry that witnessed an orphaned bundle keeps refusing a different
+//!   bundle on its leaf forever, even after a reorg to genesis, and snapshots carry the
+//!   tombstones across restarts. A registry built by replaying only the canonical chain
+//!   never saw the orphaned signature and has no tombstone for it, so the two registries
+//!   can disagree about the replacement bundle. That history-dependence is the safe
+//!   direction for a node that saw the signature (it never blesses a known leaf reuse),
+//!   but before any activation the production settlement rules must pin down how
+//!   tombstones become canonical shared state (for example via finality-depth pruning or
+//!   checkpointed tombstone sets); this reference registry does not decide that question.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::WireError;
 use crate::pq_hash::ZeroizingSeed;
@@ -51,11 +67,16 @@ use crate::shielded_v3::{
     MAX_SHIELDED_V3_INPUTS, MAX_SHIELDED_V3_OUTPUTS,
 };
 
-const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG2";
+const REGISTRY_SNAPSHOT_MAGIC_V2: &[u8; 8] = b"MCS3REG2";
+const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG3";
 
 /// Minimum bytes any journal record can occupy in a snapshot: sighash (32) + nullifier
 /// count (4) + leaf count (4) + output count (4) + L1 flag (1).
 const MIN_SNAPSHOT_RECORD_BYTES: usize = 32 + 4 + 4 + 4 + 1;
+
+/// Bytes one leaf tombstone occupies in a v3 snapshot: owner root (32) + leaf index (4) +
+/// sighash of the bundle that consumed the leaf (32).
+const SNAPSHOT_TOMBSTONE_BYTES: usize = 32 + 4 + 32;
 
 /// One accepted bundle's contribution to the settlement registry, in acceptance order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,12 +96,19 @@ struct AcceptedBundle {
 /// leaf-reuse, deposit-replay, or anchor protection. Sets iterate in sorted order, so
 /// snapshots are byte-for-byte reproducible for the same acceptance history. The note tree
 /// and anchor set are NOT serialized separately — they are rebuilt from the journal on load,
-/// which keeps snapshot and tree from ever disagreeing.
+/// which keeps snapshot and tree from ever disagreeing. Leaf tombstones ARE serialized
+/// separately (snapshot v3): they record leaves from bundles a rollback dropped, so they
+/// cannot be rebuilt from the surviving journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettlementRegistryV3 {
     network: ShieldedV3Network,
     spent_nullifiers: BTreeSet<[u8; 32]>,
     used_leaves: BTreeSet<([u8; 32], u32)>,
+    /// Every WOTS+ leaf ever consumed by an accepted bundle, mapped to that bundle's
+    /// sighash. Monotone: entries are never removed, in particular not by
+    /// [`Self::rollback_to`], so an orphaned bundle's leaf stays consumed for every
+    /// bundle except the identical one (gate #482).
+    leaf_tombstones: BTreeMap<([u8; 32], u32), [u8; 32]>,
     used_l1_deposits: BTreeSet<L1DepositId>,
     note_frontier: NoteMerkleFrontierV3,
     accepted_anchors: BTreeSet<[u8; 32]>,
@@ -103,6 +131,7 @@ impl SettlementRegistryV3 {
             network,
             spent_nullifiers: BTreeSet::new(),
             used_leaves: BTreeSet::new(),
+            leaf_tombstones: BTreeMap::new(),
             used_l1_deposits: BTreeSet::new(),
             note_frontier: NoteMerkleFrontierV3::new(),
             accepted_anchors: BTreeSet::new(),
@@ -128,6 +157,12 @@ impl SettlementRegistryV3 {
         self.used_leaves.len()
     }
 
+    /// Leaves consumed by any bundle this registry ever accepted, including bundles a
+    /// rollback later dropped. Always `>= used_leaf_count()`.
+    pub fn tombstoned_leaf_count(&self) -> usize {
+        self.leaf_tombstones.len()
+    }
+
     pub fn used_l1_deposit_count(&self) -> usize {
         self.used_l1_deposits.len()
     }
@@ -149,6 +184,24 @@ impl SettlementRegistryV3 {
         self.used_leaves.contains(&(*owner_pq_root, leaf_index))
     }
 
+    /// Whether the leaf was consumed by any ever-accepted bundle, even one a rollback
+    /// dropped. A tombstoned leaf may only be reused by the identical bundle.
+    pub fn is_leaf_tombstoned(&self, owner_pq_root: &[u8; 32], leaf_index: u32) -> bool {
+        self.leaf_tombstones
+            .contains_key(&(*owner_pq_root, leaf_index))
+    }
+
+    /// Sighash of the bundle that consumed the leaf, if it is tombstoned.
+    pub fn leaf_tombstone_sighash(
+        &self,
+        owner_pq_root: &[u8; 32],
+        leaf_index: u32,
+    ) -> Option<[u8; 32]> {
+        self.leaf_tombstones
+            .get(&(*owner_pq_root, leaf_index))
+            .copied()
+    }
+
     pub fn is_l1_deposit_used(&self, id: &L1DepositId) -> bool {
         self.used_l1_deposits.contains(id)
     }
@@ -161,7 +214,9 @@ impl SettlementRegistryV3 {
     /// Returns `false` if the bundle's network differs from the registry's, any shielded
     /// spend uses an anchor the registry never produced, any input nullifier is already
     /// spent, any input's `(owner_pq_root, leaf_index)` pair was used by an earlier accepted
-    /// bundle, or the bundle's L1 deposit id was already consumed.
+    /// bundle still in the journal, any input's leaf is tombstoned by a DIFFERENT bundle
+    /// (including one a rollback dropped — the identical bundle, same sighash, is the only
+    /// permitted reuse), or the bundle's L1 deposit id was already consumed.
     pub fn check_bundle_against_registry(&self, bundle: &ShieldedV3Bundle) -> bool {
         if bundle.network != self.network {
             return false;
@@ -174,15 +229,23 @@ impl SettlementRegistryV3 {
                 return false;
             }
         }
+        // Computed once: the sighash is what each WOTS+ leaf signed, so it is the identity
+        // that may reuse a tombstoned leaf. If it cannot be computed the bundle is
+        // structurally invalid and fails verification anyway; fail closed on any
+        // tombstone hit rather than guess that it is the identical bundle.
+        let sighash = bundle.sighash().ok();
         for inp in &bundle.inputs {
             if self.spent_nullifiers.contains(&inp.nullifier) {
                 return false;
             }
-            if self
-                .used_leaves
-                .contains(&(inp.owner_pq_root, inp.pq_signature.leaf_index))
-            {
+            let leaf = (inp.owner_pq_root, inp.pq_signature.leaf_index);
+            if self.used_leaves.contains(&leaf) {
                 return false;
+            }
+            if let Some(consuming) = self.leaf_tombstones.get(&leaf) {
+                if sighash.as_ref() != Some(consuming) {
+                    return false;
+                }
             }
         }
         true
@@ -192,6 +255,19 @@ impl SettlementRegistryV3 {
     /// [`settle_bundle`] does both atomically. Recording is all-or-nothing per bundle.
     fn record_bundle(&mut self, bundle: &ShieldedV3Bundle) -> Result<(), WireError> {
         let sighash = bundle.sighash()?;
+        // Defence in depth: verification already refused a different bundle on a
+        // tombstoned leaf, but recording must never silently rebind a tombstone.
+        for inp in &bundle.inputs {
+            let leaf = (inp.owner_pq_root, inp.pq_signature.leaf_index);
+            if let Some(consuming) = self.leaf_tombstones.get(&leaf) {
+                if *consuming != sighash {
+                    return Err(WireError::InvalidPayload(
+                        "SettlementRegistryV3::record_bundle: WOTS+ leaf tombstoned by a different bundle"
+                            .into(),
+                    ));
+                }
+            }
+        }
         // Stage the note-tree appends on a clone so a full tree fails closed WITHOUT any
         // partial mutation of the registry.
         let mut staged = self.note_frontier.clone();
@@ -216,6 +292,7 @@ impl SettlementRegistryV3 {
         }
         for leaf in &rec.used_leaves {
             self.used_leaves.insert(*leaf);
+            self.leaf_tombstones.insert(*leaf, sighash);
         }
         if let Some(id) = rec.l1_deposit {
             self.used_l1_deposits.insert(id);
@@ -229,10 +306,12 @@ impl SettlementRegistryV3 {
     }
 
     /// Reorg rollback: truncate the journal to `target_len` accepted bundles and rebuild all
-    /// settlement state (spent/used sets, L1 ids, note tree, anchors) from the surviving
-    /// journal. Entries contributed solely by orphaned bundles become usable again; shared
-    /// entries cannot exist (a nullifier, leaf, or L1 id is accepted at most once), so
-    /// rebuilding is exact.
+    /// journal-derived settlement state (spent/used sets, L1 ids, note tree, anchors) from
+    /// the surviving journal. Nullifiers and L1 ids contributed solely by orphaned bundles
+    /// become usable again; shared entries cannot exist (a nullifier, leaf, or L1 id is
+    /// accepted at most once), so rebuilding is exact. Leaf tombstones are deliberately
+    /// NOT rebuilt or cleared: an orphaned bundle's WOTS+ leaves stay tombstoned, reusable
+    /// only by that identical bundle (gate #482).
     pub fn rollback_to(&mut self, target_len: usize) -> Result<(), WireError> {
         if target_len > self.journal.len() {
             return Err(WireError::InvalidPayload(format!(
@@ -271,11 +350,14 @@ impl SettlementRegistryV3 {
         Ok(())
     }
 
-    /// Deterministic snapshot: magic, network id, journal length, then per record the
+    /// Deterministic snapshot (v3): magic, network id, journal length, then per record the
     /// sighash, nullifier count + nullifiers, leaf count + `(root, leaf_index)` pairs,
-    /// output count + commitments, and the L1 flag + optional `(txid, vout)`, all
-    /// big-endian. The sets, tree, and anchors are NOT serialized separately — they are
-    /// rebuilt from the journal on load, which keeps snapshot and sets from ever disagreeing.
+    /// output count + commitments, and the L1 flag + optional `(txid, vout)`, then the
+    /// tombstone count + `(root, leaf_index, sighash)` entries in sorted order, all
+    /// big-endian. The journal-derived sets, tree, and anchors are NOT serialized
+    /// separately — they are rebuilt from the journal on load, which keeps snapshot and
+    /// sets from ever disagreeing; tombstones must be serialized because a rollback may
+    /// have dropped the bundles that created them.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(REGISTRY_SNAPSHOT_MAGIC);
@@ -304,6 +386,12 @@ impl SettlementRegistryV3 {
                     out.extend_from_slice(&id.vout.to_be_bytes());
                 }
             }
+        }
+        out.extend_from_slice(&(self.leaf_tombstones.len() as u32).to_be_bytes());
+        for ((root, leaf), sighash) in &self.leaf_tombstones {
+            out.extend_from_slice(root);
+            out.extend_from_slice(&leaf.to_be_bytes());
+            out.extend_from_slice(sighash);
         }
         out
     }
@@ -334,11 +422,19 @@ impl SettlementRegistryV3 {
         }
 
         let mut pos = 0usize;
-        if take(bytes, &mut pos, 8)? != REGISTRY_SNAPSHOT_MAGIC {
-            return Err(WireError::InvalidPayload(
-                "SettlementRegistryV3 snapshot bad magic".into(),
-            ));
-        }
+        // v3 snapshots carry leaf tombstones after the journal. v2 snapshots are still
+        // readable: their tombstones are derived from the journal, which is exact for a
+        // registry that never rolled back a spend before the snapshot; tombstones from
+        // bundles a pre-v3 rollback already dropped are unrecoverable from a v2 snapshot.
+        let is_v3 = match take(bytes, &mut pos, 8)? {
+            m if m == REGISTRY_SNAPSHOT_MAGIC => true,
+            m if m == REGISTRY_SNAPSHOT_MAGIC_V2 => false,
+            _ => {
+                return Err(WireError::InvalidPayload(
+                    "SettlementRegistryV3 snapshot bad magic".into(),
+                ));
+            }
+        };
         let network = ShieldedV3Network::from_u8(take_u8(bytes, &mut pos)?)?;
         let n_records = take_u32(bytes, &mut pos)? as usize;
         // A registry can hold any number of accepted bundles, so the record count is NOT
@@ -431,6 +527,7 @@ impl SettlementRegistryV3 {
                         "SettlementRegistryV3 snapshot repeats a used leaf".into(),
                     ));
                 }
+                reg.leaf_tombstones.insert(*leaf, sighash);
             }
             if let Some(id) = l1_deposit {
                 if !reg.used_l1_deposits.insert(id) {
@@ -456,6 +553,38 @@ impl SettlementRegistryV3 {
                 l1_deposit,
             });
         }
+        if is_v3 {
+            let n_tombstones = take_u32(bytes, &mut pos)? as usize;
+            // Feasibility-check BEFORE looping or allocating, like the record count.
+            if n_tombstones > (bytes.len() - pos) / SNAPSHOT_TOMBSTONE_BYTES {
+                return Err(WireError::InvalidPayload(
+                    "SettlementRegistryV3 snapshot tombstone count exceeds remaining bytes"
+                        .into(),
+                ));
+            }
+            let mut stored: BTreeMap<([u8; 32], u32), [u8; 32]> = BTreeMap::new();
+            for _ in 0..n_tombstones {
+                let root = take_32(bytes, &mut pos)?;
+                let leaf = take_u32(bytes, &mut pos)?;
+                let sighash = take_32(bytes, &mut pos)?;
+                if stored.insert((root, leaf), sighash).is_some() {
+                    return Err(WireError::InvalidPayload(
+                        "SettlementRegistryV3 snapshot repeats a leaf tombstone".into(),
+                    ));
+                }
+            }
+            // A snapshot produced by to_bytes tombstones every journal leaf under its own
+            // bundle's sighash; extra tombstones (from rolled-back bundles) are expected,
+            // missing or rebound ones are hand-crafted and rejected.
+            for (leaf, sighash) in &reg.leaf_tombstones {
+                if stored.get(leaf) != Some(sighash) {
+                    return Err(WireError::InvalidPayload(
+                        "SettlementRegistryV3 snapshot tombstone disagrees with journal".into(),
+                    ));
+                }
+            }
+            reg.leaf_tombstones = stored;
+        }
         if pos != bytes.len() {
             return Err(WireError::InvalidPayload(
                 "SettlementRegistryV3 snapshot has trailing bytes".into(),
@@ -473,7 +602,7 @@ impl SettlementRegistryV3 {
 /// binding and PRF derivation against its note commitment and leaf position, every
 /// opening's commitment, and value conservation — on top of the public authorization
 /// checks and the registry's cross-bundle network match, accepted-anchor membership,
-/// spent-nullifier / used-leaf / consumed-L1-deposit sets. Deposit-only bundles (no
+/// spent-nullifier / used-leaf / tombstoned-leaf / consumed-L1-deposit sets. Deposit-only bundles (no
 /// shielded inputs) settle on structure + public checks + L1-deposit single-use, as there
 /// is no nullifier, leaf, or anchor to gate.
 pub fn verify_for_settlement(
@@ -869,6 +998,201 @@ mod tests {
         assert!(settle_bundle(&dep, &[], &dep_outs, &mut reg).unwrap());
         assert!(settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
         assert!(reg.rollback_to(3).is_err());
+    }
+
+    #[test]
+    fn rolled_back_leaf_reusable_only_by_identical_bundle() {
+        // Gate #482 regression: bundle A spends leaf L, A is rolled back, then a different
+        // bundle B reusing L must be refused even though the journal no longer shows L.
+        let keys = test_keys();
+        let mut reg = SettlementRegistryV3::new();
+        let mut mirror = SparseNoteTreeV3::new();
+        let alice_root = keys.alice_kp.root();
+
+        let note_a = alice_note(&keys, 100_0000_0000, [0x11; 32]);
+        let (proof_a, anchor_a, dep_a, outs_a) = deposit_note(
+            &note_a,
+            l1_id(0xA1, 0),
+            ShieldedV3Network::Mainnet,
+            &mut mirror,
+            &mut reg,
+        );
+        let note_b = alice_note(&keys, 100_0000_0000, [0x77; 32]);
+        let (proof_b, anchor_b, dep_b, outs_b) = deposit_note(
+            &note_b,
+            l1_id(0xB1, 0),
+            ShieldedV3Network::Mainnet,
+            &mut mirror,
+            &mut reg,
+        );
+
+        // Bundle A spends note A with leaf 0 and settles.
+        let fx_a = build_spend(
+            &keys,
+            &note_a,
+            &keys.alice_prf,
+            proof_a.clone(),
+            anchor_a,
+            0,
+            75_0000_0000,
+            25_0000_0000,
+            0x33,
+            ShieldedV3Network::Mainnet,
+            false,
+        );
+        assert!(settle_bundle(&fx_a.bundle, &fx_a.witnesses, &fx_a.outputs, &mut reg).unwrap());
+        assert_eq!(reg.acceptance_len(), 3);
+        assert_eq!(reg.tombstoned_leaf_count(), 1);
+        assert_eq!(
+            reg.leaf_tombstone_sighash(&alice_root, 0),
+            Some(fx_a.bundle.sighash().unwrap())
+        );
+
+        // Roll back only bundle A: its nullifier is freed, its leaf is NOT.
+        reg.rollback_to(2).unwrap();
+        assert_eq!(reg.acceptance_len(), 2);
+        assert!(!reg.is_nullifier_spent(&fx_a.bundle.inputs[0].nullifier));
+        assert!(!reg.is_leaf_used(&alice_root, 0));
+        assert!(reg.is_leaf_tombstoned(&alice_root, 0));
+        let after_rollback = registry_counts(&reg);
+
+        // Bundle B: a different note signed with the same leaf 0. It is valid against a
+        // fresh registry that never saw A, and refused here.
+        let fx_b = build_spend(
+            &keys,
+            &note_b,
+            &keys.alice_prf,
+            proof_b.clone(),
+            anchor_b,
+            0,
+            75_0000_0000,
+            25_0000_0000,
+            0x55,
+            ShieldedV3Network::Mainnet,
+            false,
+        );
+        let mut fresh = SettlementRegistryV3::new();
+        assert!(settle_bundle(&dep_a, &[], &outs_a, &mut fresh).unwrap());
+        assert!(settle_bundle(&dep_b, &[], &outs_b, &mut fresh).unwrap());
+        assert!(verify_for_settlement(&fx_b.bundle, &fx_b.witnesses, &fx_b.outputs, &fresh).unwrap());
+        assert!(!verify_for_settlement(&fx_b.bundle, &fx_b.witnesses, &fx_b.outputs, &reg).unwrap());
+        assert!(!settle_bundle(&fx_b.bundle, &fx_b.witnesses, &fx_b.outputs, &mut reg).unwrap());
+        assert_eq!(registry_counts(&reg), after_rollback);
+
+        // Bundle A': the same note re-signed with leaf 0 but a different split, hence a
+        // different sighash — exactly the second message a one-time leaf must never sign.
+        let fx_a2 = build_spend(
+            &keys,
+            &note_a,
+            &keys.alice_prf,
+            proof_a,
+            anchor_a,
+            0,
+            50_0000_0000,
+            50_0000_0000,
+            0x44,
+            ShieldedV3Network::Mainnet,
+            false,
+        );
+        assert_ne!(fx_a2.bundle.sighash().unwrap(), fx_a.bundle.sighash().unwrap());
+        assert!(!settle_bundle(&fx_a2.bundle, &fx_a2.witnesses, &fx_a2.outputs, &mut reg).unwrap());
+        assert_eq!(registry_counts(&reg), after_rollback);
+
+        // The identical bundle A (same sighash, same signature) may return, and then the
+        // same second note settles with a fresh leaf.
+        assert!(settle_bundle(&fx_a.bundle, &fx_a.witnesses, &fx_a.outputs, &mut reg).unwrap());
+        assert_eq!(reg.acceptance_len(), 3);
+        assert!(reg.is_leaf_used(&alice_root, 0));
+        let fx_b_fresh = build_spend(
+            &keys,
+            &note_b,
+            &keys.alice_prf,
+            proof_b,
+            anchor_b,
+            1,
+            75_0000_0000,
+            25_0000_0000,
+            0x55,
+            ShieldedV3Network::Mainnet,
+            false,
+        );
+        assert!(
+            settle_bundle(&fx_b_fresh.bundle, &fx_b_fresh.witnesses, &fx_b_fresh.outputs, &mut reg)
+                .unwrap()
+        );
+        assert_eq!(reg.tombstoned_leaf_count(), 2);
+    }
+
+    #[test]
+    fn leaf_tombstone_survives_deep_rollback_and_snapshot_restore() {
+        // Deep reorg, to genesis, plus a restart: the tombstone still refuses a different
+        // bundle on the orphaned leaf and still admits the identical bundle.
+        let keys = test_keys();
+        let mut reg = SettlementRegistryV3::new();
+        let mut mirror = SparseNoteTreeV3::new();
+        let alice_root = keys.alice_kp.root();
+
+        let note_a = alice_note(&keys, 100_0000_0000, [0x11; 32]);
+        let (proof_a, anchor_a, dep_a, outs_a) = deposit_note(
+            &note_a,
+            l1_id(0xA1, 0),
+            ShieldedV3Network::Mainnet,
+            &mut mirror,
+            &mut reg,
+        );
+        let note_b = alice_note(&keys, 100_0000_0000, [0x77; 32]);
+        let (proof_b, anchor_b, dep_b, outs_b) = deposit_note(
+            &note_b,
+            l1_id(0xB1, 0),
+            ShieldedV3Network::Mainnet,
+            &mut mirror,
+            &mut reg,
+        );
+        let fx_a = build_spend(
+            &keys,
+            &note_a,
+            &keys.alice_prf,
+            proof_a,
+            anchor_a,
+            0,
+            75_0000_0000,
+            25_0000_0000,
+            0x33,
+            ShieldedV3Network::Mainnet,
+            false,
+        );
+        let fx_b = build_spend(
+            &keys,
+            &note_b,
+            &keys.alice_prf,
+            proof_b,
+            anchor_b,
+            0,
+            75_0000_0000,
+            25_0000_0000,
+            0x55,
+            ShieldedV3Network::Mainnet,
+            false,
+        );
+        assert!(settle_bundle(&fx_a.bundle, &fx_a.witnesses, &fx_a.outputs, &mut reg).unwrap());
+
+        reg.rollback_to(0).unwrap();
+        assert_eq!(registry_counts(&reg), (0, 0, 0, 0, 0, 0));
+        assert!(reg.is_leaf_tombstoned(&alice_root, 0));
+
+        let snap = reg.to_bytes();
+        let mut restored = SettlementRegistryV3::from_bytes(&snap).unwrap();
+        assert_eq!(restored, reg);
+        assert_eq!(
+            restored.leaf_tombstone_sighash(&alice_root, 0),
+            Some(fx_a.bundle.sighash().unwrap())
+        );
+
+        // On the new fork the deposits settle again, B is still refused, A still returns.
+        assert!(settle_bundle(&dep_a, &[], &outs_a, &mut restored).unwrap());
+        assert!(settle_bundle(&dep_b, &[], &outs_b, &mut restored).unwrap());
+        assert!(!settle_bundle(&fx_b.bundle, &fx_b.witnesses, &fx_b.outputs, &mut restored).unwrap());
+        assert!(settle_bundle(&fx_a.bundle, &fx_a.witnesses, &fx_a.outputs, &mut restored).unwrap());
     }
 
     #[test]
