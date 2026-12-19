@@ -28,6 +28,7 @@
 pub mod bulletproofs;
 pub mod exit_l1;
 pub mod exit_wallet;
+pub mod exit_wiring;
 pub mod keccak;
 pub mod l1_bridge;
 pub mod merkle;

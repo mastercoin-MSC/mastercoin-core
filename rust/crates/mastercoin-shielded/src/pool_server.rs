@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
+use crate::exit_wiring::{ForceExitConfig, VaultBindingClaim};
+use crate::force_exit::{
+    BindingRegistry, ConfirmedExitEvidence, ExitLedger, MAX_BINDING_COUNT,
+};
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
 use crate::secp256k1::{AffinePoint, Scalar};
@@ -46,6 +50,10 @@ const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
+/// Peg-in minted together with its #306 vault binding (atomic pair).
+const WAL_REC_PEGIN_VAULT: u8 = 0x07;
+/// Confirmed L1 exit imported into the pool's `ExitLedger`.
+const WAL_REC_EXIT_IMPORT: u8 = 0x08;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -180,6 +188,27 @@ fn decode_wal_epoch_record(
     ))
 }
 
+/// #306 force-exit state carried by the pool when an operator set
+/// is explicitly configured. `None` on `ShieldedPoolState` is the
+/// parked state: no binding is ever minted, no endpoint answers,
+/// and the state root is computed exactly as before this wiring.
+#[derive(Clone)]
+pub struct ForceExitPoolState {
+    pub config: ForceExitConfig,
+    pub registry: BindingRegistry,
+    pub ledger: ExitLedger,
+}
+
+impl ForceExitPoolState {
+    pub fn new(config: ForceExitConfig) -> Self {
+        Self {
+            registry: BindingRegistry::new(config.network_tag),
+            config,
+            ledger: ExitLedger::new(),
+        }
+    }
+}
+
 /// Stored shielded note entry inside the federation pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolNoteRecord {
@@ -204,6 +233,9 @@ pub struct ShieldedPoolState {
     pending_nullifiers: BTreeSet<[u8; 33]>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
+    /// #306 force-exit bindings, present only when an operator set
+    /// is configured (parked otherwise; see `ForceExitPoolState`).
+    pub force_exit: Option<ForceExitPoolState>,
 }
 
 impl ShieldedPoolState {
@@ -235,7 +267,19 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
+            force_exit: None,
         })
+    }
+
+    /// Configure the #306 vault path with an explicit operator
+    /// set. Without this call the pool is parked: vault peg-ins
+    /// are refused and every other behaviour is unchanged.
+    pub fn enable_force_exit(&mut self, config: ForceExitConfig) {
+        self.force_exit = Some(ForceExitPoolState::new(config));
+    }
+
+    pub fn force_exit_enabled(&self) -> bool {
+        self.force_exit.is_some()
     }
 
     /// Compute the deterministic pool state root committing to `pool_id`,
@@ -276,6 +320,19 @@ impl ShieldedPoolState {
                         h.update(&[0x02]);
                         h.update(refund_tx_digest);
                     }
+                }
+            }
+        }
+        // #306: commit the binding root and spent-exit nullifiers
+        // only when bindings exist, so a parked or unused pool
+        // produces byte-identical roots to the pre-wiring code.
+        if let Some(fe) = &self.force_exit {
+            if fe.registry.leaf_count() > 0 {
+                h.update(b"Mastercoin:ForceExitBindings:v1");
+                h.update(&fe.registry.root());
+                h.update(&(fe.ledger.spent_nullifiers().len() as u64).to_be_bytes());
+                for nf in fe.ledger.spent_nullifiers() {
+                    h.update(nf);
                 }
             }
         }
@@ -334,6 +391,143 @@ impl ShieldedPoolState {
             envelope_bytes,
         });
         Ok(idx)
+    }
+
+    /// Peg in a note AND bind it to its L1 force-exit vault as one
+    /// atomic step (#306 production wiring). Every fallible check
+    /// runs before the WAL write and before either mutation, under
+    /// this `&mut self`: if the vault descriptor is invalid, the
+    /// operator set is wrong, or the (note, vault) pair cannot
+    /// bind, no note is minted and no binding is recorded — a
+    /// deposit whose exit cannot be produced fails whole, never
+    /// half. Returns `(note_index, binding_leaf_index)`.
+    ///
+    /// Trust note: the note commitment is value-hiding, so the
+    /// pool cannot prove here that the note's amount equals the
+    /// claim's denomination. That equality is asserted by the
+    /// admin-bearer bridge, which minted the note from the
+    /// confirmed L1 deposit amount — the same trust the ordinary
+    /// `peg_in` path already places in the bridge.
+    pub fn peg_in_with_vault(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        claim: &VaultBindingClaim,
+    ) -> Result<(usize, u64), String> {
+        self.apply_pegin_vault_inner(commitment, note_pk, envelope_bytes, claim, true)
+    }
+
+    fn apply_pegin_vault_inner(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        claim: &VaultBindingClaim,
+        write_wal: bool,
+    ) -> Result<(usize, u64), String> {
+        let Some(fe) = &self.force_exit else {
+            return Err("force-exit not activated on this pool".to_string());
+        };
+        // Descriptor + pool policy validation (no mutation yet).
+        let _descriptor = claim
+            .validate_against(&fe.config)
+            .map_err(|e| format!("vault claim refused: {e}"))?;
+        let c = AffinePoint::from_bytes(&commitment).map_err(|e| format!("pegin commitment: {e}"))?;
+        let p = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
+        if !c.is_on_curve() || !p.is_on_curve() {
+            return Err("pegin points must be on secp256k1".to_string());
+        }
+        // Bindability dry-run: mirror every refusal `bind` can
+        // produce so the mutation below cannot fail half-way.
+        if fe.registry.binding_index_for_note(&commitment).is_some()
+            || fe.registry.binding_index_for_vault(&claim.vault_outpoint).is_some()
+        {
+            return Err("vault claim refused: DoubleClaim".to_string());
+        }
+        if fe.registry.leaf_count() >= MAX_BINDING_COUNT {
+            return Err("vault claim refused: CountTooLarge".to_string());
+        }
+        if fe.ledger.is_note_spent(&commitment) {
+            return Err("vault claim refused: note already exit-spent".to_string());
+        }
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let claim_bytes = claim.encode_wal();
+                let mut rec = Vec::with_capacity(
+                    1 + 33 + 33 + 4 + envelope_bytes.len() + claim_bytes.len(),
+                );
+                rec.push(WAL_REC_PEGIN_VAULT);
+                rec.extend_from_slice(&commitment);
+                rec.extend_from_slice(&note_pk);
+                rec.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
+                rec.extend_from_slice(&envelope_bytes);
+                rec.extend_from_slice(&claim_bytes);
+                append_wal_record(path, &rec)?;
+            }
+        }
+
+        // Mutation: bind first, then mint. Both are infallible at
+        // this point (bind's refusals were dry-run above under the
+        // same exclusive borrow).
+        let fe = self.force_exit.as_mut().expect("checked above");
+        let binding_idx = fe
+            .registry
+            .bind(&commitment, &claim.vault_outpoint, claim.denomination_sats)
+            .map_err(|e| format!("vault bind failed after dry-run: {e}"))?;
+        let idx = self.notes.len();
+        self.note_tree.append(hash_note_leaf(&commitment, &note_pk));
+        self.notes.push(PoolNoteRecord {
+            commitment,
+            note_pk,
+            envelope_bytes,
+        });
+        Ok((idx, binding_idx))
+    }
+
+    /// Import a confirmed L1 exit into the pool ledger. The note
+    /// is sourced from the binding registry inside
+    /// `ExitLedger::import_confirmed_exit` (never from the
+    /// caller), so a vault spend can only burn its own bound
+    /// note. Returns true when the note is newly spent. The WAL
+    /// record is written before the ledger swap, using a
+    /// trial import on a cloned ledger, so a crash can never
+    /// leave a spent note unrecorded.
+    pub fn import_confirmed_exit(
+        &mut self,
+        evidence: &ConfirmedExitEvidence,
+    ) -> Result<bool, String> {
+        self.apply_exit_import_inner(evidence, true)
+    }
+
+    fn apply_exit_import_inner(
+        &mut self,
+        evidence: &ConfirmedExitEvidence,
+        write_wal: bool,
+    ) -> Result<bool, String> {
+        let Some(fe) = &self.force_exit else {
+            return Err("force-exit not activated on this pool".to_string());
+        };
+        let mut trial = fe.ledger.clone();
+        let spent = trial
+            .import_confirmed_exit(&fe.registry, Some(evidence))
+            .map_err(|e| format!("confirmed-exit import refused: {e}"))?;
+        if !spent {
+            return Ok(false);
+        }
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + 32 + 4 + 32);
+                rec.push(WAL_REC_EXIT_IMPORT);
+                rec.extend_from_slice(&evidence.vault_outpoint.tx_hash);
+                rec.extend_from_slice(&evidence.vault_outpoint.vout.to_be_bytes());
+                rec.extend_from_slice(&evidence.nullifier);
+                append_wal_record(path, &rec)?;
+            }
+        }
+        self.force_exit.as_mut().expect("checked above").ledger = trial;
+        Ok(true)
     }
 
     /// Verify and commit a single-nullifier Triptych M2 shielded transfer immediately.
@@ -461,6 +655,9 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
+            // Staged roots must commit the same bindings as the
+            // live state or checkpoint verification would diverge.
+            force_exit: self.force_exit.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -719,6 +916,26 @@ impl ShieldedPoolState {
         decoy_ring_size: usize,
         wal_path: &Path,
     ) -> Result<(Self, usize), String> {
+        Self::replay_from_wal_with_force_exit(
+            pool_id,
+            allowed_assets,
+            decoy_ring_size,
+            wal_path,
+            None,
+        )
+    }
+
+    /// WAL replay with the #306 vault path configured. A WAL
+    /// containing vault records replayed without the matching
+    /// config fails closed, so bindings can never silently vanish
+    /// across a restart.
+    pub fn replay_from_wal_with_force_exit(
+        pool_id: [u8; 32],
+        allowed_assets: Vec<u32>,
+        decoy_ring_size: usize,
+        wal_path: &Path,
+        force_exit: Option<ForceExitConfig>,
+    ) -> Result<(Self, usize), String> {
         let (records, torn_bytes) = recover_wal_truncate(wal_path)?;
         let mut state = Self::new(
             pool_id,
@@ -726,6 +943,9 @@ impl ShieldedPoolState {
             decoy_ring_size,
             Some(wal_path.to_path_buf()),
         )?;
+        if let Some(cfg) = force_exit {
+            state.enable_force_exit(cfg);
+        }
         for rec in records {
             if rec.is_empty() {
                 return Err("empty WAL record".to_string());
@@ -793,6 +1013,52 @@ impl ShieldedPoolState {
                     }
                     state.epoch = cp.epoch;
                     state.latest_checkpoint = Some(cp);
+                }
+                WAL_REC_PEGIN_VAULT => {
+                    if state.force_exit.is_none() {
+                        return Err(
+                            "WAL contains force-exit vault records but no operator set is configured (fail closed)"
+                                .to_string(),
+                        );
+                    }
+                    if rec.len()
+                        < 1 + 33 + 33 + 4 + crate::exit_wiring::VAULT_CLAIM_WAL_LEN
+                    {
+                        return Err("truncated WAL pegin-vault record".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let note_pk: [u8; 33] = rec[34..67].try_into().unwrap();
+                    let ev_len = u32::from_be_bytes(rec[67..71].try_into().unwrap()) as usize;
+                    if rec.len() != 71 + ev_len + crate::exit_wiring::VAULT_CLAIM_WAL_LEN {
+                        return Err("WAL pegin-vault length mismatch".to_string());
+                    }
+                    let envelope = rec[71..71 + ev_len].to_vec();
+                    let claim = VaultBindingClaim::decode_wal(&rec[71 + ev_len..])
+                        .ok_or_else(|| "WAL pegin-vault claim undecodable".to_string())?;
+                    state.apply_pegin_vault_inner(commitment, note_pk, envelope, &claim, false)?;
+                }
+                WAL_REC_EXIT_IMPORT => {
+                    if state.force_exit.is_none() {
+                        return Err(
+                            "WAL contains force-exit import records but no operator set is configured (fail closed)"
+                                .to_string(),
+                        );
+                    }
+                    if rec.len() != 1 + 32 + 4 + 32 {
+                        return Err("WAL exit-import length mismatch".to_string());
+                    }
+                    let mut tx_hash = [0u8; 32];
+                    tx_hash.copy_from_slice(&rec[1..33]);
+                    let vout = u32::from_be_bytes(rec[33..37].try_into().unwrap());
+                    let mut payload = Vec::with_capacity(36);
+                    payload.extend_from_slice(crate::force_exit::EXIT_MARKER);
+                    payload.extend_from_slice(&rec[37..69]);
+                    let evidence = ConfirmedExitEvidence::from_l1_observation(
+                        crate::force_exit::Outpoint { tx_hash, vout },
+                        payload,
+                    )
+                    .map_err(|e| format!("WAL exit-import evidence invalid: {e}"))?;
+                    state.apply_exit_import_inner(&evidence, false)?;
                 }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }
@@ -1232,6 +1498,60 @@ fn handle_pool_http(
         return;
     }
 
+    // #306 force-exit routes. Parked by default: with no operator
+    // set configured these paths fall through to the ordinary
+    // not-found response, byte-for-byte.
+    let is_force_exit_route = req_line.starts_with("POST /v2/pegin-vault ")
+        || req_line.starts_with("POST /v2/force-exit/import-exit ")
+        || req_line.starts_with("GET /v2/force-exit/status ")
+        || req_line.starts_with("GET /v2/force-exit/binding")
+            && (req_line.starts_with("GET /v2/force-exit/binding ")
+                || req_line.starts_with("GET /v2/force-exit/binding?"));
+    if is_force_exit_route {
+        let enabled = match state.lock() {
+            Ok(st) => st.force_exit_enabled(),
+            Err(_) => {
+                write_json(stream, "500 Internal Server Error", POISONED_STATE_JSON);
+                return;
+            }
+        };
+        if enabled {
+            if req_line.starts_with("POST /v2/pegin-vault ") {
+                let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+                    admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+                    write_pool_503(stream);
+                    return;
+                };
+                let (status, resp) = process_pegin_vault(&headers, &body, state, admin_secret);
+                admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+                write_json(stream, status, &resp);
+                return;
+            }
+            if req_line.starts_with("POST /v2/force-exit/import-exit ") {
+                let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+                    admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+                    write_pool_503(stream);
+                    return;
+                };
+                let (status, resp) =
+                    process_force_exit_import(&headers, &body, state, admin_secret);
+                admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+                write_json(stream, status, &resp);
+                return;
+            }
+            if req_line.starts_with("GET /v2/force-exit/status ") {
+                let (status, resp) = process_force_exit_status(state);
+                write_json(stream, status, &resp);
+                return;
+            }
+            // GET /v2/force-exit/binding?commitment=<66hex>
+            let target = req_line.split_whitespace().nth(1).unwrap_or("");
+            let (status, resp) = process_force_exit_binding(target, state);
+            write_json(stream, status, &resp);
+            return;
+        }
+    }
+
     if req_line.starts_with("GET /v2/swap/") {
         let target = req_line.split_whitespace().nth(1).unwrap_or("");
         let id_hex = target.strip_prefix("/v2/swap/").unwrap_or("");
@@ -1458,6 +1778,295 @@ fn process_pegin(
         }
         Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
     }
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)? + needle.len();
+    let rest = json[idx..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn claim_from_json(body: &str) -> Result<VaultBindingClaim, String> {
+    let fixed = |key: &str, len: usize| -> Result<Vec<u8>, String> {
+        let v = hex::decode(
+            &extract_json_str(body, key).ok_or_else(|| format!("missing {key}"))?,
+        )
+        .map_err(|_| format!("invalid {key} hex"))?;
+        if v.len() != len {
+            return Err(format!("{key} must be {len} bytes"));
+        }
+        Ok(v)
+    };
+    let holder: [u8; 33] = fixed("holder_pubkey", 33)?.try_into().unwrap();
+    let mut ops = [[0u8; 33]; 3];
+    for (i, slot) in ops.iter_mut().enumerate() {
+        *slot = fixed(&format!("operator_pubkey_{i}"), 33)?.try_into().unwrap();
+    }
+    let mut preimage_hash = [0u8; 32];
+    preimage_hash.copy_from_slice(&fixed("exit_preimage_hash", 32)?);
+    let denom = extract_json_u64(body, "denomination_sats")
+        .ok_or_else(|| "missing denomination_sats".to_string())?;
+    let funding = extract_json_u64(body, "funding_height")
+        .ok_or_else(|| "missing funding_height".to_string())?;
+    let vout = extract_json_u64(body, "vault_vout")
+        .ok_or_else(|| "missing vault_vout".to_string())?;
+    let txid = extract_json_str(body, "vault_txid")
+        .ok_or_else(|| "missing vault_txid".to_string())?;
+    let outpoint = crate::exit_l1::outpoint_from_display_txid(
+        &txid,
+        u32::try_from(vout).map_err(|_| "vault_vout out of range".to_string())?,
+    )
+    .map_err(|e| format!("vault_txid invalid: {e}"))?;
+    Ok(VaultBindingClaim {
+        denomination_sats: denom,
+        funding_height: u32::try_from(funding)
+            .map_err(|_| "funding_height out of range".to_string())?,
+        holder_pubkey: holder,
+        operator_pubkeys: ops,
+        exit_preimage_hash: preimage_hash,
+        vault_outpoint: outpoint,
+    })
+}
+
+/// `POST /v2/pegin-vault` — atomic note mint + vault binding.
+/// Refused outright when force-exit is parked (route 404s before
+/// reaching here); refused without minting when the claim cannot
+/// produce a valid exit package.
+fn process_pegin_vault(
+    headers: &str,
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+) -> (&'static str, String) {
+    if !check_bearer(headers, admin_secret) {
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    }
+    let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
+        extract_json_str(body, "commitment"),
+        extract_json_str(body, "note_pk"),
+        extract_json_str(body, "envelope_hex"),
+    ) else {
+        return ("400 Bad Request", r#"{"error":"missing pegin fields"}"#.to_string());
+    };
+    let (Ok(c_v), Ok(p_v), Ok(ev_v)) =
+        (hex::decode(&c_hex), hex::decode(&p_hex), hex::decode(&ev_hex))
+    else {
+        return ("400 Bad Request", r#"{"error":"invalid hex"}"#.to_string());
+    };
+    if c_v.len() != 33 || p_v.len() != 33 {
+        return ("400 Bad Request", r#"{"error":"points must be 33 bytes"}"#.to_string());
+    }
+    let claim = match claim_from_json(body) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            )
+        }
+    };
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    match st.peg_in_with_vault(
+        c_v.try_into().unwrap(),
+        p_v.try_into().unwrap(),
+        ev_v,
+        &claim,
+    ) {
+        Ok((note_idx, binding_idx)) => {
+            let root = st
+                .force_exit
+                .as_ref()
+                .map(|fe| hex::encode(&fe.registry.root()))
+                .unwrap_or_default();
+            let resp = format!(
+                r#"{{"ok":true,"note_index":{},"binding_index":{},"binding_root":"{}","state_root":"{}"}}"#,
+                note_idx,
+                binding_idx,
+                root,
+                hex::encode(&st.state_root())
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        ),
+    }
+}
+
+/// `POST /v2/force-exit/import-exit` — record a confirmed L1
+/// exit. The disciplined evidence producer is `exit_l1`'s block
+/// scanner at the bridge; the pool here only runs the
+/// registry-verified import, which sources the note from the
+/// binding and refuses anything else.
+fn process_force_exit_import(
+    headers: &str,
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+) -> (&'static str, String) {
+    if !check_bearer(headers, admin_secret) {
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    }
+    let (Some(txid), Some(vout), Some(nf_hex)) = (
+        extract_json_str(body, "vault_txid"),
+        extract_json_u64(body, "vault_vout"),
+        extract_json_str(body, "nullifier"),
+    ) else {
+        return ("400 Bad Request", r#"{"error":"missing evidence fields"}"#.to_string());
+    };
+    let Ok(nf_v) = hex::decode(&nf_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid nullifier hex"}"#.to_string());
+    };
+    if nf_v.len() != 32 {
+        return ("400 Bad Request", r#"{"error":"nullifier must be 32 bytes"}"#.to_string());
+    }
+    let vout32 = match u32::try_from(vout) {
+        Ok(v) => v,
+        Err(_) => return ("400 Bad Request", r#"{"error":"vault_vout out of range"}"#.to_string()),
+    };
+    let outpoint = match crate::exit_l1::outpoint_from_display_txid(&txid, vout32) {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"vault_txid invalid: {}"}}"#, json_escape_err(&e.to_string())),
+            )
+        }
+    };
+    let mut payload = Vec::with_capacity(36);
+    payload.extend_from_slice(crate::force_exit::EXIT_MARKER);
+    payload.extend_from_slice(&nf_v);
+    let evidence = match ConfirmedExitEvidence::from_l1_observation(outpoint, payload) {
+        Ok(ev) => ev,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"evidence invalid: {e}"}}"#),
+            )
+        }
+    };
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    match st.import_confirmed_exit(&evidence) {
+        Ok(spent) => {
+            let bound = st
+                .force_exit
+                .as_ref()
+                .and_then(|fe| fe.registry.bound_note_for_vault(&outpoint))
+                .map(|n| hex::encode(&n))
+                .unwrap_or_default();
+            (
+                "200 OK",
+                format!(
+                    r#"{{"ok":true,"note_spent":{},"note_commitment":"{}","state_root":"{}"}}"#,
+                    spent,
+                    bound,
+                    hex::encode(&st.state_root())
+                ),
+            )
+        }
+        Err(e) => (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        ),
+    }
+}
+
+fn process_force_exit_status(
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Ok(st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    let Some(fe) = &st.force_exit else {
+        return ("404 Not Found", r#"{"error":"not found"}"#.to_string());
+    };
+    let ops: Vec<String> = fe
+        .config
+        .operator_pubkeys
+        .iter()
+        .map(|k| format!(r#""{}""#, hex::encode(k)))
+        .collect();
+    (
+        "200 OK",
+        format!(
+            r#"{{"enabled":true,"network_tag":{},"operator_pubkeys":[{}],"binding_count":{},"binding_root":"{}","spent_exit_count":{}}}"#,
+            fe.config.network_tag,
+            ops.join(","),
+            fe.registry.leaf_count(),
+            hex::encode(&fe.registry.root()),
+            fe.ledger.spent_nullifiers().len()
+        ),
+    )
+}
+
+fn process_force_exit_binding(
+    target: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Some(query) = target.strip_prefix("/v2/force-exit/binding?") else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"expected ?commitment=<66hex>"}"#.to_string(),
+        );
+    };
+    let Some(c_hex) = query.strip_prefix("commitment=") else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"expected ?commitment=<66hex>"}"#.to_string(),
+        );
+    };
+    let Ok(c_v) = hex::decode(c_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid commitment hex"}"#.to_string());
+    };
+    if c_v.len() != 33 {
+        return ("400 Bad Request", r#"{"error":"commitment must be 33 bytes"}"#.to_string());
+    }
+    let commitment: [u8; 33] = c_v.try_into().unwrap();
+    let Ok(st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    let Some(fe) = &st.force_exit else {
+        return ("404 Not Found", r#"{"error":"not found"}"#.to_string());
+    };
+    let Some(idx) = fe.registry.binding_index_for_note(&commitment) else {
+        return ("404 Not Found", r#"{"error":"no binding for note"}"#.to_string());
+    };
+    let Some(proof) = fe.registry.prove(idx) else {
+        return ("404 Not Found", r#"{"error":"no binding for note"}"#.to_string());
+    };
+    let vault = fe.registry.bound_vault_for_note(&commitment);
+    let (vault_txid, vault_vout) = match vault {
+        Some(op) => (crate::exit_l1::display_hex(&op.tx_hash), op.vout),
+        None => (String::new(), 0),
+    };
+    let siblings: Vec<String> = proof
+        .siblings
+        .iter()
+        .map(|s| format!(r#""{}""#, hex::encode(s)))
+        .collect();
+    (
+        "200 OK",
+        format!(
+            r#"{{"binding_index":{},"binding_root":"{}","vault_txid":"{}","vault_vout":{},"note_exit_spent":{},"siblings":[{}]}}"#,
+            idx,
+            hex::encode(&fe.registry.root()),
+            vault_txid,
+            vault_vout,
+            fe.ledger.is_note_spent(&commitment),
+            siblings.join(",")
+        ),
+    )
 }
 
 fn process_transfer(

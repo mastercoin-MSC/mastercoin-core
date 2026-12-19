@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use mastercoin_shielded::exit_wiring::ForceExitConfig;
 use mastercoin_shielded::operator::{OperatorEndpoint, QuorumCoordinator};
 use mastercoin_shielded::pool_server::{EpochFlushPolicy, ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::secp256k1::AffinePoint;
@@ -25,6 +26,7 @@ USAGE:\n\
   mastercoin-shielded-pool --bind <127.0.0.1:port> --admin-token-hex <64hex>\n\
                            [--pool-id-hex <64hex>] [--assets 1,31] [--ring-size 16] [--wal <path>]\n\
                            [--operator <id>,<host:port>,<66hex_pubkey>,<64hex_token>]... [--quorum <M>]\n\
+                           [--force-exit-operators <66hex>,<66hex>,<66hex>] [--force-exit-network-tag <u8>]\n\
                            [--socks5 <127.0.0.1:9050>] [--min-batch-size <N>] [--flush-interval-secs <S>] [--batch-only]\n\
                            [--response-pad-ms <MS>] [--admin-pad-ms <MS>] [--response-tick-ms <MS>]\n\
   mastercoin-shielded-pool --help\n"
@@ -44,6 +46,8 @@ struct ParsedArgs {
     response_pad_ms: Option<String>,
     admin_pad_ms: Option<String>,
     response_tick_ms: Option<String>,
+    force_exit_operators: Option<String>,
+    force_exit_network_tag: Option<String>,
     batch_only: bool,
     operators: Vec<String>,
 }
@@ -71,6 +75,8 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         response_pad_ms: None,
         admin_pad_ms: None,
         response_tick_ms: None,
+        force_exit_operators: None,
+        force_exit_network_tag: None,
         batch_only: false,
         operators: Vec::new(),
     };
@@ -144,6 +150,14 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 }
                 out.batch_only = true;
                 i += 1;
+            }
+            "--force-exit-operators" => {
+                let v = next_val(&mut i, "--force-exit-operators")?;
+                set_once(&mut out.force_exit_operators, "--force-exit-operators", v)?;
+            }
+            "--force-exit-network-tag" => {
+                let v = next_val(&mut i, "--force-exit-network-tag")?;
+                set_once(&mut out.force_exit_network_tag, "--force-exit-network-tag", v)?;
             }
             "--operator" => {
                 let v = next_val(&mut i, "--operator")?;
@@ -451,10 +465,61 @@ fn main() -> ExitCode {
         Some(coord)
     };
 
+    // #306 vault path: parked unless an explicit 2-of-3 operator
+    // set is configured. This is an off-consensus daemon gate;
+    // consensus activation (FORCE_EXIT_ACTIVATION_BLOCK) is
+    // untouched.
+    let force_exit_config: Option<ForceExitConfig> = match parsed.force_exit_operators {
+        Some(spec) => {
+            let parts: Vec<&str> = spec.split(',').collect();
+            if parts.len() != 3 {
+                eprintln!("error: --force-exit-operators expects exactly 3 comma-separated 66-hex pubkeys");
+                return ExitCode::FAILURE;
+            }
+            let mut ops = [[0u8; 33]; 3];
+            for (slot, part) in ops.iter_mut().zip(parts) {
+                match hex::decode(part.trim()) {
+                    Ok(v) if v.len() == 33 => slot.copy_from_slice(&v),
+                    _ => {
+                        eprintln!("error: invalid pubkey in --force-exit-operators");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let tag: u8 = match parsed.force_exit_network_tag {
+                Some(s) => match s.parse::<u8>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("error: invalid --force-exit-network-tag '{s}'");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 0,
+            };
+            Some(ForceExitConfig {
+                operator_pubkeys: ops,
+                network_tag: tag,
+            })
+        }
+        None => {
+            if parsed.force_exit_network_tag.is_some() {
+                eprintln!("error: --force-exit-network-tag requires --force-exit-operators");
+                return ExitCode::FAILURE;
+            }
+            None
+        }
+    };
+
     let wal_path = parsed.wal.map(PathBuf::from);
-    let state = if let Some(ref p) = wal_path {
+    let mut state = if let Some(ref p) = wal_path {
         if p.exists() {
-            match ShieldedPoolState::replay_from_wal(pool_id, assets, ring_size, p) {
+            match ShieldedPoolState::replay_from_wal_with_force_exit(
+                pool_id,
+                assets,
+                ring_size,
+                p,
+                force_exit_config.clone(),
+            ) {
                 Ok((st, _torn)) => st,
                 Err(e) => {
                     eprintln!("error replaying WAL: {e}");
@@ -479,6 +544,11 @@ fn main() -> ExitCode {
             }
         }
     };
+    if state.force_exit.is_none() {
+        if let Some(cfg) = force_exit_config {
+            state.enable_force_exit(cfg);
+        }
+    }
 
     let policy = EpochFlushPolicy {
         min_batch_size,

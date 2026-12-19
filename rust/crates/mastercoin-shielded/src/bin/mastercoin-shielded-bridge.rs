@@ -6,7 +6,7 @@ use std::env;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient};
+use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient, VaultDepositIntent};
 use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::timing::{
     next_grid_tick, sleep_until_deadline, BridgeTimingPolicy, DEFAULT_BRIDGE_CLI_SCAN_PAD_MS,
@@ -23,6 +23,7 @@ USAGE:\n\
                                     [--scan-pad-ms <MS>] [--pegout-pace-ms <MS>] [--tick-ms <MS>]\n\
                                     [--btc-deposit <l1_addr>=<msc1...>]...\n\
                                     [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
+                                    [--btc-vault <vault_addr>,<msc1...>,<denom_sats>,<funding_height>,<holder66hex>,<op0_66hex>,<op1_66hex>,<op2_66hex>,<preimage_hash64hex>]...\n\
                                     [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge --help\n\n\
@@ -84,6 +85,53 @@ fn parse_intent_pair(
     let shielded = HybridShieldedAddress::decode_unified_for_network(msc1, network)
         .map_err(|e| format!("invalid shielded address in {flag_name}: {e}"))?;
     Ok((l1_addr.to_string(), shielded))
+}
+
+fn parse_fixed_hex<const N: usize>(s: &str, what: &str) -> Result<[u8; N], String> {
+    let v = mastercoin_wire::hex::decode(s.trim())
+        .map_err(|_| format!("invalid {what}: not hex"))?;
+    v.try_into()
+        .map_err(|_| format!("invalid {what}: must be {N} bytes"))
+}
+
+/// Parse a `--btc-vault` spec (see usage). Comma-separated:
+/// vault address, shielded dest, denomination, funding height,
+/// holder pubkey, three operator pubkeys, preimage hash.
+fn parse_vault_spec(
+    spec: &str,
+    network: ShieldedNetwork,
+) -> Result<(String, VaultDepositIntent), String> {
+    let parts: Vec<&str> = spec.split(',').collect();
+    if parts.len() != 9 {
+        return Err(format!(
+            "invalid --btc-vault '{spec}': expected 9 comma-separated fields"
+        ));
+    }
+    let dest = HybridShieldedAddress::decode_unified_for_network(parts[1].trim(), network)
+        .map_err(|e| format!("invalid shielded address in --btc-vault: {e}"))?;
+    let denomination_sats: u64 = parts[2]
+        .trim()
+        .parse()
+        .map_err(|_| "invalid --btc-vault denomination_sats".to_string())?;
+    let funding_height: u32 = parts[3]
+        .trim()
+        .parse()
+        .map_err(|_| "invalid --btc-vault funding_height".to_string())?;
+    Ok((
+        parts[0].trim().to_string(),
+        VaultDepositIntent {
+            shielded_dest: dest,
+            denomination_sats,
+            funding_height,
+            holder_pubkey: parse_fixed_hex(parts[4], "--btc-vault holder_pubkey")?,
+            operator_pubkeys: [
+                parse_fixed_hex(parts[5], "--btc-vault operator_pubkey_0")?,
+                parse_fixed_hex(parts[6], "--btc-vault operator_pubkey_1")?,
+                parse_fixed_hex(parts[7], "--btc-vault operator_pubkey_2")?,
+            ],
+            exit_preimage_hash: parse_fixed_hex(parts[8], "--btc-vault exit_preimage_hash")?,
+        },
+    ))
 }
 
 fn build_rpc_client(args: &[String], ep: String) -> OmniRpcClient {
@@ -262,6 +310,17 @@ fn main() -> ExitCode {
             for spec in flag_vals(&args, "--btc-deposit") {
                 match parse_intent_pair(&spec, "--btc-deposit", network) {
                     Ok((addr, dest)) => watcher.register_btc_deposit_address(addr, dest),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            for spec in flag_vals(&args, "--btc-vault") {
+                match parse_vault_spec(&spec, network)
+                    .and_then(|(addr, intent)| watcher.register_btc_vault_intent(addr, intent))
+                {
+                    Ok(()) => {}
                     Err(e) => {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;

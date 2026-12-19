@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use mastercoin_wire::hex;
 
+use crate::exit_wiring::{claim_json_fields, VaultBindingClaim};
 use crate::sha256::sha256;
 use crate::timing::{BridgeTimingPolicy, ResponsePacer};
 use crate::wal::decode_checkpoint_opreturn;
@@ -465,6 +466,23 @@ pub fn validate_exit_address(address: &str) -> Result<(), String> {
     validate_base58check_address(address)
 }
 
+/// A registered #306 direct-to-vault deposit intent: the holder
+/// built the vault descriptor in their wallet and funds its
+/// P2WSH address directly on L1. The bridge watches that address
+/// and, on a confirmed exact-denomination deposit, mints the
+/// note and its vault binding atomically via the pool's
+/// `POST /v2/pegin-vault`. All fields are public descriptor
+/// parameters; the exit preimage stays in the holder's wallet.
+#[derive(Clone, Debug)]
+pub struct VaultDepositIntent {
+    pub shielded_dest: HybridShieldedAddress,
+    pub denomination_sats: u64,
+    pub funding_height: u32,
+    pub holder_pubkey: [u8; 33],
+    pub operator_pubkeys: [[u8; 33]; 3],
+    pub exit_preimage_hash: [u8; 32],
+}
+
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPegout {
@@ -492,6 +510,10 @@ pub struct L1BridgeWatcher {
     /// Map of L1 native BTC/sBTC deposit address -> recipient `HybridShieldedAddress` for
     /// `BTC_ASSET_ID = 0` peg-ins (works for both classical and QSB Config A L1 spends!).
     pub btc_deposit_intents: BTreeMap<String, HybridShieldedAddress>,
+    /// Map of L1 vault P2WSH address -> #306 direct-to-vault
+    /// deposit intent. Empty (the parked default) leaves the
+    /// ordinary deposit path byte-for-byte unchanged.
+    pub btc_vault_intents: BTreeMap<String, VaultDepositIntent>,
     /// Issuer-frozen L1 exit addresses (blocked at peg-out without freezing the bridge reserve).
     pub frozen_exit_addresses: BTreeSet<String>,
     /// Active-chain block hashes tracked for reorg detection.
@@ -531,6 +553,7 @@ impl L1BridgeWatcher {
             canonical_split_enabled: false,
             pegin_intents: BTreeMap::new(),
             btc_deposit_intents: BTreeMap::new(),
+            btc_vault_intents: BTreeMap::new(),
             frozen_exit_addresses: BTreeSet::new(),
             block_hashes: BTreeMap::new(),
             last_scanned_height: None,
@@ -721,6 +744,33 @@ impl L1BridgeWatcher {
             .insert(l1_deposit_address.into(), shielded_dest);
     }
 
+    /// Register a #306 direct-to-vault deposit address. The
+    /// descriptor is rebuilt and validated now, so an intent that
+    /// could never produce a valid exit package is refused at
+    /// registration instead of stranding a funded deposit later.
+    pub fn register_btc_vault_intent(
+        &mut self,
+        vault_address: impl Into<String>,
+        intent: VaultDepositIntent,
+    ) -> Result<(), String> {
+        let probe = VaultBindingClaim {
+            denomination_sats: intent.denomination_sats,
+            funding_height: intent.funding_height,
+            holder_pubkey: intent.holder_pubkey,
+            operator_pubkeys: intent.operator_pubkeys,
+            exit_preimage_hash: intent.exit_preimage_hash,
+            vault_outpoint: crate::force_exit::Outpoint {
+                tx_hash: [0u8; 32],
+                vout: 0,
+            },
+        };
+        probe
+            .descriptor()
+            .map_err(|e| format!("vault intent descriptor invalid: {e}"))?;
+        self.btc_vault_intents.insert(vault_address.into(), intent);
+        Ok(())
+    }
+
     /// Roll back tracked block hashes strictly above `height` on L1 chain reorganization.
     pub fn rollback_to_height(&mut self, height: Option<u64>) {
         match height {
@@ -785,9 +835,13 @@ impl L1BridgeWatcher {
         let mut minted = 0usize;
         let scan_omni = self.allowed_assets.iter().any(|&a| a != BTC_ASSET_ID);
         let scan_btc = self.allowed_assets.contains(&BTC_ASSET_ID)
-            && !self.btc_deposit_intents.is_empty();
+            && (!self.btc_deposit_intents.is_empty() || !self.btc_vault_intents.is_empty());
         let btc_deposit_addrs: BTreeSet<String> = if scan_btc {
-            self.btc_deposit_intents.keys().cloned().collect()
+            self.btc_deposit_intents
+                .keys()
+                .chain(self.btc_vault_intents.keys())
+                .cloned()
+                .collect()
         } else {
             BTreeSet::new()
         };
@@ -857,6 +911,22 @@ impl L1BridgeWatcher {
                 let block_json = self.rpc.get_block_verbose_tx(&bhash)?;
                 let deposits = parse_native_btc_deposits(&block_json, &btc_deposit_addrs, height)?;
                 for dep in deposits {
+                    // #306 direct-to-vault deposits take the atomic
+                    // mint+bind path; ordinary deposit addresses
+                    // keep the pre-wiring flow below unchanged.
+                    if let Some(intent) =
+                        self.btc_vault_intents.get(&dep.deposit_address).cloned()
+                    {
+                        let mint_key = format!("btc-vault:{}:{}", dep.txid, dep.vout);
+                        if self.minted_txids.contains(&mint_key) {
+                            continue;
+                        }
+                        self.mint_vault_deposit(&dep, &intent, height)?;
+                        self.minted_txids.insert(mint_key);
+                        self.save_state()?;
+                        minted += 1;
+                        continue;
+                    }
                     let mint_key = format!("btc:{}:{}", dep.txid, dep.vout);
                     if self.minted_txids.contains(&mint_key) {
                         continue;
@@ -904,13 +974,81 @@ impl L1BridgeWatcher {
         Ok((minted, reorg_detected))
     }
 
+    /// Mint one confirmed direct-to-vault deposit through the
+    /// pool's atomic `POST /v2/pegin-vault`. Fail-closed: a
+    /// wrong-amount deposit, an out-of-window funding height, or
+    /// any pool refusal aborts the scan with an error before the
+    /// mint key is recorded, so the deposit is never half-minted
+    /// (note without binding) and never silently skipped.
+    fn mint_vault_deposit(
+        &self,
+        dep: &NativeBtcDeposit,
+        intent: &VaultDepositIntent,
+        height: u64,
+    ) -> Result<(), String> {
+        if dep.amount_sat != intent.denomination_sats {
+            return Err(format!(
+                "vault deposit {}:{} pays {} sats, vault denomination is {} (refusing to mint)",
+                dep.txid, dep.vout, dep.amount_sat, intent.denomination_sats
+            ));
+        }
+        let outpoint = crate::exit_l1::outpoint_from_display_txid(&dep.txid, dep.vout)
+            .map_err(|e| format!("vault deposit txid invalid: {e}"))?;
+        let claim = VaultBindingClaim {
+            denomination_sats: intent.denomination_sats,
+            funding_height: intent.funding_height,
+            holder_pubkey: intent.holder_pubkey,
+            operator_pubkeys: intent.operator_pubkeys,
+            exit_preimage_hash: intent.exit_preimage_hash,
+            vault_outpoint: outpoint,
+        };
+        claim
+            .check_funding_window(
+                u32::try_from(height).map_err(|_| "block height out of range".to_string())?,
+            )
+            .map_err(|e| {
+                format!(
+                    "vault deposit {}:{} funding_height {} outside window at height {height}: {e}",
+                    dep.txid, dep.vout, intent.funding_height
+                )
+            })?;
+        claim
+            .descriptor()
+            .map_err(|e| format!("vault deposit descriptor invalid: {e}"))?;
+        let (c, p, env) = build_hybrid_pegin_note(
+            &intent.shielded_dest,
+            BTC_ASSET_ID,
+            dep.amount_sat,
+            format!(
+                "btc-vault-pegin:{}:{}",
+                &dep.txid[..dep.txid.len().min(16)],
+                dep.vout
+            )
+            .as_bytes(),
+        )?;
+        let body = format!(
+            r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}",{}}}"#,
+            hex::encode(&c),
+            hex::encode(&p),
+            hex::encode(&env),
+            claim_json_fields(&claim)
+        );
+        // `http_request` errors on any non-200, so a pool refusal
+        // propagates and the caller records no mint.
+        let _ = http_request(
+            &self.pool_addr,
+            "POST",
+            "/v2/pegin-vault",
+            Some(&self.pool_admin_token_hex),
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
     /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is
     /// set). FAIL-CLOSED: rejected with `Err` if the exit address is not a fully valid
     /// bech32/bech32m or base58check L1 address (see `validate_exit_address`).
     pub fn queue_pegout(&mut self, exit: PendingPegout) -> Result<(), String> {
-        // PR #398 finding 2 (PR #410): validate the destination at queue time,
-        // so a malformed address is never persisted as a pending exit and the
-        // rejection is logged.
         if let Err(e) = validate_exit_address(&exit.exit_address) {
             eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
             return Err(e);
