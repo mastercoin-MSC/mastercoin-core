@@ -118,12 +118,37 @@
 //!   (so a failed rotation moves nothing and the holder's
 //!   pre-positioned exit survives rotation), then rotates the live
 //!   binding. `plan_rotation` stays as the pure L1 half.
+//!
+//! Rotation re-binding and reorg rollback (#306, PR #551 reconciled
+//! with the #539 semantics above):
+//! - How #539 records a rotation: only in `BindingRegistry`'s live
+//!   leaf/indexes plus a `superseded` audit list (`rotate` replaces
+//!   the leaf in place). There is no block height, no journal
+//!   entry and no undo path in the registry itself, `ExitLedger`'s
+//!   spent sets are append-only, and the anchored checkpoint
+//!   (`QuorumCheckpoint` over the MSC1 root) is epoch-keyed with no
+//!   fork linkage — so a reorg unwinding a rotation cannot be
+//!   rolled back from the registry alone: the pre-rotation vault
+//!   stays in `superseded` (never re-bindable) until the registry
+//!   is rebuilt from scratch, while an exit imported from the
+//!   orphaned fork stays spent.
+//! - Rollback rule enforced by this branch: every re-bind, accepted
+//!   root and spent mark lives only in the `(BindingRegistry,
+//!   ExitLedger)` snapshot journaled at its block height
+//!   (`ForceExitJournal`, `wal::ReorgJournal`), and a reorg
+//!   restores registry and ledger atomically from the surviving
+//!   checkpoint — or is refused (`ReorgTooDeep` and friends, state
+//!   untouched) when it reaches past the journal horizon. Callers
+//!   checkpoint after each processed block and roll back before
+//!   importing anything from the surviving fork.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
 use crate::sha256::{sha256, Sha256};
-use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
+use crate::wal::{
+    decode_checkpoint_opreturn, encode_checkpoint_opreturn, JournalError, ReorgJournal,
+};
 
 /// Parked activation for any consensus/covenant surface (mirrors
 /// `mastercore::NEVER_ACTIVATED_BLOCK` = INT_MAX in src/omnicore/rules.h).
@@ -179,6 +204,28 @@ pub enum ForceExitError {
     StaleCheckpoint,
     /// Operator keys are duplicated or the holder is also an operator.
     DegenerateQuorum,
+    /// Reorg reaches past the journal horizon (or before its first
+    /// checkpoint): refused explicitly, state untouched; the
+    /// caller must resync from a trusted checkpoint.
+    ReorgTooDeep,
+    /// Journal heights must increase strictly; a rollback target
+    /// above the journal tip is not a reorg.
+    JournalOutOfOrder,
+    /// The surviving block hash at the rollback target differs
+    /// from the journaled hash: no surviving checkpoint exists.
+    ReorgHashMismatch,
+}
+
+impl From<JournalError> for ForceExitError {
+    fn from(e: JournalError) -> Self {
+        match e {
+            JournalError::ReorgTooDeep | JournalError::NoCheckpoint => {
+                ForceExitError::ReorgTooDeep
+            }
+            JournalError::OutOfOrderHeight => ForceExitError::JournalOutOfOrder,
+            JournalError::HashMismatch => ForceExitError::ReorgHashMismatch,
+        }
+    }
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -856,6 +903,13 @@ pub struct NoteRotation {
 /// `new_preimage` is the new holder's secret exit preimage; only
 /// its hash enters the vault script. `authorizing_holder_pubkey`
 /// must be the OLD vault's holder (see `BindingRegistry::rotate`).
+///
+/// Reorg contract: the registry records no heights. Callers must
+/// journal the pre- and post-rotation `(registry, ledger)` state
+/// with `journal_checkpoint` at the rotation's block height and
+/// use `rollback_force_exit` when a reorg unwinds it; without a
+/// journal checkpoint a rotation cannot be undone (the old vault
+/// stays superseded by design).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_note_rotation(
     registry: &mut BindingRegistry,
@@ -1108,6 +1162,8 @@ impl BindingRegistry {
         // A vault retired by rotation backs nothing ever again
         // (ss9.5): re-binding it — to any note — is a double claim
         // on spent backing, even though it left the live index.
+        // Only journal rollback to a pre-rotation checkpoint can
+        // make it live again.
         if self.is_superseded_vault(vault_outpoint) {
             return Err(ForceExitError::DoubleClaim);
         }
@@ -1623,6 +1679,57 @@ impl ExitLedger {
     pub fn is_exit_spent(&self, _op: &Outpoint, nullifier: &[u8; 32]) -> bool {
         self.is_nullifier_spent(nullifier)
     }
+}
+
+// --- Reorg journal: registry + ledger roll back together ---
+//
+// The snapshot pairs the binding registry (live bindings,
+// superseded history, anchored root) with the exit ledger
+// (per-note and per-nullifier spent sets), because a reorg must
+// undo both or neither: restoring the registry alone would leave
+// an orphaned exit's spent mark burning the note against its
+// restored vault, and restoring the ledger alone would leave the
+// re-bound exit importable against a vault the surviving chain
+// never funded — a double-spendable right. `rollback_force_exit`
+// is the only sanctioned undo for a rotation or an imported exit.
+
+/// Journal of `(BindingRegistry, ExitLedger)` snapshots by block
+/// height. Construct with `ReorgJournal::new(horizon_blocks)` or
+/// `ReorgJournal::with_default_horizon()`.
+pub type ForceExitJournal = ReorgJournal<(BindingRegistry, ExitLedger)>;
+
+/// Checkpoint the derived force-exit state after processing the
+/// block at `height` (hash `block_hash`).
+pub fn journal_checkpoint(
+    journal: &mut ForceExitJournal,
+    height: u32,
+    block_hash: [u8; 32],
+    registry: &BindingRegistry,
+    ledger: &ExitLedger,
+) -> FxResult<()> {
+    registry.audit()?;
+    journal
+        .record(height, block_hash, (registry.clone(), ledger.clone()))
+        .map_err(ForceExitError::from)
+}
+
+/// Atomically restore `registry` and `ledger` to the checkpoint
+/// at the surviving `height`/`block_hash`. On any refusal
+/// (`ReorgTooDeep`, `JournalOutOfOrder`, `ReorgHashMismatch`)
+/// both are left exactly as they were.
+pub fn rollback_force_exit(
+    journal: &mut ForceExitJournal,
+    registry: &mut BindingRegistry,
+    ledger: &mut ExitLedger,
+    height: u32,
+    block_hash: &[u8; 32],
+) -> FxResult<()> {
+    let (restored_registry, restored_ledger) =
+        journal.rollback_to(height, block_hash).map_err(ForceExitError::from)?;
+    restored_registry.audit()?;
+    *registry = restored_registry;
+    *ledger = restored_ledger;
+    Ok(())
 }
 
 // --- Template hygiene (ss9.7/12.5) ---
