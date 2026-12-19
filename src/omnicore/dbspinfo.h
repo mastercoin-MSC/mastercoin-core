@@ -252,6 +252,8 @@ public:
 
     uint32_t peekNextSPID(uint8_t ecosystem) const;
     bool updateSP(uint32_t propertyId, const Entry& info, int block);
+    /** Restores an entry under an explicit property ID (snapshot import). */
+    bool RestoreSP(uint32_t propertyId, const Entry& info, int block);
     uint32_t putSP(uint8_t ecosystem, const Entry& info, int block);
     bool getSP(uint32_t propertyId, Entry& info) const;
     bool hasSP(uint32_t propertyId) const;
