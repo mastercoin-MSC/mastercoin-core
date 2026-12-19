@@ -1,0 +1,124 @@
+//! Regression tests for the issue #306 / PR #467 finding: the shielded
+//! proof-request parsers (`ProveV2Request::deserialize`,
+//! `ProveM2Request::deserialize`) allocated `Vec::with_capacity(count)`
+//! directly from an untrusted `u32` count, so a tiny hostile buffer could
+//! force a huge allocation (OOM / abort). Oversized, over-remaining, and
+//! truncated inputs must return a normal parse error instead.
+
+use mastercoin_shielded::secp256k1::AffinePoint;
+use mastercoin_shielded::shielded::ShieldedTransfer;
+use mastercoin_shielded::shielded_m2::ProveM2Request;
+use mastercoin_shielded::shielded_v2::ProveV2Request;
+
+fn g33() -> [u8; 33] {
+    AffinePoint::G.to_bytes()
+}
+
+// --- ProveV2Request -------------------------------------------------------
+
+#[test]
+fn prove_v2_oversized_ring_len_errors_cleanly() {
+    let mut buf = vec![0u8; 32]; // pool_id
+    buf.extend_from_slice(&u32::MAX.to_be_bytes()); // ring_len
+    assert!(ProveV2Request::deserialize(&buf).is_err());
+}
+
+#[test]
+fn prove_v2_ring_len_larger_than_remaining_errors_cleanly() {
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&2u32.to_be_bytes()); // claims two notes
+    buf.extend_from_slice(&g33()); // ... but carries only one note (66 B)
+    buf.extend_from_slice(&g33());
+    assert!(ProveV2Request::deserialize(&buf).is_err());
+}
+
+#[test]
+fn prove_v2_truncated_and_empty_buffers_error_cleanly() {
+    assert!(ProveV2Request::deserialize(&[]).is_err());
+    assert!(ProveV2Request::deserialize(&[0u8; 10]).is_err());
+    // Header claims one input, then the buffer just ends.
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&u16::MAX.to_be_bytes());
+    assert!(ProveV2Request::deserialize(&buf).is_err());
+}
+
+#[test]
+fn prove_v2_valid_minimal_request_still_parses() {
+    let mut buf = vec![7u8; 32];
+    buf.extend_from_slice(&1u32.to_be_bytes()); // one ring note
+    buf.extend_from_slice(&g33());
+    buf.extend_from_slice(&g33());
+    buf.extend_from_slice(&0u16.to_be_bytes()); // inputs
+    buf.extend_from_slice(&0u16.to_be_bytes()); // outputs
+    buf.extend_from_slice(&0u16.to_be_bytes()); // exits
+    let req = ProveV2Request::deserialize(&buf).expect("valid request must parse");
+    assert_eq!(req.pool_id, [7u8; 32]);
+    assert_eq!(req.ring.len(), 1);
+    assert!(req.inputs.is_empty() && req.outputs.is_empty() && req.exits.is_empty());
+}
+
+// --- ProveM2Request -------------------------------------------------------
+
+#[test]
+fn prove_m2_oversized_pool_notes_len_errors_cleanly() {
+    let mut buf = vec![0u8; 32]; // pool_id
+    buf.extend_from_slice(&0u16.to_be_bytes()); // allowed_asset_ids count
+    buf.extend_from_slice(&u32::MAX.to_be_bytes()); // pool_notes count
+    assert!(ProveM2Request::deserialize(&buf).is_err());
+}
+
+#[test]
+fn prove_m2_pool_notes_len_larger_than_remaining_errors_cleanly() {
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&2u32.to_be_bytes()); // claims two notes
+    buf.extend_from_slice(&g33()); // ... but carries only one note (66 B)
+    buf.extend_from_slice(&g33());
+    assert!(ProveM2Request::deserialize(&buf).is_err());
+}
+
+#[test]
+fn prove_m2_truncated_and_oversized_inner_counts_error_cleanly() {
+    assert!(ProveM2Request::deserialize(&[]).is_err());
+    assert!(ProveM2Request::deserialize(&[0u8; 5]).is_err());
+    // One input whose ring_indices count is huge relative to the input.
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&0u16.to_be_bytes()); // allowed assets
+    buf.extend_from_slice(&0u32.to_be_bytes()); // pool notes
+    buf.extend_from_slice(&1u16.to_be_bytes()); // one input
+    buf.extend_from_slice(&u16::MAX.to_be_bytes()); // its ring size
+    assert!(ProveM2Request::deserialize(&buf).is_err());
+}
+
+#[test]
+fn prove_m2_valid_minimal_request_still_parses() {
+    let mut buf = vec![9u8; 32];
+    buf.extend_from_slice(&1u16.to_be_bytes()); // one allowed asset
+    buf.extend_from_slice(&31u32.to_be_bytes());
+    buf.extend_from_slice(&1u32.to_be_bytes()); // one pool note
+    buf.extend_from_slice(&g33());
+    buf.extend_from_slice(&g33());
+    buf.extend_from_slice(&0u16.to_be_bytes()); // inputs
+    buf.extend_from_slice(&0u16.to_be_bytes()); // outputs
+    buf.extend_from_slice(&0u16.to_be_bytes()); // exits
+    let req = ProveM2Request::deserialize(&buf).expect("valid request must parse");
+    assert_eq!(req.pool_id, [9u8; 32]);
+    assert_eq!(req.allowed_asset_ids, vec![31]);
+    assert_eq!(req.pool_notes.len(), 1);
+    assert!(req.inputs.is_empty() && req.outputs.is_empty() && req.exits.is_empty());
+}
+
+// --- Neighbouring v1 transfer path ----------------------------------------
+
+#[test]
+fn shielded_transfer_huge_output_count_errors_cleanly() {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&1u32.to_be_bytes()); // ring_size
+    buf.extend_from_slice(&0u64.to_be_bytes()); // exit_amount
+    buf.extend_from_slice(&0u16.to_be_bytes()); // exit address len
+    buf.extend_from_slice(&[0u8; 33]); // c_in_blinded
+    buf.extend_from_slice(&[0u8; 33]); // nullifier
+    buf.extend_from_slice(&u16::MAX.to_be_bytes()); // num_outputs, no payload
+    assert!(ShieldedTransfer::deserialize(&buf).is_err());
+}
