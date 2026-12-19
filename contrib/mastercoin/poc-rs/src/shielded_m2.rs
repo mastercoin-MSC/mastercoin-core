@@ -360,11 +360,26 @@ impl ProveM2Request {
         let mut cur = Cursor::new(data);
         let pool_id = cur.read_32()?;
         let acnt = cur.read_u16()? as usize;
+        if cur.remaining() < acnt.saturating_mul(4) {
+            return Err(format!(
+                "prove-m2 allowed_asset_ids count {} exceeds remaining input",
+                acnt
+            ));
+        }
         let mut allowed_asset_ids = Vec::with_capacity(acnt);
         for _ in 0..acnt {
             allowed_asset_ids.push(cur.read_u32()?);
         }
         let n_notes = cur.read_u32()? as usize;
+        if n_notes > crate::shielded::MAX_WIRE_RING_SIZE
+            || cur.remaining() < n_notes.saturating_mul(66)
+        {
+            return Err(format!(
+                "prove-m2 pool_notes count {} exceeds limit {} or remaining input",
+                n_notes,
+                crate::shielded::MAX_WIRE_RING_SIZE
+            ));
+        }
         let mut pool_notes = Vec::with_capacity(n_notes);
         for _ in 0..n_notes {
             let c = AffinePoint::from_bytes(&cur.read_33()?)?;
@@ -372,9 +387,25 @@ impl ProveM2Request {
             pool_notes.push((c, p));
         }
         let n_in = cur.read_u16()? as usize;
+        if n_in > crate::shielded_v2::MAX_WIRE_INPUTS
+            || cur.remaining() < n_in.saturating_mul(80)
+        {
+            return Err(format!(
+                "prove-m2 num_inputs {} exceeds limit {} or remaining input",
+                n_in,
+                crate::shielded_v2::MAX_WIRE_INPUTS
+            ));
+        }
         let mut inputs = Vec::with_capacity(n_in);
         for _ in 0..n_in {
             let k = cur.read_u16()? as usize;
+            if k > crate::shielded::MAX_WIRE_RING_SIZE || cur.remaining() < k.saturating_mul(4) {
+                return Err(format!(
+                    "prove-m2 ring_indices count {} exceeds limit {} or remaining input",
+                    k,
+                    crate::shielded::MAX_WIRE_RING_SIZE
+                ));
+            }
             let mut ring_indices = Vec::with_capacity(k);
             for _ in 0..k {
                 ring_indices.push(cur.read_u32()?);
@@ -394,6 +425,15 @@ impl ProveM2Request {
             });
         }
         let n_out = cur.read_u16()? as usize;
+        if n_out > crate::shielded_v2::MAX_WIRE_OUTPUTS
+            || cur.remaining() < n_out.saturating_mul(113)
+        {
+            return Err(format!(
+                "prove-m2 num_outputs {} exceeds limit {} or remaining input",
+                n_out,
+                crate::shielded_v2::MAX_WIRE_OUTPUTS
+            ));
+        }
         let mut outputs = Vec::with_capacity(n_out);
         for _ in 0..n_out {
             let amount = cur.read_u64()?;
@@ -402,6 +442,9 @@ impl ProveM2Request {
             let r_v = cur.read_scalar()?;
             let note_pk = cur.read_33()?;
             let ev_len = cur.read_u32()? as usize;
+            if ev_len > crate::shielded_v2::MAX_WIRE_ENVELOPE_BYTES {
+                return Err(format!("prove-m2 envelope length {} exceeds limit", ev_len));
+            }
             let envelope_bytes = cur.read_exact(ev_len)?.to_vec();
             outputs.push(BlindedOutputSpecM2 {
                 amount,
@@ -413,6 +456,13 @@ impl ProveM2Request {
             });
         }
         let n_ex = cur.read_u16()? as usize;
+        if n_ex > crate::shielded_v2::MAX_WIRE_EXITS || cur.remaining() < n_ex.saturating_mul(14) {
+            return Err(format!(
+                "prove-m2 num_exits {} exceeds limit {} or remaining input",
+                n_ex,
+                crate::shielded_v2::MAX_WIRE_EXITS
+            ));
+        }
         let mut exits = Vec::with_capacity(n_ex);
         for _ in 0..n_ex {
             let asset_id = cur.read_u32()?;

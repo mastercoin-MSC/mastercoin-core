@@ -302,6 +302,12 @@ impl ShieldedTransfer {
         let c_in_blinded = cur.read_33()?;
         let nullifier = cur.read_33()?;
         let num_outputs = cur.read_u16()? as usize;
+        if cur.remaining() < num_outputs.saturating_mul(80) {
+            return Err(format!(
+                "num_outputs {} exceeds remaining input",
+                num_outputs
+            ));
+        }
         let mut outputs = Vec::with_capacity(num_outputs);
         for _ in 0..num_outputs {
             let ob_len = cur.read_u32()? as usize;
