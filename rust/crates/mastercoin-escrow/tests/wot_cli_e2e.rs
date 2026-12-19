@@ -486,6 +486,7 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         BondCapacityLedger, BondDelegationProof, BondRevocationProof, PostAlgebraicMode,
         PqIdentityBinding, PqWotAttestation, PqWotOverlay, WotRole,
     };
+    use mastercoin_wire::mcpq1::{Mcpq1Keystore, McpqPurpose};
     use mastercoin_tx::crypto::SecretKey;
     use mastercoin_wire::{Address, Network};
 
@@ -510,30 +511,36 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
     let seed_wif_file = dir.0.join("seed.wif");
     let op_wif_file = dir.0.join("op.wif");
     let og_wif_file = dir.0.join("og.wif");
-    let seed_pq1_file = dir.0.join("seed_pq1.seed");
-    let seed_pq2_file = dir.0.join("seed_pq2.seed");
-    let op_pq_file = dir.0.join("op_pq.seed");
-    let og_pq_file = dir.0.join("og_pq.seed");
+    let seed_pq1_file = dir.0.join("seed_pq1.mcpq1");
+    let seed_pq2_file = dir.0.join("seed_pq2.mcpq1");
+    let op_pq_file = dir.0.join("op_pq.mcpq1");
+    let og_pq_file = dir.0.join("og_pq.mcpq1");
 
     fs::write(&seed_wif_file, format!("{seed_wif}\n")).unwrap();
     fs::write(&op_wif_file, format!("{op_wif}\n")).unwrap();
     fs::write(&og_wif_file, format!("{og_wif}\n")).unwrap();
-    fs::write(&seed_pq1_file, format!("{}\n", "11".repeat(32))).unwrap();
-    fs::write(&seed_pq2_file, format!("{}\n", "22".repeat(32))).unwrap();
-    fs::write(&op_pq_file, format!("{}\n", "33".repeat(32))).unwrap();
-    fs::write(&og_pq_file, format!("{}\n", "44".repeat(32))).unwrap();
+    // MCPQ1 reserve-ahead keystores (job 20261214-2139): each CLI signing
+    // invocation below reserves the keystore's next leaf, in the same
+    // order the legacy test consumed explicit leaves 0, 1, 2, ...
+    let mut e2e_uuid = [0u8; 16];
+    e2e_uuid[0] = 0x4d;
+    e2e_uuid[15] = 0xe2;
+    for (path, purpose, fill) in [
+        (&seed_pq1_file, McpqPurpose::WotAttestation, 0x11u8),
+        (&seed_pq2_file, McpqPurpose::WotAttestation, 0x22u8),
+        (&op_pq_file, McpqPurpose::WotAttestation, 0x33u8),
+        (&og_pq_file, McpqPurpose::WotBondDelegation, 0x44u8),
+    ] {
+        drop(Mcpq1Keystore::create(path, e2e_uuid, purpose, 2, [fill; 32]).unwrap());
+    }
 
     // 2. HybridDual initial PQ bindings via `mastercoin-wot pq-bind` + `pq-verify`
     let seed_bind_json = run_ok(&[
         "pq-bind",
         "--wif-file",
         seed_wif_file.to_str().unwrap(),
-        "--pq-seed-file",
+        "--pq-keystore",
         seed_pq1_file.to_str().unwrap(),
-        "--pq-height",
-        "2",
-        "--pq-leaf",
-        "0",
         "--role",
         "arbiter",
         "--timestamp",
@@ -554,12 +561,8 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         "pq-bind",
         "--wif-file",
         op_wif_file.to_str().unwrap(),
-        "--pq-seed-file",
+        "--pq-keystore",
         op_pq_file.to_str().unwrap(),
-        "--pq-height",
-        "2",
-        "--pq-leaf",
-        "0",
         "--role",
         "pool_operator",
         "--timestamp",
@@ -573,12 +576,8 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         "pq-vouch",
         "--wif-file",
         seed_wif_file.to_str().unwrap(),
-        "--pq-seed-file",
+        "--pq-keystore",
         seed_pq1_file.to_str().unwrap(),
-        "--pq-height",
-        "2",
-        "--pq-leaf",
-        "1",
         "--subject",
         &op_pk_hex,
         "--subject-pq-root",
@@ -597,18 +596,10 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         "pq-rotate",
         "--pubkey",
         &seed_pk_hex,
-        "--prev-pq-seed-file",
+        "--prev-pq-keystore",
         seed_pq1_file.to_str().unwrap(),
-        "--prev-pq-height",
-        "2",
-        "--prev-pq-leaf",
-        "2",
-        "--new-pq-seed-file",
+        "--new-pq-keystore",
         seed_pq2_file.to_str().unwrap(),
-        "--new-pq-height",
-        "2",
-        "--new-pq-leaf",
-        "0",
         "--role",
         "arbiter",
         "--timestamp",
@@ -659,12 +650,8 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         "pq-revoke",
         "--issuer",
         &seed_pk_hex,
-        "--pq-seed-file",
+        "--pq-keystore",
         seed_pq2_file.to_str().unwrap(),
-        "--pq-height",
-        "2",
-        "--pq-leaf",
-        "1",
         "--subject",
         &op_pk_hex,
         "--role",
@@ -720,12 +707,8 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         "bond-delegate",
         "--wif-file",
         og_wif_file.to_str().unwrap(),
-        "--pq-seed-file",
+        "--pq-keystore",
         og_pq_file.to_str().unwrap(),
-        "--pq-height",
-        "2",
-        "--pq-leaf",
-        "0",
         "--network",
         "regtest",
         "--bond-address",
@@ -759,12 +742,8 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         "bond-revoke",
         "--bond-pubkey",
         &og_pk_hex,
-        "--pq-seed-file",
+        "--pq-keystore",
         og_pq_file.to_str().unwrap(),
-        "--pq-height",
-        "2",
-        "--pq-leaf",
-        "1",
         "--network",
         "regtest",
         "--bond-address",
@@ -885,7 +864,7 @@ fn wot_cli_pq_keystore_reserve_ahead_no_leaf_reuse() {
         ])
         .output()
         .expect("spawn mastercoin-wot");
-    assert!(!out.status.success(), "keystore + --pq-leaf must fail");
+    assert!(!out.status.success(), "removed --pq-leaf flag must fail");
 
     // A bond-purpose keystore is rejected for a WoT attestation command.
     let bond_path = dir.0.join("bond.mcpq1");
@@ -1101,4 +1080,82 @@ fn wot_cli_bond_credit_reports_share_then_revocation_zeroes() {
         .output()
         .expect("spawn mastercoin-wot");
     assert!(!out2.status.success(), "revocation as --file must fail");
+}
+
+#[test]
+fn wot_cli_slh_dsa_default_signing_flow() {
+    use mastercoin_wire::slhdsa::slh_keypair_from_master_seed;
+    // Job 20261214-2139 step 2: SLH-DSA (scheme 0x02) via --pq-slh-key-file
+    // is the default WoT signing mode. Synthetic test keys only.
+    let dir = TempDir::new("pq_slh");
+    let kg = run_ok(&["keygen", "--network", "regtest"]);
+    let wif = json_str_field(&kg, "wif");
+    let wif_file = dir.0.join("id.wif");
+    fs::write(&wif_file, format!("{wif}\n")).unwrap();
+    let subj_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let subj_pk = json_str_field(&subj_kg, "pubkey");
+
+    let (sk, pk) = slh_keypair_from_master_seed(&[0x71; 32], 0x02).unwrap();
+    let key_file = dir.0.join("wot.slh");
+    fs::write(&key_file, sk).unwrap();
+    let expected_root = hex::encode(&pk);
+
+    let bind_json = run_ok(&[
+        "pq-bind",
+        "--wif-file",
+        wif_file.to_str().unwrap(),
+        "--pq-slh-key-file",
+        key_file.to_str().unwrap(),
+        "--role",
+        "arbiter",
+        "--timestamp",
+        "1700002000",
+    ]);
+    assert_eq!(json_str_field(&bind_json, "pq_root"), expected_root);
+    assert!(bind_json.contains("\"scheme\":2"), "bind: {bind_json}");
+    let bind_path = dir.0.join("slh_bind.json");
+    fs::write(&bind_path, &bind_json).unwrap();
+    let ver = run_ok(&[
+        "pq-verify",
+        "--file",
+        bind_path.to_str().unwrap(),
+        "--mode",
+        "hybrid",
+    ]);
+    assert!(ver.contains("\"verified\":true"), "ver: {ver}");
+
+    // Stateless: the same key file signs a vouch with no counter state.
+    let vouch_json = run_ok(&[
+        "pq-vouch",
+        "--wif-file",
+        wif_file.to_str().unwrap(),
+        "--pq-slh-key-file",
+        key_file.to_str().unwrap(),
+        "--subject",
+        &subj_pk,
+        "--role",
+        "pool_operator",
+        "--weight",
+        "70",
+        "--timestamp",
+        "1700002100",
+    ]);
+    assert_eq!(json_str_field(&vouch_json, "issuer_pq_root"), expected_root);
+    use mastercoin_escrow::{PostAlgebraicMode, PqWotAttestation};
+    let att = PqWotAttestation::from_json(&vouch_json).unwrap();
+    assert!(att.verify(PostAlgebraicMode::HybridDual).unwrap());
+    assert_eq!(att.pq_signature.leaf_index(), None);
+
+    // The removed stateless-seed flags and missing-key invocations fail.
+    for bad_args in [
+        vec!["pq-bind", "--wif-file", wif_file.to_str().unwrap(), "--pq-seed-hex",
+             "1111111111111111111111111111111111111111111111111111111111111111",
+             "--role", "arbiter"],
+        vec!["pq-bind", "--wif-file", wif_file.to_str().unwrap(), "--role", "arbiter"],
+        vec!["pq-bind", "--wif-file", wif_file.to_str().unwrap(), "--pq-leaf", "0",
+             "--pq-slh-key-file", key_file.to_str().unwrap(), "--role", "arbiter"],
+    ] {
+        let out = Command::new(bin()).args(&bad_args).output().unwrap();
+        assert!(!out.status.success(), "must fail: {bad_args:?}");
+    }
 }

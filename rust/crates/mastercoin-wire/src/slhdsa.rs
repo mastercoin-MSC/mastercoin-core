@@ -1066,6 +1066,43 @@ pub fn slh_digest_split(digest: &[u8]) -> (Vec<u8>, u64, u32) {
     (md, idx_tree, idx_leaf)
 }
 
+/// Parse an SLH-DSA secret-key file's contents: either the raw 64-byte
+/// secret key or its 128-character hex encoding (surrounding ASCII
+/// whitespace is trimmed). Rejects an all-zero key. Used by the
+/// production signing CLIs, which take SLH-DSA keys only from files
+/// (never from hex on the command line).
+pub fn parse_slh_sk_bytes(raw: &[u8]) -> Result<[u8; SLH_SK_BYTES], WireError> {
+    if raw.len() == SLH_SK_BYTES {
+        let sk: [u8; SLH_SK_BYTES] = raw.try_into().unwrap();
+        if sk == [0u8; SLH_SK_BYTES] {
+            return Err(WireError::InvalidPayload(
+                "SLH-DSA secret key must not be all-zero".into(),
+            ));
+        }
+        return Ok(sk);
+    }
+    let text = core::str::from_utf8(raw)
+        .map_err(|_| WireError::InvalidPayload("SLH-DSA key file is not valid UTF-8 hex".into()))?
+        .trim();
+    if text.len() != 2 * SLH_SK_BYTES || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WireError::InvalidPayload(format!(
+            "SLH-DSA key file must be {} raw bytes or {} hex chars",
+            SLH_SK_BYTES,
+            2 * SLH_SK_BYTES
+        )));
+    }
+    let decoded = crate::hex::decode(text)?;
+    let sk: [u8; SLH_SK_BYTES] = decoded
+        .try_into()
+        .map_err(|_| WireError::InvalidPayload("SLH-DSA key hex has wrong length".into()))?;
+    if sk == [0u8; SLH_SK_BYTES] {
+        return Err(WireError::InvalidPayload(
+            "SLH-DSA secret key must not be all-zero".into(),
+        ));
+    }
+    Ok(sk)
+}
+
 /// slh_keygen_internal (FIPS 205 Algorithm 21) with the three secret
 /// seeds supplied explicitly: SK = SK.seed || SK.prf || PK.seed ||
 /// PK.root (4n bytes), PK = PK.seed || PK.root (2n bytes), where

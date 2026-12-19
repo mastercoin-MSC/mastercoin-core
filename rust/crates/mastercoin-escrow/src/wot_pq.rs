@@ -30,6 +30,9 @@ use mastercoin_wire::hex;
 use mastercoin_wire::pq_hash::{
     ct_eq_32, verify_hash_merkle_signature, HashMerkleKeypair, HashMerkleSignature, McqrScheme,
 };
+use mastercoin_wire::slhdsa::{
+    slh_sign_internal, slh_verify_internal, SLH_N, SLH_PK_BYTES, SLH_SIG_BYTES, SLH_SK_BYTES,
+};
 use mastercoin_wire::script::{
     p2pkh_script_pubkey, p2sh_p2wpkh_redeem_script, p2sh_script_pubkey, p2wpkh_script_pubkey,
 };
@@ -66,6 +69,158 @@ pub enum PostAlgebraicMode {
     /// Emergency Tier-2/Tier-3 post-ECC/post-lattice mode: ignores ECDSA completely and verifies
     /// **100% via `SHA-256`** against pre-registered `PqIdentityBinding` or L1 `MCQR` roots.
     HashOnlyEmergency,
+}
+
+/// A pure-hash signature over an artifact's 32-byte signing digest, under
+/// either the stateful `HashMerkle` scheme (`0x01`, one-time WOTS+ leaves,
+/// MCPQ1 reserve-ahead keystore) or the stateless `SLH-DSA-SHA2-128s`
+/// scheme (`0x02`, the default for new artifacts; job 20261214-2139).
+/// Serialized form is the scheme's native signature bytes (the
+/// `HashMerkleSignature` encoding, resp. the 7,856-byte FIPS 205
+/// signature), so existing `0x01` artifacts are byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PqSignature {
+    HashMerkle(HashMerkleSignature),
+    SlhDsa(Vec<u8>),
+}
+
+impl From<HashMerkleSignature> for PqSignature {
+    fn from(sig: HashMerkleSignature) -> Self {
+        Self::HashMerkle(sig)
+    }
+}
+
+impl PqSignature {
+    /// The `McqrScheme` this signature belongs to.
+    pub fn scheme(&self) -> McqrScheme {
+        match self {
+            Self::HashMerkle(_) => McqrScheme::HashMerkleWotsSha256,
+            Self::SlhDsa(_) => McqrScheme::SlhDsaSha2_128s,
+        }
+    }
+
+    /// The one-time WOTS+ leaf consumed by this signature, if any.
+    /// `None` for SLH-DSA (stateless — no leaf exists to reuse).
+    pub fn leaf_index(&self) -> Option<u32> {
+        match self {
+            Self::HashMerkle(sig) => Some(sig.leaf_index),
+            Self::SlhDsa(_) => None,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::HashMerkle(sig) => sig.to_bytes(),
+            Self::SlhDsa(bytes) => bytes.clone(),
+        }
+    }
+
+    /// Parse serialized signature bytes. The two encodings are
+    /// length-disjoint (`SLH_SIG_BYTES = 7,856` vs at most 2,501 bytes
+    /// for any `HashMerkleSignature`), so dispatch is unambiguous.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() == SLH_SIG_BYTES {
+            return Ok(Self::SlhDsa(bytes.to_vec()));
+        }
+        HashMerkleSignature::from_bytes(bytes)
+            .map(Self::HashMerkle)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Verify against `pq_root` (a `HashMerkle` root for `0x01`, the
+    /// 32-byte SLH-DSA public key for `0x02`) over `digest`.
+    pub fn verify(&self, pq_root: &[u8; 32], digest: &[u8; 32]) -> bool {
+        match self {
+            Self::HashMerkle(sig) => verify_hash_merkle_signature(pq_root, digest, sig),
+            Self::SlhDsa(bytes) => {
+                let pk: [u8; SLH_PK_BYTES] = (*pq_root).into();
+                slh_verify_internal(digest, bytes, &pk)
+            }
+        }
+    }
+
+    /// Deterministically sign `digest` with a 64-byte SLH-DSA secret
+    /// key (FIPS 205 deterministic variant, `opt_rand = PK.seed`).
+    pub fn sign_slh(sk: &[u8; SLH_SK_BYTES], digest: &[u8; 32]) -> Self {
+        let pk_seed: [u8; SLH_N] = sk[2 * SLH_N..3 * SLH_N].try_into().unwrap();
+        Self::SlhDsa(slh_sign_internal(digest, sk, &pk_seed))
+    }
+}
+
+/// The 32-byte SLH-DSA public key (`pq_root`) for a 64-byte secret key.
+pub fn slh_pq_root(sk: &[u8; SLH_SK_BYTES]) -> [u8; 32] {
+    sk[2 * SLH_N..].try_into().unwrap()
+}
+
+/// A borrowed pure-hash signing key for the artifact constructors:
+/// a stateful `HashMerkleKeypair` signing at its cursor or at an
+/// explicitly reserved leaf (MCPQ1 keystore flow), or a stateless
+/// SLH-DSA secret key (the default).
+pub enum PqSigner<'a> {
+    HashMerkleNext(&'a mut HashMerkleKeypair),
+    HashMerkleAtLeaf(&'a HashMerkleKeypair, u32),
+    SlhDsa(&'a [u8; SLH_SK_BYTES]),
+}
+
+impl PqSigner<'_> {
+    /// The 32-byte public root/key signatures verify against.
+    pub fn root(&self) -> [u8; 32] {
+        match self {
+            Self::HashMerkleNext(kp) => kp.root(),
+            Self::HashMerkleAtLeaf(kp, _) => kp.root(),
+            Self::SlhDsa(sk) => slh_pq_root(sk),
+        }
+    }
+
+    pub fn scheme(&self) -> McqrScheme {
+        match self {
+            Self::HashMerkleNext(_) | Self::HashMerkleAtLeaf(_, _) => {
+                McqrScheme::HashMerkleWotsSha256
+            }
+            Self::SlhDsa(_) => McqrScheme::SlhDsaSha2_128s,
+        }
+    }
+
+    /// Pre-signing availability check so constructors can reject bad
+    /// input BEFORE consuming a one-time leaf (SLH-DSA never exhausts).
+    pub fn ensure_can_sign(&self) -> Result<(), String> {
+        match self {
+            Self::HashMerkleNext(kp) => {
+                if kp.remaining_signatures() == 0 {
+                    return Err("HashMerkle keypair has no remaining WOTS+ leaves".to_string());
+                }
+                Ok(())
+            }
+            Self::HashMerkleAtLeaf(kp, leaf) => {
+                if *leaf >= kp.max_signatures() {
+                    return Err(format!(
+                        "HashMerkle leaf {} out of range (tree has {} leaves)",
+                        leaf,
+                        kp.max_signatures()
+                    ));
+                }
+                Ok(())
+            }
+            Self::SlhDsa(_) => Ok(()),
+        }
+    }
+
+    /// Sign `digest`. Callers must have validated all inputs and run
+    /// [`PqSigner::ensure_can_sign`] first: for the stateful variants
+    /// this consumes exactly one WOTS+ leaf.
+    pub fn sign(&mut self, digest: &[u8; 32]) -> Result<PqSignature, String> {
+        match self {
+            Self::HashMerkleNext(kp) => kp
+                .sign_next(digest)
+                .map(PqSignature::HashMerkle)
+                .map_err(|e| format!("HashMerkle sign failed: {}", e)),
+            Self::HashMerkleAtLeaf(kp, leaf) => kp
+                .sign_at_leaf(*leaf, digest)
+                .map(PqSignature::HashMerkle)
+                .map_err(|e| format!("HashMerkle sign failed: {}", e)),
+            Self::SlhDsa(sk) => Ok(PqSignature::sign_slh(sk, digest)),
+        }
+    }
 }
 
 fn canonical_network_tag(tag: &str) -> Result<(&'static str, Network), String> {
@@ -202,10 +357,13 @@ pub struct PqIdentityBinding {
     /// Classical ECDSA signature by `identity_pubkey` (required for initial bindings and in
     /// `HybridDual` mode; optional in `HashOnlyEmergency` rotations authorized by `previous_pq_signature`).
     pub ecdsa_signature: Option<Vec<u8>>,
-    /// Pure-SHA256 `HashMerkleSignature` proof-of-possession under `pq_root`.
-    pub pq_signature: HashMerkleSignature,
-    /// Pure-SHA256 `HashMerkleSignature` authorization under `previous_pq_root` when rotating.
-    pub previous_pq_signature: Option<HashMerkleSignature>,
+    /// Pure-hash proof-of-possession under `pq_root` (scheme must match
+    /// this binding's `scheme`).
+    pub pq_signature: PqSignature,
+    /// Pure-hash authorization under `previous_pq_root` when rotating
+    /// (may use a different scheme than `pq_signature` — e.g. rotating
+    /// from a `0x01` HashMerkle key to a `0x02` SLH-DSA key).
+    pub previous_pq_signature: Option<PqSignature>,
 }
 
 impl PqIdentityBinding {
@@ -214,8 +372,14 @@ impl PqIdentityBinding {
             return Err(format!("unsupported PqIdentityBinding version {}", self.version));
         }
         validate_compressed_pubkey(&self.identity_pubkey)?;
-        if self.scheme != McqrScheme::HashMerkleWotsSha256 {
-            return Err("PqIdentityBinding v1 requires HashMerkleWotsSha256 scheme".to_string());
+        if !matches!(
+            self.scheme,
+            McqrScheme::HashMerkleWotsSha256 | McqrScheme::SlhDsaSha2_128s
+        ) {
+            return Err("PqIdentityBinding v1 requires a signing scheme (0x01 or 0x02)".to_string());
+        }
+        if self.pq_signature.scheme() != self.scheme {
+            return Err("pq_signature scheme does not match binding scheme".to_string());
         }
         if ct_eq_32(&self.pq_root, &[0u8; 32]) {
             return Err("pq_root must not be all-zero".to_string());
@@ -260,26 +424,42 @@ impl PqIdentityBinding {
         role: WotRole,
         bound_at: u64,
     ) -> Result<Self, String> {
+        Self::create_initial_with_signer(
+            identity_sk,
+            &mut PqSigner::HashMerkleNext(pq_kp),
+            role,
+            bound_at,
+        )
+    }
+
+    /// [`PqSigner`] core of [`Self::create_initial`]: the binding's
+    /// scheme and `pq_root` come from the signer (SLH-DSA by default).
+    pub fn create_initial_with_signer(
+        identity_sk: &SecretKey,
+        signer: &mut PqSigner<'_>,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
         let identity_pubkey = identity_sk.compressed_pubkey();
-        let pq_root = pq_kp.root();
+        signer.ensure_can_sign()?;
+        let pq_root = signer.root();
+        let scheme = signer.scheme();
         let digest = compute_pq_identity_bind_digest(
             1,
             &identity_pubkey,
             role,
-            McqrScheme::HashMerkleWotsSha256,
+            scheme,
             &pq_root,
             None,
             bound_at,
         );
         let ecdsa_sig = identity_sk.sign_ecdsa_der(&digest);
-        let pq_sig = pq_kp
-            .sign_next(&digest)
-            .map_err(|e| format!("HashMerkle sign failed: {}", e))?;
+        let pq_sig = signer.sign(&digest)?;
         let binding = Self {
             version: 1,
             identity_pubkey,
             role,
-            scheme: McqrScheme::HashMerkleWotsSha256,
+            scheme,
             pq_root,
             previous_pq_root: None,
             bound_at,
@@ -304,39 +484,53 @@ impl PqIdentityBinding {
         role: WotRole,
         bound_at: u64,
     ) -> Result<Self, String> {
+        Self::create_rotation_with_signers(
+            identity_pubkey,
+            identity_sk,
+            &mut PqSigner::HashMerkleNext(prev_pq_kp),
+            &mut PqSigner::HashMerkleNext(new_pq_kp),
+            role,
+            bound_at,
+        )
+    }
+
+    /// [`PqSigner`] core of [`Self::create_rotation`]. The previous and
+    /// new signers may use different schemes (the `0x01` → `0x02`
+    /// migration path); the binding's `scheme` is the NEW signer's.
+    pub fn create_rotation_with_signers(
+        identity_pubkey: [u8; 33],
+        identity_sk: Option<&SecretKey>,
+        prev_signer: &mut PqSigner<'_>,
+        new_signer: &mut PqSigner<'_>,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
         validate_compressed_pubkey(&identity_pubkey)?;
         if let Some(sk) = identity_sk {
             if sk.compressed_pubkey() != identity_pubkey {
                 return Err("identity_sk does not match identity_pubkey".to_string());
             }
         }
-        let prev_root = prev_pq_kp.root();
-        let new_root = new_pq_kp.root();
+        let prev_root = prev_signer.root();
+        let new_root = new_signer.root();
         if ct_eq_32(&prev_root, &new_root) {
             return Err("new_pq_kp root must differ from prev_pq_kp root".to_string());
         }
-        if prev_pq_kp.remaining_signatures() == 0 {
-            return Err("prev_pq_kp has no remaining WOTS+ leaves".to_string());
-        }
-        if new_pq_kp.remaining_signatures() == 0 {
-            return Err("new_pq_kp has no remaining WOTS+ leaves".to_string());
-        }
+        prev_signer.ensure_can_sign()?;
+        new_signer.ensure_can_sign()?;
+        let scheme = new_signer.scheme();
         let digest = compute_pq_identity_bind_digest(
             1,
             &identity_pubkey,
             role,
-            McqrScheme::HashMerkleWotsSha256,
+            scheme,
             &new_root,
             Some(&prev_root),
             bound_at,
         );
         let ecdsa_signature = identity_sk.map(|sk| sk.sign_ecdsa_der(&digest));
-        let prev_sig = prev_pq_kp
-            .sign_next(&digest)
-            .map_err(|e| format!("previous HashMerkle sign failed: {}", e))?;
-        let new_sig = new_pq_kp
-            .sign_next(&digest)
-            .map_err(|e| format!("new HashMerkle sign failed: {}", e))?;
+        let prev_sig = prev_signer.sign(&digest)?;
+        let new_sig = new_signer.sign(&digest)?;
 
         let mode = if ecdsa_signature.is_some() {
             PostAlgebraicMode::HybridDual
@@ -347,7 +541,7 @@ impl PqIdentityBinding {
             version: 1,
             identity_pubkey,
             role,
-            scheme: McqrScheme::HashMerkleWotsSha256,
+            scheme,
             pq_root: new_root,
             previous_pq_root: Some(prev_root),
             bound_at,
@@ -374,15 +568,15 @@ impl PqIdentityBinding {
         }
         let digest = self.signing_digest();
 
-        // Pure-SHA256 proof-of-possession under `pq_root` is ALWAYS mandatory.
-        if !verify_hash_merkle_signature(&self.pq_root, &digest, &self.pq_signature) {
+        // Pure-hash proof-of-possession under `pq_root` is ALWAYS mandatory.
+        if !self.pq_signature.verify(&self.pq_root, &digest) {
             return Ok(false);
         }
-        // If rotating, pure-SHA256 authorization under `previous_pq_root` is ALWAYS mandatory.
+        // If rotating, pure-hash authorization under `previous_pq_root` is ALWAYS mandatory.
         if let (Some(prev_root), Some(prev_sig)) =
             (&self.previous_pq_root, &self.previous_pq_signature)
         {
-            if !verify_hash_merkle_signature(prev_root, &digest, prev_sig) {
+            if !prev_sig.verify(prev_root, &digest) {
                 return Ok(false);
             }
         }
@@ -481,7 +675,7 @@ pub struct PqWotAttestation {
     pub issued_at: u64,
     pub note_hash: [u8; 32],
     pub ecdsa_signature: Option<Vec<u8>>,
-    pub pq_signature: HashMerkleSignature,
+    pub pq_signature: PqSignature,
 }
 
 impl PqWotAttestation {
@@ -560,12 +754,38 @@ impl PqWotAttestation {
         issued_at: u64,
         note_hash: [u8; 32],
     ) -> Result<Self, String> {
+        Self::create_signed_with_signer(
+            issuer_pubkey,
+            issuer_sk,
+            &mut PqSigner::HashMerkleNext(issuer_pq_kp),
+            subject_pubkey,
+            subject_pq_root,
+            role,
+            kind,
+            issued_at,
+            note_hash,
+        )
+    }
+
+    /// [`PqSigner`] core of [`Self::create_signed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_with_signer(
+        issuer_pubkey: [u8; 33],
+        issuer_sk: Option<&SecretKey>,
+        signer: &mut PqSigner<'_>,
+        subject_pubkey: [u8; 33],
+        subject_pq_root: Option<[u8; 32]>,
+        role: WotRole,
+        kind: AttestationKind,
+        issued_at: u64,
+        note_hash: [u8; 32],
+    ) -> Result<Self, String> {
         if let Some(sk) = issuer_sk {
             if sk.compressed_pubkey() != issuer_pubkey {
                 return Err("issuer_sk does not match issuer_pubkey".to_string());
             }
         }
-        let issuer_pq_root = issuer_pq_kp.root();
+        let issuer_pq_root = signer.root();
         Self::validate_raw_fields(
             1,
             &issuer_pubkey,
@@ -574,9 +794,7 @@ impl PqWotAttestation {
             subject_pq_root.as_ref(),
             kind,
         )?;
-        if issuer_pq_kp.remaining_signatures() == 0 {
-            return Err("issuer_pq_kp has no remaining WOTS+ leaves".to_string());
-        }
+        signer.ensure_can_sign()?;
         let digest = compute_pq_attestation_digest(
             1,
             &issuer_pubkey,
@@ -589,9 +807,7 @@ impl PqWotAttestation {
             &note_hash,
         );
         let ecdsa_signature = issuer_sk.map(|sk| sk.sign_ecdsa_der(&digest));
-        let pq_signature = issuer_pq_kp
-            .sign_next(&digest)
-            .map_err(|e| format!("HashMerkle sign failed: {}", e))?;
+        let pq_signature = signer.sign(&digest)?;
         let mode = if ecdsa_signature.is_some() {
             PostAlgebraicMode::HybridDual
         } else {
@@ -619,7 +835,7 @@ impl PqWotAttestation {
     pub fn verify(&self, mode: PostAlgebraicMode) -> Result<bool, String> {
         self.validate_fields()?;
         let digest = self.signing_digest();
-        if !verify_hash_merkle_signature(&self.issuer_pq_root, &digest, &self.pq_signature) {
+        if !self.pq_signature.verify(&self.issuer_pq_root, &digest) {
             return Ok(false);
         }
         if mode == PostAlgebraicMode::HybridDual {
@@ -714,9 +930,17 @@ impl PqWotOverlay {
             return Err("PqIdentityBinding cryptographic verification failed".to_string());
         }
         let key = (binding.identity_pubkey, binding.role);
-        let new_leaf = (binding.pq_root, binding.pq_signature.leaf_index);
-        if self.used_wots_leaves.contains(&new_leaf) {
-            return Err("WOTS+ one-time leaf index on pq_root was already consumed".to_string());
+        // SLH-DSA signatures are stateless (leaf_index() == None) and
+        // need no anti-replay leaf tracking; HashMerkle leaves are
+        // tracked exactly as before.
+        let new_leaf = binding
+            .pq_signature
+            .leaf_index()
+            .map(|leaf| (binding.pq_root, leaf));
+        if let Some(nl) = new_leaf {
+            if self.used_wots_leaves.contains(&nl) {
+                return Err("WOTS+ one-time leaf index on pq_root was already consumed".to_string());
+            }
         }
 
         let prev_leaf = match self.bindings.get(&key) {
@@ -757,18 +981,20 @@ impl PqWotOverlay {
                 let Some(ref prev_sig) = binding.previous_pq_signature else {
                     return Err("missing previous_pq_signature on rotation binding".to_string());
                 };
-                let pl = (prev_root, prev_sig.leaf_index);
-                if pl == new_leaf || self.used_wots_leaves.contains(&pl) {
-                    return Err(
-                        "WOTS+ one-time leaf index on previous_pq_root was already consumed"
-                            .to_string(),
-                    );
+                let pl = prev_sig.leaf_index().map(|leaf| (prev_root, leaf));
+                if let Some(plv) = pl {
+                    if Some(plv) == new_leaf || self.used_wots_leaves.contains(&plv) {
+                        return Err(
+                            "WOTS+ one-time leaf index on previous_pq_root was already consumed"
+                                .to_string(),
+                        );
+                    }
                 }
-                Some(pl)
+                pl
             }
         };
 
-        let needed_leaves = if prev_leaf.is_some() { 2 } else { 1 };
+        let needed_leaves = usize::from(new_leaf.is_some()) + usize::from(prev_leaf.is_some());
         if self.used_wots_leaves.len().saturating_add(needed_leaves) > MAX_TRACKED_WOTS_LEAVES {
             return Err(format!(
                 "PqWotOverlay tracked WOTS+ leaf cap ({}) reached",
@@ -780,7 +1006,9 @@ impl PqWotOverlay {
         if let Some(pl) = prev_leaf {
             self.used_wots_leaves.insert(pl);
         }
-        self.used_wots_leaves.insert(new_leaf);
+        if let Some(nl) = new_leaf {
+            self.used_wots_leaves.insert(nl);
+        }
         self.verified_root_lineage
             .entry(key)
             .or_default()
@@ -815,17 +1043,22 @@ impl PqWotOverlay {
         } else if self.attestations.len() >= MAX_PQ_ATTESTATIONS {
             return Err(format!("PqWotAttestation cap ({}) reached", MAX_PQ_ATTESTATIONS));
         }
-        let leaf_key = (att.issuer_pq_root, att.pq_signature.leaf_index);
-        if self.used_wots_leaves.contains(&leaf_key) {
-            return Err("WOTS+ one-time leaf index on issuer_pq_root was already consumed".to_string());
+        if let Some(leaf_key) = att
+            .pq_signature
+            .leaf_index()
+            .map(|leaf| (att.issuer_pq_root, leaf))
+        {
+            if self.used_wots_leaves.contains(&leaf_key) {
+                return Err("WOTS+ one-time leaf index on issuer_pq_root was already consumed".to_string());
+            }
+            if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
+                return Err(format!(
+                    "PqWotOverlay tracked WOTS+ leaf cap ({}) reached",
+                    MAX_TRACKED_WOTS_LEAVES
+                ));
+            }
+            self.used_wots_leaves.insert(leaf_key);
         }
-        if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
-            return Err(format!(
-                "PqWotOverlay tracked WOTS+ leaf cap ({}) reached",
-                MAX_TRACKED_WOTS_LEAVES
-            ));
-        }
-        self.used_wots_leaves.insert(leaf_key);
         self.attestations.insert(att_key, att);
         Ok(())
     }
@@ -946,7 +1179,7 @@ pub struct BondDelegationProof {
     pub issued_at: u64,
     pub expires_at: Option<u64>,
     pub ecdsa_signature: Option<Vec<u8>>,
-    pub pq_signature: Option<HashMerkleSignature>,
+    pub pq_signature: Option<PqSignature>,
 }
 
 impl BondDelegationProof {
@@ -1017,7 +1250,33 @@ impl BondDelegationProof {
         network: &str,
         bond_address: String,
         bond_sk: &SecretKey,
-        mut bond_pq_kp: Option<&mut HashMerkleKeypair>,
+        bond_pq_kp: Option<&mut HashMerkleKeypair>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        share_bps: u16,
+        issued_at: u64,
+        expires_at: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::create_signed_with_signer(
+            network,
+            bond_address,
+            bond_sk,
+            bond_pq_kp.map(PqSigner::HashMerkleNext).as_mut(),
+            operator_pubkey,
+            role,
+            share_bps,
+            issued_at,
+            expires_at,
+        )
+    }
+
+    /// [`PqSigner`] core of [`Self::create_signed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_with_signer(
+        network: &str,
+        bond_address: String,
+        bond_sk: &SecretKey,
+        mut signer: Option<&mut PqSigner<'_>>,
         operator_pubkey: [u8; 33],
         role: WotRole,
         share_bps: u16,
@@ -1040,12 +1299,10 @@ impl BondDelegationProof {
                 return Err("expires_at must be strictly greater than issued_at".to_string());
             }
         }
-        if let Some(ref kp) = bond_pq_kp {
-            if kp.remaining_signatures() == 0 {
-                return Err("bond_pq_kp has no remaining WOTS+ leaves".to_string());
-            }
+        if let Some(ref s) = signer {
+            s.ensure_can_sign()?;
         }
-        let bond_pq_root = bond_pq_kp.as_ref().map(|kp| kp.root());
+        let bond_pq_root = signer.as_ref().map(|s| s.root());
         let digest = compute_bond_delegation_digest(
             1,
             canonical_net,
@@ -1059,11 +1316,8 @@ impl BondDelegationProof {
             expires_at,
         );
         let ecdsa_sig = bond_sk.sign_ecdsa_der(&digest);
-        let pq_signature = match bond_pq_kp.as_mut() {
-            Some(kp) => Some(
-                kp.sign_next(&digest)
-                    .map_err(|e| format!("HashMerkle sign failed: {}", e))?,
-            ),
+        let pq_signature = match signer.as_mut() {
+            Some(s) => Some(s.sign(&digest)?),
             None => None,
         };
         let proof = Self {
@@ -1116,7 +1370,7 @@ impl BondDelegationProof {
         }
 
         if let (Some(pq_root), Some(pq_sig)) = (&self.bond_pq_root, &self.pq_signature) {
-            if !verify_hash_merkle_signature(pq_root, &digest, pq_sig) {
+            if !pq_sig.verify(pq_root, &digest) {
                 return Ok(false);
             }
         } else if mode == PostAlgebraicMode::HashOnlyEmergency || expected_l1_mcqr_root.is_some() {
@@ -1217,7 +1471,7 @@ pub struct BondRevocationProof {
     pub role: WotRole,
     pub revoked_at: u64,
     pub ecdsa_signature: Option<Vec<u8>>,
-    pub pq_signature: Option<HashMerkleSignature>,
+    pub pq_signature: Option<PqSignature>,
 }
 
 impl BondRevocationProof {
@@ -1273,7 +1527,31 @@ impl BondRevocationProof {
         bond_address: String,
         bond_sk: Option<&SecretKey>,
         bond_pubkey: [u8; 33],
-        mut bond_pq_kp: Option<&mut HashMerkleKeypair>,
+        bond_pq_kp: Option<&mut HashMerkleKeypair>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        revoked_at: u64,
+    ) -> Result<Self, String> {
+        Self::create_signed_with_signer(
+            network,
+            bond_address,
+            bond_sk,
+            bond_pubkey,
+            bond_pq_kp.map(PqSigner::HashMerkleNext).as_mut(),
+            operator_pubkey,
+            role,
+            revoked_at,
+        )
+    }
+
+    /// [`PqSigner`] core of [`Self::create_signed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_with_signer(
+        network: &str,
+        bond_address: String,
+        bond_sk: Option<&SecretKey>,
+        bond_pubkey: [u8; 33],
+        mut signer: Option<&mut PqSigner<'_>>,
         operator_pubkey: [u8; 33],
         role: WotRole,
         revoked_at: u64,
@@ -1285,18 +1563,16 @@ impl BondRevocationProof {
                 return Err("bond_sk does not match bond_pubkey".to_string());
             }
         }
-        if bond_sk.is_none() && bond_pq_kp.is_none() {
+        if bond_sk.is_none() && signer.is_none() {
             return Err("BondRevocationProof requires at least one of bond_sk or bond_pq_kp".to_string());
         }
         let (canonical_net, _) = canonical_network_tag(network)?;
         let canonical_addr =
             verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
-        if let Some(ref kp) = bond_pq_kp {
-            if kp.remaining_signatures() == 0 {
-                return Err("bond_pq_kp has no remaining WOTS+ leaves".to_string());
-            }
+        if let Some(ref s) = signer {
+            s.ensure_can_sign()?;
         }
-        let bond_pq_root = bond_pq_kp.as_ref().map(|kp| kp.root());
+        let bond_pq_root = signer.as_ref().map(|s| s.root());
         let digest = compute_bond_revocation_digest(
             1,
             canonical_net,
@@ -1308,11 +1584,8 @@ impl BondRevocationProof {
             revoked_at,
         );
         let ecdsa_signature = bond_sk.map(|sk| sk.sign_ecdsa_der(&digest));
-        let pq_signature = match bond_pq_kp.as_mut() {
-            Some(kp) => Some(
-                kp.sign_next(&digest)
-                    .map_err(|e| format!("HashMerkle sign failed: {}", e))?,
-            ),
+        let pq_signature = match signer.as_mut() {
+            Some(s) => Some(s.sign(&digest)?),
             None => None,
         };
         let rev = Self {
@@ -1353,7 +1626,7 @@ impl BondRevocationProof {
             }
         }
         if let (Some(pq_root), Some(pq_sig)) = (&self.bond_pq_root, &self.pq_signature) {
-            if !verify_hash_merkle_signature(pq_root, &digest, pq_sig) {
+            if !pq_sig.verify(pq_root, &digest) {
                 return Ok(false);
             }
         } else if mode == PostAlgebraicMode::HashOnlyEmergency || expected_l1_mcqr_root.is_some() {
@@ -1496,20 +1769,25 @@ impl BondCapacityLedger {
             ));
         }
 
-        let pending_leaf = if let (Some(pq_root), Some(pq_sig)) = (&proof.bond_pq_root, &proof.pq_signature) {
-            let leaf_key = (*pq_root, pq_sig.leaf_index);
-            if self.used_wots_leaves.contains(&leaf_key) {
-                return Err("WOTS+ one-time leaf index on bond_pq_root was already consumed".to_string());
-            }
-            if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
-                return Err(format!(
-                    "BondCapacityLedger tracked WOTS+ leaf cap ({}) reached",
-                    MAX_TRACKED_WOTS_LEAVES
-                ));
-            }
-            Some(leaf_key)
-        } else {
-            None
+        let pending_leaf = match (&proof.bond_pq_root, &proof.pq_signature) {
+            (Some(pq_root), Some(pq_sig)) => match pq_sig.leaf_index() {
+                Some(leaf) => {
+                    let leaf_key = (*pq_root, leaf);
+                    if self.used_wots_leaves.contains(&leaf_key) {
+                        return Err("WOTS+ one-time leaf index on bond_pq_root was already consumed".to_string());
+                    }
+                    if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
+                        return Err(format!(
+                            "BondCapacityLedger tracked WOTS+ leaf cap ({}) reached",
+                            MAX_TRACKED_WOTS_LEAVES
+                        ));
+                    }
+                    Some(leaf_key)
+                }
+                // Stateless SLH-DSA signature: no one-time leaf to track.
+                None => None,
+            },
+            _ => None,
         };
 
         // All checks passed; mutate ledger state atomically.
@@ -1573,20 +1851,25 @@ impl BondCapacityLedger {
             ));
         }
 
-        let pending_leaf = if let (Some(pq_root), Some(pq_sig)) = (&rev.bond_pq_root, &rev.pq_signature) {
-            let leaf_key = (*pq_root, pq_sig.leaf_index);
-            if self.used_wots_leaves.contains(&leaf_key) {
-                return Err("WOTS+ one-time leaf index on bond_pq_root was already consumed".to_string());
-            }
-            if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
-                return Err(format!(
-                    "BondCapacityLedger tracked WOTS+ leaf cap ({}) reached",
-                    MAX_TRACKED_WOTS_LEAVES
-                ));
-            }
-            Some(leaf_key)
-        } else {
-            None
+        let pending_leaf = match (&rev.bond_pq_root, &rev.pq_signature) {
+            (Some(pq_root), Some(pq_sig)) => match pq_sig.leaf_index() {
+                Some(leaf) => {
+                    let leaf_key = (*pq_root, leaf);
+                    if self.used_wots_leaves.contains(&leaf_key) {
+                        return Err("WOTS+ one-time leaf index on bond_pq_root was already consumed".to_string());
+                    }
+                    if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
+                        return Err(format!(
+                            "BondCapacityLedger tracked WOTS+ leaf cap ({}) reached",
+                            MAX_TRACKED_WOTS_LEAVES
+                        ));
+                    }
+                    Some(leaf_key)
+                }
+                // Stateless SLH-DSA signature: no one-time leaf to track.
+                None => None,
+            },
+            _ => None,
         };
 
         // All checks passed; mutate ledger state atomically and prune empty inner maps.
@@ -1688,7 +1971,9 @@ impl BondCapacityLedger {
 /// Maximum serialized JSON byte size accepted for a single post-algebraic WoT or bond artifact (`64 KiB`).
 pub const MAX_PQ_ARTIFACT_JSON_BYTES: usize = 65_536;
 /// Maximum hex string length accepted for a serialized [`HashMerkleSignature`] (`8,192` hex chars = `4,096` bytes).
-pub const MAX_PQ_SIG_HEX_LEN: usize = 8_192;
+/// Maximum hex length of a serialized `PqSignature`: the 7,856-byte
+/// SLH-DSA-SHA2-128s signature (HashMerkle signatures are smaller).
+pub const MAX_PQ_SIG_HEX_LEN: usize = 2 * SLH_SIG_BYTES;
 
 fn check_allowed_json_keys(
     fields: &[(String, crate::wot_store::JsonVal)],
@@ -1732,7 +2017,7 @@ fn field_unique_nullable_u64(
     Ok(found)
 }
 
-fn parse_pq_sig_hex(s: &str, label: &str) -> Result<HashMerkleSignature, String> {
+fn parse_pq_sig_hex(s: &str, label: &str) -> Result<PqSignature, String> {
     let t = s.trim();
     if t.len() < 2
         || t.len() > MAX_PQ_SIG_HEX_LEN
@@ -1745,7 +2030,7 @@ fn parse_pq_sig_hex(s: &str, label: &str) -> Result<HashMerkleSignature, String>
         ));
     }
     let raw = hex::decode(t).map_err(|_| format!("invalid hex for {}", label))?;
-    HashMerkleSignature::from_bytes(&raw).map_err(|e| format!("invalid {}: {}", label, e))
+    PqSignature::from_bytes(&raw).map_err(|e| format!("invalid {}: {}", label, e))
 }
 
 /// Unified parsed post-algebraic Web-of-Trust or cryptographic bond-delegation JSON artifact.
@@ -1859,37 +2144,12 @@ impl PqIdentityBinding {
                 pq_kp.max_signatures()
             ));
         }
-        let identity_pubkey = identity_sk.compressed_pubkey();
-        let pq_root = pq_kp.root();
-        let digest = compute_pq_identity_bind_digest(
-            1,
-            &identity_pubkey,
+        Self::create_initial_with_signer(
+            identity_sk,
+            &mut PqSigner::HashMerkleAtLeaf(pq_kp, pq_leaf),
             role,
-            McqrScheme::HashMerkleWotsSha256,
-            &pq_root,
-            None,
             bound_at,
-        );
-        let ecdsa_sig = identity_sk.sign_ecdsa_der(&digest);
-        let pq_sig = pq_kp
-            .sign_at_leaf(pq_leaf, &digest)
-            .map_err(|e| format!("HashMerkle sign failed: {}", e))?;
-        let binding = Self {
-            version: 1,
-            identity_pubkey,
-            role,
-            scheme: McqrScheme::HashMerkleWotsSha256,
-            pq_root,
-            previous_pq_root: None,
-            bound_at,
-            ecdsa_signature: Some(ecdsa_sig),
-            pq_signature: pq_sig,
-            previous_pq_signature: None,
-        };
-        if !binding.verify(PostAlgebraicMode::HybridDual)? {
-            return Err("internal self-verify failed for initial PqIdentityBinding".to_string());
-        }
-        Ok(binding)
+        )
     }
 
     /// Stateless CLI variant of [`Self::create_rotation`] signing at explicit `(prev_leaf, new_leaf)`.
@@ -1903,17 +2163,6 @@ impl PqIdentityBinding {
         role: WotRole,
         bound_at: u64,
     ) -> Result<Self, String> {
-        validate_compressed_pubkey(&identity_pubkey)?;
-        if let Some(sk) = identity_sk {
-            if sk.compressed_pubkey() != identity_pubkey {
-                return Err("identity_sk does not match identity_pubkey".to_string());
-            }
-        }
-        let prev_root = prev_pq_kp.root();
-        let new_root = new_pq_kp.root();
-        if ct_eq_32(&prev_root, &new_root) {
-            return Err("new_pq_kp root must differ from prev_pq_kp root".to_string());
-        }
         if prev_leaf >= prev_pq_kp.max_signatures() {
             return Err(format!(
                 "prev_leaf {} >= prev_pq_kp tree capacity {}",
@@ -1928,43 +2177,14 @@ impl PqIdentityBinding {
                 new_pq_kp.max_signatures()
             ));
         }
-        let digest = compute_pq_identity_bind_digest(
-            1,
-            &identity_pubkey,
-            role,
-            McqrScheme::HashMerkleWotsSha256,
-            &new_root,
-            Some(&prev_root),
-            bound_at,
-        );
-        let ecdsa_signature = identity_sk.map(|sk| sk.sign_ecdsa_der(&digest));
-        let prev_sig = prev_pq_kp
-            .sign_at_leaf(prev_leaf, &digest)
-            .map_err(|e| format!("previous HashMerkle sign failed: {}", e))?;
-        let new_sig = new_pq_kp
-            .sign_at_leaf(new_leaf, &digest)
-            .map_err(|e| format!("new HashMerkle sign failed: {}", e))?;
-        let mode = if ecdsa_signature.is_some() {
-            PostAlgebraicMode::HybridDual
-        } else {
-            PostAlgebraicMode::HashOnlyEmergency
-        };
-        let binding = Self {
-            version: 1,
+        Self::create_rotation_with_signers(
             identity_pubkey,
+            identity_sk,
+            &mut PqSigner::HashMerkleAtLeaf(prev_pq_kp, prev_leaf),
+            &mut PqSigner::HashMerkleAtLeaf(new_pq_kp, new_leaf),
             role,
-            scheme: McqrScheme::HashMerkleWotsSha256,
-            pq_root: new_root,
-            previous_pq_root: Some(prev_root),
             bound_at,
-            ecdsa_signature,
-            pq_signature: new_sig,
-            previous_pq_signature: Some(prev_sig),
-        };
-        if !binding.verify(mode)? {
-            return Err("internal self-verify failed for rotated PqIdentityBinding".to_string());
-        }
-        Ok(binding)
+        )
     }
 
     pub fn from_json(raw: &str) -> Result<Self, String> {
@@ -2084,20 +2304,6 @@ impl PqWotAttestation {
         issued_at: u64,
         note_hash: [u8; 32],
     ) -> Result<Self, String> {
-        if let Some(sk) = issuer_sk {
-            if sk.compressed_pubkey() != issuer_pubkey {
-                return Err("issuer_sk does not match issuer_pubkey".to_string());
-            }
-        }
-        let issuer_pq_root = issuer_pq_kp.root();
-        Self::validate_raw_fields(
-            1,
-            &issuer_pubkey,
-            &issuer_pq_root,
-            &subject_pubkey,
-            subject_pq_root.as_ref(),
-            kind,
-        )?;
         if pq_leaf >= issuer_pq_kp.max_signatures() {
             return Err(format!(
                 "pq_leaf {} >= issuer_pq_kp tree capacity {}",
@@ -2105,43 +2311,17 @@ impl PqWotAttestation {
                 issuer_pq_kp.max_signatures()
             ));
         }
-        let digest = compute_pq_attestation_digest(
-            1,
-            &issuer_pubkey,
-            &issuer_pq_root,
-            &subject_pubkey,
-            subject_pq_root.as_ref(),
-            role,
-            kind,
-            issued_at,
-            &note_hash,
-        );
-        let ecdsa_signature = issuer_sk.map(|sk| sk.sign_ecdsa_der(&digest));
-        let pq_signature = issuer_pq_kp
-            .sign_at_leaf(pq_leaf, &digest)
-            .map_err(|e| format!("HashMerkle sign failed: {}", e))?;
-        let mode = if ecdsa_signature.is_some() {
-            PostAlgebraicMode::HybridDual
-        } else {
-            PostAlgebraicMode::HashOnlyEmergency
-        };
-        let att = Self {
-            version: 1,
+        Self::create_signed_with_signer(
             issuer_pubkey,
-            issuer_pq_root,
+            issuer_sk,
+            &mut PqSigner::HashMerkleAtLeaf(issuer_pq_kp, pq_leaf),
             subject_pubkey,
             subject_pq_root,
             role,
             kind,
             issued_at,
             note_hash,
-            ecdsa_signature,
-            pq_signature,
-        };
-        if !att.verify(mode)? {
-            return Err("internal self-verify failed for PqWotAttestation".to_string());
-        }
-        Ok(att)
+        )
     }
 
     pub fn from_json(raw: &str) -> Result<Self, String> {
@@ -2293,22 +2473,6 @@ impl BondDelegationProof {
         issued_at: u64,
         expires_at: Option<u64>,
     ) -> Result<Self, String> {
-        let (canonical_net, _) = canonical_network_tag(network)?;
-        let bond_pubkey = bond_sk.compressed_pubkey();
-        validate_compressed_pubkey(&operator_pubkey)?;
-        let canonical_addr =
-            verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
-        if share_bps == 0 || share_bps > FULL_BOND_SHARE_BPS {
-            return Err(format!(
-                "share_bps {} must be in 1..={}",
-                share_bps, FULL_BOND_SHARE_BPS
-            ));
-        }
-        if let Some(exp) = expires_at {
-            if exp <= issued_at {
-                return Err("expires_at must be strictly greater than issued_at".to_string());
-            }
-        }
         if let Some((kp, leaf)) = bond_pq {
             if leaf >= kp.max_signatures() {
                 return Err(format!(
@@ -2318,45 +2482,18 @@ impl BondDelegationProof {
                 ));
             }
         }
-        let bond_pq_root = bond_pq.map(|(kp, _)| kp.root());
-        let digest = compute_bond_delegation_digest(
-            1,
-            canonical_net,
-            &canonical_addr,
-            &bond_pubkey,
-            bond_pq_root.as_ref(),
-            &operator_pubkey,
-            role,
-            share_bps,
-            issued_at,
-            expires_at,
-        );
-        let ecdsa_sig = bond_sk.sign_ecdsa_der(&digest);
-        let pq_signature = match bond_pq {
-            Some((kp, leaf)) => Some(
-                kp.sign_at_leaf(leaf, &digest)
-                    .map_err(|e| format!("HashMerkle sign failed: {}", e))?,
-            ),
-            None => None,
-        };
-        let proof = Self {
-            version: 1,
-            network: canonical_net.to_string(),
-            bond_address: canonical_addr,
-            bond_pubkey,
-            bond_pq_root,
+        let mut signer = bond_pq.map(|(kp, leaf)| PqSigner::HashMerkleAtLeaf(kp, leaf));
+        Self::create_signed_with_signer(
+            network,
+            bond_address,
+            bond_sk,
+            signer.as_mut(),
             operator_pubkey,
             role,
             share_bps,
             issued_at,
             expires_at,
-            ecdsa_signature: Some(ecdsa_sig),
-            pq_signature,
-        };
-        if !proof.verify(PostAlgebraicMode::HybridDual, bond_pq_root.as_ref())? {
-            return Err("internal self-verify failed for BondDelegationProof".to_string());
-        }
-        Ok(proof)
+        )
     }
 
     pub fn from_json(raw: &str) -> Result<Self, String> {
@@ -2479,21 +2616,11 @@ impl BondRevocationProof {
         role: WotRole,
         revoked_at: u64,
     ) -> Result<Self, String> {
-        validate_compressed_pubkey(&bond_pubkey)?;
-        validate_compressed_pubkey(&operator_pubkey)?;
-        if let Some(sk) = bond_sk {
-            if sk.compressed_pubkey() != bond_pubkey {
-                return Err("bond_sk does not match bond_pubkey".to_string());
-            }
-        }
         if bond_sk.is_none() && bond_pq.is_none() {
             return Err(
                 "BondRevocationProof requires at least one of bond_sk or bond_pq".to_string(),
             );
         }
-        let (canonical_net, _) = canonical_network_tag(network)?;
-        let canonical_addr =
-            verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
         if let Some((kp, leaf)) = bond_pq {
             if leaf >= kp.max_signatures() {
                 return Err(format!(
@@ -2503,46 +2630,17 @@ impl BondRevocationProof {
                 ));
             }
         }
-        let bond_pq_root = bond_pq.map(|(kp, _)| kp.root());
-        let digest = compute_bond_revocation_digest(
-            1,
-            canonical_net,
-            &canonical_addr,
-            &bond_pubkey,
-            bond_pq_root.as_ref(),
-            &operator_pubkey,
-            role,
-            revoked_at,
-        );
-        let ecdsa_signature = bond_sk.map(|sk| sk.sign_ecdsa_der(&digest));
-        let pq_signature = match bond_pq {
-            Some((kp, leaf)) => Some(
-                kp.sign_at_leaf(leaf, &digest)
-                    .map_err(|e| format!("HashMerkle sign failed: {}", e))?,
-            ),
-            None => None,
-        };
-        let rev = Self {
-            version: 1,
-            network: canonical_net.to_string(),
-            bond_address: canonical_addr,
+        let mut signer = bond_pq.map(|(kp, leaf)| PqSigner::HashMerkleAtLeaf(kp, leaf));
+        Self::create_signed_with_signer(
+            network,
+            bond_address,
+            bond_sk,
             bond_pubkey,
-            bond_pq_root,
+            signer.as_mut(),
             operator_pubkey,
             role,
             revoked_at,
-            ecdsa_signature,
-            pq_signature,
-        };
-        let mode = if rev.ecdsa_signature.is_some() {
-            PostAlgebraicMode::HybridDual
-        } else {
-            PostAlgebraicMode::HashOnlyEmergency
-        };
-        if !rev.verify(mode, bond_pq_root.as_ref())? {
-            return Err("internal self-verify failed for BondRevocationProof".to_string());
-        }
-        Ok(rev)
+        )
     }
 
     pub fn from_json(raw: &str) -> Result<Self, String> {
@@ -2666,7 +2764,7 @@ mod tests {
             1_700_000_000,
         )
         .unwrap();
-        assert_eq!(seed_bind.pq_signature.leaf_index, 0);
+        assert_eq!(seed_bind.pq_signature.leaf_index(), Some(0));
         overlay
             .ingest_identity_binding(seed_bind, PostAlgebraicMode::HybridDual)
             .unwrap();
@@ -3495,5 +3593,194 @@ mod tests {
         assert!(
             PqIdentityBinding::from_json(&corrupt_hex_after(&bind_json, "pq_root")).is_err()
         );
+    }
+
+    #[test]
+    fn slh_dsa_default_scheme_end_to_end() {
+        use mastercoin_wire::slhdsa::slh_keypair_from_master_seed;
+        // Job 20261214-2139 step 2: SLH-DSA (0x02) is the default WoT
+        // signing scheme. Synthetic test keys only.
+        let id_sk = SecretKey::from_bytes([0x51; 32], Network::Mainnet).unwrap();
+        let subj_sk = SecretKey::from_bytes([0x52; 32], Network::Mainnet).unwrap();
+        let (slh_sk, slh_pk) = slh_keypair_from_master_seed(&[0x61; 32], 0x02).unwrap();
+
+        // Initial SLH-DSA identity binding: scheme 0x02, stateless (no leaf).
+        let bind = PqIdentityBinding::create_initial_with_signer(
+            &id_sk,
+            &mut PqSigner::SlhDsa(&slh_sk),
+            WotRole::Arbiter,
+            1_700_001_000,
+        )
+        .unwrap();
+        assert_eq!(bind.scheme, McqrScheme::SlhDsaSha2_128s);
+        assert_eq!(bind.pq_root, slh_pk);
+        assert_eq!(bind.pq_signature.leaf_index(), None);
+        assert!(bind.verify(PostAlgebraicMode::HybridDual).unwrap());
+        assert_eq!(
+            PqIdentityBinding::from_json(&bind.to_json()).unwrap(),
+            bind,
+            "SLH-DSA binding JSON roundtrip"
+        );
+
+        let mut overlay = PqWotOverlay::new();
+        overlay
+            .ingest_identity_binding(bind, PostAlgebraicMode::HybridDual)
+            .unwrap();
+        // Stateless signatures consume no tracked leaves.
+        assert_eq!(overlay.used_wots_leaves.len(), 0);
+
+        // SLH-DSA vouch attestation + JSON roundtrip + overlay ingest.
+        let subj_bind = PqIdentityBinding::create_initial_with_signer(
+            &subj_sk,
+            &mut PqSigner::SlhDsa(&slh_keypair_from_master_seed(&[0x62; 32], 0x02).unwrap().0),
+            WotRole::PoolOperator,
+            1_700_001_010,
+        )
+        .unwrap();
+        let subj_root = subj_bind.pq_root;
+        overlay
+            .ingest_identity_binding(subj_bind, PostAlgebraicMode::HybridDual)
+            .unwrap();
+        let att = PqWotAttestation::create_signed_with_signer(
+            id_sk.compressed_pubkey(),
+            Some(&id_sk),
+            &mut PqSigner::SlhDsa(&slh_sk),
+            subj_sk.compressed_pubkey(),
+            Some(subj_root),
+            WotRole::PoolOperator,
+            AttestationKind::Vouch { weight: 80 },
+            1_700_001_020,
+            [0x77; 32],
+        )
+        .unwrap();
+        assert!(att.verify(PostAlgebraicMode::HybridDual).unwrap());
+        assert_eq!(
+            PqWotAttestation::from_json(&att.to_json()).unwrap(),
+            att,
+            "SLH-DSA attestation JSON roundtrip"
+        );
+        overlay
+            .ingest_attestation(att, WotRole::Arbiter, PostAlgebraicMode::HybridDual)
+            .unwrap();
+
+        // Mixed-scheme rotation (0x01 HashMerkle -> 0x02 SLH-DSA) verifies
+        // in HashOnlyEmergency mode and roundtrips with both sig types.
+        let mig_sk = SecretKey::from_bytes([0x53; 32], Network::Mainnet).unwrap();
+        let mut hm_kp = HashMerkleKeypair::from_seed([0x63; 32], 3).unwrap();
+        let hm_bind = PqIdentityBinding::create_initial(
+            &mig_sk,
+            &mut hm_kp,
+            WotRole::Arbiter,
+            1_700_001_100,
+        )
+        .unwrap();
+        overlay
+            .ingest_identity_binding(hm_bind, PostAlgebraicMode::HybridDual)
+            .unwrap();
+        let (new_slh_sk, new_slh_pk) =
+            slh_keypair_from_master_seed(&[0x64; 32], 0x02).unwrap();
+        let rot = PqIdentityBinding::create_rotation_with_signers(
+            mig_sk.compressed_pubkey(),
+            None,
+            &mut PqSigner::HashMerkleNext(&mut hm_kp),
+            &mut PqSigner::SlhDsa(&new_slh_sk),
+            WotRole::Arbiter,
+            1_700_001_200,
+        )
+        .unwrap();
+        assert_eq!(rot.scheme, McqrScheme::SlhDsaSha2_128s);
+        assert_eq!(rot.pq_root, new_slh_pk);
+        assert!(rot
+            .previous_pq_signature
+            .as_ref()
+            .unwrap()
+            .leaf_index()
+            .is_some());
+        assert!(rot.verify(PostAlgebraicMode::HashOnlyEmergency).unwrap());
+        assert_eq!(
+            PqIdentityBinding::from_json(&rot.to_json()).unwrap(),
+            rot,
+            "mixed-scheme rotation JSON roundtrip"
+        );
+        overlay
+            .ingest_identity_binding(rot, PostAlgebraicMode::HashOnlyEmergency)
+            .unwrap();
+
+        // SLH-DSA bond delegation + revocation through the ledger.
+        let bond_sk = SecretKey::from_bytes([0x54; 32], Network::Mainnet).unwrap();
+        let (bond_slh_sk, bond_slh_pk) =
+            slh_keypair_from_master_seed(&[0x65; 32], 0x03).unwrap();
+        let bond_addr =
+            Address::p2wpkh_from_pubkey(&bond_sk.compressed_pubkey(), Network::Mainnet).encode();
+        let del = BondDelegationProof::create_signed_with_signer(
+            "mainnet",
+            bond_addr.clone(),
+            &bond_sk,
+            Some(&mut PqSigner::SlhDsa(&bond_slh_sk)),
+            subj_sk.compressed_pubkey(),
+            WotRole::PoolOperator,
+            5_000,
+            1_700_001_300,
+            None,
+        )
+        .unwrap();
+        assert_eq!(del.bond_pq_root, Some(bond_slh_pk));
+        assert!(del
+            .verify(PostAlgebraicMode::HybridDual, Some(&bond_slh_pk))
+            .unwrap());
+        assert_eq!(
+            BondDelegationProof::from_json(&del.to_json()).unwrap(),
+            del,
+            "SLH-DSA bond delegation JSON roundtrip"
+        );
+        let mut ledger = BondCapacityLedger::new();
+        ledger
+            .ingest_delegation(
+                del,
+                1_700_001_400,
+                PostAlgebraicMode::HybridDual,
+                Some(&bond_slh_pk),
+            )
+            .unwrap();
+        assert!(ledger.used_wots_leaves.is_empty());
+        let rev = BondRevocationProof::create_signed_with_signer(
+            "mainnet",
+            bond_addr,
+            Some(&bond_sk),
+            bond_sk.compressed_pubkey(),
+            Some(&mut PqSigner::SlhDsa(&bond_slh_sk)),
+            subj_sk.compressed_pubkey(),
+            WotRole::PoolOperator,
+            1_700_001_500,
+        )
+        .unwrap();
+        assert_eq!(
+            BondRevocationProof::from_json(&rev.to_json()).unwrap(),
+            rev,
+            "SLH-DSA bond revocation JSON roundtrip"
+        );
+        ledger
+            .ingest_revocation(rev, PostAlgebraicMode::HybridDual, Some(&bond_slh_pk))
+            .unwrap();
+
+        // Tampering with an SLH-DSA signature fails verification.
+        let mut bad = PqWotAttestation::create_signed_with_signer(
+            id_sk.compressed_pubkey(),
+            Some(&id_sk),
+            &mut PqSigner::SlhDsa(&slh_sk),
+            subj_sk.compressed_pubkey(),
+            Some(subj_root),
+            WotRole::PoolOperator,
+            AttestationKind::Vouch { weight: 10 },
+            1_700_001_600,
+            [0x78; 32],
+        )
+        .unwrap();
+        if let PqSignature::SlhDsa(ref mut bytes) = bad.pq_signature {
+            bytes[100] ^= 0x01;
+        } else {
+            panic!("expected SLH-DSA signature");
+        }
+        assert!(!bad.verify(PostAlgebraicMode::HybridDual).unwrap());
     }
 }
