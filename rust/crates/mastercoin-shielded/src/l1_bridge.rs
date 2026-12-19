@@ -1019,12 +1019,18 @@ fn parse_and_verify_bridge_state(
     // Turnstile ledger maps. Absent in pre-ledger state files -> empty = fail-closed.
     let mut reserve_credited: BTreeMap<u32, u128> = BTreeMap::new();
     let mut exits_dispatched: BTreeMap<u32, u128> = BTreeMap::new();
+    let mut seen_payload_keys: BTreeSet<String> = BTreeSet::new();
     loop {
         scur.skip_ws();
         if scur.consume(b'}') {
             break;
         }
         let key = scur.parse_string()?;
+        if !seen_payload_keys.insert(key.clone()) {
+            return Err(format!(
+                "duplicate field '{key}' in bridge state payload"
+            ));
+        }
         scur.skip_ws();
         if !scur.consume(b':') {
             return Err("expected ':' in bridge state payload".to_string());
@@ -1065,7 +1071,11 @@ fn parse_and_verify_bridge_state(
                     }
                     hcur.skip_ws();
                     let hv = hcur.parse_string()?;
-                    block_hashes.insert(h, hv);
+                    if block_hashes.insert(h, hv).is_some() {
+                        return Err(format!(
+                            "duplicate block height {h} in bridge state block_hashes"
+                        ));
+                    }
                     hcur.skip_ws();
                     if hcur.consume(b',') {
                         continue;
@@ -1087,7 +1097,11 @@ fn parse_and_verify_bridge_state(
                         break;
                     }
                     let id = mcur.parse_string()?;
-                    minted_txids.insert(id);
+                    if !minted_txids.insert(id) {
+                        return Err(
+                            "duplicate entry in bridge state minted_txids".to_string()
+                        );
+                    }
                     mcur.skip_ws();
                     if mcur.consume(b',') {
                         continue;
@@ -1143,6 +1157,13 @@ fn parse_and_verify_bridge_state(
     if schema != BRIDGE_STATE_SCHEMA {
         return Err(format!("unsupported bridge state schema '{schema}'"));
     }
+    validate_bridge_state_consistency(
+        &last_scanned_height,
+        &block_hashes,
+        &pending_pegouts,
+        &reserve_credited,
+        &exits_dispatched,
+    )?;
     Ok((
         last_scanned_height,
         block_hashes,
@@ -1151,6 +1172,109 @@ fn parse_and_verify_bridge_state(
         reserve_credited,
         exits_dispatched,
     ))
+}
+
+/// Fail-closed structural validation of a checksum-verified bridge state.
+///
+/// The integrity hash proves the file was not corrupted in transit; it does
+/// not prove the ledger is internally consistent. A state file written by
+/// `serialize_state_payload` always satisfies these invariants, so a
+/// violation means the file was hand-crafted or produced by a buggy writer:
+/// refuse to load (peg-outs stay halted) rather than load-and-hope.
+///
+/// Invariants enforced here (all locally checkable from the file itself):
+/// - every `block_hashes` height is <= `last_scanned_height`, and the map is
+///   empty when no height has been scanned yet (the writer inserts a hash
+///   only together with advancing `last_scanned_height`, and rollback
+///   truncates both together);
+/// - every pending peg-out has a non-zero amount and a non-empty exit
+///   address;
+/// - per asset, `exits_dispatched` never exceeds `reserve_credited`, and an
+///   asset with dispatched exits must have a reserve credit;
+/// - per asset, dispatched exits plus still-pending peg-outs never exceed
+///   the reserve credited for that asset, and a pending peg-out for an
+///   asset with no reserve credit references an unknown credit.
+///
+/// NOT checkable at load time: per-deposit consistency (e.g. that a
+/// specific reserve credit corresponds to a deposit txid in
+/// `minted_txids`). The on-disk ledger stores only per-asset aggregates,
+/// not per-deposit credit records, so that mapping is not present in the
+/// file to validate against. Duplicate raw entries that a map/set would
+/// silently collapse (duplicate minted txids, block heights, asset keys,
+/// payload fields) are rejected during parsing, before this runs.
+fn validate_bridge_state_consistency(
+    last_scanned_height: &Option<u64>,
+    block_hashes: &BTreeMap<u64, String>,
+    pending_pegouts: &[PendingPegout],
+    reserve_credited: &BTreeMap<u32, u128>,
+    exits_dispatched: &BTreeMap<u32, u128>,
+) -> Result<(), String> {
+    match last_scanned_height {
+        Some(h) => {
+            if let Some((&bad, _)) = block_hashes.range((h + 1)..).next() {
+                return Err(format!(
+                    "bridge state block_hashes contains height {bad} above last_scanned_height {h}"
+                ));
+            }
+        }
+        None => {
+            if !block_hashes.is_empty() {
+                return Err(
+                    "bridge state block_hashes non-empty but last_scanned_height is null"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let mut pending_by_asset: BTreeMap<u32, u128> = BTreeMap::new();
+    for p in pending_pegouts {
+        if p.amount_atomic == 0 {
+            return Err(format!(
+                "bridge state pending peg-out for asset {} has zero amount",
+                p.asset_id
+            ));
+        }
+        if p.exit_address.is_empty() {
+            return Err(format!(
+                "bridge state pending peg-out for asset {} has empty exit_address",
+                p.asset_id
+            ));
+        }
+        let cur = pending_by_asset.entry(p.asset_id).or_insert(0u128);
+        let new_total = cur
+            .checked_add(p.amount_atomic as u128)
+            .ok_or_else(|| "bridge state pending peg-out total overflow".to_string())?;
+        *cur = new_total;
+    }
+    for (asset, dispatched) in exits_dispatched {
+        let Some(credited) = reserve_credited.get(asset) else {
+            return Err(format!(
+                "bridge state exits_dispatched for asset {asset} has no reserve_credited entry"
+            ));
+        };
+        if dispatched > credited {
+            return Err(format!(
+                "bridge state asset {asset}: exits_dispatched {dispatched} exceeds reserve_credited {credited}"
+            ));
+        }
+    }
+    for (asset, pending_total) in &pending_by_asset {
+        let Some(credited) = reserve_credited.get(asset) else {
+            return Err(format!(
+                "bridge state pending peg-outs for asset {asset} have no reserve_credited entry (unknown credit)"
+            ));
+        };
+        let dispatched = exits_dispatched.get(asset).copied().unwrap_or(0);
+        let committed = dispatched
+            .checked_add(*pending_total)
+            .ok_or_else(|| "bridge state committed-exit total overflow".to_string())?;
+        if committed > *credited {
+            return Err(format!(
+                "bridge state asset {asset}: exits_dispatched {dispatched} + pending {pending_total} exceeds reserve_credited {credited}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parse a `{"<asset_id>":<amount>,...}` map (turnstile ledger fields in bridge state).
@@ -1177,7 +1301,11 @@ fn parse_asset_amount_map(obj: &str) -> Result<BTreeMap<u32, u128>, String> {
         let amt: u128 = v
             .parse()
             .map_err(|_| "invalid amount in turnstile ledger".to_string())?;
-        out.insert(asset, amt);
+        if out.insert(asset, amt).is_some() {
+            return Err(format!(
+                "duplicate asset id {asset} in turnstile ledger map"
+            ));
+        }
         cur.skip_ws();
         if cur.consume(b',') {
             continue;
@@ -1986,6 +2114,137 @@ fn extract_decimal_8_atomic(json: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod turnstile_tests {
     use super::*;
+
+    fn state_envelope(payload: &str) -> String {
+        format!(
+            "{{\"integrity_sha256\":\"{}\",\"state\":{}}}",
+            hex::encode(&sha256(payload.as_bytes())),
+            payload
+        )
+    }
+
+    fn valid_payload() -> String {
+        format!(
+            "{{\"schema\":\"{}\",\"last_scanned_height\":100,\"block_hashes\":{{\"99\":\"aa\",\"100\":\"bb\"}},\"minted_txids\":[\"tx1\"],\"pending_pegouts\":[{{\"asset_id\":0,\"amount_atomic\":500,\"exit_address\":\"tb1qexit\",\"release_after_epoch\":3}}],\"reserve_credited\":{{\"0\":1000}},\"exits_dispatched\":{{\"0\":400}}}}",
+            BRIDGE_STATE_SCHEMA
+        )
+    }
+
+    fn load(payload: &str) -> Result<(), String> {
+        parse_and_verify_bridge_state(&state_envelope(payload)).map(|_| ())
+    }
+
+    #[test]
+    fn state_validation_valid_control_loads() {
+        let (h, hashes, minted, pending, reserve, exits) =
+            parse_and_verify_bridge_state(&state_envelope(&valid_payload()))
+                .expect("valid state must load");
+        assert_eq!(h, Some(100));
+        assert_eq!(hashes.len(), 2);
+        assert!(minted.contains("tx1"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(reserve.get(&0), Some(&1000));
+        assert_eq!(exits.get(&0), Some(&400));
+    }
+
+    #[test]
+    fn state_validation_rejects_duplicate_minted_txid() {
+        let p = valid_payload().replace(
+            "\"minted_txids\":[\"tx1\"]",
+            "\"minted_txids\":[\"tx1\",\"tx1\"]",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_duplicate_block_height() {
+        let p = valid_payload().replace(
+            "\"99\":\"aa\"",
+            "\"99\":\"aa\",\"99\":\"cc\"",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_duplicate_asset_key() {
+        let p = valid_payload().replace(
+            "\"reserve_credited\":{\"0\":1000}",
+            "\"reserve_credited\":{\"0\":1000,\"0\":1000}",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_duplicate_payload_field() {
+        let p = valid_payload().replace(
+            "\"exits_dispatched\":{\"0\":400}",
+            "\"exits_dispatched\":{\"0\":400},\"reserve_credited\":{\"0\":1000}",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_exits_above_reserve() {
+        let p = valid_payload().replace(
+            "\"exits_dispatched\":{\"0\":400}",
+            "\"exits_dispatched\":{\"0\":1001}",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_exits_without_credit() {
+        let p = valid_payload().replace(
+            "\"exits_dispatched\":{\"0\":400}",
+            "\"exits_dispatched\":{\"0\":400,\"7\":1}",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_pending_unknown_credit() {
+        let p = valid_payload().replace(
+            "\"asset_id\":0,\"amount_atomic\":500",
+            "\"asset_id\":9,\"amount_atomic\":500",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_pending_plus_exits_above_reserve() {
+        let p = valid_payload().replace(
+            "\"exits_dispatched\":{\"0\":400}",
+            "\"exits_dispatched\":{\"0\":600}",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_zero_amount_pegout() {
+        let p = valid_payload().replace(
+            "\"amount_atomic\":500",
+            "\"amount_atomic\":0",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_hash_above_last_scanned() {
+        let p = valid_payload().replace(
+            "\"100\":\"bb\"",
+            "\"101\":\"bb\"",
+        );
+        assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn state_validation_rejects_hashes_with_null_height() {
+        let p = valid_payload().replace(
+            "\"last_scanned_height\":100",
+            "\"last_scanned_height\":null",
+        );
+        assert!(load(&p).is_err());
+    }
 
     fn watcher() -> L1BridgeWatcher {
         L1BridgeWatcher::new(
