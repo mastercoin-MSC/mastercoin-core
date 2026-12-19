@@ -241,13 +241,14 @@ pkt_size 37; Class B candidates = 2,749, of which type 185/186
 = 0 (types seen: 0 x2,494, 50 x201, 54 x34, 51 x16, garbage x4).
 A supplementary split-push pass (encodings where the first
 OP_RETURN push holds only the marker plus 0-3 payload bytes —
-the one shape the contiguous-marker prefilter cannot see) was
-running at the time this report was finalized and is not folded
-in; Section 6's omnicore.log type-line census independently
-covers that shape (every 185/186 the node attempted over a
-window-covering parse segment is listed, and it is exactly
-these 17), and no GetScriptPushes difference between the trees
-can alias an OP_RETURN output (Appendix).
+the one shape the contiguous-marker prefilter cannot see;
+scan_supplement.py, 875 s, all 417,705 blocks re-read, 12
+split-candidate blocks fully parsed) found exactly one
+185/186 — the already-listed 37-byte row at 650077 — and no
+others, so no split-push 185/186 exists in the window either.
+Section 6's independent omnicore.log type-line census agrees:
+every 185/186 the node attempted over a window-covering parse
+segment is exactly these 17.
 
 ## 4. Enumeration — B2 (task 3)
 
@@ -281,12 +282,14 @@ parsed transactions: 0). Exodus-script transactions in window:
 2,795.
 
 Positive control (targeted re-parse of the 654 blocks holding
-the 2,749 Exodus+multisig candidates): 3,504 bare-multisig
-outputs in Exodus transactions, key-count distribution
-{2 keys: 2,603; 3 keys: 901} — nothing close to the 17-20 range
-— and zero occurrences of 01 11..14 ae at ANY position of any
-output script in those transactions (not just suffix), so the
-zero is not an off-by-one in suffix handling.
+the 2,749 Exodus+multisig candidates, and independently the
+full-window supplementary pass over all 700 Exodus-script
+blocks): 3,504 bare-multisig outputs in Exodus transactions,
+key-count distribution {2 keys: 2,603; 3 keys: 901} — nothing
+close to the 17-20 range — and zero occurrences of
+01 11..14 ae at ANY position of any output script in those
+transactions (not just suffix), so the zero is not an
+off-by-one in suffix handling. Both passes agree exactly.
 
 ## 5. Verdict logic (task 4)
 
@@ -387,10 +390,8 @@ Artifacts in the job work directory
 - headers.tsv (980,879 rows), classc_185_186.jsonl (17 rows),
   classb_candidates.jsonl (2,749 rows), classb_alltypes.jsonl,
   classb_185_186.jsonl (0 rows), b2_hits.jsonl (0 rows),
-  b2_control.json, prevtx_cache.json, log_185186.txt.
-  (scan_supplement.py is the split-push pass noted in Section 3;
-  it had not finished when this report was finalized, so no
-  supplement_results.json is cited above.)
+  b2_control.json, supplement_results.json, prevtx_cache.json,
+  log_185186.txt.
 - This report as consensus-scan-b1b2-report.md.
 
 Scope notes / residual limitations:
@@ -399,6 +400,7 @@ Scope notes / residual limitations:
   version/type bytes contiguous in the block image; encodings
   that split the payload so the first OP_RETURN push holds
   only the marker plus 0-3 payload bytes are covered by the
+  supplementary split-push pass of Section 3 and by the
   independent omnicore.log type-line census of Section 6,
   which counts every 185/186 the node attempted to interpret
   over a window-covering parse segment. A payload only
