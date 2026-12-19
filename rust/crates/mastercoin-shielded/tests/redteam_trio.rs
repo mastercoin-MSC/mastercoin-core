@@ -12,6 +12,13 @@ use mastercoin_shielded::sha256::sha256;
 fn ops() -> [[u8; 33]; 3] {
     [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
 }
+fn op_secrets() -> [mastercoin_shielded::secp256k1::Scalar; 3] {
+    [synthetic_secret(b"op1"), synthetic_secret(b"op2"), synthetic_secret(b"op3")]
+}
+fn quorum(pool: &[u8; 32], epoch: u32, reg: &BindingRegistry) -> QuorumCheckpoint {
+    let secrets = op_secrets();
+    quorum_checkpoint(pool, epoch, reg, &secrets[..2])
+}
 fn holder() -> [u8; 33] {
     synthetic_pubkey(b"holder-A")
 }
@@ -53,7 +60,7 @@ fn f1_note_double_binding_to_two_vaults_refused() {
     assert_eq!(reg.bind(&n, &vault_a, 100_000), Err(ForceExitError::DoubleClaim));
     // A proof for vault A does not verify when presented for vault B.
     let pool_id = [42u8; 32];
-    let checkpoint = quorum_checkpoint(&pool_id, 1, &reg, vec![ops()[0], ops()[1]]);
+    let checkpoint = quorum(&pool_id, 1, &reg);
     let proof_a = BindingProof {
         note_commitment: n,
         vault_outpoint: vault_a,
@@ -295,7 +302,7 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
                 .unwrap(),
         );
     }
-    let checkpoint = quorum_checkpoint(&pool_id, 3, &reg, vec![ops()[0], ops()[1]]);
+    let checkpoint = quorum(&pool_id, 3, &reg);
     let (op0, v0) = &plan.vaults[0];
     let spk = v0.script_pubkey().unwrap();
     let ws = v0.witness_script();
@@ -355,7 +362,7 @@ fn binding_wrong_pool_or_epoch_equivocation_detected() {
     let idx = reg.bind(&note(5), &op, 100_000).unwrap();
     let pool_id = [42u8; 32];
     let anchor = anchor_binding_root(&pool_id, 7, &reg);
-    let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, vec![ops()[0], ops()[1]]);
+    let checkpoint = quorum(&pool_id, 7, &reg);
     let proof = BindingProof {
         note_commitment: note(5),
         vault_outpoint: op,
