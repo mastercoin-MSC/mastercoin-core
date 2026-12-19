@@ -280,6 +280,18 @@ bool CMPSPInfo::updateSP(uint32_t propertyId, const Entry& info, int block)
 }
 
 
+bool CMPSPInfo::RestoreSP(uint32_t propertyId, const Entry& info, int block)
+{
+    // cannot restore implied SP
+    if (OMNI_PROPERTY_MSC == propertyId || OMNI_PROPERTY_TMSC == propertyId) {
+        return false;
+    }
+    if (!Write(KeyToString(CUpdatePropertyKey{propertyId, uint32_t(block)}), ValueToString(info))) {
+        return false;
+    }
+    return Write(CLookupTxKey{info.txid}, propertyId);
+}
+
 uint32_t CMPSPInfo::putSP(uint8_t ecosystem, const Entry& info, int block)
 {
     uint32_t propertyId = 0;

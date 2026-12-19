@@ -1,0 +1,423 @@
+/**
+ * @file snapshot.cpp
+ *
+ * Verified state snapshot export/import (Fast sync Phase 2, issue #425;
+ * design: doc/mastercoin/design/FAST-SYNC-STATE-SNAPSHOT.md).
+ *
+ * A snapshot is a directory containing manifest.txt, the seven
+ * MP_persist payload files for the cutover block (written by the
+ * existing PersistInMemoryState() writers, each carrying its embedded
+ * "!<hash>" line), and spinfo.dat, a versioned export of the full
+ * CMPSPInfo entries. History databases are excluded with the explicit
+ * verdicts in doc/mastercoin/design/FAST-SYNC-PHASE2-NOTES.md.
+ */
+
+#include <omnicore/snapshot.h>
+
+#include <omnicore/consensushash.h>
+#include <omnicore/dbbase.h>
+#include <omnicore/dbspinfo.h>
+#include <omnicore/dex.h>
+#include <omnicore/log.h>
+#include <omnicore/mdex.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/peg.h>
+#include <omnicore/persistence.h>
+#include <omnicore/sp.h>
+#include <omnicore/tally.h>
+#include <omnicore/utilsbitcoin.h>
+#include <omnicore/version.h>
+
+#include <chain.h>
+#include <chainparams.h>
+#include <hash.h>
+#include <tinyformat.h>
+#include <util/strencodings.h>
+#include <util/system.h>
+
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace mastercore;
+
+extern fs::path pathStateFiles;
+
+namespace mastercore
+{
+
+const int SNAPSHOT_FORMAT_VERSION = 1;
+const int SNAPSHOT_CUTOVER_WORKING_HEIGHT = 562708;
+
+// Must match statePrefix[] in persistence.cpp (enum FILETYPES order).
+static const char* const SNAPSHOT_FILE_PREFIX[NUM_FILETYPES] = {
+    "balances", "offers", "accepts", "globals", "crowdsales", "mdexorders", "pegstate",
+};
+static const char* const SNAPSHOT_SPINFO_FILE = "spinfo.dat";
+static const char* const SNAPSHOT_MANIFEST_FILE = "manifest.txt";
+
+static std::string PersistFileName(const char* prefix, const uint256& blockHash)
+{
+    return strprintf("%s-%s.dat", prefix, blockHash.ToString());
+}
+
+static bool Sha256File(const fs::path& path, std::string& hexOut)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    CSHA256 hasher;
+    char buf[8192];
+    while (file.good()) {
+        file.read(buf, sizeof(buf));
+        const std::streamsize n = file.gcount();
+        if (n > 0) hasher.Write(reinterpret_cast<const unsigned char*>(buf), n);
+    }
+    unsigned char digest[CSHA256::OUTPUT_SIZE];
+    hasher.Finalize(digest);
+    hexOut = HexStr(Span<const unsigned char>(digest, CSHA256::OUTPUT_SIZE));
+    return true;
+}
+
+// Recomputes the embedded "!<hash>" of an MP_persist-format file the
+// same way RestoreInMemoryState(..., verifyHash=true) does, without
+// loading anything.
+static bool VerifyEmbeddedFileHash(const fs::path& path)
+{
+    std::ifstream file(path);
+    if (!file) return false;
+    CHash256 hasher;
+    std::string fileHash;
+    while (file.good()) {
+        std::string line;
+        std::getline(file, line);
+        if (line.empty() || line[0] == '#') continue;
+        line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+        if (!line.empty() && line[0] == '!') {
+            fileHash = line.substr(1);
+            continue;
+        }
+        hasher.Write(reinterpret_cast<const unsigned char*>(line.c_str()), line.length());
+    }
+    if (fileHash.empty()) return false;
+    uint256 hash;
+    hasher.Finalize(hash);
+    return hash.ToString() == fileHash;
+}
+
+static void ClearRestoredState()
+{
+    mp_tally_map.clear();
+    my_offers.clear();
+    my_accepts.clear();
+    my_crowds.clear();
+    metadex.clear();
+    ClearPegRuntimeState();
+    if (pDbSpInfo) pDbSpInfo->Clear();
+}
+
+bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::string& error)
+{
+    std::ifstream file(dir / SNAPSHOT_MANIFEST_FILE);
+    if (!file) {
+        error = "snapshot manifest not found";
+        return false;
+    }
+    manifest = SnapshotManifest();
+    while (file.good()) {
+        std::string line;
+        std::getline(file, line);
+        line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+        if (line.empty() || line[0] == '#') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            error = "malformed snapshot manifest line";
+            return false;
+        }
+        const std::string key = line.substr(0, eq);
+        const std::string value = line.substr(eq + 1);
+        try {
+            if (key == "format_version") manifest.format_version = std::stoi(value);
+            else if (key == "network") manifest.network = value;
+            else if (key == "cutover_height") manifest.cutover_height = std::stoi(value);
+            else if (key == "block_hash") manifest.block_hash = uint256S(value);
+            else if (key == "consensus_hash") manifest.consensus_hash = uint256S(value);
+            else if (key == "metadex_hash") manifest.metadex_hash = uint256S(value);
+            else if (key == "build_version") manifest.build_version = value;
+            else if (key == "genesis_block") manifest.genesis_block = std::stoi(value);
+            else if (key.rfind("file.", 0) == 0) manifest.file_sha256[key.substr(5)] = value;
+            else if (key.rfind("balances_hash.", 0) == 0) {
+                manifest.balances_hashes[static_cast<uint32_t>(std::stoul(key.substr(14)))] = uint256S(value);
+            }
+        } catch (const std::exception&) {
+            error = "malformed snapshot manifest value for " + key;
+            return false;
+        }
+    }
+    if (manifest.cutover_height < 0 || manifest.block_hash.IsNull() || manifest.consensus_hash.IsNull()) {
+        error = "snapshot manifest is missing cutover height or hashes";
+        return false;
+    }
+    return true;
+}
+
+bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
+        const std::vector<ConsensusCheckpoint>& checkpoints,
+        const uint256& oracleConsensusHash, bool hasOracle,
+        const std::string& expectedNetwork, int expectedHeight,
+        std::string& error)
+{
+    if (manifest.format_version != SNAPSHOT_FORMAT_VERSION) {
+        error = strprintf("unsupported snapshot format version %d", manifest.format_version);
+        return false;
+    }
+    if (!expectedNetwork.empty() && manifest.network != expectedNetwork) {
+        error = strprintf("snapshot network %s does not match %s", manifest.network, expectedNetwork);
+        return false;
+    }
+    if (expectedHeight >= 0 && manifest.cutover_height != expectedHeight) {
+        error = strprintf("snapshot cutover height %d does not match configured %d",
+                manifest.cutover_height, expectedHeight);
+        return false;
+    }
+    bool anchored = false;
+    for (const ConsensusCheckpoint& cp : checkpoints) {
+        if (cp.blockHeight != manifest.cutover_height) continue;
+        anchored = true;
+        if (manifest.block_hash != cp.blockHash) {
+            error = "snapshot block hash does not match embedded checkpoint";
+            return false;
+        }
+        if (manifest.consensus_hash != cp.consensusHash) {
+            error = "snapshot consensus hash does not match embedded checkpoint";
+            return false;
+        }
+    }
+    if (hasOracle) {
+        anchored = true;
+        if (manifest.consensus_hash != oracleConsensusHash) {
+            error = "snapshot consensus hash does not match replay-oracle consensus hash";
+            return false;
+        }
+    }
+    if (!anchored) {
+        error = "no trust anchor for snapshot: cutover height has no embedded checkpoint and no replay-oracle hash was supplied";
+        return false;
+    }
+    return true;
+}
+
+bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleConsensusHash,
+        bool hasOracle, int expectedHeight, SnapshotManifest& manifest, std::string& error)
+{
+    if (!ReadSnapshotManifest(dir, manifest, error)) return false;
+    if (!VerifySnapshotAnchors(manifest, ConsensusParams().GetCheckpoints(),
+            oracleConsensusHash, hasOracle, Params().NetworkIDString(), expectedHeight, error)) {
+        return false;
+    }
+    // Every required payload must be listed, present, and intact.
+    std::vector<std::string> required;
+    for (int i = 0; i < NUM_FILETYPES; ++i) {
+        required.push_back(PersistFileName(SNAPSHOT_FILE_PREFIX[i], manifest.block_hash));
+    }
+    required.push_back(SNAPSHOT_SPINFO_FILE);
+    for (const std::string& name : required) {
+        const auto it = manifest.file_sha256.find(name);
+        if (it == manifest.file_sha256.end()) {
+            error = "snapshot manifest does not list " + name;
+            return false;
+        }
+        std::string actual;
+        if (!Sha256File(dir / name, actual) || actual != it->second) {
+            error = "snapshot file failed SHA-256 verification: " + name;
+            return false;
+        }
+        if (!VerifyEmbeddedFileHash(dir / name)) {
+            error = "snapshot file failed embedded hash verification: " + name;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::string& error)
+{
+    if (pBlockIndex == nullptr) {
+        error = "no block index to export at";
+        return false;
+    }
+    // Reuse the existing MP_persist writers (spec section 4.1).
+    PersistInMemoryState(pBlockIndex);
+    const uint256 blockHash = pBlockIndex->GetBlockHash();
+
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        error = "cannot create snapshot directory";
+        return false;
+    }
+
+    std::vector<std::string> written;
+    for (int i = 0; i < NUM_FILETYPES; ++i) {
+        const std::string name = PersistFileName(SNAPSHOT_FILE_PREFIX[i], blockHash);
+        fs::copy_file(pathStateFiles / name, dir / name, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            error = "cannot copy persisted state file " + name;
+            return false;
+        }
+        written.push_back(name);
+    }
+
+    // Versioned export of the full smart-property entries (spec
+    // section 3: restore the full CMPSPInfo entry, not only issuers).
+    {
+        std::ofstream file(dir / SNAPSHOT_SPINFO_FILE);
+        if (!file) {
+            error = "cannot write spinfo export";
+            return false;
+        }
+        CHash256 hasher;
+        for (uint8_t ecosystem = 1; ecosystem <= 2; ecosystem++) {
+            const uint32_t start = (ecosystem == 1) ? 1 : TEST_ECO_PROPERTY_1;
+            for (uint32_t propertyId = start; propertyId < pDbSpInfo->peekNextSPID(ecosystem); propertyId++) {
+                if (propertyId == OMNI_PROPERTY_MSC || propertyId == OMNI_PROPERTY_TMSC) continue; // implied entries
+                CMPSPInfo::Entry sp;
+                if (!pDbSpInfo->getSP(propertyId, sp)) continue;
+                const std::string serialized = ValueToString(sp);
+                const std::string line = strprintf("%u %s", propertyId,
+                        HexStr(Span<const unsigned char>(
+                                reinterpret_cast<const unsigned char*>(serialized.data()),
+                                serialized.size())));
+                hasher.Write(reinterpret_cast<const unsigned char*>(line.c_str()), line.length());
+                file << line << std::endl;
+            }
+        }
+        uint256 hash;
+        hasher.Finalize(hash);
+        file << "!" << hash.ToString() << std::endl;
+        written.push_back(SNAPSHOT_SPINFO_FILE);
+    }
+
+    SnapshotManifest manifest;
+    manifest.format_version = SNAPSHOT_FORMAT_VERSION;
+    manifest.network = Params().NetworkIDString();
+    manifest.cutover_height = pBlockIndex->nHeight;
+    manifest.block_hash = blockHash;
+    manifest.consensus_hash = GetConsensusHash();
+    manifest.metadex_hash = GetMetaDExHash();
+    manifest.build_version = OmniCoreVersion();
+    manifest.genesis_block = ConsensusParams().GENESIS_BLOCK;
+    for (uint8_t ecosystem = 1; ecosystem <= 2; ecosystem++) {
+        const uint32_t start = (ecosystem == 1) ? 1 : TEST_ECO_PROPERTY_1;
+        for (uint32_t propertyId = start; propertyId < pDbSpInfo->peekNextSPID(ecosystem); propertyId++) {
+            manifest.balances_hashes[propertyId] = GetBalancesHash(propertyId);
+        }
+    }
+    for (const std::string& name : written) {
+        std::string hex;
+        if (!Sha256File(dir / name, hex)) {
+            error = "cannot hash snapshot file " + name;
+            return false;
+        }
+        manifest.file_sha256[name] = hex;
+    }
+
+    std::ofstream out(dir / SNAPSHOT_MANIFEST_FILE);
+    if (!out) {
+        error = "cannot write snapshot manifest";
+        return false;
+    }
+    out << "format_version=" << manifest.format_version << "\n";
+    out << "network=" << manifest.network << "\n";
+    out << "cutover_height=" << manifest.cutover_height << "\n";
+    out << "block_hash=" << manifest.block_hash.ToString() << "\n";
+    out << "consensus_hash=" << manifest.consensus_hash.ToString() << "\n";
+    out << "metadex_hash=" << manifest.metadex_hash.ToString() << "\n";
+    out << "build_version=" << manifest.build_version << "\n";
+    out << "genesis_block=" << manifest.genesis_block << "\n";
+    for (const auto& kv : manifest.balances_hashes) {
+        out << "balances_hash." << kv.first << "=" << kv.second.ToString() << "\n";
+    }
+    for (const auto& kv : manifest.file_sha256) {
+        out << "file." << kv.first << "=" << kv.second << "\n";
+    }
+    return out.good();
+}
+
+bool ImportSnapshot(const fs::path& dir, const uint256& oracleConsensusHash,
+        bool hasOracle, int expectedHeight, int& importedHeight, std::string& error)
+{
+    importedHeight = -1;
+    SnapshotManifest manifest;
+    // Verify first, serve after (spec section 8): nothing is loaded
+    // until the manifest, anchors, and every file hash have passed.
+    if (!VerifySnapshotFiles(dir, oracleConsensusHash, hasOracle, expectedHeight, manifest, error)) {
+        return false;
+    }
+    if (pDbSpInfo == nullptr) {
+        error = "smart property database is not open";
+        return false;
+    }
+    pDbSpInfo->Clear();
+    for (int i = 0; i < NUM_FILETYPES; ++i) {
+        const std::string name = PersistFileName(SNAPSHOT_FILE_PREFIX[i], manifest.block_hash);
+        if (RestoreInMemoryState((dir / name).string(), i, true) < 0) {
+            error = "failed to restore snapshot file " + name;
+            ClearRestoredState();
+            return false;
+        }
+    }
+    {
+        std::ifstream file(dir / SNAPSHOT_SPINFO_FILE);
+        std::string line;
+        bool ok = true;
+        while (std::getline(file, line)) {
+            if (line.empty() || line[0] == '!' || line[0] == '#') continue;
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos) { ok = false; break; }
+            try {
+                const uint32_t propertyId = static_cast<uint32_t>(std::stoul(line.substr(0, sp)));
+                const std::vector<unsigned char> bytes = ParseHex(line.substr(sp + 1));
+                CMPSPInfo::Entry entry;
+                if (!StringToValue(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), entry) ||
+                        !pDbSpInfo->RestoreSP(propertyId, entry, manifest.cutover_height)) {
+                    ok = false;
+                    break;
+                }
+            } catch (const std::exception&) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            error = "failed to restore smart property entries";
+            ClearRestoredState();
+            return false;
+        }
+    }
+    // Post-load verification over the restored state (spec section 5.1, 5.3).
+    if (GetConsensusHash() != manifest.consensus_hash) {
+        error = "restored state consensus hash does not match snapshot manifest";
+        ClearRestoredState();
+        return false;
+    }
+    if (GetMetaDExHash() != manifest.metadex_hash) {
+        error = "restored state MetaDEx hash does not match snapshot manifest";
+        ClearRestoredState();
+        return false;
+    }
+    for (const auto& kv : manifest.balances_hashes) {
+        if (GetBalancesHash(kv.first) != kv.second) {
+            error = strprintf("restored balances hash for property %u does not match snapshot manifest", kv.first);
+            ClearRestoredState();
+            return false;
+        }
+    }
+    // Same watermark the persist path writes: no marker distinguishes
+    // a snapshot-bootstrapped node once it is at the cutover state.
+    pDbSpInfo->setWatermark(manifest.block_hash, manifest.cutover_height);
+    importedHeight = manifest.cutover_height;
+    return true;
+}
+
+} // namespace mastercore
