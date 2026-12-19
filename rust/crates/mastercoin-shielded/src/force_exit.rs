@@ -122,7 +122,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
+use crate::operator::checkpoint_signing_context;
+use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::sha256::{sha256, Sha256};
+use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
 use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
 
 /// Parked activation for any consensus/covenant surface (mirrors
@@ -200,16 +203,21 @@ fn h(parts: &[&[u8]]) -> [u8; 32] {
     s.finalize()
 }
 
-/// Deterministic synthetic key material for tests/harnesses.
-/// Production wallets use secp256k1 keys; verification here is over
-/// 33-byte compressed pubkey identities so the script logic, binding
-/// proofs and UTXO state machine are exercised without external crates.
+/// Deterministic synthetic secret for tests/harnesses, derived the
+/// same way other crate tests derive operator keys
+/// (`Scalar::from_be_bytes_mod_n(SHA256(label))`). Test material
+/// only: anyone can recompute it from the label.
+pub fn synthetic_secret(label: &[u8]) -> Scalar {
+    Scalar::from_be_bytes_mod_n(&sha256(label))
+}
+
+/// Deterministic synthetic key material for tests/harnesses: the
+/// compressed pubkey for [`synthetic_secret`], i.e. a real
+/// secp256k1 point, so checkpoint attestations made with the
+/// matching secret verify under [`crate::shielded::verify_schnorr`]
+/// exactly as production operator keys do.
 pub fn synthetic_pubkey(label: &[u8]) -> [u8; 33] {
-    let d = sha256(label);
-    let mut k = [0u8; 33];
-    k[0] = 0x02;
-    k[1..].copy_from_slice(&d);
-    k
+    mul_g_ct(synthetic_secret(label)).to_bytes()
 }
 
 // --- Form abstraction (roadmap readiness) ---
@@ -1304,36 +1312,104 @@ pub struct BindingProof {
     pub merkle: MerkleProof,
 }
 
+/// One operator's attestation to a checkpoint: the operator pubkey
+/// plus a serialized Schnorr signature ([`SchnorrProof::serialize`],
+/// 65 bytes) over the crate's existing checkpoint signing context
+/// ([`checkpoint_signing_context`]: `Mastercoin:Checkpoint:v2` ||
+/// pool_id || epoch || anchored root) — the same scheme and domain
+/// `operator::OperatorSigner::sign_checkpoint` signs pool
+/// checkpoints with. Listing a pubkey without a signature that
+/// verifies under it attests to nothing (N3, PR #475 re-audit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointAttestation {
+    pub pubkey: [u8; 33],
+    pub signature: Vec<u8>,
+}
+
 /// A quorum-signed checkpoint (ss9.6/A7): the MSC1 anchor payload
-/// plus the operator keys attesting to it. Signature validity is
-/// modelled, as elsewhere in this module, as possession of the
-/// attesting keys; production replaces `signer_pubkeys` with real
-/// signature verification over the payload. The anchor alone — a
-/// publicly derivable pool tag over arbitrary root bytes — is never
-/// accepted as evidence (F6).
+/// plus the operator attestations to it. An attestation counts
+/// only if its signature verifies under an expected operator key
+/// over the payload's pool/epoch/root (see
+/// [`wallet_verify_binding`]); the anchor alone — a publicly
+/// derivable pool tag over arbitrary root bytes — is never
+/// accepted as evidence (F6), and neither is a checkpoint that
+/// merely *lists* the (public) operator keys (N3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuorumCheckpoint {
     pub payload: Vec<u8>,
-    pub signer_pubkeys: Vec<[u8; 33]>,
+    pub attestations: Vec<CheckpointAttestation>,
 }
 
+impl QuorumCheckpoint {
+    /// Pubkeys named by this checkpoint's attestations. Naming is
+    /// not authentication — see [`CheckpointAttestation`].
+    pub fn signer_pubkeys(&self) -> Vec<[u8; 33]> {
+        self.attestations.iter().map(|a| a.pubkey).collect()
+    }
+}
+
+/// Sign one checkpoint attestation with an operator secret, using
+/// the crate's existing Schnorr checkpoint scheme (the production
+/// path is `operator::OperatorSigner::sign_checkpoint`; this binds
+/// the same context to the force-exit binding root).
+pub fn checkpoint_attestation(
+    pool_id: &[u8; 32],
+    epoch: u32,
+    anchored_root: &[u8; 32],
+    signer_secret: Scalar,
+) -> CheckpointAttestation {
+    let ctx = checkpoint_signing_context(pool_id, epoch, anchored_root);
+    CheckpointAttestation {
+        pubkey: mul_g_ct(signer_secret).to_bytes(),
+        signature: prove_schnorr(signer_secret, &ctx).serialize(),
+    }
+}
+
+/// Build a checkpoint over `registry`'s current root, signed by
+/// each secret in `signer_secrets`. Acceptance still requires at
+/// least 2 distinct expected operators among the signatures that
+/// verify (see [`wallet_verify_binding`]); passing fewer secrets —
+/// or secrets whose pubkeys are not expected operators — builds a
+/// checkpoint wallets will refuse.
 pub fn quorum_checkpoint(
     pool_id: &[u8; 32],
     epoch: u32,
     registry: &BindingRegistry,
-    signer_pubkeys: Vec<[u8; 33]>,
+    signer_secrets: &[Scalar],
+) -> QuorumCheckpoint {
+    let root = registry.root();
+    QuorumCheckpoint {
+        payload: anchor_binding_root(pool_id, epoch, registry).to_vec(),
+        attestations: signer_secrets
+            .iter()
+            .map(|s| checkpoint_attestation(pool_id, epoch, &root, *s))
+            .collect(),
+    }
+}
+
+/// A checkpoint carrying no attestations at all. Wallets always
+/// refuse it ([`ForceExitError::CheckpointNotAuthenticated`]); it
+/// exists so callers and tests can name the unauthenticated case
+/// explicitly instead of fabricating signer lists.
+pub fn unsigned_checkpoint(
+    pool_id: &[u8; 32],
+    epoch: u32,
+    registry: &BindingRegistry,
 ) -> QuorumCheckpoint {
     QuorumCheckpoint {
         payload: anchor_binding_root(pool_id, epoch, registry).to_vec(),
-        signer_pubkeys,
+        attestations: Vec::new(),
     }
 }
 
 /// Wallet verification against the quorum-signed, MSC1-anchored root.
 /// Refuses unauthenticated anchors (fewer than 2 distinct expected
-/// operators attesting) and stale-epoch anchors (`expected_epoch` is
-/// the wallet's current epoch), then checks the proof against the
-/// anchored root (T4: no verified vault + binding proof, no acceptance).
+/// operators whose Schnorr signatures over the payload's
+/// pool/epoch/root verify — a checkpoint that merely lists the
+/// public operator keys authenticates nothing, N3) and stale-epoch
+/// anchors (`expected_epoch` is the wallet's current epoch), then
+/// checks the proof against the anchored root (T4: no verified vault
+/// + binding proof, no acceptance).
 pub fn wallet_verify_binding(
     proof: &BindingProof,
     checkpoint: &QuorumCheckpoint,
@@ -1351,11 +1427,35 @@ pub fn wallet_verify_binding(
     if epoch != expected_epoch {
         return Err(ForceExitError::StaleCheckpoint);
     }
-    let distinct_attesters: BTreeSet<&[u8; 33]> = checkpoint
-        .signer_pubkeys
-        .iter()
-        .filter(|k| expected_operators.contains(*k))
-        .collect();
+    // N3: an attestation counts only when its signature verifies
+    // under an expected operator key over this payload's
+    // pool/epoch/root. Listing the (public) operator keys, an
+    // outsider's valid signature, or a genuine operator signature
+    // over a different root/epoch counts for nothing. One
+    // verification attempt per distinct expected pubkey (the first
+    // attestation naming it), so the count below is over distinct
+    // operators and the work is bounded by the operator set size
+    // no matter how many attestations the checkpoint carries.
+    let ctx = checkpoint_signing_context(expected_pool_id, epoch, &anchored_root);
+    let mut attempted: BTreeSet<[u8; 33]> = BTreeSet::new();
+    let mut distinct_attesters: BTreeSet<[u8; 33]> = BTreeSet::new();
+    for att in &checkpoint.attestations {
+        if !expected_operators.contains(&att.pubkey) || !attempted.insert(att.pubkey) {
+            continue;
+        }
+        let Ok(pk) = AffinePoint::from_bytes(&att.pubkey) else {
+            continue;
+        };
+        if !pk.is_on_curve() {
+            continue;
+        }
+        let Ok(proof) = SchnorrProof::deserialize(&att.signature) else {
+            continue;
+        };
+        if verify_schnorr(pk, &proof, &ctx) {
+            distinct_attesters.insert(att.pubkey);
+        }
+    }
     if distinct_attesters.len() < 2 {
         return Err(ForceExitError::CheckpointNotAuthenticated);
     }
@@ -1731,6 +1831,9 @@ mod tests {
     fn ops() -> [[u8; 33]; 3] {
         [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
     }
+    fn op_secrets() -> [Scalar; 3] {
+        [synthetic_secret(b"op1"), synthetic_secret(b"op2"), synthetic_secret(b"op3")]
+    }
     fn holder() -> [u8; 33] {
         synthetic_pubkey(b"holder-A")
     }
@@ -1911,7 +2014,8 @@ mod tests {
             idxs.push(reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats).unwrap());
         }
         let anchor = anchor_binding_root(&pool_id, 7, &reg);
-        let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, vec![ops()[0], ops()[1]]);
+        let secrets = op_secrets();
+        let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..2]);
         let proof = BindingProof {
             note_commitment: plan.exit_packages[0].note_commitment,
             vault_outpoint: plan.exit_packages[0].vault_outpoint,
@@ -1958,6 +2062,83 @@ mod tests {
             };
             assert!(wallet_verify_binding(&p, &checkpoint, &pool_id, &ops(), 7).is_ok(), "index {i}");
         }
+    }
+
+    /// N3 (PR #475 re-audit): a checkpoint that merely lists the
+    /// public operator keys — no valid signatures — must be
+    /// refused, as must one signed below the 2-of-3 threshold; a
+    /// correctly signed checkpoint is accepted.
+    #[test]
+    fn attack_forged_checkpoint_listing_operator_keys_refused() {
+        let pool_id = [42u8; 32];
+        let mut reg = BindingRegistry::new(0);
+        let mut note = [0u8; 33];
+        note[0] = 2;
+        note[1] = 5;
+        let vault = Outpoint { tx_hash: [9u8; 32], vout: 0 };
+        let idx = reg.bind(&note, &vault, 100_000).unwrap();
+        let proof = BindingProof {
+            note_commitment: note,
+            vault_outpoint: vault,
+            denomination_sats: 100_000,
+            network_tag: 0,
+            merkle: reg.prove(idx).unwrap(),
+        };
+        let secrets = op_secrets();
+        // (c) Correctly signed by 2-of-3 (and by 3-of-3): accepted.
+        let good = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..2]);
+        assert!(wallet_verify_binding(&proof, &good, &pool_id, &ops(), 7).is_ok());
+        let good3 = quorum_checkpoint(&pool_id, 7, &reg, &secrets);
+        assert!(wallet_verify_binding(&proof, &good3, &pool_id, &ops(), 7).is_ok());
+        // (a) Lists both operator pubkeys over the correct payload
+        // but bears no valid signature (empty and garbage bytes):
+        // refused. The old key-listing acceptance passed this.
+        for signature in [Vec::new(), vec![0xABu8; 65]] {
+            let forged = QuorumCheckpoint {
+                payload: anchor_binding_root(&pool_id, 7, &reg).to_vec(),
+                attestations: vec![
+                    CheckpointAttestation { pubkey: ops()[0], signature: signature.clone() },
+                    CheckpointAttestation { pubkey: ops()[1], signature },
+                ],
+            };
+            assert_eq!(
+                wallet_verify_binding(&proof, &forged, &pool_id, &ops(), 7),
+                Err(ForceExitError::CheckpointNotAuthenticated)
+            );
+        }
+        // (a) No attestations at all: refused.
+        assert_eq!(
+            wallet_verify_binding(&proof, &unsigned_checkpoint(&pool_id, 7, &reg), &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // (b) One valid operator signature is below quorum: refused.
+        let one = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..1]);
+        assert_eq!(
+            wallet_verify_binding(&proof, &one, &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // (b) The same operator signing twice is still one distinct
+        // attester: refused.
+        let dup = quorum_checkpoint(&pool_id, 7, &reg, &[secrets[0], secrets[0]]);
+        assert_eq!(
+            wallet_verify_binding(&proof, &dup, &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // Valid signatures from non-operators count for nothing.
+        let outsiders = [synthetic_secret(b"mallory"), synthetic_secret(b"eve")];
+        let forged = quorum_checkpoint(&pool_id, 7, &reg, &outsiders);
+        assert_eq!(
+            wallet_verify_binding(&proof, &forged, &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // Genuine operator signatures over a different epoch do not
+        // authenticate this payload (the context binds pool/epoch/root).
+        let mut transplanted = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..2]);
+        transplanted.payload = anchor_binding_root(&pool_id, 8, &reg).to_vec();
+        assert_eq!(
+            wallet_verify_binding(&proof, &transplanted, &pool_id, &ops(), 8),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
     }
 
     #[test]
