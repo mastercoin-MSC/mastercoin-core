@@ -22,6 +22,12 @@ use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
+use crate::exit_wiring::{
+    holder_l1_pubkey, holder_l1_secret, vault_address, vault_preimage, VaultBindingClaim,
+};
+use crate::force_exit::{
+    decompose_denominations, derive_nullifier, ExitPackage, VaultDescriptor, VaultOuterForm,
+};
 use crate::keccak::{sha3_256, shake256};
 use crate::pool_server::PoolNoteRecord;
 use crate::pq_kem::{
@@ -351,6 +357,62 @@ pub struct OwnedNote {
     pub memo: Vec<u8>,
 }
 
+/// Bounds-checked cursor over the force-exit sidecar file.
+struct SidecarCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SidecarCursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|e| *e <= self.bytes.len())
+            .ok_or_else(|| "force-exit sidecar truncated".to_string())?;
+        let s = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    fn u16be(&mut self) -> Result<u16, String> {
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32be(&mut self) -> Result<u32, String> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64be(&mut self) -> Result<u64, String> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+}
+
+/// Atomic 0600 file write (temp + fsync + rename), matching the
+/// bridge state file's discipline.
+fn write_file_atomic_0600(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("open force-exit sidecar temp: {e}"))?;
+    let res = f.write_all(data).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write force-exit sidecar temp: {e}"));
+    }
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("rename force-exit sidecar: {e}"))?;
+    Ok(())
+}
+
 fn read_urandom_32() -> [u8; 32] {
     let mut buf = [0u8; 32];
     crate::secp256k1::fill_os_random(&mut buf);
@@ -498,6 +560,41 @@ fn decrypt_hybrid_envelope_inner(
     ))
 }
 
+/// A prepared #306 direct-to-vault peg-in: the descriptor is
+/// built and its address handed out, but the funding transaction
+/// has not finalized the exit package yet. Public parameters
+/// only; the preimage is re-derived from the seed by `index`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingVaultPlan {
+    pub index: u64,
+    pub denomination_sats: u64,
+    pub funding_height: u32,
+    pub operator_pubkeys: [[u8; 33]; 3],
+    pub exit_preimage_hash: [u8; 32],
+    pub vault_address: String,
+}
+
+/// Broadcast summary returned by a successful unilateral exit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnilateralExitReceipt {
+    pub txid_hex: String,
+    pub raw_hex: String,
+    pub payout_sats: u64,
+    pub anchor_sats: u64,
+    pub fee_sats: u64,
+    pub vsize: u64,
+}
+
+fn wire_network(network: ShieldedNetwork) -> mastercoin_wire::Network {
+    match network {
+        ShieldedNetwork::Mainnet => mastercoin_wire::Network::Mainnet,
+        ShieldedNetwork::Signet | ShieldedNetwork::Testnet => {
+            mastercoin_wire::Network::Testnet
+        }
+        ShieldedNetwork::Regtest => mastercoin_wire::Network::Regtest,
+    }
+}
+
 /// Production Rust shielded wallet holding spend & Hybrid PQ keys in zeroized memory.
 pub struct ShieldedWallet {
     root_seed: SecretBytes<32>,
@@ -514,6 +611,17 @@ pub struct ShieldedWallet {
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
     pub owned_notes: Vec<OwnedNote>,
+    /// Prepared #306 vault peg-ins awaiting funding finalization.
+    pub force_exit_plans: Vec<PendingVaultPlan>,
+    /// Finalized holder exit packages by note commitment. The
+    /// preimages inside are seed-derived; the sidecar file stores
+    /// only public parameters plus the derivation index.
+    pub exit_packages: BTreeMap<[u8; 33], (u64, ExitPackage)>,
+    /// Next vault derivation index (monotonic, never reused).
+    pub next_vault_index: u64,
+    /// The holder's own L1 node RPC, used only by the unilateral
+    /// exit path. No pool or operator is contacted for an exit.
+    l1_rpc: Option<crate::l1_bridge::OmniRpcClient>,
     /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
     pub synced_note_count: usize,
     /// Cached `(commitment, note_pk)` curve points for all synced pool notes so decoy ring
@@ -553,6 +661,10 @@ impl ShieldedWallet {
             persistent_path: None,
             socks5_proxy: None,
             owned_notes: Vec::new(),
+            force_exit_plans: Vec::new(),
+            exit_packages: BTreeMap::new(),
+            next_vault_index: 0,
+            l1_rpc: None,
             synced_note_count: 0,
             cached_ring_points: Vec::new(),
         }
@@ -622,6 +734,12 @@ impl ShieldedWallet {
             }
         }
         self.owned_notes.clear();
+        // Force-exit state is seed-derived: packages prepared
+        // under the old seed are meaningless (and their preimages
+        // unrecoverable) under the new one.
+        self.force_exit_plans.clear();
+        self.exit_packages.clear();
+        self.next_vault_index = 0;
         self.synced_note_count = 0;
         self.cached_ring_points.clear();
     }
@@ -629,6 +747,328 @@ impl ShieldedWallet {
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.socks5_proxy = Some(proxy.into());
         self
+    }
+
+    /// Attach the holder's own L1 node RPC for the unilateral
+    /// exit path (height lookup + broadcast only).
+    pub fn with_l1_rpc(mut self, rpc: crate::l1_bridge::OmniRpcClient) -> Self {
+        self.l1_rpc = Some(rpc);
+        self
+    }
+
+    pub fn set_l1_rpc(&mut self, rpc: crate::l1_bridge::OmniRpcClient) {
+        self.l1_rpc = Some(rpc);
+    }
+
+    /// The wallet's L1 holder pubkey named by every vault it
+    /// prepares (seed-derived; see `exit_wiring`).
+    pub fn force_exit_holder_pubkey(&self) -> [u8; 33] {
+        holder_l1_pubkey(self.root_seed.as_bytes())
+    }
+
+    fn plan_descriptor(&self, plan: &PendingVaultPlan) -> Result<VaultDescriptor, String> {
+        VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            plan.denomination_sats,
+            self.force_exit_holder_pubkey(),
+            plan.operator_pubkeys,
+            plan.funding_height,
+            plan.exit_preimage_hash,
+        )
+        .map_err(|e| format!("vault descriptor invalid: {e}"))
+    }
+
+    /// Prepare a direct-to-vault peg-in: decompose the amount
+    /// into vault denominations and build one descriptor per
+    /// vault. A non-expressible remainder refuses the whole
+    /// peg-in (the uncovered remainder is named, never silently
+    /// dropped), so every prepared deposit is exit-covered in
+    /// full. The caller funds each returned address with exactly
+    /// its denomination, registers the intent with the bridge,
+    /// and finalizes once the note is minted.
+    pub fn prepare_force_exit_pegin(
+        &mut self,
+        amount_sats: u64,
+        operator_pubkeys: [[u8; 33]; 3],
+        funding_height: u32,
+    ) -> Result<Vec<PendingVaultPlan>, String> {
+        let (denoms, remainder) = decompose_denominations(amount_sats)
+            .map_err(|e| format!("amount refused: {e}"))?;
+        if remainder != 0 {
+            return Err(format!(
+                "amount {amount_sats} leaves {remainder} sats exit-uncovered; refusing non-expressible peg-in"
+            ));
+        }
+        let holder = self.force_exit_holder_pubkey();
+        let network = wire_network(self.network);
+        let mut plans = Vec::with_capacity(denoms.len());
+        for denom in &denoms {
+            let index = self.next_vault_index + plans.len() as u64;
+            let preimage = vault_preimage(self.root_seed.as_bytes(), index);
+            let hash = crate::sha256::sha256(&preimage);
+            let descriptor = VaultDescriptor::new(
+                VaultOuterForm::default_form(),
+                *denom,
+                holder,
+                operator_pubkeys,
+                funding_height,
+                hash,
+            )
+            .map_err(|e| format!("vault descriptor refused: {e}"))?;
+            let address = vault_address(&descriptor, network)?;
+            plans.push(PendingVaultPlan {
+                index,
+                denomination_sats: *denom,
+                funding_height,
+                operator_pubkeys,
+                exit_preimage_hash: hash,
+                vault_address: address,
+            });
+        }
+        self.force_exit_plans.extend(plans.iter().cloned());
+        self.next_vault_index += plans.len() as u64;
+        if let Err(e) = self.save_force_exit_sidecar() {
+            // Roll back: an unpersisted plan whose address gets
+            // funded would strand the deposit without an exit.
+            self.force_exit_plans
+                .truncate(self.force_exit_plans.len() - plans.len());
+            self.next_vault_index -= plans.len() as u64;
+            return Err(e);
+        }
+        Ok(plans)
+    }
+
+    /// Finalize a funded vault: build the holder's exit package
+    /// against the REAL funding outpoint and the minted note's
+    /// commitment. This is the post-funding step `plan_direct_pegin`
+    /// cannot express (its packages bind synthetic outpoints).
+    /// Refuses (leaving the plan pending) when the package cannot
+    /// be constructed or the note already carries a different one.
+    pub fn finalize_force_exit_pegin(
+        &mut self,
+        plan_index: u64,
+        funding_txid_hex: &str,
+        vout: u32,
+        note_commitment: [u8; 33],
+    ) -> Result<ExitPackage, String> {
+        let pos = self
+            .force_exit_plans
+            .iter()
+            .position(|p| p.index == plan_index)
+            .ok_or_else(|| format!("no pending vault plan {plan_index}"))?;
+        let plan = self.force_exit_plans[pos].clone();
+        let descriptor = self.plan_descriptor(&plan)?;
+        let outpoint = crate::exit_l1::outpoint_from_display_txid(funding_txid_hex, vout)
+            .map_err(|e| format!("funding txid invalid: {e}"))?;
+        let preimage = vault_preimage(self.root_seed.as_bytes(), plan.index);
+        let pkg = ExitPackage::new(
+            outpoint,
+            descriptor,
+            preimage,
+            derive_nullifier(&note_commitment, &outpoint),
+            note_commitment,
+        )
+        .map_err(|e| format!("exit package refused: {e}"))?;
+        if let Some((_, existing)) = self.exit_packages.get(&note_commitment) {
+            if existing.vault_outpoint != outpoint {
+                return Err(
+                    "note already carries an exit package for a different vault".to_string(),
+                );
+            }
+            return Ok(existing.clone());
+        }
+        self.force_exit_plans.remove(pos);
+        self.exit_packages
+            .insert(note_commitment, (plan.index, pkg.clone()));
+        self.save_force_exit_sidecar()?;
+        Ok(pkg)
+    }
+
+    /// Unilateral force-exit: build, serialize and broadcast the
+    /// holder-authored exit for one bound note through #495's
+    /// serializer, using only this wallet and the holder's own
+    /// node RPC. No pool or operator contact of any kind.
+    pub fn unilateral_exit(
+        &self,
+        note_commitment: &[u8; 33],
+        payout_address: &str,
+        anchor_address: Option<&str>,
+        fee_rate_sat_per_vb: u64,
+    ) -> Result<UnilateralExitReceipt, String> {
+        let (_, pkg) = self
+            .exit_packages
+            .get(note_commitment)
+            .ok_or_else(|| "no exit package for that note".to_string())?;
+        let Some(rpc) = &self.l1_rpc else {
+            return Err("no L1 RPC configured for this wallet".to_string());
+        };
+        let height = rpc.get_block_count()?;
+        let at_height =
+            u32::try_from(height).map_err(|_| "chain height out of range".to_string())?;
+        let payout = mastercoin_wire::address::Address::parse(payout_address)
+            .map_err(|e| format!("payout address invalid: {e}"))?;
+        let anchor_addr = anchor_address.unwrap_or(payout_address);
+        let anchor = mastercoin_wire::address::Address::parse(anchor_addr)
+            .map_err(|e| format!("anchor address invalid: {e}"))?;
+        let mut secret = holder_l1_secret(self.root_seed.as_bytes());
+        let serialized = crate::exit_l1::build_and_serialize_exit(
+            pkg,
+            &secret,
+            fee_rate_sat_per_vb,
+            at_height,
+            &payout.script_pubkey(),
+            &anchor.script_pubkey(),
+        )
+        .map_err(|e| format!("exit serialization refused: {e}"));
+        zeroize_bytes(&mut secret);
+        let serialized = serialized?;
+        let raw_hex = hex::encode(&serialized.raw);
+        let probe = rpc.call_raw(
+            "testmempoolaccept",
+            &format!(r#"[["{}"]]"#, raw_hex),
+        )?;
+        if !probe.contains("\"allowed\":true") {
+            return Err(format!("exit not mempool-standard: {probe}"));
+        }
+        let sent = rpc.call_raw(
+            "sendrawtransaction",
+            &format!(r#"["{}"]"#, raw_hex),
+        )?;
+        if !sent.contains(&serialized.txid_hex) {
+            return Err(format!("broadcast returned unexpected result: {sent}"));
+        }
+        Ok(UnilateralExitReceipt {
+            txid_hex: serialized.txid_hex,
+            raw_hex,
+            payout_sats: serialized.payout_sats,
+            anchor_sats: serialized.anchor_sats,
+            fee_sats: serialized.fee_sats,
+            vsize: serialized.vsize,
+        })
+    }
+
+    fn force_exit_sidecar_path(&self) -> Option<std::path::PathBuf> {
+        self.persistent_path.as_ref().map(|p| {
+            let mut os = p.as_os_str().to_os_string();
+            os.push(".force-exit");
+            std::path::PathBuf::from(os)
+        })
+    }
+
+    /// Persist force-exit public parameters next to the wallet
+    /// file. Secrets never touch disk: preimages and the holder
+    /// key are re-derived from the seed on load. Ephemeral
+    /// wallets (no wallet file) keep state in memory only.
+    pub fn save_force_exit_sidecar(&self) -> Result<(), String> {
+        let Some(path) = self.force_exit_sidecar_path() else {
+            return Ok(());
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MCFX1");
+        out.extend_from_slice(&crate::sha256::sha256(self.root_seed.as_bytes()));
+        out.extend_from_slice(&self.next_vault_index.to_be_bytes());
+        out.extend_from_slice(&(self.force_exit_plans.len() as u32).to_be_bytes());
+        for plan in &self.force_exit_plans {
+            out.extend_from_slice(&plan.index.to_be_bytes());
+            out.extend_from_slice(&plan.denomination_sats.to_be_bytes());
+            out.extend_from_slice(&plan.funding_height.to_be_bytes());
+            for k in &plan.operator_pubkeys {
+                out.extend_from_slice(k);
+            }
+            out.extend_from_slice(&plan.exit_preimage_hash);
+            let addr = plan.vault_address.as_bytes();
+            out.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+            out.extend_from_slice(addr);
+        }
+        out.extend_from_slice(&(self.exit_packages.len() as u32).to_be_bytes());
+        for (commitment, (index, pkg)) in &self.exit_packages {
+            out.extend_from_slice(&index.to_be_bytes());
+            out.extend_from_slice(commitment);
+            let claim = VaultBindingClaim {
+                denomination_sats: pkg.vault.denomination_sats(),
+                funding_height: pkg.vault.funding_height(),
+                holder_pubkey: *pkg.vault.holder_pubkey(),
+                operator_pubkeys: *pkg.vault.operator_pubkeys(),
+                exit_preimage_hash: *pkg.vault.exit_preimage_hash(),
+                vault_outpoint: pkg.vault_outpoint,
+            };
+            out.extend_from_slice(&claim.encode_wal());
+        }
+        write_file_atomic_0600(&path, &out)
+    }
+
+    /// Reload force-exit state saved beside the wallet file.
+    /// Refuses a sidecar written under a different seed, so a
+    /// restored wallet can never load another seed's packages.
+    pub fn load_force_exit_sidecar(&mut self) -> Result<bool, String> {
+        let Some(path) = self.force_exit_sidecar_path() else {
+            return Ok(false);
+        };
+        if !path.exists() {
+            return Ok(false);
+        }
+        let raw = std::fs::read(&path).map_err(|e| format!("read force-exit sidecar: {e}"))?;
+        let mut cur = SidecarCursor { bytes: &raw, pos: 0 };
+        if cur.take(5)? != b"MCFX1" {
+            return Err("force-exit sidecar magic mismatch".to_string());
+        }
+        let seed_tag = cur.take(32)?;
+        if seed_tag != crate::sha256::sha256(self.root_seed.as_bytes()) {
+            return Err("force-exit sidecar belongs to a different seed".to_string());
+        }
+        let next_index = cur.u64be()?;
+        let mut plans = Vec::new();
+        for _ in 0..cur.u32be()? {
+            let index = cur.u64be()?;
+            let denomination_sats = cur.u64be()?;
+            let funding_height = cur.u32be()?;
+            let mut ops = [[0u8; 33]; 3];
+            for slot in &mut ops {
+                slot.copy_from_slice(cur.take(33)?);
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(cur.take(32)?);
+            let addr_len = cur.u16be()? as usize;
+            let addr = String::from_utf8(cur.take(addr_len)?.to_vec())
+                .map_err(|_| "force-exit sidecar address not UTF-8".to_string())?;
+            plans.push(PendingVaultPlan {
+                index,
+                denomination_sats,
+                funding_height,
+                operator_pubkeys: ops,
+                exit_preimage_hash: hash,
+                vault_address: addr,
+            });
+        }
+        let mut packages = BTreeMap::new();
+        for _ in 0..cur.u32be()? {
+            let index = cur.u64be()?;
+            let mut commitment = [0u8; 33];
+            commitment.copy_from_slice(cur.take(33)?);
+            let claim = VaultBindingClaim::decode_wal(
+                cur.take(crate::exit_wiring::VAULT_CLAIM_WAL_LEN)?,
+            )
+            .ok_or_else(|| "force-exit sidecar claim undecodable".to_string())?;
+            let descriptor = claim
+                .descriptor()
+                .map_err(|e| format!("force-exit sidecar descriptor invalid: {e}"))?;
+            let pkg = ExitPackage::new(
+                claim.vault_outpoint,
+                descriptor,
+                vault_preimage(self.root_seed.as_bytes(), index),
+                derive_nullifier(&commitment, &claim.vault_outpoint),
+                commitment,
+            )
+            .map_err(|e| format!("force-exit sidecar package invalid: {e}"))?;
+            packages.insert(commitment, (index, pkg));
+        }
+        if cur.pos != raw.len() {
+            return Err("force-exit sidecar has trailing bytes".to_string());
+        }
+        self.next_vault_index = next_index;
+        self.force_exit_plans = plans;
+        self.exit_packages = packages;
+        Ok(true)
     }
 
     pub fn address(&self) -> HybridShieldedAddress {
@@ -2351,6 +2791,306 @@ fn dispatch_wallet_http_inner(
                 zeroize_u64s(&mut bl.0);
                 ("400 Bad Request", wallet_error_json(&e), false, 0)
             }
+        };
+    }
+
+    if req_line.starts_with("POST /wallet/force-exit/prepare ") {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if !matches!(
+                k.as_str(),
+                "amount_sats"
+                    | "funding_height"
+                    | "operator_pubkey_0"
+                    | "operator_pubkey_1"
+                    | "operator_pubkey_2"
+            ) {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!(
+                        "unknown field '{k}' in /wallet/force-exit/prepare"
+                    )),
+                    false,
+                    0,
+                );
+            }
+        }
+        let amount = match fields
+            .get("amount_sats")
+            .ok_or_else(|| "missing amount_sats".to_string())
+            .and_then(|r| parse_strict_json_u64(r, "amount_sats"))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let funding_height = match fields
+            .get("funding_height")
+            .ok_or_else(|| "missing funding_height".to_string())
+            .and_then(|r| parse_strict_json_u32(r, "funding_height"))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let mut ops = [[0u8; 33]; 3];
+        for (i, slot) in ops.iter_mut().enumerate() {
+            let name = format!("operator_pubkey_{i}");
+            let raw = match fields
+                .get(&name)
+                .ok_or_else(|| format!("missing {name}"))
+                .and_then(|r| parse_strict_json_string(r, &name))
+                .and_then(|s| hex::decode(&s).map_err(|_| format!("{name} not hex")))
+            {
+                Ok(v) => v,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            };
+            if raw.len() != 33 {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!("{name} must be 33 bytes")),
+                    false,
+                    0,
+                );
+            }
+            slot.copy_from_slice(&raw);
+        }
+        let Ok(mut w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
+        return match w.prepare_force_exit_pegin(amount, ops, funding_height) {
+            Ok(plans) => {
+                let holder = hex::encode(&w.force_exit_holder_pubkey());
+                let items: Vec<String> = plans
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            r#"{{"plan_index":{},"denomination_sats":{},"funding_height":{},"vault_address":"{}","holder_pubkey":"{}","operator_pubkey_0":"{}","operator_pubkey_1":"{}","operator_pubkey_2":"{}","exit_preimage_hash":"{}"}}"#,
+                            p.index,
+                            p.denomination_sats,
+                            p.funding_height,
+                            p.vault_address,
+                            holder,
+                            hex::encode(&p.operator_pubkeys[0]),
+                            hex::encode(&p.operator_pubkeys[1]),
+                            hex::encode(&p.operator_pubkeys[2]),
+                            hex::encode(&p.exit_preimage_hash),
+                        )
+                    })
+                    .collect();
+                (
+                    "200 OK",
+                    format!(r#"{{"plans":[{}]}}"#, items.join(",")),
+                    false,
+                    0,
+                )
+            }
+            Err(e) => ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+    }
+
+    if req_line.starts_with("POST /wallet/force-exit/finalize ") {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if !matches!(
+                k.as_str(),
+                "plan_index" | "vault_txid" | "vault_vout" | "commitment"
+            ) {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!(
+                        "unknown field '{k}' in /wallet/force-exit/finalize"
+                    )),
+                    false,
+                    0,
+                );
+            }
+        }
+        let plan_index = match fields
+            .get("plan_index")
+            .ok_or_else(|| "missing plan_index".to_string())
+            .and_then(|r| parse_strict_json_u64(r, "plan_index"))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let vout = match fields
+            .get("vault_vout")
+            .ok_or_else(|| "missing vault_vout".to_string())
+            .and_then(|r| parse_strict_json_u32(r, "vault_vout"))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let txid = match fields
+            .get("vault_txid")
+            .ok_or_else(|| "missing vault_txid".to_string())
+            .and_then(|r| parse_strict_json_string(r, "vault_txid"))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let commitment_raw = match fields
+            .get("commitment")
+            .ok_or_else(|| "missing commitment".to_string())
+            .and_then(|r| parse_strict_json_string(r, "commitment"))
+            .and_then(|s| hex::decode(&s).map_err(|_| "commitment not hex".to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        if commitment_raw.len() != 33 {
+            return (
+                "400 Bad Request",
+                wallet_error_json("commitment must be 33 bytes"),
+                false,
+                0,
+            );
+        }
+        let mut commitment = [0u8; 33];
+        commitment.copy_from_slice(&commitment_raw);
+        let Ok(mut w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
+        return match w.finalize_force_exit_pegin(plan_index, &txid, vout, commitment) {
+            Ok(pkg) => (
+                "200 OK",
+                format!(
+                    r#"{{"ok":true,"commitment":"{}","nullifier":"{}","cltv_height":{},"denomination_sats":{}}}"#,
+                    hex::encode(&pkg.note_commitment),
+                    hex::encode(&pkg.nullifier),
+                    pkg.vault.cltv_height(),
+                    pkg.vault.denomination_sats(),
+                ),
+                false,
+                0,
+            ),
+            Err(e) => ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+    }
+
+    if req_line.starts_with("GET /wallet/force-exit/packages ") {
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
+        let plans: Vec<String> = w
+            .force_exit_plans
+            .iter()
+            .map(|p| {
+                format!(
+                    r#"{{"plan_index":{},"denomination_sats":{},"vault_address":"{}"}}"#,
+                    p.index, p.denomination_sats, p.vault_address
+                )
+            })
+            .collect();
+        let pkgs: Vec<String> = w
+            .exit_packages
+            .iter()
+            .map(|(commitment, (idx, pkg))| {
+                format!(
+                    r#"{{"plan_index":{},"commitment":"{}","nullifier":"{}","vault_txid":"{}","vault_vout":{},"denomination_sats":{},"cltv_height":{}}}"#,
+                    idx,
+                    hex::encode(commitment),
+                    hex::encode(&pkg.nullifier),
+                    crate::exit_l1::display_hex(&pkg.vault_outpoint.tx_hash),
+                    pkg.vault_outpoint.vout,
+                    pkg.vault.denomination_sats(),
+                    pkg.vault.cltv_height(),
+                )
+            })
+            .collect();
+        return (
+            "200 OK",
+            format!(
+                r#"{{"holder_pubkey":"{}","pending_plans":[{}],"packages":[{}]}}"#,
+                hex::encode(&w.force_exit_holder_pubkey()),
+                plans.join(","),
+                pkgs.join(",")
+            ),
+            false,
+            0,
+        );
+    }
+
+    if req_line.starts_with("POST /wallet/force-exit/exit ") {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if !matches!(
+                k.as_str(),
+                "commitment" | "payout_address" | "anchor_address" | "fee_rate_sat_per_vb"
+            ) {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!(
+                        "unknown field '{k}' in /wallet/force-exit/exit"
+                    )),
+                    false,
+                    0,
+                );
+            }
+        }
+        let commitment_raw = match fields
+            .get("commitment")
+            .ok_or_else(|| "missing commitment".to_string())
+            .and_then(|r| parse_strict_json_string(r, "commitment"))
+            .and_then(|s| hex::decode(&s).map_err(|_| "commitment not hex".to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        if commitment_raw.len() != 33 {
+            return (
+                "400 Bad Request",
+                wallet_error_json("commitment must be 33 bytes"),
+                false,
+                0,
+            );
+        }
+        let mut commitment = [0u8; 33];
+        commitment.copy_from_slice(&commitment_raw);
+        let payout = match fields
+            .get("payout_address")
+            .ok_or_else(|| "missing payout_address".to_string())
+            .and_then(|r| parse_strict_json_string(r, "payout_address"))
+        {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let anchor = match fields.get("anchor_address") {
+            None => None,
+            Some(r) => match parse_strict_json_string(r, "anchor_address") {
+                Ok(v) => Some(v),
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+        };
+        let fee_rate = match fields.get("fee_rate_sat_per_vb") {
+            None => 2,
+            Some(r) => match parse_strict_json_u64(r, "fee_rate_sat_per_vb") {
+                Ok(v) => v,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+        };
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
+        return match w.unilateral_exit(&commitment, &payout, anchor.as_deref(), fee_rate) {
+            Ok(r) => (
+                "200 OK",
+                format!(
+                    r#"{{"ok":true,"txid":"{}","payout_sats":{},"anchor_sats":{},"fee_sats":{},"vsize":{}}}"#,
+                    r.txid_hex, r.payout_sats, r.anchor_sats, r.fee_sats, r.vsize
+                ),
+                false,
+                0,
+            ),
+            Err(e) => ("400 Bad Request", wallet_error_json(&e), false, 0),
         };
     }
 
