@@ -37,7 +37,7 @@ fn hostile_counts_do_not_cause_large_allocations() {
     let sighash = [0xaa; 32];
     let padding = [0u8; 64];
 
-    let cases: [(&str, Vec<&[u8]>); 5] = [
+    let cases: [(&str, Vec<&[u8]>); 6] = [
         ("records", vec![&max, &padding]),
         ("nullifiers", vec![&one, &sighash, &max, &padding]),
         ("leaves", vec![&one, &sighash, &zero, &max, &padding]),
@@ -46,6 +46,8 @@ fn hostile_counts_do_not_cause_large_allocations() {
             vec![&one, &sighash, &zero, &zero, &max, &padding],
         ),
         ("orphaned_leaves", vec![&zero, &max, &padding]),
+        // Zero records, zero orphaned leaves, then a hostile observed-L1 count (issue #483).
+        ("observed_l1", vec![&zero, &zero, &max, &padding]),
     ];
     for (count, parts) in cases {
         let snapshot = [prefix, parts.concat().as_slice()].concat();

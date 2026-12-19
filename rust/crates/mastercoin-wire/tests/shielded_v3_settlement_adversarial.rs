@@ -78,6 +78,15 @@ impl Pool {
     }
 
     fn settle(&mut self, bundle: &ShieldedV3Bundle, w: &[Witness], outs: &[NoteOpeningV3]) -> bool {
+        // Simulate the node's L1 watcher for honest test bundles: settlement binds a
+        // deposit's claimed value to the registry's observed record for the referenced
+        // outpoint (issue #483), so record that outpoint at the claimed value first.
+        // Attack bundles for #483 are settled directly against a registry, never here.
+        if let Some(id) = bundle.l1_deposit_id {
+            self.registry
+                .observe_l1_deposit(id, bundle.asset_id, bundle.public_deposit_amount)
+                .unwrap();
+        }
         let settled = settle_bundle(bundle, w, outs, &mut self.registry).unwrap();
         if settled {
             for commitment in &bundle.output_commitments {
@@ -401,9 +410,30 @@ fn partial_rollback_frees_only_the_dropped_bundles() {
     let later = [alice.note(COIN, 0x73)];
     pool.deposits += 1;
     let (deposit, _) = pool.bundle(&[], &later, COIN, 0);
+    pool.registry
+        .observe_l1_deposit(
+            deposit.l1_deposit_id.unwrap(),
+            deposit.asset_id,
+            deposit.public_deposit_amount,
+        )
+        .unwrap();
     assert!(settle_bundle(&deposit, &[], &later, &mut pool.registry).unwrap());
     pool.registry.rollback_to(spent.acceptance_len()).unwrap();
-    assert_eq!(pool.registry, spent);
+    // Journal-derived state matches `spent` exactly; the observed-L1 record is monotonic
+    // L1 fact (issue #483) and deliberately survives the rollback, so the registries
+    // differ there — and that surviving record is what lets the honest deposit re-settle
+    // below at the same value without a fresh observation.
+    assert_eq!(pool.registry.acceptance_len(), spent.acceptance_len());
+    assert_eq!(pool.registry.spent_nullifier_count(), spent.spent_nullifier_count());
+    assert_eq!(pool.registry.used_leaf_count(), spent.used_leaf_count());
+    assert_eq!(pool.registry.used_l1_deposit_count(), spent.used_l1_deposit_count());
+    assert_eq!(pool.registry.accepted_anchor_count(), spent.accepted_anchor_count());
+    assert_eq!(pool.registry.note_count(), spent.note_count());
+    assert_eq!(
+        pool.registry
+            .observed_l1_deposit(&deposit.l1_deposit_id.unwrap()),
+        Some((deposit.asset_id, deposit.public_deposit_amount))
+    );
     assert!(settle_bundle(&deposit, &[], &later, &mut pool.registry).unwrap());
 }
 
@@ -557,4 +587,121 @@ fn post_rollback_wots_leaf_cannot_sign_a_different_bundle() {
         &out_carol,
         &mut pool.registry
     )));
+}
+
+/// Issue #483 (Settlement R2): a deposit's claimed value is spender-supplied, so settlement
+/// binds it to the value the registry observed for the referenced L1 output. Through the
+/// public API only, and settled directly (never through `Pool::settle`, whose watcher
+/// simulation would attest whatever the bundle claims): over-claim, under-claim, and an
+/// invented `i64::MAX` output are refused untouched; the honest equal-value bundle settles,
+/// including as the deposit leg of a mixed spend+deposit bundle.
+#[test]
+fn deposit_claim_must_equal_the_observed_l1_output_value() {
+    let alice = Owner::new(0x51);
+    let mut registry = SettlementRegistryV3::new_with_network(NET);
+    let mut tree = SparseNoteTreeV3::new();
+
+    let deposit_bundle = |note: &NoteOpeningV3, txid: u8, vout: u32| ShieldedV3Bundle {
+        version: SHIELDED_V3_VERSION,
+        network: NET,
+        asset_id: note.asset_id,
+        anchor_root: [0u8; 32],
+        inputs: Vec::new(),
+        output_commitments: vec![note.commitment().unwrap()],
+        public_deposit_amount: note.amount,
+        public_withdraw_amount: 0,
+        public_binding_context: sha256(b"adversarial-483"),
+        l1_deposit_id: Some(L1DepositId {
+            txid: [txid; 32],
+            vout,
+        }),
+    };
+
+    // The watcher saw exactly one real output: 5 coins at [0xe1; 32]:0.
+    let real = L1DepositId {
+        txid: [0xe1; 32],
+        vout: 0,
+    };
+    registry.observe_l1_deposit(real, ASSET, 5 * COIN).unwrap();
+    let untouched = registry.clone();
+
+    for (label, note, txid, vout) in [
+        ("over-claim 6 against observed 5", alice.note(6 * COIN, 0x91), 0xe1, 0),
+        ("under-claim 4 against observed 5", alice.note(4 * COIN, 0x92), 0xe1, 0),
+        (
+            "invented output claiming i64::MAX",
+            alice.note(MAX_SHIELDED_V3_AMOUNT, 0x93),
+            0xe9,
+            0,
+        ),
+        (
+            "right amount, never-observed outpoint",
+            alice.note(5 * COIN, 0x94),
+            0xe1,
+            1,
+        ),
+    ] {
+        let bundle = deposit_bundle(&note, txid, vout);
+        assert!(!registry.check_bundle_against_registry(&bundle), "{label}");
+        assert!(
+            refused(settle_bundle(&bundle, &[], &[note], &mut registry)),
+            "{label}"
+        );
+        assert_eq!(registry, untouched, "{label}");
+    }
+
+    // Honest equal-value deposit settles through the same public entry point.
+    let seed_note = alice.note(5 * COIN, 0x95);
+    let honest = deposit_bundle(&seed_note, 0xe1, 0);
+    assert!(settle_bundle(&honest, &[], &[seed_note.clone()], &mut registry).unwrap());
+    tree.append(seed_note.commitment().unwrap()).unwrap();
+    assert_eq!(registry.note_count(), 1);
+
+    // The binding also gates the deposit leg of a mixed spend+deposit bundle: spending
+    // the 5-coin note while claiming a further 2-coin deposit against an output the
+    // watcher recorded at 1 coin is refused; claiming the observed 1 settles.
+    let topup_id = L1DepositId {
+        txid: [0xe2; 32],
+        vout: 0,
+    };
+    registry.observe_l1_deposit(topup_id, ASSET, COIN).unwrap();
+    let build_mixed = |out_amount: u64, claim: u64, blinding: u8| {
+        let out = alice.note(out_amount, blinding);
+        let commitment = seed_note.commitment().unwrap();
+        let mut bundle = ShieldedV3Bundle {
+            version: SHIELDED_V3_VERSION,
+            network: NET,
+            asset_id: ASSET,
+            anchor_root: tree.root(),
+            inputs: vec![ShieldedV3AuthorizedInput {
+                merkle_proof: tree.prove(0).unwrap(),
+                nullifier: derive_nullifier_v3(&alice.prf(), &commitment, 0).unwrap(),
+                owner_pq_root: alice.keys.root(),
+                pq_signature: alice.keys.sign_at_leaf(0, &[9; 32]).unwrap(),
+            }],
+            output_commitments: vec![out.commitment().unwrap()],
+            public_deposit_amount: claim,
+            public_withdraw_amount: 0,
+            public_binding_context: sha256(b"adversarial-483-mixed"),
+            l1_deposit_id: Some(topup_id),
+        };
+        let sighash = bundle.sighash().unwrap();
+        bundle.inputs[0].pq_signature = alice.keys.sign_at_leaf(0, &sighash).unwrap();
+        (bundle, out)
+    };
+    let witness = [(seed_note.clone(), alice.prf())];
+
+    let before_mixed = registry.clone();
+    let (greedy, greedy_out) = build_mixed(7 * COIN, 2 * COIN, 0x96);
+    assert!(refused(settle_bundle(
+        &greedy,
+        &witness,
+        &[greedy_out],
+        &mut registry
+    )));
+    assert_eq!(registry, before_mixed);
+
+    let (fair, fair_out) = build_mixed(6 * COIN, COIN, 0x97);
+    assert!(settle_bundle(&fair, &witness, &[fair_out], &mut registry).unwrap());
+    assert_eq!(registry.note_count(), 2);
 }

@@ -21,6 +21,15 @@
 //!   an anchor the registry itself produced by settling earlier outputs; a bundle whose
 //!   network differs from the registry's is refused; a bundle reusing an accepted L1 deposit
 //!   id is refused.
+//! - L1 deposit *value* binding (issue #483): `public_deposit_amount` is spender-supplied and
+//!   [`crate::shielded_v3::L1DepositId`] is only `(txid, vout)`, so the bundle alone carries
+//!   nothing trustworthy about the referenced L1 output's value. The registry therefore only
+//!   settles a deposit whose id it has itself recorded via
+//!   [`SettlementRegistryV3::observe_l1_deposit`] — the settlement node's L1 watcher attesting
+//!   the output's `(asset_id, amount)` as seen on L1 — and only when the bundle's asset and
+//!   `public_deposit_amount` equal that observed record exactly. An unobserved id, an
+//!   over-claim, an under-claim, or a different asset is refused, so holding any unused L1
+//!   output id no longer lets a spender mint shielded value up to `i64::MAX`.
 //!
 //! Scope: wire/reference only. No activation, no consensus changes, no STARK relation — in
 //! production the same duties are discharged by the STARK relation plus the settlement
@@ -38,6 +47,10 @@
 //!   bundles: the journal is truncated and all state is rebuilt from the surviving journal,
 //!   so nullifiers, WOTS+ leaves, L1 deposit ids, and anchors from orphaned bundles become
 //!   usable again, and no other bundle's entries are affected.
+//! - Observed L1 deposits are L1 facts, not journal entries: they are monotonic across
+//!   rollbacks (a rollback frees the *use* of a deposit id but never its observed
+//!   `(asset_id, amount)` record, so the honest bundle can re-settle at the same value and a
+//!   re-priced claim is still refused) and are persisted in snapshots.
 //! - Rollback frees a rolled-back bundle's nullifiers, L1 deposit ids, and anchors, and
 //!   removes its WOTS+ leaves from `used_leaves` so the IDENTICAL bundle can re-settle after
 //!   a reorg — while pinning every rolled-back `(owner_pq_root, leaf_index)` to the exact
@@ -51,10 +64,13 @@ use crate::error::WireError;
 use crate::pq_hash::ZeroizingSeed;
 use crate::shielded_v3::{
     L1DepositId, NoteMerkleFrontierV3, NoteOpeningV3, ShieldedV3Bundle, ShieldedV3Network,
-    MAX_SHIELDED_V3_INPUTS, MAX_SHIELDED_V3_OUTPUTS,
+    MAX_SHIELDED_V3_AMOUNT, MAX_SHIELDED_V3_INPUTS, MAX_SHIELDED_V3_OUTPUTS,
 };
 
-const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG3";
+// Bumped from MCS3REG3 (PR #581): snapshots now also persist the observed-L1-deposit records
+// that bind deposit value (issue #483). REG3 snapshots carry no such records and would load
+// with every deposit unbound, so they must fail closed on bad magic.
+const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG4";
 
 /// Minimum bytes any journal record can occupy in a snapshot: sighash (32) + nullifier
 /// count (4) + leaf count (4) + output count (4) + L1 flag (1).
@@ -62,6 +78,9 @@ const MIN_SNAPSHOT_RECORD_BYTES: usize = 32 + 4 + 4 + 4 + 1;
 
 /// Exact bytes per persisted orphaned WOTS+ leaf entry: owner_pq_root (32) + leaf_index (4) + sighash (32).
 const ORPHANED_LEAF_ENTRY_BYTES: usize = 32 + 4 + 32;
+
+/// Exact bytes per persisted observed-L1-deposit entry: txid (32) + vout (4) + asset_id (4) + amount (8).
+const OBSERVED_L1_ENTRY_BYTES: usize = 32 + 4 + 4 + 8;
 
 /// One accepted bundle's contribution to the settlement registry, in acceptance order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +110,12 @@ pub struct SettlementRegistryV3 {
     /// WOTS+ leaves whose bundle was rolled back. Never cleared on rollback and persisted in
     /// snapshots so a freed leaf can only re-settle the IDENTICAL bundle sighash (issue #482).
     orphaned_leaf_sighashes: BTreeMap<([u8; 32], u32), [u8; 32]>,
+    /// L1 outputs the settlement node's watcher has observed, mapped to the `(asset_id,
+    /// amount)` the output actually carries. This is the ONLY trusted source of a deposit's
+    /// value: a bundle settles a deposit only when its `asset_id` and
+    /// `public_deposit_amount` equal this record exactly (issue #483). Monotonic across
+    /// rollbacks and persisted in snapshots, like `orphaned_leaf_sighashes`.
+    observed_l1_deposits: BTreeMap<L1DepositId, (u32, u64)>,
     used_l1_deposits: BTreeSet<L1DepositId>,
     note_frontier: NoteMerkleFrontierV3,
     accepted_anchors: BTreeSet<[u8; 32]>,
@@ -114,6 +139,7 @@ impl SettlementRegistryV3 {
             spent_nullifiers: BTreeSet::new(),
             used_leaves: BTreeSet::new(),
             orphaned_leaf_sighashes: BTreeMap::new(),
+            observed_l1_deposits: BTreeMap::new(),
             used_l1_deposits: BTreeSet::new(),
             note_frontier: NoteMerkleFrontierV3::new(),
             accepted_anchors: BTreeSet::new(),
@@ -155,6 +181,60 @@ impl SettlementRegistryV3 {
         self.used_l1_deposits.len()
     }
 
+    /// Number of L1 outputs whose value the registry has observed and can bind deposits to.
+    pub fn observed_l1_deposit_count(&self) -> usize {
+        self.observed_l1_deposits.len()
+    }
+
+    /// Record that L1 output `id` carries `amount` of `asset_id`, as observed on L1 by the
+    /// settlement node's watcher. This record is what a later bundle's deposit claim is
+    /// bound to (issue #483); the bundle itself can never create or alter it.
+    ///
+    /// Re-observing the same id with the same `(asset_id, amount)` is idempotent (watcher
+    /// replays are expected); re-observing it with a different asset or amount is refused —
+    /// one outpoint cannot hold two values, so a conflict means a bad watcher feed and must
+    /// fail closed rather than re-price a deposit. Zero or over-maximum amounts and asset
+    /// 0 are refused so no record can ever make a structurally invalid deposit settleable.
+    pub fn observe_l1_deposit(
+        &mut self,
+        id: L1DepositId,
+        asset_id: u32,
+        amount: u64,
+    ) -> Result<(), WireError> {
+        if asset_id == 0 {
+            return Err(WireError::InvalidPayload(
+                "observe_l1_deposit: asset_id must be non-zero".into(),
+            ));
+        }
+        if amount == 0 || amount > MAX_SHIELDED_V3_AMOUNT {
+            return Err(WireError::InvalidPayload(format!(
+                "observe_l1_deposit: amount {} outside 1..={}",
+                amount, MAX_SHIELDED_V3_AMOUNT
+            )));
+        }
+        match self.observed_l1_deposits.get(&id) {
+            Some(&(seen_asset, seen_amount)) => {
+                if seen_asset == asset_id && seen_amount == amount {
+                    Ok(())
+                } else {
+                    Err(WireError::InvalidPayload(
+                        "observe_l1_deposit: conflicting re-observation of the same L1 output"
+                            .into(),
+                    ))
+                }
+            }
+            None => {
+                self.observed_l1_deposits.insert(id, (asset_id, amount));
+                Ok(())
+            }
+        }
+    }
+
+    /// The observed `(asset_id, amount)` for an L1 output, if the watcher has recorded it.
+    pub fn observed_l1_deposit(&self, id: &L1DepositId) -> Option<(u32, u64)> {
+        self.observed_l1_deposits.get(id).copied()
+    }
+
     pub fn accepted_anchor_count(&self) -> usize {
         self.accepted_anchors.len()
     }
@@ -184,7 +264,10 @@ impl SettlementRegistryV3 {
     /// Returns `false` if the bundle's network differs from the registry's, any shielded
     /// spend uses an anchor the registry never produced, any input nullifier is already
     /// spent, any input's `(owner_pq_root, leaf_index)` pair was used by an earlier accepted
-    /// bundle, or the bundle's L1 deposit id was already consumed.
+    /// bundle, the bundle's L1 deposit id was already consumed, or the bundle's deposit
+    /// claim (`asset_id`, `public_deposit_amount`) does not equal the value the registry
+    /// observed for the referenced L1 output exactly (issue #483) — including the case
+    /// where that output was never observed at all.
     pub fn check_bundle_against_registry(&self, bundle: &ShieldedV3Bundle) -> bool {
         if bundle.network != self.network {
             return false;
@@ -192,9 +275,23 @@ impl SettlementRegistryV3 {
         if !bundle.inputs.is_empty() && !self.accepted_anchors.contains(&bundle.anchor_root) {
             return false;
         }
+        if bundle.public_deposit_amount > 0 && bundle.l1_deposit_id.is_none() {
+            return false;
+        }
         if let Some(id) = &bundle.l1_deposit_id {
             if self.used_l1_deposits.contains(id) {
                 return false;
+            }
+            // Deposit-value binding (issue #483): the claimed amount is spender-supplied,
+            // so it settles only against the watcher's observed value for this exact
+            // outpoint. Equality is exact in both asset and amount — an over-claim would
+            // mint unbacked shielded value, and an under-claim would strand the remainder
+            // of a single-use output with no record of where it went.
+            match self.observed_l1_deposits.get(id) {
+                Some(&(asset_id, amount))
+                    if asset_id == bundle.asset_id
+                        && amount == bundle.public_deposit_amount => {}
+                _ => return false,
             }
         }
         let bundle_sighash = if !bundle.inputs.is_empty() && !self.orphaned_leaf_sighashes.is_empty() {
@@ -316,9 +413,12 @@ impl SettlementRegistryV3 {
 
     /// Deterministic snapshot: magic, network id, journal length, then per record the
     /// sighash, nullifier count + nullifiers, leaf count + `(root, leaf_index)` pairs,
-    /// output count + commitments, and the L1 flag + optional `(txid, vout)`, all
-    /// big-endian. The sets, tree, and anchors are NOT serialized separately — they are
-    /// rebuilt from the journal on load, which keeps snapshot and sets from ever disagreeing.
+    /// output count + commitments, and the L1 flag + optional `(txid, vout)`, followed by
+    /// the orphaned-leaf pins and the observed-L1-deposit records, all big-endian. The
+    /// sets, tree, and anchors are NOT serialized separately — they are rebuilt from the
+    /// journal on load, which keeps snapshot and sets from ever disagreeing. The observed
+    /// deposits ARE serialized because they are L1 watcher facts outside the journal;
+    /// dropping them on restart would silently unbind deposit value (issue #483).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(REGISTRY_SNAPSHOT_MAGIC);
@@ -354,6 +454,13 @@ impl SettlementRegistryV3 {
             out.extend_from_slice(&leaf.to_be_bytes());
             out.extend_from_slice(sighash);
         }
+        out.extend_from_slice(&(self.observed_l1_deposits.len() as u32).to_be_bytes());
+        for (id, (asset_id, amount)) in &self.observed_l1_deposits {
+            out.extend_from_slice(&id.txid);
+            out.extend_from_slice(&id.vout.to_be_bytes());
+            out.extend_from_slice(&asset_id.to_be_bytes());
+            out.extend_from_slice(&amount.to_be_bytes());
+        }
         out
     }
 
@@ -374,6 +481,12 @@ impl SettlementRegistryV3 {
         fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, WireError> {
             let s = take(bytes, pos, 4)?;
             Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+        }
+        fn take_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, WireError> {
+            let s = take(bytes, pos, 8)?;
+            Ok(u64::from_be_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
         }
         fn take_32(bytes: &[u8], pos: &mut usize) -> Result<[u8; 32], WireError> {
             let s = take(bytes, pos, 32)?;
@@ -538,6 +651,45 @@ impl SettlementRegistryV3 {
                 }
             }
         }
+        let n_observed = take_u32(bytes, &mut pos)? as usize;
+        if n_observed > (bytes.len() - pos) / OBSERVED_L1_ENTRY_BYTES {
+            return Err(WireError::InvalidPayload(
+                "SettlementRegistryV3 snapshot observed L1 count exceeds remaining bytes"
+                    .into(),
+            ));
+        }
+        for _ in 0..n_observed {
+            let txid = take_32(bytes, &mut pos)?;
+            let vout = take_u32(bytes, &mut pos)?;
+            let asset_id = take_u32(bytes, &mut pos)?;
+            let amount = take_u64(bytes, &mut pos)?;
+            if asset_id == 0 || amount == 0 || amount > MAX_SHIELDED_V3_AMOUNT {
+                return Err(WireError::InvalidPayload(
+                    "SettlementRegistryV3 snapshot observed L1 deposit out of bounds".into(),
+                ));
+            }
+            if reg
+                .observed_l1_deposits
+                .insert(L1DepositId { txid, vout }, (asset_id, amount))
+                .is_some()
+            {
+                return Err(WireError::InvalidPayload(
+                    "SettlementRegistryV3 snapshot repeats an observed L1 deposit".into(),
+                ));
+            }
+        }
+        // Every settled deposit in the journal must have been value-bound to an observed
+        // record; a hand-crafted snapshot cannot smuggle in an unbound settled deposit.
+        for rec in &reg.journal {
+            if let Some(id) = &rec.l1_deposit {
+                if !reg.observed_l1_deposits.contains_key(id) {
+                    return Err(WireError::InvalidPayload(
+                        "SettlementRegistryV3 snapshot settled deposit has no observed L1 record"
+                            .into(),
+                    ));
+                }
+            }
+        }
         if pos != bytes.len() {
             return Err(WireError::InvalidPayload(
                 "SettlementRegistryV3 snapshot has trailing bytes".into(),
@@ -555,9 +707,11 @@ impl SettlementRegistryV3 {
 /// binding and PRF derivation against its note commitment and leaf position, every
 /// opening's commitment, and value conservation — on top of the public authorization
 /// checks and the registry's cross-bundle network match, accepted-anchor membership,
-/// spent-nullifier / used-leaf / consumed-L1-deposit sets. Deposit-only bundles (no
-/// shielded inputs) settle on structure + public checks + L1-deposit single-use, as there
-/// is no nullifier, leaf, or anchor to gate.
+/// spent-nullifier / used-leaf / consumed-L1-deposit sets, and the deposit-value binding
+/// (claimed amount and asset must equal the registry's observed L1 record for the
+/// referenced outpoint, issue #483). Deposit-only bundles (no shielded inputs) settle on
+/// structure + public checks + L1-deposit single-use + that value binding, as there is
+/// no nullifier, leaf, or anchor to gate.
 pub fn verify_for_settlement(
     bundle: &ShieldedV3Bundle,
     input_witnesses: &[(NoteOpeningV3, ZeroizingSeed)],
@@ -668,6 +822,17 @@ mod tests {
         (bundle, vec![opening.clone()])
     }
 
+    /// Simulate the node's L1 watcher for an honest deposit bundle: record the bundle's
+    /// referenced outpoint at the bundle's claimed `(asset_id, amount)` so settlement's
+    /// value binding (issue #483) has an observed record to check. Attack tests observe
+    /// a DIFFERENT amount (or nothing) instead of calling this.
+    fn observe_bundle_deposit(reg: &mut SettlementRegistryV3, bundle: &ShieldedV3Bundle) {
+        if let Some(id) = bundle.l1_deposit_id {
+            reg.observe_l1_deposit(id, bundle.asset_id, bundle.public_deposit_amount)
+                .unwrap();
+        }
+    }
+
     /// Append `opening` to `mirror`, settle its deposit bundle into `reg`, and return
     /// `(proof, anchor, deposit_bundle, deposit_openings)`. The mirror must see the same
     /// append history as the registry for proofs to match accepted anchors.
@@ -687,6 +852,7 @@ mod tests {
         let (pos, anchor) = mirror.append(commitment).unwrap();
         let proof = mirror.prove(pos).unwrap();
         let (dep, outs) = build_deposit_for_opening(opening, l1, network);
+        observe_bundle_deposit(reg, &dep);
         assert!(settle_bundle(&dep, &[], &outs, reg).unwrap());
         (proof, anchor, dep, outs)
     }
@@ -877,6 +1043,8 @@ mod tests {
             false,
         );
         let mut fresh = SettlementRegistryV3::new();
+        observe_bundle_deposit(&mut fresh, &dep_a);
+        observe_bundle_deposit(&mut fresh, &dep_b);
         assert!(settle_bundle(&dep_a, &[], &outs_a, &mut fresh).unwrap());
         assert!(settle_bundle(&dep_b, &[], &outs_b, &mut fresh).unwrap());
         assert!(verify_for_settlement(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &fresh).unwrap());
@@ -1103,6 +1271,7 @@ mod tests {
         let note = alice_note(&keys, 50_0000_0000, [0xD0; 32]);
         let (dep, outs) =
             build_deposit_for_opening(&note, l1_id(0x11, 7), ShieldedV3Network::Mainnet);
+        observe_bundle_deposit(&mut reg, &dep);
         assert!(settle_bundle(&dep, &[], &outs, &mut reg).unwrap());
         let after_first = registry_counts(&reg);
         assert_eq!(reg.acceptance_len(), 1);
@@ -1115,8 +1284,116 @@ mod tests {
         // The gate is the L1 id, not the note: a distinct L1 deposit settles normally.
         let (dep2, outs2) =
             build_deposit_for_opening(&note, l1_id(0x22, 7), ShieldedV3Network::Mainnet);
+        observe_bundle_deposit(&mut reg, &dep2);
         assert!(settle_bundle(&dep2, &[], &outs2, &mut reg).unwrap());
         assert_eq!(reg.acceptance_len(), 2);
+    }
+
+    #[test]
+    fn l1_deposit_value_must_equal_observed_output_value() {
+        // Issue #483 (Settlement R2): the claimed deposit amount is spender-supplied, so
+        // settlement binds it to the value the registry's L1 watcher observed for the
+        // referenced outpoint. The real L1 output below carries 50 tokens of asset 3.
+        let keys = test_keys();
+        let mut reg = SettlementRegistryV3::new();
+        let real_id = l1_id(0x51, 3);
+        reg.observe_l1_deposit(real_id, 3, 50_0000_0000).unwrap();
+        // Watcher replays with the same facts are fine; re-pricing the same outpoint is not.
+        reg.observe_l1_deposit(real_id, 3, 50_0000_0000).unwrap();
+        assert!(reg.observe_l1_deposit(real_id, 3, 51_0000_0000).is_err());
+        assert!(reg.observe_l1_deposit(real_id, 4, 50_0000_0000).is_err());
+        assert!(reg.observe_l1_deposit(l1_id(0x52, 0), 3, 0).is_err());
+        assert!(reg.observe_l1_deposit(l1_id(0x52, 0), 0, 1).is_err());
+        assert!(reg
+            .observe_l1_deposit(l1_id(0x52, 0), 3, MAX_SHIELDED_V3_AMOUNT + 1)
+            .is_err());
+        assert_eq!(reg.observed_l1_deposit(&real_id), Some((3, 50_0000_0000)));
+        assert_eq!(reg.observed_l1_deposit_count(), 1);
+
+        let empty = registry_counts(&reg);
+        let refuse = |reg: &mut SettlementRegistryV3,
+                      bundle: &ShieldedV3Bundle,
+                      outs: &[NoteOpeningV3]| {
+            assert!(!reg.check_bundle_against_registry(bundle));
+            assert!(!verify_for_settlement(bundle, &[], outs, reg).unwrap());
+            assert!(!settle_bundle(bundle, &[], outs, reg).unwrap());
+            assert_eq!(registry_counts(reg), empty, "refused bundle mutated registry");
+        };
+
+        // Attack (greater): claim 60 tokens against the 50-token output. The bundle is
+        // internally value-conserving (60 in, 60-token note out), so only the value
+        // binding can refuse it.
+        let over = alice_note(&keys, 60_0000_0000, [0x61; 32]);
+        let (over_bundle, over_outs) =
+            build_deposit_for_opening(&over, real_id, ShieldedV3Network::Mainnet);
+        refuse(&mut reg, &over_bundle, &over_outs);
+
+        // Attack (less): claim 40 against the same 50-token output, stranding 10.
+        let under = alice_note(&keys, 40_0000_0000, [0x62; 32]);
+        let (under_bundle, under_outs) =
+            build_deposit_for_opening(&under, real_id, ShieldedV3Network::Mainnet);
+        refuse(&mut reg, &under_bundle, &under_outs);
+
+        // Attack (invented output): a never-observed outpoint claiming i64::MAX — the
+        // exact R2 construction. Internally conserving, refused as unbound.
+        let invented = alice_note(&keys, MAX_SHIELDED_V3_AMOUNT, [0x63; 32]);
+        let (inv_bundle, inv_outs) =
+            build_deposit_for_opening(&invented, l1_id(0x99, 0), ShieldedV3Network::Mainnet);
+        refuse(&mut reg, &inv_bundle, &inv_outs);
+
+        // Attack (wrong asset): the observed 50 tokens are asset 3, not asset 4.
+        let wrong_asset = NoteOpeningV3::new(
+            4,
+            50_0000_0000,
+            keys.alice_kp.root(),
+            keys.alice_hash,
+            [0x64; 32],
+        )
+        .unwrap();
+        let (wa_bundle, wa_outs) =
+            build_deposit_for_opening(&wrong_asset, real_id, ShieldedV3Network::Mainnet);
+        refuse(&mut reg, &wa_bundle, &wa_outs);
+
+        // None of the refused attacks consumed the deposit id.
+        assert!(!reg.is_l1_deposit_used(&real_id));
+
+        // Honest bundle: claim equals the observed value exactly, and settles.
+        let honest = alice_note(&keys, 50_0000_0000, [0x65; 32]);
+        let (honest_bundle, honest_outs) =
+            build_deposit_for_opening(&honest, real_id, ShieldedV3Network::Mainnet);
+        assert!(reg.check_bundle_against_registry(&honest_bundle));
+        assert!(settle_bundle(&honest_bundle, &[], &honest_outs, &mut reg).unwrap());
+        assert_eq!(reg.acceptance_len(), 1);
+        assert_eq!(reg.note_count(), 1);
+        assert!(reg.is_l1_deposit_used(&real_id));
+
+        // The binding survives a snapshot round-trip in both directions: a restored
+        // registry still settles the equal-value claim for a still-unused observed
+        // output and still refuses a re-priced one.
+        let spare_id = l1_id(0x56, 1);
+        reg.observe_l1_deposit(spare_id, 3, 7_0000_0000).unwrap();
+        let snap = reg.to_bytes();
+        let mut restored = SettlementRegistryV3::from_bytes(&snap).unwrap();
+        assert_eq!(restored, reg);
+        let spare_over = alice_note(&keys, 8_0000_0000, [0x66; 32]);
+        let (spare_over_bundle, spare_over_outs) =
+            build_deposit_for_opening(&spare_over, spare_id, ShieldedV3Network::Mainnet);
+        assert!(!settle_bundle(&spare_over_bundle, &[], &spare_over_outs, &mut restored)
+            .unwrap());
+        let spare = alice_note(&keys, 7_0000_0000, [0x67; 32]);
+        let (spare_bundle, spare_outs) =
+            build_deposit_for_opening(&spare, spare_id, ShieldedV3Network::Mainnet);
+        assert!(settle_bundle(&spare_bundle, &[], &spare_outs, &mut restored).unwrap());
+
+        // Rollback frees the deposit's *use* but not its observed value: the honest
+        // bundle re-settles at the same value, while a re-priced claim on the freed
+        // id is still refused (and refused again above would have minted 60 from 50).
+        restored.rollback_to(1).unwrap();
+        assert!(!restored.is_l1_deposit_used(&spare_id));
+        assert_eq!(restored.observed_l1_deposit(&spare_id), Some((3, 7_0000_0000)));
+        assert!(!settle_bundle(&spare_over_bundle, &[], &spare_over_outs, &mut restored)
+            .unwrap());
+        assert!(settle_bundle(&spare_bundle, &[], &spare_outs, &mut restored).unwrap());
     }
 
     #[test]
@@ -1135,9 +1412,11 @@ mod tests {
         // Same note honestly deposited on both networks (distinct L1 deposits).
         let (main_dep, main_outs) =
             build_deposit_for_opening(&input, l1_id(0xC1, 0), ShieldedV3Network::Mainnet);
+        observe_bundle_deposit(&mut main_reg, &main_dep);
         assert!(settle_bundle(&main_dep, &[], &main_outs, &mut main_reg).unwrap());
         let (rt_dep, rt_outs) =
             build_deposit_for_opening(&input, l1_id(0xC2, 0), ShieldedV3Network::Regtest);
+        observe_bundle_deposit(&mut regtest_reg, &rt_dep);
         assert!(settle_bundle(&rt_dep, &[], &rt_outs, &mut regtest_reg).unwrap());
 
         // A regtest-signed spend is valid on regtest...
@@ -1250,6 +1529,36 @@ mod tests {
         v.extend_from_slice(&[0xBB; 32]); // DIFFERENT sighash
         assert!(SettlementRegistryV3::from_bytes(&v).is_err());
 
+        // Huge observed-L1 count the remaining bytes cannot possibly contain (issue #483).
+        let mut v = header(0);
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_orphaned
+        v.extend_from_slice(&u32::MAX.to_be_bytes()); // n_observed
+        v.extend_from_slice(&[0u8; 40]);
+        assert!(SettlementRegistryV3::from_bytes(&v).is_err());
+
+        // Out-of-bounds observed amount (zero) fails closed.
+        let mut v = header(0);
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_orphaned
+        v.extend_from_slice(&1u32.to_be_bytes()); // n_observed
+        v.extend_from_slice(&[0x33; 32]); // txid
+        v.extend_from_slice(&0u32.to_be_bytes()); // vout
+        v.extend_from_slice(&3u32.to_be_bytes()); // asset_id
+        v.extend_from_slice(&0u64.to_be_bytes()); // amount = 0
+        assert!(SettlementRegistryV3::from_bytes(&v).is_err());
+
+        // A settled journal deposit with no observed record fails closed.
+        let mut v = header(1);
+        v.extend_from_slice(&[0xAA; 32]); // sighash
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_nf
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_leaves
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_outs
+        v.push(1); // has L1 deposit
+        v.extend_from_slice(&[0x44; 32]); // txid
+        v.extend_from_slice(&0u32.to_be_bytes()); // vout
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_orphaned
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_observed = 0
+        assert!(SettlementRegistryV3::from_bytes(&v).is_err());
+
         // Bad L1 flag fails closed.
         let mut v = header(1);
         v.extend_from_slice(&[0xAA; 32]);
@@ -1270,6 +1579,7 @@ mod tests {
             let note = alice_note(&keys, 1_0000_0000, blind);
             let (dep, outs) =
                 build_deposit_for_opening(&note, l1_id(0xD0, i), ShieldedV3Network::Mainnet);
+            observe_bundle_deposit(&mut reg, &dep);
             assert!(settle_bundle(&dep, &[], &outs, &mut reg).unwrap());
         }
         assert_eq!(reg.acceptance_len(), 10);
