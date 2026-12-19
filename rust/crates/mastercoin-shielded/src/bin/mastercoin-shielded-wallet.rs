@@ -27,6 +27,7 @@ USAGE:\n\
                              [--wallet-file <path> [--passphrase <str> | env MASTERCOIN_SHIELDED_PASSPHRASE]]\n\
                              [--socks5 <127.0.0.1:9050>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
                              [--response-pad-ms <MS>] [--sync-pad-ms <MS>] [--send-pad-ms <MS>] [--response-tick-ms <MS>]\n\
+                             [--l1-rpc <host:port> [--l1-rpc-auth <user:pass>]] (holder node RPC for #306 unilateral exit)\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
   mastercoin-shielded-wallet subaddress-verify --address <msc1...|tmsc1...|rmsc1...> [--network <mainnet|signet|testnet|regtest>]\n\
@@ -370,6 +371,28 @@ fn main() -> ExitCode {
 
     if let Some(socks5) = flag_val(&args, "--socks5") {
         wallet = wallet.with_socks5_proxy(socks5);
+    }
+
+    // #306: reload any force-exit plans/packages saved beside
+    // the wallet file (public parameters only; secrets are
+    // re-derived from the seed). Fail closed on a bad sidecar.
+    match wallet.load_force_exit_sidecar() {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(ep) = flag_val(&args, "--l1-rpc") {
+        let mut client = mastercoin_shielded::l1_bridge::OmniRpcClient::new(ep);
+        if let Some(auth) =
+            flag_val(&args, "--l1-rpc-auth").or_else(|| env::var("MASTERCOIN_RPC_AUTH").ok())
+        {
+            if let Some((u, p)) = auth.split_once(':') {
+                client = client.with_basic_auth(u, p);
+            }
+        }
+        wallet.set_l1_rpc(client);
     }
 
     let net_raw = flag_val(&args, "--network")
