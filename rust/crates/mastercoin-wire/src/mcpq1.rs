@@ -9,6 +9,13 @@
 //! parent directory — strictly BEFORE the caller computes or outputs any
 //! signature. A crash after reservation wastes the leaf; it never reuses it.
 //!
+//! Reservation is also exclusively locked across processes: `reserve`
+//! takes an OS file lock on `<path>.lock` (released by the kernel if the
+//! holder dies, so no stale-lock recovery is ever needed), re-reads the
+//! on-disk counter under the lock, and fails closed if the counter moved
+//! backwards or the keystore identity changed. Two processes sharing one
+//! keystore file therefore can never observe the same `next_leaf`.
+//!
 //! On-disk record (fixed 128 bytes):
 //! `magic "MCPQ1" (5) || version u8 (1) || creation_uuid (16) ||
 //!  purpose_domain u8 || height u8 || next_leaf u32 BE ||
@@ -264,12 +271,15 @@ impl Mcpq1Keystore {
         height: u8,
         seed: [u8; 32],
     ) -> Result<Self, WireError> {
+        Self::validate_fields(&creation_uuid, height, &seed)?;
+        // Serialize concurrent creators on the same path; the existence
+        // check and the initial persist happen under the lock.
+        let _lock = Self::acquire_exclusive_lock(path)?;
         if path.exists() {
             return Err(WireError::InvalidPayload(
                 "MCPQ1 keystore already exists; refusing to overwrite".into(),
             ));
         }
-        Self::validate_fields(&creation_uuid, height, &seed)?;
         let ks = Self {
             path: path.to_path_buf(),
             creation_uuid,
@@ -338,11 +348,64 @@ impl Mcpq1Keystore {
         Ok((reserved, kp))
     }
 
-    /// Reserve the next leaf. The incremented counter is durably persisted
-    /// (tmp + fsync + rename + dir fsync) BEFORE this returns, so a crash
-    /// after reservation wastes the leaf instead of ever reusing it.
-    /// Hard-locks once the tree is exhausted (`next_leaf == 2^height`).
+    /// Take the exclusive cross-process lock for this keystore
+    /// (`<path>.lock`). The returned `File` is the lock guard: the OS
+    /// releases the lock when it is dropped (including on process
+    /// death). Fails closed if another process holds the lock.
+    fn acquire_exclusive_lock(path: &Path) -> Result<File, WireError> {
+        let mut lock_os = path.to_path_buf().into_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let lock_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| WireError::InvalidPayload(format!("MCPQ1 lock open: {}", e)))?;
+        lock_file.try_lock().map_err(|e| {
+            WireError::InvalidPayload(format!(
+                "MCPQ1 keystore is locked by another process ({}); refusing to reserve a leaf without exclusive state access",
+                e
+            ))
+        })?;
+        Ok(lock_file)
+    }
+
+    /// Re-read the persisted record and adopt its counter, verifying the
+    /// on-disk keystore is still this keystore. Caller must hold the
+    /// exclusive lock. Fails closed on identity change or a counter
+    /// that moved backwards (e.g. a restored backup).
+    fn resync_from_disk(&mut self) -> Result<(), WireError> {
+        let on_disk = Self::load(&self.path)?;
+        if on_disk.creation_uuid != self.creation_uuid
+            || on_disk.purpose != self.purpose
+            || on_disk.height != self.height
+            || !ct_eq_32(&on_disk.seed, &self.seed)
+        {
+            return Err(WireError::InvalidPayload(
+                "MCPQ1 keystore on disk no longer matches the loaded keystore identity; refusing to reserve".into(),
+            ));
+        }
+        if on_disk.next_leaf < self.next_leaf {
+            return Err(WireError::InvalidPayload(format!(
+                "MCPQ1 next_leaf moved backwards on disk ({} < {}); refusing to reserve (possible restored backup)",
+                on_disk.next_leaf, self.next_leaf
+            )));
+        }
+        self.next_leaf = on_disk.next_leaf;
+        Ok(())
+    }
+
+    /// Reserve the next leaf. Under the exclusive lock the on-disk
+    /// counter is re-read, then the incremented counter is durably
+    /// persisted (tmp + fsync + rename + dir fsync) BEFORE this
+    /// returns, so a crash after reservation wastes the leaf instead
+    /// of ever reusing it — and a concurrent process can never be
+    /// handed the same leaf. Hard-locks once the tree is exhausted
+    /// (`next_leaf == 2^height`).
     pub fn reserve(&mut self) -> Result<ReservedLeaf, WireError> {
+        let _lock = Self::acquire_exclusive_lock(&self.path)?;
+        self.resync_from_disk()?;
         let total = self.total_leaves();
         if self.next_leaf >= total {
             return Err(WireError::InvalidPayload(format!(
@@ -550,6 +613,62 @@ mod tests {
     }
 
     #[test]
+    fn two_handles_same_file_never_share_a_leaf() {
+        // Two independently loaded handles model two CLI processes
+        // sharing one keystore file: the second reserving handle must
+        // observe the first handle's persisted counter (exclusive lock
+        // + reload-under-lock), never its stale in-memory value.
+        let path = temp_path("two-handles");
+        let _ks = Mcpq1Keystore::create(&path, uuid(), McpqPurpose::WotAttestation, 3, seed())
+            .unwrap();
+        let mut a = Mcpq1Keystore::load(&path).unwrap();
+        let mut b = Mcpq1Keystore::load(&path).unwrap();
+        let ra = a.reserve().unwrap();
+        let rb = b.reserve().unwrap();
+        assert_eq!(ra.leaf, 0);
+        assert_eq!(rb.leaf, 1, "stale handle must resync under the lock");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reserve_fails_closed_while_lock_is_held() {
+        let path = temp_path("locked");
+        let mut ks = Mcpq1Keystore::create(&path, uuid(), McpqPurpose::WotAttestation, 2, seed())
+            .unwrap();
+        // Hold the keystore lock the way a concurrent signer would.
+        let mut lock_os = path.clone().into_os_string();
+        lock_os.push(".lock");
+        let lock_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(PathBuf::from(lock_os))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        assert!(ks.reserve().is_err(), "reserve must fail closed under lock contention");
+        assert_eq!(ks.next_leaf(), 0, "failed reserve must not consume a leaf");
+        drop(lock_file);
+        assert_eq!(ks.reserve().unwrap().leaf, 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reserve_fails_closed_on_restored_backup() {
+        let path = temp_path("backup");
+        let mut ks = Mcpq1Keystore::create(&path, uuid(), McpqPurpose::WotAttestation, 2, seed())
+            .unwrap();
+        assert_eq!(ks.reserve().unwrap().leaf, 0);
+        let stale = std::fs::read(&path).unwrap();
+        assert_eq!(ks.reserve().unwrap().leaf, 1);
+        // Simulate restoring yesterday's backup of the keystore file.
+        std::fs::write(&path, &stale).unwrap();
+        assert!(
+            ks.reserve().is_err(),
+            "a counter that moved backwards must fail closed"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn purpose_roundtrip_all_domains() {
         for (tag, purpose) in [

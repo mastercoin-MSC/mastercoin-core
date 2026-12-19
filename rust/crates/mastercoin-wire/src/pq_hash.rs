@@ -888,13 +888,19 @@ pub fn derive_psk_hybrid_key(
 pub enum McqrScheme {
     /// 32-byte `HashMerkleKeypair` (`WOTS+-SHA256`) public root.
     HashMerkleWotsSha256 = 0x01,
-    /// Reserved: 32-byte NIST FIPS 205 `SLH-DSA-SHA2-128s` public root.
+    /// 32-byte NIST FIPS 205 `SLH-DSA-SHA2-128s` public key (`PK.seed || PK.root`).
     SlhDsaSha2_128s = 0x02,
     /// 32-byte `SHA256(qsb_script_pubkey)` commitment binding a full QSB script.
     QsbScriptSha256 = 0x03,
 }
 
 impl McqrScheme {
+    /// Default pure-hash signing scheme for new MCQR bindings and WoT
+    /// artifacts: stateless FIPS 205 SLH-DSA-SHA2-128s (job
+    /// 20261214-2139 step 2). Scheme 0x01 remains supported for
+    /// existing bindings and MCPQ1-keystore signers.
+    pub const DEFAULT: Self = Self::SlhDsaSha2_128s;
+
     pub fn from_u8(v: u8) -> Result<Self, WireError> {
         match v {
             0x01 => Ok(Self::HashMerkleWotsSha256),

@@ -29,6 +29,7 @@
 //! McqrScheme::SlhDsaSha2_128s (0x02) is the default MCQR / WoT
 //! signing scheme (job 20261214-2139 step 2).
 
+use crate::error::WireError;
 use crate::hash::{hmac_sha256, sha256};
 
 /// Security parameter (output length of the hash functions), bytes.
@@ -1069,6 +1070,48 @@ pub fn slh_digest_split(digest: &[u8]) -> (Vec<u8>, u64, u32) {
 /// seeds supplied explicitly: SK = SK.seed || SK.prf || PK.seed ||
 /// PK.root (4n bytes), PK = PK.seed || PK.root (2n bytes), where
 /// PK.root = ht_PKgen(PK.seed, SK.seed).
+const DOMAIN_SLH_SK_SEED: &[u8] = b"Mastercoin:SLH-DSA:SkSeed:v1";
+const DOMAIN_SLH_SK_PRF: &[u8] = b"Mastercoin:SLH-DSA:SkPrf:v1";
+const DOMAIN_SLH_PK_SEED: &[u8] = b"Mastercoin:SLH-DSA:PkSeed:v1";
+
+/// Derive this purpose's 16-byte seed component from the master seed:
+/// `Trunc_16(HMAC-SHA256(master_seed, domain || purpose))`.
+fn slh_derive_component(master_seed: &[u8; 32], domain: &[u8], purpose: u8) -> [u8; SLH_N] {
+    let mut info = Vec::with_capacity(domain.len() + 1);
+    info.extend_from_slice(domain);
+    info.push(purpose);
+    let mac = hmac_sha256(master_seed, &info);
+    mac[..SLH_N].try_into().unwrap()
+}
+
+/// Deterministically derive a purpose-separated SLH-DSA-SHA2-128s
+/// keypair from a 32-byte master seed (job 20261214-2139 steps 2+4).
+/// The mandatory 1-byte purpose (`0x01 = MCQR_L1_RECOVERY`,
+/// `0x02 = WOT_ATTESTATION`, `0x03 = WOT_BOND_DELEGATION`, matching
+/// `McpqPurpose`) is bound into all three FIPS 205 seed components,
+/// so one master seed yields unrelated keypairs per purpose: an L1
+/// MCQR SLH-DSA key can never sign as a WoT key. SLH-DSA is stateless,
+/// so re-deriving and re-signing with the result is always safe.
+pub fn slh_keypair_from_master_seed(
+    master_seed: &[u8; 32],
+    purpose: u8,
+) -> Result<([u8; SLH_SK_BYTES], [u8; SLH_PK_BYTES]), WireError> {
+    if !(0x01..=0x03).contains(&purpose) {
+        return Err(WireError::InvalidPayload(format!(
+            "SLH-DSA purpose 0x{purpose:02x} out of range 0x01..=0x03"
+        )));
+    }
+    if *master_seed == [0u8; 32] {
+        return Err(WireError::InvalidPayload(
+            "SLH-DSA master_seed must not be all-zero".into(),
+        ));
+    }
+    let sk_seed = slh_derive_component(master_seed, DOMAIN_SLH_SK_SEED, purpose);
+    let sk_prf = slh_derive_component(master_seed, DOMAIN_SLH_SK_PRF, purpose);
+    let pk_seed = slh_derive_component(master_seed, DOMAIN_SLH_PK_SEED, purpose);
+    Ok(slh_keygen_internal(&sk_seed, &sk_prf, &pk_seed))
+}
+
 pub fn slh_keygen_internal(
     sk_seed: &[u8; SLH_N],
     sk_prf: &[u8; SLH_N],
@@ -1175,6 +1218,28 @@ mod slh_tests {
         assert_eq!(encode_hex(&pk[SLH_N..]), "a0e14f4722b8a32c27f353d31771a86f");
         assert_eq!(&sk[3 * SLH_N..], &pk[SLH_N..]);
         assert_eq!(&sk[2 * SLH_N..3 * SLH_N], &pk[..SLH_N]);
+    }
+
+    #[test]
+    fn master_seed_derivation_is_purpose_separated() {
+        let master = [0x42u8; 32];
+        let (sk1, pk1) = slh_keypair_from_master_seed(&master, 0x01).unwrap();
+        let (sk1b, pk1b) = slh_keypair_from_master_seed(&master, 0x01).unwrap();
+        assert_eq!((sk1, pk1), (sk1b, pk1b), "derivation is deterministic");
+        let (_sk2, pk2) = slh_keypair_from_master_seed(&master, 0x02).unwrap();
+        let (_sk3, pk3) = slh_keypair_from_master_seed(&master, 0x03).unwrap();
+        assert_ne!(pk1, pk2);
+        assert_ne!(pk1, pk3);
+        assert_ne!(pk2, pk3);
+        // A signature under one purpose never verifies under another.
+        let pk_seed: [u8; SLH_N] = pk1[..SLH_N].try_into().unwrap();
+        let sig = slh_sign_internal(b"purpose separation", &sk1, &pk_seed);
+        assert!(slh_verify_internal(b"purpose separation", &sig, &pk1));
+        assert!(!slh_verify_internal(b"purpose separation", &sig, &pk2));
+        // Invalid inputs fail closed.
+        assert!(slh_keypair_from_master_seed(&master, 0x00).is_err());
+        assert!(slh_keypair_from_master_seed(&master, 0x04).is_err());
+        assert!(slh_keypair_from_master_seed(&[0u8; 32], 0x01).is_err());
     }
 
     #[test]
