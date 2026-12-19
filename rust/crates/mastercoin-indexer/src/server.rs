@@ -735,43 +735,105 @@ fn dispatch_omni_method(
             (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
         }
         "omni_getallbalancesforid" => {
-            if params.len() != 1 {
+            if params.is_empty() || params.len() > 3 {
                 return (
                     500,
-                    rpc_err(id_json, -32602, "omni_getallbalancesforid requires [propertyid]"),
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getallbalancesforid requires [propertyid, count?, startafter?]",
+                    ),
                 );
             }
             let Some(pid) = params[0].as_u32() else {
                 return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
             };
+            // `count` and `startafter` are indexer extensions: omnicored takes only
+            // `propertyid`. Without them the whole list is returned, or `-8`.
+            let count = match params.get(1) {
+                None => None,
+                Some(p) => {
+                    let Some(c) = p.as_u32() else {
+                        return (500, rpc_err(id_json, -32602, "count must be a u32"));
+                    };
+                    // A zero-sized page would look like the end of the list.
+                    if c == 0 || c > crate::state::MAX_HOLDER_LIST_COUNT {
+                        return (
+                            500,
+                            rpc_err(
+                                id_json,
+                                -8,
+                                &format!(
+                                    "count must be 1..={}",
+                                    crate::state::MAX_HOLDER_LIST_COUNT
+                                ),
+                            ),
+                        );
+                    }
+                    Some(c as usize)
+                }
+            };
+            let after = match params.get(2) {
+                None => None,
+                Some(p) => {
+                    let Some(a) = p.as_str() else {
+                        return (500, rpc_err(id_json, -32602, "startafter must be a string"));
+                    };
+                    if a.is_empty()
+                        || a.len() > 128
+                        || !a.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                    {
+                        return (
+                            500,
+                            rpc_err(
+                                id_json,
+                                -8,
+                                "startafter must be 1..=128 printable ASCII characters",
+                            ),
+                        );
+                    }
+                    Some(a)
+                }
+            };
             if !state.properties.contains_key(&pid) {
                 return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
             }
-            let mut addrs = BTreeSet::new();
-            for ((a, p), &v) in &state.balances {
-                if *p == pid && v > 0 {
-                    addrs.insert(a.clone());
+            let items = state
+                .property_holders(pid, after)
+                .take(count.unwrap_or(usize::MAX))
+                .map(|addr| {
+                    let bal = state.balance_of(addr, pid);
+                    let res = state.reserved_of(addr, pid);
+                    let frz = if state.is_frozen(addr, pid) { bal } else { 0 };
+                    format!(
+                        "{{\"address\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
+                        json_escape(addr),
+                        state.format_balance(pid, bal),
+                        state.format_balance(pid, res),
+                        state.format_balance(pid, frz)
+                    )
+                });
+            let budget = crate::state::MAX_HOLDER_LIST_RESPONSE_BYTES;
+            match json_array_within_budget(items, id_json, budget) {
+                Ok(arr) => (200, rpc_ok(id_json, &arr)),
+                Err(()) => {
+                    let hint = if count.is_some() {
+                        "use a smaller count"
+                    } else {
+                        "page with [propertyid, count, startafter]"
+                    };
+                    (
+                        500,
+                        rpc_err(
+                            id_json,
+                            -8,
+                            &format!(
+                                "holder list exceeds maximum response size of {budget} bytes; {hint}"
+                            ),
+                        ),
+                    )
                 }
             }
-            for ((a, p), &v) in &state.reserved {
-                if *p == pid && v > 0 {
-                    addrs.insert(a.clone());
-                }
-            }
-            let mut items = Vec::with_capacity(addrs.len());
-            for addr in addrs {
-                let bal = state.balance_of(&addr, pid);
-                let res = state.reserved_of(&addr, pid);
-                let frz = if state.is_frozen(&addr, pid) { bal } else { 0 };
-                items.push(format!(
-                    "{{\"address\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
-                    json_escape(&addr),
-                    state.format_balance(pid, bal),
-                    state.format_balance(pid, res),
-                    state.format_balance(pid, frz)
-                ));
-            }
-            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
         }
         "omni_getproperty" => {
             if params.len() != 1 {
@@ -1048,46 +1110,36 @@ fn dispatch_omni_method(
                     rpc_err(id_json, -5, "No information available about transaction"),
                 );
             };
-            let confirmations: u64 = if state.tip_height >= rec.block_height {
-                u64::from(state.tip_height - rec.block_height) + 1
-            } else {
-                0
+            let obj = format_indexed_tx_json(state, rec);
+            (200, rpc_ok(id_json, &obj))
+        }
+        "omni_getpayload" => {
+            if params.len() != 1 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_getpayload requires [txid]"),
+                );
+            }
+            let Some(txid_raw) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "txid must be a string"));
             };
-            let mut fields = vec![
-                format!("\"txid\":\"{}\"", json_escape(&rec.txid)),
-                format!(
-                    "\"sendingaddress\":\"{}\"",
-                    json_escape(&rec.sending_address)
-                ),
-            ];
-            if let Some(ref r) = rec.reference_address {
-                fields.push(format!("\"referenceaddress\":\"{}\"", json_escape(r)));
+            let txid = txid_raw.trim().to_ascii_lowercase();
+            if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return (500, rpc_err(id_json, -8, "Invalid transaction id"));
             }
-            fields.push("\"ismine\":false".to_string());
-            fields.push(format!("\"version\":{}", rec.version));
-            fields.push(format!("\"type_int\":{}", rec.type_int));
-            fields.push(format!("\"type\":\"{}\"", json_escape(&rec.type_name)));
-            if let Some(pid) = rec.property_id {
-                fields.push(format!("\"propertyid\":{}", pid));
-            }
-            if let Some(div) = rec.divisible {
-                fields.push(format!("\"divisible\":{}", div));
-            }
-            if let Some(amt) = rec.amount_willets {
-                let amt_str = match rec.property_id {
-                    Some(pid) => state.format_balance(pid, amt),
-                    None => amt.to_string(),
-                };
-                fields.push(format!("\"amount\":\"{}\"", amt_str));
-            }
-            fields.push(format!("\"valid\":{}", rec.valid));
-            if let Some(ref reason) = rec.invalid_reason {
-                fields.push(format!("\"invalidreason\":\"{}\"", json_escape(reason)));
-            }
-            fields.push(format!("\"block\":{}", rec.block_height));
-            fields.push(format!("\"positioninblock\":{}", rec.position_in_block));
-            fields.push(format!("\"confirmations\":{}", confirmations));
-            (200, rpc_ok(id_json, &format!("{{{}}}", fields.join(","))))
+            let Some(rec) = state.tx_history.get(&txid) else {
+                return (
+                    500,
+                    rpc_err(id_json, -5, "No information available about transaction"),
+                );
+            };
+            // `payload_hex` is lowercase hex only, so no JSON escaping is needed.
+            let obj = format!(
+                "{{\"payload\":\"{}\",\"payloadsize\":{}}}",
+                rec.payload_hex,
+                rec.payload_size()
+            );
+            (200, rpc_ok(id_json, &obj))
         }
         "omni_listblocktransactions" => {
             if params.len() != 1 {
@@ -1103,6 +1155,12 @@ fn dispatch_omni_method(
             let Some(height) = params[0].as_u32() else {
                 return (500, rpc_err(id_json, -32602, "height must be a u32"));
             };
+            // Parity with omnicored `RequireHeightInChain` (rpcrequirements.cpp):
+            // a block that does not exist yet must not look like one without Omni
+            // transactions.
+            if height > state.tip_height {
+                return (500, rpc_err(id_json, -8, "Block height is out of range"));
+            }
             let items: Vec<String> = state
                 .block_txs
                 .get(&height)
@@ -1112,6 +1170,178 @@ fn dispatch_omni_method(
                         .collect()
                 })
                 .unwrap_or_default();
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_listblockstransactions" => {
+            if params.len() != 2 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_listblockstransactions requires [firstblock, lastblock]",
+                    ),
+                );
+            }
+            let (Some(first), Some(last)) = (params[0].as_u32(), params[1].as_u32()) else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "firstblock and lastblock must be u32"),
+                );
+            };
+            if first > last {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "firstblock must not be greater than lastblock",
+                    ),
+                );
+            }
+            // `u64` span math cannot overflow for `u32` bounds.
+            let span = u64::from(last) - u64::from(first) + 1;
+            if span > u64::from(crate::state::MAX_LIST_BLOCK_TXS_RANGE) {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -8,
+                        &format!(
+                            "block range exceeds maximum of {} blocks",
+                            crate::state::MAX_LIST_BLOCK_TXS_RANGE
+                        ),
+                    ),
+                );
+            }
+            // Block count cannot bound bytes, so enforce the serialized-size
+            // budget while building the array and fail closed (never truncate).
+            let budget = crate::state::MAX_LIST_BLOCK_TXS_RESPONSE_BYTES;
+            let arr = match json_array_within_budget(
+                state
+                    .list_block_range_txids(first, last)
+                    .map(|t| format!("\"{}\"", json_escape(t))),
+                id_json,
+                budget,
+            ) {
+                Ok(a) => a,
+                Err(()) => {
+                    return (
+                        500,
+                        rpc_err(
+                            id_json,
+                            -8,
+                            &format!(
+                                "block range result exceeds maximum response size of {} bytes; use a smaller block range",
+                                budget
+                            ),
+                        ),
+                    );
+                }
+            };
+            (200, rpc_ok(id_json, &arr))
+        }
+        "omni_getaddresstxhistory" => {
+            if params.len() < 1 || params.len() > 5 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getaddresstxhistory requires [address, count?, skip?, startblock?, endblock?]",
+                    ),
+                );
+            }
+            let Some(raw_addr) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "address must be a string"));
+            };
+            let addr = raw_addr.trim();
+            if addr.is_empty()
+                || addr.len() > 128
+                || !addr.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -8,
+                        "address must be 1..=128 printable ASCII characters",
+                    ),
+                );
+            }
+            // Defaults mirror `omnicored` (`src/omnicore/rpc.cpp`): count 10, skip 0,
+            // startblock 0, endblock 999999999.
+            let count = if params.len() > 1 {
+                let Some(c) = params[1].as_u32() else {
+                    return (500, rpc_err(id_json, -32602, "count must be a u32"));
+                };
+                if c > crate::state::MAX_ADDRESS_TX_HISTORY_COUNT {
+                    return (
+                        500,
+                        rpc_err(
+                            id_json,
+                            -8,
+                            &format!(
+                                "count exceeds maximum of {}",
+                                crate::state::MAX_ADDRESS_TX_HISTORY_COUNT
+                            ),
+                        ),
+                    );
+                }
+                c
+            } else {
+                10
+            };
+            let skip = if params.len() > 2 {
+                let Some(s) = params[2].as_u32() else {
+                    return (500, rpc_err(id_json, -32602, "skip must be a u32"));
+                };
+                s
+            } else {
+                0
+            };
+            let startblock = if params.len() > 3 {
+                let Some(s) = params[3].as_u32() else {
+                    return (
+                        500,
+                        rpc_err(id_json, -32602, "startblock must be a u32"),
+                    );
+                };
+                s
+            } else {
+                0
+            };
+            let endblock = if params.len() > 4 {
+                let Some(e) = params[4].as_u32() else {
+                    return (500, rpc_err(id_json, -32602, "endblock must be a u32"));
+                };
+                e
+            } else {
+                999_999_999
+            };
+            if startblock > endblock {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "startblock must not be greater than endblock",
+                    ),
+                );
+            }
+            // `count == 0` short-circuits before touching the index at all.
+            if count == 0 {
+                return (200, rpc_ok(id_json, "[]"));
+            }
+            // `address_tx_history` is already most-recent-first like `omnicored`
+            // and lazy, so `skip`/`take` bound the index walk; both operate on
+            // indexed Omni transactions only (Bitcoin-only touches are never indexed).
+            let items: Vec<String> = state
+                .address_tx_history(addr, startblock, endblock)
+                .skip(skip as usize)
+                .take(count as usize)
+                .map(|rec| format_indexed_tx_json(state, rec))
+                .collect();
             (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
         }
         "omni_getactivemarkets" => {
@@ -1382,6 +1612,51 @@ fn dispatch_omni_method(
     }
 }
 
+/// Serialize one indexed Omni transaction exactly like `omni_gettransaction`
+/// (shared by `omni_getaddresstxhistory` so both RPCs return identical objects).
+fn format_indexed_tx_json(state: &OmniState, rec: &crate::state::IndexedTxRecord) -> String {
+    let confirmations: u64 = if state.tip_height >= rec.block_height {
+        u64::from(state.tip_height - rec.block_height) + 1
+    } else {
+        0
+    };
+    let mut fields = vec![
+        format!("\"txid\":\"{}\"", json_escape(&rec.txid)),
+        format!(
+            "\"sendingaddress\":\"{}\"",
+            json_escape(&rec.sending_address)
+        ),
+    ];
+    if let Some(ref r) = rec.reference_address {
+        fields.push(format!("\"referenceaddress\":\"{}\"", json_escape(r)));
+    }
+    fields.push("\"ismine\":false".to_string());
+    fields.push(format!("\"version\":{}", rec.version));
+    fields.push(format!("\"type_int\":{}", rec.type_int));
+    fields.push(format!("\"type\":\"{}\"", json_escape(&rec.type_name)));
+    if let Some(pid) = rec.property_id {
+        fields.push(format!("\"propertyid\":{}", pid));
+    }
+    if let Some(div) = rec.divisible {
+        fields.push(format!("\"divisible\":{}", div));
+    }
+    if let Some(amt) = rec.amount_willets {
+        let amt_str = match rec.property_id {
+            Some(pid) => state.format_balance(pid, amt),
+            None => amt.to_string(),
+        };
+        fields.push(format!("\"amount\":\"{}\"", amt_str));
+    }
+    fields.push(format!("\"valid\":{}", rec.valid));
+    if let Some(ref reason) = rec.invalid_reason {
+        fields.push(format!("\"invalidreason\":\"{}\"", json_escape(reason)));
+    }
+    fields.push(format!("\"block\":{}", rec.block_height));
+    fields.push(format!("\"positioninblock\":{}", rec.position_in_block));
+    fields.push(format!("\"confirmations\":{}", confirmations));
+    format!("{{{}}}", fields.join(","))
+}
+
 fn format_mcqr_binding_json(b: &crate::pq_recovery::IndexedMcqrBinding) -> String {
     format!(
         "{{\"scheme\":{},\"schemename\":\"{}\",\"pqroot\":\"{}\",\"blockheight\":{},\"positioninblock\":{},\"txid\":\"{}\"}}",
@@ -1527,6 +1802,48 @@ fn format_property_json(state: &OmniState, p: &PropertyInfo) -> String {
         p.freezing_enabled,
         state.format_balance(p.property_id, p.total_tokens),
     )
+}
+
+/// Serialize pre-rendered `items` as a JSON array only if the full `rpc_ok`
+/// body (envelope and `id_json` included) stays within `budget` bytes.
+/// Stops at the first item that would overflow instead of materializing an
+/// over-budget reply; returns `Err(())` so callers fail closed rather than
+/// silently truncating.
+fn json_array_within_budget(
+    items: impl Iterator<Item = String>,
+    id_json: &str,
+    budget: usize,
+) -> Result<String, ()> {
+    // Exact `rpc_ok` overhead: `{"result":` + `,"error":null,"id":` + id + `}`.
+    let envelope = "{\"result\":".len()
+        + ",\"error\":null,\"id\":".len()
+        + id_json.len()
+        + "}".len();
+    if envelope.saturating_add(2) > budget {
+        return Err(());
+    }
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        let add = item.len() + usize::from(!first);
+        // `+ 1` reserves the closing `]`.
+        if envelope
+            .saturating_add(out.len())
+            .saturating_add(add)
+            .saturating_add(1)
+            > budget
+        {
+            return Err(());
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&item);
+    }
+    out.push(']');
+    debug_assert!(envelope.saturating_add(out.len()) <= budget);
+    Ok(out)
 }
 
 fn rpc_ok(id_json: &str, result_json: &str) -> String {
@@ -1785,70 +2102,78 @@ mod history_rpc_tests {
         let tx_trade = "33".repeat(32);
 
         // 1. Valid managed issuance at height 105
+        let issue_payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Finance".to_string(),
+            subcategory: "USD".to_string(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
         let res_issue = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_issue.clone(),
                 sender: "alice".to_string(),
                 reference: None,
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::IssuanceManaged {
-                    ecosystem: 1,
-                    property_type: 2,
-                    previous_property_id: 0,
-                    category: "Finance".to_string(),
-                    subcategory: "USD".to_string(),
-                    name: "TestUSD".to_string(),
-                    url: String::new(),
-                    data: String::new(),
-                },
+                raw_payload: issue_payload.encode(),
+                payload: issue_payload,
             },
             105,
         );
         assert!(res_issue.valid);
 
         // 2. Invalid simple send at height 105 (alice has 0 balance)
+        let invalid_payload = OmniPayload::SimpleSend {
+            property_id: 3,
+            amount: 100_000_000,
+        };
         let res_inv = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_invalid.clone(),
                 sender: "alice".to_string(),
                 reference: Some("bob".to_string()),
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::SimpleSend {
-                    property_id: 3,
-                    amount: 100_000_000,
-                },
+                raw_payload: invalid_payload.encode(),
+                payload: invalid_payload,
             },
             105,
         );
         assert!(!res_inv.valid);
 
         // 3. Grant + resting MetaDEx order at height 106
+        let grant_payload = OmniPayload::Grant {
+            property_id: 3,
+            amount: 500_000_000,
+            info: String::new(),
+        };
         let _ = state.apply_tx(
             &ParsedOmniTx {
                 txid: "44".repeat(32),
                 sender: "alice".to_string(),
                 reference: Some("alice".to_string()),
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::Grant {
-                    property_id: 3,
-                    amount: 500_000_000,
-                    info: String::new(),
-                },
+                raw_payload: grant_payload.encode(),
+                payload: grant_payload,
             },
             106,
         );
+        let trade_payload = OmniPayload::MetaDexTrade {
+            property_for_sale: 3,
+            amount_for_sale: 200_000_000,
+            property_desired: 1,
+            amount_desired: 100_000_000,
+        };
         let res_trade = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_trade.clone(),
                 sender: "alice".to_string(),
                 reference: None,
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::MetaDexTrade {
-                    property_for_sale: 3,
-                    amount_for_sale: 200_000_000,
-                    property_desired: 1,
-                    amount_desired: 100_000_000,
-                },
+                raw_payload: trade_payload.encode(),
+                payload: trade_payload,
             },
             106,
         );
@@ -1921,6 +2246,1288 @@ mod history_rpc_tests {
     }
 
     #[test]
+    fn test_rpc_omni_getpayload_and_listblockstransactions() {
+        let mut state = OmniState::new(Network::Regtest);
+        state.tip_height = 120;
+        let tx_issue = "11".repeat(32);
+        let tx_send = "aa".repeat(32);
+        let tx_grant = "44".repeat(32);
+
+        // Two indexed txs at height 105 (valid issuance + invalid send), one grant at 106.
+        let issue_payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Finance".to_string(),
+            subcategory: "USD".to_string(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
+        let res_issue = state.apply_tx(
+            &ParsedOmniTx {
+                txid: tx_issue.clone(),
+                sender: "alice".to_string(),
+                reference: None,
+                stm_outputs: BTreeMap::new(),
+                raw_payload: issue_payload.encode(),
+                payload: issue_payload,
+            },
+            105,
+        );
+        assert!(res_issue.valid);
+        let send_payload = OmniPayload::SimpleSend {
+            property_id: 3,
+            amount: 100_000_000,
+        };
+        let res_send = state.apply_tx(
+            &ParsedOmniTx {
+                txid: tx_send.clone(),
+                sender: "alice".to_string(),
+                reference: Some("bob".to_string()),
+                stm_outputs: BTreeMap::new(),
+                raw_payload: send_payload.encode(),
+                payload: send_payload.clone(),
+            },
+            105,
+        );
+        assert!(!res_send.valid);
+        let grant_payload = OmniPayload::Grant {
+            property_id: 3,
+            amount: 500_000_000,
+            info: String::new(),
+        };
+        let res_grant = state.apply_tx(
+            &ParsedOmniTx {
+                txid: tx_grant.clone(),
+                sender: "alice".to_string(),
+                reference: Some("alice".to_string()),
+                stm_outputs: BTreeMap::new(),
+                raw_payload: grant_payload.encode(),
+                payload: grant_payload,
+            },
+            106,
+        );
+        assert!(res_grant.valid);
+
+        // omni_getpayload on the (invalid) simple send: version 0, type 0, pid 3,
+        // 100_000_000 willets -> 16-byte payload, matching `omnicored` raw bytes.
+        let expected_hex = mastercoin_wire::hex::encode(&send_payload.encode());
+        assert_eq!(expected_hex, "00000000000000030000000005f5e100");
+        let (st, body) = dispatch_omni_method(
+            "omni_getpayload",
+            &[JsonParam::Str(tx_send.clone())],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(
+            body.contains(&format!("\"payload\":\"{}\"", expected_hex)),
+            "got: {body}"
+        );
+        assert!(body.contains("\"payloadsize\":16"), "got: {body}");
+
+        // Uppercase txid normalizes cleanly.
+        let (st, body) = dispatch_omni_method(
+            "omni_getpayload",
+            &[JsonParam::Str(tx_send.to_ascii_uppercase())],
+            "2",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"payloadsize\":16"), "got: {body}");
+
+        // Unknown txid -> -5 like omni_gettransaction; malformed txid -> -8.
+        let (st, body) = dispatch_omni_method(
+            "omni_getpayload",
+            &[JsonParam::Str("ff".repeat(32))],
+            "3",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-5"), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_getpayload",
+            &[JsonParam::Str("not-a-txid".to_string())],
+            "4",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-8"), "got: {body}");
+
+        // Wrong arity and non-string txid -> -32602.
+        for (params, id) in [
+            (vec![], "5"),
+            (
+                vec![
+                    JsonParam::Str(tx_send.clone()),
+                    JsonParam::Str(tx_send.clone()),
+                ],
+                "6",
+            ),
+            (vec![JsonParam::Num("105".to_string())], "7"),
+        ] {
+            let (st, body) = dispatch_omni_method("omni_getpayload", &params, id, &state);
+            assert_eq!(st, 500, "got: {body}");
+            assert!(body.contains("-32602"), "got: {body}");
+        }
+
+        // omni_listblockstransactions over [105, 106]: ascending block, then position order.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("105".to_string()),
+                JsonParam::Num("106".to_string()),
+            ],
+            "8",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        let pos_issue = body.find(tx_issue.as_str()).expect("issue txid in body");
+        let pos_send = body.find(tx_send.as_str()).expect("send txid in body");
+        let pos_grant = body.find(tx_grant.as_str()).expect("grant txid in body");
+        assert!(
+            pos_issue < pos_send && pos_send < pos_grant,
+            "block order violated, got: {body}"
+        );
+
+        // Single-block range and empty range.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("106".to_string()),
+                JsonParam::Num("106".to_string()),
+            ],
+            "9",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_grant), "got: {body}");
+        assert!(!body.contains(&tx_send), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("107".to_string()),
+                JsonParam::Num("110".to_string()),
+            ],
+            "10",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+
+        // firstblock > lastblock -> -32602.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("106".to_string()),
+                JsonParam::Num("105".to_string()),
+            ],
+            "11",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-32602"), "got: {body}");
+
+        // Over-limit span (10001 blocks) -> -8; exact-limit span (10000 blocks) -> 200.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("10000".to_string()),
+            ],
+            "12",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-8"), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("9999".to_string()),
+            ],
+            "13",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_grant), "got: {body}");
+
+        // Bad params: wrong arity, non-numeric heights -> -32602.
+        for (params, id) in [
+            (vec![JsonParam::Num("105".to_string())], "14"),
+            (
+                vec![
+                    JsonParam::Num("105".to_string()),
+                    JsonParam::Num("106".to_string()),
+                    JsonParam::Num("107".to_string()),
+                ],
+                "15",
+            ),
+            (
+                vec![
+                    JsonParam::Str("105".to_string()),
+                    JsonParam::Num("106".to_string()),
+                ],
+                "16",
+            ),
+            (vec![JsonParam::Other, JsonParam::Other], "17"),
+        ] {
+            let (st, body) =
+                dispatch_omni_method("omni_listblockstransactions", &params, id, &state);
+            assert_eq!(st, 500, "got: {body}");
+            assert!(body.contains("-32602"), "got: {body}");
+        }
+    }
+
+    #[test]
+    fn test_rpc_listblocktransactions_rejects_heights_above_tip() {
+        let call = |state: &OmniState, height: &str| {
+            dispatch_omni_method(
+                "omni_listblocktransactions",
+                &[JsonParam::Num(height.to_string())],
+                "1",
+                state,
+            )
+        };
+        let out_of_range = (500, rpc_err("1", -8, "Block height is out of range"));
+
+        let mut idx = crate::state::ReorgSafeIndexer::new(Network::Regtest, 8);
+        let payload = OmniPayload::SimpleSend {
+            property_id: 1,
+            amount: 1,
+        };
+        let txid = "aa".repeat(32);
+        let tx = ParsedOmniTx {
+            txid: txid.clone(),
+            sender: "alice".to_string(),
+            reference: Some("bob".to_string()),
+            stm_outputs: BTreeMap::new(),
+            raw_payload: payload.encode(),
+            payload,
+        };
+        let listed = (200, rpc_ok("1", &format!("[\"{txid}\"]")));
+        let empty = (200, rpc_ok("1", "[]"));
+
+        idx.connect_block(100, "h100".to_string(), &[]);
+        assert_eq!(call(&idx.state, "101"), out_of_range);
+        assert_eq!(call(&idx.state, &u32::MAX.to_string()), out_of_range);
+
+        // The tip itself is served, with or without Omni transactions.
+        assert_eq!(call(&idx.state, "100"), empty);
+        idx.connect_block(101, "h101".to_string(), &[tx]);
+        assert_eq!(call(&idx.state, "101"), listed);
+        assert_eq!(call(&idx.state, "100"), empty);
+        assert_eq!(call(&idx.state, "102"), out_of_range);
+
+        // A rolled-back block is above the tip again.
+        idx.rollback_to_before(101).expect("rollback");
+        assert_eq!(call(&idx.state, "101"), out_of_range);
+        assert_eq!(call(&idx.state, "100"), empty);
+    }
+
+    #[test]
+    fn test_json_array_within_budget_exact_boundary() {
+        let items = || vec!["\"aa\"".to_string(), "\"bb\"".to_string()].into_iter();
+        let exact = rpc_ok("1", "[\"aa\",\"bb\"]").len();
+        assert_eq!(
+            json_array_within_budget(items(), "1", exact).unwrap(),
+            "[\"aa\",\"bb\"]"
+        );
+        assert_eq!(json_array_within_budget(items(), "1", exact - 1), Err(()));
+
+        let empty_exact = rpc_ok("1", "[]").len();
+        assert_eq!(
+            json_array_within_budget(std::iter::empty::<String>(), "1", empty_exact).unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            json_array_within_budget(std::iter::empty::<String>(), "1", empty_exact - 1),
+            Err(())
+        );
+
+        // A longer `id` consumes envelope budget, so the same array no longer fits.
+        let long_id = "\"a-longer-id\"";
+        assert_eq!(json_array_within_budget(items(), long_id, exact), Err(()));
+        assert!(json_array_within_budget(
+            items(),
+            long_id,
+            rpc_ok(long_id, "[\"aa\",\"bb\"]").len()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_rpc_listblockstransactions_response_byte_budget() {
+        use crate::state::{MAX_LIST_BLOCK_TXS_RESPONSE_BYTES, PROXY_DEFAULT_MAX_RESPONSE_BYTES};
+
+        // A range whose reply fits is unchanged, in ascending block order.
+        let mut small = OmniState::new(Network::Regtest);
+        let tx_a = "aa".repeat(32);
+        let tx_b = "bb".repeat(32);
+        let tx_c = "cc".repeat(32);
+        small
+            .block_txs
+            .insert(200, vec![tx_a.clone(), tx_b.clone()]);
+        small.block_txs.insert(201, vec![tx_c.clone()]);
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("200".to_string()),
+                JsonParam::Num("201".to_string()),
+            ],
+            "1",
+            &small,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert_eq!(
+            body,
+            rpc_ok("1", &format!("[\"{}\",\"{}\",\"{}\"]", tx_a, tx_b, tx_c))
+        );
+        assert!(body.len() <= MAX_LIST_BLOCK_TXS_RESPONSE_BYTES);
+        assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+
+        // The pre-existing over-limit span error still fires with its own message.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("10000".to_string()),
+            ],
+            "2",
+            &small,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("\"code\":-8"), "got: {body}");
+        assert!(
+            body.contains("block range exceeds maximum of 10000 blocks"),
+            "got: {body}"
+        );
+
+        // Tight fit: the maximum whole txids (66 bytes each, 67 with comma)
+        // whose full envelope fits the budget is served in full.
+        let envelope = rpc_ok("1", "[]").len() - 2;
+        let max_n = (MAX_LIST_BLOCK_TXS_RESPONSE_BYTES - envelope - 1) / 67;
+        assert!(max_n > 0);
+        let mut state = OmniState::new(Network::Regtest);
+        state.block_txs.insert(
+            200,
+            (0..max_n).map(|i| format!("{:064x}", i)).collect(),
+        );
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("200".to_string()),
+                JsonParam::Num("200".to_string()),
+            ],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 200);
+        assert!(body.len() <= MAX_LIST_BLOCK_TXS_RESPONSE_BYTES);
+        assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+        // Tight: one more 67-byte txid entry would not have fit.
+        assert!(body.len() + 67 > MAX_LIST_BLOCK_TXS_RESPONSE_BYTES);
+        drop(body);
+
+        // One more txid: fail closed with `-8`, never a truncated array.
+        state
+            .block_txs
+            .get_mut(&200)
+            .unwrap()
+            .push(format!("{:064x}", max_n));
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("200".to_string()),
+                JsonParam::Num("200".to_string()),
+            ],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("\"code\":-8"), "got: {body}");
+        assert!(body.contains("use a smaller block range"), "got: {body}");
+        assert!(body.contains("\"result\":null"), "got: {body}");
+        assert!(!body.contains("\"result\":["), "got: {body}");
+        assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+
+        // A smaller range over the same state is still served.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("201".to_string()),
+                JsonParam::Num("202".to_string()),
+            ],
+            "3",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+    }
+
+    /// `n` holders of #3 (`h0000000`, `h0000001`, ...), each one 8-decimal unit.
+    fn holder_state(n: usize) -> OmniState {
+        let mut state = OmniState::new(Network::Regtest);
+        let payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: String::new(),
+            subcategory: String::new(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
+        let res = state.apply_tx(
+            &ParsedOmniTx {
+                txid: "11".repeat(32),
+                sender: "issuer".to_string(),
+                reference: None,
+                stm_outputs: BTreeMap::new(),
+                raw_payload: payload.encode(),
+                payload,
+            },
+            100,
+        );
+        assert!(res.valid);
+        for i in 0..n {
+            state.balances.insert((format!("h{i:07}"), 3), 100_000_000);
+        }
+        state
+    }
+
+    fn holders_call(state: &OmniState, params: &[JsonParam]) -> (u16, String) {
+        dispatch_omni_method("omni_getallbalancesforid", params, "1", state)
+    }
+
+    fn num(n: impl ToString) -> JsonParam {
+        JsonParam::Num(n.to_string())
+    }
+
+    fn text(s: &str) -> JsonParam {
+        JsonParam::Str(s.to_string())
+    }
+
+    /// Addresses in reply order.
+    fn reply_addresses(body: &str) -> Vec<String> {
+        body.split("\"address\":\"")
+            .skip(1)
+            .map(|s| s[..s.find('"').unwrap()].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_rpc_getallbalancesforid_pages_join_to_full_list() {
+        let mut state = holder_state(0);
+        // Balance only, reserved only, both, frozen, and a neighbour that extends
+        // another holder's address.
+        for (addr, bal, res) in [
+            ("addr1", 5, 0),
+            ("addr10", 0, 7),
+            ("addr2", 3, 4),
+            ("addr3", 9, 0),
+            ("addr4", 0, 1),
+        ] {
+            if bal > 0 {
+                state.balances.insert((addr.to_string(), 3), bal);
+            }
+            if res > 0 {
+                state.reserved.insert((addr.to_string(), 3), res);
+            }
+        }
+        state.frozen.insert(("addr3".to_string(), 3));
+        // Never listed: zero entries, and holders of other properties only.
+        state.balances.insert(("addr0".to_string(), 3), 0);
+        state.reserved.insert(("addr5".to_string(), 3), 0);
+        state.balances.insert(("addr1".to_string(), 1), 8);
+        state.balances.insert(("addr11".to_string(), 1), 8);
+        state.balances.insert(("addr2".to_string(), 4), 8);
+
+        let entry = |addr: &str, bal: u64, res: u64, frz: u64| {
+            format!(
+                "{{\"address\":\"{addr}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
+                state.format_balance(3, bal),
+                state.format_balance(3, res),
+                state.format_balance(3, frz)
+            )
+        };
+        let entries = [
+            entry("addr1", 5, 0, 0),
+            entry("addr10", 0, 7, 0),
+            entry("addr2", 3, 4, 0),
+            entry("addr3", 9, 0, 9),
+            entry("addr4", 0, 1, 0),
+        ];
+        let (st, full) = holders_call(&state, &[num(3)]);
+        assert_eq!(st, 200, "got: {full}");
+        assert_eq!(full, rpc_ok("1", &format!("[{}]", entries.join(","))));
+
+        for count in 1..=entries.len() + 1 {
+            let mut joined: Vec<String> = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let mut params = vec![num(3), num(count)];
+                params.extend(after.as_deref().map(text));
+                let (st, body) = holders_call(&state, &params);
+                assert_eq!(st, 200, "got: {body}");
+                let page = reply_addresses(&body);
+                let from = joined.len();
+                let to = entries.len().min(from + count);
+                assert_eq!(
+                    body,
+                    rpc_ok("1", &format!("[{}]", entries[from..to].join(","))),
+                    "count {count}, after {after:?}"
+                );
+                if page.is_empty() {
+                    break;
+                }
+                // A page that does not move forward would loop forever.
+                assert!(after.as_ref() < page.last(), "count {count}, after {after:?}");
+                after = page.last().cloned();
+                joined.extend(page);
+            }
+            assert_eq!(joined, reply_addresses(&full), "count {count}");
+        }
+
+        // `startafter` need not be a holder: it may have sold out between pages.
+        let (_, body) = holders_call(&state, &[num(3), num(1), text("addr15")]);
+        assert_eq!(reply_addresses(&body), ["addr2"]);
+        // Past the last holder is an empty page, not an error.
+        let (st, body) = holders_call(&state, &[num(3), num(1), text("zzz")]);
+        assert_eq!((st, body), (200, rpc_ok("1", "[]")));
+    }
+
+    #[test]
+    fn test_rpc_getallbalancesforid_rejects_bad_paging_params() {
+        use crate::state::MAX_HOLDER_LIST_COUNT;
+
+        let state = holder_state(2);
+        let long = "a".repeat(129);
+        for (params, code, msg) in [
+            (vec![], -32602, "requires [propertyid, count?, startafter?]"),
+            (
+                vec![num(3), num(1), text("a"), num(1)],
+                -32602,
+                "requires [propertyid, count?, startafter?]",
+            ),
+            (vec![num(3), text("1")], -32602, "count must be a u32"),
+            (vec![num(3), num(-1)], -32602, "count must be a u32"),
+            (vec![num(3), num(0)], -8, "count must be 1..=10000"),
+            (
+                vec![num(3), num(MAX_HOLDER_LIST_COUNT + 1)],
+                -8,
+                "count must be 1..=10000",
+            ),
+            (
+                vec![num(3), num(1), num(1)],
+                -32602,
+                "startafter must be a string",
+            ),
+            (vec![num(3), num(1), text("")], -8, "printable ASCII"),
+            (vec![num(3), num(1), text("a b")], -8, "printable ASCII"),
+            (vec![num(3), num(1), text(&long)], -8, "printable ASCII"),
+            (
+                vec![num(99), num(1)],
+                -8,
+                "Property identifier does not exist",
+            ),
+        ] {
+            let (st, body) = holders_call(&state, &params);
+            assert_eq!(st, 500, "{params:?} got: {body}");
+            assert!(
+                body.contains(&format!("\"code\":{code},")) && body.contains(msg),
+                "{params:?} got: {body}"
+            );
+        }
+        let (st, _) = holders_call(&state, &[num(3), num(MAX_HOLDER_LIST_COUNT)]);
+        assert_eq!(st, 200);
+        let (st, _) = holders_call(&state, &[num(3), num(1), text(&long[..128])]);
+        assert_eq!(st, 200);
+    }
+
+    #[test]
+    fn test_rpc_getallbalancesforid_response_byte_budget() {
+        use crate::state::{
+            MAX_HOLDER_LIST_COUNT, MAX_HOLDER_LIST_RESPONSE_BYTES, PROXY_DEFAULT_MAX_RESPONSE_BYTES,
+        };
+
+        assert_eq!(MAX_HOLDER_LIST_RESPONSE_BYTES, 7 * 1024 * 1024);
+        // Every entry is the same size, so the largest list that fits is exact.
+        let (_, one) = holders_call(&holder_state(1), &[num(3)]);
+        let envelope = rpc_ok("1", "[]").len();
+        let entry = one.len() - envelope;
+        let max_n = (MAX_HOLDER_LIST_RESPONSE_BYTES - envelope + 1) / (entry + 1);
+
+        let mut state = holder_state(max_n);
+        let (st, body) = holders_call(&state, &[num(3)]);
+        assert_eq!(st, 200);
+        assert!(body.len() <= MAX_HOLDER_LIST_RESPONSE_BYTES);
+        assert!(body.len() + entry + 1 > MAX_HOLDER_LIST_RESPONSE_BYTES);
+        assert_eq!(reply_addresses(&body).len(), max_n);
+
+        // One more holder: `-8`, never a partial list.
+        state
+            .balances
+            .insert((format!("h{max_n:07}"), 3), 100_000_000);
+        let (st, body) = holders_call(&state, &[num(3)]);
+        assert_eq!(st, 500);
+        assert!(
+            body.starts_with("{\"result\":null,\"error\":{\"code\":-8,")
+                && body.contains("page with [propertyid, count, startafter]"),
+            "got: {body}"
+        );
+
+        // The same list is still readable in full by paging.
+        let mut seen = Vec::new();
+        loop {
+            let mut params = vec![num(3), num(MAX_HOLDER_LIST_COUNT)];
+            params.extend(seen.last().map(|a: &String| text(a)));
+            let (st, body) = holders_call(&state, &params);
+            assert_eq!(st, 200);
+            assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+            let page = reply_addresses(&body);
+            if page.is_empty() {
+                break;
+            }
+            assert!(page.len() <= MAX_HOLDER_LIST_COUNT as usize);
+            assert!(seen.last() < page.last(), "page did not move forward");
+            seen.extend(page);
+        }
+        let want: Vec<String> = (0..=max_n).map(|i| format!("h{i:07}")).collect();
+        assert_eq!(seen, want);
+
+        // The budget also covers a page, here squeezed by an oversized echoed id.
+        let long_id = format!("\"{}\"", "i".repeat(MAX_HOLDER_LIST_RESPONSE_BYTES));
+        let (st, body) =
+            dispatch_omni_method("omni_getallbalancesforid", &[num(3), num(1)], &long_id, &state);
+        assert_eq!(st, 500);
+        assert!(body.contains("use a smaller count"));
+    }
+
+    #[test]
+    fn test_rpc_omni_getpayload_serves_raw_onchain_bytes() {
+        use crate::parse::parse_class_c_tx;
+        use mastercoin_wire::script::omni_class_c_script;
+        use mastercoin_wire::{hex, Address, OutPoint, Transaction, TxIn, TxOut};
+
+        let recip = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest);
+        let sender = Address::p2pkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
+
+        // Build a Class C tx whose OP_RETURN carries `raw_hex` verbatim, like a
+        // real historical transaction, and parse it through the production path.
+        let parse_raw = |raw_hex: &str| {
+            let raw = hex::decode(raw_hex).unwrap();
+            let tx = Transaction {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: [0x11; 32],
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffe,
+                    witness: Vec::new(),
+                }],
+                outputs: vec![
+                    TxOut {
+                        value: 0,
+                        script_pubkey: omni_class_c_script(&raw, true).unwrap(),
+                    },
+                    TxOut {
+                        value: 546,
+                        script_pubkey: recip.script_pubkey(),
+                    },
+                ],
+                lock_time: 0,
+            };
+            parse_class_c_tx(&tx, sender.clone(), Network::Regtest)
+                .expect("parse must succeed")
+                .expect("must be an omni tx")
+        };
+
+        // 1. Version 0 DEx sell offer: 33 raw bytes. Re-encoding would emit the
+        // 34-byte version 1 form with a `sub_action` byte appended.
+        let dex_raw = "00000014000000010000000005f5e1000000000001312d000a0000000000002710";
+        let dex = parse_raw(dex_raw);
+        assert_eq!(hex::encode(&dex.raw_payload), dex_raw);
+        assert_eq!(
+            hex::encode(&dex.payload.encode()),
+            "00010014000000010000000005f5e1000000000001312d000a000000000000271000"
+        );
+
+        // 2. Simple send with trailing bytes: 20 raw bytes. Re-encoding drops them.
+        let send_raw = "00000000000000020000000000989680deadbeef";
+        let send = parse_raw(send_raw);
+        assert_eq!(hex::encode(&send.raw_payload), send_raw);
+        assert_eq!(
+            hex::encode(&send.payload.encode()),
+            "00000000000000020000000000989680"
+        );
+
+        let mut state = OmniState::new(Network::Regtest);
+        state.tip_height = 120;
+        state.apply_tx(&dex, 105);
+        state.apply_tx(&send, 105);
+
+        for (parsed, raw_hex, size) in [(&dex, dex_raw, 33), (&send, send_raw, 20)] {
+            let (st, body) = dispatch_omni_method(
+                "omni_getpayload",
+                &[JsonParam::Str(parsed.txid.clone())],
+                "1",
+                &state,
+            );
+            assert_eq!(st, 200, "got: {body}");
+            assert!(
+                body.contains(&format!("\"payload\":\"{}\"", raw_hex)),
+                "got: {body}"
+            );
+            assert!(
+                body.contains(&format!("\"payloadsize\":{}", size)),
+                "got: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rpc_omni_getaddresstxhistory_indexes_send_to_many_recipients() {
+        use crate::state::ReorgSafeIndexer;
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        // Fund alice: managed issuance of property 3 plus a self-send grant.
+        let issue_payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Finance".to_string(),
+            subcategory: "USD".to_string(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
+        let grant_payload = OmniPayload::Grant {
+            property_id: 3,
+            amount: 1_000_000_000,
+            info: String::new(),
+        };
+        let r105 = idx.connect_block(
+            105,
+            "h105".into(),
+            &[
+                ParsedOmniTx {
+                    txid: "11".repeat(32),
+                    sender: "alice".to_string(),
+                    reference: None,
+                    stm_outputs: BTreeMap::new(),
+                    raw_payload: issue_payload.encode(),
+                    payload: issue_payload,
+                },
+                ParsedOmniTx {
+                    txid: "22".repeat(32),
+                    sender: "alice".to_string(),
+                    reference: Some("alice".to_string()),
+                    stm_outputs: BTreeMap::new(),
+                    raw_payload: grant_payload.encode(),
+                    payload: grant_payload,
+                },
+            ],
+        );
+        assert!(r105.iter().all(|r| r.valid), "{r105:?}");
+
+        // Type 7 paying three addresses. The reference overlaps one leg (the
+        // highest vout), as production parsing would set it, exercising dedup:
+        // that recipient must still see the tx exactly once.
+        let mut stm_outputs = BTreeMap::new();
+        stm_outputs.insert(1u8, "bob".to_string());
+        stm_outputs.insert(2u8, "carol".to_string());
+        stm_outputs.insert(3u8, "dave".to_string());
+        let stm_payload = OmniPayload::SendToMany {
+            property_id: 3,
+            outputs: vec![(1, 100_000_000), (2, 100_000_000), (3, 100_000_000)],
+        };
+        let tx_stm = "77".repeat(32);
+        let r106 = idx.connect_block(
+            106,
+            "h106".into(),
+            &[ParsedOmniTx {
+                txid: tx_stm.clone(),
+                sender: "alice".to_string(),
+                reference: Some("dave".to_string()),
+                stm_outputs,
+                raw_payload: stm_payload.encode(),
+                payload: stm_payload,
+            }],
+        );
+        assert!(r106[0].valid, "{r106:?}");
+
+        for addr in ["alice", "bob", "carol", "dave"] {
+            let (st, body) = dispatch_omni_method(
+                "omni_getaddresstxhistory",
+                &[JsonParam::Str(addr.to_string())],
+                "1",
+                &idx.state,
+            );
+            assert_eq!(st, 200, "got: {body}");
+            assert!(
+                body.contains(&tx_stm),
+                "{addr} must see the STM tx, got: {body}"
+            );
+            assert_eq!(
+                body.matches(tx_stm.as_str()).count(),
+                1,
+                "{addr} must see the STM tx exactly once, got: {body}"
+            );
+        }
+
+        // An uninvolved address sees nothing.
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("mallory".to_string())],
+            "2",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(!body.contains(&tx_stm), "got: {body}");
+    }
+
+    #[test]
+    fn test_address_tx_history_iterator_bounds_work_and_count_zero() {
+        let mut state = OmniState::new(Network::Regtest);
+        state.tip_height = 500;
+        // 60 indexed sends alice -> bob (invalid for lack of balance, still indexed).
+        for i in 0..60u32 {
+            let payload = OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 1_000,
+            };
+            state.apply_tx(
+                &ParsedOmniTx {
+                    txid: format!("{:064x}", i),
+                    sender: "alice".to_string(),
+                    reference: Some("bob".to_string()),
+                    stm_outputs: BTreeMap::new(),
+                    raw_payload: payload.encode(),
+                    payload,
+                },
+                100,
+            );
+        }
+
+        // Full history stays newest-first with identical contents.
+        let full: Vec<String> = state
+            .address_tx_history("alice", 0, 999_999_999)
+            .map(|rec| rec.txid.clone())
+            .collect();
+        assert_eq!(full.len(), 60);
+        assert_eq!(full[0], format!("{:064x}", 59));
+        assert_eq!(full[59], format!("{:064x}", 0));
+
+        // A small take over the long history returns the same prefix.
+        let page: Vec<String> = state
+            .address_tx_history("alice", 0, 999_999_999)
+            .skip(2)
+            .take(3)
+            .map(|rec| rec.txid.clone())
+            .collect();
+        assert_eq!(page, full[2..5]);
+
+        // The iterator stops early: pulling 3 items walks only 3 records out of 60.
+        let mut pulled = 0u32;
+        let taken: Vec<_> = state
+            .address_tx_history("alice", 0, 999_999_999)
+            .inspect(|_| pulled += 1)
+            .take(3)
+            .collect();
+        assert_eq!(taken.len(), 3);
+        assert_eq!(pulled, 3);
+
+        // count=0 returns [] at once via RPC.
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num("0".to_string()),
+            ],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+    }
+
+    #[test]
+    fn test_rpc_omni_getaddresstxhistory_pagination_filters_and_reorg() {
+        use crate::state::ReorgSafeIndexer;
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        let mk = |txid: &str,
+                  sender: &str,
+                  reference: Option<&str>,
+                  payload: OmniPayload| {
+            let raw_payload = payload.encode();
+            ParsedOmniTx {
+                txid: txid.to_string(),
+                sender: sender.to_string(),
+                reference: reference.map(|s| s.to_string()),
+                stm_outputs: BTreeMap::new(),
+                raw_payload,
+                payload,
+            }
+        };
+        let tx_issue = "11".repeat(32);
+        let tx_grant = "22".repeat(32);
+        let tx_s1 = "aa".repeat(32);
+        let tx_s2 = "bb".repeat(32);
+        let tx_s3 = "cc".repeat(32);
+        let tx_s4 = "dd".repeat(32);
+
+        let b105 = vec![
+            mk(
+                &tx_issue,
+                "alice",
+                None,
+                OmniPayload::IssuanceManaged {
+                    ecosystem: 1,
+                    property_type: 2,
+                    previous_property_id: 0,
+                    category: "Finance".to_string(),
+                    subcategory: "USD".to_string(),
+                    name: "TestUSD".to_string(),
+                    url: String::new(),
+                    data: String::new(),
+                },
+            ),
+            // Self-send grant (sender == reference) must be indexed exactly once.
+            mk(
+                &tx_grant,
+                "alice",
+                Some("alice"),
+                OmniPayload::Grant {
+                    property_id: 3,
+                    amount: 500_000_000,
+                    info: String::new(),
+                },
+            ),
+            mk(
+                &tx_s1,
+                "alice",
+                Some("bob"),
+                OmniPayload::SimpleSend {
+                    property_id: 3,
+                    amount: 100_000_000,
+                },
+            ),
+        ];
+        let b106 = vec![
+            mk(
+                &tx_s2,
+                "alice",
+                Some("bob"),
+                OmniPayload::SimpleSend {
+                    property_id: 3,
+                    amount: 50_000_000,
+                },
+            ),
+            mk(
+                &tx_s3,
+                "bob",
+                Some("carol"),
+                OmniPayload::SimpleSend {
+                    property_id: 3,
+                    amount: 10_000_000,
+                },
+            ),
+        ];
+        let b107 = vec![mk(
+            &tx_s4,
+            "alice",
+            Some("carol"),
+            OmniPayload::SimpleSend {
+                property_id: 3,
+                amount: 25_000_000,
+            },
+        )];
+        for (height, txs) in [(105u32, &b105), (106, &b106), (107, &b107)] {
+            let res = idx.connect_block(height, format!("h{height}"), txs);
+            assert!(res.iter().all(|r| r.valid), "height {height}: {res:?}");
+        }
+
+        // 1. Full history, most recent first: s4(107) > s2(106) > s1(105) > grant(105) > issue(105).
+        let (st, alice_full) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("alice".to_string())],
+            "1",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {alice_full}");
+        let pos = |txid: &str| alice_full.find(txid).expect("txid in body");
+        assert!(
+            pos(&tx_s4) < pos(&tx_s2)
+                && pos(&tx_s2) < pos(&tx_s1)
+                && pos(&tx_s1) < pos(&tx_grant)
+                && pos(&tx_grant) < pos(&tx_issue),
+            "most-recent-first violated, got: {alice_full}"
+        );
+        assert_eq!(
+            alice_full.matches(tx_grant.as_str()).count(),
+            1,
+            "self-send must be indexed once, got: {alice_full}"
+        );
+        assert!(
+            alice_full.contains("\"sendingaddress\":\"alice\""),
+            "got: {alice_full}"
+        );
+        assert!(
+            alice_full.contains("\"referenceaddress\":\"bob\""),
+            "got: {alice_full}"
+        );
+        assert!(alice_full.contains("\"valid\":true"), "got: {alice_full}");
+        assert!(alice_full.contains("\"type_int\":0"), "got: {alice_full}");
+        assert!(
+            alice_full.contains("\"confirmations\":1"),
+            "got: {alice_full}"
+        );
+
+        // 2. Bob sees s3 (sender) plus s2/s1 (reference) — never alice-only issuance/grant.
+        let (st, bob_full) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("bob".to_string())],
+            "2",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {bob_full}");
+        let bpos = |txid: &str| bob_full.find(txid).expect("txid in body");
+        assert!(
+            bpos(&tx_s3) < bpos(&tx_s2) && bpos(&tx_s2) < bpos(&tx_s1),
+            "got: {bob_full}"
+        );
+        assert!(
+            !bob_full.contains(&tx_issue) && !bob_full.contains(&tx_grant),
+            "got: {bob_full}"
+        );
+
+        // 3. Pagination: skip 1, count 2 over alice => [s2, s1].
+        let (st, page) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num("2".to_string()),
+                JsonParam::Num("1".to_string()),
+            ],
+            "3",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {page}");
+        assert!(
+            page.contains(&tx_s2) && page.contains(&tx_s1),
+            "got: {page}"
+        );
+        assert!(
+            !page.contains(&tx_s4)
+                && !page.contains(&tx_grant)
+                && !page.contains(&tx_issue),
+            "got: {page}"
+        );
+        // count 0 and over-long skip both yield an empty result.
+        for (params, id) in [
+            (
+                vec![
+                    JsonParam::Str("alice".to_string()),
+                    JsonParam::Num("0".to_string()),
+                ],
+                "4",
+            ),
+            (
+                vec![
+                    JsonParam::Str("alice".to_string()),
+                    JsonParam::Num("10".to_string()),
+                    JsonParam::Num("99".to_string()),
+                ],
+                "5",
+            ),
+        ] {
+            let (st, body) =
+                dispatch_omni_method("omni_getaddresstxhistory", &params, id, &idx.state);
+            assert_eq!(st, 200, "got: {body}");
+            assert!(body.contains("\"result\":[]"), "got: {body}");
+        }
+
+        // 4. Block range filters (inclusive on both ends).
+        let (st, h106) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num("10".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("106".to_string()),
+                JsonParam::Num("106".to_string()),
+            ],
+            "6",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {h106}");
+        assert!(h106.contains(&tx_s2), "got: {h106}");
+        assert!(!h106.contains(&tx_s1) && !h106.contains(&tx_s4), "got: {h106}");
+
+        // Open-ended startblock (endblock defaults to 999999999).
+        let (st, from107) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num("10".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("107".to_string()),
+            ],
+            "7",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {from107}");
+        assert!(from107.contains(&tx_s4), "got: {from107}");
+        assert!(!from107.contains(&tx_s2), "got: {from107}");
+
+        let (st, empty) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num("10".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("104".to_string()),
+            ],
+            "8",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {empty}");
+        assert!(empty.contains("\"result\":[]"), "got: {empty}");
+
+        // 5. Address with no history yields an empty result (not an error).
+        let (st, nobody) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("nobody".to_string())],
+            "9",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {nobody}");
+        assert!(nobody.contains("\"result\":[]"), "got: {nobody}");
+
+        // 6. History entries are byte-identical to omni_gettransaction objects.
+        let (st, get_body) = dispatch_omni_method(
+            "omni_gettransaction",
+            &[JsonParam::Str(tx_s1.clone())],
+            "90",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {get_body}");
+        let get_obj = get_body
+            .strip_prefix("{\"result\":")
+            .and_then(|s| s.strip_suffix(",\"error\":null,\"id\":90}"))
+            .expect("gettransaction envelope");
+        assert!(
+            alice_full.contains(get_obj),
+            "history entry must match omni_gettransaction"
+        );
+
+        // 7. Strict parameter validation.
+        // Empty / blank / over-long / non-printable address -> -8.
+        for (params, id) in [
+            (vec![JsonParam::Str(String::new())], "60"),
+            (vec![JsonParam::Str("   ".to_string())], "61"),
+            (vec![JsonParam::Str("a".repeat(129))], "62"),
+            (vec![JsonParam::Str("ali\nce".to_string())], "63"),
+        ] {
+            let (st, body) =
+                dispatch_omni_method("omni_getaddresstxhistory", &params, id, &idx.state);
+            assert_eq!(st, 500, "got: {body}");
+            assert!(body.contains("-8"), "got: {body}");
+        }
+        // Wrong arity, non-string address, non-u32 numerics (covers negatives,
+        // which parse as Other), and startblock > endblock -> -32602.
+        let addr = || JsonParam::Str("alice".to_string());
+        let num = |n: &str| JsonParam::Num(n.to_string());
+        for (params, id) in [
+            (vec![], "70"),
+            (
+                vec![addr(), addr(), addr(), addr(), addr(), addr()],
+                "71",
+            ),
+            (vec![num("105")], "72"),
+            (vec![addr(), JsonParam::Other], "73"),
+            (vec![addr(), JsonParam::Str("10".to_string())], "74"),
+            (vec![addr(), num("10"), JsonParam::Other], "75"),
+            (
+                vec![
+                    addr(),
+                    num("10"),
+                    num("0"),
+                    JsonParam::Str("106".to_string()),
+                ],
+                "76",
+            ),
+            (
+                vec![addr(), num("10"), num("0"), num("0"), JsonParam::Other],
+                "77",
+            ),
+            (
+                vec![addr(), num("10"), num("0"), num("107"), num("106")],
+                "78",
+            ),
+        ] {
+            let (st, body) =
+                dispatch_omni_method("omni_getaddresstxhistory", &params, id, &idx.state);
+            assert_eq!(st, 500, "got: {body}");
+            assert!(body.contains("-32602"), "got: {body}");
+        }
+        // count at the documented cap serves; over the cap fails closed with -8.
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num(crate::state::MAX_ADDRESS_TX_HISTORY_COUNT.to_string()),
+            ],
+            "79",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_s4), "got: {body}");
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num((crate::state::MAX_ADDRESS_TX_HISTORY_COUNT + 1).to_string()),
+            ],
+            "80",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-8"), "got: {body}");
+
+        // 8. Reorg rollback unwinds the address index exactly: after rolling back
+        // block 107, every query index matches a fresh replay of blocks 105-106.
+        let mut fresh = ReorgSafeIndexer::new(Network::Regtest, 8);
+        fresh.connect_block(105, "h105".to_string(), &b105);
+        fresh.connect_block(106, "h106".to_string(), &b106);
+        idx.rollback_to_before(107).expect("rollback to before 107");
+        assert_eq!(idx.state.address_txs, fresh.state.address_txs);
+        assert_eq!(idx.state.tx_history, fresh.state.tx_history);
+        assert_eq!(idx.state.block_txs, fresh.state.block_txs);
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("alice".to_string())],
+            "91",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(
+            !body.contains(&tx_s4),
+            "rolled-back tx must be gone, got: {body}"
+        );
+        assert!(body.contains(&tx_s2), "got: {body}");
+    }
+
+    #[test]
     fn test_rpc_omni_listproposals_and_getproposal() {
         use mastercoin_wire::vote::{
             proposal_id_to_hex, McvtMessage, ProposalCreate, ProposalVote,
@@ -1934,12 +3541,16 @@ mod history_rpc_tests {
         let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
         let alice = Address::p2pkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
 
-        let mk = |b: u8, payload: OmniPayload| ParsedOmniTx {
-            txid: format!("{:02x}", b).repeat(32),
-            sender: alice.clone(),
-            reference: None,
-            stm_outputs: std::collections::BTreeMap::new(),
-            payload,
+        let mk = |b: u8, payload: OmniPayload| {
+            let raw_payload = payload.encode();
+            ParsedOmniTx {
+                txid: format!("{:02x}", b).repeat(32),
+                sender: alice.clone(),
+                reference: None,
+                stm_outputs: std::collections::BTreeMap::new(),
+                raw_payload,
+                payload,
+            }
         };
 
         idx.connect_block(
@@ -2070,11 +3681,13 @@ mod history_rpc_tests {
         let qsb_dest = "qs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3p7x3v";
 
         let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            let raw_payload = payload.encode();
             ParsedOmniTx {
                 txid: txid.to_string(),
                 sender: sender.to_string(),
                 reference: reference.map(|s| s.to_string()),
                 payload,
+                raw_payload,
                 stm_outputs: std::collections::BTreeMap::new(),
             }
         };

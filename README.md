@@ -23,8 +23,9 @@ HTTPS progression: touch Bitcoin L1 for sovereign issuance and settlement, and
 move everyday private circulation, atomic swaps, and bilateral commerce to L2.
 
 > **Experimental software:** `main` is an active integration branch (Bitcoin
-> Core 24.1 base; Stage 0 full mainnet replay against `v0.12.0.1` is in
-> progress and not yet completed to chain tip). Use on mainnet at your own risk.
+> Core 24.1 base; the Stage 0 full mainnet replay against `v0.12.0.1`
+> reached chain tip on 17 Dec 2026, and the consensus-hash oracle is not
+> yet published). Use on mainnet at your own risk.
 
 ---
 
@@ -32,7 +33,7 @@ move everyday private circulation, atomic swaps, and bilateral commerce to L2.
 
 Start with the canonical specification and architecture suite:
 
-- **[Mastercoin v2 Protocol Specification (`doc/mastercoin/MASTERCOIN-SPEC.md`)](doc/mastercoin/MASTERCOIN-SPEC.md)** — L1 / L2 / Dual layer placement matrix, `MSC` (`#1`) zero-tax monetary & bond sinks, canonical feature-gate and transaction-type registries, 10/10 completion matrix for the 2013 whitepaper, and the modern post-whitepaper stack.
+- **[Mastercoin v2 Protocol Specification (`doc/mastercoin/MASTERCOIN-SPEC.md`)](doc/mastercoin/MASTERCOIN-SPEC.md)** — L1 / L2 / Dual layer placement matrix, `MSC` (`#1`) zero-tax monetary model and what MSC is (and is not) used for, canonical feature-gate and transaction-type registries, 10/10 completion matrix for the 2013 whitepaper, and the modern post-whitepaper stack.
 - **[Documentation Index (`doc/mastercoin/README.md`)](doc/mastercoin/README.md)** — Subsystem specs for pegged currencies, savings & rate-limited wallets, DAC voting, L2 DLC conditional contracts, hybrid-PQ shielded privacy, Quantum-Safe Bitcoin (`QSB`), atomic swaps, and BitVM bridges.
 - **[Why Mastercoin Matters](https://github.com/mastercoin-MSC/why-mastercoin-matters)** — The public research and briefing record (separate repository): why this protocol matters to the world, the evidence behind each claim, governance organised for perpetuity, and an open research programme for humans and AI agents.
 - **[Revival Roadmap (`doc/mastercoin/REVIVAL-ROADMAP.md`)](doc/mastercoin/REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 plan and merge/activation gates.
@@ -43,13 +44,13 @@ Start with the canonical specification and architecture suite:
 | Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`main`) | Current Maturity |
 | --- | --- | --- | --- |
 | **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` CMake port in progress) | **Built & CI-tested** on `main` |
-| **Mainnet L1 consensus** | Omni `v0.12.0.1` (12 unactivated features left at block `999999`, ~Apr 2027 — [OmniCore #1330](https://github.com/OmniLayer/omnicore/issues/1330)) | Targets 100% `v0.12.0.1` consensus compatibility; `999999` placeholders replaced with `NEVER_ACTIVATED_BLOCK`; `FEATURE_BETTING` & `FEATURE_FEES` retired; `SendToMany` overflow/crash fixes ([#1340](https://github.com/OmniLayer/omnicore/pull/1340), [#1341](https://github.com/OmniLayer/omnicore/pull/1341)) | **Built** (Stage 0 mainnet replay to tip in progress) |
+| **Mainnet L1 consensus** | Omni `v0.12.0.1` (12 unactivated features left at block `999999`, ~Apr 2027 — [OmniCore #1330](https://github.com/OmniLayer/omnicore/issues/1330)) | Targets 100% `v0.12.0.1` consensus compatibility; `999999` placeholders replaced with `NEVER_ACTIVATED_BLOCK`; `FEATURE_BETTING` & `FEATURE_FEES` retired; `SendToMany` overflow/crash fixes ([#1340](https://github.com/OmniLayer/omnicore/pull/1340), [#1341](https://github.com/OmniLayer/omnicore/pull/1341)) | **Built** (Stage 0 mainnet replay reached chain tip 17 Dec 2026; oracle publication held pending the consensus-hash cross-check) |
 | **Desktop & Light Mode** | Classic `omnicore-qt` (full sync required) | **`mastercoin-qt`** (`Mastercoin-Qt`, alias `omnicore-qt`) + **`mastercoin-desktop`**: Quantum (`Alt+0`), Shielded (`Alt+8`), Commerce (`Alt+9`), **`-light` 0-Download Light Mode**, `MCW1` encrypted backups | **Built & GUI-CI tested** |
 | **Quantum-Safe Bitcoin (QSB)** | Not supported | Hash-based `QSB_BLOCK` / `QSB_ID_V2_BLOCK` spend authorization (`qs1`/`qst1`/`qsrt1`, `qsb1` payment codes, encrypted `wallet.dat` persistence, 2-helper Class C spends, public-only GPU grind export) | **Built, gated** (`NEVER_ACTIVATED_BLOCK` on mainnet; audit [#118](https://github.com/mastercoin-MSC/mastercoin-core/issues/118) & Signet [#65](https://github.com/mastercoin-MSC/mastercoin-core/issues/65) open) |
-| **Hybrid-PQ Privacy Layer** | None (all transfers public on L1) | `mastercoin-shielded`: `ML-KEM-768 + X25519` note envelopes, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed compliance disclosure, 2-of-3 Tor quorum, `"MSC1"` L1 anchors | **Built on `main`** (awaiting external crypto audit & multi-operator testnet pilot) |
-| **Cross-Chain Atomic Swaps** | None | `mastercoin-swap`: pair-agnostic `SwapLeg` engine, BIP-340 Schnorr adaptors, hardened 128-round `secp256k1 ↔ ed25519` DLEQ proofs for `BTC/MSC ↔ XMR` | **Built** (live Signet ↔ Stagenet execution tracked in [#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30) / PR [#232](https://github.com/mastercoin-MSC/mastercoin-core/pull/232)) |
-| **Commerce, DLCs, Voting & Indexer (`rust/`)** | None | 11 `std`-only Rust crates (zero `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow` (2-of-3 escrow, WoT & Mode A1 L2 DLCs), `mastercoin-sponsor` (gasless PSBT + MetaDEx), `mastercoin-issuer`, `mastercoin-mcp` | **Built & regtest-E2E verified** |
-| **Whitepaper L1 Extensions** | Unimplemented stubs | Bonded pegged currencies ([`PEG-DESIGN.md`](doc/mastercoin/PEG-DESIGN.md), [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38)), guardian-reversible savings ([`REVERSIBLE-SENDS.md`](doc/mastercoin/design/REVERSIBLE-SENDS.md)), rate-limited addresses ([`RATE-LIMITED-ADDRESSES.md`](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md)), Tier 2 binding DAC execution ([`DAC-VOTING-DESIGN.md`](doc/mastercoin/DAC-VOTING-DESIGN.md)) | **Specified / Draft** (Pegged C++ staged in Draft PR [#79](https://github.com/mastercoin-MSC/mastercoin-core/pull/79); all gated at `NEVER_ACTIVATED_BLOCK`) |
+| **Hybrid-PQ Privacy Layer** | None (all transfers public on L1) | `mastercoin-shielded`: `ML-KEM-768 + X25519` note envelopes, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed compliance disclosure, 2-of-3 Tor quorum, `"MSC1"` L1 anchors | **Built on `main`** (awaiting external crypto audit & multi-operator testnet pilot). Federation pool is **signet/prototype-only**; consensus-enforced pool is design only, not built ([doc](doc/mastercoin/design/SHIELDED-CONSENSUS-POOL.md)) |
+| **Cross-Chain Atomic Swaps** | None | `mastercoin-swap`: pair-agnostic `SwapLeg` engine, BIP-340 Schnorr adaptors, hardened 128-round `secp256k1 ↔ ed25519` DLEQ proofs for `BTC/MSC ↔ XMR` | **Built** (live Regtest ↔ Stagenet execution tracked in [#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30) / PR [#232](https://github.com/mastercoin-MSC/mastercoin-core/pull/232)) |
+| **Commerce, DLCs, Voting & Indexer (`rust/`)** | None | 12 `std`-only Rust crates (zero `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow` (2-of-3 escrow, WoT & Mode A1 L2 DLCs), `mastercoin-sponsor` (gasless PSBT + MetaDEx), `mastercoin-issuer`, `mastercoin-mcp`, `mastercoin-desktop`, `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-mobile-ffi` | **Built & regtest-E2E verified** |
+| **Whitepaper L1 Extensions** | Unimplemented stubs | Bonded pegged currencies ([`PEG-DESIGN.md`](doc/mastercoin/PEG-DESIGN.md), [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38)), guardian-reversible savings ([`REVERSIBLE-SENDS.md`](doc/mastercoin/design/REVERSIBLE-SENDS.md)), rate-limited addresses ([`RATE-LIMITED-ADDRESSES.md`](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md)), Tier 2 binding DAC execution ([`DAC-VOTING-DESIGN.md`](doc/mastercoin/DAC-VOTING-DESIGN.md)) | **Pegged C++ merged** ([#79](https://github.com/mastercoin-MSC/mastercoin-core/pull/79), 15 Dec 2026); reversible sends & rate-limited addresses **specified** ([#95](https://github.com/mastercoin-MSC/mastercoin-core/pull/95)); all gated at `NEVER_ACTIVATED_BLOCK` |
 
 User-facing binaries build as **`mastercoin-qt`** (`Mastercoin-Qt.app` on macOS,
 `mastercoin-qt.exe` on Windows), **`mastercoind`**, and **`mastercoin-cli`**.
@@ -117,7 +118,7 @@ make -j"$(nproc)"
 ### Rust workspace, Shielded PoC & live regtest E2E
 
 ```sh
-# 1. All 11 std-only Rust crates (--release runs pure-Rust big-int crypto in ~2s):
+# 1. All 12 std-only Rust crates (--release runs pure-Rust big-int crypto in ~2s):
 cargo test --release --manifest-path rust/Cargo.toml
 
 # 2. Shielded PoC (build the Rust poc-rs binary BEFORE running the Python suite):
@@ -150,6 +151,19 @@ python3 test/functional/test_runner.py \
 
 *(Note: `omni_freedexspec.py` skips automatically when compiled without BDB.
 For C++ parser libFuzzer harnesses, see [doc/mastercoin/fuzzing-omni.md](doc/mastercoin/fuzzing-omni.md).)*
+
+## How this code is made
+
+- **Development is AI-assisted.** Almost all of the code in this repository was
+  written and checked with AI tools.
+- **The Lead Maintainer is accountable.** Antony Vo, Lead Maintainer, is
+  accountable for what gets merged.
+- **Automated QA is not independent review.** The automated QA that checks pull
+  requests is also done by AI, so it does not count as independent review.
+- **Mainnet needs outside review.** Nothing new is activated on mainnet without
+  outside human review and an audit. Until then, QSB and the Mastercoin v2
+  features stay signet-only. Consensus changes are held to the review rule in
+  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule).
 
 ---
 
@@ -217,10 +231,11 @@ v2 stack.
 
 **Not proven yet (pre-release gates):**
 
-- **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1`
-  (`-reindex` complete; network catch-up passed block 651,728 of 979,904
-  headers as of 12 Dec 2026 — consensus parity to chain tip is not confirmed
-  until catch-up finishes).
+- **Stage 0 consensus-hash oracle publication** — the full mainnet replay
+  of `main` against `v0.12.0.1` completed to chain tip on 17 Dec 2026 with
+  zero mismatches against the embedded checkpoints; publication of the
+  oracle is held pending a consensus-hash cross-check (issue #449);
+  that cross-check is in motion (issue #425).
 - **Independent second-builder Guix attestation**
   ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before
   tagging the first public release.

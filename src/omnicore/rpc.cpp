@@ -16,12 +16,14 @@
 #include <omnicore/dbtxlist.h>
 #include <omnicore/dex.h>
 #include <omnicore/errors.h>
+#include <omnicore/exoduscrowdsale.h>
 #include <omnicore/log.h>
 #include <omnicore/mdex.h>
 #include <omnicore/mempool.h>
 #include <omnicore/notifications.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
+#include <omnicore/peg.h>
 #include <omnicore/rpcrequirements.h>
 #include <omnicore/rpctxobject.h>
 #include <omnicore/rpcvalues.h>
@@ -178,18 +180,24 @@ bool BalanceToJSON(const std::string& address, uint32_t property, UniValue& bala
     int64_t nAvailable = GetAvailableTokenBalance(address, property);
     int64_t nReserved = GetReservedTokenBalance(address, property);
     int64_t nFrozen = GetFrozenTokenBalance(address, property);
+    int64_t nBondReserve = GetTokenBalance(address, property, BOND_RESERVE);
+    int64_t nRedeemReserve = GetTokenBalance(address, property, REDEEM_RESERVE);
 
     if (divisible) {
         balance_obj.pushKV("balance", FormatDivisibleMP(nAvailable));
         balance_obj.pushKV("reserved", FormatDivisibleMP(nReserved));
         balance_obj.pushKV("frozen", FormatDivisibleMP(nFrozen));
+        if (nBondReserve > 0) balance_obj.pushKV("bondreserve", FormatDivisibleMP(nBondReserve));
+        if (nRedeemReserve > 0) balance_obj.pushKV("redeemreserve", FormatDivisibleMP(nRedeemReserve));
     } else {
         balance_obj.pushKV("balance", FormatIndivisibleMP(nAvailable));
         balance_obj.pushKV("reserved", FormatIndivisibleMP(nReserved));
         balance_obj.pushKV("frozen", FormatIndivisibleMP(nFrozen));
+        if (nBondReserve > 0) balance_obj.pushKV("bondreserve", FormatIndivisibleMP(nBondReserve));
+        if (nRedeemReserve > 0) balance_obj.pushKV("redeemreserve", FormatIndivisibleMP(nRedeemReserve));
     }
 
-    return (nAvailable || nReserved || nFrozen);
+    return (nAvailable || nReserved || nFrozen || nBondReserve || nRedeemReserve);
 }
 
 // display the non-fungible tokens owned by an address for a property
@@ -1038,6 +1046,8 @@ static UniValue omni_getbalance(const JSONRPCRequest& request)
                {RPCResult::Type::STR_AMOUNT, "balance", "the available balance of the address"},
                {RPCResult::Type::STR_AMOUNT, "reserved", "the amount reserved by sell offers and accepts"},
                {RPCResult::Type::STR_AMOUNT, "frozen", "the amount frozen by the issuer (applies to managed properties only)"},
+               {RPCResult::Type::STR_AMOUNT, "bondreserve", /*optional=*/true, "the amount locked as pegged-currency bond collateral (omitted if 0)"},
+               {RPCResult::Type::STR_AMOUNT, "redeemreserve", /*optional=*/true, "the amount queued for pegged-currency epoch redemption (omitted if 0)"},
            },
        },
        RPCExamples{
@@ -1515,6 +1525,11 @@ static UniValue omni_listproperties(const JSONRPCRequest& request)
     return response;
 }
 
+//! Purchases of the initial OMNI crowdsale, so the blocks are only read once
+static ExodusCrowdsaleCache exodusCrowdsaleCache([](CBlock& block, const CBlockIndex* pBlockIndex) {
+    return node::ReadBlockFromDisk(block, pBlockIndex, Params().GetConsensus());
+});
+
 /**
  * Serves omni_getcrowdsale for the initial OMNI crowdsale (property 1, and
  * property 2 as its test ecosystem mirror).
@@ -1526,7 +1541,8 @@ static UniValue omni_listproperties(const JSONRPCRequest& request)
  * The fundraiser parameters are taken from the consensus parameters, and
  * the participations are reconstructed by scanning the Exodus block range
  * and re-evaluating the fundraiser's crediting rule for every transaction
- * paying the Exodus crowdsale address (see #1277).
+ * paying the Exodus crowdsale address (see #1277). The result of the scan
+ * is cached, see ExodusCrowdsaleCache.
  */
 static UniValue GetExodusCrowdsaleInfo(uint32_t propertyId, bool showVerbose)
 {
@@ -1537,83 +1553,14 @@ static UniValue GetExodusCrowdsaleInfo(uint32_t propertyId, bool showVerbose)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Property identifier does not exist");
     }
 
-    const int tipHeight = GetActiveChain().Height();
-    const int firstBlock = std::max(params.GENESIS_BLOCK, 0);
-    const int lastBlock = std::min(params.LAST_EXODUS_BLOCK, tipHeight);
-
-    int64_t amountRaised = 0;
-    int64_t tokensIssued = 0;
-    UniValue participanttxs(UniValue::VARR);
-
-    for (int height = firstBlock; height <= lastBlock; ++height) {
-        auto* pBlockIndex = GetActiveChain()[height];
-        if (!pBlockIndex) {
-            break;
-        }
-        CBlock block;
-        if (!node::ReadBlockFromDisk(block, pBlockIndex, Params().GetConsensus())) {
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read block from disk");
-        }
-        const unsigned int blockTime = pBlockIndex->GetBlockTime();
-        const CTxDestination& crowdsaleDest = ExodusCrowdsaleAddress(height);
-
-        for (const CTransactionRef& tx : block.vtx) {
-            // mirror HandleExodusPurchase(): the first output paying the
-            // Exodus crowdsale address determines the invested amount
-            int64_t amountInvested = 0;
-            for (const CTxOut& output : tx->vout) {
-                CTxDestination dest;
-                if (ExtractDestination(output.scriptPubKey, dest) && dest == crowdsaleDest) {
-                    amountInvested = output.nValue;
-                    break;
-                }
-            }
-            if (amountInvested <= 0) {
-                continue;
-            }
-            const int64_t amountGenerated = calculateExodusPurchase(amountInvested, blockTime, params);
-            if (amountGenerated <= 0) {
-                continue;
-            }
-
-            amountRaised += amountInvested;
-            tokensIssued += amountGenerated;
-
-            if (showVerbose) {
-                // the sender is the owner of the first input, mirroring the
-                // sender identification of the transaction parser
-                std::string strSender;
-                if (!tx->vin.empty()) {
-                    CTransactionRef txPrev;
-                    int blockPrev;
-                    const CTxIn& txin = tx->vin[0];
-                    if (GetTransaction(txin.prevout.hash, txPrev, blockPrev) &&
-                            txin.prevout.n < txPrev->vout.size()) {
-                        CTxDestination destPrev;
-                        if (ExtractDestination(txPrev->vout[txin.prevout.n].scriptPubKey, destPrev)) {
-                            strSender = EncodeDestination(destPrev);
-                        }
-                    }
-                }
-
-                UniValue participanttx(UniValue::VOBJ);
-                participanttx.pushKV("txid", tx->GetHash().GetHex());
-                participanttx.pushKV("amountsent", FormatDivisibleMP(amountInvested));
-                participanttx.pushKV("participanttokens", FormatMP(propertyId, amountGenerated));
-                participanttx.pushKV("issuertokens", FormatMP(propertyId, 0));
-                participanttx.pushKV("sendingaddress", strSender);
-                participanttx.pushKV("block", height);
-                participanttx.pushKV("blocktime", static_cast<int64_t>(blockTime));
-                participanttxs.push_back(participanttx);
-            }
-        }
+    const auto crowdsale = exodusCrowdsaleCache.Get(GetActiveChain(), params, showVerbose);
+    if (!crowdsale) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read block from disk");
     }
 
     int64_t startTime = 0;
-    if (firstBlock <= tipHeight) {
-        if (auto blockIndex = GetActiveChain()[firstBlock]) {
-            startTime = blockIndex->GetBlockTime();
-        }
+    if (auto blockIndex = GetActiveChain()[std::max(params.GENESIS_BLOCK, 0)]) {
+        startTime = blockIndex->GetBlockTime();
     }
 
     UniValue response(UniValue::VOBJ);
@@ -1627,14 +1574,39 @@ static UniValue GetExodusCrowdsaleInfo(uint32_t propertyId, bool showVerbose)
     response.pushKV("percenttoissuer", static_cast<uint64_t>(0));
     response.pushKV("starttime", startTime);
     response.pushKV("deadline", static_cast<int64_t>(params.exodusDeadline));
-    response.pushKV("amountraised", FormatDivisibleMP(amountRaised));
-    response.pushKV("tokensissued", FormatMP(propertyId, tokensIssued));
+    response.pushKV("amountraised", FormatDivisibleMP(crowdsale->amountRaised));
+    response.pushKV("tokensissued", FormatMP(propertyId, crowdsale->tokensIssued));
     response.pushKV("issuerbonustokens", FormatMP(propertyId, 0));
     response.pushKV("addedissuertokens", FormatMP(propertyId, 0));
     response.pushKV("closedearly", false);
     response.pushKV("maxtokens", false);
 
     if (showVerbose) {
+        UniValue participanttxs(UniValue::VARR);
+        for (const ExodusParticipation& participation : crowdsale->participations) {
+            // the sender is the owner of the first input, mirroring the
+            // sender identification of the transaction parser
+            std::string strSender;
+            CTransactionRef txPrev;
+            int blockPrev;
+            const COutPoint& prevout = participation.firstInput;
+            if (GetTransaction(prevout.hash, txPrev, blockPrev) && prevout.n < txPrev->vout.size()) {
+                CTxDestination destPrev;
+                if (ExtractDestination(txPrev->vout[prevout.n].scriptPubKey, destPrev)) {
+                    strSender = EncodeDestination(destPrev);
+                }
+            }
+
+            UniValue participanttx(UniValue::VOBJ);
+            participanttx.pushKV("txid", participation.txid.GetHex());
+            participanttx.pushKV("amountsent", FormatDivisibleMP(participation.amountInvested));
+            participanttx.pushKV("participanttokens", FormatMP(propertyId, participation.amountGenerated));
+            participanttx.pushKV("issuertokens", FormatMP(propertyId, 0));
+            participanttx.pushKV("sendingaddress", strSender);
+            participanttx.pushKV("block", participation.block);
+            participanttx.pushKV("blocktime", participation.blockTime);
+            participanttxs.push_back(participanttx);
+        }
         response.pushKV("participanttransactions", participanttxs);
     }
 
@@ -3272,6 +3244,200 @@ static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
     return response;
 }
 
+static UniValue omni_getpeginfo(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getpeginfo",
+        "\nReturns protocol-level peg state, coverage regime, epoch redemption queue, and oracle status for a pegged property (PEG-DESIGN.md §7 & §12).\n",
+        {
+            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the pegged property identifier"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::NUM, "propertyid", "the property identifier"},
+                {RPCResult::Type::STR, "name", "the name of the property"},
+                {RPCResult::Type::BOOL, "pegged", "whether the property is flagged as a pegged currency"},
+                {RPCResult::Type::NUM, "pegmode", "1 for Phase A (in-kind fixed ratio), 2 for Phase B (USD parity via t-of-n oracles)"},
+                {RPCResult::Type::STR, "pegmodelabel", "\"in-kind\" for Phase A or \"usd-parity\" for Phase B (Phase A is never labeled a USD peg)"},
+                {RPCResult::Type::NUM, "bondpropertyid", "the collateral bond property identifier"},
+                {RPCResult::Type::STR_AMOUNT, "bondtotal", "total collateral currently locked in BOND_RESERVE for this peg"},
+                {RPCResult::Type::STR_AMOUNT, "supply", "total issued supply of the pegged property (including REDEEM_RESERVE)"},
+                {RPCResult::Type::STR, "regime", "named coverage regime: \"IN_KIND_BACKED\" (Phase A) or \"OPEN\" / \"CUSHION\" / \"RECOVERY\" / \"STALE_EXIT\" (Phase B)"},
+                {RPCResult::Type::NUM, "coveragebps", /*optional=*/true, "Phase B coverage ratio in basis points (null when supply is 0 or in Phase A)"},
+                {RPCResult::Type::NUM, "coveragebufferbps", "configured Phase B coverage buffer in basis points"},
+                {RPCResult::Type::NUM, "rationum", "Phase A fixed ratio numerator"},
+                {RPCResult::Type::NUM, "ratioden", "Phase A fixed ratio denominator"},
+                {RPCResult::Type::NUM, "epochblocks", "settlement epoch length in blocks"},
+                {RPCResult::Type::NUM, "currentepoch", "current epoch index relative to peg creation block"},
+                {RPCResult::Type::NUM, "nextsettlementblock", "block height of the next epoch settlement boundary"},
+                {RPCResult::Type::STR_AMOUNT, "minredeem", "minimum redemption request size"},
+                {RPCResult::Type::NUM, "withdrawdelayblocks", "timelock delay in blocks for excess bond withdrawals"},
+                {RPCResult::Type::STR_AMOUNT, "queuedredemptions", "total pegged units currently queued in REDEEM_RESERVE awaiting epoch settlement"},
+                {RPCResult::Type::NUM, "queuedentries", "number of distinct (address, epoch) redemption entries queued"},
+                {RPCResult::Type::STR_AMOUNT, "lastprice", "active Phase B USD price per whole bond unit (8 decimals)"},
+                {RPCResult::Type::NUM, "lastattestationblock", "block height of the active attestation round"},
+                {RPCResult::Type::NUM, "lastattestationageblocks", "blocks elapsed since lastattestationblock (-1 if none)"},
+                {RPCResult::Type::STR_AMOUNT, "pendingprice", "completed round candidate price awaiting next epoch promotion"},
+                {RPCResult::Type::NUM, "pendingblock", "block height at which pendingprice completed (0 if none)"},
+                {RPCResult::Type::NUM, "pendingactivationepoch", /*optional=*/true, "epoch index at which pendingprice will promote to lastprice (null if none)"},
+                {RPCResult::Type::NUM, "pendingactivationblock", /*optional=*/true, "block height at which pendingprice will promote to lastprice (null if none)"},
+                {RPCResult::Type::BOOL, "isbridgebond", "whether bridge-bond backed_supply tripwire enforcement is active"},
+                {RPCResult::Type::STR_AMOUNT, "activebackedsupply", "active oracle-attested backed_supply for bridge collateral"},
+                {RPCResult::Type::BOOL, "issuancebreakeractive", "whether >50% single-round price move circuit breaker is active"},
+                {RPCResult::Type::NUM, "oraclethreshold", "active t-of-n oracle threshold"},
+                {RPCResult::Type::ARR, "oracles", "active oracle addresses",
+                    {
+                        {RPCResult::Type::STR, "address", "oracle Bitcoin address"},
+                    }},
+                {RPCResult::Type::NUM, "pendingoraclethreshold", "timelocked pending oracle threshold (0 if none)"},
+                {RPCResult::Type::ARR, "pendingoracles", "timelocked pending oracle addresses",
+                    {
+                        {RPCResult::Type::STR, "address", "pending oracle Bitcoin address"},
+                    }},
+                {RPCResult::Type::NUM, "pendingoracleeffectiveblock", "block height at which pending oracle set activates (0 if none)"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("omni_getpeginfo", "3")
+            + HelpExampleRpc("omni_getpeginfo", "3")
+        }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    EnsureNotProcessingBlock();
+    RequireExistingProperty(propertyId);
+
+    LOCK(cs_tally);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(propertyId, sp)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Property identifier does not exist");
+    }
+    if (!sp.peg_flag) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Property is not a pegged currency");
+    }
+
+    const int currentBlock = GetHeight();
+    const int64_t supply = getTotalTokens(propertyId);
+    const bool pegDivisible = isPropertyDivisible(propertyId);
+    const bool bondDivisible = isPropertyDivisible(sp.bond_property);
+
+    uint64_t currentEpoch = 0;
+    int64_t nextSettlementBlock = sp.peg_creation_block + static_cast<int64_t>(sp.epoch_blocks);
+    if (sp.epoch_blocks > 0 && currentBlock > sp.peg_creation_block) {
+        const uint64_t blocksSince = static_cast<uint64_t>(currentBlock - sp.peg_creation_block);
+        currentEpoch = blocksSince / sp.epoch_blocks;
+        nextSettlementBlock = static_cast<int64_t>(sp.peg_creation_block) +
+                              static_cast<int64_t>((currentEpoch + 1) * sp.epoch_blocks);
+    }
+
+    int64_t queuedTotal = 0;
+    uint64_t queuedEntries = 0;
+    for (const auto& kv : g_peg_redeem_queue) {
+        if (kv.first.property_id == propertyId && kv.second > 0) {
+            queuedTotal += kv.second;
+            ++queuedEntries;
+        }
+    }
+
+    std::string regimeStr;
+    UniValue covBpsVal(UniValue::VNULL);
+    if (sp.peg_mode == PEG_MODE_PHASE_A) {
+        regimeStr = "IN_KIND_BACKED";
+    } else {
+        uint64_t covBps = 0;
+        const uint64_t evalPrice = PegConservativePrice(
+            sp.last_price, sp.pending_price, sp.pending_block,
+            sp.next_pending_price, sp.next_pending_block);
+        if (supply > 0) {
+            if (evalPrice > 0) {
+                PegCoverageBps(sp.bond_total, bondDivisible, evalPrice, supply, pegDivisible, covBps);
+            }
+            covBpsVal = UniValue(covBps);
+            regimeStr = PegRegimeToString(ComputePegRegime(
+                covBps, sp.coverage_buffer_bps, currentBlock, sp.last_attestation_block, sp.pending_block));
+        } else {
+            // Zero supply: peg is OPEN unless oracle feed has exceeded the 10x staleness escalation bound
+            regimeStr = PegRegimeToString(ComputePegRegime(
+                sp.coverage_buffer_bps, sp.coverage_buffer_bps, currentBlock, sp.last_attestation_block, sp.pending_block));
+        }
+    }
+
+    UniValue pendingActEpochVal(UniValue::VNULL);
+    UniValue pendingActBlockVal(UniValue::VNULL);
+    if (sp.pending_block > 0 && sp.epoch_blocks > 0) {
+        const int64_t minTargetBlock = static_cast<int64_t>(sp.pending_block) + static_cast<int64_t>(sp.epoch_blocks);
+        const uint64_t delta = (minTargetBlock > sp.peg_creation_block)
+            ? static_cast<uint64_t>(minTargetBlock - sp.peg_creation_block)
+            : 0ULL;
+        const uint64_t actEpoch = (delta + sp.epoch_blocks - 1) / sp.epoch_blocks;
+        const int64_t actBlock = static_cast<int64_t>(sp.peg_creation_block) +
+                                 static_cast<int64_t>(actEpoch * sp.epoch_blocks);
+        pendingActEpochVal = UniValue(actEpoch);
+        pendingActBlockVal = UniValue(actBlock);
+    }
+
+    const int64_t clampedMinRedeem = static_cast<int64_t>(
+        std::min<uint64_t>(sp.min_redeem, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+    const int64_t clampedLastPrice = static_cast<int64_t>(
+        std::min<uint64_t>(sp.last_price, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+    const int64_t clampedPendingPrice = static_cast<int64_t>(
+        std::min<uint64_t>(sp.pending_price, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+    const int64_t clampedBackedSupply = static_cast<int64_t>(
+        std::min<uint64_t>(sp.active_backed_supply, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+
+    UniValue oraclesArr(UniValue::VARR);
+    for (const auto& addr : sp.oracles) {
+        oraclesArr.push_back(addr);
+    }
+    UniValue pendingOraclesArr(UniValue::VARR);
+    for (const auto& addr : sp.pending_oracles) {
+        pendingOraclesArr.push_back(addr);
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("propertyid", static_cast<uint64_t>(propertyId));
+    response.pushKV("name", sp.name);
+    response.pushKV("pegged", true);
+    response.pushKV("pegmode", static_cast<uint64_t>(sp.peg_mode));
+    response.pushKV("pegmodelabel", (sp.peg_mode == PEG_MODE_PHASE_A) ? "in-kind" : "usd-parity");
+    response.pushKV("bondpropertyid", static_cast<uint64_t>(sp.bond_property));
+    response.pushKV("bondtotal", FormatMP(sp.bond_property, sp.bond_total));
+    response.pushKV("supply", FormatMP(propertyId, supply));
+    response.pushKV("regime", regimeStr);
+    response.pushKV("coveragebps", covBpsVal);
+    response.pushKV("coveragebufferbps", static_cast<uint64_t>(sp.coverage_buffer_bps));
+    response.pushKV("rationum", sp.ratio_num);
+    response.pushKV("ratioden", sp.ratio_den);
+    response.pushKV("epochblocks", static_cast<uint64_t>(sp.epoch_blocks));
+    response.pushKV("currentepoch", currentEpoch);
+    response.pushKV("nextsettlementblock", nextSettlementBlock);
+    response.pushKV("minredeem", FormatMP(propertyId, clampedMinRedeem));
+    response.pushKV("withdrawdelayblocks", static_cast<uint64_t>(sp.withdraw_delay_blocks));
+    response.pushKV("queuedredemptions", FormatMP(propertyId, queuedTotal));
+    response.pushKV("queuedentries", queuedEntries);
+    response.pushKV("lastprice", FormatDivisibleMP(clampedLastPrice));
+    response.pushKV("lastattestationblock", sp.last_attestation_block);
+    response.pushKV("lastattestationageblocks",
+                    (sp.last_attestation_block > 0 && currentBlock >= sp.last_attestation_block)
+                        ? (currentBlock - sp.last_attestation_block)
+                        : -1);
+    response.pushKV("pendingprice", FormatDivisibleMP(clampedPendingPrice));
+    response.pushKV("pendingblock", sp.pending_block);
+    response.pushKV("pendingactivationepoch", pendingActEpochVal);
+    response.pushKV("pendingactivationblock", pendingActBlockVal);
+    response.pushKV("isbridgebond", sp.is_bridge_bond);
+    response.pushKV("activebackedsupply", FormatMP(sp.bond_property, clampedBackedSupply));
+    response.pushKV("issuancebreakeractive", sp.issuance_breaker_active);
+    response.pushKV("oraclethreshold", static_cast<uint64_t>(sp.oracle_threshold));
+    response.pushKV("oracles", oraclesArr);
+    response.pushKV("pendingoraclethreshold", static_cast<uint64_t>(sp.pending_oracle_threshold));
+    response.pushKV("pendingoracles", pendingOraclesArr);
+    response.pushKV("pendingoracleeffectiveblock", sp.pending_oracle_effective_block);
+
+    return response;
+}
+
 static const CRPCCommand commands[] =
 { //  category                             name                            actor (function)               argNames
   //  ------------------------------------ ------------------------------- ------------------------------ ----------
@@ -3282,6 +3448,7 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_gettransaction",            &omni_gettransaction,             {"txid"} },
     { "omni layer (data retrieval)", "omni_gettransactions",           &omni_gettransactions,            {"txids"} },
     { "omni layer (data retrieval)", "omni_getproperty",               &omni_getproperty,                {"propertyid"} },
+    { "omni layer (data retrieval)", "omni_getpeginfo",                &omni_getpeginfo,                 {"propertyid"} },
     { "omni layer (data retrieval)", "omni_listproperties",            &omni_listproperties,             {} },
     { "omni layer (data retrieval)", "omni_getcrowdsale",              &omni_getcrowdsale,               {"propertyid", "verbose"} },
     { "omni layer (data retrieval)", "omni_getgrants",                 &omni_getgrants,                  {"propertyid"} },

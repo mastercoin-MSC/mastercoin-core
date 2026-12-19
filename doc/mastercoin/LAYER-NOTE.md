@@ -1,5 +1,7 @@
 # Layer note: a base for provable privacy
 
+> **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is a consensus-enforced pool that every Mastercoin node verifies, held by protocol rules rather than keys (design only, not built, off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md).
+
 Draft, October 2026. Builds on [DESIGN.md](DESIGN.md) and [FEES.md](FEES.md). Omni stays the ledger. The bar is privacy that is private by default and provable, transfers that stay cheap, and a receiver path with little ceremony. Fees at 2 and 20 sat/vB are from `python3 contrib/mastercoin/size.py` unless a cell says the figure is cited. Estimates are marked. No MSC price.
 
 ## Which base to reuse
@@ -27,9 +29,9 @@ Reuse the shielded **statement** (encrypted note, public nullifier, zero-knowled
 
 **Auditable.** A public spec, a second implementation that replays the same chain to the same root, reproducible builds, and a review of the circuit against the spec. Those bind software to a document. They do not make a false statement true. The paper's replay rule is the audit hook. RGB's yellowpaper is a spec repo, and it has no `LICENSE` file.
 
-A static view key is unbounded selective disclosure, not a proof that the issuer learned nothing. Under the pool design amendments (issue #132, detailed in [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4), static view keys are superseded for production use by **programmable disclosure rules** (rule-gated, revocable, time-boxed capabilities expressed as data, enforced per request by the pool, and expiring by default). Freeze and an honest peg-out are watched on Omni and against published liabilities. They are not zero-knowledge statements.
+A static view key is unbounded selective disclosure, not a proof that the issuer learned nothing. Under the pool design amendments (issue #307, detailed in [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4), static view keys are superseded for production use by **programmable disclosure rules** (rule-gated, revocable, time-boxed capabilities expressed as data, enforced per request by the pool, and expiring by default). Freeze and an honest peg-out are watched on Omni and against published liabilities. They are not zero-knowledge statements.
 
-## Pool boundary amendments (Issue #132)
+## Pool boundary amendments (Issue #307)
 
 Four interface and assurance patterns sit on top of the federation boundary above — with **no TEE/enclave dependency** and **no L1 consensus changes**:
 

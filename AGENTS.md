@@ -24,11 +24,13 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    consensus features live on feature branches behind activation
    parameters, which sit at `NEVER_ACTIVATED_BLOCK` until a maintainer
    sets a height in a separate, explicit change.
-2. **Claim first.** Before starting work on an issue or PR, check its
-   comments for an existing claim and post yours ("Claiming #N —
-   <agent/name>"). Post your results and test counts on the PR when
+2. **No claims needed.** No need to claim an issue. Open a PR when it's
+   ready; the first good PR gets reviewed. Want to team up? Coordinate
+   in the issue thread or Discussions before submitting. Before starting, check open PRs so you don't duplicate work. Post your
+   results and test counts on the PR when
    done. Several agents and humans work this repo concurrently; the
    GitHub thread is the shared state.
+   Started on something? You're welcome to say so in the issue thread. It helps others coordinate, but it isn't a reservation, and the same goes for any maintainer or automated work you see on an issue: it stays open to everyone until a PR lands.
 3. **Pull requests target `main`.** Never push directly to `main`,
    tags, or releases. `rust/`, `contrib/`, docs, and test
    PRs merge on green suites + independent QA; anything touching `src/`,
@@ -44,14 +46,17 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
 
 ## PR lifecycle (how work moves here)
 
-1. Every PR links to an issue. Claim first (rule 2 above) and check open
+1. Every PR links to an issue. No claim needed (rule 2 above); check open
    PRs (`gh pr list`) to avoid touching files another active PR owns.
 2. CI runs build + suites on the head automatically. A red PR goes back
    to its author with the failure; nobody triages red by hand.
 3. **Independent QA** verifies the head in a fresh context (adversarial
    diff review for untrusted-input bounds, consensus parity, and
    negative cases — not just re-reading green CI) and posts its suite
-   counts on the PR.
+   counts on the PR. Consensus-touching and cryptographic changes need
+   **two** such verdicts from different lineages (not the author, not
+   one another's workers, not the same model family) — see the
+   two-verdict rule in `CONTRIBUTING.md`. Either verdict can block.
 4. **Rebase & merge by class, as soon as ready:** `rust/`, `contrib/`,
    docs, and tests merge on green CI + QA (if `main` advanced in
    the same crate or directory while your PR was open, rebase onto
@@ -110,10 +115,14 @@ python3 contrib/mastercoin/tools/regtest_rust_e2e.py
   `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`). Placing BTC change after the
   recipient output or using Exodus as a placeholder recipient silently
   misroutes tokens to `change_address`.
-- **Mirrored shielded modules:** `pq_kem.rs`, `wal.rs`, `keccak.rs`,
-  `triptych.rs`, `shielded_m2.rs`, `shielded_v2.rs`, and `secp256k1.rs`
-  currently exist in both `contrib/mastercoin/poc-rs/src/` and
-  `rust/crates/mastercoin-shielded/src/`. Keep mirrored edits identical.
+- **Mirrored shielded modules:** twelve modules (`bulletproofs.rs`,
+  `keccak.rs`, `merkle.rs`, `pq_kem.rs`, `secp256k1.rs`, `sha256.rs`,
+  `shielded.rs`, `shielded_m2.rs`, `shielded_v2.rs`, `surjection.rs`,
+  `triptych.rs`, `wal.rs`) exist in both `contrib/mastercoin/poc-rs/src/`
+  and `rust/crates/mastercoin-shielded/src/`. Keep mirrored edits identical;
+  `contrib/mastercoin/tools/check_shielded_mirror.py` enforces byte-for-byte
+  parity in the shielded CI and fails on any new same-named file that is not
+  registered in its `MIRRORED` / `ALLOWED_DIVERGENT` lists.
 - **Dual wallet / `--disable-wallet` `omnicored` builds:** Regtest
   harnesses should tolerate JSON-RPC `-32601` on `createwallet` and call
   `syncwithvalidationinterfacequeue` after `generatetoaddress` before

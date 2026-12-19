@@ -347,6 +347,8 @@ BASE_SCRIPTS = [
     'wallet_migration.py',
     'p2p_ibd_txrelay.py',
     'omni_calculate_fee.py',
+    'omni_peg_phase_b.py',
+    'omni_peg_reorg.py',
     'omni_reorg.py',
     'omni_clientexpiry.py',
     'omni_metadexprices.py',
@@ -363,6 +365,7 @@ BASE_SCRIPTS = [
     'omni_nonfungibletokens.py',
     'omni_getcoin_txindex.py',
     'omni_addresstxhistory.py',
+    'omni_exoduscrowdsale.py',
     'omni_safeaddress.py',
     'omni_referenceamount.py',
     'omni_blocktxbatch.py',
@@ -372,6 +375,7 @@ BASE_SCRIPTS = [
     'omni_signet.py',
     'omni_qsb_address.py',
     'omni_qsb_roundtrip.py',
+    'omni_crowdsale.py',
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
 ]

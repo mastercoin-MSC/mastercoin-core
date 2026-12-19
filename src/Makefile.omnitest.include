@@ -15,6 +15,7 @@ OMNICORE_TEST_CPP = \
   omnicore/test/encoding_c_tests.cpp \
   omnicore/test/error_str_tests.cpp \
   omnicore/test/exodus_tests.cpp \
+  omnicore/test/exoduscrowdsale_tests.cpp \
   omnicore/test/iterator_tests.cpp \
   omnicore/test/lock_tests.cpp \
   omnicore/test/marker_tests.cpp \
@@ -27,6 +28,9 @@ OMNICORE_TEST_CPP = \
   omnicore/test/parsing_a_tests.cpp \
   omnicore/test/parsing_b_tests.cpp \
   omnicore/test/parsing_c_tests.cpp \
+  omnicore/test/peg_math_tests.cpp \
+  omnicore/test/peg_payload_tests.cpp \
+  omnicore/test/peg_state_tests.cpp \
   omnicore/test/qsb_address_tests.cpp \
   omnicore/test/qsb_job_builder_tests.cpp \
   omnicore/test/qsb_local_verifier_tests.cpp \

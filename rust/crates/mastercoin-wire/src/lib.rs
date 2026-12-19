@@ -15,6 +15,7 @@ pub mod peg;
 pub mod pq_hash;
 pub mod qsb;
 pub mod shielded_v3;
+pub mod shielded_v3_settlement;
 pub mod slhdsa;
 pub mod script;
 pub mod tx;
