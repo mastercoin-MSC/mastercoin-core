@@ -48,16 +48,21 @@ Offline audit command for any raw transaction:
 mastercoin-tx audit-quantum --tx <raw_tx_hex>
 ```
 
-### 3.2 Pure-Hash `WOTS+-SHA256` & `HashMerkle` Signatures (`mastercoin-wire::pq_hash`)
+### 3.2 Pure-Hash Signatures: `SLH-DSA-SHA2-128s` Default & `HashMerkle` (`mastercoin-wire::slhdsa`, `mastercoin-wire::pq_hash`)
 
-To ensure Mastercoin has an in-tree, zero-dependency (`std`-only) signature and commitment layer that relies **exclusively on `SHA-256` and `HMAC-SHA256`** (zero ECC, zero RSA, zero lattices), `mastercoin-wire::pq_hash` implements:
+To ensure Mastercoin has an in-tree, zero-dependency (`std`-only) signature and commitment layer that relies **exclusively on `SHA-256` and `HMAC-SHA256`** (zero ECC, zero RSA, zero lattices), `mastercoin-wire` implements two pure-hash signing schemes. The **default for all new keys is stateless `SLH-DSA-SHA2-128s` (scheme `0x02`)**; the stateful `HashMerkle` scheme (`0x01`) remains supported for existing roots under strict SP 800-208 state discipline:
 
-1. **`WOTS+-SHA256` (`w = 16`, `n = 32`, `len = 67` chains: `len_1 = 64` base-16 message digits + `len_2 = 3` base-16 checksum digits):**
+1. **`SLH-DSA-SHA2-128s` (NIST FIPS 205, scheme `0x02`, DEFAULT):**
+   - Full FIPS 205 construction in `mastercoin-wire::slhdsa` (`n = 16`, `h = 63`, `d = 7`, `h' = 9`, `a = 12`, `k = 14`, `w = 16`): WOTS+ (§5), FORS (§6), XMSS (§7), hypertree (§8), and `slh_keygen/sign/verify_internal` (§9) over the SHA-256 tweakable hashes (§11.2), verified against the official NIST ACVP known-answer vectors (`SLH-DSA-keyGen/sigGen/sigVer-FIPS205`, in-tree `acvp_tests`).
+   - **Stateless:** there is no leaf counter to persist or reuse, so the entire one-time-key state-management failure class does not apply. Public key is 32 bytes (`PK.seed || PK.root`), secret key 64 bytes, signature **7,856 bytes** — fitting the existing 38-byte `MCQR` commitment (§3.3) and the 64 KiB off-chain artifact caps (§3.4) with zero wire changes.
+   - CLI keys are derived purpose-separated from a 32-byte master seed (`slh_keypair_from_master_seed`, §3.4 item 3) and signing keys are only ever loaded from key files (`--slh-key-file` / `--pq-slh-key-file`), never from command-line hex.
+2. **`WOTS+-SHA256` (`w = 16`, `n = 32`, `len = 67` chains: `len_1 = 64` base-16 message digits + `len_2 = 3` base-16 checksum digits):**
    - Domain-separated tweakable chain function (`Mastercoin:WOTS+:Chain:v1`) binding the 32-byte `pub_seed`, leaf index (`u32`), chain index (`u8`), and step index (`u8`) — preventing multi-target and cross-tree preimage reuse (RFC 8391 / NIST FIPS 205 `SLH-DSA-SHA2` design).
    - Secret seeds are zeroized with volatile writes + `SeqCst` compiler fence on `Drop` and carry a fail-closed one-time-use latch (`WotsPlusSecretKey::sign_once`).
-2. **Many-Time `HashMerkleKeypair` (XMSS-style binary Merkle tree, height `h in 1..=10`, up to `1,024` signatures per 32-byte root):**
+3. **Many-Time `HashMerkleKeypair` (XMSS-style binary Merkle tree, height `h in 1..=10`, up to `1,024` signatures per 32-byte root):**
    - Compresses `2^h` deterministic `WOTS+-SHA256` public keys into a single **32-byte `root`** (`Mastercoin:HashMerkle:Node:v1`), tracking a monotonic `next_leaf` cursor so no one-time leaf is ever reused.
    - Signature size: `1 (height) + 4 (leaf_idx) + 32 (pub_seed) + 2,144 (WOTS+) + 32 * h (auth_path)` bytes (`2,309` bytes at `h = 4`; `2,501` bytes at `h = 10`), verifiable in ~0.2 ms in pure Rust using only `SHA-256`.
+   - **State discipline (SP 800-208 reserve-ahead):** production CLIs never accept a caller-supplied leaf. `HashMerkle` signing keys live exclusively in `MCPQ1` keystore files (`mastercoin-wire::mcpq1`: `creation_uuid`, `purpose_domain`, `height`, `next_leaf`, `HMAC-SHA256` tamper tag). Each signing invocation takes an exclusive OS file lock (`<path>.lock`), re-reads the counter under the lock (failing closed on a backwards counter, e.g. a restored backup), increments `next_leaf`, and durably persists it (tmp file + `fsync` + atomic rename + parent-directory `fsync`) **strictly before** any signature is computed — a crash wastes a leaf, it never reuses one. The CLI warns at 75% leaf depletion and the keystore hard-locks at `2^h`. The legacy stateless `--leaf` / `--pq-leaf` / `--seed-file` / `--seed-hex` signing flags have been removed from `mastercoin-tx` and `mastercoin-wot` entirely (seed input remains only in `mastercoin-tx pq-keygen`, which creates keystores/key files).
 
 ### 3.3 L1 Quantum-Emergency Recovery Binding (`MCQR` v1 over Type 200 `AnyData`)
 
@@ -68,7 +73,7 @@ Offset  Size  Field         Description
 0..4    4 B   magic         ASCII "MCQR" (Mastercoin Quantum Recovery)
 4       1 B   version       0x01
 5       1 B   scheme        0x01 = HashMerkle-WOTS+-SHA256 root (32B)
-                            0x02 = Reserved (SLH-DSA-SHA2-128s pk root, 32B)
+                            0x02 = SLH-DSA-SHA2-128s public key PK.seed||PK.root (32B) [DEFAULT]
                             0x03 = QSB commitment digest SHA256(scriptPubKey) (32B)
 6..38   32 B  pq_root       32-byte pure-hash public root committed by vin[0]
 ```
@@ -78,13 +83,19 @@ Offset  Size  Field         Description
 - **Indexer, Snapshot Persistence & Proxy Read RPCs (`mastercoin-indexer`, `mastercoin-proxy`):**
   - `MSCSNAP4` binary snapshots persist the full genesis-to-tip `PqRecoveryState` registry across daemon restarts; indexers loaded from legacy `MSCSNAP1..=3` snapshots (`tip_height > 0`) or partial `--from-height > 1` syncs **fail closed** (JSON-RPC `-8`) rather than returning false-negative `"hasbinding": false` responses.
   - `omni_getpqrecovery "<address>" [cutoff_height]` — inspects the reorg-safe L1 `MCQR` registry (`PqRecoveryState`) for `<address>`, returning the active `MCQR` binding as of `cutoff_height` (defaulting to current `tip_height`) alongside full chronological rotation history.
-  - `omni_verifypqclaim "<sender_address>" <cutoff_height> "<new_pq_destination>" "<sig_hex>" ["<network>"]` — verifies a `HashMerkleSignature` (`WOTS+-SHA256`) against the holder's active `MCQR` root at `H_bind <= cutoff_height` using **only `SHA-256`**, and returns the holder's deterministic historical L1 property balances at `cutoff_height`.
+  - `omni_verifypqclaim "<sender_address>" <cutoff_height> "<new_pq_destination>" "<sig_hex>" ["<network>"]` — verifies the claim signature against the holder's active `MCQR` root at `H_bind <= cutoff_height`, dispatched on the binding's scheme (`0x01` `HashMerkleSignature`, `0x02` FIPS 205 `SLH-DSA-SHA2-128s`) using **only `SHA-256`**, and returns the holder's deterministic historical L1 property balances at `cutoff_height`.
 - **Offline Pure-Hash Claim Signing & Verification CLI (`mastercoin-tx`):**
   ```sh
-  mastercoin-tx pq-sign-claim --seed-file ./pq.seed --height 6 --leaf 0 \
+  # Default (stateless SLH-DSA): create the key file once, then sign claims.
+  mastercoin-tx pq-keygen --seed-file ./pq.seed --key-out ./mcqr.slh   # prints the 32-byte pq_root to bind on L1
+  mastercoin-tx pq-sign-claim --slh-key-file ./mcqr.slh \
     --network mainnet --sender <l1_address> --cutoff-height <H_cutoff> --destination <qs1_or_pq_dest>
   mastercoin-tx pq-verify-claim --root <pq_root_64hex> \
     --network mainnet --sender <l1_address> --cutoff-height <H_cutoff> --destination <qs1_or_pq_dest> --sig <sig_hex>
+  # Legacy HashMerkle (0x01): keys live in an MCPQ1 reserve-ahead keystore.
+  mastercoin-tx pq-keygen --seed-file ./pq.seed --scheme wots-merkle --keystore-out ./mcqr.mcpq1 --height 6
+  mastercoin-tx pq-sign-claim --keystore ./mcqr.mcpq1 \
+    --network mainnet --sender <l1_address> --cutoff-height <H_cutoff> --destination <qs1_or_pq_dest>
   ```
 - **Emergency Circuit-Breaker Protocol (if Tier-2/3 Fast ECC Break Strikes Bitcoin L1):**
   1. **Snapshot & Bridge Freeze:** Maintainers and issuers freeze L1-exposed federated reserve addresses (`mastercoin-issuer freeze --property <id> --target <reserve_addr>`, `Type 185` on managed properties) and pin a pre-break Bitcoin block height `H_cutoff` (before mempool ECDSA hijacks began).
@@ -95,13 +106,17 @@ Offset  Size  Field         Description
 To ensure commerce trust graphs, arbiter/pool-operator revocations, and OG `MSC` (#1) bond underwriting ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §2.5, [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.5) survive **Tier-2/Tier-3 simultaneous ECC + lattice collapse** without breaking v1 `IdentityCard` or `WotAttestation` wire compatibility, `mastercoin-escrow::wot_pq` and the `mastercoin-wot` CLI provide:
 
 1. **Shor-Resistant PQ Identity Lineage (`PqIdentityBinding` & `PqWotOverlay`):**
-   - Operators bind `(identity_pubkey, role)` to a 32-byte `HashMerkle` (`WOTS+-SHA256`) root (`mastercoin-wot pq-bind`).
-   - Subsequent rotations (`mastercoin-wot pq-rotate`) require a `HashMerkleSignature` from the *previous* `pq_root` (not merely ECDSA) and monotonically increasing `bound_at` timestamps; in `PostAlgebraicMode::HashOnlyEmergency`, ECDSA-bootstrapped initial bindings (`previous_pq_root == None`) are rejected so a Shor adversary cannot overwrite or late-bind unanchored `secp256k1` identities.
-   - `PqWotAttestation` (`mastercoin-wot pq-vouch` / `mastercoin-wot pq-revoke`) supports both `HybridDual` (`ECDSA + WOTS+-SHA256`) and 100% pure-`SHA-256` `HashOnlyEmergency` signing (`--pubkey` / `--issuer` without any `secp256k1` secret key), tracking consumed `(pq_root, leaf_index)` pairs against WOTS+ one-time leaf reuse.
+   - Operators bind `(identity_pubkey, role)` to a 32-byte pure-hash root (`mastercoin-wot pq-bind`) — by default an `SLH-DSA-SHA2-128s` public key (scheme `0x02`), or a `HashMerkle` root (scheme `0x01`) for keystore-backed keys. Artifacts carry a `PqSignature` (`HashMerkle` or `SLH-DSA`) and verification dispatches on it; `0x01` encodings are byte-identical to before.
+   - Subsequent rotations (`mastercoin-wot pq-rotate`) require a pure-hash signature from the *previous* `pq_root` (not merely ECDSA) and monotonically increasing `bound_at` timestamps; previous and new keys may use **different schemes** (the `0x01` → `0x02` migration path). In `PostAlgebraicMode::HashOnlyEmergency`, ECDSA-bootstrapped initial bindings (`previous_pq_root == None`) are rejected so a Shor adversary cannot overwrite or late-bind unanchored `secp256k1` identities.
+   - `PqWotAttestation` (`mastercoin-wot pq-vouch` / `mastercoin-wot pq-revoke`) supports both `HybridDual` (ECDSA + pure-hash) and 100% pure-`SHA-256` `HashOnlyEmergency` signing (`--pubkey` / `--issuer` without any `secp256k1` secret key). Consumed `(pq_root, leaf_index)` pairs are tracked against WOTS+ one-time leaf reuse for `HashMerkle` signatures; SLH-DSA signatures are stateless and need no tracking.
+   - Signing keys are supplied only as `--pq-slh-key-file <path>` (default) or `--pq-keystore <path>` (MCPQ1 reserve-ahead, §3.2 item 3); the former caller-chosen-leaf flags (`--pq-seed-file`, `--pq-seed-hex`, `--pq-height`, `--pq-leaf`, and `pq-rotate`'s `--prev-*` / `--new-*` variants) have been removed.
 2. **Cryptographic OG Bond Attribution & Anti-Double-Counting (`BondDelegationProof`, `BondRevocationProof`, `BondCapacityLedger`):**
-   - Self-asserted `bond_address` strings receive **0 willets** of bond credit unless backed by a verified `BondDelegationProof` (`mastercoin-wot bond-delegate`) from a public key cryptographically controlling canonical `bond_address` (`P2PKH`, `P2WPKH`, or `P2SH-P2WPKH`, normalizing BIP-173 Bech32 case and rejecting raw-key-at-rest `P2TR` bond addresses), optionally dual-signed against the underwriter's L1 `MCQR` `pq_root`.
-   - Total active non-expired allocations per `(network, canonical_bond_address)` are strictly capped at $\sum \text{share\_bps} \le 10{,}000$ (`100.00%`), preventing 1-to-$N$ Sybil over-leverage, while `mastercoin-wot bond-revoke` strips delegated credit immediately (including in pure-`SHA-256` emergency mode via `--bond-pubkey` + `--pq-seed-file`).
-3. **Strict Offline Verification CLI (`mastercoin-wot pq-verify`):**
+   - Self-asserted `bond_address` strings receive **0 willets** of bond credit unless backed by a verified `BondDelegationProof` (`mastercoin-wot bond-delegate`) from a public key cryptographically controlling canonical `bond_address` (`P2PKH`, `P2WPKH`, or `P2SH-P2WPKH`, normalizing BIP-173 Bech32 case and rejecting raw-key-at-rest `P2TR` bond addresses), optionally dual-signed under a bond-purpose pure-hash root that can itself be anchored on L1 via its own `MCQR` binding (§3.3) — see the purpose-separation rule in item 3.
+   - Total active non-expired allocations per `(network, canonical_bond_address)` are strictly capped at $\sum \text{share\_bps} \le 10{,}000$ (`100.00%`), preventing 1-to-$N$ Sybil over-leverage, while `mastercoin-wot bond-revoke` strips delegated credit immediately (including in pure-`SHA-256` emergency mode via `--bond-pubkey` + `--pq-slh-key-file` / `--pq-keystore`).
+3. **Mandatory Purpose Domain Separation (no cross-domain key reuse):**
+   - Every pure-hash signing key is bound to a 1-byte purpose — `0x01 = MCQR_L1_RECOVERY`, `0x02 = WOT_ATTESTATION`, `0x03 = WOT_BOND_DELEGATION` — embedded cryptographically in key derivation: for `HashMerkle`, in both the Merkle `pub_seed` and per-leaf secret derivation (`HashMerkleKeypair::from_seed_with_purpose`, enforced by the `MCPQ1` keystore's `purpose_domain`); for SLH-DSA, in all three FIPS 205 seed components (`slh_keypair_from_master_seed`, selected by `mastercoin-tx pq-keygen --purpose`). The same master seed under two purposes yields unrelated keypairs with different roots.
+   - Signing WoT artifacts directly with an L1 `MCQR` recovery keypair is therefore **not possible and no longer permitted**: `mastercoin-wot` rejects wrong-purpose keystores, and an `MCQR`-purpose key's root simply will not verify WoT-purpose signatures. To anchor a bond or identity root on L1, commit that purpose's own root in its own `MCQR` binding. (Pre-purpose-separation `HashMerkle` derivations remain reproducible in-library for verifying already-committed legacy roots, but no production CLI signs with them.)
+4. **Strict Offline Verification CLI (`mastercoin-wot pq-verify`):**
    ```sh
    mastercoin-wot pq-verify --file ./artifact.json --mode hash-only --expected-pq-root <pq_or_mcqr_root_64hex>
    ```
