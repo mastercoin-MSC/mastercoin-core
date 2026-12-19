@@ -51,6 +51,28 @@ Parity with `force_exit.rs` (byte-for-byte where it matters):
   - anchor = 1000 sats (`CPFP_ANCHOR_SATS`); OP_RETURN marker is
     `EXIT_MARKER` ("MCEX") followed by the 32-byte nullifier.
 
+Supersession extension (job 20261219-0321, #306): a fourth vault is
+funded alongside the original three and ROTATED while operators live
+-- a cooperative (IF-branch) spend of the old vault into a new vault
+for a new holder, mirroring `plan_rotation` / `VaultDescriptor::rebind`
+(same denomination and operators, new holder + new preimage hash,
+CLTV decremented by `CLTV_DECREMENT_STEP` = 1008), verified in-test
+against the current `verify_rotation_outputs` contract (caller must
+name the expected recipient holder and preimage hash). The rotation
+fee comes from a separate holder-controlled fee-pot input so the
+rotated denomination is preserved exactly. After the rotation has
+`ROTATION_CONFIRMATIONS` (6) confirmations the operators are killed
+as in the base drill; after the (old) CLTV matures and node0 has been
+restarted, holder-only exits are attempted against the SUPERSEDED
+state (old outpoint with the old package; old material against the
+rotated vault) and must be refused by the node over RPC, then the
+exit against the CURRENT (rotated) state must succeed for the exact
+amount. The base drill's two exits and five negatives then run
+unchanged. On-node, supersession is UTXO consumption plus the
+rotated script's own hashlock/holder binding (force_exit.rs: rotation,
+not the CLTV ladder, is the primary supersession); note/nullifier
+pair derivation and the binding registry remain Rust-layer only.
+
 Keys are deterministic synthetic regtest-only secrets (SHA256 of
 labelled strings). Never use them outside regtest drills.
 """
@@ -86,16 +108,26 @@ from test_framework.script import (
     SegwitV0SignatureHash,
     bn2vch,
 )
-from test_framework.script_util import key_to_p2wpkh_script, script_to_p2wsh_script
+from test_framework.authproxy import JSONRPCException
+from test_framework.script_util import (
+    key_to_p2pkh_script,
+    key_to_p2wpkh_script,
+    script_to_p2wsh_script,
+)
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
 CLTV_INITIAL_DELAY = 26_208  # force_exit.rs CLTV_INITIAL_DELAY
+CLTV_DECREMENT_STEP = 1_008  # force_exit.rs CLTV_DECREMENT_STEP (per rebind)
+ROTATION_CONFIRMATIONS = 6  # force_exit.rs ROTATION_CONFIRMATIONS
 CPFP_ANCHOR_SATS = 1_000  # force_exit.rs CPFP_ANCHOR_SATS
 EXIT_FEE_SATS = 2_000  # drill-chosen exact fee; payout = denom - fee - anchor
 EXIT_MARKER = b"MCEX"  # force_exit.rs EXIT_MARKER
 SEQUENCE_NOT_FINAL = 0xFFFFFFFE  # CLTV requires non-final sequence
 DENOMINATIONS = [10_000, 100_000, 1_000_000]  # coop proof + two drill exits
+ROTATION_DENOM = 100_000  # fourth vault, rotated while operators live
+ROTATION_FEE_SATS = 2_000  # paid from the fee pot, never from the denomination
+FEE_POT_SATS = 10_000  # holder-controlled P2WPKH input funding the rotation fee
 
 
 def synthetic_eckey(label):
@@ -182,6 +214,7 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         allowed, reason = self.mempool_accepted(tx)
         self.log.info(f"negative check [{what}]: allowed={allowed} reason={reason!r}")
         assert not allowed, f"{what} must be rejected by the mempool, was accepted"
+        return reason
 
     # -- vault / spend construction ----------------------------------
 
@@ -197,9 +230,51 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
             "witness_script": witness_script,
             "scriptpubkey": bytes(script_to_p2wsh_script(witness_script)),
             "preimage": preimage,
+            "preimage_hash": sha256(preimage),
             "nullifier": nullifier,
             "cltv_height": cltv_height,
+            "holder_pub": holder_pub,
+            "operator_pubs": list(operator_pubs),
+            "funding_height": cltv_height - CLTV_INITIAL_DELAY,
+            "rebind_count": 0,
         }
+
+    def make_rotated_vault(self, old, new_holder_pub):
+        """Rebind `old` to a new holder, mirroring VaultDescriptor::rebind:
+        same denomination/operators/funding height, new preimage hash,
+        CLTV decremented by exactly one step."""
+        preimage = sha256(b"306-regtest-drill/rotated-preimage/" + str(old["index"]).encode())
+        nullifier = sha256(b"306-regtest-drill/rotated-nullifier/" + str(old["index"]).encode())
+        cltv_height = old["cltv_height"] - CLTV_DECREMENT_STEP
+        witness_script = build_vault_script(
+            new_holder_pub, old["operator_pubs"], cltv_height, sha256(preimage)
+        )
+        return {
+            "index": f"{old['index']}r",
+            "denom": old["denom"],
+            "witness_script": witness_script,
+            "scriptpubkey": bytes(script_to_p2wsh_script(witness_script)),
+            "preimage": preimage,
+            "preimage_hash": sha256(preimage),
+            "nullifier": nullifier,
+            "cltv_height": cltv_height,
+            "holder_pub": new_holder_pub,
+            "operator_pubs": list(old["operator_pubs"]),
+            "funding_height": old["funding_height"],
+            "rebind_count": old["rebind_count"] + 1,
+        }
+
+    def verify_rotation_outputs_mirror(self, old, new, expected_holder, expected_preimage_hash):
+        """Python mirror of the current force_exit.rs verify_rotation_outputs:
+        the co-signer must name the intended recipient, and nothing but
+        holder/preimage/CLTV/rebind-count may change."""
+        assert_equal(new["denom"], old["denom"])
+        assert_equal(new["holder_pub"], expected_holder)
+        assert_equal(new["preimage_hash"], expected_preimage_hash)
+        assert_equal(new["operator_pubs"], old["operator_pubs"])
+        assert_equal(new["funding_height"], old["funding_height"])
+        assert_equal(new["rebind_count"], old["rebind_count"] + 1)
+        assert_equal(new["cltv_height"], old["cltv_height"] - CLTV_DECREMENT_STEP)
 
     def make_exit_tx(self, vault, funding_txid, vout, dest_script, anchor_script,
                      holder_key, preimage=None):
@@ -251,6 +326,42 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         tx.rehash()
         return tx
 
+    def make_rotation_tx(self, old_vault, funding_txid, vout, new_vault,
+                         fee_pot_txid, fee_pot_vout, fee_key, fee_script,
+                         holder_key, operator_keys):
+        """Rotation: cooperative IF-branch spend of the old vault into the
+        rotated vault at the SAME denomination. A second, holder-controlled
+        P2WPKH fee-pot input pays the fee (change returned), so the rotated
+        output is never shaved -- `verify_rotation_outputs` demands the
+        denomination survive the rebind exactly."""
+        tx = CTransaction()
+        tx.vin = [
+            CTxIn(COutPoint(int(funding_txid, 16), vout), b""),
+            CTxIn(COutPoint(int(fee_pot_txid, 16), fee_pot_vout), b""),
+        ]
+        tx.vout = [
+            CTxOut(new_vault["denom"], new_vault["scriptpubkey"]),
+            CTxOut(FEE_POT_SATS - ROTATION_FEE_SATS, fee_script),
+        ]
+        tx.wit.vtxinwit = [CTxInWitness(), CTxInWitness()]
+        op_sigs = [
+            sign_bip143(tx, 0, old_vault["witness_script"], old_vault["denom"], k)[0]
+            for k in operator_keys[:2]
+        ]
+        holder_sig = sign_bip143(
+            tx, 0, old_vault["witness_script"], old_vault["denom"], holder_key
+        )[0]
+        tx.wit.vtxinwit[0].scriptWitness.stack = (
+            [b""] + op_sigs + [holder_sig, b"\x01", old_vault["witness_script"]]
+        )
+        fee_pub = fee_key.get_pubkey().get_bytes()
+        fee_sig = sign_bip143(
+            tx, 1, bytes(key_to_p2pkh_script(fee_pub)), FEE_POT_SATS, fee_key
+        )[0]
+        tx.wit.vtxinwit[1].scriptWitness.stack = [fee_sig, fee_pub]
+        tx.rehash()
+        return tx
+
     # -- the drill -----------------------------------------------------
 
     def run_test(self):
@@ -273,9 +384,14 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         ]
         dest_key = synthetic_eckey(b"306-regtest-drill/holder-dest")
         anchor_key = synthetic_eckey(b"306-regtest-drill/holder-anchor")
+        # Rotation recipient (holder-B) and the holder-controlled fee pot.
+        holder_b_key = synthetic_eckey(b"306-regtest-drill/holder-b")
+        fee_key = synthetic_eckey(b"306-regtest-drill/rotation-fee-pot")
         dest_script = bytes(key_to_p2wpkh_script(dest_key.get_pubkey().get_bytes()))
         anchor_script = bytes(key_to_p2wpkh_script(anchor_key.get_pubkey().get_bytes()))
+        fee_script = bytes(key_to_p2wpkh_script(fee_key.get_pubkey().get_bytes()))
         holder_pub = holder_key.get_pubkey().get_bytes()
+        holder_b_pub = holder_b_key.get_pubkey().get_bytes()
         operator_pubs = [k.get_pubkey().get_bytes() for k in operator_keys]
 
         # (a) Direct-to-vault peg-in through the node. The funding
@@ -287,7 +403,12 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
             self.make_vault(i, d, holder_pub, operator_pubs, cltv_height)
             for i, d in enumerate(DENOMINATIONS)
         ]
-        for v in vaults:
+        # Fourth vault: rotated to holder-B while the system is alive.
+        rotation_vault = self.make_vault(
+            len(DENOMINATIONS), ROTATION_DENOM, holder_pub, operator_pubs, cltv_height
+        )
+        all_vaults = vaults + [rotation_vault]
+        for v in all_vaults:
             self.log.info(
                 f"vault[{v['index']}] denom={v['denom']} sats "
                 f"scriptPubKey={v['scriptpubkey'].hex()} "
@@ -295,7 +416,9 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
             )
 
         fund_tx = CTransaction()
-        fund_tx.vout = [CTxOut(v["denom"], v["scriptpubkey"]) for v in vaults]
+        fund_tx.vout = [CTxOut(v["denom"], v["scriptpubkey"]) for v in all_vaults] + [
+            CTxOut(FEE_POT_SATS, fee_script)
+        ]
         funded = wallet.fundrawtransaction(fund_tx.serialize().hex())
         signed_fund = wallet.signrawtransactionwithwallet(funded["hex"])
         assert_equal(signed_fund["complete"], True)
@@ -306,12 +429,17 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         assert_equal(node.getblock(fund_raw["blockhash"])["height"], funding_height)
         # Discover each vault's vout by its scriptPubKey rather than
         # assuming fundrawtransaction kept our output order.
-        for v in vaults:
+        for v in all_vaults:
             v["vout"] = next(
                 o["n"] for o in fund_raw["vout"]
                 if o["scriptPubKey"]["hex"] == v["scriptpubkey"].hex()
             )
             self.assert_utxo(funding_txid, v["vout"], v["denom"], v["scriptpubkey"])
+        fee_pot_vout = next(
+            o["n"] for o in fund_raw["vout"]
+            if o["scriptPubKey"]["hex"] == fee_script.hex()
+        )
+        self.assert_utxo(funding_txid, fee_pot_vout, FEE_POT_SATS, fee_script)
         self.log.info(
             f"funding txid={funding_txid} height={funding_height} "
             f"cltv_height={cltv_height} denominations={DENOMINATIONS}"
@@ -365,6 +493,66 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         self.assert_utxo(coop_txid, 0, coop_vault["denom"] - EXIT_FEE_SATS, dest_script)
         self.log.info(f"cooperative spend txid={coop_txid} height={coop_height}")
 
+        # Rotation (while the system is alive): supersede the fourth
+        # vault's state. The sender verifies the rotation outputs in
+        # full against the named recipient before co-signing, then the
+        # old vault is spent cooperatively into the rotated vault.
+        rotated_vault = self.make_rotated_vault(rotation_vault, holder_b_pub)
+        self.verify_rotation_outputs_mirror(
+            rotation_vault, rotated_vault, holder_b_pub, rotated_vault["preimage_hash"]
+        )
+        # The mirror must also REFUSE a rotation naming the old holder /
+        # old preimage (the F4 recipient-binding check at PR #416 head).
+        try:
+            self.verify_rotation_outputs_mirror(
+                rotation_vault, rotated_vault, holder_pub, rotation_vault["preimage_hash"]
+            )
+            raise AssertionError("rotation to the old holder must be refused by the mirror")
+        except AssertionError as e:
+            if "must be refused" in str(e):
+                raise
+            self.log.info(f"rotation mirror refused old-holder recipient: {e}")
+        rotation_tx = self.make_rotation_tx(
+            rotation_vault, funding_txid, rotation_vault["vout"], rotated_vault,
+            funding_txid, fee_pot_vout, fee_key, fee_script,
+            holder_key, operator_keys,
+        )
+        rotation_txid = node.sendrawtransaction(rotation_tx.serialize().hex())
+        assert_equal(rotation_txid, rotation_tx.hash)
+        self.mine(1, miner_addr)
+        rotation_height = node.getblockcount()
+        assert node.gettxout(funding_txid, rotation_vault["vout"]) is None, \
+            "superseded vault UTXO must be spent by the rotation"
+        rotation_raw = node.getrawtransaction(rotation_txid, True)
+        rotated_vault["vout"] = next(
+            o["n"] for o in rotation_raw["vout"]
+            if o["scriptPubKey"]["hex"] == rotated_vault["scriptpubkey"].hex()
+        )
+        self.assert_utxo(
+            rotation_txid, rotated_vault["vout"],
+            rotated_vault["denom"], rotated_vault["scriptpubkey"],
+        )
+        change_outs = [
+            o for o in rotation_raw["vout"] if o["scriptPubKey"]["hex"] == fee_script.hex()
+        ]
+        assert_equal(len(change_outs), 1)
+        self.assert_utxo(
+            rotation_txid, change_outs[0]["n"], FEE_POT_SATS - ROTATION_FEE_SATS, fee_script
+        )
+        self.mine(ROTATION_CONFIRMATIONS - 1, miner_addr)
+        assert_equal(
+            node.getrawtransaction(rotation_txid, True)["confirmations"],
+            ROTATION_CONFIRMATIONS,
+        )
+        self.log.info(
+            f"ROTATION txid={rotation_txid} height={rotation_height} "
+            f"old_outpoint={funding_txid}:{rotation_vault['vout']} "
+            f"new_outpoint={rotation_txid}:{rotated_vault['vout']} "
+            f"denom={rotated_vault['denom']} old_cltv={rotation_vault['cltv_height']} "
+            f"new_cltv={rotated_vault['cltv_height']} "
+            f"confirmations={ROTATION_CONFIRMATIONS} final=True"
+        )
+
         # (b) Kill every operator-side process: stop the operator
         # node and delete the operator key material. From here the
         # cooperative branch cannot be satisfied by anyone.
@@ -377,6 +565,95 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         # for the next mined block.
         self.advance_to_height(cltv_height + 1, miner_addr)
         self.log.info(f"advanced to tip={node.getblockcount()} (cltv={cltv_height})")
+
+        # Restart node0 so the supersession refusals below are issued by
+        # a restarted node answering over RPC from its persisted chain
+        # state, not by the process that mined the rotation.
+        self.restart_node(0)
+        node = self.nodes[0]
+        assert_equal(node.getblockcount(), cltv_height + 1)
+        assert node.gettxout(funding_txid, rotation_vault["vout"]) is None, \
+            "restarted node must still show the superseded UTXO spent"
+        self.assert_utxo(
+            rotation_txid, rotated_vault["vout"],
+            rotated_vault["denom"], rotated_vault["scriptpubkey"],
+        )
+        self.log.info(f"node0 restarted at tip={node.getblockcount()} for supersession checks")
+
+        # Supersession (a): holder-only exit against the SUPERSEDED
+        # state -- the old package (holder-A key, old preimage, old
+        # witness script) spending the old outpoint, valid in every way
+        # except that rotation consumed its backing. The node must
+        # refuse it; both RPC surfaces are recorded.
+        stale_exit = self.make_exit_tx(
+            rotation_vault, funding_txid, rotation_vault["vout"],
+            dest_script, anchor_script, holder_key,
+        )
+        stale_reason = self.assert_mempool_reject(stale_exit, "stale exit against superseded vault")
+        try:
+            node.sendrawtransaction(stale_exit.serialize().hex())
+            raise AssertionError("stale exit must be refused by sendrawtransaction")
+        except JSONRPCException as e:
+            self.log.info(
+                f"SUPERSEDED EXIT REFUSED sendrawtransaction code={e.error.get('code')} "
+                f"message={e.error.get('message')!r} testmempoolaccept_reason={stale_reason!r} "
+                f"stale_txid={stale_exit.hash}"
+            )
+            assert "missingorspent" in str(e.error.get("message", "")) or \
+                "Missing inputs" in str(e.error.get("message", "")), e.error
+
+        # Supersession (b): previous-holder material against the
+        # ROTATED vault (redteam supersession_previous_holder_...).
+        # b1: old witness script presented for the new outpoint --
+        # the P2WSH program itself refuses (hash mismatch).
+        forged_script_exit = self.make_exit_tx(
+            rotation_vault, rotation_txid, rotated_vault["vout"],
+            dest_script, anchor_script, holder_key,
+        )
+        self.assert_mempool_reject(
+            forged_script_exit, "old witness script against rotated vault"
+        )
+        # b2: correct rotated script, but signed by holder-A with
+        # holder-A's preimage -- the rotated hashlock refuses.
+        prev_holder_exit = self.make_exit_tx(
+            rotated_vault, rotation_txid, rotated_vault["vout"],
+            dest_script, anchor_script, holder_key,
+            preimage=rotation_vault["preimage"],
+        )
+        self.assert_mempool_reject(
+            prev_holder_exit, "previous-holder material against rotated vault"
+        )
+        # Neither attempt consumed the current backing.
+        self.assert_utxo(
+            rotation_txid, rotated_vault["vout"],
+            rotated_vault["denom"], rotated_vault["scriptpubkey"],
+        )
+
+        # Exit against the CURRENT state: holder-B alone, new preimage,
+        # new nullifier -- must succeed for the exact amount.
+        current_exit = self.make_exit_tx(
+            rotated_vault, rotation_txid, rotated_vault["vout"],
+            dest_script, anchor_script, holder_b_key,
+        )
+        current_exit_txid = node.sendrawtransaction(current_exit.serialize().hex())
+        assert_equal(current_exit_txid, current_exit.hash)
+        self.mine(1, miner_addr)
+        current_exit_height = node.getblockcount()
+        current_payout = rotated_vault["denom"] - EXIT_FEE_SATS - CPFP_ANCHOR_SATS
+        assert node.gettxout(rotation_txid, rotated_vault["vout"]) is None, \
+            "rotated vault UTXO must be spent by the current-state exit"
+        self.assert_utxo(current_exit_txid, 0, current_payout, dest_script)
+        self.assert_utxo(current_exit_txid, 2, CPFP_ANCHOR_SATS, anchor_script)
+        current_opreturn = node.getrawtransaction(current_exit_txid, True)["vout"][1][
+            "scriptPubKey"]["hex"]
+        assert_equal(
+            current_opreturn, "6a24" + EXIT_MARKER.hex() + rotated_vault["nullifier"].hex()
+        )
+        self.log.info(
+            f"CURRENT-STATE EXIT denom={rotated_vault['denom']} txid={current_exit_txid} "
+            f"height={current_exit_height} payout_sats={current_payout} "
+            f"fee_sats={EXIT_FEE_SATS} anchor_sats={CPFP_ANCHOR_SATS}"
+        )
 
         results = []
         for offset, vault in enumerate(exit_vaults):
@@ -428,7 +705,12 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
         )
         self.log.info(
             f"DEATH DRILL COMPLETE funding_txid={funding_txid} "
-            f"funding_height={funding_height} cltv_height={cltv_height} | {summary}"
+            f"funding_height={funding_height} cltv_height={cltv_height} | {summary} | "
+            f"rotation_txid={rotation_txid} rotation_height={rotation_height} "
+            f"rotated_cltv={rotated_vault['cltv_height']} "
+            f"current_exit_txid={current_exit_txid} "
+            f"current_exit_height={current_exit_height} "
+            f"current_payout_sats={current_payout}"
         )
 
 
