@@ -1,0 +1,85 @@
+[package]
+name = "mastercoin-shielded-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+description = "cargo-fuzz (libFuzzer) harness for mastercoin-shielded untrusted-input entry points"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+mastercoin-shielded = { path = ".." }
+
+# Detach from the parent workspace: normal CI must never build this crate.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "bp_verify"
+path = "fuzz_targets/bp_verify.rs"
+test = false
+doc = false
+bench = false
+harness = false
+
+[[bin]]
+name = "triptych_verify"
+path = "fuzz_targets/triptych_verify.rs"
+test = false
+doc = false
+bench = false
+harness = false
+
+[[bin]]
+name = "surjection_verify"
+path = "fuzz_targets/surjection_verify.rs"
+test = false
+doc = false
+bench = false
+harness = false
+
+[[bin]]
+name = "kem_decaps"
+path = "fuzz_targets/kem_decaps.rs"
+test = false
+doc = false
+bench = false
+harness = false
+
+[[bin]]
+name = "note_parse"
+path = "fuzz_targets/note_parse.rs"
+test = false
+doc = false
+bench = false
+harness = false
+
+[[bin]]
+name = "merkle_path"
+path = "fuzz_targets/merkle_path.rs"
+test = false
+doc = false
+bench = false
+harness = false
+
+[[bin]]
+name = "l1_exit_parse"
+path = "fuzz_targets/l1_exit_parse.rs"
+test = false
+doc = false
+bench = false
+harness = false
+
+[[bin]]
+name = "subaddress_parse"
+path = "fuzz_targets/subaddress_parse.rs"
+test = false
+doc = false
+bench = false
+harness = false
