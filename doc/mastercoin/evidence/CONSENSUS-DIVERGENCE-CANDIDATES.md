@@ -1,0 +1,274 @@
+# Consensus-divergence candidates — evidence for the block-980,413 split
+
+Evidence only. No consensus code changes. Companion to
+[CONSENSUS-HASH-DIVERGENCE-CODE-DIFFERENTIAL.md](/doc/mastercoin/CONSENSUS-HASH-DIVERGENCE-CODE-DIFFERENTIAL.md)
+(PR #525, DeepSeek lane), which ranked the candidates but could not run
+`git diff` or fetch the upstream trees. This document runs the two
+checks that report named as its shortest path to close:
+
+1. **Item 1** — the actual `src/omnicore/` diff between upstream
+   `v0.12.0.1` and upstream `develop` (`9352212e8`), per file, judged
+   against the window `(562708, 980413]`.
+2. **Item 2** — Candidate 1 (SendToMany test-ecosystem bypass):
+   code verification on all three builds, plus the on-chain
+   enumeration, delivered ready-to-run.
+
+**Method.** Both upstream endpoints are present as objects in this
+repository's own history (tag `v0.12.0.1` = `7d5a48f4bf`, `develop`
+tip `9352212e81`), so the diff below is the real upstream diff, not a
+reconstruction. Commands used throughout:
+
+```sh
+git diff --name-status v0.12.0.1 9352212e8 -- src/omnicore/   # 95 files
+git diff v0.12.0.1 9352212e8 -- src/omnicore/<file>
+git show v0.12.0.1:src/omnicore/rules.cpp   # gate constants, release
+git show 9352212e8:src/omnicore/rules.cpp   # gate constants, develop
+```
+
+No builds were compiled and no node was run for this document; every
+"equivalent" verdict below is a code-reading verdict, and §1.4 states
+plainly what that does and does not prove. The Mac replay node was not
+touched in any way.
+
+---
+
+## 1. Item 1 — release vs develop: the actual diff
+
+### 1.1 The gate claim: proven
+
+DeepSeek's load-bearing claim was that every Omni gate that could fire
+in the window sits at the block-`999999` sentinel on both builds. The
+diff confirms this exactly. In `src/omnicore/rules.cpp`, the mainnet
+constructor assigns identical values at both endpoints:
+
+| Gate | `v0.12.0.1` | `develop 9352212e8` | In window? |
+| --- | --- | --- | --- |
+| `MSC_BET_BLOCK`, `MSC_STOV1_BLOCK` | 999999 | 999999 | No |
+| `MSC_NONFUNGIBLE_BLOCK`, `MSC_NFT_BLOCK` | 999999 | 999999 | No |
+| `MSC_DELEGATED_ISSUANCE_BLOCK` | 999999 | 999999 | No |
+| `MSC_SEND_TO_MANY_BLOCK` | 999999 | 999999 | No |
+| `FEES_FEATURE_BLOCK`, `FREEZENOTICE_FEATURE_BLOCK` | 999999 | 999999 | No |
+| `FREEDEX_FEATURE_BLOCK`, `NONFUNGIBLETOKEN_ISSUER_DATA` | 999999 | 999999 | No |
+| `MAX_ACTIVATION_BLOCKS` | 999999 | 999999 | No |
+| `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK` | *(field absent)* | 999999 | No (see below) |
+
+Every sentinel is `999999 > 980413`, so no gated transaction type or
+feature can activate at either divergent block on either build.
+`FEATURE_FREEDEX` (activated on-chain inside the window) is set by the
+activation transaction itself at both endpoints — `ActivateFeature`
+differs only in a `DoWarning({alertText, alertText})` API adaptation —
+so its constructor default never decides anything.
+
+The witness rows need one sentence of care. Release has no
+`WITNESS_*_BLOCK` fields at all: its `IsAllowedInputType` /
+`IsAllowedOutputType` switch handles only `TX_PUBKEYHASH` /
+`TX_SCRIPTHASH` (plus `TX_MULTISIG` / `TX_NULL_DATA` for outputs) and
+falls through to `return false` for every witness type. Develop adds
+explicit witness cases returning `WITNESS_V*_BLOCK <= nBlock`, i.e.
+`false` at every height in the window. Different code, same decision
+at every height in `(562708, 980413]`.
+
+This repository's fork replaces `999999` with `NEVER_ACTIVATED_BLOCK`
+(`src/omnicore/rules.cpp:250-282` on `main`), which is also above the
+window, so the fork makes the same gate decisions as both upstreams at
+every height in scope.
+
+### 1.2 The whole-tree claim: refuted in its strong form
+
+DeepSeek's further claim — that the distinction is therefore
+immaterial — does not survive the actual diff in its strong form. The
+diff is not plumbing-only:
+
+```text
+95 files changed, 6410 insertions(+), 4598 deletions(-)   (src/omnicore/)
+```
+
+That includes consensus-path logic: witness handling in
+`script.cpp` / `parsing.cpp`, witness receivers in `tx.cpp`
+Freeze/Unfreeze, a rewritten issuer-history lookup in `dbspinfo.cpp`,
+a large `nftdb.cpp` rework, and restructured persistence in
+`dbtxlist.cpp` / `persistence.cpp`. The correct statement is narrower:
+**every differing consensus path is either gated off in the window,
+provably decision-equivalent, or confined to non-hash state — with two
+conditional exceptions (§1.3, rows marked †).** Release-vs-develop is
+immaterial for the gate question, and almost certainly immaterial for
+this divergence, but "the Omni consensus code is frozen between
+release and develop" is false as written.
+
+### 1.3 Every differing file in the consensus-relevant set
+
+"Consensus-relevant" means the file can feed `GetConsensusHash()`
+inputs (balances, DEx offers/accepts, MetaDEx trades, crowdsales,
+property issuers) or decide whether/how a transaction mutates them.
+Wallet construction, RPC display, tests, and docs are excluded and
+listed in §1.4. Verdicts judge effect on parsed state at heights in
+`(562708, 980413]` only.
+
+| File | Release→develop change | Can it affect parsed state in the window? |
+| --- | --- | --- |
+| `rules.cpp`, `rules.h` | Gate fields added for witness; no mainnet gate value changes (§1.1) | No — identical gate decisions |
+| `tx.cpp`, `tx.h` | Freeze/Unfreeze gain bech32 (49-byte) receivers, gated at `WITNESS_*_BLOCK`; `pindex`/`blockHash` plumbing; `updateSP(..., block)` call sites | No — witness receivers rejected on both (develop by gate, release by empty `HashToAddress`); SendToMany untouched (see §2) |
+| `omnicore.cpp`, `omnicore.h` | Coins-cache rework (`FillTxInputCache`/`GetCoin`), marker-cache removal, Exodus-purchase path moved | No — `GetEncodingClass` logic unchanged; Exodus purchases ended at block 255365, far below the window |
+| `consensushash.cpp` | `ShouldConsensusHashBlock` caching; `UintToArith256` sort keys | No — same strings, same sort order; display gating only |
+| `tally.cpp` | `int64_t&` alias replaces copy-and-assign in `updateMoney` | No — line-for-line equivalent |
+| `mdex.cpp`, `mdex.h` | `recordMatchedTrade` signature slimmed; unused `getBlockTime` removed | No — trade matching arithmetic untouched |
+| `sp.cpp`, `sp.h` | Map `find` replaces linear scans; `updateSP(..., block)` | No — same results, proven by inspection of both loops |
+| `dbspinfo.cpp`, `dbspinfo.h` † | `getIssuer`/`getDelegate` rewritten as `upper_bound` predecessor; `putSP`/`updateSP` take `block`; on-disk layout reworked | No for hash inputs — the predecessor lookup returns the same issuer as the release scan (last entry with `entryBlock <= block` in both); residual risk is DB-format/reparse behaviour, not forward parsing |
+| `dbfees.cpp`, `dbfees.h` | Fee-cache/history restructure | No — all writers gated on inactive `FEATURE_FEES` / `MSC_STOV1_BLOCK` |
+| `dbtxlist.cpp`, `dbtransaction.cpp`, `dbstolist.cpp`, `dbtradelist.cpp`, `dbbase.cpp`/`.h`, `dbaddress.cpp`/`.h` (new) | Persistence/index rework; `exists` → `existsMPTX` | No direct hash input — these record/list state; they do not decide balances, offers, or issuers during forward parsing |
+| `nftdb.cpp`, `nftdb.h` † | Range storage/lookup reworked (280 lines) | **Conditional** — NFT types are gated at 999999 on both, so no effect unless a test-ecosystem NFT transaction exists in the window (DeepSeek Candidate 2); this is a genuine release↔develop logic difference behind that gate |
+| `script.cpp`, `script.h` † | `GetScriptPushes` extracts witness programs; Omni bech32 encode/decode added; `TxoutType` enum migration | **Conditional, gated off** — witness inputs/outputs are rejected at `999999` on develop and by fall-through on release, so no window effect; the code paths themselves do differ |
+| `parsing.cpp`, `parsing.h` | `HashToAddress` gains a witness-v0 case | No — its `tx.cpp` callers check the witness gate first and reject in the window on both builds |
+| `activation.cpp`, `notifications.cpp`, `pending.cpp` | Alert/`DoWarning` API adaptation | No — activation decisions unchanged (§1.1) |
+| `persistence.cpp`, `persistence.h` | State-file prune/restore rework | No for forward parsing — affects restart/reparse only |
+| `coinscache.*`, `mempool.*`, `misc.*`, `validationinterface.*` (new) | Bitcoin Core rebase plumbing (chainstate/mempool glue) | No Omni state logic |
+| `convert.*`, `createpayload.cpp`, `createtx.h`, `encoding.h`, `dex.h`, `errors.h`, `uint256_extensions.h`, `seedblocks.cpp`, `utilsbitcoin.*`, `log.*` | Amount/script helpers, payload construction (wallet-side), constants, logging | No — none of these decide parsed state for a mined block |
+
+Files differing but **not** consensus-relevant (excluded above):
+`rpc.cpp/.h`, `rpcpayload.cpp`, `rpcrawtx.cpp`, `rpcrequirements.cpp`,
+`rpctx.cpp`, `rpctxobject.*`, `rpcvalues.*` (RPC display/creation),
+`walletcache.*` (deleted), `walletfetchtxs.*`, `wallettxbuilder.*`,
+`walletutils.*` (wallet), `version.cpp`, `doc/configuration.md`, and
+all of `test/` (`create_tx_tests`, `encoding_b_tests`,
+`funded_send_tests`, `iterator_tests`, `lock_tests`, `nftdb_tests`,
+`output_restriction_tests`, `parsing_*_tests`, `script_*_tests`,
+`sender_*_tests`, `test_fees.sh`).
+
+### 1.4 What this proves, and the answer to Dexx's question
+
+**Proven by the diff:** both upstream builds make identical gate
+decisions at every height in the window; the hash algorithm and its
+input ordering are unchanged; the fork's own gate values match both.
+
+**Not proven:** byte-level state equivalence of the two builds across
+the window. Two restructures (`dbspinfo`, `nftdb`) and the witness
+surface in `script.cpp` are real logic differences that this document
+shows are gated off or lookup-equivalent by reading, not by running
+both builds over the window. A full proof would replay
+`(562708, 980413]` on both builds and compare
+`omni_getcurrentconsensushash` — which is exactly the replay the
+divergence investigation already has running elsewhere.
+
+**Answer to "which build produced Adam's hashes?"** — the divergence
+itself cannot say. Because release and develop agree on every gate
+and (per §1.3) on every ungated state transition in the window, a
+release node and a develop node produce the same consensus hashes
+throughout the window unless a †-row condition occurs on-chain. His
+hash at 980,413 therefore carries no signal about which build he ran;
+only his reported version string (or binary) answers Dexx's question.
+What the diff does establish is that the fork-vs-upstream deltas —
+not a release-vs-develop split — remain the prime suspect set, which
+is Item 2.
+
+---
+
+## 2. Item 2 — Candidate 1: SendToMany test-ecosystem bypass
+
+### 2.1 The bypass is real, on all three builds, today
+
+`MSC_TYPE_SEND_TO_MANY` is type **7** (`src/omnicore/omnicore.h:59`).
+Its gate, `MSC_SEND_TO_MANY_BLOCK`, is inactive on mainnet on every
+build (999999 upstream, `NEVER_ACTIVATED_BLOCK` on the fork). But
+`IsTransactionTypeAllowed` returns `true` before ever consulting the
+gate when the property is a test-ecosystem id:
+
+```cpp
+// transactions are not restricted in the test ecosystem
+if (isTestEcosystemProperty(txProperty)) {
+    return true;
+}
+```
+
+That snippet is byte-identical in `v0.12.0.1`, in `develop 9352212e8`,
+and on this fork's `main` (`src/omnicore/rules.cpp`). And
+`isTestEcosystemProperty` (`src/omnicore/omnicore.cpp:328`) is true
+for property 2 (TMSC) and every id `>= TEST_ECO_PROPERTY_1`
+(`0x80000003`, `src/omnicore/omnicore.h:35`). So a type-7 transaction
+naming a test-ecosystem property **is processed on mainnet** by
+release, develop, and the fork alike. DeepSeek's mechanism checks out
+in the code exactly as described.
+
+### 2.2 Where the fork diverges from both upstreams
+
+Upstream `interpret_SendToMany` (both endpoints — the release→develop
+diff does not touch these functions at all) sums the per-recipient
+8-byte values into `nValue` as raw `uint64_t`, wrapping on overflow,
+and upstream `logicMath_SendToMany` has no per-entry zero or
+`> INT64_MAX` rejection. The fork adds all three guards:
+
+| Guard | Fork location | Upstream (both) |
+| --- | --- | --- |
+| Saturating sum, no `uint64_t` wraparound | `src/omnicore/tx.cpp:418-426` | `nValue += valueN` (wraps) |
+| Total `nValue` zero / `> MAX_INT_8_BYTES` rejected (`-23`) | `src/omnicore/tx.cpp:1978-1981` | absent |
+| Per-entry zero / `> INT64_MAX` and running-total overflow rejected (`-23`) | `src/omnicore/tx.cpp:2009-2017` | absent |
+
+So one on-chain type-7 test-ecosystem transaction in the window with
+a zero entry, an entry above `INT64_MAX`, or a wrapping multi-entry
+sum produces different outcomes: upstream credits/debits wrapped or
+sign-flipped amounts (or aborts on the zero-amount `assert` in debug
+builds), while the fork rejects the transaction outright. Either way
+the balances — consensus-hash stage 1 — differ permanently from that
+block on, with identical block hashes. The candidate is mechanically
+sound. What remains is whether such a transaction exists.
+
+### 2.3 The enumeration: not run — no indexed source reachable
+
+**Plainly: the enumeration was not run.** From this sandbox there is
+no reachable indexed source: no `omnicored`/`mastercoind` binary on
+the machine, no synced datadir, no network route to a public index,
+and WSL is unavailable in this environment. The Mac replay node was
+not touched, per instructions. Anyone with a synced mainnet
+`omnicored` can close this in one run.
+
+The exact query, per block `h` in `(562708, 980413]`: list the
+block's Omni transactions (`omni_listblockstransactions h`), fetch
+each (`omni_gettransaction <txid>`), and keep those with
+`type_int == 7` and `propertyid >= 2147483651` (`0x80000003`) or
+`propertyid == 2`. That logic, plus a bitcoin-cli-only raw mode that
+scans Class-C OP_RETURN payloads for the `6f6d6e69` marker and type
+bytes `0007` (for nodes without Omni RPC handy), is delivered as
+[enumerate_sendtomany_testeco.py](/contrib/mastercoin/tools/enumerate_sendtomany_testeco.py):
+
+```sh
+python3 contrib/mastercoin/tools/enumerate_sendtomany_testeco.py \
+    --cli ./omnicore-cli --start 562709 --end 980413
+# or, against bitcoin-cli only:
+python3 contrib/mastercoin/tools/enumerate_sendtomany_testeco.py \
+    --cli ./bitcoin-cli --raw --start 562709 --end 980413
+```
+
+The script's payload parser and test-ecosystem predicate were
+smoke-tested locally against a synthetic Class-C payload (it
+recovers type 7 / property `0x80000003` correctly); it has not been
+run against a live chain. Reading the result:
+
+- **Empty result → Candidate 1 is dead.** No type-7 test-ecosystem
+  transaction exists in the window, and the fork's SendToMany guards
+  never fired on mainnet. Move to Candidate 2 (same enumeration,
+  NFT types) and Candidate 4.
+- **Any hit → replay that transaction's payload** through upstream
+  and fork `logicMath_SendToMany`. A differing balance transition
+  (or an upstream abort) at that block, with matching hashes before
+  it, closes the investigation.
+
+### 2.4 Residual note
+
+The same bypass-plus-guard pattern is what makes Candidate 2 (NFT
+range rework, §1.3 †) live as a release↔develop question as well:
+upstream changed `nftdb` between release and develop, and the fork
+changed it again. The SendToMany enumeration script's raw mode can
+be adapted to NFT types with a one-line type filter change, but that
+is Candidate 2's job, not this one, and it has not been run either.
+
+---
+
+## 3. Summary
+
+| Question | Answer | Basis |
+| --- | --- | --- |
+| Do release and develop differ on any gate in the window? | No — proven | Gate constants identical at both endpoints (§1.1) |
+| Is release-vs-develop wholly immaterial? | Almost — strong form refuted | 95-file diff with real logic changes, all gated/equivalent in the window except two conditional † rows (§1.3) |
+| Which build did Adam run? | Unknowable from his hashes | Identical gate/state decisions in the window (§1.4) |
+| Does the SendToMany bypass exist today? | Yes, on all three builds | Byte-identical `isTestEcosystemProperty` early-return (§2.1) |
+| Does the fork diverge from upstream on such a tx? | Yes | Saturate + reject guards at `tx.cpp:418-426`, `:1978-1981`, `:2009-2017`, absent upstream (§2.2) |
+| Does such a tx exist in `(562708, 980413]`? | **Unknown — not run** | No reachable indexed source; ready-to-run script + exact query delivered (§2.3) |
