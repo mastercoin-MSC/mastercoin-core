@@ -25,8 +25,8 @@ use mastercoin_wire::hex;
 use crate::keccak::{sha3_256, shake256};
 use crate::pool_server::PoolNoteRecord;
 use crate::pq_kem::{
-    derive_hybrid_pq_keypair, hybrid_decaps, hybrid_encaps_deterministic, HybridPQKeypair,
-    MLKEM768_CT_BYTES,
+    derive_hybrid_pq_keypair, hybrid_decaps_with_psk, hybrid_encaps_deterministic_with_psk,
+    HybridPQKeypair, MLKEM768_CT_BYTES,
 };
 use crate::secp256k1::{
     asset_generator, hash_scalar, mul_g_ct, pedersen_commit_asset, point_add,
@@ -36,9 +36,8 @@ use crate::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use crate::subaddress::{
-    encrypt_subaddress_note_envelope, encrypt_subaddress_note_envelope_with_psk,
-    ShieldedNetwork, ShieldedSubaddress, SubaddressIndex,
-    SubaddressViewKey, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
+    encrypt_subaddress_note_envelope_with_psk, ShieldedNetwork, ShieldedSubaddress,
+    SubaddressIndex, SubaddressViewKey, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
 };
 use crate::timing::{
     drain_and_shed_overload, read_http_request_with_deadline, write_http_json_graceful,
@@ -328,6 +327,25 @@ impl AuditorViewKey {
         let (note, _tweak) = decrypt_hybrid_envelope_inner(&self.spend_pk, &self.pq_kp, expected_note_pk, envelope)?;
         Some(note)
     }
+
+    /// PSK-aware variant of [`Self::try_decrypt_note`] (issue #271 PR-2).
+    /// Envelopes sealed with a PSK decrypt only with the same PSK; a wrong
+    /// or missing PSK fails closed at MAC verification.
+    pub fn try_decrypt_note_with_psk(
+        &self,
+        expected_note_pk: &[u8; 33],
+        envelope: &[u8],
+        psk: Option<&[u8; 32]>,
+    ) -> Option<DecryptedNote> {
+        let (note, _tweak) = decrypt_hybrid_envelope_inner_psk(
+            &self.spend_pk,
+            &self.pq_kp,
+            expected_note_pk,
+            envelope,
+            psk,
+        )?;
+        Some(note)
+    }
 }
 
 /// Decrypted incoming note payload.
@@ -377,16 +395,33 @@ pub fn encrypt_hybrid_note_envelope(
     total_blinding: Scalar,
     memo: &[u8],
 ) -> Result<([u8; 33], Vec<u8>), String> {
+    encrypt_hybrid_note_envelope_with_psk(recipient, asset_id, amount, total_blinding, memo, None)
+}
+
+/// PSK-aware variant of [`encrypt_hybrid_note_envelope`] (issue #271 PR-2).
+/// `psk: None` is byte-identical to [`encrypt_hybrid_note_envelope`]; with a
+/// PSK configured the envelope KDF additionally mixes the 256-bit PSK over
+/// the full v2 transcript, so a receiver without the same PSK cannot decrypt
+/// (MAC fails closed).
+pub fn encrypt_hybrid_note_envelope_with_psk(
+    recipient: &HybridShieldedAddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+    psk: Option<&[u8; 32]>,
+) -> Result<([u8; 33], Vec<u8>), String> {
     if memo.len() > 65_000 {
         return Err("memo exceeds max length".to_string());
     }
     let eph_sk = read_urandom_32();
     let mlkem_msg = read_urandom_32();
-    let (mut ss_hybrid, eph_pk, mlkem_ct) = hybrid_encaps_deterministic(
+    let (mut ss_hybrid, eph_pk, mlkem_ct) = hybrid_encaps_deterministic_with_psk(
         &recipient.x25519_pk,
         &recipient.mlkem768_ek,
         &eph_sk,
         &mlkem_msg,
+        psk,
     )?;
 
     let tweak = hash_scalar(b"Mastercoin:StealthTweak:v2", &[&ss_hybrid]);
@@ -436,6 +471,16 @@ fn decrypt_hybrid_envelope_inner(
     expected_note_pk: &[u8; 33],
     envelope: &[u8],
 ) -> Option<(DecryptedNote, Scalar)> {
+    decrypt_hybrid_envelope_inner_psk(spend_pk, pq_kp, expected_note_pk, envelope, None)
+}
+
+fn decrypt_hybrid_envelope_inner_psk(
+    spend_pk: &[u8; 33],
+    pq_kp: &HybridPQKeypair,
+    expected_note_pk: &[u8; 33],
+    envelope: &[u8],
+    psk: Option<&[u8; 32]>,
+) -> Option<(DecryptedNote, Scalar)> {
     let min_len = 1 + 32 + MLKEM768_CT_BYTES + 32 + ENVELOPE_BLOCK_SIZE;
     if envelope.len() < min_len || envelope[0] != ENV_VERSION_HYBRID_PQ {
         return None;
@@ -448,7 +493,7 @@ fn decrypt_hybrid_envelope_inner(
         return None;
     }
 
-    let mut ss_hybrid = hybrid_decaps(pq_kp, &eph_pk, mlkem_ct).ok()?;
+    let mut ss_hybrid = hybrid_decaps_with_psk(pq_kp, &eph_pk, mlkem_ct, psk).ok()?;
     let mut mac_in = b"Mastercoin:HybridEnvMacKey:v2".to_vec();
     mac_in.extend_from_slice(&ss_hybrid);
     let mut mac_key = sha3_256(&mac_in);
@@ -514,8 +559,9 @@ pub struct ShieldedWallet {
     persistent_path: Option<std::path::PathBuf>,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
-    /// Optional pre-shared key (issue #271 PR-2) bound into v3 subaddress note envelopes
-    /// on send and required to decrypt them on scan. None = PSK off (byte-identical legacy).
+    /// Optional pre-shared key (issue #271 PR-2) bound into v2 hybrid and v3 subaddress
+    /// note envelopes on send and required to decrypt them on scan. None = PSK off
+    /// (byte-identical legacy).
     psk: Option<[u8; 32]>,
     pub owned_notes: Vec<OwnedNote>,
     /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
@@ -825,11 +871,12 @@ impl ShieldedWallet {
                 }
                 continue;
             }
-            if let Some((dec, tweak)) = decrypt_hybrid_envelope_inner(
+            if let Some((dec, tweak)) = decrypt_hybrid_envelope_inner_psk(
                 &self.spend_pk,
                 &self.pq_kp,
                 &rec.note_pk,
                 &rec.envelope_bytes,
+                self.psk.as_ref(),
             ) {
                 if let Some(mut bl) = Scalar::from_be_bytes_exact(&dec.total_blinding) {
                     // Verify commitment matches decrypted (asset_id, amount, total_blinding)
@@ -1103,7 +1150,7 @@ impl ShieldedWallet {
             let total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
             let (note_pk, env) = match target {
                 ShieldedRecipient::Primary(addr) => {
-                    encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)?
+                    encrypt_hybrid_note_envelope_with_psk(addr, asset_id, val, total_bl, m, psk.as_ref())?
                 }
                 ShieldedRecipient::Subaddress(sub) => {
                     encrypt_subaddress_note_envelope_with_psk(sub, asset_id, val, total_bl, m, psk.as_ref())?
@@ -1259,7 +1306,7 @@ impl ShieldedWallet {
             let mut total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
             let enc_res = match target {
                 ShieldedRecipient::Primary(addr) => {
-                    encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)
+                    encrypt_hybrid_note_envelope_with_psk(addr, asset_id, val, total_bl, m, psk.as_ref())
                 }
                 ShieldedRecipient::Subaddress(sub) => {
                     encrypt_subaddress_note_envelope_with_psk(sub, asset_id, val, total_bl, m, psk.as_ref())
@@ -1444,11 +1491,12 @@ impl ShieldedWallet {
                 }
                 continue;
             }
-            if let Some((dec, _tweak)) = decrypt_hybrid_envelope_inner(
+            if let Some((dec, _tweak)) = decrypt_hybrid_envelope_inner_psk(
                 &self.spend_pk,
                 &self.pq_kp,
                 &out.note_pk,
                 &out.envelope_bytes,
+                self.psk.as_ref(),
             ) {
                 if dec.asset_id == expected_asset_id && dec.amount == expected_amount {
                     if let Some(mut bl) = Scalar::from_be_bytes_exact(&dec.total_blinding) {
@@ -1642,7 +1690,7 @@ impl ShieldedWallet {
             let mut total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
             let enc_res = match target {
                 ShieldedRecipient::Primary(addr) => {
-                    encrypt_hybrid_note_envelope(addr, send_asset_id, val, total_bl, m)
+                    encrypt_hybrid_note_envelope_with_psk(addr, send_asset_id, val, total_bl, m, psk.as_ref())
                 }
                 ShieldedRecipient::Subaddress(sub) => {
                     encrypt_subaddress_note_envelope_with_psk(sub, send_asset_id, val, total_bl, m, psk.as_ref())
@@ -2323,7 +2371,7 @@ fn dispatch_wallet_http_inner(
             };
             match ShieldedRecipient::decode_unified_for_network(&addr_str, expected_net) {
                 Ok(ShieldedRecipient::Primary(addr)) => {
-                    encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
+                    encrypt_hybrid_note_envelope_with_psk(&addr, aid_u32, amt, bl, memo_str.as_bytes(), psk.as_ref())
                 }
                 Ok(ShieldedRecipient::Subaddress(sub)) => {
                     encrypt_subaddress_note_envelope_with_psk(&sub, aid_u32, amt, bl, memo_str.as_bytes(), psk.as_ref())
@@ -2370,7 +2418,7 @@ fn dispatch_wallet_http_inner(
                 return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
             };
             let addr = w.address();
-            encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
+            encrypt_hybrid_note_envelope_with_psk(&addr, aid_u32, amt, bl, memo_str.as_bytes(), w.psk.as_ref())
         };
 
         return match enc_res {
@@ -3567,5 +3615,48 @@ mod unified_addr_tests {
         assert!(err.contains("network mismatch"), "expected network mismatch, got: {err}");
 
         srv.stop();
+    }
+
+    #[test]
+    fn hybrid_v2_psk_envelope_roundtrip_and_fail_closed() {
+        let wallet = ShieldedWallet::from_seed(&[0x42u8; 32], "127.0.0.1:1");
+        let addr = wallet.address();
+        let auditor = wallet.export_auditor_view_key();
+        let bl = Scalar::from_u64(42);
+        let psk = [0xa5u8; 32];
+        let wrong = [0x5au8; 32];
+
+        // Legacy (no-PSK) interop: decrypts without a PSK, fails with one.
+        let (pk0, env0) = encrypt_hybrid_note_envelope(&addr, 1, 12_345, bl, b"no psk").unwrap();
+        let dec0 = auditor.try_decrypt_note(&pk0, &env0).unwrap();
+        assert_eq!(dec0.amount, 12_345);
+        assert_eq!(dec0.memo, b"no psk");
+        assert!(auditor.try_decrypt_note_with_psk(&pk0, &env0, Some(&psk)).is_none());
+        // None through the PSK-aware API stays on the legacy path.
+        let (pk0b, env0b) =
+            encrypt_hybrid_note_envelope_with_psk(&addr, 1, 12_345, bl, b"no psk", None).unwrap();
+        assert!(auditor.try_decrypt_note(&pk0b, &env0b).is_some());
+
+        // PSK round-trip: same PSK decrypts; missing or wrong PSK fails closed.
+        let (pk1, env1) =
+            encrypt_hybrid_note_envelope_with_psk(&addr, 1, 777, bl, b"psk memo", Some(&psk))
+                .unwrap();
+        let dec1 = auditor.try_decrypt_note_with_psk(&pk1, &env1, Some(&psk)).unwrap();
+        assert_eq!(dec1.amount, 777);
+        assert_eq!(dec1.memo, b"psk memo");
+        assert!(auditor.try_decrypt_note(&pk1, &env1).is_none());
+        assert!(auditor.try_decrypt_note_with_psk(&pk1, &env1, Some(&wrong)).is_none());
+        assert!(auditor.try_decrypt_note_with_psk(&pk1, &env1, Some(&[0u8; 32])).is_none());
+
+        // All-zero PSK is rejected at encrypt time.
+        assert!(encrypt_hybrid_note_envelope_with_psk(
+            &addr,
+            1,
+            1,
+            bl,
+            b"x",
+            Some(&[0u8; 32]),
+        )
+        .is_err());
     }
 }

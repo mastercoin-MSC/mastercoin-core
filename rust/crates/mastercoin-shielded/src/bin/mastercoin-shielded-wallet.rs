@@ -26,7 +26,7 @@ USAGE:\n\
                              [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                              [--wallet-file <path> [--passphrase <str> | env MASTERCOIN_SHIELDED_PASSPHRASE]]\n\
                              [--socks5 <127.0.0.1:9050>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
-                             [--psk-file <path>] (32 raw bytes or 64 hex chars; binds v3 subaddress envelopes, default: off)\n\
+                             [--psk-file <path>] (32 raw bytes or 64 hex chars; binds v2 hybrid + v3 subaddress envelopes, default: off)\n\
                              [--response-pad-ms <MS>] [--sync-pad-ms <MS>] [--send-pad-ms <MS>] [--response-tick-ms <MS>]\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
