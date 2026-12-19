@@ -44,6 +44,23 @@ fn prove_v2_truncated_and_empty_buffers_error_cleanly() {
 }
 
 #[test]
+fn prove_v2_oversized_output_and_exit_counts_error_cleanly() {
+    // Valid empty prefix, then a hostile u16 output count with no payload.
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&0u32.to_be_bytes()); // ring_len
+    buf.extend_from_slice(&0u16.to_be_bytes()); // num_inputs
+    buf.extend_from_slice(&u16::MAX.to_be_bytes()); // num_outputs
+    assert!(ProveV2Request::deserialize(&buf).is_err());
+    // Same for the exit count.
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes()); // num_outputs
+    buf.extend_from_slice(&u16::MAX.to_be_bytes()); // num_exits
+    assert!(ProveV2Request::deserialize(&buf).is_err());
+}
+
+#[test]
 fn prove_v2_valid_minimal_request_still_parses() {
     let mut buf = vec![7u8; 32];
     buf.extend_from_slice(&1u32.to_be_bytes()); // one ring note
@@ -88,6 +105,29 @@ fn prove_m2_truncated_and_oversized_inner_counts_error_cleanly() {
     buf.extend_from_slice(&0u32.to_be_bytes()); // pool notes
     buf.extend_from_slice(&1u16.to_be_bytes()); // one input
     buf.extend_from_slice(&u16::MAX.to_be_bytes()); // its ring size
+    assert!(ProveM2Request::deserialize(&buf).is_err());
+}
+
+#[test]
+fn prove_m2_oversized_u16_counts_error_cleanly() {
+    // Hostile allowed_asset_ids count with no payload behind it.
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&u16::MAX.to_be_bytes()); // allowed_asset_ids count
+    assert!(ProveM2Request::deserialize(&buf).is_err());
+    // Valid empty prefix, then a hostile u16 output count.
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&0u16.to_be_bytes()); // allowed assets
+    buf.extend_from_slice(&0u32.to_be_bytes()); // pool notes
+    buf.extend_from_slice(&0u16.to_be_bytes()); // inputs
+    buf.extend_from_slice(&u16::MAX.to_be_bytes()); // outputs
+    assert!(ProveM2Request::deserialize(&buf).is_err());
+    // Same for the exit count.
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes()); // outputs
+    buf.extend_from_slice(&u16::MAX.to_be_bytes()); // exits
     assert!(ProveM2Request::deserialize(&buf).is_err());
 }
 
