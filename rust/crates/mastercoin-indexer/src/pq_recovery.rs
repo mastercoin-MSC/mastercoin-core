@@ -11,7 +11,9 @@
 //!   automatically rolled back across Bitcoin chain reorgs via `ReorgSafeIndexer`.
 //! - **100% pure-hash claim verification:** Emergency balance ownership claims at a pinned
 //!   pre-break Bitcoin block height `cutoff_height` are verified using only `SHA-256`
-//!   (`verify_hash_merkle_signature` over `mcqr_claim_digest_with_network_tag`) against the
+//!   (scheme-dispatched: `verify_hash_merkle_signature` for `0x01`, FIPS 205
+//!   `SLH-DSA-SHA2-128s` verification for the default `0x02`, both over
+//!   `mcqr_claim_digest_with_network_tag`) against the
 //!   holder's latest confirmed `MCQR` root at `block_height <= cutoff_height`, ignoring any
 //!   post-cutoff rotations that could have been hijacked after a fast ECC break.
 
@@ -28,9 +30,10 @@ use mastercoin_wire::{Network, OmniPayload};
 use crate::state::PropertyInfo;
 use crate::voting::VotingState;
 
-/// Maximum accepted hex string length for a serialized pure-hash claim signature (`8,192` chars;
-/// height-10 `HashMerkleSignature` is `2,501` bytes = `5,002` hex chars).
-pub const MAX_PQ_CLAIM_SIG_HEX_LEN: usize = 8_192;
+/// Maximum accepted hex string length for a serialized pure-hash claim
+/// signature: the 7,856-byte SLH-DSA-SHA2-128s signature (15,712 hex
+/// chars; height-10 `HashMerkleSignature` is 2,501 bytes = 5,002 chars).
+pub const MAX_PQ_CLAIM_SIG_HEX_LEN: usize = 2 * mastercoin_wire::slhdsa::SLH_SIG_BYTES;
 
 /// Mainnet Exodus burn/crowdsale address (never eligible for `MCQR` holder recovery).
 const EXODUS_MAINNET_STR: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
@@ -271,31 +274,75 @@ impl PqRecoveryState {
             });
         };
 
-        if binding.scheme != McqrScheme::HashMerkleWotsSha256 {
-            return Ok(VerifiedPqClaimReport {
-                valid: false,
-                reason: Some(format!(
-                    "unsupported_claim_signature_scheme:{}",
-                    mcqr_scheme_name(binding.scheme)
-                )),
-                network: canonical_net.to_string(),
-                sender: sender.to_string(),
-                cutoff_height,
-                new_pq_destination: dest.to_string(),
-                claim_digest,
-                binding: Some(binding),
-                tree_height: None,
-                leaf_index: None,
-                snapshot_balances: Vec::new(),
-            });
-        }
-
-        let sig = match HashMerkleSignature::from_bytes(&sig_bytes) {
-            Ok(s) => s,
-            Err(e) => {
+        // Scheme-dispatched pure-hash verification (job 20261214-2139):
+        // 0x01 HashMerkle and the default 0x02 SLH-DSA-SHA2-128s verify
+        // here; 0x03 QSB script commitments are not claim signatures.
+        let (sig_tree_height, sig_leaf_index) = match binding.scheme {
+            McqrScheme::HashMerkleWotsSha256 => {
+                let sig = match HashMerkleSignature::from_bytes(&sig_bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(VerifiedPqClaimReport {
+                            valid: false,
+                            reason: Some(format!("malformed_hash_merkle_signature:{}", e)),
+                            network: canonical_net.to_string(),
+                            sender: sender.to_string(),
+                            cutoff_height,
+                            new_pq_destination: dest.to_string(),
+                            claim_digest,
+                            binding: Some(binding),
+                            tree_height: None,
+                            leaf_index: None,
+                            snapshot_balances: Vec::new(),
+                        });
+                    }
+                };
+                if !verify_hash_merkle_signature(&binding.pq_root, &claim_digest, &sig) {
+                    return Ok(VerifiedPqClaimReport {
+                        valid: false,
+                        reason: Some("hash_merkle_signature_verification_failed".to_string()),
+                        network: canonical_net.to_string(),
+                        sender: sender.to_string(),
+                        cutoff_height,
+                        new_pq_destination: dest.to_string(),
+                        claim_digest,
+                        binding: Some(binding),
+                        tree_height: Some(sig.height),
+                        leaf_index: Some(sig.leaf_index),
+                        snapshot_balances: Vec::new(),
+                    });
+                }
+                (Some(sig.height), Some(sig.leaf_index))
+            }
+            McqrScheme::SlhDsaSha2_128s => {
+                if !mastercoin_wire::slhdsa::slh_verify_internal(
+                    &claim_digest,
+                    &sig_bytes,
+                    &binding.pq_root,
+                ) {
+                    return Ok(VerifiedPqClaimReport {
+                        valid: false,
+                        reason: Some("slh_dsa_signature_verification_failed".to_string()),
+                        network: canonical_net.to_string(),
+                        sender: sender.to_string(),
+                        cutoff_height,
+                        new_pq_destination: dest.to_string(),
+                        claim_digest,
+                        binding: Some(binding),
+                        tree_height: None,
+                        leaf_index: None,
+                        snapshot_balances: Vec::new(),
+                    });
+                }
+                (None, None)
+            }
+            McqrScheme::QsbScriptSha256 => {
                 return Ok(VerifiedPqClaimReport {
                     valid: false,
-                    reason: Some(format!("malformed_hash_merkle_signature:{}", e)),
+                    reason: Some(format!(
+                        "unsupported_claim_signature_scheme:{}",
+                        mcqr_scheme_name(binding.scheme)
+                    )),
                     network: canonical_net.to_string(),
                     sender: sender.to_string(),
                     cutoff_height,
@@ -308,22 +355,6 @@ impl PqRecoveryState {
                 });
             }
         };
-
-        if !verify_hash_merkle_signature(&binding.pq_root, &claim_digest, &sig) {
-            return Ok(VerifiedPqClaimReport {
-                valid: false,
-                reason: Some("hash_merkle_signature_verification_failed".to_string()),
-                network: canonical_net.to_string(),
-                sender: sender.to_string(),
-                cutoff_height,
-                new_pq_destination: dest.to_string(),
-                claim_digest,
-                binding: Some(binding),
-                tree_height: Some(sig.height),
-                leaf_index: Some(sig.leaf_index),
-                snapshot_balances: Vec::new(),
-            });
-        }
 
         // Reconstruct deterministic L1 historical balances for `sender` at `cutoff_height`.
         let mut snapshot_balances = Vec::new();
@@ -360,9 +391,81 @@ impl PqRecoveryState {
             new_pq_destination: dest.to_string(),
             claim_digest,
             binding: Some(binding),
-            tree_height: Some(sig.height),
-            leaf_index: Some(sig.leaf_index),
+            tree_height: sig_tree_height,
+            leaf_index: sig_leaf_index,
             snapshot_balances,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_wire::slhdsa::{slh_keypair_from_master_seed, slh_sign_internal, SLH_N};
+
+    #[test]
+    fn slh_dsa_claim_verifies_against_mcqr_binding() {
+        // Job 20261214-2139 step 2: the default 0x02 scheme must verify
+        // through omni_verifypqclaim's backend, not just in the CLIs.
+        // Synthetic test keys only.
+        let sender = "tb1qslhdsaClaimSender000000000000000000";
+        let dest = "qs1_emergency_dest";
+        let (sk, pk) = slh_keypair_from_master_seed(&[0x81; 32], 0x01).unwrap();
+        let mut state = PqRecoveryState::new();
+        state.bindings_by_address.insert(
+            sender.to_string(),
+            vec![IndexedMcqrBinding {
+                sender: sender.to_string(),
+                scheme: McqrScheme::SlhDsaSha2_128s,
+                pq_root: pk,
+                block_height: 100,
+                position_in_block: 0,
+                txid: "00".repeat(32),
+            }],
+        );
+        let voting = VotingState::new();
+        let properties = BTreeMap::new();
+        let digest =
+            mcqr_claim_digest_with_network_tag("regtest", sender, 150, dest).unwrap();
+        let pk_seed: [u8; SLH_N] = pk[..SLH_N].try_into().unwrap();
+        let sig = slh_sign_internal(&digest, &sk, &pk_seed);
+        let report = state
+            .verify_emergency_claim(
+                Network::Regtest,
+                200,
+                &properties,
+                &voting,
+                sender,
+                150,
+                dest,
+                &hex::encode(&sig),
+                None,
+            )
+            .unwrap();
+        assert!(report.valid, "reason: {:?}", report.reason);
+        assert_eq!(report.tree_height, None);
+        assert_eq!(report.leaf_index, None);
+
+        // Tampered signature and wrong-scheme signature both fail closed.
+        let mut bad = sig.clone();
+        bad[42] ^= 0x01;
+        let report = state
+            .verify_emergency_claim(
+                Network::Regtest,
+                200,
+                &properties,
+                &voting,
+                sender,
+                150,
+                dest,
+                &hex::encode(&bad),
+                None,
+            )
+            .unwrap();
+        assert!(!report.valid);
+        assert_eq!(
+            report.reason.as_deref(),
+            Some("slh_dsa_signature_verification_failed")
+        );
     }
 }

@@ -22,7 +22,12 @@ use mastercoin_wire::vote::{
     offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
     FLAG_ALLOW_OFFCHAIN_BALLOTS, FLAG_INCLUDE_RESERVES,
 };
-use mastercoin_wire::mcpq1::Mcpq1Keystore;
+use mastercoin_wire::mcpq1::{Mcpq1Keystore, McpqPurpose};
+use mastercoin_wire::pq_hash::zeroize_bytes;
+use mastercoin_wire::slhdsa::{
+    parse_slh_sk_bytes, slh_keypair_from_master_seed, slh_sign_internal, slh_verify_internal,
+    SLH_N, SLH_PK_BYTES, SLH_SIG_BYTES, SLH_SK_BYTES,
+};
 use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
 
 fn usage() {
@@ -54,12 +59,12 @@ Usage:
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-vote --proposal-id <64hex> --choice <0..16> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
-  mastercoin-tx pq-keygen (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>]
-  mastercoin-tx pq-sign (--keystore <path> | (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx>) --msg-hash <64hex>
-  mastercoin-tx pq-verify --root <64hex> --msg-hash <64hex> --sig <hex>
-  mastercoin-tx pq-sign-claim (--keystore <path> | (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx>) --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address>
-  mastercoin-tx pq-verify-claim --root <64hex> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address> --sig <hex>
-  mastercoin-tx build-pq-recovery-bind --pq-root <64hex> [--scheme <wots-merkle|slh-dsa|qsb-sha256>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx pq-keygen (--seed-file <path> | --seed-hex <64hex>) [--scheme <slh-dsa|wots-merkle>] [--purpose <mcqr|wot-attestation|wot-bond>] [--key-out <path>] [--keystore-out <path>] [--height <1..10>]
+  mastercoin-tx pq-sign (--slh-key-file <path> | --keystore <path>) --msg-hash <64hex>
+  mastercoin-tx pq-verify --root <64hex> --msg-hash <64hex> --sig <hex> [--scheme <slh-dsa|wots-merkle>]
+  mastercoin-tx pq-sign-claim (--slh-key-file <path> | --keystore <path>) --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address>
+  mastercoin-tx pq-verify-claim --root <64hex> [--scheme <slh-dsa|wots-merkle>] --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address> --sig <hex>
+  mastercoin-tx build-pq-recovery-bind --pq-root <64hex> [--scheme <slh-dsa|wots-merkle|qsb-sha256>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx audit-quantum --tx <raw_tx_hex>
   mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh> [--sats <n>] --wif <wif>
   mastercoin-tx decode-tx <raw_tx_hex>
@@ -1543,10 +1548,101 @@ fn parse_mcqr_scheme_flag(s: &str) -> Result<McqrScheme, String> {
     }
 }
 
-fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
+
+fn parse_purpose_flag(s: &str) -> Result<McpqPurpose, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "mcqr" | "mcqr-l1-recovery" | "1" => Ok(McpqPurpose::McqrL1Recovery),
+        "wot-attestation" | "attestation" | "2" => Ok(McpqPurpose::WotAttestation),
+        "wot-bond" | "wot-bond-delegation" | "bond" | "3" => Ok(McpqPurpose::WotBondDelegation),
+        other => Err(format!(
+            "unknown --purpose '{}' (expected mcqr, wot-attestation, or wot-bond)",
+            other
+        )),
+    }
+}
+
+fn purpose_name(purpose: McpqPurpose) -> &'static str {
+    match purpose {
+        McpqPurpose::McqrL1Recovery => "mcqr-l1-recovery",
+        McpqPurpose::WotAttestation => "wot-attestation",
+        McpqPurpose::WotBondDelegation => "wot-bond-delegation",
+    }
+}
+
+/// Load an SLH-DSA secret key (64 raw bytes or 128 hex chars) from a key
+/// file. Production signing keys are only ever taken from files, never
+/// from command-line hex (job 20261214-2139 step 3).
+fn load_slh_sk_file(path: &str) -> Result<Box<[u8; SLH_SK_BYTES]>, String> {
+    let mut raw =
+        std::fs::read(path).map_err(|e| format!("failed to read --slh-key-file '{}': {}", path, e))?;
+    if raw.len() > 512 {
+        zeroize_bytes(&mut raw);
+        return Err("--slh-key-file file exceeds 512 bytes".to_string());
+    }
+    let sk = parse_slh_sk_bytes(&raw).map_err(|e| format!("invalid --slh-key-file: {}", e));
+    zeroize_bytes(&mut raw);
+    Ok(Box::new(sk?))
+}
+
+fn slh_pk_of(sk: &[u8; SLH_SK_BYTES]) -> [u8; SLH_PK_BYTES] {
+    sk[2 * SLH_N..].try_into().unwrap()
+}
+
+/// Deterministic SLH-DSA signing of a 32-byte digest (FIPS 205
+/// deterministic variant, opt_rand = PK.seed), self-verified.
+fn slh_sign_digest(sk: &[u8; SLH_SK_BYTES], digest: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let pk_seed: [u8; SLH_N] = sk[2 * SLH_N..3 * SLH_N].try_into().unwrap();
+    let sig = slh_sign_internal(digest, sk, &pk_seed);
+    if !slh_verify_internal(digest, &sig, &slh_pk_of(sk)) {
+        return Err("internal self-verify failed on SLH-DSA signature".to_string());
+    }
+    Ok(sig)
+}
+
+/// Resolve the verification scheme: an explicit --scheme wins; otherwise
+/// infer from the signature length (the two encodings are
+/// length-disjoint). Verification itself remains the check.
+fn resolve_verify_scheme(
+    flag: Option<McqrScheme>,
+    sig_bytes: &[u8],
+) -> Result<McqrScheme, String> {
+    match flag {
+        Some(scheme) => Ok(scheme),
+        None => {
+            if sig_bytes.len() == SLH_SIG_BYTES {
+                Ok(McqrScheme::SlhDsaSha2_128s)
+            } else if HashMerkleSignature::from_bytes(sig_bytes).is_ok() {
+                Ok(McqrScheme::HashMerkleWotsSha256)
+            } else {
+                Err(
+                    "cannot infer signature scheme from --sig (pass --scheme slh-dsa or wots-merkle)"
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// Load an MCPQ1 keystore for MCQR signing, enforcing the L1-recovery
+/// purpose domain (a WoT-purpose keystore must never sign MCQR claims).
+fn load_mcqr_keystore(path: &str) -> Result<Mcpq1Keystore, String> {
+    let ks = Mcpq1Keystore::load(std::path::Path::new(path))
+        .map_err(|e| format!("invalid --keystore: {}", e))?;
+    if ks.purpose() != McpqPurpose::McqrL1Recovery {
+        return Err(format!(
+            "--keystore purpose mismatch: mastercoin-tx PQ signing requires an mcqr-l1-recovery keystore, got {}",
+            purpose_name(ks.purpose())
+        ));
+    }
+    Ok(ks)
+}
+
+fn parse_seed_flags(
+    args: &[String],
+    mut on_other: impl FnMut(&str, &mut usize) -> Result<(), String>,
+) -> Result<Option<ZeroizingSeed>, String> {
     let mut seed: Option<ZeroizingSeed> = None;
     let mut saw_seed_flag = false;
-    let mut height: u8 = 6;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1577,41 +1673,182 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
                         .map_err(|e| format!("invalid --seed-hex: {}", e))?,
                 );
             }
-            "--height" => {
-                i += 1;
-                height = args
-                    .get(i)
-                    .ok_or("missing --height")?
-                    .parse()
-                    .map_err(|_| "invalid --height u8")?;
-            }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => on_other(other, &mut i)?,
         }
         i += 1;
     }
+    Ok(seed)
+}
+
+fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
+    // Key generation is the ONLY pq subcommand that accepts seed input.
+    // Default scheme is stateless SLH-DSA (0x02); --scheme wots-merkle
+    // creates a purpose-separated MCPQ1 reserve-ahead keystore (0x01).
+    let mut scheme = McqrScheme::DEFAULT;
+    let mut purpose = McpqPurpose::McqrL1Recovery;
+    let mut height: u8 = 6;
+    let mut key_out: Option<String> = None;
+    let mut keystore_out: Option<String> = None;
+    let seed = parse_seed_flags(args, |other, i| {
+        match other {
+            "--scheme" => {
+                *i += 1;
+                let s = args.get(*i).ok_or("missing --scheme")?;
+                scheme = parse_mcqr_scheme_flag(s)?;
+                Ok(())
+            }
+            "--purpose" => {
+                *i += 1;
+                let s = args.get(*i).ok_or("missing --purpose")?;
+                purpose = parse_purpose_flag(s)?;
+                Ok(())
+            }
+            "--height" => {
+                *i += 1;
+                height = args
+                    .get(*i)
+                    .ok_or("missing --height")?
+                    .parse()
+                    .map_err(|_| "invalid --height u8")?;
+                Ok(())
+            }
+            "--key-out" => {
+                *i += 1;
+                let s = args.get(*i).ok_or("missing --key-out")?;
+                if s.starts_with("--") {
+                    return Err("missing --key-out path".to_string());
+                }
+                key_out = Some(s.clone());
+                Ok(())
+            }
+            "--keystore-out" => {
+                *i += 1;
+                let s = args.get(*i).ok_or("missing --keystore-out")?;
+                if s.starts_with("--") {
+                    return Err("missing --keystore-out path".to_string());
+                }
+                keystore_out = Some(s.clone());
+                Ok(())
+            }
+            other => Err(format!("unknown flag '{}'", other)),
+        }
+    })?;
     let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
-    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
-    drop(seed);
-    let binding = McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp.root())
-        .map_err(|e| e.to_string())?;
-    let payload_hex = hex::encode(&binding.to_omni_payload().map_err(|e| e.to_string())?.encode());
-    println!(
-        "{{\"scheme\":\"wots-merkle-sha256\",\"height\":{},\"max_signatures\":{},\"pq_root\":\"{}\",\"pub_seed\":\"{}\",\"mcqr_payload_hex\":\"{}\"}}",
-        kp.height(),
-        kp.max_signatures(),
-        hex::encode(&kp.root()),
-        hex::encode(&kp.pub_seed()),
-        payload_hex
-    );
-    Ok(())
+    match scheme {
+        McqrScheme::SlhDsaSha2_128s => {
+            if keystore_out.is_some() {
+                return Err(
+                    "--keystore-out is only for --scheme wots-merkle (SLH-DSA is stateless)"
+                        .to_string(),
+                );
+            }
+            let (mut sk, pk) = slh_keypair_from_master_seed(seed.as_bytes(), purpose as u8)
+                .map_err(|e| e.to_string())?;
+            drop(seed);
+            let binding = McqrBinding::new(scheme, pk).map_err(|e| e.to_string())?;
+            let payload_hex =
+                hex::encode(&binding.to_omni_payload().map_err(|e| e.to_string())?.encode());
+            let key_out_json = match &key_out {
+                Some(path) => {
+                    let p = std::path::Path::new(path);
+                    if p.exists() {
+                        zeroize_bytes(&mut sk);
+                        return Err("--key-out file already exists; refusing to overwrite".to_string());
+                    }
+                    let write_res = {
+                        use std::io::Write;
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o600);
+                        }
+                        opts.open(p)
+                            .and_then(|mut f| f.write_all(&sk).and_then(|_| f.sync_all()))
+                    };
+                    if let Err(e) = write_res {
+                        zeroize_bytes(&mut sk);
+                        return Err(format!("failed to write --key-out: {}", e));
+                    }
+                    format!("\"{}\"", escape_json_str(path))
+                }
+                None => "null".to_string(),
+            };
+            zeroize_bytes(&mut sk);
+            println!(
+                "{{\"scheme\":\"slh-dsa-sha2-128s\",\"purpose\":\"{}\",\"pq_root\":\"{}\",\"key_out\":{},\"mcqr_payload_hex\":\"{}\"}}",
+                purpose_name(purpose),
+                hex::encode(&pk),
+                key_out_json,
+                payload_hex
+            );
+            Ok(())
+        }
+        McqrScheme::HashMerkleWotsSha256 => {
+            if key_out.is_some() {
+                return Err(
+                    "--key-out is only for --scheme slh-dsa (wots-merkle keys live in an MCPQ1 keystore)"
+                        .to_string(),
+                );
+            }
+            let ks_path = keystore_out
+                .ok_or("--keystore-out is required for --scheme wots-merkle (stateful signing keys are only ever used through an MCPQ1 reserve-ahead keystore)")?;
+            let kp = HashMerkleKeypair::from_zeroizing_seed_with_purpose(&seed, height, purpose as u8)
+                .map_err(|e| e.to_string())?;
+            let root = kp.root();
+            let pub_seed = kp.pub_seed();
+            let max_sigs = kp.max_signatures();
+            drop(kp);
+            // Deterministic non-zero creation UUID for this keystore lineage.
+            let mut uuid_input = Vec::from(&b"Mastercoin:MCPQ1:Uuid:v1"[..]);
+            uuid_input.push(purpose as u8);
+            uuid_input.push(height);
+            let uuid_mac = mastercoin_wire::hash::hmac_sha256(seed.as_bytes(), &uuid_input);
+            let mut creation_uuid = [0u8; 16];
+            creation_uuid.copy_from_slice(&uuid_mac[..16]);
+            let mut seed_copy = *seed.as_bytes();
+            let ks = Mcpq1Keystore::create(
+                std::path::Path::new(&ks_path),
+                creation_uuid,
+                purpose,
+                height,
+                seed_copy,
+            )
+            .map_err(|e| format!("failed to create keystore: {}", e))?;
+            zeroize_bytes(&mut seed_copy);
+            drop(seed);
+            debug_assert_eq!(ks.root().map_err(|e| e.to_string())?, root);
+            drop(ks);
+            let binding = McqrBinding::new(scheme, root).map_err(|e| e.to_string())?;
+            let payload_hex =
+                hex::encode(&binding.to_omni_payload().map_err(|e| e.to_string())?.encode());
+            println!(
+                "{{\"scheme\":\"wots-merkle-sha256\",\"purpose\":\"{}\",\"height\":{},\"max_signatures\":{},\"pq_root\":\"{}\",\"pub_seed\":\"{}\",\"keystore\":\"{}\",\"mcqr_payload_hex\":\"{}\"}}",
+                purpose_name(purpose),
+                height,
+                max_sigs,
+                hex::encode(&root),
+                hex::encode(&pub_seed),
+                escape_json_str(&ks_path),
+                payload_hex
+            );
+            Ok(())
+        }
+        McqrScheme::QsbScriptSha256 => Err(
+            "pq-keygen does not generate qsb-sha256 keys (QSB scripts are built by the QSB tooling)"
+                .to_string(),
+        ),
+    }
 }
 
 fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
+    // Production signing (job 20261214-2139 steps 2-3): stateless SLH-DSA
+    // from a key file (default) or stateful HashMerkle exclusively through
+    // an MCPQ1 reserve-ahead keystore. --leaf/--seed-file/--seed-hex no
+    // longer exist here, so a one-time leaf can never be caller-selected.
     let mut keystore: Option<String> = None;
-    let mut seed: Option<ZeroizingSeed> = None;
-    let mut saw_seed_flag = false;
-    let mut height: u8 = 6;
-    let mut leaf: Option<u32> = None;
+    let mut slh_key_file: Option<String> = None;
     let mut msg_hash: Option<[u8; 32]> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1624,49 +1861,13 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
                 }
                 keystore = Some(s.clone());
             }
-            "--seed-file" => {
-                if saw_seed_flag {
-                    return Err("specify only one of --seed-file or --seed-hex".to_string());
-                }
-                saw_seed_flag = true;
+            "--slh-key-file" => {
                 i += 1;
-                let s = args.get(i).ok_or("missing --seed-file")?;
+                let s = args.get(i).ok_or("missing --slh-key-file")?;
                 if s.starts_with("--") {
-                    return Err("missing --seed-file path".to_string());
+                    return Err("missing --slh-key-file path".to_string());
                 }
-                seed = Some(
-                    ZeroizingSeed::from_file(std::path::Path::new(s))
-                        .map_err(|e| format!("invalid --seed-file: {}", e))?,
-                );
-            }
-            "--seed-hex" => {
-                if saw_seed_flag {
-                    return Err("specify only one of --seed-file or --seed-hex".to_string());
-                }
-                saw_seed_flag = true;
-                i += 1;
-                let s = args.get(i).ok_or("missing --seed-hex")?;
-                seed = Some(
-                    ZeroizingSeed::from_hex_str(s)
-                        .map_err(|e| format!("invalid --seed-hex: {}", e))?,
-                );
-            }
-            "--height" => {
-                i += 1;
-                height = args
-                    .get(i)
-                    .ok_or("missing --height")?
-                    .parse()
-                    .map_err(|_| "invalid --height u8")?;
-            }
-            "--leaf" => {
-                i += 1;
-                leaf = Some(
-                    args.get(i)
-                        .ok_or("missing --leaf")?
-                        .parse()
-                        .map_err(|_| "invalid --leaf u32")?,
-                );
+                slh_key_file = Some(s.clone());
             }
             "--msg-hash" => {
                 i += 1;
@@ -1678,56 +1879,55 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let mh = msg_hash.ok_or("--msg-hash is required")?;
-    if let Some(ks_path) = keystore {
-        // MCPQ1 reserve-ahead path (job 20261214-2139 step 3): the leaf is
-        // chosen by the keystore's persisted counter, never by the caller,
-        // and the counter is persisted BEFORE the signature exists.
-        if saw_seed_flag {
-            return Err("--keystore is mutually exclusive with --seed-file/--seed-hex".to_string());
+    match (keystore, slh_key_file) {
+        (Some(_), Some(_)) => {
+            Err("--keystore and --slh-key-file are mutually exclusive".to_string())
         }
-        if leaf.is_some() {
-            return Err("--leaf must not be given with --keystore (the keystore reserves the leaf)".to_string());
+        (None, None) => Err(
+            "missing signing key: specify --slh-key-file (SLH-DSA, default) or --keystore (MCPQ1)"
+                .to_string(),
+        ),
+        (Some(ks_path), None) => {
+            let mut ks = load_mcqr_keystore(&ks_path)?;
+            let ks_height = ks.height();
+            let (reserved, root, sig) = ks
+                .reserve_and_sign(&mh)
+                .map_err(|e| format!("keystore sign failed: {}", e))?;
+            let sig_bytes = sig.to_bytes();
+            println!(
+                "{{\"scheme\":\"wots-merkle-sha256\",\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\",\"keystore\":true,\"depletion_warning\":{},\"next_leaf\":{}}}",
+                hex::encode(&root),
+                ks_height,
+                reserved.leaf,
+                sig_bytes.len(),
+                hex::encode(&sig_bytes),
+                reserved.depletion_warning,
+                ks.next_leaf()
+            );
+            Ok(())
         }
-        let mut ks = Mcpq1Keystore::load(std::path::Path::new(&ks_path))
-            .map_err(|e| format!("invalid --keystore: {}", e))?;
-        let ks_height = ks.height();
-        let (reserved, root, sig) = ks
-            .reserve_and_sign(&mh)
-            .map_err(|e| format!("keystore sign failed: {}", e))?;
-        let sig_bytes = sig.to_bytes();
-        println!(
-            "{{\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\",\"keystore\":true,\"depletion_warning\":{},\"next_leaf\":{}}}",
-            hex::encode(&root),
-            ks_height,
-            reserved.leaf,
-            sig_bytes.len(),
-            hex::encode(&sig_bytes),
-            reserved.depletion_warning,
-            ks.next_leaf()
-        );
-        return Ok(());
+        (None, Some(slh_path)) => {
+            let mut sk = load_slh_sk_file(&slh_path)?;
+            let pk = slh_pk_of(&sk);
+            let sig = slh_sign_digest(&sk, &mh);
+            zeroize_bytes(sk.as_mut_slice());
+            let sig = sig?;
+            println!(
+                "{{\"scheme\":\"slh-dsa-sha2-128s\",\"pq_root\":\"{}\",\"sig_bytes\":{},\"sig_hex\":\"{}\"}}",
+                hex::encode(&pk),
+                sig.len(),
+                hex::encode(&sig)
+            );
+            Ok(())
+        }
     }
-    let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
-    let leaf_idx = leaf.ok_or("--leaf is required")?;
-    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
-    drop(seed);
-    let sig = kp.sign_at_leaf(leaf_idx, &mh).map_err(|e| e.to_string())?;
-    let sig_bytes = sig.to_bytes();
-    println!(
-        "{{\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\"}}",
-        hex::encode(&kp.root()),
-        kp.height(),
-        leaf_idx,
-        sig_bytes.len(),
-        hex::encode(&sig_bytes)
-    );
-    Ok(())
 }
 
 fn cmd_pq_verify(args: &[String]) -> Result<(), String> {
     let mut root: Option<[u8; 32]> = None;
     let mut msg_hash: Option<[u8; 32]> = None;
     let mut sig_hex: Option<String> = None;
+    let mut scheme_flag: Option<McqrScheme> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1749,6 +1949,11 @@ fn cmd_pq_verify(args: &[String]) -> Result<(), String> {
                 }
                 sig_hex = Some(s.clone());
             }
+            "--scheme" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --scheme")?;
+                scheme_flag = Some(parse_mcqr_scheme_flag(s)?);
+            }
             other => return Err(format!("unknown flag '{}'", other)),
         }
         i += 1;
@@ -1756,20 +1961,38 @@ fn cmd_pq_verify(args: &[String]) -> Result<(), String> {
     let root = root.ok_or("--root is required")?;
     let mh = msg_hash.ok_or("--msg-hash is required")?;
     let sig_raw = hex::decode(&sig_hex.ok_or("--sig is required")?).map_err(|e| e.to_string())?;
-    let sig = HashMerkleSignature::from_bytes(&sig_raw).map_err(|e| e.to_string())?;
-    if !verify_hash_merkle_signature(&root, &mh, &sig) {
-        return Err("HashMerkle WOTS+-SHA256 signature verification FAILED".to_string());
+    match resolve_verify_scheme(scheme_flag, &sig_raw)? {
+        McqrScheme::HashMerkleWotsSha256 => {
+            let sig = HashMerkleSignature::from_bytes(&sig_raw).map_err(|e| e.to_string())?;
+            if !verify_hash_merkle_signature(&root, &mh, &sig) {
+                return Err("HashMerkle WOTS+-SHA256 signature verification FAILED".to_string());
+            }
+            println!(
+                "{{\"verified\":true,\"scheme\":\"wots-merkle-sha256\",\"height\":{},\"leaf\":{},\"pq_root\":\"{}\"}}",
+                sig.height,
+                sig.leaf_index,
+                hex::encode(&root)
+            );
+        }
+        McqrScheme::SlhDsaSha2_128s => {
+            if !slh_verify_internal(&mh, &sig_raw, &root) {
+                return Err("SLH-DSA-SHA2-128s signature verification FAILED".to_string());
+            }
+            println!(
+                "{{\"verified\":true,\"scheme\":\"slh-dsa-sha2-128s\",\"pq_root\":\"{}\"}}",
+                hex::encode(&root)
+            );
+        }
+        McqrScheme::QsbScriptSha256 => {
+            return Err("pq-verify does not verify qsb-sha256 script commitments".to_string());
+        }
     }
-    println!(
-        "{{\"verified\":true,\"height\":{},\"leaf\":{},\"pq_root\":\"{}\"}}",
-        sig.height,
-        sig.leaf_index,
-        hex::encode(&root)
-    );
     Ok(())
 }
 
-const MAX_CLI_PQ_CLAIM_SIG_HEX_LEN: usize = 8_192;
+/// Hex-length cap for claim signatures: the 7,856-byte SLH-DSA signature
+/// (HashMerkle claim signatures are smaller).
+const MAX_CLI_PQ_CLAIM_SIG_HEX_LEN: usize = 2 * SLH_SIG_BYTES;
 const EXODUS_MAINNET_STR: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
 const EXODUS_TESTNET_STR: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
 
@@ -1831,11 +2054,12 @@ fn validate_mcqr_claim_inputs<'a>(
 }
 
 fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
+    // Production claim signing (job 20261214-2139 steps 2-3): stateless
+    // SLH-DSA from a key file (default) or stateful HashMerkle exclusively
+    // through an MCPQ1 reserve-ahead keystore with mcqr-l1-recovery
+    // purpose. --leaf/--seed-file/--seed-hex no longer exist here.
     let mut keystore: Option<String> = None;
-    let mut seed: Option<ZeroizingSeed> = None;
-    let mut saw_seed_flag = false;
-    let mut height: u8 = 6;
-    let mut leaf: Option<u32> = None;
+    let mut slh_key_file: Option<String> = None;
     let mut network: Option<String> = None;
     let mut sender: Option<String> = None;
     let mut cutoff_height: Option<u32> = None;
@@ -1852,49 +2076,13 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
                 }
                 keystore = Some(s.clone());
             }
-            "--seed-file" => {
-                if saw_seed_flag {
-                    return Err("specify only one of --seed-file or --seed-hex".to_string());
-                }
-                saw_seed_flag = true;
+            "--slh-key-file" => {
                 i += 1;
-                let s = args.get(i).ok_or("missing --seed-file")?;
+                let s = args.get(i).ok_or("missing --slh-key-file")?;
                 if s.starts_with("--") {
-                    return Err("missing --seed-file path".to_string());
+                    return Err("missing --slh-key-file path".to_string());
                 }
-                seed = Some(
-                    ZeroizingSeed::from_file(std::path::Path::new(s))
-                        .map_err(|e| format!("invalid --seed-file: {}", e))?,
-                );
-            }
-            "--seed-hex" => {
-                if saw_seed_flag {
-                    return Err("specify only one of --seed-file or --seed-hex".to_string());
-                }
-                saw_seed_flag = true;
-                i += 1;
-                let s = args.get(i).ok_or("missing --seed-hex")?;
-                seed = Some(
-                    ZeroizingSeed::from_hex_str(s)
-                        .map_err(|e| format!("invalid --seed-hex: {}", e))?,
-                );
-            }
-            "--height" => {
-                i += 1;
-                height = args
-                    .get(i)
-                    .ok_or("missing --height")?
-                    .parse()
-                    .map_err(|_| "invalid --height u8")?;
-            }
-            "--leaf" => {
-                i += 1;
-                leaf = Some(
-                    args.get(i)
-                        .ok_or("missing --leaf")?
-                        .parse()
-                        .map_err(|_| "invalid --leaf u32")?,
-                );
+                slh_key_file = Some(s.clone());
             }
             "--network" => {
                 i += 1;
@@ -1941,51 +2129,62 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
 
     let (canonical_net, clean_sender, clean_dest, claim_digest) =
         validate_mcqr_claim_inputs(&net_str, &sender_str, cutoff, &dest_str)?;
-    let (kp_root, kp_height, leaf_idx, sig) = if let Some(ks_path) = keystore {
-        // MCPQ1 reserve-ahead path (job 20261214-2139 step 3): leaf chosen by
-        // the keystore's persisted counter, persisted BEFORE signing.
-        if saw_seed_flag {
-            return Err("--keystore is mutually exclusive with --seed-file/--seed-hex".to_string());
-        }
-        if leaf.is_some() {
-            return Err("--leaf must not be given with --keystore (the keystore reserves the leaf)".to_string());
-        }
-        let mut ks = Mcpq1Keystore::load(std::path::Path::new(&ks_path))
-            .map_err(|e| format!("invalid --keystore: {}", e))?;
-        let ks_height = ks.height();
-        let (reserved, root, sig) = ks
-            .reserve_and_sign(&claim_digest)
-            .map_err(|e| format!("keystore sign failed: {}", e))?;
-        (root, ks_height, reserved.leaf, sig)
-    } else {
-        let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
-        let leaf_idx = leaf.ok_or("--leaf is required")?;
-        let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
-        drop(seed);
-        let root = kp.root();
-        let h = kp.height();
-        let sig = kp
-            .sign_at_leaf(leaf_idx, &claim_digest)
-            .map_err(|e| e.to_string())?;
-        (root, h, leaf_idx, sig)
-    };
-    if !verify_hash_merkle_signature(&kp_root, &claim_digest, &sig) {
-        return Err("internal self-verify failed on MCQR emergency claim signature".to_string());
-    }
-    let sig_bytes = sig.to_bytes();
+    // (scheme label, pq_root, height JSON, leaf JSON, sig bytes)
+    let (scheme_label, kp_root, height_json, leaf_json, sig_bytes) =
+        match (keystore, slh_key_file) {
+            (Some(_), Some(_)) => {
+                return Err("--keystore and --slh-key-file are mutually exclusive".to_string());
+            }
+            (None, None) => {
+                return Err(
+                    "missing signing key: specify --slh-key-file (SLH-DSA, default) or --keystore (MCPQ1)"
+                        .to_string(),
+                );
+            }
+            (Some(ks_path), None) => {
+                // MCPQ1 reserve-ahead path: leaf chosen by the persisted
+                // counter, persisted BEFORE signing.
+                let mut ks = load_mcqr_keystore(&ks_path)?;
+                let ks_height = ks.height();
+                let (reserved, root, sig) = ks
+                    .reserve_and_sign(&claim_digest)
+                    .map_err(|e| format!("keystore sign failed: {}", e))?;
+                (
+                    "wots-merkle-sha256",
+                    root,
+                    ks_height.to_string(),
+                    reserved.leaf.to_string(),
+                    sig.to_bytes(),
+                )
+            }
+            (None, Some(slh_path)) => {
+                let mut sk = load_slh_sk_file(&slh_path)?;
+                let pk = slh_pk_of(&sk);
+                let sig = slh_sign_digest(&sk, &claim_digest);
+                zeroize_bytes(sk.as_mut_slice());
+                (
+                    "slh-dsa-sha2-128s",
+                    pk,
+                    "null".to_string(),
+                    "null".to_string(),
+                    sig?,
+                )
+            }
+        };
     let sig_hex = hex::encode(&sig_bytes);
     let esc_sender = escape_json_str(clean_sender);
     let esc_dest = escape_json_str(clean_dest);
     Ok(format!(
-        "{{\"network\":\"{}\",\"sender\":\"{}\",\"cutoff_height\":{},\"destination\":\"{}\",\"claim_digest\":\"{}\",\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\",\"rpc_method\":\"omni_verifypqclaim\",\"rpc_params\":[\"{}\",{},\"{}\",\"{}\",\"{}\"]}}",
+        "{{\"scheme\":\"{}\",\"network\":\"{}\",\"sender\":\"{}\",\"cutoff_height\":{},\"destination\":\"{}\",\"claim_digest\":\"{}\",\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\",\"rpc_method\":\"omni_verifypqclaim\",\"rpc_params\":[\"{}\",{},\"{}\",\"{}\",\"{}\"]}}",
+        scheme_label,
         canonical_net,
         esc_sender,
         cutoff,
         esc_dest,
         hex::encode(&claim_digest),
         hex::encode(&kp_root),
-        kp_height,
-        leaf_idx,
+        height_json,
+        leaf_json,
         sig_bytes.len(),
         sig_hex,
         esc_sender,
@@ -2009,6 +2208,7 @@ fn build_pq_verify_claim_json(args: &[String]) -> Result<String, String> {
     let mut cutoff_height: Option<u32> = None;
     let mut destination: Option<String> = None;
     let mut sig_hex: Option<String> = None;
+    let mut scheme_flag: Option<McqrScheme> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2017,6 +2217,11 @@ fn build_pq_verify_claim_json(args: &[String]) -> Result<String, String> {
                 i += 1;
                 let s = args.get(i).ok_or("missing --root")?;
                 root = Some(parse_32_byte_hex_flag(s, "--root")?);
+            }
+            "--scheme" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --scheme")?;
+                scheme_flag = Some(parse_mcqr_scheme_flag(s)?);
             }
             "--network" => {
                 i += 1;
@@ -2083,20 +2288,47 @@ fn build_pq_verify_claim_json(args: &[String]) -> Result<String, String> {
     let sig_raw = hex::decode(sig_trimmed).map_err(|_| "--sig is not valid hexadecimal".to_string())?;
     let (canonical_net, clean_sender, clean_dest, claim_digest) =
         validate_mcqr_claim_inputs(&net_str, &sender_str, cutoff, &dest_str)?;
-    let sig = HashMerkleSignature::from_bytes(&sig_raw).map_err(|e| e.to_string())?;
-    if !verify_hash_merkle_signature(&root, &claim_digest, &sig) {
-        return Err("MCQR HashMerkle WOTS+-SHA256 claim signature verification FAILED".to_string());
-    }
+    let (scheme_label, height_json, leaf_json) =
+        match resolve_verify_scheme(scheme_flag, &sig_raw)? {
+            McqrScheme::HashMerkleWotsSha256 => {
+                let sig = HashMerkleSignature::from_bytes(&sig_raw).map_err(|e| e.to_string())?;
+                if !verify_hash_merkle_signature(&root, &claim_digest, &sig) {
+                    return Err(
+                        "MCQR HashMerkle WOTS+-SHA256 claim signature verification FAILED"
+                            .to_string(),
+                    );
+                }
+                (
+                    "wots-merkle-sha256",
+                    sig.height.to_string(),
+                    sig.leaf_index.to_string(),
+                )
+            }
+            McqrScheme::SlhDsaSha2_128s => {
+                if !slh_verify_internal(&claim_digest, &sig_raw, &root) {
+                    return Err(
+                        "MCQR SLH-DSA-SHA2-128s claim signature verification FAILED".to_string(),
+                    );
+                }
+                ("slh-dsa-sha2-128s", "null".to_string(), "null".to_string())
+            }
+            McqrScheme::QsbScriptSha256 => {
+                return Err(
+                    "pq-verify-claim does not verify qsb-sha256 script commitments".to_string(),
+                );
+            }
+        };
     Ok(format!(
-        "{{\"verified\":true,\"network\":\"{}\",\"sender\":\"{}\",\"cutoff_height\":{},\"destination\":\"{}\",\"claim_digest\":\"{}\",\"pq_root\":\"{}\",\"height\":{},\"leaf\":{}}}",
+        "{{\"verified\":true,\"scheme\":\"{}\",\"network\":\"{}\",\"sender\":\"{}\",\"cutoff_height\":{},\"destination\":\"{}\",\"claim_digest\":\"{}\",\"pq_root\":\"{}\",\"height\":{},\"leaf\":{}}}",
+        scheme_label,
         canonical_net,
         escape_json_str(clean_sender),
         cutoff,
         escape_json_str(clean_dest),
         hex::encode(&claim_digest),
         hex::encode(&root),
-        sig.height,
-        sig.leaf_index,
+        height_json,
+        leaf_json,
     ))
 }
 
@@ -2108,7 +2340,7 @@ fn cmd_pq_verify_claim(args: &[String]) -> Result<(), String> {
 
 fn cmd_build_pq_recovery_bind(args: &[String]) -> Result<(), String> {
     let mut pq_root: Option<[u8; 32]> = None;
-    let mut scheme = McqrScheme::HashMerkleWotsSha256;
+    let mut scheme = McqrScheme::DEFAULT;
     let mut sender_inputs = Vec::new();
     let mut fee_inputs = Vec::new();
     let mut change_addr: Option<Address> = None;
@@ -2457,44 +2689,81 @@ mod tests {
         let seed_hex = "55".repeat(32);
         let msg_hex = "aa".repeat(32);
 
-        // 1. pq-keygen + pq-sign + pq-verify roundtrip (both --seed-hex and --seed-file)
+        // 1. pq-keygen + pq-sign + pq-verify roundtrip. Default scheme is
+        // SLH-DSA (key file); wots-merkle goes through an MCPQ1 keystore.
+        // The legacy stateless --seed-*/--leaf signing flags are gone.
+        let slh_key_file =
+            std::env::temp_dir().join(format!("mc_tx_cli_slh_{}.key", std::process::id()));
+        let _ = std::fs::remove_file(&slh_key_file);
         cmd_pq_keygen(&[
             "--seed-hex".into(),
             seed_hex.clone(),
-            "--height".into(),
-            "2".into(),
+            "--key-out".into(),
+            slh_key_file.to_string_lossy().into_owned(),
         ])
         .unwrap();
 
         let seed_file = std::env::temp_dir().join(format!("mc_tx_cli_seed_{}.key", std::process::id()));
         std::fs::write(&seed_file, [0x55u8; 32]).unwrap();
         let seed_file_str = seed_file.to_string_lossy().into_owned();
-        cmd_pq_keygen(&[
-            "--seed-file".into(),
-            seed_file_str.clone(),
-            "--height".into(),
-            "2".into(),
+        cmd_pq_keygen(&["--seed-file".into(), seed_file_str.clone()]).unwrap();
+        cmd_pq_sign(&[
+            "--slh-key-file".into(),
+            slh_key_file.to_string_lossy().into_owned(),
+            "--msg-hash".into(),
+            msg_hex.clone(),
         ])
         .unwrap();
-        cmd_pq_sign(&[
+        // Legacy stateless signing flags MUST fail (unknown flags now).
+        assert!(cmd_pq_sign(&[
             "--seed-file".into(),
             seed_file_str.clone(),
-            "--height".into(),
-            "2".into(),
             "--leaf".into(),
             "1".into(),
             "--msg-hash".into(),
             msg_hex.clone(),
         ])
-        .unwrap();
+        .is_err());
+        assert!(cmd_pq_sign(&["--msg-hash".into(), msg_hex.clone()]).is_err());
         // Passing both --seed-file and --seed-hex MUST fail closed
         assert!(cmd_pq_keygen(&[
             "--seed-file".into(),
-            seed_file_str,
+            seed_file_str.clone(),
             "--seed-hex".into(),
             seed_hex,
         ])
         .is_err());
+
+        // wots-merkle keygen creates an MCPQ1 keystore; two consecutive
+        // pq-sign invocations reserve leaves 0 then 1 (never reuse).
+        let ks_file =
+            std::env::temp_dir().join(format!("mc_tx_cli_ks_{}.mcpq1", std::process::id()));
+        let _ = std::fs::remove_file(&ks_file);
+        cmd_pq_keygen(&[
+            "--seed-file".into(),
+            seed_file_str,
+            "--scheme".into(),
+            "wots-merkle".into(),
+            "--keystore-out".into(),
+            ks_file.to_string_lossy().into_owned(),
+            "--height".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        for _ in 0..2 {
+            cmd_pq_sign(&[
+                "--keystore".into(),
+                ks_file.to_string_lossy().into_owned(),
+                "--msg-hash".into(),
+                msg_hex.clone(),
+            ])
+            .unwrap();
+        }
+        let ks_after = Mcpq1Keystore::load(&ks_file).unwrap();
+        assert_eq!(ks_after.next_leaf(), 2, "each pq-sign reserves exactly one leaf");
+        drop(ks_after);
+        let _ = std::fs::remove_file(&ks_file);
+        let _ = std::fs::remove_file(&slh_key_file);
         let _ = std::fs::remove_file(&seed_file);
 
         let kp = HashMerkleKeypair::from_seed([0x55; 32], 2).unwrap();
@@ -2521,6 +2790,33 @@ mod tests {
             sig_hex,
         ])
         .is_err());
+
+        // SLH-DSA pq-verify roundtrip (default scheme; inferred by sig length)
+        {
+            use mastercoin_wire::slhdsa::slh_keypair_from_master_seed;
+            let (slh_sk, slh_pk) = slh_keypair_from_master_seed(&[0x55; 32], 1).unwrap();
+            let slh_sig = slh_sign_digest(&slh_sk, &[0xaa; 32]).unwrap();
+            cmd_pq_verify(&[
+                "--root".into(),
+                hex::encode(&slh_pk),
+                "--msg-hash".into(),
+                msg_hex.clone(),
+                "--sig".into(),
+                hex::encode(&slh_sig),
+            ])
+            .unwrap();
+            let mut bad = slh_sig.clone();
+            bad[10] ^= 1;
+            assert!(cmd_pq_verify(&[
+                "--root".into(),
+                hex::encode(&slh_pk),
+                "--msg-hash".into(),
+                msg_hex.clone(),
+                "--sig".into(),
+                hex::encode(&bad),
+            ])
+            .is_err());
+        }
 
         // 2. build-pq-recovery-bind rejects reused sender change AND unsigned UTXOs, succeeds with fresh change
         let unsigned_utxo_spec = format!("{}:0:80000:p2wpkh", "33".repeat(32));
@@ -2578,15 +2874,26 @@ mod tests {
         ])
         .is_err());
 
-        // 4. pq-sign-claim & pq-verify-claim end-to-end offline emergency recovery claim flow
+        // 4. pq-sign-claim & pq-verify-claim end-to-end offline emergency
+        // recovery claim flow, via an MCPQ1 reserve-ahead keystore.
+        let claim_ks_file =
+            std::env::temp_dir().join(format!("mc_tx_cli_claim_{}.mcpq1", std::process::id()));
+        let _ = std::fs::remove_file(&claim_ks_file);
         std::fs::write(&seed_file, format!("{}\n", "55".repeat(32))).unwrap();
-        let claim_json = build_pq_sign_claim_json(&[
+        cmd_pq_keygen(&[
             "--seed-file".into(),
             seed_file.to_string_lossy().into_owned(),
+            "--scheme".into(),
+            "wots-merkle".into(),
+            "--keystore-out".into(),
+            claim_ks_file.to_string_lossy().into_owned(),
             "--height".into(),
             "2".into(),
-            "--leaf".into(),
-            "1".into(),
+        ])
+        .unwrap();
+        let claim_json = build_pq_sign_claim_json(&[
+            "--keystore".into(),
+            claim_ks_file.to_string_lossy().into_owned(),
             "--network".into(),
             "signet".into(),
             "--sender".into(),
@@ -2597,7 +2904,6 @@ mod tests {
             "qs1_emergency_vault_dest_01".into(),
         ])
         .unwrap();
-        let _ = std::fs::remove_file(&seed_file);
         assert!(claim_json.contains("\"rpc_method\":\"omni_verifypqclaim\""));
         assert!(claim_json.contains("\"network\":\"signet\""));
 
@@ -2666,7 +2972,7 @@ mod tests {
             "--network".into(),
             "signet".into(),
             "--sender".into(),
-            sender_addr,
+            sender_addr.clone(),
             "--cutoff-height".into(),
             "850000".into(),
             "--destination".into(),
@@ -2675,5 +2981,58 @@ mod tests {
             "a".repeat(9_000),
         ])
         .is_err());
+        let _ = std::fs::remove_file(&claim_ks_file);
+        let _ = std::fs::remove_file(&seed_file);
+
+        // 5. SLH-DSA claim flow (default scheme): keygen --key-out, sign, verify.
+        let slh_key_file =
+            std::env::temp_dir().join(format!("mc_tx_cli_slhclaim_{}.key", std::process::id()));
+        let _ = std::fs::remove_file(&slh_key_file);
+        cmd_pq_keygen(&[
+            "--seed-hex".into(),
+            "66".repeat(32),
+            "--key-out".into(),
+            slh_key_file.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let slh_claim_json = build_pq_sign_claim_json(&[
+            "--slh-key-file".into(),
+            slh_key_file.to_string_lossy().into_owned(),
+            "--network".into(),
+            "signet".into(),
+            "--sender".into(),
+            sender_addr.clone(),
+            "--cutoff-height".into(),
+            "850000".into(),
+            "--destination".into(),
+            "qs1_emergency_vault_dest_01".into(),
+        ])
+        .unwrap();
+        assert!(slh_claim_json.contains("\"scheme\":\"slh-dsa-sha2-128s\""));
+        assert!(slh_claim_json.contains("\"sig_bytes\":7856"));
+        let extract = |key: &str| -> String {
+            let needle = format!("\"{}\":\"", key);
+            let start = slh_claim_json.find(&needle).unwrap() + needle.len();
+            let end = slh_claim_json[start..].find('"').unwrap() + start;
+            slh_claim_json[start..end].to_string()
+        };
+        let slh_ver = build_pq_verify_claim_json(&[
+            "--root".into(),
+            extract("pq_root"),
+            "--network".into(),
+            "signet".into(),
+            "--sender".into(),
+            sender_addr,
+            "--cutoff-height".into(),
+            "850000".into(),
+            "--destination".into(),
+            "qs1_emergency_vault_dest_01".into(),
+            "--sig".into(),
+            extract("sig_hex"),
+        ])
+        .unwrap();
+        assert!(slh_ver.contains("\"verified\":true"));
+        assert!(slh_ver.contains("\"scheme\":\"slh-dsa-sha2-128s\""));
+        let _ = std::fs::remove_file(&slh_key_file);
     }
 }

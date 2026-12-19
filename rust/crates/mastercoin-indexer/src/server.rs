@@ -3961,7 +3961,9 @@ mod history_rpc_tests {
                 JsonParam::Str(alice.clone()),
                 JsonParam::Num("102".to_string()),
                 JsonParam::Str(qsb_dest.to_string()),
-                JsonParam::Str("a".repeat(9_000)),
+                // > MAX_PQ_CLAIM_SIG_HEX_LEN (15,712 hex chars = the 7,856-byte
+                // SLH-DSA signature; raised from 8,192 by job 20261214-2139).
+                JsonParam::Str("a".repeat(16_000)),
             ],
             "10",
             &idx.state,
