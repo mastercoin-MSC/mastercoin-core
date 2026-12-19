@@ -2,8 +2,11 @@
 
 First implementation slice on top of the approved Phase 1 spec
 (`FAST-SYNC-STATE-SNAPSHOT.md`, PR #426). Where this note and the spec
-disagree, the spec wins. No consensus or validation rule changed; no
-checkpoint was added; nothing was activated.
+disagree, the spec wins. No validation rule changed and no checkpoint
+was added; the consensus *hash definition* was extended as the
+spec's §3 rule requires (see the hash section below — replay
+checkpoint verification is preserved, and embedding an extended
+checkpoint hash remains a maintainer decision).
 
 ## What shipped
 
@@ -25,11 +28,18 @@ checkpoint was added; nothing was activated.
   every embedded file hash are checked before anything loads; after
   the load the consensus, MetaDEx, and per-property balances hashes
   must match the manifest. Any mismatch rejects the snapshot in full;
-  the node falls back to a full reparse. Anchors are (a) the embedded
-  checkpoint in `CMainConsensusParams::GetCheckpoints()` when the
-  cutover height has one, and (b) the replay-oracle hash supplied via
+  the node falls back to a full reparse. Anchors are (a) an embedded
+  checkpoint in `CMainConsensusParams::GetCheckpoints()` carrying an
+  extended-definition consensus hash (see the hash section below),
+  and (b) the replay-oracle hash supplied via
   `-omnisnapshotoraclehash` / the `omni_verifysnapshot` RPC. A
-  snapshot with neither anchor is rejected.
+  snapshot with neither anchor is rejected. The claimed
+  (cutover height, block hash) pair is never taken from the manifest
+  on faith: it is resolved against the node's own active chain (the
+  block at that height must hash to the claimed value), or, beyond
+  the chain tip, against an embedded checkpoint at that height; a
+  pair neither source confirms is rejected before anything loads, so
+  a relabelled snapshot cannot set the restored watermark.
 - Startup wiring in `mastercore_init()`: `-omnisnapshot=<dir>`
   imports before any state is served; `-omnisnapshotcutover=<n>`
   pins the expected height; `-omniforcefullreplay` forces a full
@@ -42,6 +52,40 @@ checkpoint was added; nothing was activated.
 - RPCs: `omni_exportsnapshot <dir>`, `omni_verifysnapshot <dir>
   [oracleconsensushash]`. Bootstrap itself happens at startup so
   verification completes before the node serves queries.
+
+## Consensus hash extension (spec §3 design rule)
+
+The pre-extension consensus hash sampled only part of several
+restored records — most critically, Stage 6 committed a property as
+`propertyid|issuer` while the snapshot restores the full
+`CMPSPInfo::Entry`, so a snapshot with attacker-chosen property name,
+divisibility, or total supply was hash-indistinguishable from a
+replayed node. Per the spec's §3 rule ("the hash definition — not
+the snapshot — is what Phase 2 must extend"), `GetConsensusHash()`
+now commits to the complete persisted record of every state class:
+full property entries via their canonical database serialization
+(every field, including `prop_type`, `num_tokens`, history maps, and
+peg fields), the full offer/accept/MetaDEx/crowdsale records the
+`MP_persist` writers store, peg reserves and peg runtime state
+whether or not `FEATURE_PEGGED` is active, and the globals record
+(Exodus state and next property IDs). The exact stage definitions
+live in `src/omnicore/consensushash.cpp`.
+
+The pre-extension definition is retained as
+`GetLegacyConsensusHash()` for exactly one purpose: verifying the
+embedded mainnet checkpoints, whose hashes full replays produced
+under the old definition (`VerifyCheckpoint()` accepts either
+definition, so replay checkpointing is unchanged). Nothing may
+anchor new trust to the legacy hash. Consequences to be aware of:
+`omni_getcurrentconsensushash` and the snapshot manifest now carry
+extended-definition values (replay-oracle hashes must be produced by
+a build with the extension; pre-extension snapshots are refused by
+hash mismatch), and every currently embedded checkpoint is
+legacy-only — it binds the cutover block hash, and anchors snapshots
+together with a replay-oracle hash, but cannot anchor one alone
+until a maintainer embeds a replay-produced extended hash in
+`ConsensusCheckpoint::extendedConsensusHash` (a §10 decision, like
+adding a checkpoint).
 
 ## History database verdicts (spec §3)
 
@@ -68,8 +112,11 @@ curve the task prompt describes is not defined in the spec as
 written, and a mainnet per-era curve can only be measured on the
 replay-oracle machine (the 17 Dec 2026 full reparse), not in this
 slice. The working value therefore follows spec option 1 / §5.2: at
-an existing checkpoint the hash is already anchored in every binary
-and no new (consensus-adjacent) checkpoint is needed. It is a
+an existing checkpoint the block is already anchored in every
+binary. Since the hash extension above, that checkpoint is
+legacy-only, so a snapshot at 562708 additionally needs a
+replay-oracle extended hash until the maintainer embeds the
+extended hash for that height. It is a
 parameter (`-omnisnapshotcutover`), not a hard-coded choice, and it
 is not Antony's final ruling. To move it: run a full reparse, time
 each 10,000-block era between checkpoints (250000–562708), publish
@@ -94,8 +141,11 @@ have an independent replay reproduce it, then set the parameter.
   with the differential check (snapshot state hash equals replay state
   hash at the cutover, balances and full SP entries restored),
   tampered-payload rejection in full, wrong-oracle / unanchored /
-  wrong-height rejection, and the mainnet checkpoint anchor including
-  the working cutover value.
+  wrong-height rejection, the mainnet checkpoint anchor including
+  the working cutover value, and rejection of the forged-property,
+  forged-height, and forged-block-hash snapshots (genuine payloads
+  with both self-consistency hash layers repaired or consistently
+  relabelled) with full state discard.
 - `test/functional/omni_snapshot.py`: export and verify over RPC,
   snapshot bootstrap after `-startclean` matching the replay hash,
   tampered snapshot falling back to full reparse, and
