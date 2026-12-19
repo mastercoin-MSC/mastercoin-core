@@ -122,6 +122,25 @@ Threat model, split honestly (part-d A2 forces this split):
 - The production Rust bridge pays peg-outs from its own node wallet
   (`l1_bridge.rs`, see `SHIELDED-CONSENSUS-POOL.md` §8); the 2-of-3 P2SH
   path is the Python prototype. Neither is a mainnet path.
+- Production wiring slice 1 (this PR series): the pool, bridge and
+  wallet daemons can run the direct-to-vault peg-in end to end —
+  the wallet builds the vault and hands out its address, the
+  bridge matches the confirmed exact-denomination deposit and
+  mints note + binding as one atomic pool step (a deposit whose
+  binding cannot be produced mints nothing), the wallet
+  finalizes its exit package against the real funding outpoint,
+  and the unilateral exit runs from the wallet daemon through
+  the #495 serializer with no operator contact. All of it is
+  parked behind explicit operator-set daemon configuration; an
+  unconfigured daemon behaves byte-for-byte as before. What the
+  wiring deliberately does not do yet: an in-pool transfer does
+  not move a binding to the recipient's note (that needs the
+  cooperative vault-spend serializer and an operator
+  spend-signing protocol, neither of which exists), so a
+  transferred note is exit-uncovered for its new holder until
+  rotation wiring lands — the §9.4 disclosed exposure, now
+  observable in the daemon APIs rather than only in this
+  document.
 
 ## 4. Candidate evaluation
 
