@@ -62,10 +62,12 @@ struct Spend<'a> {
 }
 
 /// Registry plus a full tree with the same append history, which supplies Merkle proofs.
+/// `l1` is the node's L1 view: an entry exists only for outputs `fund` was told about.
 struct Pool {
     registry: SettlementRegistryV3,
     tree: SparseNoteTreeV3,
     deposits: u32,
+    l1: L1DepositOutputs,
 }
 
 impl Pool {
@@ -74,11 +76,23 @@ impl Pool {
             registry: SettlementRegistryV3::new_with_network(NET),
             tree: SparseNoteTreeV3::new(),
             deposits: 0,
+            l1: L1DepositOutputs::new(),
+        }
+    }
+
+    /// Tell the node's L1 view that `bundle`'s referenced output honestly carries
+    /// exactly the claimed deposit (a no-op for spend-only bundles).
+    fn fund(&mut self, bundle: &ShieldedV3Bundle) {
+        if let Some(id) = bundle.l1_deposit_id {
+            self.l1.insert(
+                id,
+                L1DepositOutput::new(bundle.asset_id, bundle.public_deposit_amount).unwrap(),
+            );
         }
     }
 
     fn settle(&mut self, bundle: &ShieldedV3Bundle, w: &[Witness], outs: &[NoteOpeningV3]) -> bool {
-        let settled = settle_bundle(bundle, w, outs, &mut self.registry).unwrap();
+        let settled = settle_bundle(bundle, w, outs, &mut self.registry, &self.l1).unwrap();
         if settled {
             for commitment in &bundle.output_commitments {
                 self.tree.append(*commitment).unwrap();
@@ -93,6 +107,7 @@ impl Pool {
         let outs = [note.clone()];
         let mut bundle = self.unsigned(&[], &outs, note.amount, 0);
         bundle.asset_id = note.asset_id;
+        self.fund(&bundle);
         assert!(self.settle(&bundle, &[], &outs));
         self.registry.note_count() - 1
     }
@@ -192,7 +207,7 @@ fn a_bad_second_input_leaves_the_registry_untouched() {
             a.position, b.position, a.leaf, b.leaf
         );
         let (bundle, w) = pool.bundle(&[a, b], &[], 0, total);
-        let result = settle_bundle(&bundle, &w, &[], &mut pool.registry);
+        let result = settle_bundle(&bundle, &w, &[], &mut pool.registry, &pool.l1);
         assert!(refused(result), "{label}");
         assert_eq!(pool.registry, before, "{label}");
     }
@@ -244,6 +259,7 @@ fn every_signed_field_is_covered_by_the_signature() {
     assert!(good
         .verify_public_authorization(&Default::default())
         .unwrap());
+    pool.fund(&good);
     assert!(pool.settle(&good, &w, &top_up));
 }
 
@@ -266,7 +282,7 @@ fn a_leaf_index_cannot_be_aliased_to_look_unused() {
             let mut bad = good.clone();
             bad.inputs[0].pq_signature.leaf_index = alias;
             bad.inputs[0].pq_signature.height = height;
-            let result = settle_bundle(&bad, &w, &[], &mut pool.registry);
+            let result = settle_bundle(&bad, &w, &[], &mut pool.registry, &pool.l1);
             assert!(refused(result), "leaf 0 passed as {alias}, height {height}");
         }
     }
@@ -305,13 +321,20 @@ fn value_must_balance_exactly() {
     ];
     for (label, spends, outs, deposit, withdraw) in cases {
         let (bundle, w) = pool.bundle(&spends, &outs, deposit, withdraw);
-        let result = settle_bundle(&bundle, &w, &outs, &mut pool.registry);
+        pool.fund(&bundle);
+        let result = settle_bundle(&bundle, &w, &outs, &mut pool.registry, &pool.l1);
         assert!(refused(result), "{label}");
         assert_eq!(pool.registry, before, "{label}");
     }
 
     let (good, w) = pool.bundle(&[spend()], &[], 0, 2 * COIN);
-    assert!(refused(settle_bundle(&good, &[], &[], &mut pool.registry)));
+    assert!(refused(settle_bundle(
+        &good,
+        &[],
+        &[],
+        &mut pool.registry,
+        &pool.l1
+    )));
     assert!(pool.settle(&good, &w, &[]));
 }
 
@@ -373,24 +396,26 @@ fn partial_rollback_frees_only_the_dropped_bundles() {
         &withdraw,
         &withdraw_w,
         &[],
-        &mut pool.registry
+        &mut pool.registry,
+        &pool.l1
     )));
     assert_eq!(pool.registry, kept);
 
     // The identical payment settles again and restores the same state, then the child settles.
-    assert!(settle_bundle(&pay, &pay_w, &paid, &mut pool.registry).unwrap());
+    assert!(settle_bundle(&pay, &pay_w, &paid, &mut pool.registry, &pool.l1).unwrap());
     assert_eq!(pool.registry, after_pay);
-    assert!(settle_bundle(&withdraw, &withdraw_w, &[], &mut pool.registry).unwrap());
+    assert!(settle_bundle(&withdraw, &withdraw_w, &[], &mut pool.registry, &pool.l1).unwrap());
 
     // Drop a later deposit: the spends before it stay spent, and its L1 output is free again.
     let spent = pool.registry.clone();
     let later = [alice.note(COIN, 0x73)];
     pool.deposits += 1;
     let (deposit, _) = pool.bundle(&[], &later, COIN, 0);
-    assert!(settle_bundle(&deposit, &[], &later, &mut pool.registry).unwrap());
+    pool.fund(&deposit);
+    assert!(settle_bundle(&deposit, &[], &later, &mut pool.registry, &pool.l1).unwrap());
     pool.registry.rollback_to(spent.acceptance_len()).unwrap();
     assert_eq!(pool.registry, spent);
-    assert!(settle_bundle(&deposit, &[], &later, &mut pool.registry).unwrap());
+    assert!(settle_bundle(&deposit, &[], &later, &mut pool.registry, &pool.l1).unwrap());
 }
 
 #[test]
@@ -422,4 +447,51 @@ fn a_damaged_snapshot_never_loads_as_a_different_length() {
     let mut longer = snapshot;
     longer.push(0);
     assert!(SettlementRegistryV3::from_bytes(&longer).is_err());
+}
+
+#[test]
+fn deposit_value_is_bound_to_the_l1_output() {
+    // Gate #483 / audit R2, through the public API: the node's L1 view decides what a
+    // deposit credits, never the bundle's claim alone.
+    let alice = Owner::new(0x51);
+    let note = alice.note(50 * COIN, 0x71);
+    let outs = [note.clone()];
+    let mut pool = Pool::new();
+    pool.deposits += 1;
+    let (bundle, _) = pool.bundle(&[], &outs, note.amount, 0);
+    let id = bundle.l1_deposit_id.unwrap();
+    let before = pool.registry.clone();
+
+    // Unknown output, a smaller output, a larger output and another asset all refuse.
+    let wrong: [(&str, Option<L1DepositOutput>); 4] = [
+        ("unknown output", None),
+        (
+            "claims more than the output carries",
+            Some(L1DepositOutput::new(ASSET, note.amount - 1).unwrap()),
+        ),
+        (
+            "output carries a different value",
+            Some(L1DepositOutput::new(ASSET, note.amount + 1).unwrap()),
+        ),
+        (
+            "output is a different denomination",
+            Some(L1DepositOutput::new(ASSET + 1, note.amount).unwrap()),
+        ),
+    ];
+    for (label, output) in wrong {
+        pool.l1.clear();
+        if let Some(out) = output {
+            pool.l1.insert(id, out);
+        }
+        let result = settle_bundle(&bundle, &[], &outs, &mut pool.registry, &pool.l1);
+        assert!(refused(result), "{label}");
+        assert_eq!(pool.registry, before, "{label}");
+        assert!(!pool.registry.is_l1_deposit_used(&id), "{label}");
+    }
+
+    // Exactly funded, the same bundle settles and the note becomes spendable state.
+    pool.fund(&bundle);
+    assert!(pool.settle(&bundle, &[], &outs));
+    assert_eq!(pool.registry.note_count(), 1);
+    assert!(pool.registry.is_l1_deposit_used(&id));
 }

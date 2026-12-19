@@ -21,6 +21,13 @@
 //!   an anchor the registry itself produced by settling earlier outputs; a bundle whose
 //!   network differs from the registry's is refused; a bundle reusing an accepted L1 deposit
 //!   id is refused.
+//! - Deposit value binding (activation gate #483, audit PR #460 residual R2): a bundle's
+//!   `public_deposit_amount` is spender-supplied and was previously credited as claimed
+//!   (`ShieldedV3Bundle::verify_with_openings` adds it straight into `total_in`). Settlement
+//!   now also takes the node's L1 view ([`L1DepositOutputs`], derived from the actual L1
+//!   outputs, never from the bundle) and refuses any deposit whose claimed amount or asset
+//!   is not exactly the referenced output's amount and asset — including when the
+//!   referenced output is unknown to the L1 view.
 //!
 //! Scope: wire/reference only. No activation, no consensus changes, no STARK relation — in
 //! production the same duties are discharged by the STARK relation plus the settlement
@@ -42,14 +49,23 @@
 //!   therefore only resubmit the IDENTICAL bundle after a rollback — never a different bundle
 //!   reusing a freed leaf — or a one-time leaf signs two messages and its security collapses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::WireError;
 use crate::pq_hash::ZeroizingSeed;
 use crate::shielded_v3::{
-    L1DepositId, NoteMerkleFrontierV3, NoteOpeningV3, ShieldedV3Bundle, ShieldedV3Network,
-    MAX_SHIELDED_V3_INPUTS, MAX_SHIELDED_V3_OUTPUTS,
+    L1DepositId, L1DepositOutput, NoteMerkleFrontierV3, NoteOpeningV3, ShieldedV3Bundle,
+    ShieldedV3Network, MAX_SHIELDED_V3_INPUTS, MAX_SHIELDED_V3_OUTPUTS,
 };
+
+/// The node's L1 view of deposit funding outputs: each [`L1DepositId`] mapped to the
+/// [`L1DepositOutput`] that L1 output actually carries.
+///
+/// A parser/node builds this from its own L1 state (the referenced transaction's output
+/// and its Omni balance effect), never from bundle fields. Settlement binds
+/// `public_deposit_amount` and the bundle `asset_id` to this view exactly; a deposit
+/// id absent from the map funds nothing and is refused.
+pub type L1DepositOutputs = BTreeMap<L1DepositId, L1DepositOutput>;
 
 const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG2";
 
@@ -161,16 +177,40 @@ impl SettlementRegistryV3 {
     /// Returns `false` if the bundle's network differs from the registry's, any shielded
     /// spend uses an anchor the registry never produced, any input nullifier is already
     /// spent, any input's `(owner_pq_root, leaf_index)` pair was used by an earlier accepted
-    /// bundle, or the bundle's L1 deposit id was already consumed.
-    pub fn check_bundle_against_registry(&self, bundle: &ShieldedV3Bundle) -> bool {
+    /// bundle, the bundle's L1 deposit id was already consumed, or the claimed deposit is
+    /// not exactly funded by the referenced L1 output in `l1_deposit_outputs`.
+    ///
+    /// Deposit binding rule: `public_deposit_amount` credits exactly the referenced L1
+    /// output's `amount` in exactly that output's `asset_id` denomination (which must
+    /// equal the bundle `asset_id`). An unknown deposit id, a different amount (more
+    /// OR less than claimed), or a different asset all refuse — the claimed value is
+    /// never credited on its own say-so.
+    pub fn check_bundle_against_registry(
+        &self,
+        bundle: &ShieldedV3Bundle,
+        l1_deposit_outputs: &L1DepositOutputs,
+    ) -> bool {
         if bundle.network != self.network {
             return false;
         }
         if !bundle.inputs.is_empty() && !self.accepted_anchors.contains(&bundle.anchor_root) {
             return false;
         }
-        if let Some(id) = &bundle.l1_deposit_id {
+        if bundle.public_deposit_amount == 0 {
+            if bundle.l1_deposit_id.is_some() {
+                return false;
+            }
+        } else {
+            let Some(id) = &bundle.l1_deposit_id else {
+                return false;
+            };
             if self.used_l1_deposits.contains(id) {
+                return false;
+            }
+            let Some(output) = l1_deposit_outputs.get(id) else {
+                return false;
+            };
+            if !output.funds_exactly(bundle.asset_id, bundle.public_deposit_amount) {
                 return false;
             }
         }
@@ -473,16 +513,18 @@ impl SettlementRegistryV3 {
 /// binding and PRF derivation against its note commitment and leaf position, every
 /// opening's commitment, and value conservation — on top of the public authorization
 /// checks and the registry's cross-bundle network match, accepted-anchor membership,
-/// spent-nullifier / used-leaf / consumed-L1-deposit sets. Deposit-only bundles (no
-/// shielded inputs) settle on structure + public checks + L1-deposit single-use, as there
-/// is no nullifier, leaf, or anchor to gate.
+/// spent-nullifier / used-leaf / consumed-L1-deposit sets, and the L1 deposit value
+/// binding against `l1_deposit_outputs`. Deposit-only bundles (no shielded inputs)
+/// settle on structure + public checks + L1-deposit single-use + L1 value binding, as
+/// there is no nullifier, leaf, or anchor to gate.
 pub fn verify_for_settlement(
     bundle: &ShieldedV3Bundle,
     input_witnesses: &[(NoteOpeningV3, ZeroizingSeed)],
     output_openings: &[NoteOpeningV3],
     registry: &SettlementRegistryV3,
+    l1_deposit_outputs: &L1DepositOutputs,
 ) -> Result<bool, WireError> {
-    if !registry.check_bundle_against_registry(bundle) {
+    if !registry.check_bundle_against_registry(bundle, l1_deposit_outputs) {
         return Ok(false);
     }
     // verify_with_openings internally re-runs verify_public_authorization against the
@@ -497,8 +539,15 @@ pub fn settle_bundle(
     input_witnesses: &[(NoteOpeningV3, ZeroizingSeed)],
     output_openings: &[NoteOpeningV3],
     registry: &mut SettlementRegistryV3,
+    l1_deposit_outputs: &L1DepositOutputs,
 ) -> Result<bool, WireError> {
-    if !verify_for_settlement(bundle, input_witnesses, output_openings, registry)? {
+    if !verify_for_settlement(
+        bundle,
+        input_witnesses,
+        output_openings,
+        registry,
+        l1_deposit_outputs,
+    )? {
         return Ok(false);
     }
     registry.record_bundle(bundle)?;
@@ -547,6 +596,38 @@ mod tests {
             txid: [byte; 32],
             vout,
         }
+    }
+
+    /// Node L1 view in which `bundle`'s referenced output honestly carries exactly the
+    /// claimed deposit (empty for spend-only bundles). Tests that need a dishonest or
+    /// mismatched view build their own map and call `settle_bundle` directly.
+    fn honest_l1_outputs(bundle: &ShieldedV3Bundle) -> L1DepositOutputs {
+        let mut view = L1DepositOutputs::new();
+        if let Some(id) = bundle.l1_deposit_id {
+            view.insert(
+                id,
+                L1DepositOutput::new(bundle.asset_id, bundle.public_deposit_amount).unwrap(),
+            );
+        }
+        view
+    }
+
+    fn settle_honest(
+        bundle: &ShieldedV3Bundle,
+        witnesses: &[(NoteOpeningV3, ZeroizingSeed)],
+        outputs: &[NoteOpeningV3],
+        reg: &mut SettlementRegistryV3,
+    ) -> Result<bool, WireError> {
+        settle_bundle(bundle, witnesses, outputs, reg, &honest_l1_outputs(bundle))
+    }
+
+    fn verify_honest(
+        bundle: &ShieldedV3Bundle,
+        witnesses: &[(NoteOpeningV3, ZeroizingSeed)],
+        outputs: &[NoteOpeningV3],
+        reg: &SettlementRegistryV3,
+    ) -> Result<bool, WireError> {
+        verify_for_settlement(bundle, witnesses, outputs, reg, &honest_l1_outputs(bundle))
     }
 
     fn alice_note(keys: &TestKeys, amount: u64, blinding: [u8; 32]) -> NoteOpeningV3 {
@@ -605,7 +686,7 @@ mod tests {
         let (pos, anchor) = mirror.append(commitment).unwrap();
         let proof = mirror.prove(pos).unwrap();
         let (dep, outs) = build_deposit_for_opening(opening, l1, network);
-        assert!(settle_bundle(&dep, &[], &outs, reg).unwrap());
+        assert!(settle_honest(&dep, &[], &outs, reg).unwrap());
         (proof, anchor, dep, outs)
     }
 
@@ -722,9 +803,9 @@ mod tests {
         let empty = BTreeSet::new();
         assert!(fx.bundle.verify_public_authorization(&empty).unwrap());
         // Settlement must refuse: the nullifier is not the PRF derivation for this note.
-        assert!(!verify_for_settlement(&fx.bundle, &fx.witnesses, &fx.outputs, &reg).unwrap());
+        assert!(!verify_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &reg).unwrap());
         let before = registry_counts(&reg);
-        assert!(!settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
+        assert!(!settle_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
         assert_eq!(registry_counts(&reg), before);
     }
 
@@ -769,14 +850,14 @@ mod tests {
             ShieldedV3Network::Mainnet,
             false,
         );
-        assert!(settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
+        assert!(settle_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
         assert_eq!(reg.acceptance_len(), 3);
         assert!(reg.is_nullifier_spent(&fx.bundle.inputs[0].nullifier));
         assert!(reg.is_leaf_used(&alice_root, 0));
 
         // Exact replay = double-spend: rejected, registry untouched.
         let before = registry_counts(&reg);
-        assert!(!settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
+        assert!(!settle_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
         assert_eq!(registry_counts(&reg), before);
 
         // A different note (different commitment + nullifier) signed with the SAME WOTS+
@@ -795,10 +876,10 @@ mod tests {
             false,
         );
         let mut fresh = SettlementRegistryV3::new();
-        assert!(settle_bundle(&dep_a, &[], &outs_a, &mut fresh).unwrap());
-        assert!(settle_bundle(&dep_b, &[], &outs_b, &mut fresh).unwrap());
-        assert!(verify_for_settlement(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &fresh).unwrap());
-        assert!(!settle_bundle(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &mut reg).unwrap());
+        assert!(settle_honest(&dep_a, &[], &outs_a, &mut fresh).unwrap());
+        assert!(settle_honest(&dep_b, &[], &outs_b, &mut fresh).unwrap());
+        assert!(verify_honest(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &fresh).unwrap());
+        assert!(!settle_honest(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &mut reg).unwrap());
         assert_eq!(registry_counts(&reg), before);
 
         // The same second note signed with a fresh leaf settles fine.
@@ -815,7 +896,7 @@ mod tests {
             ShieldedV3Network::Mainnet,
             false,
         );
-        assert!(settle_bundle(&fx3.bundle, &fx3.witnesses, &fx3.outputs, &mut reg).unwrap());
+        assert!(settle_honest(&fx3.bundle, &fx3.witnesses, &fx3.outputs, &mut reg).unwrap());
         assert_eq!(reg.acceptance_len(), 4);
     }
 
@@ -846,14 +927,14 @@ mod tests {
             ShieldedV3Network::Mainnet,
             false,
         );
-        assert!(settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
+        assert!(settle_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
 
         let snap = reg.to_bytes();
         let restored = SettlementRegistryV3::from_bytes(&snap).unwrap();
         assert_eq!(restored, reg);
         assert_eq!(restored.to_bytes(), snap);
         // Restored registry still blocks the double-spend and still knows the anchor + L1 id.
-        assert!(!verify_for_settlement(&fx.bundle, &fx.witnesses, &fx.outputs, &restored).unwrap());
+        assert!(!verify_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &restored).unwrap());
         assert!(restored.is_anchor_accepted(&anchor));
         assert!(restored.is_l1_deposit_used(&l1));
         assert_eq!(restored.note_count(), 3);
@@ -863,11 +944,11 @@ mod tests {
         assert_eq!(registry_counts(&reg), (0, 0, 0, 0, 0, 0));
         assert!(!reg.is_anchor_accepted(&anchor));
         // The orphaned spend is now refused (unknown anchor), leaving the registry empty.
-        assert!(!settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
+        assert!(!settle_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
         assert_eq!(reg.acceptance_len(), 0);
         // The same deposit + spend can settle again on the new fork.
-        assert!(settle_bundle(&dep, &[], &dep_outs, &mut reg).unwrap());
-        assert!(settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
+        assert!(settle_honest(&dep, &[], &dep_outs, &mut reg).unwrap());
+        assert!(settle_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
         assert!(reg.rollback_to(3).is_err());
     }
 
@@ -900,7 +981,7 @@ mod tests {
             ShieldedV3Network::Mainnet,
             false,
         );
-        assert!(settle_bundle(&first.bundle, &first.witnesses, &first.outputs, &mut reg).unwrap());
+        assert!(settle_honest(&first.bundle, &first.witnesses, &first.outputs, &mut reg).unwrap());
         let after_first = registry_counts(&reg);
         assert_eq!(reg.spent_nullifier_count(), 1);
 
@@ -928,7 +1009,7 @@ mod tests {
                 first.bundle.inputs[0].nullifier
             );
             assert!(
-                !settle_bundle(&attempt.bundle, &attempt.witnesses, &attempt.outputs, &mut reg)
+                !settle_honest(&attempt.bundle, &attempt.witnesses, &attempt.outputs, &mut reg)
                     .unwrap(),
                 "rogue-seed spend {} must be refused",
                 i
@@ -978,7 +1059,7 @@ mod tests {
             .verify(&fx.bundle.anchor_root)
             .unwrap());
         // ...but the registry never produced that anchor, so settlement refuses it untouched.
-        assert!(!settle_bundle(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
+        assert!(!settle_honest(&fx.bundle, &fx.witnesses, &fx.outputs, &mut reg).unwrap());
         assert_eq!(registry_counts(&reg), (0, 0, 0, 0, 0, 0));
 
         // (b) After a genuine deposit the same-shaped spend settles — and after rolling the
@@ -1006,10 +1087,10 @@ mod tests {
             ShieldedV3Network::Mainnet,
             false,
         );
-        assert!(settle_bundle(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &mut reg2).unwrap());
+        assert!(settle_honest(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &mut reg2).unwrap());
         reg2.rollback_to(0).unwrap();
         assert!(!reg2.is_anchor_accepted(&anchor2));
-        assert!(!settle_bundle(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &mut reg2).unwrap());
+        assert!(!settle_honest(&fx2.bundle, &fx2.witnesses, &fx2.outputs, &mut reg2).unwrap());
         assert_eq!(registry_counts(&reg2), (0, 0, 0, 0, 0, 0));
     }
 
@@ -1021,20 +1102,108 @@ mod tests {
         let note = alice_note(&keys, 50_0000_0000, [0xD0; 32]);
         let (dep, outs) =
             build_deposit_for_opening(&note, l1_id(0x11, 7), ShieldedV3Network::Mainnet);
-        assert!(settle_bundle(&dep, &[], &outs, &mut reg).unwrap());
+        assert!(settle_honest(&dep, &[], &outs, &mut reg).unwrap());
         let after_first = registry_counts(&reg);
         assert_eq!(reg.acceptance_len(), 1);
         assert_eq!(reg.note_count(), 1);
 
         // Same L1 deposit again: refused, registry untouched (no second 50-token note).
-        assert!(!settle_bundle(&dep, &[], &outs, &mut reg).unwrap());
+        assert!(!settle_honest(&dep, &[], &outs, &mut reg).unwrap());
         assert_eq!(registry_counts(&reg), after_first);
 
         // The gate is the L1 id, not the note: a distinct L1 deposit settles normally.
         let (dep2, outs2) =
             build_deposit_for_opening(&note, l1_id(0x22, 7), ShieldedV3Network::Mainnet);
-        assert!(settle_bundle(&dep2, &[], &outs2, &mut reg).unwrap());
+        assert!(settle_honest(&dep2, &[], &outs2, &mut reg).unwrap());
         assert_eq!(reg.acceptance_len(), 2);
+    }
+
+    #[test]
+    fn deposit_credits_exactly_the_l1_output_it_references() {
+        // Gate #483 / audit R2 regression: the claimed deposit value is bound to the
+        // referenced L1 output's actual (asset, amount) in the node's L1 view.
+        let keys = test_keys();
+        let claimed = 50_0000_0000u64;
+        let note = alice_note(&keys, claimed, [0xD0; 32]);
+        let id = l1_id(0x33, 1);
+        let (dep, outs) =
+            build_deposit_for_opening(&note, id, ShieldedV3Network::Mainnet);
+        assert_eq!(dep.public_deposit_amount, claimed);
+        assert_eq!(dep.asset_id, 3);
+
+        let view_with = |output: Option<L1DepositOutput>| {
+            let mut view = L1DepositOutputs::new();
+            if let Some(out) = output {
+                view.insert(id, out);
+            }
+            view
+        };
+
+        // (a) Claim exceeds what the output carries; (b) output value differs either
+        // way, denomination differs, output is unknown, or the view entry itself is
+        // invalid: every case is refused with the registry untouched and the L1 id
+        // NOT consumed, so an honest retry can still settle.
+        let refused: [(&str, Option<L1DepositOutput>); 6] = [
+            (
+                "claims more than the output carries",
+                Some(L1DepositOutput::new(3, claimed - 1).unwrap()),
+            ),
+            (
+                "claims i64-bound fortune on a small output",
+                Some(L1DepositOutput::new(3, 1).unwrap()),
+            ),
+            (
+                "output carries more than claimed",
+                Some(L1DepositOutput::new(3, claimed + 1).unwrap()),
+            ),
+            (
+                "output is a different asset",
+                Some(L1DepositOutput::new(4, claimed).unwrap()),
+            ),
+            ("referenced output unknown to the L1 view", None),
+            (
+                "invalid zero-asset view entry",
+                Some(L1DepositOutput {
+                    asset_id: 0,
+                    amount: claimed,
+                }),
+            ),
+        ];
+        for (label, output) in refused {
+            let mut reg = SettlementRegistryV3::new();
+            let view = view_with(output);
+            assert!(
+                !reg.check_bundle_against_registry(&dep, &view),
+                "{label}: registry check passed"
+            );
+            assert!(
+                !settle_bundle(&dep, &[], &outs, &mut reg, &view).unwrap(),
+                "{label}: deposit settled"
+            );
+            assert_eq!(
+                registry_counts(&reg),
+                (0, 0, 0, 0, 0, 0),
+                "{label}: registry changed"
+            );
+            assert!(!reg.is_l1_deposit_used(&id), "{label}: L1 id consumed");
+        }
+
+        // (c) Exact funding — same asset, same amount — settles and consumes the id.
+        let mut reg = SettlementRegistryV3::new();
+        let exact = view_with(Some(L1DepositOutput::new(3, claimed).unwrap()));
+        assert!(reg.check_bundle_against_registry(&dep, &exact));
+        assert!(settle_bundle(&dep, &[], &outs, &mut reg, &exact).unwrap());
+        assert_eq!(reg.acceptance_len(), 1);
+        assert_eq!(reg.note_count(), 1);
+        assert!(reg.is_l1_deposit_used(&id));
+
+        // A refusal does not burn the output: after an over-claim against a smaller
+        // view is refused, the same bundle settles against the true exact view.
+        let mut reg = SettlementRegistryV3::new();
+        let small = view_with(Some(L1DepositOutput::new(3, claimed / 2).unwrap()));
+        assert!(!settle_bundle(&dep, &[], &outs, &mut reg, &small).unwrap());
+        assert!(settle_bundle(&dep, &[], &outs, &mut reg, &exact).unwrap());
+        assert_eq!(reg.note_count(), 1);
     }
 
     #[test]
@@ -1053,10 +1222,10 @@ mod tests {
         // Same note honestly deposited on both networks (distinct L1 deposits).
         let (main_dep, main_outs) =
             build_deposit_for_opening(&input, l1_id(0xC1, 0), ShieldedV3Network::Mainnet);
-        assert!(settle_bundle(&main_dep, &[], &main_outs, &mut main_reg).unwrap());
+        assert!(settle_honest(&main_dep, &[], &main_outs, &mut main_reg).unwrap());
         let (rt_dep, rt_outs) =
             build_deposit_for_opening(&input, l1_id(0xC2, 0), ShieldedV3Network::Regtest);
-        assert!(settle_bundle(&rt_dep, &[], &rt_outs, &mut regtest_reg).unwrap());
+        assert!(settle_honest(&rt_dep, &[], &rt_outs, &mut regtest_reg).unwrap());
 
         // A regtest-signed spend is valid on regtest...
         let rt_spend = build_spend(
@@ -1072,7 +1241,7 @@ mod tests {
             ShieldedV3Network::Regtest,
             false,
         );
-        assert!(settle_bundle(
+        assert!(settle_honest(
             &rt_spend.bundle,
             &rt_spend.witnesses,
             &rt_spend.outputs,
@@ -1083,7 +1252,7 @@ mod tests {
         // ...but refused by the mainnet registry even though its anchor is known there.
         assert!(main_reg.is_anchor_accepted(&anchor));
         let before = registry_counts(&main_reg);
-        assert!(!settle_bundle(
+        assert!(!settle_honest(
             &rt_spend.bundle,
             &rt_spend.witnesses,
             &rt_spend.outputs,
@@ -1092,7 +1261,7 @@ mod tests {
         .unwrap());
         assert_eq!(registry_counts(&main_reg), before);
         // Deposits are network-gated too.
-        assert!(!settle_bundle(&rt_dep, &[], &rt_outs, &mut main_reg).unwrap());
+        assert!(!settle_honest(&rt_dep, &[], &rt_outs, &mut main_reg).unwrap());
         assert_eq!(registry_counts(&main_reg), before);
     }
 
@@ -1157,7 +1326,7 @@ mod tests {
             let note = alice_note(&keys, 1_0000_0000, blind);
             let (dep, outs) =
                 build_deposit_for_opening(&note, l1_id(0xD0, i), ShieldedV3Network::Mainnet);
-            assert!(settle_bundle(&dep, &[], &outs, &mut reg).unwrap());
+            assert!(settle_honest(&dep, &[], &outs, &mut reg).unwrap());
         }
         assert_eq!(reg.acceptance_len(), 10);
         let snap = reg.to_bytes();

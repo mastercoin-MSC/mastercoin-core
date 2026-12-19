@@ -288,6 +288,53 @@ pub struct L1DepositId {
     pub vout: u32,
 }
 
+/// The value an L1 output actually carries, as seen by the node's own L1 view.
+///
+/// This is NOT bundle-supplied data: a parser/node derives it from the referenced L1
+/// transaction output itself (its Omni property id and the indivisible quantity that
+/// output holds). Settlement compares it against the bundle's claimed
+/// `public_deposit_amount` / `asset_id`, so a deposit credits exactly the funding
+/// output's value and denomination — claiming more than the output carries, or a
+/// different asset, fails closed. See
+/// `shielded_v3_settlement::SettlementRegistryV3::check_bundle_against_registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L1DepositOutput {
+    pub asset_id: u32,
+    pub amount: u64,
+}
+
+impl L1DepositOutput {
+    /// Construct a validated L1 deposit output (`asset_id` non-zero, `amount` in
+    /// `1..=MAX_SHIELDED_V3_AMOUNT`).
+    pub fn new(asset_id: u32, amount: u64) -> Result<Self, WireError> {
+        let out = Self { asset_id, amount };
+        out.validate()?;
+        Ok(out)
+    }
+
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.asset_id == 0 {
+            return Err(WireError::InvalidPayload(
+                "L1DepositOutput asset_id must be non-zero".into(),
+            ));
+        }
+        if self.amount == 0 || self.amount > MAX_SHIELDED_V3_AMOUNT {
+            return Err(WireError::InvalidPayload(format!(
+                "L1DepositOutput amount {} outside 1..={}",
+                self.amount, MAX_SHIELDED_V3_AMOUNT
+            )));
+        }
+        Ok(())
+    }
+
+    /// `true` exactly when this output funds a deposit of `amount` units of `asset_id`
+    /// — same denomination, same quantity, no more and no less. Struct-literal outputs
+    /// that bypass [`Self::new`] still fail here when they are invalid.
+    pub fn funds_exactly(&self, asset_id: u32, amount: u64) -> bool {
+        self.validate().is_ok() && self.asset_id == asset_id && self.amount == amount
+    }
+}
+
 /// Compute the deterministic `shielded v3` nullifier:
 /// `HMAC-SHA256(key = "Mastercoin:Nullifier:v3", msg = nullifier_prf_seed_32 || note_commitment_32 || leaf_position_u32_be)`.
 pub fn derive_nullifier_v3(
