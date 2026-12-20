@@ -418,12 +418,152 @@ BOOST_AUTO_TEST_CASE(snapshot_checkpoint_anchor_uses_embedded_checkpoints)
     }
     manifest.state_hash = uint256S("00000000000000000000000000000000000000000000000000000000000000ab");
     std::string error;
-    // A checkpoint carries only legacy consensus hash, so alone it cannot anchor full state.
-    BOOST_CHECK(!VerifySnapshotAnchors(manifest, checkpoints, uint256(), false, "main", -1, error));
-    // Matching checkpoint tuple plus oracle snapshot state hash anchors it.
-    BOOST_CHECK(VerifySnapshotAnchors(manifest, checkpoints, manifest.state_hash, true, "main", -1, error));
-    manifest.consensus_hash = uint256S("0000000000000000000000000000000000000000000000000000000000000001");
+    // The 562708 working height is below the mainnet cutover floor
+    // (CP-04), so on mainnet it is hard-refused even with a matching
+    // checkpoint tuple and oracle: snapshots do not yet carry
+    // dynamic activations or NFT state.
     BOOST_CHECK(!VerifySnapshotAnchors(manifest, checkpoints, manifest.state_hash, true, "main", -1, error));
+    BOOST_CHECK(error.find("627250") != std::string::npos);
+    // The checkpoint binding itself is network-independent: with the
+    // same checkpoint list on a non-mainnet manifest, a checkpoint
+    // carries only the legacy consensus hash, so alone it cannot
+    // anchor full state.
+    manifest.network = "test";
+    BOOST_CHECK(!VerifySnapshotAnchors(manifest, checkpoints, uint256(), false, "test", -1, error));
+    // Matching checkpoint tuple plus oracle snapshot state hash anchors it.
+    BOOST_CHECK(VerifySnapshotAnchors(manifest, checkpoints, manifest.state_hash, true, "test", -1, error));
+    manifest.consensus_hash = uint256S("0000000000000000000000000000000000000000000000000000000000000001");
+    BOOST_CHECK(!VerifySnapshotAnchors(manifest, checkpoints, manifest.state_hash, true, "test", -1, error));
+}
+
+// Mainnet sub-627250 cutover hard-refusal (CP-04): with a genuine
+// oracle and no checkpoint in the way, only the cutover floor can
+// refuse height 627249 on mainnet, and height 627250 must pass it.
+// Deleting the floor check in VerifySnapshotAnchors() makes the
+// 627249 case verify and this test fail. Non-mainnet manifests are
+// not subject to the floor.
+BOOST_AUTO_TEST_CASE(snapshot_mainnet_sub627250_cutover_refused)
+{
+    SnapshotManifest manifest;
+    manifest.format_version = SNAPSHOT_FORMAT_VERSION;
+    manifest.network = "main";
+    manifest.block_hash = uint256S("00000000000000000000000000000000000000000000000000000000000000aa");
+    manifest.consensus_hash = uint256S("00000000000000000000000000000000000000000000000000000000000000bb");
+    manifest.state_hash = uint256S("00000000000000000000000000000000000000000000000000000000000000cc");
+    const std::vector<ConsensusCheckpoint> noCheckpoints;
+    std::string error;
+
+    manifest.cutover_height = SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT - 1;
+    BOOST_CHECK(!VerifySnapshotAnchors(manifest, noCheckpoints, manifest.state_hash, true, "main", -1, error));
+    BOOST_CHECK(error.find("627250") != std::string::npos);
+
+    manifest.cutover_height = SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT;
+    BOOST_CHECK(VerifySnapshotAnchors(manifest, noCheckpoints, manifest.state_hash, true, "main", -1, error));
+
+    manifest.network = "regtest";
+    manifest.cutover_height = 100;
+    BOOST_CHECK(VerifySnapshotAnchors(manifest, noCheckpoints, manifest.state_hash, true, "regtest", -1, error));
+}
+
+// Truncated snapshot refused: a payload file cut short after export
+// (partial download / truncated copy) no longer matches the
+// manifest SHA-256, so import must refuse before loading anything
+// and leave live state untouched.
+BOOST_AUTO_TEST_CASE(snapshot_import_rejects_truncated_snapshot)
+{
+    const uint256 replayHash = PopulateState(*this);
+    const uint256 oracleHash = GetSnapshotStateHash();
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    std::string error;
+    BOOST_REQUIRE(ExportSnapshot(dir, tip, error));
+
+    const fs::path spinfoPath = dir / "spinfo.dat";
+    const auto fullSize = fs::file_size(spinfoPath);
+    BOOST_REQUIRE_GT(fullSize, 0u);
+    fs::resize_file(spinfoPath, fullSize / 2);
+
+    int importedHeight = -1;
+    BOOST_CHECK(!ImportSnapshot(dir, oracleHash, true, tip->nHeight, importedHeight, error));
+    BOOST_CHECK_EQUAL(importedHeight, -1);
+    BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 7000);
+    BOOST_CHECK(GetConsensusHash() == replayHash);
+    // No boot-2 marker may be persisted for a refused import.
+    BOOST_CHECK_EQUAL(pDbSpInfo->getSnapshotCutover(), -1);
+}
+
+// Wrong-network snapshot refused: a snapshot exported for another
+// network (manifest relabelled to mainnet; this node is regtest)
+// must be refused at the network binding, before any payload load,
+// even with the genuine oracle hash for its state.
+BOOST_AUTO_TEST_CASE(snapshot_import_rejects_wrong_network)
+{
+    const uint256 replayHash = PopulateState(*this);
+    const uint256 oracleHash = GetSnapshotStateHash();
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    std::string error;
+    BOOST_REQUIRE(ExportSnapshot(dir, tip, error));
+
+    EditManifestValue(dir, "network", "main");
+
+    SnapshotManifest verified;
+    BOOST_CHECK(!VerifySnapshotFiles(dir, oracleHash, true, tip->nHeight, verified, error));
+    BOOST_CHECK(error.find("network") != std::string::npos);
+    int importedHeight = -1;
+    BOOST_CHECK(!ImportSnapshot(dir, oracleHash, true, tip->nHeight, importedHeight, error));
+    BOOST_CHECK_EQUAL(importedHeight, -1);
+    BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 7000);
+    BOOST_CHECK(GetConsensusHash() == replayHash);
+    BOOST_CHECK_EQUAL(pDbSpInfo->getSnapshotCutover(), -1);
+}
+
+// Boot-2 restart preserves snapshot state (CP-04): a successful
+// import persists the cutover marker in MP_spinfo, and the boot-time
+// transaction existence check with that marker skips checkpoints at
+// or below the cutover (absent from MP_txlist by design) while still
+// verifying checkpoints above it. Without the marker/skip, a normal
+// restart after -omnisnapshot finds none of the embedded mainnet
+// transaction checkpoints and clear_all_state() wipes the imported
+// state. Deleting the skip (or the marker write) makes this fail.
+BOOST_AUTO_TEST_CASE(snapshot_boot2_marker_skips_precutover_tx_checkpoints)
+{
+    PopulateState(*this);
+    const uint256 oracleHash = GetSnapshotStateHash();
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    std::string error;
+    BOOST_REQUIRE(ExportSnapshot(dir, tip, error));
+    BOOST_CHECK_EQUAL(pDbSpInfo->getSnapshotCutover(), -1);
+
+    mp_tally_map.clear();
+    pDbSpInfo->Clear();
+    int importedHeight = -1;
+    BOOST_REQUIRE_MESSAGE(ImportSnapshot(dir, oracleHash, true, tip->nHeight, importedHeight, error), error);
+    BOOST_CHECK_EQUAL(pDbSpInfo->getSnapshotCutover(), tip->nHeight);
+
+    // Simulate the mainnet boot-2 check: a transaction checkpoint at
+    // the cutover whose tx is not (and cannot be) in MP_txlist.
+    const std::vector<TransactionCheckpoint> atCutover = {
+        {tip->nHeight, uint256S("00000000000000000000000000000000000000000000000000000000000000dd")},
+    };
+    // Pre-fix behaviour (no skip): the missing pre-cutover tx fails
+    // the check — this is the self-wipe trigger.
+    BOOST_CHECK(!VerifyTransactionExistence(tip->nHeight, -1, atCutover));
+    // With the persisted cutover as the skip bound the same check
+    // passes, so the restart keeps the imported state.
+    BOOST_CHECK(VerifyTransactionExistence(tip->nHeight,
+            pDbSpInfo->getSnapshotCutover(), atCutover));
+    BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 7000);
+
+    // The exemption ends at the cutover: a missing checkpoint above
+    // it still fails, so post-cutover history stays verified.
+    const std::vector<TransactionCheckpoint> aboveCutover = {
+        {tip->nHeight + 10, uint256S("00000000000000000000000000000000000000000000000000000000000000ee")},
+    };
+    BOOST_CHECK(!VerifyTransactionExistence(tip->nHeight + 10,
+            pDbSpInfo->getSnapshotCutover(), aboveCutover));
+
+    // A wipe/full reparse drops the marker and with it the exemption.
+    pDbSpInfo->Clear();
+    BOOST_CHECK_EQUAL(pDbSpInfo->getSnapshotCutover(), -1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

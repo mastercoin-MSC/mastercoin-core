@@ -400,6 +400,31 @@ bool CMPSPInfo::getWatermark(uint256& watermark, int& block) const
     return Read(CWattermarkKey{}, CWattermarkValue{watermark, block});
 }
 
+struct CSnapshotCutoverKey {
+    static constexpr uint8_t prefix = 'S';
+    SERIALIZE_METHODS(CSnapshotCutoverKey, obj) {}
+};
+
+struct CSnapshotCutoverValue {
+    CRef<int> blockHeight;
+
+    SERIALIZE_METHODS(CSnapshotCutoverValue, obj) {
+        READWRITE(obj.blockHeight);
+    }
+};
+
+void CMPSPInfo::setSnapshotCutover(int block)
+{
+    Write(CSnapshotCutoverKey{}, CSnapshotCutoverValue{block});
+}
+
+int CMPSPInfo::getSnapshotCutover() const
+{
+    int block = -1;
+    if (!Read(CSnapshotCutoverKey{}, CSnapshotCutoverValue{block})) return -1;
+    return block;
+}
+
 void CMPSPInfo::printAll() const
 {
     // print off the hard coded MSC and TMSC entries

@@ -1665,10 +1665,27 @@ int mastercore_init(node::NodeContext& node)
     }
     bool noPreviousState = (nWaterlineBlock <= 0);
 
-    // consistency check; a verified snapshot replaces the transaction
-    // existence check for pre-cutover history (its databases are
-    // excluded from the snapshot by design, see FAST-SYNC-PHASE2-NOTES.md)
-    bool inconsistentDb = !snapshotImported && !VerifyTransactionExistence(nWaterlineBlock);
+    // Consistency check. A verified snapshot replaces the transaction
+    // existence check for pre-cutover history: MP_txlist is excluded
+    // from snapshots by design (see FAST-SYNC-PHASE2-NOTES.md), so the
+    // embedded transaction checkpoints at or below the cutover can
+    // never be found in it. The exemption must survive the importing
+    // boot: ImportSnapshot() records the cutover in MP_spinfo, and a
+    // later normal restart (no -omnisnapshot, snapshotImported false)
+    // reads it back here. Without the persisted marker every such
+    // restart would misread its own snapshot-bootstrapped databases
+    // as inconsistent and clear_all_state() would wipe them (CP-04).
+    // Checkpoints above the cutover are still verified in full, and
+    // a forced replay or wrong DB version never uses the marker.
+    const int snapshotCutover = (forceFullReplay || wrongDBVersion)
+            ? -1 : pDbSpInfo->getSnapshotCutover();
+    if (snapshotCutover >= 0 && !snapshotImported) {
+        PrintToLog("Snapshot-bootstrapped state detected (cutover block %d); "
+                   "skipping transaction existence check at or below the cutover\n",
+                snapshotCutover);
+    }
+    bool inconsistentDb = !VerifyTransactionExistence(nWaterlineBlock, snapshotCutover,
+            ConsensusParams().GetTransactions());
     if (inconsistentDb || wrongDBVersion || noPreviousState) {
         nWaterlineBlock = -1; // force a clear_all_state and parse from start
     }

@@ -100,3 +100,46 @@ have an independent replay reproduce it, then set the parameter.
   snapshot bootstrap after `-startclean` matching the replay hash,
   tampered snapshot falling back to full reparse, and
   `-omniforcefullreplay`.
+
+## CP-04 consolidation (PRs #615/#597)
+
+- This line is based on PR #615's separate snapshot-verification
+  hash: `GetConsensusHash()` keeps its legacy v0.12 definition and
+  `GetSnapshotStateHash()` anchors snapshot imports. PR #597's
+  redefinition of `GetConsensusHash()` to the extended definition,
+  with a legacy OR-fallback in `VerifyCheckpoint()`, is **not**
+  carried over: the extended and legacy hashes differ by
+  construction, so the redefinition cannot be shown
+  consensus-identical on `main` (it would change the consensus-hash
+  RPCs and checkpoint semantics). Flagged for the maintainer here
+  and in the PR body.
+- From PR #597 this line takes the CI/inventory fixes: the
+  validation-interface queue drain in the snapshot test fixture
+  (already in #615's tests) and the regenerated
+  `doc/mastercoin/OPERATOR-CONFIG.md` inventory for the four
+  `-omnisnapshot*` flags. `FEATURE-GATES.md` needs no change here
+  because no `rules.h` gate declaration or line number moves (the
+  inventory tools' `--check` modes both pass on this line).
+- Boot-2 self-wipe fixed: `ImportSnapshot()` persists the cutover
+  height in `MP_spinfo` (`CMPSPInfo::setSnapshotCutover`), and
+  `mastercore_init()` passes it to
+  `VerifyTransactionExistence(block, skipUpToBlock, ...)` so a
+  normal restart after `-omnisnapshot` skips the embedded
+  transaction checkpoints at or below the cutover (absent from the
+  excluded `MP_txlist` by design) instead of declaring its own
+  databases inconsistent and calling `clear_all_state()`.
+  Checkpoints above the cutover are still verified; any wipe or
+  forced full replay clears the marker.
+- Mainnet cutover floor: while dynamic Type-65534 activations
+  (`MP_txlist`) and `OMNI_nftdb` are excluded, mainnet snapshots
+  with `cutover_height < 627250` are hard-refused in
+  `VerifySnapshotAnchors()` (`SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT`).
+  This refuses the 562708 working height on mainnet until those
+  records are carried and committed to by the state hash.
+- `static_assert(std::size(SNAPSHOT_FILE_PREFIX) == NUM_FILETYPES)`
+  guards the persist-file prefix table against `FILETYPES` growth.
+- New refusal tests: `snapshot_boot2_marker_skips_precutover_tx_checkpoints`,
+  `snapshot_mainnet_sub627250_cutover_refused`,
+  `snapshot_import_rejects_truncated_snapshot`,
+  `snapshot_import_rejects_wrong_network`, plus a boot-2 restart in
+  `test/functional/omni_snapshot.py`.

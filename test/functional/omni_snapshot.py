@@ -54,6 +54,21 @@ class OmniSnapshotTest(BitcoinTestFramework):
         assert_equal(node.omni_getbalance(recipient, 3)['balance'], "1000")
         assert_equal(node.omni_getcurrentconsensushash()['consensushash'], replay_hash)
 
+        # Boot-2 (CP-04): a normal restart with no -startclean and no
+        # -omnisnapshot must keep the snapshot-bootstrapped state. The
+        # persisted cutover marker tells the boot-time transaction
+        # existence check that pre-cutover MP_txlist history is absent
+        # by design; without it this restart wipes its own state and
+        # reparses (on mainnet, where the check has embedded
+        # checkpoints, the balance assertions below would still pass
+        # after a full reparse — the unit test
+        # snapshot_boot2_marker_skips_precutover_tx_checkpoints pins
+        # the marker/skip itself).
+        self.restart_node(0, extra_args=['-txindex=1', '-omniactivationallowsender=any'])
+        assert_equal(node.omni_getinfo()['block'], tip)
+        assert_equal(node.omni_getbalance(recipient, 3)['balance'], "1000")
+        assert_equal(node.omni_getcurrentconsensushash()['consensushash'], replay_hash)
+
         # Tampered snapshot: rejected in full, node falls back to a
         # full reparse and still reaches the replay state.
         balances = [f for f in os.listdir(snapdir) if f.startswith("balances-")][0]

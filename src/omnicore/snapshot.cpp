@@ -36,6 +36,7 @@
 #include <util/system.h>
 
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -49,11 +50,18 @@ namespace mastercore
 
 const int SNAPSHOT_FORMAT_VERSION = 1;
 const int SNAPSHOT_CUTOVER_WORKING_HEIGHT = 562708;
+const int SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT = 627250;
 
 // Must match statePrefix[] in persistence.cpp (enum FILETYPES order).
 static const char* const SNAPSHOT_FILE_PREFIX[NUM_FILETYPES] = {
     "balances", "offers", "accepts", "globals", "crowdsales", "mdexorders", "pegstate",
 };
+// Guard the prefix table against FILETYPES growth: the loops below
+// index SNAPSHOT_FILE_PREFIX[i] for every i < NUM_FILETYPES, so a new
+// persist file type without a matching prefix would read past the
+// table instead of failing this build.
+static_assert(std::size(SNAPSHOT_FILE_PREFIX) == static_cast<std::size_t>(NUM_FILETYPES),
+        "SNAPSHOT_FILE_PREFIX must name every MP_persist file type");
 static const char* const SNAPSHOT_SPINFO_FILE = "spinfo.dat";
 static const char* const SNAPSHOT_MANIFEST_FILE = "manifest.txt";
 
@@ -180,6 +188,26 @@ bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
     if (expectedHeight >= 0 && manifest.cutover_height != expectedHeight) {
         error = strprintf("snapshot cutover height %d does not match configured %d",
                 manifest.cutover_height, expectedHeight);
+        return false;
+    }
+    // Mainnet cutover floor (CP-04): snapshots exclude the history
+    // databases that carry dynamic Type-65534 feature activations
+    // (MP_txlist) and non-fungible token state (OMNI_nftdb), and the
+    // snapshot state hash does not yet commit to either. Until those
+    // are included, a mainnet snapshot below block 627250 (the
+    // FREEDEX on-chain activation height, the first dynamic
+    // activation a snapshot-bootstrapped node cannot reconstruct
+    // from the snapshot alone) is refused outright rather than
+    // imported with silently incomplete activation/NFT state. This
+    // also refuses the 562708 working height on mainnet. The floor
+    // keys off the manifest's own network so it cannot be dodged by
+    // omitting the expected network; other networks keep their
+    // static consensus-parameter defaults and are unaffected.
+    if (manifest.network == "main" &&
+            manifest.cutover_height < SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT) {
+        error = strprintf("mainnet snapshot cutover height %d is below the minimum %d: "
+                "snapshots do not yet carry dynamic feature activations or NFT state",
+                manifest.cutover_height, SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT);
         return false;
     }
     bool anchored = false;
@@ -473,9 +501,15 @@ bool ImportSnapshot(const fs::path& dir, const uint256& oracleStateHash,
             return false;
         }
     }
-    // Same watermark the persist path writes: no marker distinguishes
-    // a snapshot-bootstrapped node once it is at the cutover state.
+    // Same watermark the persist path writes, plus the snapshot
+    // cutover marker: a snapshot-bootstrapped node must remain
+    // distinguishable on later restarts, because its MP_txlist has
+    // no pre-cutover records and the boot-time transaction existence
+    // check would otherwise wipe the imported state (CP-04). The
+    // marker is written only here, after every verification above
+    // has passed, and Clear() removes it on any wipe/full reparse.
     pDbSpInfo->setWatermark(manifest.block_hash, manifest.cutover_height);
+    pDbSpInfo->setSnapshotCutover(manifest.cutover_height);
     importedHeight = manifest.cutover_height;
     return true;
 }

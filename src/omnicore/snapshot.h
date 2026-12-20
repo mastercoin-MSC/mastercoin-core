@@ -28,6 +28,15 @@ extern const int SNAPSHOT_FORMAT_VERSION;
 //! -omnisnapshotcutover parameter, never this constant alone.
 extern const int SNAPSHOT_CUTOVER_WORKING_HEIGHT;
 
+//! Minimum cutover height accepted for a mainnet snapshot (CP-04).
+//! Snapshots exclude MP_txlist (dynamic Type-65534 activations) and
+//! OMNI_nftdb, so mainnet imports below this height — the FREEDEX
+//! on-chain activation height, including the 562708 working height
+//! above — are hard-refused until those records are carried and
+//! committed to by the snapshot state hash. Other networks are not
+//! subject to the floor.
+extern const int SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT;
+
 /** Manifest of a verified state snapshot (spec section 4). */
 struct SnapshotManifest
 {
@@ -94,9 +103,12 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
  * then GetConsensusHash()/GetSnapshotStateHash()/GetMetaDExHash()/
  * GetBalancesHash() over the restored state must match the manifest.
  * Any post-load mismatch discards the restored state in full (the
- * caller falls back to a full reparse); no partial state is kept and
- * no marker of the import path is persisted. On success
- * importedHeight is the cutover height.
+ * caller falls back to a full reparse) and no partial state is kept.
+ * On success the cutover height is persisted in MP_spinfo
+ * (CMPSPInfo::setSnapshotCutover) so later restarts know pre-cutover
+ * MP_txlist history is intentionally absent and do not wipe the
+ * imported state as inconsistent (CP-04); importedHeight is the
+ * cutover height.
  */
 bool ImportSnapshot(const fs::path& dir, const uint256& oracleStateHash,
         bool hasOracle, int expectedHeight, int& importedHeight, std::string& error);
