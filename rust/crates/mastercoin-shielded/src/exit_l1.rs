@@ -744,6 +744,12 @@ pub enum IgnoredReason {
     /// More than one MCEX publication in the spending tx:
     /// ambiguous, refused rather than guessed.
     MultipleMarkers,
+    /// MCEX-bearing spend of a vault the registry knows (retired
+    /// by a confirmed rotation, or reserved as a pending
+    /// rotation's destination) but has no LIVE binding for.
+    /// Recorded loudly here instead of being silently skipped:
+    /// a confirmed exit must never vanish in scan.
+    ConfirmedExitForUnboundVault,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -811,6 +817,24 @@ fn extract_exits(
         for inp in &tx.inputs {
             let vault = from_wire_outpoint(&inp.previous_output);
             let Some(bound_note) = registry.bound_note_for_vault(&vault) else {
+                // Not a live vault. An MCEX-bearing spend of a
+                // vault the registry knows historically (retired
+                // by rotation, or a pending rotation's reserved
+                // destination) is a confirmed exit with nowhere
+                // to import: record it loudly instead of silently
+                // dropping it. Ordinary non-vault inputs and
+                // marker-free spends of unknown outpoints are not
+                // exits and stay unrecorded.
+                if !markers.is_empty()
+                    && (registry.is_superseded_vault(&vault)
+                        || registry.is_pending_new_vault(&vault))
+                {
+                    scan.ignored.push(IgnoredSpend {
+                        vault_outpoint: vault,
+                        spending_txid: txid,
+                        reason: IgnoredReason::ConfirmedExitForUnboundVault,
+                    });
+                }
                 continue;
             };
             let ignored = |reason| IgnoredSpend {

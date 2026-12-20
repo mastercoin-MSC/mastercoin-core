@@ -7,8 +7,10 @@
 //! implementable. These tests pin the registry half now provided by
 //! `BindingRegistry::rotate` / `plan_note_rotation`:
 //!
-//! - one note, one live binding, at all times (in-place leaf move,
-//!   stable leaf index, superseded pair kept as history only);
+//! - one note, one live binding, at all times (in-place leaf move
+//!   at confirmation, stable leaf index, superseded pair kept as
+//!   history only; planning alone stages the rotation and leaves
+//!   the old vault live — see `rotation_confirmation.rs`);
 //! - a note spent before rotation stays spent and cannot rotate;
 //! - rotation needs the old holder's authority (no operator-only
 //!   re-binding) and a rotated vault the stated holder controls;
@@ -79,6 +81,12 @@ fn rotation_moves_the_one_live_binding_and_mints_a_fresh_exit() {
         &holder_a(),
     )
     .unwrap();
+
+    // Staged only: the old vault is still live until the
+    // rotation transaction confirms.
+    assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
+    assert_eq!(f.reg.root(), old_root);
+    assert!(confirm_note_rotation(&mut f.reg, &ledger, &nr, ROTATION_CONFIRMATIONS).is_ok());
 
     // One live binding, same leaf, no growth.
     assert_eq!(nr.binding_index, f.idx);
@@ -168,6 +176,9 @@ fn exit_against_old_vault_refused_after_rotation_new_vault_works() {
     )
     .unwrap();
     let new_pkg = nr.new_exit_package.clone();
+    // The rotation transaction confirms: only now does the old
+    // vault retire.
+    assert!(confirm_note_rotation(&mut f.reg, &ledger, &nr, ROTATION_CONFIRMATIONS).is_ok());
 
     // Import path: old-vault evidence is refused and spends nothing.
     assert_eq!(
@@ -381,6 +392,7 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     )
     .unwrap();
     let pkg_b = first.new_exit_package.clone();
+    assert!(confirm_note_rotation(&mut f.reg, &ledger, &first, ROTATION_CONFIRMATIONS).is_ok());
 
     let op_c = op(0xA2, 0);
     let second = plan_note_rotation(
@@ -389,6 +401,7 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     )
     .unwrap();
     let pkg_c = second.new_exit_package.clone();
+    assert!(confirm_note_rotation(&mut f.reg, &ledger, &second, ROTATION_CONFIRMATIONS).is_ok());
 
     // Still one live binding at the original leaf; only C resolves.
     assert_eq!(f.reg.leaf_count(), 1);
