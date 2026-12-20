@@ -14,9 +14,12 @@
 //!   (bool: this address was already spent from, so its public key is
 //!   revealed), `first_reveal_txid`, `mcqr_bound` (bool: an MCQR Type 200
 //!   binding record for this address was imported / is known bound),
-//!   `script_hex` (optional raw scriptPubKey; when present it is classified
-//!   directly, which is how QSB hash-only entries are recognised).
+//!   `script_hex` (optional raw scriptPubKey; classified alongside the
+//!   address and the worse of the two postures wins, so a script can never
+//!   make an entry look safer than its own address does).
 //! - Malformed rows fail the whole import closed: no partial report.
+//!   Unknown or mis-cased field names and duplicate keys/columns are
+//!   malformed, never silently ignored.
 
 use std::collections::BTreeMap;
 
@@ -26,6 +29,17 @@ use mastercoin_wire::Address;
 use crate::quantum_hygiene::{
     classify_address_quantum_posture, classify_script_quantum_posture, ScriptQuantumPosture,
 };
+
+const KNOWN_FIELDS: &[&str] = &[
+    "address",
+    "txid",
+    "vout",
+    "sats",
+    "spent_from",
+    "first_reveal_txid",
+    "mcqr_bound",
+    "script_hex",
+];
 
 const SECRET_FIELD_MARKERS: &[&str] = &[
     "wif", "secret", "private", "privkey", "seed", "mnemonic", "xprv", "key",
@@ -175,6 +189,15 @@ fn action_for(posture: ScriptQuantumPosture, revealed: bool, mcqr_bound: bool) -
     }
 }
 
+/// The more urgent (lower severity rank) of two postures; `a` wins ties.
+fn worse_posture(a: ScriptQuantumPosture, b: ScriptQuantumPosture) -> ScriptQuantumPosture {
+    if severity_for(b, false) < severity_for(a, false) {
+        b
+    } else {
+        a
+    }
+}
+
 fn severity_for(posture: ScriptQuantumPosture, mcqr_bound: bool) -> u8 {
     match posture {
         ScriptQuantumPosture::ExposedKeyAtRest => 0,
@@ -214,16 +237,19 @@ pub fn scan_wallet_entries(entries: &[WalletEntry]) -> Result<WalletQuantumRepor
     let mut exposed_count = 0usize;
     let mut unbound_hashed_count = 0usize;
     for e in entries {
+        // The address is always parsed and classified, even when a
+        // script_hex is present: a script may only make an entry look
+        // worse, never better, than its own address says (B1: a hashed
+        // script_hex must not downgrade an exposed P2TR address).
+        let addr = Address::parse(&e.address)
+            .map_err(|err| format!("invalid address '{}': {err}", e.address))?;
+        let addr_posture = classify_address_quantum_posture(&addr);
         let base = match &e.script_hex {
             Some(h) => {
                 let spk = hex::decode(h).map_err(|err| format!("bad script_hex: {err}"))?;
-                classify_script_quantum_posture(&spk)
+                worse_posture(addr_posture, classify_script_quantum_posture(&spk))
             }
-            None => {
-                let addr = Address::parse(&e.address)
-                    .map_err(|err| format!("invalid address '{}': {err}", e.address))?;
-                classify_address_quantum_posture(&addr)
-            }
+            None => addr_posture,
         };
         let revealed_here = revealed_addrs.contains_key(&e.address);
         let posture = if revealed_here
@@ -296,6 +322,15 @@ fn entry_from_fields(
         if is_secret_field(k) {
             return Err(format!(
                 "{ctx}: field '{k}' looks like secret material; imports must never carry keys"
+            ));
+        }
+        // Unknown or mis-cased fields (e.g. `Spent_From`) are refused, not
+        // silently ignored: a dropped flag would report revealed-key
+        // funds as safely hashed (B3).
+        if !KNOWN_FIELDS.contains(&k.as_str()) {
+            return Err(format!(
+                "{ctx}: unknown field '{k}' (known fields: {})",
+                KNOWN_FIELDS.join(",")
             ));
         }
     }
@@ -440,7 +475,9 @@ fn parse_json_import(text: &str) -> Result<Vec<WalletEntry>, String> {
                     raw.to_string()
                 }
             };
-            fields.insert(key, value);
+            if fields.insert(key.clone(), value).is_some() {
+                return Err(format!("json import: duplicate key '{key}'"));
+            }
             skip_ws(&mut i);
             if i < b.len() && b[i] == b',' {
                 i += 1;
@@ -471,6 +508,11 @@ fn parse_csv_import(text: &str) -> Result<Vec<WalletEntry>, String> {
         .collect();
     if !headers.iter().any(|h| h == "address") {
         return Err("csv import: header must include an address column".to_string());
+    }
+    for (idx, h) in headers.iter().enumerate() {
+        if headers[..idx].contains(h) {
+            return Err(format!("csv import: duplicate column '{h}'"));
+        }
     }
     for h in &headers {
         if is_secret_field(h) {
@@ -589,6 +631,10 @@ pub struct MigrationPlan {
     pub sweeps: Vec<SweepSkeleton>,
     /// Exposed entries that cannot be swept yet (missing outpoint data).
     pub incomplete: Vec<String>,
+    /// Entries at unclassified scripts: never swept or bound by this plan,
+    /// and never silently dropped either (B2) — the holder must classify
+    /// them manually before trusting the plan as complete.
+    pub manual_review: Vec<String>,
     pub binds: Vec<McqrBindPlan>,
     pub sweep_total_sats: u64,
 }
@@ -614,6 +660,11 @@ impl MigrationPlan {
             .iter()
             .map(|a| format!("\"{}\"", json_escape(a)))
             .collect();
+        let manual_review: Vec<String> = self
+            .manual_review
+            .iter()
+            .map(|a| format!("\"{}\"", json_escape(a)))
+            .collect();
         let binds: Vec<String> = self
             .binds
             .iter()
@@ -627,10 +678,11 @@ impl MigrationPlan {
             })
             .collect();
         format!(
-            "{{\"destination\":\"{}\",\"sweeps\":[{}],\"incomplete\":[{}],\"binds\":[{}],\"sweep_total_sats\":{},\"unsigned\":true}}",
+            "{{\"destination\":\"{}\",\"sweeps\":[{}],\"incomplete\":[{}],\"manual_review\":[{}],\"binds\":[{}],\"sweep_total_sats\":{},\"unsigned\":true}}",
             json_escape(&self.destination),
             sweeps.join(","),
             incomplete.join(","),
+            manual_review.join(","),
             binds.join(","),
             self.sweep_total_sats
         )
@@ -648,6 +700,11 @@ impl MigrationPlan {
         for a in &self.incomplete {
             out.push_str(&format!(
                 "incomplete: exposed entry at {a} lacks txid/vout/sats; re-import with outpoint data to sweep\n"
+            ));
+        }
+        for a in &self.manual_review {
+            out.push_str(&format!(
+                "manual_review: unknown script at {a}; classify it manually, this plan neither sweeps nor binds it\n"
             ));
         }
         for b in &self.binds {
@@ -691,6 +748,7 @@ pub fn build_migration_plan(
     }
     let mut sweeps = Vec::new();
     let mut incomplete = Vec::new();
+    let mut manual_review = Vec::new();
     let mut binds = Vec::new();
     let mut sweep_total_sats = 0u64;
     for e in &report.entries {
@@ -720,6 +778,7 @@ pub fn build_migration_plan(
                     });
                 }
             }
+            ScriptQuantumPosture::UnknownScript => manual_review.push(e.address.clone()),
             _ => {}
         }
     }
@@ -727,6 +786,7 @@ pub fn build_migration_plan(
         destination: destination.to_string(),
         sweeps,
         incomplete,
+        manual_review,
         binds,
         sweep_total_sats,
     })
@@ -871,6 +931,71 @@ mod tests {
         // P2TR destination is exposed-at-rest: fail closed.
         let err = build_migration_plan(&rep, &p2tr).unwrap_err();
         assert!(err.contains("not hashed-at-rest"), "got: {err}");
+    }
+
+    #[test]
+    fn attack_b1_script_hex_cannot_downgrade_p2tr_address_to_hashed() {
+        // B1 attack: an exposed P2TR address paired with a hashed-at-rest
+        // script_hex must never be reported as safely hashed; the worse of
+        // the address posture and the script posture wins.
+        let (p2pkh, _, p2tr) = addrs();
+        let hashed_spk = hex::encode(&Address::parse(&p2pkh).unwrap().script_pubkey());
+        let json = format!(
+            "[{{\"address\":\"{p2tr}\",\"sats\":7777,\"script_hex\":\"{hashed_spk}\"}}]"
+        );
+        let rep = scan_wallet_import(&json).unwrap();
+        assert_eq!(rep.entries[0].posture, ScriptQuantumPosture::ExposedKeyAtRest);
+        assert_eq!(rep.exposed_count, 1);
+        assert_eq!(rep.exposed_sats, 7777);
+        // Reverse direction: a hashed address paired with an exposed
+        // script_hex is exposed too.
+        let exposed_spk = hex::encode(&Address::parse(&p2tr).unwrap().script_pubkey());
+        let json = format!(
+            "[{{\"address\":\"{p2pkh}\",\"sats\":5,\"script_hex\":\"{exposed_spk}\"}}]"
+        );
+        let rep = scan_wallet_import(&json).unwrap();
+        assert_eq!(rep.entries[0].posture, ScriptQuantumPosture::ExposedKeyAtRest);
+        // A script_hex must not smuggle in an unparseable address either.
+        let json = format!("[{{\"address\":\"not-an-address\",\"script_hex\":\"{hashed_spk}\"}}]");
+        assert!(scan_wallet_import(&json).is_err());
+    }
+
+    #[test]
+    fn attack_b2_unknown_script_is_not_dropped_from_migration_plan() {
+        // B2 attack: an UnknownScript entry must surface in the migration
+        // plan as manual review, never vanish (which would read as "no
+        // action needed" for funds at an unclassified script).
+        let (p2pkh, p2wpkh, _) = addrs();
+        let txid = "cc".repeat(32);
+        let json = format!(
+            "[{{\"address\":\"{p2pkh}\",\"txid\":\"{txid}\",\"vout\":0,\"sats\":999,\"script_hex\":\"51\"}}]"
+        );
+        let plan = plan_wallet_migration_import(&json, &p2wpkh).unwrap();
+        assert_eq!(plan.manual_review, vec![p2pkh.clone()]);
+        assert!(plan.sweeps.is_empty());
+        assert!(plan.binds.is_empty());
+        assert_eq!(plan.sweep_total_sats, 0);
+        assert!(plan.to_json().contains("\"manual_review\""));
+        assert!(plan.to_text().contains("manual_review"));
+    }
+
+    #[test]
+    fn attack_b3_unknown_or_misscased_keys_fail_closed() {
+        // B3 attack: a mis-cased `Spent_From` must not be silently ignored
+        // (that would report a revealed-key address as safely hashed).
+        let (p2pkh, _, _) = addrs();
+        let json = format!("[{{\"address\":\"{p2pkh}\",\"sats\":1,\"Spent_From\":true}}]");
+        assert!(scan_wallet_import(&json).is_err());
+        // Any other unknown key is refused too: silent drops hide data loss.
+        let json = format!("[{{\"address\":\"{p2pkh}\",\"note\":\"hi\"}}]");
+        assert!(scan_wallet_import(&json).is_err());
+        let csv = format!("address,notes\n{p2pkh},hi\n");
+        assert!(scan_wallet_import(&csv).is_err());
+        // A duplicated key must not let the later value silently win.
+        let json = format!(
+            "[{{\"address\":\"{p2pkh}\",\"spent_from\":true,\"spent_from\":false}}]"
+        );
+        assert!(scan_wallet_import(&json).is_err());
     }
 
     #[test]
