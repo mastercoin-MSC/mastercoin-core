@@ -562,7 +562,7 @@ fn test_live_wallet_daemon_subaddress_http_e2e() {
         "/v2/pegin",
         Some(&admin_hex),
         Some(&format!(
-            r#"{{"commitment":"{pegin_c}","note_pk":"{pegin_pk}","envelope_hex":"{pegin_env_hex}"}}"#
+            r#"{{"commitment":"{pegin_c}","note_pk":"{pegin_pk}","envelope_hex":"{pegin_env_hex}","deposit_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
         )),
     )
     .expect("pool accepts Alice subaddress peg-in");
@@ -580,10 +580,11 @@ fn test_live_wallet_daemon_subaddress_http_e2e() {
             "/v2/pegin",
             Some(&admin_hex),
             Some(&format!(
-                r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{:064x}"}}"#,
                 hex::encode(&c),
                 hex::encode(&pk),
-                hex::encode(&env)
+                hex::encode(&env),
+                0xbb00 + i
             )),
         )
         .expect("pool accepts decoy peg-in");

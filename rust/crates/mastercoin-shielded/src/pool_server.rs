@@ -49,6 +49,24 @@ const WAL_REC_SWAP_REFUND: u8 = 0x06;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
+/// A peg-in deposit id is an L1 txid (64 hex chars) with an optional
+/// `:<vout>` suffix for native-BTC deposit outputs (census C1).
+pub fn validate_pegin_deposit_id(deposit_id: &str) -> Result<(), String> {
+    let (txid, vout) = match deposit_id.split_once(':') {
+        Some((t, v)) => (t, Some(v)),
+        None => (deposit_id, None),
+    };
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("pegin deposit_id must start with a 64-hex L1 txid".to_string());
+    }
+    if let Some(v) = vout {
+        if v.is_empty() || v.len() > 10 || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("pegin deposit_id vout suffix must be decimal digits".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn validate_wal_operator_id(op_id: &str) -> Result<(), String> {
     if op_id.is_empty() {
         return Err("empty operator_id in WAL epoch record".to_string());
@@ -204,6 +222,10 @@ pub struct ShieldedPoolState {
     pending_nullifiers: BTreeSet<[u8; 33]>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
+    /// L1 deposit ids already consumed by a network peg-in (census C1:
+    /// every `POST /v2/pegin` mint must name its backing deposit, and a
+    /// deposit id mints at most once in this process's lifetime).
+    pub pegin_deposit_ids: BTreeSet<String>,
 }
 
 impl ShieldedPoolState {
@@ -235,6 +257,7 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
+            pegin_deposit_ids: BTreeSet::new(),
         })
     }
 
@@ -301,6 +324,36 @@ impl ShieldedPoolState {
         envelope_bytes: Vec<u8>,
     ) -> Result<usize, String> {
         self.apply_pegin_inner(commitment, note_pk, envelope_bytes, true)
+    }
+
+    /// Network peg-in bound to a named L1 deposit (census C1). The pool
+    /// is blind to note values by design, so it cannot open the envelope;
+    /// what it CAN enforce before minting is that (a) the mint names a
+    /// well-formed L1 deposit id (`<64-hex txid>` or
+    /// `<64-hex txid>:<vout>`), (b) that deposit id has never minted
+    /// before, and (c) the commitment is not already in the pool
+    /// (a captured peg-in body replayed verbatim is refused). A bridge
+    /// admin inventing a fresh deposit id out of thin air is NOT stopped
+    /// by this layer; that residue needs pool-side L1 verification.
+    pub fn peg_in_bound(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        deposit_id: &str,
+    ) -> Result<usize, String> {
+        validate_pegin_deposit_id(deposit_id)?;
+        if self.pegin_deposit_ids.contains(deposit_id) {
+            return Err(format!(
+                "pegin deposit {deposit_id} already minted (replay refused)"
+            ));
+        }
+        if self.notes.iter().any(|n| n.commitment == commitment) {
+            return Err("pegin commitment already in pool (replay refused)".to_string());
+        }
+        let idx = self.peg_in(commitment, note_pk, envelope_bytes)?;
+        self.pegin_deposit_ids.insert(deposit_id.to_string());
+        Ok(idx)
     }
 
     fn apply_pegin_inner(
@@ -461,6 +514,14 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
+            // Census C1 replay guard is pool state: the staged clone must
+            // carry the real consumed-deposit set, not an empty default.
+            // `apply_transfer_m2_inner`/`state_root` do not read it today
+            // and the commit below does not copy it back (live `self`
+            // keeps its own set), so an empty set would happen to be
+            // unobservable right now — but a faithful clone keeps the
+            // staged pool's invariants intact if either ever does.
+            pegin_deposit_ids: self.pegin_deposit_ids.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -1429,10 +1490,11 @@ fn process_pegin(
     if !check_bearer(headers, admin_secret) {
         return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
     }
-    let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
+    let (Some(c_hex), Some(p_hex), Some(ev_hex), Some(deposit_id)) = (
         extract_json_str(body, "commitment"),
         extract_json_str(body, "note_pk"),
         extract_json_str(body, "envelope_hex"),
+        extract_json_str(body, "deposit_id"),
     ) else {
         return ("400 Bad Request", r#"{"error":"missing pegin fields"}"#.to_string());
     };
@@ -1447,7 +1509,7 @@ fn process_pegin(
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
-    match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
+    match st.peg_in_bound(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v, &deposit_id) {
         Ok(idx) => {
             let resp = format!(
                 r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,

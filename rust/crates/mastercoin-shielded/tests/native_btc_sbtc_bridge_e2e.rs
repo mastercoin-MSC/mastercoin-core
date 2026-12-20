@@ -240,10 +240,79 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
     assert_eq!(sent.len(), 1);
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
+    // Census C8 attack regression: the frozen exit must still be QUEUED
+    // after the flush (not dequeued-and-dropped), and must pay out once
+    // the freeze is lifted — a holder's exit cannot be lost by a freeze.
+    assert_eq!(watcher.pending_pegouts.len(), 1);
+    assert_eq!(watcher.pending_pegouts[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
+    assert_eq!(watcher.pending_pegouts[0].amount_atomic, 10_000);
+    watcher.frozen_exit_addresses.clear();
+    let (sent2, blocked2) = watcher.flush_pegouts().unwrap();
+    assert_eq!(sent2.len(), 1);
+    assert!(blocked2.is_empty());
+    assert!(watcher.pending_pegouts.is_empty());
     let calls = sent_btc_calls.lock().unwrap();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
     assert!(calls[0].contains(r#"["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","0.00060000"]"#), "got: {}", calls[0]);
+    assert!(calls[1].contains(r#"["tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr","0.00010000"]"#), "got: {}", calls[1]);
 
     stop.store(true, Ordering::Relaxed);
     let _ = rpc_thread.join();
+}
+
+/// Census C1 attack: a network peg-in without a well-formed deposit id,
+/// a verbatim replay of a minted peg-in, and a second mint reusing the
+/// same deposit id with a fresh commitment are all refused.
+#[test]
+fn census_c1_pegin_deposit_binding_and_replay_refused() {
+    use mastercoin_shielded::pool_server::validate_pegin_deposit_id;
+    use mastercoin_shielded::wallet_daemon::build_hybrid_pegin_note;
+    assert!(validate_pegin_deposit_id("not-a-txid").is_err());
+    assert!(validate_pegin_deposit_id(&"a".repeat(63)).is_err());
+    assert!(validate_pegin_deposit_id(&"a".repeat(64)).is_ok());
+    assert!(validate_pegin_deposit_id(&format!("{}:3", "b".repeat(64))).is_ok());
+    assert!(validate_pegin_deposit_id(&format!("{}:x", "b".repeat(64))).is_err());
+
+    let mut st = ShieldedPoolState::new(sha256(b"c1-pool"), vec![1], 4, None).unwrap();
+    let w = ShieldedWallet::from_seed(&sha256(b"c1-wallet"), "127.0.0.1:0");
+    let dep = "c".repeat(64);
+    let (c, p, env) = build_hybrid_pegin_note(&w.address(), 1, 5000, b"c1").unwrap();
+    assert!(st.peg_in_bound(c, p, env.clone(), &dep).is_ok());
+    // Verbatim replay (same commitment + deposit) refused.
+    assert!(st.peg_in_bound(c, p, env, &dep).is_err());
+    // Same deposit id, fresh commitment: still refused.
+    let (c2, p2, env2) = build_hybrid_pegin_note(&w.address(), 1, 6000, b"c1b").unwrap();
+    assert!(st.peg_in_bound(c2, p2, env2.clone(), &dep).is_err());
+    // Fresh deposit id mints.
+    assert!(st.peg_in_bound(c2, p2, env2, &"d".repeat(64)).is_ok());
+    assert_eq!(st.notes.len(), 2);
+    // Regression (#626 build-fix): an epoch flush stages a clone of the
+    // pool; the flush must not lose the consumed-deposit set, so a
+    // deposit minted before the flush is still replay-refused after it.
+    let (_cp, _opret) = st.flush_epoch(None).expect("flush after peg-ins");
+    assert!(st.pegin_deposit_ids.contains(&dep));
+    assert!(st.pegin_deposit_ids.contains(&"d".repeat(64)));
+    let (c3, p3, env3) = build_hybrid_pegin_note(&w.address(), 1, 7000, b"c1c").unwrap();
+    assert!(st.peg_in_bound(c3, p3, env3.clone(), &dep).is_err());
+    assert_eq!(st.notes.len(), 2);
+    // A genuinely fresh deposit still mints after the flush.
+    assert!(st.peg_in_bound(c3, p3, env3, &"e".repeat(64)).is_ok());
+    assert_eq!(st.notes.len(), 3);
+}
+
+/// Census C6 attack (in-layer): the bridge RPC client refuses, BEFORE
+/// issuing any RPC, a zero-amount send, a property-0 omni_send, and any
+/// peg-out to the Exodus or a malformed destination.
+#[test]
+fn census_c6_reserve_send_guards_refuse_before_rpc() {
+    let rpc = OmniRpcClient::new("127.0.0.1:1");
+    let ok_addr = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    let peg = "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr";
+    assert!(rpc.omni_send(peg, ok_addr, 1, 0).is_err());
+    assert!(rpc.omni_send(peg, ok_addr, 0, 100).is_err());
+    assert!(rpc.omni_send(peg, "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", 1, 100).is_err());
+    assert!(rpc.omni_send(peg, "not-an-address", 1, 100).is_err());
+    assert!(rpc.send_to_address_btc("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", 100).is_err());
+    assert!(rpc.send_to_address_btc("not-an-address", 100).is_err());
+    assert!(rpc.send_to_address_btc(ok_addr, 0).is_err());
 }
