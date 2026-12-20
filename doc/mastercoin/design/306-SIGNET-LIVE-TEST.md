@@ -1,4 +1,4 @@
-# #306 signet live test — design + run report (job 20261219-1140)
+# #306 signet live test — design + run report (jobs 20261219-1140 / 20261219-1750)
 
 ## 1. What this proves that the regtest drills could not — and what it still does not prove
 
@@ -29,19 +29,25 @@ producer) — onto default signet, where:
 - the evidence producer scans a block this job did not create,
   against a best chain it cannot `invalidateblock` at will.
 
-**Status of this run: BLOCKED at faucet funding (see §5).** The
-node stands and syncs, the harness builds and is verified against
-the green production test base, and the run is a single documented
-command once a human completes one captcha-gated faucet claim. No
-step was downgraded to regtest, and no gap was bridged quietly:
-§3 lists five production gaps (G1–G5) and one disclosed deviation
-(D1) that the design had to route around in the open. The gaps
-are findings of this job, not footnotes — in particular G1 (the
-CLTV delay is *not* a parameter in production code) and G3/G4
-(there is no production cooperative serializer and no shipped
-exit-wallet binary) bound what any signet run can prove today.
+**Status: PASS on public signet (see §5).** Job 20261219-1140
+was blocked at captcha-gated faucet funding; job 20261219-1750
+(run 2, 19–20 Dec 2026) completed the full §4 sequence on the
+merged stack (`main` incl. PRs #494/#495 + this harness) with
+production APIs only: deposit, registry rotation binding,
+unilateral exit accepted as-built by signet mempool policy,
+third-party confirmation, evidence import, and both negatives.
+Exit txid is
+`bd6792750a0795f0de4067af4d0f1fce629f96b24707cf93d6a763f57494d652`
+(height 335,959; exact reconciliation in §5). No step was
+downgraded to regtest, and no gap was bridged quietly: §3 lists
+five production gaps (G1–G5) and one disclosed deviation (D1)
+that the design had to route around in the open. The gaps are
+findings, not footnotes — in particular G1 (the CLTV delay is
+*not* a parameter in production code) and G3/G4 (there is no
+production cooperative serializer and no shipped exit-wallet
+binary) bound what any signet run can prove today.
 
-Even when funded and green, this test will still **not** prove:
+Even funded and green, this test still does **not** prove:
 
 - the real 26,208-block CLTV ladder semantics on a live network
   (D1 shortens the wait by construction; regtest proved the
@@ -72,6 +78,16 @@ the test branch stacks them, in this order:
 Verified on the stacked tree before any live work:
 `cargo test -p mastercoin-shielded --test exit_l1 --test rotation_binding`
 → 10 passed + 6 passed, 0 failed.
+
+**Run-2 base (job 20261219-1750):** PR #495 merged
+(`13030b91`) and PR #494 merged (`955a3318`, `main` head at run
+time), so this branch was rebased onto `main@955a3318`; the
+duplicate rotation-binding cherry-pick dropped automatically,
+leaving exactly one commit (harness + this report) on top of
+`main`. The same suites were re-verified on the rebased tree
+(10 + 6 passed) and the harness no-env skip was confirmed before
+the live run. The run therefore exercises the merged stack, not
+the pre-merge stack above.
 
 Node binary: the seat's existing built daemon
 `~/AI/Mastercoin/mastercoin-core/src/omnicored` ("Omni Core
@@ -209,74 +225,103 @@ Pass criteria are asserted in-harness (exact payout arithmetic,
 mempool acceptance of as-built bytes, both negatives); every step
 emits an `EVIDENCE` line with txids/heights for the run log.
 
-## 5. Run report (19 Dec 2026, Mac seat)
+## 5. Run report (19–20 Dec 2026, Mac seat) — PASS
 
-**Node: UP.** Fresh datadir in this job's work dir
-(`signet-datadir/`, default signet, `-txindex=1`), daemon
-v0.12.0.1 started 16:26 UTC. Sync observations:
-headers 335,908; blocks 3,917 → 114,205 → 162,973
-(verificationprogress 0.49) over the session — headers complete,
-block download proceeding normally. Wallet `signet306` created;
-faucet target addresses `tb1qc7sk44gz37fr0p05rfws4k8vcfgxhtkxzzskny`
-(node wallet) and harness holder A
-`tb1qts24luzx4ayq9fajawm72m8v0alethv8wj7um7`, holder B
-`tb1q0nyezmd0nnscweymv0xfac9aqcvtsd55v0e39x` (printed by the
-harness itself). The replay node and its datadir were never
-touched.
+Job 20261219-1140 verified the harness offline and stopped at
+captcha-gated funding (every reachable default-signet faucet
+human-gated or down; no regtest was substituted). Job
+20261219-1410 staged the fixed signet binary (job-1126 build,
+incl. the signet checkpoint fix; the 1140 binary predates it
+and crashed at block 250,000), an APFS clone of the 1140
+datadir, and the run script, but died when its backgrounded
+funding watch was killed with the session. Job 20261219-1750
+(run 2) reused that staged binary, script, and datadir clone
+(replay node never touched), rebased this branch onto
+`main@955a3318` (§2), watched funding in the foreground, and
+executed the §4 sequence end-to-end. Node: fixed `omnicored`
+v0.12.0.1, default signet, `-txindex=1`, synced to 335,950
+before funding discovery. Holder A
+`tb1qts24luzx4ayq9fajawm72m8v0alethv8wj7um7`; holder B
+`tb1q0nyezmd0nnscweymv0xfac9aqcvtsd55v0e39x`. Harness result:
+`exit_signet_live ... ok` in 2,713 s; node stopped cleanly.
 
-**Funding: BLOCKED — precisely.** Every reachable default-signet
-faucet is human-gated or down, verified 19 Dec 2026:
+**Funding (holder A, 3 × 10,000 sats confirmed):**
 
-- `signetfaucet.com` — HTTP 522 (origin down), web UI and
-  `/claim/<addr>` both dead.
-- `alt.signetfaucet.com` — DNS/edge error 1002.
-- `bitcoinsignetfaucet.com` — live, funded (6.37 sBTC), but
-  `POST /tx` requires a Cloudflare Turnstile token:
-  `{"error":"CAPTCHA validation failed"}` for a headless claim.
-  Limits if a human claims: 1,000–10,000 sats/claim, 5 per
-  IP/address per 24 h.
-- `cinexa.net/signet-faucet` — live, captcha-gated claim endpoint.
-- VerifiedX faucet — SMS verification. Babylon — Discord-gated.
+| Faucet UTXO | Height | Sats |
+|---|---|---|
+| `2fbb76e563adcf30a5a1eb01600b1fc0592d63f074b9ff66857f762a4dc21680:0` | 335,926 | 10,000 |
+| `7e2f597b54b7fe3ac4ed6805534feb82cf67253c36edbc17173ac70c4761e9cb:2` | 335,927 | 10,000 |
+| `20ca36969691b73c794a5cb7663e1bff25f2b5f6281fb9e29609b5eb8d0af393:0` | 335,945 | 10,000 |
 
-A headless agent cannot legitimately pass Turnstile/SMS, so per
-the brief the block is reported, **not** downgraded: no regtest
-run was substituted and no signet txids exist yet. CLTV
-parameter for the eventual run: OFFSET 6 blocks (D1 formula
-above); base branches: §2.
+Consolidation (funding plumbing, production wire/tx APIs):
+`d99b2e1ffcae670c5a0ec88bfed3a801420d88d5433bfb7efe6541b7eece2049`,
+height 335,951 — 30,000 in = 21,000 (vout 0, the harness
+funding UTXO) + 8,500 change + 500 fee. `testmempoolaccept`
+allowed as built.
 
-**Harness verification completed offline:** compiles clean on
-the stacked tree; no-env run prints funding instructions and
-passes as a skip (same pattern as `exit_l1_regtest_e2e`);
-underlying production suites green (§2). One compile fix was
-needed during authoring (`BindingProof` field is `merkle` +
-`network_tag`), no production code was modified by this job.
+**Deposit (peg-in):**
+`826ac98b5b47113378ef973e4465cf07e7ecd9284a86419de1bd2b46c121aea8`,
+height 335,952 — spends consolidation vout 0 (21,000);
+vout 0 = vault A 10,000 (P2WSH
+`tb1qrwkamdt55p4lhkmlsfhd6ath0x3ufk7etukjwjmp5fsu0umh2dcq7w8ndq`),
+vout 1 = vault B 10,000 (P2WSH
+`tb1qsndgx5ezavygym50tx6t42t28ynaevsu56pnnp42la5jk8a7ygjqvkvje0`),
+vout 2 = 400 change to A; fee 600. As-built bytes passed
+signet `testmempoolaccept`; confirmed by third-party signet
+producers. D1 as built: descriptor `funding_height=309,749`,
+target CLTV 335,957 (tip at start 335,951 + OFFSET 6;
+production constant 26,208 unchanged).
 
-**To finish the run (human, ~2 minutes of faucet time):**
+**Rotation (leg R):** registry-layer only — there is
+deliberately **no L1 rotation txid**, because no production
+code can serialize the cooperative spend (G3). Evidence:
+`pegin_bound note->vaultA`; `rotation_bound note->vaultB
+binding_index=0 stale_A_resolves=false superseded=true`;
+`accept_note_B=ok` (vault script + binding proof + quorum
+checkpoint verified); `negative1_stale_A registry_refused=true
+utxo_half=NOT_RUNNABLE_GAP_G3`. Vault A outpoint
+(`826ac98b…:0`) remains unspent on-chain, as G3 predicts; only
+the registry/ledger half of "stale exit must not pay" is
+proven live. Operator death was structural (synthetic
+pubkeys; no operator secret ever existed in the process).
+Pre-CLTV exit was refused wallet-side with `CltvNotMature`.
 
-1. Claim 3 × 10,000 sats at https://bitcoinsignetfaucet.com to
-   the node-wallet address above; wait one confirmation; send
-   one consolidated 21,000-sat payment to holder A
-   (`tb1qts24luzx4ayq9fajawm72m8v0alethv8wj7um7`) and note its
-   txid/vout/value.
-2. From `repo/rust`:
-   `REQUIRE_SIGNET306=1 SIGNET306_RPC=127.0.0.1:38332
-   SIGNET306_RPC_USER=signet306 SIGNET306_RPC_PASS=<datadir conf>
-   SIGNET306_FUND_TXID=<txid> SIGNET306_FUND_VOUT=<vout>
-   SIGNET306_FUND_VALUE_SATS=21000
-   SIGNET306_EVIDENCE_FILE=../signet-evidence.txt
-   cargo test -p mastercoin-shielded --test exit_signet_live -- --nocapture`
-   Expected wall time ≈ funding conf (~10 min) + 6-block CLTV
-   (~1 h) + exit conf + evidence depth (~20 min). Append the
-   `EVIDENCE` lines (funding/exit txids, heights, payout) to
-   this section and flip the status; stop the node afterwards
-   with `bitcoin-cli`-equivalent RPC `stop` against the datadir.
+**Exit (leg E):**
+`bd6792750a0795f0de4067af4d0f1fce629f96b24707cf93d6a763f57494d652`,
+height 335,959 — spends vault B (`826ac98b…:1`, 10,000) after
+CLTV maturity (locktime 335,957, sequence `0xfffffffe`,
+vsize 243). Built by `build_unilateral_exit` +
+`serialize_exit_tx`, strict-parsed, and accepted by signet
+`testmempoolaccept` **as built, no fix-ups**, then broadcast
+and confirmed by third-party producers. Evidence produced
+from the real block
+(`0000000f84184cf1a1ba037e36d13382b9c802bf832b81c2523fc7432072e8c1`,
+2 confs) and imported exactly once (`import=ok
+note_spent=true`); second exit
+`db246baa550354975dc2d78301aa2b8dee7df8235412885c09faa03864210f65`
+was refused by the node and re-import returned `DoubleClaim`.
+
+**Exact reconciliation (sats, explorer cross-checked):**
+
+- Consolidation: 10,000 + 10,000 + 10,000 = 21,000 + 8,500 +
+  500 fee (= 30,000).
+- Deposit: 21,000 = 10,000 (vault A) + 10,000 (vault B) + 400
+  change + 600 fee.
+- Exit: 10,000 (vault B in) = 8,640 payout to B + 1,000 CPFP
+  anchor to B + 360 fee (vout 1 is the 0-value OP_RETURN exit
+  marker). Vault B spent; payout + anchor at B confirmed.
+
+Unspent after the run, by design: vault A (`826ac98b…:0`,
+10,000; G3), holder-A change (8,500 + 400), holder-B exit
+proceeds (8,640 + 1,000). Full `EVIDENCE` log:
+`signet-evidence.txt` in the job work dir (heights above are
+the harness's `tx_height` values, matching the explorer).
 
 ## 6. Deliverable map
 
 - Harness: `rust/crates/mastercoin-shielded/tests/exit_signet_live.rs`
   (production APIs only; header documents D1 + usage).
 - This report: `doc/mastercoin/design/306-SIGNET-LIVE-TEST.md`.
-- Branch `muse/20261219-1140-306-signet-live-test`, draft PR, no
-  merge (per brief). The PR stacks #494/#495 commits because
-  neither had merged; rebase the top two commits (harness +
-  report) once they land.
+- Branch `muse/20261219-1140-306-signet-live-test` (PR #514),
+  rebased onto `main@955a3318` in run 2 (§2), no merge (per
+  brief).
