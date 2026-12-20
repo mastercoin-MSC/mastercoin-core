@@ -906,13 +906,16 @@ impl L1BridgeWatcher {
                         )
                         .as_bytes(),
                     )?;
+                    // Canonical native-BTC deposit id: the same
+                    // `btc:<txid>:<vout>` key the bridge persists in
+                    // `minted_txids`, so bridge and pool replay guards
+                    // name the deposit identically.
                     let body = format!(
-                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{}:{}"}}"#,
+                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{}"}}"#,
                         hex::encode(&c),
                         hex::encode(&p),
                         hex::encode(&env),
-                        dep.txid,
-                        dep.vout
+                        mint_key.clone()
                     );
                     let _ = http_request(
                         &self.pool_addr,

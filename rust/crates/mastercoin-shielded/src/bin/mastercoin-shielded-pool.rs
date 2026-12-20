@@ -27,6 +27,7 @@ USAGE:\n\
                            [--operator <id>,<host:port>,<66hex_pubkey>,<64hex_token>]... [--quorum <M>]\n\
                            [--socks5 <127.0.0.1:9050>] [--min-batch-size <N>] [--flush-interval-secs <S>] [--batch-only]\n\
                            [--response-pad-ms <MS>] [--admin-pad-ms <MS>] [--response-tick-ms <MS>]\n\
+                           [--require-pegin-deposit-binding]  (refuse legacy 0x01 WAL peg-ins with no deposit_id)\n\
   mastercoin-shielded-pool --help\n"
 }
 
@@ -45,6 +46,7 @@ struct ParsedArgs {
     admin_pad_ms: Option<String>,
     response_tick_ms: Option<String>,
     batch_only: bool,
+    require_pegin_deposit_binding: bool,
     operators: Vec<String>,
 }
 
@@ -72,6 +74,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         admin_pad_ms: None,
         response_tick_ms: None,
         batch_only: false,
+        require_pegin_deposit_binding: false,
         operators: Vec::new(),
     };
     let mut i = 1;
@@ -143,6 +146,15 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     return Err("duplicate flag '--batch-only'".to_string());
                 }
                 out.batch_only = true;
+                i += 1;
+            }
+            "--require-pegin-deposit-binding" => {
+                if out.require_pegin_deposit_binding {
+                    return Err(
+                        "duplicate flag '--require-pegin-deposit-binding'".to_string()
+                    );
+                }
+                out.require_pegin_deposit_binding = true;
                 i += 1;
             }
             "--operator" => {
@@ -452,9 +464,16 @@ fn main() -> ExitCode {
     };
 
     let wal_path = parsed.wal.map(PathBuf::from);
+    let require_binding = parsed.require_pegin_deposit_binding;
     let state = if let Some(ref p) = wal_path {
         if p.exists() {
-            match ShieldedPoolState::replay_from_wal(pool_id, assets, ring_size, p) {
+            match ShieldedPoolState::replay_from_wal_with_deposit_binding(
+                pool_id,
+                assets,
+                ring_size,
+                p,
+                require_binding,
+            ) {
                 Ok((st, _torn)) => st,
                 Err(e) => {
                     eprintln!("error replaying WAL: {e}");
@@ -463,7 +482,7 @@ fn main() -> ExitCode {
             }
         } else {
             match ShieldedPoolState::new(pool_id, assets, ring_size, Some(p.clone())) {
-                Ok(st) => st,
+                Ok(st) => st.with_require_pegin_deposit_binding(require_binding),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
@@ -472,7 +491,7 @@ fn main() -> ExitCode {
         }
     } else {
         match ShieldedPoolState::new(pool_id, assets, ring_size, None) {
-            Ok(st) => st,
+            Ok(st) => st.with_require_pegin_deposit_binding(require_binding),
             Err(e) => {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;

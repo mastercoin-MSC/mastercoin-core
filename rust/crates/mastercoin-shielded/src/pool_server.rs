@@ -55,22 +55,49 @@ const WAL_REC_PEGIN_BOUND: u8 = 0x07;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
-/// A peg-in deposit id is an L1 txid (64 hex chars) with an optional
-/// `:<vout>` suffix for native-BTC deposit outputs (census C1).
+/// Canonical peg-in deposit ids (census C1) are exactly:
+/// `<64-hex txid>` for an Omni deposit, or
+/// `btc:<64-hex txid>:<u32 vout>` for a native-BTC deposit output.
+/// The `btc:` prefix keeps the two namespaces disjoint (a bare
+/// `<64-hex>:<vout>` is NOT canonical and is refused), and the vout
+/// must be canonical decimal (no leading zeros, fits `u32`) so one
+/// outpoint cannot mint twice under `...:3` and `...:03`.
 pub fn validate_pegin_deposit_id(deposit_id: &str) -> Result<(), String> {
-    let (txid, vout) = match deposit_id.split_once(':') {
-        Some((t, v)) => (t, Some(v)),
-        None => (deposit_id, None),
-    };
-    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("pegin deposit_id must start with a 64-hex L1 txid".to_string());
-    }
-    if let Some(v) = vout {
-        if v.is_empty() || v.len() > 10 || !v.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("pegin deposit_id vout suffix must be decimal digits".to_string());
+    fn check_txid(txid: &str) -> Result<(), String> {
+        if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("pegin deposit_id must be a 64-hex L1 txid".to_string());
         }
+        Ok(())
     }
-    Ok(())
+    if let Some(rest) = deposit_id.strip_prefix("btc:") {
+        let Some((txid, vout)) = rest.split_once(':') else {
+            return Err(
+                "pegin deposit_id btc: form must be btc:<64-hex txid>:<vout>".to_string(),
+            );
+        };
+        if vout.contains(':') {
+            return Err(
+                "pegin deposit_id btc: form must be btc:<64-hex txid>:<vout>".to_string(),
+            );
+        }
+        check_txid(txid)?;
+        if vout.is_empty() || !vout.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("pegin deposit_id vout must be decimal digits".to_string());
+        }
+        let parsed: u32 = vout
+            .parse()
+            .map_err(|_| "pegin deposit_id vout out of u32 range".to_string())?;
+        if parsed.to_string() != vout {
+            return Err("pegin deposit_id vout must be canonical decimal".to_string());
+        }
+        return Ok(());
+    }
+    if deposit_id.contains(':') {
+        return Err(
+            "pegin deposit_id must be <64-hex txid> or btc:<64-hex txid>:<vout>".to_string(),
+        );
+    }
+    check_txid(deposit_id)
 }
 
 fn validate_wal_operator_id(op_id: &str) -> Result<(), String> {
@@ -236,6 +263,14 @@ pub struct ShieldedPoolState {
     /// survives a crash/restart (PR #639 residue closed by the
     /// PR #660 verify pack follow-up).
     pub pegin_deposit_ids: BTreeSet<String>,
+    /// When `true`, deposit-id binding is mandatory: unbound local
+    /// `peg_in` is refused, and WAL replay refuses legacy `0x01`
+    /// (`WAL_REC_PEGIN`) frames, which carry no deposit id and so
+    /// cannot rebuild the replay guard for their notes (PR #667
+    /// upgrade residue). Defaults to `false` so pre-binding WALs and
+    /// local/test peg-ins still replay; operators who have migrated
+    /// enable it via `--require-pegin-deposit-binding`.
+    pub require_pegin_deposit_binding: bool,
 }
 
 impl ShieldedPoolState {
@@ -268,7 +303,15 @@ impl ShieldedPoolState {
             pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
             pegin_deposit_ids: BTreeSet::new(),
+            require_pegin_deposit_binding: false,
         })
+    }
+
+    /// Enable or disable mandatory deposit-id binding (see
+    /// `require_pegin_deposit_binding`).
+    pub fn with_require_pegin_deposit_binding(mut self, required: bool) -> Self {
+        self.require_pegin_deposit_binding = required;
+        self
     }
 
     /// Compute the deterministic pool state root committing to `pool_id`,
@@ -340,7 +383,7 @@ impl ShieldedPoolState {
     /// is blind to note values by design, so it cannot open the envelope;
     /// what it CAN enforce before minting is that (a) the mint names a
     /// well-formed L1 deposit id (`<64-hex txid>` or
-    /// `<64-hex txid>:<vout>`), (b) that deposit id has never minted
+    /// `btc:<64-hex txid>:<vout>`), (b) that deposit id has never minted
     /// before, and (c) the commitment is not already in the pool
     /// (a captured peg-in body replayed verbatim is refused). A bridge
     /// admin inventing a fresh deposit id out of thin air is NOT stopped
@@ -418,6 +461,12 @@ impl ShieldedPoolState {
         deposit_id: Option<&str>,
         write_wal: bool,
     ) -> Result<usize, String> {
+        if self.require_pegin_deposit_binding && deposit_id.is_none() {
+            return Err(
+                "unbound pegin refused: deposit-id binding is enabled (legacy 0x01 WAL frames carry no deposit_id)"
+                    .to_string(),
+            );
+        }
         let c = AffinePoint::from_bytes(&commitment).map_err(|e| format!("pegin commitment: {e}"))?;
         let p = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
         if !c.is_on_curve() || !p.is_on_curve() {
@@ -604,6 +653,7 @@ impl ShieldedPoolState {
             // unobservable right now — but a faithful clone keeps the
             // staged pool's invariants intact if either ever does.
             pegin_deposit_ids: self.pegin_deposit_ids.clone(),
+            require_pegin_deposit_binding: self.require_pegin_deposit_binding,
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -856,11 +906,32 @@ impl ShieldedPoolState {
     }
 
     /// Reconstruct pool state deterministically from a WAL file (truncating any torn crash tail).
+    /// Legacy `0x01` peg-in frames replay unchanged (binding not required).
     pub fn replay_from_wal(
         pool_id: [u8; 32],
         allowed_assets: Vec<u32>,
         decoy_ring_size: usize,
         wal_path: &Path,
+    ) -> Result<(Self, usize), String> {
+        Self::replay_from_wal_with_deposit_binding(
+            pool_id,
+            allowed_assets,
+            decoy_ring_size,
+            wal_path,
+            false,
+        )
+    }
+
+    /// `replay_from_wal` with an explicit deposit-binding requirement.
+    /// With `require_binding = true` a legacy `0x01` frame fails the
+    /// whole replay closed instead of silently restoring a note whose
+    /// deposit id the replay guard can never know.
+    pub fn replay_from_wal_with_deposit_binding(
+        pool_id: [u8; 32],
+        allowed_assets: Vec<u32>,
+        decoy_ring_size: usize,
+        wal_path: &Path,
+        require_binding: bool,
     ) -> Result<(Self, usize), String> {
         let (records, torn_bytes) = recover_wal_truncate(wal_path)?;
         let mut state = Self::new(
@@ -868,7 +939,8 @@ impl ShieldedPoolState {
             allowed_assets,
             decoy_ring_size,
             Some(wal_path.to_path_buf()),
-        )?;
+        )?
+        .with_require_pegin_deposit_binding(require_binding);
         for rec in records {
             if rec.is_empty() {
                 return Err("empty WAL record".to_string());
@@ -905,8 +977,9 @@ impl ShieldedPoolState {
                     let dep_len = u16::from_be_bytes(
                         rec[dep_len_off..dep_end].try_into().unwrap(),
                     ) as usize;
-                    // A deposit id is `<64-hex txid>` plus an optional
-                    // `:<vout>` suffix; cap before converting/copying.
+                    // A deposit id is `<64-hex txid>` (64) or
+                    // `btc:<64-hex txid>:<vout>` (79 max); cap before
+                    // converting/copying.
                     if dep_len == 0 || dep_len > 80 {
                         return Err("WAL bound pegin deposit_id length out of bounds".to_string());
                     }

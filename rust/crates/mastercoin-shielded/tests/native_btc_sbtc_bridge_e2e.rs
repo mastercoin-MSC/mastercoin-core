@@ -270,8 +270,23 @@ fn census_c1_pegin_deposit_binding_and_replay_refused() {
     assert!(validate_pegin_deposit_id("not-a-txid").is_err());
     assert!(validate_pegin_deposit_id(&"a".repeat(63)).is_err());
     assert!(validate_pegin_deposit_id(&"a".repeat(64)).is_ok());
-    assert!(validate_pegin_deposit_id(&format!("{}:3", "b".repeat(64))).is_ok());
-    assert!(validate_pegin_deposit_id(&format!("{}:x", "b".repeat(64))).is_err());
+    // Canonical native-BTC form (the bridge's `minted_txids` key).
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:3", "b".repeat(64))).is_ok());
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:0", "b".repeat(64))).is_ok());
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:4294967295", "b".repeat(64))).is_ok());
+    // Attack: every malformed shape is refused.
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:x", "b".repeat(64))).is_err(), "non-digit vout");
+    assert!(validate_pegin_deposit_id(&format!("btc:{}", "b".repeat(64))).is_err(), "btc: missing vout");
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:", "b".repeat(64))).is_err(), "btc: empty vout");
+    assert!(validate_pegin_deposit_id("btc:not-a-txid:3").is_err(), "btc: non-hex txid");
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:3", "b".repeat(63))).is_err(), "btc: short txid");
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:3", "g".repeat(64))).is_err(), "btc: non-hex txid chars");
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:4294967296", "b".repeat(64))).is_err(), "vout > u32::MAX");
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:03", "b".repeat(64))).is_err(), "non-canonical leading-zero vout");
+    assert!(validate_pegin_deposit_id(&format!("btc:{}:3:1", "b".repeat(64))).is_err(), "extra colon");
+    assert!(validate_pegin_deposit_id(&format!("{}:3", "b".repeat(64))).is_err(), "bare <txid>:<vout> is not canonical");
+    assert!(validate_pegin_deposit_id(&"a".repeat(65)).is_err(), "long hex");
+    assert!(validate_pegin_deposit_id("").is_err(), "empty");
 
     let mut st = ShieldedPoolState::new(sha256(b"c1-pool"), vec![1], 4, None).unwrap();
     let w = ShieldedWallet::from_seed(&sha256(b"c1-wallet"), "127.0.0.1:0");
@@ -328,7 +343,7 @@ fn census_c1_pegin_deposit_guard_survives_wal_replay() {
     let pool_id = sha256(b"c1-wal-replay-pool");
     let w = ShieldedWallet::from_seed(&sha256(b"c1-wal-wallet"), "127.0.0.1:0");
     let dep = "a".repeat(64);
-    let dep_vout = format!("{}:3", "b".repeat(64));
+    let dep_vout = format!("btc:{}:3", "b".repeat(64));
 
     let (root_before_crash, notes_before_crash) = {
         let mut st = ShieldedPoolState::new(
@@ -422,6 +437,84 @@ fn census_c1_wal_replay_legacy_unbound_pegin_still_restores_notes() {
     let (c2, p2, env2) = build_hybrid_pegin_note(&w.address(), 1, 4500, b"c1leg2").unwrap();
     assert!(st.peg_in_bound(c2, p2, env2, &"9".repeat(64)).is_ok());
     let _ = std::fs::remove_file(&wal_path);
+}
+
+/// Attack (PR #667 upgrade residue): with deposit-id binding required,
+/// an un-keyed mint is refused live, and a WAL carrying a legacy `0x01`
+/// frame fails replay closed — the frame has no deposit id, so
+/// restoring it would resurrect a note the replay guard cannot key.
+/// The same WAL still replays with binding off (migration path), and a
+/// bound-only WAL replays fine with binding on. Mutation check:
+/// deleting the `require_pegin_deposit_binding` check in
+/// `apply_pegin_inner_with_deposit` makes both refusals mint/restore,
+/// failing this test.
+#[test]
+fn census_c1_binding_required_refuses_unbound_and_legacy_0x01() {
+    use mastercoin_shielded::wallet_daemon::build_hybrid_pegin_note;
+    let wal_path = census_c1_temp_wal("binding-required");
+    let _ = std::fs::remove_file(&wal_path);
+    let pool_id = sha256(b"c1-binding-required-pool");
+    let w = ShieldedWallet::from_seed(&sha256(b"c1-binding-wallet"), "127.0.0.1:0");
+
+    // Live: unbound `peg_in` refused, malformed bound ids refused
+    // without consuming the commitment, canonical bound mint succeeds.
+    {
+        let mut st = ShieldedPoolState::new(pool_id, vec![1], 4, Some(wal_path.clone()))
+            .unwrap()
+            .with_require_pegin_deposit_binding(true);
+        let (c, p, env) = build_hybrid_pegin_note(&w.address(), 1, 4000, b"c1bind").unwrap();
+        assert!(st.peg_in(c, p, env.clone()).is_err(), "un-keyed mint must be refused");
+        assert_eq!(st.notes.len(), 0);
+        for bad in [
+            "btc:not-a-txid:0".to_string(),
+            format!("btc:{}", "b".repeat(64)),
+            "a".repeat(63),
+        ] {
+            assert!(st.peg_in_bound(c, p, env.clone(), &bad).is_err(), "malformed {bad}");
+        }
+        assert_eq!(st.notes.len(), 0, "refused mints must not consume the commitment");
+        assert!(st.peg_in_bound(c, p, env, &format!("btc:{}:1", "b".repeat(64))).is_ok());
+        assert_eq!(st.notes.len(), 1);
+    }
+    // Bound-only WAL replays with binding on.
+    let (st, torn) = ShieldedPoolState::replay_from_wal_with_deposit_binding(
+        pool_id,
+        vec![1],
+        4,
+        &wal_path,
+        true,
+    )
+    .unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(st.notes.len(), 1);
+    assert!(st.require_pegin_deposit_binding);
+    drop(st);
+
+    // Legacy WAL: a pre-binding `peg_in` wrote only a 0x01 frame.
+    let legacy_path = census_c1_temp_wal("binding-legacy");
+    let _ = std::fs::remove_file(&legacy_path);
+    {
+        let mut st =
+            ShieldedPoolState::new(pool_id, vec![1], 4, Some(legacy_path.clone())).unwrap();
+        let (c, p, env) = build_hybrid_pegin_note(&w.address(), 1, 4100, b"c1bindleg").unwrap();
+        assert!(st.peg_in(c, p, env).is_ok(), "binding off: legacy mint still works");
+    }
+    let err = ShieldedPoolState::replay_from_wal_with_deposit_binding(
+        pool_id,
+        vec![1],
+        4,
+        &legacy_path,
+        true,
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(err.contains("deposit-id binding is enabled"), "got: {err}");
+    // The migration path is untouched: binding off still restores it.
+    let (st, _) = ShieldedPoolState::replay_from_wal(pool_id, vec![1], 4, &legacy_path).unwrap();
+    assert_eq!(st.notes.len(), 1);
+
+    let _ = std::fs::remove_file(&wal_path);
+    let _ = std::fs::remove_file(&legacy_path);
 }
 
 /// Census C6 attack (in-layer): the bridge RPC client refuses, BEFORE
