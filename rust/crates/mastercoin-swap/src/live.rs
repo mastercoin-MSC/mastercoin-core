@@ -209,6 +209,74 @@ pub fn fund_monero_lock_after_btc_lock(
     fund_monero_lock(xmr_rpc, lock_address, amount_piconero)
 }
 
+/// Proof that the taker verified the shielded-swap Monero lock target before
+/// funding it (CP-10b): the 2-of-2 lock address was independently re-derived
+/// and the conveyed lock view secret opens the quoted lock view key, so the
+/// taker can scan and refund-sweep the lock after a maker abort. Minted only
+/// by [`verify_shielded_xmr_funding_target`]; [`fund_monero_lock_after_shielded_verification`]
+/// requires it and funds only the verified address and amount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedShieldedXmrFunding {
+    pub proposal_id: [u8; 32],
+    pub lock_address: String,
+    pub amount_piconero: u64,
+}
+
+/// Verify the pre-funding shielded lock bundle and mint the funding token.
+/// Fails closed when the maker's lock address differs from the taker's
+/// independently re-derived address, when the conveyed view secret does not
+/// open the quoted view key, or when the amount is zero.
+pub fn verify_shielded_xmr_funding_target(
+    proposal_id: [u8; 32],
+    expected_lock_address: &str,
+    maker_lock_address: &str,
+    lock_view_sk_le: &[u8; 32],
+    quoted_view_pk: &[u8; 32],
+    amount_piconero: u64,
+) -> Result<VerifiedShieldedXmrFunding, SwapError> {
+    if amount_piconero == 0 {
+        return Err(SwapError::InvalidProof(
+            "shielded XMR funding amount must be > 0".to_string(),
+        ));
+    }
+    if expected_lock_address.is_empty() || maker_lock_address != expected_lock_address {
+        return Err(SwapError::InvalidProof(
+            "maker Monero lock address does not match taker-verified 2-of-2 lock address"
+                .to_string(),
+        ));
+    }
+    if crate::monero_leg::monero_public_from_secret_le(lock_view_sk_le) != *quoted_view_pk {
+        return Err(SwapError::Crypto(
+            "maker conveyed lock view secret does not match quoted maker_xmr_view_pk".to_string(),
+        ));
+    }
+    Ok(VerifiedShieldedXmrFunding {
+        proposal_id,
+        lock_address: expected_lock_address.to_string(),
+        amount_piconero,
+    })
+}
+
+/// Fund a shielded-swap Monero lock, gated on [`VerifiedShieldedXmrFunding`]
+/// (CP-10b). Refuses — before any wallet RPC — when the requested address or
+/// amount differs from the verified bundle, so XMR can never be sent to an
+/// unverified lock address ahead of shielded-lock verification.
+pub fn fund_monero_lock_after_shielded_verification(
+    xmr_rpc: &MoneroWalletRpcClient,
+    verified: &VerifiedShieldedXmrFunding,
+    lock_address: &str,
+    amount_piconero: u64,
+) -> Result<XmrFundingInfo, SwapError> {
+    if lock_address != verified.lock_address || amount_piconero != verified.amount_piconero {
+        return Err(SwapError::InvalidProof(
+            "XMR funding refused: target does not match the verified shielded lock bundle"
+                .to_string(),
+        ));
+    }
+    fund_monero_lock(xmr_rpc, &verified.lock_address, verified.amount_piconero)
+}
+
 /// Fund a Monero lock address on-chain via `monero-wallet-rpc` `transfer`.
 ///
 /// Low-level primitive with no funding-order check: taker swap paths must go through
