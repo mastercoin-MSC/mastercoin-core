@@ -46,8 +46,32 @@ const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
+/// Deposit-bound peg-in (census C1 persistence, PR #639 residue): same
+/// layout as `WAL_REC_PEGIN` plus a trailing length-prefixed deposit id,
+/// in one checksummed frame so the note and its consumed deposit id are
+/// recovered atomically (a torn tail drops both). Legacy `0x01` records
+/// from unbound local `peg_in` remain replayable unchanged.
+const WAL_REC_PEGIN_BOUND: u8 = 0x07;
 
 const SCHNORR_PROOF_LEN: usize = 65;
+
+/// A peg-in deposit id is an L1 txid (64 hex chars) with an optional
+/// `:<vout>` suffix for native-BTC deposit outputs (census C1).
+pub fn validate_pegin_deposit_id(deposit_id: &str) -> Result<(), String> {
+    let (txid, vout) = match deposit_id.split_once(':') {
+        Some((t, v)) => (t, Some(v)),
+        None => (deposit_id, None),
+    };
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("pegin deposit_id must start with a 64-hex L1 txid".to_string());
+    }
+    if let Some(v) = vout {
+        if v.is_empty() || v.len() > 10 || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("pegin deposit_id vout suffix must be decimal digits".to_string());
+        }
+    }
+    Ok(())
+}
 
 fn validate_wal_operator_id(op_id: &str) -> Result<(), String> {
     if op_id.is_empty() {
@@ -204,6 +228,14 @@ pub struct ShieldedPoolState {
     pending_nullifiers: BTreeSet<[u8; 33]>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
+    /// L1 deposit ids already consumed by a network peg-in (census C1:
+    /// every `POST /v2/pegin` mint must name its backing deposit, and a
+    /// deposit id mints at most once). Persisted inside the peg-in WAL
+    /// record (`WAL_REC_PEGIN_BOUND`) and restored by `replay_from_wal`
+    /// before the recovered state is handed out, so the replay guard
+    /// survives a crash/restart (PR #639 residue closed by the
+    /// PR #660 verify pack follow-up).
+    pub pegin_deposit_ids: BTreeSet<String>,
 }
 
 impl ShieldedPoolState {
@@ -235,6 +267,7 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
+            pegin_deposit_ids: BTreeSet::new(),
         })
     }
 
@@ -303,11 +336,86 @@ impl ShieldedPoolState {
         self.apply_pegin_inner(commitment, note_pk, envelope_bytes, true)
     }
 
+    /// Network peg-in bound to a named L1 deposit (census C1). The pool
+    /// is blind to note values by design, so it cannot open the envelope;
+    /// what it CAN enforce before minting is that (a) the mint names a
+    /// well-formed L1 deposit id (`<64-hex txid>` or
+    /// `<64-hex txid>:<vout>`), (b) that deposit id has never minted
+    /// before, and (c) the commitment is not already in the pool
+    /// (a captured peg-in body replayed verbatim is refused). A bridge
+    /// admin inventing a fresh deposit id out of thin air is NOT stopped
+    /// by this layer; that residue needs pool-side L1 verification.
+    pub fn peg_in_bound(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        deposit_id: &str,
+    ) -> Result<usize, String> {
+        validate_pegin_deposit_id(deposit_id)?;
+        if self.pegin_deposit_ids.contains(deposit_id) {
+            return Err(format!(
+                "pegin deposit {deposit_id} already minted (replay refused)"
+            ));
+        }
+        if self.notes.iter().any(|n| n.commitment == commitment) {
+            return Err("pegin commitment already in pool (replay refused)".to_string());
+        }
+        self.apply_pegin_inner_with_deposit(
+            commitment,
+            note_pk,
+            envelope_bytes,
+            Some(deposit_id),
+            true,
+        )
+    }
+
+    /// Replay/live path for a deposit-bound WAL record. Enforces the
+    /// same deposit/commitment replay guards as `peg_in_bound`, so a
+    /// forged WAL carrying the same deposit id twice fails closed at
+    /// recovery instead of silently restoring a double mint.
+    fn apply_pegin_bound_inner(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        deposit_id: &str,
+        write_wal: bool,
+    ) -> Result<usize, String> {
+        validate_pegin_deposit_id(deposit_id)?;
+        if self.pegin_deposit_ids.contains(deposit_id) {
+            return Err(format!(
+                "pegin deposit {deposit_id} already minted (replay refused)"
+            ));
+        }
+        if self.notes.iter().any(|n| n.commitment == commitment) {
+            return Err("pegin commitment already in pool (replay refused)".to_string());
+        }
+        self.apply_pegin_inner_with_deposit(
+            commitment,
+            note_pk,
+            envelope_bytes,
+            Some(deposit_id),
+            write_wal,
+        )
+    }
+
     fn apply_pegin_inner(
         &mut self,
         commitment: [u8; 33],
         note_pk: [u8; 33],
         envelope_bytes: Vec<u8>,
+        write_wal: bool,
+    ) -> Result<usize, String> {
+        self.apply_pegin_inner_with_deposit(commitment, note_pk, envelope_bytes, None, write_wal)
+    }
+
+    fn apply_pegin_inner_with_deposit(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        deposit_id: Option<&str>,
         write_wal: bool,
     ) -> Result<usize, String> {
         let c = AffinePoint::from_bytes(&commitment).map_err(|e| format!("pegin commitment: {e}"))?;
@@ -317,12 +425,36 @@ impl ShieldedPoolState {
         }
         if write_wal {
             if let Some(ref path) = self.wal_path {
-                let mut rec = Vec::with_capacity(1 + 33 + 33 + 4 + envelope_bytes.len());
-                rec.push(WAL_REC_PEGIN);
-                rec.extend_from_slice(&commitment);
-                rec.extend_from_slice(&note_pk);
-                rec.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
-                rec.extend_from_slice(&envelope_bytes);
+                // Reserve-before-mint: the consumed deposit id is synced
+                // to the WAL in the same frame as the note, before either
+                // touches in-memory state. A WAL failure consumes neither.
+                let rec = match deposit_id {
+                    Some(dep) => {
+                        let dep_bytes = dep.as_bytes();
+                        let dep_len = u16::try_from(dep_bytes.len())
+                            .map_err(|_| "pegin deposit_id too long for WAL record".to_string())?;
+                        let mut rec = Vec::with_capacity(
+                            1 + 33 + 33 + 4 + envelope_bytes.len() + 2 + dep_bytes.len(),
+                        );
+                        rec.push(WAL_REC_PEGIN_BOUND);
+                        rec.extend_from_slice(&commitment);
+                        rec.extend_from_slice(&note_pk);
+                        rec.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
+                        rec.extend_from_slice(&envelope_bytes);
+                        rec.extend_from_slice(&dep_len.to_be_bytes());
+                        rec.extend_from_slice(dep_bytes);
+                        rec
+                    }
+                    None => {
+                        let mut rec = Vec::with_capacity(1 + 33 + 33 + 4 + envelope_bytes.len());
+                        rec.push(WAL_REC_PEGIN);
+                        rec.extend_from_slice(&commitment);
+                        rec.extend_from_slice(&note_pk);
+                        rec.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
+                        rec.extend_from_slice(&envelope_bytes);
+                        rec
+                    }
+                };
                 append_wal_record(path, &rec)?;
             }
         }
@@ -333,6 +465,9 @@ impl ShieldedPoolState {
             note_pk,
             envelope_bytes,
         });
+        if let Some(dep) = deposit_id {
+            self.pegin_deposit_ids.insert(dep.to_string());
+        }
         Ok(idx)
     }
 
@@ -461,6 +596,14 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
+            // Census C1 replay guard is pool state: the staged clone must
+            // carry the real consumed-deposit set, not an empty default.
+            // `apply_transfer_m2_inner`/`state_root` do not read it today
+            // and the commit below does not copy it back (live `self`
+            // keeps its own set), so an empty set would happen to be
+            // unobservable right now — but a faithful clone keeps the
+            // staged pool's invariants intact if either ever does.
+            pegin_deposit_ids: self.pegin_deposit_ids.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -742,6 +885,49 @@ impl ShieldedPoolState {
                         return Err("WAL pegin length mismatch".to_string());
                     }
                     state.apply_pegin_inner(commitment, note_pk, rec[71..].to_vec(), false)?;
+                }
+                WAL_REC_PEGIN_BOUND => {
+                    if rec.len() < 1 + 33 + 33 + 4 + 2 {
+                        return Err("truncated WAL bound pegin record".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let note_pk: [u8; 33] = rec[34..67].try_into().unwrap();
+                    let ev_len = u32::from_be_bytes(rec[67..71].try_into().unwrap()) as usize;
+                    let dep_len_off = 71usize
+                        .checked_add(ev_len)
+                        .ok_or_else(|| "WAL bound pegin length overflow".to_string())?;
+                    let dep_end = dep_len_off
+                        .checked_add(2)
+                        .ok_or_else(|| "WAL bound pegin length overflow".to_string())?;
+                    if rec.len() < dep_end {
+                        return Err("WAL bound pegin length mismatch".to_string());
+                    }
+                    let dep_len = u16::from_be_bytes(
+                        rec[dep_len_off..dep_end].try_into().unwrap(),
+                    ) as usize;
+                    // A deposit id is `<64-hex txid>` plus an optional
+                    // `:<vout>` suffix; cap before converting/copying.
+                    if dep_len == 0 || dep_len > 80 {
+                        return Err("WAL bound pegin deposit_id length out of bounds".to_string());
+                    }
+                    let expected_len = dep_end
+                        .checked_add(dep_len)
+                        .ok_or_else(|| "WAL bound pegin length overflow".to_string())?;
+                    if rec.len() != expected_len {
+                        return Err("WAL bound pegin length mismatch".to_string());
+                    }
+                    let deposit_id = std::str::from_utf8(&rec[dep_end..expected_len])
+                        .map_err(|_| "WAL bound pegin deposit_id is not UTF-8".to_string())?;
+                    // Restore the consumed-deposit set as each bound
+                    // record replays, so the guard is fully rebuilt
+                    // before `replay_from_wal` returns the state.
+                    state.apply_pegin_bound_inner(
+                        commitment,
+                        note_pk,
+                        rec[71..dep_len_off].to_vec(),
+                        deposit_id,
+                        false,
+                    )?;
                 }
                 WAL_REC_TRANSFER_M2 => {
                     state.apply_transfer_m2_inner(&rec[1..], false)?;
@@ -1429,10 +1615,11 @@ fn process_pegin(
     if !check_bearer(headers, admin_secret) {
         return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
     }
-    let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
+    let (Some(c_hex), Some(p_hex), Some(ev_hex), Some(deposit_id)) = (
         extract_json_str(body, "commitment"),
         extract_json_str(body, "note_pk"),
         extract_json_str(body, "envelope_hex"),
+        extract_json_str(body, "deposit_id"),
     ) else {
         return ("400 Bad Request", r#"{"error":"missing pegin fields"}"#.to_string());
     };
@@ -1447,7 +1634,7 @@ fn process_pegin(
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
-    match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
+    match st.peg_in_bound(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v, &deposit_id) {
         Ok(idx) => {
             let resp = format!(
                 r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,

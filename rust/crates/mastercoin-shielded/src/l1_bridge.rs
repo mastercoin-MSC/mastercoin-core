@@ -207,6 +207,21 @@ impl OmniRpcClient {
     ) -> Result<String, String> {
         validate_safe_rpc_str(from_address, "from_address")?;
         validate_safe_rpc_str(to_address, "to_address")?;
+        // Census C6 (in-layer bounds): these guards run BEFORE any RPC is
+        // issued, so a compromised in-process caller cannot use this
+        // client to broadcast a zero amount, a property-0 "Omni" send
+        // (native BTC must take `send_to_address_btc`), or a send to a
+        // malformed/Exodus destination. They cannot stop a holder of the
+        // omnicored RPC credentials from calling the daemon directly;
+        // that residue requires a multisig peg reserve (see module docs).
+        if amount_atomic == 0 {
+            return Err("omni_send amount_atomic must be non-zero".to_string());
+        }
+        if property_id == BTC_ASSET_ID {
+            return Err("omni_send property_id 0 is native BTC; use send_to_address_btc".to_string());
+        }
+        validate_exit_address(to_address)?;
+        reject_exodus_destination(to_address)?;
         let whole = amount_atomic / 100_000_000;
         let frac = amount_atomic % 100_000_000;
         let amt_str = format!("{whole}.{frac:08}");
@@ -218,6 +233,9 @@ impl OmniRpcClient {
     /// Broadcast a native Bitcoin / Signet sBTC (`BTC_ASSET_ID = 0`) peg-out via `sendtoaddress`.
     pub fn send_to_address_btc(&self, to_address: &str, amount_sat: u64) -> Result<String, String> {
         validate_safe_rpc_str(to_address, "to_address")?;
+        // Census C6: same pre-RPC destination guards as `omni_send`.
+        validate_exit_address(to_address)?;
+        reject_exodus_destination(to_address)?;
         if amount_sat == 0 || amount_sat > MAX_BTC_SATS {
             return Err(format!("invalid BTC peg-out amount_sat: {amount_sat}"));
         }
@@ -229,6 +247,18 @@ impl OmniRpcClient {
         extract_json_str(&resp, "result")
             .ok_or_else(|| format!("missing sendtoaddress txid: {resp}"))
     }
+}
+
+/// The Exodus crowdfunding addresses must never be a peg-out
+/// destination: Omni Class C reference selection skips Exodus and
+/// funds sent there are not a holder exit (census C6 guard).
+fn reject_exodus_destination(to_address: &str) -> Result<(), String> {
+    if to_address == "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"
+        || to_address == "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"
+    {
+        return Err("peg-out destination must not be the Exodus address".to_string());
+    }
+    Ok(())
 }
 
 fn validate_safe_rpc_str(val: &str, name: &str) -> Result<(), String> {
@@ -834,10 +864,11 @@ impl L1BridgeWatcher {
                         format!("l1-pegin:{}", &tx.txid[..tx.txid.len().min(16)]).as_bytes(),
                     )?;
                     let body = format!(
-                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{}"}}"#,
                         hex::encode(&c),
                         hex::encode(&p),
-                        hex::encode(&env)
+                        hex::encode(&env),
+                        tx.txid
                     );
                     let _ = http_request(
                         &self.pool_addr,
@@ -876,10 +907,12 @@ impl L1BridgeWatcher {
                         .as_bytes(),
                     )?;
                     let body = format!(
-                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{}:{}"}}"#,
                         hex::encode(&c),
                         hex::encode(&p),
-                        hex::encode(&env)
+                        hex::encode(&env),
+                        dep.txid,
+                        dep.vout
                     );
                     let _ = http_request(
                         &self.pool_addr,
@@ -960,7 +993,13 @@ impl L1BridgeWatcher {
             if exit.release_after_epoch > current_epoch {
                 self.pending_pegouts.push(exit);
             } else if self.frozen_exit_addresses.contains(&exit.exit_address) {
-                blocked.push(exit);
+                // Census C8: a frozen exit must NEVER be dequeued-and-dropped.
+                // It stays queued (and is also reported in `blocked` for the
+                // caller's visibility), so unfreezing later pays it instead of
+                // the holder's exit being silently lost while funds remain in
+                // the reserve. Callers must NOT re-queue `blocked` entries.
+                blocked.push(exit.clone());
+                self.pending_pegouts.push(exit);
             } else if self.canonical_split_enabled {
                 for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
                     mature.push(PendingPegout {
@@ -995,20 +1034,33 @@ impl L1BridgeWatcher {
             self.timing.tick_ms,
         );
         let mut sent = Vec::with_capacity(mature.len());
-        for exit in mature {
+        let mut iter = mature.into_iter();
+        while let Some(exit) = iter.next() {
             let broadcast_start = Instant::now();
-            let txid = if exit.asset_id == BTC_ASSET_ID {
+            let result = if exit.asset_id == BTC_ASSET_ID {
                 self.rpc
-                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
+                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)
             } else {
                 self.rpc.omni_send(
                     &self.peg_address,
                     &exit.exit_address,
                     exit.asset_id,
                     exit.amount_atomic,
-                )?
+                )
             };
-            sent.push(txid);
+            match result {
+                Ok(txid) => sent.push(txid),
+                Err(e) => {
+                    // Never-broadcast tail must not be lost with the Err
+                    // (inventory P34, same root as C8): re-queue exits that
+                    // were not attempted yet and persist. The attempted exit
+                    // itself stays dequeued, preserving the no-double-pay
+                    // posture for an ambiguous broadcast outcome.
+                    self.pending_pegouts.extend(iter);
+                    let _ = self.save_state();
+                    return Err(e);
+                }
+            }
             pegout_pacer.wait_from(broadcast_start);
         }
         Ok((sent, blocked))

@@ -153,10 +153,11 @@ fn test_socks5_tor_routing_and_shuffled_epoch_batching() {
     for (i, dest) in [&alice_addr, &bob_addr, &decoy, &decoy].iter().enumerate() {
         let (c, p, env) = build_hybrid_pegin_note(dest, 1, amt + i as u64, b"init").unwrap();
         let body = format!(
-            r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+            r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{:064x}"}}"#,
             hex::encode(&c),
             hex::encode(&p),
-            hex::encode(&env)
+            hex::encode(&env),
+            i
         );
         http_request(&pool.bind_addr, "POST", "/v2/pegin", Some(&admin_hex), Some(&body)).unwrap();
     }
