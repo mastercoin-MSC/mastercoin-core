@@ -1,0 +1,360 @@
+//! Omni Class C spend template and finalization for a PQSB lock.
+//!
+//! Shape rules enforced here (design doc section 2 + AGENTS.md Class
+//! C gotchas):
+//!
+//! * single input: the P2SH-P2WSH PQSB lock prevout, so Omni's
+//!   `vin[0]` sender attribution is the lock's P2SH address;
+//! * exactly one OP_RETURN output, carrying the Omni Class C payload
+//!   — the grind nonce lives on locktime/sequence, never here;
+//! * the recipient is a classical P2PKH or P2SH script (never a
+//!   witness program, never the Exodus address, never empty) and is
+//!   the *highest-vout spendable* output, because `omnicored` picks
+//!   that output as the Class C reference and skips Exodus;
+//! * optional change therefore goes *before* the recipient.
+//!
+//! `finalize_spend` attaches the witness (openings, then the witness
+//! script as the final witness item per BIP 141 P2WSH) and re-checks
+//! the result: witness item sizes, single OP_RETURN, recipient last.
+//! It produces a transaction value for inspection/regtest; nothing
+//! here broadcasts anything, and no code path in this crate can spend
+//! mainnet funds.
+
+use mastercoin_wire::address::{Address, AddressKind};
+use mastercoin_wire::script::{omni_class_c_script, OP_RETURN};
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
+
+use crate::error::PqsbError;
+use crate::grinder::PrototypeGrindHit;
+use crate::nonce::GrindNonce;
+use crate::prover::SpendWitness;
+use crate::script::{
+    P2shP2wshWrapper, MAX_STANDARD_WITNESS_ITEM_SIZE, MAX_STANDARD_WITNESS_STACK_ITEMS,
+};
+
+/// Exodus addresses whose use as recipient (or placeholder) silently
+/// misroutes Class C tokens (AGENTS.md). Checked by parsed address so
+/// the test/regtest form is covered by the same code path.
+fn is_exodus_address(addr: &str) -> bool {
+    // Mainnet and testnet/regtest Exodus spinner addresses.
+    addr == "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P" || addr == "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"
+}
+
+/// Validate a recipient *scriptPubKey* for the prototype spend:
+/// exactly a P2PKH (25 B) or P2SH (23 B) pattern with a nonzero hash,
+/// and — if the caller also knows the address string — not Exodus
+/// (use [`validate_recipient_address`] when available).
+pub fn validate_recipient_script(script_pubkey: &[u8]) -> Result<(), PqsbError> {
+    let p2pkh = script_pubkey.len() == 25
+        && script_pubkey[0] == 0x76 // OP_DUP
+        && script_pubkey[1] == 0xa9 // OP_HASH160
+        && script_pubkey[2] == 20
+        && script_pubkey[23] == 0x88 // OP_EQUALVERIFY
+        && script_pubkey[24] == 0xac; // OP_CHECKSIG
+    let p2sh = script_pubkey.len() == 23
+        && script_pubkey[0] == 0xa9
+        && script_pubkey[1] == 20
+        && script_pubkey[22] == 0x87; // OP_EQUAL
+    if !p2pkh && !p2sh {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient scriptPubKey is not a classical P2PKH/P2SH pattern; \
+             witness programs and empty scripts are refused for Omni sender/recipient handling"
+                .into(),
+        ));
+    }
+    let hash: &[u8] = if p2pkh {
+        &script_pubkey[3..23]
+    } else {
+        &script_pubkey[2..22]
+    };
+    if hash.iter().all(|&b| b == 0) {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient hash is all zeros (empty-script class)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a recipient address string: classical kind on the lock's
+/// own network family is the caller's concern (network binding lives
+/// in `PqsbParams`); here we refuse Exodus, witness kinds, and
+/// unparsable strings, then defer to the script pattern check.
+pub fn validate_recipient_address(addr: &str) -> Result<Vec<u8>, PqsbError> {
+    if is_exodus_address(addr) {
+        return Err(PqsbError::InvalidRecipient(
+            "Exodus address: omnicored explicitly skips it as a Class C reference, which would misroute the tokens".into(),
+        ));
+    }
+    let parsed = Address::parse(addr)
+        .map_err(|e| PqsbError::InvalidRecipient(format!("unparsable address: {e}")))?;
+    match parsed.kind {
+        AddressKind::P2pkh(_) | AddressKind::P2sh(_) => {}
+        _ => {
+            return Err(PqsbError::InvalidRecipient(
+                "recipient must be classical P2PKH/P2SH for this prototype".into(),
+            ))
+        }
+    }
+    let script = parsed.script_pubkey();
+    validate_recipient_script(&script)?;
+    Ok(script)
+}
+
+/// Inputs to the Class C template builder. Amounts are explicit —
+/// this crate does no coin selection and no fee estimation; it only
+/// assembles the template the grinder stamps nonces onto.
+#[derive(Debug, Clone)]
+pub struct ClassCTemplateArgs {
+    /// The funded PQSB lock prevout (`vin[0]`).
+    pub lock_prevout: OutPoint,
+    /// Wrapper derived from the built witness script (scriptSig and
+    /// the funding scriptPubKey both come from here).
+    pub wrapper: P2shP2wshWrapper,
+    /// Recipient scriptPubKey (validated classical P2PKH/P2SH).
+    pub recipient_script_pubkey: Vec<u8>,
+    /// Recipient amount in satoshis (Omni dust discipline is the
+    /// caller's — this builder only refuses zero-value spendable
+    /// outputs, which would be unspendable noise).
+    pub recipient_value_sats: u64,
+    /// Omni payload bytes *without* the `omni` marker (the builder
+    /// adds the Class C framing via `mastercoin-wire`).
+    pub omni_payload: Vec<u8>,
+    /// Optional (scriptPubKey, value) change output, placed before
+    /// the recipient. Must be classical too.
+    pub change: Option<(Vec<u8>, u64)>,
+}
+
+/// Build the grind template: outputs are
+/// `[OP_RETURN omni-payload, (change)?, recipient]` so the recipient
+/// is the highest-vout spendable output. Locktime/sequence start at
+/// the first candidate of the grind enumeration for the given MTP
+/// (`sequence = 0xFFFF_FFFF`, `locktime = mtp`); the grinder restamps
+/// them per trial.
+pub fn build_class_c_template(
+    args: &ClassCTemplateArgs,
+    median_time_past: u32,
+) -> Result<Transaction, PqsbError> {
+    validate_recipient_script(&args.recipient_script_pubkey)?;
+    if args.recipient_value_sats == 0 {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient value is zero; a zero-value spendable output cannot be the Class C reference".into(),
+        ));
+    }
+    if let Some((change_script, change_value)) = &args.change {
+        validate_recipient_script(change_script)
+            .map_err(|e| PqsbError::InvalidTemplate(format!("invalid change output: {e}")))?;
+        if *change_value == 0 {
+            return Err(PqsbError::InvalidTemplate(
+                "change value is zero; omit the output instead".into(),
+            ));
+        }
+    }
+    let op_return = omni_class_c_script(&args.omni_payload, true)
+        .map_err(|e| PqsbError::InvalidTemplate(format!("Omni payload framing failed: {e}")))?;
+    let first_nonce = GrindNonce {
+        locktime: median_time_past,
+        sequence_vin0: 0xFFFF_FFFF,
+    };
+    first_nonce.validate(median_time_past)?;
+
+    let mut outputs = Vec::with_capacity(3);
+    outputs.push(TxOut {
+        value: 0,
+        script_pubkey: op_return,
+    });
+    if let Some((change_script, change_value)) = &args.change {
+        outputs.push(TxOut {
+            value: *change_value,
+            script_pubkey: change_script.clone(),
+        });
+    }
+    outputs.push(TxOut {
+        value: args.recipient_value_sats,
+        script_pubkey: args.recipient_script_pubkey.clone(),
+    });
+
+    Ok(Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: args.lock_prevout.clone(),
+            script_sig: args.wrapper.script_sig(),
+            sequence: first_nonce.sequence_vin0,
+            witness: vec![],
+        }],
+        outputs,
+        lock_time: first_nonce.locktime,
+    })
+}
+
+/// Count OP_RETURN outputs in a transaction (first byte of the
+/// scriptPubKey; `is_unspendable`'s prefix rule).
+pub fn count_op_return_outputs(tx: &Transaction) -> usize {
+    tx.outputs
+        .iter()
+        .filter(|o| o.script_pubkey.first() == Some(&OP_RETURN))
+        .count()
+}
+
+/// BIP 141 witness stack for the spend input: the prover's opening
+/// items followed by the witness script as the final item.
+pub fn witness_stack(witness: &SpendWitness, witness_script: &[u8]) -> Vec<Vec<u8>> {
+    let mut stack = witness.items.clone();
+    stack.push(witness_script.to_vec());
+    stack
+}
+
+/// Finalize a grind hit into a complete spend transaction: stamp the
+/// winning nonce (already stamped in `hit.candidate`, re-asserted
+/// here), attach the witness stack, and re-validate the shape rules
+/// on the *result* rather than trusting the inputs.
+pub fn finalize_spend(
+    hit: &PrototypeGrindHit,
+    witness: &SpendWitness,
+    witness_script: &[u8],
+) -> Result<Transaction, PqsbError> {
+    let mut tx = hit.candidate.clone();
+    if tx.inputs.len() != 1 {
+        return Err(PqsbError::InvalidTemplate(format!(
+            "prototype spend must be single-input, got {}",
+            tx.inputs.len()
+        )));
+    }
+    // Re-assert the winning nonce: a candidate whose locktime or
+    // sequence drifted from the hit would invalidate the digests the
+    // prover selected against.
+    tx.lock_time = hit.nonce.locktime;
+    tx.inputs[0].sequence = hit.nonce.sequence_vin0;
+
+    if witness.items.len() + 1 > MAX_STANDARD_WITNESS_STACK_ITEMS {
+        return Err(PqsbError::ScriptPolicy(format!(
+            "witness stack would hold {} items > {MAX_STANDARD_WITNESS_STACK_ITEMS} policy",
+            witness.items.len() + 1
+        )));
+    }
+    if witness
+        .items
+        .iter()
+        .any(|i| i.len() > MAX_STANDARD_WITNESS_ITEM_SIZE)
+    {
+        return Err(PqsbError::ScriptPolicy(format!(
+            "a witness opening exceeds {MAX_STANDARD_WITNESS_ITEM_SIZE} bytes policy"
+        )));
+    }
+    tx.inputs[0].witness = witness_stack(witness, witness_script);
+
+    // Re-validate the assembled transaction shape.
+    if count_op_return_outputs(&tx) != 1 {
+        return Err(PqsbError::InvalidTemplate(format!(
+            "final transaction has {} OP_RETURN outputs, expected exactly the one Omni Class C output",
+            count_op_return_outputs(&tx)
+        )));
+    }
+    let last = tx.outputs.last().ok_or_else(|| {
+        PqsbError::InvalidTemplate("final transaction has no outputs".into())
+    })?;
+    validate_recipient_script(&last.script_pubkey).map_err(|_| {
+        PqsbError::InvalidTemplate(
+            "highest-vout output of the final transaction is not the classical recipient".into(),
+        )
+    })?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keygen::SecretPool;
+    use crate::params::PuzzleParams;
+    use crate::script::{build_prototype_witness_script, wrap_p2sh_p2wsh, CommitmentPool};
+    use mastercoin_wire::script::{
+        omni_class_c_script, p2pkh_script_pubkey, p2sh_script_pubkey, p2wsh_script_pubkey,
+        parse_omni_class_c_script,
+    };
+
+    const MTP: u32 = 1_796_000_000;
+
+    fn setup() -> (PuzzleParams, Vec<u8>, P2shP2wshWrapper) {
+        let puzzle = PuzzleParams::prototype_test();
+        let secrets = SecretPool::from_seed(&[21u8; 32], puzzle.pool_size).unwrap();
+        let pool = CommitmentPool::new_sized(secrets.commitments(), puzzle.pool_size).unwrap();
+        let script = build_prototype_witness_script(&pool, &puzzle).unwrap();
+        let wrapper = wrap_p2sh_p2wsh(&script).unwrap();
+        (puzzle, script, wrapper)
+    }
+
+    fn args(wrapper: P2shP2wshWrapper) -> ClassCTemplateArgs {
+        ClassCTemplateArgs {
+            lock_prevout: OutPoint { txid: [0x55; 32], vout: 2 },
+            wrapper,
+            recipient_script_pubkey: p2pkh_script_pubkey(&[0x66; 20]),
+            recipient_value_sats: 546,
+            omni_payload: vec![0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0x98, 0x96, 0x80, 0],
+            change: None,
+        }
+    }
+
+    #[test]
+    fn recipient_validation_accepts_classical_only() {
+        assert!(validate_recipient_script(&p2pkh_script_pubkey(&[1u8; 20])).is_ok());
+        assert!(validate_recipient_script(&p2sh_script_pubkey(&[1u8; 20])).is_ok());
+        // Witness programs, empty, OP_RETURN, zero hash: refused.
+        assert!(validate_recipient_script(&p2wsh_script_pubkey(&[1u8; 32])).is_err());
+        assert!(validate_recipient_script(&[]).is_err());
+        assert!(validate_recipient_script(&omni_class_c_script(&[0u8; 4], true).unwrap()).is_err());
+        assert!(validate_recipient_script(&p2pkh_script_pubkey(&[0u8; 20])).is_err());
+        // Exodus by address string (both network forms).
+        assert!(matches!(
+            validate_recipient_address("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"),
+            Err(PqsbError::InvalidRecipient(_))
+        ));
+        assert!(matches!(
+            validate_recipient_address("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"),
+            Err(PqsbError::InvalidRecipient(_))
+        ));
+        assert!(validate_recipient_address("not an address").is_err());
+    }
+
+    #[test]
+    fn template_shape_recipient_last_single_op_return() {
+        let (_p, _s, wrapper) = setup();
+        let mut a = args(wrapper.clone());
+        a.change = Some((p2pkh_script_pubkey(&[0x77; 20]), 1000));
+        let tx = build_class_c_template(&a, MTP).unwrap();
+        assert_eq!(tx.inputs.len(), 1);
+        assert_eq!(tx.outputs.len(), 3);
+        assert_eq!(count_op_return_outputs(&tx), 1);
+        // OP_RETURN carries the payload verbatim after the marker.
+        let payload = parse_omni_class_c_script(&tx.outputs[0].script_pubkey).unwrap();
+        assert_eq!(payload, a.omni_payload.as_slice());
+        // Change precedes the recipient; recipient is highest vout.
+        assert_eq!(tx.outputs[1].value, 1000);
+        assert_eq!(tx.outputs[2].script_pubkey, a.recipient_script_pubkey);
+        // scriptSig is the nested-SegWit push of the redeemScript.
+        assert_eq!(tx.inputs[0].script_sig, wrapper.script_sig());
+        // Without change: recipient is still last (vout 1).
+        let tx2 = build_class_c_template(&args(wrapper), MTP).unwrap();
+        assert_eq!(tx2.outputs.len(), 2);
+        assert_eq!(tx2.outputs[1].value, 546);
+        // First-candidate nonce fields.
+        assert_eq!(tx2.lock_time, MTP);
+        assert_eq!(tx2.inputs[0].sequence, 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn template_refuses_bad_recipient_and_zero_values() {
+        let (_p, _s, wrapper) = setup();
+        let mut a = args(wrapper.clone());
+        a.recipient_script_pubkey = p2wsh_script_pubkey(&[1u8; 32]);
+        assert!(build_class_c_template(&a, MTP).is_err());
+        let mut a = args(wrapper.clone());
+        a.recipient_value_sats = 0;
+        assert!(build_class_c_template(&a, MTP).is_err());
+        let mut a = args(wrapper);
+        a.change = Some((p2pkh_script_pubkey(&[0x77; 20]), 0));
+        assert!(build_class_c_template(&a, MTP).is_err());
+        // Oversize Omni payload for one standard OP_RETURN: loud error.
+        let mut a = args(setup().2);
+        a.omni_payload = vec![0u8; 200];
+        assert!(build_class_c_template(&a, MTP).is_err());
+    }
+}

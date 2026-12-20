@@ -20,13 +20,21 @@ pub enum PqsbError {
     /// Recipient is not a classical P2PKH/P2SH destination, or is Exodus
     /// or an empty script (security checklist item 2).
     InvalidRecipient(String),
+    /// Witness material failed the off-chain verifier mirror.
+    InvalidWitness(String),
+    /// Built script would exceed standard P2WSH relay policy.
+    ScriptPolicy(String),
+    /// Grind exhausted its candidate budget or nonce space.
+    GrindExhausted { trials: u64 },
+    /// Template transaction shape is not a grindable Class C spend.
+    InvalidTemplate(String),
 }
 
 impl fmt::Display for PqsbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PqsbError::NotImplemented(what) => {
-                write!(f, "PQSB {what} is not implemented in the sub-job 1 skeleton; refusing")
+                write!(f, "PQSB {what} is not implemented by this implementation; refusing")
             }
             PqsbError::InvalidParams(m) => write!(f, "invalid PQSB parameters: {m}"),
             PqsbError::LockAlreadyUsed => {
@@ -37,6 +45,12 @@ impl fmt::Display for PqsbError {
             }
             PqsbError::InvalidNonce(m) => write!(f, "grind nonce out of bounds: {m}"),
             PqsbError::InvalidRecipient(m) => write!(f, "invalid Omni recipient: {m}"),
+            PqsbError::InvalidWitness(m) => write!(f, "invalid PQSB witness: {m}"),
+            PqsbError::ScriptPolicy(m) => write!(f, "witness script exceeds relay policy: {m}"),
+            PqsbError::GrindExhausted { trials } => {
+                write!(f, "grind exhausted after {trials} candidates")
+            }
+            PqsbError::InvalidTemplate(m) => write!(f, "invalid spend template: {m}"),
         }
     }
 }

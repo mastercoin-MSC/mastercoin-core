@@ -7,6 +7,7 @@
 use mastercoin_wire::Network;
 
 use crate::error::PqsbError;
+use crate::u256::U256;
 
 /// Committed scalars in the pool (published construction constant).
 pub const POOL_SIZE_N: usize = 105;
@@ -131,6 +132,109 @@ impl PqsbParams {
     }
 }
 
+/// Concrete Distance Puzzle parameters for the pure-hash prover:
+/// pool size, position count, half-width `L`, and the release bound on
+/// permutation multiplicity `mu`.
+///
+/// Two families exist and must never be confused:
+///
+/// * [`PuzzleParams::published`] — the construction parameters behind
+///   the 80-96-bit in-flight profiles (N=105, h=8, L = q*p/4). A spend
+///   at these parameters is GPU-grind territory for the owner; the CPU
+///   prototype in this crate can *verify* and *select* at them but unit
+///   tests do not grind at them.
+/// * [`PuzzleParams::prototype_test`] — deliberately weak parameters
+///   (N=16, h=3, L=2^248) whose only job is to let the full
+///   keygen/script/grind/prove/verify path run in seconds in tests.
+///   They offer no meaningful forgery resistance and are labelled as
+///   such everywhere they appear; quoting their grind time as a
+///   security number would be a category error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PuzzleParams {
+    pub pool_size: usize,
+    pub positions: usize,
+    pub half_width: U256,
+    pub max_mu: u32,
+}
+
+impl PuzzleParams {
+    pub fn new(
+        pool_size: usize,
+        positions: usize,
+        half_width: U256,
+        max_mu: u32,
+    ) -> Result<Self, PqsbError> {
+        if pool_size == 0 || positions == 0 || positions > pool_size {
+            return Err(PqsbError::InvalidParams(format!(
+                "need 1 <= positions <= pool_size, got positions={positions} pool_size={pool_size}"
+            )));
+        }
+        if half_width.is_zero() {
+            return Err(PqsbError::InvalidParams(
+                "half-width L must be at least 1".into(),
+            ));
+        }
+        if half_width >= U256::q() {
+            return Err(PqsbError::InvalidParams(
+                "half-width L must be below the group order q".into(),
+            ));
+        }
+        if max_mu == 0 {
+            return Err(PqsbError::InvalidParams(
+                "max_mu must be at least 1 (the identity ordering always counts)".into(),
+            ));
+        }
+        Ok(Self {
+            pool_size,
+            positions,
+            half_width,
+            max_mu,
+        })
+    }
+
+    /// Published-construction parameters for a security profile.
+    /// `L = q * p / 4` with `p = 2^log2_p`; every published profile has
+    /// an integral `log2_p` (-10, -11, -12, -12), so `L` is an exact
+    /// right shift of `q` (floor).
+    pub fn published(profile: SecurityProfile) -> Self {
+        let shift = match profile {
+            SecurityProfile::Bits80 => 12, // p = 2^-10, L = q >> 12
+            SecurityProfile::Bits88 => 13, // p = 2^-11, L = q >> 13
+            SecurityProfile::Bits95 => 14, // p = 2^-12, L = q >> 14
+            SecurityProfile::Bits96 => 14, // p = 2^-12, L = q >> 14
+        };
+        PuzzleParams {
+            pool_size: POOL_SIZE_N,
+            positions: POSITIONS_H,
+            half_width: U256::q().shr(shift),
+            max_mu: profile.mu(),
+        }
+    }
+
+    /// Weak test-only parameters: expected owner grind is on the order
+    /// of 10^2 candidate nonces, so end-to-end tests finish in seconds
+    /// even in debug builds. NOT a security profile.
+    pub fn prototype_test() -> Self {
+        PuzzleParams {
+            pool_size: 16,
+            positions: 3,
+            half_width: U256::pow2(248),
+            max_mu: 4,
+        }
+    }
+
+    /// Even weaker parameters for the grinder's own unit test
+    /// (expected grind on the order of 10^1 candidates).
+    pub fn prototype_trivial() -> Self {
+        PuzzleParams {
+            pool_size: 16,
+            positions: 2,
+            half_width: U256::pow2(248),
+            max_mu: 4,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +275,27 @@ mod tests {
         let p96 = SecurityProfile::Bits96.log2_p_per_position();
         assert!((p95 - p96).abs() < 1e-9);
         assert_eq!(SecurityProfile::Bits95.mu(), 2);
+    }
+
+    #[test]
+    fn puzzle_params_validation_and_published_l() {
+        assert!(PuzzleParams::new(0, 1, U256::ONE, 1).is_err());
+        assert!(PuzzleParams::new(4, 5, U256::ONE, 1).is_err());
+        assert!(PuzzleParams::new(4, 2, U256::ZERO, 1).is_err());
+        assert!(PuzzleParams::new(4, 2, U256::q(), 1).is_err());
+        assert!(PuzzleParams::new(4, 2, U256::ONE, 0).is_err());
+        assert!(PuzzleParams::new(4, 2, U256::ONE, 1).is_ok());
+        // Bits95/Bits96 share L = q>>14; only max_mu differs.
+        let p95 = PuzzleParams::published(SecurityProfile::Bits95);
+        let p96 = PuzzleParams::published(SecurityProfile::Bits96);
+        assert_eq!(p95.half_width, p96.half_width);
+        assert_eq!((p95.max_mu, p96.max_mu), (2, 1));
+        assert_eq!(p95.half_width, U256::q().shr(14));
+        assert_eq!(
+            PuzzleParams::published(SecurityProfile::Bits80).half_width,
+            U256::q().shr(12)
+        );
+        assert_eq!(PuzzleParams::prototype_test().half_width, U256::pow2(248));
     }
 
     #[test]
