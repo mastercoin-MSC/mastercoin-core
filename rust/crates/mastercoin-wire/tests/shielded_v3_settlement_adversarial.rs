@@ -705,3 +705,240 @@ fn deposit_claim_must_equal_the_observed_l1_output_value() {
     assert!(settle_bundle(&fair, &witness, &[fair_out], &mut registry).unwrap());
     assert_eq!(registry.note_count(), 2);
 }
+
+/// The #519 x #520 interaction (#482 leaf guard x #483 deposit-value binding): a mixed
+/// spend+deposit bundle settles, a reorg rolls it back (pinning its WOTS+ leaf to its
+/// sighash), and on L1 the deposit transaction is replaced by a fee-bumped transaction
+/// carrying the same value to a new outpoint. The bundle sighash covers the L1 outpoint,
+/// so re-settlement against the replacement outpoint has a different sighash on the
+/// pinned leaf. With only the two guards it is refused and the note is stranded (this
+/// test failed before the fix); with a watcher-attested replacement link the *same*
+/// economic bundle (same owner, same note, same outputs, same deposit value) settles,
+/// while a different bundle on the pinned leaf, a mismatched deposit claim, and the
+/// retired original outpoint are all still refused.
+#[test]
+fn fee_bumped_deposit_replacement_resettles_after_reorg() {
+    let alice = Owner::new(0x51);
+    let bob = Owner::new(0x62);
+    let seed_note = alice.note(5 * COIN, 0xa0);
+    let mut pool = Pool::new();
+    let position = pool.deposit(&seed_note);
+    assert_eq!(position, 0);
+    let before_spend = pool.registry.acceptance_len();
+
+    let d1 = L1DepositId {
+        txid: [0xf1; 32],
+        vout: 0,
+    };
+    let d2 = L1DepositId {
+        txid: [0xf2; 32],
+        vout: 0,
+    };
+    let mixed = |id: L1DepositId, deposit: u64, out: &NoteOpeningV3| {
+        let commitment = seed_note.commitment().unwrap();
+        let mut bundle = ShieldedV3Bundle {
+            version: SHIELDED_V3_VERSION,
+            network: NET,
+            asset_id: ASSET,
+            anchor_root: pool.tree.root(),
+            inputs: vec![ShieldedV3AuthorizedInput {
+                merkle_proof: pool.tree.prove(position).unwrap(),
+                nullifier: derive_nullifier_v3(&alice.prf(), &commitment, position).unwrap(),
+                owner_pq_root: alice.keys.root(),
+                pq_signature: alice.keys.sign_at_leaf(0, &[9; 32]).unwrap(),
+            }],
+            output_commitments: vec![out.commitment().unwrap()],
+            public_deposit_amount: deposit,
+            public_withdraw_amount: 0,
+            public_binding_context: sha256(b"adversarial-519x520"),
+            l1_deposit_id: Some(id),
+        };
+        let sighash = bundle.sighash().unwrap();
+        bundle.inputs[0].pq_signature = alice.keys.sign_at_leaf(0, &sighash).unwrap();
+        bundle
+    };
+    let out_note = alice.note(6 * COIN, 0xa1);
+    let bob_out = bob.note(6 * COIN, 0xa2);
+    let greedy_out = alice.note(7 * COIN, 0xa3);
+    // Build every candidate against the pre-spend anchor so refusals below are pinned
+    // to the leaf/deposit guards, never to an unknown anchor.
+    let b1 = mixed(d1, COIN, &out_note);
+    let b2 = mixed(d2, COIN, &out_note);
+    let different_bundle = mixed(d2, COIN, &bob_out);
+    let mismatched_claim = mixed(d2, 2 * COIN, &greedy_out);
+    assert_ne!(b1.sighash().unwrap(), b2.sighash().unwrap());
+    let witness = [(seed_note.clone(), alice.prf())];
+
+    // Deposit confirmed at D1 and the mixed bundle settles.
+    pool.registry.observe_l1_deposit(d1, ASSET, COIN).unwrap();
+    assert!(settle_bundle(&b1, &witness, &[out_note.clone()], &mut pool.registry).unwrap());
+
+    // Reorg: the bundle is orphaned and leaf 0 is pinned to B1's sighash.
+    pool.registry.rollback_to(before_spend).unwrap();
+    assert_eq!(
+        pool.registry.orphaned_leaf_sighash(&alice.keys.root(), 0),
+        Some(b1.sighash().unwrap())
+    );
+
+    // On L1 the deposit transaction is fee-bumped: D1 is replaced by D2, same asset
+    // and amount, and the watcher observes the replacement output.
+    pool.registry.observe_l1_deposit(d2, ASSET, COIN).unwrap();
+
+    // Observation alone is NOT enough: without a replacement attestation the pinned
+    // leaf still refuses the re-pointed sighash, untouched. (Mutation check: deleting
+    // the attestation requirement — accepting any same-value outpoint swap — or the
+    // pin itself would let this settle and fail this assertion.)
+    let rolled_back = pool.registry.clone();
+    assert!(refused(settle_bundle(
+        &b2,
+        &witness,
+        &[out_note.clone()],
+        &mut pool.registry
+    )));
+    assert_eq!(pool.registry, rolled_back);
+
+    // The watcher attests D1 -> D2. Now the retired original no longer settles, even
+    // though B1 is byte-identical to the pinned bundle: its L1 transaction is gone.
+    pool.registry
+        .observe_l1_deposit_replacement(d1, d2)
+        .unwrap();
+    assert_eq!(pool.registry.l1_deposit_replacement(&d1), Some(d2));
+    assert_eq!(pool.registry.l1_deposit_replacement_count(), 1);
+    let attested = pool.registry.clone();
+    assert!(refused(settle_bundle(
+        &b1,
+        &witness,
+        &[out_note.clone()],
+        &mut pool.registry
+    )));
+    assert_eq!(pool.registry, attested);
+
+    // Attacks on a clone, so the honest flow below still has the note unspent:
+    // a different bundle (output redirected to Bob) reusing the orphaned leaf is
+    // refused despite the replacement link, and a bundle claiming 2 coins against
+    // the 1-coin replacement output is refused by the value binding.
+    let mut attack = pool.registry.clone();
+    assert!(refused(settle_bundle(
+        &different_bundle,
+        &witness,
+        &[bob_out],
+        &mut attack
+    )));
+    assert_eq!(attack, attested);
+    assert!(refused(settle_bundle(
+        &mismatched_claim,
+        &witness,
+        &[greedy_out],
+        &mut attack
+    )));
+    assert_eq!(attack, attested);
+
+    // The same economic bundle re-pointed at the replacement outpoint settles. The leaf
+    // pin follows the settled variant, and only the replacement outpoint is consumed.
+    assert!(
+        settle_bundle(&b2, &witness, &[out_note.clone()], &mut pool.registry).unwrap(),
+        "fee-bumped replacement of the same deposit must re-settle after a reorg"
+    );
+    assert_eq!(pool.registry.note_count(), 2);
+    assert!(pool.registry.is_l1_deposit_used(&d2));
+    assert!(!pool.registry.is_l1_deposit_used(&d1));
+    assert_eq!(
+        pool.registry.orphaned_leaf_sighash(&alice.keys.root(), 0),
+        Some(b2.sighash().unwrap())
+    );
+
+    // The guard survives snapshot save/reload (pin + replacement link persisted):
+    // after another rollback on the reloaded registry the redirected bundle is still
+    // refused on leaf 0 and B2 still re-settles.
+    let snap = pool.registry.to_bytes();
+    let mut reloaded = SettlementRegistryV3::from_bytes(&snap).unwrap();
+    assert_eq!(reloaded, pool.registry);
+    reloaded.rollback_to(before_spend).unwrap();
+    assert!(refused(settle_bundle(
+        &different_bundle,
+        &witness,
+        &[bob.note(6 * COIN, 0xa2)],
+        &mut reloaded
+    )));
+    assert!(settle_bundle(&b2, &witness, &[out_note], &mut reloaded).unwrap());
+}
+
+/// Replacement attestations fail closed: a watcher feed cannot re-price a deposit,
+/// merge two deposits into one replacement, replace a live settlement, or close a
+/// cycle. Covers the deposit-only path too: after a chain d1 -> d2 -> d3, only the
+/// live end (d3) funds the note.
+#[test]
+fn deposit_replacement_attestation_fails_closed() {
+    let alice = Owner::new(0x51);
+    let mut registry = SettlementRegistryV3::new_with_network(NET);
+    let id = |byte: u8| L1DepositId {
+        txid: [byte; 32],
+        vout: 0,
+    };
+    let (d1, d2, d3, d4, unobserved) = (id(0xf1), id(0xf2), id(0xf3), id(0xf4), id(0xf9));
+    // d3 carries a DIFFERENT amount from the others; `unobserved` was never seen.
+    for (outpoint, amount) in [(d1, 5 * COIN), (d2, 5 * COIN), (d3, 2 * COIN), (d4, 5 * COIN)] {
+        registry.observe_l1_deposit(outpoint, ASSET, amount).unwrap();
+    }
+    let note = alice.note(5 * COIN, 0xb0);
+    let deposit_bundle = |outpoint: L1DepositId| ShieldedV3Bundle {
+        version: SHIELDED_V3_VERSION,
+        network: NET,
+        asset_id: ASSET,
+        anchor_root: [0u8; 32],
+        inputs: Vec::new(),
+        output_commitments: vec![note.commitment().unwrap()],
+        public_deposit_amount: 5 * COIN,
+        public_withdraw_amount: 0,
+        public_binding_context: sha256(b"adversarial-519x520-deposit-only"),
+        l1_deposit_id: Some(outpoint),
+    };
+
+    // A live settlement cannot have its deposit replaced out from under the journal.
+    assert!(settle_bundle(&deposit_bundle(d1), &[], &[note.clone()], &mut registry).unwrap());
+    assert!(registry.observe_l1_deposit_replacement(d1, d2).is_err());
+    registry.rollback_to(0).unwrap();
+
+    for (label, replaced, replacement) in [
+        ("replacement carries a different amount", d1, d3),
+        ("replacement never observed", d1, unobserved),
+        ("replaced never observed", unobserved, d2),
+        ("self-replacement", d1, d1),
+    ] {
+        assert!(
+            registry
+                .observe_l1_deposit_replacement(replaced, replacement)
+                .is_err(),
+            "{label}"
+        );
+        assert_eq!(registry.l1_deposit_replacement_count(), 0, "{label}");
+    }
+
+    registry.observe_l1_deposit_replacement(d1, d2).unwrap();
+    // Idempotent re-attestation is fine; re-pointing or merging is not.
+    registry.observe_l1_deposit_replacement(d1, d2).unwrap();
+    assert!(registry.observe_l1_deposit_replacement(d1, d4).is_err(), "re-pointed");
+    assert!(registry.observe_l1_deposit_replacement(d4, d2).is_err(), "merged target");
+    // Fee-bumped twice: d2 -> d4 chains, but d4 -> d1 would close a cycle.
+    registry.observe_l1_deposit_replacement(d2, d4).unwrap();
+    assert!(registry.observe_l1_deposit_replacement(d4, d1).is_err(), "cycle");
+    assert_eq!(registry.l1_deposit_replacement_count(), 2);
+
+    // Only the live end of the chain funds the note; both retired outpoints refuse.
+    let attested = registry.clone();
+    for retired in [d1, d2] {
+        assert!(refused(settle_bundle(
+            &deposit_bundle(retired),
+            &[],
+            &[note.clone()],
+            &mut registry
+        )));
+        assert_eq!(registry, attested);
+    }
+    assert!(settle_bundle(&deposit_bundle(d4), &[], &[note], &mut registry).unwrap());
+    assert!(registry.is_l1_deposit_used(&d4));
+
+    // Links persist across snapshot save/reload.
+    let snap = registry.to_bytes();
+    assert_eq!(SettlementRegistryV3::from_bytes(&snap).unwrap(), registry);
+}

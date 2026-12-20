@@ -57,6 +57,19 @@
 //!   `bundle_sighash` it signed in `orphaned_leaf_sighashes` (monotonic across rollbacks and
 //!   persisted in snapshots). Any *different* bundle (distinct sighash) attempting to reuse
 //!   a rolled-back leaf is refused, enforcing the one-time WOTS+ invariant (issue #482).
+//! - Fee-bumped deposit replacements (the #482 x #483 interaction): the bundle sighash
+//!   covers the L1 deposit outpoint, so if an orphaned bundle's deposit transaction is
+//!   replaced on L1 (fee-bump/RBF: same value, new txid) the honest re-settlement points
+//!   at the replacement outpoint and its sighash no longer matches the leaf pin — under
+//!   the two guards above alone the note is stranded. The watcher can therefore attest
+//!   the replacement with [`SettlementRegistryV3::observe_l1_deposit_replacement`]: both
+//!   outpoints must already be observed at the *same* `(asset_id, amount)` and neither
+//!   may be consumed by a live journal bundle. A bundle whose sighash equals a pinned
+//!   leaf's sighash after substituting a predecessor outpoint from its replacement chain
+//!   is the *same* economic bundle (same inputs, owner, outputs, and deposit amount —
+//!   the sighash covers all of them) and may settle on that leaf; any other difference
+//!   still refuses. A replaced outpoint is retired: bundles referencing it no longer
+//!   settle, so an orphaned L1 transaction can never be settled alongside its replacement.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,7 +83,10 @@ use crate::shielded_v3::{
 // Bumped from MCS3REG3 (PR #581): snapshots now also persist the observed-L1-deposit records
 // that bind deposit value (issue #483). REG3 snapshots carry no such records and would load
 // with every deposit unbound, so they must fail closed on bad magic.
-const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG4";
+// Bumped from MCS3REG4: snapshots now also persist fee-bumped-deposit replacement links
+// (#482 x #483). A REG4 snapshot loaded without them would strand replacement re-settlements
+// and keep retired outpoints settleable, so it must fail closed on bad magic too.
+const REGISTRY_SNAPSHOT_MAGIC: &[u8; 8] = b"MCS3REG5";
 
 /// Minimum bytes any journal record can occupy in a snapshot: sighash (32) + nullifier
 /// count (4) + leaf count (4) + output count (4) + L1 flag (1).
@@ -81,6 +97,9 @@ const ORPHANED_LEAF_ENTRY_BYTES: usize = 32 + 4 + 32;
 
 /// Exact bytes per persisted observed-L1-deposit entry: txid (32) + vout (4) + asset_id (4) + amount (8).
 const OBSERVED_L1_ENTRY_BYTES: usize = 32 + 4 + 4 + 8;
+
+/// Exact bytes per persisted deposit-replacement entry: replaced (txid 32 + vout 4) + replacement (txid 32 + vout 4).
+const REPLACEMENT_L1_ENTRY_BYTES: usize = 32 + 4 + 32 + 4;
 
 /// One accepted bundle's contribution to the settlement registry, in acceptance order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +135,12 @@ pub struct SettlementRegistryV3 {
     /// `public_deposit_amount` equal this record exactly (issue #483). Monotonic across
     /// rollbacks and persisted in snapshots, like `orphaned_leaf_sighashes`.
     observed_l1_deposits: BTreeMap<L1DepositId, (u32, u64)>,
+    /// Watcher-attested fee-bump links `replaced -> replacement` between observed L1
+    /// outpoints of equal `(asset_id, amount)`. A replaced outpoint is retired (bundles
+    /// referencing it no longer settle) and a rolled-back leaf pinned to a bundle naming
+    /// a predecessor outpoint accepts the same bundle re-pointed anywhere down the chain.
+    /// Monotonic across rollbacks and persisted in snapshots, like the observed records.
+    l1_deposit_replacements: BTreeMap<L1DepositId, L1DepositId>,
     used_l1_deposits: BTreeSet<L1DepositId>,
     note_frontier: NoteMerkleFrontierV3,
     accepted_anchors: BTreeSet<[u8; 32]>,
@@ -140,6 +165,7 @@ impl SettlementRegistryV3 {
             used_leaves: BTreeSet::new(),
             orphaned_leaf_sighashes: BTreeMap::new(),
             observed_l1_deposits: BTreeMap::new(),
+            l1_deposit_replacements: BTreeMap::new(),
             used_l1_deposits: BTreeSet::new(),
             note_frontier: NoteMerkleFrontierV3::new(),
             accepted_anchors: BTreeSet::new(),
@@ -235,6 +261,152 @@ impl SettlementRegistryV3 {
         self.observed_l1_deposits.get(id).copied()
     }
 
+    /// Record that the L1 transaction carrying observed output `replaced` was replaced
+    /// (fee-bump/RBF, or re-broadcast after an L1 reorg) by the transaction carrying
+    /// observed output `replacement`, as attested by the settlement node's L1 watcher.
+    /// Without this link, a rolled-back bundle whose deposit was replaced is stranded:
+    /// its leaf is pinned to a sighash naming `replaced`, while the only spendable
+    /// deposit is now `replacement` (#482 x #483).
+    ///
+    /// Fails closed unless ALL of the following hold, so a bad watcher feed can strand a
+    /// deposit but can never re-price or merge one:
+    /// - both outpoints were already observed via [`Self::observe_l1_deposit`] at the
+    ///   *same* `(asset_id, amount)` — the link itself carries no value the caller can
+    ///   assert, so a replacement of a different value is refused here and, separately,
+    ///   a bundle claiming anything but the observed amount is refused at settlement;
+    /// - neither outpoint is consumed by a live journal bundle (a replacement only
+    ///   exists once the original settlement was rolled back; attesting over a live
+    ///   settlement would retire an outpoint the journal depends on);
+    /// - `replaced` has no different replacement already recorded and `replacement` is
+    ///   not already the replacement of a different outpoint (links never merge two
+    ///   deposits into one), and the link closes no cycle. Chains are expected when a
+    ///   deposit is fee-bumped twice (`d1 -> d2 -> d3`): a replacement may itself be
+    ///   replaced by a later attestation.
+    ///
+    /// Re-attesting the identical link is idempotent. Once recorded, bundles naming
+    /// `replaced` no longer settle (the outpoint is retired) — only the live end of the
+    /// chain funds a deposit, so an orphaned L1 transaction and its replacement can
+    /// never both be settled.
+    pub fn observe_l1_deposit_replacement(
+        &mut self,
+        replaced: L1DepositId,
+        replacement: L1DepositId,
+    ) -> Result<(), WireError> {
+        if replaced == replacement {
+            return Err(WireError::InvalidPayload(
+                "observe_l1_deposit_replacement: an L1 output cannot replace itself".into(),
+            ));
+        }
+        let replaced_value = self.observed_l1_deposits.get(&replaced).copied();
+        let replacement_value = self.observed_l1_deposits.get(&replacement).copied();
+        match (replaced_value, replacement_value) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => {
+                return Err(WireError::InvalidPayload(
+                    "observe_l1_deposit_replacement: replacement carries a different asset or amount"
+                        .into(),
+                ));
+            }
+            _ => {
+                return Err(WireError::InvalidPayload(
+                    "observe_l1_deposit_replacement: both L1 outputs must be observed first"
+                        .into(),
+                ));
+            }
+        }
+        if self.used_l1_deposits.contains(&replaced)
+            || self.used_l1_deposits.contains(&replacement)
+        {
+            return Err(WireError::InvalidPayload(
+                "observe_l1_deposit_replacement: an outpoint consumed by a live settlement cannot be replaced"
+                    .into(),
+            ));
+        }
+        match self.l1_deposit_replacements.get(&replaced) {
+            Some(&existing) if existing == replacement => return Ok(()),
+            Some(_) => {
+                return Err(WireError::InvalidPayload(
+                    "observe_l1_deposit_replacement: L1 output already replaced by a different output"
+                        .into(),
+                ));
+            }
+            None => {}
+        }
+        if self
+            .l1_deposit_replacements
+            .values()
+            .any(|&target| target == replacement)
+        {
+            return Err(WireError::InvalidPayload(
+                "observe_l1_deposit_replacement: replacement already replaces a different L1 output"
+                    .into(),
+            ));
+        }
+        // Refuse a link that closes a cycle (d1 -> d2 -> d1): walking forward from the
+        // replacement must never reach the replaced outpoint.
+        let mut cursor = replacement;
+        for _ in 0..=self.l1_deposit_replacements.len() {
+            match self.l1_deposit_replacements.get(&cursor) {
+                Some(&next) => {
+                    if next == replaced {
+                        return Err(WireError::InvalidPayload(
+                            "observe_l1_deposit_replacement: link would close a cycle".into(),
+                        ));
+                    }
+                    cursor = next;
+                }
+                None => break,
+            }
+        }
+        self.l1_deposit_replacements.insert(replaced, replacement);
+        Ok(())
+    }
+
+    /// The replacement outpoint for a replaced L1 deposit, if the watcher attested one.
+    pub fn l1_deposit_replacement(&self, replaced: &L1DepositId) -> Option<L1DepositId> {
+        self.l1_deposit_replacements.get(replaced).copied()
+    }
+
+    /// Number of watcher-attested fee-bump replacement links.
+    pub fn l1_deposit_replacement_count(&self) -> usize {
+        self.l1_deposit_replacements.len()
+    }
+
+    /// Sighashes of `bundle` with each predecessor outpoint of its replacement chain
+    /// substituted for its own `l1_deposit_id`. A pinned leaf whose sighash is in this
+    /// list signed the same economic bundle against an earlier, since-replaced deposit
+    /// outpoint: everything the sighash covers besides the outpoint (inputs, owners,
+    /// outputs, deposit amount) is identical by construction.
+    fn replacement_predecessor_sighashes(&self, bundle: &ShieldedV3Bundle) -> Vec<[u8; 32]> {
+        let mut out = Vec::new();
+        if self.l1_deposit_replacements.is_empty() {
+            return out;
+        }
+        let Some(mut cursor) = bundle.l1_deposit_id else {
+            return out;
+        };
+        // Links are injective (one source per replacement), so walking backwards from
+        // the bundle's outpoint follows one unique chain of predecessors.
+        let reverse: BTreeMap<L1DepositId, L1DepositId> = self
+            .l1_deposit_replacements
+            .iter()
+            .map(|(&replaced, &replacement)| (replacement, replaced))
+            .collect();
+        // Bounded by the link count so even a (rejected-at-load) cycle could not spin.
+        for _ in 0..reverse.len() {
+            let Some(&predecessor) = reverse.get(&cursor) else {
+                break;
+            };
+            let mut variant = bundle.clone();
+            variant.l1_deposit_id = Some(predecessor);
+            if let Ok(sighash) = variant.sighash() {
+                out.push(sighash);
+            }
+            cursor = predecessor;
+        }
+        out
+    }
+
     pub fn accepted_anchor_count(&self) -> usize {
         self.accepted_anchors.len()
     }
@@ -264,10 +436,14 @@ impl SettlementRegistryV3 {
     /// Returns `false` if the bundle's network differs from the registry's, any shielded
     /// spend uses an anchor the registry never produced, any input nullifier is already
     /// spent, any input's `(owner_pq_root, leaf_index)` pair was used by an earlier accepted
-    /// bundle, the bundle's L1 deposit id was already consumed, or the bundle's deposit
+    /// bundle, the bundle's L1 deposit id was already consumed, the referenced L1 output
+    /// was retired by a watcher-attested fee-bump replacement, or the bundle's deposit
     /// claim (`asset_id`, `public_deposit_amount`) does not equal the value the registry
     /// observed for the referenced L1 output exactly (issue #483) — including the case
-    /// where that output was never observed at all.
+    /// where that output was never observed at all. A rolled-back leaf pinned under
+    /// issue #482 accepts only the bundle whose sighash it signed, or that same bundle
+    /// re-pointed down an attested deposit-replacement chain (identical in every other
+    /// sighash-covered field); any other bundle on a pinned leaf is refused.
     pub fn check_bundle_against_registry(&self, bundle: &ShieldedV3Bundle) -> bool {
         if bundle.network != self.network {
             return false;
@@ -282,6 +458,12 @@ impl SettlementRegistryV3 {
             if self.used_l1_deposits.contains(id) {
                 return false;
             }
+            // A replaced outpoint is retired: its L1 transaction no longer exists, so
+            // only the live end of its replacement chain can fund a deposit. Settling
+            // both ends would mint twice against one real L1 deposit.
+            if self.l1_deposit_replacements.contains_key(id) {
+                return false;
+            }
             // Deposit-value binding (issue #483): the claimed amount is spender-supplied,
             // so it settles only against the watcher's observed value for this exact
             // outpoint. Equality is exact in both asset and amount — an over-claim would
@@ -294,14 +476,24 @@ impl SettlementRegistryV3 {
                 _ => return false,
             }
         }
-        let bundle_sighash = if !bundle.inputs.is_empty() && !self.orphaned_leaf_sighashes.is_empty() {
-            match bundle.sighash() {
-                Ok(h) => Some(h),
-                Err(_) => return false,
-            }
-        } else {
-            None
-        };
+        // Sighashes this bundle may present to a pinned leaf: its own, plus the same
+        // bundle re-pointed at each predecessor of its deposit-replacement chain. The
+        // predecessor variants differ ONLY in the L1 outpoint, so a pin match there
+        // proves the leaf signed this same economic bundle (inputs, owner, outputs and
+        // deposit amount are all sighash-covered) against a since-replaced outpoint.
+        let sighash_candidates: Vec<[u8; 32]> =
+            if !bundle.inputs.is_empty() && !self.orphaned_leaf_sighashes.is_empty() {
+                match bundle.sighash() {
+                    Ok(h) => {
+                        let mut candidates = vec![h];
+                        candidates.extend(self.replacement_predecessor_sighashes(bundle));
+                        candidates
+                    }
+                    Err(_) => return false,
+                }
+            } else {
+                Vec::new()
+            };
         for inp in &bundle.inputs {
             if self.spent_nullifiers.contains(&inp.nullifier) {
                 return false;
@@ -311,7 +503,7 @@ impl SettlementRegistryV3 {
                 return false;
             }
             if let Some(&pinned_sighash) = self.orphaned_leaf_sighashes.get(&leaf_key) {
-                if bundle_sighash != Some(pinned_sighash) {
+                if !sighash_candidates.contains(&pinned_sighash) {
                     return false;
                 }
             }
@@ -347,6 +539,14 @@ impl SettlementRegistryV3 {
         }
         for leaf in &rec.used_leaves {
             self.used_leaves.insert(*leaf);
+            // If this leaf was pinned by an earlier rollback, the check that admitted
+            // this bundle proved it is the pinned bundle or its deposit-replacement
+            // variant. Move the pin to the settled variant's sighash so the pin always
+            // names the live journal record (the invariant snapshot loading enforces)
+            // and later links of the replacement chain resolve against it.
+            if let Some(pinned) = self.orphaned_leaf_sighashes.get_mut(leaf) {
+                *pinned = rec.sighash;
+            }
         }
         if let Some(id) = rec.l1_deposit {
             self.used_l1_deposits.insert(id);
@@ -414,11 +614,13 @@ impl SettlementRegistryV3 {
     /// Deterministic snapshot: magic, network id, journal length, then per record the
     /// sighash, nullifier count + nullifiers, leaf count + `(root, leaf_index)` pairs,
     /// output count + commitments, and the L1 flag + optional `(txid, vout)`, followed by
-    /// the orphaned-leaf pins and the observed-L1-deposit records, all big-endian. The
-    /// sets, tree, and anchors are NOT serialized separately — they are rebuilt from the
-    /// journal on load, which keeps snapshot and sets from ever disagreeing. The observed
-    /// deposits ARE serialized because they are L1 watcher facts outside the journal;
-    /// dropping them on restart would silently unbind deposit value (issue #483).
+    /// the orphaned-leaf pins, the observed-L1-deposit records, and the deposit-replacement
+    /// links, all big-endian. The sets, tree, and anchors are NOT serialized separately —
+    /// they are rebuilt from the journal on load, which keeps snapshot and sets from ever
+    /// disagreeing. The observed deposits and replacement links ARE serialized because they
+    /// are L1 watcher facts outside the journal; dropping them on restart would silently
+    /// unbind deposit value (issue #483), strand replacement re-settlements, and leave
+    /// retired outpoints settleable (#482 x #483).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(REGISTRY_SNAPSHOT_MAGIC);
@@ -460,6 +662,13 @@ impl SettlementRegistryV3 {
             out.extend_from_slice(&id.vout.to_be_bytes());
             out.extend_from_slice(&asset_id.to_be_bytes());
             out.extend_from_slice(&amount.to_be_bytes());
+        }
+        out.extend_from_slice(&(self.l1_deposit_replacements.len() as u32).to_be_bytes());
+        for (replaced, replacement) in &self.l1_deposit_replacements {
+            out.extend_from_slice(&replaced.txid);
+            out.extend_from_slice(&replaced.vout.to_be_bytes());
+            out.extend_from_slice(&replacement.txid);
+            out.extend_from_slice(&replacement.vout.to_be_bytes());
         }
         out
     }
@@ -690,6 +899,64 @@ impl SettlementRegistryV3 {
                 }
             }
         }
+        let n_replacements = take_u32(bytes, &mut pos)? as usize;
+        if n_replacements > (bytes.len() - pos) / REPLACEMENT_L1_ENTRY_BYTES {
+            return Err(WireError::InvalidPayload(
+                "SettlementRegistryV3 snapshot deposit replacement count exceeds remaining bytes"
+                    .into(),
+            ));
+        }
+        for _ in 0..n_replacements {
+            let replaced = L1DepositId {
+                txid: take_32(bytes, &mut pos)?,
+                vout: take_u32(bytes, &mut pos)?,
+            };
+            let replacement = L1DepositId {
+                txid: take_32(bytes, &mut pos)?,
+                vout: take_u32(bytes, &mut pos)?,
+            };
+            // A hand-crafted snapshot must meet the same invariants attestation enforces:
+            // distinct outpoints, both observed at equal value, no merged deposits, and
+            // no live journal bundle settled against a retired outpoint.
+            if replaced == replacement
+                || reg.observed_l1_deposits.get(&replaced).copied()
+                    != reg.observed_l1_deposits.get(&replacement).copied()
+                || reg.observed_l1_deposits.get(&replaced).is_none()
+                || reg.used_l1_deposits.contains(&replaced)
+                || reg
+                    .l1_deposit_replacements
+                    .values()
+                    .any(|&target| target == replacement)
+            {
+                return Err(WireError::InvalidPayload(
+                    "SettlementRegistryV3 snapshot has an invalid deposit replacement link"
+                        .into(),
+                ));
+            }
+            if reg
+                .l1_deposit_replacements
+                .insert(replaced, replacement)
+                .is_some()
+            {
+                return Err(WireError::InvalidPayload(
+                    "SettlementRegistryV3 snapshot repeats a replaced L1 deposit".into(),
+                ));
+            }
+        }
+        // Replacement chains must be acyclic, exactly as attestation guarantees.
+        for &start in reg.l1_deposit_replacements.keys() {
+            let mut seen: BTreeSet<L1DepositId> = BTreeSet::new();
+            let mut cursor = start;
+            while let Some(&next) = reg.l1_deposit_replacements.get(&cursor) {
+                if !seen.insert(cursor) {
+                    return Err(WireError::InvalidPayload(
+                        "SettlementRegistryV3 snapshot deposit replacement chain has a cycle"
+                            .into(),
+                    ));
+                }
+                cursor = next;
+            }
+        }
         if pos != bytes.len() {
             return Err(WireError::InvalidPayload(
                 "SettlementRegistryV3 snapshot has trailing bytes".into(),
@@ -707,9 +974,10 @@ impl SettlementRegistryV3 {
 /// binding and PRF derivation against its note commitment and leaf position, every
 /// opening's commitment, and value conservation — on top of the public authorization
 /// checks and the registry's cross-bundle network match, accepted-anchor membership,
-/// spent-nullifier / used-leaf / consumed-L1-deposit sets, and the deposit-value binding
+/// spent-nullifier / used-leaf / consumed-L1-deposit sets, the deposit-value binding
 /// (claimed amount and asset must equal the registry's observed L1 record for the
-/// referenced outpoint, issue #483). Deposit-only bundles (no shielded inputs) settle on
+/// referenced outpoint, issue #483), and the post-rollback leaf pins with their
+/// deposit-replacement equivalence (#482 x #483). Deposit-only bundles (no shielded inputs) settle on
 /// structure + public checks + L1-deposit single-use + that value binding, as there is
 /// no nullifier, leaf, or anchor to gate.
 pub fn verify_for_settlement(
@@ -1533,6 +1801,14 @@ mod tests {
         let mut v = header(0);
         v.extend_from_slice(&0u32.to_be_bytes()); // n_orphaned
         v.extend_from_slice(&u32::MAX.to_be_bytes()); // n_observed
+        v.extend_from_slice(&[0u8; 40]);
+        assert!(SettlementRegistryV3::from_bytes(&v).is_err());
+
+        // Huge deposit-replacement count the remaining bytes cannot possibly contain.
+        let mut v = header(0);
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_orphaned
+        v.extend_from_slice(&0u32.to_be_bytes()); // n_observed
+        v.extend_from_slice(&u32::MAX.to_be_bytes()); // n_replacements
         v.extend_from_slice(&[0u8; 40]);
         assert!(SettlementRegistryV3::from_bytes(&v).is_err());
 
