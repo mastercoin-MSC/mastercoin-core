@@ -96,10 +96,11 @@ fn test_full_rust_pool_wallet_and_2of3_operator_e2e() {
             build_hybrid_pegin_note(&decoy_addr, 1, 10_000_000 + i, b"decoy").unwrap()
         };
         let body = format!(
-            r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+            r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{:064x}"}}"#,
             hex::encode(&c),
             hex::encode(&p),
-            hex::encode(&env)
+            hex::encode(&env),
+            i
         );
         let resp = http_request(
             &pool.bind_addr,

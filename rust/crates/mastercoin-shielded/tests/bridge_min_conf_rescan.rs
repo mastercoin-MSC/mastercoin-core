@@ -21,7 +21,9 @@ const DEPOSIT_HEIGHT: u64 = 300;
 const BTC_DEPOSIT_ADDR: &str = "tb1qminconfdeposit";
 const OMNI_SENDER: &str = "tb1qminconfsender";
 const PEG_ADDR: &str = "tb1qminconfpeg";
-const OMNI_TXID: &str = "tx_minconf_omni_pegin";
+// Canonical 64-hex L1 txid: the pool rejects non-hex deposit ids, so
+// the fixture must name the deposit the way a real Omni tx does.
+const OMNI_TXID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct MockNode {
     addr: String,
