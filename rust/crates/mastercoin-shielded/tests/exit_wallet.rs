@@ -365,6 +365,7 @@ fn builder_refuses_stale_or_mismatched_vault_state() {
         package: bad_pkg,
         payout_address: payout_address(),
         anchor_address: anchor_address(),
+        expected_network: Network::Regtest,
     };
     assert_eq!(
         build_unsigned_exit(&bad_pos, &good, 2, at),

@@ -60,9 +60,10 @@
 //! funds via the anchor after broadcast. [`max_fee_sats`] exposes
 //! the exact fee budget the floor leaves for a given pegged amount.
 
-use mastercoin_tx::bip143_p2wsh_sighash;
+use mastercoin_tx::{bip143_p2wsh_sighash, verify_ecdsa_der};
 use mastercoin_wire::address::Address;
 use mastercoin_wire::tx::{OutPoint as WireOutPoint, Transaction, TxIn, TxOut};
+use mastercoin_wire::Network;
 
 use crate::exit_l1::{
     is_standard_spendable_script, nullifier_opreturn_script, parse_exit_transaction,
@@ -70,9 +71,10 @@ use crate::exit_l1::{
     SerializedExit, DUST_LIMIT_SATS,
 };
 use crate::force_exit::{
-    build_unilateral_exit, derive_nullifier, ExitPackage, ExitTx, ForceExitError, Outpoint,
-    CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
+    build_unilateral_exit, derive_nullifier, pubkey_on_curve, ExitPackage, ExitTx,
+    ForceExitError, Outpoint, CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
 };
+use crate::pool_server::{PoolTransition, ShieldedPoolState};
 use crate::sha256::sha256;
 
 /// Payout floor: no wallet-built (or wallet-audited) exit may pay the
@@ -81,6 +83,10 @@ pub const MIN_PAYOUT_SATS: u64 = 10 * DUST_LIMIT_SATS; // 5_460
 /// `nLockTime` values from this value up are timestamps, not block
 /// heights (BIP65). An exit locktime must be a height.
 pub const LOCKTIME_HEIGHT_THRESHOLD: u32 = 500_000_000;
+/// SR-4 (#598): hard cap on the MEASURED vsize of a signed exit.
+/// The 180 vB fee estimate in `force_exit` is not a substitute for
+/// measuring the actual signed bytes at audit time.
+pub const EXIT_TX_MAX_VSIZE_VB: u64 = 267;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExitWalletError {
@@ -114,6 +120,11 @@ pub enum ExitWalletError {
     NotAnExitTx(&'static str),
     /// A field disagrees with the position it was audited against.
     PositionMismatch(&'static str),
+    WrongNetwork { expected: Network, actual: Network },
+    OffCurvePubkey(&'static str),
+    BadSignature(&'static str),
+    ExitTooLarge { vsize: u64, max_vsize: u64 },
+    FeeBelowMeasuredVsize { fee_sats: u64, vsize: u64 },
 }
 
 impl std::fmt::Display for ExitWalletError {
@@ -177,6 +188,8 @@ pub struct ExitPosition {
     pub package: ExitPackage,
     pub payout_address: Address,
     pub anchor_address: Address,
+    /// SR-4 (#690): network this position must pay out on.
+    pub expected_network: Network,
 }
 
 impl ExitPosition {
@@ -185,11 +198,11 @@ impl ExitPosition {
         payout_address: Address,
         anchor_address: Address,
     ) -> ExitWalletResult<Self> {
-        let pos = Self {
-            package,
-            payout_address,
-            anchor_address,
-        };
+        let expected_network = payout_address.network;
+        Self::new_with_network(package, payout_address, anchor_address, expected_network)
+    }
+    pub fn new_with_network(package: ExitPackage, payout_address: Address, anchor_address: Address, expected_network: Network) -> ExitWalletResult<Self> {
+        let pos = Self { package, payout_address, anchor_address, expected_network };
         pos.validate()?;
         Ok(pos)
     }
@@ -213,6 +226,10 @@ impl ExitPosition {
     pub fn validate(&self) -> ExitWalletResult<()> {
         let pkg = &self.package;
         pkg.vault.validate()?;
+        if !pubkey_on_curve(pkg.vault.holder_pubkey()) { return Err(ExitWalletError::OffCurvePubkey("holder pubkey")); }
+        if pkg.vault.operator_pubkeys().iter().any(|k| !pubkey_on_curve(k)) { return Err(ExitWalletError::OffCurvePubkey("operator pubkey")); }
+        if self.payout_address.network != self.expected_network { return Err(ExitWalletError::WrongNetwork { expected: self.expected_network, actual: self.payout_address.network }); }
+        if self.anchor_address.network != self.expected_network { return Err(ExitWalletError::WrongNetwork { expected: self.expected_network, actual: self.anchor_address.network }); }
         if sha256(&pkg.preimage) != *pkg.vault.exit_preimage_hash() {
             return Err(ForceExitError::BadPreimage.into());
         }
@@ -614,5 +631,23 @@ pub fn audit_signed_exit(
     if parsed.preimage != position.package.preimage {
         return Err(ExitWalletError::PositionMismatch("witness preimage"));
     }
+    let tx = Transaction::deserialize(raw).map_err(|e| ExitWalletError::MalformedSerialization(e.to_string()))?;
+    let vsize = tx.vsize() as u64;
+    if vsize > EXIT_TX_MAX_VSIZE_VB { return Err(ExitWalletError::ExitTooLarge { vsize, max_vsize: EXIT_TX_MAX_VSIZE_VB }); }
+    let sighash = bip143_p2wsh_sighash(&tx, 0, &parsed.witness_script, position.pegged_amount_sats()).map_err(|e| ExitWalletError::L1(ExitL1Error::Wire(e.to_string())))?;
+    let der = parsed.signature.strip_suffix(&[crate::exit_l1::SIGHASH_ALL]).ok_or(ExitWalletError::BadSignature("missing SIGHASH_ALL"))?;
+    match verify_ecdsa_der(position.package.vault.holder_pubkey(), &sighash, der) {
+        Ok(true) => {}
+        Ok(false) => return Err(ExitWalletError::BadSignature("ECDSA verify failed (incl. high-S)")),
+        Err(_) => return Err(ExitWalletError::BadSignature("non-strict-DER signature")),
+    }
+    if exit.fee_sats < vsize { return Err(ExitWalletError::FeeBelowMeasuredVsize { fee_sats: exit.fee_sats, vsize }); }
     Ok(parsed)
+}
+
+/// SR-4: ONLY wallet-side force-exit submission; marks exclusively
+/// through `PoolTransition::L1ExitSpent` (SR-3 ImportL1Exit arm).
+pub fn submit_force_exit(pool: &mut ShieldedPoolState, commitment: [u8; 33], pair_nullifier: [u8; 32], vault_outpoint: [u8; 36], l1_height: u32) -> Result<(), String> {
+    pool.apply_transition(PoolTransition::L1ExitSpent { commitment, pair_nullifier, vault_outpoint, l1_height }, true)?;
+    Ok(())
 }

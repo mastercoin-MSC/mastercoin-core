@@ -121,7 +121,7 @@ fn rotation_moves_the_one_live_binding_and_mints_a_fresh_exit() {
     // The anchored root now proves the NEW binding; a proof for the
     // old pair at the same index no longer verifies against it.
     let pool_id = [42u8; 32];
-    let checkpoint = quorum_checkpoint(&pool_id, 7, &f.reg, vec![ops()[0], ops()[1]]);
+    let checkpoint = quorum_checkpoint_signed(&pool_id, 7, &f.reg, &[synthetic_secret(b"op1"), synthetic_secret(b"op2")]);
     let proof_new = BindingProof {
         note_commitment: old_pkg.note_commitment,
         vault_outpoint: new_op,

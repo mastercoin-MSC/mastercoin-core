@@ -43,7 +43,7 @@ use crate::zeroize::{ct_eq_bytes, SecretBytes};
 /// Authoritative WAL record tag table (SR-3). One tag, one meaning, forever.
 /// `0x01` LegacyPegInUnbound (replay-only compat) | `0x02` TransferM2 |
 /// `0x03` EpochFlush | `0x04` SwapLock | `0x05` SwapClaim | `0x06` SwapRefund |
-/// `0x07` PegInDepositBound | `0x08` L1ExitSpent | `0x09` UnwindL1Above (reserved, SR-4).
+/// `0x07` PegInDepositBound | `0x08` L1ExitSpent | `0x09` UnwindL1Above (SR-4).
 const WAL_REC_PEGIN: u8 = 0x01;
 const WAL_REC_TRANSFER_M2: u8 = 0x02;
 const WAL_REC_EPOCH: u8 = 0x03;
@@ -120,6 +120,23 @@ pub struct CanonicalSpendStore {
     pub consumed_deposits: BTreeMap<CanonicalDepositKey, ([u8; 33], u32)>,
     pub lineages: BTreeMap<[u8; 33], LineageRecord>,
     pub token_to_lineage: BTreeMap<[u8; 32], [u8; 33]>,
+    /// SR-4: L1-height-tagged exit records, keyed by commitment, so a
+    /// reorg unwind can restore exactly the exits above the fork.
+    pub l1_exits: BTreeMap<[u8; 33], L1ExitRecord>,
+    /// SR-4: deposit keys / commitments unbound by a reorg unwind.
+    /// Tombstoned forever: the same L1 deposit can never re-mint.
+    pub tombstoned_deposits: BTreeSet<CanonicalDepositKey>,
+    pub tombstoned_commitments: BTreeSet<[u8; 33]>,
+}
+
+/// One recorded L1 exit (SR-4). `prior_live_link_token` is the static
+/// depositor lineage token the exit cleared; an unwind restores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L1ExitRecord {
+    pub pair_nullifier: [u8; 32],
+    pub vault_outpoint: [u8; 36],
+    pub l1_height: u32,
+    pub prior_live_link_token: Option<[u8; 32]>,
 }
 impl CanonicalSpendStore {
     pub fn is_key_image_spent_or_reserved(&self, key_image: &[u8; 33]) -> bool {
@@ -148,6 +165,9 @@ impl CanonicalSpendStore {
     /// Atomically register a deposit before its note is admitted (#691 D1).
     /// Refuses a reused deposit key and a duplicate commitment mint.
     pub fn register_deposit(&mut self, key: CanonicalDepositKey, commitment: [u8; 33], l1_height: u32, link_token: Option<[u8; 32]>) -> Result<(), String> {
+        if self.tombstoned_deposits.contains(&key) || self.tombstoned_commitments.contains(&commitment) {
+            return Err("deposit tombstoned by reorg unwind (re-mint rejected)".to_string());
+        }
         if self.consumed_deposits.contains_key(&key) {
             return Err("deposit key already consumed (replay rejected)".to_string());
         }
@@ -167,9 +187,16 @@ impl CanonicalSpendStore {
     /// is also entered as a spent link token so an in-pool spend presenting
     /// the matching key image is refused (cross-path single-spend).
     pub fn apply_l1_exit(&mut self, commitment: [u8; 33], pair_nullifier: [u8; 32]) -> Result<(), String> {
+        self.apply_l1_exit_at(commitment, pair_nullifier, [0u8; 36], 0)
+    }
+    /// Height-tagged form used by the pool WAL funnel (SR-4). The
+    /// lineage's live link token is saved into the exit record
+    /// before it is cleared, so an unwind can restore it exactly.
+    pub fn apply_l1_exit_at(&mut self, commitment: [u8; 33], pair_nullifier: [u8; 32], vault_outpoint: [u8; 36], l1_height: u32) -> Result<(), String> {
         if self.spent_commitments.contains(&commitment) || self.spent_pair_nullifiers.contains(&pair_nullifier) {
             return Err("note already spent or exited (double-spend rejected)".to_string());
         }
+        let mut prior_live_link_token = None;
         if let Some(rec) = self.lineages.get(&commitment) {
             if rec.state != 0 {
                 return Err("note lineage already retired (double-spend rejected)".to_string());
@@ -179,6 +206,7 @@ impl CanonicalSpendStore {
                     return Err("note already spent or queued in-pool (L1 exit rejected)".to_string());
                 }
             }
+            prior_live_link_token = rec.live_link_token;
         }
         self.spent_commitments.insert(commitment);
         self.spent_pair_nullifiers.insert(pair_nullifier);
@@ -187,7 +215,76 @@ impl CanonicalSpendStore {
             rec.state = 2;
             rec.live_link_token = None;
         }
+        self.l1_exits.insert(commitment, L1ExitRecord { pair_nullifier, vault_outpoint, l1_height, prior_live_link_token });
         Ok(())
+    }
+    /// Whether a bound note is still unspent in every spend path.
+    /// A missing lineage is treated as spent (fail closed).
+    pub fn is_bound_note_unspent(&self, commitment: &[u8; 33]) -> bool {
+        if self.spent_commitments.contains(commitment) || self.l1_exits.contains_key(commitment) {
+            return false;
+        }
+        match self.lineages.get(commitment) {
+            Some(rec) => {
+                rec.state == 0
+                    && rec.live_link_token.map_or(true, |t| {
+                        !self.spent_link_tokens.contains(&t) && !self.reserved_link_tokens.contains(&t)
+                    })
+            }
+            None => false,
+        }
+    }
+    /// Unwind L1-tagged state above `fork_height` (SR-4). Returns
+    /// the commitments whose notes must leave the pool note list,
+    /// plus `shortfall = true` when a deposit above the fork backs
+    /// an already-spent note (the caller latches the halt).
+    /// In-pool `PoolSpend` marks (`spent_key_images`) are never
+    /// touched, so an unwind can never resurrect a pool spend.
+    pub fn unwind_l1_above(&mut self, fork_height: u32) -> (Vec<[u8; 33]>, bool) {
+        // 1. Exits above the fork: restore the static depositor
+        // lineage / live link token to Unspent. Only lineages the
+        // exit itself retired (state 2) are restored.
+        let exited: Vec<([u8; 33], L1ExitRecord)> = self.l1_exits.iter()
+            .filter(|(_, r)| r.l1_height > fork_height)
+            .map(|(c, r)| (*c, *r)).collect();
+        for (commitment, rec) in exited {
+            self.l1_exits.remove(&commitment);
+            self.spent_commitments.remove(&commitment);
+            self.spent_pair_nullifiers.remove(&rec.pair_nullifier);
+            self.spent_link_tokens.remove(&rec.pair_nullifier);
+            if let Some(lineage) = self.lineages.get_mut(&commitment) {
+                if lineage.state == 2 {
+                    lineage.state = 0;
+                    lineage.live_link_token = rec.prior_live_link_token;
+                    if let Some(token) = rec.prior_live_link_token {
+                        self.token_to_lineage.insert(token, commitment);
+                    }
+                }
+            }
+        }
+        // 2. Deposits above the fork: unbind + tombstone when the
+        // note is Unspent; otherwise report the shortfall.
+        let deposits: Vec<(CanonicalDepositKey, [u8; 33])> = self.consumed_deposits.iter()
+            .filter(|(_, (_, h))| *h > fork_height)
+            .map(|(k, (c, _))| (*k, *c)).collect();
+        let mut removed_notes = Vec::new();
+        let mut shortfall = false;
+        for (key, commitment) in deposits {
+            if self.is_bound_note_unspent(&commitment) {
+                self.consumed_deposits.remove(&key);
+                self.tombstoned_deposits.insert(key);
+                self.tombstoned_commitments.insert(commitment);
+                if let Some(lineage) = self.lineages.remove(&commitment) {
+                    if let Some(token) = lineage.live_link_token {
+                        self.token_to_lineage.remove(&token);
+                    }
+                }
+                removed_notes.push(commitment);
+            } else {
+                shortfall = true;
+            }
+        }
+        (removed_notes, shortfall)
     }
 }
 
@@ -196,6 +293,9 @@ pub enum PoolTransition {
     PegInDepositBound { deposit_key: CanonicalDepositKey, l1_height: u32, commitment: [u8; 33], note_pk: [u8; 33], link_token: Option<[u8; 32]>, envelope_bytes: Vec<u8> },
     CommitVerifiedTransferM2 { tx_bytes: Vec<u8> },
     L1ExitSpent { commitment: [u8; 33], pair_nullifier: [u8; 32], vault_outpoint: [u8; 36], l1_height: u32 },
+    /// SR-4 reorg unwind (WAL tag `0x09`): roll back every
+    /// L1-tagged entry strictly above `fork_height`.
+    UnwindL1Above { fork_height: u32 },
 }
 
 const SCHNORR_PROOF_LEN: usize = 65;
@@ -357,6 +457,10 @@ pub struct ShieldedPoolState {
     pub pending_epoch_txs: Vec<Vec<u8>>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
+    /// SR-4 fail-closed latch: set when a reorg unwind finds a
+    /// deposit above the fork backing an already-spent note.
+    /// While set, every spend path refuses.
+    pub pool_reorg_shortfall_halted: bool,
 }
 
 impl ShieldedPoolState {
@@ -388,6 +492,7 @@ impl ShieldedPoolState {
             wal_path,
             pending_epoch_txs: Vec::new(),
             swaps: BTreeMap::new(),
+            pool_reorg_shortfall_halted: false,
         })
     }
 
@@ -432,6 +537,18 @@ impl ShieldedPoolState {
                 None => h.update(&[0x00]),
             }
             h.update(&[rec.state]);
+        }
+        h.update(b"Mastercoin:ReorgUnwind:v1");
+        h.update(&[self.pool_reorg_shortfall_halted as u8]);
+        h.update(&(self.spend.l1_exits.len() as u64).to_be_bytes());
+        for (commitment, rec) in &self.spend.l1_exits {
+            h.update(commitment);
+            h.update(&rec.pair_nullifier);
+            h.update(&rec.l1_height.to_be_bytes());
+        }
+        h.update(&(self.spend.tombstoned_deposits.len() as u64).to_be_bytes());
+        for key in &self.spend.tombstoned_deposits {
+            h.update(&key.to_bytes());
         }
         if !self.swaps.is_empty() {
             h.update(b"Mastercoin:SwapsRoot:v1");
@@ -504,6 +621,20 @@ impl ShieldedPoolState {
         Ok(())
     }
 
+    /// SR-4 reorg unwind (WAL tag `0x09`): roll back all
+    /// L1-tagged state strictly above `fork_height`.
+    pub fn unwind_l1_above(&mut self, fork_height: u32) -> Result<(), String> {
+        self.apply_transition(PoolTransition::UnwindL1Above { fork_height }, true)?;
+        Ok(())
+    }
+
+    fn refuse_if_halted(&self, what: &str) -> Result<(), String> {
+        if self.pool_reorg_shortfall_halted {
+            return Err(format!("pool reorg shortfall halted: {what} refused (fail closed)"));
+        }
+        Ok(())
+    }
+
     /// The single mutation funnel. `Ok(Some(idx))` only for peg-ins.
     pub fn apply_transition(&mut self, transition: PoolTransition, write_wal: bool) -> Result<Option<usize>, String> {
         match transition {
@@ -544,8 +675,9 @@ impl ShieldedPoolState {
                 Ok(None)
             }
             PoolTransition::L1ExitSpent { commitment, pair_nullifier, vault_outpoint, l1_height } => {
+                self.refuse_if_halted("L1 exit import")?;
                 let mut next_spend = self.spend.clone();
-                next_spend.apply_l1_exit(commitment, pair_nullifier)?;
+                next_spend.apply_l1_exit_at(commitment, pair_nullifier, vault_outpoint, l1_height)?;
                 if write_wal {
                     if let Some(ref path) = self.wal_path {
                         let mut rec = Vec::with_capacity(1 + 33 + 32 + 36 + 4);
@@ -558,6 +690,38 @@ impl ShieldedPoolState {
                     }
                 }
                 self.spend = next_spend;
+                Ok(None)
+            }
+            PoolTransition::UnwindL1Above { fork_height } => {
+                // Compute on a clone; WAL first, then commit, so a
+                // WAL failure unwinds nothing (including the halt).
+                let mut next_spend = self.spend.clone();
+                let (removed_notes, shortfall) = next_spend.unwind_l1_above(fork_height);
+                if write_wal {
+                    if let Some(ref path) = self.wal_path {
+                        let mut rec = Vec::with_capacity(1 + 4);
+                        rec.push(WAL_REC_UNWIND_L1_ABOVE);
+                        rec.extend_from_slice(&fork_height.to_be_bytes());
+                        append_wal_record(path, &rec)?;
+                    }
+                }
+                self.spend = next_spend;
+                if shortfall {
+                    self.pool_reorg_shortfall_halted = true;
+                }
+                if !removed_notes.is_empty() {
+                    // Ring indices / tree leaves for removed notes
+                    // are void: drop queued txs + reservations and
+                    // rebuild the note tree from surviving notes.
+                    self.notes.retain(|n| !removed_notes.contains(&n.commitment));
+                    let mut tree = IncrementalMerkleTree::new();
+                    for n in &self.notes {
+                        tree.append(hash_note_leaf(&n.commitment, &n.note_pk));
+                    }
+                    self.note_tree = tree;
+                    self.pending_epoch_txs.clear();
+                    self.spend.reserved_link_tokens.clear();
+                }
                 Ok(None)
             }
         }
@@ -608,6 +772,7 @@ impl ShieldedPoolState {
     /// Queue a verified M2 shielded transfer into the pending epoch batch (not visible in
     /// `/v2/notes` until `flush_epoch` shuffles and commits the batch, breaking timing correlation).
     pub fn queue_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
+        self.refuse_if_halted("queued pool spend")?;
         let tx = ShieldedTransferM2::deserialize(tx_bytes)?;
         for (i, inp) in tx.inputs.iter().enumerate() {
             if inp.ring_indices.len() != self.decoy_ring_size {
@@ -637,6 +802,7 @@ impl ShieldedPoolState {
         tx_bytes: &[u8],
         write_wal: bool,
     ) -> Result<[u8; 32], String> {
+        self.refuse_if_halted("pool spend")?;
         let tx = ShieldedTransferM2::deserialize(tx_bytes)?;
         for (i, inp) in tx.inputs.iter().enumerate() {
             if inp.ring_indices.len() != self.decoy_ring_size {
@@ -720,6 +886,7 @@ impl ShieldedPoolState {
             wal_path: None,
             pending_epoch_txs: Vec::new(),
             swaps: self.swaps.clone(),
+            pool_reorg_shortfall_halted: self.pool_reorg_shortfall_halted,
         };
         staged.spend.reserved_link_tokens.clear();
         for tx_bytes in &batch {
@@ -768,6 +935,7 @@ impl ShieldedPoolState {
     ) -> Result<[u8; 32], String> {
         const MAX_POOL_SWAP_RECORDS: usize = 1024;
 
+        self.refuse_if_halted("swap lock spend")?;
         let lock = ShieldedAdaptorLockM2::deserialize(lock_bytes)?;
         if self.swaps.contains_key(&lock.swap_id) {
             return Err("swap_id already exists".into());
@@ -1037,7 +1205,11 @@ impl ShieldedPoolState {
                     state.apply_transition(PoolTransition::L1ExitSpent { commitment, pair_nullifier, vault_outpoint, l1_height }, false)?;
                 }
                 WAL_REC_UNWIND_L1_ABOVE => {
-                    return Err("WAL tag 0x09 UnwindL1Above is reserved (SR-4); refusing to replay".to_string());
+                    if rec.len() != 1 + 4 {
+                        return Err("WAL unwind length mismatch".to_string());
+                    }
+                    let fork_height = u32::from_be_bytes(rec[1..5].try_into().unwrap());
+                    state.apply_transition(PoolTransition::UnwindL1Above { fork_height }, false)?;
                 }
                 WAL_REC_TRANSFER_M2 => {
                     state.apply_transfer_m2_inner(&rec[1..], false)?;

@@ -199,9 +199,10 @@ fn minor_m2_zero_payout_exit_refused() {
 fn minor_m3_equivocation_is_per_pool() {
     let mut r1 = BindingRegistry::new(0);
     r1.bind(&note(1), &Outpoint { tx_hash: [1u8; 32], vout: 0 }, 100_000).unwrap();
-    let a = anchor_binding_root(&[1u8; 32], 7, &r1);
-    let b = anchor_binding_root(&[2u8; 32], 7, &BindingRegistry::new(0));
-    assert!(detect_equivocation(&a, &b).is_none());
-    let c = anchor_binding_root(&[1u8; 32], 7, &BindingRegistry::new(0));
-    assert!(detect_equivocation(&a, &c).is_some());
+    let secs = &[synthetic_secret(b"op1"), synthetic_secret(b"op2")];
+    let a = quorum_checkpoint_signed(&[1u8; 32], 7, &r1, secs);
+    let b = quorum_checkpoint_signed(&[2u8; 32], 7, &BindingRegistry::new(0), secs);
+    assert!(detect_equivocation(&a, &b, &ops()).is_none());
+    let c = quorum_checkpoint_signed(&[1u8; 32], 7, &BindingRegistry::new(0), secs);
+    assert!(detect_equivocation(&a, &c, &ops()).is_some());
 }

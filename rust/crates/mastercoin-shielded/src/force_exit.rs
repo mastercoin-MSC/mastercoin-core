@@ -123,7 +123,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
+use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::sha256::{sha256, Sha256};
+use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
 use crate::pool_server::CanonicalSpendStore;
 use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
 
@@ -181,6 +183,10 @@ pub enum ForceExitError {
     StaleCheckpoint,
     /// Operator keys are duplicated or the holder is also an operator.
     DegenerateQuorum,
+    /// A holder or operator pubkey is not a valid secp256k1 point
+    /// (494-F3 / #692): bad prefix, x out of field, off-curve, or
+    /// the point at infinity.
+    OffCurvePubkey,
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -202,16 +208,28 @@ fn h(parts: &[&[u8]]) -> [u8; 32] {
     s.finalize()
 }
 
+/// Deterministic synthetic secret for tests/harnesses: the scalar
+/// whose public key is [`synthetic_pubkey`] for the same label.
+pub fn synthetic_secret(label: &[u8]) -> Scalar {
+    let s = Scalar::from_be_bytes_mod_n(&sha256(label));
+    if s.is_zero() { Scalar::from_u64(1) } else { s }
+}
+
 /// Deterministic synthetic key material for tests/harnesses.
-/// Production wallets use secp256k1 keys; verification here is over
-/// 33-byte compressed pubkey identities so the script logic, binding
-/// proofs and UTXO state machine are exercised without external crates.
+/// SR-4 (494-F3): this is a REAL secp256k1 public key
+/// (`synthetic_secret(label) * G`), not a hash with a `0x02`
+/// prefix — roughly half of those were off-curve x-coordinates
+/// that no wallet could ever hold.
 pub fn synthetic_pubkey(label: &[u8]) -> [u8; 33] {
-    let d = sha256(label);
-    let mut k = [0u8; 33];
-    k[0] = 0x02;
-    k[1..].copy_from_slice(&d);
-    k
+    mul_g_ct(synthetic_secret(label)).to_bytes()
+}
+
+/// True only for a finite, on-curve compressed secp256k1 point.
+pub fn pubkey_on_curve(pubkey: &[u8; 33]) -> bool {
+    match AffinePoint::from_bytes(pubkey) {
+        Ok(p) => !p.infinity && p.is_on_curve(),
+        Err(_) => false,
+    }
 }
 
 // --- Form abstraction (roadmap readiness) ---
@@ -315,6 +333,11 @@ fn validate_quorum(
     holder_pubkey: &[u8; 33],
     operator_pubkeys: &[[u8; 33]; 3],
 ) -> FxResult<()> {
+    // 494-F3 / #692: every key in the vault script must be a real
+    // secp256k1 point, holder and all three operators alike.
+    if !pubkey_on_curve(holder_pubkey) || operator_pubkeys.iter().any(|k| !pubkey_on_curve(k)) {
+        return Err(ForceExitError::OffCurvePubkey);
+    }
     let distinct = operator_pubkeys[0] != operator_pubkeys[1]
         && operator_pubkeys[0] != operator_pubkeys[2]
         && operator_pubkeys[1] != operator_pubkeys[2];
@@ -1307,18 +1330,22 @@ pub struct BindingProof {
 }
 
 /// A quorum-signed checkpoint (ss9.6/A7): the MSC1 anchor payload
-/// plus the operator keys attesting to it. Signature validity is
-/// modelled, as elsewhere in this module, as possession of the
-/// attesting keys; production replaces `signer_pubkeys` with real
-/// signature verification over the payload. The anchor alone — a
-/// publicly derivable pool tag over arbitrary root bytes — is never
-/// accepted as evidence (F6).
+/// plus real Schnorr attestations over that payload (SR-4, C30 /
+/// #594 / #692). `signatures[i]` is the 65-byte serialized
+/// `SchnorrProof` by `signer_pubkeys[i]` over `payload`. An
+/// unsigned checkpoint (empty or misaligned signatures) is never
+/// accepted as evidence: the anchor alone — a publicly derivable
+/// pool tag over arbitrary root bytes — proves nothing (F6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuorumCheckpoint {
     pub payload: Vec<u8>,
     pub signer_pubkeys: Vec<[u8; 33]>,
+    pub signatures: Vec<Vec<u8>>,
 }
 
+/// Unsigned checkpoint constructor, retained so callers can build
+/// the payload before collecting operator signatures. Verification
+/// refuses it until real signatures are attached.
 pub fn quorum_checkpoint(
     pool_id: &[u8; 32],
     epoch: u32,
@@ -1328,7 +1355,51 @@ pub fn quorum_checkpoint(
     QuorumCheckpoint {
         payload: anchor_binding_root(pool_id, epoch, registry).to_vec(),
         signer_pubkeys,
+        signatures: Vec::new(),
     }
+}
+
+/// Signed checkpoint: each secret attests to the anchored payload
+/// with a real Schnorr proof; signer pubkeys are derived, never
+/// asserted separately from the signing key.
+pub fn quorum_checkpoint_signed(
+    pool_id: &[u8; 32],
+    epoch: u32,
+    registry: &BindingRegistry,
+    signer_secrets: &[Scalar],
+) -> QuorumCheckpoint {
+    let payload = anchor_binding_root(pool_id, epoch, registry).to_vec();
+    let mut signer_pubkeys = Vec::with_capacity(signer_secrets.len());
+    let mut signatures = Vec::with_capacity(signer_secrets.len());
+    for secret in signer_secrets {
+        signer_pubkeys.push(mul_g_ct(*secret).to_bytes());
+        signatures.push(prove_schnorr(*secret, &payload).serialize());
+    }
+    QuorumCheckpoint { payload, signer_pubkeys, signatures }
+}
+
+/// Count distinct expected operators with a VALID Schnorr
+/// signature over the checkpoint payload. Off-curve keys, missing
+/// or malformed proofs, and bad signatures count for nothing.
+fn valid_checkpoint_attesters(
+    checkpoint: &QuorumCheckpoint,
+    expected_operators: &[[u8; 33]; 3],
+) -> BTreeSet<[u8; 33]> {
+    let mut valid = BTreeSet::new();
+    if checkpoint.signatures.len() != checkpoint.signer_pubkeys.len() {
+        return valid;
+    }
+    for (pubkey, sig) in checkpoint.signer_pubkeys.iter().zip(&checkpoint.signatures) {
+        if !expected_operators.contains(pubkey) || !pubkey_on_curve(pubkey) {
+            continue;
+        }
+        let Ok(point) = AffinePoint::from_bytes(pubkey) else { continue };
+        let Ok(proof) = SchnorrProof::deserialize(sig) else { continue };
+        if verify_schnorr(point, &proof, &checkpoint.payload) {
+            valid.insert(*pubkey);
+        }
+    }
+    valid
 }
 
 /// Wallet verification against the quorum-signed, MSC1-anchored root.
@@ -1353,12 +1424,9 @@ pub fn wallet_verify_binding(
     if epoch != expected_epoch {
         return Err(ForceExitError::StaleCheckpoint);
     }
-    let distinct_attesters: BTreeSet<&[u8; 33]> = checkpoint
-        .signer_pubkeys
-        .iter()
-        .filter(|k| expected_operators.contains(*k))
-        .collect();
-    if distinct_attesters.len() < 2 {
+    // C30: real Schnorr verification — unsigned, misaligned, or
+    // bad-signature checkpoints attest nothing (SR-4).
+    if valid_checkpoint_attesters(checkpoint, expected_operators).len() < 2 {
         return Err(ForceExitError::CheckpointNotAuthenticated);
     }
     let leaf = binding_leaf(
@@ -1388,16 +1456,30 @@ pub struct EquivocationEvidence {
     pub payload_b: Vec<u8>,
 }
 
-pub fn detect_equivocation(a: &[u8], b: &[u8]) -> Option<EquivocationEvidence> {
-    let (ta, ea, ra) = decode_checkpoint_opreturn(a).ok()?;
-    let (tb, eb, rb) = decode_checkpoint_opreturn(b).ok()?;
+/// Equivocation detection over SIGNED checkpoints (SR-4, #594):
+/// both checkpoints must carry a valid 2-of-3 Schnorr quorum from
+/// `expected_operators` before either counts as evidence — anyone
+/// can fabricate an unsigned anchor payload, so unsigned or
+/// bad-signature checkpoints can never manufacture an equivocation.
+pub fn detect_equivocation(
+    a: &QuorumCheckpoint,
+    b: &QuorumCheckpoint,
+    expected_operators: &[[u8; 33]; 3],
+) -> Option<EquivocationEvidence> {
+    if valid_checkpoint_attesters(a, expected_operators).len() < 2
+        || valid_checkpoint_attesters(b, expected_operators).len() < 2
+    {
+        return None;
+    }
+    let (ta, ea, ra) = decode_checkpoint_opreturn(&a.payload).ok()?;
+    let (tb, eb, rb) = decode_checkpoint_opreturn(&b.payload).ok()?;
     // M3: equivocation is per-pool — different pools at the same epoch
     // with different roots are not equivocation.
     if ta.is_none() || ta != tb {
         return None;
     }
     if ea == eb && ra != rb {
-        Some(EquivocationEvidence { epoch: ea, root_a: ra, root_b: rb, payload_a: a.to_vec(), payload_b: b.to_vec() })
+        Some(EquivocationEvidence { epoch: ea, root_a: ra, root_b: rb, payload_a: a.payload.clone(), payload_b: b.payload.clone() })
     } else {
         None
     }
@@ -1838,8 +1920,7 @@ mod tests {
         for pkg in &plan.exit_packages {
             idxs.push(reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats).unwrap());
         }
-        let anchor = anchor_binding_root(&pool_id, 7, &reg);
-        let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, vec![ops()[0], ops()[1]]);
+        let checkpoint = quorum_checkpoint_signed(&pool_id, 7, &reg, &[synthetic_secret(b"op1"), synthetic_secret(b"op2")]);
         let proof = BindingProof {
             note_commitment: plan.exit_packages[0].note_commitment,
             vault_outpoint: plan.exit_packages[0].vault_outpoint,
@@ -1872,8 +1953,8 @@ mod tests {
         );
         assert!(accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &checkpoint, &pool_id, &ops(), 7, true).is_ok());
         // Equivocation: same pool, same epoch, different root.
-        let anchor2 = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));
-        let ev = detect_equivocation(&anchor, &anchor2).expect("equivocation must be detected");
+        let checkpoint2 = quorum_checkpoint_signed(&pool_id, 7, &BindingRegistry::new(0), &[synthetic_secret(b"op1"), synthetic_secret(b"op2")]);
+        let ev = detect_equivocation(&checkpoint, &checkpoint2, &ops()).expect("equivocation must be detected");
         assert_eq!(ev.epoch, 7);
         // Single-leaf and multi-index proofs verify (root/prove consistency).
         for (i, pkg) in plan.exit_packages.iter().enumerate() {
