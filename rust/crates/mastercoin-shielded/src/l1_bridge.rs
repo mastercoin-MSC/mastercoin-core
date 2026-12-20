@@ -20,6 +20,7 @@ use std::time::Instant;
 use mastercoin_wire::hex;
 
 use crate::sha256::sha256;
+use crate::subaddress::ShieldedNetwork;
 use crate::timing::{BridgeTimingPolicy, ResponsePacer};
 use crate::wal::decode_checkpoint_opreturn;
 use crate::wallet_daemon::{
@@ -53,6 +54,19 @@ fn base64_encode(input: &[u8]) -> String {
 
 /// Canonical shielded asset ID for native Bitcoin / Signet sBTC (matches `OMNI_PROPERTY_BTC = 0`).
 pub const BTC_ASSET_ID: u32 = 0;
+
+/// Omni Exodus address on mainnet. Pegging out to Exodus burns/misroutes the
+/// funds (Class C reference selection also skips it), so it is never a valid
+/// exit destination.
+pub const EXODUS_ADDRESS_MAINNET: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+/// Omni Exodus address on testnet / signet / regtest (see
+/// [`EXODUS_ADDRESS_MAINNET`]).
+pub const EXODUS_ADDRESS_TESTNET: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
+
+/// Maximum string length of a base58check address (a 25-byte payload encodes
+/// to at most 35 base58 characters). Inputs longer than this are rejected
+/// before the quadratic base-conversion loop runs.
+const MAX_BASE58CHECK_ADDRESS_LEN: usize = 35;
 
 /// Maximum valid Bitcoin supply in satoshis (21,000,000 BTC).
 const MAX_BTC_SATS: u64 = 2_100_000_000_000_000;
@@ -387,10 +401,17 @@ fn validate_segwit_address(address: &str, hrp: &str, data_part: &str) -> Result<
 /// Validate a legacy base58check exit address (P2PKH / P2SH, mainnet or
 /// testnet): alphabet, 25-byte length, version byte and the double-SHA256
 /// checksum. Omni property exits have historically used base58 addresses, so
-/// the queue accepts them only with a fully valid checksum.
-fn validate_base58check_address(address: &str) -> Result<(), String> {
+/// the queue accepts them only with a fully valid checksum. Returns the
+/// version byte so callers can bind the address to a network.
+fn validate_base58check_address(address: &str) -> Result<u8, String> {
     const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let bad = |why: &str| format!("invalid exit address {address:?}: {why}");
+    // Pre-cap the input length before the quadratic base-conversion loop
+    // below: an untrusted multi-kilobyte string must not cost O(n^2) work
+    // (and allocations) just to be rejected on payload length at the end.
+    if address.len() > MAX_BASE58CHECK_ADDRESS_LEN {
+        return Err(bad("exceeds the maximum base58check address length"));
+    }
     // Little-endian base-256 accumulator.
     let mut le: Vec<u8> = Vec::new();
     for c in address.bytes() {
@@ -422,22 +443,23 @@ fn validate_base58check_address(address: &str) -> Result<(), String> {
     if checksum[..4] != payload[21..] {
         return Err(bad("base58check checksum mismatch"));
     }
-    Ok(())
+    Ok(payload[0])
 }
 
-/// Fully validate an L1 peg-out destination address at queue time
-/// (PR #398 finding 2). Before this check, `queue_pegout` accepted any string
-/// (e.g. `bc1qnotarealaddress`): the node only refused it at broadcast time,
-/// after the exit had already been counted against the reserve, permanently
-/// burning reserve headroom until an operator intervened. A rejected address
-/// must never be persisted as a pending exit, so this runs first in every
-/// queue/admission path (before any reserve/turnstile accounting, once the
-/// turnstile ledger from the #271/#345 stack lands on this branch).
-///
-/// Accepted forms — exactly what the node will accept for the actual send:
-/// segwit bech32 (witness v0) / bech32m (v1+) with HRP `bc` or `tb`, and
-/// legacy base58check P2PKH/P2SH (mainnet or testnet version bytes).
-pub fn validate_exit_address(address: &str) -> Result<(), String> {
+/// Syntactic class of a fully validated L1 exit address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExitAddressKind {
+    /// Segwit bech32/bech32m address with this (lowercase) HRP.
+    Segwit { hrp: String },
+    /// Legacy base58check P2PKH/P2SH address with this version byte.
+    Base58Check { version: u8 },
+}
+
+/// Fully validate an L1 exit address syntactically (checksum, HRP / version
+/// byte, program or payload length) and classify it for network/asset
+/// binding. This is the shared core of [`validate_exit_address`] and
+/// [`validate_exit_address_for`].
+fn classify_exit_address(address: &str) -> Result<ExitAddressKind, String> {
     if address.is_empty() || address.trim() != address {
         return Err(format!(
             "invalid exit address {address:?}: empty or whitespace-padded"
@@ -454,15 +476,123 @@ pub fn validate_exit_address(address: &str) -> Result<(), String> {
                 .bytes()
                 .all(|b| BECH32_CHARSET.contains(&b.to_ascii_lowercase()));
         if looks_bech32 {
-            if hrp != "bc" && hrp != "tb" {
+            if hrp != "bc" && hrp != "tb" && hrp != "bcrt" {
                 return Err(format!(
-                    "invalid exit address {address:?}: unsupported bech32 HRP {hrp:?} (expected bc or tb)"
+                    "invalid exit address {address:?}: unsupported bech32 HRP {hrp:?} (expected bc, tb or bcrt)"
                 ));
             }
-            return validate_segwit_address(address, &hrp, data_part);
+            validate_segwit_address(address, &hrp, data_part)?;
+            return Ok(ExitAddressKind::Segwit { hrp });
         }
     }
-    validate_base58check_address(address)
+    let version = validate_base58check_address(address)?;
+    Ok(ExitAddressKind::Base58Check { version })
+}
+
+/// Fully validate an L1 peg-out destination address at queue time
+/// (PR #398 finding 2). Before this check, `queue_pegout` accepted any string
+/// (e.g. `bc1qnotarealaddress`): the node only refused it at broadcast time,
+/// after the exit had already been counted against the reserve, permanently
+/// burning reserve headroom until an operator intervened. A rejected address
+/// must never be persisted as a pending exit, so this runs first in every
+/// queue/admission path (before any reserve/turnstile accounting, once the
+/// turnstile ledger from the #271/#345 stack lands on this branch).
+///
+/// Accepted forms — exactly what the node will accept for the actual send:
+/// segwit bech32 (witness v0) / bech32m (v1+) with HRP `bc`, `tb` or `bcrt`,
+/// and legacy base58check P2PKH/P2SH (mainnet or testnet version bytes).
+///
+/// This is the *syntactic* check only. Queue/admission paths must use
+/// [`validate_exit_address_for`], which additionally binds the address to
+/// the bridge's network, the pegged asset and the peg address.
+pub fn validate_exit_address(address: &str) -> Result<(), String> {
+    classify_exit_address(address)?;
+    Ok(())
+}
+
+/// True if two L1 addresses denote the same destination. Bech32/bech32m
+/// addresses are case-insensitive (BIP-173 permits an all-uppercase form), so
+/// they compare case-insensitively; base58check is case-sensitive and
+/// compares exactly. Malformed inputs fall back to exact comparison.
+fn same_l1_address(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let looks_bech32 = |s: &str| match s.rfind('1') {
+        Some(pos) if pos > 0 => {
+            let hrp = s[..pos].to_ascii_lowercase();
+            matches!(hrp.as_str(), "bc" | "tb" | "bcrt")
+        }
+        _ => false,
+    };
+    looks_bech32(a) && looks_bech32(b) && a.to_ascii_lowercase() == b.to_ascii_lowercase()
+}
+
+/// Validate an L1 peg-out destination bound to `(network, asset_id,
+/// peg_address)` (follow-up to #538). On top of the syntactic checks in
+/// [`validate_exit_address`], this refuses, fail-closed:
+///
+/// - cross-network addresses (e.g. a `tb1...` or testnet-base58 exit on
+///   mainnet, or a `bc1...` exit on testnet/regtest), which would burn the
+///   pegged funds on the wrong chain;
+/// - segwit (witness) destinations for Omni token properties
+///   (`asset_id != BTC_ASSET_ID`): mainnet Omni ignores witness outputs and
+///   witness-v0 reference support is not activated, so tokens sent to a
+///   `bc1q...`/`bc1p...` exit are stranded or misrouted — token exits must
+///   be legacy P2PKH/P2SH. Native BTC exits (`asset_id == BTC_ASSET_ID`, paid
+///   via `sendtoaddress`) may use segwit;
+/// - the Exodus address (either network's), which Class C selection skips
+///   and which is never a spendable user destination;
+/// - the bridge's own `peg_address` (a self-loop exit straight back into
+///   the reserve).
+pub fn validate_exit_address_for(
+    address: &str,
+    network: ShieldedNetwork,
+    asset_id: u32,
+    peg_address: &str,
+) -> Result<(), String> {
+    let kind = classify_exit_address(address)?;
+    let bad = |why: String| format!("invalid exit address {address:?}: {why}");
+
+    if address == EXODUS_ADDRESS_MAINNET || address == EXODUS_ADDRESS_TESTNET {
+        return Err(bad(
+            "the Exodus address is not a valid peg-out destination".to_string(),
+        ));
+    }
+    if !peg_address.is_empty() && same_l1_address(address, peg_address) {
+        return Err(bad(
+            "exit address must not be the bridge peg address (self-loop)".to_string(),
+        ));
+    }
+
+    let (expected_hrp, expected_versions): (&str, &[u8]) = match network {
+        ShieldedNetwork::Mainnet => ("bc", &[0x00, 0x05]),
+        ShieldedNetwork::Signet | ShieldedNetwork::Testnet => ("tb", &[0x6f, 0xc4]),
+        ShieldedNetwork::Regtest => ("bcrt", &[0x6f, 0xc4]),
+    };
+    match &kind {
+        ExitAddressKind::Segwit { hrp } => {
+            if asset_id != BTC_ASSET_ID {
+                return Err(bad(format!(
+                    "segwit exit address for Omni property {asset_id}: token peg-outs \
+                     must be legacy P2PKH/P2SH (witness destinations are not activated)"
+                )));
+            }
+            if hrp != expected_hrp {
+                return Err(bad(format!(
+                    "bech32 HRP {hrp:?} does not match {network} (expected {expected_hrp:?})"
+                )));
+            }
+        }
+        ExitAddressKind::Base58Check { version } => {
+            if !expected_versions.contains(version) {
+                return Err(bad(format!(
+                    "base58 version byte 0x{version:02x} does not match {network}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
@@ -481,6 +611,10 @@ pub struct L1BridgeWatcher {
     pub pool_addr: String,
     pub pool_admin_token_hex: String,
     pub peg_address: String,
+    /// L1 network every peg-out destination is bound to (see
+    /// [`validate_exit_address_for`]). Defaults to `Mainnet`; testnet/signet/
+    /// regtest bridges must set it via [`Self::with_network`].
+    pub network: ShieldedNetwork,
     pub allowed_assets: BTreeSet<u32>,
     pub min_confirmations: u64,
     /// Minimum epoch delay before a queued peg-out is broadcast on L1 (0 = immediate).
@@ -525,6 +659,7 @@ impl L1BridgeWatcher {
             pool_addr: pool_addr.into(),
             pool_admin_token_hex: pool_admin_token_hex.into(),
             peg_address: peg_address.into(),
+            network: ShieldedNetwork::Mainnet,
             allowed_assets: allowed_assets.iter().copied().collect(),
             min_confirmations,
             pegout_delay_epochs: 0,
@@ -540,6 +675,14 @@ impl L1BridgeWatcher {
             timing: BridgeTimingPolicy::disabled(),
             timing_origin: Instant::now(),
         }
+    }
+
+    /// Bind peg-out validation to this L1 network (defaults to `Mainnet` in
+    /// [`Self::new`]). Set this before [`Self::with_state_file`] so persisted
+    /// pending peg-outs are revalidated against the correct network on load.
+    pub fn with_network(mut self, network: ShieldedNetwork) -> Self {
+        self.network = network;
+        self
     }
 
     /// Configure outbound scan / peg-out timing equalization on this bridge watcher.
@@ -628,7 +771,10 @@ impl L1BridgeWatcher {
     }
 
     /// Fail-closed load of a persisted bridge state file, verifying SHA-256 integrity before
-    /// modifying any in-memory state.
+    /// modifying any in-memory state. Every persisted pending peg-out is revalidated against
+    /// this bridge's `(network, asset_id, peg_address)` binding before any state is adopted:
+    /// a state file written under weaker/older rules (or for another network) must not smuggle
+    /// a cross-network, witness-on-token, Exodus or self-loop exit past queue-time validation.
     pub fn load_state_from_path(&mut self, path: &Path) -> Result<(), String> {
         let meta = fs::metadata(path).map_err(|e| format!("stat bridge state file: {e}"))?;
         if meta.len() as usize > MAX_BRIDGE_STATE_BYTES {
@@ -636,6 +782,10 @@ impl L1BridgeWatcher {
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
         let (last_h, hashes, minted, pegouts) = parse_and_verify_bridge_state(&raw)?;
+        for p in &pegouts {
+            validate_exit_address_for(&p.exit_address, self.network, p.asset_id, &self.peg_address)
+                .map_err(|e| format!("persisted pending peg-out refused on load: {e}"))?;
+        }
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
@@ -906,12 +1056,18 @@ impl L1BridgeWatcher {
 
     /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is
     /// set). FAIL-CLOSED: rejected with `Err` if the exit address is not a fully valid
-    /// bech32/bech32m or base58check L1 address (see `validate_exit_address`).
+    /// bech32/bech32m or base58check L1 address bound to this bridge's
+    /// `(network, asset_id, peg_address)` (see `validate_exit_address_for`).
     pub fn queue_pegout(&mut self, exit: PendingPegout) -> Result<(), String> {
         // PR #398 finding 2 (PR #410): validate the destination at queue time,
         // so a malformed address is never persisted as a pending exit and the
         // rejection is logged.
-        if let Err(e) = validate_exit_address(&exit.exit_address) {
+        if let Err(e) = validate_exit_address_for(
+            &exit.exit_address,
+            self.network,
+            exit.asset_id,
+            &self.peg_address,
+        ) {
             eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
             return Err(e);
         }
@@ -930,7 +1086,9 @@ impl L1BridgeWatcher {
         current_epoch: u32,
     ) -> Result<(), String> {
         let exit_address = exit_address.into();
-        if let Err(e) = validate_exit_address(&exit_address) {
+        if let Err(e) =
+            validate_exit_address_for(&exit_address, self.network, asset_id, &self.peg_address)
+        {
             eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
             return Err(e);
         }
@@ -2080,32 +2238,49 @@ fn extract_decimal_8_atomic(json: &str, key: &str) -> Option<u64> {
 mod exit_address_tests {
     use super::*;
 
+    // Testnet P2SH bridge peg address / testnet P2PKH user exit address
+    // (both checksum-valid base58check, so token-property exits are legal).
+    const TESTNET_PEG: &str = "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc";
+    const TESTNET_EXIT: &str = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
+    // Mainnet P2PKH (Satoshi-era) / mainnet + testnet + regtest segwit for
+    // the same BIP-173 witness program, plus a valid mainnet taproot.
+    const MAINNET_EXIT: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    const MAINNET_SEGWIT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    const MAINNET_TAPROOT: &str =
+        "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+    const TESTNET_SEGWIT: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    const REGTEST_SEGWIT: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
     fn watcher() -> L1BridgeWatcher {
         L1BridgeWatcher::new(
             OmniRpcClient::new("127.0.0.1:1"),
             "127.0.0.1:1",
             "00",
-            "tb1qpeg",
+            TESTNET_PEG,
             &[0, 1, 31],
             1,
         )
+        .with_network(ShieldedNetwork::Testnet)
     }
 
     fn exit(asset: u32, amount: u64) -> PendingPegout {
         PendingPegout {
             asset_id: asset,
             amount_atomic: amount,
-            exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
+            exit_address: TESTNET_EXIT.to_string(),
             release_after_epoch: 0,
         }
     }
 
     #[test]
     fn exit_address_validation_accepts_valid_and_rejects_malformed() {
-        // Valid segwit addresses (BIP-173 / BIP-350 reference vectors).
+        // Valid segwit addresses (BIP-173 / BIP-350 reference vectors),
+        // including the regtest HRP (defect (a): bcrt1 was rejected).
         for ok in [
             "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
             "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            REGTEST_SEGWIT,
+            MAINNET_TAPROOT,
             "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
         ] {
             assert!(validate_exit_address(ok).is_ok(), "must accept {ok}");
@@ -2130,6 +2305,14 @@ mod exit_address_tests {
         // Valid legacy base58check (Satoshi-era P2PKH, checksum-verified).
         assert!(validate_exit_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").is_ok());
         assert!(validate_exit_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb").is_err());
+        // Defect (c): an oversized base58-looking input is refused by the
+        // length pre-cap, before the quadratic conversion loop.
+        let oversized = "1".repeat(10_000);
+        let err = validate_exit_address(&oversized).unwrap_err();
+        assert!(
+            err.contains("maximum base58check address length"),
+            "pre-cap must fire, got: {err}"
+        );
     }
 
     #[test]
@@ -2148,5 +2331,223 @@ mod exit_address_tests {
         // A well-formed exit still queues normally.
         assert!(w.queue_pegout(exit(1, 500)).is_ok());
         assert_eq!(w.pending_pegouts.len(), 1);
+    }
+
+    #[test]
+    fn regtest_segwit_exit_is_accepted_on_regtest() {
+        // Defect (a): a checksum-valid bcrt1... peg-out must queue on a
+        // regtest bridge (for the native BTC asset).
+        assert!(validate_exit_address_for(
+            REGTEST_SEGWIT,
+            ShieldedNetwork::Regtest,
+            BTC_ASSET_ID,
+            TESTNET_PEG,
+        )
+        .is_ok());
+        let mut w = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            TESTNET_PEG,
+            &[0, 1],
+            1,
+        )
+        .with_network(ShieldedNetwork::Regtest);
+        assert!(w.queue_pegout_at_epoch(BTC_ASSET_ID, 500, REGTEST_SEGWIT, 0).is_ok());
+        assert_eq!(w.pending_pegouts.len(), 1);
+        // ...but the same regtest address is cross-network on mainnet.
+        assert!(validate_exit_address_for(
+            REGTEST_SEGWIT,
+            ShieldedNetwork::Mainnet,
+            BTC_ASSET_ID,
+            MAINNET_EXIT,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cross_network_exit_is_refused_on_mainnet() {
+        // Defect (b), cross-network burn: testnet destinations are
+        // syntactically valid but must never queue on a mainnet bridge,
+        // and vice versa. Mutation check: dropping the network binding in
+        // validate_exit_address_for makes every refusal here fail.
+        for foreign in [TESTNET_SEGWIT, TESTNET_EXIT, TESTNET_PEG] {
+            assert!(validate_exit_address(foreign).is_ok(), "syntax ok: {foreign}");
+            assert!(
+                validate_exit_address_for(
+                    foreign,
+                    ShieldedNetwork::Mainnet,
+                    BTC_ASSET_ID,
+                    MAINNET_EXIT,
+                )
+                .is_err(),
+                "mainnet must refuse testnet exit {foreign}"
+            );
+        }
+        for foreign in [MAINNET_SEGWIT, MAINNET_EXIT] {
+            assert!(
+                validate_exit_address_for(
+                    foreign,
+                    ShieldedNetwork::Testnet,
+                    BTC_ASSET_ID,
+                    TESTNET_PEG,
+                )
+                .is_err(),
+                "testnet must refuse mainnet exit {foreign}"
+            );
+        }
+        // Queue-level: a mainnet bridge (the default network) refuses and
+        // does not persist a testnet exit.
+        let mut w = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            MAINNET_EXIT,
+            &[0, 1],
+            1,
+        );
+        assert_eq!(w.network, ShieldedNetwork::Mainnet);
+        assert!(w.queue_pegout_at_epoch(BTC_ASSET_ID, 500, TESTNET_SEGWIT, 0).is_err());
+        assert!(w.pending_pegouts.is_empty());
+    }
+
+    #[test]
+    fn witness_exit_is_refused_for_omni_token_property() {
+        // Defect (b), witness-on-token: mainnet Omni ignores witness
+        // outputs, so bc1q/bc1p exits for a token property (asset != 0)
+        // must be refused even on the right network; the same addresses
+        // stay legal for native BTC (asset 0), and legacy P2PKH stays
+        // legal for tokens. Mutation check: dropping the asset binding
+        // makes the token refusals here fail.
+        for witness in [MAINNET_SEGWIT, MAINNET_TAPROOT] {
+            assert!(validate_exit_address(witness).is_ok(), "syntax ok: {witness}");
+            assert!(
+                validate_exit_address_for(witness, ShieldedNetwork::Mainnet, 31, TESTNET_PEG)
+                    .is_err(),
+                "token property must refuse witness exit {witness}"
+            );
+            assert!(validate_exit_address_for(
+                witness,
+                ShieldedNetwork::Mainnet,
+                BTC_ASSET_ID,
+                TESTNET_PEG,
+            )
+            .is_ok());
+        }
+        assert!(validate_exit_address_for(
+            MAINNET_EXIT,
+            ShieldedNetwork::Mainnet,
+            31,
+            TESTNET_PEG,
+        )
+        .is_ok());
+        // Queue-level refusal on a testnet bridge for a token segwit exit.
+        let mut w = watcher();
+        assert!(w.queue_pegout_at_epoch(31, 500, TESTNET_SEGWIT, 0).is_err());
+        assert!(w.pending_pegouts.is_empty());
+        assert!(w.queue_pegout_at_epoch(BTC_ASSET_ID, 500, TESTNET_SEGWIT, 0).is_ok());
+    }
+
+    #[test]
+    fn exodus_and_self_loop_exits_are_refused_on_mainnet() {
+        // Defect (b), Exodus + self-loop: both Exodus spellings are
+        // checksum-valid base58, so only the explicit binding refuses them;
+        // an exit back to the peg address itself is likewise refused
+        // (including the all-uppercase bech32 form of the same address).
+        assert!(validate_exit_address(EXODUS_ADDRESS_MAINNET).is_ok());
+        assert!(validate_exit_address(EXODUS_ADDRESS_TESTNET).is_ok());
+        assert!(validate_exit_address_for(
+            EXODUS_ADDRESS_MAINNET,
+            ShieldedNetwork::Mainnet,
+            BTC_ASSET_ID,
+            MAINNET_EXIT,
+        )
+        .is_err());
+        assert!(validate_exit_address_for(
+            EXODUS_ADDRESS_TESTNET,
+            ShieldedNetwork::Testnet,
+            BTC_ASSET_ID,
+            TESTNET_PEG,
+        )
+        .is_err());
+        assert!(validate_exit_address_for(
+            MAINNET_EXIT,
+            ShieldedNetwork::Mainnet,
+            BTC_ASSET_ID,
+            MAINNET_EXIT,
+        )
+        .is_err());
+        assert!(validate_exit_address_for(
+            "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+            ShieldedNetwork::Mainnet,
+            BTC_ASSET_ID,
+            MAINNET_SEGWIT,
+        )
+        .is_err());
+        // Queue-level: neither attack persists a pending exit.
+        let mut w = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            MAINNET_EXIT,
+            &[0, 31],
+            1,
+        );
+        assert!(w.queue_pegout_at_epoch(31, 500, EXODUS_ADDRESS_MAINNET, 0).is_err());
+        assert!(w.queue_pegout_at_epoch(31, 500, MAINNET_EXIT, 0).is_err());
+        assert!(w.pending_pegouts.is_empty());
+    }
+
+    #[test]
+    fn persisted_pending_pegouts_are_revalidated_on_load() {
+        // Defect (d): a state file carrying a peg-out that present rules
+        // refuse (here: a mainnet witness exit for a token property,
+        // written by bypassing the queue) must fail the load closed and
+        // leave the loading watcher's in-memory state untouched.
+        let path = std::env::temp_dir().join(format!(
+            "mastercoin-bridge-state-revalidate-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut writer = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            MAINNET_EXIT,
+            &[0, 31],
+            1,
+        )
+        .with_state_file(path.clone())
+        .expect("initial state file");
+        writer.pending_pegouts.push(PendingPegout {
+            asset_id: 31,
+            amount_atomic: 500,
+            exit_address: MAINNET_SEGWIT.to_string(),
+            release_after_epoch: 0,
+        });
+        writer.save_state().expect("persist smuggled peg-out");
+
+        let mut loader = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            MAINNET_EXIT,
+            &[0, 31],
+            1,
+        );
+        let err = loader.load_state_from_path(&path).unwrap_err();
+        assert!(
+            err.contains("persisted pending peg-out refused on load"),
+            "load must revalidate, got: {err}"
+        );
+        assert!(loader.pending_pegouts.is_empty(), "refused load must not adopt state");
+
+        // A state file whose peg-outs satisfy the binding still loads.
+        writer.pending_pegouts[0].asset_id = BTC_ASSET_ID;
+        writer.save_state().expect("persist valid peg-out");
+        loader.load_state_from_path(&path).expect("valid state loads");
+        assert_eq!(loader.pending_pegouts.len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }
