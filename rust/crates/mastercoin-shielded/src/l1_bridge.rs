@@ -2306,3 +2306,96 @@ mod exit_address_tests {
         assert_eq!(w.pending_pegouts.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod vault_intent_530_tests {
+    use super::*;
+    use crate::force_exit::{synthetic_pubkey, Outpoint};
+
+    fn intent() -> VaultDepositIntent {
+        VaultDepositIntent {
+            shielded_dest: HybridShieldedAddress {
+                spend_pk: synthetic_pubkey(b"dest"),
+                x25519_pk: sha256(b"x25519"),
+                mlkem768_ek: vec![0u8; 8],
+            },
+            denomination_sats: 100_000,
+            funding_height: 300,
+            holder_pubkey: synthetic_pubkey(b"holder"),
+            operator_pubkeys: [
+                synthetic_pubkey(b"op1"),
+                synthetic_pubkey(b"op2"),
+                synthetic_pubkey(b"op3"),
+            ],
+            exit_preimage_hash: sha256(b"preimage"),
+        }
+    }
+
+    fn correct_address(it: &VaultDepositIntent) -> String {
+        let claim = VaultBindingClaim {
+            denomination_sats: it.denomination_sats,
+            funding_height: it.funding_height,
+            holder_pubkey: it.holder_pubkey,
+            operator_pubkeys: it.operator_pubkeys,
+            exit_preimage_hash: it.exit_preimage_hash,
+            vault_outpoint: Outpoint { tx_hash: [0u8; 32], vout: 0 },
+        };
+        crate::exit_wiring::vault_address(
+            &claim.descriptor().unwrap(),
+            mastercoin_wire::Network::Regtest,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn f3_vault_intent_refuses_address_not_paying_descriptor() {
+        let mut w = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            "tb1qpeg",
+            &[0],
+            1,
+        );
+        let it = intent();
+        // Attack: register someone else's valid address for this
+        // descriptor. Deleting the scriptPubKey binding check in
+        // register_btc_vault_intent makes this test fail.
+        let err = w
+            .register_btc_vault_intent(
+                "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+                it.clone(),
+            )
+            .unwrap_err();
+        assert!(err.contains("530-F3"), "got: {err}");
+        assert!(w.btc_vault_intents.is_empty(), "refused intent must not register");
+        // The descriptor's own address registers fine.
+        let addr = correct_address(&it);
+        assert!(w.register_btc_vault_intent(addr, it).is_ok());
+        assert_eq!(w.btc_vault_intents.len(), 1);
+    }
+
+    #[test]
+    fn wedge_wrong_amount_vault_deposit_is_skipped_not_fatal() {
+        let w = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            "tb1qpeg",
+            &[0],
+            1,
+        );
+        let it = intent();
+        // Attack: dust the vault address with 546 sats. This must
+        // be Ok(false) (recorded handled, never minted), never an
+        // Err that wedges the scan on this block forever.
+        let dep = NativeBtcDeposit {
+            txid: "aa".repeat(32),
+            vout: 0,
+            deposit_address: correct_address(&it),
+            amount_sat: 546,
+            block_height: 300,
+        };
+        assert_eq!(w.mint_vault_deposit(&dep, &it, 300), Ok(false));
+    }
+}
