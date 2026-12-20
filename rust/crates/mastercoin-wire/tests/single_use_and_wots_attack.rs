@@ -148,6 +148,7 @@ fn wots_pin_set_refuses_second_digest_and_overflow() {
 #[test]
 fn racing_burn_claims_exactly_one_wins() {
     let path = temp_store_path("race");
+    SingleUseStore::create(&path).unwrap();
     let target = nonce(0x77);
     let barrier = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();
@@ -179,7 +180,7 @@ fn racing_burn_claims_exactly_one_wins() {
 #[test]
 fn pin_claims_are_idempotent_only_for_the_same_digest() {
     let path = temp_store_path("pin");
-    let store = SingleUseStore::open(&path).unwrap();
+    let store = SingleUseStore::create(&path).unwrap();
     let leaf = WotsLeafKey::new([0x42; 32], 3);
     let d1 = sha256(b"pin-1");
     assert!(store.claim_pin_digest(leaf, d1).is_ok());
@@ -200,7 +201,7 @@ fn pin_claims_are_idempotent_only_for_the_same_digest() {
 fn bit_flipped_or_truncated_store_refuses_all_claims() {
     // Bit flip inside a record: tag mismatch must poison the next claim, not be skipped.
     let path = temp_store_path("flip");
-    let store = SingleUseStore::open(&path).unwrap();
+    let store = SingleUseStore::create(&path).unwrap();
     assert!(store.claim_burn_once(nonce(0x21)).is_ok());
     drop(store);
     let mut bytes = std::fs::read(&path).unwrap();
@@ -212,7 +213,7 @@ fn bit_flipped_or_truncated_store_refuses_all_claims() {
 
     // Truncation mid-record (torn write): refuse rather than resurrect the nonce as free.
     let path = temp_store_path("trunc");
-    let store = SingleUseStore::open(&path).unwrap();
+    let store = SingleUseStore::create(&path).unwrap();
     assert!(store.claim_burn_once(nonce(0x22)).is_ok());
     drop(store);
     let bytes = std::fs::read(&path).unwrap();
@@ -293,4 +294,127 @@ fn racing_threads_cannot_split_one_leaf_between_two_digests() {
         results
     );
     assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+}
+
+// --- Alexis cases 1, 2, 3, 7 (PR #703 review) --------------------------------
+
+fn issuer_pk(byte: u8) -> [u8; 33] {
+    let mut pk = [byte; 33];
+    pk[0] = 0x02;
+    pk
+}
+
+#[test]
+fn alexis1_registry_is_one_per_issuer_key_not_per_nonce_file() {
+    // Registry identity/path derive from the issuer pubkey only, so the same issuer
+    // signing with a copied nonce file at any path still lands on the one registry.
+    let dir = std::env::temp_dir();
+    let pk = issuer_pk(0x51);
+    let p1 = SingleUseStore::issuer_registry_path(&dir, &pk);
+    let p2 = SingleUseStore::issuer_registry_path(&dir, &pk);
+    assert_eq!(p1, p2);
+    assert_ne!(
+        p1,
+        SingleUseStore::issuer_registry_path(&dir, &issuer_pk(0x52))
+    );
+
+    // A registry bound to issuer A refuses issuer B, and an unbound registry refuses
+    // issuer use entirely: a copied nonce cannot be burned into a fresh wrong registry.
+    let path = temp_store_path("alexis1");
+    let store = SingleUseStore::create_for_issuer(&path, pk).unwrap();
+    assert!(store.claim_burn_once(nonce(0x61)).is_ok());
+    assert!(SingleUseStore::open_for_issuer(&path, issuer_pk(0x52)).is_err());
+    let same = SingleUseStore::open_for_issuer(&path, pk).unwrap();
+    assert!(same.claim_burn_once(nonce(0x61)).is_err()); // copied-nonce replay refused
+    let _ = std::fs::remove_file(&path);
+
+    let unbound = temp_store_path("alexis1u");
+    SingleUseStore::create(&unbound).unwrap();
+    assert!(SingleUseStore::open_for_issuer(&unbound, pk).is_err());
+    let _ = std::fs::remove_file(&unbound);
+}
+
+#[test]
+fn alexis2_missing_registry_is_an_error_and_is_never_recreated_empty() {
+    // Missing file: open refuses; only explicit create makes a registry.
+    let path = temp_store_path("alexis2");
+    assert!(SingleUseStore::open(&path).is_err());
+    assert!(!path.exists(), "failed open must not create the registry");
+
+    // Deleted after open: the already-open handle must not recreate it empty and
+    // resurrect the burned nonce.
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x62)).is_ok());
+    std::fs::remove_file(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x62)).is_err());
+    assert!(!path.exists(), "claim must not recreate a missing registry");
+
+    // Deleted and replaced with a fresh valid empty store: prefix check refuses.
+    let path = temp_store_path("alexis2b");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x63)).is_ok());
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    SingleUseStore::create(&path).unwrap(); // attacker's empty replacement
+    assert!(store.claim_burn_once(nonce(0x63)).is_err());
+    std::fs::write(&path, &saved).unwrap();
+    assert!(store.claim_burn_once(nonce(0x63)).is_err()); // still burned in the real file
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn alexis3_k_and_n_minus_k_are_one_burn_x_coordinate_only() {
+    let mut r = [0u8; 33];
+    r[0] = 0x02;
+    r[1..].copy_from_slice(&[0x64; 32]);
+    let mut neg_r = r;
+    neg_r[0] = 0x03; // -R = (n-k)*G: same x, opposite sign
+    let a = NoncePoint33::from_array(r).unwrap();
+    let b = NoncePoint33::from_array(neg_r).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.x_bytes(), b.x_bytes());
+
+    let path = temp_store_path("alexis3");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(a).is_ok());
+    assert!(store.claim_burn_once(b).is_err()); // n-k replay refused, no second signature
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn alexis7_stale_lockfile_does_not_block_and_hardlinked_alias_shares_one_lock() {
+    // Stale path-named lockfile (the old design's artifact) must be ignored.
+    let path = temp_store_path("alexis7");
+    let store = SingleUseStore::create(&path).unwrap();
+    let mut lock = path.clone().into_os_string();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    std::fs::write(&lock, b"pid=999999 stale").unwrap();
+    assert!(store.claim_burn_once(nonce(0x65)).is_ok());
+    let _ = std::fs::remove_file(&lock);
+
+    // Hard-link alias: a second name for the same file shares the OS lock and the
+    // burn set, so racing claims through two names still admit exactly one burn.
+    let alias = temp_store_path("alexis7alias");
+    let _ = std::fs::remove_file(&alias);
+    if std::fs::hard_link(&path, &alias).is_ok() {
+        let via_alias = SingleUseStore::open(&alias).unwrap();
+        assert!(via_alias.claim_burn_once(nonce(0x65)).is_err()); // same underlying file
+        let target = nonce(0x66);
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for p in [path.clone(), alias.clone()] {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let s = SingleUseStore::open(&p).unwrap();
+                b.wait();
+                s.claim_burn_once(target)
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{:?}", results);
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+        let _ = std::fs::remove_file(&alias);
+    }
+    let _ = std::fs::remove_file(&path);
 }

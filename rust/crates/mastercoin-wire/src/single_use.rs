@@ -4,14 +4,16 @@
 //! uppercase hex, `":00"` vouts, or a BTC outpoint whose txid equals an Omni txid can each
 //! name the same spend twice. Every key here is a fixed-byte newtype with one canonical
 //! encoding, so equality is byte equality. [`SingleUseStore`] persists claims in an
-//! append-only binary WAL guarded by an exclusive sibling lockfile: a claim is appended
-//! and `sync_all()`-ed while the lock is held, before `Ok(())` is returned (reserve
-//! before broadcast, fail closed on any corrupt or truncated byte). `std`-only.
+//! append-only binary WAL guarded by an OS-level lock on the store file itself: a claim
+//! is appended and `sync_all()`-ed while the lock is held, before `Ok(())` is returned
+//! (reserve before broadcast, fail closed on any corrupt or truncated byte). A missing
+//! store is an error; only the explicit `create*` constructors make a new one. `std`-only.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::error::WireError;
@@ -198,16 +200,19 @@ impl CanonicalDepositKey {
 // NoncePoint33
 // ---------------------------------------------------------------------------
 
-/// Canonical ECDSA nonce point `R = k*G` as a 33-byte compressed secp256k1 point. This is
-/// the burn-once identity of a nonce: it is invariant across all WIF network/compression
-/// encodings of the signing key, unlike any text form of the key or address.
+/// Canonical ECDSA nonce point `R = k*G`, keyed on the **x-coordinate only**. The scalars
+/// `k` and `n-k` give `R` and `-R`: same x, opposite compressed prefix (`0x02`/`0x03`),
+/// and either one leaks the signing key when paired with the other, so both prefixes
+/// canonicalize to `0x02 || x` here and map to the same burn claim. This identity is
+/// invariant across all WIF network/compression encodings of the signing key, unlike
+/// any text form of the key or address.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct NoncePoint33([u8; 33]);
 
 impl NoncePoint33 {
     pub const ENCODED_LEN: usize = 33;
 
-    pub fn from_array(bytes: [u8; 33]) -> Result<Self, WireError> {
+    pub fn from_array(mut bytes: [u8; 33]) -> Result<Self, WireError> {
         if bytes[0] != 0x02 && bytes[0] != 0x03 {
             return Err(err(format!(
                 "NoncePoint33 prefix must be 0x02/0x03, got 0x{:02x}",
@@ -217,7 +222,13 @@ impl NoncePoint33 {
         if bytes[1..].iter().all(|&b| b == 0) {
             return Err(err("NoncePoint33 x-coordinate must be non-zero"));
         }
+        bytes[0] = 0x02; // R and -R (k and n-k) are one burn: x-coordinate only.
         Ok(Self(bytes))
+    }
+
+    /// The 32-byte x-coordinate that is the burn identity.
+    pub fn x_bytes(&self) -> &[u8; 32] {
+        self.0[1..].try_into().expect("33-byte point has 32-byte x")
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WireError> {
@@ -419,6 +430,7 @@ impl WotsLeafPinSet {
 const STORE_MAGIC: &[u8; 6] = b"MCSU1\0";
 const RECORD_KIND_BURN_NONCE: u8 = 0x01;
 const RECORD_KIND_PIN_DIGEST: u8 = 0x02;
+const RECORD_KIND_BIND_ISSUER: u8 = 0x03;
 /// Refuse to load (or allocate for) a WAL larger than this; checked from metadata first.
 pub const MAX_SINGLE_USE_STORE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LOCK_ATTEMPTS: u32 = 100;
@@ -428,6 +440,13 @@ const LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 enum Record {
     BurnNonce(NoncePoint33),
     PinDigest(WotsLeafKey, [u8; 32]),
+    BindIssuer([u8; 33]),
+}
+
+fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize()
 }
 
 fn record_tag(kind: u8, key: &[u8], digest: &[u8; 32]) -> [u8; 8] {
@@ -470,6 +489,7 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
         let expected_key_len = match kind {
             RECORD_KIND_BURN_NONCE => NoncePoint33::ENCODED_LEN,
             RECORD_KIND_PIN_DIGEST => WotsLeafKey::ENCODED_LEN,
+            RECORD_KIND_BIND_ISSUER => 33,
             _ => {
                 return Err(err(format!(
                     "SingleUseStore: unknown record kind 0x{:02x}",
@@ -495,6 +515,22 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
             return Err(err("SingleUseStore: record tag mismatch (corrupt)"));
         }
         match kind {
+            RECORD_KIND_BIND_ISSUER => {
+                if digest != [0u8; 32] {
+                    return Err(err("SingleUseStore: bind record with non-zero digest"));
+                }
+                if !records.is_empty() {
+                    return Err(err(
+                        "SingleUseStore: issuer bind record is not first (corrupt)",
+                    ));
+                }
+                if key[0] != 0x02 && key[0] != 0x03 {
+                    return Err(err("SingleUseStore: bad issuer pubkey prefix (corrupt)"));
+                }
+                let mut pk = [0u8; 33];
+                pk.copy_from_slice(key);
+                records.push(Record::BindIssuer(pk));
+            }
             RECORD_KIND_BURN_NONCE => {
                 if digest != [0u8; 32] {
                     return Err(err("SingleUseStore: burn record with non-zero digest"));
@@ -524,92 +560,168 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
     Ok(records)
 }
 
-/// Exclusive lockfile guard. The lock is the file's existence (`create_new`), so there is
-/// no check-then-create window between processes. A leftover lockfile after a crash
-/// fails closed: claims refuse until an operator removes `<path>.lock`.
-struct LockGuard {
-    path: PathBuf,
-}
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 fn io_err(context: &str, e: std::io::Error) -> WireError {
     err(format!("SingleUseStore {}: {}", context, e))
 }
 
-/// Append-only single-use WAL at `<path>`, serialized across processes by `<path>.lock`.
+fn bound_issuer(records: &[Record]) -> Option<[u8; 33]> {
+    match records.first() {
+        Some(Record::BindIssuer(pk)) => Some(*pk),
+        _ => None,
+    }
+}
+
+/// What this handle last verified: length + sha256 of that prefix. A store file that
+/// shrinks, or whose verified prefix changes (deleted and recreated empty, swapped),
+/// no longer matches and every claim fails closed instead of resurrecting burned state.
+#[derive(Clone, Copy)]
+struct Seen {
+    len: usize,
+    prefix_hash: [u8; 32],
+}
+
+/// Append-only single-use WAL at `<path>`, serialized across processes and across
+/// symlink/hard-link aliases by an OS-level lock (`File::try_lock`) on the store file
+/// itself — never a path-named `.lock` file, so a stale lockfile cannot block claims
+/// and two names for one file cannot take two different locks.
 pub struct SingleUseStore {
     path: PathBuf,
+    issuer: Option<[u8; 33]>,
+    seen: Mutex<Seen>,
 }
 
 impl SingleUseStore {
-    /// Open (creating with header if absent) and fully verify the store. A pre-existing
-    /// empty, truncated, or corrupt file is refused, never silently reinitialized.
+    /// One registry per issuer key: the canonical path for `issuer_pubkey` under `dir`.
+    /// Derived from the issuer pubkey only — never from a nonce file's path, so copying
+    /// a nonce file cannot steer signing at a fresh, empty registry.
+    pub fn issuer_registry_path(dir: impl AsRef<Path>, issuer_pubkey: &[u8; 33]) -> PathBuf {
+        dir.as_ref()
+            .join(format!("nonce-registry-{}.wal", hex::encode(issuer_pubkey)))
+    }
+
+    /// Explicitly create a new, empty store. Refuses if the file already exists.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, WireError> {
+        Self::create_inner(path.as_ref(), None)
+    }
+
+    /// Explicitly create a new store bound to one issuer pubkey. The bind record is
+    /// the first frame; `open_for_issuer` refuses any other issuer thereafter.
+    pub fn create_for_issuer(
+        path: impl AsRef<Path>,
+        issuer_pubkey: [u8; 33],
+    ) -> Result<Self, WireError> {
+        if issuer_pubkey[0] != 0x02 && issuer_pubkey[0] != 0x03 {
+            return Err(err("SingleUseStore: issuer pubkey prefix must be 0x02/0x03"));
+        }
+        Self::create_inner(path.as_ref(), Some(issuer_pubkey))
+    }
+
+    fn create_inner(path: &Path, issuer: Option<[u8; 33]>) -> Result<Self, WireError> {
+        let mut bytes = STORE_MAGIC.to_vec();
+        if let Some(pk) = issuer {
+            bytes.extend_from_slice(&encode_record(RECORD_KIND_BIND_ISSUER, &pk, &[0u8; 32]));
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| io_err("create", e))?;
+        f.write_all(&bytes).map_err(|e| io_err("init", e))?;
+        f.sync_all().map_err(|e| io_err("init sync", e))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            issuer,
+            seen: Mutex::new(Seen {
+                len: bytes.len(),
+                prefix_hash: sha256_of(&bytes),
+            }),
+        })
+    }
+
+    /// Open an **existing** store and fully verify it. A missing store is an error:
+    /// it is never recreated empty here, because an empty registry resurrects every
+    /// burned nonce (two signatures under one `k` leak the issuer key). Creation
+    /// requires the explicit [`Self::create`] / [`Self::create_for_issuer`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WireError> {
         let store = Self {
             path: path.as_ref().to_path_buf(),
+            issuer: None,
+            seen: Mutex::new(Seen {
+                len: 0,
+                prefix_hash: sha256_of(&[]),
+            }),
         };
-        let _lock = store.acquire_lock()?;
-        store.ensure_initialized_and_verified()?;
-        Ok(store)
+        let mut f = store.lock_store_file()?;
+        let (records, _bytes) = store.read_and_verify_locked(&mut f)?;
+        drop(f);
+        Ok(Self {
+            issuer: bound_issuer(&records),
+            ..store
+        })
+    }
+
+    /// Open an existing store that must be bound to `issuer_pubkey`. An unbound store,
+    /// or one bound to a different issuer, is refused.
+    pub fn open_for_issuer(
+        path: impl AsRef<Path>,
+        issuer_pubkey: [u8; 33],
+    ) -> Result<Self, WireError> {
+        let store = Self::open(path)?;
+        match store.issuer {
+            Some(pk) if pk == issuer_pubkey => Ok(store),
+            Some(_) => Err(err(
+                "SingleUseStore: registry is bound to a different issuer key",
+            )),
+            None => Err(err(
+                "SingleUseStore: registry is not bound to any issuer key",
+            )),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn lock_path(&self) -> PathBuf {
-        let mut s = self.path.clone().into_os_string();
-        s.push(".lock");
-        PathBuf::from(s)
+    pub fn issuer(&self) -> Option<[u8; 33]> {
+        self.issuer
     }
 
-    fn acquire_lock(&self) -> Result<LockGuard, WireError> {
-        let lock_path = self.lock_path();
-        for _ in 0..MAX_LOCK_ATTEMPTS {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "pid={}", std::process::id());
-                    return Ok(LockGuard { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(LOCK_RETRY_DELAY);
-                }
-                Err(e) => return Err(io_err("lock", e)),
-            }
-        }
-        Err(err(format!(
-            "SingleUseStore: lock {} held by another process (fail closed)",
-            lock_path.display()
-        )))
-    }
-
-    fn ensure_initialized_and_verified(&self) -> Result<Vec<Record>, WireError> {
-        match OpenOptions::new()
+    /// Open the store file (existing only, read+write) and take the OS lock on it.
+    fn lock_store_file(&self) -> Result<File, WireError> {
+        let f = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
             .open(&self.path)
-        {
-            Ok(mut f) => {
-                f.write_all(STORE_MAGIC).map_err(|e| io_err("init", e))?;
-                f.sync_all().map_err(|e| io_err("init sync", e))?;
-                Ok(Vec::new())
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    err(format!(
+                        "SingleUseStore: registry {} is missing; refusing to recreate it \
+                         empty (explicit create required)",
+                        self.path.display()
+                    ))
+                } else {
+                    io_err("open", e)
+                }
+            })?;
+        for _ in 0..MAX_LOCK_ATTEMPTS {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
+                Err(TryLockError::Error(e)) => return Err(io_err("lock", e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.read_and_verify(),
-            Err(e) => Err(io_err("create", e)),
         }
+        Err(err(
+            "SingleUseStore: store file locked by another process (fail closed)",
+        ))
     }
 
-    fn read_and_verify(&self) -> Result<Vec<Record>, WireError> {
-        let meta = std::fs::metadata(&self.path).map_err(|e| io_err("stat", e))?;
+    /// Read + verify under the held OS lock, and check the file still extends what
+    /// this handle last verified. Updates `seen` to the full verified contents.
+    fn read_and_verify_locked(
+        &self,
+        f: &mut File,
+    ) -> Result<(Vec<Record>, Vec<u8>), WireError> {
+        let meta = f.metadata().map_err(|e| io_err("stat", e))?;
         if meta.len() > MAX_SINGLE_USE_STORE_BYTES {
             return Err(err(format!(
                 "SingleUseStore: {} bytes exceeds cap {}",
@@ -617,47 +729,75 @@ impl SingleUseStore {
                 MAX_SINGLE_USE_STORE_BYTES
             )));
         }
-        let mut f = File::open(&self.path).map_err(|e| io_err("open", e))?;
+        f.seek(SeekFrom::Start(0)).map_err(|e| io_err("seek", e))?;
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         f.read_to_end(&mut bytes).map_err(|e| io_err("read", e))?;
-        parse_records(&bytes)
+        let records = parse_records(&bytes)?;
+        if self.issuer.is_some() && bound_issuer(&records) != self.issuer {
+            return Err(err(
+                "SingleUseStore: registry issuer binding changed (fail closed)",
+            ));
+        }
+        let mut seen = self.seen.lock().map_err(|_| err("SingleUseStore: seen poisoned"))?;
+        if seen.len > 0 {
+            if bytes.len() < seen.len || sha256_of(&bytes[..seen.len]) != seen.prefix_hash {
+                return Err(err(
+                    "SingleUseStore: registry shrank or was replaced since this handle \
+                     verified it (fail closed)",
+                ));
+            }
+        }
+        *seen = Seen {
+            len: bytes.len(),
+            prefix_hash: sha256_of(&bytes),
+        };
+        Ok((records, bytes))
     }
 
-    fn append_and_sync(&self, frame: &[u8]) -> Result<(), WireError> {
-        let mut f = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| io_err("append open", e))?;
+    fn append_and_sync_locked(
+        &self,
+        f: &mut File,
+        prior: &[u8],
+        frame: &[u8],
+    ) -> Result<(), WireError> {
         f.seek(SeekFrom::End(0))
             .map_err(|e| io_err("append seek", e))?;
         f.write_all(frame).map_err(|e| io_err("append write", e))?;
         f.sync_all().map_err(|e| io_err("append sync", e))?;
+        let mut all = prior.to_vec();
+        all.extend_from_slice(frame);
+        let mut seen = self.seen.lock().map_err(|_| err("SingleUseStore: seen poisoned"))?;
+        *seen = Seen {
+            len: all.len(),
+            prefix_hash: sha256_of(&all),
+        };
         Ok(())
     }
 
-    /// Burn `nonce` forever. Returns `Ok(())` only after the burn record is appended and
-    /// synced under the lock; a nonce already present (by any handle or process) refuses.
+    /// Burn `nonce` forever (x-coordinate identity: `R` and `-R` are one burn).
+    /// Returns `Ok(())` only after the burn record is appended and synced under the
+    /// OS lock; a nonce already present (by any handle, path alias, or process) refuses.
     pub fn claim_burn_once(&self, nonce: NoncePoint33) -> Result<(), WireError> {
-        let _lock = self.acquire_lock()?;
-        let records = self.ensure_initialized_and_verified()?;
+        let mut f = self.lock_store_file()?;
+        let (records, bytes) = self.read_and_verify_locked(&mut f)?;
         if records
             .iter()
             .any(|r| matches!(r, Record::BurnNonce(n) if *n == nonce))
         {
             return Err(err("SingleUseStore: nonce point already burned"));
         }
-        self.append_and_sync(&encode_record(
-            RECORD_KIND_BURN_NONCE,
-            nonce.as_bytes(),
-            &[0u8; 32],
-        ))
+        self.append_and_sync_locked(
+            &mut f,
+            &bytes,
+            &encode_record(RECORD_KIND_BURN_NONCE, nonce.as_bytes(), &[0u8; 32]),
+        )
     }
 
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;
     /// refuses if `leaf` is pinned to any other digest. Synced under the lock before `Ok`.
     pub fn claim_pin_digest(&self, leaf: WotsLeafKey, digest: [u8; 32]) -> Result<(), WireError> {
-        let _lock = self.acquire_lock()?;
-        let records = self.ensure_initialized_and_verified()?;
+        let mut f = self.lock_store_file()?;
+        let (records, bytes) = self.read_and_verify_locked(&mut f)?;
         for r in &records {
             if let Record::PinDigest(k, d) = r {
                 if *k == leaf {
@@ -671,10 +811,10 @@ impl SingleUseStore {
                 }
             }
         }
-        self.append_and_sync(&encode_record(
-            RECORD_KIND_PIN_DIGEST,
-            &leaf.to_bytes(),
-            &digest,
-        ))
+        self.append_and_sync_locked(
+            &mut f,
+            &bytes,
+            &encode_record(RECORD_KIND_PIN_DIGEST, &leaf.to_bytes(), &digest),
+        )
     }
 }
