@@ -293,6 +293,21 @@ impl SwapLeg for OmniPropertyLeg {
     }
 
     fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
+        // Fail closed on dual-key descriptors (CP-10c, same guard as
+        // `BitcoinTaprootLeg::build_refund` from #544): the single-signature
+        // witness built here can never satisfy the dual-key leaf, so
+        // returning it would hand the caller an unbroadcastable transaction
+        // presented as a refund.
+        let expected_single = crate::taproot_leg::build_csv_refund_tapscript(
+            self.descriptor.refund_blocks,
+            &self.descriptor.maker_refund_xonly,
+        );
+        if self.descriptor.refund_script != expected_single {
+            return Err(SwapError::InvalidProof(
+                "descriptor refund leaf is not the single-key leaf; use build_refund_dual"
+                    .to_string(),
+            ));
+        }
         let sk = self.maker_refund_sk.ok_or_else(|| {
             SwapError::InvalidState("maker_refund_sk required to sign Omni CSV refund".to_string())
         })?;
