@@ -20,7 +20,7 @@ import os
 import secrets
 import struct
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
@@ -36,9 +36,13 @@ from .v2 import (
     HybridShieldedAddress,
     asset_generator,
     default_rust_bin,
+    pack_exit_specs,
+    parse_exit_specs,
     pedersen_commit_asset,
     pq_padded_plaintext_len,
 )
+
+WIRE_VERSION_M2 = 0x23  # encrypted exits; legacy 0x22 plaintext-exit bytes fail closed
 
 
 # ---------------------------------------------------------------------------
@@ -182,10 +186,7 @@ def rust_prove_m2(
         buf.extend(ev_bytes)
 
     buf.extend(struct.pack(">H", len(exits)))
-    for ex in exits:
-        ab = ex.exit_address.encode("utf-8")
-        buf.extend(struct.pack(">IQH", ex.asset_id, ex.amount, len(ab)))
-        buf.extend(ab)
+    buf.extend(pack_exit_specs(exits))
 
     proc = subprocess.run([bin_path, "prove-m2"], input=bytes(buf), capture_output=True, check=False)
     if proc.returncode != 0:
@@ -244,14 +245,17 @@ class ParsedTransferM2:
     pool_id: bytes
     nullifiers: List[bytes]
     outputs: List[Tuple[bytes, bytes, bytes, HybridPQEnvelope]]  # (C, blinded_asset_tag, P, env)
+    exits: List[ExitSpecV2] = field(default_factory=list)
 
 
 def parse_transfer_m2(data: bytes) -> ParsedTransferM2:
+    if not data:
+        raise ValueError("Expected M2 transfer, got empty bytes")
     pos = 0
     version = data[pos]
     pos += 1
-    if version != 0x22:
-        raise ValueError(f"Expected M2 version 0x22, got {hex(version)}")
+    if version != WIRE_VERSION_M2:
+        raise ValueError(f"Expected M2 version 0x23, got {hex(version)}")
     pool_id = data[pos : pos + 32]
     pos += 32
 
@@ -287,7 +291,11 @@ def parse_transfer_m2(data: bytes) -> ParsedTransferM2:
         pos += 4 + sp_len
         outputs.append((c_out, a_tag, p_out, env))
 
-    return ParsedTransferM2(version=version, pool_id=pool_id, nullifiers=nullifiers, outputs=outputs)
+    exits, pos = parse_exit_specs(data, pos)
+
+    return ParsedTransferM2(
+        version=version, pool_id=pool_id, nullifiers=nullifiers, outputs=outputs, exits=exits
+    )
 
 
 # ---------------------------------------------------------------------------

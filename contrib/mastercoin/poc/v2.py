@@ -7,6 +7,7 @@ Builds directly on PR #15 (v1) without breaking any v1 tests or wire formats.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import struct
@@ -417,11 +418,270 @@ class OutputSpecV2:
     envelope: Any           # crypto.EncryptedEnvelope or HybridPQEnvelope
 
 
+# ---------------------------------------------------------------------------
+# Encrypted L1 peg-out exits (wire V2 v3 / M2 0x23, mirrors poc-rs
+# shielded_v2.rs byte-for-byte). An exit carries no plaintext destination:
+# only asset_id + amount stay cleartext (Pedersen balance + turnstile
+# accounting), plus a hiding commitment and a Hybrid PQ envelope that
+# encrypts (exit_address, blinding) to the exiting user only. The bridge
+# learns the address later, when the user reveals the commitment opening.
+# Legacy V2 v2 / M2 0x22 plaintext-exit bytes fail closed on the wire
+# version byte in the parsers below, exactly as in Rust.
+# ---------------------------------------------------------------------------
+WIRE_VERSION_V2 = 3
+EXIT_ENVELOPE_VERSION = 4
+EXIT_ENVELOPE_BLOCK_SIZE = 80
+MAX_EXIT_ADDRESS_BYTES = 256
+EXIT_ENVELOPE_HEADER_BYTES = 1 + 32 + pq_kem.MLKEM768_CT_BYTES + 32
+MIN_EXIT_ENVELOPE_BYTES = EXIT_ENVELOPE_HEADER_BYTES + EXIT_ENVELOPE_BLOCK_SIZE
+MAX_EXIT_ENVELOPE_BYTES = 2048
+MAX_WIRE_EXITS = 256
+
+
 @dataclass
 class ExitSpecV2:
+    """Encrypted L1 peg-out exit (Rust `ShieldedExitV2`). Holds no
+    plaintext destination: `exit_commitment` binds the hidden address and
+    `exit_envelope` encrypts it to the exiting user only."""
+
     asset_id: int
     amount: int
-    exit_address: str
+    exit_commitment: bytes  # 32 bytes
+    exit_envelope: bytes    # Hybrid PQ envelope, EXIT_ENVELOPE_VERSION
+
+
+def validate_exit_address(addr: str) -> None:
+    """Mirror Rust `validate_exit_address`: non-empty, length-bounded
+    printable ASCII without quotes, backslashes, or whitespace."""
+    raw = addr.encode("utf-8")
+    if not raw or len(raw) > MAX_EXIT_ADDRESS_BYTES:
+        raise ValueError("exit_address length out of bounds")
+    if any(b <= 0x20 or b >= 0x7F or b in (0x22, 0x5C) for b in raw):
+        raise ValueError("exit_address contains invalid characters")
+
+
+def compute_exit_commitment(
+    pool_id: bytes,
+    asset_id: int,
+    amount: int,
+    exit_address: str,
+    blinding: bytes,
+) -> bytes:
+    """SHA256(domain || pool_id || asset_id || amount || addr || blinding)."""
+    if len(pool_id) != 32 or len(blinding) != 32:
+        raise ValueError("pool_id and blinding must be 32 bytes each")
+    ab = exit_address.encode("utf-8")
+    h = hashlib.sha256()
+    h.update(b"Mastercoin:ShieldedExitCommit:v1")
+    h.update(pool_id)
+    h.update(struct.pack(">IQ", asset_id, amount))
+    h.update(struct.pack(">H", len(ab)))
+    h.update(ab)
+    h.update(blinding)
+    return h.digest()
+
+
+def validate_exit_envelope_structure(envelope: bytes) -> None:
+    """Keyless structural check (Rust `validate_exit_envelope_structure`):
+    bounded length, exit-envelope version, block-padded ciphertext."""
+    if not (MIN_EXIT_ENVELOPE_BYTES <= len(envelope) <= MAX_EXIT_ENVELOPE_BYTES):
+        raise ValueError(f"exit envelope length {len(envelope)} out of bounds")
+    if envelope[0] != EXIT_ENVELOPE_VERSION:
+        raise ValueError(f"unsupported exit envelope version: {envelope[0]}")
+    if (len(envelope) - EXIT_ENVELOPE_HEADER_BYTES) % EXIT_ENVELOPE_BLOCK_SIZE != 0:
+        raise ValueError("exit envelope ciphertext is not block-padded")
+
+
+def _exit_envelope_mac(
+    mac_key: bytes,
+    pool_id: bytes,
+    asset_id: int,
+    amount: int,
+    exit_commitment: bytes,
+    eph_pk: bytes,
+    mlkem_ct: bytes,
+    ct: bytes,
+) -> bytes:
+    buf = (
+        b"Mastercoin:ExitEnvMAC:v1"
+        + mac_key
+        + pool_id
+        + struct.pack(">IQ", asset_id, amount)
+        + exit_commitment
+        + eph_pk
+        + mlkem_ct
+        + ct
+    )
+    return hashlib.sha3_256(buf).digest()
+
+
+def encrypt_shielded_exit(
+    recipient: pq_kem.HybridPQPublicKey,
+    pool_id: bytes,
+    asset_id: int,
+    amount: int,
+    exit_address: str,
+) -> ExitSpecV2:
+    """Encrypt one L1 peg-out exit to the exiting user (recipient-only),
+    mirroring Rust `encrypt_shielded_exit`. The result exposes only
+    asset_id, amount, a hiding commitment, and the opaque envelope."""
+    if len(pool_id) != 32:
+        raise ValueError("pool_id must be 32 bytes")
+    if amount == 0:
+        raise ValueError("exit amount must be greater than zero")
+    validate_exit_address(exit_address)
+
+    blinding = os.urandom(32)
+    ss_hybrid, eph_pk, mlkem_ct = pq_kem.hybrid_encaps(recipient)
+    exit_commitment = compute_exit_commitment(
+        pool_id, asset_id, amount, exit_address, blinding
+    )
+
+    ab = exit_address.encode("utf-8")
+    raw_len = 2 + len(ab) + 32
+    padded_len = -(-raw_len // EXIT_ENVELOPE_BLOCK_SIZE) * EXIT_ENVELOPE_BLOCK_SIZE
+    pt = struct.pack(">H", len(ab)) + ab + blinding
+    pt += b"\x00" * (padded_len - len(pt))
+
+    keystream = hashlib.shake_256(b"Mastercoin:ExitEnvEnc:v1" + ss_hybrid).digest(padded_len)
+    ct = bytes(p ^ k for p, k in zip(pt, keystream))
+    mac_key = hashlib.sha3_256(b"Mastercoin:ExitEnvMacKey:v1" + ss_hybrid).digest()
+    mac = _exit_envelope_mac(
+        mac_key, pool_id, asset_id, amount, exit_commitment, eph_pk, mlkem_ct, ct
+    )
+    exit_envelope = bytes([EXIT_ENVELOPE_VERSION]) + eph_pk + mlkem_ct + mac + ct
+    return ExitSpecV2(
+        asset_id=asset_id,
+        amount=amount,
+        exit_commitment=exit_commitment,
+        exit_envelope=exit_envelope,
+    )
+
+
+def decrypt_shielded_exit(
+    secret: pq_kem.HybridPQSecretKey,
+    pool_id: bytes,
+    exit: ExitSpecV2,
+) -> Optional[Tuple[str, bytes]]:
+    """Decrypt an encrypted exit with the exiting user's Hybrid PQ keys,
+    returning (exit_address, blinding) for the bridge claim reveal.
+    Returns None (fail-closed) on wrong keys, MAC mismatch, malformed
+    padding, invalid address bytes, or a commitment mismatch."""
+    envelope = exit.exit_envelope
+    try:
+        validate_exit_envelope_structure(envelope)
+    except ValueError:
+        return None
+    if exit.amount == 0 or len(pool_id) != 32 or len(exit.exit_commitment) != 32:
+        return None
+    eph_pk = envelope[1:33]
+    mlkem_ct = envelope[33 : 33 + pq_kem.MLKEM768_CT_BYTES]
+    mac_stored = envelope[EXIT_ENVELOPE_HEADER_BYTES - 32 : EXIT_ENVELOPE_HEADER_BYTES]
+    ct = envelope[EXIT_ENVELOPE_HEADER_BYTES:]
+
+    try:
+        ss_hybrid = pq_kem.hybrid_decaps(secret, eph_pk, mlkem_ct)
+    except Exception:
+        return None
+    mac_key = hashlib.sha3_256(b"Mastercoin:ExitEnvMacKey:v1" + ss_hybrid).digest()
+    mac_expected = _exit_envelope_mac(
+        mac_key, pool_id, exit.asset_id, exit.amount, exit.exit_commitment, eph_pk, mlkem_ct, ct
+    )
+    if not hmac.compare_digest(mac_stored, mac_expected):
+        return None
+
+    keystream = hashlib.shake_256(b"Mastercoin:ExitEnvEnc:v1" + ss_hybrid).digest(len(ct))
+    pt = bytes(c ^ k for c, k in zip(ct, keystream))
+    (addr_len,) = struct.unpack_from(">H", pt, 0)
+    if addr_len == 0 or addr_len > MAX_EXIT_ADDRESS_BYTES or 2 + addr_len + 32 > len(pt):
+        return None
+    if any(pt[2 + addr_len + 32 :]):
+        return None
+    try:
+        exit_address = pt[2 : 2 + addr_len].decode("utf-8")
+        validate_exit_address(exit_address)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    blinding = pt[2 + addr_len : 2 + addr_len + 32]
+    expected = compute_exit_commitment(pool_id, exit.asset_id, exit.amount, exit_address, blinding)
+    if not hmac.compare_digest(expected, exit.exit_commitment):
+        return None
+    return exit_address, blinding
+
+
+def verify_exit_claim(
+    pool_id: bytes,
+    asset_id: int,
+    amount: int,
+    exit_commitment: bytes,
+    exit_address: str,
+    blinding: bytes,
+) -> bool:
+    """Verify a bridge peg-out claim reveal (Rust `verify_exit_claim`)."""
+    if amount == 0 or len(pool_id) != 32 or len(blinding) != 32 or len(exit_commitment) != 32:
+        return False
+    try:
+        validate_exit_address(exit_address)
+    except ValueError:
+        return False
+    expected = compute_exit_commitment(pool_id, asset_id, amount, exit_address, blinding)
+    return hmac.compare_digest(expected, exit_commitment)
+
+
+def pack_exit_specs(exits: Sequence[ExitSpecV2]) -> bytes:
+    """Serialize exits for the Rust prove-v2 / prove-m2 request buffers:
+    per exit asset_id(u32 BE) || amount(u64 BE) || exit_commitment(32) ||
+    envelope_len(u32 BE) || envelope. Validates structure before any
+    bytes reach the prover, so a plaintext destination can never be packed."""
+    out = bytearray()
+    for ex in exits:
+        if len(ex.exit_commitment) != 32:
+            raise ValueError("exit_commitment must be 32 bytes")
+        validate_exit_envelope_structure(ex.exit_envelope)
+        out.extend(struct.pack(">IQ", ex.asset_id, ex.amount))
+        out.extend(ex.exit_commitment)
+        out.extend(struct.pack(">I", len(ex.exit_envelope)))
+        out.extend(ex.exit_envelope)
+    return bytes(out)
+
+
+def parse_exit_specs(data: bytes, pos: int) -> Tuple[List[ExitSpecV2], int]:
+    """Parse the encrypted-exit section shared by the V2 v3 and M2 0x23
+    wire formats. All untrusted counts/lengths are bounds-checked before
+    slicing; envelope structure is validated so legacy plaintext-exit
+    bytes replayed under the new version fail closed here too."""
+    if pos + 2 > len(data):
+        raise ValueError("truncated exit count")
+    (num_exits,) = struct.unpack_from(">H", data, pos)
+    pos += 2
+    if num_exits > MAX_WIRE_EXITS:
+        raise ValueError(f"num_exits {num_exits} exceeds limit {MAX_WIRE_EXITS}")
+    exits: List[ExitSpecV2] = []
+    for _ in range(num_exits):
+        if pos + 4 + 8 + 32 + 4 > len(data):
+            raise ValueError("truncated encrypted exit")
+        asset_id, amount = struct.unpack_from(">IQ", data, pos)
+        pos += 12
+        exit_commitment = data[pos : pos + 32]
+        pos += 32
+        (env_len,) = struct.unpack_from(">I", data, pos)
+        pos += 4
+        if env_len > MAX_EXIT_ENVELOPE_BYTES:
+            raise ValueError(f"exit envelope length {env_len} exceeds limit")
+        if pos + env_len > len(data):
+            raise ValueError("truncated exit envelope")
+        exit_envelope = data[pos : pos + env_len]
+        pos += env_len
+        validate_exit_envelope_structure(exit_envelope)
+        exits.append(
+            ExitSpecV2(
+                asset_id=asset_id,
+                amount=amount,
+                exit_commitment=exit_commitment,
+                exit_envelope=exit_envelope,
+            )
+        )
+    return exits, pos
 
 
 def rust_prove_v2(
@@ -459,10 +719,7 @@ def rust_prove_v2(
         buf.extend(ev_bytes)
 
     buf.extend(struct.pack(">H", len(exits)))
-    for ex in exits:
-        ab = ex.exit_address.encode("utf-8")
-        buf.extend(struct.pack(">IQH", ex.asset_id, ex.amount, len(ab)))
-        buf.extend(ab)
+    buf.extend(pack_exit_specs(exits))
 
     proc = subprocess.run(
         [bin_path, "prove-v2"],
@@ -524,10 +781,12 @@ class ParsedTransferV2:
 
 def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
     """Parse public fields (nullifiers, proof kinds, outputs, envelopes, exits) of a ShieldedTransferV2."""
+    if not data:
+        raise ValueError("Expected v2 transfer, got empty bytes")
     pos = 0
     version = data[pos]
     pos += 1
-    if version != 2:
+    if version != WIRE_VERSION_V2:
         raise ValueError(f"Expected v2 transfer, got version {version}")
     pool_id = data[pos : pos + 32]
     pos += 32
@@ -571,15 +830,7 @@ def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
             env = crypto.EncryptedEnvelope(ephemeral_pk=eph, nonce=nonce, ciphertext=ct)
         outputs.append((c_out, asset_tag, p_out, env))
 
-    (num_exits,) = struct.unpack_from(">H", data, pos)
-    pos += 2
-    exits: List[ExitSpecV2] = []
-    for _ in range(num_exits):
-        asset_id, amount, alen = struct.unpack_from(">IQH", data, pos)
-        pos += 14
-        addr = data[pos : pos + alen].decode("utf-8")
-        pos += alen
-        exits.append(ExitSpecV2(asset_id=asset_id, amount=amount, exit_address=addr))
+    exits, pos = parse_exit_specs(data, pos)
 
     return ParsedTransferV2(
         version=version,

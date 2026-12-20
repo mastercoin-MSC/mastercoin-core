@@ -15,12 +15,22 @@
 //!     Every v2 note therefore has a single canonical nullifier — the Triptych
 //!     linking tag `J = sk^-1 * U` (`P4-F7`). `InputProofV2::Linear` is retired
 //!     and unconditionally rejected by `verify_transfer_v2`.
+//!   - Encrypted exits (wire v3): `ShieldedExitV2` carries no plaintext L1
+//!     destination. Only `asset_id` + `amount` stay cleartext because the
+//!     Pedersen balance equation and bridge turnstile accounting need them;
+//!     the exit address lives in a Hybrid PQ envelope encrypted to the
+//!     exiting user plus a binding `exit_commitment` the bridge checks when
+//!     the user reveals the address to claim the peg-out.
 
 use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
+use crate::keccak::{sha3_256, shake256};
+use crate::pq_kem::{
+    hybrid_decaps, hybrid_encaps_deterministic, HybridPQKeypair, MLKEM768_CT_BYTES,
+};
 use crate::secp256k1::{
-    asset_generator, mul_g_ct, pedersen_commit_asset, point_add, point_sub,
+    asset_generator, fill_os_random, mul_g_ct, pedersen_commit_asset, point_add, point_sub,
     random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
@@ -31,7 +41,10 @@ use crate::triptych::{
 };
 use std::collections::BTreeSet;
 
-pub const WIRE_VERSION_V2: u8 = 2;
+/// Wire v3: exits are encrypted (`ShieldedExitV2` commitment + Hybrid PQ
+/// envelope). Legacy v2 bytes with plaintext exit addresses fail closed as
+/// an unsupported version instead of being mis-parsed.
+pub const WIRE_VERSION_V2: u8 = 3;
 
 /// Wire kind tags for the length-prefixed per-input proof blob.
 pub const INPUT_PROOF_KIND_LINEAR: u8 = 0;
@@ -107,11 +120,345 @@ pub struct ShieldedOutputV2 {
     pub range_proof: BulletproofRangeProof,
 }
 
+/// Encrypted L1 peg-out exit. `asset_id` and `amount` stay cleartext
+/// because value conservation (`sum(amount * H_asset)` in the balance
+/// equation) and bridge turnstile accounting strictly need them; the L1
+/// destination never appears in cleartext. The exiting user later decrypts
+/// `exit_envelope` with their Hybrid PQ keys and reveals
+/// `(exit_address, blinding)` to the bridge, which pays only if the reveal
+/// opens `exit_commitment` (see [`verify_exit_claim`]).
 #[derive(Clone, Debug)]
 pub struct ShieldedExitV2 {
     pub asset_id: u32,
     pub amount: u64,
-    pub exit_address: String,
+    /// `SHA256(domain || pool_id || asset_id || amount || addr || blinding)`.
+    pub exit_commitment: [u8; 32],
+    /// Hybrid PQ (ML-KEM-768 + X25519) envelope encrypting
+    /// `(exit_address, blinding)` to the exiting user only.
+    pub exit_envelope: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted exit envelopes (recipient-only, Hybrid PQ)
+// ---------------------------------------------------------------------------
+
+/// Exit envelope version byte. Distinct from note envelopes (2) and
+/// subaddress envelopes (3) so envelopes cannot be transplanted across
+/// protocols; MAC/keystream domains below are exit-specific as well.
+pub const EXIT_ENVELOPE_VERSION: u8 = 4;
+/// Exit plaintexts are zero-padded to a multiple of this size, matching the
+/// note-envelope block padding so ciphertext length hides the exact L1
+/// address length within a block.
+pub const EXIT_ENVELOPE_BLOCK_SIZE: usize = 80;
+/// Maximum L1 exit address length accepted for encryption and claims
+/// (mirrors the bridge RPC string bound; real addresses are far shorter).
+pub const MAX_EXIT_ADDRESS_BYTES: usize = 256;
+const EXIT_ENVELOPE_HEADER_BYTES: usize = 1 + 32 + MLKEM768_CT_BYTES + 32;
+/// Smallest structurally valid exit envelope (header + one padded block).
+pub const MIN_EXIT_ENVELOPE_BYTES: usize = EXIT_ENVELOPE_HEADER_BYTES + EXIT_ENVELOPE_BLOCK_SIZE;
+/// Largest exit envelope accepted on the wire or in bridge state. Untrusted
+/// length prefixes are checked against this bound before any allocation.
+pub const MAX_EXIT_ENVELOPE_BYTES: usize = 2048;
+
+fn zeroize_exit_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed `&mut u8`.
+        unsafe { core::ptr::write_volatile(b, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff == 0)
+}
+
+/// Validate an L1 exit address for encryption or claim reveal: non-empty,
+/// length-bounded printable ASCII without quotes, backslashes, or
+/// whitespace, matching the bridge's safe-RPC-string rules so a decrypted
+/// or revealed address can never smuggle JSON/RPC metacharacters. Full
+/// address-type and network validation stays with `omnicored` at broadcast.
+pub fn validate_exit_address(addr: &str) -> Result<(), String> {
+    if addr.is_empty() || addr.len() > MAX_EXIT_ADDRESS_BYTES {
+        return Err("exit_address length out of bounds".to_string());
+    }
+    if addr
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'"' || b == b'\\')
+    {
+        return Err("exit_address contains invalid characters".to_string());
+    }
+    Ok(())
+}
+
+/// Binding commitment to one exit's L1 destination. The 256-bit random
+/// `blinding` (known only inside the recipient-encrypted envelope) keeps
+/// the commitment hiding against dictionary searches over address strings.
+pub fn compute_exit_commitment(
+    pool_id: &[u8; 32],
+    asset_id: u32,
+    amount: u64,
+    exit_address: &str,
+    blinding: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"Mastercoin:ShieldedExitCommit:v1");
+    h.update(pool_id);
+    h.update(&asset_id.to_be_bytes());
+    h.update(&amount.to_be_bytes());
+    let ab = exit_address.as_bytes();
+    h.update(&(ab.len() as u16).to_be_bytes());
+    h.update(ab);
+    h.update(blinding);
+    h.finalize()
+}
+
+/// Structural validation the pool and bridge can perform without any key:
+/// bounded length, exit-envelope version, and block-padded ciphertext.
+/// Content validity is established later by MAC verification on decrypt
+/// and by the commitment opening at claim time, never assumed here.
+pub fn validate_exit_envelope_structure(envelope: &[u8]) -> Result<(), String> {
+    if envelope.len() < MIN_EXIT_ENVELOPE_BYTES || envelope.len() > MAX_EXIT_ENVELOPE_BYTES {
+        return Err(format!(
+            "exit envelope length {} out of bounds",
+            envelope.len()
+        ));
+    }
+    if envelope[0] != EXIT_ENVELOPE_VERSION {
+        return Err(format!(
+            "unsupported exit envelope version: {}",
+            envelope[0]
+        ));
+    }
+    if (envelope.len() - EXIT_ENVELOPE_HEADER_BYTES) % EXIT_ENVELOPE_BLOCK_SIZE != 0 {
+        return Err("exit envelope ciphertext is not block-padded".to_string());
+    }
+    Ok(())
+}
+
+impl ShieldedExitV2 {
+    pub fn validate_structure(&self) -> Result<(), String> {
+        validate_exit_envelope_structure(&self.exit_envelope)
+    }
+}
+
+fn exit_envelope_mac(
+    mac_key: &[u8; 32],
+    pool_id: &[u8; 32],
+    asset_id: u32,
+    amount: u64,
+    exit_commitment: &[u8; 32],
+    eph_pk: &[u8; 32],
+    mlkem_ct: &[u8],
+    ct: &[u8],
+) -> [u8; 32] {
+    let mut buf =
+        Vec::with_capacity(32 + 32 + 32 + 4 + 8 + 32 + 32 + mlkem_ct.len() + ct.len());
+    buf.extend_from_slice(b"Mastercoin:ExitEnvMAC:v1");
+    buf.extend_from_slice(mac_key);
+    buf.extend_from_slice(pool_id);
+    buf.extend_from_slice(&asset_id.to_be_bytes());
+    buf.extend_from_slice(&amount.to_be_bytes());
+    buf.extend_from_slice(exit_commitment);
+    buf.extend_from_slice(eph_pk);
+    buf.extend_from_slice(mlkem_ct);
+    buf.extend_from_slice(ct);
+    let mac = sha3_256(&buf);
+    zeroize_exit_bytes(&mut buf);
+    mac
+}
+
+/// Encrypt one L1 peg-out exit to the exiting user (recipient-only). The
+/// returned exit exposes only `asset_id`, `amount`, a hiding commitment,
+/// and an opaque Hybrid PQ envelope; pool and bridge operators holding the
+/// serialized transfer or bridge state learn no destination. The random
+/// blinding factor exists only inside the encrypted envelope, so the
+/// user's wallet needs no extra local state to claim later.
+pub fn encrypt_shielded_exit(
+    recipient_x25519_pk: &[u8; 32],
+    recipient_mlkem768_ek: &[u8],
+    pool_id: &[u8; 32],
+    asset_id: u32,
+    amount: u64,
+    exit_address: &str,
+) -> Result<ShieldedExitV2, String> {
+    if amount == 0 {
+        return Err("exit amount must be greater than zero".to_string());
+    }
+    validate_exit_address(exit_address)?;
+
+    let mut eph_sk = [0u8; 32];
+    let mut mlkem_msg = [0u8; 32];
+    let mut blinding = [0u8; 32];
+    fill_os_random(&mut eph_sk);
+    fill_os_random(&mut mlkem_msg);
+    fill_os_random(&mut blinding);
+
+    let encaps = hybrid_encaps_deterministic(
+        recipient_x25519_pk,
+        recipient_mlkem768_ek,
+        &eph_sk,
+        &mlkem_msg,
+    );
+    zeroize_exit_bytes(&mut eph_sk);
+    zeroize_exit_bytes(&mut mlkem_msg);
+    let (mut ss_hybrid, eph_pk, mlkem_ct) = match encaps {
+        Ok(v) => v,
+        Err(e) => {
+            zeroize_exit_bytes(&mut blinding);
+            return Err(e);
+        }
+    };
+
+    let exit_commitment = compute_exit_commitment(pool_id, asset_id, amount, exit_address, &blinding);
+
+    // Plaintext: addr_len(2) || addr || blinding(32) || zero-pad to block size.
+    let ab = exit_address.as_bytes();
+    let raw_len = 2 + ab.len() + 32;
+    let padded_len = raw_len.div_ceil(EXIT_ENVELOPE_BLOCK_SIZE) * EXIT_ENVELOPE_BLOCK_SIZE;
+    let mut pt = vec![0u8; padded_len];
+    pt[0..2].copy_from_slice(&(ab.len() as u16).to_be_bytes());
+    pt[2..2 + ab.len()].copy_from_slice(ab);
+    pt[2 + ab.len()..2 + ab.len() + 32].copy_from_slice(&blinding);
+    zeroize_exit_bytes(&mut blinding);
+
+    let mut enc_in = b"Mastercoin:ExitEnvEnc:v1".to_vec();
+    enc_in.extend_from_slice(&ss_hybrid);
+    let keystream = shake256(&enc_in, padded_len);
+    zeroize_exit_bytes(&mut enc_in);
+    let mut ct = vec![0u8; padded_len];
+    for i in 0..padded_len {
+        ct[i] = pt[i] ^ keystream[i];
+    }
+    zeroize_exit_bytes(&mut pt);
+
+    let mut mac_in = b"Mastercoin:ExitEnvMacKey:v1".to_vec();
+    mac_in.extend_from_slice(&ss_hybrid);
+    let mut mac_key = sha3_256(&mac_in);
+    zeroize_exit_bytes(&mut mac_in);
+    zeroize_exit_bytes(&mut ss_hybrid);
+    let mac = exit_envelope_mac(
+        &mac_key,
+        pool_id,
+        asset_id,
+        amount,
+        &exit_commitment,
+        &eph_pk,
+        &mlkem_ct,
+        &ct,
+    );
+    zeroize_exit_bytes(&mut mac_key);
+
+    // Wire: version(1) || eph_pk(32) || mlkem_ct(1088) || mac(32) || ct(padded).
+    let mut exit_envelope = Vec::with_capacity(EXIT_ENVELOPE_HEADER_BYTES + ct.len());
+    exit_envelope.push(EXIT_ENVELOPE_VERSION);
+    exit_envelope.extend_from_slice(&eph_pk);
+    exit_envelope.extend_from_slice(&mlkem_ct);
+    exit_envelope.extend_from_slice(&mac);
+    exit_envelope.extend_from_slice(&ct);
+
+    Ok(ShieldedExitV2 {
+        asset_id,
+        amount,
+        exit_commitment,
+        exit_envelope,
+    })
+}
+
+/// Decrypt an encrypted exit with the exiting user's Hybrid PQ keypair,
+/// returning `(exit_address, blinding)` for the bridge claim reveal.
+/// Returns `None` (fail-closed, no partial plaintext) on wrong keys, MAC
+/// mismatch, malformed padding, invalid address bytes, or a commitment
+/// that does not match the decrypted opening — including envelopes
+/// transplanted across pools, assets, or amounts, which the MAC binds.
+pub fn decrypt_shielded_exit(
+    kp: &HybridPQKeypair,
+    pool_id: &[u8; 32],
+    exit: &ShieldedExitV2,
+) -> Option<(String, [u8; 32])> {
+    let envelope = &exit.exit_envelope;
+    if validate_exit_envelope_structure(envelope).is_err() || exit.amount == 0 {
+        return None;
+    }
+    let eph_pk: [u8; 32] = envelope[1..33].try_into().ok()?;
+    let mlkem_ct = &envelope[33..33 + MLKEM768_CT_BYTES];
+    let mac_stored: [u8; 32] = envelope[EXIT_ENVELOPE_HEADER_BYTES - 32..EXIT_ENVELOPE_HEADER_BYTES]
+        .try_into()
+        .ok()?;
+    let ct = &envelope[EXIT_ENVELOPE_HEADER_BYTES..];
+
+    let mut ss_hybrid = hybrid_decaps(kp, &eph_pk, mlkem_ct).ok()?;
+    let mut mac_in = b"Mastercoin:ExitEnvMacKey:v1".to_vec();
+    mac_in.extend_from_slice(&ss_hybrid);
+    let mut mac_key = sha3_256(&mac_in);
+    zeroize_exit_bytes(&mut mac_in);
+    let mac_expected = exit_envelope_mac(
+        &mac_key,
+        pool_id,
+        exit.asset_id,
+        exit.amount,
+        &exit.exit_commitment,
+        &eph_pk,
+        mlkem_ct,
+        ct,
+    );
+    zeroize_exit_bytes(&mut mac_key);
+    if !ct_eq_32(&mac_stored, &mac_expected) {
+        zeroize_exit_bytes(&mut ss_hybrid);
+        return None;
+    }
+
+    let mut enc_in = b"Mastercoin:ExitEnvEnc:v1".to_vec();
+    enc_in.extend_from_slice(&ss_hybrid);
+    let keystream = shake256(&enc_in, ct.len());
+    zeroize_exit_bytes(&mut enc_in);
+    zeroize_exit_bytes(&mut ss_hybrid);
+
+    let mut pt = vec![0u8; ct.len()];
+    for i in 0..ct.len() {
+        pt[i] = ct[i] ^ keystream[i];
+    }
+    let parsed = (|| -> Option<(String, [u8; 32])> {
+        let addr_len = u16::from_be_bytes(pt[0..2].try_into().ok()?) as usize;
+        if addr_len == 0 || addr_len > MAX_EXIT_ADDRESS_BYTES || 2 + addr_len + 32 > pt.len() {
+            return None;
+        }
+        if pt[2 + addr_len + 32..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let exit_address = String::from_utf8(pt[2..2 + addr_len].to_vec()).ok()?;
+        validate_exit_address(&exit_address).ok()?;
+        let blinding: [u8; 32] = pt[2 + addr_len..2 + addr_len + 32].try_into().ok()?;
+        let expected =
+            compute_exit_commitment(pool_id, exit.asset_id, exit.amount, &exit_address, &blinding);
+        if !ct_eq_32(&expected, &exit.exit_commitment) {
+            return None;
+        }
+        Some((exit_address, blinding))
+    })();
+    zeroize_exit_bytes(&mut pt);
+    parsed
+}
+
+/// Verify a bridge peg-out claim reveal against a queued encrypted exit.
+/// The bridge learns the destination only through this reveal, at claim
+/// time; any address, blinding, pool, asset, or amount mismatch fails.
+pub fn verify_exit_claim(
+    pool_id: &[u8; 32],
+    asset_id: u32,
+    amount: u64,
+    exit_commitment: &[u8; 32],
+    exit_address: &str,
+    blinding: &[u8; 32],
+) -> bool {
+    if amount == 0 || validate_exit_address(exit_address).is_err() {
+        return false;
+    }
+    let expected = compute_exit_commitment(pool_id, asset_id, amount, exit_address, blinding);
+    ct_eq_32(&expected, exit_commitment)
 }
 
 #[derive(Clone, Debug)]
@@ -317,9 +664,9 @@ impl ShieldedTransferV2 {
         for ex in &self.exits {
             h.update(&ex.asset_id.to_be_bytes());
             h.update(&ex.amount.to_be_bytes());
-            let ab = ex.exit_address.as_bytes();
-            h.update(&(ab.len() as u16).to_be_bytes());
-            h.update(ab);
+            h.update(&ex.exit_commitment);
+            h.update(&(ex.exit_envelope.len() as u32).to_be_bytes());
+            h.update(&ex.exit_envelope);
         }
         Ok(h.finalize())
     }
@@ -350,9 +697,9 @@ impl ShieldedTransferV2 {
         for ex in &self.exits {
             out.extend_from_slice(&ex.asset_id.to_be_bytes());
             out.extend_from_slice(&ex.amount.to_be_bytes());
-            let ab = ex.exit_address.as_bytes();
-            out.extend_from_slice(&(ab.len() as u16).to_be_bytes());
-            out.extend_from_slice(ab);
+            out.extend_from_slice(&ex.exit_commitment);
+            out.extend_from_slice(&(ex.exit_envelope.len() as u32).to_be_bytes());
+            out.extend_from_slice(&ex.exit_envelope);
         }
 
         let bp = self.balance_proof.serialize();
@@ -407,18 +754,21 @@ impl ShieldedTransferV2 {
         if num_exits > MAX_WIRE_EXITS {
             return Err(format!("v2 num_exits {} exceeds limit {}", num_exits, MAX_WIRE_EXITS));
         }
-        let mut exits = Vec::with_capacity(num_exits.min(cur.remaining() / 14));
+        let mut exits = Vec::with_capacity(num_exits.min(cur.remaining() / 48));
         for _ in 0..num_exits {
             let asset_id = cur.read_u32()?;
             let amount = cur.read_u64()?;
-            let alen = cur.read_u16()? as usize;
-            let ab = cur.read_exact(alen)?;
-            let exit_address =
-                String::from_utf8(ab.to_vec()).map_err(|_| "invalid utf8 exit_address")?;
+            let exit_commitment = cur.read_32()?;
+            let env_len = cur.read_u32()? as usize;
+            if env_len > MAX_EXIT_ENVELOPE_BYTES {
+                return Err(format!("v2 exit envelope length {} exceeds limit", env_len));
+            }
+            let exit_envelope = cur.read_exact(env_len)?.to_vec();
             exits.push(ShieldedExitV2 {
                 asset_id,
                 amount,
-                exit_address,
+                exit_commitment,
+                exit_envelope,
             });
         }
 
@@ -674,11 +1024,15 @@ pub fn verify_transfer_v2(
         sum_out = point_add(sum_out, c_out);
     }
 
-    // 3. Accumulate public exits under their respective asset generators
+    // 3. Accumulate public exit values under their respective asset generators.
+    //    Destinations stay encrypted to the exiting user: the pool checks only
+    //    envelope structure here and never learns (or needs) the L1 address.
     for (idx, ex) in tx.exits.iter().enumerate() {
-        if ex.amount == 0 || ex.exit_address.is_empty() {
-            return Err(format!("exit {} must have amount > 0 and non-empty exit_address", idx));
+        if ex.amount == 0 {
+            return Err(format!("exit {} must have amount > 0", idx));
         }
+        ex.validate_structure()
+            .map_err(|e| format!("exit {}: {}", idx, e))?;
         if !allowed_asset_ids.is_empty() && !allowed_asset_ids.contains(&ex.asset_id) {
             return Err(format!("exit {} uses unauthorized asset_id {}", idx, ex.asset_id));
         }
@@ -760,14 +1114,20 @@ impl ProveV2Request {
         for _ in 0..num_exits {
             let asset_id = cur.read_u32()?;
             let amount = cur.read_u64()?;
-            let alen = cur.read_u16()? as usize;
-            let ab = cur.read_exact(alen)?;
-            let exit_address =
-                String::from_utf8(ab.to_vec()).map_err(|_| "invalid utf8 exit_address")?;
+            let exit_commitment = cur.read_32()?;
+            let env_len = cur.read_u32()? as usize;
+            if env_len > MAX_EXIT_ENVELOPE_BYTES {
+                return Err(format!(
+                    "prove-v2 exit envelope length {} exceeds limit",
+                    env_len
+                ));
+            }
+            let exit_envelope = cur.read_exact(env_len)?.to_vec();
             exits.push(ShieldedExitV2 {
                 asset_id,
                 amount,
-                exit_address,
+                exit_commitment,
+                exit_envelope,
             });
         }
 

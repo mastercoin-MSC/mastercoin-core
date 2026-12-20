@@ -301,12 +301,11 @@ pub fn verify_transfer_m2_zk_core(
     }
 
     for (idx, ex) in tx.exits.iter().enumerate() {
-        if ex.amount == 0
-            || ex.exit_address.is_empty()
-            || !allowed_asset_ids.contains(&ex.asset_id)
-        {
+        if ex.amount == 0 || !allowed_asset_ids.contains(&ex.asset_id) {
             return Err(format!("invalid exit {}", idx));
         }
+        ex.validate_structure()
+            .map_err(|e| format!("invalid exit {}: {}", idx, e))?;
         let h_asset = asset_generator(ex.asset_id);
         sum_out = point_add(sum_out, scalar_mul(Scalar::from_u64(ex.amount), h_asset));
     }

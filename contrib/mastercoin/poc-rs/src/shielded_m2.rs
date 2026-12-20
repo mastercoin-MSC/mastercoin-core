@@ -22,7 +22,7 @@ use crate::surjection::{
 };
 use std::collections::BTreeSet;
 
-pub const WIRE_VERSION_M2: u8 = 0x22; // v2.2: Decoy rings + Blinded Confidential Assets
+pub const WIRE_VERSION_M2: u8 = 0x23; // v2.3: Decoy rings + Blinded Confidential Assets + encrypted exits (legacy 0x22 plaintext-exit bytes fail closed)
 
 #[derive(Clone, Debug)]
 pub struct DecoyInputM2 {
@@ -194,9 +194,9 @@ impl ShieldedTransferM2 {
         for ex in &self.exits {
             h.update(&ex.asset_id.to_be_bytes());
             h.update(&ex.amount.to_be_bytes());
-            let ab = ex.exit_address.as_bytes();
-            h.update(&(ab.len() as u16).to_be_bytes());
-            h.update(ab);
+            h.update(&ex.exit_commitment);
+            h.update(&(ex.exit_envelope.len() as u32).to_be_bytes());
+            h.update(&ex.exit_envelope);
         }
         Ok(h.finalize())
     }
@@ -236,9 +236,9 @@ impl ShieldedTransferM2 {
         for ex in &self.exits {
             out.extend_from_slice(&ex.asset_id.to_be_bytes());
             out.extend_from_slice(&ex.amount.to_be_bytes());
-            let ab = ex.exit_address.as_bytes();
-            out.extend_from_slice(&(ab.len() as u16).to_be_bytes());
-            out.extend_from_slice(ab);
+            out.extend_from_slice(&ex.exit_commitment);
+            out.extend_from_slice(&(ex.exit_envelope.len() as u32).to_be_bytes());
+            out.extend_from_slice(&ex.exit_envelope);
         }
 
         let bp = self.balance_proof.serialize();
@@ -313,17 +313,21 @@ impl ShieldedTransferM2 {
         if num_exits > crate::shielded_v2::MAX_WIRE_EXITS {
             return Err(format!("M2 num_exits {} exceeds limit", num_exits));
         }
-        let mut exits = Vec::with_capacity(num_exits.min(cur.remaining() / 14));
+        let mut exits = Vec::with_capacity(num_exits.min(cur.remaining() / 48));
         for _ in 0..num_exits {
             let asset_id = cur.read_u32()?;
             let amount = cur.read_u64()?;
-            let alen = cur.read_u16()? as usize;
-            let exit_address = String::from_utf8(cur.read_exact(alen)?.to_vec())
-                .map_err(|_| "invalid utf8 exit_address")?;
+            let exit_commitment = cur.read_32()?;
+            let env_len = cur.read_u32()? as usize;
+            if env_len > crate::shielded_v2::MAX_EXIT_ENVELOPE_BYTES {
+                return Err(format!("M2 exit envelope length {} exceeds limit", env_len));
+            }
+            let exit_envelope = cur.read_exact(env_len)?.to_vec();
             exits.push(ShieldedExitV2 {
                 asset_id,
                 amount,
-                exit_address,
+                exit_commitment,
+                exit_envelope,
             });
         }
 
@@ -417,13 +421,20 @@ impl ProveM2Request {
         for _ in 0..n_ex {
             let asset_id = cur.read_u32()?;
             let amount = cur.read_u64()?;
-            let alen = cur.read_u16()? as usize;
-            let exit_address = String::from_utf8(cur.read_exact(alen)?.to_vec())
-                .map_err(|_| "invalid utf8 exit_address")?;
+            let exit_commitment = cur.read_32()?;
+            let env_len = cur.read_u32()? as usize;
+            if env_len > crate::shielded_v2::MAX_EXIT_ENVELOPE_BYTES {
+                return Err(format!(
+                    "prove-m2 exit envelope length {} exceeds limit",
+                    env_len
+                ));
+            }
+            let exit_envelope = cur.read_exact(env_len)?.to_vec();
             exits.push(ShieldedExitV2 {
                 asset_id,
                 amount,
-                exit_address,
+                exit_commitment,
+                exit_envelope,
             });
         }
         Ok(ProveM2Request {
@@ -688,9 +699,13 @@ pub fn verify_transfer_m2(
     }
 
     for (idx, ex) in tx.exits.iter().enumerate() {
-        if ex.amount == 0 || ex.exit_address.is_empty() || !allowed_asset_ids.contains(&ex.asset_id) {
+        if ex.amount == 0 || !allowed_asset_ids.contains(&ex.asset_id) {
             return Err(format!("invalid exit {}", idx));
         }
+        // Destinations stay encrypted to the exiting user: structural checks
+        // only; the pool never learns (or needs) the L1 address.
+        ex.validate_structure()
+            .map_err(|e| format!("invalid exit {}: {}", idx, e))?;
         let h_asset = asset_generator(ex.asset_id);
         sum_out = point_add(sum_out, scalar_mul(Scalar::from_u64(ex.amount), h_asset));
     }

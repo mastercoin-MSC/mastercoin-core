@@ -516,5 +516,199 @@ class TestPrivacyFoundationV2(unittest.TestCase):
             pool.submit_transfer_v2(bytes(tampered))
 
 
+class TestEncryptedShieldedExits(unittest.TestCase):
+    """Encrypted peg-out exits (wire V2 v3 / M2 0x23): the Python reference
+    must build/parse commitment+envelope exits exactly like poc-rs, reject
+    legacy plaintext-exit bytes, and never expose a plaintext destination.
+    Pure-Python: no Rust binary required."""
+
+    EXIT_ADDR = "tb1qexitinguser7x9k2"
+    POOL_ID = b"\x42" * 32
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from . import pq_kem
+        from .v2 import encrypt_shielded_exit
+
+        cls.user_sk = pq_kem.derive_hybrid_pq_keypair(b"encrypted-exit-user-seed")
+        cls.exit = encrypt_shielded_exit(
+            cls.user_sk.public_key(), cls.POOL_ID, 1, 40_000_000, cls.EXIT_ADDR
+        )
+
+    def test_encrypted_exit_round_trip_and_claim_reveal(self) -> None:
+        from . import pq_kem
+        from .v2 import decrypt_shielded_exit, encrypt_shielded_exit, verify_exit_claim
+
+        dec = decrypt_shielded_exit(self.user_sk, self.POOL_ID, self.exit)
+        self.assertIsNotNone(dec)
+        assert dec
+        addr, blinding = dec
+        self.assertEqual(addr, self.EXIT_ADDR)
+        self.assertEqual(len(blinding), 32)
+        self.assertTrue(
+            verify_exit_claim(
+                self.POOL_ID, 1, 40_000_000, self.exit.exit_commitment, addr, blinding
+            )
+        )
+
+        # Opacity + freshness: no plaintext destination anywhere in the
+        # exit, and re-encrypting the same triple yields fresh bytes.
+        self.assertNotIn(self.EXIT_ADDR.encode(), self.exit.exit_envelope)
+        self.assertNotIn(self.EXIT_ADDR.encode(), self.exit.exit_commitment)
+        exit2 = encrypt_shielded_exit(
+            self.user_sk.public_key(), self.POOL_ID, 1, 40_000_000, self.EXIT_ADDR
+        )
+        self.assertNotEqual(exit2.exit_commitment, self.exit.exit_commitment)
+        self.assertNotEqual(exit2.exit_envelope, self.exit.exit_envelope)
+
+        # A different user's keys decrypt nothing (bridge holds no key at all).
+        attacker_sk = pq_kem.derive_hybrid_pq_keypair(b"encrypted-exit-attacker-seed")
+        self.assertIsNone(decrypt_shielded_exit(attacker_sk, self.POOL_ID, self.exit))
+
+    def test_encrypted_exit_tamper_wrong_key_and_bad_claims_fail_closed(self) -> None:
+        import dataclasses
+
+        from .v2 import decrypt_shielded_exit, encrypt_shielded_exit, verify_exit_claim
+
+        dec = decrypt_shielded_exit(self.user_sk, self.POOL_ID, self.exit)
+        assert dec
+        addr, blinding = dec
+
+        # Single-byte flips across the envelope must fail decryption.
+        env_len = len(self.exit.exit_envelope)
+        for pos in (0, 1, 32, 40, 500, env_len - 33, env_len - 32, env_len - 1):
+            bad_env = bytearray(self.exit.exit_envelope)
+            bad_env[pos] ^= 0x01
+            tampered = dataclasses.replace(self.exit, exit_envelope=bytes(bad_env))
+            self.assertIsNone(
+                decrypt_shielded_exit(self.user_sk, self.POOL_ID, tampered),
+                f"tampered exit envelope at byte {pos} must fail closed",
+            )
+        # Tampered commitment, cross-pool transplant, truncated envelope.
+        bad_commit = dataclasses.replace(
+            self.exit,
+            exit_commitment=bytes([self.exit.exit_commitment[0] ^ 0x01])
+            + self.exit.exit_commitment[1:],
+        )
+        self.assertIsNone(decrypt_shielded_exit(self.user_sk, self.POOL_ID, bad_commit))
+        self.assertIsNone(decrypt_shielded_exit(self.user_sk, b"\x43" * 32, self.exit))
+        truncated = dataclasses.replace(self.exit, exit_envelope=self.exit.exit_envelope[:100])
+        self.assertIsNone(decrypt_shielded_exit(self.user_sk, self.POOL_ID, truncated))
+
+        # Claim verification binds pool, asset, amount, address, blinding.
+        wrong_blinding = bytes([blinding[0] ^ 0x01]) + blinding[1:]
+        commit = self.exit.exit_commitment
+        self.assertFalse(verify_exit_claim(self.POOL_ID, 1, 40_000_000, commit, addr, wrong_blinding))
+        self.assertFalse(verify_exit_claim(self.POOL_ID, 1, 40_000_001, commit, addr, blinding))
+        self.assertFalse(verify_exit_claim(self.POOL_ID, 31, 40_000_000, commit, addr, blinding))
+        self.assertFalse(verify_exit_claim(b"\x43" * 32, 1, 40_000_000, commit, addr, blinding))
+        self.assertFalse(verify_exit_claim(self.POOL_ID, 1, 40_000_000, commit, "tb1qattacker", blinding))
+        self.assertFalse(verify_exit_claim(self.POOL_ID, 1, 0, commit, addr, blinding))
+
+        # Encryption-side bounds (literals, mirroring the Rust attack tests).
+        pk = self.user_sk.public_key()
+        with self.assertRaises(ValueError):
+            encrypt_shielded_exit(pk, self.POOL_ID, 1, 0, self.EXIT_ADDR)
+        with self.assertRaises(ValueError):
+            encrypt_shielded_exit(pk, self.POOL_ID, 1, 1, "")
+        with self.assertRaises(ValueError):
+            encrypt_shielded_exit(pk, self.POOL_ID, 1, 1, "tb1q with space")
+        with self.assertRaises(ValueError):
+            encrypt_shielded_exit(pk, self.POOL_ID, 1, 1, "a" * 257)
+
+    def test_parsers_reject_legacy_plaintext_exit_bytes(self) -> None:
+        import struct
+
+        from .dex_relay import parse_transfer_m2
+        from .v2 import pack_exit_specs, parse_transfer_v2
+
+        packed_exit = pack_exit_specs([self.exit])
+        legacy_exit = struct.pack(
+            ">IQH", 1, 40_000_000, len(self.EXIT_ADDR)
+        ) + self.EXIT_ADDR.encode()
+
+        # Full legacy wires: V2 version 2 / M2 0x22 with a plaintext exit.
+        legacy_v2 = (
+            bytes([2]) + self.POOL_ID + struct.pack(">HHH", 0, 0, 1) + legacy_exit
+        )
+        with self.assertRaises(ValueError):
+            parse_transfer_v2(legacy_v2)
+        legacy_m2 = (
+            bytes([0x22]) + self.POOL_ID + struct.pack(">HHH", 0, 0, 1) + legacy_exit
+        )
+        with self.assertRaises(ValueError):
+            parse_transfer_m2(legacy_m2)
+
+        # Version-flipped current wires (valid v3/0x23 body, legacy byte).
+        current_v2 = (
+            bytes([3]) + self.POOL_ID + struct.pack(">HHH", 0, 0, 1) + packed_exit
+        )
+        with self.assertRaises(ValueError):
+            parse_transfer_v2(bytes([2]) + current_v2[1:])
+        current_m2 = (
+            bytes([0x23]) + self.POOL_ID + struct.pack(">HHH", 0, 0, 1) + packed_exit
+        )
+        with self.assertRaises(ValueError):
+            parse_transfer_m2(bytes([0x22]) + current_m2[1:])
+
+        # Attack: plaintext-exit encoding smuggled under the new version
+        # byte must still fail closed, never surface as a parsed address.
+        smuggled = (
+            bytes([3]) + self.POOL_ID + struct.pack(">HHH", 0, 0, 1) + legacy_exit
+        )
+        with self.assertRaises(ValueError):
+            parse_transfer_v2(smuggled)
+        long_addr = "1" + "A" * 59
+        smuggled_long = (
+            bytes([3])
+            + self.POOL_ID
+            + struct.pack(">HHH", 0, 0, 1)
+            + struct.pack(">IQH", 1, 40_000_000, len(long_addr))
+            + long_addr.encode()
+        )
+        with self.assertRaises(ValueError):
+            parse_transfer_v2(smuggled_long)
+
+    def test_parsed_encrypted_exit_exposes_no_plaintext_address(self) -> None:
+        import dataclasses
+        import struct
+
+        from .dex_relay import parse_transfer_m2
+        from .v2 import ExitSpecV2, pack_exit_specs, parse_transfer_v2
+
+        # The parsed-exit type has no plaintext-address field at all.
+        self.assertEqual(
+            {f.name for f in dataclasses.fields(ExitSpecV2)},
+            {"asset_id", "amount", "exit_commitment", "exit_envelope"},
+        )
+
+        packed_exit = pack_exit_specs([self.exit])
+        self.assertNotIn(self.EXIT_ADDR.encode(), packed_exit)
+
+        v2_bytes = (
+            bytes([3]) + self.POOL_ID + struct.pack(">HHH", 0, 0, 1) + packed_exit
+        )
+        parsed_v2 = parse_transfer_v2(v2_bytes)
+        self.assertEqual(len(parsed_v2.exits), 1)
+        ex_v2 = parsed_v2.exits[0]
+        self.assertFalse(hasattr(ex_v2, "exit_address"))
+        self.assertEqual((ex_v2.asset_id, ex_v2.amount), (1, 40_000_000))
+        self.assertEqual(ex_v2.exit_commitment, self.exit.exit_commitment)
+        self.assertEqual(ex_v2.exit_envelope, self.exit.exit_envelope)
+        self.assertNotIn(self.EXIT_ADDR.encode(), ex_v2.exit_envelope)
+        self.assertNotIn(self.EXIT_ADDR.encode(), ex_v2.exit_commitment)
+
+        m2_bytes = (
+            bytes([0x23]) + self.POOL_ID + struct.pack(">HHH", 0, 0, 1) + packed_exit
+        )
+        parsed_m2 = parse_transfer_m2(m2_bytes)
+        self.assertEqual(len(parsed_m2.exits), 1)
+        ex_m2 = parsed_m2.exits[0]
+        self.assertFalse(hasattr(ex_m2, "exit_address"))
+        self.assertEqual(ex_m2.exit_commitment, self.exit.exit_commitment)
+        self.assertEqual(ex_m2.exit_envelope, self.exit.exit_envelope)
+        self.assertNotIn(self.EXIT_ADDR.encode(), ex_m2.exit_envelope)
+
+
 if __name__ == "__main__":
     unittest.main()

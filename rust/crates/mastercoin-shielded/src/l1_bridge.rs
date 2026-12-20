@@ -8,7 +8,10 @@
 //! - Mints Hybrid PQ (`ML-KEM-768 + X25519`) shielded notes into `ShieldedPoolServer` via
 //!   `POST /v2/pegin` (idempotent per L1 `txid`).
 //! - Dispatches batched L1 peg-out sends while enforcing issuer freeze lists (blocking frozen
-//!   exit addresses without freezing the 2-of-3 bridge reserve).
+//!   exit addresses without freezing the 2-of-3 bridge reserve). Queued peg-outs are encrypted:
+//!   bridge state holds only `(pool_id, asset_id, amount, exit_commitment, exit_envelope,
+//!   release_after_epoch)` and learns each destination solely from the exiting user's
+//!   commitment-opening claim reveal (`reveal_pegout_claim`) shortly before broadcast.
 //! - Verifies 48-byte `MSC1` L1 `OP_RETURN` checkpoints with reorg rollback and equivocation detection.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +23,10 @@ use std::time::Instant;
 use mastercoin_wire::hex;
 
 use crate::sha256::sha256;
+use crate::shielded_v2::{
+    validate_exit_envelope_structure, verify_exit_claim, ShieldedExitV2,
+    MAX_EXIT_ENVELOPE_BYTES, MIN_EXIT_ENVELOPE_BYTES,
+};
 use crate::timing::{BridgeTimingPolicy, ResponsePacer};
 use crate::wal::decode_checkpoint_opreturn;
 use crate::wallet_daemon::{
@@ -468,11 +475,35 @@ pub fn validate_exit_address(address: &str) -> Result<(), String> {
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPegout {
+    pub pool_id: [u8; 32],
     pub asset_id: u32,
     pub amount_atomic: u64,
-    pub exit_address: String,
+    pub exit_commitment: [u8; 32],
+    pub exit_envelope: Vec<u8>,
+    /// Destination revealed by the exiting user's verified claim (`None`
+    /// until claimed). Never set at queue time.
+    pub claimed_exit_address: Option<String>,
     /// Earliest pool epoch at which this peg-out may be broadcast on L1 (timing decorrelation).
     pub release_after_epoch: u32,
+}
+
+impl PendingPegout {
+    /// Queue entry for a verified transfer's encrypted exit.
+    pub fn from_encrypted_exit(
+        pool_id: [u8; 32],
+        exit: &ShieldedExitV2,
+        release_after_epoch: u32,
+    ) -> Self {
+        Self {
+            pool_id,
+            asset_id: exit.asset_id,
+            amount_atomic: exit.amount,
+            exit_commitment: exit.exit_commitment,
+            exit_envelope: exit.exit_envelope.clone(),
+            claimed_exit_address: None,
+            release_after_epoch,
+        }
+    }
 }
 
 /// Automated Rust L1 Bridge Watcher connecting `omnicored` <-> `ShieldedPoolServer`.
@@ -492,7 +523,8 @@ pub struct L1BridgeWatcher {
     /// Map of L1 native BTC/sBTC deposit address -> recipient `HybridShieldedAddress` for
     /// `BTC_ASSET_ID = 0` peg-ins (works for both classical and QSB Config A L1 spends!).
     pub btc_deposit_intents: BTreeMap<String, HybridShieldedAddress>,
-    /// Issuer-frozen L1 exit addresses (blocked at peg-out without freezing the bridge reserve).
+    /// Issuer-frozen L1 exit addresses (checked when a claim reveals the
+    /// destination and again at broadcast, without freezing the reserve).
     pub frozen_exit_addresses: BTreeSet<String>,
     /// Active-chain block hashes tracked for reorg detection.
     pub block_hashes: BTreeMap<u64, String>,
@@ -500,14 +532,17 @@ pub struct L1BridgeWatcher {
     /// Already-minted L1 deposit keys (Omni txids and `btc:<txid>:<vout>`, idempotent).
     pub minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
-    /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
+    /// Optional durable state file path (`mastercoin-bridge-state-v2` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
     /// Optional outbound pacing / timing-equalization policy for scans and L1 peg-out broadcasts.
     pub timing: BridgeTimingPolicy,
     timing_origin: Instant,
 }
 
-const BRIDGE_STATE_SCHEMA: &str = "mastercoin-bridge-state-v1";
+/// v2 stores encrypted peg-outs (commitment + envelope, no plaintext
+/// destination). Legacy v1 files fail closed as an unsupported schema:
+/// their plaintext queue entries cannot be migrated without user keys.
+const BRIDGE_STATE_SCHEMA: &str = "mastercoin-bridge-state-v2";
 const MAX_BRIDGE_STATE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRACKED_BLOCK_HASHES: usize = 2048;
 
@@ -548,7 +583,7 @@ impl L1BridgeWatcher {
         self
     }
 
-    /// Attach a durable crash-proof state file (`mastercoin-bridge-state-v1`).
+    /// Attach a durable crash-proof state file (`mastercoin-bridge-state-v2`).
     /// - If `path` already exists on disk, verifies its SHA-256 integrity envelope and restores
     ///   `last_scanned_height`, `block_hashes`, `minted_txids`, and `pending_pegouts` (fail-closed
     ///   on any corruption/tampering so a broken file can never silently cause double-minting).
@@ -636,6 +671,15 @@ impl L1BridgeWatcher {
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
         let (last_h, hashes, minted, pegouts) = parse_and_verify_bridge_state(&raw)?;
+        // Defense in depth (queueing already enforces this): duplicate exit
+        // commitments would let one claim opening pay twice, so refuse to
+        // start from any state file that contains them.
+        let mut seen_commitments = BTreeSet::new();
+        for p in &pegouts {
+            if !seen_commitments.insert(p.exit_commitment) {
+                return Err("duplicate exit_commitment in bridge state pending_pegouts".to_string());
+            }
+        }
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
@@ -676,11 +720,18 @@ impl L1BridgeWatcher {
             if i > 0 {
                 out.push(',');
             }
+            let claimed_json = match &p.claimed_exit_address {
+                Some(addr) => format!("\"{}\"", escape_json_str(addr)),
+                None => "null".to_string(),
+            };
             out.push_str(&format!(
-                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{}}}",
+                "{{\"pool_id\":\"{}\",\"asset_id\":{},\"amount_atomic\":{},\"exit_commitment\":\"{}\",\"exit_envelope\":\"{}\",\"claimed_exit_address\":{},\"release_after_epoch\":{}}}",
+                hex::encode(&p.pool_id),
                 p.asset_id,
                 p.amount_atomic,
-                escape_json_str(&p.exit_address),
+                hex::encode(&p.exit_commitment),
+                hex::encode(&p.exit_envelope),
+                claimed_json,
                 p.release_after_epoch
             ));
         }
@@ -904,74 +955,131 @@ impl L1BridgeWatcher {
         Ok((minted, reorg_detected))
     }
 
-    /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is
-    /// set). FAIL-CLOSED: rejected with `Err` if the exit address is not a fully valid
-    /// bech32/bech32m or base58check L1 address (see `validate_exit_address`).
+    /// Queue a verified encrypted peg-out exit for batched L1 dispatch
+    /// (persisted if `state_path` is set). Fails closed on non-positive
+    /// amounts, unallowed assets, malformed envelopes, pre-claimed entries
+    /// (a destination may enter state only through a verified claim
+    /// reveal), and duplicate exit commitments (one opening must never be
+    /// able to pay twice).
     pub fn queue_pegout(&mut self, exit: PendingPegout) -> Result<(), String> {
-        // PR #398 finding 2 (PR #410): validate the destination at queue time,
-        // so a malformed address is never persisted as a pending exit and the
-        // rejection is logged.
-        if let Err(e) = validate_exit_address(&exit.exit_address) {
-            eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
-            return Err(e);
+        if exit.amount_atomic == 0 {
+            return Err("peg-out amount_atomic must be greater than zero".to_string());
+        }
+        if !self.allowed_assets.is_empty() && !self.allowed_assets.contains(&exit.asset_id) {
+            return Err(format!(
+                "peg-out asset_id {} is not allowed on this bridge",
+                exit.asset_id
+            ));
+        }
+        validate_exit_envelope_structure(&exit.exit_envelope)?;
+        if exit.claimed_exit_address.is_some() {
+            return Err("queued peg-out must not carry a claimed exit address".to_string());
+        }
+        if self
+            .pending_pegouts
+            .iter()
+            .any(|p| p.exit_commitment == exit.exit_commitment)
+        {
+            return Err("duplicate exit_commitment already queued".to_string());
         }
         self.pending_pegouts.push(exit);
-        let _ = self.save_state();
-        Ok(())
+        self.save_state()
     }
 
-    /// Queue a peg-out exit at `current_epoch`, applying `self.pegout_delay_epochs`.
-    /// FAIL-CLOSED: rejected with `Err` on an invalid exit address (see `queue_pegout`).
+    /// Queue a verified transfer's encrypted exit at `current_epoch`,
+    /// applying `self.pegout_delay_epochs`.
     pub fn queue_pegout_at_epoch(
         &mut self,
-        asset_id: u32,
-        amount_atomic: u64,
-        exit_address: impl Into<String>,
+        pool_id: [u8; 32],
+        exit: &ShieldedExitV2,
         current_epoch: u32,
     ) -> Result<(), String> {
-        let exit_address = exit_address.into();
-        if let Err(e) = validate_exit_address(&exit_address) {
-            eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
-            return Err(e);
-        }
-        self.pending_pegouts.push(PendingPegout {
-            asset_id,
-            amount_atomic,
-            exit_address,
-            release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
-        });
-        let _ = self.save_state();
-        Ok(())
+        let release_after_epoch = current_epoch.saturating_add(self.pegout_delay_epochs);
+        self.queue_pegout(PendingPegout::from_encrypted_exit(
+            pool_id,
+            exit,
+            release_after_epoch,
+        ))
     }
 
-    /// Dispatch all mature (`release_after_epoch <= current_epoch`), non-frozen peg-outs on L1
-    /// via `sendtoaddress` (for `BTC_ASSET_ID = 0`) or `omni_send` (for Mastercoin properties),
-    /// applying optional canonical denomination splitting and Fisher-Yates shuffling to
-    /// decorrelate L1 broadcast order and amounts from L2 epochs.
+    /// Record the exiting user's peg-out claim reveal. This is the first
+    /// moment the bridge learns the destination: the revealed
+    /// `(exit_address, blinding)` must open the queued entry's
+    /// `exit_commitment` for its exact `(pool_id, asset_id, amount)`, the
+    /// address must pass `validate_exit_address` (the PR #410 check, applied
+    /// here because a queued encrypted exit carries no address to validate
+    /// at queue time), and the address must not be issuer-frozen. Any
+    /// mismatch fails closed with the entry left unclaimed; each entry
+    /// accepts exactly one successful reveal, so claims cannot be replayed
+    /// or redirected.
+    pub fn reveal_pegout_claim(
+        &mut self,
+        exit_commitment: &[u8; 32],
+        exit_address: &str,
+        blinding: &[u8; 32],
+    ) -> Result<(), String> {
+        validate_exit_address(exit_address)?;
+        let idx = self
+            .pending_pegouts
+            .iter()
+            .position(|p| &p.exit_commitment == exit_commitment)
+            .ok_or_else(|| "no queued peg-out matches exit_commitment".to_string())?;
+        let entry = &self.pending_pegouts[idx];
+        if entry.claimed_exit_address.is_some() {
+            return Err("peg-out exit already claimed".to_string());
+        }
+        if !verify_exit_claim(
+            &entry.pool_id,
+            entry.asset_id,
+            entry.amount_atomic,
+            &entry.exit_commitment,
+            exit_address,
+            blinding,
+        ) {
+            return Err("peg-out claim does not open exit_commitment".to_string());
+        }
+        if self.frozen_exit_addresses.contains(exit_address) {
+            return Err("peg-out exit address is frozen by the issuer".to_string());
+        }
+        self.pending_pegouts[idx].claimed_exit_address = Some(exit_address.to_string());
+        self.save_state()
+    }
+
+    /// Dispatch all mature (`release_after_epoch <= current_epoch`), claimed,
+    /// non-frozen peg-outs on L1 via `sendtoaddress` (for `BTC_ASSET_ID = 0`)
+    /// or `omni_send` (for Mastercoin properties), applying optional canonical
+    /// denomination splitting and Fisher-Yates shuffling to decorrelate L1
+    /// broadcast order and amounts from L2 epochs. Unclaimed entries stay
+    /// queued: without the user's claim reveal the bridge has no destination
+    /// to pay, by design. Returns `(sent_txids, blocked)` where `blocked`
+    /// holds claimed entries whose revealed address is frozen at flush time
+    /// (re-checked here in case the freeze list changed after the reveal);
+    /// blocked entries leave the queue for the caller to handle, as before.
     pub fn flush_pegouts_for_epoch(
         &mut self,
         current_epoch: u32,
     ) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         let queued = std::mem::take(&mut self.pending_pegouts);
-        let mut mature = Vec::new();
+        // (asset_id, amount_atomic, revealed exit_address) ready for broadcast.
+        let mut mature: Vec<(u32, u64, String)> = Vec::new();
         let mut blocked = Vec::new();
 
         for exit in queued {
+            let Some(claimed_address) = exit.claimed_exit_address.clone() else {
+                // No verified claim reveal yet: destination unknown, keep queued.
+                self.pending_pegouts.push(exit);
+                continue;
+            };
             if exit.release_after_epoch > current_epoch {
                 self.pending_pegouts.push(exit);
-            } else if self.frozen_exit_addresses.contains(&exit.exit_address) {
+            } else if self.frozen_exit_addresses.contains(&claimed_address) {
                 blocked.push(exit);
             } else if self.canonical_split_enabled {
                 for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
-                    mature.push(PendingPegout {
-                        asset_id: exit.asset_id,
-                        amount_atomic: chunk,
-                        exit_address: exit.exit_address.clone(),
-                        release_after_epoch: exit.release_after_epoch,
-                    });
+                    mature.push((exit.asset_id, chunk, claimed_address.clone()));
                 }
             } else {
-                mature.push(exit);
+                mature.push((exit.asset_id, exit.amount_atomic, claimed_address));
             }
         }
 
@@ -995,18 +1103,13 @@ impl L1BridgeWatcher {
             self.timing.tick_ms,
         );
         let mut sent = Vec::with_capacity(mature.len());
-        for exit in mature {
+        for (asset_id, amount_atomic, exit_address) in mature {
             let broadcast_start = Instant::now();
-            let txid = if exit.asset_id == BTC_ASSET_ID {
-                self.rpc
-                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
+            let txid = if asset_id == BTC_ASSET_ID {
+                self.rpc.send_to_address_btc(&exit_address, amount_atomic)?
             } else {
-                self.rpc.omni_send(
-                    &self.peg_address,
-                    &exit.exit_address,
-                    exit.asset_id,
-                    exit.amount_atomic,
-                )?
+                self.rpc
+                    .omni_send(&self.peg_address, &exit_address, asset_id, amount_atomic)?
             };
             sent.push(txid);
             pegout_pacer.wait_from(broadcast_start);
@@ -1244,9 +1347,12 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
     if !cur.consume(b'{') {
         return Err("pending_pegout entry must be an object".to_string());
     }
+    let mut pool_id: Option<[u8; 32]> = None;
     let mut asset_id: Option<u32> = None;
     let mut amount_atomic: Option<u64> = None;
-    let mut exit_address: Option<String> = None;
+    let mut exit_commitment: Option<[u8; 32]> = None;
+    let mut exit_envelope: Option<Vec<u8>> = None;
+    let mut claimed_exit_address: Option<Option<String>> = None;
     let mut release_after_epoch: Option<u32> = None;
     loop {
         cur.skip_ws();
@@ -1276,8 +1382,45 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
                         .map_err(|_| "invalid amount_atomic in pending_pegout".to_string())?,
                 );
             }
-            "exit_address" if cur.peek() == Some(b'"') => {
-                exit_address = Some(cur.parse_string()?);
+            "pool_id" if cur.peek() == Some(b'"') => {
+                let raw = cur.parse_string()?;
+                let bytes = hex::decode(&raw)
+                    .map_err(|_| "invalid pool_id hex in pending_pegout".to_string())?;
+                pool_id = Some(
+                    bytes
+                        .try_into()
+                        .map_err(|_| "pool_id in pending_pegout must be 32 bytes".to_string())?,
+                );
+            }
+            "exit_commitment" if cur.peek() == Some(b'"') => {
+                let raw = cur.parse_string()?;
+                let bytes = hex::decode(&raw)
+                    .map_err(|_| "invalid exit_commitment hex in pending_pegout".to_string())?;
+                exit_commitment = Some(bytes.try_into().map_err(|_| {
+                    "exit_commitment in pending_pegout must be 32 bytes".to_string()
+                })?);
+            }
+            "exit_envelope" if cur.peek() == Some(b'"') => {
+                let raw = cur.parse_string()?;
+                if raw.len() > MAX_EXIT_ENVELOPE_BYTES * 2 {
+                    return Err("exit_envelope in pending_pegout exceeds maximum size".to_string());
+                }
+                let bytes = hex::decode(&raw)
+                    .map_err(|_| "invalid exit_envelope hex in pending_pegout".to_string())?;
+                if bytes.len() < MIN_EXIT_ENVELOPE_BYTES || bytes.len() > MAX_EXIT_ENVELOPE_BYTES {
+                    return Err("exit_envelope length out of bounds in pending_pegout".to_string());
+                }
+                exit_envelope = Some(bytes);
+            }
+            "claimed_exit_address" if cur.peek() == Some(b'"') => {
+                claimed_exit_address = Some(Some(cur.parse_string()?));
+            }
+            "claimed_exit_address" => {
+                let v = cur.capture_value(0)?;
+                if v.trim() != "null" {
+                    return Err("claimed_exit_address must be a string or null".to_string());
+                }
+                claimed_exit_address = Some(None);
             }
             "release_after_epoch" => {
                 release_after_epoch = Some(
@@ -1301,11 +1444,15 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
         return Err("expected ',' or '}' in pending_pegout".to_string());
     }
     Ok(PendingPegout {
+        pool_id: pool_id.ok_or_else(|| "missing pool_id in pending_pegout".to_string())?,
         asset_id: asset_id.ok_or_else(|| "missing asset_id in pending_pegout".to_string())?,
         amount_atomic: amount_atomic
             .ok_or_else(|| "missing amount_atomic in pending_pegout".to_string())?,
-        exit_address: exit_address
-            .ok_or_else(|| "missing exit_address in pending_pegout".to_string())?,
+        exit_commitment: exit_commitment
+            .ok_or_else(|| "missing exit_commitment in pending_pegout".to_string())?,
+        exit_envelope: exit_envelope
+            .ok_or_else(|| "missing exit_envelope in pending_pegout".to_string())?,
+        claimed_exit_address: claimed_exit_address.unwrap_or(None),
         release_after_epoch: release_after_epoch.unwrap_or(0),
     })
 }
@@ -2046,13 +2193,13 @@ mod exit_address_tests {
         )
     }
 
-    fn exit(asset: u32, amount: u64) -> PendingPegout {
-        PendingPegout {
-            asset_id: asset,
-            amount_atomic: amount,
-            exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
-            release_after_epoch: 0,
-        }
+    const VALID_EXIT_ADDRESS: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+
+    fn wallet() -> crate::wallet_daemon::ShieldedWallet {
+        crate::wallet_daemon::ShieldedWallet::from_seed(
+            &sha256(b"l1-bridge-exit-address-tests"),
+            "127.0.0.1:1",
+        )
     }
 
     #[test]
@@ -2088,20 +2235,51 @@ mod exit_address_tests {
     }
 
     #[test]
-    fn malformed_exit_address_is_refused_and_never_queued() {
-        // Adversarial: an invalid/non-bech32 exit address in a queue path is
-        // refused and must never be persisted as a pending exit (PR #410).
+    fn malformed_exit_address_is_refused_and_never_claimed() {
+        // Adversarial (PR #410, carried into the encrypted-exit flow): the
+        // bridge learns a destination only at claim reveal, so a malformed
+        // address is refused there — never claimed, never broadcast, and
+        // never persisted as a payable exit — instead of being refused by
+        // the node at broadcast time after counting against the reserve.
         let mut w = watcher();
-        let mut bad_exit = exit(1, 500);
-        bad_exit.exit_address = "bc1qnotarealaddress".to_string();
-        assert!(w.queue_pegout(bad_exit).is_err());
-        assert!(w.pending_pegouts.is_empty(), "rejected exit must not persist");
-        assert!(w.queue_pegout_at_epoch(1, 500, "tb1qnotarealaddress", 0).is_err());
-        assert!(w.pending_pegouts.is_empty());
-        assert!(w.queue_pegout_at_epoch(1, 500, "not-an-address", 0).is_err());
-        assert!(w.pending_pegouts.is_empty());
-        // A well-formed exit still queues normally.
-        assert!(w.queue_pegout(exit(1, 500)).is_ok());
-        assert_eq!(w.pending_pegouts.len(), 1);
+        let user = wallet();
+        let pool_id = sha256(b"l1-bridge-exit-pool");
+        let bad_exit = user
+            .build_encrypted_exit(&pool_id, 1, 500, "bc1qnotarealaddress")
+            .unwrap();
+        w.queue_pegout(PendingPegout::from_encrypted_exit(pool_id, &bad_exit, 0))
+            .unwrap();
+        let (_, blinding) = user.decrypt_encrypted_exit(&pool_id, &bad_exit).unwrap();
+        for malformed in ["bc1qnotarealaddress", "tb1qnotarealaddress", "not-an-address"] {
+            assert!(
+                w.reveal_pegout_claim(&bad_exit.exit_commitment, malformed, &blinding)
+                    .is_err(),
+                "malformed reveal must be refused: {malformed}"
+            );
+            assert_eq!(
+                w.pending_pegouts[0].claimed_exit_address, None,
+                "refused reveal must leave the exit unclaimed"
+            );
+        }
+        let (sent, blocked) = w.flush_pegouts_for_epoch(0).unwrap();
+        assert!(sent.is_empty(), "unclaimed exit must never broadcast");
+        assert!(blocked.is_empty());
+        assert_eq!(w.pending_pegouts.len(), 1, "unclaimed exit stays queued");
+
+        // A well-formed exit queues, claims, and is ready for broadcast.
+        let mut w = watcher();
+        let good_exit = user
+            .build_encrypted_exit(&pool_id, 1, 500, VALID_EXIT_ADDRESS)
+            .unwrap();
+        w.queue_pegout(PendingPegout::from_encrypted_exit(pool_id, &good_exit, 0))
+            .unwrap();
+        let (revealed, blinding) = user.decrypt_encrypted_exit(&pool_id, &good_exit).unwrap();
+        assert_eq!(revealed, VALID_EXIT_ADDRESS);
+        w.reveal_pegout_claim(&good_exit.exit_commitment, &revealed, &blinding)
+            .unwrap();
+        assert_eq!(
+            w.pending_pegouts[0].claimed_exit_address.as_deref(),
+            Some(VALID_EXIT_ADDRESS)
+        );
     }
 }
