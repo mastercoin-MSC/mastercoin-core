@@ -36,6 +36,11 @@ struct SnapshotManifest
     int cutover_height = -1;
     uint256 block_hash;
     uint256 consensus_hash;
+    //! Snapshot state hash (GetSnapshotStateHash()): commits to the
+    //! complete restored records, including full smart-property
+    //! entries the legacy consensus hash only samples. This is the
+    //! value a trust anchor must bind before state is accepted.
+    uint256 state_hash;
     uint256 metadex_hash;
     std::map<uint32_t, uint256> balances_hashes;
     //! Snapshot-relative filename -> SHA-256 of the file bytes (hex).
@@ -50,22 +55,29 @@ bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::
 /**
  * Checks the trust anchors of a manifest (spec section 5.1-5.2):
  * version and network, the embedded checkpoint at the cutover height
- * when one exists, and the replay-oracle consensus hash when supplied.
- * A manifest with neither a checkpoint at its height nor an oracle
+ * when one exists, and the replay-oracle snapshot state hash when
+ * supplied. A checkpoint at the height always binds the block hash
+ * and the legacy consensus hash, but it does not anchor the state on
+ * its own: the legacy consensus hash does not commit to the full
+ * restored property records, so only an oracle state hash matching
+ * the manifest anchors an import until an embedded checkpoint
+ * carries a snapshot state hash. A manifest with no matching oracle
  * hash is rejected: there is no anchor to verify it against.
  */
 bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
         const std::vector<ConsensusCheckpoint>& checkpoints,
-        const uint256& oracleConsensusHash, bool hasOracle,
+        const uint256& oracleStateHash, bool hasOracle,
         const std::string& expectedNetwork, int expectedHeight,
         std::string& error);
 
 /**
  * Verifies a snapshot directory without loading it: manifest, trust
- * anchors, per-file SHA-256, and each payload file's embedded hash.
- * Leaves all node state untouched.
+ * anchors, the claimed (cutover height, block hash) pair resolved
+ * against this node's own active chain (or an embedded checkpoint
+ * beyond the chain tip), per-file SHA-256, and each payload file's
+ * embedded hash. Leaves all node state untouched.
  */
-bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleConsensusHash,
+bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleStateHash,
         bool hasOracle, int expectedHeight, SnapshotManifest& manifest, std::string& error);
 
 /**
@@ -79,13 +91,14 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
 /**
  * Imports a snapshot only after full verification (spec section 5):
  * VerifySnapshotFiles() first, then the shared MP_persist loader,
- * then GetConsensusHash()/GetMetaDExHash()/GetBalancesHash() over the
- * restored state must match the manifest. Any post-load mismatch
- * discards the restored state in full (the caller falls back to a
- * full reparse); no partial state is kept and no marker of the import
- * path is persisted. On success importedHeight is the cutover height.
+ * then GetConsensusHash()/GetSnapshotStateHash()/GetMetaDExHash()/
+ * GetBalancesHash() over the restored state must match the manifest.
+ * Any post-load mismatch discards the restored state in full (the
+ * caller falls back to a full reparse); no partial state is kept and
+ * no marker of the import path is persisted. On success
+ * importedHeight is the cutover height.
  */
-bool ImportSnapshot(const fs::path& dir, const uint256& oracleConsensusHash,
+bool ImportSnapshot(const fs::path& dir, const uint256& oracleStateHash,
         bool hasOracle, int expectedHeight, int& importedHeight, std::string& error);
 
 } // namespace mastercore

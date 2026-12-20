@@ -42,13 +42,14 @@ class OmniSnapshotTest(BitcoinTestFramework):
         exported = node.omni_exportsnapshot(snapdir)
         assert_equal(exported['cutover_height'], tip)
         assert_equal(exported['consensushash'], replay_hash)
-        assert_equal(node.omni_verifysnapshot(snapdir, replay_hash)['verified'], True)
+        oracle_hash = exported['statehash']
+        assert_equal(node.omni_verifysnapshot(snapdir, oracle_hash)['verified'], True)
 
         # Import-verify-accept: bootstrap from the snapshot on a wiped
         # node; state must equal the full-replay state at the cutover.
         self.restart_node(0, extra_args=['-txindex=1', '-omniactivationallowsender=any',
                                          '-startclean', f'-omnisnapshot={snapdir}',
-                                         f'-omnisnapshotoraclehash={replay_hash}'])
+                                         f'-omnisnapshotoraclehash={oracle_hash}'])
         assert_equal(node.omni_getinfo()['block'], tip)
         assert_equal(node.omni_getbalance(recipient, 3)['balance'], "1000")
         assert_equal(node.omni_getcurrentconsensushash()['consensushash'], replay_hash)
@@ -60,7 +61,7 @@ class OmniSnapshotTest(BitcoinTestFramework):
             f.write("1TamperedAddress1111111111111111=1:999,0,0,0;\n")
         self.restart_node(0, extra_args=['-txindex=1', '-omniactivationallowsender=any',
                                          '-startclean', f'-omnisnapshot={snapdir}',
-                                         f'-omnisnapshotoraclehash={replay_hash}'])
+                                         f'-omnisnapshotoraclehash={oracle_hash}'])
         assert_equal(node.omni_getbalance(recipient, 3)['balance'], "1000")
         assert_equal(node.omni_getcurrentconsensushash()['consensushash'], replay_hash)
 

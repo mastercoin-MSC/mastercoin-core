@@ -3270,6 +3270,7 @@ static UniValue omni_exportsnapshot(const JSONRPCRequest& request)
                 {RPCResult::Type::NUM, "cutover_height", "the block height the snapshot was taken at"},
                 {RPCResult::Type::STR_HEX, "blockhash", "the hash of the cutover block"},
                 {RPCResult::Type::STR_HEX, "consensushash", "the consensus hash of the exported state"},
+                {RPCResult::Type::STR_HEX, "statehash", "the snapshot state hash of the exported state (the replay-oracle hash that anchors an import)"},
             }
         },
         RPCExamples{
@@ -3283,13 +3284,14 @@ static UniValue omni_exportsnapshot(const JSONRPCRequest& request)
     auto* pblockindex = GetActiveChain().Tip();
     if (pblockindex == nullptr) throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
     std::string error;
-    if (!ExportSnapshot(fs::path(dir), pblockindex, error)) {
+    if (!ExportSnapshot(fs::u8path(dir), pblockindex, error)) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Snapshot export failed: " + error);
     }
     UniValue response(UniValue::VOBJ);
     response.pushKV("cutover_height", pblockindex->nHeight);
     response.pushKV("blockhash", pblockindex->GetBlockHash().GetHex());
     response.pushKV("consensushash", GetConsensusHash().GetHex());
+    response.pushKV("statehash", GetSnapshotStateHash().GetHex());
     return response;
 }
 
@@ -3299,7 +3301,7 @@ static UniValue omni_verifysnapshot(const JSONRPCRequest& request)
         "\nVerifies a state snapshot directory without loading it (Fast sync Phase 2). To bootstrap from a verified snapshot, restart with -omnisnapshot=<dir>.\n",
         {
             {"directory", RPCArg::Type::STR, RPCArg::Optional::NO, "the snapshot directory to verify"},
-            {"oracleconsensushash", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "replay-oracle consensus hash at the cutover height"},
+            {"oracleconsensushash", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "replay-oracle snapshot state hash at the cutover height (the statehash omni_exportsnapshot reports on a fully replayed node)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -3307,6 +3309,7 @@ static UniValue omni_verifysnapshot(const JSONRPCRequest& request)
                 {RPCResult::Type::NUM, "cutover_height", "the block height of the snapshot"},
                 {RPCResult::Type::STR_HEX, "blockhash", "the hash of the cutover block"},
                 {RPCResult::Type::STR_HEX, "consensushash", "the consensus hash committed to by the snapshot"},
+                {RPCResult::Type::STR_HEX, "statehash", "the snapshot state hash committed to by the snapshot"},
                 {RPCResult::Type::BOOL, "verified", "whether the snapshot passed verification"},
             }
         },
@@ -3322,13 +3325,14 @@ static UniValue omni_verifysnapshot(const JSONRPCRequest& request)
     const uint256 oracleHash = hasOracle ? ParseHashV(request.params[1], "oracleconsensushash") : uint256();
     SnapshotManifest manifest;
     std::string error;
-    if (!VerifySnapshotFiles(fs::path(dir), oracleHash, hasOracle, -1, manifest, error)) {
+    if (!VerifySnapshotFiles(fs::u8path(dir), oracleHash, hasOracle, -1, manifest, error)) {
         throw JSONRPCError(RPC_INVALID_PARAMS, "Snapshot verification failed: " + error);
     }
     UniValue response(UniValue::VOBJ);
     response.pushKV("cutover_height", manifest.cutover_height);
     response.pushKV("blockhash", manifest.block_hash.GetHex());
     response.pushKV("consensushash", manifest.consensus_hash.GetHex());
+    response.pushKV("statehash", manifest.state_hash.GetHex());
     response.pushKV("verified", true);
     return response;
 }

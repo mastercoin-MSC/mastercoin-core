@@ -142,6 +142,7 @@ bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::
             else if (key == "cutover_height") manifest.cutover_height = std::stoi(value);
             else if (key == "block_hash") manifest.block_hash = uint256S(value);
             else if (key == "consensus_hash") manifest.consensus_hash = uint256S(value);
+            else if (key == "state_hash") manifest.state_hash = uint256S(value);
             else if (key == "metadex_hash") manifest.metadex_hash = uint256S(value);
             else if (key == "build_version") manifest.build_version = value;
             else if (key == "genesis_block") manifest.genesis_block = std::stoi(value);
@@ -154,7 +155,8 @@ bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::
             return false;
         }
     }
-    if (manifest.cutover_height < 0 || manifest.block_hash.IsNull() || manifest.consensus_hash.IsNull()) {
+    if (manifest.cutover_height < 0 || manifest.block_hash.IsNull() ||
+            manifest.consensus_hash.IsNull() || manifest.state_hash.IsNull()) {
         error = "snapshot manifest is missing cutover height or hashes";
         return false;
     }
@@ -163,7 +165,7 @@ bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::
 
 bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
         const std::vector<ConsensusCheckpoint>& checkpoints,
-        const uint256& oracleConsensusHash, bool hasOracle,
+        const uint256& oracleStateHash, bool hasOracle,
         const std::string& expectedNetwork, int expectedHeight,
         std::string& error)
 {
@@ -183,7 +185,14 @@ bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
     bool anchored = false;
     for (const ConsensusCheckpoint& cp : checkpoints) {
         if (cp.blockHeight != manifest.cutover_height) continue;
-        anchored = true;
+        // A checkpoint at the cutover height always binds the block
+        // hash and the legacy consensus hash, but it does not anchor
+        // the snapshot state on its own: the legacy consensus hash
+        // commits to a smart property only as "propertyid|issuer", so
+        // restored fields such as name and num_tokens could be forged
+        // under a matching legacy hash. Anchoring the state requires
+        // the oracle state-hash comparison below until an embedded
+        // checkpoint carries a snapshot state hash.
         if (manifest.block_hash != cp.blockHash) {
             error = "snapshot block hash does not match embedded checkpoint";
             return false;
@@ -195,24 +204,62 @@ bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
     }
     if (hasOracle) {
         anchored = true;
-        if (manifest.consensus_hash != oracleConsensusHash) {
-            error = "snapshot consensus hash does not match replay-oracle consensus hash";
+        if (manifest.state_hash != oracleStateHash) {
+            error = "snapshot state hash does not match replay-oracle state hash";
             return false;
         }
     }
     if (!anchored) {
-        error = "no trust anchor for snapshot: cutover height has no embedded checkpoint and no replay-oracle hash was supplied";
+        error = "no trust anchor for snapshot: no replay-oracle state hash was supplied (embedded checkpoints bind only the legacy consensus hash, which does not commit to the full restored state)";
         return false;
     }
     return true;
 }
 
-bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleConsensusHash,
+// Resolves the manifest's claimed (cutover height, block hash) pair
+// against chain data this node itself trusts, never against values
+// derived from the manifest. The active chain is authoritative when
+// it reaches the cutover height: the block at that height must hash
+// to block_hash. Beyond the active chain, an embedded checkpoint at
+// exactly that height must carry the same block hash. Anything else
+// is refused, so a forged height or block-hash label cannot set the
+// parse watermark to a block the snapshot state does not belong to.
+static bool VerifySnapshotChainBinding(const SnapshotManifest& manifest, std::string& error)
+{
+    if (omniValidationInterface) {
+        const CChainIndex& chain = GetActiveChain();
+        if (manifest.cutover_height <= chain.Height()) {
+            const CBlockIndex* pindex = chain[manifest.cutover_height];
+            if (pindex == nullptr || pindex->GetBlockHash() != manifest.block_hash) {
+                error = strprintf("snapshot block hash %s does not match the active chain block at cutover height %d",
+                        manifest.block_hash.ToString(), manifest.cutover_height);
+                return false;
+            }
+            return true;
+        }
+    }
+    for (const ConsensusCheckpoint& cp : ConsensusParams().GetCheckpoints()) {
+        if (cp.blockHeight != manifest.cutover_height) continue;
+        if (manifest.block_hash != cp.blockHash) {
+            error = "snapshot block hash does not match embedded checkpoint";
+            return false;
+        }
+        return true;
+    }
+    error = strprintf("snapshot cutover height %d cannot be verified against trusted chain data: beyond the active chain and no embedded checkpoint at that height",
+            manifest.cutover_height);
+    return false;
+}
+
+bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleStateHash,
         bool hasOracle, int expectedHeight, SnapshotManifest& manifest, std::string& error)
 {
     if (!ReadSnapshotManifest(dir, manifest, error)) return false;
     if (!VerifySnapshotAnchors(manifest, ConsensusParams().GetCheckpoints(),
-            oracleConsensusHash, hasOracle, Params().NetworkIDString(), expectedHeight, error)) {
+            oracleStateHash, hasOracle, Params().NetworkIDString(), expectedHeight, error)) {
+        return false;
+    }
+    if (!VerifySnapshotChainBinding(manifest, error)) {
         return false;
     }
     // Every required payload must be listed, present, and intact.
@@ -228,11 +275,11 @@ bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleConsensusHash
             return false;
         }
         std::string actual;
-        if (!Sha256File(dir / name, actual) || actual != it->second) {
+        if (!Sha256File(dir / fs::u8path(name), actual) || actual != it->second) {
             error = "snapshot file failed SHA-256 verification: " + name;
             return false;
         }
-        if (!VerifyEmbeddedFileHash(dir / name)) {
+        if (!VerifyEmbeddedFileHash(dir / fs::u8path(name))) {
             error = "snapshot file failed embedded hash verification: " + name;
             return false;
         }
@@ -251,7 +298,7 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
     const uint256 blockHash = pBlockIndex->GetBlockHash();
 
     std::error_code ec;
-    fs::create_directories(dir, ec);
+    std::filesystem::create_directories(dir, ec);
     if (ec) {
         error = "cannot create snapshot directory";
         return false;
@@ -260,7 +307,8 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
     std::vector<std::string> written;
     for (int i = 0; i < NUM_FILETYPES; ++i) {
         const std::string name = PersistFileName(SNAPSHOT_FILE_PREFIX[i], blockHash);
-        fs::copy_file(pathStateFiles / name, dir / name, fs::copy_options::overwrite_existing, ec);
+        std::filesystem::copy_file(pathStateFiles / fs::u8path(name), dir / fs::u8path(name),
+                std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
             error = "cannot copy persisted state file " + name;
             return false;
@@ -304,6 +352,7 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
     manifest.cutover_height = pBlockIndex->nHeight;
     manifest.block_hash = blockHash;
     manifest.consensus_hash = GetConsensusHash();
+    manifest.state_hash = GetSnapshotStateHash();
     manifest.metadex_hash = GetMetaDExHash();
     manifest.build_version = OmniCoreVersion();
     manifest.genesis_block = ConsensusParams().GENESIS_BLOCK;
@@ -315,7 +364,7 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
     }
     for (const std::string& name : written) {
         std::string hex;
-        if (!Sha256File(dir / name, hex)) {
+        if (!Sha256File(dir / fs::u8path(name), hex)) {
             error = "cannot hash snapshot file " + name;
             return false;
         }
@@ -332,6 +381,7 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
     out << "cutover_height=" << manifest.cutover_height << "\n";
     out << "block_hash=" << manifest.block_hash.ToString() << "\n";
     out << "consensus_hash=" << manifest.consensus_hash.ToString() << "\n";
+    out << "state_hash=" << manifest.state_hash.ToString() << "\n";
     out << "metadex_hash=" << manifest.metadex_hash.ToString() << "\n";
     out << "build_version=" << manifest.build_version << "\n";
     out << "genesis_block=" << manifest.genesis_block << "\n";
@@ -344,14 +394,14 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
     return out.good();
 }
 
-bool ImportSnapshot(const fs::path& dir, const uint256& oracleConsensusHash,
+bool ImportSnapshot(const fs::path& dir, const uint256& oracleStateHash,
         bool hasOracle, int expectedHeight, int& importedHeight, std::string& error)
 {
     importedHeight = -1;
     SnapshotManifest manifest;
     // Verify first, serve after (spec section 8): nothing is loaded
     // until the manifest, anchors, and every file hash have passed.
-    if (!VerifySnapshotFiles(dir, oracleConsensusHash, hasOracle, expectedHeight, manifest, error)) {
+    if (!VerifySnapshotFiles(dir, oracleStateHash, hasOracle, expectedHeight, manifest, error)) {
         return false;
     }
     if (pDbSpInfo == nullptr) {
@@ -361,7 +411,7 @@ bool ImportSnapshot(const fs::path& dir, const uint256& oracleConsensusHash,
     pDbSpInfo->Clear();
     for (int i = 0; i < NUM_FILETYPES; ++i) {
         const std::string name = PersistFileName(SNAPSHOT_FILE_PREFIX[i], manifest.block_hash);
-        if (RestoreInMemoryState((dir / name).string(), i, true) < 0) {
+        if (RestoreInMemoryState((dir / fs::u8path(name)).string(), i, true) < 0) {
             error = "failed to restore snapshot file " + name;
             ClearRestoredState();
             return false;
@@ -398,6 +448,16 @@ bool ImportSnapshot(const fs::path& dir, const uint256& oracleConsensusHash,
     // Post-load verification over the restored state (spec section 5.1, 5.3).
     if (GetConsensusHash() != manifest.consensus_hash) {
         error = "restored state consensus hash does not match snapshot manifest";
+        ClearRestoredState();
+        return false;
+    }
+    // The state hash commits to the complete restored records (full
+    // smart-property entries, globals, and the persisted fields the
+    // legacy consensus hash only samples); the oracle anchor checked
+    // above binds this value, so a forged record that the legacy hash
+    // cannot see is refused here and the restored state discarded.
+    if (GetSnapshotStateHash() != manifest.state_hash) {
+        error = "restored state snapshot hash does not match snapshot manifest";
         ClearRestoredState();
         return false;
     }
