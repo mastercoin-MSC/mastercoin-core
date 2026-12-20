@@ -47,6 +47,11 @@ const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
+/// #306 slice 2: bound-lineage registration (`commitment || link_token`).
+const WAL_REC_REGISTER_LINEAGE: u8 = 0x07;
+/// #306 slice 2: verified L1-exit spent mark
+/// (`commitment || pair_nullifier || height_be`).
+const WAL_REC_L1_EXIT_SPENT: u8 = 0x08;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -243,10 +248,14 @@ pub struct LineageRecord {
 /// spent through any path that does not register its
 /// spend-nullifier's link token with this registry at bind time.
 ///
-/// Slice-1 scope (plan section 6, Job 1): no DB-1 reservation /
-/// rotation-confirm / reorg-unwind transitions and no WAL records
-/// for lineage/exit facts yet (Jobs 4 and 6). Pool-spend facts ARE
-/// WAL-replayable because replay re-runs the same transfer path.
+/// Scope after slice 2: lineage registrations and L1-exit spent
+/// marks are WAL-recorded before mutation (`WAL_REC_REGISTER_LINEAGE`
+/// / `WAL_REC_L1_EXIT_SPENT`) and restored by `replay_from_wal`, so
+/// the cross-path exclusion survives restart; pool-spend facts are
+/// replayable because replay re-runs the same transfer path. Still
+/// outstanding (plan Jobs 2/4/6): DB-1 lineage `Reserved`/confirm/
+/// abort transitions, rotation token retirement, reorg
+/// `unwind_to_height`, signature-bound rotation, production wiring.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpentRegistry {
     /// Raw spent key images the pool has actually seen presented.
@@ -323,10 +332,13 @@ impl SpentRegistry {
     /// 2.3). The holder's wallet — the only party that can compute
     /// the key image — supplies `link_token`. Refuses a commitment
     /// or token that is already spent, reserved, or registered.
-    pub fn register_lineage(
-        &mut self,
+    /// Every refusal `register_lineage` can raise, checked WITHOUT
+    /// mutating, so the pool can WAL-record the registration before
+    /// applying it (slice 2 crash-consistency: record, then mutate).
+    fn check_lineage_registrable(
+        &self,
         note_commitment: &[u8; 33],
-        link_token: [u8; 32],
+        link_token: &[u8; 32],
     ) -> Result<(), String> {
         if self.is_note_spent(note_commitment) {
             return Err("cannot bind a note already spent (canonical spent registry)".into());
@@ -334,14 +346,26 @@ impl SpentRegistry {
         if self.lineages.contains_key(note_commitment) {
             return Err("note lineage already registered".into());
         }
-        if self.token_to_lineage.contains_key(&link_token) {
+        if self.token_to_lineage.contains_key(link_token) {
             return Err("key-image link token already registered to another lineage".into());
         }
-        if self.spent_link_tokens.contains(&link_token)
-            || self.reserved_link_tokens.contains(&link_token)
+        if self.spent_link_tokens.contains(link_token)
+            || self.reserved_link_tokens.contains(link_token)
         {
             return Err("cannot bind a key image already spent or reserved".into());
         }
+        Ok(())
+    }
+
+    /// Register a bound lineage (see `check_lineage_registrable`
+    /// for the refusals; pool callers use `register_bound_note`,
+    /// which WAL-records first).
+    pub fn register_lineage(
+        &mut self,
+        note_commitment: &[u8; 33],
+        link_token: [u8; 32],
+    ) -> Result<(), String> {
+        self.check_lineage_registrable(note_commitment, &link_token)?;
         self.token_to_lineage.insert(link_token, *note_commitment);
         self.lineages.insert(
             *note_commitment,
@@ -399,6 +423,16 @@ impl SpentRegistry {
             if self.spent_link_tokens.contains(&lineage.live_link_token) {
                 return Err(
                     "note already spent in-pool (canonical spent registry): L1 exit refused"
+                        .into(),
+                );
+            }
+            // Slice 2: a queued (reserved) in-pool spend also blocks
+            // the exit import. Accepting the exit here would burn the
+            // lineage under a pending batch and brick the next
+            // `flush_epoch` instead of refusing cleanly at import.
+            if self.reserved_link_tokens.contains(&lineage.live_link_token) {
+                return Err(
+                    "note spend already queued in-pool (canonical spent registry): L1 exit refused"
                         .into(),
                 );
             }
@@ -557,13 +591,25 @@ impl ShieldedPoolState {
 
     /// Register a vault-bound note's key-image link token with the
     /// canonical spent registry (#306 plan section 2.3). Library
-    /// level in slice 1; the peg-in-vault wiring that calls this in
-    /// production is Job 6.
+    /// level; the peg-in-vault wiring that calls this in production
+    /// is Job 6. Slice 2: when a WAL is configured the registration
+    /// is recorded BEFORE the registry mutates, so
+    /// `replay_from_wal` restores the lineage and a restart can
+    /// never make a bound note spendable on both paths again.
     pub fn register_bound_note(
         &mut self,
         note_commitment: &[u8; 33],
         link_token: [u8; 32],
     ) -> Result<(), String> {
+        self.spent_registry
+            .check_lineage_registrable(note_commitment, &link_token)?;
+        if let Some(ref path) = self.wal_path {
+            let mut rec = Vec::with_capacity(1 + 33 + 32);
+            rec.push(WAL_REC_REGISTER_LINEAGE);
+            rec.extend_from_slice(note_commitment);
+            rec.extend_from_slice(&link_token);
+            append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
+        }
         self.spent_registry
             .register_lineage(note_commitment, link_token)
     }
@@ -575,8 +621,12 @@ impl ShieldedPoolState {
     /// registry, with the registry pre-checked first so a refusal
     /// mutates neither. After a successful import, every pool spend
     /// path refuses the exited note's key image (RT-01 Direction A);
-    /// if the note already spent in-pool, this import is refused
-    /// (Direction B). Returns `Ok(false)` for `None` evidence.
+    /// if the note already spent (or is queued to spend) in-pool,
+    /// this import is refused (Direction B). Slice 2: the spent
+    /// mark is WAL-recorded before either side mutates and restored
+    /// by `replay_from_wal`; the caller-owned `ExitLedger` and
+    /// `BindingRegistry` are rebuilt from L1 by their owner (Job 6).
+    /// Returns `Ok(false)` for `None` evidence.
     pub fn import_confirmed_l1_exit(
         &mut self,
         exit_ledger: &mut ExitLedger,
@@ -594,6 +644,17 @@ impl ShieldedPoolState {
             &verified.note_commitment,
             &verified.pair_nullifier,
         )?;
+        // Record before mutating either side: after the verify +
+        // pre-check above, the ledger import below cannot refuse
+        // (same checks, no interleaving mutation under `&mut`).
+        if let Some(ref path) = self.wal_path {
+            let mut rec = Vec::with_capacity(1 + 33 + 32 + 4);
+            rec.push(WAL_REC_L1_EXIT_SPENT);
+            rec.extend_from_slice(&verified.note_commitment);
+            rec.extend_from_slice(&verified.pair_nullifier);
+            rec.extend_from_slice(&height.to_be_bytes());
+            append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
+        }
         exit_ledger
             .import_confirmed_exit(binding_registry, evidence)
             .map_err(|e| format!("{e:?}"))?;
@@ -1121,6 +1182,27 @@ impl ShieldedPoolState {
                     }
                     state.epoch = cp.epoch;
                     state.latest_checkpoint = Some(cp);
+                }
+                WAL_REC_REGISTER_LINEAGE => {
+                    if rec.len() != 1 + 33 + 32 {
+                        return Err("WAL register-lineage length mismatch".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let link_token: [u8; 32] = rec[34..66].try_into().unwrap();
+                    state
+                        .spent_registry
+                        .register_lineage(&commitment, link_token)?;
+                }
+                WAL_REC_L1_EXIT_SPENT => {
+                    if rec.len() != 1 + 33 + 32 + 4 {
+                        return Err("WAL L1-exit spent length mismatch".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let pair_nullifier: [u8; 32] = rec[34..66].try_into().unwrap();
+                    let height = u32::from_be_bytes(rec[66..70].try_into().unwrap());
+                    state
+                        .spent_registry
+                        .mark_l1_exit_spent(&commitment, pair_nullifier, height)?;
                 }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }
@@ -1829,10 +1911,13 @@ fn process_transfer(
                     ),
                 );
             }
-            if st.spent_registry.is_key_image_spent(&inp.nullifier) {
+            if st
+                .spent_registry
+                .is_key_image_spent_or_reserved(&inp.nullifier)
+            {
                 return (
                     "400 Bad Request",
-                    format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                    format!(r#"{{"error":"input {} nullifier already spent or queued (double-spend rejected)"}}"#, i),
                 );
             }
         }
@@ -1854,10 +1939,13 @@ fn process_transfer(
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
-        if st.spent_registry.is_key_image_spent(&inp.nullifier) {
+        if st
+            .spent_registry
+            .is_key_image_spent_or_reserved(&inp.nullifier)
+        {
             return (
                 "400 Bad Request",
-                format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                format!(r#"{{"error":"input {} nullifier already spent or queued (double-spend rejected)"}}"#, i),
             );
         }
     }
