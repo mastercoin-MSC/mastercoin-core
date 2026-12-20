@@ -141,6 +141,8 @@ class State:
         self.last_boundary = 0         # last 10k boundary recorded
         self.stable_polls = 0
         self.final = None
+        self.omni_rpc_ok = None       # None=unknown, False=RPC absent/erroring
+        self.omni_rpc_failures = 0    # consecutive omni_getinfo failures
 
 
 def passed_checkpoints(st: State):
@@ -212,6 +214,7 @@ def write_progress(st: State):
         "status": st.status,
         "btc_blocks": st.btc_blocks,
         "btc_headers": st.btc_headers,
+        "omni_rpc_ok": st.omni_rpc_ok,
         "omni_parsed_block": st.omni_block,
         "heights_compared": st.omni_block,
         "current_consensushash": st.current,
@@ -343,11 +346,22 @@ def main():
         st.btc_headers = int(info.get("headers", 0))
         omni = rpc("omni_getinfo", timeout=60)
         if isinstance(omni, dict) and "block" in omni:
+            st.omni_rpc_ok = True
+            st.omni_rpc_failures = 0
+            if st.status == "omni-rpc-absent":
+                st.status = "running"
             new_block = int(omni["block"])
             if new_block != st.omni_block:
                 st.samples.append([time.time(), new_block])
                 st.samples = st.samples[-2000:]
             st.omni_block = new_block
+        else:
+            # Never let an absent/erroring Omni RPC look like "block 0"
+            # (2026-12-20: freeze head's bitcoind has no Omni RPCs at all).
+            st.omni_rpc_ok = False
+            st.omni_rpc_failures += 1
+            if st.omni_rpc_failures >= 10 and st.btc_blocks > 0:
+                st.status = "omni-rpc-absent"
 
         scan_log(st)
 

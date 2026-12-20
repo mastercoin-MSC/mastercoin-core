@@ -5,8 +5,8 @@
 - Start height: 0 (genesis; fresh chainstate + fresh Omni parse via `-reindex`)
 - Port datadir: `/Users/antonyvo/AI/mastercoin-differential/port-datadir` (APFS-cloned blk/rev files, network off, RPC 38332)
 - Live oracle node: `~/AI/mastercoin-replay/datadir` — untouched, not opened by this run
-- Started: 2026-12-20T16:44:01Z; last update: 2026-12-20T16:44:46Z; status: **running**
-- Bitcoin height (reindexed chain): 0 (headers 299081)
+- Started: 2026-12-20T16:44:01Z; last update: 2026-12-20T17:26:47Z; status: **running**
+- Bitcoin height (reindexed chain): 375087 (headers 577372)
 - Omni parsed / heights compared: **0**
 - Embedded checkpoints passed (0/29): none yet
 - Checkpoint mismatches seen: 0
