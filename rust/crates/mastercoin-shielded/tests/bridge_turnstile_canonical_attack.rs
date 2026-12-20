@@ -160,6 +160,60 @@ fn attack_crash_between_broadcast_steps_never_double_releases() {
 }
 
 #[test]
+fn attack_c6_direct_rpc_send_to_exodus_or_taproot_refused_before_rpc() {
+    // Census C6: even a caller who bypasses the queue and calls the RPC
+    // send directly cannot broadcast reserve funds to Exodus, a self-loop,
+    // or a mainnet witness output for an Omni property. The endpoint is
+    // unreachable, so an "invalid exit address" error proves the refusal
+    // happens before any RPC is attempted.
+    let rpc = OmniRpcClient::new("127.0.0.1:1");
+    let exodus = rpc
+        .omni_send(MAINNET_PEG, OMNI_EXODUS_ADDRESS, 31, 500)
+        .unwrap_err();
+    assert!(exodus.contains("Exodus"), "got: {exodus}");
+    let taproot = rpc
+        .omni_send(MAINNET_PEG, TAPROOT_MAINNET, 31, 500)
+        .unwrap_err();
+    assert!(taproot.contains("witness"), "got: {taproot}");
+    let self_loop = rpc
+        .omni_send(MAINNET_PEG, MAINNET_PEG, 31, 500)
+        .unwrap_err();
+    assert!(self_loop.contains("self-loop"), "got: {self_loop}");
+    let btc_exodus = rpc
+        .send_to_address_btc(OMNI_EXODUS_ADDRESS, 500)
+        .unwrap_err();
+    assert!(btc_exodus.contains("Exodus"), "got: {btc_exodus}");
+}
+
+#[test]
+fn attack_c8_frozen_exit_is_requeued_and_persisted_not_lost() {
+    // Census C8: freezing a victim's exit address must not destroy the
+    // exit. The frozen peg-out stays queued (and persisted across a
+    // restart) instead of being dequeued into a droppable caller vec.
+    let path = unique_state_path("frozen");
+    {
+        let mut w = watcher(MAINNET_PEG).with_state_file(path.clone()).unwrap();
+        w.queue_pegout_at_epoch(31, 500, MAINNET_DEST, 0).unwrap();
+        w.frozen_exit_addresses.insert(MAINNET_DEST.to_string());
+        let (sent, blocked) = w.flush_pegouts_for_epoch(0).unwrap();
+        assert!(sent.is_empty(), "frozen exit must not broadcast");
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(
+            w.pending_pegouts.len(),
+            1,
+            "frozen exit must be requeued, not lost (C8)"
+        );
+        assert!(w.inflight_pegouts.is_empty());
+    }
+    // After a restart the frozen exit is still queued, ready to flush once
+    // the freeze is lifted.
+    let w2 = watcher(MAINNET_PEG).with_state_file(path.clone()).unwrap();
+    assert_eq!(w2.pending_pegouts.len(), 1);
+    assert_eq!(w2.pending_pegouts[0].exit_address, MAINNET_DEST);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn attack_stale_queued_pegout_refused_on_load_state() {
     let path = unique_state_path("stale");
     {

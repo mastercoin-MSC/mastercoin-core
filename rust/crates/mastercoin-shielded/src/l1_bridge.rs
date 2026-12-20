@@ -199,6 +199,11 @@ impl OmniRpcClient {
     }
 
     /// Broadcast an L1 Omni Type-0 SimpleSend peg-out from `from_address` to `to_address`.
+    /// Census C6 (bridge-path closure): the destination is re-validated with
+    /// the #689 hardened rules here, at the last step before the RPC, so no
+    /// bridge-path caller can broadcast reserve funds to Exodus, a
+    /// self-loop, a cross-network address, or a mainnet witness output for
+    /// an Omni property — even if it bypasses the queue.
     pub fn omni_send(
         &self,
         from_address: &str,
@@ -208,6 +213,12 @@ impl OmniRpcClient {
     ) -> Result<String, String> {
         validate_safe_rpc_str(from_address, "from_address")?;
         validate_safe_rpc_str(to_address, "to_address")?;
+        if property_id == BTC_ASSET_ID || amount_atomic == 0 {
+            return Err(format!(
+                "invalid omni_send property_id/amount: {property_id}/{amount_atomic}"
+            ));
+        }
+        validate_exit_address_hardened(to_address, property_id, from_address)?;
         let whole = amount_atomic / 100_000_000;
         let frac = amount_atomic % 100_000_000;
         let amt_str = format!("{whole}.{frac:08}");
@@ -219,6 +230,9 @@ impl OmniRpcClient {
     /// Broadcast a native Bitcoin / Signet sBTC (`BTC_ASSET_ID = 0`) peg-out via `sendtoaddress`.
     pub fn send_to_address_btc(&self, to_address: &str, amount_sat: u64) -> Result<String, String> {
         validate_safe_rpc_str(to_address, "to_address")?;
+        // Census C6 (bridge-path closure): structural + Exodus validation at
+        // the send itself, not only at queue time.
+        validate_exit_address_hardened(to_address, BTC_ASSET_ID, "")?;
         if amount_sat == 0 || amount_sat > MAX_BTC_SATS {
             return Err(format!("invalid BTC peg-out amount_sat: {amount_sat}"));
         }
@@ -1268,7 +1282,12 @@ impl L1BridgeWatcher {
             if exit.release_after_epoch > current_epoch {
                 self.pending_pegouts.push(exit);
             } else if self.frozen_exit_addresses.contains(&exit.exit_address) {
-                blocked.push(exit);
+                // Census C8 closure: a frozen exit is REQUEUED and persisted,
+                // never dequeued into a caller-owned vec that can be dropped
+                // (which permanently lost the exit while funds stayed in
+                // reserve). It is also reported in `blocked` for visibility.
+                blocked.push(exit.clone());
+                self.pending_pegouts.push(exit);
             } else if self.canonical_split_enabled {
                 for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
                     mature.push(PendingPegout {
@@ -1287,10 +1306,18 @@ impl L1BridgeWatcher {
         // broadcast (checklist 9), so a crash mid-flush restores them as
         // in-flight and can never double-pay. In-flight entries are never
         // re-queued here; on broadcast error they stay in-flight.
-        for exit in &mature {
+        for (i, exit) in mature.iter().enumerate() {
             // Canonical splitting can yield identical chunks; duplicates
             // within this one flush batch are distinct broadcasts.
-            self.begin_pegout_broadcast_inner(exit, true)?;
+            if let Err(e) = self.begin_pegout_broadcast_inner(exit, true) {
+                // Nothing was broadcast yet: requeue every not-yet-reserved
+                // exit so a refused reservation can never lose a peg-out.
+                for rest in &mature[i..] {
+                    self.pending_pegouts.push(rest.clone());
+                }
+                let _ = self.save_state();
+                return Err(e);
+            }
         }
         self.save_state()?;
 
