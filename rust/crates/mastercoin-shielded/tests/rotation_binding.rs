@@ -17,10 +17,14 @@
 //! - rotating twice in sequence works with only the latest live.
 
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
 use mastercoin_shielded::sha256::sha256;
 
+fn op_secrets() -> [Scalar; 3] {
+    [Scalar::from_u64(11), Scalar::from_u64(22), Scalar::from_u64(33)]
+}
 fn ops() -> [[u8; 33]; 3] {
-    [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
+    op_secrets().map(|s| mul_g_ct(s).to_bytes())
 }
 fn holder_a() -> [u8; 33] { synthetic_pubkey(b"holder-A") }
 fn holder_b() -> [u8; 33] { synthetic_pubkey(b"holder-B") }
@@ -111,7 +115,10 @@ fn rotation_moves_the_one_live_binding_and_mints_a_fresh_exit() {
     // The anchored root now proves the NEW binding; a proof for the
     // old pair at the same index no longer verifies against it.
     let pool_id = [42u8; 32];
-    let checkpoint = quorum_checkpoint(&pool_id, 7, &f.reg, vec![ops()[0], ops()[1]]);
+    let checkpoint = quorum_checkpoint(&pool_id, 7, &f.reg, vec![
+        attest_binding_checkpoint(op_secrets()[0], &pool_id, 7, &f.reg),
+        attest_binding_checkpoint(op_secrets()[1], &pool_id, 7, &f.reg),
+    ]);
     let proof_new = BindingProof {
         note_commitment: old_pkg.note_commitment,
         vault_outpoint: new_op,

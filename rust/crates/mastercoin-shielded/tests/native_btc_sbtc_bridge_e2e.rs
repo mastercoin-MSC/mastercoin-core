@@ -240,6 +240,17 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
     assert_eq!(sent.len(), 1);
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
+    // Census C8 attack regression: the frozen exit must still be QUEUED
+    // after the flush (not dequeued-and-dropped), and must pay out once
+    // the freeze is lifted — a holder's exit cannot be lost by a freeze.
+    assert_eq!(watcher.pending_pegouts.len(), 1);
+    assert_eq!(watcher.pending_pegouts[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
+    assert_eq!(watcher.pending_pegouts[0].amount_atomic, 10_000);
+    watcher.frozen_exit_addresses.clear();
+    let (sent2, blocked2) = watcher.flush_pegouts().unwrap();
+    assert_eq!(sent2.len(), 1);
+    assert!(blocked2.is_empty());
+    assert!(watcher.pending_pegouts.is_empty());
     let calls = sent_btc_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].contains(r#"["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","0.00060000"]"#), "got: {}", calls[0]);
