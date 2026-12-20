@@ -416,10 +416,16 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     let mut refund_rec = rec.clone();
     refund_rec.swap_id = refund_swap_id;
     refund_rec.phase = SwapPhase::BtcFunded;
-    // Distinct swap must use distinct destinations (SR-6 destination-reuse guard).
-    refund_rec.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xdd]);
-    refund_rec.btc_refund_dest_spk = Some(vec![0x51, 0x20, 0xee]);
+    // Distinct swap must use distinct destinations (SR-6 destination-reuse guard):
+    // full 34-byte P2TR scriptPubKeys (OP_1 <32-byte program>), distinct from the
+    // first swap's destinations and from each other.
+    refund_rec.btc_claim_dest_spk = Some(vec![0x51, 0x20].into_iter().chain([0xd1; 32]).collect());
+    refund_rec.btc_refund_dest_spk = Some(vec![0x51, 0x20].into_iter().chain([0xd2; 32]).collect());
     refund_rec.xmr_claim_dest_address = Some("5RefundDestAddress".to_string());
+    assert_ne!(refund_rec.btc_claim_dest_spk, rec.btc_claim_dest_spk);
+    assert_ne!(refund_rec.btc_refund_dest_spk, rec.btc_refund_dest_spk);
+    assert_ne!(refund_rec.btc_claim_dest_spk, refund_rec.btc_refund_dest_spk);
+    assert_ne!(refund_rec.xmr_claim_dest_address, rec.xmr_claim_dest_address);
     journal.save(&refund_rec).unwrap();
 
     {
@@ -439,6 +445,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     .expect("csv refund resume");
     assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
     assert!(refunded.btc_refund_txid.is_some());
+    assert_eq!(refunded.btc_refund_dest_spk, refund_rec.btc_refund_dest_spk);
     assert!(refunded.secrets.is_empty());
 
     // 7. Adversarial: tampered journal descriptor must be rejected
@@ -1009,10 +1016,16 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
     refund_rec.btc_claim_txid = None;
     refund_rec.xmr_lock_txid = None;
     refund_rec.xmr_sweep_txid = None;
-    // Distinct swap must use distinct destinations (SR-6 destination-reuse guard).
-    refund_rec.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xdd]);
-    refund_rec.btc_refund_dest_spk = Some(vec![0x51, 0x20, 0xee]);
+    // Distinct swap must use distinct destinations (SR-6 destination-reuse guard):
+    // full 34-byte P2TR scriptPubKeys (OP_1 <32-byte program>), distinct from the
+    // first swap's destinations, from each other, and from the mock fixture above.
+    refund_rec.btc_claim_dest_spk = Some(vec![0x51, 0x20].into_iter().chain([0xe1; 32]).collect());
+    refund_rec.btc_refund_dest_spk = Some(vec![0x51, 0x20].into_iter().chain([0xe2; 32]).collect());
     refund_rec.xmr_claim_dest_address = Some("5LiveRefundDestAddress".to_string());
+    assert_ne!(refund_rec.btc_claim_dest_spk, taker_rec.btc_claim_dest_spk);
+    assert_ne!(refund_rec.btc_refund_dest_spk, taker_rec.btc_refund_dest_spk);
+    assert_ne!(refund_rec.btc_claim_dest_spk, refund_rec.btc_refund_dest_spk);
+    assert_ne!(refund_rec.xmr_claim_dest_address, taker_rec.xmr_claim_dest_address);
     journal.save(&refund_rec).expect("save refund journal");
 
     // Must reject premature CSV refund before 6 confirmations
