@@ -34,6 +34,20 @@
 //!   the L1 exit import, and the refused import neither writes
 //!   the ledger nor bricks the pending epoch flush.
 //!
+//! Slice 3 adds the reorg half (security rule B.3) for the
+//! exit-side registry entry:
+//! - Exit reorged out -> per-exit rollback un-spends the note on
+//!   BOTH the exit ledger and the canonical registry: the note may
+//!   then spend in-pool ONCE, after which the same exit and any
+//!   exit-side rollback are both refused.
+//! - Or, after the rollback, the same exit may re-import when it
+//!   re-confirms, and the in-pool spend is refused again.
+//! - The rollback itself is WAL-recorded: replay after a rollback
+//!   keeps the note unspent (a rollback that lived only in memory
+//!   would resurrect the spent mark on restart).
+//! - Rollbacks of a never-exited note, and with evidence naming
+//!   the wrong pair-nullifier, are refused and mutate nothing.
+//!
 //! Mutation check (security rule B.12): deleting the
 //! `is_key_image_spent_or_reserved` registry check in
 //! `queue_transfer_m2`/`apply_transfer_m2_inner`, or the
@@ -42,6 +56,10 @@
 //! WAL append in `register_bound_note`/`import_confirmed_l1_exit`
 //! (or either replay arm) makes the across-restart tests fail;
 //! deleting the reserved-token check makes the queue-race test fail.
+//! Deleting `check_l1_exit_rollback`'s pair-present gate lets a
+//! rollback resurrect a pool-spent note (the slice-3 rollback test
+//! fails); deleting the rollback WAL append or its replay arm
+//! makes the rollback-across-restart test fail.
 
 use mastercoin_shielded::force_exit::{
     derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger, Outpoint,
@@ -434,4 +452,188 @@ fn queued_pool_spend_blocks_l1_exit_import() {
         .expect_err("ATTACK SUCCEEDED after flush: pool-spent note exited on L1");
     assert!(err.contains("already spent"), "got: {err}");
     assert!(!ledger.is_note_spent(&f.commitments[0]));
+}
+
+/// Reorg rollback (slice 3): an L1 exit whose block left the best
+/// chain un-spends on BOTH sides, so the note can spend in-pool
+/// exactly once — after which the same exit can neither re-import
+/// nor be "rolled back" again to resurrect a second spend.
+#[test]
+fn l1_exit_reorg_rollback_then_pool_spend_succeeds() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+
+    // Rollback negatives first: nothing to roll back yet. A bogus
+    // rollback is refused, `None` is a no-op, and neither mutates.
+    let root_fresh = f.pool.state_root();
+    let err = f
+        .pool
+        .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf)))
+        .expect_err("rollback of a never-exited note must be refused");
+    assert!(err.contains("rollback refused"), "got: {err}");
+    assert_eq!(
+        f.pool.rollback_confirmed_l1_exit(&mut ledger, &binding, None),
+        Ok(false)
+    );
+    assert_eq!(f.pool.state_root(), root_fresh);
+    assert!(!ledger.is_note_spent(&f.commitments[0]));
+
+    // The exit confirms, then its block reorgs out.
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    // A rollback naming a DIFFERENT pair-nullifier for the bound
+    // vault does not verify and un-spends nothing.
+    let err = f
+        .pool
+        .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, [0x9E; 32])))
+        .expect_err("rollback with wrong pair-nullifier must be refused");
+    assert!(err.contains("BindingMismatch"), "got: {err}");
+    assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    assert!(ledger.is_note_spent(&f.commitments[0]));
+
+    // REORG: roll the verified exit back on both sides.
+    assert_eq!(
+        f.pool
+            .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf))),
+        Ok(true)
+    );
+    assert!(!ledger.is_note_spent(&f.commitments[0]), "ledger must un-spend");
+    assert!(!ledger.is_nullifier_spent(&pair_nf), "ledger must un-spend");
+    assert!(!f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Unspent,
+        "lineage stays registered and becomes spendable on one path again"
+    );
+
+    // The note now spends in-pool — once.
+    f.pool
+        .submit_transfer_m2(&bytes)
+        .expect("note un-spent by reorg rollback must spend in-pool");
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 }
+    );
+
+    // ATTACK 1: re-import the (still unconfirmed) exit anyway.
+    let err = f
+        .pool
+        .import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        )
+        .expect_err("ATTACK SUCCEEDED: rolled-back exit re-imported over a pool spend");
+    assert!(err.contains("already spent"), "got: {err}");
+    // ATTACK 2: roll back again to resurrect the pool-spent note.
+    let err = f
+        .pool
+        .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf)))
+        .expect_err("ATTACK SUCCEEDED: exit-side rollback resurrected a pool spend");
+    assert!(err.contains("rollback refused"), "got: {err}");
+    assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    // And the in-pool spend itself cannot replay either.
+    assert!(f.pool.submit_transfer_m2(&bytes).is_err());
+}
+
+/// Reorg rollback, re-confirm branch (slice 3): after the rollback
+/// the same exit may legitimately re-import (it re-confirmed on
+/// the new fork), and the in-pool spend is refused again.
+#[test]
+fn l1_exit_reorg_rollback_then_re_exit_succeeds() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        f.pool
+            .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf))),
+        Ok(true)
+    );
+    // Same exit re-confirms at a new height on the winning fork.
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT + 3,
+        ),
+        Ok(true)
+    );
+    assert!(ledger.is_note_spent(&f.commitments[0]));
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Spent { how: SpentHow::L1Exit, height: EXIT_HEIGHT + 3 }
+    );
+    let root_after = f.pool.state_root();
+    let err = f
+        .pool
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED: re-exited note spent in-pool");
+    assert!(err.contains("already spent"), "got: {err}");
+    assert_eq!(f.pool.state_root(), root_after);
+}
+
+/// Rollback durability (slice 3): the rollback is a WAL record, so
+/// a pool rebuilt by `replay_from_wal` after exit-then-rollback
+/// keeps the note unspent — it spends in-pool on the restarted
+/// pool — instead of resurrecting the reorged-out exit's mark.
+#[test]
+fn l1_exit_rollback_survives_wal_replay() {
+    let guard = TempWalGuard::new("exit-rollback-restart");
+    let mut f = fixture_with_wal(Some(guard.0.clone()));
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+    let commitment0 = f.commitments[0];
+
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        f.pool
+            .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf))),
+        Ok(true)
+    );
+    let root_before_restart = f.pool.state_root();
+    drop(f);
+
+    let (mut replayed, torn) =
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(replayed.state_root(), root_before_restart);
+    assert_eq!(
+        replayed.spent_registry.lineage(&commitment0).unwrap().state,
+        LineageState::Unspent,
+        "replayed rollback must keep the lineage unspent"
+    );
+    assert!(!replayed.spent_registry.is_pair_nullifier_spent(&pair_nf));
+
+    replayed
+        .submit_transfer_m2(&bytes)
+        .expect("rolled-back note must spend in-pool after restart");
 }

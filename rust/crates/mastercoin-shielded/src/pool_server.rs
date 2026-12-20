@@ -52,6 +52,10 @@ const WAL_REC_REGISTER_LINEAGE: u8 = 0x07;
 /// #306 slice 2: verified L1-exit spent mark
 /// (`commitment || pair_nullifier || height_be`).
 const WAL_REC_L1_EXIT_SPENT: u8 = 0x08;
+/// #306 slice 3: reorg rollback of one L1-exit spent mark
+/// (`commitment || pair_nullifier`). Without this record a
+/// rolled-back exit would resurrect as spent on WAL replay.
+const WAL_REC_L1_EXIT_ROLLBACK: u8 = 0x09;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -248,14 +252,19 @@ pub struct LineageRecord {
 /// spent through any path that does not register its
 /// spend-nullifier's link token with this registry at bind time.
 ///
-/// Scope after slice 2: lineage registrations and L1-exit spent
-/// marks are WAL-recorded before mutation (`WAL_REC_REGISTER_LINEAGE`
-/// / `WAL_REC_L1_EXIT_SPENT`) and restored by `replay_from_wal`, so
-/// the cross-path exclusion survives restart; pool-spend facts are
-/// replayable because replay re-runs the same transfer path. Still
-/// outstanding (plan Jobs 2/4/6): DB-1 lineage `Reserved`/confirm/
-/// abort transitions, rotation token retirement, reorg
-/// `unwind_to_height`, signature-bound rotation, production wiring.
+/// Scope after slice 3: lineage registrations, L1-exit spent marks
+/// and per-exit reorg rollbacks are WAL-recorded before mutation
+/// (`WAL_REC_REGISTER_LINEAGE` / `WAL_REC_L1_EXIT_SPENT` /
+/// `WAL_REC_L1_EXIT_ROLLBACK`) and restored by `replay_from_wal`, so
+/// the cross-path exclusion survives restart and a reorged-out exit
+/// un-spends on BOTH the ledger and this registry in one pool call
+/// (`rollback_confirmed_l1_exit`); pool-spend facts are replayable
+/// because replay re-runs the same transfer path. Still outstanding
+/// (plan Jobs 2/4/6): DB-1 lineage `Reserved`/confirm/abort
+/// transitions, rotation token retirement, bulk reorg
+/// `unwind_to_height` (slice 3 rolls back one verified exit at a
+/// time, as the L1 scanner reports it), signature-bound rotation,
+/// and the remaining production wiring (peg-in bind, daemon e2e).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpentRegistry {
     /// Raw spent key images the pool has actually seen presented.
@@ -467,6 +476,77 @@ impl SpentRegistry {
         Ok(())
     }
 
+    /// Pre-check every refusal `rollback_l1_exit_spent` can raise,
+    /// so the pool rollback path can validate BEFORE the WAL append
+    /// and before the `ExitLedger` un-marks anything — a refused
+    /// rollback mutates neither side.
+    ///
+    /// Eligibility is narrow on purpose: pair-nullifiers are written
+    /// ONLY by `mark_l1_exit_spent`, so a present pair proves the
+    /// spent fact came from an L1 exit, and a lineage spent
+    /// `PoolSpend` can never satisfy it. A pool spend has no L1
+    /// block to reorg out and must never be resurrected by an
+    /// exit-side rollback.
+    pub fn check_l1_exit_rollback(
+        &self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: &[u8; 32],
+    ) -> Result<(), String> {
+        if !self.spent_pair_nullifiers.contains(pair_nullifier) {
+            return Err(
+                "no L1 exit recorded for this pair nullifier (canonical spent registry): \
+                 rollback refused"
+                    .into(),
+            );
+        }
+        if let Some(lineage) = self.lineages.get(note_commitment) {
+            match lineage.state {
+                LineageState::Spent { how: SpentHow::L1Exit, .. } => {}
+                LineageState::Spent { how: SpentHow::PoolSpend, .. } => {
+                    return Err(
+                        "note spent in-pool, not by L1 exit (canonical spent registry): \
+                         rollback refused"
+                            .into(),
+                    );
+                }
+                LineageState::Unspent => {
+                    return Err(
+                        "L1 exit recorded without a spent lineage (canonical spent \
+                         registry): rollback refused"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Inverse of `mark_l1_exit_spent` for one exit whose
+    /// confirming block left the best chain (slice 3 reorg
+    /// rollback): pair-nullifier, commitment and the lineage's
+    /// live link token are un-spent in ONE mutation and the lineage
+    /// returns to `Unspent` (it stays registered — the vault UTXO
+    /// is back on L1, so the note is bound and spendable on exactly
+    /// one path again). Raw spent key images are never touched: a
+    /// lineage eligible here was spent `L1Exit`, which the import
+    /// pre-checks prove was never presented to the pool, and an
+    /// unregistered note's actual pool spend (plan 2.8 boundary)
+    /// keeps its key-image spent fact regardless of this rollback.
+    pub fn rollback_l1_exit_spent(
+        &mut self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: &[u8; 32],
+    ) -> Result<(), String> {
+        self.check_l1_exit_rollback(note_commitment, pair_nullifier)?;
+        self.spent_pair_nullifiers.remove(pair_nullifier);
+        self.spent_commitments.remove(note_commitment);
+        if let Some(lineage) = self.lineages.get_mut(note_commitment) {
+            self.spent_link_tokens.remove(&lineage.live_link_token);
+            lineage.state = LineageState::Unspent;
+        }
+        Ok(())
+    }
+
     fn has_exit_facts(&self) -> bool {
         !self.spent_pair_nullifiers.is_empty()
     }
@@ -662,6 +742,63 @@ impl ShieldedPoolState {
             &verified.note_commitment,
             verified.pair_nullifier,
             height,
+        )?;
+        Ok(true)
+    }
+
+    /// Roll back ONE previously imported L1 exit whose confirming
+    /// block left the best chain (#306 slice 3). This is the exact
+    /// inverse of [`Self::import_confirmed_l1_exit`]: the evidence
+    /// is re-verified against the binding registry (registry-sourced
+    /// bound pair, derived pair-nullifier, OP_RETURN), the registry
+    /// rollback is pre-checked, the rollback is WAL-recorded, and
+    /// only then do BOTH the `ExitLedger` audit record and this
+    /// canonical registry un-spend the note — a refusal anywhere
+    /// mutates neither side and appends nothing.
+    ///
+    /// Eligibility is the registry's, narrow on purpose: only a
+    /// spent fact `mark_l1_exit_spent` wrote can roll back, so a
+    /// note spent IN-POOL (or never exited) is refused and stays
+    /// spent. After a successful rollback the note is spendable on
+    /// exactly one path again: the same exit may re-import if it
+    /// re-confirms, or the note may spend in-pool. Returns
+    /// `Ok(false)` for `None` evidence. Callers gate this on their
+    /// own best-chain check (`exit_l1::rollback_reorged_scanned_exit`
+    /// does it for scanned exits): this method trusts no height
+    /// arithmetic, it only un-writes the one verified exit named.
+    pub fn rollback_confirmed_l1_exit(
+        &mut self,
+        exit_ledger: &mut ExitLedger,
+        binding_registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> Result<bool, String> {
+        let Some(verified) = exit_ledger
+            .verify_rollback_exit(binding_registry, evidence)
+            .map_err(|e| format!("{e:?}"))?
+        else {
+            return Ok(false);
+        };
+        self.spent_registry.check_l1_exit_rollback(
+            &verified.note_commitment,
+            &verified.pair_nullifier,
+        )?;
+        // Record before mutating either side: after the verify +
+        // pre-check above, neither un-mark below can refuse (the
+        // ledger removal is idempotent by design, and the registry
+        // rollback re-runs the same check under `&mut`).
+        if let Some(ref path) = self.wal_path {
+            let mut rec = Vec::with_capacity(1 + 33 + 32);
+            rec.push(WAL_REC_L1_EXIT_ROLLBACK);
+            rec.extend_from_slice(&verified.note_commitment);
+            rec.extend_from_slice(&verified.pair_nullifier);
+            append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
+        }
+        exit_ledger
+            .rollback_confirmed_exit(binding_registry, evidence)
+            .map_err(|e| format!("{e:?}"))?;
+        self.spent_registry.rollback_l1_exit_spent(
+            &verified.note_commitment,
+            &verified.pair_nullifier,
         )?;
         Ok(true)
     }
@@ -1203,6 +1340,16 @@ impl ShieldedPoolState {
                     state
                         .spent_registry
                         .mark_l1_exit_spent(&commitment, pair_nullifier, height)?;
+                }
+                WAL_REC_L1_EXIT_ROLLBACK => {
+                    if rec.len() != 1 + 33 + 32 {
+                        return Err("WAL L1-exit rollback length mismatch".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let pair_nullifier: [u8; 32] = rec[34..66].try_into().unwrap();
+                    state
+                        .spent_registry
+                        .rollback_l1_exit_spent(&commitment, &pair_nullifier)?;
                 }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }

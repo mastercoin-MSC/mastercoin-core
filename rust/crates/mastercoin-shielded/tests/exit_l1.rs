@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::pool_server::{
+    key_image_link_token, LineageState, ShieldedPoolState, SpentHow,
+};
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_tx::SecretKey;
 use mastercoin_wire::hash::hash160;
@@ -524,6 +527,140 @@ fn producer_reorged_out_exit_not_importable() {
     // The replacement block scans clean with no exits.
     let scan = scan_block_at_height(&chain, exit_height, &registry, 6).unwrap();
     assert!(scan.exits.is_empty());
+}
+
+/// Slice 3 (#306): the CANONICAL scanned import writes the pool's
+/// `SpentRegistry` — not just the `ExitLedger` — so the in-pool
+/// spend paths (which consult only the registry) refuse the exited
+/// note. Before this wiring, `import_scanned_exit` was the only
+/// scanned entry point and it wrote the ledger alone: a scanned L1
+/// exit did not block the same note in-pool. The reorg inverse
+/// un-writes BOTH sides once the confirming block leaves the chain.
+#[test]
+fn canonical_import_writes_pool_registry_and_reorg_rollback_unwrites_it() {
+    let pkg = make_pkg(b"vault-canonical", 100_000);
+    let registry = registry_with(&pkg);
+    let (mut chain, exit_height) = chain_with_exit(&pkg);
+    let scanned = scan_block_at_height(&chain, exit_height, &registry, 6)
+        .unwrap()
+        .exits[0]
+        .clone();
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    pool.register_bound_note(&pkg.note_commitment, [0x5A; 32]).unwrap();
+    let mut ledger = ExitLedger::new();
+
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 6),
+        Ok(true)
+    );
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+    assert!(
+        pool.spent_registry.is_note_spent(&pkg.note_commitment),
+        "canonical import must write the registry the pool spend paths consult"
+    );
+    assert!(pool.spent_registry.is_pair_nullifier_spent(&pkg.nullifier));
+    assert_eq!(
+        pool.spent_registry.lineage(&pkg.note_commitment).unwrap().state,
+        LineageState::Spent { how: SpentHow::L1Exit, height: exit_height }
+    );
+    // No double-import through the canonical path either.
+    assert!(matches!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 6),
+        Err(ExitL1Error::CanonicalRegistry(_))
+    ));
+
+    // While the exit block is still best-chain, rollback is a no-op.
+    assert_eq!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+        Ok(false)
+    );
+    assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+
+    // Reorg: the exit block is replaced by a block without the exit.
+    chain.reorg_replace(exit_height, &[], 99);
+    for n in 100..=104 {
+        chain.append(&[], n);
+    }
+    // The orphaned scan no longer imports...
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 6),
+        Err(ExitL1Error::ReorgedOut)
+    );
+    // ...and the imported spent marks roll back on BOTH sides.
+    assert_eq!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+        Ok(true)
+    );
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    assert!(!pool.spent_registry.is_pair_nullifier_spent(&pkg.nullifier));
+    assert_eq!(
+        pool.spent_registry.lineage(&pkg.note_commitment).unwrap().state,
+        LineageState::Unspent
+    );
+    // A second rollback has no rollable mark left: refused, no-op.
+    assert!(matches!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+        Err(ExitL1Error::CanonicalRegistry(_))
+    ));
+}
+
+/// Slice 3 mirror attack at the scanned entry point: a note whose
+/// lineage already spent IN-POOL (registry-level `mark_pool_spent`,
+/// the same mutation the verified transfer path performs) cannot
+/// then exit through a scanned canonical import, and a later reorg
+/// rollback cannot resurrect it.
+#[test]
+fn canonical_import_refused_when_note_already_pool_spent() {
+    let pkg = make_pkg(b"vault-canonical-b", 100_000);
+    let registry = registry_with(&pkg);
+    let (mut chain, exit_height) = chain_with_exit(&pkg);
+    let scanned = scan_block_at_height(&chain, exit_height, &registry, 6)
+        .unwrap()
+        .exits[0]
+        .clone();
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    let key_image = [0x02u8; 33];
+    pool.register_bound_note(&pkg.note_commitment, key_image_link_token(&key_image))
+        .unwrap();
+    pool.spent_registry.mark_pool_spent(&key_image);
+    assert_eq!(
+        pool.spent_registry.lineage(&pkg.note_commitment).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 }
+    );
+
+    // ATTACK: exit the pool-spent note via the scanned L1 path.
+    let mut ledger = ExitLedger::new();
+    let refused =
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 6);
+    assert!(
+        matches!(&refused, Err(ExitL1Error::CanonicalRegistry(_))),
+        "ATTACK SUCCEEDED: pool-spent note exited via scanned import: {refused:?}"
+    );
+    assert!(
+        !ledger.is_note_spent(&pkg.note_commitment),
+        "refused canonical import must not write the exit ledger"
+    );
+    assert!(!pool.spent_registry.is_pair_nullifier_spent(&pkg.nullifier));
+
+    // ATTACK: after the exit block reorgs out, "roll back" the exit
+    // that never imported, hoping to un-spend the pool spend.
+    chain.reorg_replace(exit_height, &[], 99);
+    for n in 100..=104 {
+        chain.append(&[], n);
+    }
+    assert!(matches!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+        Err(ExitL1Error::CanonicalRegistry(_))
+    ));
+    assert_eq!(
+        pool.spent_registry.lineage(&pkg.note_commitment).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 },
+        "a pool spend must never be resurrected by an exit-side rollback"
+    );
 }
 
 #[test]
