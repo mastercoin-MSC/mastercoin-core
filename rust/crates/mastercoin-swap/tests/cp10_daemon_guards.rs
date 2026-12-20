@@ -104,12 +104,12 @@ fn cp10c_dual_refund_descriptor_rejects_single_sig_refund_witness() {
     let (desc, internal_sk, maker_sk) = dual_leg_parts();
     let (pt, presig) = dummy_presig(internal_sk, &desc);
     let outpoint = OutPoint::from_display_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0).unwrap();
-    let btc_leg = BitcoinTaprootLeg { descriptor: desc.clone(), funding_outpoint: outpoint.clone(), funding_amount_sats: 100_000, funding_confirmations: 1, min_confs: 1, claim_dest_script_pubkey: p2pkh(), refund_dest_script_pubkey: p2pkh(), fee_sats: 500, adaptor_point: pt, adaptor_presig: presig.clone(), maker_refund_sk: Some(maker_sk) };
+    let btc_leg = BitcoinTaprootLeg { descriptor: desc.clone(), funding_outpoint: outpoint.clone(), funding_amount_sats: 100_000, funding_confirmations: 1, min_confs: 1, claim_dest_script_pubkey: p2pkh(), refund_dest_script_pubkey: p2pkh(), fee_sats: 500, adaptor_point: pt, adaptor_presig: presig.clone(), maker_refund_sk: Some(maker_sk) }, agg_internal_claim: false };
     let err = btc_leg.build_refund().unwrap_err();
     assert!(err.to_string().contains("not the single-key leaf"));
     // The Omni leg built over the same dual descriptor must fail closed too
     // (it previously emitted an invalid 1-sig witness).
-    let omni_leg = OmniPropertyLeg { property_id: 1, property_amount: 100, descriptor: desc, funding_outpoint: outpoint, funding_btc_sats: 100_000, funding_confirmations: 1, min_confs: 1, claim_dest_script_pubkey: p2pkh(), refund_dest_script_pubkey: p2pkh(), fee_sats: 500, adaptor_point: pt, adaptor_presig: presig, maker_refund_sk: Some(maker_sk) };
+    let omni_leg = OmniPropertyLeg { property_id: 1, property_amount: 100, descriptor: desc, funding_outpoint: outpoint, funding_btc_sats: 100_000, funding_confirmations: 1, min_confs: 1, claim_dest_script_pubkey: p2pkh(), refund_dest_script_pubkey: p2pkh(), fee_sats: 500, adaptor_point: pt, adaptor_presig: presig, maker_refund_sk: Some(maker_sk) }, agg_internal_claim: false };
     let err = omni_leg.build_refund().unwrap_err();
     assert!(err.to_string().contains("not the single-key leaf"));
 }

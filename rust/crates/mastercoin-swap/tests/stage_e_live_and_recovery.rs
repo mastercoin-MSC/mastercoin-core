@@ -167,6 +167,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = leg.claim_sighash().unwrap();
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -873,6 +874,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = leg.claim_sighash().expect("claim_sighash");
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -1245,6 +1247,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let real_sighash = leg_for_claim.claim_sighash().unwrap();
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();

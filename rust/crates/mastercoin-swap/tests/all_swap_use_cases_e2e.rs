@@ -587,6 +587,7 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = omni_leg.claim_sighash().unwrap();
     let (_q, proposal, settlement) = client.execute_full_negotiation(claim_sighash).unwrap();
@@ -747,6 +748,7 @@ fn test_use_case_5_cross_layer_l1_taproot_btc_to_shielded_susdt_and_sbtc_submari
             negated_t: false,
         },
         maker_refund_sk: Some(btc_ref_sk),
+            agg_internal_claim: false,
     };
     let sh_a = leg_a.claim_sighash().unwrap();
     leg_a.adaptor_presig =
@@ -1601,6 +1603,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
             negated_t: false,
         },
         maker_refund_sk: None,
+            agg_internal_claim: false,
     };
     let bad_omni_rpc = BitcoinRpcClient::new(bad_omni_addr);
     let invalid_omni_err = poll_omni_lock_confirmations(

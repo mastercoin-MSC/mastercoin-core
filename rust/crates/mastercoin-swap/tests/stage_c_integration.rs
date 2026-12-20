@@ -158,6 +158,7 @@ fn build_test_taproot_leg(
         adaptor_point,
         adaptor_presig: dummy_presig,
         maker_refund_sk: Some(maker_sk),
+            agg_internal_claim: false,
     };
 
     let sighash = leg.claim_sighash().expect("claim sighash");
