@@ -1072,16 +1072,20 @@ fn measure_pool_pegin_wal(timing: PoolTimingPolicy, n: usize) -> (Vec<f64>, Vec<
     )
     .unwrap();
     let w = ShieldedWallet::from_seed(&sha256(b"bench-pegin-w"), pool.bind_addr.clone());
-    let (c, pk, env) = build_hybrid_pegin_note(&w.address(), 1, 1000, b"wal").unwrap();
-    let body = format!(
-        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
-        hex::encode(&c),
-        hex::encode(&pk),
-        hex::encode(&env)
-    );
     let mut ok = Vec::with_capacity(n);
     let mut err = Vec::with_capacity(n);
-    for _ in 0..n {
+    for k in 0..n {
+        // Census C1: each network peg-in must name a fresh deposit and a
+        // fresh commitment; verbatim replays are refused, so rebuild.
+        let (c, pk, env) =
+            build_hybrid_pegin_note(&w.address(), 1, 1000 + k as u64, b"wal").unwrap();
+        let body = format!(
+            r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}","deposit_id":"{:064x}"}}"#,
+            hex::encode(&c),
+            hex::encode(&pk),
+            hex::encode(&env),
+            0xcc00 + k
+        );
         let t0 = Instant::now();
         assert!(http_request(&pool.bind_addr, "POST", "/v2/pegin", Some(&admin_hex), Some(&body)).is_ok());
         ok.push(t0.elapsed().as_secs_f64() * 1e6);
