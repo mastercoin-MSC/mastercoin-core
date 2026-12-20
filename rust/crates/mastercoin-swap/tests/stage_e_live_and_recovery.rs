@@ -416,6 +416,10 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     let mut refund_rec = rec.clone();
     refund_rec.swap_id = refund_swap_id;
     refund_rec.phase = SwapPhase::BtcFunded;
+    // Distinct swap must use distinct destinations (SR-6 destination-reuse guard).
+    refund_rec.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xdd]);
+    refund_rec.btc_refund_dest_spk = Some(vec![0x51, 0x20, 0xee]);
+    refund_rec.xmr_claim_dest_address = Some("5RefundDestAddress".to_string());
     journal.save(&refund_rec).unwrap();
 
     {
@@ -1005,6 +1009,10 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
     refund_rec.btc_claim_txid = None;
     refund_rec.xmr_lock_txid = None;
     refund_rec.xmr_sweep_txid = None;
+    // Distinct swap must use distinct destinations (SR-6 destination-reuse guard).
+    refund_rec.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xdd]);
+    refund_rec.btc_refund_dest_spk = Some(vec![0x51, 0x20, 0xee]);
+    refund_rec.xmr_claim_dest_address = Some("5LiveRefundDestAddress".to_string());
     journal.save(&refund_rec).expect("save refund journal");
 
     // Must reject premature CSV refund before 6 confirmations
