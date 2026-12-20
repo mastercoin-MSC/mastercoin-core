@@ -856,6 +856,25 @@ pub struct NoteRotation {
 /// `new_preimage` is the new holder's secret exit preimage; only
 /// its hash enters the vault script. `authorizing_holder_pubkey`
 /// must be the OLD vault's holder (see `BindingRegistry::rotate`).
+///
+/// Finality: callers must invoke this only once the L1 rotation is
+/// final on the surviving chain (`rotation_is_final`,
+/// `ROTATION_CONFIRMATIONS`); the registry records confirmed state
+/// and does not itself track confirmations or reorgs. If a reorg
+/// unwinds a rotation this function already recorded, this code
+/// has no rollback: the moved binding still points at the new
+/// vault, which has no UTXO on the surviving tip, so its exit
+/// cannot mine there and no genuine confirmed-exit evidence for
+/// it can be imported. The old vault's UTXO is live again, but
+/// this registry instance has it in `superseded_bindings`, so it
+/// still resolves no live note (`import_confirmed_exit` returns
+/// `BindingMismatch`) and neither `bind` nor `rotate` will
+/// re-bind it as a destination (`DoubleClaim`). That strands the
+/// position in this instance — a liveness loss for the holder,
+/// not a safety guarantee — and it does not heal itself.
+/// Recovery means rebuilding the binding state from the
+/// surviving tip; that rollback/rebuild work is separate
+/// follow-up 494-F1 and is not provided here.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_note_rotation(
     registry: &mut BindingRegistry,

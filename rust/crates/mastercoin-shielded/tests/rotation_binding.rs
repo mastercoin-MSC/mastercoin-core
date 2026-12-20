@@ -438,3 +438,171 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     assert_eq!(l1.mine_unilateral_exit(&pkg_b, 2), Err(ForceExitError::BackingSpent));
     assert!(l1.mine_unilateral_exit(&pkg_c, 2).is_ok());
 }
+
+/// Task 306-rotation-rebinding (a): a position created BEFORE the
+/// rotation exits against the CURRENT vault for exactly its pegged
+/// amount — the denomination survives re-binding unchanged and the
+/// exit payout is the denomination minus exactly the exit fee and
+/// the CPFP anchor, nothing skimmed or inflated in between.
+#[test]
+fn rebound_exit_pays_exactly_the_pegged_amount() {
+    let mut f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+    let ledger = ExitLedger::new();
+    assert_eq!(old_vault.denomination_sats(), 100_000);
+
+    let new_op = op(0xC7, 0);
+    let nr = plan_note_rotation(
+        &mut f.reg,
+        &ledger,
+        &old_pkg.note_commitment,
+        &(old_op, old_vault.clone()),
+        new_op,
+        holder_b(),
+        [57u8; 32],
+        &holder_a(),
+    )
+    .unwrap();
+    // The pegged amount is the denomination, carried over exactly.
+    assert_eq!(nr.new_exit_package.vault.denomination_sats(), 100_000);
+    assert_eq!(nr.rotation.new_vault.denomination_sats(), 100_000);
+
+    // Rotation spend consumes the old vault and funds the current
+    // one; operators then die, so only the holder exit can move it.
+    let mut l1 = L1Harness::new(800_000);
+    l1.fund_vault(old_op, old_vault.clone());
+    l1.try_cooperative_spend(&old_op, true).unwrap();
+    l1.fund_vault(new_op, nr.rotation.new_vault.clone());
+    l1.kill_all_operators();
+    l1.advance_to(nr.rotation.new_vault.cltv_height());
+    let tx = l1.mine_unilateral_exit(&nr.new_exit_package, 2).unwrap();
+    // Exact: fee = 180 vB * 2 sat/vB, anchor = CPFP_ANCHOR_SATS.
+    assert_eq!(tx.fee_sats, 360);
+    assert_eq!(tx.anchor_sats, CPFP_ANCHOR_SATS);
+    assert_eq!(tx.payout_sats, 100_000 - 360 - CPFP_ANCHOR_SATS);
+    assert_eq!(tx.payout_sats + tx.fee_sats + tx.anchor_sats, 100_000);
+    assert_eq!(tx.vault_outpoint, new_op);
+}
+
+/// Task 306-rotation-rebinding (c): forged re-bindings are refused
+/// and move nothing — a position that was never deposited (no live
+/// binding for the note) and a re-binding that inflates the amount
+/// (rotated vault of a larger denomination than the bound peg).
+#[test]
+fn forged_rebinding_never_deposited_or_inflated_is_refused() {
+    let mut f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+    let ledger = ExitLedger::new();
+    let root_before = f.reg.root();
+
+    // Never deposited: the note has no binding anywhere, so there
+    // is no live pair to move even though the L1 vaults are real.
+    let phantom_note = synthetic_pubkey(b"never-deposited-note");
+    assert_eq!(
+        plan_note_rotation(
+            &mut f.reg,
+            &ledger,
+            &phantom_note,
+            &(old_op, old_vault.clone()),
+            op(0xC8, 0),
+            holder_b(),
+            [58u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::BindingMismatch)
+    );
+
+    // Inflated at re-bind: a 1_000_000-sat vault dressed as the
+    // rotation of the bound 100_000-sat position (valid ladder
+    // shape, wrong peg) must not become the note's live binding.
+    let inflated = VaultDescriptor::new(
+        VaultOuterForm::P2wsh,
+        1_000_000,
+        holder_a(),
+        ops(),
+        old_vault.funding_height(),
+        sha256(&[59u8; 32]),
+    )
+    .unwrap()
+    .rebind(holder_b(), sha256(&[59u8; 32]))
+    .unwrap();
+    assert_eq!(
+        f.reg.rotate(
+            &old_pkg.note_commitment,
+            &old_op,
+            &old_vault,
+            &op(0xC9, 0),
+            &inflated,
+            &holder_b(),
+            &holder_a(),
+            &ledger,
+        ),
+        Err(ForceExitError::InvalidDenomination)
+    );
+
+    // Neither forge moved anything: the peg is still bound to the
+    // original vault at the original amount, with no history.
+    assert_eq!(f.reg.root(), root_before);
+    assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
+    assert!(f.reg.superseded_bindings().is_empty());
+    assert!(f.reg.audit().is_ok());
+}
+
+/// Task 306-rotation-rebinding (d), second order: exiting the OLD
+/// vault first does not leave a back door across the boundary —
+/// a package hand-crafted against a would-be rotated vault for
+/// the same note is a `DoubleClaim` at mining (the per-note spent
+/// set, not the pair nullifier, refuses it) and the crafted
+/// vault's backing is left untouched.
+#[test]
+fn double_exit_across_rotation_boundary_second_order_is_refused() {
+    let mut f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+
+    let mut l1 = L1Harness::new(800_000);
+    l1.fund_vault(old_op, old_vault.clone());
+    l1.kill_all_operators();
+    l1.advance_to(old_vault.cltv_height());
+    let first = l1.mine_unilateral_exit(&old_pkg, 2).unwrap();
+    assert_eq!(first.payout_sats + first.fee_sats + first.anchor_sats, 100_000);
+
+    // Hand-craft the rotated package the refused rotation would
+    // have minted (fresh pair nullifier, valid preimage): only the
+    // per-note ledger entry can stop this second exit.
+    let new_op = op(0xCA, 0);
+    let crafted_vault = old_vault.rebind(holder_b(), sha256(&[60u8; 32])).unwrap();
+    let crafted_pkg = ExitPackage::new(
+        new_op,
+        crafted_vault.clone(),
+        [60u8; 32],
+        derive_nullifier(&old_pkg.note_commitment, &new_op),
+        old_pkg.note_commitment,
+    )
+    .unwrap();
+    l1.fund_vault(new_op, crafted_vault);
+    assert_eq!(
+        l1.mine_unilateral_exit(&crafted_pkg, 2),
+        Err(ForceExitError::DoubleClaim)
+    );
+    assert!(l1.is_unspent(&new_op), "a refused double exit consumes nothing");
+
+    // The registry half agrees: the spent note cannot rotate under
+    // the harness ledger that recorded the first exit.
+    assert_eq!(
+        plan_note_rotation(
+            &mut f.reg,
+            &l1.ledger,
+            &old_pkg.note_commitment,
+            &(old_op, old_vault.clone()),
+            op(0xCB, 0),
+            holder_b(),
+            [61u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::DoubleClaim)
+    );
+    assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
+}
