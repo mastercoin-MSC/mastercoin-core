@@ -9,6 +9,15 @@
 //! transfers carry a disclosed previous-holder-collusion exposure until
 //! rotation confirms; no privacy guarantee is quantified.
 //!
+//! DB-1 ruling (Antony, 19 Dec 2026, Option 2): a transfer IS a
+//! rotation. A transfer is PROVISIONAL until the L1 rotation confirms
+//! into a fresh vault naming the recipient; only a rotation-confirmed
+//! transfer (see `TransferState`) may be surfaced as confirmed, and it
+//! must show its rotation tx/block. The pre-confirmation window carries
+//! the disclosed R-A3 risk (ss9.4/ss11). Surfacing is fail-closed:
+//! missing rotation evidence or insufficient depth reads PROVISIONAL,
+//! never final/complete.
+//!
 //! Outer form (maintainer ruling 8): P2WSH hash-hidden is the DEFAULT.
 //! Tapscript/NUMS is NOT used here because the Tier-1 at-rest exposed-key
 //! objection has not been answered in writing; see `VaultOuterForm`.
@@ -789,6 +798,138 @@ pub fn exposure_for(confirmations: u32) -> Exposure {
         Exposure::RotatedFinal
     } else {
         Exposure::IntraEpochMaliceUncovered
+    }
+}
+
+/// User-facing transfer state under DB-1 (Option 2: a transfer IS a
+/// rotation). This is the surfacing layer only: it decides how a
+/// transfer's state may be *presented* (status queries, endpoint
+/// responses, wallet strings). It moves no funds and changes no
+/// validation; callers keep owning rotation construction and signing.
+///
+/// Fail-closed by construction: `from_rotation` yields
+/// `RotationConfirmed` only when the caller supplies BOTH the L1
+/// rotation txid and its block AND the depth reaches
+/// `ROTATION_CONFIRMATIONS`. Every other input — no evidence, partial
+/// evidence, or shallow depth — is `Provisional`, whose label and
+/// display never claim finality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferState {
+    /// Rotation not yet confirmed on L1. Carries the disclosed R-A3
+    /// previous-holder-collusion exposure (ss9.4); must be displayed
+    /// as PROVISIONAL, never as final/complete.
+    Provisional { confirmations: u32 },
+    /// Rotation confirmed on L1 into a fresh vault naming the
+    /// recipient. The rotation txid and block are part of the state
+    /// so any surface showing it shows the confirming evidence.
+    RotationConfirmed {
+        rotation_tx: [u8; 32],
+        rotation_block: u32,
+        confirmations: u32,
+    },
+}
+
+impl TransferState {
+    /// Surface a transfer from its rotation evidence. Missing txid,
+    /// missing block, or depth below `ROTATION_CONFIRMATIONS` all
+    /// degrade to `Provisional` — confirmation can never be claimed
+    /// from partial evidence.
+    pub fn from_rotation(
+        confirmations: u32,
+        rotation_tx: Option<[u8; 32]>,
+        rotation_block: Option<u32>,
+    ) -> Self {
+        match (rotation_tx, rotation_block) {
+            (Some(rotation_tx), Some(rotation_block))
+                if rotation_is_final(confirmations) =>
+            {
+                Self::RotationConfirmed {
+                    rotation_tx,
+                    rotation_block,
+                    confirmations,
+                }
+            }
+            _ => Self::Provisional { confirmations },
+        }
+    }
+
+    /// State at pool acceptance: the rotation has not confirmed on
+    /// L1, so the transfer is provisional by definition.
+    pub fn accepted_unconfirmed() -> Self {
+        Self::Provisional { confirmations: 0 }
+    }
+
+    /// True only for a rotation-confirmed transfer. Provisional
+    /// transfers are never final.
+    pub fn is_final(&self) -> bool {
+        matches!(self, Self::RotationConfirmed { .. })
+    }
+
+    /// Short status label for status queries and endpoint responses.
+    /// The provisional label is exactly `PROVISIONAL`; the confirmed
+    /// label is `ROTATION-CONFIRMED` and must be accompanied by the
+    /// rotation tx/block (see `json_fields` / `Display`).
+    pub fn status_label(&self) -> &'static str {
+        match self {
+            Self::Provisional { .. } => "PROVISIONAL",
+            Self::RotationConfirmed { .. } => "ROTATION-CONFIRMED",
+        }
+    }
+
+    /// The `Exposure` this state carries: provisional transfers keep
+    /// the disclosed intra-epoch R-A3 exposure.
+    pub fn exposure(&self) -> Exposure {
+        match self {
+            Self::Provisional { .. } => Exposure::IntraEpochMaliceUncovered,
+            Self::RotationConfirmed { .. } => Exposure::RotatedFinal,
+        }
+    }
+
+    /// JSON fields to merge into an endpoint response object (without
+    /// surrounding braces). A confirmed state always carries its
+    /// rotation tx and block; a provisional one never carries fields
+    /// that could be read as confirmation evidence.
+    pub fn json_fields(&self) -> String {
+        match self {
+            Self::Provisional { confirmations } => format!(
+                r#""transfer_state":"PROVISIONAL","final":false,"confirmations":{}"#,
+                confirmations
+            ),
+            Self::RotationConfirmed {
+                rotation_tx,
+                rotation_block,
+                confirmations,
+            } => format!(
+                r#""transfer_state":"ROTATION-CONFIRMED","final":true,"rotation_tx":"{}","rotation_block":{},"confirmations":{}"#,
+                mastercoin_wire::hex::encode(rotation_tx),
+                rotation_block,
+                confirmations
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for TransferState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Provisional { confirmations } => write!(
+                f,
+                "PROVISIONAL (not final: L1 rotation unconfirmed after {} confirmation(s); \
+                 R-A3 previous-holder exposure applies until rotation confirms)",
+                confirmations
+            ),
+            Self::RotationConfirmed {
+                rotation_tx,
+                rotation_block,
+                confirmations,
+            } => write!(
+                f,
+                "ROTATION-CONFIRMED tx={} block={} ({} confirmations)",
+                mastercoin_wire::hex::encode(rotation_tx),
+                rotation_block,
+                confirmations
+            ),
+        }
     }
 }
 
@@ -1822,6 +1963,55 @@ mod tests {
         let (_ok, _bad) = plan_batched_rotation(&[(
             plan.vaults[0].0, plan.vaults[0].1.clone(), new_op, new_holder, sha256(&[6u8; 32]),
         )]);
+    }
+
+    /// DB-1 surfacing: an unconfirmed transfer never reports final.
+    /// Every sub-threshold depth stays PROVISIONAL, and forged or
+    /// partial confirmation evidence (depth without tx/block, or
+    /// tx/block without depth) is refused as confirmation. Only full
+    /// evidence at depth surfaces ROTATION-CONFIRMED, with tx/block.
+    #[test]
+    fn unconfirmed_transfer_never_reports_final() {
+        let tx = [0x42u8; 32];
+        // No evidence at any depth below the threshold.
+        for conf in 0..ROTATION_CONFIRMATIONS {
+            let s = TransferState::from_rotation(conf, None, None);
+            assert_eq!(s.status_label(), "PROVISIONAL", "conf={conf}");
+            assert!(!s.is_final(), "conf={conf}");
+            assert_eq!(s.exposure(), Exposure::IntraEpochMaliceUncovered);
+            let shown = s.to_string();
+            assert!(shown.contains("PROVISIONAL"), "conf={conf}: {shown}");
+            assert!(!shown.contains("ROTATION-CONFIRMED"), "conf={conf}");
+            let fields = s.json_fields();
+            assert!(fields.contains(r#""transfer_state":"PROVISIONAL""#));
+            assert!(fields.contains(r#""final":false"#));
+            assert!(!fields.contains("rotation_tx"), "conf={conf}");
+        }
+        // Forged/partial evidence cannot buy a final reading: depth
+        // alone, tx alone, block alone, tx+block at shallow depth.
+        for s in [
+            TransferState::from_rotation(ROTATION_CONFIRMATIONS, None, None),
+            TransferState::from_rotation(ROTATION_CONFIRMATIONS, Some(tx), None),
+            TransferState::from_rotation(ROTATION_CONFIRMATIONS, None, Some(800_000)),
+            TransferState::from_rotation(ROTATION_CONFIRMATIONS - 1, Some(tx), Some(800_000)),
+            TransferState::from_rotation(0, Some(tx), Some(800_000)),
+            TransferState::accepted_unconfirmed(),
+        ] {
+            assert_eq!(s.status_label(), "PROVISIONAL");
+            assert!(!s.is_final());
+        }
+        // Full evidence at depth: confirmed, and the surface shows
+        // the rotation tx and block that confirmed it.
+        let done = TransferState::from_rotation(ROTATION_CONFIRMATIONS, Some(tx), Some(800_000));
+        assert!(done.is_final());
+        assert_eq!(done.status_label(), "ROTATION-CONFIRMED");
+        assert_eq!(done.exposure(), Exposure::RotatedFinal);
+        let shown = done.to_string();
+        assert!(shown.contains(&mastercoin_wire::hex::encode(&tx)), "{shown}");
+        assert!(shown.contains("block=800000"), "{shown}");
+        let fields = done.json_fields();
+        assert!(fields.contains(r#""transfer_state":"ROTATION-CONFIRMED""#));
+        assert!(fields.contains(r#""rotation_block":800000"#));
     }
 
     /// Hardening 3 (double-claim / Rule A): bare nullifier burns nothing;

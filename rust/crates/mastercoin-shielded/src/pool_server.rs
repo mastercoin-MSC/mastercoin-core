@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
+use crate::force_exit::TransferState;
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
 use crate::secp256k1::{AffinePoint, Scalar};
@@ -1553,11 +1554,15 @@ fn process_transfer(
             envelope_bytes: out.envelope_bytes.clone(),
         });
     }
+    // DB-1: pool acceptance is not L1 rotation confirmation, so the
+    // transfer surfaces as PROVISIONAL (never final) until the rotation
+    // confirms into a fresh vault naming the recipient.
     let resp = format!(
-        r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
+        r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}",{}}}"#,
         hex::encode(&digest),
         st.notes.len(),
-        hex::encode(&st.state_root())
+        hex::encode(&st.state_root()),
+        TransferState::accepted_unconfirmed().json_fields()
     );
     ("200 OK", resp)
 }
@@ -1632,8 +1637,11 @@ fn process_epoch_submit(
         st.pending_nullifiers.insert(inp.nullifier);
     }
     st.pending_epoch_txs.push(tx_bytes);
+    // DB-1: a queued epoch transfer is likewise PROVISIONAL until its
+    // L1 rotation confirms; queuing never reads as final/complete.
+    let state_fields = TransferState::accepted_unconfirmed().json_fields();
     let resp = format!(
-        r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
+        r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{},{state_fields}}}"#,
         hex::encode(&digest),
         st.pending_epoch_txs.len()
     );

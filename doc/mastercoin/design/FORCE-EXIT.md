@@ -609,6 +609,20 @@ is residue R-A3 (§11), not a detail: a wallet must display
 intra-epoch notes as malice-uncovered, exactly as §6 item 2 already
 requires uncovered notes to be displayed.
 
+**DB-1 surfacing (ruling 19 Dec 2026, Option 2 — a transfer IS a
+rotation).** Anywhere a transfer's state is exposed (status queries,
+endpoint responses, wallet strings), a transfer whose L1 rotation has
+not yet confirmed into a fresh vault naming the recipient must read
+as **PROVISIONAL** — never as final or complete — and carries the
+disclosed R-A3 exposure above. Only a rotation-confirmed transfer may
+be shown as confirmed, and then it must show its rotation tx and
+block. The Rust surfacing type is `TransferState` in
+`rust/crates/mastercoin-shielded/src/force_exit.rs`; it is
+fail-closed (missing rotation tx/block or depth below
+`ROTATION_CONFIRMATIONS` degrades to PROVISIONAL), and the pool's
+`POST /v2/transfer` / `POST /v2/epoch/submit` responses carry its
+`transfer_state` fields from acceptance onward.
+
 The price is the one §4.1 named and this round does not make smaller:
 **an L1 transaction (batched where possible) per holder change.**
 Batching many rotations into one transaction is plain engineering
