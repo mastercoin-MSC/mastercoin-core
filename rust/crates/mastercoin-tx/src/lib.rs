@@ -29,3 +29,12 @@ pub use sighash::{
     sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, PrevOut,
     SIGHASH_ALL, SIGHASH_DEFAULT,
 };
+
+pub mod pool_anchor;
+pub use pool_anchor::{
+    build_pool_checkpoint_tx_rbf, checkpoint_pool_tag, compact_bits_to_target_be,
+    decode_pool_checkpoint_opreturn_script, encode_pool_checkpoint_payload,
+    pool_checkpoint_opreturn_script, verify_spv_pool_anchor, BuildPoolAnchorRequest,
+    MerkleProofStep, SpvBlockHeader, VerifiedPoolAnchor, POOL_CHECKPOINT_PAYLOAD_LEN,
+    POOL_CHECKPOINT_SCRIPT_LEN, RBF_SEQUENCE,
+};
