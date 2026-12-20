@@ -114,21 +114,42 @@ The PR ships the attack as tests:
 larger than remaining, `u16::MAX` inner counts, truncated/empty
 buffers, and two valid-minimal requests that must still parse.
 
-**Execution status in this job: NOT BUILT / NOT TESTED.** `cargo` is
-not installed in this sandbox (`Get-Command cargo` empty, no
-`~/.cargo/bin`), github.com is unreachable, and WSL cannot start, so
-the Rust attack tests and the mutation run could not be executed here.
-Do not treat §4's table as a test result. Reproduce on any host with a
-Rust toolchain, in a throwaway worktree:
+**Execution status in this job: NOT BUILT / NOT TESTED.** Steps 3–4
+were attempted on 20 Dec 2026 in a throwaway worktree at the pinned
+head; the Rust toolchain is absent from this sandbox, so the attack
+tests and the mutation test-run could not execute. Terminal evidence
+(verbatim, trimmed):
+
+```text
+$ git worktree add wt498b 73300d8a1629438724fba67f2b0d57c4367a6e68
+HEAD is now at 73300d8a16 test(shielded): hostile u16-count regression tests for prove requests
+$ git -C wt498b rev-parse HEAD
+73300d8a1629438724fba67f2b0d57c4367a6e68
+
+$ cargo test --release --manifest-path wt498b/rust/Cargo.toml -p mastercoin-shielded --test prove_request_oom_regression
+cargo : The term 'cargo' is not recognized as the name of a cmdlet, function, script file, or operable program.
+    + CategoryInfo          : ObjectNotFound: (cargo:String) [], CommandNotFoundException
+$ Get-Command cargo   # (also rustc/rustup, ~/.cargo/bin, C:\Rust, D:\Rust, scoop)
+# no output — toolchain not installed; sandbox cannot reach github.com to install it
+```
+
+What was executed instead, in that worktree: (a) a textual ordering
+probe confirming the `ring_len.saturating_mul(66)` guard (offset 27482)
+precedes `Vec::with_capacity(ring_len)` (offset 27682) in
+`shielded_v2.rs`; (b) the mutation edit itself — deleting the
+shielded_v2.rs:716-721 remaining-input check applied cleanly
+(`bound removed OK`), and `git -C wt498b checkout -- .../shielded_v2.rs`
+restored the file (`git status` clean, worktree then removed). The
+mutated *test run* was not executed for the same toolchain reason, so
+checklist item 12 remains open, not passed. Do not treat §4's table as
+a test result. Reproduce on any host with a Rust toolchain:
 
 ```sh
-git worktree add wt498 origin/muse/20261219-0755-shielded-oom-fix
+git worktree add wt498 73300d8a1629438724fba67f2b0d57c4367a6e68
 cargo test --release --manifest-path wt498/rust/Cargo.toml \
   -p mastercoin-shielded --test prove_request_oom_regression
-# Mutation check: delete one remaining-input check, e.g. shielded_v2.rs:716-721,
-# rerun — prove_v2_oversized_ring_len_errors_cleanly must fail (huge
-# allocation attempt / abort) — then restore with: git -C wt498 checkout -- .
-git worktree remove --force wt498
+# Mutation check: delete shielded_v2.rs:716-721, rerun — the oversized
+# test must fail — then: git -C wt498 checkout -- . ; git worktree remove --force wt498
 ```
 
 Expected behaviour, derived from the guard predicates and cross-checked
@@ -164,7 +185,9 @@ with an independent predicate truth-table run (Python, this job):
 
 Done: re-pinned head SHA; diff and file:line audit of every guarded
 allocation; entry-point census; mirror-parity check; independent
-boundary truth table; this doc. Not done: building or running any Rust
-test (no `cargo` in sandbox), the mutation run, and any GitHub posting.
-GitHub Actions on the eventual draft PR / PR #498's own CI is the
-tester of record for the commands in §4.
+boundary truth table; throwaway-worktree attempt at steps 3–4 with
+terminal evidence and a mutation edit/restore cycle (§4); this doc.
+Not done: building or running any Rust test and the mutated test run
+(no `cargo` in sandbox — NOT TESTED), and any GitHub posting. GitHub
+Actions on the eventual draft PR / PR #498's own CI is the tester of
+record for the commands in §4.
