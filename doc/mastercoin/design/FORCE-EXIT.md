@@ -621,7 +621,14 @@ block. The Rust surfacing type is `TransferState` in
 fail-closed (missing rotation tx/block or depth below
 `ROTATION_CONFIRMATIONS` degrades to PROVISIONAL), and the pool's
 `POST /v2/transfer` / `POST /v2/epoch/submit` responses carry its
-`transfer_state` fields from acceptance onward.
+`transfer_state` fields from acceptance onward. Accepted transfers
+are tracked by `tx_digest` in `ShieldedPoolState`; the production
+caller that advances one to `RotationConfirmed` is
+`ShieldedPoolState::confirm_rotation` (driven by the operator's L1
+watcher via admin `POST /v2/transfer/confirm-rotation`, depth
+derived from rotation block vs best-chain tip, WAL-persisted, and
+reorg-downgrading), and `GET /v2/transfer/<tx_digest>` is the read
+surface that returns the confirming rotation tx and block.
 
 The price is the one §4.1 named and this round does not make smaller:
 **an L1 transaction (batched where possible) per holder change.**

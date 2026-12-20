@@ -47,6 +47,10 @@ const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
+/// DB-1 rotation observation: `tx_digest || rotation_tx || rotation_block ||
+/// chain_tip` (all big-endian), replayed through the same fail-closed
+/// `TransferState::from_rotation` derivation as the live path.
+const WAL_REC_ROTATION_OBSERVED: u8 = 0x07;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -205,6 +209,12 @@ pub struct ShieldedPoolState {
     pending_nullifiers: BTreeSet<[u8; 33]>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
+    /// DB-1 surfacing state per accepted transfer, keyed by the
+    /// `tx_digest` returned at acceptance. Entries start
+    /// `Provisional` and advance only via `confirm_rotation` when the
+    /// L1 rotation is observed confirmed. Not part of `state_root`:
+    /// it is presentation state, not pool consensus state.
+    pub transfers: BTreeMap<[u8; 32], TransferState>,
 }
 
 impl ShieldedPoolState {
@@ -236,6 +246,7 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
+            transfers: BTreeMap::new(),
         })
     }
 
@@ -369,7 +380,108 @@ impl ShieldedPoolState {
             self.pending_nullifiers.insert(inp.nullifier);
         }
         self.pending_epoch_txs.push(tx_bytes.to_vec());
+        self.record_transfer_accepted(digest);
         Ok(digest)
+    }
+
+    /// DB-1: register an accepted transfer as PROVISIONAL. Idempotent:
+    /// re-applying the same transfer (epoch flush, WAL replay) never
+    /// resets a state that has already advanced.
+    fn record_transfer_accepted(&mut self, tx_digest: [u8; 32]) {
+        self.transfers
+            .entry(tx_digest)
+            .or_insert_with(TransferState::accepted_unconfirmed);
+    }
+
+    /// DB-1 read surface: the current surfacing state of an accepted
+    /// transfer, or `None` for an unknown `tx_digest`.
+    pub fn transfer_state(&self, tx_digest: &[u8; 32]) -> Option<TransferState> {
+        self.transfers.get(tx_digest).copied()
+    }
+
+    /// DB-1 production caller: record that the L1 rotation for an
+    /// accepted transfer was observed in the best chain. This is the
+    /// only path that can advance a transfer to `RotationConfirmed`.
+    ///
+    /// The caller (the operator's L1 watcher, which broadcasts and
+    /// tracks the rotation vault spend) supplies the rotation txid,
+    /// the block it confirmed in, and the current best-chain tip;
+    /// the confirmation depth is derived here (`tip - block + 1`),
+    /// never caller-asserted, and the state is recomputed through
+    /// the fail-closed `TransferState::from_rotation`. Re-observing
+    /// with a lower tip after a reorg therefore downgrades a
+    /// confirmed transfer back to PROVISIONAL. Unknown digests are
+    /// refused so confirmation can never be attached to a transfer
+    /// this pool never accepted. The observation is WAL-persisted
+    /// before it takes effect in memory.
+    pub fn confirm_rotation(
+        &mut self,
+        tx_digest: &[u8; 32],
+        rotation_tx: [u8; 32],
+        rotation_block: u32,
+        chain_tip: u32,
+    ) -> Result<TransferState, String> {
+        self.apply_rotation_observed_inner(tx_digest, rotation_tx, rotation_block, chain_tip, true)
+    }
+
+    fn apply_rotation_observed_inner(
+        &mut self,
+        tx_digest: &[u8; 32],
+        rotation_tx: [u8; 32],
+        rotation_block: u32,
+        chain_tip: u32,
+        write_wal: bool,
+    ) -> Result<TransferState, String> {
+        if !self.transfers.contains_key(tx_digest) {
+            return Err("unknown tx_digest".to_string());
+        }
+        let confirmations = if chain_tip >= rotation_block {
+            (chain_tip - rotation_block).saturating_add(1)
+        } else {
+            0
+        };
+        let next = TransferState::from_rotation(
+            confirmations,
+            Some(rotation_tx),
+            Some(rotation_block),
+        );
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + 32 + 32 + 4 + 4);
+                rec.push(WAL_REC_ROTATION_OBSERVED);
+                rec.extend_from_slice(tx_digest);
+                rec.extend_from_slice(&rotation_tx);
+                rec.extend_from_slice(&rotation_block.to_be_bytes());
+                rec.extend_from_slice(&chain_tip.to_be_bytes());
+                append_wal_record(path, &rec)?;
+            }
+        }
+        self.transfers.insert(*tx_digest, next);
+        Ok(next)
+    }
+
+    /// WAL replay helper: apply buffered rotation observations whose
+    /// digest is now known, in original WAL order, and return the
+    /// still-unmatched remainder.
+    fn drain_deferred_rotations(
+        &mut self,
+        deferred: Vec<([u8; 32], [u8; 32], u32, u32)>,
+    ) -> Result<Vec<([u8; 32], [u8; 32], u32, u32)>, String> {
+        let mut rest = Vec::new();
+        for (digest, rotation_tx, rotation_block, chain_tip) in deferred {
+            if self.transfers.contains_key(&digest) {
+                self.apply_rotation_observed_inner(
+                    &digest,
+                    rotation_tx,
+                    rotation_block,
+                    chain_tip,
+                    false,
+                )?;
+            } else {
+                rest.push((digest, rotation_tx, rotation_block, chain_tip));
+            }
+        }
+        Ok(rest)
     }
 
     fn apply_transfer_m2_inner(
@@ -418,6 +530,7 @@ impl ShieldedPoolState {
                 envelope_bytes: out.envelope_bytes.clone(),
             });
         }
+        self.record_transfer_accepted(digest);
         Ok(digest)
     }
 
@@ -462,6 +575,7 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
+            transfers: self.transfers.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -490,6 +604,7 @@ impl ShieldedPoolState {
         self.notes = staged.notes;
         self.nullifiers = staged.nullifiers;
         self.note_tree = staged.note_tree;
+        self.transfers = staged.transfers;
         self.pending_epoch_txs.clear();
         self.pending_nullifiers.clear();
         self.epoch = next_epoch;
@@ -727,6 +842,14 @@ impl ShieldedPoolState {
             decoy_ring_size,
             Some(wal_path.to_path_buf()),
         )?;
+        // A rotation may be observed while its transfer is still in
+        // the (volatile, not yet WAL-persisted) epoch queue, so a
+        // WAL_REC_ROTATION_OBSERVED record can precede the epoch
+        // record that introduces its digest. Buffer such observations
+        // and apply them once the digest lands; leftovers belong to
+        // queued transfers that never flushed and are dropped, like
+        // the queue itself.
+        let mut deferred_rotations: Vec<([u8; 32], [u8; 32], u32, u32)> = Vec::new();
         for rec in records {
             if rec.is_empty() {
                 return Err("empty WAL record".to_string());
@@ -746,6 +869,8 @@ impl ShieldedPoolState {
                 }
                 WAL_REC_TRANSFER_M2 => {
                     state.apply_transfer_m2_inner(&rec[1..], false)?;
+                    deferred_rotations =
+                        state.drain_deferred_rotations(deferred_rotations)?;
                 }
                 WAL_REC_SWAP_LOCK => {
                     state.apply_swap_lock_inner(&rec[1..], false)?;
@@ -794,6 +919,33 @@ impl ShieldedPoolState {
                     }
                     state.epoch = cp.epoch;
                     state.latest_checkpoint = Some(cp);
+                    deferred_rotations =
+                        state.drain_deferred_rotations(deferred_rotations)?;
+                }
+                WAL_REC_ROTATION_OBSERVED => {
+                    if rec.len() != 1 + 32 + 32 + 4 + 4 {
+                        return Err("WAL rotation observation length mismatch".to_string());
+                    }
+                    let tx_digest: [u8; 32] = rec[1..33].try_into().unwrap();
+                    let rotation_tx: [u8; 32] = rec[33..65].try_into().unwrap();
+                    let rotation_block = u32::from_be_bytes(rec[65..69].try_into().unwrap());
+                    let chain_tip = u32::from_be_bytes(rec[69..73].try_into().unwrap());
+                    if state.transfers.contains_key(&tx_digest) {
+                        state.apply_rotation_observed_inner(
+                            &tx_digest,
+                            rotation_tx,
+                            rotation_block,
+                            chain_tip,
+                            false,
+                        )?;
+                    } else {
+                        deferred_rotations.push((
+                            tx_digest,
+                            rotation_tx,
+                            rotation_block,
+                            chain_tip,
+                        ));
+                    }
                 }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }
@@ -1233,6 +1385,26 @@ fn handle_pool_http(
         return;
     }
 
+    if req_line.starts_with("POST /v2/transfer/confirm-rotation ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
+        let (status, resp) = process_confirm_rotation(&headers, &body, state, admin_secret);
+        admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+        write_json(stream, status, &resp);
+        return;
+    }
+
+    if req_line.starts_with("GET /v2/transfer/") {
+        let target = req_line.split_whitespace().nth(1).unwrap_or("");
+        let id_hex = target.strip_prefix("/v2/transfer/").unwrap_or("");
+        let (status, resp) = process_transfer_get(id_hex, state);
+        write_json(stream, status, &resp);
+        return;
+    }
+
     if req_line.starts_with("GET /v2/swap/") {
         let target = req_line.split_whitespace().nth(1).unwrap_or("");
         let id_hex = target.strip_prefix("/v2/swap/").unwrap_or("");
@@ -1421,6 +1593,91 @@ fn process_swap_get(
     ("200 OK", resp)
 }
 
+/// DB-1 read surface: current surfacing state of one accepted
+/// transfer by its `tx_digest`, mirroring `GET /v2/swap/<id>`. A
+/// rotation-confirmed transfer returns its rotation tx and block.
+fn process_transfer_get(
+    id_hex: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Ok(id_v) = hex::decode(id_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid tx_digest hex"}"#.to_string());
+    };
+    if id_v.len() != 32 {
+        return ("400 Bad Request", r#"{"error":"tx_digest must be 32 bytes"}"#.to_string());
+    }
+    let tx_digest: [u8; 32] = id_v.try_into().unwrap();
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ts) = st.transfer_state(&tx_digest) else {
+        return ("404 Not Found", r#"{"error":"unknown tx_digest"}"#.to_string());
+    };
+    let resp = format!(
+        r#"{{"tx_digest":"{}",{}}}"#,
+        hex::encode(&tx_digest),
+        ts.json_fields()
+    );
+    ("200 OK", resp)
+}
+
+/// DB-1 production entry point for the operator's L1 watcher: report
+/// that a transfer's rotation confirmed on L1. Admin-authenticated
+/// like peg-in/epoch-flush because it asserts L1 evidence; depth is
+/// derived from `rotation_block`/`chain_tip` in `confirm_rotation`,
+/// so a shallow or reorged observation stays (or returns to)
+/// PROVISIONAL instead of claiming confirmation.
+fn process_confirm_rotation(
+    headers: &str,
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+) -> (&'static str, String) {
+    if !check_bearer(headers, admin_secret) {
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    }
+    let (Some(digest_hex), Some(rotation_tx_hex), Some(rotation_block), Some(chain_tip)) = (
+        extract_json_str(body, "tx_digest"),
+        extract_json_str(body, "rotation_tx"),
+        extract_json_u32(body, "rotation_block"),
+        extract_json_u32(body, "chain_tip"),
+    ) else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"missing tx_digest, rotation_tx, rotation_block, or chain_tip"}"#
+                .to_string(),
+        );
+    };
+    let (Ok(d_v), Ok(t_v)) = (hex::decode(&digest_hex), hex::decode(&rotation_tx_hex)) else {
+        return ("400 Bad Request", r#"{"error":"invalid hex"}"#.to_string());
+    };
+    if d_v.len() != 32 || t_v.len() != 32 {
+        return (
+            "400 Bad Request",
+            r#"{"error":"tx_digest and rotation_tx must be 32 bytes"}"#.to_string(),
+        );
+    }
+    let tx_digest: [u8; 32] = d_v.try_into().unwrap();
+    let rotation_tx: [u8; 32] = t_v.try_into().unwrap();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.confirm_rotation(&tx_digest, rotation_tx, rotation_block, chain_tip) {
+        Ok(ts) => {
+            let resp = format!(
+                r#"{{"ok":true,"tx_digest":"{}",{}}}"#,
+                hex::encode(&tx_digest),
+                ts.json_fields()
+            );
+            ("200 OK", resp)
+        }
+        Err(e) if e == "unknown tx_digest" => (
+            "404 Not Found",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        ),
+        Err(e) => (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        ),
+    }
+}
+
 fn process_pegin(
     headers: &str,
     body: &str,
@@ -1557,6 +1814,7 @@ fn process_transfer(
     // DB-1: pool acceptance is not L1 rotation confirmation, so the
     // transfer surfaces as PROVISIONAL (never final) until the rotation
     // confirms into a fresh vault naming the recipient.
+    st.record_transfer_accepted(digest);
     let resp = format!(
         r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}",{}}}"#,
         hex::encode(&digest),
@@ -1637,6 +1895,7 @@ fn process_epoch_submit(
         st.pending_nullifiers.insert(inp.nullifier);
     }
     st.pending_epoch_txs.push(tx_bytes);
+    st.record_transfer_accepted(digest);
     // DB-1: a queued epoch transfer is likewise PROVISIONAL until its
     // L1 rotation confirms; queuing never reads as final/complete.
     let state_fields = TransferState::accepted_unconfirmed().json_fields();
@@ -1698,6 +1957,19 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let inner = &after[1..];
     let end = inner.find('"')?;
     Some(inner[..end].to_string())
+}
+
+fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?;
+    let val = after_colon.trim_start();
+    let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 10 {
+        return None;
+    }
+    digits.parse::<u32>().ok()
 }
 
 fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
