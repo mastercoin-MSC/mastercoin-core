@@ -238,6 +238,7 @@ fn fixture() -> Fixture {
         adaptor_point,
         adaptor_presig: dummy,
         maker_refund_sk: Some(maker_refund_sk),
+            agg_internal_claim: false,
     };
     let sighash = btc_leg.claim_sighash().expect("claim sighash");
     btc_leg.adaptor_presig =
