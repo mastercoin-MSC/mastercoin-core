@@ -135,15 +135,15 @@ Security and budget rules enforced by the gasless fee-sponsor relay.
 | `read_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:21` |
 | `broadcast_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:22` |
 
-### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:806`)
+### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:1139`)
 
 Privacy-hardening policy governing shuffled epoch batching on [`ShieldedPoolServer`].
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:809` |
-| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:812` |
-| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:815` |
+| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1142` |
+| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1145` |
+| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1148` |
 
 ### `mastercoin-shielded` — `OperatorEndpoint` (`rust/crates/mastercoin-shielded/src/operator.rs:355`)
 
@@ -167,16 +167,16 @@ Collects and verifies M-of-N checkpoint signatures from isolated Rust operator d
 | `timeout_ms` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:367` |
 | `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:368` |
 
-### `mastercoin-shielded` — `OmniRpcClient` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:86`)
+### `mastercoin-shielded` — `OmniRpcClient` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:87`)
 
 Zero-dependency HTTP/1.1 JSON-RPC client for `omnicored` (with optional SOCKS5/Tor).
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `endpoint` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:87` |
-| `basic_auth` | `Option<(String, String)>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`basic_auth`) | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:88` |
-| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:89` |
-| `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:90` |
+| `endpoint` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:88` |
+| `basic_auth` | `Option<(String, String)>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`basic_auth`) | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:89` |
+| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:90` |
+| `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:91` |
 
 ### `mastercoin-indexer` — `ServerConfig` (`rust/crates/mastercoin-indexer/src/server.rs:42`)
 

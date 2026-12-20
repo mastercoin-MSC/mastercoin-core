@@ -764,10 +764,36 @@ impl L1BridgeWatcher {
                 vout: 0,
             },
         };
-        probe
+        let descriptor = probe
             .descriptor()
             .map_err(|e| format!("vault intent descriptor invalid: {e}"))?;
-        self.btc_vault_intents.insert(vault_address.into(), intent);
+        // 530-F3: bind the watched address to the descriptor.
+        // Without this, any address string could be registered
+        // for a descriptor it does not pay to, and a deposit to
+        // that address would mint a note bound to a vault the
+        // deposit never funded (unbacked exit claim). The
+        // address's own scriptPubKey must equal the vault's.
+        let vault_address = vault_address.into();
+        let parsed = mastercoin_wire::address::Address::parse(&vault_address)
+            .map_err(|e| format!("vault address invalid: {e}"))?;
+        let expected_spk = descriptor
+            .script_pubkey()
+            .map_err(|e| format!("vault scriptPubKey: {e}"))?;
+        if parsed.script_pubkey() != expected_spk {
+            return Err(format!(
+                "vault address {vault_address} does not pay the registered descriptor's scriptPubKey; refusing intent (530-F3)"
+            ));
+        }
+        // Canonical re-encoding guards against non-canonical
+        // alias strings for the same script that the block
+        // scanner's address matching would never produce.
+        if parsed.encode() != vault_address {
+            return Err(format!(
+                "vault address {vault_address} is not the canonical encoding {}; refusing intent (530-F3)",
+                parsed.encode()
+            ));
+        }
+        self.btc_vault_intents.insert(vault_address, intent);
         Ok(())
     }
 
@@ -921,10 +947,15 @@ impl L1BridgeWatcher {
                         if self.minted_txids.contains(&mint_key) {
                             continue;
                         }
-                        self.mint_vault_deposit(&dep, &intent, height)?;
+                        // Ok(false) = deterministically
+                        // non-mintable: key recorded as handled
+                        // so the scan advances past it forever
+                        // (bridge-wedge fix), count unchanged.
+                        if self.mint_vault_deposit(&dep, &intent, height)? {
+                            minted += 1;
+                        }
                         self.minted_txids.insert(mint_key);
                         self.save_state()?;
-                        minted += 1;
                         continue;
                     }
                     let mint_key = format!("btc:{}:{}", dep.txid, dep.vout);
@@ -976,21 +1007,29 @@ impl L1BridgeWatcher {
 
     /// Mint one confirmed direct-to-vault deposit through the
     /// pool's atomic `POST /v2/pegin-vault`. Fail-closed: a
-    /// wrong-amount deposit, an out-of-window funding height, or
-    /// any pool refusal aborts the scan with an error before the
-    /// mint key is recorded, so the deposit is never half-minted
-    /// (note without binding) and never silently skipped.
+    /// Deterministically non-mintable deposits (wrong amount —
+    /// anyone can dust a vault address — out-of-window funding
+    /// height, invalid descriptor, deposit address not paying
+    /// the descriptor) return `Ok(false)`: the caller records
+    /// the mint key as handled and the scan advances, so one
+    /// bad deposit can never wedge every later block (bridge
+    /// wedge HIGH). Nothing is minted for them, ever. Only
+    /// transient failures (pool unreachable/refusing) return
+    /// `Err`, aborting the scan before the key is recorded so
+    /// the deposit retries once the operator fixes the cause.
+    /// `Ok(true)` means the pool minted+bound the note.
     fn mint_vault_deposit(
         &self,
         dep: &NativeBtcDeposit,
         intent: &VaultDepositIntent,
         height: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if dep.amount_sat != intent.denomination_sats {
-            return Err(format!(
-                "vault deposit {}:{} pays {} sats, vault denomination is {} (refusing to mint)",
+            eprintln!(
+                "l1_bridge: vault deposit {}:{} pays {} sats, vault denomination is {} (skipping, never minting)",
                 dep.txid, dep.vout, dep.amount_sat, intent.denomination_sats
-            ));
+            );
+            return Ok(false);
         }
         let outpoint = crate::exit_l1::outpoint_from_display_txid(&dep.txid, dep.vout)
             .map_err(|e| format!("vault deposit txid invalid: {e}"))?;
@@ -1002,19 +1041,43 @@ impl L1BridgeWatcher {
             exit_preimage_hash: intent.exit_preimage_hash,
             vault_outpoint: outpoint,
         };
-        claim
-            .check_funding_window(
-                u32::try_from(height).map_err(|_| "block height out of range".to_string())?,
-            )
-            .map_err(|e| {
-                format!(
-                    "vault deposit {}:{} funding_height {} outside window at height {height}: {e}",
-                    dep.txid, dep.vout, intent.funding_height
-                )
-            })?;
-        claim
-            .descriptor()
-            .map_err(|e| format!("vault deposit descriptor invalid: {e}"))?;
+        let height32 = u32::try_from(height)
+            .map_err(|_| "block height out of range".to_string())?;
+        if let Err(e) = claim.check_funding_window(height32) {
+            eprintln!(
+                "l1_bridge: vault deposit {}:{} funding_height {} outside window at height {height}: {e} (skipping, never minting)",
+                dep.txid, dep.vout, intent.funding_height
+            );
+            return Ok(false);
+        }
+        let descriptor = match claim.descriptor() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("l1_bridge: vault deposit descriptor invalid: {e} (skipping, never minting)");
+                return Ok(false);
+            }
+        };
+        // 530-F3 defense-in-depth at mint time (the intents map
+        // is public, so registration checks can be bypassed):
+        // the deposit's own address must pay this descriptor.
+        match mastercoin_wire::address::Address::parse(&dep.deposit_address) {
+            Ok(parsed) => {
+                let expected_spk = descriptor
+                    .script_pubkey()
+                    .map_err(|e| format!("vault scriptPubKey: {e}"))?;
+                if parsed.script_pubkey() != expected_spk {
+                    eprintln!(
+                        "l1_bridge: vault deposit address {} does not pay the intent descriptor (skipping, never minting)",
+                        dep.deposit_address
+                    );
+                    return Ok(false);
+                }
+            }
+            Err(e) => {
+                eprintln!("l1_bridge: vault deposit address invalid: {e} (skipping, never minting)");
+                return Ok(false);
+            }
+        }
         let (c, p, env) = build_hybrid_pegin_note(
             &intent.shielded_dest,
             BTC_ASSET_ID,
@@ -1042,7 +1105,7 @@ impl L1BridgeWatcher {
             Some(&self.pool_admin_token_hex),
             Some(&body),
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is

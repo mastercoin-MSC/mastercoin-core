@@ -530,6 +530,42 @@ impl ShieldedPoolState {
         Ok(true)
     }
 
+    /// 530-F1: an imported L1 force-exit must block every in-pool
+    /// spend of the same note. The M2 Triptych nullifier is
+    /// unlinkable to the note commitment by design, so the pool
+    /// cannot tell which ring member is real — but a spend MUST
+    /// include its real note in the ring. Refusing any ring that
+    /// contains an exit-spent note therefore blocks the
+    /// double-spend fail-closed; honest spenders re-pick decoys
+    /// that exclude exit-spent notes. Checked on every spend
+    /// path (immediate transfer, epoch queue + flush replay,
+    /// swap lock/claim/refund) under the same borrow as the
+    /// nullifier checks, so an exit imported between queue and
+    /// flush still blocks the queued spend.
+    fn reject_exit_spent_ring_members<'a>(
+        &self,
+        rings: impl Iterator<Item = &'a [u32]>,
+    ) -> Result<(), String> {
+        let Some(fe) = &self.force_exit else {
+            return Ok(());
+        };
+        if fe.ledger.spent_notes().is_empty() {
+            return Ok(());
+        }
+        for ring in rings {
+            for &idx in ring {
+                if let Some(note) = self.notes.get(idx as usize) {
+                    if fe.ledger.is_note_spent(&note.commitment) {
+                        return Err(format!(
+                            "ring member {idx} is exit-spent via imported L1 force-exit; in-pool spend refused (530-F1)"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verify and commit a single-nullifier Triptych M2 shielded transfer immediately.
     /// Rejects nullifiers already spent OR already reserved in the pending epoch queue.
     pub fn submit_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
@@ -555,6 +591,9 @@ impl ShieldedPoolState {
                 return Err(format!("input {} nullifier already spent or queued", i));
             }
         }
+        self.reject_exit_spent_ring_members(
+            tx.inputs.iter().map(|i| i.ring_indices.as_slice()),
+        )?;
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
         let digest = tx.digest(&ring_pts)?;
@@ -586,6 +625,9 @@ impl ShieldedPoolState {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
         }
+        self.reject_exit_spent_ring_members(
+            tx.inputs.iter().map(|i| i.ring_indices.as_slice()),
+        )?;
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
 
@@ -747,6 +789,13 @@ impl ShieldedPoolState {
                 ));
             }
         }
+        self.reject_exit_spent_ring_members(
+            lock.claim_tx_unsigned
+                .inputs
+                .iter()
+                .chain(lock.refund_tx.inputs.iter())
+                .map(|i| i.ring_indices.as_slice()),
+        )?;
         let ring_pts = self.ring_points()?;
         let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
             &ring_pts,
@@ -815,6 +864,15 @@ impl ShieldedPoolState {
                 rec.lock.refund_epoch, current_epoch
             ));
         }
+        // 530-F1 (same root cause): an exit imported after the
+        // lock must still block settlement of the locked spend.
+        self.reject_exit_spent_ring_members(
+            rec.lock
+                .claim_tx_unsigned
+                .inputs
+                .iter()
+                .map(|i| i.ring_indices.as_slice()),
+        )?;
         // Verify completed balance signature AND valid adaptor secret extraction against T_secp
         let _secret_check = extract_adaptor_balance_secret(
             &rec.lock.presig,
@@ -880,6 +938,15 @@ impl ShieldedPoolState {
                 rec.lock.refund_epoch, current_epoch
             ));
         }
+        // 530-F1 (same root cause): refund settlement spends the
+        // same locked inputs, so an intervening exit blocks it too.
+        self.reject_exit_spent_ring_members(
+            rec.lock
+                .refund_tx
+                .inputs
+                .iter()
+                .map(|i| i.ring_indices.as_slice()),
+        )?;
         let refund_digest = rec.refund_digest;
         let outputs = rec.lock.refund_tx.outputs.clone();
 

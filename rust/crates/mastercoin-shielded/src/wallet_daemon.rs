@@ -857,7 +857,90 @@ impl ShieldedWallet {
             .position(|p| p.index == plan_index)
             .ok_or_else(|| format!("no pending vault plan {plan_index}"))?;
         let plan = self.force_exit_plans[pos].clone();
+        // 530-F3: the note must be one this wallet owns, unspent,
+        // for the plan's exact denomination. Owned notes carry
+        // no commitment, so match through the synced pool ring
+        // cache at the note's pool index. Without this, a caller
+        // could finalize a package against someone else's note.
+        let owned = self.owned_notes.iter().any(|n| {
+            !n.spent
+                && n.asset_id == crate::l1_bridge::BTC_ASSET_ID
+                && n.amount == plan.denomination_sats
+                && self
+                    .cached_ring_points
+                    .get(n.pool_index)
+                    .map(|(c, _)| c.to_bytes() == note_commitment)
+                    .unwrap_or(false)
+        });
+        if !owned {
+            return Err(
+                "note is not an unspent owned note for this plan's denomination (530-F3)"
+                    .to_string(),
+            );
+        }
+        // 530-F3: the pool's binding for this note must name the
+        // exact funding outpoint being finalized, and the note
+        // must not already be exit-spent there.
+        let binding = http_request_via(
+            &self.pool_addr,
+            self.socks5_proxy.as_deref(),
+            "GET",
+            &format!(
+                "/v2/force-exit/binding?commitment={}",
+                hex::encode(&note_commitment)
+            ),
+            None,
+            None,
+        )
+        .map_err(|e| format!("pool binding lookup failed: {e}"))?;
+        if extract_json_str(&binding, "vault_txid").as_deref()
+            != Some(funding_txid_hex.to_ascii_lowercase().as_str())
+            || extract_json_u64(&binding, "vault_vout") != Some(vout as u64)
+        {
+            return Err(format!(
+                "pool binding does not name {funding_txid_hex}:{vout} for this note (530-F3): {binding}"
+            ));
+        }
+        if extract_json_bool(&binding, "note_exit_spent") == Some(true) {
+            return Err("note already exit-spent at the pool (530-F3)".to_string());
+        }
         let descriptor = self.plan_descriptor(&plan)?;
+        // 530-F3: when the holder's own L1 node is configured,
+        // the funding UTXO must exist on chain, pay exactly the
+        // denomination, and pay this descriptor's script.
+        if let Some(rpc) = &self.l1_rpc {
+            let txout = rpc
+                .call_raw(
+                    "gettxout",
+                    &format!(r#"["{funding_txid_hex}",{vout}]"#),
+                )
+                .map_err(|e| format!("gettxout failed: {e}"))?;
+            if txout.contains(r#""result":null"#) {
+                return Err(format!(
+                    "funding UTXO {funding_txid_hex}:{vout} not found on L1 (530-F3)"
+                ));
+            }
+            let expected_spk = descriptor
+                .script_pubkey()
+                .map_err(|e| format!("vault scriptPubKey: {e}"))?;
+            if extract_json_str(&txout, "hex").as_deref()
+                != Some(hex::encode(&expected_spk).as_str())
+            {
+                return Err(
+                    "funding UTXO does not pay this vault descriptor (530-F3)".to_string(),
+                );
+            }
+            let whole = plan.denomination_sats / 100_000_000;
+            let frac = plan.denomination_sats % 100_000_000;
+            if !txout.contains(&format!(r#""value":{whole}.{frac:08}"#))
+                && !txout.contains(&format!(r#""value": {whole}.{frac:08}"#))
+            {
+                return Err(format!(
+                    "funding UTXO value is not {} sats (530-F3): {txout}",
+                    plan.denomination_sats
+                ));
+            }
+        }
         let outpoint = crate::exit_l1::outpoint_from_display_txid(funding_txid_hex, vout)
             .map_err(|e| format!("funding txid invalid: {e}"))?;
         let preimage = vault_preimage(self.root_seed.as_bytes(), plan.index);
@@ -910,6 +993,24 @@ impl ShieldedWallet {
         let anchor_addr = anchor_address.unwrap_or(payout_address);
         let anchor = mastercoin_wire::address::Address::parse(anchor_addr)
             .map_err(|e| format!("anchor address invalid: {e}"))?;
+        // 530-F2: bind payout and anchor to this wallet's network.
+        // `Address::parse` accepts every network, so without this
+        // check a mainnet vault exit could pay a testnet/regtest
+        // script (and vice versa), burning the payout on the
+        // chain the exit actually broadcasts to.
+        let expected_network = wire_network(self.network);
+        if payout.network != expected_network {
+            return Err(format!(
+                "payout address network {:?} != wallet network {:?}; cross-network exit refused (530-F2)",
+                payout.network, expected_network
+            ));
+        }
+        if anchor.network != expected_network {
+            return Err(format!(
+                "anchor address network {:?} != wallet network {:?}; cross-network exit refused (530-F2)",
+                anchor.network, expected_network
+            ));
+        }
         let mut secret = holder_l1_secret(self.root_seed.as_bytes());
         let serialized = crate::exit_l1::build_and_serialize_exit(
             pkg,
