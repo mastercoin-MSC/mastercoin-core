@@ -996,8 +996,20 @@ mod tests {
         let c_out_bob = out_bob.commitment().unwrap();
         let c_out_chg = out_chg.commitment().unwrap();
 
-        let dummy_sig = alice_kp.sign_at_leaf(0, &[0x99; 32]).unwrap();
-        let dummy_sig_1 = alice_kp.sign_at_leaf(1, &[0x99; 32]).unwrap();
+        // Placeholders only (sighash excludes signatures; both are overwritten below).
+        // Built without signing so the one-time leaves 0/1 are not burned on a dummy digest.
+        let placeholder = |leaf_index: u32| HashMerkleSignature {
+            height: alice_kp.height(),
+            leaf_index,
+            pub_seed: alice_kp.pub_seed(),
+            wots_sig: crate::pq_hash::WotsPlusSignature::from_bytes(
+                &[0u8; crate::pq_hash::WOTS_SIG_BYTES],
+            )
+            .unwrap(),
+            auth_path: vec![[0u8; 32]; alice_kp.height() as usize],
+        };
+        let dummy_sig = placeholder(0);
+        let dummy_sig_1 = placeholder(1);
         let mut bundle = ShieldedV3Bundle {
             version: SHIELDED_V3_VERSION,
             network: ShieldedV3Network::Mainnet,
