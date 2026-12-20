@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mastercoin_wire::hex;
+use mastercoin_wire::single_use::CanonicalDepositKey;
 
 use crate::sha256::sha256;
 use crate::timing::{BridgeTimingPolicy, ResponsePacer};
@@ -388,9 +389,19 @@ fn validate_segwit_address(address: &str, hrp: &str, data_part: &str) -> Result<
 /// testnet): alphabet, 25-byte length, version byte and the double-SHA256
 /// checksum. Omni property exits have historically used base58 addresses, so
 /// the queue accepts them only with a fully valid checksum.
+/// Mainnet Omni Exodus address: funds sent here are not a peg-out (Omni treats
+/// Exodus specially); never a valid exit destination (#689 / checklist 2).
+pub const OMNI_EXODUS_ADDRESS: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+/// Pre-cap on an untrusted base58 string before any decoding allocation
+/// (checklist 8). A 25-byte base58check payload is at most ~35 chars.
+const MAX_BASE58_ADDRESS_LEN: usize = 64;
+
 fn validate_base58check_address(address: &str) -> Result<(), String> {
     const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let bad = |why: &str| format!("invalid exit address {address:?}: {why}");
+    if address.len() > MAX_BASE58_ADDRESS_LEN {
+        return Err(bad("base58 string exceeds maximum address length"));
+    }
     // Little-endian base-256 accumulator.
     let mut le: Vec<u8> = Vec::new();
     for c in address.bytes() {
@@ -438,9 +449,14 @@ fn validate_base58check_address(address: &str) -> Result<(), String> {
 /// segwit bech32 (witness v0) / bech32m (v1+) with HRP `bc` or `tb`, and
 /// legacy base58check P2PKH/P2SH (mainnet or testnet version bytes).
 pub fn validate_exit_address(address: &str) -> Result<(), String> {
-    if address.is_empty() || address.trim() != address {
+    if address.is_empty() || address.trim() != address || address.len() > 128 {
         return Err(format!(
-            "invalid exit address {address:?}: empty or whitespace-padded"
+            "invalid exit address {address:?}: empty, whitespace-padded, or over-long"
+        ));
+    }
+    if address == OMNI_EXODUS_ADDRESS {
+        return Err(format!(
+            "invalid exit address {address:?}: Omni Exodus address is not a peg-out destination"
         ));
     }
     if let Some(pos) = address.rfind('1') {
@@ -454,15 +470,142 @@ pub fn validate_exit_address(address: &str) -> Result<(), String> {
                 .bytes()
                 .all(|b| BECH32_CHARSET.contains(&b.to_ascii_lowercase()));
         if looks_bech32 {
-            if hrp != "bc" && hrp != "tb" {
+            if hrp != "bc" && hrp != "tb" && hrp != "bcrt" {
                 return Err(format!(
-                    "invalid exit address {address:?}: unsupported bech32 HRP {hrp:?} (expected bc or tb)"
+                    "invalid exit address {address:?}: unsupported bech32 HRP {hrp:?} (expected bc, tb, or bcrt)"
                 ));
             }
             return validate_segwit_address(address, &hrp, data_part);
         }
     }
     validate_base58check_address(address)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AddrNet {
+    Mainnet,
+    Testnet,
+    Regtest,
+}
+
+/// Network of an already structurally-valid address, from its HRP / base58
+/// prefix family. `None` when it cannot be classified.
+fn classify_address_network(address: &str) -> Option<AddrNet> {
+    let lower = address.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind('1') {
+        match &lower[..pos] {
+            "bc" => return Some(AddrNet::Mainnet),
+            "tb" => return Some(AddrNet::Testnet),
+            "bcrt" => return Some(AddrNet::Regtest),
+            _ => {}
+        }
+    }
+    match address.as_bytes().first() {
+        Some(b'1') | Some(b'3') => Some(AddrNet::Mainnet),
+        Some(b'm') | Some(b'n') | Some(b'2') => Some(AddrNet::Testnet),
+        _ => None,
+    }
+}
+
+/// Whether the address is a witness (bech32/bech32m: SegWit or Taproot) form.
+fn is_witness_address(address: &str) -> bool {
+    let lower = address.to_ascii_lowercase();
+    matches!(
+        lower.rfind('1').map(|p| &lower[..p]),
+        Some("bc") | Some("tb") | Some("bcrt")
+    )
+}
+
+/// Hardened peg-out destination validation (#689), applied at queue time and
+/// re-applied to every queued/in-flight peg-out on `load_state`:
+/// - structural validity + Exodus rejection (`validate_exit_address`);
+/// - `peg_address` self-loops refused (a peg-out to the reserve itself);
+/// - cross-network destinations refused (network compared to `peg_address`);
+/// - regtest `bcrt1` only for native asset 0;
+/// - mainnet witness/Taproot `bc1*` refused for Omni asset != 0 (mainnet
+///   Omni ignores witness outputs; destinations must be P2PKH/P2SH).
+pub fn validate_exit_address_hardened(
+    address: &str,
+    asset_id: u32,
+    peg_address: &str,
+) -> Result<(), String> {
+    // Cheap prefix policy first, before any decoding of untrusted bytes.
+    let lower = address.to_ascii_lowercase();
+    if lower.starts_with("bcrt1") && asset_id != BTC_ASSET_ID {
+        return Err(format!(
+            "invalid exit address {address:?}: regtest bcrt1 destinations are only allowed for asset 0"
+        ));
+    }
+    validate_exit_address(address)?;
+    if !peg_address.is_empty() && address == peg_address {
+        return Err(format!(
+            "invalid exit address {address:?}: peg-out to the peg_address itself (self-loop)"
+        ));
+    }
+    let dest_net = classify_address_network(address);
+    if let (Some(d), Some(p)) = (dest_net, classify_address_network(peg_address)) {
+        if d != p {
+            return Err(format!(
+                "invalid exit address {address:?}: cross-network destination for peg_address {peg_address:?}"
+            ));
+        }
+    }
+    if dest_net == Some(AddrNet::Mainnet) && is_witness_address(address) && asset_id != BTC_ASSET_ID
+    {
+        return Err(format!(
+            "invalid exit address {address:?}: mainnet Omni ignores witness outputs; asset {asset_id} peg-outs must be P2PKH or P2SH"
+        ));
+    }
+    Ok(())
+}
+
+/// One reserve credit created by exactly one canonical deposit (SR-5).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReserveCredit {
+    pub asset_id: u32,
+    pub amount_atomic: u64,
+    /// L1 height of the deposit, so a reorg rollback debits the same credit.
+    pub block_height: u64,
+}
+
+/// The single reserve turnstile (#535): every bridge reserve credit/debit
+/// goes through here — no endpoint-local reserve mutations. Checked
+/// arithmetic only; zero and overdraft movements are refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReserveTurnstile {
+    balances: BTreeMap<u32, u64>,
+}
+
+impl ReserveTurnstile {
+    pub fn credit(&mut self, asset_id: u32, amount_atomic: u64) -> Result<(), String> {
+        if amount_atomic == 0 {
+            return Err("reserve credit of zero refused".to_string());
+        }
+        let bal = self.balances.entry(asset_id).or_insert(0);
+        *bal = bal
+            .checked_add(amount_atomic)
+            .ok_or_else(|| "reserve credit overflow".to_string())?;
+        Ok(())
+    }
+
+    pub fn debit(&mut self, asset_id: u32, amount_atomic: u64) -> Result<(), String> {
+        if amount_atomic == 0 {
+            return Err("reserve debit of zero refused".to_string());
+        }
+        let bal = self.balances.entry(asset_id).or_insert(0);
+        *bal = bal.checked_sub(amount_atomic).ok_or_else(|| {
+            format!("reserve debit of {amount_atomic} exceeds balance for asset {asset_id}")
+        })?;
+        Ok(())
+    }
+
+    pub fn balance(&self, asset_id: u32) -> u64 {
+        self.balances.get(&asset_id).copied().unwrap_or(0)
+    }
+
+    pub fn is_tracked(&self, asset_id: u32) -> bool {
+        self.balances.contains_key(&asset_id)
+    }
 }
 
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
@@ -498,8 +641,17 @@ pub struct L1BridgeWatcher {
     pub block_hashes: BTreeMap<u64, String>,
     pub last_scanned_height: Option<u64>,
     /// Already-minted L1 deposit keys (Omni txids and `btc:<txid>:<vout>`, idempotent).
+    /// Kept in sync with `minted_deposits` for state-file backwards compatibility.
     pub minted_txids: BTreeSet<String>,
+    /// Canonical minted deposits (SR-5): exactly one record per SR-3
+    /// `CanonicalDepositKey`, so bridge state agrees with the spend store.
+    pub minted_deposits: BTreeMap<CanonicalDepositKey, ReserveCredit>,
+    /// The single reserve turnstile (#535); all reserve credits/debits route here.
+    pub reserve: ReserveTurnstile,
     pub pending_pegouts: Vec<PendingPegout>,
+    /// Peg-outs reserved for broadcast and persisted BEFORE any L1 send
+    /// (checklist 9). Restored on load; never re-released after a crash.
+    pub inflight_pegouts: Vec<PendingPegout>,
     /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
     /// Optional outbound pacing / timing-equalization policy for scans and L1 peg-out broadcasts.
@@ -535,7 +687,10 @@ impl L1BridgeWatcher {
             block_hashes: BTreeMap::new(),
             last_scanned_height: None,
             minted_txids: BTreeSet::new(),
+            minted_deposits: BTreeMap::new(),
+            reserve: ReserveTurnstile::default(),
             pending_pegouts: Vec::new(),
+            inflight_pegouts: Vec::new(),
             state_path: None,
             timing: BridgeTimingPolicy::disabled(),
             timing_origin: Instant::now(),
@@ -571,15 +726,12 @@ impl L1BridgeWatcher {
         };
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create bridge state dir: {e}"))?;
+                fs::create_dir_all(parent).map_err(|e| format!("create bridge state dir: {e}"))?;
             }
         }
         let payload = self.serialize_state_payload();
         let digest = hex::encode(&sha256(payload.as_bytes()));
-        let envelope = format!(
-            "{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n"
-        );
+        let envelope = format!("{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n");
 
         let mut rand_bytes = [0u8; 8];
         crate::secp256k1::fill_os_random(&mut rand_bytes);
@@ -635,11 +787,24 @@ impl L1BridgeWatcher {
             return Err("bridge state file exceeds maximum allowed size".to_string());
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
-        let (last_h, hashes, minted, pegouts) = parse_and_verify_bridge_state(&raw)?;
-        self.last_scanned_height = last_h;
-        self.block_hashes = hashes;
-        self.minted_txids = minted;
-        self.pending_pegouts = pegouts;
+        let st = parse_and_verify_bridge_state(&raw)?;
+        // #689: re-validate every already-queued / in-flight peg-out against
+        // the hardened rules before accepting the state; a peg-out that was
+        // valid when queued but fails now refuses the load (fail-closed).
+        for p in st.pending_pegouts.iter().chain(st.inflight_pegouts.iter()) {
+            validate_exit_address_hardened(&p.exit_address, p.asset_id, &self.peg_address)
+                .map_err(|e| format!("refusing persisted peg-out on load: {e}"))?;
+            if p.amount_atomic == 0 {
+                return Err("refusing persisted peg-out on load: zero amount".to_string());
+            }
+        }
+        self.last_scanned_height = st.last_scanned_height;
+        self.block_hashes = st.block_hashes;
+        self.minted_txids = st.minted_txids;
+        self.minted_deposits = st.minted_deposits;
+        self.reserve = st.reserve;
+        self.pending_pegouts = st.pending_pegouts;
+        self.inflight_pegouts = st.inflight_pegouts;
         Ok(())
     }
 
@@ -671,19 +836,44 @@ impl L1BridgeWatcher {
             out.push_str(&escape_json_str(k));
             out.push('"');
         }
-        out.push_str("],\"pending_pegouts\":[");
-        for (i, p) in self.pending_pegouts.iter().enumerate() {
+        out.push_str("],\"minted_deposits\":[");
+        for (i, (k, c)) in self.minted_deposits.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{}}}",
-                p.asset_id,
-                p.amount_atomic,
-                escape_json_str(&p.exit_address),
-                p.release_after_epoch
+                "{{\"key_hex\":\"{}\",\"asset_id\":{},\"amount_atomic\":{},\"block_height\":{}}}",
+                hex::encode(&k.to_bytes()),
+                c.asset_id,
+                c.amount_atomic,
+                c.block_height
             ));
         }
+        out.push_str("],\"reserve_balances\":[");
+        for (i, (a, b)) in self.reserve.balances.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{{\"asset_id\":{a},\"balance\":{b}}}"));
+        }
+        let write_pegouts = |out: &mut String, list: &[PendingPegout]| {
+            for (i, p) in list.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{}}}",
+                    p.asset_id,
+                    p.amount_atomic,
+                    escape_json_str(&p.exit_address),
+                    p.release_after_epoch
+                ));
+            }
+        };
+        out.push_str("],\"pending_pegouts\":[");
+        write_pegouts(&mut out, &self.pending_pegouts);
+        out.push_str("],\"inflight_pegouts\":[");
+        write_pegouts(&mut out, &self.inflight_pegouts);
         out.push_str("]}");
         out
     }
@@ -721,8 +911,91 @@ impl L1BridgeWatcher {
             .insert(l1_deposit_address.into(), shielded_dest);
     }
 
+    /// Record a minted deposit under its canonical key (SR-5). Returns
+    /// `Ok(false)` without crediting when the key already exists — the same
+    /// deposit presented twice mints exactly one `ReserveCredit`. The credit
+    /// routes through the single `ReserveTurnstile`; `minted_txids` is kept
+    /// in sync for state-file compatibility.
+    pub fn record_minted_deposit(
+        &mut self,
+        key: CanonicalDepositKey,
+        credit: ReserveCredit,
+        legacy_mint_key: &str,
+    ) -> Result<bool, String> {
+        if self.minted_deposits.contains_key(&key) || self.minted_txids.contains(legacy_mint_key) {
+            return Ok(false);
+        }
+        self.reserve.credit(credit.asset_id, credit.amount_atomic)?;
+        self.minted_deposits.insert(key, credit);
+        self.minted_txids.insert(legacy_mint_key.to_string());
+        Ok(true)
+    }
+
+    /// Reserve a peg-out for broadcast: debit the turnstile (when the asset
+    /// is tracked) and persist it as in-flight BEFORE any L1 send
+    /// (checklist 9). Refuses when the same peg-out is already in-flight, so
+    /// a crash/restart can never double-release it. Never releases on error:
+    /// callers leave the entry in-flight when a broadcast fails.
+    pub fn begin_pegout_broadcast(&mut self, exit: &PendingPegout) -> Result<(), String> {
+        self.begin_pegout_broadcast_inner(exit, false)
+    }
+
+    fn begin_pegout_broadcast_inner(
+        &mut self,
+        exit: &PendingPegout,
+        allow_duplicate_chunk: bool,
+    ) -> Result<(), String> {
+        validate_exit_address_hardened(&exit.exit_address, exit.asset_id, &self.peg_address)?;
+        if exit.amount_atomic == 0 {
+            return Err("peg-out of zero refused".to_string());
+        }
+        if !allow_duplicate_chunk && self.inflight_pegouts.contains(exit) {
+            return Err("peg-out already in-flight; refusing double release".to_string());
+        }
+        if self.reserve.is_tracked(exit.asset_id) {
+            self.reserve.debit(exit.asset_id, exit.amount_atomic)?;
+        }
+        self.inflight_pegouts.push(exit.clone());
+        if let Err(e) = self.save_state() {
+            // Roll back the in-memory reservation: nothing was broadcast.
+            self.inflight_pegouts.retain(|p| p != exit);
+            if self.reserve.is_tracked(exit.asset_id) {
+                let _ = self.reserve.credit(exit.asset_id, exit.amount_atomic);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Mark an in-flight peg-out broadcast-complete and persist the removal.
+    pub fn complete_pegout_broadcast(&mut self, exit: &PendingPegout) -> Result<(), String> {
+        if let Some(pos) = self.inflight_pegouts.iter().position(|p| p == exit) {
+            self.inflight_pegouts.remove(pos);
+        }
+        self.save_state()
+    }
+
     /// Roll back tracked block hashes strictly above `height` on L1 chain reorganization.
+    /// Canonical deposits above the rollback point are removed and their
+    /// reserve credits debited back through the turnstile (checklist 3).
     pub fn rollback_to_height(&mut self, height: Option<u64>) {
+        let rolled: Vec<(CanonicalDepositKey, ReserveCredit)> = self
+            .minted_deposits
+            .iter()
+            .filter(|(_, c)| height.is_none_or(|h| c.block_height > h))
+            .map(|(k, c)| (*k, *c))
+            .collect();
+        for (k, c) in rolled {
+            self.minted_deposits.remove(&k);
+            let _ = self.reserve.debit(c.asset_id, c.amount_atomic);
+            let legacy = match k {
+                CanonicalDepositKey::OmniTx(t) => hex::encode(&t),
+                CanonicalDepositKey::BtcOutpoint(op) => {
+                    format!("btc:{}:{}", hex::encode(&op.txid), op.vout)
+                }
+            };
+            self.minted_txids.remove(&legacy);
+        }
         match height {
             Some(h) => {
                 self.block_hashes.retain(|&k, _| k <= h);
@@ -784,8 +1057,8 @@ impl L1BridgeWatcher {
         };
         let mut minted = 0usize;
         let scan_omni = self.allowed_assets.iter().any(|&a| a != BTC_ASSET_ID);
-        let scan_btc = self.allowed_assets.contains(&BTC_ASSET_ID)
-            && !self.btc_deposit_intents.is_empty();
+        let scan_btc =
+            self.allowed_assets.contains(&BTC_ASSET_ID) && !self.btc_deposit_intents.is_empty();
         let btc_deposit_addrs: BTreeSet<String> = if scan_btc {
             self.btc_deposit_intents.keys().cloned().collect()
         } else {
@@ -820,7 +1093,11 @@ impl L1BridgeWatcher {
                     {
                         continue;
                     }
-                    let tx_confs = if tip >= height { confs } else { tx.confirmations };
+                    let tx_confs = if tip >= height {
+                        confs
+                    } else {
+                        tx.confirmations
+                    };
                     if tx_confs < self.min_confirmations {
                         continue;
                     }
@@ -846,10 +1123,21 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
-                    self.minted_txids.insert(txid);
+                    let canon = CanonicalDepositKey::omni_tx_from_hex(&txid)
+                        .map_err(|e| format!("non-canonical Omni deposit txid: {e}"))?;
+                    if self.record_minted_deposit(
+                        canon,
+                        ReserveCredit {
+                            asset_id: tx.property_id,
+                            amount_atomic: tx.amount_atomic,
+                            block_height: height,
+                        },
+                        &txid,
+                    )? {
+                        minted += 1;
+                    }
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;
-                    minted += 1;
                 }
             }
 
@@ -888,10 +1176,24 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
-                    self.minted_txids.insert(mint_key);
+                    let canon = CanonicalDepositKey::btc_outpoint_from_str(&format!(
+                        "{}:{}",
+                        dep.txid, dep.vout
+                    ))
+                    .map_err(|e| format!("non-canonical BTC deposit outpoint: {e}"))?;
+                    if self.record_minted_deposit(
+                        canon,
+                        ReserveCredit {
+                            asset_id: BTC_ASSET_ID,
+                            amount_atomic: dep.amount_sat,
+                            block_height: height,
+                        },
+                        &mint_key,
+                    )? {
+                        minted += 1;
+                    }
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;
-                    minted += 1;
                 }
             }
 
@@ -911,7 +1213,11 @@ impl L1BridgeWatcher {
         // PR #398 finding 2 (PR #410): validate the destination at queue time,
         // so a malformed address is never persisted as a pending exit and the
         // rejection is logged.
-        if let Err(e) = validate_exit_address(&exit.exit_address) {
+        if let Err(e) = validate_exit_address_hardened(
+            &exit.exit_address,
+            exit.asset_id,
+            &self.peg_address.clone(),
+        ) {
             eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
             return Err(e);
         }
@@ -930,7 +1236,9 @@ impl L1BridgeWatcher {
         current_epoch: u32,
     ) -> Result<(), String> {
         let exit_address = exit_address.into();
-        if let Err(e) = validate_exit_address(&exit_address) {
+        if let Err(e) =
+            validate_exit_address_hardened(&exit_address, asset_id, &self.peg_address.clone())
+        {
             eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
             return Err(e);
         }
@@ -975,7 +1283,15 @@ impl L1BridgeWatcher {
             }
         }
 
-        // Persist dequeued state BEFORE broadcasting on L1 so a crash mid-flush cannot double-pay.
+        // Reserve + persist every mature peg-out as in-flight BEFORE any L1
+        // broadcast (checklist 9), so a crash mid-flush restores them as
+        // in-flight and can never double-pay. In-flight entries are never
+        // re-queued here; on broadcast error they stay in-flight.
+        for exit in &mature {
+            // Canonical splitting can yield identical chunks; duplicates
+            // within this one flush batch are distinct broadcasts.
+            self.begin_pegout_broadcast_inner(exit, true)?;
+        }
         self.save_state()?;
 
         // Fisher-Yates shuffle mature peg-outs using the OS CSPRNG
@@ -997,6 +1313,8 @@ impl L1BridgeWatcher {
         let mut sent = Vec::with_capacity(mature.len());
         for exit in mature {
             let broadcast_start = Instant::now();
+            // On broadcast error: propagate, leaving this and all remaining
+            // peg-outs in-flight (never release on error, checklist 9).
             let txid = if exit.asset_id == BTC_ASSET_ID {
                 self.rpc
                     .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
@@ -1008,6 +1326,7 @@ impl L1BridgeWatcher {
                     exit.amount_atomic,
                 )?
             };
+            self.complete_pegout_broadcast(&exit)?;
             sent.push(txid);
             pegout_pacer.wait_from(broadcast_start);
         }
@@ -1036,10 +1355,47 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_and_verify_bridge_state(
-    raw: &str,
-) -> Result<(Option<u64>, BTreeMap<u64, String>, BTreeSet<String>, Vec<PendingPegout>), String> {
+struct ParsedBridgeState {
+    last_scanned_height: Option<u64>,
+    block_hashes: BTreeMap<u64, String>,
+    minted_txids: BTreeSet<String>,
+    minted_deposits: BTreeMap<CanonicalDepositKey, ReserveCredit>,
+    reserve: ReserveTurnstile,
+    pending_pegouts: Vec<PendingPegout>,
+    inflight_pegouts: Vec<PendingPegout>,
+}
+
+/// Parse a JSON array of peg-out objects with the bounded object parser.
+fn parse_pegout_array(arr: &str) -> Result<Vec<PendingPegout>, String> {
+    let mut out = Vec::new();
+    let mut pcur = JsonScan::new(arr);
+    pcur.skip_ws();
+    pcur.consume(b'[');
+    loop {
+        pcur.skip_ws();
+        if pcur.consume(b']') {
+            break;
+        }
+        let item = pcur.capture_value(0)?;
+        out.push(parse_pending_pegout(item)?);
+        pcur.skip_ws();
+        if pcur.consume(b',') {
+            continue;
+        }
+        if pcur.consume(b']') {
+            break;
+        }
+        return Err("expected ',' or ']' in pegout array".to_string());
+    }
+    Ok(out)
+}
+
+fn json_u64_field(item: &str, key: &str) -> Result<u64, String> {
+    extract_json_u64(item, key)
+        .ok_or_else(|| format!("missing/invalid {key} in bridge state entry"))
+}
+
+fn parse_and_verify_bridge_state(raw: &str) -> Result<ParsedBridgeState, String> {
     let mut cur = JsonScan::new(raw);
     cur.skip_ws();
     if !cur.consume(b'{') {
@@ -1111,7 +1467,10 @@ fn parse_and_verify_bridge_state(
     let mut last_scanned_height: Option<u64> = None;
     let mut block_hashes = BTreeMap::new();
     let mut minted_txids = BTreeSet::new();
+    let mut minted_deposits: BTreeMap<CanonicalDepositKey, ReserveCredit> = BTreeMap::new();
+    let mut reserve = ReserveTurnstile::default();
     let mut pending_pegouts = Vec::new();
+    let mut inflight_pegouts = Vec::new();
     loop {
         scur.skip_ws();
         if scur.consume(b'}') {
@@ -1132,10 +1491,10 @@ fn parse_and_verify_bridge_state(
                 if v == "null" {
                     last_scanned_height = None;
                 } else {
-                    last_scanned_height = Some(
-                        v.parse::<u64>()
-                            .map_err(|_| "invalid last_scanned_height in bridge state".to_string())?,
-                    );
+                    last_scanned_height =
+                        Some(v.parse::<u64>().map_err(|_| {
+                            "invalid last_scanned_height in bridge state".to_string()
+                        })?);
                 }
             }
             "block_hashes" if scur.peek() == Some(b'{') => {
@@ -1192,25 +1551,73 @@ fn parse_and_verify_bridge_state(
                 }
             }
             "pending_pegouts" if scur.peek() == Some(b'[') => {
+                pending_pegouts = parse_pegout_array(scur.capture_value(0)?)?;
+            }
+            "inflight_pegouts" if scur.peek() == Some(b'[') => {
+                inflight_pegouts = parse_pegout_array(scur.capture_value(0)?)?;
+            }
+            "minted_deposits" if scur.peek() == Some(b'[') => {
                 let arr = scur.capture_value(0)?;
-                let mut pcur = JsonScan::new(arr);
-                pcur.skip_ws();
-                pcur.consume(b'[');
+                let mut dcur = JsonScan::new(arr);
+                dcur.skip_ws();
+                dcur.consume(b'[');
                 loop {
-                    pcur.skip_ws();
-                    if pcur.consume(b']') {
+                    dcur.skip_ws();
+                    if dcur.consume(b']') {
                         break;
                     }
-                    let item = pcur.capture_value(0)?;
-                    pending_pegouts.push(parse_pending_pegout(item)?);
-                    pcur.skip_ws();
-                    if pcur.consume(b',') {
+                    let item = dcur.capture_value(0)?;
+                    let key_hex = extract_json_str(item, "key_hex")
+                        .ok_or_else(|| "missing key_hex in minted_deposits".to_string())?;
+                    if key_hex.len() > 2 * CanonicalDepositKey::BTC_OUTPOINT_ENCODED_LEN {
+                        return Err("minted_deposits key_hex over-long".to_string());
+                    }
+                    let key_bytes = hex::decode(&key_hex)
+                        .map_err(|_| "minted_deposits key_hex is not hex".to_string())?;
+                    let key = CanonicalDepositKey::from_bytes(&key_bytes)
+                        .map_err(|e| format!("minted_deposits key: {e}"))?;
+                    let credit = ReserveCredit {
+                        asset_id: json_u64_field(item, "asset_id")? as u32,
+                        amount_atomic: json_u64_field(item, "amount_atomic")?,
+                        block_height: json_u64_field(item, "block_height")?,
+                    };
+                    if credit.amount_atomic == 0 || minted_deposits.insert(key, credit).is_some() {
+                        return Err("duplicate or zero minted_deposits entry".to_string());
+                    }
+                    dcur.skip_ws();
+                    if dcur.consume(b',') {
                         continue;
                     }
-                    if pcur.consume(b']') {
+                    if dcur.consume(b']') {
                         break;
                     }
-                    return Err("expected ',' or ']' in pending_pegouts".to_string());
+                    return Err("expected ',' or ']' in minted_deposits".to_string());
+                }
+            }
+            "reserve_balances" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut rcur = JsonScan::new(arr);
+                rcur.skip_ws();
+                rcur.consume(b'[');
+                loop {
+                    rcur.skip_ws();
+                    if rcur.consume(b']') {
+                        break;
+                    }
+                    let item = rcur.capture_value(0)?;
+                    let asset = json_u64_field(item, "asset_id")? as u32;
+                    let balance = json_u64_field(item, "balance")?;
+                    if reserve.balances.insert(asset, balance).is_some() {
+                        return Err("duplicate reserve_balances entry".to_string());
+                    }
+                    rcur.skip_ws();
+                    if rcur.consume(b',') {
+                        continue;
+                    }
+                    if rcur.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in reserve_balances".to_string());
                 }
             }
             _ => {
@@ -1230,12 +1637,15 @@ fn parse_and_verify_bridge_state(
     if schema != BRIDGE_STATE_SCHEMA {
         return Err(format!("unsupported bridge state schema '{schema}'"));
     }
-    Ok((
+    Ok(ParsedBridgeState {
         last_scanned_height,
         block_hashes,
         minted_txids,
+        minted_deposits,
+        reserve,
         pending_pegouts,
-    ))
+        inflight_pegouts,
+    })
 }
 
 fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
@@ -1280,12 +1690,10 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
                 exit_address = Some(cur.parse_string()?);
             }
             "release_after_epoch" => {
-                release_after_epoch = Some(
-                    cur.capture_value(0)?
-                        .trim()
-                        .parse::<u32>()
-                        .map_err(|_| "invalid release_after_epoch in pending_pegout".to_string())?,
-                );
+                release_after_epoch =
+                    Some(cur.capture_value(0)?.trim().parse::<u32>().map_err(|_| {
+                        "invalid release_after_epoch in pending_pegout".to_string()
+                    })?);
             }
             _ => {
                 cur.skip_value(0)?;
@@ -1549,10 +1957,7 @@ fn parse_single_tx_deposits(
         return Err("expected ',' or '}' in tx object".to_string());
     }
 
-    if is_coinbase
-        || txid.len() != 64
-        || !txid.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if is_coinbase || txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(());
     }
     let Some(vouts_raw) = vout_slice else {
@@ -2019,7 +2424,11 @@ fn extract_decimal_8_atomic(json: &str, key: &str) -> Option<u64> {
         Some((w, f)) => (w, f),
         None => (s.as_str(), ""),
     };
-    let whole: u64 = if whole_s.is_empty() { 0 } else { whole_s.parse().ok()? };
+    let whole: u64 = if whole_s.is_empty() {
+        0
+    } else {
+        whole_s.parse().ok()?
+    };
     let mut frac_pad = String::with_capacity(8);
     for ch in frac_s.chars().take(8) {
         frac_pad.push(ch);
@@ -2095,10 +2504,17 @@ mod exit_address_tests {
         let mut bad_exit = exit(1, 500);
         bad_exit.exit_address = "bc1qnotarealaddress".to_string();
         assert!(w.queue_pegout(bad_exit).is_err());
-        assert!(w.pending_pegouts.is_empty(), "rejected exit must not persist");
-        assert!(w.queue_pegout_at_epoch(1, 500, "tb1qnotarealaddress", 0).is_err());
+        assert!(
+            w.pending_pegouts.is_empty(),
+            "rejected exit must not persist"
+        );
+        assert!(w
+            .queue_pegout_at_epoch(1, 500, "tb1qnotarealaddress", 0)
+            .is_err());
         assert!(w.pending_pegouts.is_empty());
-        assert!(w.queue_pegout_at_epoch(1, 500, "not-an-address", 0).is_err());
+        assert!(w
+            .queue_pegout_at_epoch(1, 500, "not-an-address", 0)
+            .is_err());
         assert!(w.pending_pegouts.is_empty());
         // A well-formed exit still queues normally.
         assert!(w.queue_pegout(exit(1, 500)).is_ok());
