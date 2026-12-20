@@ -252,7 +252,7 @@ fn test_full_rust_pool_wallet_and_2of3_operator_e2e() {
     assert_eq!(torn, 0);
     assert_eq!(replayed.state_root(), live_root);
     assert_eq!(replayed.notes.len(), 12); // 8 peg-ins + 2 outputs (Alice->Bob) + 2 outputs (Bob->Alice batched)
-    assert_eq!(replayed.nullifiers.len(), 2);
+    assert_eq!(replayed.nullifiers().len(), 2);
 
     alice_srv.stop();
     bob_srv.stop();
