@@ -41,6 +41,7 @@ pub mod shielded;
 pub mod shielded_m2;
 pub mod shielded_v2;
 pub mod subaddress;
+pub mod supply_check;
 pub mod surjection;
 pub mod swap_lock;
 pub mod timing;
