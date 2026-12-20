@@ -150,6 +150,30 @@
     window.setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 3400);
   }
 
+
+  // ---- Technical-details cards (job 1845 item 4 remainder): the output
+  // element shows a short human summary; the raw JSON moves into a
+  // collapsible <details> card inserted right after it. DOM APIs only
+  // (createElement / textContent) - no markup-string injection anywhere.
+  function showTechnical(outId, summary, data) {
+    const el = $(outId);
+    if (!el) return;
+    el.textContent = summary;
+    const prev = document.querySelector('details.tech-details[data-for="' + outId + '"]');
+    if (prev && prev.parentNode) prev.parentNode.removeChild(prev);
+    const details = document.createElement("details");
+    details.className = "tech-details";
+    details.setAttribute("data-for", outId);
+    const sum = document.createElement("summary");
+    sum.textContent = "Technical details";
+    const pre = document.createElement("pre");
+    pre.className = "out tech-out";
+    pre.textContent = pretty(data);
+    details.appendChild(sum);
+    details.appendChild(pre);
+    if (el.parentNode) el.parentNode.insertBefore(details, el.nextSibling);
+  }
+
   // ---- Zero-dependency QR encoder (job 1845 item 2): byte mode, ECC M,
   // versions 1-10, mask 0. Verified byte-for-byte against a reference encoder
   // and by decoding rendered matrices with an independent QR decoder.
@@ -745,7 +769,8 @@ function qrMatrix(text) {
         ? "Generating 64-bit Bulletproof + Triptych proof and queueing in shuffled epoch batch…"
         : "Generating 64-bit Bulletproof + Triptych proof and submitting to shielded pool…";
       const res = await api("POST", "/api/v1/shielded/send", built.payload);
-      $("out-studio-send").textContent = pretty(res.data);
+      showTechnical("out-studio-send", res.ok ? "Done - your private send was submitted." : "That send did not go through - see Technical details.", res.data);
+      if (res.ok) showToast("Sent");
     } else if (currentMode === "qsb_l1") {
       if ($("qsb-live-dest") && dest) {
         $("qsb-live-dest").value = dest;
@@ -1130,14 +1155,14 @@ function qrMatrix(text) {
   $("btn-l1-info").addEventListener("click", async () => {
     $("out-l1-info").textContent = "Querying omni_getinfo…";
     const res = await api("POST", "/api/v1/l1/rpc", { jsonrpc: "1.0", id: 1, method: "omni_getinfo", params: [] });
-    $("out-l1-info").textContent = pretty(res.data);
+    showTechnical("out-l1-info", res.ok ? "Node info loaded." : "Could not load node info - see Technical details.", res.data);
   });
 
   $("btn-l1-prop").addEventListener("click", async () => {
     const id = parseInt($("l1-prop-id").value, 10) || 1;
     $("out-l1-lookup").textContent = "Querying property #" + id + "…";
     const res = await api("POST", "/api/v1/l1/rpc", { jsonrpc: "1.0", id: 2, method: "omni_getproperty", params: [id] });
-    $("out-l1-lookup").textContent = pretty(res.data);
+    showTechnical("out-l1-lookup", res.ok ? "Property loaded." : "Property lookup failed - see Technical details.", res.data);
   });
 
   $("btn-l1-addr").addEventListener("click", async () => {
@@ -1153,7 +1178,7 @@ function qrMatrix(text) {
       method: "omni_getallbalancesforaddress",
       params: [addr],
     });
-    $("out-l1-lookup").textContent = pretty(res.data);
+    showTechnical("out-l1-lookup", res.ok ? "Balances loaded." : "Balance lookup failed - see Technical details.", res.data);
   });
 
   // Shielded Layer
@@ -1174,7 +1199,7 @@ function qrMatrix(text) {
     if (picked) {
       lastMsc1Address = picked;
     }
-    $("out-sh-state").textContent = pretty({ address: addr.data, balance: bal.data });
+    showTechnical("out-sh-state", picked ? "Your private address and balances are up to date." : "Shielded wallet not connected - see Technical details.", { address: addr.data, balance: bal.data });
   }
 
   $("btn-sh-refresh").addEventListener("click", refreshShielded);
@@ -1203,20 +1228,21 @@ function qrMatrix(text) {
   $("btn-sh-sync").addEventListener("click", async () => {
     $("out-sh-state").textContent = "Syncing shielded pool…";
     const res = await api("POST", "/api/v1/shielded/sync", {});
-    $("out-sh-state").textContent = pretty(res.data);
+    showTechnical("out-sh-state", res.ok ? "Synced." : "Sync did not complete - see Technical details.", res.data);
+    if (res.ok) showToast("Synced");
   });
   $("btn-sh-cover").addEventListener("click", async () => {
     const assetId = parseAssetId($("sh-asset"), 1);
     $("out-sh-state").textContent = "Proving & queueing uniform 2-output cover traffic for asset #" + assetId + "…";
     const res = await api("POST", "/api/v1/shielded/cover", { asset_id: assetId });
-    $("out-sh-state").textContent = pretty(res.data);
+    showTechnical("out-sh-state", res.ok ? "Cover traffic queued." : "Cover traffic was not queued - see Technical details.", res.data);
   });
   $("btn-sh-audit").addEventListener("click", async () => {
     if (!window.confirm("Export read-only incoming auditor view key? It grants visibility of incoming notes/memos without spend authority.")) {
       return;
     }
     const res = await api("GET", "/api/v1/shielded/audit-key");
-    $("out-sh-state").textContent = pretty(res.data);
+    showTechnical("out-sh-state", res.ok ? "Auditor view key exported - keep it private." : "Audit-key export failed - see Technical details.", res.data);
   });
   $("btn-sh-send").addEventListener("click", async () => {
     const amount = parseInt($("sh-amount").value, 10) || 0;
@@ -1240,7 +1266,8 @@ function qrMatrix(text) {
       ? "Proving 64-bit Bulletproof + Triptych transfer for shuffled epoch batch…"
       : "Proving 64-bit Bulletproof + Triptych transfer…";
     const res = await api("POST", "/api/v1/shielded/send", built.payload);
-    $("out-sh-send").textContent = pretty(res.data);
+    showTechnical("out-sh-send", res.ok ? "Done - your private transfer was submitted." : "That transfer did not go through - see Technical details.", res.data);
+    if (res.ok) showToast("Sent");
   });
 
   function renderSubaddressList(items) {
