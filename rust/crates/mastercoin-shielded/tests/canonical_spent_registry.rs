@@ -56,10 +56,13 @@
 //! WAL append in `register_bound_note`/`import_confirmed_l1_exit`
 //! (or either replay arm) makes the across-restart tests fail;
 //! deleting the reserved-token check makes the queue-race test fail.
-//! Deleting `check_l1_exit_rollback`'s pair-present gate lets a
-//! rollback resurrect a pool-spent note (the slice-3 rollback test
-//! fails); deleting the rollback WAL append or its replay arm
-//! makes the rollback-across-restart test fail.
+//! Deleting `check_l1_exit_rollback`'s pair-present gate alone
+//! fails the no-pool-lineage rollback test below: with no lineage
+//! registered, no lineage-state branch can refuse a forged-pair
+//! (or replayed) rollback, so only the pair gate stops it from
+//! un-spending the commitment (#625 verify pack F2). Deleting the
+//! rollback WAL append or its replay arm makes the
+//! rollback-across-restart test fail.
 
 use mastercoin_shielded::force_exit::{
     derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger, Outpoint,
@@ -636,4 +639,89 @@ fn l1_exit_rollback_survives_wal_replay() {
     replayed
         .submit_transfer_m2(&bytes)
         .expect("rolled-back note must spend in-pool after restart");
+}
+
+/// F2 regression (#625 verify pack): an exit imported for a note
+/// with NO pool lineage (bound in the `BindingRegistry`, but
+/// `register_bound_note` was never called) still records the
+/// pair + commitment in the canonical registry, and its reorg
+/// rollback is gated ONLY by `check_l1_exit_rollback`'s
+/// pair-present gate — there is no lineage-state branch to refuse
+/// a forged-pair or replayed rollback. Deleting that gate alone
+/// makes this test fail (the forged rollback below would succeed
+/// and un-spend the commitment).
+#[test]
+fn l1_exit_rollback_without_pool_lineage_pair_gate() {
+    let mut f = fixture();
+    // Bind note 0 to a vault WITHOUT registering a pool lineage:
+    // `bind_note0` minus its `register_bound_note` call.
+    let vault = Outpoint { tx_hash: [0xE1; 32], vout: 0 };
+    let mut binding = BindingRegistry::new(0);
+    binding.bind(&f.commitments[0], &vault, 100_000).unwrap();
+    let pair_nf = derive_nullifier(&f.commitments[0], &vault);
+    let mut ledger = ExitLedger::new();
+    assert!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).is_none(),
+        "fixture must have no pool lineage for note 0"
+    );
+
+    // The exit imports on pair + commitment alone; no lineage is
+    // created by the import, and the note can no longer be bound.
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert!(f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+    assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    assert!(f.pool.spent_registry.lineage(&f.commitments[0]).is_none());
+    assert!(ledger.is_nullifier_spent(&pair_nf));
+    let token = key_image_link_token(&key_image_of(&f, 0));
+    assert!(
+        f.pool.register_bound_note(&f.commitments[0], token).is_err(),
+        "an exited note must not become bindable afterwards"
+    );
+
+    // ATTACK: a rollback naming a forged pair-nullifier must be
+    // refused by the pair-present gate itself (registry level,
+    // where no ledger evidence check can mask it), mutating
+    // nothing.
+    let root_after_exit = f.pool.state_root();
+    let err = f
+        .pool
+        .spent_registry
+        .rollback_l1_exit_spent(&f.commitments[0], &[0x9E; 32])
+        .expect_err("ATTACK SUCCEEDED: forged-pair rollback un-spent a no-lineage exit");
+    assert!(err.contains("rollback refused"), "got: {err}");
+    assert!(f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+    assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    assert_eq!(f.pool.state_root(), root_after_exit);
+
+    // The genuine reorg rollback un-spends pair + commitment on
+    // both sides, still without any lineage.
+    assert_eq!(
+        f.pool
+            .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf))),
+        Ok(true)
+    );
+    assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+    assert!(!f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    assert!(f.pool.spent_registry.lineage(&f.commitments[0]).is_none());
+    assert!(!ledger.is_nullifier_spent(&pair_nf), "ledger must un-spend");
+
+    // REPLAY: the same rollback a second time reaches the registry
+    // with the pair now absent and no lineage branch to refuse it;
+    // only the pair-present gate refuses, mutating nothing.
+    let root_after_rollback = f.pool.state_root();
+    let err = f
+        .pool
+        .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf)))
+        .expect_err("ATTACK SUCCEEDED: replayed rollback accepted for a no-lineage note");
+    assert!(err.contains("rollback refused"), "got: {err}");
+    assert!(!f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    assert_eq!(f.pool.state_root(), root_after_rollback);
 }

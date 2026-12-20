@@ -1679,7 +1679,7 @@ fn handle_pool_http(
             ));
         }
         let nfs: Vec<String> = st
-            .nullifiers
+            .nullifiers()
             .iter()
             .map(|nf| format!(r#""{}""#, hex::encode(nf)))
             .collect();
