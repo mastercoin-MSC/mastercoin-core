@@ -27,6 +27,7 @@ use mastercoin_wire::address::Network;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::pq_hash::{HashMerkleKeypair, ZeroizingSeed};
+use mastercoin_wire::single_use::SingleUseStore;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,6 +91,7 @@ fn print_usage() {
          \x20               [--token-id <64hex>] [--network mainnet|testnet|regtest]\n\
          \x20 blind-sign (--wif <wif> | --wif-file <path>)\n\
          \x20            (--nonce-wif <wif> | --nonce-wif-file <path>) --blinded-challenge <64hex>\n\
+         \x20            [--nonce-registry <path>]\n\
          \x20 blind-review --issuer <66hex> --subject <66hex> --role <role> --token-id <64hex>\n\
          \x20              (--reviewer-wif <wif> | --reviewer-wif-file <path>)\n\
          \x20              --blind-r <66hex> --blind-s <64hex> (--alpha <64hex> | --alpha-file <path>)\n\
@@ -614,6 +616,27 @@ fn cmd_blind_request(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn sibling_su_path(file_path: &str) -> PathBuf {
+    PathBuf::from(format!("{}.su", file_path))
+}
+
+fn burn_secret_file(path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("stat secret file '{}': {}", path.display(), e))?
+        .len() as usize;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open secret file '{}': {}", path.display(), e))?;
+    f.write_all(&vec![0u8; len])
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("overwrite secret file '{}': {}", path.display(), e))?;
+    drop(f);
+    std::fs::remove_file(path)
+        .map_err(|e| format!("remove secret file '{}': {}", path.display(), e))
+}
+
 fn cmd_blind_sign(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
@@ -622,13 +645,30 @@ fn cmd_blind_sign(args: &[String]) -> Result<(), String> {
             "--wif-file",
             "--nonce-wif",
             "--nonce-wif-file",
+            "--nonce-registry",
             "--blinded-challenge",
         ],
     )?;
+    let registry_path: PathBuf = match flags.get("--nonce-registry") {
+        Some(p) => PathBuf::from(p),
+        None => match flags.get("--nonce-wif-file") {
+            Some(p) => sibling_su_path(p),
+            None => {
+                return Err(
+                    "--nonce-registry <path> is required when --nonce-wif is inline".to_string(),
+                )
+            }
+        },
+    };
     let issuer_sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
     let nonce_sk = load_secret_key_from_flags(&flags, "--nonce-wif", "--nonce-wif-file")?;
     let blinded_c = parse_bytes_32(req_flag(&flags, "--blinded-challenge")?, "--blinded-challenge")?;
-    let blind_s = BlindReviewToken::issue_blind_signature(&issuer_sk, nonce_sk, &blinded_c)?;
+    let store = SingleUseStore::open(&registry_path).map_err(|e| e.to_string())?;
+    let blind_s =
+        BlindReviewToken::issue_blind_signature_guarded(&store, &issuer_sk, nonce_sk, &blinded_c)?;
+    if let Some(p) = flags.get("--nonce-wif-file") {
+        burn_secret_file(Path::new(p))?;
+    }
     println!("{{\"blind_s\":\"{}\"}}", hex::encode(&blind_s));
     Ok(())
 }
