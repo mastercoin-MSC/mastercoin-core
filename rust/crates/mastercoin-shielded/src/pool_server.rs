@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
-use crate::force_exit::{BindingRegistry, ConfirmedExitEvidence, ExitLedger};
+use crate::force_exit::{
+    BindingRegistry, ConfirmedExitEvidence, ExitLedger, FxResult, NoteRotation, Outpoint,
+    SpentOracle, VaultDescriptor, EXIT_PREIMAGE_LEN,
+};
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
 use crate::secp256k1::{AffinePoint, Scalar};
@@ -259,12 +262,15 @@ pub struct LineageRecord {
 /// the cross-path exclusion survives restart and a reorged-out exit
 /// un-spends on BOTH the ledger and this registry in one pool call
 /// (`rollback_confirmed_l1_exit`); pool-spend facts are replayable
-/// because replay re-runs the same transfer path. Still outstanding
-/// (plan Jobs 2/4/6): DB-1 lineage `Reserved`/confirm/abort
-/// transitions, rotation token retirement, bulk reorg
+/// because replay re-runs the same transfer path. The peg-in bind
+/// wiring (plan Job 6 / #650 D1) is `peg_in_bound` /
+/// `peg_in_with_link_token` below, and rotation planning consults
+/// this registry through `SpentOracle` (#650 D3). Still
+/// outstanding (plan Jobs 2/4): DB-1 lineage `Reserved`/confirm/
+/// abort transitions, rotation token retirement, bulk reorg
 /// `unwind_to_height` (slice 3 rolls back one verified exit at a
 /// time, as the L1 scanner reports it), signature-bound rotation,
-/// and the remaining production wiring (peg-in bind, daemon e2e).
+/// and daemon e2e production wiring.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpentRegistry {
     /// Raw spent key images the pool has actually seen presented.
@@ -552,6 +558,21 @@ impl SpentRegistry {
     }
 }
 
+/// The canonical registry IS the rotation spent oracle (#650 D3):
+/// it sees in-pool spends, queued reservations' spent marks, and
+/// L1-exit spent facts, where the exit-only `ExitLedger` sees
+/// only the last. `ShieldedPoolState::plan_note_rotation` passes
+/// this registry, never the ledger.
+impl SpentOracle for SpentRegistry {
+    fn note_is_spent(&self, note_commitment: &[u8; 33]) -> bool {
+        self.is_note_spent(note_commitment)
+    }
+
+    fn nullifier_is_spent(&self, nullifier: &[u8; 32]) -> bool {
+        self.is_pair_nullifier_spent(nullifier)
+    }
+}
+
 /// Core deterministic state machine for the M2 shielded federation pool.
 pub struct ShieldedPoolState {
     pub pool_id: [u8; 32],
@@ -670,9 +691,11 @@ impl ShieldedPoolState {
     }
 
     /// Register a vault-bound note's key-image link token with the
-    /// canonical spent registry (#306 plan section 2.3). Library
-    /// level; the peg-in-vault wiring that calls this in production
-    /// is Job 6. Slice 2: when a WAL is configured the registration
+    /// canonical spent registry (#306 plan section 2.3). The
+    /// production peg-in paths call this for the caller:
+    /// `peg_in_bound` (library, binds the vault too) and the HTTP
+    /// peg-in when the request carries `link_token` (#650 D1).
+    /// Slice 2: when a WAL is configured the registration
     /// is recorded BEFORE the registry mutates, so
     /// `replay_from_wal` restores the lineage and a restart can
     /// never make a bound note spendable on both paths again.
@@ -815,6 +838,10 @@ impl ShieldedPoolState {
     }
 
     /// Append a peg-in note (validates curve points, persists to WAL if configured).
+    /// This is the UNBOUND peg-in (plan 2.8): the note has no vault
+    /// binding and no registered lineage. A vault-bound peg-in must
+    /// go through [`Self::peg_in_bound`], which registers the
+    /// lineage in the same call (#650 D1).
     pub fn peg_in(
         &mut self,
         commitment: [u8; 33],
@@ -822,6 +849,103 @@ impl ShieldedPoolState {
         envelope_bytes: Vec<u8>,
     ) -> Result<usize, String> {
         self.apply_pegin_inner(commitment, note_pk, envelope_bytes, true)
+    }
+
+    /// Peg in a note AND register its key-image lineage with the
+    /// canonical spent registry in ONE call (#306 plan 2.3, #650
+    /// D1). Before this entry point existed, registration was a
+    /// separate manual step only tests performed, so a
+    /// bound-but-unregistered note stayed spendable on BOTH the
+    /// in-pool M2 path and the L1 force-exit path (RT-01).
+    ///
+    /// Ordering is fail-closed: every refusal (off-curve points,
+    /// duplicate pool commitment, unregistrable lineage) is
+    /// checked before anything mutates, and the lineage
+    /// registration — WAL-recorded by `register_bound_note` —
+    /// lands BEFORE the note enters the pool, so no observable
+    /// state ever holds a spendable note whose lineage the
+    /// registry does not know. If the peg-in itself then fails
+    /// (WAL I/O only; the points already validated), the lineage
+    /// stays registered and the commitment can never be silently
+    /// re-pegged unbound.
+    pub fn peg_in_with_link_token(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        link_token: [u8; 32],
+    ) -> Result<usize, String> {
+        let c = AffinePoint::from_bytes(&commitment)
+            .map_err(|e| format!("pegin commitment: {e}"))?;
+        let p = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
+        if !c.is_on_curve() || !p.is_on_curve() {
+            return Err("pegin points must be on secp256k1".to_string());
+        }
+        if self.notes.iter().any(|n| n.commitment == commitment) {
+            return Err("pegin commitment already in pool".to_string());
+        }
+        self.register_bound_note(&commitment, link_token)?;
+        self.peg_in(commitment, note_pk, envelope_bytes)
+    }
+
+    /// The production vault-bound peg-in (#650 D1, plan Job 6):
+    /// bind the note to its vault in the caller's
+    /// `BindingRegistry` AND peg it into the pool with its lineage
+    /// registered, as one call that refuses before mutating either
+    /// side. `check_bindable` and the lineage/point pre-checks in
+    /// `peg_in_with_link_token` all run first; the final `bind`
+    /// re-runs the same checks under `&mut` with no interleaving
+    /// mutation, so it cannot refuse after the pool half landed.
+    /// Returns `(note_index, binding_index)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peg_in_bound(
+        &mut self,
+        binding_registry: &mut BindingRegistry,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        vault_outpoint: &Outpoint,
+        denomination_sats: u64,
+        link_token: [u8; 32],
+    ) -> Result<(usize, u64), String> {
+        binding_registry
+            .check_bindable(&commitment, vault_outpoint)
+            .map_err(|e| format!("{e:?}"))?;
+        let note_index =
+            self.peg_in_with_link_token(commitment, note_pk, envelope_bytes, link_token)?;
+        let binding_index = binding_registry
+            .bind(&commitment, vault_outpoint, denomination_sats)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok((note_index, binding_index))
+    }
+
+    /// Plan a note rotation with the spent decision routed through
+    /// THIS pool's canonical [`SpentRegistry`] (#650 D3) — never
+    /// the exit-only `ExitLedger`, which cannot see in-pool
+    /// spends. A note already spent on either path is refused
+    /// with `DoubleClaim` before the binding moves; see
+    /// `force_exit::plan_note_rotation` for the rotation itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_note_rotation(
+        &self,
+        binding_registry: &mut BindingRegistry,
+        note_commitment: &[u8; 33],
+        old: &(Outpoint, VaultDescriptor),
+        new_outpoint: Outpoint,
+        new_holder: [u8; 33],
+        new_preimage: [u8; EXIT_PREIMAGE_LEN],
+        authorizing_holder_pubkey: &[u8; 33],
+    ) -> FxResult<NoteRotation> {
+        crate::force_exit::plan_note_rotation(
+            binding_registry,
+            &self.spent_registry,
+            note_commitment,
+            old,
+            new_outpoint,
+            new_holder,
+            new_preimage,
+            authorizing_holder_pubkey,
+        )
     }
 
     fn apply_pegin_inner(
@@ -2001,10 +2125,38 @@ fn process_pegin(
     if c_v.len() != 33 || p_v.len() != 33 {
         return ("400 Bad Request", r#"{"error":"points must be 33 bytes"}"#.to_string());
     }
+    // Vault-bound peg-ins carry the holder-computed key-image link
+    // token: when present (and exactly 32 bytes), the peg-in
+    // registers the lineage with the canonical spent registry in
+    // the same request (#650 D1) instead of leaving registration
+    // to a separate manual step no production caller made.
+    let link_token = match extract_json_str(body, "link_token") {
+        None => None,
+        Some(t_hex) => match hex::decode(&t_hex) {
+            Ok(t_v) if t_v.len() == 32 => {
+                Some(<[u8; 32]>::try_from(t_v.as_slice()).unwrap())
+            }
+            _ => {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"link_token must be 32 bytes hex"}"#.to_string(),
+                )
+            }
+        },
+    };
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
-    match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
+    let pegin = match link_token {
+        Some(token) => st.peg_in_with_link_token(
+            c_v.try_into().unwrap(),
+            p_v.try_into().unwrap(),
+            ev_v,
+            token,
+        ),
+        None => st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v),
+    };
+    match pegin {
         Ok(idx) => {
             let resp = format!(
                 r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,
