@@ -6,7 +6,23 @@
 //! rollbacks, and damaged snapshots.
 
 use mastercoin_wire::hash::sha256;
-use mastercoin_wire::pq_hash::{HashMerkleKeypair, ZeroizingSeed};
+use mastercoin_wire::pq_hash::{
+    HashMerkleKeypair, HashMerkleSignature, WotsPlusSignature, ZeroizingSeed, WOTS_LEN,
+};
+
+/// Zero-chain placeholder signature (SR-1/#623): never dummy-sign a real leaf, or the
+/// one-time pin would burn it before the real sighash signature at the same leaf.
+fn placeholder_sig(keys: &HashMerkleKeypair, leaf_index: u32) -> HashMerkleSignature {
+    HashMerkleSignature {
+        height: keys.height(),
+        leaf_index,
+        pub_seed: keys.pub_seed(),
+        wots_sig: WotsPlusSignature {
+            chains: [[0u8; 32]; WOTS_LEN],
+        },
+        auth_path: vec![[0u8; 32]; keys.height() as usize],
+    }
+}
 use mastercoin_wire::shielded_v3::*;
 use mastercoin_wire::shielded_v3_settlement::*;
 
@@ -113,7 +129,7 @@ impl Pool {
                     nullifier: derive_nullifier_v3(&s.owner.prf(), &commitment, s.position)
                         .unwrap(),
                     owner_pq_root: s.owner.keys.root(),
-                    pq_signature: s.owner.keys.sign_at_leaf(s.leaf, &[9; 32]).unwrap(),
+                    pq_signature: placeholder_sig(&s.owner.keys, s.leaf),
                 }
             })
             .collect();
@@ -146,7 +162,14 @@ impl Pool {
         // structurally invalid bundles, whose placeholder signatures are then left in place.
         if let Ok(sighash) = bundle.sighash() {
             for (input, s) in bundle.inputs.iter_mut().zip(spends) {
-                input.pq_signature = s.owner.keys.sign_at_leaf(s.leaf, &sighash).unwrap();
+                // Cloned fixture (SR-1/#623): the honest signer now pins one digest per
+                // leaf, so leaf-reuse *attack* bundles can only be built the way an
+                // attacker would — from a cloned key. The settlement registry, not the
+                // signer, is the layer under test here and must still refuse them.
+                let fixture =
+                    HashMerkleKeypair::from_zeroizing_seed(&seed(s.owner.seed_byte), s.owner.keys.height())
+                        .unwrap();
+                input.pq_signature = fixture.sign_at_leaf(s.leaf, &sighash).unwrap();
             }
         }
         let witnesses = spends

@@ -899,7 +899,22 @@ impl ShieldedV3Bundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pq_hash::HashMerkleKeypair;
+    use crate::pq_hash::{HashMerkleKeypair, WotsPlusSignature, WOTS_LEN};
+
+    /// Zero-chain placeholder signature (SR-1/#623): never dummy-sign a real leaf, or the
+    /// one-time pin would burn it before the real sighash signature. The bundle sighash
+    /// does not cover signatures, so placeholders are replaced after `sighash()`.
+    fn placeholder_sig(kp: &HashMerkleKeypair, leaf_index: u32) -> HashMerkleSignature {
+        HashMerkleSignature {
+            height: kp.height(),
+            leaf_index,
+            pub_seed: kp.pub_seed(),
+            wots_sig: WotsPlusSignature {
+                chains: [[0u8; 32]; WOTS_LEN],
+            },
+            auth_path: vec![[0u8; 32]; kp.height() as usize],
+        }
+    }
 
     #[test]
     fn incremental_frontier_matches_sparse_tree_and_merkle_proof_roundtrips() {
@@ -996,8 +1011,8 @@ mod tests {
         let c_out_bob = out_bob.commitment().unwrap();
         let c_out_chg = out_chg.commitment().unwrap();
 
-        let dummy_sig = alice_kp.sign_at_leaf(0, &[0x99; 32]).unwrap();
-        let dummy_sig_1 = alice_kp.sign_at_leaf(1, &[0x99; 32]).unwrap();
+        let dummy_sig = placeholder_sig(&alice_kp, 0);
+        let dummy_sig_1 = placeholder_sig(&alice_kp, 1);
         let mut bundle = ShieldedV3Bundle {
             version: SHIELDED_V3_VERSION,
             network: ShieldedV3Network::Mainnet,
