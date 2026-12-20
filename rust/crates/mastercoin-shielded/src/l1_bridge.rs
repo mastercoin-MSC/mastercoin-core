@@ -3110,7 +3110,7 @@ mod exit_address_and_turnstile_tests {
         assert!(w.pending_pegouts.is_empty());
         // A well-formed exit still queues normally (with verified reserve
         // credited, so the turnstile check in queue_pegout also passes).
-        w.credit_reserve(1, 500);
+        w.credit_reserve(1, "mint-txid-malformed-exit", 100, 500);
         assert!(w.queue_pegout(exit(1, 500)).is_ok());
         assert_eq!(w.pending_pegouts.len(), 1);
     }
