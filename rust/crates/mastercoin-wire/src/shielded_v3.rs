@@ -290,6 +290,13 @@ pub struct L1DepositId {
 
 /// Compute the deterministic `shielded v3` nullifier:
 /// `HMAC-SHA256(key = "Mastercoin:Nullifier:v3", msg = nullifier_prf_seed_32 || note_commitment_32 || leaf_position_u32_be)`.
+///
+/// #306 fence (canonical spent-registry plan section 2.7): no note
+/// with a vault binding may be spent through any path that does not
+/// register its spend-nullifier's link token with the pool's
+/// `SpentRegistry` at bind time. V3 settlement does not do so yet,
+/// so vault-bound notes must never be spent via this derivation
+/// until a future wiring job registers `H(link-domain || nf_v3)`.
 pub fn derive_nullifier_v3(
     nullifier_prf_seed: &ZeroizingSeed,
     note_commitment: &[u8; 32],
