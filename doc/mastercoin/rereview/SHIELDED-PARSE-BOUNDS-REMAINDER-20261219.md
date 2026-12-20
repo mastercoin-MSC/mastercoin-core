@@ -106,3 +106,30 @@ first — it forked at the PR #416 merge, so its branch diff also shows
 unrelated `omni_crowdsale.py` / retro-audit churn against today's `main`;
 the shielded files themselves are conflict-free). Once it merges,
 Findings 1, 2 and 4 are closed with no remainder.
+
+## Addendum — rebased landing on current `main` (job `20261219-1937`)
+
+Branch `muse/20261219-1937-504-parse-bounds-rebase-resume` does the step
+above: it cherry-picks `78199fea1f` (the clamps), `73300d8a16` (hostile
+u16-count tests) and this report (`8fa7f9652a`, PR #504) onto `origin/main`
+at `084df34991`, which already contains the merged PR #505 guard/indexer
+parity work. There were no conflicts: #505 touched only
+`mastercoin-indexer` / `mastercoin-tx`, and the three shielded files on
+`main` are still blob-identical to the 0755 pre-images, so the post-images
+match the hashes in the dedupe above and the poc-rs mirror stays in parity
+(`check_shielded_mirror.py`: OK, 12 modules). PR #504's own branch is
+untouched.
+
+Added on this branch: five boundary tests in
+`prove_request_oom_regression.rs` (all-zero counts parse for both codecs,
+exact `MAX_WIRE_EXITS` parses and max + 1 with a full payload is refused
+for both codecs, exact-fit `ring_len`). The max + 1 cases carry enough
+payload that only the `MAX_WIRE_*` cap can refuse them; deleting that cap
+was verified to make the boundary test fail (mutation check).
+
+Run here (Mac, targeted only):
+`cargo test -p mastercoin-shielded --test prove_request_oom_regression`
+— 16 passed. The neighbouring wire-parser fuzz-harness test also passed;
+one unrelated peg-out test in that file could not bind a loopback socket
+under the sandbox (`PermissionDenied`) and is left to CI. No QA verdict is
+claimed; Muse owns the verdict.
