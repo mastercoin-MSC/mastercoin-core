@@ -17,6 +17,7 @@
 //! - rotating twice in sequence works with only the latest live.
 
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
 use mastercoin_shielded::sha256::sha256;
 
 fn ops() -> [[u8; 33]; 3] {
@@ -30,6 +31,15 @@ fn evidence(vault: Outpoint, nullifier: [u8; 32]) -> ConfirmedExitEvidence {
     let mut payload = EXIT_MARKER.to_vec();
     payload.extend_from_slice(&nullifier);
     ConfirmedExitEvidence::from_l1_observation(vault, payload).unwrap()
+}
+
+/// SR-3: stateless verify + the one spend store records. Replaces the
+/// deleted `ExitLedger::import_confirmed_exit` writer in these tests.
+fn import_exit(spend: &mut CanonicalSpendStore, registry: &BindingRegistry, evidence: Option<&ConfirmedExitEvidence>) -> Result<bool, ForceExitError> {
+    let Some(ev) = evidence else { return Ok(false) };
+    let verified = verify_exit_evidence(registry, ev)?;
+    spend.apply_l1_exit(verified.note_commitment, verified.pair_nullifier).map_err(|_| ForceExitError::DoubleClaim)?;
+    Ok(true)
 }
 
 /// One bound note/vault plus its registry, ready to rotate.
@@ -65,7 +75,7 @@ fn rotation_moves_the_one_live_binding_and_mints_a_fresh_exit() {
     let old_pkg = f.plan.exit_packages[0].clone();
     let (old_op, old_vault) = f.plan.vaults[0].clone();
     let old_root = f.reg.root();
-    let ledger = ExitLedger::new();
+    let ledger = CanonicalSpendStore::default();
 
     let new_op = op(0xB1, 0);
     let nr = plan_note_rotation(
@@ -153,7 +163,7 @@ fn exit_against_old_vault_refused_after_rotation_new_vault_works() {
     let mut f = fixture();
     let old_pkg = f.plan.exit_packages[0].clone();
     let (old_op, old_vault) = f.plan.vaults[0].clone();
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
 
     let new_op = op(0xC1, 1);
     let nr = plan_note_rotation(
@@ -171,7 +181,7 @@ fn exit_against_old_vault_refused_after_rotation_new_vault_works() {
 
     // Import path: old-vault evidence is refused and spends nothing.
     assert_eq!(
-        ledger.import_confirmed_exit(
+        import_exit(&mut ledger, 
             &f.reg,
             Some(&evidence(old_op, old_pkg.nullifier)),
         ),
@@ -203,15 +213,14 @@ fn exit_against_old_vault_refused_after_rotation_new_vault_works() {
     // The genuine new-vault exit imports exactly once; the old pair
     // stays refused even after the note is spent.
     assert_eq!(
-        ledger.import_confirmed_exit(&f.reg, Some(&evidence(new_op, new_pkg.nullifier))),
+        import_exit(&mut ledger, &f.reg, Some(&evidence(new_op, new_pkg.nullifier))),
         Ok(true)
     );
     assert_eq!(
-        ledger.import_confirmed_exit(&f.reg, Some(&evidence(new_op, new_pkg.nullifier))),
+        import_exit(&mut ledger, &f.reg, Some(&evidence(new_op, new_pkg.nullifier))),
         Err(ForceExitError::DoubleClaim)
     );
-    assert!(ledger
-        .import_confirmed_exit(&f.reg, Some(&evidence(old_op, old_pkg.nullifier)))
+    assert!(import_exit(&mut ledger, &f.reg, Some(&evidence(old_op, old_pkg.nullifier)))
         .is_err());
     assert!(ledger.is_note_spent(&old_pkg.note_commitment));
 }
@@ -223,9 +232,9 @@ fn rotate_a_spent_note_is_refused_and_moves_nothing() {
     let mut f = fixture();
     let old_pkg = f.plan.exit_packages[0].clone();
     let (old_op, old_vault) = f.plan.vaults[0].clone();
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
-        ledger.import_confirmed_exit(&f.reg, Some(&evidence(old_op, old_pkg.nullifier))),
+        import_exit(&mut ledger, &f.reg, Some(&evidence(old_op, old_pkg.nullifier))),
         Ok(true)
     );
     let root_before = f.reg.root();
@@ -260,7 +269,7 @@ fn rotate_without_the_old_holders_authority_is_refused() {
     let mut f = fixture();
     let old_pkg = f.plan.exit_packages[0].clone();
     let (old_op, old_vault) = f.plan.vaults[0].clone();
-    let ledger = ExitLedger::new();
+    let ledger = CanonicalSpendStore::default();
     let root_before = f.reg.root();
 
     for (label, authorizer) in [
@@ -299,7 +308,7 @@ fn rotate_to_a_vault_the_holder_does_not_control_is_refused() {
     let mut f = fixture();
     let old_pkg = f.plan.exit_packages[0].clone();
     let (old_op, old_vault) = f.plan.vaults[0].clone();
-    let ledger = ExitLedger::new();
+    let ledger = CanonicalSpendStore::default();
     let root_before = f.reg.root();
 
     // A well-formed rotated vault, but naming the ATTACKER as holder
@@ -372,7 +381,7 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     let mut f = fixture();
     let old_pkg = f.plan.exit_packages[0].clone();
     let (op_a, vault_a) = f.plan.vaults[0].clone();
-    let ledger = ExitLedger::new();
+    let ledger = CanonicalSpendStore::default();
 
     let op_b = op(0xA1, 0);
     let first = plan_note_rotation(
@@ -418,15 +427,14 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     }
 
     // Old exits refused at import; the latest imports once.
-    let mut import_ledger = ExitLedger::new();
+    let mut import_ledger = CanonicalSpendStore::default();
     for (vault, nf) in [(op_a, old_pkg.nullifier), (op_b, pkg_b.nullifier)] {
-        assert!(import_ledger
-            .import_confirmed_exit(&f.reg, Some(&evidence(vault, nf)))
+        assert!(import_exit(&mut import_ledger, &f.reg, Some(&evidence(vault, nf)))
             .is_err());
     }
     assert!(!import_ledger.is_note_spent(&old_pkg.note_commitment));
     assert_eq!(
-        import_ledger.import_confirmed_exit(&f.reg, Some(&evidence(op_c, pkg_c.nullifier))),
+        import_exit(&mut import_ledger, &f.reg, Some(&evidence(op_c, pkg_c.nullifier))),
         Ok(true)
     );
 
