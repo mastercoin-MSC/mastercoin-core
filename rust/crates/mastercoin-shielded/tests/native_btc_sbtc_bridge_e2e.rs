@@ -300,6 +300,130 @@ fn census_c1_pegin_deposit_binding_and_replay_refused() {
     assert_eq!(st.notes.len(), 3);
 }
 
+fn census_c1_temp_wal(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "msc-c1-pegin-wal-{tag}-{}-{}.wal",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ))
+}
+
+/// Census C1 attack across crash + WAL replay (PR #639 residue, PR #660
+/// verify pack): a deposit id consumed before a restart must STILL be
+/// replay-refused after `replay_from_wal`, even with a fresh commitment
+/// (so the commitment-duplicate check cannot mask a missing restore),
+/// while a genuinely fresh deposit id still mints — and that post-replay
+/// mint is itself persisted across a second restart. Mutation check:
+/// dropping the persisted restore in the `WAL_REC_PEGIN_BOUND` replay
+/// arm (or writing legacy `WAL_REC_PEGIN` from `peg_in_bound`) makes
+/// the post-replay replay attempt below mint, failing this test.
+#[test]
+fn census_c1_pegin_deposit_guard_survives_wal_replay() {
+    use mastercoin_shielded::wallet_daemon::build_hybrid_pegin_note;
+    let wal_path = census_c1_temp_wal("replay");
+    let _ = std::fs::remove_file(&wal_path);
+    let pool_id = sha256(b"c1-wal-replay-pool");
+    let w = ShieldedWallet::from_seed(&sha256(b"c1-wal-wallet"), "127.0.0.1:0");
+    let dep = "a".repeat(64);
+    let dep_vout = format!("{}:3", "b".repeat(64));
+
+    let (root_before_crash, notes_before_crash) = {
+        let mut st = ShieldedPoolState::new(
+            pool_id,
+            vec![1],
+            4,
+            Some(wal_path.clone()),
+        )
+        .unwrap();
+        let (c, p, env) = build_hybrid_pegin_note(&w.address(), 1, 5000, b"c1w").unwrap();
+        assert!(st.peg_in_bound(c, p, env, &dep).is_ok());
+        // Double-consume without a restart stays refused (fresh
+        // commitment, same deposit id).
+        let (c_dup, p_dup, env_dup) =
+            build_hybrid_pegin_note(&w.address(), 1, 5100, b"c1wdup").unwrap();
+        assert!(st.peg_in_bound(c_dup, p_dup, env_dup, &dep).is_err());
+        assert_eq!(st.notes.len(), 1);
+        // A `:<vout>`-suffixed deposit id must persist too.
+        let (c2, p2, env2) = build_hybrid_pegin_note(&w.address(), 1, 6000, b"c1wv").unwrap();
+        assert!(st.peg_in_bound(c2, p2, env2, &dep_vout).is_ok());
+        assert_eq!(st.notes.len(), 2);
+        (st.state_root(), st.notes.len())
+        // `st` drops here: simulated crash / process restart. Only the
+        // WAL file survives.
+    };
+
+    let (mut st, torn) =
+        ShieldedPoolState::replay_from_wal(pool_id, vec![1], 4, &wal_path).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(st.notes.len(), notes_before_crash);
+    assert_eq!(st.state_root(), root_before_crash);
+    assert!(st.pegin_deposit_ids.contains(&dep), "WAL replay must restore the consumed deposit id");
+    assert!(st.pegin_deposit_ids.contains(&dep_vout));
+
+    // ATTACK: replay a pre-crash deposit id after restart, with a FRESH
+    // commitment so only the restored deposit guard can refuse it.
+    let (c3, p3, env3) = build_hybrid_pegin_note(&w.address(), 1, 7000, b"c1wr").unwrap();
+    assert!(
+        st.peg_in_bound(c3, p3, env3.clone(), &dep).is_err(),
+        "deposit id consumed before WAL replay must stay refused after it"
+    );
+    assert!(
+        st.peg_in_bound(c3, p3, env3.clone(), &dep_vout).is_err(),
+        "vout-suffixed deposit id consumed before WAL replay must stay refused"
+    );
+    assert_eq!(st.notes.len(), notes_before_crash, "refused replays must not mint");
+
+    // A fresh deposit id after replay still mints (same fresh
+    // commitment: the refused attempts above must not have consumed it).
+    let fresh_dep = "e".repeat(64);
+    assert!(st.peg_in_bound(c3, p3, env3, &fresh_dep).is_ok());
+    assert_eq!(st.notes.len(), notes_before_crash + 1);
+    drop(st);
+
+    // Second restart: the post-replay mint must also have been
+    // persisted, so its deposit id is now replay-refused as well.
+    let (mut st2, torn2) =
+        ShieldedPoolState::replay_from_wal(pool_id, vec![1], 4, &wal_path).unwrap();
+    assert_eq!(torn2, 0);
+    assert_eq!(st2.notes.len(), notes_before_crash + 1);
+    assert!(st2.pegin_deposit_ids.contains(&dep));
+    assert!(st2.pegin_deposit_ids.contains(&fresh_dep));
+    let (c4, p4, env4) = build_hybrid_pegin_note(&w.address(), 1, 8000, b"c1wr2").unwrap();
+    assert!(st2.peg_in_bound(c4, p4, env4.clone(), &fresh_dep).is_err());
+    assert!(st2.peg_in_bound(c4, p4, env4, &"f".repeat(64)).is_ok());
+
+    let _ = std::fs::remove_file(&wal_path);
+}
+
+/// Backward compatibility: a WAL written before bound records existed
+/// (legacy unbound `peg_in`, tag `0x01`) still replays its notes, and
+/// the recovered pool still accepts a bound peg-in afterwards.
+#[test]
+fn census_c1_wal_replay_legacy_unbound_pegin_still_restores_notes() {
+    use mastercoin_shielded::wallet_daemon::build_hybrid_pegin_note;
+    let wal_path = census_c1_temp_wal("legacy");
+    let _ = std::fs::remove_file(&wal_path);
+    let pool_id = sha256(b"c1-legacy-pool");
+    let w = ShieldedWallet::from_seed(&sha256(b"c1-legacy-wallet"), "127.0.0.1:0");
+    {
+        let mut st =
+            ShieldedPoolState::new(pool_id, vec![1], 4, Some(wal_path.clone())).unwrap();
+        let (c, p, env) = build_hybrid_pegin_note(&w.address(), 1, 4000, b"c1leg").unwrap();
+        assert!(st.peg_in(c, p, env).is_ok());
+    }
+    let (mut st, torn) =
+        ShieldedPoolState::replay_from_wal(pool_id, vec![1], 4, &wal_path).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(st.notes.len(), 1);
+    assert!(st.pegin_deposit_ids.is_empty());
+    let (c2, p2, env2) = build_hybrid_pegin_note(&w.address(), 1, 4500, b"c1leg2").unwrap();
+    assert!(st.peg_in_bound(c2, p2, env2, &"9".repeat(64)).is_ok());
+    let _ = std::fs::remove_file(&wal_path);
+}
+
 /// Census C6 attack (in-layer): the bridge RPC client refuses, BEFORE
 /// issuing any RPC, a zero-amount send, a property-0 omni_send, and any
 /// peg-out to the Exodus or a malformed destination.
