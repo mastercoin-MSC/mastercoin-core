@@ -2802,4 +2802,44 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn attack_ratchet_step_never_reused_across_wal_restart() {
+        let wal = std::env::temp_dir().join(format!("mastercoin-sponsor-ratchet-wal-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&wal);
+        let policy = SponsorPolicy { allowed_properties: vec![3], fee_rate_sat_vb: 5, max_sponsor_cost_sats: 5_000, max_txs_per_sender: 10, window_secs: 3_600, lease_ttl_secs: 120, ..SponsorPolicy::default() };
+        let root = test_key(91);
+        let merchant = Address::p2wpkh_from_pubkey(&test_key(44).compressed_pubkey(), Network::Regtest);
+        let prep_req = |seed: u8, ts: u64| {
+            let sk = test_key(seed);
+            let addr = Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest);
+            (PrepareRequest { sender_address: addr.encode(), sender_txid: format!("{:02x}", seed).repeat(32), sender_vout: 0, sender_value_sats: 930, sender_kind: SpendingKind::P2wpkh, property_id: 3, amount: 50_000, recipient_address: merchant.encode() }, ts)
+        };
+        // Session 1: import step-1 UTXO (reserves step 1), prepare reserves change step 2.
+        let step_after_first = {
+            let relay = GaslessRelay::with_budget_wal(Network::Regtest, root.clone(), SpendingKind::P2wpkh, Vec::new(), policy.clone(), None, Some(wal.clone())).unwrap();
+            relay.enable_quantum_hygiene(0).unwrap();
+            relay.add_ratcheted_sponsor_utxo(SponsorUtxo { outpoint: OutPoint { txid: [0x88; 32], vout: 0 }, value_sats: 90_000, kind: SpendingKind::P2wpkh }, Some(1)).unwrap();
+            assert_eq!(relay.current_ratchet_step(), 1);
+            let (req, ts) = prep_req(50, 1_700_200_000);
+            relay.prepare(&req, ts).expect("first prepare");
+            assert_eq!(relay.current_ratchet_step(), 2, "prepare must reserve step 2 in WAL before exposing it");
+            relay.current_ratchet_step()
+        };
+        assert_eq!(step_after_first, 2);
+        // Session 2 (crash/restart): WAL replays high-water 2; next prepare starts at step 3, never step 1/2.
+        let relay2 = GaslessRelay::with_budget_wal(Network::Regtest, root.clone(), SpendingKind::P2wpkh, Vec::new(), policy, None, Some(wal.clone())).unwrap();
+        relay2.enable_quantum_hygiene(0).unwrap();
+        assert_eq!(relay2.current_ratchet_step(), 2, "restart must resume above highest reserved step");
+        relay2.add_ratcheted_sponsor_utxo(SponsorUtxo { outpoint: OutPoint { txid: [0x89; 32], vout: 0 }, value_sats: 90_000, kind: SpendingKind::P2wpkh }, Some(2)).unwrap();
+        let (req2, ts2) = prep_req(51, 1_700_200_100);
+        let prep2 = relay2.prepare(&req2, ts2).expect("second prepare after restart");
+        assert_eq!(relay2.current_ratchet_step(), 3);
+        let tx2 = Transaction::deserialize(&hex::decode(&prep2.unsigned_tx_hex).unwrap()).unwrap();
+        let expected3 = derive_sponsor_ratchet_address(&root, Network::Regtest, SpendingKind::P2wpkh, 3).unwrap();
+        assert!(tx2.outputs.iter().any(|o| o.script_pubkey == expected3.script_pubkey()), "post-restart change must use step 3");
+        let step1_addr = derive_sponsor_ratchet_address(&root, Network::Regtest, SpendingKind::P2wpkh, 1).unwrap();
+        assert!(!tx2.outputs.iter().any(|o| o.script_pubkey == step1_addr.script_pubkey()), "step 1 must never be re-derived after restart");
+        let _ = std::fs::remove_file(&wal);
+    }
 }
