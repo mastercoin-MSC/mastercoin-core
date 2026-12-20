@@ -19,6 +19,7 @@
 //! 4. `GET  /swap/status/<swap_id>` — Inspect swap session state (`proposed` / `claimed`).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,8 +42,8 @@ use crate::journal::{
     SwapPhase, SwapRole,
 };
 use crate::live::{
-    extract_secret_from_confirmed_taproot_tx, poll_xmr_lock_confirmations,
-    sweep_monero_lock_with_secret,
+    effective_btc_sweep_min_confs, extract_secret_from_confirmed_taproot_tx,
+    poll_xmr_lock_confirmations, sweep_monero_lock_with_secret,
 };
 use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
@@ -255,12 +256,21 @@ fn parse_xmr_net_str(s: &str) -> Result<MoneroNetwork, SwapError> {
 }
 
 /// Configuration for a Stage D Atomic Swap Maker daemon.
-/// Zeroizes `internal_sk` on drop.
+/// Zeroizes `internal_sk` and the lock view secret on drop.
 #[derive(Clone)]
 pub struct MakerConfig {
     pub internal_sk: Scalar,
     pub refund_xonly: [u8; 32],
     pub xmr_view_pk: [u8; 32],
+    /// Shared Monero lock view secret (32-byte little-endian scalar whose public
+    /// key is `xmr_view_pk`), conveyed to the taker in the propose response so
+    /// the taker can import/scan the 2-of-2 lock wallet and unilaterally sweep
+    /// its XMR refund if the maker aborts (audit #481 F1; QA #548 FU-1/FU-2).
+    /// A view secret grants visibility only, never spend authority. When
+    /// `None`, the live backend's `xmr_view_sk_le` is used; propose fails
+    /// closed when neither source yields a secret matching `xmr_view_pk`.
+    /// Never log this value.
+    pub xmr_lock_view_sk_le: Option<[u8; 32]>,
     pub btc_network: TaprootNetwork,
     pub xmr_network: MoneroNetwork,
     pub btc_amount_sats: u64,
@@ -272,6 +282,9 @@ pub struct MakerConfig {
 impl Drop for MakerConfig {
     fn drop(&mut self) {
         self.internal_sk.zeroize();
+        if let Some(vk) = self.xmr_lock_view_sk_le.as_mut() {
+            zeroize_bytes(vk);
+        }
     }
 }
 
@@ -354,26 +367,73 @@ pub struct MakerQuote {
 }
 
 /// Response returned by `POST /swap/propose`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `xmr_lock_view_sk_le` is the shared Monero lock view secret conveyed to the
+/// taker before any XMR funding, so the taker can import the 2-of-2 lock
+/// wallet and sweep its refund without maker cooperation after an abort.
+/// It is redacted from `Debug` and zeroized on drop; never log it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SwapProposalResponse {
     pub swap_id: [u8; 32],
     pub btc_p2tr_address: String,
     pub btc_output_xonly: [u8; 32],
     pub xmr_lock_address: String,
+    pub xmr_lock_view_sk_le: [u8; 32],
     pub presig: Bip340AdaptorPreSig,
+}
+
+impl fmt::Debug for SwapProposalResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwapProposalResponse")
+            .field("swap_id", &self.swap_id)
+            .field("btc_p2tr_address", &self.btc_p2tr_address)
+            .field("btc_output_xonly", &self.btc_output_xonly)
+            .field("xmr_lock_address", &self.xmr_lock_address)
+            .field("xmr_lock_view_sk_le", &"[redacted]")
+            .field("presig", &self.presig)
+            .finish()
+    }
+}
+
+impl Drop for SwapProposalResponse {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.xmr_lock_view_sk_le);
+    }
 }
 
 /// Step-1 response returned by `POST /swap/propose_shielded` after Maker verifies Taker's
 /// 128-round cross-curve DLEQ proof and derives the 2-of-2 Monero lock address `S_maker + T_ed`
 /// (before Maker locks any shielded pool notes, preventing unauthenticated liquidity DoS and
 /// premature `AdaptorBalancePreSig` exposure).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShieldedSwapProposalResponse {
     pub proposal_id: [u8; 32],
     pub shielded_pool_addr: String,
     pub shielded_asset_id: u32,
     pub shielded_amount: u64,
     pub xmr_lock_address: String,
+    /// Shared Monero lock view secret (see [`SwapProposalResponse`]); redacted
+    /// from `Debug`, zeroized on drop, never log it.
+    pub xmr_lock_view_sk_le: [u8; 32],
+}
+
+impl fmt::Debug for ShieldedSwapProposalResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShieldedSwapProposalResponse")
+            .field("proposal_id", &self.proposal_id)
+            .field("shielded_pool_addr", &self.shielded_pool_addr)
+            .field("shielded_asset_id", &self.shielded_asset_id)
+            .field("shielded_amount", &self.shielded_amount)
+            .field("xmr_lock_address", &self.xmr_lock_address)
+            .field("xmr_lock_view_sk_le", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for ShieldedSwapProposalResponse {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.xmr_lock_view_sk_le);
+    }
 }
 
 /// Step-2 response returned by `POST /swap/lock_shielded` once Maker has verified Taker's
@@ -574,6 +634,22 @@ impl MakerSwapState {
         false
     }
 
+    /// Shared Monero lock view secret to convey to the taker, verified against
+    /// the configured lock view public key. Fails closed when no configured
+    /// secret (config or live backend) matches `xmr_view_pk`, so a lock
+    /// address the taker could never scan or refund-sweep is never handed out.
+    fn lock_view_secret_le(&self) -> Option<[u8; 32]> {
+        let secret = self.config.xmr_lock_view_sk_le.or_else(|| {
+            self.live
+                .as_ref()
+                .and_then(|live| live.xmr_view_sk_le)
+        })?;
+        if monero_public_from_secret_le(&secret) != self.config.xmr_view_pk {
+            return None;
+        }
+        Some(secret)
+    }
+
     fn persist_record(
         &self,
         swap_id: &[u8; 32],
@@ -593,7 +669,7 @@ impl MakerSwapState {
                 adaptor_secret_be: rec.adaptor_secret_be,
                 btc_internal_sk_be: Some(self.config.internal_sk.to_be_bytes()),
                 btc_refund_sk_be: live.refund_sk.map(|s| s.to_be_bytes()),
-                xmr_view_sk_le: live.xmr_view_sk_le,
+                xmr_view_sk_le: live.xmr_view_sk_le.or(self.config.xmr_lock_view_sk_le),
                 xmr_spend_share_le: Some(self.config.xmr_spend_share_le()),
             }
         };
@@ -1066,16 +1142,35 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             &st.config.xmr_view_pk,
         );
 
-        let resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","xmr_lock_address":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+        // Convey the shared lock view secret with the lock address, before the
+        // taker funds any XMR; fail closed (no record, no lock address) when
+        // the maker holds no secret matching the quoted view public key.
+        let Some(mut lock_view_sk_le) = st.lock_view_secret_le() else {
+            write_error(
+                stream,
+                "503 Service Unavailable",
+                "maker has no lock view secret matching its quoted view key to convey to the taker",
+            );
+            return;
+        };
+        let mut lock_view_hex = hex::encode(&lock_view_sk_le);
+        zeroize_bytes(&mut lock_view_sk_le);
+
+        let mut resp = format!(
+            r#"{{"ok":true,"swap_id":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
             hex::encode(&swap_id),
             desc.address,
             hex::encode(&desc.output_xonly),
             xmr_lock_addr,
+            lock_view_hex,
             hex::encode(&presig.r_compressed),
             hex::encode(&presig.s_hat),
             presig.negated_t
         );
+        // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
+        unsafe {
+            zeroize_bytes(lock_view_hex.as_bytes_mut());
+        }
 
         let created_seq = st.alloc_seq();
         let rec = MakerSwapRecord {
@@ -1106,6 +1201,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             adaptor_secret_be: None,
         };
         if let Err(e) = st.persist_record(&swap_id, &rec, SwapPhase::Proposed) {
+            // SAFETY: scrubbing the unsent response (it carries the view secret).
+            unsafe {
+                zeroize_bytes(resp.as_bytes_mut());
+            }
             write_error(
                 stream,
                 "500 Internal Server Error",
@@ -1115,6 +1214,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         st.records.insert(swap_id, rec);
         write_json(stream, "200 OK", &resp);
+        // SAFETY: scrubbing the sent response buffer (it carries the view secret).
+        unsafe {
+            zeroize_bytes(resp.as_bytes_mut());
+        }
         return;
     }
 
@@ -1410,7 +1513,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                     &rec_snapshot.presig,
                     &rec_snapshot.t_secp,
                     &rec_snapshot.t_ed,
-                    live.btc_min_confs,
+                    // F3: maker sweeps XMR only after the claim clears the sweep
+                    // confirmation floor, regardless of a 1-conf backend config.
+                    effective_btc_sweep_min_confs(live.btc_min_confs),
                     Duration::from_millis(500),
                     Duration::from_secs(30),
                 ) {
@@ -1704,6 +1809,18 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "503 Service Unavailable", "maker active swap capacity reached");
             return;
         }
+        // Same lock-view-secret conveyance as `/swap/propose`: fail closed
+        // before recording a proposal whose XMR lock the taker cannot scan.
+        let Some(mut lock_view_sk_le) = st.lock_view_secret_le() else {
+            write_error(
+                stream,
+                "503 Service Unavailable",
+                "maker has no lock view secret matching its quoted view key to convey to the taker",
+            );
+            return;
+        };
+        let mut lock_view_hex = hex::encode(&lock_view_sk_le);
+        zeroize_bytes(&mut lock_view_sk_le);
         let created_seq = st.alloc_seq();
         let rec = MakerSwapRecord {
             created_seq,
@@ -1737,6 +1854,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             adaptor_secret_be: None,
         };
         if let Err(e) = st.persist_record(&proposal_id, &rec, SwapPhase::Proposed) {
+            // SAFETY: scrubbing the unsent view-secret hex before dropping it.
+            unsafe {
+                zeroize_bytes(lock_view_hex.as_bytes_mut());
+            }
             write_error(
                 stream,
                 "500 Internal Server Error",
@@ -1746,15 +1867,24 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         st.records.insert(proposal_id, rec);
 
-        let resp = format!(
-            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"xmr_lock_address":"{}"}}"#,
+        let mut resp = format!(
+            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}"}}"#,
             hex::encode(&proposal_id),
             json_escape(&pool_addr),
             asset_id,
             shielded_amount,
-            json_escape(&xmr_lock_addr)
+            json_escape(&xmr_lock_addr),
+            lock_view_hex
         );
+        // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
+        unsafe {
+            zeroize_bytes(lock_view_hex.as_bytes_mut());
+        }
         write_json(stream, "200 OK", &resp);
+        // SAFETY: scrubbing the sent response buffer (it carries the view secret).
+        unsafe {
+            zeroize_bytes(resp.as_bytes_mut());
+        }
         return;
     }
 
@@ -2429,32 +2559,50 @@ impl TakerSwapClient {
             hex::encode(&dleq_bytes),
             hex::encode(claim_sighash)
         );
-        let (code, body) = self.http_call("POST", "/swap/propose", Some(&req_body))?;
+        let (code, mut body) = self.http_call("POST", "/swap/propose", Some(&req_body))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!("propose HTTP {code}: {body}")));
         }
-        let r_hex = extract_json_str(&body, "presig_r")
-            .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
-        let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
-        if r_v.len() != 33 {
-            return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
+        // The 200 body carries the lock view secret: parse it (required — a
+        // maker that does not convey it leaves the taker unable to sweep an
+        // XMR refund after an abort), then scrub the raw body.
+        let parsed = (|| -> Result<SwapProposalResponse, SwapError> {
+            let r_hex = extract_json_str(&body, "presig_r")
+                .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
+            let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
+            if r_v.len() != 33 {
+                return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
+            }
+            let s_hat = parse_json_hex32(&body, "presig_s_hat")?;
+            let negated_t = extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
+                SwapError::Rpc("missing or invalid presig_negated_t".to_string())
+            })?;
+            Ok(SwapProposalResponse {
+                swap_id: parse_json_hex32(&body, "swap_id")?,
+                btc_p2tr_address: extract_json_str(&body, "btc_p2tr_address")
+                    .ok_or_else(|| SwapError::Rpc("missing btc_p2tr_address".to_string()))?,
+                btc_output_xonly: parse_json_hex32(&body, "btc_output_xonly")?,
+                xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
+                    .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".to_string()))?,
+                xmr_lock_view_sk_le: parse_json_hex32(&body, "xmr_lock_view_sk_le")
+                    .map_err(|_| {
+                        SwapError::Rpc(
+                            "maker did not convey xmr_lock_view_sk_le in propose response"
+                                .to_string(),
+                        )
+                    })?,
+                presig: Bip340AdaptorPreSig {
+                    r_compressed: r_v.try_into().unwrap(),
+                    s_hat,
+                    negated_t,
+                },
+            })
+        })();
+        // SAFETY: scrubbing the response body (it carries the view secret).
+        unsafe {
+            zeroize_bytes(body.as_bytes_mut());
         }
-        let s_hat = parse_json_hex32(&body, "presig_s_hat")?;
-        let negated_t = extract_json_bool(&body, "presig_negated_t")
-            .ok_or_else(|| SwapError::Rpc("missing or invalid presig_negated_t".to_string()))?;
-        Ok(SwapProposalResponse {
-            swap_id: parse_json_hex32(&body, "swap_id")?,
-            btc_p2tr_address: extract_json_str(&body, "btc_p2tr_address")
-                .ok_or_else(|| SwapError::Rpc("missing btc_p2tr_address".to_string()))?,
-            btc_output_xonly: parse_json_hex32(&body, "btc_output_xonly")?,
-            xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
-                .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".to_string()))?,
-            presig: Bip340AdaptorPreSig {
-                r_compressed: r_v.try_into().unwrap(),
-                s_hat,
-                negated_t,
-            },
-        })
+        parsed
     }
 
     /// Submit completed 64-byte BIP-340 claim signature to `POST /swap/settle`.
@@ -2499,26 +2647,41 @@ impl TakerSwapClient {
             hex::encode(&dleq_bytes),
             json_escape(taker_msc1_address)
         );
-        let (code, body) = self.http_call("POST", "/swap/propose_shielded", Some(&req_body))?;
+        let (code, mut body) = self.http_call("POST", "/swap/propose_shielded", Some(&req_body))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!(
                 "propose_shielded HTTP {code}: {body}"
             )));
         }
-        let aid = extract_json_u64(&body, "shielded_asset_id")
-            .ok_or_else(|| SwapError::Rpc("missing shielded_asset_id".into()))?;
-        let shielded_asset_id = u32::try_from(aid)
-            .map_err(|_| SwapError::Rpc("shielded_asset_id overflow".into()))?;
-        Ok(ShieldedSwapProposalResponse {
-            proposal_id: parse_json_hex32(&body, "proposal_id")?,
-            shielded_pool_addr: extract_json_str(&body, "shielded_pool_addr")
-                .ok_or_else(|| SwapError::Rpc("missing shielded_pool_addr".into()))?,
-            shielded_asset_id,
-            shielded_amount: extract_json_u64(&body, "shielded_amount")
-                .ok_or_else(|| SwapError::Rpc("missing shielded_amount".into()))?,
-            xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
-                .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".into()))?,
-        })
+        // Same required lock-view-secret conveyance as `/swap/propose`.
+        let parsed = (|| -> Result<ShieldedSwapProposalResponse, SwapError> {
+            let aid = extract_json_u64(&body, "shielded_asset_id")
+                .ok_or_else(|| SwapError::Rpc("missing shielded_asset_id".into()))?;
+            let shielded_asset_id = u32::try_from(aid)
+                .map_err(|_| SwapError::Rpc("shielded_asset_id overflow".into()))?;
+            Ok(ShieldedSwapProposalResponse {
+                proposal_id: parse_json_hex32(&body, "proposal_id")?,
+                shielded_pool_addr: extract_json_str(&body, "shielded_pool_addr")
+                    .ok_or_else(|| SwapError::Rpc("missing shielded_pool_addr".into()))?,
+                shielded_asset_id,
+                shielded_amount: extract_json_u64(&body, "shielded_amount")
+                    .ok_or_else(|| SwapError::Rpc("missing shielded_amount".into()))?,
+                xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
+                    .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".into()))?,
+                xmr_lock_view_sk_le: parse_json_hex32(&body, "xmr_lock_view_sk_le")
+                    .map_err(|_| {
+                        SwapError::Rpc(
+                            "maker did not convey xmr_lock_view_sk_le in propose_shielded response"
+                                .to_string(),
+                        )
+                    })?,
+            })
+        })();
+        // SAFETY: scrubbing the response body (it carries the view secret).
+        unsafe {
+            zeroize_bytes(body.as_bytes_mut());
+        }
+        parsed
     }
 
     /// Step 2: Request Maker to verify Taker's confirmed Monero funding and lock the dual-branch
@@ -2680,6 +2843,14 @@ impl TakerSwapClient {
                     .into(),
             ));
         }
+        // The conveyed lock view secret must open the quoted lock view key, or
+        // the taker could never scan/sweep this lock after a maker abort.
+        // Checked before any XMR funding below.
+        if monero_public_from_secret_le(&proposal.xmr_lock_view_sk_le) != quote.maker_xmr_view_pk {
+            return Err(SwapError::Crypto(
+                "maker conveyed lock view secret does not match quoted maker_xmr_view_pk".into(),
+            ));
+        }
 
         // Fund 2-of-2 Monero lock address before requesting Maker to lock shielded funds
         let restore_height = match taker_xmr_rpc {
@@ -2779,6 +2950,14 @@ impl TakerSwapClient {
         if proposal.xmr_lock_address != expected_xmr_addr {
             return Err(SwapError::Crypto(
                 "maker Monero lock address does not match quoted 2-of-2 (S_maker + T_ed) + view key"
+                    .to_string(),
+            ));
+        }
+        // The conveyed lock view secret must open the quoted lock view key, or
+        // the taker could never scan/sweep this lock after a maker abort.
+        if monero_public_from_secret_le(&proposal.xmr_lock_view_sk_le) != quote.maker_xmr_view_pk {
+            return Err(SwapError::Crypto(
+                "maker conveyed lock view secret does not match quoted maker_xmr_view_pk"
                     .to_string(),
             ));
         }

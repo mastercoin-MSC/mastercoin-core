@@ -387,8 +387,24 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         Err(SwapError::InsufficientConfirmations { .. })
     ));
 
-    // Confirm claim tx on-chain, then resume from disk journal after crash!
-    btc_state.lock().unwrap().claim_confs = 1;
+    // F3: a claim below the 6-confirmation sweep floor must not trigger the XMR
+    // sweep on resume, even though the journal was written with btc_min_confs = 1.
+    btc_state.lock().unwrap().claim_confs = 5;
+    assert!(matches!(
+        resume_swap_from_journal(
+            &journal,
+            &swap_id,
+            &btc_rpc,
+            Some(&xmr_rpc),
+            false,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        ),
+        Err(SwapError::InsufficientConfirmations { need: 6, .. })
+    ));
+
+    // Confirm claim tx to the F3 sweep floor, then resume from disk journal after crash!
+    btc_state.lock().unwrap().claim_confs = 6;
     let resumed = resume_swap_from_journal(
         &journal,
         &swap_id,
@@ -489,6 +505,7 @@ fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
         csv_refund_blocks: 6,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:test".to_string(),
     };
     let live = MakerLiveBackend {
@@ -588,6 +605,7 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
         csv_refund_blocks: 6,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:sec".to_string(),
     };
     let live = MakerLiveBackend {
@@ -1113,6 +1131,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
         csv_refund_blocks: 6,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:rem".to_string(),
     };
     let live = MakerLiveBackend {
@@ -1278,7 +1297,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
                     .to_string()
             } else if body.contains(",true,") {
                 format!(
-                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":2}},"error":null,"id":1}}"#
+                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":12}},"error":null,"id":1}}"#
                 )
             } else {
                 format!(r#"{{"result":"{claim_hex_bg}","error":null,"id":1}}"#)

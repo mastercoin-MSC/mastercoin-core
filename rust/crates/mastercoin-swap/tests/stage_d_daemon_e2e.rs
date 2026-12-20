@@ -16,13 +16,17 @@ use std::thread;
 
 use mastercoin_swap::daemon::{compute_swap_id, MakerConfig, MakerSwapServer, TakerSwapClient};
 use mastercoin_swap::dleq::{
-    ed_mul_g_ct, ed_point_to_bytes, generate_adaptor_secret, prove_cross_curve_dleq,
-    DEFAULT_DLEQ_ROUNDS, U256,
+    ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, generate_adaptor_secret,
+    prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
 use mastercoin_swap::monero_leg::MoneroNetwork;
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
+
+fn test_view_sk_le() -> [u8; 32] {
+    ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"stage-d-maker-xmr-view-sk"))).to_le_bytes()
+}
 
 fn test_maker_config() -> MakerConfig {
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"stage-d-maker-internal-sk"));
@@ -34,6 +38,7 @@ fn test_maker_config() -> MakerConfig {
         internal_sk,
         refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
         xmr_view_pk,
+        xmr_lock_view_sk_le: Some(test_view_sk_le()),
         btc_network: TaprootNetwork::Signet,
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
