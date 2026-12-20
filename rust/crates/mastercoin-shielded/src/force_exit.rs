@@ -118,6 +118,29 @@
 //!   (so a failed rotation moves nothing and the holder's
 //!   pre-positioned exit survives rotation), then rotates the live
 //!   binding. `plan_rotation` stays as the pure L1 half.
+//!
+//! PR #494 follow-up hardening (494-F1/F2/F3, second-lineage review):
+//! - F1 (reorg): every `bind`/`rotate` journals its inverse;
+//!   `BindingRegistry::rollback_to(journal_checkpoint())` restores
+//!   the exact earlier state — leaves, indexes, superseded
+//!   history — and `ExitLedger::rollback_to` un-spends with the
+//!   same discipline. `BindingRegistry::encode`/`decode` is the
+//!   strict, count-capped persistence codec (journal included),
+//!   so rollback survives a restart. A reorged-out rotation no
+//!   longer strands the note on a never-funded vault while the
+//!   old vault is exitable again on the new chain.
+//! - F2 (pre-confirmation): `rotate` and `plan_note_rotation`
+//!   take the L1 rotation's confirmation depth and refuse with
+//!   `RotationNotFinal` below `ROTATION_CONFIRMATIONS` — before
+//!   any binding moves and before any preimage-bearing exit
+//!   package is minted — so a previous holder cannot steal the
+//!   backing solo in the unconfirmed window.
+//! - F3 (off-curve burn): `validate_quorum` rejects any holder
+//!   or operator key that is not a valid on-curve compressed
+//!   secp256k1 point (`InvalidPubkey`), on every construction
+//!   path (`::new`, `rebind`/`new_holder`), before any L1 output
+//!   can be built naming it. `synthetic_pubkey` now derives
+//!   on-curve points (scalar * G) instead of raw hash bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -179,6 +202,16 @@ pub enum ForceExitError {
     StaleCheckpoint,
     /// Operator keys are duplicated or the holder is also an operator.
     DegenerateQuorum,
+    /// A holder/operator pubkey is not a valid compressed secp256k1
+    /// point (bad prefix, x out of field range, off-curve, or the
+    /// point at infinity). A vault naming such a key can never be
+    /// spent on the path that needs its signature, so constructing
+    /// one would permanently burn the vault's BTC (494-F3).
+    InvalidPubkey,
+    /// The L1 rotation transaction does not yet have
+    /// `ROTATION_CONFIRMATIONS` confirmations, so the note's live
+    /// binding must not move to the rotated vault yet (494-F2).
+    RotationNotFinal,
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -200,16 +233,37 @@ fn h(parts: &[&[u8]]) -> [u8; 32] {
     s.finalize()
 }
 
+/// Whether a 33-byte compressed pubkey is a real secp256k1 point:
+/// prefix `0x02`/`0x03`, x in field range, x^3+7 a quadratic residue
+/// (on-curve), and not the point at infinity. This is the 494-F3
+/// gate: `OP_CHECKSIG`/`OP_CHECKMULTISIG` can never succeed for an
+/// off-curve key, so any vault naming one locks its BTC forever.
+/// Every vault construction path rejects such keys (see
+/// `validate_quorum`) before any L1 output can be built from them.
+pub fn is_valid_compressed_pubkey(pubkey: &[u8; 33]) -> bool {
+    match crate::secp256k1::AffinePoint::from_bytes(pubkey) {
+        Ok(point) => !point.infinity && point.is_on_curve(),
+        Err(_) => false,
+    }
+}
+
 /// Deterministic synthetic key material for tests/harnesses.
 /// Production wallets use secp256k1 keys; verification here is over
 /// 33-byte compressed pubkey identities so the script logic, binding
 /// proofs and UTXO state machine are exercised without external crates.
+///
+/// The label hash is reduced to a scalar and multiplied by the
+/// generator, so the result is always a valid on-curve point
+/// (`is_valid_compressed_pubkey`). The previous `0x02 || SHA256(label)`
+/// form was off-curve for roughly half of all labels — exactly the
+/// class of key 494-F3 now rejects at vault construction.
 pub fn synthetic_pubkey(label: &[u8]) -> [u8; 33] {
     let d = sha256(label);
-    let mut k = [0u8; 33];
-    k[0] = 0x02;
-    k[1..].copy_from_slice(&d);
-    k
+    let mut scalar = crate::secp256k1::Scalar::from_be_bytes_mod_n(&d);
+    if scalar.is_zero() {
+        scalar = crate::secp256k1::Scalar::ONE;
+    }
+    crate::secp256k1::mul_g(scalar).to_bytes()
 }
 
 // --- Form abstraction (roadmap readiness) ---
@@ -309,6 +363,16 @@ pub struct VaultDescriptor {
 /// operator set must be three distinct keys and the holder must not
 /// be one of them, or the quorum silently degenerates (signer
 /// counting cannot rescue duplicate keys).
+///
+/// 494-F3: every key — holder and operators — must also be a valid
+/// on-curve compressed secp256k1 point. This runs inside
+/// `VaultDescriptor::validate`, hence inside `::new` and `rebind`
+/// (for both the source vault and the incoming `new_holder`), so an
+/// off-curve key is rejected before any vault descriptor, rotation
+/// plan, or L1 output naming it can exist. Without this check a
+/// rotation to an off-curve `new_holder` produced a well-formed
+/// P2WSH vault whose holder path no signature can ever satisfy —
+/// a permanent burn of the rotated BTC.
 fn validate_quorum(
     holder_pubkey: &[u8; 33],
     operator_pubkeys: &[[u8; 33]; 3],
@@ -318,6 +382,11 @@ fn validate_quorum(
         && operator_pubkeys[1] != operator_pubkeys[2];
     if !distinct || operator_pubkeys.contains(holder_pubkey) {
         return Err(ForceExitError::DegenerateQuorum);
+    }
+    if !is_valid_compressed_pubkey(holder_pubkey)
+        || operator_pubkeys.iter().any(|k| !is_valid_compressed_pubkey(k))
+    {
+        return Err(ForceExitError::InvalidPubkey);
     }
     Ok(())
 }
@@ -853,6 +922,23 @@ pub struct NoteRotation {
 /// were; success moves the live binding and hands back a package
 /// whose (note, new vault) nullifier is already derived.
 ///
+/// Finality gate (494-F2): `rotation_confirmations` is the
+/// confirmation depth of the L1 rotation transaction that spends
+/// the old vault into `new_outpoint`, as observed by the sync
+/// layer in the best chain. Below `ROTATION_CONFIRMATIONS` this
+/// returns `RotationNotFinal` before anything is built: the live
+/// binding does not move and no preimage-bearing exit package is
+/// minted. Before this gate a caller could move the binding (and
+/// hand out the new holder's exit package, preimage included) the
+/// moment a rotation was *planned* — while the old vault was
+/// still an unspent UTXO its previous holder could spend solo
+/// (cooperatively, or by unilateral exit after CLTV), leaving
+/// the note bound to a vault that will never be funded and the
+/// pool reserve short. `plan_rotation` remains the pure,
+/// pre-broadcast L1 half; only the binding move waits for
+/// finality. Callers that must survive a reorg past this depth
+/// use `BindingRegistry::rollback_to` (494-F1).
+///
 /// `new_preimage` is the new holder's secret exit preimage; only
 /// its hash enters the vault script. `authorizing_holder_pubkey`
 /// must be the OLD vault's holder (see `BindingRegistry::rotate`).
@@ -866,7 +952,15 @@ pub fn plan_note_rotation(
     new_holder: [u8; 33],
     new_preimage: [u8; EXIT_PREIMAGE_LEN],
     authorizing_holder_pubkey: &[u8; 33],
+    rotation_confirmations: u32,
 ) -> FxResult<NoteRotation> {
+    // Finality first (494-F2): refuse before the rotated vault or
+    // the preimage-bearing exit package are even constructed, so
+    // a pre-confirmation call leaks no new-holder material and
+    // moves no binding.
+    if !rotation_is_final(rotation_confirmations) {
+        return Err(ForceExitError::RotationNotFinal);
+    }
     // L1 half first (pure): one verified re-binding step.
     let rotation = plan_rotation(old, new_outpoint, new_holder, sha256(&new_preimage))?;
     // Fresh pre-positioned exit against the new vault, minted
@@ -889,6 +983,7 @@ pub fn plan_note_rotation(
         &new_holder,
         authorizing_holder_pubkey,
         ledger,
+        rotation_confirmations,
     )?;
     Ok(NoteRotation {
         rotation,
@@ -966,6 +1061,27 @@ pub fn binding_leaf(
     s.finalize()
 }
 
+/// One inverse operation in the registry journal (494-F1). Every
+/// `bind` and `rotate` appends exactly one entry, after all checks
+/// pass and in the same operation as the mutation it inverts, so
+/// `rollback_to` can restore the registry to any earlier
+/// `journal_checkpoint` by undoing entries in strict reverse
+/// order. This is what makes a reorg survivable: before the fix a
+/// rotation whose L1 transaction was reorged out left the note
+/// bound to a never-funded vault while the old vault — unspent
+/// again on the new chain — remained exitable by its previous
+/// holder, a pool-reserve double-spend with no way back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistryUndo {
+    /// Inverse of `bind`: the leaf appended at `idx`. In reverse
+    /// order this is always the last leaf when undone.
+    Bind { idx: u64 },
+    /// Inverse of `rotate`: restore `old_binding` (and its leaf)
+    /// at `idx` and drop the superseded-history entry the
+    /// rotation appended.
+    Rotate { idx: u64, old_binding: ([u8; 33], Outpoint, u64) },
+}
+
 /// Binding registry. All state is private (F5): the only way to add
 /// a leaf is `bind`, which enforces one binding per vault and one
 /// binding per note; the only way to move one is `rotate`, which
@@ -993,6 +1109,11 @@ pub struct BindingRegistry {
     /// and a superseded vault may never be bound again (ss9.5: a
     /// spent/rotated vault backs nothing ever again).
     superseded: Vec<([u8; 33], Outpoint, u64)>,
+    /// Inverse-operation journal for reorg rollback (494-F1), one
+    /// entry per successful `bind`/`rotate`, in application order.
+    /// Part of the persisted codec (`encode`/`decode`) so rollback
+    /// to an earlier checkpoint still works after a restart.
+    journal: Vec<RegistryUndo>,
     network_tag: u8,
 }
 
@@ -1004,8 +1125,92 @@ impl BindingRegistry {
             by_note: BTreeMap::new(),
             bindings: Vec::new(),
             superseded: Vec::new(),
+            journal: Vec::new(),
             network_tag,
         }
+    }
+    /// Current journal position: pass the returned value to
+    /// `rollback_to` to undo every `bind`/`rotate` applied after
+    /// this point (494-F1). The sync layer takes one checkpoint
+    /// per processed block; on a reorg it rolls back to the
+    /// checkpoint at the fork height, so every binding credit
+    /// rolls back with the chain, exactly like a UTXO undo.
+    pub fn journal_checkpoint(&self) -> u64 {
+        self.journal.len() as u64
+    }
+    /// Number of journaled bind/rotate operations not yet undone.
+    pub fn journal_len(&self) -> u64 {
+        self.journal.len() as u64
+    }
+    /// Undo every journaled operation after `checkpoint`, in
+    /// strict reverse order, restoring leaves, both live indexes,
+    /// retained bindings, and superseded history to exactly the
+    /// state at that checkpoint (494-F1). Rolling a rotation back
+    /// makes the OLD vault the live binding again and removes it
+    /// from superseded history, matching the reorged chain where
+    /// the old vault UTXO is unspent and the rotated vault was
+    /// never funded; the would-be new vault leaves no trace and
+    /// may be bound by a later, surviving transaction.
+    ///
+    /// Fails closed (`BindingMismatch`, nothing mutated beyond
+    /// the entries already undone — each checked before it is
+    /// applied) if `checkpoint` is ahead of the journal or an
+    /// entry does not match the live state it should invert,
+    /// which can only happen with a corrupted/persisted journal.
+    pub fn rollback_to(&mut self, checkpoint: u64) -> FxResult<()> {
+        if checkpoint > self.journal.len() as u64 {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        while (self.journal.len() as u64) > checkpoint {
+            let entry = *self.journal.last().ok_or(ForceExitError::BindingMismatch)?;
+            match entry {
+                RegistryUndo::Bind { idx } => {
+                    // Reverse order: this bind's leaf is the last.
+                    if idx as usize + 1 != self.leaves.len()
+                        || idx as usize + 1 != self.bindings.len()
+                    {
+                        return Err(ForceExitError::BindingMismatch);
+                    }
+                    let (note, vault, _) = self.bindings[idx as usize];
+                    self.leaves.pop();
+                    self.bindings.pop();
+                    self.by_vault.remove(&(vault.tx_hash, vault.vout));
+                    self.by_note.remove(&note);
+                }
+                RegistryUndo::Rotate { idx, old_binding } => {
+                    let current = self
+                        .bindings
+                        .get(idx as usize)
+                        .copied()
+                        .ok_or(ForceExitError::BindingMismatch)?;
+                    // The rotation being undone appended exactly
+                    // `old_binding` to superseded history; in
+                    // reverse order it is the last entry, and the
+                    // live binding at `idx` is its successor for
+                    // the same note at the same denomination.
+                    if self.superseded.last() != Some(&old_binding)
+                        || current.0 != old_binding.0
+                        || current.2 != old_binding.2
+                        || current.1 == old_binding.1
+                    {
+                        return Err(ForceExitError::BindingMismatch);
+                    }
+                    self.superseded.pop();
+                    self.by_vault.remove(&(current.1.tx_hash, current.1.vout));
+                    self.by_vault
+                        .insert((old_binding.1.tx_hash, old_binding.1.vout), idx);
+                    self.bindings[idx as usize] = old_binding;
+                    self.leaves[idx as usize] = binding_leaf(
+                        &old_binding.0,
+                        &old_binding.1,
+                        old_binding.2,
+                        self.network_tag,
+                    );
+                }
+            }
+            self.journal.pop();
+        }
+        self.audit()
     }
     /// Superseded (note, vault, denomination) pairs retired by
     /// `rotate`, in rotation order. Publishable audit history only:
@@ -1124,6 +1329,9 @@ impl BindingRegistry {
         self.by_vault.insert(key, idx);
         self.by_note.insert(*note_commitment, idx);
         self.bindings.push((*note_commitment, *vault_outpoint, denomination_sats));
+        // Journal the inverse in the same operation (494-F1), so a
+        // reorg that removes the funding transaction can un-bind.
+        self.journal.push(RegistryUndo::Bind { idx });
         Ok(idx)
     }
     /// Move a note's LIVE binding from its current vault to the
@@ -1155,9 +1363,18 @@ impl BindingRegistry {
     /// has no live binding, so confirmed-exit import against the
     /// old vault is refused while the new pair imports once.
     ///
+    /// Finality (494-F2): `rotation_confirmations` is the best-
+    /// chain confirmation depth of the L1 rotation transaction.
+    /// Below `ROTATION_CONFIRMATIONS` the live binding must not
+    /// move (`RotationNotFinal`): until then the old vault may
+    /// still be spent by its previous holder and the new vault
+    /// may never be funded. The check lives here, not only in
+    /// `plan_note_rotation`, so no caller can bypass it.
+    ///
     /// On success the superseded pair is appended to
-    /// `superseded_bindings` (audit history only) and the note's
-    /// unchanged leaf index is returned.
+    /// `superseded_bindings` (audit history only), the inverse
+    /// operation is journaled for reorg rollback (494-F1), and
+    /// the note's unchanged leaf index is returned.
     #[allow(clippy::too_many_arguments)]
     pub fn rotate(
         &mut self,
@@ -1169,7 +1386,12 @@ impl BindingRegistry {
         expected_new_holder: &[u8; 33],
         authorizing_holder_pubkey: &[u8; 33],
         ledger: &ExitLedger,
+        rotation_confirmations: u32,
     ) -> FxResult<u64> {
+        // Finality before anything else (494-F2).
+        if !rotation_is_final(rotation_confirmations) {
+            return Err(ForceExitError::RotationNotFinal);
+        }
         // Spent before rotation stays spent: refuse before any
         // other work, and under either spent key (per-note set is
         // the load-bearing one; the old pair nullifier is defence
@@ -1242,6 +1464,13 @@ impl BindingRegistry {
         self.by_vault.insert(new_key, idx);
         self.bindings[idx as usize] = (*note_commitment, *new_vault_outpoint, bound_denom);
         self.superseded.push((bound_note, bound_vault, bound_denom));
+        // Journal the inverse in the same operation (494-F1): a
+        // reorg that removes the rotation transaction restores
+        // the old live binding via `rollback_to`.
+        self.journal.push(RegistryUndo::Rotate {
+            idx,
+            old_binding: (bound_note, bound_vault, bound_denom),
+        });
         Ok(idx)
     }
     /// Root over the binding leaves padded with per-level zero hashes
@@ -1293,7 +1522,177 @@ impl BindingRegistry {
         }
         Some(MerkleProof { index, siblings })
     }
+    /// Deterministic persistence codec (494-F1: the registry
+    /// previously had none, so a restart rebuilt state ad hoc and
+    /// reorg rollback across a restart was impossible).
+    ///
+    /// Layout (all integers big-endian):
+    /// `MCBR` || version u8 (=1) || network_tag u8 ||
+    /// binding_count u32 || bindings ||
+    /// superseded_count u32 || superseded ||
+    /// journal_count u32 || journal
+    /// where a binding record is note[33] || tx_hash[32] ||
+    /// vout u32 || denomination u64 (77 bytes) and a journal
+    /// record is kind u8 (0=bind: idx u64; 1=rotate: idx u64 ||
+    /// old binding record).
+    pub fn encode(&self) -> Vec<u8> {
+        fn put_binding(out: &mut Vec<u8>, b: &([u8; 33], Outpoint, u64)) {
+            out.extend_from_slice(&b.0);
+            out.extend_from_slice(&b.1.tx_hash);
+            out.extend_from_slice(&b.1.vout.to_be_bytes());
+            out.extend_from_slice(&b.2.to_be_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(BINDING_REGISTRY_MAGIC);
+        out.push(BINDING_REGISTRY_CODEC_VERSION);
+        out.push(self.network_tag);
+        out.extend_from_slice(&(self.bindings.len() as u32).to_be_bytes());
+        for b in &self.bindings {
+            put_binding(&mut out, b);
+        }
+        out.extend_from_slice(&(self.superseded.len() as u32).to_be_bytes());
+        for b in &self.superseded {
+            put_binding(&mut out, b);
+        }
+        out.extend_from_slice(&(self.journal.len() as u32).to_be_bytes());
+        for entry in &self.journal {
+            match entry {
+                RegistryUndo::Bind { idx } => {
+                    out.push(0);
+                    out.extend_from_slice(&idx.to_be_bytes());
+                }
+                RegistryUndo::Rotate { idx, old_binding } => {
+                    out.push(1);
+                    out.extend_from_slice(&idx.to_be_bytes());
+                    put_binding(&mut out, old_binding);
+                }
+            }
+        }
+        out
+    }
+    /// Strict inverse of `encode`. Every count is capped against
+    /// the bytes actually remaining BEFORE any allocation sized
+    /// by it (untrusted-count rule), live bindings additionally
+    /// at `MAX_BINDING_COUNT`; duplicate notes/vaults, a
+    /// superseded vault that is also live, journal indexes past
+    /// the leaf set, trailing bytes, and any invariant `audit`
+    /// rejects are all `BindingMismatch` — a corrupted store
+    /// fails closed instead of anchoring a wrong root.
+    pub fn decode(bytes: &[u8]) -> FxResult<Self> {
+        const BINDING_LEN: usize = 33 + 32 + 4 + 8;
+        struct Cursor<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Cursor<'a> {
+            fn take(&mut self, n: usize) -> FxResult<&'a [u8]> {
+                let end = self.pos.checked_add(n).ok_or(ForceExitError::Overflow)?;
+                if end > self.bytes.len() {
+                    return Err(ForceExitError::BindingMismatch);
+                }
+                let out = &self.bytes[self.pos..end];
+                self.pos = end;
+                Ok(out)
+            }
+            fn u8(&mut self) -> FxResult<u8> {
+                Ok(self.take(1)?[0])
+            }
+            fn u32(&mut self) -> FxResult<u32> {
+                let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+                Ok(u32::from_be_bytes(b))
+            }
+            fn u64(&mut self) -> FxResult<u64> {
+                let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+                Ok(u64::from_be_bytes(b))
+            }
+            fn binding(&mut self) -> FxResult<([u8; 33], Outpoint, u64)> {
+                let raw = self.take(BINDING_LEN)?;
+                let mut note = [0u8; 33];
+                note.copy_from_slice(&raw[..33]);
+                let mut tx_hash = [0u8; 32];
+                tx_hash.copy_from_slice(&raw[33..65]);
+                let vout = u32::from_be_bytes(raw[65..69].try_into().unwrap());
+                let denom = u64::from_be_bytes(raw[69..77].try_into().unwrap());
+                Ok((note, Outpoint { tx_hash, vout }, denom))
+            }
+            fn remaining(&self) -> usize {
+                self.bytes.len() - self.pos
+            }
+        }
+        let mut cur = Cursor { bytes, pos: 0 };
+        if cur.take(4)? != BINDING_REGISTRY_MAGIC.as_slice() {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        if cur.u8()? != BINDING_REGISTRY_CODEC_VERSION {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let network_tag = cur.u8()?;
+        let binding_count = cur.u32()? as usize;
+        if binding_count > MAX_BINDING_COUNT
+            || binding_count > cur.remaining() / BINDING_LEN
+        {
+            return Err(ForceExitError::CountTooLarge);
+        }
+        let mut reg = Self::new(network_tag);
+        for expected_idx in 0..binding_count {
+            let (note, vault, denom) = cur.binding()?;
+            // Reuse bind's one-note/one-vault checks, then drop
+            // the journal entries bind appended: the persisted
+            // journal below is authoritative.
+            let idx = reg.bind(&note, &vault, denom)?;
+            if idx != expected_idx as u64 {
+                return Err(ForceExitError::BindingMismatch);
+            }
+        }
+        reg.journal.clear();
+        let superseded_count = cur.u32()? as usize;
+        if superseded_count > cur.remaining() / BINDING_LEN {
+            return Err(ForceExitError::CountTooLarge);
+        }
+        for _ in 0..superseded_count {
+            let entry = cur.binding()?;
+            if reg.by_vault.contains_key(&(entry.1.tx_hash, entry.1.vout))
+                || reg.superseded.iter().any(|(_, v, _)| *v == entry.1)
+            {
+                return Err(ForceExitError::BindingMismatch);
+            }
+            reg.superseded.push(entry);
+        }
+        let journal_count = cur.u32()? as usize;
+        // Smallest journal record is 9 bytes (kind + idx).
+        if journal_count > cur.remaining() / 9 {
+            return Err(ForceExitError::CountTooLarge);
+        }
+        for _ in 0..journal_count {
+            let entry = match cur.u8()? {
+                0 => RegistryUndo::Bind { idx: cur.u64()? },
+                1 => {
+                    let idx = cur.u64()?;
+                    RegistryUndo::Rotate { idx, old_binding: cur.binding()? }
+                }
+                _ => return Err(ForceExitError::BindingMismatch),
+            };
+            let idx = match entry {
+                RegistryUndo::Bind { idx } => idx,
+                RegistryUndo::Rotate { idx, .. } => idx,
+            };
+            if idx as usize >= reg.leaves.len() {
+                return Err(ForceExitError::BindingMismatch);
+            }
+            reg.journal.push(entry);
+        }
+        if cur.remaining() != 0 {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        reg.audit()?;
+        Ok(reg)
+    }
 }
+
+/// Magic for the `BindingRegistry` persistence codec (494-F1).
+pub const BINDING_REGISTRY_MAGIC: &[u8; 4] = b"MCBR";
+/// Version of the `BindingRegistry` persistence codec layout.
+pub const BINDING_REGISTRY_CODEC_VERSION: u8 = 1;
 
 #[derive(Clone, Debug)]
 pub struct BindingProof {
@@ -1512,6 +1911,12 @@ pub struct ExitLedger {
     /// spend first spent it. Diagnostic only; exclusion never depends
     /// on the vault.
     first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
+    /// (note, nullifier) marks in application order, for reorg
+    /// rollback (494-F1, same journal discipline as
+    /// `BindingRegistry`): an exit import whose confirming block
+    /// is reorged out must un-spend, or the note is burned in the
+    /// ledger while its BTC sits unspent in the vault again.
+    spent_journal: Vec<([u8; 33], [u8; 32])>,
 }
 
 impl ExitLedger {
@@ -1549,6 +1954,32 @@ impl ExitLedger {
         self.spent_nullifiers.insert(nullifier);
         self.first_spent_by
             .insert(nullifier, (vault_outpoint.tx_hash, vault_outpoint.vout));
+        self.spent_journal.push((*note_commitment, nullifier));
+        Ok(())
+    }
+    /// Current spent-journal position for `rollback_to` (494-F1).
+    /// Pair with `BindingRegistry::journal_checkpoint` at the
+    /// same block boundary so a reorg rolls both back together.
+    pub fn journal_checkpoint(&self) -> u64 {
+        self.spent_journal.len() as u64
+    }
+    /// Undo exit-spent marks applied after `checkpoint`, in
+    /// reverse order (494-F1): the confirming block left the best
+    /// chain, so the vault UTXO is unspent again and the note
+    /// must be exitable again — exactly once, under whichever
+    /// transaction survives. Fails closed if `checkpoint` is
+    /// ahead of the journal.
+    pub fn rollback_to(&mut self, checkpoint: u64) -> FxResult<()> {
+        if checkpoint > self.spent_journal.len() as u64 {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        while (self.spent_journal.len() as u64) > checkpoint {
+            let (note, nullifier) =
+                self.spent_journal.pop().ok_or(ForceExitError::BindingMismatch)?;
+            self.spent_notes.remove(&note);
+            self.spent_nullifiers.remove(&nullifier);
+            self.first_spent_by.remove(&nullifier);
+        }
         Ok(())
     }
     /// Import a confirmed exit from L1 evidence, verified against

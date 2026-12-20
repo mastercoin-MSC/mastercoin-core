@@ -77,6 +77,7 @@ fn rotation_moves_the_one_live_binding_and_mints_a_fresh_exit() {
         holder_b(),
         [51u8; 32],
         &holder_a(),
+        ROTATION_CONFIRMATIONS,
     )
     .unwrap();
 
@@ -165,6 +166,7 @@ fn exit_against_old_vault_refused_after_rotation_new_vault_works() {
         holder_b(),
         [52u8; 32],
         &holder_a(),
+        ROTATION_CONFIRMATIONS,
     )
     .unwrap();
     let new_pkg = nr.new_exit_package.clone();
@@ -240,6 +242,7 @@ fn rotate_a_spent_note_is_refused_and_moves_nothing() {
             holder_b(),
             [53u8; 32],
             &holder_a(),
+            ROTATION_CONFIRMATIONS,
         ),
         Err(ForceExitError::DoubleClaim)
     );
@@ -278,6 +281,7 @@ fn rotate_without_the_old_holders_authority_is_refused() {
                 holder_b(),
                 [54u8; 32],
                 &authorizer,
+                ROTATION_CONFIRMATIONS,
             ),
             Err(ForceExitError::MissingHolderSig),
             "{label} must not re-bind someone else's note"
@@ -317,6 +321,7 @@ fn rotate_to_a_vault_the_holder_does_not_control_is_refused() {
             &holder_b(),
             &holder_a(),
             &ledger,
+            ROTATION_CONFIRMATIONS,
         ),
         Err(ForceExitError::ScriptMismatch),
         "the new vault must name the holder the rotation states"
@@ -332,6 +337,7 @@ fn rotate_to_a_vault_the_holder_does_not_control_is_refused() {
         ops()[1],
         [55u8; 32],
         &holder_a(),
+        ROTATION_CONFIRMATIONS,
     )
     .is_err());
 
@@ -340,22 +346,22 @@ fn rotate_to_a_vault_the_holder_does_not_control_is_refused() {
     let unknown_note = synthetic_pubkey(b"never-bound");
     assert_eq!(
         f.reg.rotate(&unknown_note, &old_op, &old_vault, &op(0xF2, 0),
-            &good_new_vault, &holder_b(), &holder_a(), &ledger),
+            &good_new_vault, &holder_b(), &holder_a(), &ledger, ROTATION_CONFIRMATIONS),
         Err(ForceExitError::BindingMismatch)
     );
     assert_eq!(
         f.reg.rotate(&old_pkg.note_commitment, &op(0xF3, 0), &old_vault, &op(0xF2, 0),
-            &good_new_vault, &holder_b(), &holder_a(), &ledger),
+            &good_new_vault, &holder_b(), &holder_a(), &ledger, ROTATION_CONFIRMATIONS),
         Err(ForceExitError::BindingMismatch)
     );
     assert_eq!(
         f.reg.rotate(&old_pkg.note_commitment, &old_op, &old_vault, &old_op,
-            &good_new_vault, &holder_b(), &holder_a(), &ledger),
+            &good_new_vault, &holder_b(), &holder_a(), &ledger, ROTATION_CONFIRMATIONS),
         Err(ForceExitError::BindingMismatch)
     );
     assert_eq!(
         f.reg.rotate(&old_pkg.note_commitment, &old_op, &old_vault, &old_op,
-            &good_new_vault, &holder_b(), &holder_a(), &ledger),
+            &good_new_vault, &holder_b(), &holder_a(), &ledger, ROTATION_CONFIRMATIONS),
         Err(ForceExitError::BindingMismatch)
     );
     assert_eq!(f.reg.root(), root_before);
@@ -378,6 +384,7 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     let first = plan_note_rotation(
         &mut f.reg, &ledger, &old_pkg.note_commitment,
         &(op_a, vault_a.clone()), op_b, holder_b(), [61u8; 32], &holder_a(),
+        ROTATION_CONFIRMATIONS,
     )
     .unwrap();
     let pkg_b = first.new_exit_package.clone();
@@ -386,6 +393,7 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     let second = plan_note_rotation(
         &mut f.reg, &ledger, &old_pkg.note_commitment,
         &(op_b, first.rotation.new_vault.clone()), op_c, holder_c(), [62u8; 32], &holder_b(),
+        ROTATION_CONFIRMATIONS,
     )
     .unwrap();
     let pkg_c = second.new_exit_package.clone();
@@ -413,6 +421,7 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
         assert!(plan_note_rotation(
             &mut f.reg, &ledger, &old_pkg.note_commitment,
             &(op_c, second.rotation.new_vault.clone()), target, holder_a(), [63u8; 32], &holder_c(),
+            ROTATION_CONFIRMATIONS,
         )
         .is_err(), "target {target:?} must refuse");
     }
