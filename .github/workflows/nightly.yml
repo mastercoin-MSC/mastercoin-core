@@ -87,7 +87,8 @@ jobs:
             CC="ccache gcc" CXX="ccache g++"
 
       - name: Build
-        run: mkdir -p nightly-logs
+        run: |
+          mkdir -p nightly-logs
           make -j"$(nproc)" 2>&1 | tee nightly-logs/build.log
 
       - name: make check
@@ -160,7 +161,8 @@ jobs:
             CC="ccache gcc" CXX="ccache g++"
 
       - name: Build
-        run: mkdir -p nightly-logs
+        run: |
+          mkdir -p nightly-logs
           make -j"$(nproc)" 2>&1 | tee nightly-logs/build.log
 
       - name: Flake hunt (5 repetitions per test)
