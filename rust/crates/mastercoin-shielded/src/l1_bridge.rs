@@ -960,7 +960,13 @@ impl L1BridgeWatcher {
             if exit.release_after_epoch > current_epoch {
                 self.pending_pegouts.push(exit);
             } else if self.frozen_exit_addresses.contains(&exit.exit_address) {
-                blocked.push(exit);
+                // Census C8: a frozen exit must NEVER be dequeued-and-dropped.
+                // It stays queued (and is also reported in `blocked` for the
+                // caller's visibility), so unfreezing later pays it instead of
+                // the holder's exit being silently lost while funds remain in
+                // the reserve. Callers must NOT re-queue `blocked` entries.
+                blocked.push(exit.clone());
+                self.pending_pegouts.push(exit);
             } else if self.canonical_split_enabled {
                 for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
                     mature.push(PendingPegout {
@@ -995,20 +1001,33 @@ impl L1BridgeWatcher {
             self.timing.tick_ms,
         );
         let mut sent = Vec::with_capacity(mature.len());
-        for exit in mature {
+        let mut iter = mature.into_iter();
+        while let Some(exit) = iter.next() {
             let broadcast_start = Instant::now();
-            let txid = if exit.asset_id == BTC_ASSET_ID {
+            let result = if exit.asset_id == BTC_ASSET_ID {
                 self.rpc
-                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
+                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)
             } else {
                 self.rpc.omni_send(
                     &self.peg_address,
                     &exit.exit_address,
                     exit.asset_id,
                     exit.amount_atomic,
-                )?
+                )
             };
-            sent.push(txid);
+            match result {
+                Ok(txid) => sent.push(txid),
+                Err(e) => {
+                    // Never-broadcast tail must not be lost with the Err
+                    // (inventory P34, same root as C8): re-queue exits that
+                    // were not attempted yet and persist. The attempted exit
+                    // itself stays dequeued, preserving the no-double-pay
+                    // posture for an ambiguous broadcast outcome.
+                    self.pending_pegouts.extend(iter);
+                    let _ = self.save_state();
+                    return Err(e);
+                }
+            }
             pegout_pacer.wait_from(broadcast_start);
         }
         Ok((sent, blocked))
