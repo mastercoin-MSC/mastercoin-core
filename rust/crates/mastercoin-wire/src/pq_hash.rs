@@ -16,8 +16,10 @@
 //! - `McqrBinding` (`MCQR` v1 over mainnet-live Type 200 `AnyData`, 38 bytes) + `mcqr_claim_digest`
 //!   for zero-consensus-fork L1 hash-only ownership pre-binding.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::Mutex;
 
 use crate::address::Network;
 use crate::error::WireError;
@@ -521,6 +523,16 @@ impl HashMerkleSignature {
 
 /// XMSS-style binary SHA-256 Merkle signature tree over `2^height` deterministic `WOTS+-SHA256`
 /// one-time keys (`height in 1..=10`), verified against a single 32-byte public `root`.
+///
+/// Leaf-reuse guard (#271, remaining signer-side paths): every signing entry point reserves its
+/// leaf in `signed_leaves` BEFORE any chain value is produced (reserve-before-release), keyed by
+/// the exact digest signed. Re-signing the SAME digest at the same leaf is deterministic and
+/// reveals nothing new, so it stays allowed (identical-bundle resubmission after a crash); signing
+/// a DIFFERENT digest at an already-reserved leaf is refused fail-closed. The map lives behind a
+/// [`Mutex`] because [`Self::sign_at_leaf`] takes `&self`: concurrent callers sharing one keypair
+/// (e.g. via `Arc`) race on the reservation, and exactly one digest per leaf can win. Leaves below
+/// `signing_floor` were burned before a restart (see [`Self::from_seed_with_next_leaf`]) and are
+/// refused for every digest, since their original digests are no longer known.
 pub struct HashMerkleKeypair {
     master_seed: [u8; 32],
     pub_seed: [u8; 32],
@@ -528,6 +540,10 @@ pub struct HashMerkleKeypair {
     /// Flat level-by-level Merkle tree nodes (`levels[0]` = `2^h` leaves, `levels[h][0]` = `root`).
     levels: Vec<Vec<[u8; 32]>>,
     next_leaf: u32,
+    /// Leaves `< signing_floor` are permanently burned (resumed-after-restart state).
+    signing_floor: u32,
+    /// `leaf_index -> msg_hash` for every leaf reserved by this instance.
+    signed_leaves: Mutex<BTreeMap<u32, [u8; 32]>>,
 }
 
 impl Drop for HashMerkleKeypair {
@@ -553,9 +569,37 @@ impl HashMerkleKeypair {
         Self::from_seed(*seed.as_bytes(), height)
     }
 
+    /// Like [`Self::from_zeroizing_seed`], but resumed after a restart: leaves `< next_leaf`
+    /// are burned for every digest and [`Self::sign_next`] continues at `next_leaf`.
+    ///
+    /// Crash/restart contract: a signer MUST durably persist [`Self::next_leaf`] (or
+    /// [`Self::used_leaf_indices`]) BEFORE publishing or broadcasting any signature, and resume
+    /// with that persisted value after a restart. Persisting after publishing — or restarting
+    /// from plain [`Self::from_seed`], which restarts at leaf 0 — re-signs a one-time leaf and
+    /// destroys its security. This type cannot fsync for the caller; it only makes the resumed
+    /// state expressible and fail-closed.
+    pub fn from_zeroizing_seed_with_next_leaf(
+        seed: &ZeroizingSeed,
+        height: u8,
+        next_leaf: u32,
+    ) -> Result<Self, WireError> {
+        Self::from_seed_with_next_leaf(*seed.as_bytes(), height, next_leaf)
+    }
+
     /// Deterministically derive a `2^height`-leaf `WOTS+-SHA256` Merkle tree from a non-zero
     /// 32-byte `master_seed`, scrubbing temporary `leaf_sk` buffers and early-error `master_seed`.
-    pub fn from_seed(mut master_seed: [u8; 32], height: u8) -> Result<Self, WireError> {
+    /// Starts at leaf 0: use ONLY for a brand-new tree, never to resume a tree that has signed.
+    pub fn from_seed(master_seed: [u8; 32], height: u8) -> Result<Self, WireError> {
+        Self::from_seed_with_next_leaf(master_seed, height, 0)
+    }
+
+    /// Like [`Self::from_seed`], but with leaves `< next_leaf` burned (see the crash/restart
+    /// contract on [`Self::from_zeroizing_seed_with_next_leaf`]). Refuses `next_leaf > 2^height`.
+    pub fn from_seed_with_next_leaf(
+        mut master_seed: [u8; 32],
+        height: u8,
+        next_leaf: u32,
+    ) -> Result<Self, WireError> {
         if ct_eq_32(&master_seed, &[0u8; 32]) {
             zeroize_bytes(&mut master_seed);
             return Err(WireError::InvalidPayload(
@@ -567,6 +611,15 @@ impl HashMerkleKeypair {
             return Err(WireError::InvalidPayload(format!(
                 "HashMerkle height {} out of range {}..={}",
                 height, MIN_HASH_MERKLE_HEIGHT, MAX_HASH_MERKLE_HEIGHT
+            )));
+        }
+        if next_leaf > (1u32 << height) {
+            zeroize_bytes(&mut master_seed);
+            return Err(WireError::InvalidPayload(format!(
+                "HashMerkle resumed next_leaf {} exceeds 2^{} ({})",
+                next_leaf,
+                height,
+                1u32 << height
             )));
         }
         let pub_seed = hmac_sha256(&master_seed, DOMAIN_MERKLE_PUBSEED);
@@ -609,7 +662,9 @@ impl HashMerkleKeypair {
             pub_seed,
             height,
             levels,
-            next_leaf: 0,
+            next_leaf,
+            signing_floor: next_leaf,
+            signed_leaves: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -621,8 +676,81 @@ impl HashMerkleKeypair {
         1u32 << self.height
     }
 
+    /// Leaves still available for a NEW digest: total minus the resumed signing floor and
+    /// every leaf this instance has reserved (via either signing entry point).
     pub fn remaining_signatures(&self) -> u32 {
-        self.max_signatures().saturating_sub(self.next_leaf)
+        let reserved = match self.signed_leaves.lock() {
+            Ok(m) => m.len() as u32,
+            // Poisoned reservation state is unknowable; fail closed to zero.
+            Err(_) => return 0,
+        };
+        self.max_signatures()
+            .saturating_sub(self.signing_floor)
+            .saturating_sub(reserved)
+    }
+
+    /// Monotonic [`Self::sign_next`] cursor. Persist this (durably, before publishing any
+    /// signature it produced) and resume with [`Self::from_seed_with_next_leaf`] after a restart.
+    pub fn next_leaf(&self) -> u32 {
+        self.next_leaf
+    }
+
+    /// Signing floor burned at resume time: leaves `< signing_floor()` refuse every digest.
+    pub fn signing_floor(&self) -> u32 {
+        self.signing_floor
+    }
+
+    /// Every leaf index unavailable for a new digest, sorted: the resumed floor range plus
+    /// leaves reserved by this instance. Sorted output is bounded by `2^height <= 1,024`.
+    pub fn used_leaf_indices(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = (0..self.signing_floor).collect();
+        if let Ok(m) = self.signed_leaves.lock() {
+            out.extend(m.keys().copied());
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// `true` once `leaf_index` can no longer sign a new digest (below the resumed floor,
+    /// reserved by this instance, or reservation state poisoned — fail-closed).
+    pub fn is_leaf_used(&self, leaf_index: u32) -> bool {
+        if leaf_index < self.signing_floor {
+            return true;
+        }
+        match self.signed_leaves.lock() {
+            Ok(m) => m.contains_key(&leaf_index),
+            Err(_) => true,
+        }
+    }
+
+    /// Reserve `leaf_index` for exactly `msg_hash` BEFORE any chain value is produced.
+    /// Same leaf + same digest is an idempotent no-op (deterministic re-sign); same leaf +
+    /// different digest, a below-floor leaf, or poisoned state all fail closed. A leaf
+    /// reserved here stays reserved even if signing later panics — burning beats reusing.
+    fn reserve_leaf(&self, leaf_index: u32, msg_hash: &[u8; 32]) -> Result<(), WireError> {
+        if leaf_index < self.signing_floor {
+            return Err(WireError::InvalidPayload(format!(
+                "HashMerkle leaf_index {} was burned before restart (signing_floor {}); refusing WOTS+ leaf reuse",
+                leaf_index, self.signing_floor
+            )));
+        }
+        let mut signed = self.signed_leaves.lock().map_err(|_| {
+            WireError::InvalidPayload(
+                "HashMerkle leaf reservation state poisoned; refusing to sign".into(),
+            )
+        })?;
+        match signed.get(&leaf_index) {
+            None => {
+                signed.insert(leaf_index, *msg_hash);
+                Ok(())
+            }
+            Some(prev) if ct_eq_32(prev, msg_hash) => Ok(()),
+            Some(_) => Err(WireError::InvalidPayload(format!(
+                "HashMerkle leaf_index {} already signed a different digest; refusing WOTS+ one-time leaf reuse",
+                leaf_index
+            ))),
+        }
     }
 
     pub fn pub_seed(&self) -> [u8; 32] {
@@ -635,9 +763,15 @@ impl HashMerkleKeypair {
     }
 
     /// Sign `msg_hash` using the next unused leaf index, advancing the stateful monotonic cursor.
+    /// Leaves already reserved via [`Self::sign_at_leaf`] are skipped, never reused. The cursor
+    /// is advanced before signing, so a failure after the advance burns the leaf, not reuses it.
     pub fn sign_next(&mut self, msg_hash: &[u8; 32]) -> Result<HashMerkleSignature, WireError> {
-        let idx = self.next_leaf;
+        let mut idx = self.next_leaf;
+        while idx < self.max_signatures() && self.is_leaf_used(idx) {
+            idx += 1;
+        }
         if idx >= self.max_signatures() {
+            self.next_leaf = idx;
             return Err(WireError::InvalidPayload(
                 "HashMerkle keypair exhausted all one-time WOTS+ leaves".into(),
             ));
@@ -647,8 +781,13 @@ impl HashMerkleKeypair {
     }
 
     /// Sign `msg_hash` at an explicit `leaf_index` (for stateless CLI callers that persist the
-    /// monotonic leaf counter externally). Callers MUST never sign two distinct messages at the
-    /// same `leaf_index`.
+    /// monotonic leaf counter externally). The leaf is reserved for exactly this digest before
+    /// signing: a later call at the same leaf with a DIFFERENT digest — sequential, mixed with
+    /// [`Self::sign_next`], or concurrent through a shared `&self`/`Arc` — is refused. The same
+    /// digest at the same leaf re-derives the identical deterministic signature. Callers MUST
+    /// still persist leaf usage externally across restarts (see [`Self::from_seed_with_next_leaf`]):
+    /// a brand-new instance from the same seed has its own empty reservation map, so cross-process
+    /// protection additionally requires verifier-side `(root, leaf_index)` pinning.
     pub fn sign_at_leaf(
         &self,
         leaf_index: u32,
@@ -661,6 +800,7 @@ impl HashMerkleKeypair {
                 self.max_signatures()
             )));
         }
+        self.reserve_leaf(leaf_index, msg_hash)?;
         let mut leaf_sk = derive_merkle_leaf_sk(&self.master_seed, leaf_index);
         let wots_sig = sign_wots_internal(&leaf_sk, &self.pub_seed, leaf_index, msg_hash);
         zeroize_bytes(&mut leaf_sk);

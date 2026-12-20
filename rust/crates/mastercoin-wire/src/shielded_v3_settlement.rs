@@ -658,7 +658,18 @@ mod tests {
         let c_out_bob = out_bob.commitment().unwrap();
         let c_out_chg = out_chg.commitment().unwrap();
 
-        let dummy = keys.alice_kp.sign_at_leaf(sign_leaf, &[0x99; 32]).unwrap();
+        // Placeholder only (sighash excludes signatures; overwritten below). Built without
+        // signing so the one-time leaf is not burned on a dummy digest.
+        let dummy = crate::pq_hash::HashMerkleSignature {
+            height: keys.alice_kp.height(),
+            leaf_index: sign_leaf,
+            pub_seed: keys.alice_kp.pub_seed(),
+            wots_sig: crate::pq_hash::WotsPlusSignature::from_bytes(
+                &[0u8; crate::pq_hash::WOTS_SIG_BYTES],
+            )
+            .unwrap(),
+            auth_path: vec![[0u8; 32]; keys.alice_kp.height() as usize],
+        };
         let mut bundle = ShieldedV3Bundle {
             version: SHIELDED_V3_VERSION,
             network,
@@ -781,10 +792,14 @@ mod tests {
 
         // A different note (different commitment + nullifier) signed with the SAME WOTS+
         // leaf 0 of the same owner root: valid in isolation, rejected at settlement.
+        // Produced by a CLONED signer (fresh instance from the same seed, empty leaf
+        // reservations): an honest in-process signer now refuses this itself, so the
+        // registry gate is exercised the way a cloned/stateless signer would reach it.
+        let cloned_keys = test_keys();
         let fx2 = build_spend(
-            &keys,
+            &cloned_keys,
             &note_b,
-            &keys.alice_prf,
+            &cloned_keys.alice_prf,
             proof_b.clone(),
             anchor_b,
             0,

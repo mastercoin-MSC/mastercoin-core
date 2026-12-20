@@ -113,7 +113,19 @@ impl Pool {
                     nullifier: derive_nullifier_v3(&s.owner.prf(), &commitment, s.position)
                         .unwrap(),
                     owner_pq_root: s.owner.keys.root(),
-                    pq_signature: s.owner.keys.sign_at_leaf(s.leaf, &[9; 32]).unwrap(),
+                    // Placeholder only (sighash excludes signatures; overwritten in
+                    // `bundle()`). Built without signing so the one-time leaf is not
+                    // burned on a dummy digest before the real sighash exists.
+                    pq_signature: mastercoin_wire::pq_hash::HashMerkleSignature {
+                        height: s.owner.keys.height(),
+                        leaf_index: s.leaf,
+                        pub_seed: s.owner.keys.pub_seed(),
+                        wots_sig: mastercoin_wire::pq_hash::WotsPlusSignature::from_bytes(
+                            &[0u8; mastercoin_wire::pq_hash::WOTS_SIG_BYTES],
+                        )
+                        .unwrap(),
+                        auth_path: vec![[0u8; 32]; s.owner.keys.height() as usize],
+                    },
                 }
             })
             .collect();
@@ -146,7 +158,18 @@ impl Pool {
         // structurally invalid bundles, whose placeholder signatures are then left in place.
         if let Ok(sighash) = bundle.sighash() {
             for (input, s) in bundle.inputs.iter_mut().zip(spends) {
-                input.pq_signature = s.owner.keys.sign_at_leaf(s.leaf, &sighash).unwrap();
+                // Sign with a FRESH keypair instance re-derived from the owner's seed (same
+                // root, empty leaf-reservation map). These tests gate the settlement registry
+                // against arbitrary/cloned signers — including ones that reuse a leaf — so
+                // they must not depend on the honest signer's in-instance reuse guard.
+                // Signer-side refusal is covered in `wots_leaf_reuse_attack.rs`.
+                let cloned = HashMerkleKeypair::from_zeroizing_seed(
+                    &seed(s.owner.seed_byte),
+                    s.owner.keys.height(),
+                )
+                .unwrap();
+                assert_eq!(cloned.root(), s.owner.keys.root());
+                input.pq_signature = cloned.sign_at_leaf(s.leaf, &sighash).unwrap();
             }
         }
         let witnesses = spends
