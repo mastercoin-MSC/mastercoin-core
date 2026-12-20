@@ -63,6 +63,15 @@
 //! un-spending the commitment (#625 verify pack F2). Deleting the
 //! rollback WAL append or its replay arm makes the
 //! rollback-across-restart test fail.
+//!
+//! The #650 D1/D10 tests at the end of this file repeat the
+//! canonical attack in BOTH orders against a note pegged in ONLY
+//! through the production `peg_in_bound` entry point — no
+//! `register_bound_note` call anywhere in their setup. Mutation
+//! check for D1: deleting the `register_bound_note` call inside
+//! `peg_in_with_link_token` must make BOTH of those tests fail
+//! (the second spend stops being refused), while the older
+//! manually-registered tests above keep passing.
 
 use mastercoin_shielded::force_exit::{
     derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger, Outpoint,
@@ -724,4 +733,146 @@ fn l1_exit_rollback_without_pool_lineage_pair_gate() {
     assert!(err.contains("rollback refused"), "got: {err}");
     assert!(!f.pool.spent_registry.is_note_spent(&f.commitments[0]));
     assert_eq!(f.pool.state_root(), root_after_rollback);
+}
+
+// --- #650 D1/D10: the same attack through the PRODUCTION peg-in ---
+
+/// Peg note 0 in through `peg_in_bound` ONLY: the vault bind and
+/// the lineage registration both happen inside that one call.
+/// There is deliberately no `register_bound_note` (and no
+/// `BindingRegistry::bind`) anywhere in this setup — before the
+/// D1 fix, a note pegged in this way had no lineage at all and
+/// both attacks below succeeded.
+fn bound_fixture() -> (Fixture, BindingRegistry, ExitLedger, Outpoint, [u8; 32]) {
+    let mut pool = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, None).unwrap();
+    let mut binding = BindingRegistry::new(0);
+    let vault = Outpoint { tx_hash: [0xE2; 32], vout: 0 };
+    let mut meta = Vec::new();
+    let mut commitments = Vec::new();
+    for i in 0..4u64 {
+        let blind = Scalar::from_u64((i + 1) * 97 + 13);
+        let sk = Scalar::from_u64((i + 1) * 131 + 29);
+        let c = pedersen_commit_asset(100, blind, ASSET).to_bytes();
+        let p = mul_g_ct(sk).to_bytes();
+        if i == 0 {
+            // The holder's wallet computes the link token from its
+            // own key image; the peg-in call does the rest.
+            let token = key_image_link_token(&compute_triptych_nullifier(sk).to_bytes());
+            let (note_idx, bind_idx) = pool
+                .peg_in_bound(&mut binding, c, p, vec![0xAA; 16], &vault, 100_000, token)
+                .unwrap();
+            assert_eq!((note_idx, bind_idx), (0, 0));
+        } else {
+            pool.peg_in(c, p, vec![0xAA; 16]).unwrap();
+        }
+        meta.push((blind, sk));
+        commitments.push(c);
+    }
+    let pair_nf = derive_nullifier(&commitments[0], &vault);
+    (
+        Fixture { pool, meta, commitments },
+        binding,
+        ExitLedger::new(),
+        vault,
+        pair_nf,
+    )
+}
+
+/// D1, exit first: a note pegged in ONLY via `peg_in_bound` must
+/// be refused in-pool after its L1 exit, with no manual lineage
+/// registration anywhere. Fails if `peg_in_with_link_token` stops
+/// registering the lineage (the D1 mutation check).
+#[test]
+fn pegin_bound_note_cannot_double_spend_exit_first() {
+    let (mut f, binding, mut ledger, vault, pair_nf) = bound_fixture();
+
+    // Auto-registration happened inside the peg-in: the lineage
+    // and the vault binding both exist before any spend.
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Unspent,
+        "peg_in_bound must auto-register the lineage (#650 D1)"
+    );
+    assert_eq!(binding.bound_note_for_vault(&vault), Some(f.commitments[0]));
+
+    // Re-pegging the same bound commitment (fresh vault, same
+    // token) is refused and mints nothing.
+    let notes_before = f.pool.notes.len();
+    let token0 = key_image_link_token(&key_image_of(&f, 0));
+    let mut binding2 = BindingRegistry::new(0);
+    let vault2 = Outpoint { tx_hash: [0xE3; 32], vout: 0 };
+    let (_, sk0) = f.meta[0];
+    assert!(f
+        .pool
+        .peg_in_bound(
+            &mut binding2,
+            f.commitments[0],
+            mul_g_ct(sk0).to_bytes(),
+            vec![0xAA; 16],
+            &vault2,
+            100_000,
+            token0,
+        )
+        .is_err());
+    assert_eq!(f.pool.notes.len(), notes_before);
+    assert_eq!(binding2.bound_note_for_vault(&vault2), None);
+
+    let bytes = spend_bytes(&f, 0);
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+
+    // ATTACK: spend the exited note in-pool (immediate + queued).
+    let root_before = f.pool.state_root();
+    let submit_err = f
+        .pool
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED: peg_in_bound note exited, then spent in-pool");
+    assert!(submit_err.contains("already spent"), "got: {submit_err}");
+    let queue_err = f
+        .pool
+        .queue_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED via queue: peg_in_bound note exited, then queued");
+    assert!(queue_err.contains("already spent"), "got: {queue_err}");
+    assert_eq!(f.pool.notes.len(), notes_before, "refusals must not mint outputs");
+    assert_eq!(f.pool.pending_epoch_txs.len(), 0, "refusals must not queue");
+    assert_eq!(f.pool.state_root(), root_before, "refusals must not move state");
+}
+
+/// D1, pool spend first (mirror): the later L1 exit import must
+/// be refused for a `peg_in_bound` note, mutating neither side.
+#[test]
+fn pegin_bound_note_cannot_double_spend_pool_first() {
+    let (mut f, binding, mut ledger, vault, pair_nf) = bound_fixture();
+    let bytes = spend_bytes(&f, 0);
+
+    f.pool.submit_transfer_m2(&bytes).expect("first spend is legitimate");
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 },
+        "the auto-registered lineage must carry the pool-spend fact (#650 D1)"
+    );
+
+    // ATTACK: now exit the same note on L1.
+    let err = f
+        .pool
+        .import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        )
+        .expect_err("ATTACK SUCCEEDED: peg_in_bound note spent in-pool, then exited on L1");
+    assert!(err.contains("already spent"), "got: {err}");
+    assert!(
+        !ledger.is_note_spent(&f.commitments[0]),
+        "refused import must not write the exit ledger"
+    );
+    assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
 }

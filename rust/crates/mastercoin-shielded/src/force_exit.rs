@@ -920,7 +920,7 @@ pub struct NoteRotation {
 #[allow(clippy::too_many_arguments)]
 pub fn plan_note_rotation(
     registry: &mut BindingRegistry,
-    ledger: &ExitLedger,
+    spent: &dyn SpentOracle,
     note_commitment: &[u8; 33],
     old: &(Outpoint, VaultDescriptor),
     new_outpoint: Outpoint,
@@ -949,7 +949,7 @@ pub fn plan_note_rotation(
         &rotation.new_vault,
         &new_holder,
         authorizing_holder_pubkey,
-        ledger,
+        spent,
     )?;
     Ok(NoteRotation {
         rotation,
@@ -1153,12 +1153,15 @@ impl BindingRegistry {
         }
         Ok(())
     }
-    pub fn bind(
-        &mut self,
+    /// Every refusal `bind` can raise, checked WITHOUT mutating,
+    /// so a caller composing bind with other state (the pool's
+    /// canonical spent registry, in `peg_in_bound`) can refuse
+    /// before any side changes.
+    pub fn check_bindable(
+        &self,
         note_commitment: &[u8; 33],
         vault_outpoint: &Outpoint,
-        denomination_sats: u64,
-    ) -> FxResult<u64> {
+    ) -> FxResult<()> {
         if self.leaves.len() >= MAX_BINDING_COUNT {
             return Err(ForceExitError::CountTooLarge);
         }
@@ -1179,6 +1182,16 @@ impl BindingRegistry {
         if self.by_note.contains_key(note_commitment) {
             return Err(ForceExitError::DoubleClaim);
         }
+        Ok(())
+    }
+    pub fn bind(
+        &mut self,
+        note_commitment: &[u8; 33],
+        vault_outpoint: &Outpoint,
+        denomination_sats: u64,
+    ) -> FxResult<u64> {
+        self.check_bindable(note_commitment, vault_outpoint)?;
+        let key = (vault_outpoint.tx_hash, vault_outpoint.vout);
         let leaf = binding_leaf(note_commitment, vault_outpoint, denomination_sats, self.network_tag);
         let idx = self.leaves.len() as u64;
         self.leaves.push(leaf);
@@ -1209,10 +1222,14 @@ impl BindingRegistry {
     /// refused, as is any new vault that is not exactly one
     /// verified re-binding step from the old (`verify_rotation_outputs`).
     ///
-    /// Spent exclusion: `ledger` is consulted before anything
-    /// moves. A note spent before rotation (per-note set, or its
-    /// old pair-derived nullifier) stays spent and cannot rotate
-    /// (`DoubleClaim`). After a successful rotation the old pair
+    /// Spent exclusion: the `spent` oracle is consulted before
+    /// anything moves. A note spent before rotation (per-note set,
+    /// or its old pair-derived nullifier) stays spent and cannot
+    /// rotate (`DoubleClaim`). For a pool-owned note the oracle
+    /// must be the pool's canonical `SpentRegistry` — the only
+    /// source that also sees in-pool spends (#650 D3); the pool's
+    /// `plan_note_rotation` entry point passes exactly that.
+    /// After a successful rotation the old pair
     /// has no live binding, so confirmed-exit import against the
     /// old vault is refused while the new pair imports once.
     ///
@@ -1229,15 +1246,15 @@ impl BindingRegistry {
         new_vault: &VaultDescriptor,
         expected_new_holder: &[u8; 33],
         authorizing_holder_pubkey: &[u8; 33],
-        ledger: &ExitLedger,
+        spent: &dyn SpentOracle,
     ) -> FxResult<u64> {
         // Spent before rotation stays spent: refuse before any
         // other work, and under either spent key (per-note set is
         // the load-bearing one; the old pair nullifier is defence
         // in depth for ledgers imported under another registry view).
-        if ledger.is_note_spent(note_commitment)
-            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, old_vault_outpoint))
-            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
+        if spent.note_is_spent(note_commitment)
+            || spent.nullifier_is_spent(&derive_nullifier(note_commitment, old_vault_outpoint))
+            || spent.nullifier_is_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
         {
             return Err(ForceExitError::DoubleClaim);
         }
@@ -1693,6 +1710,35 @@ pub struct VerifiedExit {
     pub note_commitment: [u8; 33],
     pub pair_nullifier: [u8; 32],
     pub vault_outpoint: Outpoint,
+}
+
+/// The spent-facts source a rotation consults before it moves a
+/// binding (#306, PR #650 defect D3). Rotation planning used to ask
+/// the exit-only [`ExitLedger`] directly, so a note spent in-pool —
+/// a fact only the pool's canonical `SpentRegistry`
+/// (`pool_server`) knows — still looked rotatable. Rotation now
+/// asks this oracle, and the production pool entry point
+/// (`ShieldedPoolState::plan_note_rotation`) passes the canonical
+/// registry, which decides spendability for BOTH spend paths.
+/// `ExitLedger` still implements it for exit-only harnesses that
+/// have no pool; passing the ledger for a pool-owned note is a
+/// caller error the type cannot see, so pool owners must route
+/// through the pool entry point.
+pub trait SpentOracle {
+    /// Whether this note is spent under the oracle's authority.
+    fn note_is_spent(&self, note_commitment: &[u8; 33]) -> bool;
+    /// Whether this (note, vault) pair nullifier is spent.
+    fn nullifier_is_spent(&self, nullifier: &[u8; 32]) -> bool;
+}
+
+impl SpentOracle for ExitLedger {
+    fn note_is_spent(&self, note_commitment: &[u8; 33]) -> bool {
+        self.is_note_spent(note_commitment)
+    }
+
+    fn nullifier_is_spent(&self, nullifier: &[u8; 32]) -> bool {
+        self.is_nullifier_spent(nullifier)
+    }
 }
 
 /// Global exit-spent ledger. All state is private (round-2 / N1):
