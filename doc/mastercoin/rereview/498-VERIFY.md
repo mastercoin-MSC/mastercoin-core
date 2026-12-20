@@ -131,6 +131,14 @@ cargo : The term 'cargo' is not recognized as the name of a cmdlet, function, sc
     + CategoryInfo          : ObjectNotFound: (cargo:String) [], CommandNotFoundException
 $ Get-Command cargo   # (also rustc/rustup, ~/.cargo/bin, C:\Rust, D:\Rust, scoop)
 # no output — toolchain not installed; sandbox cannot reach github.com to install it
+
+$ Get-Command winget,choco,scoop,rustup,cargo,rustc
+Name       Source
+winget.exe C:\Users\lucky\AppData\Local\Microsoft\WindowsApps\winget.exe   # only winget present
+$ winget search rustup --accept-source-agreements
+Program 'winget.exe' failed to run: The file cannot be accessed by the system
+    + CategoryInfo          : ResourceUnavailable: (:) [], ApplicationFailedException
+# install route blocked by the sandbox as well; no rust-toolchain pin in the repo
 ```
 
 What was executed instead, in that worktree: (a) a textual ordering
