@@ -63,6 +63,27 @@ pub fn classify_omni_dest_script(script: &[u8]) -> OmniDestKind {
     }
 }
 
+/// Mainnet Exodus P2PKH `scriptPubKey`
+/// (`76a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac`, address
+/// `1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P`).
+///
+/// `omnicored` strips the Exodus destination from the reference-output
+/// candidates (`src/omnicore/omnicore.cpp`, `if (!(dest == ExodusAddress()))`)
+/// without crediting it, so a token-carrying spend whose highest-vout
+/// reference output pays Exodus silently misroutes or strands the tokens
+/// even though the script is an otherwise ordinary P2PKH output. It must
+/// therefore be refused explicitly, *before* the P2PKH/P2SH acceptance
+/// below — classifying it as [`OmniDestKind::P2pkh`] is not sufficient.
+pub const MAINNET_EXODUS_P2PKH_SCRIPT: [u8; 25] = [
+    0x76, 0xa9, 0x14, 0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b,
+    0xcb, 0x67, 0xeb, 0x2b, 0x23, 0x39, 0xd2, 0x42, 0x88, 0xac,
+];
+
+/// True when `script` is exactly the mainnet Exodus P2PKH script.
+pub fn is_mainnet_exodus_script(script: &[u8]) -> bool {
+    script == MAINNET_EXODUS_P2PKH_SCRIPT.as_slice()
+}
+
 /// Validate a token-carrying destination script for `network`.
 ///
 /// On [`TaprootNetwork::Mainnet`] only `P2PKH` and `P2SH` are accepted;
@@ -79,6 +100,16 @@ pub fn validate_omni_dest_script(
 ) -> Result<(), SwapError> {
     if network != TaprootNetwork::Mainnet {
         return Ok(());
+    }
+    // Exodus is a well-formed P2PKH script, so this refusal must come before
+    // the kind acceptance: omnicored strips it as a reference candidate and
+    // credits the tokens to nobody (or to the next candidate).
+    if is_mainnet_exodus_script(script) {
+        return Err(SwapError::InvalidProof(format!(
+            "Omni {role} destination is the mainnet Exodus address \
+             (1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P), which omnicored strips \
+             without crediting tokens; use a different P2PKH or P2SH address"
+        )));
     }
     let kind = classify_omni_dest_script(script);
     if kind.is_mainnet_omni_recognised() {
@@ -169,6 +200,45 @@ mod tests {
         for spk in [Vec::new(), vec![0x6a, 0x00], vec![0x51, 0x20, 0x01]] {
             assert!(validate_omni_refund_dest(TaprootNetwork::Mainnet, &spk).is_err());
         }
+    }
+
+    #[test]
+    fn test_mainnet_exodus_destination_refused_attack() {
+        // Derive the Exodus script from the address itself, independently of
+        // the production constant, so a typo'd constant cannot pass silently.
+        let exodus = mastercoin_wire::address::Address::parse(
+            "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+        )
+        .expect("Exodus literal parses")
+        .script_pubkey();
+        assert_eq!(
+            mastercoin_wire::hex::encode(&exodus),
+            "76a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac"
+        );
+        assert_eq!(exodus.as_slice(), MAINNET_EXODUS_P2PKH_SCRIPT.as_slice());
+        // It classifies as ordinary P2PKH, so only the explicit Exodus
+        // refusal stops it: deleting that check makes these assertions fail.
+        assert_eq!(classify_omni_dest_script(&exodus), OmniDestKind::P2pkh);
+        assert!(is_mainnet_exodus_script(&exodus));
+
+        for result in [
+            validate_omni_refund_dest(TaprootNetwork::Mainnet, &exodus),
+            validate_omni_dest_script(TaprootNetwork::Mainnet, "taker claim", &exodus),
+        ] {
+            let err = result.expect_err("mainnet Exodus destination must be refused");
+            assert!(
+                matches!(err, SwapError::InvalidProof(ref m) if m.contains("Exodus")),
+                "unexpected error: {err}"
+            );
+        }
+
+        // The refusal is exact: a neighbouring P2PKH hash is a normal
+        // mainnet destination and stays accepted.
+        let mut neighbour = exodus.clone();
+        neighbour[3] ^= 0x01;
+        assert!(!is_mainnet_exodus_script(&neighbour));
+        validate_omni_refund_dest(TaprootNetwork::Mainnet, &neighbour)
+            .expect("non-Exodus P2PKH refund must stay accepted");
     }
 
     #[test]
