@@ -422,4 +422,87 @@ BOOST_AUTO_TEST_CASE(sendtomany_multi_entry_exact_max_valid)
     BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 1);
 }
 
+BOOST_AUTO_TEST_CASE(sendtomany_per_entry_amount_validation_differential)
+{
+    // Differential cases for upstream #1340 per-entry amount validation
+    // (see doc/mastercoin/rereview/1341-EQUIVALENCE.md). Every rejected
+    // case must return PKT_ERROR_SEND_MANY -23 and move no tokens; deleting
+    // the per-entry checks in logicMath_SendToMany() must fail this case
+    // (a zero entry would otherwise reach assert(update_tally_map(..., 0))).
+    const std::string sender = "1STMDiffSender111111111111111111";
+    const std::string receiverA = "1STMDiffReceiverA111111111111111";
+    const std::string receiverB = "1STMDiffReceiverB111111111111111";
+    BOOST_REQUIRE(update_tally_map(sender, OMNI_PROPERTY_MSC, 100, BALANCE));
+
+    auto expectRejected = [&](std::vector<std::tuple<uint8_t, uint64_t>> outputs) {
+        CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC, outputs), TEST_BLOCK);
+        tx.addValidStmAddress(2, receiverA);
+        tx.addValidStmAddress(3, receiverB);
+        BOOST_CHECK_EQUAL(tx.interpretPacket(), (PKT_ERROR_SEND_MANY - 23));
+        BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 100);
+        BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), 0);
+        BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 0);
+    };
+
+    // Single zero entry (lower bound):
+    expectRejected({std::make_tuple(uint8_t{2}, uint64_t{0})});
+    // Negative-equivalent encodings: INT64_MAX + 1 casts to INT64_MIN and
+    // UINT64_MAX casts to -1 when read as int64_t by update_tally_map():
+    expectRejected({std::make_tuple(uint8_t{2}, OVER_MAX_AMOUNT)});
+    expectRejected({std::make_tuple(uint8_t{2}, std::numeric_limits<uint64_t>::max())});
+    // Two individually valid entries whose sum is exactly INT64_MAX + 1:
+    expectRejected({std::make_tuple(uint8_t{2}, MAX_AMOUNT), std::make_tuple(uint8_t{3}, uint64_t{1})});
+    // Mixed valid/invalid, invalid entry last and first (order-independent,
+    // and no partial credit for the valid entry):
+    expectRejected({std::make_tuple(uint8_t{2}, uint64_t{5}), std::make_tuple(uint8_t{3}, uint64_t{0})});
+    expectRejected({std::make_tuple(uint8_t{2}, uint64_t{0}), std::make_tuple(uint8_t{3}, uint64_t{5})});
+    expectRejected({std::make_tuple(uint8_t{2}, uint64_t{5}), std::make_tuple(uint8_t{3}, OVER_MAX_AMOUNT)});
+
+    // Amount validation precedes destination lookup upstream: with a valid
+    // first entry keeping nValue > 0, a zero entry at an unregistered output
+    // index still yields -23, not -26:
+    {
+        std::vector<std::tuple<uint8_t, uint64_t>> outputs{
+            std::make_tuple(uint8_t{2}, uint64_t{5}),
+            std::make_tuple(uint8_t{9}, uint64_t{0}),
+        };
+        CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC, outputs), TEST_BLOCK);
+        tx.addValidStmAddress(2, receiverA);
+        BOOST_CHECK_EQUAL(tx.interpretPacket(), (PKT_ERROR_SEND_MANY - 23));
+        BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 100);
+        BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), 0);
+    }
+
+    // Parse-level saturation pins (interpret_SendToMany): a single oversized
+    // entry and an overflowing pair both saturate to MAX_INT_8_BYTES + 1,
+    // while an exact-max single entry does not saturate:
+    {
+        CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC,
+            {std::make_tuple(uint8_t{2}, OVER_MAX_AMOUNT)}), TEST_BLOCK);
+        BOOST_REQUIRE(tx.interpret_Transaction());
+        BOOST_CHECK_EQUAL(tx.getAmount(), static_cast<uint64_t>(MAX_INT_8_BYTES) + 1);
+    }
+    {
+        CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC,
+            {std::make_tuple(uint8_t{2}, MAX_AMOUNT)}), TEST_BLOCK);
+        BOOST_REQUIRE(tx.interpret_Transaction());
+        BOOST_CHECK_EQUAL(tx.getAmount(), MAX_AMOUNT);
+    }
+
+    // Smallest valid amounts stay valid end to end (lower-bound neighbour):
+    {
+        std::vector<std::tuple<uint8_t, uint64_t>> outputs{
+            std::make_tuple(uint8_t{2}, uint64_t{1}),
+            std::make_tuple(uint8_t{3}, uint64_t{1}),
+        };
+        CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC, outputs), TEST_BLOCK);
+        tx.addValidStmAddress(2, receiverA);
+        tx.addValidStmAddress(3, receiverB);
+        BOOST_CHECK_EQUAL(tx.interpretPacket(), 0);
+        BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 98);
+        BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), 1);
+        BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 1);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
