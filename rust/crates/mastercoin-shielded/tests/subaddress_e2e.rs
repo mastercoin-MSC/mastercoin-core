@@ -82,7 +82,7 @@ fn test_subaddress_real_pool_triptych_spend_and_auditor_view_key() {
     let mut bob_notes = Vec::new();
     for (idx, rec) in pool.notes.iter().enumerate() {
         if let Some(owned) =
-            bob.scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, &pool.nullifiers)
+            bob.scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, pool.nullifiers())
         {
             // Confirm Bob's read-only auditor view key matches identically
             let aud = bob_auditor
@@ -95,7 +95,7 @@ fn test_subaddress_real_pool_triptych_spend_and_auditor_view_key() {
         }
         // Alice sees ZERO notes so far
         assert!(alice
-            .scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, &pool.nullifiers)
+            .scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, pool.nullifiers())
             .is_none());
     }
     assert_eq!(bob_notes.len(), 2);
@@ -194,7 +194,7 @@ fn test_subaddress_real_pool_triptych_spend_and_auditor_view_key() {
     for idx in 8..pool.notes.len() {
         let rec = &pool.notes[idx];
         if let Some(owned) =
-            alice.scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, &pool.nullifiers)
+            alice.scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, pool.nullifiers())
         {
             let aud = alice_auditor
                 .try_decrypt_note(&rec.note_pk, &rec.envelope_bytes)
@@ -210,12 +210,12 @@ fn test_subaddress_real_pool_triptych_spend_and_auditor_view_key() {
     assert_eq!(alice_found[0].amount, pay_amount);
 
     // Bob rescans new notes -> finds 350 cUSD change at (0, 0), and (1, 3) is now spent
-    bob_notes[1].spent = pool.nullifiers.contains(&bob_notes[1].nullifier);
+    bob_notes[1].spent = pool.nullifiers().contains(&bob_notes[1].nullifier);
     assert!(bob_notes[1].spent);
     for idx in 8..pool.notes.len() {
         let rec = &pool.notes[idx];
         if let Some(owned) =
-            bob.scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, &pool.nullifiers)
+            bob.scan_pool_note(idx, &rec.commitment, &rec.note_pk, &rec.envelope_bytes, pool.nullifiers())
         {
             bob_notes.push(owned);
         }

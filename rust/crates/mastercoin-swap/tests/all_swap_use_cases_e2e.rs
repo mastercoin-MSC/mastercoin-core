@@ -1110,7 +1110,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
 
     // [BLOCKING-2] Zero shielded notes locked on `propose_shielded`!
     assert!(pool.state.lock().unwrap().swaps.is_empty());
-    assert!(pool.state.lock().unwrap().nullifiers.is_empty());
+    assert!(pool.state.lock().unwrap().nullifiers().is_empty());
 
     // [BLOCKING-2] `lock_shielded` MUST reject when XMR confirmations (2) < xmr_min_confs (10)!
     assert!(client.lock_shielded_swap(&prop.proposal_id, Some(0)).is_err());

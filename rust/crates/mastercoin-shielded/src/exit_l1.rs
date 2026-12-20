@@ -38,7 +38,14 @@
 //!    spend the claimed vault, and must carry that pair's
 //!    derived nullifier — so a caller-built `ScannedExit` naming
 //!    no real on-chain exit (or an exit reorged out since the
-//!    scan) is refused before anything is spent. The
+//!    scan) is refused before anything is spent.
+//!    [`import_scanned_exit_canonical`] (#306 slice 3) is the pool
+//!    owner's form of the same import: after the identical chain
+//!    verification it writes the pool's canonical `SpentRegistry`
+//!    (and the ledger audit record) in one pre-checked call, so a
+//!    scanned L1 exit actually blocks the in-pool spend path, and
+//!    [`rollback_reorged_scanned_exit`] un-writes both when the
+//!    confirming block later leaves the best chain. The
 //!    "construct evidence only from scanned confirmed blocks"
 //!    discipline is therefore enforced by this API rather than
 //!    stated in a comment (see the PR body for the residual
@@ -61,6 +68,7 @@ use crate::force_exit::{
     ExitPackage, ExitTx, ForceExitError, Outpoint, CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
 };
 use crate::l1_bridge::OmniRpcClient;
+use crate::pool_server::ShieldedPoolState;
 use crate::sha256::sha256;
 
 /// SIGHASH_ALL: the holder-authored exit signs all inputs/outputs.
@@ -127,6 +135,11 @@ pub enum ExitL1Error {
     },
     /// The scanned block left the best chain between scan and import.
     ReorgedOut,
+    /// The pool's canonical spent registry refused the import or
+    /// rollback (#306 slice 3): the note is already spent or queued
+    /// on the other path, or no rollable L1-exit mark exists. The
+    /// registry's message is carried verbatim.
+    CanonicalRegistry(String),
 }
 
 impl std::fmt::Display for ExitL1Error {
@@ -951,6 +964,14 @@ pub fn scan_block_at_height(
 /// other refusal likewise precedes any ledger write. Only after
 /// all three checks pass does the #416 registry-verified
 /// `import_confirmed_exit` write, exactly as before.
+///
+/// This ledger-only import writes ONLY the `ExitLedger` audit
+/// record. Pool owners must use [`import_scanned_exit_canonical`]
+/// instead: the canonical `SpentRegistry` is what the in-pool
+/// spend paths consult, so an exit imported through this function
+/// alone does NOT block an in-pool spend of the same note (#306
+/// slice 3). This form remains for ledger-only consumers
+/// (wallets, watchers) that hold no pool state.
 pub fn import_scanned_exit(
     ledger: &mut ExitLedger,
     registry: &BindingRegistry,
@@ -958,6 +979,86 @@ pub fn import_scanned_exit(
     scanned: &ScannedExit,
     min_confirmations: u32,
 ) -> ExitL1Result<bool> {
+    verify_scanned_exit(registry, chain, scanned, min_confirmations)?;
+    Ok(ledger.import_confirmed_exit(registry, Some(&scanned.evidence))?)
+}
+
+/// Import one scanned exit into the pool's CANONICAL spent
+/// registry (#306 slice 3), with the `ExitLedger` audit record
+/// written in the same call. The full current-best-chain
+/// verification of [`import_scanned_exit`] runs first (via
+/// `verify_scanned_exit`); only then does
+/// `ShieldedPoolState::import_confirmed_l1_exit` run, which
+/// pre-checks the canonical registry before either side mutates.
+///
+/// After a successful canonical import every in-pool spend path
+/// refuses the exited note's key image; if the note already spent
+/// (or is queued to spend) in-pool, the import is refused with
+/// `CanonicalRegistry(..)` and neither the registry nor the
+/// ledger is written. This is the production L1-exit entry point
+/// for pool owners.
+pub fn import_scanned_exit_canonical(
+    pool: &mut ShieldedPoolState,
+    ledger: &mut ExitLedger,
+    registry: &BindingRegistry,
+    chain: &dyn ConfirmedChainView,
+    scanned: &ScannedExit,
+    min_confirmations: u32,
+) -> ExitL1Result<bool> {
+    verify_scanned_exit(registry, chain, scanned, min_confirmations)?;
+    pool.import_confirmed_l1_exit(
+        ledger,
+        registry,
+        Some(&scanned.evidence),
+        scanned.block_height,
+    )
+    .map_err(ExitL1Error::CanonicalRegistry)
+}
+
+/// Roll back a previously imported scanned exit IF its confirming
+/// block has left the best chain (#306 slice 3 reorg path).
+/// Returns `Ok(false)` — touching nothing — while the best chain
+/// still has `scanned.block_hash` at `scanned.block_height` (the
+/// exit stands; confirmation depth is irrelevant to rollback).
+/// Once that height holds a different block (or none), the exit is
+/// reorged out and `ShieldedPoolState::rollback_confirmed_l1_exit`
+/// un-spends the note on both the canonical registry and the
+/// ledger, returning `Ok(true)`.
+///
+/// The rollback is refused (`CanonicalRegistry(..)`, mutating
+/// neither side) when the registry holds no rollable L1-exit mark
+/// for the evidence's pair — for example when the note spent
+/// in-pool instead, so there is no L1 credit to roll back.
+pub fn rollback_reorged_scanned_exit(
+    pool: &mut ShieldedPoolState,
+    ledger: &mut ExitLedger,
+    registry: &BindingRegistry,
+    chain: &dyn ConfirmedChainView,
+    scanned: &ScannedExit,
+) -> ExitL1Result<bool> {
+    let tip = chain.tip_height().map_err(ExitL1Error::Chain)?;
+    if scanned.block_height <= tip {
+        match chain
+            .block_hash_at_height(scanned.block_height)
+            .map_err(ExitL1Error::Chain)?
+        {
+            Some(h) if h == scanned.block_hash => return Ok(false),
+            _ => {}
+        }
+    }
+    pool.rollback_confirmed_l1_exit(ledger, registry, Some(&scanned.evidence))
+        .map_err(ExitL1Error::CanonicalRegistry)
+}
+
+/// Every best-chain check `import_scanned_exit` performed before
+/// its ledger write, extracted unchanged (slice 3) so the
+/// ledger-only and canonical importers share one verification.
+fn verify_scanned_exit(
+    registry: &BindingRegistry,
+    chain: &dyn ConfirmedChainView,
+    scanned: &ScannedExit,
+    min_confirmations: u32,
+) -> ExitL1Result<()> {
     if min_confirmations == 0 {
         return Err(ExitL1Error::InvalidMinConfirmations);
     }
@@ -1056,7 +1157,7 @@ pub fn import_scanned_exit(
     if observed != scanned.evidence {
         return Err(ExitL1Error::OpReturnMismatch);
     }
-    Ok(ledger.import_confirmed_exit(registry, Some(&scanned.evidence))?)
+    Ok(())
 }
 
 // --- Production chain view over omnicored JSON-RPC ---
