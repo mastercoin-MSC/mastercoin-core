@@ -182,6 +182,12 @@ pub enum ForceExitError {
     StaleCheckpoint,
     /// Operator keys are duplicated or the holder is also an operator.
     DegenerateQuorum,
+    /// A holder/operator pubkey is not a valid compressed secp256k1
+    /// point (bad prefix, x out of field range, off-curve, or the
+    /// point at infinity). A vault naming such a key can never be
+    /// spent on the path that needs its signature, so constructing
+    /// one would permanently burn the vault's BTC (494-F3).
+    InvalidPubkey,
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -218,6 +224,20 @@ pub fn synthetic_secret(label: &[u8]) -> Scalar {
 /// exactly as production operator keys do.
 pub fn synthetic_pubkey(label: &[u8]) -> [u8; 33] {
     mul_g_ct(synthetic_secret(label)).to_bytes()
+}
+
+/// Whether a 33-byte compressed pubkey is a real secp256k1 point:
+/// prefix `0x02`/`0x03`, x in field range, x^3+7 a quadratic residue
+/// (on-curve), and not the point at infinity. This is the 494-F3
+/// gate: `OP_CHECKSIG`/`OP_CHECKMULTISIG` can never succeed for an
+/// off-curve key, so any vault naming one locks its BTC forever.
+/// Every vault construction path rejects such keys (see
+/// `validate_quorum`) before any L1 output can be built from them.
+pub fn is_valid_compressed_pubkey(pubkey: &[u8; 33]) -> bool {
+    match AffinePoint::from_bytes(pubkey) {
+        Ok(point) => !point.infinity && point.is_on_curve(),
+        Err(_) => false,
+    }
 }
 
 // --- Form abstraction (roadmap readiness) ---
@@ -317,6 +337,16 @@ pub struct VaultDescriptor {
 /// operator set must be three distinct keys and the holder must not
 /// be one of them, or the quorum silently degenerates (signer
 /// counting cannot rescue duplicate keys).
+///
+/// 494-F3: every key — holder and operators — must also be a valid
+/// on-curve compressed secp256k1 point. This runs inside
+/// `VaultDescriptor::validate`, hence inside `::new` and `rebind`
+/// (for both the source vault and the incoming `new_holder`), so an
+/// off-curve key is rejected before any vault descriptor, rotation
+/// plan, or L1 output naming it can exist. Without this check a
+/// rotation to an off-curve `new_holder` produced a well-formed
+/// P2WSH vault whose holder path no signature can ever satisfy —
+/// a permanent burn of the rotated BTC.
 fn validate_quorum(
     holder_pubkey: &[u8; 33],
     operator_pubkeys: &[[u8; 33]; 3],
@@ -326,6 +356,11 @@ fn validate_quorum(
         && operator_pubkeys[1] != operator_pubkeys[2];
     if !distinct || operator_pubkeys.contains(holder_pubkey) {
         return Err(ForceExitError::DegenerateQuorum);
+    }
+    if !is_valid_compressed_pubkey(holder_pubkey)
+        || operator_pubkeys.iter().any(|k| !is_valid_compressed_pubkey(k))
+    {
+        return Err(ForceExitError::InvalidPubkey);
     }
     Ok(())
 }
@@ -359,7 +394,8 @@ impl VaultDescriptor {
     }
     /// Full construction validation, run by `::new` and `rebind` and
     /// re-run by consumers as defence in depth: usable outer form,
-    /// valid denomination, non-degenerate quorum (M1), and a CLTV
+    /// valid denomination, non-degenerate on-curve quorum (M1,
+    /// 494-F3), and a CLTV
     /// height exactly consistent with the re-binding ladder (initial
     /// delay minus `rebind_count` decrement steps, above the floor
     /// unless never re-bound). There is no construction path that
