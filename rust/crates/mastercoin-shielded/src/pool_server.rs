@@ -40,12 +40,163 @@ use crate::wal::{
 };
 use crate::zeroize::{ct_eq_bytes, SecretBytes};
 
+/// Authoritative WAL record tag table (SR-3). One tag, one meaning, forever.
+/// `0x01` LegacyPegInUnbound (replay-only compat) | `0x02` TransferM2 |
+/// `0x03` EpochFlush | `0x04` SwapLock | `0x05` SwapClaim | `0x06` SwapRefund |
+/// `0x07` PegInDepositBound | `0x08` L1ExitSpent | `0x09` UnwindL1Above (reserved, SR-4).
 const WAL_REC_PEGIN: u8 = 0x01;
 const WAL_REC_TRANSFER_M2: u8 = 0x02;
 const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
+const WAL_REC_PEGIN_BOUND: u8 = 0x07;
+const WAL_REC_L1_EXIT_SPENT: u8 = 0x08;
+const WAL_REC_UNWIND_L1_ABOVE: u8 = 0x09;
+
+/// Binary canonical L1 deposit key (`txid || vout_be`); never a `String`.
+/// Parsing is strict: 64 hex chars, `:`, decimal vout with no leading zeros
+/// (except `0` itself), so `"AABB..:0"`, `"aabb..:0"` map to one key and
+/// `"aabb..:00"` is rejected at parse instead of minting twice.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct CanonicalDepositKey {
+    pub txid: [u8; 32],
+    pub vout: u32,
+}
+impl CanonicalDepositKey {
+    pub fn parse_strict(text: &str) -> Result<Self, String> {
+        let (txid_hex, vout_text) = text
+            .split_once(':')
+            .ok_or_else(|| "deposit key must be <txid_hex>:<vout>".to_string())?;
+        if txid_hex.len() != 64 || vout_text.is_empty() || vout_text.contains(':') {
+            return Err("deposit key must be <64-hex txid>:<vout>".to_string());
+        }
+        let txid_vec = hex::decode(txid_hex).map_err(|_| "deposit txid is not hex".to_string())?;
+        if !vout_text.bytes().all(|b| b.is_ascii_digit())
+            || (vout_text.len() > 1 && vout_text.starts_with('0'))
+        {
+            return Err("deposit vout must be canonical decimal (no leading zeros)".to_string());
+        }
+        let vout: u32 = vout_text.parse().map_err(|_| "deposit vout out of range".to_string())?;
+        Ok(Self { txid: txid_vec.try_into().unwrap(), vout })
+    }
+    pub fn to_bytes(&self) -> [u8; 36] {
+        let mut out = [0u8; 36];
+        out[..32].copy_from_slice(&self.txid);
+        out[32..].copy_from_slice(&self.vout.to_be_bytes());
+        out
+    }
+    pub fn from_bytes(bytes: &[u8; 36]) -> Self {
+        Self { txid: bytes[..32].try_into().unwrap(), vout: u32::from_be_bytes(bytes[32..].try_into().unwrap()) }
+    }
+}
+
+/// Unified cross-path spend token: `H("Mastercoin:306:KeyImageLink:v1" || key_image)`.
+pub fn link_token_for_key_image(key_image: &[u8; 33]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"Mastercoin:306:KeyImageLink:v1");
+    h.update(key_image);
+    h.finalize()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineageRecord {
+    pub generation: u32,
+    pub live_link_token: Option<[u8; 32]>,
+    /// 0 = live, 1 = spent in-pool, 2 = exited on L1.
+    pub state: u8,
+}
+
+/// The ONE spend store (SR-3). Every spend path — immediate transfer, queued
+/// epoch transfer, swap lock, L1 exit — checks and marks through here, so no
+/// path can bypass another path's reservation or spend mark.
+#[derive(Clone, Debug, Default)]
+pub struct CanonicalSpendStore {
+    pub spent_key_images: BTreeSet<[u8; 33]>,
+    pub spent_link_tokens: BTreeSet<[u8; 32]>,
+    pub reserved_link_tokens: BTreeSet<[u8; 32]>,
+    pub spent_commitments: BTreeSet<[u8; 33]>,
+    pub spent_pair_nullifiers: BTreeSet<[u8; 32]>,
+    pub consumed_deposits: BTreeMap<CanonicalDepositKey, ([u8; 33], u32)>,
+    pub lineages: BTreeMap<[u8; 33], LineageRecord>,
+    pub token_to_lineage: BTreeMap<[u8; 32], [u8; 33]>,
+}
+impl CanonicalSpendStore {
+    pub fn is_key_image_spent_or_reserved(&self, key_image: &[u8; 33]) -> bool {
+        let token = link_token_for_key_image(key_image);
+        self.spent_key_images.contains(key_image)
+            || self.spent_link_tokens.contains(&token)
+            || self.reserved_link_tokens.contains(&token)
+    }
+    /// SR-3 successor to the deleted `ExitLedger` read side: rotation
+    /// and L1 import consult the one spend store, never a second set.
+    pub fn is_note_spent(&self, note_commitment: &[u8; 33]) -> bool {
+        self.spent_commitments.contains(note_commitment)
+    }
+    pub fn is_nullifier_spent(&self, pair_nullifier: &[u8; 32]) -> bool {
+        self.spent_pair_nullifiers.contains(pair_nullifier)
+    }
+    pub fn mark_key_image_spent(&mut self, key_image: [u8; 33]) {
+        let token = link_token_for_key_image(&key_image);
+        self.reserved_link_tokens.remove(&token);
+        self.spent_link_tokens.insert(token);
+        self.spent_key_images.insert(key_image);
+    }
+    pub fn reserve_key_image(&mut self, key_image: &[u8; 33]) {
+        self.reserved_link_tokens.insert(link_token_for_key_image(key_image));
+    }
+    /// Atomically register a deposit before its note is admitted (#691 D1).
+    /// Refuses a reused deposit key and a duplicate commitment mint.
+    pub fn register_deposit(&mut self, key: CanonicalDepositKey, commitment: [u8; 33], l1_height: u32, link_token: Option<[u8; 32]>) -> Result<(), String> {
+        if self.consumed_deposits.contains_key(&key) {
+            return Err("deposit key already consumed (replay rejected)".to_string());
+        }
+        if self.consumed_deposits.values().any(|(c, _)| *c == commitment)
+            || self.lineages.contains_key(&commitment)
+        {
+            return Err("commitment already minted (duplicate rejected)".to_string());
+        }
+        self.consumed_deposits.insert(key, (commitment, l1_height));
+        self.lineages.insert(commitment, LineageRecord { generation: 0, live_link_token: link_token, state: 0 });
+        if let Some(token) = link_token {
+            self.token_to_lineage.insert(token, commitment);
+        }
+        Ok(())
+    }
+    /// Retire a note spent by a proven L1 unilateral exit. The pair nullifier
+    /// is also entered as a spent link token so an in-pool spend presenting
+    /// the matching key image is refused (cross-path single-spend).
+    pub fn apply_l1_exit(&mut self, commitment: [u8; 33], pair_nullifier: [u8; 32]) -> Result<(), String> {
+        if self.spent_commitments.contains(&commitment) || self.spent_pair_nullifiers.contains(&pair_nullifier) {
+            return Err("note already spent or exited (double-spend rejected)".to_string());
+        }
+        if let Some(rec) = self.lineages.get(&commitment) {
+            if rec.state != 0 {
+                return Err("note lineage already retired (double-spend rejected)".to_string());
+            }
+            if let Some(token) = rec.live_link_token {
+                if self.reserved_link_tokens.contains(&token) || self.spent_link_tokens.contains(&token) {
+                    return Err("note already spent or queued in-pool (L1 exit rejected)".to_string());
+                }
+            }
+        }
+        self.spent_commitments.insert(commitment);
+        self.spent_pair_nullifiers.insert(pair_nullifier);
+        self.spent_link_tokens.insert(pair_nullifier);
+        if let Some(rec) = self.lineages.get_mut(&commitment) {
+            rec.state = 2;
+            rec.live_link_token = None;
+        }
+        Ok(())
+    }
+}
+
+/// Every live mutation and WAL replay arm funnels through `apply_transition`.
+pub enum PoolTransition {
+    PegInDepositBound { deposit_key: CanonicalDepositKey, l1_height: u32, commitment: [u8; 33], note_pk: [u8; 33], link_token: Option<[u8; 32]>, envelope_bytes: Vec<u8> },
+    CommitVerifiedTransferM2 { tx_bytes: Vec<u8> },
+    L1ExitSpent { commitment: [u8; 33], pair_nullifier: [u8; 32], vault_outpoint: [u8; 36], l1_height: u32 },
+}
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -194,14 +345,16 @@ pub struct ShieldedPoolState {
     pub allowed_assets: Vec<u32>,
     pub decoy_ring_size: usize,
     pub notes: Vec<PoolNoteRecord>,
-    pub nullifiers: BTreeSet<[u8; 33]>,
+    /// Single canonical spend store (SR-3); read key images via `nullifiers()`.
+    pub spend: CanonicalSpendStore,
+    /// #693: when true, un-keyed legacy 0x01 peg-ins are refused (HTTP + replay).
+    pub require_pegin_binding: bool,
     pub note_tree: IncrementalMerkleTree,
     pub epoch: u32,
     pub latest_checkpoint: Option<QuorumCheckpoint>,
     pub wal_path: Option<PathBuf>,
     /// Queued M2 transfers awaiting Fisher-Yates shuffled batch commit on `flush_epoch`.
     pub pending_epoch_txs: Vec<Vec<u8>>,
-    pending_nullifiers: BTreeSet<[u8; 33]>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
 }
@@ -227,13 +380,13 @@ impl ShieldedPoolState {
             allowed_assets,
             decoy_ring_size,
             notes: Vec::new(),
-            nullifiers: BTreeSet::new(),
+            spend: CanonicalSpendStore::default(),
+            require_pegin_binding: false,
             note_tree: IncrementalMerkleTree::new(),
             epoch: 0,
             latest_checkpoint: None,
             wal_path,
             pending_epoch_txs: Vec::new(),
-            pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
         })
     }
@@ -241,14 +394,44 @@ impl ShieldedPoolState {
     /// Compute the deterministic pool state root committing to `pool_id`,
     /// incremental note Merkle root, sorted nullifier set, and (when present)
     /// active/settled zero-knowledge swap locks.
+    /// Read-only view of spent key images for status/test/wallet callers.
+    pub fn nullifiers(&self) -> &BTreeSet<[u8; 33]> {
+        &self.spend.spent_key_images
+    }
+
     pub fn state_root(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"Mastercoin:PoolRoot:M2:Rust");
+        h.update(b"Mastercoin:PoolRoot:M2:Rust:v2");
         h.update(&self.pool_id);
         h.update(&self.note_tree.root());
-        h.update(&(self.nullifiers.len() as u64).to_be_bytes());
-        for nf in &self.nullifiers {
+        h.update(&(self.spend.spent_key_images.len() as u64).to_be_bytes());
+        for nf in &self.spend.spent_key_images {
             h.update(nf);
+        }
+        h.update(b"Mastercoin:SpendStore:v1");
+        h.update(&(self.spend.consumed_deposits.len() as u64).to_be_bytes());
+        for (key, (commitment, height)) in &self.spend.consumed_deposits {
+            h.update(&key.to_bytes());
+            h.update(commitment);
+            h.update(&height.to_be_bytes());
+        }
+        h.update(&(self.spend.spent_commitments.len() as u64).to_be_bytes());
+        for c in &self.spend.spent_commitments {
+            h.update(c);
+        }
+        h.update(&(self.spend.spent_pair_nullifiers.len() as u64).to_be_bytes());
+        for n in &self.spend.spent_pair_nullifiers {
+            h.update(n);
+        }
+        h.update(&(self.spend.lineages.len() as u64).to_be_bytes());
+        for (commitment, rec) in &self.spend.lineages {
+            h.update(commitment);
+            h.update(&rec.generation.to_be_bytes());
+            match &rec.live_link_token {
+                Some(token) => { h.update(&[0x01]); h.update(token); }
+                None => h.update(&[0x00]),
+            }
+            h.update(&[rec.state]);
         }
         if !self.swaps.is_empty() {
             h.update(b"Mastercoin:SwapsRoot:v1");
@@ -300,7 +483,84 @@ impl ShieldedPoolState {
         note_pk: [u8; 33],
         envelope_bytes: Vec<u8>,
     ) -> Result<usize, String> {
+        if self.require_pegin_binding {
+            return Err("un-keyed legacy peg-in refused: require_pegin_binding is active (#693)".to_string());
+        }
         self.apply_pegin_inner(commitment, note_pk, envelope_bytes, true)
+    }
+
+    /// Deposit-bound peg-in (#691 D1): registers the canonical deposit in the
+    /// spend store *before* admitting the note; WAL tag `0x07`.
+    pub fn peg_in_bound(&mut self, deposit_key: CanonicalDepositKey, l1_height: u32, commitment: [u8; 33], note_pk: [u8; 33], link_token: Option<[u8; 32]>, envelope_bytes: Vec<u8>) -> Result<usize, String> {
+        match self.apply_transition(PoolTransition::PegInDepositBound { deposit_key, l1_height, commitment, note_pk, link_token, envelope_bytes }, true)? {
+            Some(idx) => Ok(idx),
+            None => Err("peg-in transition returned no index".to_string()),
+        }
+    }
+
+    /// Record a proven L1 unilateral exit (WAL tag `0x08`).
+    pub fn record_l1_exit(&mut self, commitment: [u8; 33], pair_nullifier: [u8; 32], vault_outpoint: [u8; 36], l1_height: u32) -> Result<(), String> {
+        self.apply_transition(PoolTransition::L1ExitSpent { commitment, pair_nullifier, vault_outpoint, l1_height }, true)?;
+        Ok(())
+    }
+
+    /// The single mutation funnel. `Ok(Some(idx))` only for peg-ins.
+    pub fn apply_transition(&mut self, transition: PoolTransition, write_wal: bool) -> Result<Option<usize>, String> {
+        match transition {
+            PoolTransition::PegInDepositBound { deposit_key, l1_height, commitment, note_pk, link_token, envelope_bytes } => {
+                let c = AffinePoint::from_bytes(&commitment).map_err(|e| format!("pegin commitment: {e}"))?;
+                let pk = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
+                if !c.is_on_curve() || !pk.is_on_curve() {
+                    return Err("pegin points must be on secp256k1".to_string());
+                }
+                // Register first (in a clone) so a WAL failure admits nothing.
+                let mut next_spend = self.spend.clone();
+                next_spend.register_deposit(deposit_key, commitment, l1_height, link_token)?;
+                if self.notes.iter().any(|n| n.commitment == commitment) {
+                    return Err("commitment already minted (duplicate rejected)".to_string());
+                }
+                if write_wal {
+                    if let Some(ref path) = self.wal_path {
+                        let mut rec = Vec::with_capacity(1 + 36 + 4 + 33 + 33 + 1 + 32 + 4 + envelope_bytes.len());
+                        rec.push(WAL_REC_PEGIN_BOUND);
+                        rec.extend_from_slice(&deposit_key.to_bytes());
+                        rec.extend_from_slice(&l1_height.to_be_bytes());
+                        rec.extend_from_slice(&commitment);
+                        rec.extend_from_slice(&note_pk);
+                        match &link_token { Some(t) => { rec.push(0x01); rec.extend_from_slice(t); } None => rec.push(0x00) }
+                        rec.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
+                        rec.extend_from_slice(&envelope_bytes);
+                        append_wal_record(path, &rec)?;
+                    }
+                }
+                self.spend = next_spend;
+                let idx = self.notes.len();
+                self.note_tree.append(hash_note_leaf(&commitment, &note_pk));
+                self.notes.push(PoolNoteRecord { commitment, note_pk, envelope_bytes });
+                Ok(Some(idx))
+            }
+            PoolTransition::CommitVerifiedTransferM2 { tx_bytes } => {
+                self.apply_transfer_m2_inner(&tx_bytes, write_wal)?;
+                Ok(None)
+            }
+            PoolTransition::L1ExitSpent { commitment, pair_nullifier, vault_outpoint, l1_height } => {
+                let mut next_spend = self.spend.clone();
+                next_spend.apply_l1_exit(commitment, pair_nullifier)?;
+                if write_wal {
+                    if let Some(ref path) = self.wal_path {
+                        let mut rec = Vec::with_capacity(1 + 33 + 32 + 36 + 4);
+                        rec.push(WAL_REC_L1_EXIT_SPENT);
+                        rec.extend_from_slice(&commitment);
+                        rec.extend_from_slice(&pair_nullifier);
+                        rec.extend_from_slice(&vault_outpoint);
+                        rec.extend_from_slice(&l1_height.to_be_bytes());
+                        append_wal_record(path, &rec)?;
+                    }
+                }
+                self.spend = next_spend;
+                Ok(None)
+            }
+        }
     }
 
     fn apply_pegin_inner(
@@ -314,6 +574,9 @@ impl ShieldedPoolState {
         let p = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
         if !c.is_on_curve() || !p.is_on_curve() {
             return Err("pegin points must be on secp256k1".to_string());
+        }
+        if self.notes.iter().any(|n| n.commitment == commitment) {
+            return Err("commitment already minted (duplicate rejected)".to_string());
         }
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -355,9 +618,7 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
-            if self.nullifiers.contains(&inp.nullifier)
-                || self.pending_nullifiers.contains(&inp.nullifier)
-            {
+            if self.spend.is_key_image_spent_or_reserved(&inp.nullifier) {
                 return Err(format!("input {} nullifier already spent or queued", i));
             }
         }
@@ -365,7 +626,7 @@ impl ShieldedPoolState {
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
         let digest = tx.digest(&ring_pts)?;
         for inp in &tx.inputs {
-            self.pending_nullifiers.insert(inp.nullifier);
+            self.spend.reserve_key_image(&inp.nullifier);
         }
         self.pending_epoch_txs.push(tx_bytes.to_vec());
         Ok(digest)
@@ -386,9 +647,7 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
-            if self.nullifiers.contains(&inp.nullifier)
-                || self.pending_nullifiers.contains(&inp.nullifier)
-            {
+            if self.spend.is_key_image_spent_or_reserved(&inp.nullifier) {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
         }
@@ -406,7 +665,7 @@ impl ShieldedPoolState {
 
         let digest = tx.digest(&ring_pts)?;
         for inp in &tx.inputs {
-            self.nullifiers.insert(inp.nullifier);
+            self.spend.mark_key_image_spent(inp.nullifier);
         }
         for out in &tx.outputs {
             self.note_tree
@@ -453,15 +712,16 @@ impl ShieldedPoolState {
             allowed_assets: self.allowed_assets.clone(),
             decoy_ring_size: self.decoy_ring_size,
             notes: self.notes.clone(),
-            nullifiers: self.nullifiers.clone(),
+            spend: self.spend.clone(),
+            require_pegin_binding: self.require_pegin_binding,
             note_tree: self.note_tree.clone(),
             epoch: self.epoch,
             latest_checkpoint: None,
             wal_path: None,
             pending_epoch_txs: Vec::new(),
-            pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
         };
+        staged.spend.reserved_link_tokens.clear();
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
         }
@@ -487,10 +747,9 @@ impl ShieldedPoolState {
         }
 
         self.notes = staged.notes;
-        self.nullifiers = staged.nullifiers;
+        self.spend = staged.spend;
         self.note_tree = staged.note_tree;
         self.pending_epoch_txs.clear();
-        self.pending_nullifiers.clear();
         self.epoch = next_epoch;
         self.latest_checkpoint = Some(cp.clone());
         Ok((cp, opreturn))
@@ -541,9 +800,7 @@ impl ShieldedPoolState {
             ));
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
-            if self.nullifiers.contains(&inp.nullifier)
-                || self.pending_nullifiers.contains(&inp.nullifier)
-            {
+            if self.spend.is_key_image_spent_or_reserved(&inp.nullifier) {
                 return Err(format!(
                     "swap input {} nullifier already spent or queued",
                     i
@@ -573,7 +830,7 @@ impl ShieldedPoolState {
         }
         let swap_id = lock.swap_id;
         for inp in &lock.claim_tx_unsigned.inputs {
-            self.nullifiers.insert(inp.nullifier);
+            self.spend.mark_key_image_spent(inp.nullifier);
         }
         self.swaps.insert(
             swap_id,
@@ -732,6 +989,9 @@ impl ShieldedPoolState {
             }
             match rec[0] {
                 WAL_REC_PEGIN => {
+                    if state.require_pegin_binding {
+                        return Err("legacy 0x01 peg-in in WAL refused: require_pegin_binding is active (#693)".to_string());
+                    }
                     if rec.len() < 1 + 33 + 33 + 4 {
                         return Err("truncated WAL pegin record".to_string());
                     }
@@ -742,6 +1002,42 @@ impl ShieldedPoolState {
                         return Err("WAL pegin length mismatch".to_string());
                     }
                     state.apply_pegin_inner(commitment, note_pk, rec[71..].to_vec(), false)?;
+                }
+                WAL_REC_PEGIN_BOUND => {
+                    if rec.len() < 1 + 36 + 4 + 33 + 33 + 1 + 4 {
+                        return Err("truncated WAL bound pegin record".to_string());
+                    }
+                    let deposit_key = CanonicalDepositKey::from_bytes(rec[1..37].try_into().unwrap());
+                    let l1_height = u32::from_be_bytes(rec[37..41].try_into().unwrap());
+                    let commitment: [u8; 33] = rec[41..74].try_into().unwrap();
+                    let note_pk: [u8; 33] = rec[74..107].try_into().unwrap();
+                    let (link_token, mut pos) = match rec[107] {
+                        0x00 => (None, 108usize),
+                        0x01 => {
+                            if rec.len() < 108 + 32 + 4 { return Err("truncated WAL bound pegin link token".to_string()); }
+                            (Some(<[u8; 32]>::try_from(&rec[108..140]).unwrap()), 140usize)
+                        }
+                        _ => return Err("invalid WAL bound pegin link-token flag".to_string()),
+                    };
+                    let ev_len = u32::from_be_bytes(rec[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4;
+                    if rec.len() != pos + ev_len {
+                        return Err("WAL bound pegin length mismatch".to_string());
+                    }
+                    state.apply_transition(PoolTransition::PegInDepositBound { deposit_key, l1_height, commitment, note_pk, link_token, envelope_bytes: rec[pos..].to_vec() }, false)?;
+                }
+                WAL_REC_L1_EXIT_SPENT => {
+                    if rec.len() != 1 + 33 + 32 + 36 + 4 {
+                        return Err("WAL L1 exit length mismatch".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let pair_nullifier: [u8; 32] = rec[34..66].try_into().unwrap();
+                    let vault_outpoint: [u8; 36] = rec[66..102].try_into().unwrap();
+                    let l1_height = u32::from_be_bytes(rec[102..106].try_into().unwrap());
+                    state.apply_transition(PoolTransition::L1ExitSpent { commitment, pair_nullifier, vault_outpoint, l1_height }, false)?;
+                }
+                WAL_REC_UNWIND_L1_ABOVE => {
+                    return Err("WAL tag 0x09 UnwindL1Above is reserved (SR-4); refusing to replay".to_string());
                 }
                 WAL_REC_TRANSFER_M2 => {
                     state.apply_transfer_m2_inner(&rec[1..], false)?;
@@ -1061,7 +1357,7 @@ fn handle_pool_http(
             hex::encode(&st.pool_id),
             st.epoch,
             st.notes.len(),
-            st.nullifiers.len(),
+            st.nullifiers().len(),
             st.decoy_ring_size,
             st.pending_epoch_txs.len(),
             policy.min_batch_size,
@@ -1122,14 +1418,16 @@ fn handle_pool_http(
             ));
         }
         let nfs: Vec<String> = st
-            .nullifiers
+            .nullifiers()
             .iter()
             .map(|nf| format!(r#""{}""#, hex::encode(nf)))
             .collect();
+        let exited: Vec<String> = st.spend.spent_commitments.iter().map(|c| format!(r#""{}""#, hex::encode(c))).collect();
         let resp = format!(
-            r#"{{"notes":[{}],"nullifiers":[{}],"total_notes":{},"next_since":{}}}"#,
+            r#"{{"notes":[{}],"nullifiers":[{}],"exited_commitments":[{}],"total_notes":{},"next_since":{}}}"#,
             items.join(","),
             nfs.join(","),
+            exited.join(","),
             total,
             total
         );
@@ -1447,7 +1745,24 @@ fn process_pegin(
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
-    match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
+    let bound = match extract_json_str(body, "deposit_id") {
+        Some(dep) => {
+            let key = match CanonicalDepositKey::parse_strict(&dep) {
+                Ok(k) => k,
+                Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{}"}}"#, json_escape_err(&e))),
+            };
+            let height_text = extract_json_str(body, "l1_height").unwrap_or_else(|| "0".to_string());
+            let height: u32 = match height_text.parse() { Ok(v) => v, Err(_) => 0 };
+            let link_token = extract_json_str(body, "link_token").and_then(|h| hex::decode(&h).ok()).and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+            Some((key, height, link_token))
+        }
+        None => None,
+    };
+    let result = match bound {
+        Some((key, height, link_token)) => st.peg_in_bound(key, height, c_v.clone().try_into().unwrap(), p_v.clone().try_into().unwrap(), link_token, ev_v),
+        None => st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v),
+    };
+    match result {
         Ok(idx) => {
             let resp = format!(
                 r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,
@@ -1501,10 +1816,10 @@ fn process_transfer(
                     ),
                 );
             }
-            if st.nullifiers.contains(&inp.nullifier) {
+            if st.spend.is_key_image_spent_or_reserved(&inp.nullifier) {
                 return (
                     "400 Bad Request",
-                    format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                    format!(r#"{{"error":"input {} nullifier already spent or queued (double-spend rejected)"}}"#, i),
                 );
             }
         }
@@ -1525,33 +1840,9 @@ fn process_transfer(
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
-    for (i, inp) in tx.inputs.iter().enumerate() {
-        if st.nullifiers.contains(&inp.nullifier) {
-            return (
-                "400 Bad Request",
-                format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
-            );
-        }
-    }
-    if let Some(ref path) = st.wal_path {
-        let mut rec = Vec::with_capacity(1 + tx_bytes.len());
-        rec.push(WAL_REC_TRANSFER_M2);
-        rec.extend_from_slice(&tx_bytes);
-        if let Err(e) = append_wal_record(path, &rec) {
-            return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
-        }
-    }
-    for inp in &tx.inputs {
-        st.nullifiers.insert(inp.nullifier);
-    }
-    for out in &tx.outputs {
-        st.note_tree
-            .append(hash_note_leaf(&out.commitment, &out.note_pk));
-        st.notes.push(PoolNoteRecord {
-            commitment: out.commitment,
-            note_pk: out.note_pk,
-            envelope_bytes: out.envelope_bytes.clone(),
-        });
+    // Single funnel: checks spent AND reserved link tokens, WAL-appends, commits.
+    if let Err(e) = st.apply_transition(PoolTransition::CommitVerifiedTransferM2 { tx_bytes: tx_bytes.clone() }, true) {
+        return ("400 Bad Request", format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)));
     }
     let resp = format!(
         r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
@@ -1593,9 +1884,7 @@ fn process_epoch_submit(
                     ),
                 );
             }
-            if st.nullifiers.contains(&inp.nullifier)
-                || st.pending_nullifiers.contains(&inp.nullifier)
-            {
+            if st.spend.is_key_image_spent_or_reserved(&inp.nullifier) {
                 return (
                     "400 Bad Request",
                     format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
@@ -1619,9 +1908,7 @@ fn process_epoch_submit(
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
-        if st.nullifiers.contains(&inp.nullifier)
-            || st.pending_nullifiers.contains(&inp.nullifier)
-        {
+        if st.spend.is_key_image_spent_or_reserved(&inp.nullifier) {
             return (
                 "400 Bad Request",
                 format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
@@ -1629,7 +1916,7 @@ fn process_epoch_submit(
         }
     }
     for inp in &tx.inputs {
-        st.pending_nullifiers.insert(inp.nullifier);
+        st.spend.reserve_key_image(&inp.nullifier);
     }
     st.pending_epoch_txs.push(tx_bytes);
     let resp = format!(

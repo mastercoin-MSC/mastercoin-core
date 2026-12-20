@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_tx::SecretKey;
 use mastercoin_wire::hash::hash160;
@@ -430,7 +431,7 @@ fn producer_happy_path_and_double_import_refused() {
     assert_eq!(scanned.evidence.nullifier, pkg.nullifier);
     assert_eq!(scanned.confirmations_at_scan, 6);
 
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, scanned, 6),
         Ok(true)
@@ -510,7 +511,7 @@ fn producer_reorged_out_exit_not_importable() {
         chain.append(&[], n);
     }
     // Import of the previously scanned evidence is refused...
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, &scanned, 6),
         Err(ExitL1Error::ReorgedOut)
@@ -580,7 +581,7 @@ fn producer_ignores_non_exit_and_mismatched_spends() {
         ]
     );
     // Nothing was burned by scanning alone.
-    let ledger = ExitLedger::new();
+    let ledger = CanonicalSpendStore::default();
     assert!(!ledger.is_note_spent(&pkg.note_commitment));
     assert!(!ledger.is_note_spent(&other.note_commitment));
 }
@@ -605,7 +606,7 @@ fn producer_two_exits_one_block() {
     }
     let scan = scan_block_at_height(&chain, 1, &registry, 6).unwrap();
     assert_eq!(scan.exits.len(), 2);
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     for s in &scan.exits {
         assert_eq!(
             import_scanned_exit(&mut ledger, &registry, &chain, s, 6),
@@ -696,8 +697,8 @@ fn importer_refuses_forged_scanned_evidence() {
         .find(|s| s.evidence.vault_outpoint == other.vault_outpoint)
         .unwrap()
         .clone();
-    let mut ledger = ExitLedger::new();
-    let refused = |ledger: &mut ExitLedger, forged: &ScannedExit| {
+    let mut ledger = CanonicalSpendStore::default();
+    let refused = |ledger: &mut CanonicalSpendStore, forged: &ScannedExit| {
         import_scanned_exit(ledger, &registry, &chain, forged, 6)
     };
 
@@ -789,7 +790,7 @@ fn importer_refuses_real_tx_with_wrong_nullifier() {
     }
     let height = 1;
     let hash = chain.blocks[&height].0;
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     let claim = |txid: [u8; 32], nullifier: [u8; 32]| ScannedExit {
         evidence: evidence_for(pkg.vault_outpoint, nullifier),
         block_hash: hash,

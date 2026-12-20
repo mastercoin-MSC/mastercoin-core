@@ -2,7 +2,7 @@
 //!
 //! PR #416 shipped `force_exit` as a standalone library: `ExitTx`
 //! carries its `nSequence` (M5) for a serializer that did not exist,
-//! and `ExitLedger::import_confirmed_exit` consumes
+//! and `import_scanned_exit` (SR-3: verify + `CanonicalSpendStore`) consumes
 //! `ConfirmedExitEvidence` that no code produced. This module builds
 //! both missing pieces on top of the production transaction crates
 //! (`mastercoin-wire` transaction model, `mastercoin-tx` BIP143
@@ -57,10 +57,12 @@ use mastercoin_wire::tx::{read_compact_size, OutPoint as WireOutPoint, Transacti
 use mastercoin_wire::Network;
 
 use crate::force_exit::{
-    build_unilateral_exit, derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger,
-    ExitPackage, ExitTx, ForceExitError, Outpoint, CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
+    build_unilateral_exit, derive_nullifier, verify_exit_evidence, BindingRegistry,
+    ConfirmedExitEvidence, ExitPackage, ExitTx, ForceExitError, Outpoint, CPFP_ANCHOR_SATS,
+    EXIT_MARKER, EXIT_SEQUENCE,
 };
 use crate::l1_bridge::OmniRpcClient;
+use crate::pool_server::CanonicalSpendStore;
 use crate::sha256::sha256;
 
 /// SIGHASH_ALL: the holder-authored exit signs all inputs/outputs.
@@ -952,7 +954,7 @@ pub fn scan_block_at_height(
 /// all three checks pass does the #416 registry-verified
 /// `import_confirmed_exit` write, exactly as before.
 pub fn import_scanned_exit(
-    ledger: &mut ExitLedger,
+    spend: &mut CanonicalSpendStore,
     registry: &BindingRegistry,
     chain: &dyn ConfirmedChainView,
     scanned: &ScannedExit,
@@ -1007,14 +1009,20 @@ pub fn import_scanned_exit(
         .ok_or(ExitL1Error::NotAnExitTx(
             "scanned txid not present in claimed block",
         ))?;
-    // (2) That transaction must spend the claimed vault UTXO.
+    // (2) That transaction must spend the claimed vault UTXO, and
+    // the spending input must prove the OP_ELSE unilateral branch
+    // (SR-3, #529/#599): a cooperative OP_IF spend carrying only an
+    // uncovenanted MCEX marker retires nothing.
     let vault = scanned.evidence.vault_outpoint;
-    if !tx
+    let vault_input = tx
         .inputs
         .iter()
-        .any(|inp| from_wire_outpoint(&inp.previous_output) == vault)
-    {
-        return Err(ExitL1Error::VaultOutpointMismatch);
+        .find(|inp| from_wire_outpoint(&inp.previous_output) == vault)
+        .ok_or(ExitL1Error::VaultOutpointMismatch)?;
+    if classify_vault_spend(vault_input) != VaultSpendBranch::UnilateralExit {
+        return Err(ExitL1Error::NotAnExitTx(
+            "vault spend does not prove the OP_ELSE unilateral branch",
+        ));
     }
     // (3) Its single MCEX nullifier must be the pair-derived
     // nullifier for the registry's bound note, derived here —
@@ -1056,7 +1064,14 @@ pub fn import_scanned_exit(
     if observed != scanned.evidence {
         return Err(ExitL1Error::OpReturnMismatch);
     }
-    Ok(ledger.import_confirmed_exit(registry, Some(&scanned.evidence))?)
+    // SR-3: stateless verify, then the ONE spend store records.
+    // The deleted `ExitLedger::import_confirmed_exit` writer is not
+    // resurrected here; a second import is a `DoubleClaim`.
+    let verified = verify_exit_evidence(registry, &scanned.evidence)?;
+    spend
+        .apply_l1_exit(verified.note_commitment, verified.pair_nullifier)
+        .map_err(|_| ForceExitError::DoubleClaim)?;
+    Ok(true)
 }
 
 // --- Production chain view over omnicored JSON-RPC ---
@@ -1107,5 +1122,115 @@ impl ConfirmedChainView for RpcChainView {
         Ok(Some(
             mastercoin_wire::hex::decode(&hex).map_err(|e| e.to_string())?,
         ))
+    }
+}
+
+// --- Branch-aware vault-spend classification (SR-3, #599) ---
+
+const OP_IF: u8 = 0x63;
+const OP_ELSE: u8 = 0x67;
+const OP_ENDIF: u8 = 0x68;
+const OP_SHA256: u8 = 0xa8;
+const OP_EQUAL: u8 = 0x87;
+const OP_EQUALVERIFY: u8 = 0x88;
+const OP_PUSHDATA1: u8 = 0x4c;
+
+/// Which vault branch a confirmed L1 spend proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultSpendBranch {
+    /// `OP_ELSE` taken with a valid hash preimage: holder unilateral exit.
+    UnilateralExit,
+    /// `OP_IF` cooperative (operator) spend: retires nothing by itself.
+    Cooperative,
+    /// Script/witness do not prove either branch: fail closed.
+    Ambiguous,
+}
+
+/// One script token: an opcode byte, or a data push's payload.
+/// Push payloads must be skipped as data — a pubkey push can contain
+/// bytes equal to `OP_ELSE`/`OP_SHA256`, so raw byte search is unsound.
+enum ScriptToken<'a> {
+    Op(u8),
+    Push(&'a [u8]),
+}
+
+fn next_script_token<'a>(script: &'a [u8], i: &mut usize) -> Option<ScriptToken<'a>> {
+    let b = *script.get(*i)?;
+    *i += 1;
+    let len = match b {
+        0x01..=0x4b => b as usize,
+        OP_PUSHDATA1 => *script.get(*i)? as usize,
+        0x4d => u16::from_le_bytes(script.get(*i..*i + 2)?.try_into().unwrap()) as usize,
+        0x4e => u32::from_le_bytes(script.get(*i..*i + 4)?.try_into().unwrap()) as usize,
+        _ => return Some(ScriptToken::Op(b)),
+    };
+    if b == OP_PUSHDATA1 {
+        *i += 1;
+    } else if b == 0x4d {
+        *i += 2;
+    } else if b == 0x4e {
+        *i += 4;
+    }
+    let payload = script.get(*i..*i + len)?;
+    *i += len;
+    Some(ScriptToken::Push(payload))
+}
+
+/// Extract the 32-byte hash committed after `OP_SHA256` in the ELSE branch:
+/// the first `OP_SHA256 <32B push> OP_EQUAL|OP_EQUALVERIFY` token run
+/// after the `OP_ELSE` opcode (the canonical vault script uses
+/// EQUALVERIFY). Token-accurate; push payloads are never read as opcodes.
+fn else_branch_hash(redeem_script: &[u8]) -> Option<[u8; 32]> {
+    let mut i = 0usize;
+    let mut seen_if = false;
+    let mut in_else = false;
+    while let Some(tok) = next_script_token(redeem_script, &mut i) {
+        let ScriptToken::Op(op) = tok else { continue };
+        match op {
+            OP_IF if !seen_if => seen_if = true,
+            OP_ELSE if seen_if => in_else = true,
+            OP_ENDIF if in_else => return None,
+            OP_SHA256 if in_else => {
+                let hash: [u8; 32] = match next_script_token(redeem_script, &mut i)? {
+                    ScriptToken::Push(p) if p.len() == 32 => p.try_into().unwrap(),
+                    _ => return None,
+                };
+                return match next_script_token(redeem_script, &mut i)? {
+                    ScriptToken::Op(OP_EQUAL) | ScriptToken::Op(OP_EQUALVERIFY) => Some(hash),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Classify a vault spend from a real wire `TxIn` (SR-1 types). The
+/// vault is P2WSH, so the witness script is the last witness item
+/// and the preceding items are the executed stack. Pure and
+/// stateless: recording a `UnilateralExit` is the caller's job (the
+/// pool's `CanonicalSpendStore` via WAL tag `0x08`).
+pub fn classify_vault_spend(input: &TxIn) -> VaultSpendBranch {
+    let Some((redeem_script, witness_stack)) = input.witness.split_last() else {
+        return VaultSpendBranch::Ambiguous;
+    };
+    let Some(script_hash) = else_branch_hash(redeem_script) else {
+        return VaultSpendBranch::Ambiguous;
+    };
+    // Unilateral proof wins over any marker: a 32-byte preimage opening the hash.
+    for item in witness_stack {
+        if item.len() == 32 && sha256(item) == script_hash {
+            return VaultSpendBranch::UnilateralExit;
+        }
+    }
+    // No preimage: signature-shaped witness items indicate the OP_IF path.
+    let has_sig_like = witness_stack
+        .iter()
+        .any(|item| (64..=72).contains(&item.len()) || item.len() == 33);
+    if has_sig_like {
+        VaultSpendBranch::Cooperative
+    } else {
+        VaultSpendBranch::Ambiguous
     }
 }

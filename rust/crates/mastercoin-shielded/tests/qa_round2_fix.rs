@@ -20,6 +20,17 @@
 
 use mastercoin_shielded::force_exit::*;
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
+
+/// SR-3: stateless verify + the one spend store records. Replaces the
+/// deleted `ExitLedger::import_confirmed_exit` writer in these tests.
+fn import_exit(spend: &mut CanonicalSpendStore, registry: &BindingRegistry, evidence: Option<&ConfirmedExitEvidence>) -> Result<bool, ForceExitError> {
+    let Some(ev) = evidence else { return Ok(false) };
+    let verified = verify_exit_evidence(registry, ev)?;
+    spend.apply_l1_exit(verified.note_commitment, verified.pair_nullifier).map_err(|_| ForceExitError::DoubleClaim)?;
+    Ok(true)
+}
+
 
 fn ops() -> [[u8; 33]; 3] {
     [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
@@ -52,19 +63,19 @@ fn round2_a_fabricated_spend_import_refused_and_consumes_nothing() {
     for pkg in &plan.exit_packages {
         reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats()).unwrap();
     }
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     // Fabricated spend against a registry with NO bound pair for
     // the vault (the n1 lying-caller shape): refused.
     let empty_reg = BindingRegistry::new(0);
     assert_eq!(
-        ledger.import_confirmed_exit(&empty_reg, Some(&evidence(victim.vault_outpoint, computed))),
+        import_exit(&mut ledger, &empty_reg, Some(&evidence(victim.vault_outpoint, computed))),
         Err(ForceExitError::BindingMismatch),
         "evidence for an unbound vault must burn nothing"
     );
     // Genuine bound pair in the registry, wrong nullifier in the
     // evidence (attacker's): refused.
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&evidence(victim.vault_outpoint, attacker.nullifier))),
+        import_exit(&mut ledger, &reg, Some(&evidence(victim.vault_outpoint, attacker.nullifier))),
         Err(ForceExitError::BindingMismatch)
     );
     // Correct nullifier but tampered OP_RETURN publication: refused.
@@ -76,14 +87,14 @@ fn round2_a_fabricated_spend_import_refused_and_consumes_nothing() {
         nullifier_opreturn: bad_payload,
     };
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&tampered)),
+        import_exit(&mut ledger, &reg, Some(&tampered)),
         Err(ForceExitError::BindingMismatch)
     );
     // Bare publication (no evidence) still burns nothing.
-    assert_eq!(ledger.import_confirmed_exit(&reg, None), Ok(false));
-    assert!(!ledger.is_nullifier_spent(&victim.nullifier), "refusals must spend nothing");
-    assert!(!ledger.is_note_spent(&victim.note_commitment));
-    assert!(ledger.spent_nullifiers().is_empty() && ledger.spent_notes().is_empty());
+    assert_eq!(import_exit(&mut ledger, &reg, None), Ok(false));
+    assert!(!ledger.spent_pair_nullifiers.contains(&victim.nullifier), "refusals must spend nothing");
+    assert!(!ledger.spent_commitments.contains(&victim.note_commitment));
+    assert!(ledger.spent_pair_nullifiers.is_empty() && ledger.spent_commitments.is_empty());
 
     // Positive control: the victim's real mined exit, imported
     // into a sync ledger from its confirmed transaction, counts
@@ -93,10 +104,10 @@ fn round2_a_fabricated_spend_import_refused_and_consumes_nothing() {
     l1.advance_to(plan.vaults[0].1.cltv_height());
     let tx = l1.mine_unilateral_exit(&victim, 2).unwrap();
     let ev = ConfirmedExitEvidence::from_confirmed_tx(&tx);
-    assert_eq!(ledger.import_confirmed_exit(&reg, Some(&ev)), Ok(true));
-    assert!(ledger.is_note_spent(&victim.note_commitment));
+    assert_eq!(import_exit(&mut ledger, &reg, Some(&ev)), Ok(true));
+    assert!(ledger.spent_commitments.contains(&victim.note_commitment));
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&ev)),
+        import_exit(&mut ledger, &reg, Some(&ev)),
         Err(ForceExitError::DoubleClaim)
     );
 }
@@ -113,22 +124,22 @@ fn round2_a_import_burns_only_the_registrys_bound_note() {
     let attacker = &plan.exit_packages[1];
     let mut reg = BindingRegistry::new(0);
     reg.bind(&attacker.note_commitment, &victim.vault_outpoint, 100_000).unwrap();
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     // Victim's nullifier does not match this vault's bound pair.
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&evidence(victim.vault_outpoint, victim.nullifier))),
+        import_exit(&mut ledger, &reg, Some(&evidence(victim.vault_outpoint, victim.nullifier))),
         Err(ForceExitError::BindingMismatch)
     );
-    assert!(!ledger.is_note_spent(&victim.note_commitment));
+    assert!(!ledger.spent_commitments.contains(&victim.note_commitment));
     // The pair-consistent nullifier for the bound pair spends the
     // bound (attacker) note only.
     let bound_nf = derive_nullifier(&attacker.note_commitment, &victim.vault_outpoint);
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&evidence(victim.vault_outpoint, bound_nf))),
+        import_exit(&mut ledger, &reg, Some(&evidence(victim.vault_outpoint, bound_nf))),
         Ok(true)
     );
-    assert!(ledger.is_note_spent(&attacker.note_commitment));
-    assert!(!ledger.is_note_spent(&victim.note_commitment), "victim note must stay unspent");
+    assert!(ledger.spent_commitments.contains(&attacker.note_commitment));
+    assert!(!ledger.spent_commitments.contains(&victim.note_commitment), "victim note must stay unspent");
     // Malformed scan evidence never reaches the ledger.
     assert_eq!(
         ConfirmedExitEvidence::from_l1_observation(victim.vault_outpoint, b"MCEXshort".to_vec()),
@@ -162,8 +173,8 @@ fn round2_b_one_note_two_vaults_second_mine_refused() {
         "second exit of the same note must be refused regardless of vault"
     );
     assert!(l1.is_unspent(&pkgs[1].vault_outpoint), "refused exit must not consume backing");
-    assert!(l1.ledger.is_nullifier_spent(&pkgs[0].nullifier));
-    assert!(!l1.ledger.is_nullifier_spent(&pkgs[1].nullifier));
+    assert!(l1.spend.spent_pair_nullifiers.contains(&pkgs[0].nullifier));
+    assert!(!l1.spend.spent_pair_nullifiers.contains(&pkgs[1].nullifier));
     // A genuinely different note at the second vault still exits.
     assert!(l1.mine_unilateral_exit(&plan.exit_packages[1], 2).is_ok());
 }
@@ -180,12 +191,12 @@ fn round2_b_import_per_note_uniqueness_across_registries() {
     let shared_note = p0.note_commitment;
     let mut reg1 = BindingRegistry::new(0);
     reg1.bind(&shared_note, &p0.vault_outpoint, 100_000).unwrap();
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     let nf0 = derive_nullifier(&shared_note, &p0.vault_outpoint);
-    assert_eq!(ledger.import_confirmed_exit(&reg1, Some(&evidence(p0.vault_outpoint, nf0))), Ok(true));
+    assert_eq!(import_exit(&mut ledger, &reg1, Some(&evidence(p0.vault_outpoint, nf0))), Ok(true));
     // Original nullifier under the other vault: pair check refuses.
     assert_eq!(
-        ledger.import_confirmed_exit(&reg1, Some(&evidence(p1.vault_outpoint, nf0))),
+        import_exit(&mut ledger, &reg1, Some(&evidence(p1.vault_outpoint, nf0))),
         Err(ForceExitError::BindingMismatch)
     );
     // Re-derived pair for the same note, via a second registry
@@ -195,12 +206,12 @@ fn round2_b_import_per_note_uniqueness_across_registries() {
     reg2.bind(&shared_note, &p1.vault_outpoint, 100_000).unwrap();
     let rederived = derive_nullifier(&shared_note, &p1.vault_outpoint);
     assert_eq!(
-        ledger.import_confirmed_exit(&reg2, Some(&evidence(p1.vault_outpoint, rederived))),
+        import_exit(&mut ledger, &reg2, Some(&evidence(p1.vault_outpoint, rederived))),
         Err(ForceExitError::DoubleClaim),
         "same note must not exit-spend a second time under its second pair"
     );
-    assert!(!ledger.is_nullifier_spent(&rederived), "refused import spends nothing");
-    assert!(ledger.is_note_spent(&shared_note));
+    assert!(!ledger.spent_pair_nullifiers.contains(&rederived), "refused import spends nothing");
+    assert!(ledger.spent_commitments.contains(&shared_note));
 }
 
 // ---------- C (probe n2 flipped) ----------
