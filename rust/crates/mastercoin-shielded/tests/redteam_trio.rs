@@ -8,6 +8,17 @@
 
 use mastercoin_shielded::force_exit::*;
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
+
+/// SR-3: stateless verify + the one spend store records. Replaces the
+/// deleted `ExitLedger::import_confirmed_exit` writer in these tests.
+fn import_exit(spend: &mut CanonicalSpendStore, registry: &BindingRegistry, evidence: Option<&ConfirmedExitEvidence>) -> Result<bool, ForceExitError> {
+    let Some(ev) = evidence else { return Ok(false) };
+    let verified = verify_exit_evidence(registry, ev)?;
+    spend.apply_l1_exit(verified.note_commitment, verified.pair_nullifier).map_err(|_| ForceExitError::DoubleClaim)?;
+    Ok(true)
+}
+
 
 fn ops() -> [[u8; 33]; 3] {
     [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
@@ -99,7 +110,7 @@ fn evidence(vault: Outpoint, nullifier: [u8; 32]) -> ConfirmedExitEvidence {
 /// On the pinned head the same nullifier was accepted once per vault.
 #[test]
 fn f2_nullifier_reuse_across_vaults_refused() {
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     let vault_a = Outpoint { tx_hash: [0xA1; 32], vout: 0 };
     let vault_b = Outpoint { tx_hash: [0xB2; 32], vout: 1 };
     // Registry is the source of bound pairs for import verification.
@@ -107,24 +118,24 @@ fn f2_nullifier_reuse_across_vaults_refused() {
     reg.bind(&note(7), &vault_a, 100_000).unwrap();
     reg.bind(&note(8), &vault_b, 100_000).unwrap();
     let nf = derive_nullifier(&note(7), &vault_a);
-    assert_eq!(ledger.import_confirmed_exit(&reg, Some(&evidence(vault_a, nf))), Ok(true));
+    assert_eq!(import_exit(&mut ledger, &reg, Some(&evidence(vault_a, nf))), Ok(true));
     // Same pair again is the global double claim.
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&evidence(vault_a, nf))),
+        import_exit(&mut ledger, &reg, Some(&evidence(vault_a, nf))),
         Err(ForceExitError::DoubleClaim),
         "same (vault, nullifier) pair presented twice must be refused"
     );
     // Same nullifier against a second vault fails pair verification
     // (vault B's bound pair derives a different nullifier).
     assert!(
-        ledger.import_confirmed_exit(&reg, Some(&evidence(vault_b, nf))).is_err(),
+        import_exit(&mut ledger, &reg, Some(&evidence(vault_b, nf))).is_err(),
         "same nullifier presented against a second vault must be refused"
     );
-    assert!(ledger.is_nullifier_spent(&nf));
-    assert!(ledger.is_exit_spent(&vault_b, &nf), "note is exit-spent globally");
+    assert!(ledger.spent_pair_nullifiers.contains(&nf));
+    assert!(ledger.spent_pair_nullifiers.contains(&nf), "note is exit-spent globally");
     // A different note's own pair against vault B is unaffected.
     let nf_b = derive_nullifier(&note(8), &vault_b);
-    assert_eq!(ledger.import_confirmed_exit(&reg, Some(&evidence(vault_b, nf_b))), Ok(true));
+    assert_eq!(import_exit(&mut ledger, &reg, Some(&evidence(vault_b, nf_b))), Ok(true));
 
     // End to end: the second vault's exit cannot be mined with the same
     // nullifier, and its backing is left unspent by the failed attempt.
@@ -273,18 +284,18 @@ fn double_assignment_of_one_vault_to_two_notes_refused() {
 
 #[test]
 fn bare_nullifier_publication_burns_nothing() {
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     let op = Outpoint { tx_hash: [1u8; 32], vout: 0 };
     let nf = derive_nullifier(&note(2), &op);
     let mut reg = BindingRegistry::new(0);
     reg.bind(&note(2), &op, 100_000).unwrap();
-    assert_eq!(ledger.import_confirmed_exit(&reg, None), Ok(false));
-    assert!(!ledger.is_nullifier_spent(&nf));
-    assert!(!ledger.is_exit_spent(&op, &nf));
+    assert_eq!(import_exit(&mut ledger, &reg, None), Ok(false));
+    assert!(!ledger.spent_pair_nullifiers.contains(&nf));
+    assert!(!ledger.spent_pair_nullifiers.contains(&nf));
     // The victim's real exit still counts afterwards, exactly once.
-    assert_eq!(ledger.import_confirmed_exit(&reg, Some(&evidence(op, nf))), Ok(true));
+    assert_eq!(import_exit(&mut ledger, &reg, Some(&evidence(op, nf))), Ok(true));
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&evidence(op, nf))),
+        import_exit(&mut ledger, &reg, Some(&evidence(op, nf))),
         Err(ForceExitError::DoubleClaim)
     );
 }

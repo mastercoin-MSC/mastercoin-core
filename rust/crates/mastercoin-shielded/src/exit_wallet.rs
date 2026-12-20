@@ -3,7 +3,7 @@
 //! `force_exit` proves a holder *can* exit alone and [`crate::exit_l1`]
 //! serializes+signs an [`ExitTx`] descriptor in one step. What a real
 //! wallet still needed — and what this module adds, without touching
-//! the settlement/validation path (`ExitLedger`, rotation, binding
+//! the settlement/validation path (spend store, rotation, binding
 //! registry) or any activation parameter — is the holder flow around
 //! that serializer:
 //!

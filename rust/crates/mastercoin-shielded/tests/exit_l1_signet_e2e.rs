@@ -72,6 +72,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
 use mastercoin_shielded::l1_bridge::OmniRpcClient;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_tx::{bip143_p2wsh_sighash, sign_p2wpkh_input, SecretKey};
 use mastercoin_wire::address::Address;
@@ -512,7 +513,7 @@ fn exit_l1_signet_e2e() {
     registry
         .bind(&note, &vault_outpoint0, DENOM)
         .unwrap();
-    let ledger = ExitLedger::new();
+    let ledger = CanonicalSpendStore::default();
     ev.log(format!(
         "note_bound note={} nullifier={} registry_root={}",
         mastercoin_wire::hex::encode(&note),
@@ -726,7 +727,7 @@ fn exit_l1_signet_e2e() {
         scanned.txid_hex(),
         scanned.confirmations_at_scan
     ));
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, &scanned, MIN_CONFS),
         Ok(true)

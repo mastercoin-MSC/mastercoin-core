@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
 use mastercoin_shielded::l1_bridge::OmniRpcClient;
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_tx::{sign_p2wpkh_input, SecretKey};
@@ -414,7 +415,7 @@ fn exit_l1_regtest_e2e() {
     ));
 
     // --- Import: note spent exactly once ---
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, &scanned, MIN_CONFS),
         Ok(true)
@@ -432,7 +433,7 @@ fn exit_l1_regtest_e2e() {
         "invalidateblock",
         &format!(r#"["{}"]"#, scanned.block_hash_hex()),
     );
-    let mut ledger2 = ExitLedger::new();
+    let mut ledger2 = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger2, &registry, &chain, &scanned, MIN_CONFS),
         Err(ExitL1Error::ReorgedOut)
