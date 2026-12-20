@@ -260,3 +260,10 @@ code { background: var(--panel-2); padding: 2px 5px; border-radius: 4px; font-si
   .shell { grid-template-columns: 1fr; }
   .studio-grid { grid-template-columns: 1fr; }
 }
+
+.portfolio-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; margin: 12px 0 16px; }
+.portfolio-asset { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted, #8b98a5); }
+.portfolio-amount { font-size: 28px; font-weight: 700; margin-top: 4px; }
+.daemon-drawer { margin-top: 16px; }
+.daemon-drawer > summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+#home-backup-banner { margin-top: 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

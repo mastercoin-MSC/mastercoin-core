@@ -50,6 +50,129 @@
   $("btn-jump-send").addEventListener("click", () => switchView("send"));
   $("btn-jump-contacts").addEventListener("click", () => switchView("contacts"));
 
+  // Consumer mode: Simple (default) hides advanced protocol tools; persisted.
+  const ADVANCED_VIEWS = ["quantum-wizard", "l1", "shielded", "commerce"];
+  function uiMode() {
+    try {
+      return window.localStorage.getItem("mastercoin-desktop-mode") === "advanced" ? "advanced" : "simple";
+    } catch (_) {
+      return "simple";
+    }
+  }
+  function applyMode(mode) {
+    try {
+      window.localStorage.setItem("mastercoin-desktop-mode", mode);
+    } catch (_) {}
+    document.querySelectorAll(".nav-advanced").forEach((el) => {
+      el.style.display = mode === "advanced" ? "" : "none";
+    });
+    const toggle = $("btn-mode-toggle");
+    if (toggle) toggle.textContent = mode === "advanced" ? "Mode: Advanced" : "Mode: Simple";
+    if (mode === "simple") {
+      const active = document.querySelector(".nav-btn.active");
+      if (active && ADVANCED_VIEWS.indexOf(active.getAttribute("data-view")) !== -1) {
+        switchView("overview");
+      }
+    }
+  }
+  if ($("btn-mode-toggle")) {
+    $("btn-mode-toggle").addEventListener("click", () => {
+      applyMode(uiMode() === "advanced" ? "simple" : "advanced");
+    });
+  }
+  applyMode(uiMode());
+
+  // Portfolio hero (Home): human-decimal balances via formatAtomicHuman.
+  function heroSet(id, value) {
+    const el = $(id);
+    if (el) el.textContent = value;
+  }
+  function atomicField(obj, keys) {
+    if (!obj || typeof obj !== "object") return null;
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+      if (typeof v === "string" && /^[0-9]+$/.test(v.trim())) return v.trim();
+    }
+    return null;
+  }
+  function assetBalance(data, symbols) {
+    if (!data || typeof data !== "object") return null;
+    const lists = [data.balances, data.assets, data.accounts];
+    for (const list of lists) {
+      if (Array.isArray(list)) {
+        for (const entry of list) {
+          if (!entry || typeof entry !== "object") continue;
+          const sym = String(entry.symbol || entry.asset || entry.name || "").toUpperCase();
+          if (symbols.indexOf(sym) !== -1) {
+            const v = atomicField(entry, ["balance_atomic", "balance", "amount_atomic", "amount", "total"]);
+            if (v !== null) return v;
+          }
+        }
+      } else if (list && typeof list === "object") {
+        for (const sym of symbols) {
+          if (list[sym] !== undefined) {
+            const v = atomicField(list[sym], ["balance_atomic", "balance", "amount_atomic", "amount", "total"]);
+            if (v !== null) return v;
+            if (typeof list[sym] === "number" || typeof list[sym] === "string") return list[sym];
+          }
+        }
+      }
+    }
+    return null;
+  }
+  async function refreshPortfolio() {
+    const res = await api("GET", "/api/v1/shielded/balance");
+    if (!res.ok || !res.data || typeof res.data !== "object") {
+      heroSet("hero-bal-msc", "\u2014");
+      heroSet("hero-bal-btc", "\u2014");
+      heroSet("hero-bal-usdt", "\u2014");
+      return;
+    }
+    const d = res.data;
+    let msc = assetBalance(d, ["MSC", "MASTERCOIN"]);
+    if (msc === null) msc = atomicField(d, ["balance_atomic", "balance", "total_atomic", "total", "available_atomic", "available"]);
+    const btc = assetBalance(d, ["BTC", "SBTC", "WBTC"]);
+    const usdt = assetBalance(d, ["USDT", "USD\u20ae", "TETHER"]);
+    heroSet("hero-bal-msc", msc === null ? "\u2014" : formatAtomicHuman(msc));
+    heroSet("hero-bal-btc", btc === null ? "\u2014" : formatAtomicHuman(btc));
+    heroSet("hero-bal-usdt", usdt === null ? "\u2014" : formatAtomicHuman(usdt));
+  }
+  if ($("btn-hero-send")) $("btn-hero-send").addEventListener("click", () => switchView("send"));
+  if ($("btn-hero-receive")) $("btn-hero-receive").addEventListener("click", () => switchView("shielded"));
+  if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", () => switchView("shielded"));
+  if ($("btn-hero-refresh")) $("btn-hero-refresh").addEventListener("click", refreshPortfolio);
+
+  // First-run backup banner on Home: shown only for an ephemeral (non-persistent) wallet.
+  async function refreshHomeBackupBanner() {
+    const banner = $("home-backup-banner");
+    if (!banner) return;
+    let dismissed = false;
+    try {
+      dismissed = window.localStorage.getItem("mastercoin-desktop-backup-banner-dismissed") === "1";
+    } catch (_) {}
+    if (dismissed) { banner.style.display = "none"; return; }
+    const res = await api("GET", "/api/v1/shielded/status");
+    if (!res.ok || !res.data || res.data.persistent !== false) {
+      banner.style.display = "none";
+      return;
+    }
+    const fp = res.data.seed_fingerprint || "unknown";
+    $("home-backup-text").textContent =
+      "Back up your wallet: this wallet is in-memory only (seed fingerprint " + fp +
+      "). Save your Recovery Code (mscseed1...) or an encrypted .mcw backup before restarting, or your keys are lost.";
+    banner.style.display = "";
+  }
+  if ($("btn-home-backup-dismiss")) {
+    $("btn-home-backup-dismiss").addEventListener("click", () => {
+      try { window.localStorage.setItem("mastercoin-desktop-backup-banner-dismissed", "1"); } catch (_) {}
+      $("home-backup-banner").style.display = "none";
+    });
+  }
+  if ($("btn-home-backup-go")) {
+    $("btn-home-backup-go").addEventListener("click", () => switchView("shielded"));
+  }
+
   // Health
   async function refreshHealth() {
     const res = await api("GET", "/api/v1/health");
@@ -1365,6 +1488,8 @@
   });
   refreshHealth();
   refreshShieldedStatus();
+  refreshPortfolio();
+  refreshHomeBackupBanner();
   refreshContacts();
   refreshEstimate();
 })();
