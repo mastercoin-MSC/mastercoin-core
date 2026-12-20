@@ -21,6 +21,7 @@
 #include <uint256.h>
 #include <util/strencodings.h>
 #include <validation.h>
+#include <validationinterface.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -38,6 +39,18 @@ class SnapshotTestingSetup : public TestChain100Setup
 public:
     SnapshotTestingSetup()
     {
+        // Omni block processing runs on the validation-interface
+        // queue (scheduler thread), not synchronously with mining:
+        // each BlockConnected still in flight can credit Dev MSC to
+        // the Exodus address and advance exodus_prev, both of which
+        // the extended consensus hash commits to. Drain the queue
+        // before clearing state so every consensus hash computed in
+        // a test case observes the same, settled block-100 state;
+        // without this, a hash taken in PopulateState() and a hash
+        // taken moments later (manifest at export, post-import
+        // check) can legitimately differ and the tamper cases fail
+        // for a timing reason instead of the attack under test.
+        SyncWithValidationInterfaceQueue();
         mp_tally_map.clear();
         if (pDbSpInfo) pDbSpInfo->Clear();
         dir = fs::temp_directory_path() / "omni_snapshot_tests";
