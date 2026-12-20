@@ -838,6 +838,22 @@
           </div>
         </details>
       </section>
+    
+      <div class="modal-overlay" id="receive-modal" style="display:none;">
+        <div class="modal-card">
+          <h2>Receive</h2>
+          <p class="muted">Your private Mastercoin address &mdash; share it to get paid.</p>
+          <div id="receive-qr"></div>
+          <p><code id="receive-address"></code></p>
+          <div class="row">
+            <button class="btn" id="btn-receive-copy" type="button">Copy Address</button>
+            <button class="btn secondary" id="btn-receive-new-subaddr" type="button">New Private Subaddress</button>
+            <button class="btn secondary" id="btn-receive-close" type="button">Close</button>
+          </div>
+          <p class="muted" id="receive-status"></p>
+        </div>
+      </div>
+      <div id="toast-root"></div>
     </main>
   </div>
   <script src="/app.js"></script>

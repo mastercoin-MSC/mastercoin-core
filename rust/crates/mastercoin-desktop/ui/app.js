@@ -138,10 +138,316 @@
     heroSet("hero-bal-btc", btc === null ? "\u2014" : formatAtomicHuman(btc));
     heroSet("hero-bal-usdt", usdt === null ? "\u2014" : formatAtomicHuman(usdt));
   }
+
+  // ---- Toasts (job 1845 item 4): human-friendly feedback, textContent only.
+  function showToast(message) {
+    const root = $("toast-root");
+    if (!root) return;
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = message;
+    root.appendChild(el);
+    window.setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 3400);
+  }
+
+  // ---- Zero-dependency QR encoder (job 1845 item 2): byte mode, ECC M,
+  // versions 1-10, mask 0. Verified byte-for-byte against a reference encoder
+  // and by decoding rendered matrices with an independent QR decoder.
+// Zero-dependency QR encoder: byte mode, ECC level M, versions 1-10, mask 0.
+// Returns a 2D array of 0/1 (no quiet zone), or null if text is too long.
+const QR_M_TABLE = [
+  null,
+  { blocks: [[1, 26, 16]], align: [] },
+  { blocks: [[1, 44, 28]], align: [6, 18] },
+  { blocks: [[1, 70, 44]], align: [6, 22] },
+  { blocks: [[2, 50, 32]], align: [6, 26] },
+  { blocks: [[2, 67, 43]], align: [6, 30] },
+  { blocks: [[4, 43, 27]], align: [6, 34] },
+  { blocks: [[4, 49, 31]], align: [6, 22, 38] },
+  { blocks: [[2, 60, 38], [2, 61, 39]], align: [6, 24, 42] },
+  { blocks: [[3, 58, 36], [2, 59, 37]], align: [6, 26, 46] },
+  { blocks: [[4, 69, 43], [1, 70, 44]], align: [6, 28, 50] },
+];
+const QR_REMAINDER = [0, 0, 7, 7, 7, 7, 7, 0, 0, 0, 0];
+
+// GF(256) with primitive polynomial 0x11d, generator 2.
+const GF_EXP = new Array(512), GF_LOG = new Array(256);
+(function () {
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    GF_EXP[i] = x; GF_LOG[x] = i;
+    x <<= 1; if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+})();
+function gfMul(a, b) { return a === 0 || b === 0 ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]]; }
+
+function rsGenerator(deg) {
+  // coefficients, highest degree first, leading 1 omitted handling per nayuki style:
+  // returns array of coefficients of x^(deg-1)..x^0 terms
+  let poly = [1];
+  for (let i = 0; i < deg; i++) {
+    const nxt = new Array(poly.length + 1).fill(0);
+    for (let j = 0; j < poly.length; j++) {
+      nxt[j] ^= poly[j];                         // multiply by x
+      nxt[j + 1] ^= gfMul(poly[j], GF_EXP[i]);   // multiply by alpha^i
+    }
+    poly = nxt;
+  }
+  return poly.slice(1); // drop leading coefficient (1), keep deg coefficients
+}
+function rsRemainder(data, gen) {
+  const res = new Array(gen.length).fill(0);
+  for (const b of data) {
+    const factor = b ^ res.shift();
+    res.push(0);
+    for (let i = 0; i < gen.length; i++) res[i] ^= gfMul(gen[i], factor);
+  }
+  return res;
+}
+
+function qrDataCodewords(text, version) {
+  const spec = QR_M_TABLE[version];
+  const totalData = spec.blocks.reduce((s, [n, , d]) => s + n * d, 0);
+  const bytes = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c > 0x7f) return null; // byte mode here is single-byte; addresses are ASCII
+    bytes.push(c);
+  }
+  const countBits = version <= 9 ? 8 : 16;
+  const bits = [];
+  const push = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  push(0x4, 4); // byte mode indicator 0100
+  push(bytes.length, countBits);
+  for (const b of bytes) push(b, 8);
+  const capacityBits = totalData * 8;
+  if (bits.length > capacityBits) return null;
+  push(0, Math.min(4, capacityBits - bits.length)); // terminator
+  while (bits.length % 8 !== 0) bits.push(0);
+  const pads = [0xec, 0x11];
+  for (let p = 0; bits.length < capacityBits; p++) push(pads[p % 2], 8);
+  const out = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let v = 0; for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+    out.push(v);
+  }
+  return out;
+}
+
+function qrInterleaved(text, version) {
+  const spec = QR_M_TABLE[version];
+  const data = qrDataCodewords(text, version);
+  if (data === null) return null;
+  const blocks = [];
+  let off = 0;
+  for (const [count, total, dlen] of spec.blocks) {
+    const eccLen = total - dlen;
+    const gen = rsGenerator(eccLen);
+    for (let k = 0; k < count; k++) {
+      const d = data.slice(off, off + dlen); off += dlen;
+      blocks.push({ data: d, ecc: rsRemainder(d, gen), total });
+    }
+  }
+  const result = [];
+  const maxData = Math.max(...blocks.map((b) => b.data.length));
+  for (let i = 0; i < maxData; i++)
+    for (const b of blocks) if (i < b.data.length) result.push(b.data[i]);
+  const maxEcc = Math.max(...blocks.map((b) => b.ecc.length));
+  for (let i = 0; i < maxEcc; i++)
+    for (const b of blocks) if (i < b.ecc.length) result.push(b.ecc[i]);
+  // to bits + remainder bits
+  const bits = [];
+  for (const b of result) for (let i = 7; i >= 0; i--) bits.push((b >>> i) & 1);
+  for (let i = 0; i < QR_REMAINDER[version]; i++) bits.push(0);
+  return bits;
+}
+
+function qrMatrix(text) {
+  let version = 0, bits = null;
+  for (let v = 1; v <= 10; v++) {
+    bits = qrInterleaved(text, v);
+    if (bits !== null) { version = v; break; }
+  }
+  if (version === 0) return null;
+  const size = version * 4 + 17;
+  const m = Array.from({ length: size }, () => new Array(size).fill(0));
+  const fn = Array.from({ length: size }, () => new Array(size).fill(false));
+  const setFn = (x, y, val) => { if (0 <= x && x < size && 0 <= y && y < size) { m[y][x] = val; fn[y][x] = true; } };
+  // timing
+  for (let i = 0; i < size; i++) {
+    setFn(i, 6, i % 2 === 0 ? 1 : 0);
+    setFn(6, i, i % 2 === 0 ? 1 : 0);
+  }
+  // finder patterns
+  const finder = (cx, cy) => {
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const d = Math.max(Math.abs(dx), Math.abs(dy));
+      setFn(cx + dx, cy + dy, d !== 2 && d !== 4 ? 1 : 0);
+    }
+  };
+  finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
+  // alignment patterns
+  const align = QR_M_TABLE[version].align;
+  for (const a of align) for (const b of align) {
+    // skip overlaps with finder patterns
+    if ((a === 6 && b === 6) || (a === 6 && b === size - 7) || (a === size - 7 && b === 6)) continue;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const d = Math.max(Math.abs(dx), Math.abs(dy));
+      setFn(a + dx, b + dy, d !== 1 ? 1 : 0);
+    }
+  }
+  // reserve format info areas (values filled later)
+  const reserveFormat = () => {
+    for (let i = 0; i < 6; i++) setFn(8, i, 0);
+    setFn(8, 7, 0); setFn(8, 8, 0); setFn(7, 8, 0);
+    for (let i = 9; i < 15; i++) setFn(14 - i, 8, 0);
+    for (let i = 0; i < 8; i++) setFn(size - 1 - i, 8, 0);
+    for (let i = 8; i < 15; i++) setFn(8, size - 15 + i, 0);
+    setFn(8, size - 8, 1); // dark module
+  };
+  reserveFormat();
+  // version info for v >= 7
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >> 11) * 0x1f25);
+    const vb = (version << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = (vb >>> i) & 1;
+      setFn(Math.floor(i / 3), size - 11 + (i % 3), bit);
+      setFn(size - 11 + (i % 3), Math.floor(i / 3), bit);
+    }
+  }
+  // data placement, mask 0: flip data modules where (x+y) % 2 == 0
+  let idx = 0, dir = -1;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const y = dir < 0 ? size - 1 - vert : vert;
+        if (fn[y][x]) continue;
+        let bit = idx < bits.length ? bits[idx++] : 0;
+        if ((x + y) % 2 === 0) bit ^= 1; // mask 0
+        m[y][x] = bit;
+      }
+    }
+    dir = -dir;
+  }
+  // format info for ECC M (format bits 00) + mask 0 -> data = 0
+  (function format() {
+    const data = 0; // M = 00, mask = 000
+    let rem = data;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+    const fb = ((data << 10) | rem) ^ 0x5412;
+    const get = (i) => (fb >>> i) & 1;
+    for (let i = 0; i <= 5; i++) m[i][8] = get(i);
+    m[7][8] = get(6); m[8][8] = get(7); m[8][7] = get(8);
+    for (let i = 9; i < 15; i++) m[8][14 - i] = get(i);
+    for (let i = 0; i < 8; i++) m[8][size - 1 - i] = get(i);
+    for (let i = 8; i < 15; i++) m[size - 15 + i][8] = get(i);
+    m[size - 8][8] = 1;
+  })();
+  return m;
+}
+
+
+  function renderQrSvg(container, text) {
+    while (container.firstChild) container.removeChild(container.firstChild);
+    const matrix = qrMatrix(text);
+    const NS = "http://www.w3.org/2000/svg";
+    if (!matrix) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "Address is too long for a local QR code; copy it instead.";
+      container.appendChild(p);
+      return;
+    }
+    const size = matrix.length, quiet = 4, dim = size + quiet * 2;
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + dim + " " + dim);
+    svg.setAttribute("width", "220");
+    svg.setAttribute("height", "220");
+    svg.setAttribute("role", "img");
+    const bg = document.createElementNS(NS, "rect");
+    bg.setAttribute("x", "0"); bg.setAttribute("y", "0");
+    bg.setAttribute("width", String(dim)); bg.setAttribute("height", String(dim));
+    bg.setAttribute("fill", "#ffffff");
+    svg.appendChild(bg);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (!matrix[y][x]) continue;
+        const r = document.createElementNS(NS, "rect");
+        r.setAttribute("x", String(x + quiet)); r.setAttribute("y", String(y + quiet));
+        r.setAttribute("width", "1"); r.setAttribute("height", "1");
+        r.setAttribute("fill", "#000000");
+        svg.appendChild(r);
+      }
+    }
+    container.appendChild(svg);
+  }
+
+  // ---- Receive modal (job 1845 item 2).
+  let receiveAddress = "";
+  async function openReceiveModal() {
+    const modal = $("receive-modal");
+    if (!modal) return;
+    modal.style.display = "flex";
+    $("receive-status").textContent = "Loading your address\u2026";
+    const res = await api("GET", "/api/v1/shielded/address");
+    const picked = pickUnifiedShieldedAddr(res.data);
+    if (!picked) {
+      $("receive-address").textContent = "";
+      $("receive-status").textContent = "Connect mastercoin-shielded to show your receive address.";
+      return;
+    }
+    receiveAddress = picked;
+    lastMsc1Address = picked;
+    $("receive-address").textContent = picked;
+    $("receive-status").textContent = "";
+    renderQrSvg($("receive-qr"), picked);
+  }
+  function closeReceiveModal() {
+    const modal = $("receive-modal");
+    if (modal) modal.style.display = "none";
+  }
+
   if ($("btn-hero-send")) $("btn-hero-send").addEventListener("click", () => switchView("send"));
-  if ($("btn-hero-receive")) $("btn-hero-receive").addEventListener("click", () => switchView("shielded"));
+  if ($("btn-hero-receive")) $("btn-hero-receive").addEventListener("click", openReceiveModal);
   if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", () => switchView("shielded"));
   if ($("btn-hero-refresh")) $("btn-hero-refresh").addEventListener("click", refreshPortfolio);
+  if ($("btn-receive-close")) $("btn-receive-close").addEventListener("click", closeReceiveModal);
+  if ($("receive-modal")) $("receive-modal").addEventListener("click", (ev) => { if (ev.target === $("receive-modal")) closeReceiveModal(); });
+  if ($("btn-receive-copy")) {
+    $("btn-receive-copy").addEventListener("click", async () => {
+      if (!receiveAddress) return;
+      try {
+        await navigator.clipboard.writeText(receiveAddress);
+        showToast("Copied");
+      } catch (_) {
+        $("receive-status").textContent = "Copy manually: " + receiveAddress;
+      }
+    });
+  }
+  if ($("btn-receive-new-subaddr")) {
+    $("btn-receive-new-subaddr").addEventListener("click", async () => {
+      $("receive-status").textContent = "Deriving a fresh private subaddress\u2026";
+      const res = await api("POST", "/api/v1/shielded/subaddress", { account: 0 });
+      const d = res.data || {};
+      const picked = pickUnifiedShieldedAddr(d) ||
+        (typeof d.subaddress === "string" ? d.subaddress : "") ||
+        (d.latest && typeof d.latest.address === "string" ? d.latest.address : "");
+      if (res.ok && picked) {
+        receiveAddress = picked;
+        $("receive-address").textContent = picked;
+        $("receive-status").textContent = "";
+        renderQrSvg($("receive-qr"), picked);
+        showToast("New private subaddress ready");
+      } else {
+        $("receive-status").textContent = "Could not derive a subaddress. Technical details: " + pretty(res.data);
+      }
+    });
+  }
 
   // First-run backup banner on Home: shown only for an ephemeral (non-persistent) wallet.
   async function refreshHomeBackupBanner() {
@@ -888,6 +1194,7 @@
       try {
         await navigator.clipboard.writeText(lastMsc1Address);
         $("out-sh-state").textContent = "Copied single-string Shielded address (interoperable with Mastercoin-Qt):\n" + lastMsc1Address;
+        showToast("Copied");
       } catch (_) {
         $("out-sh-state").textContent = "Your single-string Shielded address (copy manually):\n" + lastMsc1Address;
       }
