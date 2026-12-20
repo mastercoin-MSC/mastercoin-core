@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
+use crate::force_exit::{BindingRegistry, ConfirmedExitEvidence, ExitLedger};
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
 use crate::secp256k1::{AffinePoint, Scalar};
@@ -46,6 +47,11 @@ const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
+/// #306 slice 2: bound-lineage registration (`commitment || link_token`).
+const WAL_REC_REGISTER_LINEAGE: u8 = 0x07;
+/// #306 slice 2: verified L1-exit spent mark
+/// (`commitment || pair_nullifier || height_be`).
+const WAL_REC_L1_EXIT_SPENT: u8 = 0x08;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -188,20 +194,300 @@ pub struct PoolNoteRecord {
     pub envelope_bytes: Vec<u8>,
 }
 
+/// Link token for a Triptych key image (#306 plan section 2.2):
+/// `H("Mastercoin:306:KeyImageLink:v1" || key_image)`. Only this
+/// hash is stored against a bound lineage — never the raw key image
+/// (which the pool only learns if/when a spend presents it).
+pub fn key_image_link_token(key_image: &[u8; 33]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"Mastercoin:306:KeyImageLink:v1");
+    h.update(key_image);
+    h.finalize()
+}
+
+/// How a bound lineage was spent (#306 plan section 2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpentHow {
+    PoolSpend,
+    L1Exit,
+}
+
+/// Lifecycle of one vault-bound note lineage. The `Reserved{epoch}`
+/// provisional state of plan section 2.4 is slice 2 (Job 4) work;
+/// slice 1 reservations live at token level (queued spends) only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineageState {
+    Unspent,
+    /// `height` is the L1 confirmation height for `L1Exit`; it is 0
+    /// for `PoolSpend` (the pool has epochs, not chain heights).
+    Spent { how: SpentHow, height: u32 },
+}
+
+/// One vault-bound note lineage, keyed by its immutable note
+/// commitment (#306 plan sections 2.1-2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageRecord {
+    pub generation: u32,
+    pub live_link_token: [u8; 32],
+    pub state: LineageState,
+    /// Prior generations' tokens, refused as spent forever. Slice 1
+    /// never retires a token (rotation-confirm is Job 4); the field
+    /// is part of the record so Job 4 needs no shape change.
+    pub retired_link_tokens: BTreeSet<[u8; 32]>,
+}
+
+/// The ONE canonical spent registry (#306 plan section 2.1), owned
+/// by [`ShieldedPoolState`]. Every spend path in this module asks
+/// this registry and writes spent facts here in the same mutation
+/// that updates the derived indexes — no code path in this module
+/// reads `ExitLedger`'s spent sets or a private pool nullifier set
+/// to decide spendability. `ExitLedger` is demoted to a verification
+/// helper (`verify_confirmed_exit` returns the verified triple).
+///
+/// V3 fence (plan section 2.7): no note with a vault binding may be
+/// spent through any path that does not register its
+/// spend-nullifier's link token with this registry at bind time.
+///
+/// Scope after slice 2: lineage registrations and L1-exit spent
+/// marks are WAL-recorded before mutation (`WAL_REC_REGISTER_LINEAGE`
+/// / `WAL_REC_L1_EXIT_SPENT`) and restored by `replay_from_wal`, so
+/// the cross-path exclusion survives restart; pool-spend facts are
+/// replayable because replay re-runs the same transfer path. Still
+/// outstanding (plan Jobs 2/4/6): DB-1 lineage `Reserved`/confirm/
+/// abort transitions, rotation token retirement, reorg
+/// `unwind_to_height`, signature-bound rotation, production wiring.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpentRegistry {
+    /// Raw spent key images the pool has actually seen presented.
+    spent_key_images: BTreeSet<[u8; 33]>,
+    /// Canonical spent index: link tokens of every spent key image,
+    /// including L1-exited lineages whose raw key image the pool
+    /// has never seen.
+    spent_link_tokens: BTreeSet<[u8; 32]>,
+    /// Link tokens reserved by queued (unflushed) spends — the
+    /// former `pending_nullifiers`, in token form.
+    reserved_link_tokens: BTreeSet<[u8; 32]>,
+    spent_pair_nullifiers: BTreeSet<[u8; 32]>,
+    spent_commitments: BTreeSet<[u8; 33]>,
+    lineages: BTreeMap<[u8; 33], LineageRecord>,
+    token_to_lineage: BTreeMap<[u8; 32], [u8; 33]>,
+}
+
+impl SpentRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Raw spent key images actually presented to this pool
+    /// (compatibility view; L1-exited bound notes appear in the
+    /// token/pair/commitment indexes, not here).
+    pub fn spent_key_images(&self) -> &BTreeSet<[u8; 33]> {
+        &self.spent_key_images
+    }
+
+    pub fn is_key_image_spent(&self, key_image: &[u8; 33]) -> bool {
+        self.spent_key_images.contains(key_image)
+            || self
+                .spent_link_tokens
+                .contains(&key_image_link_token(key_image))
+    }
+
+    pub fn is_key_image_spent_or_reserved(&self, key_image: &[u8; 33]) -> bool {
+        self.is_key_image_spent(key_image)
+            || self
+                .reserved_link_tokens
+                .contains(&key_image_link_token(key_image))
+    }
+
+    pub fn reserve_key_image(&mut self, key_image: &[u8; 33]) {
+        self.reserved_link_tokens
+            .insert(key_image_link_token(key_image));
+    }
+
+    pub fn clear_reservations(&mut self) {
+        self.reserved_link_tokens.clear();
+    }
+
+    /// Record a pool-side spend of `key_image`. If the image belongs
+    /// to a registered lineage, the lineage and its commitment are
+    /// marked spent in the same mutation (closes RT-01 Direction B:
+    /// a later L1 exit import for that note is refused).
+    pub fn mark_pool_spent(&mut self, key_image: &[u8; 33]) {
+        let token = key_image_link_token(key_image);
+        self.spent_link_tokens.insert(token);
+        self.spent_key_images.insert(*key_image);
+        self.reserved_link_tokens.remove(&token);
+        if let Some(commitment) = self.token_to_lineage.get(&token).copied() {
+            self.spent_commitments.insert(commitment);
+            if let Some(lineage) = self.lineages.get_mut(&commitment) {
+                lineage.state = LineageState::Spent {
+                    how: SpentHow::PoolSpend,
+                    height: 0,
+                };
+            }
+        }
+    }
+
+    /// Register a bound lineage at peg-in bind time (plan section
+    /// 2.3). The holder's wallet — the only party that can compute
+    /// the key image — supplies `link_token`. Refuses a commitment
+    /// or token that is already spent, reserved, or registered.
+    /// Every refusal `register_lineage` can raise, checked WITHOUT
+    /// mutating, so the pool can WAL-record the registration before
+    /// applying it (slice 2 crash-consistency: record, then mutate).
+    fn check_lineage_registrable(
+        &self,
+        note_commitment: &[u8; 33],
+        link_token: &[u8; 32],
+    ) -> Result<(), String> {
+        if self.is_note_spent(note_commitment) {
+            return Err("cannot bind a note already spent (canonical spent registry)".into());
+        }
+        if self.lineages.contains_key(note_commitment) {
+            return Err("note lineage already registered".into());
+        }
+        if self.token_to_lineage.contains_key(link_token) {
+            return Err("key-image link token already registered to another lineage".into());
+        }
+        if self.spent_link_tokens.contains(link_token)
+            || self.reserved_link_tokens.contains(link_token)
+        {
+            return Err("cannot bind a key image already spent or reserved".into());
+        }
+        Ok(())
+    }
+
+    /// Register a bound lineage (see `check_lineage_registrable`
+    /// for the refusals; pool callers use `register_bound_note`,
+    /// which WAL-records first).
+    pub fn register_lineage(
+        &mut self,
+        note_commitment: &[u8; 33],
+        link_token: [u8; 32],
+    ) -> Result<(), String> {
+        self.check_lineage_registrable(note_commitment, &link_token)?;
+        self.token_to_lineage.insert(link_token, *note_commitment);
+        self.lineages.insert(
+            *note_commitment,
+            LineageRecord {
+                generation: 0,
+                live_link_token: link_token,
+                state: LineageState::Unspent,
+                retired_link_tokens: BTreeSet::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn register_lineage_for_key_image(
+        &mut self,
+        note_commitment: &[u8; 33],
+        key_image: &[u8; 33],
+    ) -> Result<(), String> {
+        self.register_lineage(note_commitment, key_image_link_token(key_image))
+    }
+
+    pub fn is_note_spent(&self, note_commitment: &[u8; 33]) -> bool {
+        self.spent_commitments.contains(note_commitment)
+            || matches!(
+                self.lineages.get(note_commitment).map(|l| l.state),
+                Some(LineageState::Spent { .. })
+            )
+    }
+
+    pub fn is_pair_nullifier_spent(&self, pair_nullifier: &[u8; 32]) -> bool {
+        self.spent_pair_nullifiers.contains(pair_nullifier)
+    }
+
+    pub fn lineage(&self, note_commitment: &[u8; 33]) -> Option<&LineageRecord> {
+        self.lineages.get(note_commitment)
+    }
+
+    /// Pre-check every refusal `mark_l1_exit_spent` can raise, so
+    /// the pool import path can validate the registry BEFORE the
+    /// (demoted) `ExitLedger` records anything — a refused import
+    /// mutates neither side.
+    pub fn check_l1_exit_unspent(
+        &self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: &[u8; 32],
+    ) -> Result<(), String> {
+        if self.is_note_spent(note_commitment)
+            || self.spent_pair_nullifiers.contains(pair_nullifier)
+        {
+            return Err(
+                "note already spent (canonical spent registry): L1 exit refused".into(),
+            );
+        }
+        if let Some(lineage) = self.lineages.get(note_commitment) {
+            if self.spent_link_tokens.contains(&lineage.live_link_token) {
+                return Err(
+                    "note already spent in-pool (canonical spent registry): L1 exit refused"
+                        .into(),
+                );
+            }
+            // Slice 2: a queued (reserved) in-pool spend also blocks
+            // the exit import. Accepting the exit here would burn the
+            // lineage under a pending batch and brick the next
+            // `flush_epoch` instead of refusing cleanly at import.
+            if self.reserved_link_tokens.contains(&lineage.live_link_token) {
+                return Err(
+                    "note spend already queued in-pool (canonical spent registry): L1 exit refused"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a verified L1 exit: lineage, live link token,
+    /// commitment, and pair-nullifier are all marked spent in ONE
+    /// mutation (closes RT-01 Direction A: any later in-pool spend
+    /// presenting that key image is refused). A lineage need not be
+    /// registered — the commitment/pair facts are still recorded so
+    /// the note can never be bound afterwards — but only a
+    /// registered lineage can block the in-pool path, which is why
+    /// registration at bind time is mandatory (plan section 2.3).
+    pub fn mark_l1_exit_spent(
+        &mut self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: [u8; 32],
+        height: u32,
+    ) -> Result<(), String> {
+        self.check_l1_exit_unspent(note_commitment, &pair_nullifier)?;
+        self.spent_pair_nullifiers.insert(pair_nullifier);
+        self.spent_commitments.insert(*note_commitment);
+        if let Some(lineage) = self.lineages.get_mut(note_commitment) {
+            self.spent_link_tokens.insert(lineage.live_link_token);
+            lineage.state = LineageState::Spent {
+                how: SpentHow::L1Exit,
+                height,
+            };
+        }
+        Ok(())
+    }
+
+    fn has_exit_facts(&self) -> bool {
+        !self.spent_pair_nullifiers.is_empty()
+    }
+}
+
 /// Core deterministic state machine for the M2 shielded federation pool.
 pub struct ShieldedPoolState {
     pub pool_id: [u8; 32],
     pub allowed_assets: Vec<u32>,
     pub decoy_ring_size: usize,
     pub notes: Vec<PoolNoteRecord>,
-    pub nullifiers: BTreeSet<[u8; 33]>,
+    /// The canonical spent registry (#306): sole owner of spent /
+    /// reserved key-image facts (the former `nullifiers` /
+    /// `pending_nullifiers` fields) plus bound-note lineages.
+    pub spent_registry: SpentRegistry,
     pub note_tree: IncrementalMerkleTree,
     pub epoch: u32,
     pub latest_checkpoint: Option<QuorumCheckpoint>,
     pub wal_path: Option<PathBuf>,
     /// Queued M2 transfers awaiting Fisher-Yates shuffled batch commit on `flush_epoch`.
     pub pending_epoch_txs: Vec<Vec<u8>>,
-    pending_nullifiers: BTreeSet<[u8; 33]>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
 }
@@ -227,13 +513,12 @@ impl ShieldedPoolState {
             allowed_assets,
             decoy_ring_size,
             notes: Vec::new(),
-            nullifiers: BTreeSet::new(),
+            spent_registry: SpentRegistry::new(),
             note_tree: IncrementalMerkleTree::new(),
             epoch: 0,
             latest_checkpoint: None,
             wal_path,
             pending_epoch_txs: Vec::new(),
-            pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
         })
     }
@@ -246,9 +531,24 @@ impl ShieldedPoolState {
         h.update(b"Mastercoin:PoolRoot:M2:Rust");
         h.update(&self.pool_id);
         h.update(&self.note_tree.root());
-        h.update(&(self.nullifiers.len() as u64).to_be_bytes());
-        for nf in &self.nullifiers {
+        h.update(&(self.nullifiers().len() as u64).to_be_bytes());
+        for nf in self.nullifiers() {
             h.update(nf);
+        }
+        // L1-exit spent facts join the root only once any exist, so
+        // an unbound pool's root stays byte-identical to pre-#306.
+        if self.spent_registry.has_exit_facts() {
+            h.update(b"Mastercoin:306:ExitSpent:v1");
+            h.update(
+                &(self.spent_registry.spent_pair_nullifiers.len() as u64).to_be_bytes(),
+            );
+            for nf in &self.spent_registry.spent_pair_nullifiers {
+                h.update(nf);
+            }
+            h.update(&(self.spent_registry.spent_commitments.len() as u64).to_be_bytes());
+            for c in &self.spent_registry.spent_commitments {
+                h.update(c);
+            }
         }
         if !self.swaps.is_empty() {
             h.update(b"Mastercoin:SwapsRoot:v1");
@@ -280,6 +580,90 @@ impl ShieldedPoolState {
             }
         }
         h.finalize()
+    }
+
+    /// Compatibility view of raw spent key images, now owned by
+    /// [`SpentRegistry`] (the former `nullifiers` field, preserved
+    /// as a registry query per #306 plan section 2.6).
+    pub fn nullifiers(&self) -> &BTreeSet<[u8; 33]> {
+        self.spent_registry.spent_key_images()
+    }
+
+    /// Register a vault-bound note's key-image link token with the
+    /// canonical spent registry (#306 plan section 2.3). Library
+    /// level; the peg-in-vault wiring that calls this in production
+    /// is Job 6. Slice 2: when a WAL is configured the registration
+    /// is recorded BEFORE the registry mutates, so
+    /// `replay_from_wal` restores the lineage and a restart can
+    /// never make a bound note spendable on both paths again.
+    pub fn register_bound_note(
+        &mut self,
+        note_commitment: &[u8; 33],
+        link_token: [u8; 32],
+    ) -> Result<(), String> {
+        self.spent_registry
+            .check_lineage_registrable(note_commitment, &link_token)?;
+        if let Some(ref path) = self.wal_path {
+            let mut rec = Vec::with_capacity(1 + 33 + 32);
+            rec.push(WAL_REC_REGISTER_LINEAGE);
+            rec.extend_from_slice(note_commitment);
+            rec.extend_from_slice(&link_token);
+            append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
+        }
+        self.spent_registry
+            .register_lineage(note_commitment, link_token)
+    }
+
+    /// Import a confirmed L1 force-exit into the canonical spent
+    /// registry. Verification is entirely `ExitLedger`'s (registry-
+    /// sourced bound pair, pair nullifier, OP_RETURN); spent facts
+    /// are written to BOTH the ledger's audit record and this
+    /// registry, with the registry pre-checked first so a refusal
+    /// mutates neither. After a successful import, every pool spend
+    /// path refuses the exited note's key image (RT-01 Direction A);
+    /// if the note already spent (or is queued to spend) in-pool,
+    /// this import is refused (Direction B). Slice 2: the spent
+    /// mark is WAL-recorded before either side mutates and restored
+    /// by `replay_from_wal`; the caller-owned `ExitLedger` and
+    /// `BindingRegistry` are rebuilt from L1 by their owner (Job 6).
+    /// Returns `Ok(false)` for `None` evidence.
+    pub fn import_confirmed_l1_exit(
+        &mut self,
+        exit_ledger: &mut ExitLedger,
+        binding_registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+        height: u32,
+    ) -> Result<bool, String> {
+        let Some(verified) = exit_ledger
+            .verify_confirmed_exit(binding_registry, evidence)
+            .map_err(|e| format!("{e:?}"))?
+        else {
+            return Ok(false);
+        };
+        self.spent_registry.check_l1_exit_unspent(
+            &verified.note_commitment,
+            &verified.pair_nullifier,
+        )?;
+        // Record before mutating either side: after the verify +
+        // pre-check above, the ledger import below cannot refuse
+        // (same checks, no interleaving mutation under `&mut`).
+        if let Some(ref path) = self.wal_path {
+            let mut rec = Vec::with_capacity(1 + 33 + 32 + 4);
+            rec.push(WAL_REC_L1_EXIT_SPENT);
+            rec.extend_from_slice(&verified.note_commitment);
+            rec.extend_from_slice(&verified.pair_nullifier);
+            rec.extend_from_slice(&height.to_be_bytes());
+            append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
+        }
+        exit_ledger
+            .import_confirmed_exit(binding_registry, evidence)
+            .map_err(|e| format!("{e:?}"))?;
+        self.spent_registry.mark_l1_exit_spent(
+            &verified.note_commitment,
+            verified.pair_nullifier,
+            height,
+        )?;
+        Ok(true)
     }
 
     /// Return `(commitment, note_pk)` affine pairs for M2 verification.
@@ -355,8 +739,9 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
-            if self.nullifiers.contains(&inp.nullifier)
-                || self.pending_nullifiers.contains(&inp.nullifier)
+            if self
+                .spent_registry
+                .is_key_image_spent_or_reserved(&inp.nullifier)
             {
                 return Err(format!("input {} nullifier already spent or queued", i));
             }
@@ -365,7 +750,7 @@ impl ShieldedPoolState {
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
         let digest = tx.digest(&ring_pts)?;
         for inp in &tx.inputs {
-            self.pending_nullifiers.insert(inp.nullifier);
+            self.spent_registry.reserve_key_image(&inp.nullifier);
         }
         self.pending_epoch_txs.push(tx_bytes.to_vec());
         Ok(digest)
@@ -386,8 +771,9 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
-            if self.nullifiers.contains(&inp.nullifier)
-                || self.pending_nullifiers.contains(&inp.nullifier)
+            if self
+                .spent_registry
+                .is_key_image_spent_or_reserved(&inp.nullifier)
             {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
@@ -406,7 +792,7 @@ impl ShieldedPoolState {
 
         let digest = tx.digest(&ring_pts)?;
         for inp in &tx.inputs {
-            self.nullifiers.insert(inp.nullifier);
+            self.spent_registry.mark_pool_spent(&inp.nullifier);
         }
         for out in &tx.outputs {
             self.note_tree
@@ -453,13 +839,16 @@ impl ShieldedPoolState {
             allowed_assets: self.allowed_assets.clone(),
             decoy_ring_size: self.decoy_ring_size,
             notes: self.notes.clone(),
-            nullifiers: self.nullifiers.clone(),
+            spent_registry: {
+                let mut staged_registry = self.spent_registry.clone();
+                staged_registry.clear_reservations();
+                staged_registry
+            },
             note_tree: self.note_tree.clone(),
             epoch: self.epoch,
             latest_checkpoint: None,
             wal_path: None,
             pending_epoch_txs: Vec::new(),
-            pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
         };
         for tx_bytes in &batch {
@@ -487,10 +876,9 @@ impl ShieldedPoolState {
         }
 
         self.notes = staged.notes;
-        self.nullifiers = staged.nullifiers;
+        self.spent_registry = staged.spent_registry;
         self.note_tree = staged.note_tree;
         self.pending_epoch_txs.clear();
-        self.pending_nullifiers.clear();
         self.epoch = next_epoch;
         self.latest_checkpoint = Some(cp.clone());
         Ok((cp, opreturn))
@@ -541,8 +929,9 @@ impl ShieldedPoolState {
             ));
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
-            if self.nullifiers.contains(&inp.nullifier)
-                || self.pending_nullifiers.contains(&inp.nullifier)
+            if self
+                .spent_registry
+                .is_key_image_spent_or_reserved(&inp.nullifier)
             {
                 return Err(format!(
                     "swap input {} nullifier already spent or queued",
@@ -573,7 +962,7 @@ impl ShieldedPoolState {
         }
         let swap_id = lock.swap_id;
         for inp in &lock.claim_tx_unsigned.inputs {
-            self.nullifiers.insert(inp.nullifier);
+            self.spent_registry.mark_pool_spent(&inp.nullifier);
         }
         self.swaps.insert(
             swap_id,
@@ -793,6 +1182,27 @@ impl ShieldedPoolState {
                     }
                     state.epoch = cp.epoch;
                     state.latest_checkpoint = Some(cp);
+                }
+                WAL_REC_REGISTER_LINEAGE => {
+                    if rec.len() != 1 + 33 + 32 {
+                        return Err("WAL register-lineage length mismatch".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let link_token: [u8; 32] = rec[34..66].try_into().unwrap();
+                    state
+                        .spent_registry
+                        .register_lineage(&commitment, link_token)?;
+                }
+                WAL_REC_L1_EXIT_SPENT => {
+                    if rec.len() != 1 + 33 + 32 + 4 {
+                        return Err("WAL L1-exit spent length mismatch".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let pair_nullifier: [u8; 32] = rec[34..66].try_into().unwrap();
+                    let height = u32::from_be_bytes(rec[66..70].try_into().unwrap());
+                    state
+                        .spent_registry
+                        .mark_l1_exit_spent(&commitment, pair_nullifier, height)?;
                 }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }
@@ -1061,7 +1471,7 @@ fn handle_pool_http(
             hex::encode(&st.pool_id),
             st.epoch,
             st.notes.len(),
-            st.nullifiers.len(),
+            st.nullifiers().len(),
             st.decoy_ring_size,
             st.pending_epoch_txs.len(),
             policy.min_batch_size,
@@ -1122,7 +1532,7 @@ fn handle_pool_http(
             ));
         }
         let nfs: Vec<String> = st
-            .nullifiers
+            .nullifiers()
             .iter()
             .map(|nf| format!(r#""{}""#, hex::encode(nf)))
             .collect();
@@ -1501,10 +1911,13 @@ fn process_transfer(
                     ),
                 );
             }
-            if st.nullifiers.contains(&inp.nullifier) {
+            if st
+                .spent_registry
+                .is_key_image_spent_or_reserved(&inp.nullifier)
+            {
                 return (
                     "400 Bad Request",
-                    format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                    format!(r#"{{"error":"input {} nullifier already spent or queued (double-spend rejected)"}}"#, i),
                 );
             }
         }
@@ -1526,10 +1939,13 @@ fn process_transfer(
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
-        if st.nullifiers.contains(&inp.nullifier) {
+        if st
+            .spent_registry
+            .is_key_image_spent_or_reserved(&inp.nullifier)
+        {
             return (
                 "400 Bad Request",
-                format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                format!(r#"{{"error":"input {} nullifier already spent or queued (double-spend rejected)"}}"#, i),
             );
         }
     }
@@ -1542,7 +1958,7 @@ fn process_transfer(
         }
     }
     for inp in &tx.inputs {
-        st.nullifiers.insert(inp.nullifier);
+        st.spent_registry.mark_pool_spent(&inp.nullifier);
     }
     for out in &tx.outputs {
         st.note_tree
@@ -1593,8 +2009,9 @@ fn process_epoch_submit(
                     ),
                 );
             }
-            if st.nullifiers.contains(&inp.nullifier)
-                || st.pending_nullifiers.contains(&inp.nullifier)
+            if st
+                .spent_registry
+                .is_key_image_spent_or_reserved(&inp.nullifier)
             {
                 return (
                     "400 Bad Request",
@@ -1619,8 +2036,9 @@ fn process_epoch_submit(
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
-        if st.nullifiers.contains(&inp.nullifier)
-            || st.pending_nullifiers.contains(&inp.nullifier)
+        if st
+            .spent_registry
+            .is_key_image_spent_or_reserved(&inp.nullifier)
         {
             return (
                 "400 Bad Request",
@@ -1629,7 +2047,7 @@ fn process_epoch_submit(
         }
     }
     for inp in &tx.inputs {
-        st.pending_nullifiers.insert(inp.nullifier);
+        st.spent_registry.reserve_key_image(&inp.nullifier);
     }
     st.pending_epoch_txs.push(tx_bytes);
     let resp = format!(
