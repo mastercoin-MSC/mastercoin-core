@@ -211,6 +211,7 @@ fn test_use_case_1_shielded_bitcoin_sbtc_to_monero_xmr_full_daemon_and_subaddres
         btc_amount_sats: 150_000,
         xmr_amount_piconero: 750_000_000_000,
         csv_refund_blocks: 144,
+        xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:sbtc-xmr:v1".to_string(),
     };
     let live = MakerLiveBackend {
@@ -533,6 +534,7 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
         btc_amount_sats: OMNI_REFERENCE_DUST_SATS + 1_200,
         xmr_amount_piconero: 1_500_000_000_000,
         csv_refund_blocks: 144,
+        xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:l1-omni-xmr:v1".to_string(),
     };
     let mut server = MakerSwapServer::start_with_mode(
@@ -1055,6 +1057,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         btc_amount_sats: 80_000,
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
+        xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:qa-reg:v1".to_string(),
     };
     let live_underconf = MakerLiveBackend {

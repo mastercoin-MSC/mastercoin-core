@@ -19,7 +19,7 @@ use mastercoin_swap::daemon::{
     prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
 use mastercoin_swap::journal::SwapJournal;
-use mastercoin_swap::live::resume_swap_from_journal;
+use mastercoin_swap::live::{resume_swap_from_journal, DEFAULT_BTC_SWEEP_MIN_CONFS};
 use mastercoin_swap::monero_leg::{
     encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
 };
@@ -45,7 +45,7 @@ USAGE:\n\
                               [--csv-blocks 144] [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet]\n\
                               [--journal-dir <dir>] [--btc-rpc <host:port>] [--btc-auth <u:p>]\n\
                               [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--xmr-claim-dest <addr>]\n\
-                              [--btc-min-confs 1] [--xmr-min-confs 10] [--socks5 <host:port>]\n\
+                              [--btc-min-confs 6] [--xmr-min-confs 10] [--socks5 <host:port>]\n\
       Start an interactive Maker coordination daemon for L1 BTC <-> XMR, L1 Omni/MSC <-> XMR, or\n\
       Shielded Asset (0=sBTC, 1=sMSC, 31=sUSDT, #N=Smart Property) <-> XMR.\n\n\
   mastercoin-swap taker-swap --maker <host:port> [--socks5 <127.0.0.1:9050>] [--journal-dir <dir>]\n\
@@ -308,7 +308,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let xmr_claim_dest = flag_value(rest, "--xmr-claim-dest");
             let btc_min_confs: u64 = match flag_value(rest, "--btc-min-confs") {
                 Some(s) => s.parse().map_err(|_| "invalid --btc-min-confs integer")?,
-                None => 1,
+                None => DEFAULT_BTC_SWEEP_MIN_CONFS,
             };
             let xmr_min_confs: u64 = match flag_value(rest, "--xmr-min-confs") {
                 Some(s) => s.parse().map_err(|_| "invalid --xmr-min-confs integer")?,
@@ -389,7 +389,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let xmr_claim_dest = flag_value(rest, "--xmr-claim-dest");
             let btc_min_confs: u64 = match flag_value(rest, "--btc-min-confs") {
                 Some(s) => s.parse().map_err(|_| "invalid --btc-min-confs integer")?,
-                None => 1,
+                None => DEFAULT_BTC_SWEEP_MIN_CONFS,
             };
             let xmr_min_confs: u64 = match flag_value(rest, "--xmr-min-confs") {
                 Some(s) => s.parse().map_err(|_| "invalid --xmr-min-confs integer")?,
@@ -400,6 +400,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 internal_sk,
                 refund_xonly,
                 xmr_view_pk,
+                // Conveyed to the taker in the propose response so it can sweep
+                // an XMR refund after a maker abort; never logged.
+                xmr_lock_view_sk_le: Some(view_sk_le),
                 btc_network,
                 xmr_network,
                 btc_amount_sats: btc_sats,
