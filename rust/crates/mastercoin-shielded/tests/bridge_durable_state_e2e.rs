@@ -422,7 +422,7 @@ fn rereview_cli_clear_shortfall_clears_persisted_halt() {
         .queue_pegout(PendingPegout {
             asset_id: 1,
             amount_atomic: 500,
-            exit_address: "tb1qexit".to_string(),
+            exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 0,
         })
         .is_ok());
