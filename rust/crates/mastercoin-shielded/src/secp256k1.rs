@@ -33,8 +33,9 @@
 //!     paths use `JacPoint::to_affine_ct` which runs `self.z.inv()` unconditionally.
 //!   - `hash_to_curve` is try-and-increment: its inputs here are public
 //!     (note public keys, generator derivation), but the loop count varies.
-//!   - `random_scalar_from_urandom` reduces 256 CSPRNG bits mod N and retries
-//!     only if 0 (probability < 2^-255).
+//!   - `random_scalar_from_urandom` reduces 256 CSPRNG bits mod N
+//!     (`from_be_bytes_mod_n`; values >= N are reduced, not retried) and
+//!     loops only if the reduced scalar is 0 (probability < 2^-255).
 //!   - `prove_ring_spend` (legacy v1 linear ring, retired in v2/M2 Triptych) and
 //!     `prove_asset_surjection` (`surjection.rs`) traverse the ring starting at
 //!     `(secret_index + 1) % n` and write `responses[secret_index]` last, so
