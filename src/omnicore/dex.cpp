@@ -7,6 +7,8 @@
 #include <omnicore/dex.h>
 
 #include <omnicore/convert.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/dbtxlist.h>
 #include <omnicore/log.h>
 #include <omnicore/rules.h>
@@ -21,6 +23,8 @@
 #include <boost/lexical_cast.hpp>
 
 #include <stdint.h>
+
+#include <algorithm>
 
 #include <fstream>
 #include <map>
@@ -187,7 +191,7 @@ int64_t calculateDesiredBTC(const int64_t amountOffered, const int64_t amountDes
  * TODO: change nAmended: uint64_t -> int64_t
  * @return 0 if everything is OK
  */
-int DEx_offerCreate(const std::string& addressSeller, uint32_t propertyId, int64_t amountOffered, int block, int64_t amountDesired, int64_t minAcceptFee, uint8_t paymentWindow, const uint256& txid, uint64_t* nAmended)
+int DEx_offerCreate(const std::string& addressSeller, uint32_t propertyId, int64_t amountOffered, int block, int64_t amountDesired, int64_t minAcceptFee, uint8_t paymentWindow, const uint256& txid, uint64_t* nAmended, int64_t rateLimitAmount)
 {
     int rc = DEX_ERROR_SELLOFFER;
 
@@ -246,12 +250,31 @@ int DEx_offerCreate(const std::string& addressSeller, uint32_t propertyId, int64
     }
     // -------------------------------------------------------------------------
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, section 7, Type
+    // 20): tokens count when they move BALANCE -> SELLOFFER_RESERVE.
+    // For a new offer the counted amount is the post-amendment
+    // amountOffered (after the legacy clamp above); DEx_offerUpdate
+    // passes only its net increase as rateLimitAmount (section 7.3),
+    // so re-pricing an offer never re-pays budget for tokens already
+    // counted. Checked before update_tally_map, so a rejection leaves
+    // all state untouched.
+    const int64_t countedAmount = (rateLimitAmount >= 0) ? rateLimitAmount : amountOffered;
+    if (countedAmount > 0 && !CheckRateLimit(addressSeller, propertyId, countedAmount, block)) {
+        PrintToLog("%s: rejected: sell offer of %s of property %d from %s exceeds the rate limit\n", __func__,
+                    FormatDivisibleMP(countedAmount), propertyId, addressSeller);
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     if (amountOffered > 0) {
         assert(update_tally_map(addressSeller, propertyId, -amountOffered, BALANCE));
         assert(update_tally_map(addressSeller, propertyId, amountOffered, SELLOFFER_RESERVE));
 
         CMPOffer sellOffer(block, amountOffered, propertyId, amountDesired, minAcceptFee, paymentWindow, txid);
         my_offers.insert(std::make_pair(key, sellOffer));
+
+        if (countedAmount > 0) {
+            RecordRateLimitSpend(addressSeller, propertyId, countedAmount, block);
+        }
 
         rc = 0;
     }
@@ -305,11 +328,33 @@ int DEx_offerUpdate(const std::string& addressSeller, uint32_t propertyId, int64
         return (DEX_ERROR_SELLOFFER -12); // offer does not exist
     }
 
+    // Rate-limit pre-mutation guard (RATE-LIMITED-ADDRESSES.md,
+    // section 7.3): only the net increase over the currently reserved
+    // amount counts. The effective new amount mirrors the legacy clamp
+    // in DEx_offerCreate: with FEATURE_DEXMATH it is amountOffered
+    // as-is, otherwise it is capped at balance + oldReserved. If the
+    // delta breaches the limit, abort WITHOUT destroying the existing
+    // offer. Shrinking or re-pricing pays no new budget, and cancelled
+    // amounts never refund budget.
+    const int64_t oldReserved = GetTokenBalance(addressSeller, propertyId, SELLOFFER_RESERVE);
+    const int64_t balanceAvailable = GetTokenBalance(addressSeller, propertyId, BALANCE);
+    int64_t effectiveNew = amountOffered;
+    if (!IsFeatureActivated(FEATURE_DEXMATH, block)) {
+        effectiveNew = std::min(amountOffered, balanceAvailable + oldReserved);
+    }
+    const int64_t delta = (effectiveNew > oldReserved) ? (effectiveNew - oldReserved) : 0;
+    if (delta > 0 && !CheckRateLimit(addressSeller, propertyId, delta, block)) {
+        PrintToLog("%s: rejected: sell offer update from %s for property %d exceeds the rate limit by net increase %s\n", __func__,
+                    addressSeller, propertyId, FormatDivisibleMP(delta));
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     int rc = DEx_offerDestroy(addressSeller, propertyId);
 
     if (rc == 0) {
-        // if the old offer was destroyed successfully, try to create a new one
-        rc = DEx_offerCreate(addressSeller, propertyId, amountOffered, block, amountDesired, minAcceptFee, paymentWindow, txid, nAmended);
+        // if the old offer was destroyed successfully, try to create a new one;
+        // only the net increase counts against the rate limit (see above)
+        rc = DEx_offerCreate(addressSeller, propertyId, amountOffered, block, amountDesired, minAcceptFee, paymentWindow, txid, nAmended, delta);
     }
 
     return rc;

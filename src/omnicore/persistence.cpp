@@ -11,6 +11,7 @@
 #include <omnicore/log.h>
 #include <omnicore/mdex.h>
 #include <omnicore/peg.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
@@ -52,6 +53,7 @@ static char const * const statePrefix[NUM_FILETYPES] = {
     "crowdsales",
     "mdexorders",
     "pegstate",
+    "ratelimits",
 };
 
 static bool is_state_prefix(std::string const &str)
@@ -226,6 +228,115 @@ static int write_peg_state(std::ofstream& file, CHash256& hasher)
         }
     }
 
+
+static std::string ratelimit_spent_string(const RateLimitMark& mark)
+{
+    std::string spent;
+    for (const auto& entry : mark.spent_by_block) {
+        if (!spent.empty()) spent.append(",");
+        spent.append(strprintf("%d:%lld", entry.first, static_cast<long long>(entry.second)));
+    }
+    return spent;
+}
+
+static int write_mp_ratelimits(std::ofstream& file, CHash256& hasher)
+{
+    // Deterministic std::map key order: (address, propertyId).
+    // Line format (RATE-LIMITED-ADDRESSES.md, section 5.4):
+    // address|propertyId|cap|windowBlocks|removalDelay|markedBlock|hasPending|
+    // isRemoval|newCap|newWindow|newRemovalDelay|announcedBlock|effectiveBlock|b1:a1,b2:a2,...
+    // An empty spent_by_block map is written as "-" so every line has 14 fields.
+    for (const auto& entry : mapRateLimits) {
+        const RateLimitMark& mark = entry.second;
+        int hasPending = mark.pending_change.has_value() ? 1 : 0;
+        int isRemoval = 0;
+        int64_t newCap = 0;
+        uint32_t newWindow = 0;
+        uint32_t newRemovalDelay = 0;
+        int announcedBlock = 0;
+        int effectiveBlock = 0;
+        if (mark.pending_change.has_value()) {
+            isRemoval = mark.pending_change->is_removal ? 1 : 0;
+            newCap = mark.pending_change->new_cap;
+            newWindow = mark.pending_change->new_window;
+            newRemovalDelay = mark.pending_change->new_removal_delay;
+            announcedBlock = mark.pending_change->announced_block;
+            effectiveBlock = mark.pending_change->effective_block;
+        }
+        std::string spent = ratelimit_spent_string(mark);
+        if (spent.empty()) spent = "-";
+        std::string lineOut = strprintf("%s|%u|%lld|%u|%u|%d|%d|%d|%lld|%u|%u|%d|%d|%s",
+                entry.first.first, entry.first.second,
+                static_cast<long long>(mark.cap), mark.window_blocks, mark.removal_delay,
+                mark.marked_block, hasPending, isRemoval,
+                static_cast<long long>(newCap), newWindow, newRemovalDelay,
+                announcedBlock, effectiveBlock, spent);
+        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        file << lineOut << std::endl;
+    }
+    return 0;
+}
+
+static int input_mp_ratelimits_string(const std::string& s)
+{
+    std::vector<std::string> vstr;
+    boost::split(vstr, s, boost::is_any_of("|"));
+    if (14 != vstr.size()) return -1;
+    try {
+        int i = 0;
+        std::string address = vstr[i++];
+        if (address.empty()) return -1;
+        uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[i++]);
+        RateLimitMark mark;
+        mark.cap = boost::lexical_cast<int64_t>(vstr[i++]);
+        mark.window_blocks = boost::lexical_cast<uint32_t>(vstr[i++]);
+        mark.removal_delay = boost::lexical_cast<uint32_t>(vstr[i++]);
+        mark.marked_block = boost::lexical_cast<int>(vstr[i++]);
+        int hasPending = boost::lexical_cast<int>(vstr[i++]);
+        int isRemoval = boost::lexical_cast<int>(vstr[i++]);
+        int64_t newCap = boost::lexical_cast<int64_t>(vstr[i++]);
+        uint32_t newWindow = boost::lexical_cast<uint32_t>(vstr[i++]);
+        uint32_t newRemovalDelay = boost::lexical_cast<uint32_t>(vstr[i++]);
+        int announcedBlock = boost::lexical_cast<int>(vstr[i++]);
+        int effectiveBlock = boost::lexical_cast<int>(vstr[i++]);
+        std::string spentStr = vstr[i++];
+        if (mark.cap < 1 || mark.window_blocks < 1) return -1;
+        if (hasPending != 0 && hasPending != 1) return -1;
+        if (hasPending) {
+            PendingRateLimitChange pending;
+            pending.is_removal = (isRemoval != 0);
+            pending.new_cap = newCap;
+            pending.new_window = newWindow;
+            pending.new_removal_delay = newRemovalDelay;
+            pending.announced_block = announcedBlock;
+            pending.effective_block = effectiveBlock;
+            mark.pending_change = pending;
+        }
+        if (spentStr != "-") {
+            std::vector<std::string> entries;
+            boost::split(entries, spentStr, boost::is_any_of(","));
+            int64_t spentSum = 0;
+            int lastBlock = 0;
+            bool firstEntry = true;
+            for (const std::string& e : entries) {
+                std::vector<std::string> kv;
+                boost::split(kv, e, boost::is_any_of(":"));
+                if (2 != kv.size()) return -1;
+                int block = boost::lexical_cast<int>(kv[0]);
+                int64_t amount = boost::lexical_cast<int64_t>(kv[1]);
+                if (amount <= 0) return -1;
+                if (!firstEntry && block <= lastBlock) return -1; // must be strictly increasing
+                firstEntry = false;
+                lastBlock = block;
+                if (amount > mark.cap - spentSum) return -1; // window sum must not exceed cap (overflow-safe)
+                spentSum += amount;
+                mark.spent_by_block[block] = amount;
+            }
+        }
+        mapRateLimits[RateLimitKey(address, propertyId)] = mark;
+    } catch (const boost::bad_lexical_cast&) {
+        return -1;
+    }
     return 0;
 }
 
@@ -544,6 +655,8 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
 
         case FILETYPE_PEGSTATE:
             result = write_peg_state(file, hasher);
+        case FILETYPE_RATELIMITS:
+            result = write_mp_ratelimits(file, hasher);
             break;
     }
 
@@ -635,6 +748,7 @@ int PersistInMemoryState(const CBlockIndex* pBlockIndex)
     write_state_file(pBlockIndex, FILETYPE_CROWDSALES);
     write_state_file(pBlockIndex, FILETYPE_MDEXORDERS);
     write_state_file(pBlockIndex, FILETYPE_PEGSTATE);
+    write_state_file(pBlockIndex, FILETYPE_RATELIMITS);
 
     // clean-up the directory
     prune_state_files(pBlockIndex);
@@ -691,6 +805,9 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
         case FILETYPE_PEGSTATE:
             ClearPegRuntimeState();
             inputLineFunc = input_peg_state_string;
+        case FILETYPE_RATELIMITS:
+            ClearRateLimitState();
+            inputLineFunc = input_mp_ratelimits_string;
             break;
 
         default:

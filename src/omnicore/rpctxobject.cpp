@@ -18,6 +18,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/pending.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/script.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
@@ -263,6 +264,12 @@ void populateRPCTypeInfo(CMPTransaction& mp_obj, UniValue& txobj, uint32_t txTyp
         case MSC_TYPE_ANYDATA:
             populateRPCTypeAnyData(mp_obj, txobj);
             break;
+        case MSC_TYPE_RATELIMITED_MARK:
+            populateRPCTypeRateLimitMark(mp_obj, txobj);
+            break;
+        case MSC_TYPE_RATELIMITED_REMOVE:
+            populateRPCTypeRateLimitRemove(mp_obj, txobj);
+            break;
         case MSC_TYPE_SEND_NONFUNGIBLE:
             populateRPCTypeSendNonFungible(mp_obj, txobj);
             break;
@@ -304,6 +311,8 @@ bool showRefForTx(uint32_t txType)
         case MSC_TYPE_REMOVE_DELEGATE: return true;
         case MSC_TYPE_ADD_DELEGATE: return true;
         case MSC_TYPE_ANYDATA: return true;
+        case MSC_TYPE_RATELIMITED_MARK: return false;
+        case MSC_TYPE_RATELIMITED_REMOVE: return false;
         case MSC_TYPE_SEND_NONFUNGIBLE: return true;
         case MSC_TYPE_NONFUNGIBLE_DATA: return true;
         case OMNICORE_MESSAGE_TYPE_ACTIVATION: return false;
@@ -643,6 +652,69 @@ void populateRPCTypeEnableFreezing(CMPTransaction& omniObj, UniValue& txobj)
 void populateRPCTypeDisableFreezing(CMPTransaction& omniObj, UniValue& txobj)
 {
     txobj.pushKV("propertyid", (uint64_t) omniObj.getProperty());
+}
+
+void populateRPCTypeRateLimitMark(CMPTransaction& omniObj, UniValue& txobj)
+{
+    uint32_t propertyId = omniObj.getProperty();
+
+    // The effect of a Type 12 is state-dependent (design doc,
+    // RATE-LIMITED-ADDRESSES.md, section 4.1): a first mark and an
+    // immediate tightening apply in the confirming block, while a
+    // loosening is only scheduled and takes effect at the pending
+    // change's effective_block. Like other populators that read current
+    // chain state (e.g. the SendAll subsends), the effect is derived
+    // from the sender's current mark; for a raw decode with no mark on
+    // record, the payload is reported as a "set" and no effectiveblock
+    // can be determined.
+    std::string effect = "set";
+    int effectiveBlock = -1;
+    const int txBlock = txobj.exists("block") ? txobj["block"].getInt<int>() : -1;
+    {
+        LOCK(cs_tally);
+        const auto it = mapRateLimits.find(RateLimitKey(omniObj.getSender(), propertyId));
+        if (it != mapRateLimits.end()) {
+            const RateLimitMark& mark = it->second;
+            if (mark.pending_change.has_value() && !mark.pending_change->is_removal
+                    && mark.pending_change->new_cap == (int64_t) omniObj.getRateLimitCap()
+                    && mark.pending_change->new_window == omniObj.getRateLimitWindow()
+                    && mark.pending_change->new_removal_delay == omniObj.getRateLimitRemovalDelay()) {
+                effect = "schedule_loosen";
+                effectiveBlock = mark.pending_change->effective_block;
+            } else if (mark.cap == (int64_t) omniObj.getRateLimitCap()
+                    && mark.window_blocks == omniObj.getRateLimitWindow()
+                    && mark.removal_delay == omniObj.getRateLimitRemovalDelay()
+                    && txBlock > 0 && mark.marked_block != txBlock) {
+                effect = "tighten";
+            }
+        }
+    }
+
+    txobj.pushKV("propertyid", (uint64_t) propertyId);
+    txobj.pushKV("divisible", isPropertyDivisible(propertyId));
+    txobj.pushKV("cap", FormatMP(propertyId, (int64_t) omniObj.getRateLimitCap()));
+    txobj.pushKV("windowblocks", (uint64_t) omniObj.getRateLimitWindow());
+    txobj.pushKV("removaldelay", (uint64_t) omniObj.getRateLimitRemovalDelay());
+    txobj.pushKV("effect", effect);
+    if (effectiveBlock >= 0) {
+        txobj.pushKV("effectiveblock", (uint64_t) effectiveBlock);
+    }
+}
+
+void populateRPCTypeRateLimitRemove(CMPTransaction& omniObj, UniValue& txobj)
+{
+    uint32_t propertyId = omniObj.getProperty();
+    txobj.pushKV("propertyid", (uint64_t) propertyId);
+    txobj.pushKV("divisible", isPropertyDivisible(propertyId));
+    // A Type 14 removal is always only scheduled: it takes effect after
+    // the mark's removal delay (design doc, section 4.2). Report the
+    // scheduled height when the pending removal is still on record.
+    txobj.pushKV("effect", "schedule_remove");
+    LOCK(cs_tally);
+    const auto it = mapRateLimits.find(RateLimitKey(omniObj.getSender(), propertyId));
+    if (it != mapRateLimits.end() && it->second.pending_change.has_value() && it->second.pending_change->is_removal) {
+        txobj.pushKV("effectiveblock", (uint64_t) it->second.pending_change->effective_block);
+    }
 }
 void populateRPCTypeFreezeTokens(CMPTransaction& omniObj, UniValue& txobj)
 {
