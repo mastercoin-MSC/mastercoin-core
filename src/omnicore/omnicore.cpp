@@ -36,6 +36,7 @@
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
 #include <omnicore/seedblocks.h>
+#include <omnicore/snapshot.h>
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
 #include <omnicore/tx.h>
@@ -1614,11 +1615,60 @@ int mastercore_init(node::NodeContext& node)
     }
 
     auto wrongDBVersion = pDbTransactionList->getDBVersion() != DB_VERSION;
-    int nWaterlineBlock = wrongDBVersion ? -1 : LoadMostRelevantInMemoryState();
+
+    // Verified state snapshot bootstrap (Fast sync Phase 2, issue #425).
+    // -omniforcefullreplay always wins: the snapshot (and any local
+    // persisted state) is ignored and the layer reparses from genesis.
+    const bool forceFullReplay = gArgs.GetBoolArg("-omniforcefullreplay", false);
+    const std::string snapshotDir = gArgs.GetArg("-omnisnapshot", "");
+    bool snapshotImported = false;
+    int nWaterlineBlock = -1;
+    if (forceFullReplay) {
+        PrintToLog("-omniforcefullreplay set: forcing full replay from genesis\n");
+        PrintToConsole("Forcing full replay from genesis (-omniforcefullreplay)\n");
+    } else if (!snapshotDir.empty() && !wrongDBVersion) {
+        const bool hasOracle = gArgs.IsArgSet("-omnisnapshotoraclehash");
+        const uint256 oracleHash = hasOracle ? uint256S(gArgs.GetArg("-omnisnapshotoraclehash", "")) : uint256();
+        const int expectedHeight = static_cast<int>(gArgs.GetIntArg("-omnisnapshotcutover", -1));
+        // Snapshot verification resolves the claimed cutover block
+        // against the active chain and computes consensus hashes over
+        // restored state; both read the Omni validation interface's
+        // chain index, which is normally only created below, after the
+        // waterline is known. Create it here with only the chain index
+        // populated from the chainstate tip (no block processing):
+        // without trusted chain data the import would have to take the
+        // manifest's height and block hash on faith. The fresh
+        // interface created below replaces this one and runs the full
+        // Init() unchanged.
+        {
+            LOCK(node.chainman->GetMutex());
+            const CBlockIndex* tip = node.chainman->ActiveChainstate().m_chain.Tip();
+            if (!omniValidationInterface) {
+                omniValidationInterface = std::make_shared<COmniValidationInterface>();
+            }
+            omniValidationInterface->SetChainTip(tip);
+        }
+        std::string snapshotError;
+        int importedHeight = -1;
+        if (ImportSnapshot(fs::u8path(snapshotDir), oracleHash, hasOracle, expectedHeight, importedHeight, snapshotError)) {
+            snapshotImported = true;
+            nWaterlineBlock = importedHeight;
+            PrintToConsole("Loading snapshot state: OK [block %d]\n", nWaterlineBlock);
+        } else {
+            // Rejected in full: fall back to the full reparse below.
+            PrintToLog("Snapshot in %s rejected (%s); falling back to full reparse\n", snapshotDir, snapshotError);
+            PrintToConsole("Loading snapshot state: REJECTED (%s), falling back to full reparse\n", snapshotError);
+        }
+    }
+    if (!snapshotImported && !forceFullReplay && snapshotDir.empty()) {
+        nWaterlineBlock = wrongDBVersion ? -1 : LoadMostRelevantInMemoryState();
+    }
     bool noPreviousState = (nWaterlineBlock <= 0);
 
-    // consistency check
-    bool inconsistentDb = !VerifyTransactionExistence(nWaterlineBlock);
+    // consistency check; a verified snapshot replaces the transaction
+    // existence check for pre-cutover history (its databases are
+    // excluded from the snapshot by design, see FAST-SYNC-PHASE2-NOTES.md)
+    bool inconsistentDb = !snapshotImported && !VerifyTransactionExistence(nWaterlineBlock);
     if (inconsistentDb || wrongDBVersion || noPreviousState) {
         nWaterlineBlock = -1; // force a clear_all_state and parse from start
     }

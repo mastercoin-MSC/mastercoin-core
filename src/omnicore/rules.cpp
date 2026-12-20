@@ -982,7 +982,18 @@ bool VerifyCheckpoint(int block, const uint256& blockHash)
 
         // only verify if there is a checkpoint to verify against
         uint256 consensusHash = GetConsensusHash();
-        if (consensusHash != checkpoint.consensusHash) {
+        // A checkpoint matches when it was recorded under the current
+        // (extended) definition, under the extended hash it explicitly
+        // carries, or under the legacy definition every checkpoint
+        // embedded before the Stage 6 extension was recorded with.
+        // The legacy comparison exists only so those replay-verified
+        // checkpoints keep verifying; it must not anchor new trust
+        // (snapshots refuse legacy-only checkpoints as sole anchors).
+        const bool matches = (consensusHash == checkpoint.consensusHash)
+                || (!checkpoint.extendedConsensusHash.IsNull()
+                        && consensusHash == checkpoint.extendedConsensusHash)
+                || (GetLegacyConsensusHash() == checkpoint.consensusHash);
+        if (!matches) {
             PrintToLog("%s(): consensus hash mismatch - expected %s, received %s\n", __func__, checkpoint.consensusHash.GetHex(), consensusHash.GetHex());
             return false;
         } else {

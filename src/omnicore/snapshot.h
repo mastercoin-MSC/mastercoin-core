@@ -1,0 +1,99 @@
+#ifndef BITCOIN_OMNICORE_SNAPSHOT_H
+#define BITCOIN_OMNICORE_SNAPSHOT_H
+
+#include <omnicore/rules.h>
+
+#include <fs.h>
+#include <uint256.h>
+
+#include <stdint.h>
+#include <map>
+#include <string>
+#include <vector>
+
+class CBlockIndex;
+
+namespace mastercore
+{
+
+//! Snapshot format version written and accepted by this implementation.
+extern const int SNAPSHOT_FORMAT_VERSION;
+
+//! Working cutover height for the first implementation slice: the most
+//! recent embedded checkpoint in CMainConsensusParams::GetCheckpoints(),
+//! so verification needs no new checkpoint (FAST-SYNC-STATE-SNAPSHOT.md
+//! sections 5.2 and 7). This is a working value selected by the method
+//! documented in doc/mastercoin/design/FAST-SYNC-PHASE2-NOTES.md, not
+//! the maintainer's final ruling; the runtime value is the
+//! -omnisnapshotcutover parameter, never this constant alone.
+extern const int SNAPSHOT_CUTOVER_WORKING_HEIGHT;
+
+/** Manifest of a verified state snapshot (spec section 4). */
+struct SnapshotManifest
+{
+    int format_version = 0;
+    std::string network;
+    int cutover_height = -1;
+    uint256 block_hash;
+    uint256 consensus_hash;
+    uint256 metadex_hash;
+    std::map<uint32_t, uint256> balances_hashes;
+    //! Snapshot-relative filename -> SHA-256 of the file bytes (hex).
+    std::map<std::string, std::string> file_sha256;
+    std::string build_version;
+    int genesis_block = -1;
+};
+
+/** Reads and parses manifest.txt in dir. Does not verify hashes. */
+bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::string& error);
+
+/**
+ * Checks the trust anchors of a manifest (spec section 5.1-5.2):
+ * version and network, the embedded checkpoint at the cutover height
+ * when one exists, and the replay-oracle consensus hash when supplied.
+ * A checkpoint at the height always binds the block hash, but only a
+ * checkpoint carrying an extended-definition consensus hash anchors
+ * the state itself: a legacy-only checkpoint does not commit to the
+ * full restored property records. A manifest with neither such a
+ * checkpoint nor an oracle hash is rejected: there is no anchor to
+ * verify it against.
+ */
+bool VerifySnapshotAnchors(const SnapshotManifest& manifest,
+        const std::vector<ConsensusCheckpoint>& checkpoints,
+        const uint256& oracleConsensusHash, bool hasOracle,
+        const std::string& expectedNetwork, int expectedHeight,
+        std::string& error);
+
+/**
+ * Verifies a snapshot directory without loading it: manifest, trust
+ * anchors, the claimed (cutover height, block hash) pair resolved
+ * against this node's own active chain (or an embedded checkpoint
+ * beyond the chain tip), per-file SHA-256, and each payload file's
+ * embedded hash. Leaves all node state untouched.
+ */
+bool VerifySnapshotFiles(const fs::path& dir, const uint256& oracleConsensusHash,
+        bool hasOracle, int expectedHeight, SnapshotManifest& manifest, std::string& error);
+
+/**
+ * Exports the current state at pBlockIndex as a snapshot in dir
+ * (spec sections 3-4). Reuses the MP_persist writers via
+ * PersistInMemoryState(), plus a versioned export of the full
+ * CMPSPInfo entries. Returns false with error set on failure.
+ */
+bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::string& error);
+
+/**
+ * Imports a snapshot only after full verification (spec section 5):
+ * VerifySnapshotFiles() first, then the shared MP_persist loader,
+ * then GetConsensusHash()/GetMetaDExHash()/GetBalancesHash() over the
+ * restored state must match the manifest. Any post-load mismatch
+ * discards the restored state in full (the caller falls back to a
+ * full reparse); no partial state is kept and no marker of the import
+ * path is persisted. On success importedHeight is the cutover height.
+ */
+bool ImportSnapshot(const fs::path& dir, const uint256& oracleConsensusHash,
+        bool hasOracle, int expectedHeight, int& importedHeight, std::string& error);
+
+} // namespace mastercore
+
+#endif // BITCOIN_OMNICORE_SNAPSHOT_H
