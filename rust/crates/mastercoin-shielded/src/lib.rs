@@ -23,6 +23,7 @@
 //!   producer with reorg-checked import.
 
 pub mod bulletproofs;
+pub mod denom;
 pub mod exit_l1;
 pub mod keccak;
 pub mod l1_bridge;
