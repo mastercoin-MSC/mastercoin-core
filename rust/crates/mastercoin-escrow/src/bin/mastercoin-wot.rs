@@ -662,12 +662,16 @@ fn resolve_nonce_registry(flags: &BTreeMap<String, String>) -> Result<PathBuf, S
     )
 }
 
-/// Registry identity of a nonce: SHA-256 of its canonical WIF encoding. The
-/// registry stores only this hash, never the WIF or the key itself, and the
-/// canonical re-encoding means the same key hashes identically however it
-/// was supplied (inline flag or file).
+/// Registry identity of a nonce: SHA-256 of its compressed pubkey (the
+/// blind-sign `R` point). The compressed pubkey depends only on the secret
+/// scalar, so the same key hashes identically however it was supplied.
+/// Hashing the WIF string instead would split one scalar into up to four
+/// registry identities (mainnet/testnet x compressed/uncompressed), and a
+/// second blind signature under the same scalar leaks the issuer key. The
+/// registry stores only this hash of a public value, never the WIF or the
+/// key itself.
 fn nonce_registry_hash(nonce_sk: &SecretKey) -> String {
-    hex::encode(&sha256(nonce_sk.to_wif().as_bytes()))
+    hex::encode(&sha256(&nonce_sk.compressed_pubkey()))
 }
 
 /// True if `hash_hex` already appears as a line in the registry file. A
@@ -711,7 +715,7 @@ fn claim_nonce_single_use(registry: &Path, nonce_sk: &SecretKey) -> Result<(), S
     if nonce_registry_contains(registry, &hash_hex)? {
         return Err(format!(
             "blind-sign refused: this nonce has already been used for a blind signature \
-             (its WIF hash is recorded in the nonce registry {}); reusing a blind-sign \
+             (its pubkey hash is recorded in the nonce registry {}); reusing a blind-sign \
              nonce across challenges leaks the issuer key -- generate a fresh nonce \
              with blind-nonce",
             registry.display()
@@ -735,7 +739,7 @@ mod blind_sign_nonce_registry_tests {
     }
 
     #[test]
-    fn registry_hash_is_sha256_of_canonical_wif() {
+    fn registry_hash_is_sha256_of_compressed_pubkey() {
         let sk = SecretKey::from_wif(
             "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
         )
@@ -743,12 +747,94 @@ mod blind_sign_nonce_registry_tests {
         let h = nonce_registry_hash(&sk);
         assert_eq!(h.len(), 64);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            h,
+            hex::encode(&sha256(&sk.compressed_pubkey())),
+            "registry identity must be the canonical nonce pubkey, not the WIF string"
+        );
         assert_eq!(h, nonce_registry_hash(&sk), "hash must be deterministic");
         let other = SecretKey::from_wif(
             "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU74NMTptX4",
         )
         .unwrap();
         assert_ne!(h, nonce_registry_hash(&other), "distinct keys, distinct hashes");
+    }
+
+    /// Re-encode `sk`'s scalar under another network / compression flag and
+    /// parse it back, exactly as a differently-encoded supplied WIF would be.
+    fn reencoded(sk: &SecretKey, network: Network, compressed: bool) -> SecretKey {
+        let mut variant = sk.clone();
+        variant.network = network;
+        variant.compressed = compressed;
+        SecretKey::from_wif(&variant.to_wif()).unwrap()
+    }
+
+    #[test]
+    fn registry_hash_binds_scalar_not_wif_encoding() {
+        let base = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+        )
+        .unwrap();
+        let variants = [
+            reencoded(&base, Network::Mainnet, true),
+            reencoded(&base, Network::Testnet, true),
+            reencoded(&base, Network::Mainnet, false),
+            reencoded(&base, Network::Testnet, false),
+        ];
+        // Same scalar, so the same pubkey (the blind-sign R point) ...
+        for v in &variants {
+            assert_eq!(v.compressed_pubkey(), base.compressed_pubkey());
+        }
+        // ... but four distinct WIF strings.
+        let mut wifs: Vec<String> = variants.iter().map(|v| v.to_wif()).collect();
+        wifs.sort();
+        wifs.dedup();
+        assert_eq!(wifs.len(), 4, "variants must be distinct encodings");
+
+        let h = nonce_registry_hash(&base);
+        for v in &variants {
+            assert_eq!(
+                nonce_registry_hash(v),
+                h,
+                "re-encoded scalar must hash identically"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_refuses_same_scalar_reencoded_wif() {
+        // Attack reproduced by the PR #587 verify pack (F-1): claim a nonce,
+        // then present the SAME scalar re-encoded under another network byte
+        // or compression flag. Hashing the WIF string admitted every
+        // re-encoding as a fresh nonce, and a second blind signature under
+        // one k leaks the issuer key. The canonical pubkey hash must refuse.
+        let path = temp_registry("reencoded");
+        let base = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+        )
+        .unwrap();
+        claim_nonce_single_use(&path, &reencoded(&base, Network::Mainnet, true)).unwrap();
+        for (network, compressed) in [
+            (Network::Mainnet, true),
+            (Network::Testnet, true),
+            (Network::Mainnet, false),
+            (Network::Testnet, false),
+        ] {
+            let err = claim_nonce_single_use(&path, &reencoded(&base, network, compressed))
+                .unwrap_err();
+            assert!(err.contains("already been used"), "err: {}", err);
+        }
+        // Separation: a genuinely different scalar is still admitted, and
+        // its own re-encoding is then refused too.
+        let other = SecretKey::from_wif(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU74NMTptX4",
+        )
+        .unwrap();
+        claim_nonce_single_use(&path, &other).unwrap();
+        let err = claim_nonce_single_use(&path, &reencoded(&other, Network::Testnet, false))
+            .unwrap_err();
+        assert!(err.contains("already been used"), "err: {}", err);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
