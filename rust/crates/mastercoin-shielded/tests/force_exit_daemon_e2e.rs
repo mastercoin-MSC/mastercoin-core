@@ -493,7 +493,9 @@ fn daemon_vault_pegin_transfer_and_parked_gates() {
     let status2 = http_request(&pool.bind_addr, "GET", "/v2/status", None, None).unwrap();
     assert_eq!(json_num(&status2, "note_count"), Some(4), "{status2}");
 
-    // Wrong-amount vault deposit: scan fails closed, mints nothing.
+    // Wrong-amount vault deposit: 530-F5 quarantines it — the
+    // scan succeeds, mints nothing for it, records the mint key
+    // as handled, and later blocks are never wedged by it.
     node.add_block(
         301,
         &"4".repeat(64),
@@ -502,10 +504,16 @@ fn daemon_vault_pegin_transfer_and_parked_gates() {
             deposit_tx(&"c".repeat(64), &[(0, "0.00090000", &vault_addrs[0])])
         ),
     );
-    let scan_err = watcher
+    let (minted2, reorged2) = watcher
         .scan_and_mint_pegins(300)
-        .expect_err("90k into a 100k vault must abort the scan");
-    assert!(scan_err.contains("refusing to mint"), "{scan_err}");
+        .expect("90k into a 100k vault is quarantined, never fatal (530-F5)");
+    assert_eq!((minted2, reorged2), (0, false));
+    // A rescan stays clean: the quarantined deposit never mints
+    // and never re-aborts the bridge.
+    let (minted3, _) = watcher.scan_and_mint_pegins(300).expect("rescan ok");
+    assert_eq!(minted3, 0);
+    let status_q = http_request(&pool.bind_addr, "GET", "/v2/status", None, None).unwrap();
+    assert_eq!(json_num(&status_q, "note_count"), Some(4), "{status_q}");
 
     // --- In-layer transfer Alice -> Bob over wallet HTTP ---
     let send_body = format!(

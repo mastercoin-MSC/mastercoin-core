@@ -626,6 +626,44 @@ impl ShieldedPoolState {
     /// swap lock/claim/refund) under the same borrow as the
     /// nullifier checks, so an exit imported between queue and
     /// flush still blocks the queued spend.
+    /// CP-01: a vault-backed note's BTC lives in its L1 vault,
+    /// not in the pool's peg reserve. An M2 transfer carrying a
+    /// `BTC_ASSET_ID = 0` exit burns shielded BTC against that
+    /// pooled reserve, so if the spender's real note were the
+    /// vault-bound one, the same sats would be claimable twice
+    /// (reserve peg-out now, vault force-exit later). The ring
+    /// hides which member is real, so — exactly as 530-F1 does
+    /// for exit-spent notes — any BTC-exit transfer whose ring
+    /// contains a vault-bound note is refused fail-closed;
+    /// honest peg-outs re-pick decoys excluding bound notes, and
+    /// bound notes leave only through their vault (or in-pool
+    /// transfers with no BTC exit, which stay allowed).
+    fn reject_vault_bound_btc_exits(&self, tx: &ShieldedTransferM2) -> Result<(), String> {
+        let Some(fe) = &self.force_exit else {
+            return Ok(());
+        };
+        if fe.registry.leaf_count() == 0
+            || !tx
+                .exits
+                .iter()
+                .any(|e| e.asset_id == crate::l1_bridge::BTC_ASSET_ID)
+        {
+            return Ok(());
+        }
+        for inp in &tx.inputs {
+            for &idx in &inp.ring_indices {
+                if let Some(note) = self.notes.get(idx as usize) {
+                    if fe.registry.binding_index_for_note(&note.commitment).is_some() {
+                        return Err(format!(
+                            "ring member {idx} is vault-bound; BTC reserve exit refused (CP-01)"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn reject_exit_spent_ring_members<'a>(
         &self,
         rings: impl Iterator<Item = &'a [u32]>,
@@ -678,6 +716,7 @@ impl ShieldedPoolState {
         self.reject_exit_spent_ring_members(
             tx.inputs.iter().map(|i| i.ring_indices.as_slice()),
         )?;
+        self.reject_vault_bound_btc_exits(&tx)?;
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
         let digest = tx.digest(&ring_pts)?;
@@ -712,6 +751,7 @@ impl ShieldedPoolState {
         self.reject_exit_spent_ring_members(
             tx.inputs.iter().map(|i| i.ring_indices.as_slice()),
         )?;
+        self.reject_vault_bound_btc_exits(&tx)?;
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
 
