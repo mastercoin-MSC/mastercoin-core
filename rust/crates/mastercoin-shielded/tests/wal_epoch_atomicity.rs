@@ -191,7 +191,7 @@ fn wal_persists_epoch_checkpoints_and_quorum_failure_is_atomic() {
     pool.queue_transfer_m2(&tx2_bytes).expect("queue tx2");
 
     let notes_before_fail = pool.notes.len();
-    let nullifiers_before_fail = pool.nullifiers.len();
+    let nullifiers_before_fail = pool.nullifiers().len();
     let root_before_fail = pool.state_root();
     let wal_len_before_fail = std::fs::metadata(&wal.0).expect("wal meta").len();
 
@@ -205,7 +205,7 @@ fn wal_persists_epoch_checkpoints_and_quorum_failure_is_atomic() {
     );
     assert_eq!(pool.epoch, 1);
     assert_eq!(pool.notes.len(), notes_before_fail);
-    assert_eq!(pool.nullifiers.len(), nullifiers_before_fail);
+    assert_eq!(pool.nullifiers().len(), nullifiers_before_fail);
     assert_eq!(pool.state_root(), root_before_fail);
     assert_eq!(pool.pending_epoch_txs.len(), 1);
     assert_eq!(
@@ -241,7 +241,7 @@ fn wal_persists_epoch_checkpoints_and_quorum_failure_is_atomic() {
     assert_eq!(torn, 13);
     assert_eq!(recovered.epoch, 1);
     assert_eq!(recovered.notes.len(), notes_before_fail);
-    assert_eq!(recovered.nullifiers.len(), nullifiers_before_fail);
+    assert_eq!(recovered.nullifiers().len(), nullifiers_before_fail);
     assert_eq!(recovered.state_root(), root_before_fail);
     let rec_cp = recovered
         .latest_checkpoint

@@ -1496,6 +1496,18 @@ impl ConfirmedExitEvidence {
     }
 }
 
+/// A confirmed exit that passed every evidence check in
+/// `ExitLedger::verify_confirmed_exit`: the registry-sourced bound
+/// note, its pair-derived nullifier, and the spent vault. This is
+/// the only shape in which a verified exit crosses into the pool's
+/// canonical `SpentRegistry` (plan section 2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedExit {
+    pub note_commitment: [u8; 33],
+    pub pair_nullifier: [u8; 32],
+    pub vault_outpoint: Outpoint,
+}
+
 /// Global exit-spent ledger. All state is private (round-2 / N1):
 /// the only writers are `import_confirmed_exit` (registry- and
 /// evidence-verified) and the L1 harness's mined-exit recording, so
@@ -1551,6 +1563,46 @@ impl ExitLedger {
             .insert(nullifier, (vault_outpoint.tx_hash, vault_outpoint.vout));
         Ok(())
     }
+    /// Verify confirmed-exit evidence WITHOUT recording anything,
+    /// returning the verified `(note, pair-nullifier, vault)` triple
+    /// (#306 canonical spent registry, plan section 2.6): the pool's
+    /// `SpentRegistry` is the canonical writer of spent facts, so the
+    /// pool import path verifies here, checks/writes its registry,
+    /// and only then records via `import_confirmed_exit`. `None`
+    /// evidence verifies to `Ok(None)` (bare publication, ignored).
+    /// A note or pair-nullifier this ledger already spent is a
+    /// `DoubleClaim`, exactly as `mark_spent` would refuse it.
+    pub fn verify_confirmed_exit(
+        &self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<Option<VerifiedExit>> {
+        let Some(ev) = evidence else {
+            return Ok(None);
+        };
+        let bound_note = registry
+            .bound_note_for_vault(&ev.vault_outpoint)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if ev.nullifier != derive_nullifier(&bound_note, &ev.vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
+        expected_opreturn.extend_from_slice(EXIT_MARKER);
+        expected_opreturn.extend_from_slice(&ev.nullifier);
+        if ev.nullifier_opreturn != expected_opreturn {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        if self.spent_notes.contains(&bound_note)
+            || self.spent_nullifiers.contains(&ev.nullifier)
+        {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        Ok(Some(VerifiedExit {
+            note_commitment: bound_note,
+            pair_nullifier: ev.nullifier,
+            vault_outpoint: ev.vault_outpoint,
+        }))
+    }
     /// Import a confirmed exit from L1 evidence, verified against
     /// the binding registry — never against caller-supplied claims.
     ///
@@ -1576,24 +1628,16 @@ impl ExitLedger {
         registry: &BindingRegistry,
         evidence: Option<&ConfirmedExitEvidence>,
     ) -> FxResult<bool> {
-        let Some(ev) = evidence else {
+        // Registry-sourced bound pair: the ONLY note this vault's
+        // confirmed spend may burn (see `verify_confirmed_exit`).
+        let Some(verified) = self.verify_confirmed_exit(registry, evidence)? else {
             return Ok(false);
         };
-        // Registry-sourced bound pair: the ONLY note this vault's
-        // confirmed spend may burn.
-        let bound_note = registry
-            .bound_note_for_vault(&ev.vault_outpoint)
-            .ok_or(ForceExitError::BindingMismatch)?;
-        if ev.nullifier != derive_nullifier(&bound_note, &ev.vault_outpoint) {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
-        expected_opreturn.extend_from_slice(EXIT_MARKER);
-        expected_opreturn.extend_from_slice(&ev.nullifier);
-        if ev.nullifier_opreturn != expected_opreturn {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        self.mark_spent(&bound_note, ev.nullifier, &ev.vault_outpoint)?;
+        self.mark_spent(
+            &verified.note_commitment,
+            verified.pair_nullifier,
+            &verified.vault_outpoint,
+        )?;
         Ok(true)
     }
     /// Record a vault spend the L1 layer itself confirmed (the
