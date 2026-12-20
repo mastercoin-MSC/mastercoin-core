@@ -240,6 +240,59 @@
     return Number.isInteger(n) && n >= 0 ? n : fallback;
   }
 
+  // Exact human-decimal -> atomic (8dp) conversion via BigInt string math.
+  // Returns a Number (atomic units fit the existing API payloads), or null
+  // for negative / >8dp / NaN / unsafe-overflow input. Mirrors
+  // parse_decimal_to_atomic in rust/crates/mastercoin-desktop/src/ux.rs.
+  function decimalToAtomic(raw) {
+    const t = (raw || "").trim();
+    if (!t || t.startsWith("-") || t.startsWith("+")) return null;
+    const parts = t.split(".");
+    if (parts.length > 2) return null;
+    const whole = parts[0] || "0";
+    const frac = parts[1] || "";
+    if (!/^\d*$/.test(whole) || !/^\d*$/.test(frac)) return null;
+    if (frac.length > 8) return null;
+    if (!whole && !frac) return null;
+    const atomic = BigInt(whole || "0") * 100000000n + BigInt((frac + "00000000").slice(0, 8) || "0");
+    if (atomic > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Number(atomic);
+  }
+
+  function formatAtomicHuman(atomic) {
+    const a = BigInt(atomic);
+    const whole = a / 100000000n;
+    const frac = (a % 100000000n).toString().padStart(8, "0").replace(/0+$/, "");
+    return frac ? whole.toString() + "." + frac : whole.toString();
+  }
+
+  // Rail auto-detection from a pasted address (job 1845 item 3).
+  function detectRail(addr) {
+    const t = (addr || "").trim();
+    const low = t.toLowerCase();
+    if (low.startsWith("msc1") || low.startsWith("tmsc1") || low.startsWith("rmsc1")) {
+      return { rail: "shielded_pq", label: "Private PQ (Shielded)" };
+    }
+    if (low.startsWith("qs1") || low.startsWith("qst1") || low.startsWith("qsbt1")) {
+      return { rail: "qsb_l1", label: "QSB (Quantum-Safe L1)" };
+    }
+    if (low.startsWith("bc1") || low.startsWith("tb1") || t.startsWith("1") || t.startsWith("3")) {
+      return { rail: "public_l1", label: "L1 (Bitcoin / Mastercoin)" };
+    }
+    return null;
+  }
+
+  function updateSendRailBadge() {
+    const badge = $("send-rail-badge");
+    if (!badge) return;
+    const detected = detectRail($("send-dest") ? $("send-dest").value : "");
+    badge.textContent = detected ? "Rail: " + detected.label : "Rail: —";
+  }
+  if ($("send-dest")) {
+    $("send-dest").addEventListener("input", updateSendRailBadge);
+    $("send-dest").addEventListener("change", updateSendRailBadge);
+  }
+
   $("btn-studio-send").addEventListener("click", async () => {
     if (lastEstimate && lastEstimate.blocked_by_quantum_guard) {
       $("out-studio-send").textContent = "Blocked by Require Quantum-Safe guardrail.";
@@ -247,9 +300,9 @@
     }
     const dest = $("send-dest").value.trim();
     const assetId = parseAssetId($("send-asset"), 1);
-    const amount = parseInt($("send-amount").value, 10) || 0;
-    if (!dest || amount <= 0) {
-      $("out-studio-send").textContent = "Enter a destination and positive amount first.";
+    const amount = decimalToAtomic($("send-amount").value);
+    if (!dest || amount === null || amount <= 0) {
+      $("out-studio-send").textContent = "Enter a destination and a positive amount (human decimal, max 8 decimal places).";
       return;
     }
     if (currentMode === "shielded_pq") {

@@ -149,6 +149,7 @@
             <label class="field">
               <span>Destination Address (<code>msc1...</code> Shielded, <code>qsbt1...</code> QSB, or L1)</span>
               <textarea id="send-dest" rows="2" placeholder="Paste msc1... unified Shielded address, qsbt1... QSB payment code, or Bitcoin/Mastercoin L1 address..."></textarea>
+              <span class="badge cyan" id="send-rail-badge">Rail: —</span>
             </label>
             <div class="row">
               <label class="field grow">
@@ -156,8 +157,8 @@
                 <input id="send-asset" type="number" min="0" value="1" />
               </label>
               <label class="field grow">
-                <span>Amount (base units)</span>
-                <input id="send-amount" type="number" min="1" value="100000000" />
+                <span>Amount (human decimal, e.g. 1.25)</span>
+                <input id="send-amount" type="text" inputmode="decimal" value="1.00" />
               </label>
               <label class="field grow">
                 <span>L1 Fee Rate (sat/vB)</span>
