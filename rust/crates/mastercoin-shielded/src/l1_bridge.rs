@@ -535,6 +535,7 @@ pub fn validate_exit_address(address: &str) -> Result<(), String> {
         }
     }
     validate_base58check_address(address)
+}
 /// One itemized L1 reserve credit: a verified peg-in deposit backing future peg-outs.
 ///
 /// The `txid` is the same mint key stored in `minted_txids` (an Omni L1 txid, or
