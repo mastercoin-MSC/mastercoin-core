@@ -1496,11 +1496,24 @@ impl ConfirmedExitEvidence {
     }
 }
 
+/// A confirmed exit that passed every evidence check in
+/// `ExitLedger::verify_confirmed_exit`: the registry-sourced bound
+/// note, its pair-derived nullifier, and the spent vault. This is
+/// the only shape in which a verified exit crosses into the pool's
+/// canonical `SpentRegistry` (plan section 2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedExit {
+    pub note_commitment: [u8; 33],
+    pub pair_nullifier: [u8; 32],
+    pub vault_outpoint: Outpoint,
+}
+
 /// Global exit-spent ledger. All state is private (round-2 / N1):
 /// the only writers are `import_confirmed_exit` (registry- and
-/// evidence-verified) and the L1 harness's mined-exit recording, so
-/// no holder of `&mut ExitLedger` can burn a note by inserting into
-/// the spent sets directly.
+/// evidence-verified), its reorg inverse `rollback_confirmed_exit`
+/// (the same evidence checks), and the L1 harness's mined-exit
+/// recording, so no holder of `&mut ExitLedger` can burn — or
+/// un-burn — a note by touching the spent sets directly.
 #[derive(Clone, Debug, Default)]
 pub struct ExitLedger {
     /// Globally spent nullifiers, across all vaults.
@@ -1551,6 +1564,79 @@ impl ExitLedger {
             .insert(nullifier, (vault_outpoint.tx_hash, vault_outpoint.vout));
         Ok(())
     }
+    /// Verify confirmed-exit evidence WITHOUT recording anything,
+    /// returning the verified `(note, pair-nullifier, vault)` triple
+    /// (#306 canonical spent registry, plan section 2.6): the pool's
+    /// `SpentRegistry` is the canonical writer of spent facts, so the
+    /// pool import path verifies here, checks/writes its registry,
+    /// and only then records via `import_confirmed_exit`. `None`
+    /// evidence verifies to `Ok(None)` (bare publication, ignored).
+    /// A note or pair-nullifier this ledger already spent is a
+    /// `DoubleClaim`, exactly as `mark_spent` would refuse it.
+    pub fn verify_confirmed_exit(
+        &self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<Option<VerifiedExit>> {
+        let Some(verified) = self.verify_exit_evidence(registry, evidence)? else {
+            return Ok(None);
+        };
+        if self.spent_notes.contains(&verified.note_commitment)
+            || self.spent_nullifiers.contains(&verified.pair_nullifier)
+        {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        Ok(Some(verified))
+    }
+    /// Evidence checks shared by import and reorg rollback: the note
+    /// is sourced from the registry's bound pair for the evidence
+    /// vault, the evidence nullifier must be that pair's derived
+    /// nullifier, and the OP_RETURN must be exactly `EXIT_MARKER` ||
+    /// nullifier. Spent-state is deliberately NOT consulted here:
+    /// import refuses an already-spent note, while rollback removes
+    /// a spent mark, so each caller states its own spent rule.
+    fn verify_exit_evidence(
+        &self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<Option<VerifiedExit>> {
+        let Some(ev) = evidence else {
+            return Ok(None);
+        };
+        let bound_note = registry
+            .bound_note_for_vault(&ev.vault_outpoint)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if ev.nullifier != derive_nullifier(&bound_note, &ev.vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
+        expected_opreturn.extend_from_slice(EXIT_MARKER);
+        expected_opreturn.extend_from_slice(&ev.nullifier);
+        if ev.nullifier_opreturn != expected_opreturn {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        Ok(Some(VerifiedExit {
+            note_commitment: bound_note,
+            pair_nullifier: ev.nullifier,
+            vault_outpoint: ev.vault_outpoint,
+        }))
+    }
+    /// Verify exit evidence for a REORG ROLLBACK (#306 slice 3):
+    /// the same registry-sourced pair checks as import, but with no
+    /// spent-state requirement. Whether a rollback is eligible at
+    /// all — an L1-exit spent mark exists in the canonical
+    /// `SpentRegistry`, as opposed to a pool spend, which must never
+    /// be resurrected — is the pool registry's check
+    /// (`check_l1_exit_rollback`); this ledger's own sets may
+    /// legitimately lack the mark after a restart, when the owner
+    /// rebuilt it by rescanning a best chain the exit already left.
+    pub fn verify_rollback_exit(
+        &self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<Option<VerifiedExit>> {
+        self.verify_exit_evidence(registry, evidence)
+    }
     /// Import a confirmed exit from L1 evidence, verified against
     /// the binding registry — never against caller-supplied claims.
     ///
@@ -1576,25 +1662,52 @@ impl ExitLedger {
         registry: &BindingRegistry,
         evidence: Option<&ConfirmedExitEvidence>,
     ) -> FxResult<bool> {
-        let Some(ev) = evidence else {
+        // Registry-sourced bound pair: the ONLY note this vault's
+        // confirmed spend may burn (see `verify_confirmed_exit`).
+        let Some(verified) = self.verify_confirmed_exit(registry, evidence)? else {
             return Ok(false);
         };
-        // Registry-sourced bound pair: the ONLY note this vault's
-        // confirmed spend may burn.
-        let bound_note = registry
-            .bound_note_for_vault(&ev.vault_outpoint)
-            .ok_or(ForceExitError::BindingMismatch)?;
-        if ev.nullifier != derive_nullifier(&bound_note, &ev.vault_outpoint) {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
-        expected_opreturn.extend_from_slice(EXIT_MARKER);
-        expected_opreturn.extend_from_slice(&ev.nullifier);
-        if ev.nullifier_opreturn != expected_opreturn {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        self.mark_spent(&bound_note, ev.nullifier, &ev.vault_outpoint)?;
+        self.mark_spent(
+            &verified.note_commitment,
+            verified.pair_nullifier,
+            &verified.vault_outpoint,
+        )?;
         Ok(true)
+    }
+    /// Remove one exit-spent mark, returning whether this ledger
+    /// held it. Only the exact (note, nullifier) the verified
+    /// evidence names is removed; an absent mark is not an error
+    /// (see `verify_rollback_exit` on post-restart ledgers).
+    fn unmark_spent(&mut self, note_commitment: &[u8; 33], nullifier: &[u8; 32]) -> bool {
+        let had_note = self.spent_notes.remove(note_commitment);
+        let had_nullifier = self.spent_nullifiers.remove(nullifier);
+        if had_nullifier {
+            self.first_spent_by.remove(nullifier);
+        }
+        had_note || had_nullifier
+    }
+    /// Roll back a confirmed exit whose confirming block left the
+    /// best chain (#306 slice 3, security rule B.3: every accepted
+    /// credit rolls back with the journal). The evidence is
+    /// verified against the binding registry exactly as at import,
+    /// so a caller cannot un-spend a victim's note by naming an
+    /// arbitrary (note, nullifier) pair: only the bound pair's own
+    /// derived nullifier verifies. `None` evidence rolls back
+    /// nothing (`Ok(false)`), mirroring import. Returns whether
+    /// THIS ledger held the mark; the canonical spent facts live
+    /// in the pool's `SpentRegistry`, whose own rollback is the
+    /// eligibility gate — pool owners call
+    /// `ShieldedPoolState::rollback_confirmed_l1_exit`, which
+    /// pre-checks the registry before either side mutates.
+    pub fn rollback_confirmed_exit(
+        &mut self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<bool> {
+        let Some(verified) = self.verify_rollback_exit(registry, evidence)? else {
+            return Ok(false);
+        };
+        Ok(self.unmark_spent(&verified.note_commitment, &verified.pair_nullifier))
     }
     /// Record a vault spend the L1 layer itself confirmed (the
     /// harness removed the UTXO after verifying the on-chain vault,
