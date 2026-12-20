@@ -46,6 +46,22 @@ impl fmt::Debug for ZeroizingSecret {
     }
 }
 
+/// Minimum Bitcoin confirmations the maker must observe on the Taproot claim
+/// transaction before sweeping the Monero lock (swap audit F3).
+///
+/// One confirmation left a routine reorg able to evict the claim after the XMR was
+/// swept, racing the maker's CSV refund against the taker's claim rebroadcast. Six
+/// confirmations is the standard Bitcoin settlement rule of thumb and puts the claim
+/// beyond ordinary 1–2 block signet/mainnet reorgs; callers may configure more, never
+/// less (see [`effective_btc_sweep_min_confs`]).
+pub const DEFAULT_BTC_SWEEP_MIN_CONFS: u64 = 6;
+
+/// Confirmation count actually enforced before a maker XMR sweep: the configured
+/// value raised to at least [`DEFAULT_BTC_SWEEP_MIN_CONFS`].
+pub fn effective_btc_sweep_min_confs(configured: u64) -> u64 {
+    configured.max(DEFAULT_BTC_SWEEP_MIN_CONFS)
+}
+
 /// On-chain Bitcoin P2TR funding receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BtcFundingInfo {
@@ -137,7 +153,67 @@ pub fn poll_btc_lock_confirmations(
     }
 }
 
+/// Proof that the maker's Bitcoin lock was verified confirmed on-chain (swap audit F2).
+///
+/// Constructible only via [`verify_btc_lock_confirmed`], which checks the funding UTXO
+/// is unspent, pays the expected lock script and amount, and has at least the required
+/// confirmations. [`fund_monero_lock_after_btc_lock`] requires this token, so the
+/// taker-side XMR funding path cannot run before the maker's BTC lock is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedBtcLock {
+    pub txid: String,
+    pub vout: u32,
+    pub confirmations: u64,
+}
+
+/// Verify the maker's Bitcoin lock is confirmed on-chain, returning the
+/// [`VerifiedBtcLock`] token the XMR funding path requires.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_btc_lock_confirmed(
+    btc_rpc: &BitcoinRpcClient,
+    funding_txid: &str,
+    funding_vout: u32,
+    expected_spk: &[u8],
+    expected_sats: u64,
+    min_confs: u64,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<VerifiedBtcLock, SwapError> {
+    let confirmations = poll_btc_lock_confirmations(
+        btc_rpc,
+        funding_txid,
+        funding_vout,
+        expected_spk,
+        expected_sats,
+        min_confs,
+        poll_interval,
+        timeout,
+    )?;
+    Ok(VerifiedBtcLock {
+        txid: funding_txid.to_string(),
+        vout: funding_vout,
+        confirmations,
+    })
+}
+
+/// Fund a Monero lock address, gated on a verified-confirmed maker Bitcoin lock
+/// (swap audit F2: safe funding order, enforced in code). Taker paths must use this
+/// function; [`fund_monero_lock`] remains only as the low-level transfer primitive.
+pub fn fund_monero_lock_after_btc_lock(
+    xmr_rpc: &MoneroWalletRpcClient,
+    lock_address: &str,
+    amount_piconero: u64,
+    _verified_btc_lock: &VerifiedBtcLock,
+) -> Result<XmrFundingInfo, SwapError> {
+    fund_monero_lock(xmr_rpc, lock_address, amount_piconero)
+}
+
 /// Fund a Monero lock address on-chain via `monero-wallet-rpc` `transfer`.
+///
+/// Low-level primitive with no funding-order check: taker swap paths must go through
+/// [`fund_monero_lock_after_btc_lock`] so XMR is never funded before the maker's
+/// Bitcoin lock is verified confirmed.
 pub fn fund_monero_lock(
     xmr_rpc: &MoneroWalletRpcClient,
     lock_address: &str,
@@ -708,7 +784,9 @@ pub fn resume_swap_from_journal(
             presig,
             &rec.t_secp,
             &rec.t_ed,
-            rec.btc_min_confs,
+            // F3: never sweep XMR off a shallow claim confirmation, even when the
+            // journal was written with a 1-confirmation configuration.
+            effective_btc_sweep_min_confs(rec.btc_min_confs),
             poll_interval,
             timeout,
         )?;
