@@ -49,11 +49,21 @@ constructor assigns identical values at both endpoints:
 | `MSC_SEND_TO_MANY_BLOCK` | 999999 | 999999 | No |
 | `FEES_FEATURE_BLOCK`, `FREEZENOTICE_FEATURE_BLOCK` | 999999 | 999999 | No |
 | `FREEDEX_FEATURE_BLOCK`, `NONFUNGIBLETOKEN_ISSUER_DATA` | 999999 | 999999 | No |
-| `MAX_ACTIVATION_BLOCKS` | 999999 | 999999 | No |
+| `MAX_ACTIVATION_BLOCKS` | 12288 | 12288 | No (notice-window length, not a gate height) |
 | `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK` | *(field absent)* | 999999 | No (see below) |
 
-Every sentinel is `999999 > 980413`, so no gated transaction type or
-feature can activate at either divergent block on either build.
+Every activation sentinel in the table (all rows except
+`MAX_ACTIVATION_BLOCKS`) is `999999 > 980413`, so no gated transaction
+type or feature can activate at either divergent block on either
+build. `MAX_ACTIVATION_BLOCKS` is 12288 at both endpoints on mainnet
+(`CMainConsensusParams` in `src/omnicore/rules.cpp`: v0.12.0.1 line
+238, develop `9352212e8` line 234; the 999999 value is the testnet
+constructor), and it is a notice-window length — `ActivateFeature`
+rejects `activationBlock > transactionBlock + MAX_ACTIVATION_BLOCKS`
+(`rules.cpp:506` at both endpoints) — not an activation height, so
+the `> 980413` sentinel argument does not apply to it. Its value is
+identical at both endpoints, so the identical-decisions conclusion
+is unaffected (QA pack #565, D2 corrected here).
 `FEATURE_FREEDEX` (activated on-chain inside the window) is set by the
 activation transaction itself at both endpoints — `ActivateFeature`
 differs only in a `DoWarning({alertText, alertText})` API adaptation —
@@ -158,7 +168,14 @@ hash at 980,413 therefore carries no signal about which build he ran;
 only his reported version string (or binary) answers Dexx's question.
 What the diff does establish is that the fork-vs-upstream deltas —
 not a release-vs-develop split — remain the prime suspect set, which
-is Item 2.
+is Item 2. Since this revision, the #582 chain scan
+(`doc/mastercoin/CONSENSUS-SCAN-B1B2.md` on its branch) has ruled
+out the two witness-adjacent mechanisms that diff suggested: B1
+(Tx 185/186 exact-size restriction) and B2 (17-20-key bare
+multisig) are both DEAD in `(562708, 980413]` — 17 in-window
+185/186 transactions are all unaffected 37-byte Class C packets,
+and zero in-window Exodus transactions carry the marker. They
+remain latent splits, not the observed divergence.
 
 ---
 
@@ -192,24 +209,62 @@ in the code exactly as described.
 
 Upstream `interpret_SendToMany` (both endpoints — the release→develop
 diff does not touch these functions at all) sums the per-recipient
-8-byte values into `nValue` as raw `uint64_t`, wrapping on overflow,
-and upstream `logicMath_SendToMany` has no per-entry zero or
-`> INT64_MAX` rejection. The fork adds all three guards:
+8-byte values into `nValue` as raw `uint64_t`, wrapping on overflow
+(`nValue += valueN;` at v0.12.0.1 `src/omnicore/tx.cpp:400`, identical
+at develop `9352212e8`). Upstream `logicMath_SendToMany` has the
+total-value check but no per-entry amount checks and no running-total
+overflow check. Specifically:
 
-| Guard | Fork location | Upstream (both) |
+| Guard | Fork location (`main`) | Upstream v0.12.0.1 / develop `9352212e8` |
 | --- | --- | --- |
-| Saturating sum, no `uint64_t` wraparound | `src/omnicore/tx.cpp:418-426` | `nValue += valueN` (wraps) |
-| Total `nValue` zero / `> MAX_INT_8_BYTES` rejected (`-23`) | `src/omnicore/tx.cpp:1978-1981` | absent |
-| Per-entry zero / `> INT64_MAX` and running-total overflow rejected (`-23`) | `src/omnicore/tx.cpp:2009-2017` | absent |
+| Saturating sum, no `uint64_t` wraparound | `src/omnicore/tx.cpp:419-426` | absent: `nValue += valueN;` wraps |
+| Total `nValue` zero / `> MAX_INT_8_BYTES` rejected (`-23`) | `src/omnicore/tx.cpp:1978-1981` | **present**: `if (nValue <= 0 \|\| MAX_INT_8_BYTES < nValue)` at v0.12.0.1 `tx.cpp:1619-1622` and develop `tx.cpp:1661-1664`, identical to the fork (QA pack #565, D1 corrected here — earlier revision wrongly marked this row absent) |
+| Per-entry zero / `> INT64_MAX` and running-total overflow rejected (`-23`) | `src/omnicore/tx.cpp:2009-2017` | absent: loop goes straight from destination check to `totalAmount += amount` |
 
-So one on-chain type-7 test-ecosystem transaction in the window with
-a zero entry, an entry above `INT64_MAX`, or a wrapping multi-entry
-sum produces different outcomes: upstream credits/debits wrapped or
-sign-flipped amounts (or aborts on the zero-amount `assert` in debug
-builds), while the fork rejects the transaction outright. Either way
-the balances — consensus-hash stage 1 — differ permanently from that
-block on, with identical block hashes. The candidate is mechanically
-sound. What remains is whether such a transaction exists.
+The fork therefore adds two guards (saturating sum + per-entry /
+running-total checks), not three — the total-value check is shared
+with both upstreams. `nValue` is `uint64_t` on all three builds
+(`src/omnicore/tx.h:88`), so upstream's `nValue <= 0` means
+`nValue == 0` after wraparound; `MAX_INT_8_BYTES` is
+`9223372036854775807` (`src/omnicore/omnicore.h:42`).
+
+Because the total check exists upstream, only two payload shapes
+actually diverge (QA pack #565, D1 case table). With a funded sender
+and valid output destinations:
+
+| Payload shape | Upstream (both) | Fork | Diverges? |
+| --- | --- | --- | --- |
+| Single entry `> INT64_MAX`, sum not wrapped past 2^64 | Rejects `-23` (total check) | Rejects `-23` | No |
+| All entries zero / total 0 | Rejects `-23` (total check) | Rejects `-23` | No |
+| Sum in `(INT64_MAX, 2^64)`, no wrap | Rejects `-23` (total check) | Rejects `-23` (saturated total) | No |
+| Sum wraps mod 2^64 to 0 or `> INT64_MAX` | Rejects `-23` (total check on wrapped value) | Rejects `-23` | No |
+| A zero entry mixed with positive entries, total in `[1, INT64_MAX]` | Passes validation; credits positive entries (zero entry reaches `assert(update_tally_map(...))`; `update_tally_map` returns `false` for amount 0 at `src/omnicore/omnicore.cpp:487-492`, so a debug/assert build aborts mid-move) | Rejects whole tx `-23` before moving tokens | Yes |
+| Sum wraps mod 2^64 to `w` in `[1, INT64_MAX]`, `w` ≤ sender balance | Passes validation (`totalAmount` wraps to the same `w`, so `totalAmount != nValue` passes); per-entry moves convert `uint64_t` amounts to `int64_t` in `update_tally_map` | Rejects `-23` (saturated total / running-total overflow) | Yes |
+
+So the candidate is narrowed to the last two rows: one on-chain
+type-7 test-ecosystem transaction in the window with a zero entry
+mixed with positives (total in range), or with a multi-entry sum
+wrapping mod 2^64 to a small positive `w`, produces different
+outcomes — upstream applies (or aborts on) it while the fork rejects
+outright. Either way the balances — consensus-hash stage 1 — differ
+permanently from that block on, with identical block hashes. A hit
+whose shape is one of the first four rows proves nothing; every hit
+must be classified against this table (see §2.3).
+
+Note on upstream timing (#574). The fork's production fix landed
+first as `3403aa2906` ("omnicore: unconditionally validate SendToMany
+per-entry amounts and prevent wraparound", 2026-12-12, ancestor of
+`main`); upstream's identical fix, OmniLayer/omnicore#1340, merged
+2026-12-18 (merge commit `3d216fd`) and was ported as a test here in
+#574 (merged), whose byte-compare confirms the saturation block and
+the per-entry/total checks are identical. So the saturating /
+per-entry guards are fork-only relative to the pinned historical
+endpoints (`v0.12.0.1`, `9352212e8` — both pre-#1340), and shared
+with current upstream post-#1340. The divergence window long predates
+both fixes, so the mechanism in the table is stated against pre-#1340
+upstream behavior, which is what an Adam chain that split in the
+window could have exercised. What remains is whether such a
+transaction exists.
 
 ### 2.3 The enumeration: not run — no indexed source reachable
 
@@ -240,16 +295,29 @@ python3 contrib/mastercoin/tools/enumerate_sendtomany_testeco.py \
 The script's payload parser and test-ecosystem predicate were
 smoke-tested locally against a synthetic Class-C payload (it
 recovers type 7 / property `0x80000003` correctly); it has not been
-run against a live chain. Reading the result:
+run against a live chain. Reading the result — the empty verdict
+differs by mode (QA pack #565, D3 corrected here; raw mode scans
+only Class-C OP_RETURN payloads, so a raw-mode empty result does not
+see Class A/B encodings and does not kill the candidate):
 
-- **Empty result → Candidate 1 is dead.** No type-7 test-ecosystem
-  transaction exists in the window, and the fork's SendToMany guards
-  never fired on mainnet. Move to Candidate 2 (same enumeration,
-  NFT types) and Candidate 4.
+- **Empty RPC-mode result → Candidate 1 is dead.** No type-7
+  test-ecosystem transaction exists in the window (RPC mode is a
+  complete enumeration over node-recognised Omni transactions,
+  including `type_int == 7` found via `omni_listblockstransactions`
+  / `omni_gettransaction`), and the fork's SendToMany guards never
+  fired on mainnet. Move to Candidate 2 (same enumeration, NFT
+  types) and Candidate 4.
+- **Empty raw-mode result → inconclusive for Candidate 1.** Raw
+  mode sees only Class-C OP_RETURN payloads; a Class A/B type-7
+  payload is invisible to it. Run RPC mode (or a raw scan extended
+  to Class A/B) before closing the candidate.
 - **Any hit → replay that transaction's payload** through upstream
-  and fork `logicMath_SendToMany`. A differing balance transition
-  (or an upstream abort) at that block, with matching hashes before
-  it, closes the investigation.
+  and fork `logicMath_SendToMany` and classify it against the §2.2
+  case table (only the last two rows diverge; a first-four-row
+  hit proves nothing). A differing balance transition (or an
+  upstream abort) at that block, with matching hashes before it,
+  closes the investigation. The script does not classify hits by
+  amount shape — that classification belongs in the replay step.
 
 ### 2.4 Residual note
 
@@ -266,9 +334,10 @@ is Candidate 2's job, not this one, and it has not been run either.
 
 | Question | Answer | Basis |
 | --- | --- | --- |
-| Do release and develop differ on any gate in the window? | No — proven | Gate constants identical at both endpoints (§1.1) |
+| Do release and develop differ on any gate in the window? | No — proven | Gate constants identical at both endpoints (with `MAX_ACTIVATION_BLOCKS` = 12288 at both, §1.1) |
 | Is release-vs-develop wholly immaterial? | Almost — strong form refuted | 95-file diff with real logic changes, all gated/equivalent in the window except two conditional † rows (§1.3) |
 | Which build did Adam run? | Unknowable from his hashes | Identical gate/state decisions in the window (§1.4) |
+| Are B1 (Tx 185/186 pkt_size) / B2 (17-20-key multisig) the cause? | No — both DEAD in the window | #582 chain scan (`doc/mastercoin/CONSENSUS-SCAN-B1B2.md`): 17 in-window 185/186 all 37-byte Class C, 0 affected; 0 B2 markers. Witness sizing remains a latent split, not this divergence |
 | Does the SendToMany bypass exist today? | Yes, on all three builds | Byte-identical `isTestEcosystemProperty` early-return (§2.1) |
-| Does the fork diverge from upstream on such a tx? | Yes | Saturate + reject guards at `tx.cpp:418-426`, `:1978-1981`, `:2009-2017`, absent upstream (§2.2) |
-| Does such a tx exist in `(562708, 980413]`? | **Unknown — not run** | No reachable indexed source; ready-to-run script + exact query delivered (§2.3) |
+| Does the fork diverge from pre-#1340 upstream on such a tx? | Yes, narrowed to 2 shapes | Saturating + per-entry guards at `tx.cpp:419-426`, `:2009-2017` absent at the historical endpoints; total check at `:1978-1981` is shared (§2.2). Post-#1340 upstream (#574 port, merged) matches the fork |
+| Does such a (diverging-shape) tx exist in `(562708, 980413]`? | **Unknown — not run** | No reachable indexed source; RPC-mode scan (only mode that can kill the candidate) + raw Class-C scan delivered (§2.3, D3) |

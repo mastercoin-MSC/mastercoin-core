@@ -9,11 +9,11 @@ property 2 / TMSC) bypasses the MSC_SEND_TO_MANY_BLOCK gate via
 IsTransactionTypeAllowed (src/omnicore/rules.cpp) on every build, so it
 is processed on mainnet. This script finds every such transaction.
 
-NOT RUN by its author: no synced omnicored with txindex was reachable
-from the authoring sandbox. Run it against any synced mainnet
-omnicored (txindex not strictly required for the RPC mode; the raw
-mode needs txindex=1 for getrawtransaction of arbitrary txs, or use
-block scans only).
+NOT RUN by its author: no synced omnicored was reachable from the
+authoring sandbox. Run it against any synced mainnet omnicored.
+Txindex is not required: RPC mode uses omni_listblockstransactions
+/ omni_gettransaction, and raw mode uses getblockhash / getblock
+<hash> 2 (whole-block fetch), neither of which needs txindex.
 
 Usage (RPC mode, preferred):
   python3 enumerate_sendtomany_testeco.py --cli ./omnicore-cli \
@@ -23,9 +23,12 @@ Usage (raw-payload mode, no Omni RPC needed, bitcoin-cli only):
   python3 enumerate_sendtomany_testeco.py --cli ./bitcoin-cli --raw \
       --start 562709 --end 980413
 
-Exit code 0 with an empty result kills Candidate 1 of
-doc/mastercoin/CONSENSUS-HASH-DIVERGENCE-CODE-DIFFERENTIAL.md.
-Any hit must be replayed against pre-/post-fix logicMath_SendToMany.
+Empty-result semantics (D3): only an empty RPC-mode result kills
+Candidate 1 of doc/mastercoin/CONSENSUS-DIVERGENCE-CANDIDATES.md
+(§2.3). Raw mode scans only Class-C OP_RETURN payloads, so an empty
+raw-mode result is inconclusive (blind to Class A/B). Any hit must
+be replayed against pre-/post-fix logicMath_SendToMany and
+classified against the report §2.2 case table.
 """
 import argparse
 import json
@@ -66,7 +69,7 @@ def rpc_mode(cli, datadir, start, end):
                                      ["omni_gettransaction", txid]))
             t = tx.get("type_int", tx.get("type"))
             prop = tx.get("propertyid")
-            if t in (MSC_TYPE_SEND_TO_MANY, "SendToMany") and \
+            if t in (MSC_TYPE_SEND_TO_MANY, "Send To Many") and \
                     prop is not None and is_test_ecosystem(int(prop)):
                 hits.append({"block": height, "txid": txid,
                              "propertyid": int(prop), "tx": tx})
@@ -128,8 +131,14 @@ def main():
     fn = raw_mode if a.raw else rpc_mode
     hits, nb, nt = fn(a.cli, a.datadir, a.start, a.end)
     print(f"\nScanned blocks={nb} txs={nt} hits={len(hits)}")
-    print("RESULT: " + ("EMPTY -- Candidate 1 is dead."
-                         if not hits else f"{len(hits)} candidate tx(s) found."))
+    if not hits:
+        if a.raw:
+            print("RESULT: EMPTY (raw Class-C only) -- inconclusive: "
+                  "blind to Class A/B, Candidate 1 is NOT dead.")
+        else:
+            print("RESULT: EMPTY (RPC mode) -- Candidate 1 is dead.")
+    else:
+        print(f"RESULT: {len(hits)} candidate tx(s) found.")
     if a.out:
         with open(a.out, "w") as fh:
             json.dump(hits, fh, indent=2)
