@@ -383,9 +383,49 @@ impl VaultDescriptor {
         funding_height: u32,
         exit_preimage_hash: [u8; 32],
     ) -> FxResult<Self> {
+        Self::new_with_rebind_count(
+            form,
+            denomination_sats,
+            holder_pubkey,
+            operator_pubkeys,
+            funding_height,
+            exit_preimage_hash,
+            0,
+        )
+    }
+    /// Reconstruct a descriptor from its final construction
+    /// parameters plus its ladder position. `rebind` changes the
+    /// holder and preimage hash at every step, so a rotated vault
+    /// cannot be rebuilt from `::new` inputs alone; carrying the
+    /// final holder/hash together with `rebind_count` makes the
+    /// reconstruction exact (the CLTV height is a pure function
+    /// of `funding_height` and `rebind_count`). Refuses ladder
+    /// positions `rebind` itself could never produce: at or
+    /// below the CLTV floor.
+    pub fn new_with_rebind_count(
+        form: VaultOuterForm,
+        denomination_sats: u64,
+        holder_pubkey: [u8; 33],
+        operator_pubkeys: [[u8; 33]; 3],
+        funding_height: u32,
+        exit_preimage_hash: [u8; 32],
+        rebind_count: u32,
+    ) -> FxResult<Self> {
+        let ladder_drop = CLTV_DECREMENT_STEP
+            .checked_mul(rebind_count)
+            .ok_or(ForceExitError::Overflow)?;
         let cltv = funding_height
             .checked_add(CLTV_INITIAL_DELAY)
+            .and_then(|v| v.checked_sub(ladder_drop))
             .ok_or(ForceExitError::Overflow)?;
+        if rebind_count > 0 {
+            let floor = funding_height
+                .checked_add(CLTV_FLOOR_DELAY)
+                .ok_or(ForceExitError::Overflow)?;
+            if cltv <= floor {
+                return Err(ForceExitError::CltvScheduleExhausted);
+            }
+        }
         let v = Self {
             form,
             denomination_sats,
@@ -394,7 +434,7 @@ impl VaultDescriptor {
             cltv_height: cltv,
             exit_preimage_hash,
             funding_height,
-            rebind_count: 0,
+            rebind_count,
         };
         v.validate()?;
         Ok(v)

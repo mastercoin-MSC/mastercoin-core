@@ -16,11 +16,11 @@
 //! Known shape limits of the wiring (module API facts, not bugs
 //! papered over here):
 //! - `VaultDescriptor` has private fields and no serde, so the wire
-//!   form below carries the descriptor's *construction parameters*
-//!   (`VaultDescriptor::new` inputs). Only fresh vaults
-//!   (`rebind_count == 0`) are representable; a rotated descriptor
-//!   cannot be reconstructed from parameters without replaying its
-//!   re-binding chain.
+//!   form below carries the descriptor's *final construction
+//!   parameters* plus its ladder position (`rebind_count`), which
+//!   `VaultDescriptor::new_with_rebind_count` reconstructs exactly
+//!   (RT-03: the count used to be dropped here, so a rotated vault
+//!   silently came back as a fresh one after a restart).
 //! - `plan_direct_pegin` binds exit packages to synthetic funding
 //!   outpoints (#495 finding F4), so the production peg-in flow
 //!   cannot use it against a real funding transaction. The flow
@@ -39,8 +39,13 @@ use crate::force_exit::{
 };
 use crate::sha256::sha256;
 
-/// Fixed byte length of a `VaultBindingClaim` in its WAL codec form.
-pub const VAULT_CLAIM_WAL_LEN: usize = 8 + 4 + 33 + 99 + 32 + 32 + 4;
+/// Fixed byte length of a `VaultBindingClaim` in its WAL codec form
+/// (v2: trailing `rebind_count`, RT-03).
+pub const VAULT_CLAIM_WAL_LEN: usize = 8 + 4 + 33 + 99 + 32 + 32 + 4 + 4;
+/// v1 codec length (no `rebind_count`). Accepted on decode so WALs
+/// and sidecars written before RT-03 still replay, with
+/// `rebind_count == 0` — the only value v1 could ever have meant.
+pub const VAULT_CLAIM_WAL_LEN_V1: usize = VAULT_CLAIM_WAL_LEN - 4;
 
 /// How far below the confirmed deposit height a vault's claimed
 /// `funding_height` may sit before the bridge refuses to mint.
@@ -77,6 +82,11 @@ pub struct VaultBindingClaim {
     pub operator_pubkeys: [[u8; 33]; 3],
     pub exit_preimage_hash: [u8; 32],
     pub vault_outpoint: Outpoint,
+    /// Ladder position of the descriptor these final parameters
+    /// describe (RT-03). Fresh peg-in vaults are always 0; a
+    /// rotated vault carries its count so reconstruction yields
+    /// the rotated descriptor, never a fresh one.
+    pub rebind_count: u32,
 }
 
 impl VaultBindingClaim {
@@ -85,13 +95,14 @@ impl VaultBindingClaim {
     /// denomination, degenerate quorum, ladder-inconsistent CLTV)
     /// fails here, before any state changes anywhere.
     pub fn descriptor(&self) -> FxResult<VaultDescriptor> {
-        VaultDescriptor::new(
+        VaultDescriptor::new_with_rebind_count(
             VaultOuterForm::default_form(),
             self.denomination_sats,
             self.holder_pubkey,
             self.operator_pubkeys,
             self.funding_height,
             self.exit_preimage_hash,
+            self.rebind_count,
         )
     }
 
@@ -139,11 +150,13 @@ impl VaultBindingClaim {
         out[o..o + 32].copy_from_slice(&self.vault_outpoint.tx_hash);
         o += 32;
         out[o..o + 4].copy_from_slice(&self.vault_outpoint.vout.to_be_bytes());
+        o += 4;
+        out[o..o + 4].copy_from_slice(&self.rebind_count.to_be_bytes());
         out
     }
 
     pub fn decode_wal(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != VAULT_CLAIM_WAL_LEN {
+        if bytes.len() != VAULT_CLAIM_WAL_LEN && bytes.len() != VAULT_CLAIM_WAL_LEN_V1 {
             return None;
         }
         let mut o = 0;
@@ -163,6 +176,12 @@ impl VaultBindingClaim {
         let tx_hash: [u8; 32] = bytes[o..o + 32].try_into().ok()?;
         o += 32;
         let vout = u32::from_be_bytes(bytes[o..o + 4].try_into().ok()?);
+        o += 4;
+        let rebind_count = if bytes.len() == VAULT_CLAIM_WAL_LEN {
+            u32::from_be_bytes(bytes[o..o + 4].try_into().ok()?)
+        } else {
+            0
+        };
         Some(Self {
             denomination_sats,
             funding_height,
@@ -170,6 +189,7 @@ impl VaultBindingClaim {
             operator_pubkeys,
             exit_preimage_hash,
             vault_outpoint: Outpoint { tx_hash, vout },
+            rebind_count,
         })
     }
 }
@@ -179,7 +199,7 @@ impl VaultBindingClaim {
 /// carried as a display-order txid plus vout.
 pub fn claim_json_fields(claim: &VaultBindingClaim) -> String {
     format!(
-        r#""denomination_sats":{},"funding_height":{},"holder_pubkey":"{}","operator_pubkey_0":"{}","operator_pubkey_1":"{}","operator_pubkey_2":"{}","exit_preimage_hash":"{}","vault_txid":"{}","vault_vout":{}"#,
+        r#""denomination_sats":{},"funding_height":{},"holder_pubkey":"{}","operator_pubkey_0":"{}","operator_pubkey_1":"{}","operator_pubkey_2":"{}","exit_preimage_hash":"{}","vault_txid":"{}","vault_vout":{},"rebind_count":{}"#,
         claim.denomination_sats,
         claim.funding_height,
         mastercoin_wire::hex::encode(&claim.holder_pubkey),
@@ -189,6 +209,7 @@ pub fn claim_json_fields(claim: &VaultBindingClaim) -> String {
         mastercoin_wire::hex::encode(&claim.exit_preimage_hash),
         crate::exit_l1::display_hex(&claim.vault_outpoint.tx_hash),
         claim.vault_outpoint.vout,
+        claim.rebind_count,
     )
 }
 
@@ -214,9 +235,11 @@ pub fn vault_address(vault: &VaultDescriptor, network: Network) -> Result<String
 
 /// Deterministic per-vault secret derivation from the wallet root
 /// seed. Everything the holder needs after a seed restore hangs
-/// off these two functions: the L1 holder key (vault index 0 is
-/// the wallet-wide holder key) and each vault's exit preimage.
-/// No secret material is ever stored outside the seed.
+/// off these functions: each vault's own L1 holder key (RT-08.2:
+/// the holder key is derived at the vault's index, so one leaked
+/// vault key never signs for any other vault) and each vault's
+/// exit preimage. No secret material is ever stored outside the
+/// seed.
 fn derive_secret(seed: &[u8; 32], domain: &[u8], index: u64) -> [u8; 32] {
     let mut buf = Vec::with_capacity(32 + domain.len() + 8 + 1);
     buf.extend_from_slice(seed);
@@ -234,16 +257,28 @@ fn derive_secret(seed: &[u8; 32], domain: &[u8], index: u64) -> [u8; 32] {
     }
 }
 
-/// The wallet's L1 holder secret: signs vault exits. Distinct
-/// domain from every shielded spend/view derivation.
+/// Vault `index`'s L1 holder secret: signs that vault's exits
+/// and no other vault's (RT-08.2). Distinct domain from every
+/// shielded spend/view derivation.
+pub fn holder_l1_secret_for(seed: &[u8; 32], index: u64) -> [u8; 32] {
+    derive_secret(seed, b"Mastercoin:ForceExitHolderL1:v1", index)
+}
+
+/// The vault-index-0 L1 holder secret. Kept for callers that
+/// genuinely mean vault 0; per-vault code must use
+/// [`holder_l1_secret_for`] with the vault's own index.
 pub fn holder_l1_secret(seed: &[u8; 32]) -> [u8; 32] {
-    derive_secret(seed, b"Mastercoin:ForceExitHolderL1:v1", 0)
+    holder_l1_secret_for(seed, 0)
+}
+
+pub fn holder_l1_pubkey_for(seed: &[u8; 32], index: u64) -> [u8; 33] {
+    SecretKey::from_bytes(holder_l1_secret_for(seed, index), Network::Regtest)
+        .expect("derived secret is a valid secp256k1 scalar")
+        .compressed_pubkey()
 }
 
 pub fn holder_l1_pubkey(seed: &[u8; 32]) -> [u8; 33] {
-    SecretKey::from_bytes(holder_l1_secret(seed), Network::Regtest)
-        .expect("derived secret is a valid secp256k1 scalar")
-        .compressed_pubkey()
+    holder_l1_pubkey_for(seed, 0)
 }
 
 /// Vault `index`'s exit preimage (holder-mirrored secret).
@@ -271,14 +306,30 @@ mod tests {
                 tx_hash: sha256(b"funding"),
                 vout: 1,
             },
+            rebind_count: 2,
         }
     }
 
     #[test]
     fn claim_wal_round_trip() {
         let c = claim();
-        assert_eq!(VaultBindingClaim::decode_wal(&c.encode_wal()), Some(c));
+        assert_eq!(VaultBindingClaim::decode_wal(&c.encode_wal()), Some(c.clone()));
         assert_eq!(VaultBindingClaim::decode_wal(&[0u8; 5]), None);
+        // RT-03: the ladder position survives the codec and the
+        // reconstructed descriptor is the rotated one (CLTV two
+        // decrement steps earlier), never a fresh vault.
+        let d = c.descriptor().unwrap();
+        assert_eq!(d.rebind_count(), 2);
+        assert_eq!(
+            d.cltv_height(),
+            111 + crate::force_exit::CLTV_INITIAL_DELAY
+                - 2 * crate::force_exit::CLTV_DECREMENT_STEP
+        );
+        // v1 bytes (pre-RT-03 WALs/sidecars) still decode, as 0.
+        let v1 = &c.encode_wal()[..VAULT_CLAIM_WAL_LEN_V1];
+        let old = VaultBindingClaim::decode_wal(v1).unwrap();
+        assert_eq!(old.rebind_count, 0);
+        assert_eq!(old.descriptor().unwrap().rebind_count(), 0);
     }
 
     #[test]
@@ -306,6 +357,13 @@ mod tests {
         assert_eq!(holder_l1_secret(&seed), holder_l1_secret(&seed));
         assert_ne!(holder_l1_secret(&seed), vault_preimage(&seed, 0));
         assert_ne!(vault_preimage(&seed, 0), vault_preimage(&seed, 1));
+        // RT-08.2: every vault index derives its own holder key;
+        // index 0 is exactly the legacy wallet-wide key.
+        assert_eq!(holder_l1_secret(&seed), holder_l1_secret_for(&seed, 0));
+        assert_ne!(holder_l1_secret_for(&seed, 0), holder_l1_secret_for(&seed, 1));
+        assert_ne!(holder_l1_secret_for(&seed, 1), holder_l1_secret_for(&seed, 2));
+        assert_ne!(holder_l1_pubkey_for(&seed, 0), holder_l1_pubkey_for(&seed, 1));
+        assert_ne!(holder_l1_secret_for(&seed, 1), vault_preimage(&seed, 1));
         let pk = holder_l1_pubkey(&seed);
         assert_eq!(pk.len(), 33);
     }

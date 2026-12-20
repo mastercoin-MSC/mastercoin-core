@@ -1092,6 +1092,9 @@ impl ShieldedWallet {
                 operator_pubkeys: *pkg.vault.operator_pubkeys(),
                 exit_preimage_hash: *pkg.vault.exit_preimage_hash(),
                 vault_outpoint: pkg.vault_outpoint,
+                // RT-03: persist the ladder position — dropping it
+                // here rebuilt every rotated vault as fresh.
+                rebind_count: pkg.vault.rebind_count(),
             };
             out.extend_from_slice(&claim.encode_wal());
         }

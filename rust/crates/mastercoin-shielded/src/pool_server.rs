@@ -197,7 +197,18 @@ pub struct ForceExitPoolState {
     pub config: ForceExitConfig,
     pub registry: BindingRegistry,
     pub ledger: ExitLedger,
+    /// CP-12: L1 chain view the import endpoint verifies a
+    /// `ScannedExit` against before anything is spent
+    /// (`exit_l1::import_scanned_exit`). `None` means imports are
+    /// refused outright — raw caller-asserted JSON never spends a
+    /// note, however correct its nullifier looks.
+    pub chain_view: Option<Arc<dyn crate::exit_l1::ConfirmedChainView + Send + Sync>>,
+    /// Confirmation depth the verified import requires.
+    pub min_exit_confirmations: u32,
 }
+
+/// Default confirmation depth for verified force-exit imports.
+pub const DEFAULT_MIN_EXIT_CONFIRMATIONS: u32 = 6;
 
 impl ForceExitPoolState {
     pub fn new(config: ForceExitConfig) -> Self {
@@ -205,6 +216,8 @@ impl ForceExitPoolState {
             registry: BindingRegistry::new(config.network_tag),
             config,
             ledger: ExitLedger::new(),
+            chain_view: None,
+            min_exit_confirmations: DEFAULT_MIN_EXIT_CONFIRMATIONS,
         }
     }
 }
@@ -280,6 +293,28 @@ impl ShieldedPoolState {
 
     pub fn force_exit_enabled(&self) -> bool {
         self.force_exit.is_some()
+    }
+
+    /// Attach the L1 chain view verified force-exit imports are
+    /// checked against (CP-12), with the required confirmation
+    /// depth. Returns false (changing nothing) when the vault
+    /// path is parked or `min_confirmations` is zero.
+    pub fn set_force_exit_chain_view(
+        &mut self,
+        chain_view: Arc<dyn crate::exit_l1::ConfirmedChainView + Send + Sync>,
+        min_confirmations: u32,
+    ) -> bool {
+        if min_confirmations == 0 {
+            return false;
+        }
+        match &mut self.force_exit {
+            Some(fe) => {
+                fe.chain_view = Some(chain_view);
+                fe.min_exit_confirmations = min_confirmations;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Compute the deterministic pool state root committing to `pool_id`,
@@ -499,6 +534,55 @@ impl ShieldedPoolState {
         evidence: &ConfirmedExitEvidence,
     ) -> Result<bool, String> {
         self.apply_exit_import_inner(evidence, true)
+    }
+
+    /// CP-12: import a scanned exit only after `exit_l1` has
+    /// re-verified it against the current best chain — the named
+    /// transaction in the named block, spending the claimed
+    /// vault, publishing that pair's derived `MCEX` nullifier.
+    /// This is the ONLY import path the HTTP endpoint may use; a
+    /// caller-built `ScannedExit` naming no real on-chain exit
+    /// (or one reorged out since the scan) spends nothing. With
+    /// no chain view configured every import is refused — the
+    /// pre-CP-12 behaviour of trusting raw JSON evidence is gone.
+    /// Same WAL-before-swap discipline as `import_confirmed_exit`.
+    pub fn import_scanned_exit_verified(
+        &mut self,
+        scanned: &crate::exit_l1::ScannedExit,
+    ) -> Result<bool, String> {
+        let Some(fe) = &self.force_exit else {
+            return Err("force-exit not activated on this pool".to_string());
+        };
+        let Some(chain) = fe.chain_view.clone() else {
+            return Err(
+                "force-exit import refused: no L1 chain view configured; \
+                 unverified exit evidence is never accepted (CP-12)"
+                    .to_string(),
+            );
+        };
+        let min_confirmations = fe.min_exit_confirmations;
+        let mut trial = fe.ledger.clone();
+        let spent = crate::exit_l1::import_scanned_exit(
+            &mut trial,
+            &fe.registry,
+            chain.as_ref(),
+            scanned,
+            min_confirmations,
+        )
+        .map_err(|e| format!("scanned-exit import refused: {e}"))?;
+        if !spent {
+            return Ok(false);
+        }
+        if let Some(ref path) = self.wal_path {
+            let mut rec = Vec::with_capacity(1 + 32 + 4 + 32);
+            rec.push(WAL_REC_EXIT_IMPORT);
+            rec.extend_from_slice(&scanned.evidence.vault_outpoint.tx_hash);
+            rec.extend_from_slice(&scanned.evidence.vault_outpoint.vout.to_be_bytes());
+            rec.extend_from_slice(&scanned.evidence.nullifier);
+            append_wal_record(path, &rec)?;
+        }
+        self.force_exit.as_mut().expect("checked above").ledger = trial;
+        Ok(true)
     }
 
     fn apply_exit_import_inner(
@@ -1089,14 +1173,17 @@ impl ShieldedPoolState {
                         );
                     }
                     if rec.len()
-                        < 1 + 33 + 33 + 4 + crate::exit_wiring::VAULT_CLAIM_WAL_LEN
+                        < 1 + 33 + 33 + 4 + crate::exit_wiring::VAULT_CLAIM_WAL_LEN_V1
                     {
                         return Err("truncated WAL pegin-vault record".to_string());
                     }
                     let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
                     let note_pk: [u8; 33] = rec[34..67].try_into().unwrap();
                     let ev_len = u32::from_be_bytes(rec[67..71].try_into().unwrap()) as usize;
-                    if rec.len() != 71 + ev_len + crate::exit_wiring::VAULT_CLAIM_WAL_LEN {
+                    // v1 (pre-RT-03) and v2 claim codecs both replay.
+                    if rec.len() != 71 + ev_len + crate::exit_wiring::VAULT_CLAIM_WAL_LEN
+                        && rec.len() != 71 + ev_len + crate::exit_wiring::VAULT_CLAIM_WAL_LEN_V1
+                    {
                         return Err("WAL pegin-vault length mismatch".to_string());
                     }
                     let envelope = rec[71..71 + ev_len].to_vec();
@@ -1890,6 +1977,12 @@ fn claim_from_json(body: &str) -> Result<VaultBindingClaim, String> {
         u32::try_from(vout).map_err(|_| "vault_vout out of range".to_string())?,
     )
     .map_err(|e| format!("vault_txid invalid: {e}"))?;
+    // RT-03: ladder position travels with the claim. Absent means
+    // a pre-RT-03 bridge, which only ever minted fresh vaults.
+    let rebind_count = match extract_json_u64(body, "rebind_count") {
+        Some(v) => u32::try_from(v).map_err(|_| "rebind_count out of range".to_string())?,
+        None => 0,
+    };
     Ok(VaultBindingClaim {
         denomination_sats: denom,
         funding_height: u32::try_from(funding)
@@ -1898,6 +1991,7 @@ fn claim_from_json(body: &str) -> Result<VaultBindingClaim, String> {
         operator_pubkeys: ops,
         exit_preimage_hash: preimage_hash,
         vault_outpoint: outpoint,
+        rebind_count,
     })
 }
 

@@ -763,6 +763,8 @@ impl L1BridgeWatcher {
                 tx_hash: [0u8; 32],
                 vout: 0,
             },
+            // Bridge intents only ever describe fresh peg-in vaults.
+            rebind_count: 0,
         };
         let descriptor = probe
             .descriptor()
@@ -1040,6 +1042,7 @@ impl L1BridgeWatcher {
             operator_pubkeys: intent.operator_pubkeys,
             exit_preimage_hash: intent.exit_preimage_hash,
             vault_outpoint: outpoint,
+            rebind_count: 0,
         };
         let height32 = u32::try_from(height)
             .map_err(|_| "block height out of range".to_string())?;
@@ -2339,6 +2342,7 @@ mod vault_intent_530_tests {
             operator_pubkeys: it.operator_pubkeys,
             exit_preimage_hash: it.exit_preimage_hash,
             vault_outpoint: Outpoint { tx_hash: [0u8; 32], vout: 0 },
+            rebind_count: 0,
         };
         crate::exit_wiring::vault_address(
             &claim.descriptor().unwrap(),
