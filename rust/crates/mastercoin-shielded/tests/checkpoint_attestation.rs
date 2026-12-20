@@ -89,6 +89,106 @@ fn n3_b_checkpoint_signed_below_quorum_threshold_refused() {
     );
 }
 
+fn conflicting_registry() -> BindingRegistry {
+    // A different root for the same pool/epoch: the empty registry.
+    BindingRegistry::new(0)
+}
+
+/// Equivocation, unsigned side: an attacker with no operator key
+/// encodes a conflicting MSC1 payload (the pool tag is publicly
+/// derivable) and presents it against the honest signed
+/// checkpoint. It must not be treated as equivocation, in either
+/// argument position, and neither must two unsigned payloads.
+#[test]
+fn equiv_unsigned_conflicting_payload_not_treated_as_equivocation() {
+    let (reg, _proof, pool) = fixture();
+    let secrets = op_secrets();
+    let honest = quorum_checkpoint(&pool, 1, &reg, &secrets[..2]);
+    let unsigned_conflict = unsigned_checkpoint(&pool, 1, &conflicting_registry());
+    assert!(detect_equivocation(&honest, &unsigned_conflict, &pool, &ops()).is_none());
+    assert!(detect_equivocation(&unsigned_conflict, &honest, &pool, &ops()).is_none());
+    let unsigned_honest = unsigned_checkpoint(&pool, 1, &reg);
+    assert!(detect_equivocation(&unsigned_honest, &unsigned_conflict, &pool, &ops()).is_none());
+    assert_eq!(
+        verify_checkpoint_quorum(&unsigned_conflict, &pool, &ops()),
+        Err(ForceExitError::CheckpointNotAuthenticated)
+    );
+}
+
+/// Equivocation, invalid-signature side: a conflicting checkpoint
+/// that names the public operator keys but carries garbage
+/// signatures, valid outsider signatures, a single operator
+/// signature, or genuine signatures transplanted from another
+/// root must be refused as evidence — none registers as
+/// equivocation against the honest checkpoint.
+#[test]
+fn equiv_invalid_signature_conflicting_payload_refused() {
+    let (reg, _proof, pool) = fixture();
+    let secrets = op_secrets();
+    let honest = quorum_checkpoint(&pool, 1, &reg, &secrets[..2]);
+    let conflict_reg = conflicting_registry();
+    let listing_only = QuorumCheckpoint {
+        payload: anchor_binding_root(&pool, 1, &conflict_reg).to_vec(),
+        attestations: vec![
+            CheckpointAttestation { pubkey: ops()[0], signature: vec![0xABu8; 65] },
+            CheckpointAttestation { pubkey: ops()[1], signature: vec![0xCDu8; 65] },
+        ],
+    };
+    let outsiders = [synthetic_secret(b"mallory"), synthetic_secret(b"eve")];
+    let mut transplanted = quorum_checkpoint(&pool, 1, &reg, &secrets[..2]);
+    transplanted.payload = anchor_binding_root(&pool, 1, &conflict_reg).to_vec();
+    for forged in [
+        listing_only,
+        quorum_checkpoint(&pool, 1, &conflict_reg, &outsiders),
+        quorum_checkpoint(&pool, 1, &conflict_reg, &secrets[..1]),
+        quorum_checkpoint(&pool, 1, &conflict_reg, &[secrets[0], secrets[0]]),
+        transplanted,
+    ] {
+        assert_eq!(
+            verify_checkpoint_quorum(&forged, &pool, &ops()),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        assert!(detect_equivocation(&honest, &forged, &pool, &ops()).is_none());
+        assert!(detect_equivocation(&forged, &honest, &pool, &ops()).is_none());
+    }
+}
+
+/// Equivocation, genuine case: two conflicting checkpoints, each
+/// validly quorum-signed for the same pool and epoch, are still
+/// detected — including when disjoint operator pairs signed them.
+/// The evidence carries both signed checkpoints and re-verifies.
+/// Same root or different epoch is not equivocation.
+#[test]
+fn equiv_two_valid_conflicting_signed_checkpoints_still_detected() {
+    let (reg, _proof, pool) = fixture();
+    let secrets = op_secrets();
+    let a = quorum_checkpoint(&pool, 1, &reg, &secrets[..2]);
+    let b = quorum_checkpoint(&pool, 1, &conflicting_registry(), &[secrets[1], secrets[2]]);
+    let ev = detect_equivocation(&a, &b, &pool, &ops()).expect("equivocation detected");
+    assert_eq!(ev.epoch, 1);
+    assert_eq!(ev.root_a, reg.root());
+    assert_eq!(ev.root_b, conflicting_registry().root());
+    assert_ne!(ev.root_a, ev.root_b);
+    assert_eq!(ev.checkpoint_a, a);
+    assert_eq!(ev.checkpoint_b, b);
+    // Publishable evidence: a third party re-verifies both sides.
+    assert!(verify_checkpoint_quorum(&ev.checkpoint_a, &pool, &ops()).is_ok());
+    assert!(verify_checkpoint_quorum(&ev.checkpoint_b, &pool, &ops()).is_ok());
+    // Same authenticated root: no equivocation.
+    let a_again = quorum_checkpoint(&pool, 1, &reg, &[secrets[0], secrets[2]]);
+    assert!(detect_equivocation(&a, &a_again, &pool, &ops()).is_none());
+    // Different epoch: no equivocation.
+    let later = quorum_checkpoint(&pool, 2, &conflicting_registry(), &secrets[..2]);
+    assert!(detect_equivocation(&a, &later, &pool, &ops()).is_none());
+    // Wrong expected operator set authenticates neither side.
+    let strangers = [
+        synthetic_pubkey(b"opX"),
+        synthetic_pubkey(b"opY"),
+        synthetic_pubkey(b"opZ"),
+    ];
+    assert!(detect_equivocation(&a, &b, &pool, &strangers).is_none());
+}
+
 /// (c) A correctly signed checkpoint (2-of-3 or 3-of-3 distinct
 /// expected operators) is accepted.
 #[test]

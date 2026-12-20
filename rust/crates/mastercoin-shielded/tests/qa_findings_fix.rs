@@ -205,14 +205,19 @@ fn minor_m2_zero_payout_exit_refused() {
 }
 
 /// Minor M3 (probe Q9): different pools at the same epoch are not
-/// equivocation; the same pool at the same epoch still is.
+/// equivocation; the same pool at the same epoch still is — but
+/// only for quorum-signed checkpoints. An unsigned conflicting
+/// payload is attacker-chosen bytes, never equivocation.
 #[test]
 fn minor_m3_equivocation_is_per_pool() {
     let mut r1 = BindingRegistry::new(0);
     r1.bind(&note(1), &Outpoint { tx_hash: [1u8; 32], vout: 0 }, 100_000).unwrap();
-    let a = anchor_binding_root(&[1u8; 32], 7, &r1);
-    let b = anchor_binding_root(&[2u8; 32], 7, &BindingRegistry::new(0));
-    assert!(detect_equivocation(&a, &b).is_none());
-    let c = anchor_binding_root(&[1u8; 32], 7, &BindingRegistry::new(0));
-    assert!(detect_equivocation(&a, &c).is_some());
+    let a = quorum(&[1u8; 32], 7, &r1);
+    let b = quorum(&[2u8; 32], 7, &BindingRegistry::new(0));
+    assert!(detect_equivocation(&a, &b, &[1u8; 32], &ops()).is_none());
+    assert!(detect_equivocation(&a, &b, &[2u8; 32], &ops()).is_none());
+    let c = quorum(&[1u8; 32], 7, &BindingRegistry::new(0));
+    assert!(detect_equivocation(&a, &c, &[1u8; 32], &ops()).is_some());
+    let unsigned_c = unsigned_checkpoint(&[1u8; 32], 7, &BindingRegistry::new(0));
+    assert!(detect_equivocation(&a, &unsigned_c, &[1u8; 32], &ops()).is_none());
 }

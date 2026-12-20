@@ -1402,21 +1402,26 @@ pub fn unsigned_checkpoint(
     }
 }
 
-/// Wallet verification against the quorum-signed, MSC1-anchored root.
-/// Refuses unauthenticated anchors (fewer than 2 distinct expected
+/// Authenticate a checkpoint: decode its MSC1 payload, bind it to
+/// `expected_pool_id`, and require at least 2 distinct expected
 /// operators whose Schnorr signatures over the payload's
-/// pool/epoch/root verify — a checkpoint that merely lists the
-/// public operator keys authenticates nothing, N3) and stale-epoch
-/// anchors (`expected_epoch` is the wallet's current epoch), then
-/// checks the proof against the anchored root (T4: no verified vault
-/// + binding proof, no acceptance).
-pub fn wallet_verify_binding(
-    proof: &BindingProof,
+/// pool/epoch/root verify (N3). Returns the authenticated
+/// `(epoch, anchored_root)`. Listing the (public) operator keys,
+/// an outsider's valid signature, or a genuine operator signature
+/// over a different root/epoch counts for nothing. One
+/// verification attempt per distinct expected pubkey (the first
+/// attestation naming it), so the count is over distinct
+/// operators and the work is bounded by the operator set size no
+/// matter how many attestations the checkpoint carries. Every
+/// path that accepts, records, or compares checkpoints must pass
+/// through here (or an equivalent quorum verification) first:
+/// an unsigned or invalidly signed payload is attacker-chosen
+/// bytes, never operator evidence.
+pub fn verify_checkpoint_quorum(
     checkpoint: &QuorumCheckpoint,
     expected_pool_id: &[u8; 32],
     expected_operators: &[[u8; 33]; 3],
-    expected_epoch: u32,
-) -> FxResult<()> {
+) -> FxResult<(u32, [u8; 32])> {
     let (tag, epoch, anchored_root) =
         decode_checkpoint_opreturn(&checkpoint.payload).map_err(|_| ForceExitError::BindingMismatch)?;
     let expected_tag = crate::wal::checkpoint_pool_tag(expected_pool_id);
@@ -1424,18 +1429,6 @@ pub fn wallet_verify_binding(
         Some(t) if t == expected_tag => {}
         _ => return Err(ForceExitError::BindingMismatch),
     }
-    if epoch != expected_epoch {
-        return Err(ForceExitError::StaleCheckpoint);
-    }
-    // N3: an attestation counts only when its signature verifies
-    // under an expected operator key over this payload's
-    // pool/epoch/root. Listing the (public) operator keys, an
-    // outsider's valid signature, or a genuine operator signature
-    // over a different root/epoch counts for nothing. One
-    // verification attempt per distinct expected pubkey (the first
-    // attestation naming it), so the count below is over distinct
-    // operators and the work is bounded by the operator set size
-    // no matter how many attestations the checkpoint carries.
     let ctx = checkpoint_signing_context(expected_pool_id, epoch, &anchored_root);
     let mut attempted: BTreeSet<[u8; 33]> = BTreeSet::new();
     let mut distinct_attesters: BTreeSet<[u8; 33]> = BTreeSet::new();
@@ -1449,15 +1442,35 @@ pub fn wallet_verify_binding(
         if !pk.is_on_curve() {
             continue;
         }
-        let Ok(proof) = SchnorrProof::deserialize(&att.signature) else {
+        let Ok(sig) = SchnorrProof::deserialize(&att.signature) else {
             continue;
         };
-        if verify_schnorr(pk, &proof, &ctx) {
+        if verify_schnorr(pk, &sig, &ctx) {
             distinct_attesters.insert(att.pubkey);
         }
     }
     if distinct_attesters.len() < 2 {
         return Err(ForceExitError::CheckpointNotAuthenticated);
+    }
+    Ok((epoch, anchored_root))
+}
+
+/// Wallet verification against the quorum-signed, MSC1-anchored root.
+/// Refuses unauthenticated anchors (see [`verify_checkpoint_quorum`])
+/// and stale-epoch anchors (`expected_epoch` is the wallet's
+/// current epoch), then checks the proof against the anchored
+/// root (T4: no verified vault + binding proof, no acceptance).
+pub fn wallet_verify_binding(
+    proof: &BindingProof,
+    checkpoint: &QuorumCheckpoint,
+    expected_pool_id: &[u8; 32],
+    expected_operators: &[[u8; 33]; 3],
+    expected_epoch: u32,
+) -> FxResult<()> {
+    let (epoch, anchored_root) =
+        verify_checkpoint_quorum(checkpoint, expected_pool_id, expected_operators)?;
+    if epoch != expected_epoch {
+        return Err(ForceExitError::StaleCheckpoint);
     }
     let leaf = binding_leaf(
         &proof.note_commitment,
@@ -1475,27 +1488,48 @@ pub fn anchor_binding_root(pool_id: &[u8; 32], epoch: u32, registry: &BindingReg
     encode_checkpoint_opreturn(pool_id, epoch, &registry.root())
 }
 
-/// Equivocation evidence: two checkpoints for one epoch committing to
-/// different roots. Publishable, detectable by anyone (ss9.6).
+/// Equivocation evidence: two quorum-signed checkpoints for one
+/// pool and epoch committing to different roots. Publishable and
+/// re-verifiable by anyone holding the expected operator set
+/// (ss9.6): the full signed checkpoints are the evidence, so a
+/// third party can check both signature sets itself. Bare payloads
+/// would prove nothing — anyone can encode an MSC1 anchor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EquivocationEvidence {
     pub epoch: u32,
     pub root_a: [u8; 32],
     pub root_b: [u8; 32],
-    pub payload_a: Vec<u8>,
-    pub payload_b: Vec<u8>,
+    pub checkpoint_a: QuorumCheckpoint,
+    pub checkpoint_b: QuorumCheckpoint,
 }
 
-pub fn detect_equivocation(a: &[u8], b: &[u8]) -> Option<EquivocationEvidence> {
-    let (ta, ea, ra) = decode_checkpoint_opreturn(a).ok()?;
-    let (tb, eb, rb) = decode_checkpoint_opreturn(b).ok()?;
-    // M3: equivocation is per-pool — different pools at the same epoch
-    // with different roots are not equivocation.
-    if ta.is_none() || ta != tb {
-        return None;
-    }
+/// Detect operator equivocation between two checkpoints. Both
+/// checkpoints must first authenticate against the same expected
+/// pool and operator set ([`verify_checkpoint_quorum`]); a
+/// checkpoint that is unsigned, invalidly signed, signed below
+/// quorum, signed by non-operators, or bound to another pool is
+/// ignored (`None`), never treated as equivocation. Without this,
+/// anyone could fabricate a conflicting unsigned MSC1 payload —
+/// the pool tag is publicly derivable — and trigger equivocation
+/// handling against honest operators. M3: because both sides must
+/// authenticate for `expected_pool_id`, checkpoints of different
+/// pools at the same epoch are never equivocation.
+pub fn detect_equivocation(
+    a: &QuorumCheckpoint,
+    b: &QuorumCheckpoint,
+    expected_pool_id: &[u8; 32],
+    expected_operators: &[[u8; 33]; 3],
+) -> Option<EquivocationEvidence> {
+    let (ea, ra) = verify_checkpoint_quorum(a, expected_pool_id, expected_operators).ok()?;
+    let (eb, rb) = verify_checkpoint_quorum(b, expected_pool_id, expected_operators).ok()?;
     if ea == eb && ra != rb {
-        Some(EquivocationEvidence { epoch: ea, root_a: ra, root_b: rb, payload_a: a.to_vec(), payload_b: b.to_vec() })
+        Some(EquivocationEvidence {
+            epoch: ea,
+            root_a: ra,
+            root_b: rb,
+            checkpoint_a: a.clone(),
+            checkpoint_b: b.clone(),
+        })
     } else {
         None
     }
@@ -2016,6 +2050,7 @@ mod tests {
         let anchor = anchor_binding_root(&pool_id, 7, &reg);
         let secrets = op_secrets();
         let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..2]);
+        assert_eq!(checkpoint.payload, anchor.to_vec());
         let proof = BindingProof {
             note_commitment: plan.exit_packages[0].note_commitment,
             vault_outpoint: plan.exit_packages[0].vault_outpoint,
@@ -2047,10 +2082,15 @@ mod tests {
             Err(ForceExitError::BackingSpent)
         );
         assert!(accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &checkpoint, &pool_id, &ops(), 7, true).is_ok());
-        // Equivocation: same pool, same epoch, different root.
-        let anchor2 = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));
-        let ev = detect_equivocation(&anchor, &anchor2).expect("equivocation must be detected");
+        // Equivocation: same pool, same epoch, different root, both
+        // quorum-signed. An unsigned conflicting payload must NOT be
+        // treated as equivocation — anyone can encode an MSC1 anchor.
+        let conflicting = quorum_checkpoint(&pool_id, 7, &BindingRegistry::new(0), &secrets[..2]);
+        let ev = detect_equivocation(&checkpoint, &conflicting, &pool_id, &ops())
+            .expect("equivocation must be detected");
         assert_eq!(ev.epoch, 7);
+        let unsigned_conflicting = unsigned_checkpoint(&pool_id, 7, &BindingRegistry::new(0));
+        assert!(detect_equivocation(&checkpoint, &unsigned_conflicting, &pool_id, &ops()).is_none());
         // Single-leaf and multi-index proofs verify (root/prove consistency).
         for (i, pkg) in plan.exit_packages.iter().enumerate() {
             let p = BindingProof {

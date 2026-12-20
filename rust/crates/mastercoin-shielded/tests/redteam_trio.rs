@@ -370,14 +370,21 @@ fn binding_wrong_pool_or_epoch_equivocation_detected() {
         network_tag: 0,
         merkle: reg.prove(idx).unwrap(),
     };
+    assert_eq!(checkpoint.payload, anchor.to_vec());
     assert!(wallet_verify_binding(&proof, &checkpoint, &pool_id, &ops(), 7).is_ok());
     assert_eq!(
         wallet_verify_binding(&proof, &checkpoint, &[99u8; 32], &ops(), 7),
         Err(ForceExitError::BindingMismatch)
     );
-    let other = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));
-    let ev = detect_equivocation(&anchor, &other).expect("equivocation detected");
+    let other = quorum(&pool_id, 7, &BindingRegistry::new(0));
+    let ev = detect_equivocation(&checkpoint, &other, &pool_id, &ops())
+        .expect("equivocation detected");
     assert_eq!(ev.epoch, 7);
+    // The bare anchor for the conflicting root is not evidence:
+    // unsigned, it must not register as equivocation at all.
+    let unsigned_other = unsigned_checkpoint(&pool_id, 7, &BindingRegistry::new(0));
+    assert_eq!(unsigned_other.payload, anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0)).to_vec());
+    assert!(detect_equivocation(&checkpoint, &unsigned_other, &pool_id, &ops()).is_none());
 }
 
 #[test]
