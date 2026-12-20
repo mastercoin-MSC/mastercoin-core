@@ -77,6 +77,7 @@ use crate::force_exit::{
     build_unilateral_exit, derive_nullifier, ExitPackage, ExitTx, ForceExitError, Outpoint,
     CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
 };
+use crate::secp256k1::AffinePoint;
 use crate::sha256::sha256;
 
 /// Payout floor: no wallet-built (or wallet-audited) exit may pay the
@@ -181,6 +182,32 @@ pub fn max_fee_sats(pegged_sats: u64) -> Option<u64> {
         .checked_sub(MIN_PAYOUT_SATS)
 }
 
+/// 540-F3 curve-membership gate for one vault pubkey slot.
+///
+/// The key must decode as a compressed secp256k1 point and that
+/// point must satisfy `is_on_curve()` (`y^2 == x^3 + 7 (mod p)`,
+/// not the point at infinity). `validate_compressed_pubkey`
+/// (the signing crate's decoder) and `AffinePoint::from_bytes`
+/// (this crate's decoder) must agree: a `0x04` prefix in a
+/// 33-byte slot, an `x >= p`, the all-zero/infinity encoding, or
+/// an `x` whose `x^3 + 7` is a quadratic non-residue is refused
+/// with [`ExitWalletError::InvalidPubkey`]. Removing this check
+/// lets a mirrored package carrying such a key build an
+/// `UnsignedExit` that SegWit `STRICTENC` can never accept.
+fn require_on_curve_pubkey(
+    pubkey: &[u8; 33],
+    label: &'static str,
+) -> ExitWalletResult<()> {
+    validate_compressed_pubkey(pubkey)
+        .map_err(|_| ExitWalletError::InvalidPubkey(label))?;
+    let point = AffinePoint::from_bytes(pubkey)
+        .map_err(|_| ExitWalletError::InvalidPubkey(label))?;
+    if point.infinity || !point.is_on_curve() {
+        return Err(ExitWalletError::InvalidPubkey(label));
+    }
+    Ok(())
+}
+
 /// The vault UTXO as currently observed on L1 (node / indexer view).
 /// Deliberately a plain observation: the builder, not the caller,
 /// decides whether it matches the position.
@@ -251,12 +278,13 @@ impl ExitPosition {
         // 540-F3: a 33-byte slot with a 0x04 prefix, an x >= p, or
         // an x with no curve point can never be spent from; refuse
         // it here instead of building an exit no signature can
-        // ever satisfy.
-        validate_compressed_pubkey(pkg.vault.holder_pubkey())
-            .map_err(|_| ExitWalletError::InvalidPubkey("holder pubkey"))?;
+        // ever satisfy. `require_on_curve_pubkey` checks curve
+        // membership directly (`is_on_curve`) on the holder key
+        // and on every operator key, so an off-curve key in any
+        // slot refuses before any `UnsignedExit` is emitted.
+        require_on_curve_pubkey(pkg.vault.holder_pubkey(), "holder pubkey")?;
         for op in pkg.vault.operator_pubkeys() {
-            validate_compressed_pubkey(op)
-                .map_err(|_| ExitWalletError::InvalidPubkey("operator pubkey"))?;
+            require_on_curve_pubkey(op, "operator pubkey")?;
         }
         if sha256(&pkg.preimage) != *pkg.vault.exit_preimage_hash() {
             return Err(ForceExitError::BadPreimage.into());
