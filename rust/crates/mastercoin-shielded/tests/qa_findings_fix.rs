@@ -6,10 +6,20 @@
 //! against the removed vulnerable APIs) on the old head.
 
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
 use mastercoin_shielded::sha256::sha256;
 
+fn op_secrets() -> [Scalar; 3] {
+    [Scalar::from_u64(11), Scalar::from_u64(22), Scalar::from_u64(33)]
+}
 fn ops() -> [[u8; 33]; 3] {
-    [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
+    op_secrets().map(|s| mul_g_ct(s).to_bytes())
+}
+fn attest(pool: &[u8; 32], epoch: u32, reg: &BindingRegistry) -> Vec<CheckpointAttestation> {
+    vec![
+        attest_binding_checkpoint(op_secrets()[0], pool, epoch, reg),
+        attest_binding_checkpoint(op_secrets()[1], pool, epoch, reg),
+    ]
 }
 fn holder() -> [u8; 33] { synthetic_pubkey(b"holder-A") }
 fn note(seed: u8) -> [u8; 33] {
@@ -17,7 +27,7 @@ fn note(seed: u8) -> [u8; 33] {
     n[1..].copy_from_slice(&sha256(&[seed; 32])); n
 }
 fn quorum(pool: &[u8; 32], epoch: u32, reg: &BindingRegistry) -> QuorumCheckpoint {
-    quorum_checkpoint(pool, epoch, reg, vec![ops()[0], ops()[1]])
+    quorum_checkpoint(pool, epoch, reg, attest(pool, epoch, reg))
 }
 
 /// Finding 1 (F4 / probe Q4): rotation-output verification must bind
@@ -88,8 +98,26 @@ fn finding_f6_bare_anchor_is_not_authenticated() {
     let pool = [42u8; 32];
     let proof = BindingProof { note_commitment: note(5), vault_outpoint: op,
         denomination_sats: 100_000, network_tag: 0, merkle: reg.prove(idx).unwrap() };
-    for signers in [vec![], vec![ops()[0]], vec![ops()[0], ops()[0]],
-                    vec![synthetic_pubkey(b"mallory"), synthetic_pubkey(b"eve")]] {
+    // Census C30: none of these carries two valid operator signatures —
+    // empty, a single genuine signature, that signature duplicated,
+    // public operator pubkeys with garbage signatures, or genuine
+    // signatures from non-operator (mallory/eve) keys.
+    for signers in [
+        vec![],
+        vec![attest_binding_checkpoint(op_secrets()[0], &pool, 1, &reg)],
+        vec![
+            attest_binding_checkpoint(op_secrets()[0], &pool, 1, &reg),
+            attest_binding_checkpoint(op_secrets()[0], &pool, 1, &reg),
+        ],
+        vec![
+            CheckpointAttestation { pubkey: ops()[0], signature: vec![0x02; 65] },
+            CheckpointAttestation { pubkey: ops()[1], signature: vec![0x02; 65] },
+        ],
+        vec![
+            attest_binding_checkpoint(Scalar::from_u64(44), &pool, 1, &reg),
+            attest_binding_checkpoint(Scalar::from_u64(55), &pool, 1, &reg),
+        ],
+    ] {
         let forged = quorum_checkpoint(&pool, 1, &reg, signers);
         assert_eq!(
             wallet_verify_binding(&proof, &forged, &pool, &ops(), 1),
