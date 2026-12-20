@@ -243,7 +243,9 @@ v0.12.0.1, default signet, `-txindex=1`, synced to 335,950
 before funding discovery. Holder A
 `tb1qts24luzx4ayq9fajawm72m8v0alethv8wj7um7`; holder B
 `tb1q0nyezmd0nnscweymv0xfac9aqcvtsd55v0e39x`. Harness result:
-`exit_signet_live ... ok` in 2,713 s; node stopped cleanly.
+`exit_signet_live ... ok` in 2,712.6 s (`DONE
+total_secs=2712.6`; cargo test elapsed 2,713.05 s); node stopped
+cleanly.
 
 **Funding (holder A, 3 × 10,000 sats confirmed):**
 
@@ -268,7 +270,12 @@ vout 1 = vault B 10,000 (P2WSH
 `tb1qsndgx5ezavygym50tx6t42t28ynaevsu56pnnp42la5jk8a7ygjqvkvje0`),
 vout 2 = 400 change to A; fee 600. As-built bytes passed
 signet `testmempoolaccept`; confirmed by third-party signet
-producers. D1 as built: descriptor `funding_height=309,749`,
+producers. Both vaults were pre-funded in this one tx as
+disclosed scaffolding: in production form a rotation spends
+the old vault to fund the new one (the cooperative spend of
+G3, §3), which no production serializer can build today —
+pre-funding vault B here is **not** an on-L1 rotation (see
+Rotation below). D1 as built: descriptor `funding_height=309,749`,
 target CLTV 335,957 (tip at start 335,951 + OFFSET 6;
 production constant 26,208 unchanged).
 
@@ -316,6 +323,75 @@ Unspent after the run, by design: vault A (`826ac98b…:0`,
 proceeds (8,640 + 1,000). Full `EVIDENCE` log:
 `signet-evidence.txt` in the job work dir (heights above are
 the harness's `tx_height` values, matching the explorer).
+
+**Evidence tie-out (job 20261220-1146, docs completion):** §5
+first landed in `a92a2e73cf` (job 20261219-1750; `job.log:35`
+records that push). Verified in this job by two routes: GitHub
+`ls-remote` for this branch and PR #514's `headRefOid` both
+read `a92a2e73cf24bff63a1b59c16fe5a6cd79b2b246` (PR #514
+CLOSED — this branch is the record). The tie-out below adds
+per-fact evidence citations on top of that commit,
+fast-forward, no rewrite. Where the job brief's facts and the
+source files differed, the source files were followed.
+
+- **Funding** — holder A
+  `tb1qts24luzx4ayq9fajawm72m8v0alethv8wj7um7`, 30,000 sats
+  confirmed across three 10,000-sat faucet claims:
+  `run.log:119-121` (consolidation plan: three 10,000-sat
+  UTXOs at that address), `scantxoutset.json`
+  (`total_amount=0.00030000`; heights 335,926 / 335,927 /
+  335,945), `job.log:14` (`FUNDED confirmed_total=30000
+  (3x10000)`). `signet-evidence.txt` carries no funding line.
+- **Peg-in** —
+  `826ac98b5b47113378ef973e4465cf07e7ecd9284a86419de1bd2b46c121aea8`,
+  confirmed height 335,952: `signet-evidence.txt:3-6`
+  (`pegin_mempool_accepted`, `tx_height`, `pegin_confirmed`;
+  same at `harness_run.log:22-26`). The two 10,000-sat vaults
+  in that one tx are harness scaffolding
+  (`exit_signet_live.rs`: funding outputs vault-A `DENOM` and
+  vault-B `DENOM`; input `run.log:125` `FUND d99b…:0=21000`).
+  Production form, stated alongside: a rotation spends the
+  old vault to fund the new one (G3 cooperative spend).
+- **Rotation** — note re-bound vaultA → vaultB; stale A no
+  longer resolves; B accepted: `signet-evidence.txt:7-10`
+  (`pegin_bound note->vaultA`; `rotation_bound note->vaultB
+  binding_index=0 stale_A_resolves=false superseded=true`;
+  `accept_note_B=ok (vault script + binding proof +
+  checkpoint verified)`; `negative1_stale_A
+  registry_refused=true`).
+- **Operator condition** — this vault's operator pubkeys were
+  synthetic; no operator secrets ever existed:
+  `signet-evidence.txt:11`
+  (`operator_death=structural_synthetic_pubkeys_no_secrets_exist`).
+- **Exit** —
+  `bd6792750a0795f0de4067af4d0f1fce629f96b24707cf93d6a763f57494d652`,
+  confirmed height 335,959, spending vault B; locktime 335,957
+  (D1-shortened CLTV): `signet-evidence.txt:1-2,49,52-54`.
+  Payout 8,640, anchor 1,000, fee 360 — `signet-evidence.txt:54`
+  (`denom 10000 - fee 360 - anchor 1000`). The `wait_cltv`
+  target 335,958 at `signet-evidence.txt:13-48` is
+  locktime + 1 (tip ≥ CLTV maturity), not a second CLTV.
+- **Negative** — a second exit attempt was refused
+  (`DoubleClaim`): `signet-evidence.txt:60`
+  (`negative2_second_exit node_refused=true
+  double_import=DoubleClaim`, second txid
+  `db246baa…0f65`).
+- **Runtime and mempool policy** — harness `DONE
+  total_secs=2712.6`: `signet-evidence.txt:61` (cargo test
+  elapsed 2,713.05 s at `harness_run.log:84`). Exit accepted
+  by signet mempool policy as built:
+  `signet-evidence.txt:50` / `harness_run.log:70`
+  (`exit_mempool_accepted=true (signet policy, as-built
+  bytes)`).
+
+Discrepancies found (source files win, reported not smoothed):
+the brief's runtime "2,712 s" truncates the source value
+2,712.6 s (`DONE` line above; §5 previously rounded it to
+2,713 s — corrected here); and the brief's premise that job
+20261219-1750 was killed before pushing its results update is
+contradicted by `job.log:35` and the remote head at
+`a92a2e73cf` — §5 above was already landed, so this job
+verifies and ties it out rather than re-landing it.
 
 ## 6. Deliverable map
 
