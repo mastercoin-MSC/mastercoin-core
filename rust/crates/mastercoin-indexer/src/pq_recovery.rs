@@ -22,6 +22,7 @@ use mastercoin_wire::pq_hash::{
     mcqr_claim_digest_with_network_tag, verify_hash_merkle_signature, HashMerkleSignature,
     McqrBinding, McqrScheme,
 };
+use mastercoin_wire::single_use::{SingleUseStore, WotsLeafKey};
 use mastercoin_wire::vote::network_tag;
 use mastercoin_wire::{Network, OmniPayload};
 
@@ -86,6 +87,20 @@ pub struct VerifiedPqClaimReport {
     pub tree_height: Option<u8>,
     pub leaf_index: Option<u32>,
     pub snapshot_balances: Vec<VerifiedClaimPropertyBalance>,
+}
+
+/// Validate a recovered/rebuilt single-use store against the pre-crash store: the
+/// recovered state must be a superset of everything consumed before the crash. A
+/// subset would resurrect a spent nonce or WOTS+ leaf, so it is refused outright.
+/// Note the asymmetry: `PqRecoveryState` bindings unwind on reorg, the
+/// `SingleUseStore` never does — a reorg restores bindings, never consumptions.
+pub fn validate_recovered_single_use_store(
+    recovered: &SingleUseStore,
+    prior: &SingleUseStore,
+) -> Result<(), String> {
+    recovered
+        .ensure_superset_of(prior)
+        .map_err(|e| e.to_string())
 }
 
 /// Reorg-safe L1 `MCQR` v1 query index attached to `OmniState`.
@@ -180,6 +195,54 @@ impl PqRecoveryState {
     /// indexed balance history; cryptographic/binding mismatches return
     /// `Ok(VerifiedPqClaimReport { valid: false, reason: Some(...), .. })`.
     #[allow(clippy::too_many_arguments)]
+    /// [`Self::verify_emergency_claim`] plus a persistent single-use check: a
+    /// cryptographically valid claim pins `(pq_root, leaf) -> claim_digest` in
+    /// `store` before it is accepted. The same claim retried is idempotent; the
+    /// same leaf carrying a different claim (different destination/cutoff) is
+    /// refused as `valid: false`, even after a crash/restart, because the store
+    /// is append-only and synced. Invalid signatures never pin (never burn).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_emergency_claim_guarded(
+        &self,
+        store: &SingleUseStore,
+        state_network: Network,
+        tip_height: u32,
+        properties: &BTreeMap<u32, PropertyInfo>,
+        voting: &VotingState,
+        sender_address: &str,
+        cutoff_height: u32,
+        new_pq_destination: &str,
+        signature_hex: &str,
+        network_tag_override: Option<&str>,
+    ) -> Result<VerifiedPqClaimReport, String> {
+        let mut report = self.verify_emergency_claim(
+            state_network,
+            tip_height,
+            properties,
+            voting,
+            sender_address,
+            cutoff_height,
+            new_pq_destination,
+            signature_hex,
+            network_tag_override,
+        )?;
+        if !report.valid {
+            return Ok(report);
+        }
+        let (Some(binding), Some(leaf)) = (report.binding.clone(), report.leaf_index) else {
+            report.valid = false;
+            report.reason = Some("single_use_missing_binding_or_leaf".to_string());
+            return Ok(report);
+        };
+        let key = WotsLeafKey::new(binding.pq_root, leaf);
+        if let Err(e) = store.claim_pin_digest(key, report.claim_digest) {
+            report.valid = false;
+            report.snapshot_balances = Vec::new();
+            report.reason = Some(format!("single_use_leaf_reused:{}", e));
+        }
+        Ok(report)
+    }
+
     pub fn verify_emergency_claim(
         &self,
         state_network: Network,

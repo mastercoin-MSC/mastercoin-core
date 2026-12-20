@@ -17,6 +17,7 @@ use mastercoin_wire::pq_hash::{
     HashMerkleSignature, McqrBinding, McqrScheme, ZeroizingSeed,
 };
 use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script, p2tr_script_pubkey};
+use mastercoin_wire::single_use::{SingleUseStore, WotsLeafKey};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
 use mastercoin_wire::vote::{
     offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
@@ -63,9 +64,9 @@ Usage:
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-vote --proposal-id <64hex> --choice <0..16> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx pq-keygen (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>]
-  mastercoin-tx pq-sign (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --msg-hash <64hex>
+  mastercoin-tx pq-sign (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --msg-hash <64hex> [--leaf-registry <path>]
   mastercoin-tx pq-verify --root <64hex> --msg-hash <64hex> --sig <hex>
-  mastercoin-tx pq-sign-claim (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address>
+  mastercoin-tx pq-sign-claim (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address> [--leaf-registry <path>]
   mastercoin-tx pq-verify-claim --root <64hex> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address> --sig <hex>
   mastercoin-tx build-pq-recovery-bind --pq-root <64hex> [--scheme <wots-merkle|slh-dsa|qsb-sha256>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx audit-quantum --tx <raw_tx_hex>
@@ -1945,8 +1946,40 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve the persistent WOTS+ leaf registry: explicit `--leaf-registry`, else the
+/// sibling `<seed-file>.su`. Inline `--seed-hex` has no file to sibling, so it requires
+/// an explicit registry — otherwise a leaf pin would vanish with the process.
+fn resolve_leaf_registry(
+    explicit: Option<&str>,
+    seed_file: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(std::path::PathBuf::from(p));
+    }
+    if let Some(s) = seed_file {
+        return Ok(std::path::PathBuf::from(format!("{}.su", s)));
+    }
+    Err("--leaf-registry <path> is required when --seed-hex is inline (WOTS+ leaf pin must persist across restarts)".to_string())
+}
+
+/// Pin `(kp.root(), leaf)` to `digest` in the persistent store before signing. Synced
+/// before `Ok`; same-digest retry is idempotent, a second digest is refused forever.
+fn pin_pq_leaf_before_sign(
+    registry: &std::path::Path,
+    kp: &HashMerkleKeypair,
+    leaf: u32,
+    digest: &[u8; 32],
+) -> Result<(), String> {
+    let store = SingleUseStore::open(registry).map_err(|e| e.to_string())?;
+    store
+        .claim_pin_digest(WotsLeafKey::new(kp.root(), leaf), *digest)
+        .map_err(|e| e.to_string())
+}
+
 fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
     let mut seed: Option<ZeroizingSeed> = None;
+    let mut seed_file: Option<String> = None;
+    let mut leaf_registry: Option<String> = None;
     let mut saw_seed_flag = false;
     let mut height: u8 = 6;
     let mut leaf: Option<u32> = None;
@@ -1964,6 +1997,7 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
                 if s.starts_with("--") {
                     return Err("missing --seed-file path".to_string());
                 }
+                seed_file = Some(s.clone());
                 seed = Some(
                     ZeroizingSeed::from_file(std::path::Path::new(s))
                         .map_err(|e| format!("invalid --seed-file: {}", e))?,
@@ -2003,6 +2037,14 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
                 let s = args.get(i).ok_or("missing --msg-hash")?;
                 msg_hash = Some(parse_32_byte_hex_flag(s, "--msg-hash")?);
             }
+            "--leaf-registry" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --leaf-registry")?;
+                if s.starts_with("--") {
+                    return Err("missing --leaf-registry path".to_string());
+                }
+                leaf_registry = Some(s.clone());
+            }
             other => return Err(format!("unknown flag '{}'", other)),
         }
         i += 1;
@@ -2012,6 +2054,8 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
     let mh = msg_hash.ok_or("--msg-hash is required")?;
     let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
     drop(seed);
+    let registry = resolve_leaf_registry(leaf_registry.as_deref(), seed_file.as_deref())?;
+    pin_pq_leaf_before_sign(&registry, &kp, leaf_idx, &mh)?;
     let sig = kp.sign_at_leaf(leaf_idx, &mh).map_err(|e| e.to_string())?;
     let sig_bytes = sig.to_bytes();
     println!(
@@ -2133,6 +2177,8 @@ fn validate_mcqr_claim_inputs<'a>(
 
 fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
     let mut seed: Option<ZeroizingSeed> = None;
+    let mut seed_file: Option<String> = None;
+    let mut leaf_registry: Option<String> = None;
     let mut saw_seed_flag = false;
     let mut height: u8 = 6;
     let mut leaf: Option<u32> = None;
@@ -2154,6 +2200,7 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
                 if s.starts_with("--") {
                     return Err("missing --seed-file path".to_string());
                 }
+                seed_file = Some(s.clone());
                 seed = Some(
                     ZeroizingSeed::from_file(std::path::Path::new(s))
                         .map_err(|e| format!("invalid --seed-file: {}", e))?,
@@ -2187,6 +2234,14 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
                         .parse()
                         .map_err(|_| "invalid --leaf u32")?,
                 );
+            }
+            "--leaf-registry" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --leaf-registry")?;
+                if s.starts_with("--") {
+                    return Err("missing --leaf-registry path".to_string());
+                }
+                leaf_registry = Some(s.clone());
             }
             "--network" => {
                 i += 1;
@@ -2237,6 +2292,8 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
         validate_mcqr_claim_inputs(&net_str, &sender_str, cutoff, &dest_str)?;
     let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
     drop(seed);
+    let registry = resolve_leaf_registry(leaf_registry.as_deref(), seed_file.as_deref())?;
+    pin_pq_leaf_before_sign(&registry, &kp, leaf_idx, &claim_digest)?;
     let sig = kp
         .sign_at_leaf(leaf_idx, &claim_digest)
         .map_err(|e| e.to_string())?;

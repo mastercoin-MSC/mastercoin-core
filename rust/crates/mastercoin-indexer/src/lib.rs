@@ -14,8 +14,8 @@ pub mod voting;
 
 pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 pub use pq_recovery::{
-    mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
-    VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
+    mcqr_scheme_name, validate_recovered_single_use_store, IndexedMcqrBinding, PqRecoveryState,
+    VerifiedClaimPropertyBalance, VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
 };
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};

@@ -662,6 +662,68 @@ impl SingleUseStore {
             .any(|r| matches!(r, Record::BurnNonce(n) if *n == nonce)))
     }
 
+    /// All burned nonce points, in WAL order. Read-only; never burns anything.
+    pub fn burned_nonces(&self) -> Result<Vec<NoncePoint33>, WireError> {
+        let _lock = self.acquire_lock()?;
+        let records = self.ensure_initialized_and_verified()?;
+        Ok(records
+            .iter()
+            .filter_map(|r| match r {
+                Record::BurnNonce(n) => Some(*n),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// All `(leaf, digest)` pins, in WAL order. Read-only; never pins anything.
+    pub fn pinned_digests(&self) -> Result<Vec<(WotsLeafKey, [u8; 32])>, WireError> {
+        let _lock = self.acquire_lock()?;
+        let records = self.ensure_initialized_and_verified()?;
+        Ok(records
+            .iter()
+            .filter_map(|r| match r {
+                Record::PinDigest(k, d) => Some((*k, *d)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Digest `leaf` is pinned to, if any. Read-only.
+    pub fn pinned_digest(&self, leaf: WotsLeafKey) -> Result<Option<[u8; 32]>, WireError> {
+        Ok(self
+            .pinned_digests()?
+            .into_iter()
+            .find(|(k, _)| *k == leaf)
+            .map(|(_, d)| d))
+    }
+
+    /// Anti-resurrection check for recovery/rebuild: `self` (a recovered store) must
+    /// contain every burn and pin in `prior`. A recovered subset would re-issue a
+    /// consumed nonce or leaf, so any missing or conflicting record refuses. The
+    /// store is append-only and has no unwind: a reorg can never call this in reverse.
+    pub fn ensure_superset_of(&self, prior: &SingleUseStore) -> Result<(), WireError> {
+        let mine_burned = self.burned_nonces()?;
+        let mine_pins = self.pinned_digests()?;
+        for n in prior.burned_nonces()? {
+            if !mine_burned.contains(&n) {
+                return Err(err(
+                    "SingleUseStore: recovered state is missing a burned nonce (resurrection refused)",
+                ));
+            }
+        }
+        for (leaf, digest) in prior.pinned_digests()? {
+            match mine_pins.iter().find(|(k, _)| *k == leaf) {
+                Some((_, d)) if *d == digest => {}
+                _ => {
+                    return Err(err(
+                        "SingleUseStore: recovered state is missing or conflicts with a pinned WOTS leaf (resurrection refused)",
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;
     /// refuses if `leaf` is pinned to any other digest. Synced under the lock before `Ok`.
     pub fn claim_pin_digest(&self, leaf: WotsLeafKey, digest: [u8; 32]) -> Result<(), WireError> {
