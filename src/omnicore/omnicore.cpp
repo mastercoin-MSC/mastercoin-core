@@ -33,6 +33,7 @@
 #include <omnicore/pending.h>
 #include <omnicore/persistence.h>
 #include <omnicore/qsb/qsb_wallet.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
 #include <omnicore/seedblocks.h>
@@ -1410,6 +1411,7 @@ void clear_all_state()
     ClearAlerts();
     ClearFreezeState();
     ClearPegRuntimeState();
+    ClearRateLimitState();
 
     // LevelDB based storage
     pDbSpInfo->Clear();

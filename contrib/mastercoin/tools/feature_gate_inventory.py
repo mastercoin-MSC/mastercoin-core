@@ -237,6 +237,11 @@ MAINNET_NEVER_DISPOSITIONS = {
         "target": "Never (retired)",
         "rationale": "Abandoned 2014 betting stub (NEVER on all networks; unimplemented).",
     },
+    "MSC_RATELIMIT_BLOCK": {
+        "status": "PLANNED",
+        "target": "Parked (maintainer sets height in a separate change)",
+        "rationale": "Rate-limited addresses (Tx 12/14, doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md). Hard IsFeatureActivated guards in Types 12/14, ProcessRateLimitBlockBegin and GetConsensusHash keep the parked gate inert (CP-06/CP-15).",
+    },
     "MSC_NFT_BLOCK": {
         "status": "PLANNED",
         "target": "Phase 3",

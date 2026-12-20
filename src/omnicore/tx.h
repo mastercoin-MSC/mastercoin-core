@@ -129,6 +129,11 @@ private:
     uint8_t nonfungible_data_type; // Issuer (1) or holder (0)
     char nonfungible_data[SP_STRING_FIELD_LEN]; // GrantData, IssuerData or HolderData
 
+    // Rate-Limited Addresses (Types 12 and 14)
+    uint64_t rate_limit_cap;
+    uint32_t rate_limit_window;
+    uint32_t rate_limit_removal_delay;
+
     // Send To Many
     uint8_t numberOfSTMReceivers;
     std::vector<std::tuple<uint8_t, uint64_t>> outputValuesForSTM;
@@ -200,6 +205,8 @@ private:
     bool interpret_UnfreezeTokens();
     bool interpret_AddDelegate();
     bool interpret_RemoveDelegate();
+    bool interpret_RateLimitMark();
+    bool interpret_RateLimitRemove();
     bool interpret_AnyData();
     bool interpret_NonFungibleData();
     bool interpret_Activation();
@@ -233,6 +240,8 @@ private:
     int logicMath_UnfreezeTokens();
     int logicMath_AddDelegate();
     int logicMath_RemoveDelegate();
+    int logicMath_RateLimitMark();
+    int logicMath_RateLimitRemove();
     int logicMath_AnyData();
     int logicMath_NonFungibleData();
     int logicMath_Activation();
@@ -309,6 +318,9 @@ public:
     uint64_t getNonFungibleTokenStart() const { return nonfungible_token_start; }
     uint64_t getNonFungibleTokenEnd() const { return nonfungible_token_end; }
     uint64_t getNonFungibleDataType() const { return nonfungible_data_type; }
+    uint64_t getRateLimitCap() const { return rate_limit_cap; }
+    uint32_t getRateLimitWindow() const { return rate_limit_window; }
+    uint32_t getRateLimitRemovalDelay() const { return rate_limit_removal_delay; }
     std::string getNonFungibleData() const { return nonfungible_data; }
 
     // Protocol-level pegged currencies (PEG-DESIGN.md, type 54 peg block + types 57-62)

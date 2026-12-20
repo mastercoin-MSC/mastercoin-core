@@ -15,6 +15,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/peg.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
@@ -52,6 +53,7 @@ std::string mastercore::strTransactionType(uint16_t txType)
         case MSC_TYPE_SAVINGS_MARK: return "Savings";
         case MSC_TYPE_SAVINGS_COMPROMISED: return "Savings COMPROMISED";
         case MSC_TYPE_RATELIMITED_MARK: return "Rate-Limiting";
+        case MSC_TYPE_RATELIMITED_REMOVE: return "Remove Rate-Limiting";
         case MSC_TYPE_AUTOMATIC_DISPENSARY: return "Automatic Dispensary";
         case MSC_TYPE_TRADE_OFFER: return "DEx Sell Offer";
         case MSC_TYPE_METADEX_TRADE: return "MetaDEx trade";
@@ -243,6 +245,12 @@ bool CMPTransaction::interpret_Transaction()
 
         case MSC_TYPE_REMOVE_DELEGATE:
             return interpret_RemoveDelegate();
+
+        case MSC_TYPE_RATELIMITED_MARK:
+            return interpret_RateLimitMark();
+
+        case MSC_TYPE_RATELIMITED_REMOVE:
+            return interpret_RateLimitRemove();
 
         case OMNICORE_MESSAGE_TYPE_DEACTIVATION:
             return interpret_Deactivation();
@@ -1293,6 +1301,51 @@ bool CMPTransaction::interpret_RemoveDelegate()
     return true;
 }
 
+/** Tx 12 */
+bool CMPTransaction::interpret_RateLimitMark()
+{
+    // Exact size enforced to prevent trailing-byte malleability
+    // (RATE-LIMITED-ADDRESSES.md, section 4.1)
+    if (pkt_size != 24) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&rate_limit_cap, &pkt[8], 8);
+    SwapByteOrder64(rate_limit_cap);
+    memcpy(&rate_limit_window, &pkt[16], 4);
+    SwapByteOrder32(rate_limit_window);
+    memcpy(&rate_limit_removal_delay, &pkt[20], 4);
+    SwapByteOrder32(rate_limit_removal_delay);
+
+    if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
+        PrintToLog("\t        property: %d (%s)\n", property, strMPProperty(property));
+        PrintToLog("\t             cap: %d\n", rate_limit_cap);
+        PrintToLog("\t          window: %d\n", rate_limit_window);
+        PrintToLog("\t   removal delay: %d\n", rate_limit_removal_delay);
+    }
+
+    return true;
+}
+
+/** Tx 14 */
+bool CMPTransaction::interpret_RateLimitRemove()
+{
+    // Exact size enforced to prevent trailing-byte malleability
+    // (RATE-LIMITED-ADDRESSES.md, section 4.2)
+    if (pkt_size != 8) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+
+    if ((!rpcOnly && msc_debug_packets) || msc_debug_packets_readonly) {
+        PrintToLog("\t        property: %d (%s)\n", property, strMPProperty(property));
+    }
+
+    return true;
+}
+
 /** Tx 200 */
 bool CMPTransaction::interpret_AnyData()
 {
@@ -1523,6 +1576,12 @@ int CMPTransaction::interpretPacket()
         case MSC_TYPE_REMOVE_DELEGATE:
             return logicMath_RemoveDelegate();
 
+        case MSC_TYPE_RATELIMITED_MARK:
+            return logicMath_RateLimitMark();
+
+        case MSC_TYPE_RATELIMITED_REMOVE:
+            return logicMath_RateLimitRemove();
+
         case MSC_TYPE_ANYDATA:
             return logicMath_AnyData();
 
@@ -1660,11 +1719,26 @@ int CMPTransaction::logicMath_SimpleSend()
         return (PKT_ERROR_SEND -25);
     }
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, section 7, Type 0):
+    // after the balance check and before any balance mutation, so a
+    // rejected send leaves all state untouched.
+    if (!CheckRateLimit(sender, property, nValue, block)) {
+        PrintToLog("%s(): rejected: send of %s of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, nValue),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -30);
+    }
+
     // ------------------------------------------
 
     // Move the tokens
     assert(update_tally_map(sender, property, -nValue, BALANCE));
     assert(update_tally_map(receiver, property, nValue, BALANCE));
+
+    // Record the counted spend now that the debit succeeded.
+    RecordRateLimitSpend(sender, property, nValue, block);
 
     // Is there an active crowdsale running from this recipient?
     logicHelper_CrowdsaleParticipation();
@@ -1765,6 +1839,33 @@ int CMPTransaction::logicMath_SendToOwners()
 
     // ------------------------------------------
 
+    // Rate-limit checks (RATE-LIMITED-ADDRESSES.md, sections 7 and
+    // 7.1): the distribution amount counts against (sender, property)
+    // and the STO transfer fee counts against (sender, feeProperty).
+    // When both are the same property, the combined debit is checked
+    // once. All checks run before any balance mutation, so a rejected
+    // STO leaves all state untouched.
+    if (feeProperty == property) {
+        if (!CheckRateLimit(sender, property, (int64_t) nValue + transferFee, block)) {
+            PrintToLog("%s(): rejected: send to owners of %s of property %d plus fee from %s exceeds the rate limit\n",
+                    __func__,
+                    FormatMP(property, nValue),
+                    property,
+                    sender);
+            return (PKT_ERROR_RATELIMIT -28);
+        }
+    } else {
+        if (!CheckRateLimit(sender, property, nValue, block) ||
+            !CheckRateLimit(sender, feeProperty, transferFee, block)) {
+            PrintToLog("%s(): rejected: send to owners of %s of property %d (or its fee) from %s exceeds the rate limit\n",
+                    __func__,
+                    FormatMP(property, nValue),
+                    property,
+                    sender);
+            return (PKT_ERROR_RATELIMIT -28);
+        }
+    }
+
     assert(update_tally_map(sender, feeProperty, -transferFee, BALANCE));
     if (version == MP_TX_PKT_V0) {
         // v0 - do not credit the subtracted fee to any tally (ie burn the tokens)
@@ -1797,6 +1898,14 @@ int CMPTransaction::logicMath_SendToOwners()
 
     // sent_so_far must equal nValue here
     assert(sent_so_far == (int64_t)nValue);
+
+    // Record the counted spends now that all debits succeeded.
+    if (feeProperty == property) {
+        RecordRateLimitSpend(sender, property, (int64_t) nValue + transferFee, block);
+    } else {
+        RecordRateLimitSpend(sender, property, nValue, block);
+        RecordRateLimitSpend(sender, feeProperty, transferFee, block);
+    }
 
     // Number of tokens has changed, update fee distribution thresholds
     if (version == MP_TX_PKT_V0) NotifyTotalTokensChanged(OMNI_PROPERTY_MSC, block); // fee was burned
@@ -1832,6 +1941,40 @@ int CMPTransaction::logicMath_SendAll()
         return (PKT_ERROR_SEND_ALL -54);
     }
 
+    // Rate-limit pre-pass (RATE-LIMITED-ADDRESSES.md, sections 7 and
+    // 7.2): Send All is atomic -- if the full available balance of any
+    // eligible property would breach the sender's rate limit, reject
+    // the whole transaction before moving any tokens. The pre-pass
+    // mirrors the eligibility filters of the move loop below; init()
+    // resets the tally iterator, so the move loop re-iterates cleanly.
+    {
+        uint32_t prePropertyId = ptally->init();
+        while (0 != (prePropertyId = ptally->next())) {
+            if (ecosystem == OMNI_PROPERTY_MSC && isTestEcosystemProperty(prePropertyId)) {
+                continue;
+            }
+            if (ecosystem == OMNI_PROPERTY_TMSC && isMainEcosystemProperty(prePropertyId)) {
+                continue;
+            }
+            if (isAddressFrozen(sender, prePropertyId)) {
+                continue;
+            }
+            if (IsFeatureActivated(FEATURE_NONFUNGIBLE_ISSUER, block)) {
+                if (isPropertyNonFungible(prePropertyId)) {
+                    continue;
+                }
+            }
+            int64_t preMoneyAvailable = ptally->getMoney(prePropertyId, BALANCE);
+            if (preMoneyAvailable > 0 && !CheckRateLimit(sender, prePropertyId, preMoneyAvailable, block)) {
+                PrintToLog("%s(): rejected: send all from %s would exceed the rate limit for property %d\n",
+                        __func__,
+                        sender,
+                        prePropertyId);
+                return (PKT_ERROR_RATELIMIT -28);
+            }
+        }
+    }
+
     uint32_t propertyId = ptally->init();
     int numberOfPropertiesSent = 0;
 
@@ -1864,6 +2007,7 @@ int CMPTransaction::logicMath_SendAll()
             assert(update_tally_map(sender, propertyId, -moneyAvailable, BALANCE));
             assert(update_tally_map(receiver, propertyId, moneyAvailable, BALANCE));
             pDbTransactionList->recordSendAllSubRecord(txid, block, numberOfPropertiesSent, propertyId, moneyAvailable);
+            RecordRateLimitSpend(sender, propertyId, moneyAvailable, block);
         }
     }
 
@@ -1940,6 +2084,18 @@ int CMPTransaction::logicMath_SendNonFungible()
         return (PKT_ERROR_NFT -33);
     }
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, section 7, Type 5):
+    // NFT sends count by token count (amount = end - start + 1), after
+    // the ownership check and before any balance mutation.
+    if (!CheckRateLimit(sender, property, amount, block)) {
+        PrintToLog("%s(): rejected: non-fungible send of %s tokens of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, amount),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     // ------------------------------------------
 
     // Special case: if can't find the receiver -- assume send to self!
@@ -1952,6 +2108,9 @@ int CMPTransaction::logicMath_SendNonFungible()
     assert(update_tally_map(receiver, property, amount, BALANCE));
     bool success = pDbNFT->MoveNonFungibleTokens(property,nonfungible_token_start,nonfungible_token_end,sender,receiver);
     assert(success);
+
+    // Record the counted spend now that the move succeeded.
+    RecordRateLimitSpend(sender, property, amount, block);
 
     return 0;
 }
@@ -2040,6 +2199,18 @@ int CMPTransaction::logicMath_SendToMany()
         return (PKT_ERROR_SEND_MANY -29);
     }
 
+    // Rate-limit check (CP-15): the counted spend is the total amount
+    // leaving the sender, checked before any balance mutation so a
+    // rejected send-to-many leaves all state untouched.
+    if (!CheckRateLimit(sender, property, static_cast<int64_t>(totalAmount), block)) {
+        PrintToLog("%s(): rejected: send of %s of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, static_cast<int64_t>(totalAmount)),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -30);
+    }
+
     // Move the tokens
     for (const std::tuple<uint8_t, uint64_t>& entry : outputValuesForSTM) {
         uint8_t output = std::get<0>(entry);
@@ -2050,6 +2221,9 @@ int CMPTransaction::logicMath_SendToMany()
         assert(update_tally_map(sender, property, -amount, BALANCE));
         assert(update_tally_map(receiver, property, amount, BALANCE));
     }
+
+    // Record the counted spend now that the debits succeeded.
+    RecordRateLimitSpend(sender, property, static_cast<int64_t>(totalAmount), block);
 
     return 0;
 }
@@ -2281,8 +2455,26 @@ int CMPTransaction::logicMath_MetaDExTrade()
 
     // ------------------------------------------
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, sections 7 and
+    // 7.4): upfront for the full amount for sale, before MetaDEx_ADD
+    // (which matches incrementally via x_Trade before reserving the
+    // remainder, so a later check could not be atomic).
+    if (!CheckRateLimit(sender, property, nNewValue, block)) {
+        PrintToLog("%s(): rejected: MetaDEx trade of %s of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, nNewValue),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     pDbTradeList->recordNewTrade(txid, sender, property, desired_property, block, tx_idx);
     int rc = MetaDEx_ADD(sender, property, nNewValue, block, desired_property, desired_value, txid, tx_idx);
+    if (rc == 0) {
+        // Record the counted spend: the full amount left BALANCE,
+        // either filled by x_Trade or moved to METADEX_RESERVE.
+        RecordRateLimitSpend(sender, property, nNewValue, block);
+    }
     return rc;
 }
 
@@ -2951,6 +3143,20 @@ int CMPTransaction::logicMath_RevokeTokens()
         return (PKT_ERROR_TOKENS -25);
     }
 
+    // Rate-limit check (RATE-LIMITED-ADDRESSES.md, section 7, Type
+    // 56): a revoke debits the sender's BALANCE, so it counts against
+    // the sender's rate limit for the property; checked before the
+    // debit. An issuer who wants unrestricted revokes does not
+    // rate-limit the issuing address.
+    if (!CheckRateLimit(sender, property, nValue, block)) {
+        PrintToLog("%s(): rejected: revoke of %s of property %d from %s exceeds the rate limit\n",
+                __func__,
+                FormatMP(property, nValue),
+                property,
+                sender);
+        return (PKT_ERROR_RATELIMIT -28);
+    }
+
     // ------------------------------------------
 
     std::vector<int64_t> dataPt;
@@ -2967,6 +3173,7 @@ int CMPTransaction::logicMath_RevokeTokens()
     }
 
     assert(update_tally_map(sender, property, -nValue, BALANCE));
+    RecordRateLimitSpend(sender, property, nValue, block);
     assert(pDbSpInfo->updateSP(property, sp, block));
 
     NotifyTotalTokensChanged(property, block);
@@ -3114,6 +3321,171 @@ int CMPTransaction::logicMath_EnableFreezing()
     }
 
     enableFreezing(property, liveBlock);
+
+    return 0;
+}
+
+/** Tx 12 */
+int CMPTransaction::logicMath_RateLimitMark()
+{
+    if (pindex == nullptr) {
+        PrintToLog("%s(): ERROR: block %d not in the active chain\n", __func__, block);
+        return (PKT_ERROR_RATELIMIT -20);
+    }
+
+    // Hard activation guard (CP-06/CP-15): IsTransactionTypeAllowed
+    // alone is not sufficient, because it permits any type for
+    // propertyId 2 (TMSC) on live networks. While FEATURE_RATELIMIT
+    // is inactive a Type 12 must never mutate mapRateLimits, or the
+    // consensus hash would diverge from nodes without this code.
+    if (!IsFeatureActivated(FEATURE_RATELIMIT, block)) {
+        PrintToLog("%s(): rejected: FEATURE_RATELIMIT is not activated at block %d\n", __func__, block);
+        return (PKT_ERROR_RATELIMIT -22);
+    }
+
+    if (!IsTransactionTypeAllowed(block, property, type, version)) {
+        PrintToLog("%s(): rejected: type %d or version %d not permitted for property %d at block %d\n",
+                __func__,
+                type,
+                version,
+                property,
+                block);
+        return (PKT_ERROR_RATELIMIT -22);
+    }
+
+    if (!IsPropertyIdValid(property)) {
+        PrintToLog("%s(): rejected: property %d does not exist\n", __func__, property);
+        return (PKT_ERROR_RATELIMIT -24);
+    }
+
+    if (rate_limit_cap < 1 || rate_limit_cap > MAX_INT_8_BYTES) {
+        PrintToLog("%s(): rejected: rate-limit cap %d out of range for property %d\n", __func__, rate_limit_cap, property);
+        return (PKT_ERROR_RATELIMIT -23);
+    }
+
+    const CConsensusParams& params = ConsensusParams();
+
+    if (rate_limit_window < params.RATELIMIT_MIN_WINDOW || rate_limit_window > params.RATELIMIT_MAX_WINDOW) {
+        PrintToLog("%s(): rejected: rate-limit window %d out of range [%d, %d] for property %d\n",
+                __func__,
+                rate_limit_window,
+                params.RATELIMIT_MIN_WINDOW,
+                params.RATELIMIT_MAX_WINDOW,
+                property);
+        return (PKT_ERROR_RATELIMIT -25);
+    }
+
+    if (rate_limit_removal_delay < params.RATELIMIT_REMOVAL_DELAY_MIN || rate_limit_removal_delay > params.RATELIMIT_REMOVAL_DELAY_MAX) {
+        PrintToLog("%s(): rejected: rate-limit removal delay %d out of range [%d, %d] for property %d\n",
+                __func__,
+                rate_limit_removal_delay,
+                params.RATELIMIT_REMOVAL_DELAY_MIN,
+                params.RATELIMIT_REMOVAL_DELAY_MAX,
+                property);
+        return (PKT_ERROR_RATELIMIT -25);
+    }
+
+    const RateLimitKey key(sender, property);
+    auto it = mapRateLimits.find(key);
+
+    if (it == mapRateLimits.end()) {
+        // No active mark: the new mark takes effect immediately
+        RateLimitMark mark;
+        mark.cap = static_cast<int64_t>(rate_limit_cap);
+        mark.window_blocks = rate_limit_window;
+        mark.removal_delay = rate_limit_removal_delay;
+        mark.marked_block = block;
+        mapRateLimits[key] = mark;
+        return 0;
+    }
+
+    RateLimitMark& mark = it->second;
+
+    // Loosening (higher cap, shorter window, or shorter removal
+    // delay) is scheduled through pending_change and only takes
+    // effect after the mark's current removal_delay has elapsed;
+    // first announcement wins.
+    const bool loosening = static_cast<int64_t>(rate_limit_cap) > mark.cap
+            || rate_limit_window < mark.window_blocks
+            || rate_limit_removal_delay < mark.removal_delay;
+
+    if (loosening) {
+        if (mark.pending_change.has_value()) {
+            PrintToLog("%s(): rejected: a pending rate-limit change already exists for %s and property %d\n", __func__, sender, property);
+            return (PKT_ERROR_RATELIMIT -26);
+        }
+
+        PendingRateLimitChange change;
+        change.is_removal = false;
+        change.new_cap = static_cast<int64_t>(rate_limit_cap);
+        change.new_window = rate_limit_window;
+        change.new_removal_delay = rate_limit_removal_delay;
+        change.announced_block = block;
+        change.effective_block = block + static_cast<int>(mark.removal_delay);
+        mark.pending_change = change;
+        return 0;
+    }
+
+    // Tighten or re-affirm: applies immediately, lengthening the
+    // removal delay included, and cancels any pending change.
+    mark.cap = static_cast<int64_t>(rate_limit_cap);
+    mark.window_blocks = rate_limit_window;
+    mark.removal_delay = rate_limit_removal_delay;
+    mark.pending_change.reset();
+    PruneRateLimitWindow(mark, block);
+
+    return 0;
+}
+
+/** Tx 14 */
+int CMPTransaction::logicMath_RateLimitRemove()
+{
+    if (pindex == nullptr) {
+        PrintToLog("%s(): ERROR: block %d not in the active chain\n", __func__, block);
+        return (PKT_ERROR_RATELIMIT -20);
+    }
+
+    // Hard activation guard (CP-06/CP-15): see logicMath_RateLimitMark.
+    if (!IsFeatureActivated(FEATURE_RATELIMIT, block)) {
+        PrintToLog("%s(): rejected: FEATURE_RATELIMIT is not activated at block %d\n", __func__, block);
+        return (PKT_ERROR_RATELIMIT -22);
+    }
+
+    if (!IsTransactionTypeAllowed(block, property, type, version)) {
+        PrintToLog("%s(): rejected: type %d or version %d not permitted for property %d at block %d\n",
+                __func__,
+                type,
+                version,
+                property,
+                block);
+        return (PKT_ERROR_RATELIMIT -22);
+    }
+
+    const RateLimitKey key(sender, property);
+    auto it = mapRateLimits.find(key);
+
+    if (it == mapRateLimits.end()) {
+        PrintToLog("%s(): rejected: %s has no active rate limit for property %d\n", __func__, sender, property);
+        return (PKT_ERROR_RATELIMIT -27);
+    }
+
+    RateLimitMark& mark = it->second;
+
+    if (mark.pending_change.has_value()) {
+        PrintToLog("%s(): rejected: a pending rate-limit change already exists for %s and property %d\n", __func__, sender, property);
+        return (PKT_ERROR_RATELIMIT -26);
+    }
+
+    // Removal is scheduled; the current mark remains fully enforced
+    // until the effective block (RATE-LIMITED-ADDRESSES.md, 4.2).
+    PendingRateLimitChange change;
+    change.is_removal = true;
+    change.new_cap = 0;
+    change.new_window = 0;
+    change.new_removal_delay = mark.removal_delay;
+    change.announced_block = block;
+    change.effective_block = block + static_cast<int>(mark.removal_delay);
+    mark.pending_change = change;
 
     return 0;
 }

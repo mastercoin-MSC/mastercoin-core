@@ -35,7 +35,7 @@ int const DONT_STORE_MAINNET_STATE_UNTIL = 770000;
 #define TEST_ECO_PROPERTY_1 (0x80000003UL)
 
 // increment this value to force a refresh of the state (similar to --startclean)
-#define DB_VERSION 10
+#define DB_VERSION 11
 
 // could probably also use: int64_t maxInt64 = std::numeric_limits<int64_t>::max();
 // maximum numeric values from the spec:
@@ -60,6 +60,7 @@ enum TransactionType {
   MSC_TYPE_SAVINGS_MARK               = 10,
   MSC_TYPE_SAVINGS_COMPROMISED        = 11,
   MSC_TYPE_RATELIMITED_MARK           = 12,
+  MSC_TYPE_RATELIMITED_REMOVE         = 14,
   MSC_TYPE_AUTOMATIC_DISPENSARY       = 15,
   MSC_TYPE_TRADE_OFFER                = 20,
   MSC_TYPE_ACCEPT_OFFER_BTC           = 22,
@@ -124,6 +125,7 @@ enum TransactionType {
 #define PKT_ERROR_ANYDATA     (-84000)
 #define PKT_ERROR_NFT         (-85000)
 #define PKT_ERROR_SEND_MANY   (-86000)
+#define PKT_ERROR_RATELIMIT   (-89000)
 
 #define OMNI_PROPERTY_BTC       0
 #define OMNI_PROPERTY_MSC       1

@@ -57,6 +57,10 @@ const uint16_t FEATURE_NFTS = 20;
 const uint16_t FEATURE_AMOUNTBOUNDS = 21;
 //! Feature identifier to enable protocol-level pegged currencies (PEG-DESIGN.md, types 57-62 & type 54 peg flag)
 const uint16_t FEATURE_PEGGED = 22;
+//! Feature ID 22 is reserved for FEATURE_PEGGED (see doc/mastercoin/PEG-DESIGN.md)
+//! Feature ID 23 is reserved for FEATURE_SAVINGS (see doc/mastercoin/design/REVERSIBLE-SENDS.md)
+/** Feature ID to enable rate-limited addresses */
+const uint16_t FEATURE_RATELIMIT = 24;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
@@ -171,6 +175,16 @@ public:
     int MSC_SEND_TO_MANY_BLOCK;
     //! Block to enable NFTs
     int MSC_NFT_BLOCK;
+    //! Block to enable rate-limited addresses (Types 12 and 14)
+    int MSC_RATELIMIT_BLOCK;
+    //! Minimum rolling window (blocks) for a rate-limit mark
+    uint32_t RATELIMIT_MIN_WINDOW;
+    //! Maximum rolling window (blocks) for a rate-limit mark
+    uint32_t RATELIMIT_MAX_WINDOW;
+    //! Minimum removal/loosening delay (blocks) for a rate-limit mark
+    uint32_t RATELIMIT_REMOVAL_DELAY_MIN;
+    //! Maximum removal/loosening delay (blocks) for a rate-limit mark
+    uint32_t RATELIMIT_REMOVAL_DELAY_MAX;
 
     //! Block to deactivate crowdsale participations when "granting tokens"
     int GRANTEFFECTS_FEATURE_BLOCK;

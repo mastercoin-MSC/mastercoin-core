@@ -41,6 +41,7 @@ OMNICORE_TEST_CPP = \
   omnicore/test/qsb_wallet_tests.cpp \
   omnicore/test/rounduint64_tests.cpp \
   omnicore/test/rpctxobject_tests.cpp \
+  omnicore/test/ratelimit_inactive_gate_tests.cpp \
   omnicore/test/rules_txs_tests.cpp \
   omnicore/test/script_dust_tests.cpp \
   omnicore/test/script_extraction_tests.cpp \

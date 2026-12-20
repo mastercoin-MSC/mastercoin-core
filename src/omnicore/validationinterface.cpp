@@ -26,6 +26,7 @@
 #include <omnicore/mempool.h>
 #include <omnicore/peg.h>
 #include <omnicore/pending.h>
+#include <omnicore/ratelimit.h>
 #include <omnicore/rules.h>
 #include <omnicore/seedblocks.h>
 #include <omnicore/sp.h>
@@ -318,6 +319,14 @@ void COmniValidationInterface::BeginProcessTx(const CBlockIndex* pindex)
 
     // handle any features that go live with this block
     CheckLiveActivations(pindex->nHeight);
+
+    // Rate-limit block-boundary processing: apply matured pending
+    // changes and deterministically prune expired spend buckets
+    // (RATE-LIMITED-ADDRESSES.md, section 5.3).
+    {
+        LOCK(cs_tally);
+        ProcessRateLimitBlockBegin(pindex->nHeight);
+    }
     eraseExpiredCrowdsale(pindex);
     if (IsFeatureActivated(FEATURE_PEGGED, pindex->nHeight)) {
         ProcessPegEpochSettlement(pindex->nHeight, pindex->GetBlockHash());
