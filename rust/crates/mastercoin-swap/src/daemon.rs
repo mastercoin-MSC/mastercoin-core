@@ -314,8 +314,50 @@ impl MakerConfig {
     }
 
     /// Maker's compressed 32-byte Ed25519 Monero spend-key share public point `S_maker = s_maker * G_ed`.
+    ///
+    /// This is the maker's long-lived *quote identity* point only. It must
+    /// never be used as the spend-share point of an actual Monero lock:
+    /// every lock uses the fresh per-swap share from
+    /// [`Self::xmr_spend_share_le_for_swap`] (CP-10a).
     pub fn xmr_spend_pk(&self) -> [u8; 32] {
         let mut share_le = self.xmr_spend_share_le();
+        let pk = monero_public_from_secret_le(&share_le);
+        zeroize_bytes(&mut share_le);
+        pk
+    }
+
+    /// Per-swap Monero spend share `s_maker[swap_id]` (CP-10a, audit #481 F2/F3 line).
+    ///
+    /// The legacy [`Self::xmr_spend_share_le`] derivation is a pure function
+    /// of `internal_sk`, so one daemon reused the same `s_maker` in every
+    /// swap. Once any one refund publishes that share (dual-key refund
+    /// reveal), the counterparty could combine it with a fresh adaptor
+    /// secret of its own in a later swap and sweep that swap's 2-of-2 XMR
+    /// lock before the Bitcoin leg settles. Binding the share to `swap_id`
+    /// under a separate domain tag makes a revealed share useful only for
+    /// the swap that revealed it.
+    pub fn xmr_spend_share_le_for_swap(&self, swap_id: &[u8; 32]) -> [u8; 32] {
+        const TAG: &[u8] = b"Mastercoin:MakerXmrSpendShare:v2:per-swap";
+        let mut sk_be = self.internal_sk.to_be_bytes();
+        let mut preimage = Vec::with_capacity(TAG.len() + 64);
+        preimage.extend_from_slice(TAG);
+        preimage.extend_from_slice(&sk_be);
+        preimage.extend_from_slice(swap_id);
+        let mut digest = sha256(&preimage);
+        zeroize_bytes(&mut sk_be);
+        zeroize_bytes(&mut preimage);
+        let mut s_ed = ed_reduce_mod_l(U256::from_be_bytes(&digest));
+        zeroize_bytes(&mut digest);
+        if s_ed.is_zero() {
+            s_ed = U256([1, 0, 0, 0]);
+        }
+        s_ed.to_le_bytes()
+    }
+
+    /// Per-swap spend-share public point for `swap_id`; see
+    /// [`Self::xmr_spend_share_le_for_swap`].
+    pub fn xmr_spend_pk_for_swap(&self, swap_id: &[u8; 32]) -> [u8; 32] {
+        let mut share_le = self.xmr_spend_share_le_for_swap(swap_id);
         let pk = monero_public_from_secret_le(&share_le);
         zeroize_bytes(&mut share_le);
         pk
@@ -377,6 +419,11 @@ pub struct SwapProposalResponse {
     pub swap_id: [u8; 32],
     pub btc_p2tr_address: String,
     pub btc_output_xonly: [u8; 32],
+    /// Per-swap maker Monero spend-share point `S_maker[swap_id]` used for
+    /// this swap's 2-of-2 lock (CP-10a). The taker re-derives the lock
+    /// address from this point, never from the static quote identity point,
+    /// and refuses a proposal whose point equals that static point.
+    pub maker_xmr_spend_pk: [u8; 32],
     pub xmr_lock_address: String,
     pub xmr_lock_view_sk_le: [u8; 32],
     pub presig: Bip340AdaptorPreSig,
@@ -388,6 +435,7 @@ impl fmt::Debug for SwapProposalResponse {
             .field("swap_id", &self.swap_id)
             .field("btc_p2tr_address", &self.btc_p2tr_address)
             .field("btc_output_xonly", &self.btc_output_xonly)
+            .field("maker_xmr_spend_pk", &self.maker_xmr_spend_pk)
             .field("xmr_lock_address", &self.xmr_lock_address)
             .field("xmr_lock_view_sk_le", &"[redacted]")
             .field("presig", &self.presig)
@@ -411,6 +459,8 @@ pub struct ShieldedSwapProposalResponse {
     pub shielded_pool_addr: String,
     pub shielded_asset_id: u32,
     pub shielded_amount: u64,
+    /// Per-swap maker Monero spend-share point (see [`SwapProposalResponse`]).
+    pub maker_xmr_spend_pk: [u8; 32],
     pub xmr_lock_address: String,
     /// Shared Monero lock view secret (see [`SwapProposalResponse`]); redacted
     /// from `Debug`, zeroized on drop, never log it.
@@ -424,6 +474,7 @@ impl fmt::Debug for ShieldedSwapProposalResponse {
             .field("shielded_pool_addr", &self.shielded_pool_addr)
             .field("shielded_asset_id", &self.shielded_asset_id)
             .field("shielded_amount", &self.shielded_amount)
+            .field("maker_xmr_spend_pk", &self.maker_xmr_spend_pk)
             .field("xmr_lock_address", &self.xmr_lock_address)
             .field("xmr_lock_view_sk_le", &"[redacted]")
             .finish()
@@ -497,6 +548,10 @@ struct MakerSwapRecord {
     btc_p2tr_address: String,
     btc_output_xonly: [u8; 32],
     xmr_lock_spend_pk: [u8; 32],
+    /// Per-swap maker spend-share point `S_maker[swap_id]` (CP-10a).
+    maker_xmr_spend_pk: [u8; 32],
+    /// Per-swap maker spend share secret for this record only; zeroized on drop.
+    maker_xmr_spend_share_le: [u8; 32],
     xmr_lock_address: String,
     presig: Bip340AdaptorPreSig,
     taker_msc1_address: Option<String>,
@@ -518,6 +573,7 @@ struct MakerSwapRecord {
 
 impl Drop for MakerSwapRecord {
     fn drop(&mut self) {
+        zeroize_bytes(&mut self.maker_xmr_spend_share_le);
         if let Some(sec) = self.adaptor_secret_be.as_mut() {
             zeroize_bytes(sec);
         }
@@ -537,6 +593,12 @@ pub struct MakerSwapState {
     xmr_rpc_mutex: Arc<Mutex<()>>,
     next_seq: u64,
     records: HashMap<[u8; 32], MakerSwapRecord>,
+    /// Every per-swap maker spend-share point this daemon has ever bound to
+    /// a lock, mapped to its swap. Entries are never removed (not even by
+    /// record eviction): a point that served one swap must never serve
+    /// another, because one refund reveal publishes its share (CP-10a).
+    /// Growth is one small entry per proposed swap.
+    used_maker_xmr_spend_pks: HashMap<[u8; 32], [u8; 32]>,
 }
 
 impl MakerSwapState {
@@ -550,6 +612,7 @@ impl MakerSwapState {
             xmr_rpc_mutex: Arc::new(Mutex::new(())),
             next_seq: 1,
             records: HashMap::new(),
+            used_maker_xmr_spend_pks: HashMap::new(),
         }
     }
 
@@ -563,6 +626,26 @@ impl MakerSwapState {
             xmr_rpc_mutex: Arc::new(Mutex::new(())),
             next_seq: 1,
             records: HashMap::new(),
+            used_maker_xmr_spend_pks: HashMap::new(),
+        }
+    }
+
+    /// Claim `maker_xmr_spend_pk` for `swap_id`, refusing cross-swap reuse
+    /// (CP-10a). Returns `false` when the point already serves a different
+    /// swap; the caller must abort the proposal without handing out a lock
+    /// address. Re-claiming for the same swap is a no-op (idempotent retry).
+    fn claim_maker_xmr_spend_pk(
+        &mut self,
+        swap_id: &[u8; 32],
+        maker_xmr_spend_pk: &[u8; 32],
+    ) -> bool {
+        match self.used_maker_xmr_spend_pks.get(maker_xmr_spend_pk) {
+            Some(existing) => existing == swap_id,
+            None => {
+                self.used_maker_xmr_spend_pks
+                    .insert(*maker_xmr_spend_pk, *swap_id);
+                true
+            }
         }
     }
 
@@ -670,7 +753,9 @@ impl MakerSwapState {
                 btc_internal_sk_be: Some(self.config.internal_sk.to_be_bytes()),
                 btc_refund_sk_be: live.refund_sk.map(|s| s.to_be_bytes()),
                 xmr_view_sk_le: live.xmr_view_sk_le.or(self.config.xmr_lock_view_sk_le),
-                xmr_spend_share_le: Some(self.config.xmr_spend_share_le()),
+                // Per-swap share (CP-10a): journal the share bound to this
+                // record, never the daemon-wide static share.
+                xmr_spend_share_le: Some(rec.maker_xmr_spend_share_le),
             }
         };
         let omni_property = match self.asset_mode {
@@ -1065,7 +1150,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "409 Conflict", "duplicate swap_id");
                 return;
             }
-            (st.config.context.as_bytes().to_vec(), st.config.xmr_spend_pk())
+            (
+                st.config.context.as_bytes().to_vec(),
+                st.config.xmr_spend_pk_for_swap(&swap_id),
+            )
         };
 
         // Verify 128-round Mastercoin:CrossCurveDLEQ:v2 proof OUTSIDE the state mutex!
@@ -1093,6 +1181,16 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         if !st.ensure_capacity() {
             write_error(stream, "503 Service Unavailable", "maker active swap capacity reached");
+            return;
+        }
+        // CP-10a: refuse to bind a maker spend-share point that already
+        // serves another swap; one refund reveal publishes its share.
+        if !st.claim_maker_xmr_spend_pk(&swap_id, &maker_xmr_spend_pk) {
+            write_error(
+                stream,
+                "409 Conflict",
+                "maker Monero spend share already used by another swap",
+            );
             return;
         }
 
@@ -1157,10 +1255,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         zeroize_bytes(&mut lock_view_sk_le);
 
         let mut resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            r#"{{"ok":true,"swap_id":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
             hex::encode(&swap_id),
             desc.address,
             hex::encode(&desc.output_xonly),
+            hex::encode(&maker_xmr_spend_pk),
             xmr_lock_addr,
             lock_view_hex,
             hex::encode(&presig.r_compressed),
@@ -1182,6 +1281,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_p2tr_address: desc.address,
             btc_output_xonly: desc.output_xonly,
             xmr_lock_spend_pk,
+            maker_xmr_spend_pk,
+            maker_xmr_spend_share_le: st.config.xmr_spend_share_le_for_swap(&swap_id),
             xmr_lock_address: xmr_lock_addr,
             presig,
             taker_msc1_address: None,
@@ -1424,7 +1525,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 st.live.clone(),
                 st.xmr_rpc_mutex.clone(),
                 st.config.xmr_network,
-                st.config.xmr_spend_share_le(),
+                // Per-swap share bound to this record (CP-10a).
+                rec.maker_xmr_spend_share_le,
             )
         };
 
@@ -1777,7 +1879,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 asset_id,
                 shielded_amount,
                 st.config.xmr_network,
-                st.config.xmr_spend_pk(),
+                st.config.xmr_spend_pk_for_swap(&proposal_id),
                 st.config.xmr_view_pk,
             )
         };
@@ -1809,6 +1911,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "503 Service Unavailable", "maker active swap capacity reached");
             return;
         }
+        // CP-10a: same cross-swap spend-share reuse refusal as `/swap/propose`.
+        if !st.claim_maker_xmr_spend_pk(&proposal_id, &maker_xmr_spend_pk) {
+            write_error(
+                stream,
+                "409 Conflict",
+                "maker Monero spend share already used by another swap",
+            );
+            return;
+        }
         // Same lock-view-secret conveyance as `/swap/propose`: fail closed
         // before recording a proposal whose XMR lock the taker cannot scan.
         let Some(mut lock_view_sk_le) = st.lock_view_secret_le() else {
@@ -1831,6 +1942,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_p2tr_address: taker_msc1.clone(),
             btc_output_xonly: [0u8; 32],
             xmr_lock_spend_pk,
+            maker_xmr_spend_pk,
+            maker_xmr_spend_share_le: st.config.xmr_spend_share_le_for_swap(&proposal_id),
             xmr_lock_address: xmr_lock_addr.clone(),
             presig: Bip340AdaptorPreSig {
                 r_compressed: [0x02; 33],
@@ -1868,11 +1981,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         st.records.insert(proposal_id, rec);
 
         let mut resp = format!(
-            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}"}}"#,
+            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}"}}"#,
             hex::encode(&proposal_id),
             json_escape(&pool_addr),
             asset_id,
             shielded_amount,
+            hex::encode(&maker_xmr_spend_pk),
             json_escape(&xmr_lock_addr),
             lock_view_hex
         );
@@ -2256,6 +2370,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "404 Not Found", "unknown proposal_id or shielded_swap_id");
                 return;
             };
+            let rec_share_le = rec.maker_xmr_spend_share_le;
             (
                 pkey,
                 rec,
@@ -2266,7 +2381,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 st.live.clone(),
                 st.xmr_rpc_mutex.clone(),
                 st.config.xmr_network,
-                st.config.xmr_spend_share_le(),
+                // Per-swap share bound to this record (CP-10a).
+                rec_share_le,
             )
         };
 
@@ -2582,6 +2698,14 @@ impl TakerSwapClient {
                 btc_p2tr_address: extract_json_str(&body, "btc_p2tr_address")
                     .ok_or_else(|| SwapError::Rpc("missing btc_p2tr_address".to_string()))?,
                 btc_output_xonly: parse_json_hex32(&body, "btc_output_xonly")?,
+                maker_xmr_spend_pk: parse_json_hex32(&body, "maker_xmr_spend_pk").map_err(
+                    |_| {
+                        SwapError::Rpc(
+                            "maker did not convey per-swap maker_xmr_spend_pk in propose response"
+                                .to_string(),
+                        )
+                    },
+                )?,
                 xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
                     .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".to_string()))?,
                 xmr_lock_view_sk_le: parse_json_hex32(&body, "xmr_lock_view_sk_le")
@@ -2666,6 +2790,14 @@ impl TakerSwapClient {
                 shielded_asset_id,
                 shielded_amount: extract_json_u64(&body, "shielded_amount")
                     .ok_or_else(|| SwapError::Rpc("missing shielded_amount".into()))?,
+                maker_xmr_spend_pk: parse_json_hex32(&body, "maker_xmr_spend_pk").map_err(
+                    |_| {
+                        SwapError::Rpc(
+                            "maker did not convey per-swap maker_xmr_spend_pk in propose_shielded response"
+                                .to_string(),
+                        )
+                    },
+                )?,
                 xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
                     .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".into()))?,
                 xmr_lock_view_sk_le: parse_json_hex32(&body, "xmr_lock_view_sk_le")
@@ -2830,33 +2962,39 @@ impl TakerSwapClient {
             ));
         }
 
+        // CP-10a: the lock must use the fresh per-swap spend-share point
+        // conveyed in the proposal; a maker still using its static quote
+        // identity point would leak that share across swaps on one refund.
+        if proposal.maker_xmr_spend_pk == quote.maker_xmr_spend_pk {
+            return Err(SwapError::Crypto(
+                "maker reused its static Monero spend share for this swap; refusing".into(),
+            ));
+        }
         let expected_xmr_spend_pk =
-            derive_2of2_monero_lock_spend_pk(&quote.maker_xmr_spend_pk, &t_ed)?;
+            derive_2of2_monero_lock_spend_pk(&proposal.maker_xmr_spend_pk, &t_ed)?;
         let expected_xmr_addr = encode_monero_standard_address(
             quote.xmr_network,
             &expected_xmr_spend_pk,
             &quote.maker_xmr_view_pk,
         );
-        if proposal.xmr_lock_address != expected_xmr_addr {
-            return Err(SwapError::Crypto(
-                "maker Monero lock address does not match quoted 2-of-2 (S_maker + T_ed) + view key"
-                    .into(),
-            ));
-        }
-        // The conveyed lock view secret must open the quoted lock view key, or
-        // the taker could never scan/sweep this lock after a maker abort.
-        // Checked before any XMR funding below.
-        if monero_public_from_secret_le(&proposal.xmr_lock_view_sk_le) != quote.maker_xmr_view_pk {
-            return Err(SwapError::Crypto(
-                "maker conveyed lock view secret does not match quoted maker_xmr_view_pk".into(),
-            ));
-        }
+        // CP-10b: mint the pre-funding verification token (re-derived lock
+        // address + view secret opening the quoted view key). XMR funding
+        // below goes through the token-gated path only.
+        let verified_funding = crate::live::verify_shielded_xmr_funding_target(
+            proposal.proposal_id,
+            &expected_xmr_addr,
+            &proposal.xmr_lock_address,
+            &proposal.xmr_lock_view_sk_le,
+            &quote.maker_xmr_view_pk,
+            quote.xmr_amount_piconero,
+        )?;
 
-        // Fund 2-of-2 Monero lock address before requesting Maker to lock shielded funds
+        // Fund the verified 2-of-2 Monero lock before requesting Maker to lock shielded funds
         let restore_height = match taker_xmr_rpc {
             Some(xmr_rpc) => {
-                let fund = crate::live::fund_monero_lock(
+                let fund = crate::live::fund_monero_lock_after_shielded_verification(
                     xmr_rpc,
+                    &verified_funding,
                     &proposal.xmr_lock_address,
                     quote.xmr_amount_piconero,
                 )?;
@@ -2940,8 +3078,15 @@ impl TakerSwapClient {
                 "maker P2TR lock descriptor does not match quoted Taproot parameters".to_string(),
             ));
         }
+        // CP-10a: refuse a maker still using its static quote identity point
+        // as the lock spend share (see shielded path).
+        if proposal.maker_xmr_spend_pk == quote.maker_xmr_spend_pk {
+            return Err(SwapError::Crypto(
+                "maker reused its static Monero spend share for this swap; refusing".to_string(),
+            ));
+        }
         let expected_xmr_spend_pk =
-            derive_2of2_monero_lock_spend_pk(&quote.maker_xmr_spend_pk, &t_ed)?;
+            derive_2of2_monero_lock_spend_pk(&proposal.maker_xmr_spend_pk, &t_ed)?;
         let expected_xmr_addr = encode_monero_standard_address(
             quote.xmr_network,
             &expected_xmr_spend_pk,
