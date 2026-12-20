@@ -116,8 +116,23 @@
 //!   (`verify_rotation_outputs` shape), mints the fresh exit
 //!   package against the new vault BEFORE touching the registry
 //!   (so a failed rotation moves nothing and the holder's
-//!   pre-positioned exit survives rotation), then rotates the live
-//!   binding. `plan_rotation` stays as the pure L1 half.
+//!   pre-positioned exit survives rotation), then STAGES the
+//!   rotation as pending. `plan_rotation` stays as the pure L1 half.
+//!
+//! Rotation-confirmation safety (#306 red-team follow-on):
+//! - Staging retires nothing. The old binding stays live — the
+//!   old vault stays spendable and its exit package still exits —
+//!   until `confirm_note_rotation` /
+//!   `BindingRegistry::confirm_rotation` is called with at least
+//!   `ROTATION_CONFIRMATIONS` confirmations for the rotation
+//!   transaction. Earlier confirmation is `RotationNotConfirmed`
+//!   and moves nothing, so a rotation that never confirms strands
+//!   nothing; `abort_rotation` frees the note for a fresh attempt.
+//! - A confirmed exit can never be silently dropped:
+//!   `ExitLedger::drop_confirmed_exit` verifies the evidence and,
+//!   for a genuine confirmed exit, always fails with
+//!   `ConfirmedExitDropRefused` and appends to the ledger's
+//!   refused-drop audit log. There is no Ok drop path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -179,6 +194,13 @@ pub enum ForceExitError {
     StaleCheckpoint,
     /// Operator keys are duplicated or the holder is also an operator.
     DegenerateQuorum,
+    /// A rotation was asked to retire the old vault before the
+    /// rotation transaction reached `ROTATION_CONFIRMATIONS`.
+    RotationNotConfirmed,
+    /// A verified confirmed exit was presented for dropping.
+    /// Confirmed exits are never dropped; the refusal is logged
+    /// in `ExitLedger::refused_drops`.
+    ConfirmedExitDropRefused,
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -828,10 +850,12 @@ pub fn plan_batched_rotation(
     (ok, bad)
 }
 
-/// A note rotation with its registry half completed: the L1
-/// rotation, the note's (unchanged) live binding leaf index, and
-/// the fresh exit package minted against the NEW vault, so the
-/// holder's pre-positioned exit survives rotation (N1 item 2).
+/// A note rotation with its registry half STAGED (not yet
+/// confirmed): the L1 rotation, the note's (unchanged) live
+/// binding leaf index, and the fresh exit package minted
+/// against the NEW vault, so the holder's pre-positioned exit
+/// survives rotation (N1 item 2). The live binding still names
+/// the OLD vault until `confirm_note_rotation` finalizes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteRotation {
     pub rotation: Rotation,
@@ -847,11 +871,14 @@ pub struct NoteRotation {
 /// Ordering is load-bearing (inventory rule — the holder must
 /// never be worse off): the rotated vault and the new exit
 /// package are fully constructed and verified BEFORE the
-/// registry is touched, and `BindingRegistry::rotate` re-checks
-/// everything before mutating. Any failure therefore leaves the
-/// old live binding and the old exit package exactly as they
-/// were; success moves the live binding and hands back a package
-/// whose (note, new vault) nullifier is already derived.
+/// registry is touched, and `BindingRegistry::begin_rotation`
+/// re-checks everything before mutating. Any failure therefore
+/// leaves the old live binding and the old exit package exactly
+/// as they were. Success only STAGES the rotation: the old
+/// binding stays live and spendable until
+/// `confirm_note_rotation` finalizes it at
+/// `ROTATION_CONFIRMATIONS`, so a rotation transaction that
+/// never confirms retires nothing.
 ///
 /// `new_preimage` is the new holder's secret exit preimage; only
 /// its hash enters the vault script. `authorizing_holder_pubkey`
@@ -879,8 +906,9 @@ pub fn plan_note_rotation(
         derive_nullifier(note_commitment, &new_outpoint),
         *note_commitment,
     )?;
-    // Registry half: atomic live-binding move (all checks first).
-    let binding_index = registry.rotate(
+    // Registry half: stage the rotation (all checks first). The
+    // live binding does not move here.
+    let binding_index = registry.begin_rotation(
         note_commitment,
         &old.0,
         &old.1,
@@ -896,6 +924,24 @@ pub fn plan_note_rotation(
         binding_index,
         new_exit_package,
     })
+}
+
+/// Finalize a staged note rotation once its L1 transaction has
+/// at least `ROTATION_CONFIRMATIONS` confirmations. Only here
+/// does the old vault retire; below finality the call is
+/// `RotationNotConfirmed` and the old vault stays spendable.
+pub fn confirm_note_rotation(
+    registry: &mut BindingRegistry,
+    ledger: &ExitLedger,
+    staged: &NoteRotation,
+    confirmations: u32,
+) -> FxResult<u64> {
+    registry.confirm_rotation(
+        &staged.note_commitment,
+        &staged.rotation.new_outpoint,
+        confirmations,
+        ledger,
+    )
 }
 
 /// Sender must verify rotation outputs in full before co-signing:
@@ -993,7 +1039,24 @@ pub struct BindingRegistry {
     /// and a superseded vault may never be bound again (ss9.5: a
     /// spent/rotated vault backs nothing ever again).
     superseded: Vec<([u8; 33], Outpoint, u64)>,
+    /// Rotations staged by `begin_rotation`/`rotate` but not yet
+    /// confirmed on L1. A pending rotation changes NO live
+    /// binding: the old vault remains the note's live, spendable
+    /// binding until `confirm_rotation` finalizes it. At most
+    /// one pending rotation per note.
+    pending: Vec<PendingRotation>,
     network_tag: u8,
+}
+
+/// A staged, not-yet-confirmed rotation. The old vault in this
+/// record is still the note's live binding; the new vault is
+/// only reserved (it cannot be bound or rotated onto meanwhile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingRotation {
+    pub note_commitment: [u8; 33],
+    pub old_vault_outpoint: Outpoint,
+    pub new_vault_outpoint: Outpoint,
+    pub denomination_sats: u64,
 }
 
 impl BindingRegistry {
@@ -1004,6 +1067,7 @@ impl BindingRegistry {
             by_note: BTreeMap::new(),
             bindings: Vec::new(),
             superseded: Vec::new(),
+            pending: Vec::new(),
             network_tag,
         }
     }
@@ -1017,6 +1081,36 @@ impl BindingRegistry {
     /// Whether this vault's binding was retired by a rotation.
     pub fn is_superseded_vault(&self, vault_outpoint: &Outpoint) -> bool {
         self.superseded.iter().any(|(_, v, _)| v == vault_outpoint)
+    }
+    /// The note formerly bound to a superseded vault, if any.
+    /// History only, like `superseded_bindings`: it never
+    /// resolves a live binding. It exists so a confirmed exit
+    /// against a retired vault can be recognized — and loudly
+    /// refused — instead of silently dropped as unknown.
+    pub fn superseded_note_for_vault(&self, vault_outpoint: &Outpoint) -> Option<[u8; 33]> {
+        self.superseded
+            .iter()
+            .find(|(_, v, _)| v == vault_outpoint)
+            .map(|(note, _, _)| *note)
+    }
+    /// The staged rotation for this note, if one is pending.
+    pub fn pending_rotation_for_note(
+        &self,
+        note_commitment: &[u8; 33],
+    ) -> Option<PendingRotation> {
+        self.pending
+            .iter()
+            .find(|p| &p.note_commitment == note_commitment)
+            .copied()
+    }
+    /// All staged, unconfirmed rotations.
+    pub fn pending_rotations(&self) -> &[PendingRotation] {
+        &self.pending
+    }
+    /// Whether this vault is the reserved destination of a
+    /// pending (unconfirmed) rotation.
+    pub fn is_pending_new_vault(&self, vault_outpoint: &Outpoint) -> bool {
+        self.pending.iter().any(|p| &p.new_vault_outpoint == vault_outpoint)
     }
     /// Leaf index of the note's single binding, if it has one.
     pub fn binding_index_for_note(&self, note_commitment: &[u8; 33]) -> Option<u64> {
@@ -1090,6 +1184,25 @@ impl BindingRegistry {
                 return Err(ForceExitError::BindingMismatch);
             }
         }
+        // Pending rotations must sit on top of the live binding
+        // they would move: the note's live vault is still the
+        // pending record's OLD vault, the destination is neither
+        // live nor retired, and no note or destination is staged
+        // twice. A pending record that disagreed could retire a
+        // vault the note no longer sits on.
+        let mut pending_notes = BTreeSet::new();
+        let mut pending_dests = BTreeSet::new();
+        for p in &self.pending {
+            if !pending_notes.insert(p.note_commitment)
+                || !pending_dests.insert((p.new_vault_outpoint.tx_hash, p.new_vault_outpoint.vout))
+                || self.bound_vault_for_note(&p.note_commitment) != Some(p.old_vault_outpoint)
+                || self.by_vault
+                    .contains_key(&(p.new_vault_outpoint.tx_hash, p.new_vault_outpoint.vout))
+                || self.is_superseded_vault(&p.new_vault_outpoint)
+            {
+                return Err(ForceExitError::BindingMismatch);
+            }
+        }
         Ok(())
     }
     pub fn bind(
@@ -1111,6 +1224,11 @@ impl BindingRegistry {
         if self.is_superseded_vault(vault_outpoint) {
             return Err(ForceExitError::DoubleClaim);
         }
+        // A vault reserved as a pending rotation's destination
+        // cannot be bound out from under that rotation.
+        if self.is_pending_new_vault(vault_outpoint) {
+            return Err(ForceExitError::DoubleClaim);
+        }
         // F1: a note binds to exactly ONE vault. Without this check the
         // same note could be bound to a second vault, and — because the
         // binding leaf commits to the vault outpoint — both binding
@@ -1126,13 +1244,19 @@ impl BindingRegistry {
         self.bindings.push((*note_commitment, *vault_outpoint, denomination_sats));
         Ok(idx)
     }
-    /// Move a note's LIVE binding from its current vault to the
-    /// rotated vault (ss9.4 circulation; verdict follow-on N1).
+    /// Stage a rotation of a note's binding from its current
+    /// vault to the rotated vault (ss9.4 circulation; verdict
+    /// follow-on N1), WITHOUT moving the live binding.
     ///
-    /// Atomicity: every check below runs before any mutation, and
-    /// the live leaf is replaced IN PLACE at the note's existing
-    /// leaf index, so no observable registry state binds the note
-    /// twice or leaves it unbound-and-spendable. `bind` is never
+    /// The old vault stays the note's single live, spendable
+    /// binding until `confirm_rotation` finalizes the staged
+    /// rotation at `ROTATION_CONFIRMATIONS`; a rotation
+    /// transaction that never confirms therefore retires
+    /// nothing. Staging only reserves the destination and
+    /// records a `PendingRotation` (at most one per note).
+    ///
+    /// Atomicity: every check below runs before any mutation,
+    /// so a refused staging changes nothing. `bind` is never
     /// used for this and still refuses a second live binding.
     ///
     /// Holder authority: `authorizing_holder_pubkey` must be the
@@ -1149,17 +1273,18 @@ impl BindingRegistry {
     /// verified re-binding step from the old (`verify_rotation_outputs`).
     ///
     /// Spent exclusion: `ledger` is consulted before anything
-    /// moves. A note spent before rotation (per-note set, or its
-    /// old pair-derived nullifier) stays spent and cannot rotate
-    /// (`DoubleClaim`). After a successful rotation the old pair
-    /// has no live binding, so confirmed-exit import against the
-    /// old vault is refused while the new pair imports once.
+    /// is staged. A note spent before rotation (per-note set, or
+    /// its old pair-derived nullifier) stays spent and cannot
+    /// rotate (`DoubleClaim`). The same exclusion is re-checked
+    /// at confirmation, so an exit that wins the race against
+    /// the rotation keeps the note spent and unrotatable.
     ///
-    /// On success the superseded pair is appended to
-    /// `superseded_bindings` (audit history only) and the note's
-    /// unchanged leaf index is returned.
+    /// On success the note's unchanged leaf index is returned
+    /// and a `PendingRotation` is recorded; the superseded pair
+    /// is appended to `superseded_bindings` only when the
+    /// rotation later confirms (`confirm_rotation`).
     #[allow(clippy::too_many_arguments)]
-    pub fn rotate(
+    pub fn begin_rotation(
         &mut self,
         note_commitment: &[u8; 33],
         old_vault_outpoint: &Outpoint,
@@ -1223,13 +1348,109 @@ impl BindingRegistry {
         let new_key = (new_vault_outpoint.tx_hash, new_vault_outpoint.vout);
         if self.by_vault.contains_key(&new_key)
             || self.is_superseded_vault(new_vault_outpoint)
+            || self.is_pending_new_vault(new_vault_outpoint)
         {
             return Err(ForceExitError::DoubleClaim);
         }
-        // All checks passed: move the live binding in place. The
-        // leaf index (and `by_note`) never changes, the old vault
-        // leaves the live index in the same operation that inserts
-        // the new one, and the old pair survives only as history.
+        // One pending rotation per note: a second staging attempt
+        // must not silently repoint the note at another vault.
+        if self.pending_rotation_for_note(note_commitment).is_some() {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        // All checks passed: stage only. The live leaf, both live
+        // indexes and the anchored root are untouched, so the old
+        // vault's exit package keeps working until confirmation.
+        self.pending.push(PendingRotation {
+            note_commitment: *note_commitment,
+            old_vault_outpoint: bound_vault,
+            new_vault_outpoint: *new_vault_outpoint,
+            denomination_sats: bound_denom,
+        });
+        Ok(idx)
+    }
+    /// Compatibility name for `begin_rotation`. It stages the
+    /// rotation; it does NOT retire the old vault. The live
+    /// binding moves only in `confirm_rotation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate(
+        &mut self,
+        note_commitment: &[u8; 33],
+        old_vault_outpoint: &Outpoint,
+        old_vault: &VaultDescriptor,
+        new_vault_outpoint: &Outpoint,
+        new_vault: &VaultDescriptor,
+        expected_new_holder: &[u8; 33],
+        authorizing_holder_pubkey: &[u8; 33],
+        ledger: &ExitLedger,
+    ) -> FxResult<u64> {
+        self.begin_rotation(
+            note_commitment,
+            old_vault_outpoint,
+            old_vault,
+            new_vault_outpoint,
+            new_vault,
+            expected_new_holder,
+            authorizing_holder_pubkey,
+            ledger,
+        )
+    }
+    /// Finalize a staged rotation once the rotation transaction
+    /// has at least `ROTATION_CONFIRMATIONS` confirmations.
+    ///
+    /// Below finality this is `RotationNotConfirmed` and moves
+    /// nothing — the old vault stays live and spendable. At
+    /// finality the live leaf is replaced IN PLACE at the note's
+    /// existing leaf index (same index, recomputed leaf), the
+    /// old vault leaves the live index in the same operation
+    /// that inserts the new one, and the old pair survives only
+    /// as `superseded_bindings` history. Spent exclusion is
+    /// re-checked against `ledger` first: a note that exited
+    /// through the old vault while the rotation was pending
+    /// stays spent and cannot be rotated (`DoubleClaim`, and
+    /// the pending record is left for `abort_rotation`).
+    pub fn confirm_rotation(
+        &mut self,
+        note_commitment: &[u8; 33],
+        new_vault_outpoint: &Outpoint,
+        confirmations: u32,
+        ledger: &ExitLedger,
+    ) -> FxResult<u64> {
+        if !rotation_is_final(confirmations) {
+            return Err(ForceExitError::RotationNotConfirmed);
+        }
+        let pos = self
+            .pending
+            .iter()
+            .position(|p| &p.note_commitment == note_commitment)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        let pending = self.pending[pos];
+        if &pending.new_vault_outpoint != new_vault_outpoint {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        if ledger.is_note_spent(note_commitment)
+            || ledger
+                .is_nullifier_spent(&derive_nullifier(note_commitment, &pending.old_vault_outpoint))
+            || ledger
+                .is_nullifier_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
+        {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        // The live binding must still be the pending old pair.
+        let idx = self
+            .binding_index_for_note(note_commitment)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        let (bound_note, bound_vault, bound_denom) = self
+            .bindings
+            .get(idx as usize)
+            .copied()
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if bound_note != *note_commitment
+            || bound_vault != pending.old_vault_outpoint
+            || bound_denom != pending.denomination_sats
+        {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let new_key = (new_vault_outpoint.tx_hash, new_vault_outpoint.vout);
         let new_leaf = binding_leaf(
             note_commitment,
             new_vault_outpoint,
@@ -1238,11 +1459,26 @@ impl BindingRegistry {
         );
         self.leaves[idx as usize] = new_leaf;
         self.by_vault
-            .remove(&(old_vault_outpoint.tx_hash, old_vault_outpoint.vout));
+            .remove(&(bound_vault.tx_hash, bound_vault.vout));
         self.by_vault.insert(new_key, idx);
         self.bindings[idx as usize] = (*note_commitment, *new_vault_outpoint, bound_denom);
         self.superseded.push((bound_note, bound_vault, bound_denom));
+        self.pending.remove(pos);
         Ok(idx)
+    }
+    /// Abandon a staged rotation that will never confirm. The
+    /// old vault was never retired, so aborting only clears the
+    /// reservation and frees the note for a fresh attempt.
+    pub fn abort_rotation(
+        &mut self,
+        note_commitment: &[u8; 33],
+    ) -> FxResult<PendingRotation> {
+        let pos = self
+            .pending
+            .iter()
+            .position(|p| &p.note_commitment == note_commitment)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        Ok(self.pending.remove(pos))
     }
     /// Root over the binding leaves padded with per-level zero hashes
     /// (same depth-32 node hashing as `merkle.rs`).
@@ -1512,6 +1748,18 @@ pub struct ExitLedger {
     /// spend first spent it. Diagnostic only; exclusion never depends
     /// on the vault.
     first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
+    /// Audit log of confirmed exits someone tried to drop. Every
+    /// entry is a `drop_confirmed_exit` call that was refused:
+    /// dropping a confirmed exit is never silent and never Ok.
+    refused_drops: Vec<RefusedExitDrop>,
+}
+
+/// One refused attempt to drop a verified confirmed exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedExitDrop {
+    pub vault_outpoint: Outpoint,
+    pub nullifier: [u8; 32],
+    pub note_commitment: [u8; 33],
 }
 
 impl ExitLedger {
@@ -1529,6 +1777,48 @@ impl ExitLedger {
     /// Read-only audit record (nullifier -> first spending vault).
     pub fn first_spent_by(&self) -> &BTreeMap<[u8; 32], ([u8; 32], u32)> {
         &self.first_spent_by
+    }
+    /// Audit log of refused confirmed-exit drops, in refusal order.
+    pub fn refused_drops(&self) -> &[RefusedExitDrop] {
+        &self.refused_drops
+    }
+    /// The explicit, logged error path for dropping an exit.
+    ///
+    /// A confirmed exit is never droppable: if `evidence`
+    /// verifies as a genuine confirmed exit — the registry's
+    /// bound (or formerly bound, for a retired vault)
+    /// (note, vault) pair, the pair-derived nullifier, and the
+    /// exact `EXIT_MARKER` OP_RETURN — the call appends a
+    /// `RefusedExitDrop` to the audit log and fails with
+    /// `ConfirmedExitDropRefused`. It spends nothing and loses
+    /// nothing: the same evidence still imports afterwards.
+    /// Evidence that does not verify is not a confirmed exit
+    /// and is refused as `BindingMismatch` without a log entry.
+    /// There is deliberately no Ok result from this method.
+    pub fn drop_confirmed_exit(
+        &mut self,
+        registry: &BindingRegistry,
+        evidence: &ConfirmedExitEvidence,
+    ) -> FxResult<()> {
+        let note = registry
+            .bound_note_for_vault(&evidence.vault_outpoint)
+            .or_else(|| registry.superseded_note_for_vault(&evidence.vault_outpoint))
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if evidence.nullifier != derive_nullifier(&note, &evidence.vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
+        expected_opreturn.extend_from_slice(EXIT_MARKER);
+        expected_opreturn.extend_from_slice(&evidence.nullifier);
+        if evidence.nullifier_opreturn != expected_opreturn {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        self.refused_drops.push(RefusedExitDrop {
+            vault_outpoint: evidence.vault_outpoint,
+            nullifier: evidence.nullifier,
+            note_commitment: note,
+        });
+        Err(ForceExitError::ConfirmedExitDropRefused)
     }
     /// Mark one verified (note, nullifier, vault) exit spent. Shared
     /// by import and by the L1 harness; per-note AND per-nullifier
