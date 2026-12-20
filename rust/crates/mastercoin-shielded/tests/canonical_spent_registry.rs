@@ -23,11 +23,25 @@
 //!   ordinary UNBOUND note still spends normally (plan 2.8) but
 //!   its spent key image can never be bound retroactively.
 //!
+//! Slice 2 adds the durability + queue-race halves of the same
+//! attack (the registry wired through WAL replay and reservations):
+//! - Direction A across restart: L1 exit -> `replay_from_wal` ->
+//!   in-pool spend refused, replayed state root identical.
+//! - Direction B across restart: in-pool spend -> replay -> L1
+//!   exit import refused even against a FRESH exit ledger (the
+//!   pool registry alone carries the spent fact).
+//! - Queued-spend race: a queued (reserved) in-pool spend blocks
+//!   the L1 exit import, and the refused import neither writes
+//!   the ledger nor bricks the pending epoch flush.
+//!
 //! Mutation check (security rule B.12): deleting the
 //! `is_key_image_spent_or_reserved` registry check in
 //! `queue_transfer_m2`/`apply_transfer_m2_inner`, or the
 //! `check_l1_exit_unspent` pre-check in `import_confirmed_l1_exit`,
-//! makes Direction A / Direction B respectively fail.
+//! makes Direction A / Direction B respectively fail. Deleting the
+//! WAL append in `register_bound_note`/`import_confirmed_l1_exit`
+//! (or either replay arm) makes the across-restart tests fail;
+//! deleting the reserved-token check makes the queue-race test fail.
 
 use mastercoin_shielded::force_exit::{
     derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger, Outpoint,
@@ -41,6 +55,30 @@ use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempWalGuard(PathBuf);
+
+impl TempWalGuard {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self(std::env::temp_dir().join(format!(
+            "msc-spent-registry-{label}-{}-{nanos}.wal",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for TempWalGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 const POOL_ID: [u8; 32] = [0x30u8; 32];
 const ASSET: u32 = 3;
@@ -60,7 +98,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let mut pool = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, None).unwrap();
+    fixture_with_wal(None)
+}
+
+fn fixture_with_wal(wal_path: Option<PathBuf>) -> Fixture {
+    let mut pool = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, wal_path).unwrap();
     let mut meta = Vec::new();
     let mut commitments = Vec::new();
     for i in 0..4u64 {
@@ -257,4 +299,139 @@ fn registration_refusals_and_unbound_spend_still_works() {
         Ok(true)
     );
     assert!(f.pool.register_bound_note(&f.commitments[0], token0).is_err());
+}
+
+/// Direction A across a restart (slice 2): the L1-exit spent mark
+/// and the lineage registration are WAL facts, so a pool rebuilt
+/// by `replay_from_wal` still refuses the exited note in-pool and
+/// reproduces the exact pre-restart state root.
+#[test]
+fn l1_exit_survives_wal_replay_then_pool_spend_refused() {
+    let guard = TempWalGuard::new("exit-then-restart");
+    let mut f = fixture_with_wal(Some(guard.0.clone()));
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    let root_before_restart = f.pool.state_root();
+    let commitment0 = f.commitments[0];
+    drop(f);
+
+    let (mut replayed, torn) =
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(replayed.state_root(), root_before_restart);
+    assert_eq!(
+        replayed.spent_registry.lineage(&commitment0).unwrap().state,
+        LineageState::Spent { how: SpentHow::L1Exit, height: EXIT_HEIGHT }
+    );
+
+    // ATTACK: spend the exited note in-pool on the restarted pool.
+    let submit_err = replayed
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED after restart: L1-exited note spent in-pool");
+    assert!(submit_err.contains("already spent"), "got: {submit_err}");
+    let queue_err = replayed
+        .queue_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED after restart via queue");
+    assert!(queue_err.contains("already spent"), "got: {queue_err}");
+    assert_eq!(replayed.state_root(), root_before_restart);
+}
+
+/// Direction B across a restart (slice 2): replay re-runs the pool
+/// spend through the restored lineage, so the registry — not the
+/// (fresh, empty) exit ledger — refuses the later L1 exit import.
+#[test]
+fn pool_spend_survives_wal_replay_then_l1_exit_refused() {
+    let guard = TempWalGuard::new("spend-then-restart");
+    let mut f = fixture_with_wal(Some(guard.0.clone()));
+    let (_binding, _ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+    let commitment0 = f.commitments[0];
+
+    f.pool.submit_transfer_m2(&bytes).expect("first spend is legitimate");
+    drop(f);
+
+    let (mut replayed, torn) =
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(
+        replayed.spent_registry.lineage(&commitment0).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 }
+    );
+
+    // Operator rescan rebuilds binding + ledger from L1: both are
+    // fresh and know nothing of the in-pool spend.
+    let mut fresh_binding = BindingRegistry::new(0);
+    fresh_binding.bind(&commitment0, &vault, 100_000).unwrap();
+    let mut fresh_ledger = ExitLedger::new();
+
+    // ATTACK: exit the pool-spent note on L1 after the restart.
+    let err = replayed
+        .import_confirmed_l1_exit(
+            &mut fresh_ledger,
+            &fresh_binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        )
+        .expect_err("ATTACK SUCCEEDED after restart: pool-spent note exited on L1");
+    assert!(err.contains("already spent"), "got: {err}");
+    assert!(
+        !fresh_ledger.is_note_spent(&commitment0),
+        "refused import must not write the fresh exit ledger"
+    );
+    assert!(!replayed.spent_registry.is_pair_nullifier_spent(&pair_nf));
+}
+
+/// Queue race (slice 2): a queued-but-unflushed in-pool spend of a
+/// bound note blocks the L1 exit import, and the refusal leaves
+/// the pending batch flushable instead of bricking the epoch.
+#[test]
+fn queued_pool_spend_blocks_l1_exit_import() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+
+    f.pool.queue_transfer_m2(&bytes).expect("queueing the first spend is legitimate");
+
+    // ATTACK: exit the queued note on L1 before the epoch flushes.
+    let err = f
+        .pool
+        .import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        )
+        .expect_err("ATTACK SUCCEEDED: queued note exited on L1");
+    assert!(err.contains("already queued"), "got: {err}");
+    assert!(!ledger.is_note_spent(&f.commitments[0]));
+    assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+
+    // The refusal did not brick the batch: the queued spend still
+    // flushes, after which the exit is refused as spent.
+    f.pool.flush_epoch(None).expect("pending batch must still flush");
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 }
+    );
+    let err = f
+        .pool
+        .import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        )
+        .expect_err("ATTACK SUCCEEDED after flush: pool-spent note exited on L1");
+    assert!(err.contains("already spent"), "got: {err}");
+    assert!(!ledger.is_note_spent(&f.commitments[0]));
 }
