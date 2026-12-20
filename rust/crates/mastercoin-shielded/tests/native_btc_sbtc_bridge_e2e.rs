@@ -286,6 +286,18 @@ fn census_c1_pegin_deposit_binding_and_replay_refused() {
     // Fresh deposit id mints.
     assert!(st.peg_in_bound(c2, p2, env2, &"d".repeat(64)).is_ok());
     assert_eq!(st.notes.len(), 2);
+    // Regression (#626 build-fix): an epoch flush stages a clone of the
+    // pool; the flush must not lose the consumed-deposit set, so a
+    // deposit minted before the flush is still replay-refused after it.
+    let (_cp, _opret) = st.flush_epoch(None).expect("flush after peg-ins");
+    assert!(st.pegin_deposit_ids.contains(&dep));
+    assert!(st.pegin_deposit_ids.contains(&"d".repeat(64)));
+    let (c3, p3, env3) = build_hybrid_pegin_note(&w.address(), 1, 7000, b"c1c").unwrap();
+    assert!(st.peg_in_bound(c3, p3, env3.clone(), &dep).is_err());
+    assert_eq!(st.notes.len(), 2);
+    // A genuinely fresh deposit still mints after the flush.
+    assert!(st.peg_in_bound(c3, p3, env3, &"e".repeat(64)).is_ok());
+    assert_eq!(st.notes.len(), 3);
 }
 
 /// Census C6 attack (in-layer): the bridge RPC client refuses, BEFORE

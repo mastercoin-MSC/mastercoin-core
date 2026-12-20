@@ -514,6 +514,14 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
+            // Census C1 replay guard is pool state: the staged clone must
+            // carry the real consumed-deposit set, not an empty default.
+            // `apply_transfer_m2_inner`/`state_root` do not read it today
+            // and the commit below does not copy it back (live `self`
+            // keeps its own set), so an empty set would happen to be
+            // unobservable right now — but a faithful clone keeps the
+            // staged pool's invariants intact if either ever does.
+            pegin_deposit_ids: self.pegin_deposit_ids.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
