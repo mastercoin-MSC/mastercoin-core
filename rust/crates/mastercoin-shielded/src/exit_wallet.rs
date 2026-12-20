@@ -32,6 +32,17 @@
 //!    `exit_l1`'s serializer, and proves the signed transaction
 //!    stripped of its witness is byte-identical to the unsigned bytes
 //!    the holder reviewed — the reviewed bytes are the spent bytes.
+//! 4. **Canonical-registry submission** ([`submit_force_exit`], #306
+//!    production wiring on the slice 1-3 `SpentRegistry`): once the
+//!    holder's exit has confirmed on L1 and the sync layer has
+//!    produced [`ConfirmedExitEvidence`] for it, the holder-facing
+//!    endpoint submits the exit THROUGH the pool's one canonical
+//!    spent registry (`ShieldedPoolState::import_confirmed_l1_exit`)
+//!    — never through `ExitLedger` alone, which is a verification
+//!    helper and, on its own, knows nothing of in-pool spends. An
+//!    exit for a note the registry already shows spent — by an
+//!    earlier L1 exit, by an in-pool spend, or by this same exit
+//!    submitted twice — is refused before anything mutates.
 //!
 //! Exit transaction shape (pinned from `force_exit`, unchanged):
 //! version 2, a single input spending the vault outpoint with
@@ -70,9 +81,10 @@ use crate::exit_l1::{
     SerializedExit, DUST_LIMIT_SATS,
 };
 use crate::force_exit::{
-    build_unilateral_exit, derive_nullifier, ExitPackage, ExitTx, ForceExitError, Outpoint,
-    CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
+    build_unilateral_exit, derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger,
+    ExitPackage, ExitTx, ForceExitError, Outpoint, CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
 };
+use crate::pool_server::ShieldedPoolState;
 use crate::sha256::sha256;
 
 /// Payout floor: no wallet-built (or wallet-audited) exit may pay the
@@ -114,6 +126,10 @@ pub enum ExitWalletError {
     NotAnExitTx(&'static str),
     /// A field disagrees with the position it was audited against.
     PositionMismatch(&'static str),
+    /// The canonical spent registry (via the pool import path)
+    /// refused the exit — e.g. the note is already spent there, by
+    /// an earlier L1 exit, an in-pool spend, or a queued spend.
+    RegistryRefusal(String),
 }
 
 impl std::fmt::Display for ExitWalletError {
@@ -121,6 +137,9 @@ impl std::fmt::Display for ExitWalletError {
         match self {
             Self::ForceExit(e) => write!(f, "force-exit check failed: {e}"),
             Self::L1(e) => write!(f, "L1 serialization failed: {e}"),
+            Self::RegistryRefusal(msg) => {
+                write!(f, "canonical spent registry refused the exit: {msg}")
+            }
             Self::FeeEatsPayoutFloor {
                 payout_sats,
                 floor_sats,
@@ -615,4 +634,111 @@ pub fn audit_signed_exit(
         return Err(ExitWalletError::PositionMismatch("witness preimage"));
     }
     Ok(parsed)
+}
+
+/// Receipt of a force-exit successfully submitted through the
+/// canonical spent registry by [`submit_force_exit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmittedForceExit {
+    pub note_commitment: [u8; 33],
+    /// The (note, vault) pair nullifier the exit published.
+    pub nullifier: [u8; 32],
+    /// L1 height at which the exit confirmed, as recorded in the
+    /// canonical registry's lineage.
+    pub confirmed_height: u32,
+    pub payout_sats: u64,
+}
+
+/// Holder-facing endpoint: submit this position's *confirmed*
+/// force-exit through the pool's ONE canonical [`SpentRegistry`]
+/// (#306 production wiring, slices 1-3).
+///
+/// Flow: the holder built and broadcast the exit with
+/// [`build_signed_exit`]; once it confirms, the sync layer produces
+/// `evidence` from the confirmed block (`exit_l1` scanning). This
+/// endpoint is the single wallet path that turns that confirmation
+/// into pool state, and it does so exclusively via
+/// `ShieldedPoolState::import_confirmed_l1_exit` — the pool verifies
+/// the evidence, pre-checks its canonical registry, WAL-records,
+/// and only then writes the spent fact to BOTH the registry and the
+/// `ExitLedger` audit record. This function never calls
+/// `ExitLedger::import_confirmed_exit` itself: the ledger alone is
+/// a separate-ledger view that knows nothing of in-pool spends, and
+/// submitting through it would re-open the exit-then-spend /
+/// spend-then-exit double-spend the canonical registry exists to
+/// close.
+///
+/// Refusals (nothing mutates on any of them):
+/// - the signed bytes do not audit against `position`
+///   ([`audit_signed_exit`]);
+/// - `evidence` does not name exactly this position's (vault,
+///   pair-nullifier) exit, or the binding registry does not bind
+///   this position's note to this position's vault — a holder can
+///   only submit their own bound exit, never replay someone else's
+///   evidence under their position (or vice versa);
+/// - the canonical registry already shows the note spent — by an
+///   earlier L1 exit, by an in-pool spend, or queued to spend — or
+///   this same exit was already submitted (double-exit replay):
+///   [`ExitWalletError::RegistryRefusal`], surfaced from the
+///   registry pre-check the pool import runs before any write.
+///
+/// [`SpentRegistry`]: crate::pool_server::SpentRegistry
+#[allow(clippy::too_many_arguments)]
+pub fn submit_force_exit(
+    pool: &mut ShieldedPoolState,
+    exit_ledger: &mut ExitLedger,
+    binding_registry: &BindingRegistry,
+    position: &ExitPosition,
+    signed_raw: &[u8],
+    evidence: &ConfirmedExitEvidence,
+    confirmed_height: u32,
+) -> ExitWalletResult<SubmittedForceExit> {
+    // The spent bytes are the audited bytes: strict-parse and pin
+    // every field (vault, locktime, nullifier, destinations,
+    // preimage, witness script) against the holder's position.
+    let parsed = audit_signed_exit(position, signed_raw)?;
+    let pkg = &position.package;
+    // The confirmation evidence must be for THIS exit — same vault
+    // outpoint, same pair nullifier the audited bytes publish.
+    if evidence.vault_outpoint != pkg.vault_outpoint || evidence.nullifier != pkg.nullifier {
+        return Err(ExitWalletError::PositionMismatch(
+            "evidence does not name this position's exit",
+        ));
+    }
+    // The position's note must be the note actually bound to this
+    // vault; the pool import sources the note from the binding
+    // registry, and this pin makes the holder-side mismatch a
+    // refusal here instead of a silent burn of a different note.
+    if binding_registry.bound_vault_for_note(&pkg.note_commitment) != Some(pkg.vault_outpoint) {
+        return Err(ForceExitError::BindingMismatch.into());
+    }
+    // Canonical spent check BEFORE the import, for a typed wallet
+    // refusal; the pool import re-runs this same check under `&mut`
+    // before writing anything, so the spend decision is the
+    // registry's either way — never this wallet's, never the
+    // ledger's alone.
+    pool.spent_registry
+        .check_l1_exit_unspent(&pkg.note_commitment, &pkg.nullifier)
+        .map_err(ExitWalletError::RegistryRefusal)?;
+    let imported = pool
+        .import_confirmed_l1_exit(
+            exit_ledger,
+            binding_registry,
+            Some(evidence),
+            confirmed_height,
+        )
+        .map_err(ExitWalletError::RegistryRefusal)?;
+    if !imported {
+        // Defensive: `Some` evidence that verified this far always
+        // imports; a false here means no spent fact was written.
+        return Err(ExitWalletError::RegistryRefusal(
+            "confirmed exit was not imported".into(),
+        ));
+    }
+    Ok(SubmittedForceExit {
+        note_commitment: pkg.note_commitment,
+        nullifier: pkg.nullifier,
+        confirmed_height,
+        payout_sats: parsed.payout_sats,
+    })
 }
