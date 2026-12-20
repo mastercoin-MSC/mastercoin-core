@@ -512,6 +512,288 @@ fn refund_credits_the_maker() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// No-gameable-leg criteria (Antony, 20 Dec 2026; SECURITY-CHECKLIST B.1/B.2/B.11)
+// ---------------------------------------------------------------------------
+
+use mastercoin_swap::omni_leg::OMNI_REFERENCE_DUST_SATS;
+use mastercoin_swap::omni_p2sh_leg::{OmniP2shLockDescriptor, OmniP2shNetwork};
+use mastercoin_wire::script::p2sh_script_pubkey;
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w == needle)
+}
+
+/// Opcode stream of a script with data pushes skipped, so opcode-valued bytes
+/// inside pushed data cannot hide or fake an opcode.
+fn opcode_stream(script: &[u8]) -> Vec<u8> {
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < script.len() {
+        let b = script[i];
+        if (0x01..=0x4b).contains(&b) {
+            i += 1 + b as usize;
+        } else if b == 0x4c {
+            i += 2 + script[i + 1] as usize;
+        } else {
+            ops.push(b);
+            i += 1;
+        }
+    }
+    ops
+}
+
+/// Criterion 1 / attack A1: the refund path is an absolute OP_CLTV deadline.
+/// It is refused before the deadline and succeeds after it, for every coin at
+/// the lock address, and no OP_CSV (per-coin) variant is constructible.
+#[test]
+fn refund_completeness_absolute_cltv_never_csv() {
+    let s = spend(Network::Mainnet, DEADLINE, 10_000);
+    let spk = &s.lock.script_pubkey;
+    let claim = s.sign_claim(&key(b"taker"), &preimage()).unwrap();
+    let refund = s.sign_refund(&key(b"maker")).unwrap();
+
+    // The honest taker can claim from the first block; the honest maker can
+    // always reach the refund once the deadline passes.
+    assert_eq!(spend_valid_at(&claim, spk, 1), Ok(()));
+    assert_eq!(
+        spend_valid_at(&refund, spk, DEADLINE),
+        Err("non-final".into())
+    );
+    assert_eq!(spend_valid_at(&refund, spk, DEADLINE + 1), Ok(()));
+    assert_eq!(spend_valid_at(&refund, spk, DEADLINE + 100_000), Ok(()));
+
+    // The produced redeem script uses OP_CHECKLOCKTIMEVERIFY (0xb1) and never
+    // OP_CHECKSEQUENCEVERIFY (0xb2): a per-coin timelock is not constructible
+    // through the descriptor API.
+    let ops = opcode_stream(&s.lock.redeem_script);
+    assert!(ops.contains(&0xb1), "refund branch must use OP_CLTV");
+    assert!(!ops.contains(&0xb2), "redeem script must not contain OP_CSV");
+    assert!(OmniP2shSpendLockDescriptor::new(
+        key(b"taker").compressed_pubkey(),
+        key(b"maker").compressed_pubkey(),
+        sha256(&preimage()),
+        0,
+    )
+    .is_err());
+    assert!(OmniP2shSpendLockDescriptor::new(
+        key(b"taker").compressed_pubkey(),
+        key(b"maker").compressed_pubkey(),
+        sha256(&preimage()),
+        500_000_000,
+    )
+    .is_err());
+
+    // A hand-built CSV variant of the redeem script is refused at execution:
+    // the interpreter has no OP_CSV, so the spend cannot be validated.
+    let mut csv_script = s.lock.redeem_script.clone();
+    let cltv_pos = csv_script
+        .iter()
+        .position(|&b| b == 0xb1)
+        .expect("CLTV opcode present");
+    csv_script[cltv_pos] = 0xb2;
+    let csv_spk = p2sh_script_pubkey(&hash160(&csv_script));
+    let mut tx = s.refund_tx_template().unwrap();
+    let digest = independent_sighash(&tx, &csv_script);
+    let mut sig = key(b"maker").sign_ecdsa_der(&digest);
+    sig.push(1);
+    let mut script_sig = Vec::new();
+    push_data(&mut script_sig, &sig).unwrap();
+    script_sig.push(0x00);
+    push_data(&mut script_sig, &csv_script).unwrap();
+    tx.inputs[0].script_sig = script_sig;
+    assert_eq!(
+        spend_valid_at(&tx, &csv_spk, DEADLINE + 1),
+        Err("unsupported opcode 0xb2".into())
+    );
+}
+
+/// Criterion 2 / attack A2: after the taker reveals the secret, the maker
+/// cannot abort and reclaim while the taker cannot claim. The claim stays
+/// valid, the refund stays refused until the deadline, the maker cannot use
+/// the claim branch, and both spends target the same outpoint so only one
+/// can ever confirm.
+#[test]
+fn abort_after_reveal_cannot_reclaim() {
+    let s = spend(Network::Mainnet, DEADLINE, 10_000);
+    let spk = &s.lock.script_pubkey;
+    let claim = s.sign_claim(&key(b"taker"), &preimage()).unwrap();
+    let refund = s.sign_refund(&key(b"maker")).unwrap();
+
+    // Same funding outpoint: claim and refund are mutually exclusive spends.
+    assert_eq!(
+        claim.inputs[0].previous_output,
+        refund.inputs[0].previous_output
+    );
+
+    // After reveal (claim broadcast before the deadline) the maker refund is
+    // still refused, while the taker claim executes.
+    assert_eq!(spend_valid_at(&claim, spk, DEADLINE), Ok(()));
+    assert_eq!(
+        spend_valid_at(&refund, spk, DEADLINE),
+        Err("non-final".into())
+    );
+
+    // The maker, even knowing the revealed preimage, cannot take the claim
+    // branch: the branch checks the taker key.
+    let mut forged = s.claim_tx_template().unwrap();
+    let digest = independent_sighash(&forged, &s.lock.redeem_script);
+    let mut sig = key(b"maker").sign_ecdsa_der(&digest);
+    sig.push(1);
+    let mut script_sig = Vec::new();
+    push_data(&mut script_sig, &sig).unwrap();
+    push_data(&mut script_sig, &preimage()).unwrap();
+    script_sig.push(0x51);
+    push_data(&mut script_sig, &s.lock.redeem_script).unwrap();
+    forged.inputs[0].script_sig = script_sig;
+    assert_eq!(
+        spend_valid_at(&forged, spk, DEADLINE),
+        Err("NULLFAIL".into())
+    );
+
+    // The taker claim remains available after the deadline too, so the maker
+    // gains no exclusive window by waiting.
+    assert_eq!(spend_valid_at(&claim, spk, DEADLINE + 1), Ok(()));
+}
+
+/// Criterion 3: timeout ordering T_omni > T_counterparty + margin, tested at
+/// the boundary. Equality does not satisfy the strict ordering.
+#[test]
+fn timeout_ordering_strict_with_margin_at_boundary() {
+    let ordering_ok = |t_omni: u32, t_counterparty: u32, margin: u32| -> bool {
+        u64::from(t_omni) > u64::from(t_counterparty) + u64::from(margin)
+    };
+    let (t_b, margin) = (800_000u32, 144u32);
+    assert!(!ordering_ok(t_b + margin, t_b, margin), "equality must fail");
+    assert!(!ordering_ok(t_b, t_b, margin));
+    assert!(ordering_ok(t_b + margin + 1, t_b, margin));
+
+    // Execution at the boundary: with T_omni = T_counterparty + margin + 1,
+    // the claim still executes and the refund is still refused at the last
+    // height covered by the margin; the refund opens one block later.
+    let t_a = t_b + margin + 1;
+    let s = spend(Network::Mainnet, t_a, 10_000);
+    let spk = &s.lock.script_pubkey;
+    let claim = s.sign_claim(&key(b"taker"), &preimage()).unwrap();
+    let refund = s.sign_refund(&key(b"maker")).unwrap();
+    assert_eq!(spend_valid_at(&claim, spk, t_b + margin), Ok(()));
+    assert_eq!(
+        spend_valid_at(&refund, spk, t_b + margin),
+        Err("non-final".into())
+    );
+    assert_eq!(spend_valid_at(&refund, spk, t_a + 1), Ok(()));
+}
+
+/// Criterion 4: griefing economics. Neither spend creates BTC: the fee comes
+/// out of the locked funding on both paths, so a party that aborts and takes
+/// the refund recovers strictly less than it locked, while the counterparty
+/// that never acted loses nothing.
+#[test]
+fn griefing_abort_costs_the_aborting_party_the_fee() {
+    let s = spend(Network::Mainnet, DEADLINE, 10_000);
+    assert_eq!(s.fee_sats, 500);
+    assert_eq!(OMNI_REFERENCE_DUST_SATS, 546);
+    let (taker_sk, maker_sk) = (key(b"taker"), key(b"maker"));
+
+    let claim = s.sign_claim(&taker_sk, &preimage()).unwrap();
+    let claim_total: u64 = claim.outputs.iter().map(|o| o.value).sum();
+    assert_eq!(claim_total, 10_000 - 500);
+    // Taker receives the reference dust; maker change is what remains.
+    assert_eq!(claim.outputs.last().unwrap().value, OMNI_REFERENCE_DUST_SATS);
+
+    let refund = s.sign_refund(&maker_sk).unwrap();
+    let refund_total: u64 = refund.outputs.iter().map(|o| o.value).sum();
+    assert_eq!(refund_total, 10_000 - 500);
+    assert_eq!(refund.outputs[1].value, 10_000 - 500);
+    assert!(refund.outputs[1].value < s.funding_btc_sats);
+}
+
+/// Criterion 5 / attack A3: secret safety. The refund path never carries the
+/// preimage, the redeem script commits only to its hash, the preimage is
+/// pinned to 32 bytes, and non-minimal push encodings are refused.
+#[test]
+fn secret_safety_refund_never_leaks_preimage() {
+    let s = spend(Network::Mainnet, DEADLINE, 10_000);
+    let spk = s.lock.script_pubkey.clone();
+    let pre = preimage();
+    let refund = s.sign_refund(&key(b"maker")).unwrap();
+    let claim = s.sign_claim(&key(b"taker"), &pre).unwrap();
+
+    // Only the claim carries the preimage; neither the refund transaction nor
+    // the redeem script contains it.
+    assert!(contains(&claim.inputs[0].script_sig, &pre));
+    assert!(!contains(&refund.serialize(), &pre));
+    assert!(!contains(&refund.inputs[0].script_sig, &pre));
+    assert!(!contains(&s.lock.redeem_script, &pre));
+    assert!(contains(&s.lock.redeem_script, &sha256(&pre)));
+
+    // OP_FALSE in the refund is the single-byte empty push (0x00), exactly.
+    let sig_len = refund.inputs[0].script_sig[0] as usize;
+    assert_eq!(refund.inputs[0].script_sig[1 + sig_len], 0x00);
+
+    // A wrong 32-byte preimage is refused before signing.
+    let mut wrong = pre;
+    wrong[0] ^= 1;
+    assert!(s.sign_claim(&key(b"taker"), &wrong).is_err());
+
+    // Non-minimal encodings are refused at execution: the preimage pushed
+    // with OP_PUSHDATA1, and OP_FALSE encoded as OP_PUSHDATA1 with length 0.
+    let mut bad_claim = claim.clone();
+    let mut script_sig = Vec::new();
+    let sig_end = 1 + claim.inputs[0].script_sig[0] as usize;
+    script_sig.extend_from_slice(&claim.inputs[0].script_sig[..sig_end]);
+    script_sig.push(0x4c);
+    script_sig.push(32);
+    script_sig.extend_from_slice(&pre);
+    script_sig.push(0x51);
+    push_data(&mut script_sig, &s.lock.redeem_script).unwrap();
+    bad_claim.inputs[0].script_sig = script_sig;
+    assert_eq!(
+        spend_valid_at(&bad_claim, &spk, 1),
+        Err("MINIMALDATA".into())
+    );
+
+    let mut bad_refund = refund.clone();
+    let mut script_sig = Vec::new();
+    let sig_end = 1 + refund.inputs[0].script_sig[0] as usize;
+    script_sig.extend_from_slice(&refund.inputs[0].script_sig[..sig_end]);
+    script_sig.extend_from_slice(&[0x4c, 0x00]);
+    push_data(&mut script_sig, &s.lock.redeem_script).unwrap();
+    bad_refund.inputs[0].script_sig = script_sig;
+    assert_eq!(
+        spend_valid_at(&bad_refund, &spk, DEADLINE + 1),
+        Err("MINIMALDATA".into())
+    );
+}
+
+/// The part (a) lock descriptor and the part (b) spend descriptor describe
+/// the same leg: identical redeem script, script hash and scriptPubKey for
+/// the same parameters.
+#[test]
+fn leg_and_spend_descriptors_agree() {
+    let taker = key(b"taker").compressed_pubkey();
+    let maker = key(b"maker").compressed_pubkey();
+    let hash = sha256(&preimage());
+    let leg = OmniP2shLockDescriptor::derive(
+        OmniP2shNetwork::Mainnet,
+        &hash,
+        &taker,
+        &maker,
+        DEADLINE,
+        1,
+        TOKENS,
+    )
+    .unwrap();
+    let spend_lock = lock(hash, DEADLINE);
+    assert_eq!(leg.redeem_script, spend_lock.redeem_script);
+    assert_eq!(leg.script_hash, spend_lock.script_hash);
+    assert_eq!(leg.script_pubkey, spend_lock.script_pubkey);
+    assert_eq!(script_of(&leg.address), spend_lock.script_pubkey);
+}
+
 /// A mainnet refund either refuses a witness maker address or credits it.
 #[test]
 fn mainnet_refund_to_a_witness_address_credits_the_maker() {
