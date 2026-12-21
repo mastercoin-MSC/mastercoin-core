@@ -15,17 +15,21 @@ verifier mirror (milestone doc §2.2). A schedule-v0 lock must not
 hold value. REGTEST ONLY: no signet/mainnet broadcast, no real
 funds, anywhere in this gate.
 
-## 1. STATUS: BLOCKED in the authoring sandbox — live run not yet executed
+## 1. STATUS: BLOCKED again (follow-up job 20261220-2006) — live run still not executed
 
 Honest status, stated before anything else: **the live `omnicored`
 run was not executed in the session that authored this stack**,
-because no daemon could be built or reached from that sandbox. No
-in-crate simulation is substituted for the live proof; the sections
-marked OBSERVED are only what was actually observed, INFERRED is
-code reading, and EXPECTED is the assertion list the harness checks
-when run on an allowed host. No txids exist yet; none are invented
-here. Gate 1 stays **open** until §5's run completes and its
-evidence JSON is pasted into §6 / the PR.
+because no daemon could be built or reached from that sandbox, and
+**the dedicated follow-up job 20261220-2006, whose sole task was to
+execute §5 inside the `linux-ci` guest, was blocked by the same SSH
+surface denial from the Lenovo host sandbox** (see §1.3 for the
+verbatim probes). No in-crate simulation is substituted for the
+live proof; the sections marked OBSERVED are only what was actually
+observed, INFERRED is code reading, and EXPECTED is the assertion
+list the harness checks when run on an allowed host. No txids exist
+yet; none are invented here. Gate 1 stays **open** until §5's run
+completes and its evidence JSON is pasted into §6 / the PR. The
+standing condition in §0 is unchanged by this follow-up.
 
 ### 1.1 OBSERVED — environment probes (Windows host `vo-lenovo`, sandbox)
 
@@ -75,6 +79,38 @@ self-verification). The Rust example could **not** be compiled here
 compiled demo/e2e (`prototype_demo.rs`, `prototype_e2e.rs`) and
 must be compiled as the first step of §5 — treat a compile failure
 there as a harness bug to fix on this branch, not as Gate 1 data.
+
+### 1.3 OBSERVED — follow-up job 20261220-2006 probes (Windows host `vo-lenovo`, 2026-12-20)
+
+This job's instructions were to run §5 **inside** the `linux-ci`
+guest via `ssh -p 2223 ci@127.0.0.1`, and to stop and report the
+blocker immediately if that SSH surface was denied again, without
+substituting any in-crate simulation. It was denied at socket
+`connect()` level, before any TCP handshake, authentication, or
+host-key exchange — so nothing can be inferred here about whether
+the guest itself is up, whether the Rust example compiles on the
+guest, or whether the live assertions in §3 hold:
+
+| Probe (2026-12-20T20:07-05:00, `vo-lenovo`) | Result (verbatim shape) |
+| --- | --- |
+| `ssh -p 2223 -o BatchMode=yes -o ConnectTimeout=10 ci@127.0.0.1` | `ssh: connect to host 127.0.0.1 port 2223: Permission denied` (exit 255) |
+| `ssh -v -p 2223 … ci@127.0.0.1` | `debug1: Connecting to 127.0.0.1 [127.0.0.1] port 2223.` then `debug1: connect to address 127.0.0.1 port 2223: Permission denied` |
+| Raw `TcpClient` `BeginConnect('127.0.0.1', 2223)` (independent of OpenSSH) | `An attempt was made to access a socket in a way forbidden by its access permissions 127.0.0.1:2223` |
+| Same SSH retried unsandboxed (`require_escalated`) | `tool denied: unsandboxed execution requires human approval, but approval prompts are disabled` |
+| `Get-Command omnicored, bitcoind, cargo, rustc` | all `MISSING` (host sandbox still has no daemon/toolchain; `python 3.12` only) |
+| `python -m py_compile contrib/mastercoin/tools/regtest_pqsb_gate1.py` | PASS |
+| `python contrib/mastercoin/tools/regtest_pqsb_gate1.py --offline-selfcheck` | `offline-selfcheck: PASS (ripemd160 vectors, k=1/k=2 addresses, RFC6979 funding-tx signature)` |
+
+The second probe corroborates the first through a different layer:
+the sandbox forbids the socket itself, so this is not an SSH-auth,
+guest-down, or harness failure, and no `-acceptnonstdtxn` retry or
+simulation was attempted (both are forbidden by this job's hard
+rules regardless). The offline selfcheck only shows the harness is
+unchanged and intact since PR #732; it is **not** Gate 1 evidence.
+What unblocks Gate 1 is one of: run §5 from a context whose sandbox
+permits loopback TCP to `127.0.0.1:2223` (or an unsandboxed shell on
+this host), run it directly on the guest, or have the host runner
+execute §5 outside the sandbox and hand back `gate1_evidence.json`.
 
 ## 2. INFERRED — why attribution is expected to hold (code reading)
 
@@ -195,7 +231,7 @@ written (flush + fsync) before daemon stop/datadir cleanup, and is
 also written on assertion failure with the failure recorded — a
 locked temp file can never eat the outcome.
 
-## 6. Live results (to be filled by the §5 run — currently EMPTY)
+## 6. Live results (to be filled by the §5 run — currently EMPTY; second blocked attempt 2026-12-20, §1.3)
 
 - Funding txid: _(not run)_
 - Spend txid: _(not run)_
