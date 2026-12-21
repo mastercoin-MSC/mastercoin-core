@@ -4,9 +4,10 @@
 //! Adopted from Ductor (github.com/ductor-io/ductor, PRs #174, #187, #204) by Alex Gibson (realtydev), Apache-2.0, re-implemented for mastercoin-core.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mastercoin_wire::tx::MAX_MONEY_SATS;
 
@@ -271,6 +272,12 @@ pub struct EpochBudgetTracker {
     reservations: HashMap<String, BudgetReservation>,
     wal_path: Option<PathBuf>,
     ratchet_high_water: u64,
+    /// Imported-UTXO ratchet bindings (`step -> outpoint`) replayed from the WAL (708-F2):
+    /// a step bound to one outpoint can never be assigned to a second outpoint.
+    ratchet_bindings: HashMap<u64, ([u8; 32], u32)>,
+    /// Exclusive OS lock held on the WAL file for this tracker's lifetime (708-F2), so two
+    /// processes sharing one WAL can never reserve the same ratchet step.
+    wal_lock: Option<File>,
 }
 
 impl EpochBudgetTracker {
@@ -278,42 +285,92 @@ impl EpochBudgetTracker {
         Self::default()
     }
 
-    /// Open a global epoch budget tracker backed by an optional append-only WAL file.
-    ///
-    /// If `wal_path` exists, replays all persisted records fail-closed; if it does not exist,
-    /// creates an empty WAL file ready for append durability.
-    pub fn open(wal_path: Option<PathBuf>) -> Result<Self, String> {
-        let mut tracker = Self {
+    fn empty() -> Self {
+        Self {
             current_epoch: None,
             committed_sats: 0,
             pinned_expired_sats: 0,
             reservations: HashMap::new(),
             wal_path: None,
             ratchet_high_water: 0,
-        };
+            ratchet_bindings: HashMap::new(),
+            wal_lock: None,
+        }
+    }
+
+    /// Take the exclusive OS lock on an already-open WAL handle (fail closed if another
+    /// process holds it), mirroring `SingleUseStore`'s locked-store discipline.
+    fn lock_wal_handle(f: &File, path: &Path) -> Result<(), String> {
+        for _ in 0..100 {
+            match f.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("failed to lock budget WAL '{}': {}", path.display(), e));
+                }
+            }
+        }
+        Err(format!(
+            "budget WAL '{}' locked by another process (fail closed)",
+            path.display()
+        ))
+    }
+
+    /// Open a global epoch budget tracker backed by an optional append-only WAL file.
+    ///
+    /// Fail-closed (708-F2): a named WAL that does not exist is refused, never silently
+    /// recreated empty — a deleted or mistyped WAL must not restart the one-time ratchet
+    /// at step 0. Use [`Self::create`] for explicit first-time initialization. An existing
+    /// WAL is OS-locked for this tracker's lifetime and replayed fail-closed.
+    pub fn open(wal_path: Option<PathBuf>) -> Result<Self, String> {
+        let mut tracker = Self::empty();
 
         if let Some(path) = wal_path {
-            if path.exists() {
-                tracker.replay_wal_file(&path)?;
-            } else {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() && !parent.exists() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create budget WAL directory: {}", e)
-                        })?;
-                    }
-                }
-                let f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|e| format!("failed to initialize budget WAL file: {}", e))?;
-                f.sync_all()
-                    .map_err(|e| format!("failed to sync new budget WAL file: {}", e))?;
+            if !path.exists() {
+                return Err(format!(
+                    "budget WAL '{}' does not exist (fail closed: refusing to silently restart at ratchet step 0; create it explicitly with EpochBudgetTracker::create / --create-budget-wal)",
+                    path.display()
+                ));
             }
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| format!("failed to open budget WAL '{}': {}", path.display(), e))?;
+            Self::lock_wal_handle(&lock, &path)?;
+            tracker.replay_wal_file(&path)?;
+            tracker.wal_lock = Some(lock);
             tracker.wal_path = Some(path);
         }
 
+        Ok(tracker)
+    }
+
+    /// Explicitly create a brand-new budget WAL (708-F2 first-run initialization).
+    ///
+    /// Refuses if the file already exists, so creation can never truncate or replace a
+    /// WAL that already recorded ratchet steps. The new file is OS-locked and synced
+    /// before this returns.
+    pub fn create(wal_path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = wal_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create budget WAL directory: {}", e)
+                })?;
+            }
+        }
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&wal_path)
+            .map_err(|e| format!("failed to create budget WAL '{}': {}", wal_path.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to sync new budget WAL file: {}", e))?;
+        Self::lock_wal_handle(&f, &wal_path)?;
+        let mut tracker = Self::empty();
+        tracker.wal_lock = Some(f);
+        tracker.wal_path = Some(wal_path);
         Ok(tracker)
     }
 
@@ -329,6 +386,27 @@ impl EpochBudgetTracker {
             return Err("invalid budget reservation_id (must be 1..=128 ASCII graphic chars)".to_string());
         }
         Ok(())
+    }
+
+    /// Parse a WAL ratchet outpoint token (`<txid_hex>:<vout>`) strictly (708-F2).
+    fn parse_wal_ratchet_outpoint(token: &str, line_no: usize) -> Result<([u8; 32], u32), String> {
+        let (txid_hex, vout_str) = token.split_once(':').ok_or_else(|| {
+            format!("corrupted budget WAL at line {}: invalid RATCHET outpoint", line_no + 1)
+        })?;
+        if txid_hex.len() != 64 || !txid_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("corrupted budget WAL at line {}: invalid RATCHET txid", line_no + 1));
+        }
+        let mut txid = [0u8; 32];
+        for (i, slot) in txid.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&txid_hex[i * 2..i * 2 + 2], 16).map_err(|_| {
+                format!("corrupted budget WAL at line {}: invalid RATCHET txid", line_no + 1)
+            })?;
+        }
+        let vout = Self::parse_strict_wal_u64(vout_str, "ratchet_vout")?;
+        if vout > u32::MAX as u64 {
+            return Err(format!("corrupted budget WAL at line {}: RATCHET vout overflow", line_no + 1));
+        }
+        Ok((txid, vout as u32))
     }
 
     fn parse_strict_wal_u64(token: &str, label: &str) -> Result<u64, String> {
@@ -501,16 +579,7 @@ impl EpochBudgetTracker {
                             line_no + 1
                         ));
                     }
-                    let (txid_hex, vout_str) = parts[3].split_once(':').ok_or_else(|| {
-                        format!("corrupted budget WAL at line {}: invalid RATCHET outpoint", line_no + 1)
-                    })?;
-                    if txid_hex.len() != 64 || !txid_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(format!("corrupted budget WAL at line {}: invalid RATCHET txid", line_no + 1));
-                    }
-                    let _vout = Self::parse_strict_wal_u64(vout_str, "ratchet_vout")?;
-                    if _vout > u32::MAX as u64 {
-                        return Err(format!("corrupted budget WAL at line {}: RATCHET vout overflow", line_no + 1));
-                    }
+                    let _outpoint = Self::parse_wal_ratchet_outpoint(parts[3], line_no)?;
                     if step <= self.ratchet_high_water {
                         return Err(format!(
                             "corrupted budget WAL at line {}: RATCHET step {} not above high-water {}",
@@ -518,6 +587,64 @@ impl EpochBudgetTracker {
                         ));
                     }
                     self.ratchet_high_water = step;
+                }
+                "RATCHETIMPORT" => {
+                    // Imported-UTXO step binding (708-F2). `step > high-water` reserves and
+                    // binds; `step == high-water` binds the already-reserved (change) step;
+                    // anything below the high-water, or rebinding to a second outpoint, is
+                    // corruption from the replay perspective and fails closed.
+                    if parts.len() != 4 {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: invalid RATCHETIMPORT arity",
+                            line_no + 1
+                        ));
+                    }
+                    let step = Self::parse_strict_wal_u64(parts[2], "ratchet_step")?;
+                    if step == 0 {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: zero RATCHETIMPORT step",
+                            line_no + 1
+                        ));
+                    }
+                    let outpoint = Self::parse_wal_ratchet_outpoint(parts[3], line_no)?;
+                    if step < self.ratchet_high_water {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: RATCHETIMPORT step {} below high-water {}",
+                            line_no + 1, step, self.ratchet_high_water
+                        ));
+                    }
+                    if let Some(bound) = self.ratchet_bindings.get(&step) {
+                        if *bound != outpoint {
+                            return Err(format!(
+                                "corrupted budget WAL at line {}: RATCHETIMPORT step {} rebound to a second outpoint",
+                                line_no + 1, step
+                            ));
+                        }
+                    } else {
+                        self.ratchet_bindings.insert(step, outpoint);
+                    }
+                    if step > self.ratchet_high_water {
+                        self.ratchet_high_water = step;
+                    }
+                }
+                "RATCHETFLOOR" => {
+                    // Persisted `--ratchet-start-step` floor (708-F2): `V1 RATCHETFLOOR <step> -`.
+                    if parts.len() != 4 || parts[3] != "-" {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: invalid RATCHETFLOOR arity",
+                            line_no + 1
+                        ));
+                    }
+                    let step = Self::parse_strict_wal_u64(parts[2], "ratchet_step")?;
+                    if step == 0 {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: zero RATCHETFLOOR step",
+                            line_no + 1
+                        ));
+                    }
+                    if step > self.ratchet_high_water {
+                        self.ratchet_high_water = step;
+                    }
                 }
                 other => {
                     return Err(format!(
@@ -532,11 +659,14 @@ impl EpochBudgetTracker {
     }
 
     fn append_wal_line(&self, line: &str) -> Result<(), String> {
+        // Budget-only ephemeral trackers (no WAL configured) keep no persistence; every
+        // ratchet entry point refuses without a WAL before reaching here (708-F2).
         let Some(ref path) = self.wal_path else {
             return Ok(());
         };
+        // Never `create(true)` on append (708-F2): if the WAL was deleted mid-run, the
+        // append must fail closed instead of silently starting a fresh step-0 WAL.
         let mut f = OpenOptions::new()
-            .create(true)
             .append(true)
             .open(path)
             .map_err(|e| format!("failed to open budget WAL for append: {}", e))?;
@@ -772,12 +902,30 @@ impl EpochBudgetTracker {
         self.ratchet_high_water
     }
 
+    /// Ratchet persistence is mandatory (708-F2): without a WAL there is nothing to stop a
+    /// restart from re-deriving an already-revealed one-time key, so refuse to run.
+    fn require_wal_for_ratchet(&self) -> Result<(), String> {
+        if self.wal_path.is_none() {
+            return Err(
+                "quantum ratchet requires a durable budget WAL (--budget-wal): refusing to reserve or bind a ratchet step without persistence (708-F2)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Outpoint durably bound to imported ratchet `step`, if any (708-F2).
+    pub fn ratchet_binding(&self, step: u64) -> Option<([u8; 32], u32)> {
+        self.ratchet_bindings.get(&step).copied()
+    }
+
     /// Reserve `step` in the WAL (fsynced) BEFORE any key at that step is exposed or used to sign.
     /// Fails closed if `step` was already reserved, so a crash/restart can never reuse a step.
     pub fn reserve_ratchet_step(&mut self, step: u64, txid: &[u8; 32], vout: u32) -> Result<u64, String> {
         if step == 0 {
             return Err("ratchet step must be >= 1".to_string());
         }
+        self.require_wal_for_ratchet()?;
         if step <= self.ratchet_high_water {
             return Err(format!(
                 "ratchet step {} already reserved (high-water {})",
@@ -788,6 +936,54 @@ impl EpochBudgetTracker {
         self.append_wal_line(&format!("V1 RATCHET {} {}:{}", step, txid_hex, vout))?;
         self.ratchet_high_water = step;
         Ok(step)
+    }
+
+    /// Durably bind imported UTXO `(txid, vout)` to ratchet `step` (708-F2).
+    ///
+    /// `step > high-water` reserves the step and binds it; `step == high-water` binds the
+    /// already-reserved step (the post-restart change-UTXO case). A step below the
+    /// high-water is already used and is refused, as is any step already bound to a
+    /// different outpoint. Re-importing the same `(step, outpoint)` is idempotent.
+    pub fn reserve_ratchet_import(&mut self, step: u64, txid: &[u8; 32], vout: u32) -> Result<u64, String> {
+        if step == 0 {
+            return Err("ratchet step must be >= 1".to_string());
+        }
+        self.require_wal_for_ratchet()?;
+        if step < self.ratchet_high_water {
+            return Err(format!(
+                "ratchet step {} already used (high-water {}): refusing to assign a UTXO to an already-used one-time step (708-F2)",
+                step, self.ratchet_high_water
+            ));
+        }
+        if let Some(bound) = self.ratchet_bindings.get(&step) {
+            if *bound != (*txid, vout) {
+                return Err(format!(
+                    "ratchet step {} already bound to a different outpoint (708-F2)",
+                    step
+                ));
+            }
+            return Ok(step);
+        }
+        let txid_hex: String = txid.iter().map(|b| format!("{b:02x}")).collect();
+        self.append_wal_line(&format!("V1 RATCHETIMPORT {} {}:{}", step, txid_hex, vout))?;
+        if step > self.ratchet_high_water {
+            self.ratchet_high_water = step;
+        }
+        self.ratchet_bindings.insert(step, (*txid, vout));
+        Ok(step)
+    }
+
+    /// Persist an operator ratchet floor (`--ratchet-start-step`) in the WAL (708-F2), so
+    /// the floor survives restart instead of living only in memory. No-op at or below the
+    /// current high-water.
+    pub fn reserve_ratchet_floor(&mut self, step: u64) -> Result<(), String> {
+        if step <= self.ratchet_high_water {
+            return Ok(());
+        }
+        self.require_wal_for_ratchet()?;
+        self.append_wal_line(&format!("V1 RATCHETFLOOR {} -", step))?;
+        self.ratchet_high_water = step;
+        Ok(())
     }
 
     /// Return a synchronized point-in-time snapshot of the current epoch budget state.

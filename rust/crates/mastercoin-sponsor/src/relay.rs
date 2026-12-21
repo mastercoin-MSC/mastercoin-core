@@ -526,6 +526,9 @@ impl GaslessRelay {
         )
     }
 
+    /// Open a relay over an existing budget WAL (708-F2: a named WAL must already exist;
+    /// see [`EpochBudgetTracker::open`]). `None` keeps an ephemeral budget tracker, under
+    /// which quantum hygiene / ratchet use is refused.
     pub fn with_budget_wal(
         network: Network,
         sponsor_key: SecretKey,
@@ -535,8 +538,51 @@ impl GaslessRelay {
         proxy_client: Option<ProxyRpcClient>,
         budget_wal_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        policy.validate()?;
         let epoch_budget = EpochBudgetTracker::open(budget_wal_path)?;
+        Self::with_epoch_budget(
+            network,
+            sponsor_key,
+            sponsor_kind,
+            initial_utxos,
+            policy,
+            proxy_client,
+            epoch_budget,
+        )
+    }
+
+    /// Open a relay over a brand-new budget WAL (708-F2 explicit first-run creation;
+    /// refuses if the file already exists). See [`EpochBudgetTracker::create`].
+    pub fn with_new_budget_wal(
+        network: Network,
+        sponsor_key: SecretKey,
+        sponsor_kind: SpendingKind,
+        initial_utxos: Vec<SponsorUtxo>,
+        policy: SponsorPolicy,
+        proxy_client: Option<ProxyRpcClient>,
+        budget_wal_path: PathBuf,
+    ) -> Result<Self, String> {
+        let epoch_budget = EpochBudgetTracker::create(budget_wal_path)?;
+        Self::with_epoch_budget(
+            network,
+            sponsor_key,
+            sponsor_kind,
+            initial_utxos,
+            policy,
+            proxy_client,
+            epoch_budget,
+        )
+    }
+
+    fn with_epoch_budget(
+        network: Network,
+        sponsor_key: SecretKey,
+        sponsor_kind: SpendingKind,
+        initial_utxos: Vec<SponsorUtxo>,
+        policy: SponsorPolicy,
+        proxy_client: Option<ProxyRpcClient>,
+        epoch_budget: EpochBudgetTracker,
+    ) -> Result<Self, String> {
+        policy.validate()?;
         let initial_ratchet_step = epoch_budget.ratchet_high_water();
         let mut observed_utxo_kinds = Vec::new();
         for u in &initial_utxos {
@@ -586,6 +632,14 @@ impl GaslessRelay {
             );
         }
         let mut guard = self.lock_inner()?;
+        // Persistence is mandatory under StrictAtRest (708-F2): without a durable WAL a
+        // restart would silently reset the one-time ratchet to step 0, so refuse to run.
+        if guard.epoch_budget.wal_path().is_none() {
+            return Err(
+                "quantum-safe-hygiene: StrictAtRest requires a durable budget WAL (--budget-wal) so one-time ratchet steps survive restart; refusing to enable without persistence (708-F2)"
+                    .to_string(),
+            );
+        }
         if guard.pool.has_spending_kind(SpendingKind::P2tr)
             || guard.observed_utxo_kinds.contains(&SpendingKind::P2tr)
         {
@@ -603,8 +657,11 @@ impl GaslessRelay {
             }
         }
         guard.quantum_hygiene = QuantumHygienePolicy::StrictAtRest;
-        if start_step > guard.next_ratchet_step {
-            guard.next_ratchet_step = start_step;
+        // Persist the operator floor durably (708-F2) before relying on it in memory.
+        guard.epoch_budget.reserve_ratchet_floor(start_step)?;
+        let high_water = guard.epoch_budget.ratchet_high_water();
+        if high_water > guard.next_ratchet_step {
+            guard.next_ratchet_step = high_water;
         }
         Ok(())
     }
@@ -783,13 +840,33 @@ impl GaslessRelay {
             }
         }
         if let Some(step) = ratchet_step {
-            let _ = derive_sponsor_ratchet_key(&self.sponsor_key, self.network, step)?;
-            if step > guard.epoch_budget.ratchet_high_water() {
-                guard.epoch_budget.reserve_ratchet_step(step, &utxo.outpoint.txid, utxo.outpoint.vout)?;
+            if step == 0 {
+                return Err("ratchet step must be >= 1".to_string());
             }
-            guard
-                .utxo_ratchet_steps
-                .insert((utxo.outpoint.txid, utxo.outpoint.vout), step);
+            let _ = derive_sponsor_ratchet_key(&self.sponsor_key, self.network, step)?;
+            let out_key = (utxo.outpoint.txid, utxo.outpoint.vout);
+            let already_tracked =
+                guard.utxo_ratchet_steps.get(&out_key) == Some(&step);
+            if !already_tracked {
+                // One one-time step, one UTXO (708-F2): refuse assigning a live step to a
+                // second outpoint, then reserve/bind the step durably. The WAL binding
+                // refuses already-used steps and steps bound to another outpoint, across
+                // restarts as well as within this process.
+                if guard
+                    .utxo_ratchet_steps
+                    .iter()
+                    .any(|(k, s)| *s == step && *k != out_key)
+                {
+                    return Err(format!(
+                        "ratchet step {} already assigned to a different sponsor UTXO (708-F2)",
+                        step
+                    ));
+                }
+                guard
+                    .epoch_budget
+                    .reserve_ratchet_import(step, &utxo.outpoint.txid, utxo.outpoint.vout)?;
+            }
+            guard.utxo_ratchet_steps.insert(out_key, step);
             if step > guard.next_ratchet_step {
                 guard.next_ratchet_step = step;
             }

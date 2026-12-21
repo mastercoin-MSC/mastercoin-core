@@ -1849,7 +1849,7 @@ mod tests {
         //    while WAL-backed EpochBudgetTracker strictly halts spend at 50,000 sat!
         {
             let mut quota_tracker = SenderQuotaTracker::default();
-            let mut budget_tracker = EpochBudgetTracker::open(Some(wal_path.clone())).unwrap();
+            let mut budget_tracker = EpochBudgetTracker::create(wal_path.clone()).unwrap();
             let mut accepted_txs = 0u64;
 
             for i in 0..(MAX_TRACKED_SENDERS + 300) {
@@ -1984,7 +1984,9 @@ mod tests {
             .expect("new epoch resets pool budget");
         assert!(!allowed_next_epoch.lease_id.is_empty());
 
-        // 4. Corrupted WAL fails closed on reload
+        // 4. Corrupted WAL fails closed on reload (drop the relay first so its WAL lock
+        //    is released and corruption, not locking, is what refuses the reload).
+        drop(relay);
         std::fs::OpenOptions::new()
             .append(true)
             .open(&wal_path)
@@ -2525,7 +2527,9 @@ mod tests {
 
         // Pre-populated unratcheted step-0 UTXO must block enable_quantum_hygiene,
         // and add_ratcheted_sponsor_utxo(..., None) must fail closed under StrictAtRest!
-        let unratcheted_relay = GaslessRelay::new(
+        let wal_unratcheted = std::env::temp_dir().join(format!("mastercoin-sponsor-hygiene-unratcheted-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&wal_unratcheted);
+        let unratcheted_relay = GaslessRelay::with_new_budget_wal(
             Network::Regtest,
             sponsor_root_sk.clone(),
             SpendingKind::P2wpkh,
@@ -2539,18 +2543,22 @@ mod tests {
             }],
             policy.clone(),
             None,
+            wal_unratcheted,
         )
         .unwrap();
         assert!(unratcheted_relay.enable_quantum_hygiene(0).is_err());
 
         // Start pool at hardened ratchet step 1 so root_sponsor_sk's pubkey is NEVER revealed on-chain!
-        let relay = GaslessRelay::new(
+        let wal_hygiene = std::env::temp_dir().join(format!("mastercoin-sponsor-hygiene-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&wal_hygiene);
+        let relay = GaslessRelay::with_new_budget_wal(
             Network::Regtest,
             sponsor_root_sk.clone(),
             SpendingKind::P2wpkh,
             Vec::new(),
             policy,
             None,
+            wal_hygiene,
         )
         .unwrap();
         relay.enable_quantum_hygiene(0).expect("enable StrictAtRest");
@@ -2817,7 +2825,7 @@ mod tests {
         };
         // Session 1: import step-1 UTXO (reserves step 1), prepare reserves change step 2.
         let step_after_first = {
-            let relay = GaslessRelay::with_budget_wal(Network::Regtest, root.clone(), SpendingKind::P2wpkh, Vec::new(), policy.clone(), None, Some(wal.clone())).unwrap();
+            let relay = GaslessRelay::with_new_budget_wal(Network::Regtest, root.clone(), SpendingKind::P2wpkh, Vec::new(), policy.clone(), None, wal.clone()).unwrap();
             relay.enable_quantum_hygiene(0).unwrap();
             relay.add_ratcheted_sponsor_utxo(SponsorUtxo { outpoint: OutPoint { txid: [0x88; 32], vout: 0 }, value_sats: 90_000, kind: SpendingKind::P2wpkh }, Some(1)).unwrap();
             assert_eq!(relay.current_ratchet_step(), 1);
@@ -2841,5 +2849,69 @@ mod tests {
         let step1_addr = derive_sponsor_ratchet_address(&root, Network::Regtest, SpendingKind::P2wpkh, 1).unwrap();
         assert!(!tx2.outputs.iter().any(|o| o.script_pubkey == step1_addr.script_pubkey()), "step 1 must never be re-derived after restart");
         let _ = std::fs::remove_file(&wal);
+    }
+
+    // Canonical 708-F2 attacks: (1) ratchet without a WAL silently no-ops persistence;
+    // (2) a missing WAL auto-recreates at step 0 unlocked; (3) UTXOs at already-used
+    // steps are accepted. All must now be refused fail-closed.
+    #[test]
+    fn attack_ratchet_wal_mandatory_and_used_steps_refused() {
+        let policy = SponsorPolicy { allowed_properties: vec![3], fee_rate_sat_vb: 5, max_sponsor_cost_sats: 5_000, max_txs_per_sender: 10, window_secs: 3_600, lease_ttl_secs: 120, ..SponsorPolicy::default() };
+        let root = test_key(91);
+        let utxo = |b: u8| SponsorUtxo { outpoint: OutPoint { txid: [b; 32], vout: 0 }, value_sats: 90_000, kind: SpendingKind::P2wpkh };
+
+        // (1) No WAL = refuse to run: tracker ratchet ops and StrictAtRest enable fail.
+        let mut ephemeral = EpochBudgetTracker::new();
+        assert!(ephemeral.reserve_ratchet_step(1, &[0x88; 32], 0).is_err(), "ratchet reserve without WAL must refuse");
+        assert!(ephemeral.reserve_ratchet_import(1, &[0x88; 32], 0).is_err(), "ratchet import without WAL must refuse");
+        assert_eq!(ephemeral.ratchet_high_water(), 0);
+        let no_wal_relay = GaslessRelay::new(Network::Regtest, root.clone(), SpendingKind::P2wpkh, Vec::new(), policy.clone(), None).unwrap();
+        let err = no_wal_relay.enable_quantum_hygiene(0).expect_err("StrictAtRest without WAL must refuse");
+        assert!(err.contains("budget WAL"), "got: {err}");
+        assert!(no_wal_relay.add_ratcheted_sponsor_utxo(utxo(0x88), Some(1)).is_err(), "ratcheted import without WAL must refuse");
+
+        // (2) Missing WAL never silently restarts at step 0; create is explicit; a second
+        //     opener is refused by the OS lock; corruption fails closed.
+        let wal = std::env::temp_dir().join(format!("mastercoin-sponsor-f2-wal-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&wal);
+        assert!(EpochBudgetTracker::open(Some(wal.clone())).is_err(), "missing WAL must refuse, not recreate at step 0");
+        {
+            let mut t = EpochBudgetTracker::create(wal.clone()).expect("explicit create");
+            assert!(EpochBudgetTracker::create(wal.clone()).is_err(), "create over existing WAL must refuse");
+            assert!(EpochBudgetTracker::open(Some(wal.clone())).is_err(), "second opener must be refused by WAL lock");
+            t.reserve_ratchet_step(2, &[0x88; 32], 0).expect("reserve step 2");
+            assert_eq!(t.ratchet_high_water(), 2);
+        }
+        {
+            let t = EpochBudgetTracker::open(Some(wal.clone())).expect("reopen existing WAL");
+            assert_eq!(t.ratchet_high_water(), 2, "restart must replay high-water, never reset to 0");
+        }
+        std::fs::OpenOptions::new().append(true).open(&wal).unwrap().write_all(b"V1 RATCHET 1 zz:0\n").unwrap();
+        assert!(EpochBudgetTracker::open(Some(wal.clone())).is_err(), "corrupt WAL must fail closed");
+        let _ = std::fs::remove_file(&wal);
+        assert!(EpochBudgetTracker::open(Some(wal.clone())).is_err(), "deleted WAL must refuse restart at step 0");
+
+        // (3) Already-used / already-bound steps are refused on import, across restart.
+        let wal2 = std::env::temp_dir().join(format!("mastercoin-sponsor-f2-steps-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&wal2);
+        {
+            let relay = GaslessRelay::with_new_budget_wal(Network::Regtest, root.clone(), SpendingKind::P2wpkh, Vec::new(), policy.clone(), None, wal2.clone()).unwrap();
+            relay.enable_quantum_hygiene(0).unwrap();
+            relay.add_ratcheted_sponsor_utxo(utxo(0x88), Some(1)).expect("import A@1");
+            assert!(relay.add_ratcheted_sponsor_utxo(utxo(0x89), Some(1)).is_err(), "second UTXO at step 1 must refuse");
+            assert!(relay.add_ratcheted_sponsor_utxo(utxo(0x89), Some(0)).is_err(), "step 0 import must refuse");
+            relay.add_ratcheted_sponsor_utxo(utxo(0x89), Some(3)).expect("import B@3");
+            assert!(relay.add_ratcheted_sponsor_utxo(utxo(0x8a), Some(1)).is_err(), "already-used step 1 must refuse");
+            assert!(relay.add_ratcheted_sponsor_utxo(utxo(0x8a), Some(2)).is_err(), "step below high-water must refuse");
+            assert!(relay.add_ratcheted_sponsor_utxo(utxo(0x8a), Some(3)).is_err(), "step bound to B must refuse for C");
+        }
+        let relay2 = GaslessRelay::with_budget_wal(Network::Regtest, root.clone(), SpendingKind::P2wpkh, Vec::new(), policy, None, Some(wal2.clone())).unwrap();
+        relay2.enable_quantum_hygiene(0).unwrap();
+        assert_eq!(relay2.current_ratchet_step(), 3, "restart resumes at high-water");
+        assert!(relay2.add_ratcheted_sponsor_utxo(utxo(0x8a), Some(3)).is_err(), "persisted step binding must refuse C@3 after restart");
+        assert!(relay2.add_ratcheted_sponsor_utxo(utxo(0x8a), Some(1)).is_err(), "already-used step 1 must refuse after restart");
+        relay2.add_ratcheted_sponsor_utxo(utxo(0x8a), Some(4)).expect("fresh step 4 import still works");
+        drop(relay2);
+        let _ = std::fs::remove_file(&wal2);
     }
 }
