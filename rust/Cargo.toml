@@ -15,6 +15,7 @@ members = [
     "crates/mastercoin-mobile-ffi",
     "crates/mastercoin-pqsb",
     "crates/mastercoin-ledger-core",
+    "crates/mastercoin-stark",
 ]
 
 [workspace.package]
