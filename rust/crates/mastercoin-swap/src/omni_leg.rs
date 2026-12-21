@@ -47,13 +47,69 @@ pub const OMNI_REFERENCE_DUST_SATS: u64 = 546;
 /// unlock rule `sweep_monero_lock_with_secret` already waits on).
 pub const XMR_UNLOCK_CONFIRMATIONS: u64 = 10;
 
+/// Maximum tolerated probability that the Bitcoin CSV refund matures
+/// before the Monero refund window opens (742-F1). One in a million.
+pub const MAX_BTC_REFUND_RACE_PROBABILITY: f64 = 1e-6;
+
+/// Exact probability, under independent Poisson block arrivals (Bitcoin
+/// ~10 min, Monero ~2 min), that `csv_refund_blocks` Bitcoin blocks arrive
+/// before `xmr_min_confs + XMR_UNLOCK_CONFIRMATIONS` Monero blocks.
+///
+/// Each next block is Bitcoin with probability
+/// `p = (1/10) / (1/10 + 1/2) = 1/6`, so the race is negative-binomial:
+/// `sum_{i=0}^{n-1} C(k+i-1, i) p^k (1-p)^i`. For very large parameters a
+/// normal approximation to that distribution is used instead of an
+/// unbounded summation (742-F1).
+pub fn btc_refund_race_probability(csv_refund_blocks: u32, xmr_min_confs: u64) -> f64 {
+    let k = csv_refund_blocks as u64;
+    if k == 0 {
+        return 1.0;
+    }
+    let n = xmr_min_confs.saturating_add(XMR_UNLOCK_CONFIRMATIONS);
+    if n == 0 {
+        return 0.0;
+    }
+    // Mean / variance of Monero blocks seen before the k-th Bitcoin block.
+    let mu = 5.0 * k as f64;
+    let sigma = (30.0 * k as f64).sqrt();
+    if k > 2000 || n > 200_000 {
+        // Normal approximation: P(NB <= n-1) ~ Phi((n - mu) / sigma),
+        // evaluated only through conservative sigma thresholds so no
+        // error-function implementation is needed.
+        let z = (n as f64 - mu) / sigma;
+        return if z < -6.0 {
+            0.0
+        } else if z > 0.0 {
+            1.0
+        } else {
+            // Between -6 sigma and the mean the probability is far above
+            // the tolerated bound for any sound configuration.
+            1.0
+        };
+    }
+    let p: f64 = 1.0 / 6.0;
+    let q: f64 = 1.0 - p;
+    // term_i = C(k+i-1, i) p^k q^i, updated by recurrence.
+    let mut term = p.powi(csv_refund_blocks as i32);
+    let mut sum = term;
+    for i in 0..(n - 1) {
+        term *= ((k + i) as f64 / (i + 1) as f64) * q;
+        sum += term;
+        if sum >= 1.0 {
+            return 1.0;
+        }
+    }
+    sum.clamp(0.0, 1.0)
+}
+
 /// Order the Bitcoin-side CSV refund clock against the Monero clocks
-/// (712-F3). Monero blocks target ~2 minutes and Bitcoin ~10, so the XMR
-/// lock becomes refund-sweepable after roughly
-/// `(xmr_min_confs + XMR_UNLOCK_CONFIRMATIONS) * 2` minutes. The BTC/Omni
-/// CSV refund must expire strictly after that window, or the maker could
-/// refund the Bitcoin leg before the taker's XMR refund is even spendable
-/// and keep both legs. Refuses misordered configurations fail-closed.
+/// (712-F3, 742-F1). A bare mean comparison is gameable: block arrivals
+/// are Poisson, so 6 Bitcoin blocks arrive within the ~40-minute mean
+/// Monero window for `xmr_min_confs=10` about 21.5% of the time (5 blocks
+/// 37.1%), letting the maker refund Bitcoin before the taker's XMR is
+/// even spendable. Refuse unless both the mean ordering holds and the
+/// exact Poisson race probability (see [`btc_refund_race_probability`])
+/// is at most [`MAX_BTC_REFUND_RACE_PROBABILITY`]. Fails closed.
 pub fn validate_timeout_ordering(
     csv_refund_blocks: u32,
     xmr_min_confs: u64,
@@ -65,6 +121,12 @@ pub fn validate_timeout_ordering(
     if btc_minutes <= xmr_minutes {
         return Err(SwapError::InvalidProof(format!(
             "swap timeout ordering refused: csv_refund_blocks={csv_refund_blocks} (~{btc_minutes} min) must expire strictly after the XMR refund window (~{xmr_minutes} min at xmr_min_confs={xmr_min_confs})"
+        )));
+    }
+    let race = btc_refund_race_probability(csv_refund_blocks, xmr_min_confs);
+    if !(race <= MAX_BTC_REFUND_RACE_PROBABILITY) {
+        return Err(SwapError::InvalidProof(format!(
+            "swap timeout ordering refused (Poisson safety margin): csv_refund_blocks={csv_refund_blocks} at xmr_min_confs={xmr_min_confs} lets the BTC CSV refund mature before the XMR refund window with probability {race:.3e} > {MAX_BTC_REFUND_RACE_PROBABILITY:.0e}; increase csv_refund_blocks"
         )));
     }
     Ok(())
@@ -129,6 +191,9 @@ impl OmniPropertyLeg {
     /// - Output 1 (optional): Maker BTC change (`>= 546` sats)
     /// - Final output (highest non-`OP_RETURN` vout): Taker recipient (`546` sats)
     pub fn claim_tx_template(&self) -> Result<Transaction, SwapError> {
+        // 742-F1: fail closed on the gameable mainnet lock form in every
+        // builder path, not only at daemon propose time.
+        validate_omni_lock_form(self.descriptor.network)?;
         // The taker output has to receive the Omni tokens, so the mainnet
         // P2PKH/P2SH rule applies to it (#353). The maker change output below
         // reuses `refund_dest_script_pubkey` but carries only BTC, so it is
@@ -197,6 +262,7 @@ impl OmniPropertyLeg {
     /// Unsigned BIP-68 CSV script-path refund transaction template sending the Omni property
     /// back to `refund_dest_script_pubkey`.
     pub fn refund_tx_template(&self) -> Result<Transaction, SwapError> {
+        validate_omni_lock_form(self.descriptor.network)?;
         // #382: the refund output has to receive the Omni tokens, so it is
         // held to the same mainnet P2PKH/P2SH rule as the claim destination.
         // Without this check a mainnet witness/Taproot refund script left the
@@ -245,6 +311,7 @@ impl OmniPropertyLeg {
         taker_refund_xonly: &[u8; 32],
         taker_completed_sig: &[u8; 64],
     ) -> Result<RefundArtifact, SwapError> {
+        validate_omni_lock_form(self.descriptor.network)?;
         let expected_script = crate::taproot_leg::build_csv_refund_tapscript_dual(
             self.descriptor.refund_blocks,
             &self.descriptor.maker_refund_xonly,
@@ -421,6 +488,7 @@ impl SwapLeg for OmniPropertyLeg {
     }
 
     fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
+        validate_omni_lock_form(self.descriptor.network)?;
         // Fail closed on dual-key descriptors (CP-10c, same guard as
         // `BitcoinTaprootLeg::build_refund` from #544): the single-signature
         // witness built here can never satisfy the dual-key leaf, so
@@ -677,39 +745,31 @@ mod tests {
 
     #[test]
     fn test_mainnet_refund_destination_rule() {
-        // Mainnet refunds carrying the tokens accept only P2PKH / P2SH (#382).
-        for spk in [spk_p2pkh(), spk_p2sh()] {
+        // 742-F1: every mainnet Omni P2TR+CSV builder path now fails
+        // closed on the lock form itself, before destination rules or
+        // signing can run. The P2PKH/P2SH destination rule remains
+        // tested directly in `dest_rule` for the production mainnet form.
+        for spk in [spk_p2pkh(), spk_p2sh(), spk_p2wpkh(), spk_p2wsh(), spk_p2tr()] {
             let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk_p2pkh(), spk);
-            let tx = leg.refund_tx_template().expect("mainnet P2PKH/P2SH refund");
-            assert_eq!(tx.outputs[1].script_pubkey, leg.refund_dest_script_pubkey);
-            leg.build_refund().expect("signed mainnet refund");
-        }
-        for spk in [spk_p2wpkh(), spk_p2wsh(), spk_p2tr()] {
-            let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk_p2pkh(), spk);
-            assert!(
-                leg.refund_tx_template().is_err(),
-                "mainnet witness refund template must be refused"
-            );
+            let err = leg.refund_tx_template().expect_err("mainnet lock form refused");
+            assert!(err.to_string().contains("refused on mainnet"), "{err}");
             assert!(
                 leg.build_refund().is_err(),
-                "mainnet witness refund must be refused before signing"
+                "mainnet refund must be refused before signing"
             );
         }
     }
 
     #[test]
     fn test_mainnet_claim_destination_rule_and_witness_change() {
-        // The claim destination receives the tokens: same mainnet rule.
-        for spk in [spk_p2wpkh(), spk_p2wsh(), spk_p2tr()] {
+        // 742-F1: mainnet claim templates are refused on lock form for
+        // every destination, witness change included.
+        for spk in [spk_p2pkh(), spk_p2wpkh(), spk_p2wsh(), spk_p2tr()] {
             let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk, spk_p2pkh());
             assert!(leg.claim_tx_template().is_err());
         }
-        // A witness maker change (BTC only) must not block the taker claim.
         let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk_p2pkh(), spk_p2tr());
-        let tx = leg
-            .claim_tx_template()
-            .expect("witness change must not block the claim");
-        assert_eq!(tx.outputs.last().unwrap().script_pubkey, spk_p2pkh());
+        assert!(leg.claim_tx_template().is_err());
     }
 
     #[test]

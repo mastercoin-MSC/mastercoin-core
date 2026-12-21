@@ -32,7 +32,7 @@
 //!                           cross-curve Ed25519 adaptor scalar `t_ed` (`t_ed * G_ed == T_ed`).
 //! 4. `GET  /swap/status/<swap_id>` — Inspect swap session state (`proposed` / `claimed`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -50,7 +50,8 @@ use crate::btc_rpc::{connect_tcp_or_socks5, BitcoinRpcClient};
 use crate::dleq::{
     ed_add, ed_bytes_to_point, ed_point_to_bytes, ed_reduce_mod_l,
     extract_cross_curve_scalar, fill_os_random, generate_adaptor_secret, prove_cross_curve_dleq,
-    verify_cross_curve_dleq, CrossCurveDLEQProof, DEFAULT_DLEQ_ROUNDS, REQUIRED_DLEQ_ROUNDS, U256,
+    verify_cross_curve_dleq, AdaptorSecret, CrossCurveDLEQProof, DEFAULT_DLEQ_ROUNDS,
+    REQUIRED_DLEQ_ROUNDS, U256,
 };
 use crate::journal::{
     OmniJournalMeta, ShieldedJournalMeta, SwapJournal, SwapJournalRecord, SwapJournalSecrets,
@@ -91,8 +92,12 @@ fn zeroize_bytes(buf: &mut [u8]) {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-/// Deterministic swap identifier binding `(t_secp, t_ed, claim_sighash)` so a single
-/// DLEQ proof cannot be replayed under fresh `swap_id`s to exhaust Maker memory.
+/// Deterministic proposal commitment binding `(t_secp, t_ed, claim_sighash)`
+/// so a single DLEQ proof cannot be replayed under fresh commitments to
+/// exhaust Maker memory. This is the value the taker submits as `swap_id`
+/// to `POST /swap/propose`; the authoritative record key is the
+/// nonce-bound identifier from [`compute_swap_id_with_maker_nonce`]
+/// returned in the proposal response (742-F3).
 pub fn compute_swap_id(t_secp: &[u8; 33], t_ed: &[u8; 32], claim_sighash: &[u8; 32]) -> [u8; 32] {
     let mut preimage = Vec::with_capacity(97);
     preimage.extend_from_slice(t_secp);
@@ -100,6 +105,41 @@ pub fn compute_swap_id(t_secp: &[u8; 33], t_ed: &[u8; 32], claim_sighash: &[u8; 
     preimage.extend_from_slice(claim_sighash);
     sha256(&preimage)
 }
+
+/// Authoritative swap identifier (742-F3): the taker's deterministic
+/// proposal commitment bound to a fresh maker CSPRNG nonce. Because the
+/// per-swap maker Monero spend share derives from this identifier, a
+/// replayed commitment after a restart without a journal yields a fresh
+/// share instead of rebinding a share an earlier refund may have
+/// published. Within one daemon lifetime (or across restarts with a
+/// journal) the commitment itself is single-use; see
+/// `MakerSwapState::used_proposal_commitments`.
+pub fn compute_swap_id_with_maker_nonce(
+    proposal_commitment: &[u8; 32],
+    maker_nonce: &[u8; 32],
+) -> [u8; 32] {
+    const TAG: &[u8] = b"Mastercoin:SwapId:v2:maker-nonce";
+    let mut preimage = Vec::with_capacity(TAG.len() + 64);
+    preimage.extend_from_slice(TAG);
+    preimage.extend_from_slice(proposal_commitment);
+    preimage.extend_from_slice(maker_nonce);
+    sha256(&preimage)
+}
+
+/// DLEQ context binding the maker's per-swap spend-share proof (742-F2):
+/// domain-separated from the taker's own adaptor-secret proof so neither
+/// proof can be substituted for the other.
+pub fn maker_share_dleq_context(context: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(context.len() + 28);
+    out.extend_from_slice(context);
+    out.extend_from_slice(b":maker-xmr-spend-share:v1");
+    out
+}
+
+/// Hard cap on the ever-used maker spend-share / proposal-commitment
+/// registries (742-F3). Unauthenticated proposals must never grow maker
+/// memory without bound; at the cap new proposals fail closed.
+pub const MAX_USED_MAKER_SPEND_PKS: usize = 4096;
 
 /// Derive the 2-of-2 Monero lock spend public key `S_lock = S_maker + T_ed` so neither Maker
 /// (who knows `s_maker` and `v_maker`, but not `t`) nor Taker (who knows `t` and the Monero
@@ -232,6 +272,17 @@ fn canonical_daemon_refund_sighash(
 /// little-endian encoding of the same integer). This is the adaptor point
 /// the taker's refund pre-signature must be encrypted under: completing it
 /// on a maker refund is what reveals the share to the taker (737-F3).
+/// Maker per-swap spend share as a cross-curve adaptor secret (742-F2).
+/// The per-swap share derivation is masked to 192 bits, so the same
+/// integer is provable by `Mastercoin:CrossCurveDLEQ:v2` on both curves.
+fn maker_share_adaptor_secret(share_le: &[u8; 32]) -> Option<AdaptorSecret> {
+    let mut share_be = *share_le;
+    share_be.reverse();
+    let secret = AdaptorSecret::from_be_bytes(&share_be);
+    zeroize_bytes(&mut share_be);
+    secret
+}
+
 fn maker_share_secp_point(share_le: &[u8; 32]) -> Option<AffinePoint> {
     let mut share_be = *share_le;
     share_be.reverse();
@@ -479,6 +530,11 @@ impl MakerConfig {
         let mut digest = sha256(&preimage);
         zeroize_bytes(&mut sk_be);
         zeroize_bytes(&mut preimage);
+        // 742-F2: mask to the 192-bit cross-curve range so the maker can
+        // DLEQ-prove `S_maker_secp == s_maker * G_secp` for exactly the
+        // Ed25519 share inside the 2-of-2 lock, and the taker can verify
+        // that binding before funding XMR or pre-signing the refund.
+        digest[..8].fill(0);
         let mut s_ed = ed_reduce_mod_l(U256::from_be_bytes(&digest));
         zeroize_bytes(&mut digest);
         if s_ed.is_zero() {
@@ -581,6 +637,10 @@ pub struct MakerQuote {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SwapProposalResponse {
     pub swap_id: [u8; 32],
+    /// Maker CSPRNG nonce binding `swap_id` to the taker's proposal
+    /// commitment (742-F3); verifiable via
+    /// [`compute_swap_id_with_maker_nonce`].
+    pub maker_nonce: [u8; 32],
     pub btc_p2tr_address: String,
     pub btc_output_xonly: [u8; 32],
     /// Per-swap maker Monero spend-share point `S_maker[swap_id]` used for
@@ -588,6 +648,15 @@ pub struct SwapProposalResponse {
     /// address from this point, never from the static quote identity point,
     /// and refuses a proposal whose point equals that static point.
     pub maker_xmr_spend_pk: [u8; 32],
+    /// Secp256k1 point of the same per-swap maker spend share
+    /// (`S_maker_secp = s_maker * G_secp`, 742-F2). This is the adaptor
+    /// point the taker's refund pre-signature must be encrypted under;
+    /// conveying it (with `maker_share_dleq`) lets a taker that does not
+    /// know the maker's secret config build and verify that pre-signature.
+    pub maker_share_secp: [u8; 33],
+    /// Cross-curve DLEQ proof binding `maker_share_secp` to
+    /// `maker_xmr_spend_pk` under [`maker_share_dleq_context`] (742-F2).
+    pub maker_share_dleq: CrossCurveDLEQProof,
     pub xmr_lock_address: String,
     /// Per-swap lock view public key this swap's lock address was built
     /// with; `xmr_lock_view_sk_le` opens exactly this key.
@@ -600,9 +669,11 @@ impl fmt::Debug for SwapProposalResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SwapProposalResponse")
             .field("swap_id", &self.swap_id)
+            .field("maker_nonce", &self.maker_nonce)
             .field("btc_p2tr_address", &self.btc_p2tr_address)
             .field("btc_output_xonly", &self.btc_output_xonly)
             .field("maker_xmr_spend_pk", &self.maker_xmr_spend_pk)
+            .field("maker_share_secp", &self.maker_share_secp)
             .field("xmr_lock_address", &self.xmr_lock_address)
             .field("xmr_lock_view_pk", &self.xmr_lock_view_pk)
             .field("xmr_lock_view_sk_le", &"[redacted]")
@@ -615,6 +686,33 @@ impl Drop for SwapProposalResponse {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.xmr_lock_view_sk_le);
     }
+}
+
+/// Taker-side verification of the maker spend-share conveyance (742-F2):
+/// the conveyed `S_maker_secp` must DLEQ-bind to the conveyed Ed25519
+/// share point inside the 2-of-2 lock, under the quote context. Returns
+/// the verified secp point the taker encrypts its refund pre-signature
+/// under. A proposal without a valid binding is refused here, before any
+/// XMR funding or refund pre-signing.
+pub fn verify_maker_share_conveyance(
+    proposal: &SwapProposalResponse,
+    context: &[u8],
+) -> Result<AffinePoint, SwapError> {
+    let ctx = maker_share_dleq_context(context);
+    if !verify_cross_curve_dleq(
+        &proposal.maker_share_secp,
+        &proposal.maker_xmr_spend_pk,
+        &proposal.maker_share_dleq,
+        &ctx,
+    ) {
+        return Err(SwapError::InvalidProof(
+            "maker spend-share DLEQ proof does not bind S_maker_secp to maker_xmr_spend_pk"
+                .to_string(),
+        ));
+    }
+    parse_secp_compressed(&proposal.maker_share_secp).ok_or_else(|| {
+        SwapError::InvalidProof("conveyed maker_share_secp is not a valid secp256k1 point".to_string())
+    })
 }
 
 /// Step-1 response returned by `POST /swap/propose_shielded` after Maker verifies Taker's
@@ -785,8 +883,15 @@ pub struct MakerSwapState {
     /// a lock, mapped to its swap. Entries are never removed (not even by
     /// record eviction): a point that served one swap must never serve
     /// another, because one refund reveal publishes its share (CP-10a).
-    /// Growth is one small entry per proposed swap.
+    /// Growth is one small entry per proposed swap, hard-capped at
+    /// [`MAX_USED_MAKER_SPEND_PKS`] with fail-closed refusal (742-F3).
     used_maker_xmr_spend_pks: HashMap<[u8; 32], [u8; 32]>,
+    /// Taker proposal commitments (`compute_swap_id(t_secp, t_ed, sighash)`)
+    /// ever accepted by this daemon (742-F3). Single-use within a lifetime
+    /// and, when a journal is present, across restarts (reloaded from
+    /// journaled `(t_secp, t_ed, claim_sighash)` triples). Bounded by the
+    /// same cap as `used_maker_xmr_spend_pks`.
+    used_proposal_commitments: HashSet<[u8; 32]>,
 }
 
 impl MakerSwapState {
@@ -801,6 +906,7 @@ impl MakerSwapState {
             next_seq: 1,
             records: HashMap::new(),
             used_maker_xmr_spend_pks: HashMap::new(),
+            used_proposal_commitments: HashSet::new(),
         }
     }
 
@@ -815,6 +921,7 @@ impl MakerSwapState {
             next_seq: 1,
             records: HashMap::new(),
             used_maker_xmr_spend_pks: HashMap::new(),
+            used_proposal_commitments: HashSet::new(),
         };
         // 712-F5: the used-spend-share registry must survive restarts. The
         // journal is the durable boundary: every proposal is journaled
@@ -848,6 +955,12 @@ impl MakerSwapState {
             self.used_maker_xmr_spend_pks
                 .entry(spend_pk)
                 .or_insert(rec.swap_id);
+            // 742-F3: persist the single-use proposal commitment with the
+            // journal too, recomputed from the journaled triple. Reload
+            // never drops an entry to fit the cap (dropping would allow
+            // reuse); an over-cap registry simply refuses new proposals.
+            self.used_proposal_commitments
+                .insert(compute_swap_id(&rec.t_secp, &rec.t_ed, &rec.claim_sighash));
             loaded += 1;
         }
         loaded
@@ -873,9 +986,28 @@ impl MakerSwapState {
         {
             return false;
         }
+        // 742-F3: hard cap, fail closed. Unauthenticated propose floods
+        // must never grow this registry (or maker RAM) without bound.
+        if self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS {
+            return false;
+        }
         self.used_maker_xmr_spend_pks
             .insert(*maker_xmr_spend_pk, *swap_id);
         true
+    }
+
+    /// Number of ever-used maker spend-share points currently registered
+    /// (742-F3); never exceeds [`MAX_USED_MAKER_SPEND_PKS`] for entries
+    /// claimed through `claim_maker_xmr_spend_pk`.
+    pub fn used_maker_spend_pk_count(&self) -> usize {
+        self.used_maker_xmr_spend_pks.len()
+    }
+
+    /// Whether the ever-used registries have reached their hard cap
+    /// (742-F3), in which case new proposals must fail closed.
+    pub fn used_spend_pk_registry_full(&self) -> bool {
+        self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS
+            || self.used_proposal_commitments.len() >= MAX_USED_MAKER_SPEND_PKS
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1390,7 +1522,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "400 Bad Request", "invalid field lengths");
             return;
         }
-        let swap_id: [u8; 32] = id_v.try_into().unwrap();
+        let proposal_commitment: [u8; 32] = id_v.try_into().unwrap();
         let t_secp: [u8; 33] = ts_v.try_into().unwrap();
         let t_ed: [u8; 32] = te_v.try_into().unwrap();
         let claim_sighash: [u8; 32] = sh_v.try_into().unwrap();
@@ -1400,11 +1532,16 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
 
-        // Bind swap_id deterministically to (t_secp, t_ed, claim_sighash)
-        if swap_id != compute_swap_id(&t_secp, &t_ed, &claim_sighash) {
+        // Bind the submitted commitment deterministically to
+        // (t_secp, t_ed, claim_sighash), then bind the authoritative
+        // swap_id to a fresh maker CSPRNG nonce (742-F3).
+        if proposal_commitment != compute_swap_id(&t_secp, &t_ed, &claim_sighash) {
             write_error(stream, "400 Bad Request", "swap_id does not match (t_secp, t_ed, claim_sighash)");
             return;
         }
+        let mut maker_nonce = [0u8; 32];
+        fill_os_random(&mut maker_nonce);
+        let swap_id = compute_swap_id_with_maker_nonce(&proposal_commitment, &maker_nonce);
 
         let proof = match decode_dleq_proof(&dleq_v) {
             Ok(p) => p,
@@ -1415,23 +1552,62 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
 
         // Snapshot context and check duplicate BEFORE releasing lock for heavy DLEQ verification
-        let (context_bytes, maker_xmr_spend_pk) = {
+        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.records.contains_key(&swap_id) {
+            if st.records.contains_key(&swap_id)
+                || st.used_proposal_commitments.contains(&proposal_commitment)
+            {
                 write_error(stream, "409 Conflict", "duplicate swap_id");
+                return;
+            }
+            if st.used_spend_pk_registry_full() {
+                write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
                 return;
             }
             (
                 st.config.context.as_bytes().to_vec(),
                 st.config.xmr_spend_pk_for_swap(&swap_id),
+                st.config.xmr_spend_share_le_for_swap(&swap_id),
             )
         };
 
         // Verify 128-round Mastercoin:CrossCurveDLEQ:v2 proof OUTSIDE the state mutex!
         if !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &context_bytes) {
+            zeroize_bytes(&mut maker_share_le);
             write_error(stream, "400 Bad Request", "invalid cross-curve DLEQ proof");
             return;
         }
+
+        // 742-F2: prove the maker spend-share binding OUTSIDE the lock as
+        // well, so the taker receives S_maker_secp + DLEQ and never needs
+        // the maker's secret config to build its refund pre-signature.
+        let maker_share_secret = maker_share_adaptor_secret(&maker_share_le);
+        let maker_share_proof = maker_share_secret.as_ref().and_then(|secret| {
+            prove_cross_curve_dleq(
+                secret,
+                &maker_share_dleq_context(&context_bytes),
+                DEFAULT_DLEQ_ROUNDS,
+            )
+            .ok()
+        });
+        let Some((maker_share_secp, maker_share_ed, maker_share_dleq)) = maker_share_proof else {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(stream, "500 Internal Server Error", "maker spend-share DLEQ proving failed");
+            return;
+        };
+        if maker_share_ed != maker_xmr_spend_pk {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(stream, "500 Internal Server Error", "maker spend-share DLEQ point mismatch");
+            return;
+        }
+        let maker_share_dleq_hex = match encode_dleq_proof(&maker_share_dleq) {
+            Ok(bytes) => hex::encode(&bytes),
+            Err(e) => {
+                zeroize_bytes(&mut maker_share_le);
+                write_error(stream, "500 Internal Server Error", &e.to_string());
+                return;
+            }
+        };
 
         let Some(t_secp_pt) = parse_secp_compressed(&t_secp) else {
             write_error(stream, "400 Bad Request", "invalid t_secp point");
@@ -1446,30 +1622,32 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
 
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.records.contains_key(&swap_id) {
+        if st.records.contains_key(&swap_id)
+            || st.used_proposal_commitments.contains(&proposal_commitment)
+        {
+            zeroize_bytes(&mut maker_share_le);
             write_error(stream, "409 Conflict", "duplicate swap_id");
             return;
         }
-        if !st.ensure_capacity() {
-            write_error(stream, "503 Service Unavailable", "maker active swap capacity reached");
+        if st.used_spend_pk_registry_full() {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
             return;
         }
-        // CP-10a: refuse to bind a maker spend-share point that already
-        // serves another swap; one refund reveal publishes its share.
-        if !st.claim_maker_xmr_spend_pk(&swap_id, &maker_xmr_spend_pk) {
-            write_error(
-                stream,
-                "409 Conflict",
-                "maker Monero spend share already used by another swap",
-            );
+        if !st.ensure_capacity() {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(stream, "503 Service Unavailable", "maker active swap capacity reached");
             return;
         }
 
         // 712-F3: refuse the gameable mainnet Omni lock form and any
         // timeout ordering where the BTC CSV refund expires before the
-        // taker's XMR refund becomes sweepable.
+        // taker's XMR refund becomes sweepable. Checked before claiming
+        // the spend share / commitment so a misconfigured daemon does
+        // not burn single-use registry entries on refused proposals.
         if matches!(st.asset_mode, SwapAssetMode::L1Omni { .. }) {
             if let Err(e) = validate_omni_lock_form(st.config.btc_network) {
+                zeroize_bytes(&mut maker_share_le);
                 write_error(stream, "503 Service Unavailable", &e.to_string());
                 return;
             }
@@ -1480,9 +1658,23 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             .map(|l| l.xmr_min_confs)
             .unwrap_or(crate::omni_leg::XMR_UNLOCK_CONFIRMATIONS);
         if let Err(e) = validate_timeout_ordering(st.config.csv_refund_blocks, xmr_min_confs) {
+            zeroize_bytes(&mut maker_share_le);
             write_error(stream, "503 Service Unavailable", &e.to_string());
             return;
         }
+
+        // CP-10a: refuse to bind a maker spend-share point that already
+        // serves another swap; one refund reveal publishes its share.
+        if !st.claim_maker_xmr_spend_pk(&swap_id, &maker_xmr_spend_pk) {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(
+                stream,
+                "409 Conflict",
+                "maker Monero spend share already used by another swap",
+            );
+            return;
+        }
+        st.used_proposal_commitments.insert(proposal_commitment);
 
         // 712-F2: the Taproot internal key is the aggregate
         // `lift_x(P_maker) + T_secp`. There is no maker-only key path on
@@ -1490,6 +1682,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         // the taker cannot spend without the maker's partial pre-sig.
         let maker_internal_x = st.config.internal_xonly();
         let Some(internal_x) = agg_internal_xonly(&maker_internal_x, t_secp_pt) else {
+            zeroize_bytes(&mut maker_share_le);
             write_error(stream, "400 Bad Request", "degenerate aggregate internal key");
             return;
         };
@@ -1506,6 +1699,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         ) {
             Ok(d) => d,
             Err(e) => {
+                zeroize_bytes(&mut maker_share_le);
                 write_error(stream, "500 Internal Server Error", &e.to_string());
                 return;
             }
@@ -1525,6 +1719,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let presig = match presig_res {
             Ok(p) => p,
             Err(e) => {
+                zeroize_bytes(&mut maker_share_le);
                 write_error(stream, "500 Internal Server Error", &e);
                 return;
             }
@@ -1535,6 +1730,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         // secret is never sent anywhere. Fail closed (no record, no lock
         // address) when no valid master secret is configured.
         let Some((mut lock_view_sk_le, lock_view_pk)) = st.per_swap_view_keys(&swap_id) else {
+            zeroize_bytes(&mut maker_share_le);
             write_error(
                 stream,
                 "503 Service Unavailable",

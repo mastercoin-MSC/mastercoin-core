@@ -22,7 +22,7 @@ use crate::monero_leg::{
     combine_monero_spend_keys, encode_monero_standard_address, monero_public_from_secret_le,
     MoneroNetwork, MoneroWalletRpcClient,
 };
-use crate::omni_leg::OmniPropertyLeg;
+use crate::omni_leg::{validate_omni_lock_form, OmniPropertyLeg};
 use crate::secp340::{
     bip340_adaptor_extract, bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar,
 };
@@ -733,6 +733,9 @@ pub fn rebuild_omni_leg_from_journal(
     rec: &SwapJournalRecord,
     omni: crate::journal::OmniJournalMeta,
 ) -> Result<OmniPropertyLeg, SwapError> {
+    // 742-F1: a journaled mainnet Omni P2TR+CSV lock must never be
+    // resurrected into a usable leg.
+    validate_omni_lock_form(rec.btc_network)?;
     let base = rebuild_taproot_leg_from_journal(rec)?;
     Ok(OmniPropertyLeg {
         property_id: omni.property_id,
