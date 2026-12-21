@@ -105,7 +105,10 @@ class TestCheck(unittest.TestCase):
     def test_symlinked_copy_fails(self):
         self.t.both("a.rs")
         (self.t.poc / "b.rs").write_bytes(b"x\n")
-        (self.t.crate / "b.rs").symlink_to(self.t.poc / "b.rs")
+        try:
+            (self.t.crate / "b.rs").symlink_to(self.t.poc / "b.rs")
+        except OSError as exc:  # e.g. Windows without symlink privilege
+            self.skipTest(f"cannot create symlink on this host: {exc}")
         rep = self.run_check()
         self.assertFalse(rep.ok)
         self.assertEqual(rep.symlinks, [(mirror.CRATE_DIR / "b.rs").as_posix()])
