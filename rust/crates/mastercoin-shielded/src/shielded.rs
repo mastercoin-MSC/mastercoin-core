@@ -607,13 +607,19 @@ pub fn verify_ring_spend(
     c == proof.c0
 }
 
-pub fn prove_schnorr(secret: Scalar, context: &[u8]) -> SchnorrProof {
-    let k = random_scalar_from_urandom();
+pub fn prove_schnorr(mut secret: Scalar, context: &[u8]) -> SchnorrProof {
+    let mut k = random_scalar_from_urandom();
     let r_pt = mul_g_ct(k);
     let r_bytes = r_pt.to_bytes();
     let pub_bytes = mul_g_ct(secret).to_bytes();
     let e = hash_scalar(b"Mastercoin:Balance:v1", &[context, &pub_bytes, &r_bytes]);
-    let s = k.sub(e.mul(secret));
+    let mut e_secret = e.mul(secret);
+    let s = k.sub(e_secret);
+    // Scrub the nonce and secret copies held by this frame; leaking `k`
+    // alongside the published `s` and challenge `e` would reveal `secret`.
+    zeroize_u64s(&mut k.0);
+    zeroize_u64s(&mut e_secret.0);
+    zeroize_u64s(&mut secret.0);
     SchnorrProof {
         r_point: r_bytes,
         s,

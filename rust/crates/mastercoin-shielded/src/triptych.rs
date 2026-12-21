@@ -42,8 +42,12 @@ fn bit_generators() -> &'static [AffinePoint; MAX_DEPTH] {
 
 /// Deterministic Triptych nullifier (linking tag) J = sk^-1 * U.
 /// Secret-key bearing: computed with the constant-time ladder.
-pub fn compute_triptych_nullifier(note_sk: Scalar) -> AffinePoint {
-    scalar_mul_ct(note_sk.inv(), generator_u())
+pub fn compute_triptych_nullifier(mut note_sk: Scalar) -> AffinePoint {
+    let mut inv = note_sk.inv();
+    let nullifier = scalar_mul_ct(inv, generator_u());
+    zeroize_u64s(&mut inv.0);
+    zeroize_u64s(&mut note_sk.0);
+    nullifier
 }
 
 fn msm(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
@@ -289,13 +293,19 @@ pub fn prove_triptych(
 ) -> Result<TriptychProof, String> {
     let n = 1usize << depth;
     if depth == 0 || depth > MAX_DEPTH || ring.len() != n || secret_index >= n {
+        zeroize_u64s(&mut delta.0);
+        zeroize_u64s(&mut note_sk.0);
         return Err("invalid depth, ring size, or secret_index".to_string());
     }
     if !c_in_blinded.is_on_curve() || !nullifier_j.is_on_curve() {
+        zeroize_u64s(&mut delta.0);
+        zeroize_u64s(&mut note_sk.0);
         return Err("c_in_blinded or nullifier_j not on curve".to_string());
     }
     for &(c_i, p_i) in ring {
         if !c_i.is_on_curve() || !p_i.is_on_curve() {
+            zeroize_u64s(&mut delta.0);
+            zeroize_u64s(&mut note_sk.0);
             return Err("ring point not on curve".to_string());
         }
     }
@@ -353,6 +363,9 @@ pub fn prove_triptych(
             // secret index bits): no zero-skip, CT ladder, to_jac_ct, and add_ct.
             sum_p_k[k] = sum_p_k[k].add_ct(scalar_mul_ct(poly[k], p_i).to_jac_ct());
             sum_q_k[k] = sum_q_k[k].add_ct(scalar_mul_ct(poly[k], q_i).to_jac_ct());
+        }
+        for coeff in &mut poly {
+            zeroize_u64s(&mut coeff.0);
         }
     }
 
