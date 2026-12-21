@@ -12,6 +12,7 @@
 //! list is Slice B's acceptance contract. Not wired into the daemon;
 //! activation parked at `NEVER_ACTIVATED_BLOCK`.
 
+pub(crate) mod commitment;
 pub mod error;
 pub mod state;
 pub mod types;
