@@ -4839,5 +4839,111 @@ mod tests {
         .unwrap_err()
         .contains("network mismatch"));
     }
+
+    #[test]
+    fn ui_assets_embed_with_theme_a11y_and_responsive_hooks() {
+        // Assets are compile-time embedded via include_str! (serving over
+        // HTTP is covered by ui_assets_serve_over_http_with_followup_hooks).
+        // Pin the follow-up contracts: Light/Dark theme toggle + persisted
+        // theme key, dialog ARIA with focus management, the toast live
+        // region, the <820px sidebar drawer, and zero markup-string
+        // injection / zero external assets in the UI.
+        assert!(UI_INDEX_HTML.trim_start().starts_with("<!DOCTYPE html>"));
+        assert!(UI_INDEX_HTML.contains("data-theme=\"dark\""));
+        assert!(UI_INDEX_HTML.contains("mastercoin-desktop-theme"));
+        assert!(UI_INDEX_HTML.contains("id=\"btn-theme-toggle\""));
+        assert!(UI_INDEX_HTML.contains("id=\"receive-modal\""));
+        assert!(UI_INDEX_HTML.contains("id=\"backup-modal\""));
+        assert!(UI_INDEX_HTML.contains("role=\"dialog\""));
+        assert!(UI_INDEX_HTML.contains("aria-modal=\"true\""));
+        assert!(UI_INDEX_HTML.contains("aria-labelledby=\"receive-modal-title\""));
+        assert!(UI_INDEX_HTML.contains("aria-labelledby=\"backup-modal-title\""));
+        assert!(UI_INDEX_HTML.contains("id=\"toast-root\""));
+        assert!(UI_INDEX_HTML.contains("aria-live=\"polite\""));
+        assert!(UI_INDEX_HTML.contains("id=\"app-sidebar\""));
+        assert!(UI_INDEX_HTML.contains("id=\"btn-nav-toggle\""));
+        assert!(UI_INDEX_HTML.contains("aria-controls=\"app-sidebar\""));
+        assert!(UI_INDEX_HTML.contains("id=\"sidebar-backdrop\""));
+        assert!(UI_INDEX_HTML.contains("/styles.css"));
+        assert!(UI_INDEX_HTML.contains("/app.js"));
+
+        // Mastercoin-Qt palettes (src/qt/mastercointheme.cpp): Obsidian
+        // Dark window #0a101b (default) and Clean Light window #f3f7fc /
+        // text #0f1c2e, both anchored on official Mastercoin Blue #016fa2.
+        assert!(UI_STYLES_CSS.contains("[data-theme=\"light\"]"));
+        assert!(UI_STYLES_CSS.contains("#0a101b"));
+        assert!(UI_STYLES_CSS.contains("#f3f7fc"));
+        assert!(UI_STYLES_CSS.contains("#0f1c2e"));
+        assert!(UI_STYLES_CSS.contains("#016fa2"));
+        assert!(UI_STYLES_CSS.contains(":focus-visible"));
+        assert!(UI_STYLES_CSS.contains("@media (max-width: 820px)"));
+        assert!(UI_STYLES_CSS.contains("translateX(-105%)"));
+        assert!(UI_STYLES_CSS.contains(".sidebar.open"));
+
+        assert!(UI_APP_JS.contains("mastercoin-desktop-theme"));
+        assert!(UI_APP_JS.contains("btn-theme-toggle"));
+        assert!(UI_APP_JS.contains("data-theme"));
+        assert!(UI_APP_JS.contains("\"Escape\""));
+        assert!(UI_APP_JS.contains("\"Tab\""));
+        assert!(UI_APP_JS.contains("openModal"));
+        assert!(UI_APP_JS.contains("closeModal"));
+        assert!(UI_APP_JS.contains("setAttribute(\"role\", \"status\")"));
+        assert!(UI_APP_JS.contains("btn-nav-toggle"));
+        assert!(!UI_APP_JS.contains("innerHTML"));
+        assert!(!UI_APP_JS.contains("outerHTML"));
+        assert!(!UI_INDEX_HTML.contains("<script src=\"http"));
+        assert!(!UI_INDEX_HTML.contains("<link rel=\"stylesheet\" href=\"http"));
+    }
+
+    #[test]
+    fn ui_app_js_keeps_all_api_routes_and_decimal_mirror() {
+        for route in [
+            "/api/v1/health",
+            "/api/v1/contacts",
+            "/api/v1/estimate",
+            "/api/v1/qsb/wizard-audit",
+            "/api/v1/l1/rpc",
+            "/api/v1/shielded/status",
+            "/api/v1/shielded/address",
+            "/api/v1/shielded/subaddress",
+            "/api/v1/shielded/balance",
+            "/api/v1/shielded/send",
+            "/api/v1/shielded/backup",
+            "/api/v1/commerce/status",
+            "/api/v1/commerce/private-escrow",
+        ] {
+            assert!(UI_APP_JS.contains(route), "app.js must keep using {route}");
+        }
+        // The JS converters must stay mirrored with
+        // ux::parse_decimal_to_atomic / ux::format_atomic_human (8dp exact
+        // BigInt string math, no floats).
+        assert!(UI_APP_JS.contains("function decimalToAtomic"));
+        assert!(UI_APP_JS.contains("100000000n"));
+        assert!(UI_APP_JS.contains("function formatAtomicHuman"));
+    }
+
+    #[test]
+    fn ui_assets_serve_over_http_with_followup_hooks() {
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..DesktopConfig::default()
+        };
+        let srv = spawn_desktop_server(cfg).unwrap();
+        let (st, html) = http_forward(srv.listen_addr, "GET", "/", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(html.contains("btn-theme-toggle"));
+        assert!(html.contains("backup-modal"));
+        let (st, css) = http_forward(srv.listen_addr, "GET", "/styles.css", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(css.contains("@media (max-width: 820px)"));
+        let (st, js) = http_forward(srv.listen_addr, "GET", "/app.js", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(js.contains("mastercoin-desktop-theme"));
+        assert!(!js.contains("innerHTML"));
+        // Unknown routes still fail closed with 404 (no route regression).
+        let (st, _) = http_forward(srv.listen_addr, "GET", "/api/v1/nope", &[], None).unwrap();
+        assert_eq!(st, 404);
+        srv.stop();
+    }
 }
 

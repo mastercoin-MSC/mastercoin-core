@@ -36,6 +36,7 @@
   }
 
   function switchView(target) {
+    closeNavDrawer();
     document.querySelectorAll(".nav-btn").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-view") === target);
     });
@@ -81,6 +82,40 @@
     });
   }
   applyMode(uiMode());
+
+  // Theme: Mastercoin Blue Dark (default, Mastercoin-Qt parity) / Clean
+  // Light, persisted in localStorage; the head script in index.html applies
+  // the same choice before first paint so there is no flash.
+  function uiTheme() {
+    try {
+      const t = window.localStorage.getItem("mastercoin-desktop-theme");
+      if (t === "light" || t === "dark") return t;
+    } catch (_) {}
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  function applyTheme(theme) {
+    const t = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", t);
+    try {
+      window.localStorage.setItem("mastercoin-desktop-theme", t);
+    } catch (_) {}
+    const btn = $("btn-theme-toggle");
+    if (btn) {
+      btn.textContent = t === "light" ? "Theme: Light" : "Theme: Dark";
+      btn.setAttribute("aria-pressed", t === "light" ? "true" : "false");
+    }
+  }
+  if ($("btn-theme-toggle")) {
+    $("btn-theme-toggle").addEventListener("click", () => {
+      applyTheme(uiTheme() === "light" ? "dark" : "light");
+    });
+  }
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === "mastercoin-desktop-theme" && (ev.newValue === "light" || ev.newValue === "dark")) {
+      applyTheme(ev.newValue);
+    }
+  });
+  applyTheme(uiTheme());
 
   // Portfolio hero (Home): human-decimal balances via formatAtomicHuman.
   function heroSet(id, value) {
@@ -145,6 +180,7 @@
     if (!root) return;
     const el = document.createElement("div");
     el.className = "toast";
+    el.setAttribute("role", "status");
     el.textContent = message;
     root.appendChild(el);
     window.setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 3400);
@@ -393,6 +429,7 @@ function qrMatrix(text) {
     svg.setAttribute("width", "220");
     svg.setAttribute("height", "220");
     svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "QR code encoding your receive address");
     const bg = document.createElementNS(NS, "rect");
     bg.setAttribute("x", "0"); bg.setAttribute("y", "0");
     bg.setAttribute("width", String(dim)); bg.setAttribute("height", String(dim));
@@ -411,12 +448,147 @@ function qrMatrix(text) {
     container.appendChild(svg);
   }
 
+  // ---- Modal & drawer accessibility: Escape closes the open dialog (or
+  // the narrow-window drawer), Tab is trapped inside the dialog, and focus
+  // returns to the control that opened it. DOM APIs only.
+  let modalReturnFocus = null;
+  function openModals() {
+    return Array.prototype.slice
+      .call(document.querySelectorAll(".modal-overlay"))
+      .filter((el) => el.style.display === "flex");
+  }
+  function focusableIn(container) {
+    return Array.prototype.slice
+      .call(
+        container.querySelectorAll(
+          "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"
+        )
+      )
+      .filter((el) => el.getClientRects().length > 0);
+  }
+  function openModal(overlay) {
+    if (!overlay) return;
+    modalReturnFocus = document.activeElement;
+    overlay.style.display = "flex";
+    const f = focusableIn(overlay);
+    if (f.length) f[0].focus();
+  }
+  function closeModal(overlay) {
+    if (!overlay) return;
+    overlay.style.display = "none";
+    if (
+      modalReturnFocus &&
+      document.contains(modalReturnFocus) &&
+      modalReturnFocus.getClientRects().length > 0
+    ) {
+      modalReturnFocus.focus();
+    }
+    modalReturnFocus = null;
+  }
+  function closeNavDrawer() {
+    const sidebar = $("app-sidebar");
+    if (sidebar) sidebar.classList.remove("open");
+    const backdrop = $("sidebar-backdrop");
+    if (backdrop) backdrop.hidden = true;
+    const toggle = $("btn-nav-toggle");
+    if (toggle) toggle.setAttribute("aria-expanded", "false");
+  }
+  function toggleNavDrawer() {
+    const sidebar = $("app-sidebar");
+    if (!sidebar) return;
+    const open = sidebar.classList.toggle("open");
+    const backdrop = $("sidebar-backdrop");
+    if (backdrop) backdrop.hidden = !open;
+    const toggle = $("btn-nav-toggle");
+    if (toggle) toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      const target = sidebar.querySelector(".nav-btn.active") || sidebar.querySelector(".nav-btn");
+      if (target) target.focus();
+    }
+  }
+  document.addEventListener("keydown", (ev) => {
+    const open = openModals();
+    if (ev.key === "Escape") {
+      if (open.length) {
+        open.forEach((m) => closeModal(m));
+        ev.preventDefault();
+      } else {
+        const sidebar = $("app-sidebar");
+        const inside = sidebar && sidebar.contains(document.activeElement);
+        closeNavDrawer();
+        if (inside && $("btn-nav-toggle")) $("btn-nav-toggle").focus();
+      }
+      return;
+    }
+    if (ev.key === "Tab" && open.length) {
+      const overlay = open[open.length - 1];
+      const f = focusableIn(overlay);
+      if (!f.length) return;
+      const first = f[0];
+      const last = f[f.length - 1];
+      if (!overlay.contains(document.activeElement)) {
+        ev.preventDefault();
+        first.focus();
+      } else if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  });
+  if ($("btn-nav-toggle")) $("btn-nav-toggle").addEventListener("click", toggleNavDrawer);
+  if ($("sidebar-backdrop")) $("sidebar-backdrop").addEventListener("click", closeNavDrawer);
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(max-width: 820px)");
+    const onMq = (ev) => { if (!ev.matches) closeNavDrawer(); };
+    if (mq.addEventListener) mq.addEventListener("change", onMq);
+    else if (mq.addListener) mq.addListener(onMq);
+  }
+
+  // ---- Backup modal: persistence warning + jump to the encrypted-backup
+  // tools in the Shielded view.
+  async function openBackupModal() {
+    const modal = $("backup-modal");
+    if (!modal) return;
+    openModal(modal);
+    const statusEl = $("backup-modal-status");
+    if (statusEl) statusEl.textContent = "Checking wallet persistence\u2026";
+    const res = await api("GET", "/api/v1/shielded/status");
+    if (!statusEl) return;
+    if (res.ok && res.data && res.data.persistent === false) {
+      const fp = res.data.seed_fingerprint || "unknown";
+      statusEl.textContent =
+        "This wallet is in-memory only (seed fingerprint " + fp + "). Back it up before restarting, or your keys are lost.";
+    } else if (res.ok && res.data) {
+      statusEl.textContent = "Your shielded wallet is saved on disk. Keep an offline encrypted .mcw copy as well.";
+    } else {
+      statusEl.textContent = "Could not check wallet persistence. Open the Shielded Backup tools for details.";
+    }
+  }
+  function closeBackupModal() {
+    closeModal($("backup-modal"));
+  }
+  if ($("btn-backup-close")) $("btn-backup-close").addEventListener("click", closeBackupModal);
+  if ($("btn-backup-open-tools")) {
+    $("btn-backup-open-tools").addEventListener("click", () => {
+      switchView("shielded");
+      closeBackupModal();
+    });
+  }
+  if ($("backup-modal")) {
+    $("backup-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("backup-modal")) closeBackupModal();
+    });
+  }
+
   // ---- Receive modal (job 1845 item 2).
   let receiveAddress = "";
   async function openReceiveModal() {
     const modal = $("receive-modal");
     if (!modal) return;
-    modal.style.display = "flex";
+    openModal(modal);
     $("receive-status").textContent = "Loading your address\u2026";
     const res = await api("GET", "/api/v1/shielded/address");
     const picked = pickUnifiedShieldedAddr(res.data);
@@ -432,13 +604,12 @@ function qrMatrix(text) {
     renderQrSvg($("receive-qr"), picked);
   }
   function closeReceiveModal() {
-    const modal = $("receive-modal");
-    if (modal) modal.style.display = "none";
+    closeModal($("receive-modal"));
   }
 
   if ($("btn-hero-send")) $("btn-hero-send").addEventListener("click", () => switchView("send"));
   if ($("btn-hero-receive")) $("btn-hero-receive").addEventListener("click", openReceiveModal);
-  if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", () => switchView("shielded"));
+  if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", openBackupModal);
   if ($("btn-hero-refresh")) $("btn-hero-refresh").addEventListener("click", refreshPortfolio);
   if ($("btn-receive-close")) $("btn-receive-close").addEventListener("click", closeReceiveModal);
   if ($("receive-modal")) $("receive-modal").addEventListener("click", (ev) => { if (ev.target === $("receive-modal")) closeReceiveModal(); });
@@ -500,7 +671,7 @@ function qrMatrix(text) {
     });
   }
   if ($("btn-home-backup-go")) {
-    $("btn-home-backup-go").addEventListener("click", () => switchView("shielded"));
+    $("btn-home-backup-go").addEventListener("click", openBackupModal);
   }
 
   // Health
