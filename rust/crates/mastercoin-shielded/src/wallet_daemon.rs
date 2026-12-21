@@ -330,12 +330,37 @@ impl AuditorViewKey {
 }
 
 /// Decrypted incoming note payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecryptedNote {
     pub asset_id: u32,
     pub amount: u64,
     pub total_blinding: [u8; 32],
     pub memo: Vec<u8>,
+}
+
+impl std::fmt::Debug for DecryptedNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptedNote")
+            .field("asset_id", &self.asset_id)
+            .field("amount", &self.amount)
+            .field("total_blinding", &"[redacted]")
+            .field("memo_len", &self.memo.len())
+            .finish()
+    }
+}
+
+impl DecryptedNote {
+    /// Scrub the secret blinding and plaintext memo in place.
+    pub fn zeroize(&mut self) {
+        zeroize_bytes(&mut self.total_blinding);
+        zeroize_bytes(&mut self.memo);
+    }
+}
+
+impl Drop for DecryptedNote {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// Owned note tracked by [`ShieldedWallet`] (includes derived one-time stealth `note_sk`).
@@ -364,7 +389,9 @@ fn envelope_mac(key: &[u8; 32], eph_pk: &[u8; 32], mlkem_ct: &[u8], ct: &[u8]) -
     buf.extend_from_slice(eph_pk);
     buf.extend_from_slice(mlkem_ct);
     buf.extend_from_slice(ct);
-    sha3_256(&buf)
+    let mac = sha3_256(&buf);
+    zeroize_bytes(&mut buf);
+    mac
 }
 
 /// Encrypt a shielded note `(asset_id, amount, total_blinding, memo)` to `recipient`
@@ -379,18 +406,29 @@ pub fn encrypt_hybrid_note_envelope(
     if memo.len() > 65_000 {
         return Err("memo exceeds max length".to_string());
     }
-    let eph_sk = read_urandom_32();
-    let mlkem_msg = read_urandom_32();
-    let (mut ss_hybrid, eph_pk, mlkem_ct) = hybrid_encaps_deterministic(
+    let mut eph_sk = read_urandom_32();
+    let mut mlkem_msg = read_urandom_32();
+    let encaps = hybrid_encaps_deterministic(
         &recipient.x25519_pk,
         &recipient.mlkem768_ek,
         &eph_sk,
         &mlkem_msg,
-    )?;
+    );
+    zeroize_bytes(&mut eph_sk);
+    zeroize_bytes(&mut mlkem_msg);
+    let (mut ss_hybrid, eph_pk, mlkem_ct) = encaps?;
 
-    let tweak = hash_scalar(b"Mastercoin:StealthTweak:v2", &[&ss_hybrid]);
-    let spend_pt = AffinePoint::from_bytes(&recipient.spend_pk).map_err(|e| e.to_string())?;
+    let mut tweak = hash_scalar(b"Mastercoin:StealthTweak:v2", &[&ss_hybrid]);
+    let spend_pt = match AffinePoint::from_bytes(&recipient.spend_pk) {
+        Ok(p) => p,
+        Err(e) => {
+            zeroize_bytes(&mut ss_hybrid);
+            zeroize_u64s(&mut tweak.0);
+            return Err(e.to_string());
+        }
+    };
     let note_pk = point_add(spend_pt, mul_g_ct(tweak)).to_bytes();
+    zeroize_u64s(&mut tweak.0);
 
     // Plaintext: asset_id(4) || amount(8) || total_blinding(32) || memo_len(2) || memo || zero-pad to 80B multiple
     let raw_len = 4 + 8 + 32 + 2 + memo.len();
@@ -405,14 +443,17 @@ pub fn encrypt_hybrid_note_envelope(
     // Derive stream key and MAC key from ss_hybrid
     let mut enc_in = b"Mastercoin:HybridEnvEnc:v2".to_vec();
     enc_in.extend_from_slice(&ss_hybrid);
-    let keystream = shake256(&enc_in, padded_len);
+    let mut keystream = shake256(&enc_in, padded_len);
+    zeroize_bytes(&mut enc_in);
     let mut ct = vec![0u8; padded_len];
     for i in 0..padded_len {
         ct[i] = pt[i] ^ keystream[i];
     }
+    zeroize_bytes(&mut keystream);
     let mut mac_in = b"Mastercoin:HybridEnvMacKey:v2".to_vec();
     mac_in.extend_from_slice(&ss_hybrid);
     let mut mac_key = sha3_256(&mac_in);
+    zeroize_bytes(&mut mac_in);
     let mac = envelope_mac(&mac_key, &eph_pk, &mlkem_ct, &ct);
 
     zeroize_bytes(&mut ss_hybrid);
@@ -451,6 +492,7 @@ fn decrypt_hybrid_envelope_inner(
     let mut mac_in = b"Mastercoin:HybridEnvMacKey:v2".to_vec();
     mac_in.extend_from_slice(&ss_hybrid);
     let mut mac_key = sha3_256(&mac_in);
+    zeroize_bytes(&mut mac_in);
     let mac_expected = envelope_mac(&mac_key, &eph_pk, mlkem_ct, ct);
     let mac_ok = ct_eq_bytes(mac_stored, &mac_expected);
     zeroize_bytes(&mut mac_key);
@@ -460,7 +502,13 @@ fn decrypt_hybrid_envelope_inner(
     }
 
     let tweak = hash_scalar(b"Mastercoin:StealthTweak:v2", &[&ss_hybrid]);
-    let spend_pt = AffinePoint::from_bytes(spend_pk).ok()?;
+    let spend_pt = match AffinePoint::from_bytes(spend_pk) {
+        Ok(p) => p,
+        Err(_) => {
+            zeroize_bytes(&mut ss_hybrid);
+            return None;
+        }
+    };
     let derived_note_pk = point_add(spend_pt, mul_g_ct(tweak)).to_bytes();
     if !ct_eq_bytes(&derived_note_pk, expected_note_pk) {
         zeroize_bytes(&mut ss_hybrid);
@@ -469,13 +517,15 @@ fn decrypt_hybrid_envelope_inner(
 
     let mut enc_in = b"Mastercoin:HybridEnvEnc:v2".to_vec();
     enc_in.extend_from_slice(&ss_hybrid);
-    let keystream = shake256(&enc_in, ct.len());
+    let mut keystream = shake256(&enc_in, ct.len());
+    zeroize_bytes(&mut enc_in);
     zeroize_bytes(&mut ss_hybrid);
 
     let mut pt = vec![0u8; ct.len()];
     for i in 0..ct.len() {
         pt[i] = ct[i] ^ keystream[i];
     }
+    zeroize_bytes(&mut keystream);
     let asset_id = u32::from_be_bytes(pt[0..4].try_into().ok()?);
     let amount = u64::from_be_bytes(pt[4..12].try_into().ok()?);
     let total_blinding: [u8; 32] = pt[12..44].try_into().ok()?;
@@ -533,6 +583,10 @@ impl Drop for ShieldedWallet {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.pq_kp.x25519_sk);
         zeroize_bytes(&mut self.pq_kp.mlkem768_dk);
+        if let Some(token) = &mut self.isolation_token {
+            // SAFETY: zero bytes keep the buffer valid UTF-8 until destruction.
+            unsafe { zeroize_bytes(token.as_mut_vec()) };
+        }
     }
 }
 

@@ -619,8 +619,14 @@ pub fn prove_transfer_m2(
         )?);
     }
 
-    let dr = sum_in_blinding.sub(sum_out_blinding);
+    let mut dr = sum_in_blinding.sub(sum_out_blinding);
     tx.balance_proof = prove_schnorr(dr, &msg);
+    for d in &mut deltas {
+        crate::zeroize::zeroize_u64s(&mut d.0);
+    }
+    crate::zeroize::zeroize_u64s(&mut sum_in_blinding.0);
+    crate::zeroize::zeroize_u64s(&mut sum_out_blinding.0);
+    crate::zeroize::zeroize_u64s(&mut dr.0);
     Ok((tx, total_out_blindings))
 }
 

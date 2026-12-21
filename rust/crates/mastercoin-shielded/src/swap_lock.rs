@@ -824,10 +824,32 @@ pub struct DexPartySecretStateM2 {
 }
 
 /// Round-2 completed proof share from one party (`Triptych` input proof + partial Schnorr scalar `s_i`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DexPartySignatureShareM2 {
     pub triptych_proof: InputProofV2,
     pub s_share: Scalar,
+}
+
+impl std::fmt::Debug for DexPartySignatureShareM2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DexPartySignatureShareM2")
+            .field("triptych_proof", &self.triptych_proof)
+            .field("s_share", &"[redacted]")
+            .finish()
+    }
+}
+
+impl DexPartySignatureShareM2 {
+    /// Scrub the partial signature scalar in place.
+    pub fn zeroize(&mut self) {
+        crate::zeroize::zeroize_u64s(&mut self.s_share.0);
+    }
+}
+
+impl Drop for DexPartySignatureShareM2 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 fn dex_balance_pok_context(

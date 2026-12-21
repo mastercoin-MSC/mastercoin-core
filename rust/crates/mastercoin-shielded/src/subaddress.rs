@@ -633,13 +633,39 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
 
 /// Decrypted incoming subaddress note payload (returned by both [`SubaddressViewKey`] and
 /// [`SubaddressWallet`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecryptedSubaddressNote {
     pub index: SubaddressIndex,
     pub asset_id: u32,
     pub amount: u64,
     pub total_blinding: [u8; 32],
     pub memo: Vec<u8>,
+}
+
+impl std::fmt::Debug for DecryptedSubaddressNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptedSubaddressNote")
+            .field("index", &self.index)
+            .field("asset_id", &self.asset_id)
+            .field("amount", &self.amount)
+            .field("total_blinding", &"[redacted]")
+            .field("memo_len", &self.memo.len())
+            .finish()
+    }
+}
+
+impl DecryptedSubaddressNote {
+    /// Scrub the secret blinding and plaintext memo in place.
+    pub fn zeroize(&mut self) {
+        zeroize_bytes(&mut self.total_blinding);
+        zeroize_bytes(&mut self.memo);
+    }
+}
+
+impl Drop for DecryptedSubaddressNote {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// Owned note credited to a specific [`SubaddressIndex`], including its spendable `note_sk`
