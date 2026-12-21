@@ -1,0 +1,10 @@
+[package]
+name = "mastercoin-pool-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room shielded pool core state machine (#306 Slice B): one CanonicalSpendStore, one apply_transition boundary, one WalRecord enum, reorg-safe unwind; parked inert at NEVER_ACTIVATED_BLOCK"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
