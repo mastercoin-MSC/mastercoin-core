@@ -953,13 +953,17 @@ mod tests {
             xmr_restore_height: Some(2_271_341),
             xmr_claim_dest_address: Some("5dest".to_string()),
             xmr_sweep_txid: None,
-            taker_refund_xonly: None,
-            refund_presig: None,
-            maker_share_secp: None,
-            maker_xmr_spend_pk: None,
-            agg_internal_claim: false,
-            xmr_refund_sweep_txid: None,
-            xmr_refund_dest_address: None,
+            taker_refund_xonly: Some([0x24; 32]),
+            refund_presig: Some(Bip340AdaptorPreSig {
+                r_compressed: [0x02; 33],
+                s_hat: [0x89; 32],
+                negated_t: false,
+            }),
+            maker_share_secp: Some([0x03; 33]),
+            maker_xmr_spend_pk: Some([0x45; 32]),
+            agg_internal_claim: true,
+            xmr_refund_sweep_txid: Some("cc".repeat(32)),
+            xmr_refund_dest_address: Some("5refund".to_string()),
             omni_property: None,
             shielded_swap: None,
             secrets: SwapJournalSecrets {
@@ -997,6 +1001,13 @@ mod tests {
         assert_eq!(loaded.secrets.adaptor_secret_be, Some([0x99; 32]));
         assert_eq!(loaded.secrets.btc_refund_sk_be, Some([0xbb; 32]));
         assert_eq!(loaded.btc_funding_vout, Some(1));
+        assert_eq!(loaded.taker_refund_xonly, rec.taker_refund_xonly);
+        assert_eq!(loaded.refund_presig, rec.refund_presig);
+        assert_eq!(loaded.maker_share_secp, rec.maker_share_secp);
+        assert_eq!(loaded.maker_xmr_spend_pk, rec.maker_xmr_spend_pk);
+        assert_eq!(loaded.agg_internal_claim, rec.agg_internal_claim);
+        assert_eq!(loaded.xmr_refund_sweep_txid, rec.xmr_refund_sweep_txid);
+        assert_eq!(loaded.xmr_refund_dest_address, rec.xmr_refund_dest_address);
 
         // Debug must redact secrets
         let dbg = format!("{:?}", loaded.secrets);

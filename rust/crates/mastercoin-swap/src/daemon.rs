@@ -10,7 +10,15 @@
 //!                           Maker verifies `swap_id == SHA256(T_secp || T_ed || sighash)`
 //!                           and DLEQ (outside the state lock), derives deterministic P2TR
 //!                           + Monero lock descriptors, and returns a BIP-340 adaptor
-//!                           pre-signature.
+//!                           pre-signature. The Taproot internal key is the aggregate
+//!                           `lift_x(P_maker) + T_secp` (712-F2: no maker-only key path
+//!                           exists on this daemon), and the conveyed Monero view
+//!                           secret is derived per swap (712-F4).
+//! 2b. `POST /swap/refund_presig` — Taker registers its refund x-only key and
+//!                           refund adaptor pre-signature for the proposed swap.
+//!                           The daemon refuses to accept XMR funding (`/swap/fund`
+//!                           with an `xmr_lock_txid`) for a swap whose refund
+//!                           pre-signature is not yet registered (712-F2).
 //! 3. `POST /swap/settle`  — Taker independently re-derives the quoted P2TR + Monero lock
 //!                           addresses, verifies the Maker's pre-signature, completes the
 //!                           64-byte BIP-340 claim signature with secret `t`, and submits it;
@@ -49,9 +57,11 @@ use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
     MoneroWalletRpcClient,
 };
+use crate::omni_leg::{validate_omni_lock_form, validate_timeout_ordering};
 use crate::secp340::{
-    bip340_adaptor_complete, bip340_adaptor_extract, bip340_adaptor_presign,
-    bip340_adaptor_preverify, bip340_verify, mul_g_ct, taproot_tweak_seckey, AffinePoint,
+    agg_internal_xonly, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
+    bip340_adaptor_extract_agg_internal, bip340_adaptor_presign_agg_internal,
+    bip340_adaptor_preverify_agg_internal, bip340_verify, mul_g_ct, AffinePoint,
     Bip340AdaptorPreSig, Scalar,
 };
 use crate::shielded_leg::{shielded_asset_symbol, ShieldedPoolLeg};
@@ -262,14 +272,19 @@ pub struct MakerConfig {
     pub internal_sk: Scalar,
     pub refund_xonly: [u8; 32],
     pub xmr_view_pk: [u8; 32],
-    /// Shared Monero lock view secret (32-byte little-endian scalar whose public
-    /// key is `xmr_view_pk`), conveyed to the taker in the propose response so
-    /// the taker can import/scan the 2-of-2 lock wallet and unilaterally sweep
-    /// its XMR refund if the maker aborts (audit #481 F1; QA #548 FU-1/FU-2).
-    /// A view secret grants visibility only, never spend authority. When
-    /// `None`, the live backend's `xmr_view_sk_le` is used; propose fails
-    /// closed when neither source yields a secret matching `xmr_view_pk`.
-    /// Never log this value.
+    /// Daemon master Monero view secret (32-byte little-endian scalar whose
+    /// public key is `xmr_view_pk`). It is a derivation seed only (712-F4):
+    /// it is **never** conveyed to any caller and never used directly as a
+    /// lock view key. Each swap's lock uses a fresh per-swap view keypair
+    /// derived from it under `Mastercoin:LockViewKey:v2:per-swap` (see
+    /// [`MakerConfig::xmr_lock_view_sk_le_for_swap`]), and only that
+    /// per-swap secret is conveyed, in the direct propose response, to the
+    /// taker that proved its DLEQ for that swap — so a free propose call
+    /// yields visibility into one unfunded lock of the caller's own making,
+    /// never into any other swap this daemon runs. When `None`, the live
+    /// backend's `xmr_view_sk_le` is the seed; propose fails closed when
+    /// neither source yields a secret matching `xmr_view_pk`. Never log
+    /// this value.
     pub xmr_lock_view_sk_le: Option<[u8; 32]>,
     pub btc_network: TaprootNetwork,
     pub xmr_network: MoneroNetwork,
@@ -362,6 +377,35 @@ impl MakerConfig {
         zeroize_bytes(&mut share_le);
         pk
     }
+
+    /// Per-swap Monero lock view secret for `swap_id`, derived from this
+    /// daemon's master view secret (712-F4). Returns `None` when no master
+    /// secret is configured on the config itself. The master secret never
+    /// leaves the daemon; only this per-swap value is conveyed, and it
+    /// opens only this swap's lock view key.
+    pub fn xmr_lock_view_sk_le_for_swap(&self, swap_id: &[u8; 32]) -> Option<[u8; 32]> {
+        self.xmr_lock_view_sk_le
+            .map(|master| derive_per_swap_view_secret_le(&master, swap_id))
+    }
+}
+
+/// Derive a per-swap Monero lock view secret from the daemon master view
+/// secret under domain separation (712-F4), mirroring the per-swap
+/// spend-share derivation of CP-10a.
+pub fn derive_per_swap_view_secret_le(master_sk_le: &[u8; 32], swap_id: &[u8; 32]) -> [u8; 32] {
+    const TAG: &[u8] = b"Mastercoin:LockViewKey:v2:per-swap";
+    let mut preimage = Vec::with_capacity(TAG.len() + 64);
+    preimage.extend_from_slice(TAG);
+    preimage.extend_from_slice(master_sk_le);
+    preimage.extend_from_slice(swap_id);
+    let mut digest = sha256(&preimage);
+    zeroize_bytes(&mut preimage);
+    let mut v_ed = ed_reduce_mod_l(U256::from_be_bytes(&digest));
+    zeroize_bytes(&mut digest);
+    if v_ed.is_zero() {
+        v_ed = U256([1, 0, 0, 0]);
+    }
+    v_ed.to_le_bytes()
 }
 
 /// Mastercoin-side asset class offered by a [`MakerSwapServer`].
@@ -410,10 +454,12 @@ pub struct MakerQuote {
 
 /// Response returned by `POST /swap/propose`.
 ///
-/// `xmr_lock_view_sk_le` is the shared Monero lock view secret conveyed to the
-/// taker before any XMR funding, so the taker can import the 2-of-2 lock
-/// wallet and sweep its refund without maker cooperation after an abort.
-/// It is redacted from `Debug` and zeroized on drop; never log it.
+/// `xmr_lock_view_sk_le` is this swap's per-swap Monero lock view secret
+/// (712-F4), conveyed to the proposing taker before any XMR funding so it
+/// can import the 2-of-2 lock wallet and sweep its refund without maker
+/// cooperation after an abort. It opens `xmr_lock_view_pk` only — never
+/// the daemon's master view key or any other swap's lock. It is redacted
+/// from `Debug` and zeroized on drop; never log it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SwapProposalResponse {
     pub swap_id: [u8; 32],
@@ -425,6 +471,9 @@ pub struct SwapProposalResponse {
     /// and refuses a proposal whose point equals that static point.
     pub maker_xmr_spend_pk: [u8; 32],
     pub xmr_lock_address: String,
+    /// Per-swap lock view public key this swap's lock address was built
+    /// with; `xmr_lock_view_sk_le` opens exactly this key.
+    pub xmr_lock_view_pk: [u8; 32],
     pub xmr_lock_view_sk_le: [u8; 32],
     pub presig: Bip340AdaptorPreSig,
 }
@@ -437,6 +486,7 @@ impl fmt::Debug for SwapProposalResponse {
             .field("btc_output_xonly", &self.btc_output_xonly)
             .field("maker_xmr_spend_pk", &self.maker_xmr_spend_pk)
             .field("xmr_lock_address", &self.xmr_lock_address)
+            .field("xmr_lock_view_pk", &self.xmr_lock_view_pk)
             .field("xmr_lock_view_sk_le", &"[redacted]")
             .field("presig", &self.presig)
             .finish()
@@ -462,7 +512,9 @@ pub struct ShieldedSwapProposalResponse {
     /// Per-swap maker Monero spend-share point (see [`SwapProposalResponse`]).
     pub maker_xmr_spend_pk: [u8; 32],
     pub xmr_lock_address: String,
-    /// Shared Monero lock view secret (see [`SwapProposalResponse`]); redacted
+    /// Per-swap lock view public key (see [`SwapProposalResponse`]).
+    pub xmr_lock_view_pk: [u8; 32],
+    /// Per-swap Monero lock view secret (see [`SwapProposalResponse`]); redacted
     /// from `Debug`, zeroized on drop, never log it.
     pub xmr_lock_view_sk_le: [u8; 32],
 }
@@ -476,6 +528,7 @@ impl fmt::Debug for ShieldedSwapProposalResponse {
             .field("shielded_amount", &self.shielded_amount)
             .field("maker_xmr_spend_pk", &self.maker_xmr_spend_pk)
             .field("xmr_lock_address", &self.xmr_lock_address)
+            .field("xmr_lock_view_pk", &self.xmr_lock_view_pk)
             .field("xmr_lock_view_sk_le", &"[redacted]")
             .finish()
     }
@@ -553,7 +606,22 @@ struct MakerSwapRecord {
     /// Per-swap maker spend share secret for this record only; zeroized on drop.
     maker_xmr_spend_share_le: [u8; 32],
     xmr_lock_address: String,
+    /// Per-swap lock view public key the lock address was built with (712-F4).
+    xmr_lock_view_pk: [u8; 32],
+    /// Taproot internal x-only key of this swap's descriptor. On the
+    /// `/swap/propose` path this is always the aggregate
+    /// `lift_x(P_maker) + T_secp`, never the maker's solo key (712-F2).
+    btc_internal_xonly: [u8; 32],
+    /// Claim uses the aggregated internal key (712-F2); always `true` for
+    /// records created by `/swap/propose`, `false` only for shielded
+    /// proposals, which have no Taproot leg.
+    agg_internal_claim: bool,
     presig: Bip340AdaptorPreSig,
+    /// Taker refund x-only key registered via `/swap/refund_presig`.
+    taker_refund_xonly: Option<[u8; 32]>,
+    /// Taker refund adaptor pre-signature registered via
+    /// `/swap/refund_presig`; XMR funding is refused until present (712-F2).
+    refund_presig: Option<Bip340AdaptorPreSig>,
     taker_msc1_address: Option<String>,
     shielded_lock_in_progress: bool,
     shielded_swap_id: Option<[u8; 32]>,
@@ -617,7 +685,7 @@ impl MakerSwapState {
     }
 
     pub fn new_with_live(config: MakerConfig, live: MakerLiveBackend) -> Self {
-        Self {
+        let mut st = Self {
             config,
             asset_mode: SwapAssetMode::L1Btc,
             live: Some(live),
@@ -627,26 +695,67 @@ impl MakerSwapState {
             next_seq: 1,
             records: HashMap::new(),
             used_maker_xmr_spend_pks: HashMap::new(),
-        }
+        };
+        // 712-F5: the used-spend-share registry must survive restarts. The
+        // journal is the durable boundary: every proposal is journaled
+        // (with its per-swap maker spend-share point) before its lock
+        // address is handed out, so reloading the registry from the
+        // journal at startup restores every binding a previous process
+        // ever made.
+        st.reload_used_spend_shares_from_journal();
+        st
     }
 
-    /// Claim `maker_xmr_spend_pk` for `swap_id`, refusing cross-swap reuse
-    /// (CP-10a). Returns `false` when the point already serves a different
-    /// swap; the caller must abort the proposal without handing out a lock
-    /// address. Re-claiming for the same swap is a no-op (idempotent retry).
+    /// Rebuild `used_maker_xmr_spend_pks` from every journaled swap record
+    /// (712-F5). Records written before the point was journaled fall back
+    /// to the deterministic per-swap derivation, which is a pure function
+    /// of `(internal_sk, swap_id)`. Returns the number of bindings loaded.
+    pub fn reload_used_spend_shares_from_journal(&mut self) -> usize {
+        let Some(journal) = self.live.as_ref().and_then(|l| l.journal.as_ref()) else {
+            return 0;
+        };
+        let Ok(records) = journal.list() else {
+            return 0;
+        };
+        let mut loaded = 0usize;
+        for rec in records {
+            if rec.role != SwapRole::Maker {
+                continue;
+            }
+            let spend_pk = rec
+                .maker_xmr_spend_pk
+                .unwrap_or_else(|| self.config.xmr_spend_pk_for_swap(&rec.swap_id));
+            self.used_maker_xmr_spend_pks
+                .entry(spend_pk)
+                .or_insert(rec.swap_id);
+            loaded += 1;
+        }
+        loaded
+    }
+
+    /// Claim `maker_xmr_spend_pk` for `swap_id`, refusing any reuse
+    /// (CP-10a + 712-F5). Returns `false` when the point is already bound
+    /// to **any** swap, including this one: re-proposal of an already-used
+    /// `swap_id` is refused outright, because after a restart (or an
+    /// eviction) an identical re-proposal would otherwise rebind the
+    /// maker to a spend share an earlier refund already published. The
+    /// caller must abort the proposal without handing out a lock address.
     fn claim_maker_xmr_spend_pk(
         &mut self,
         swap_id: &[u8; 32],
         maker_xmr_spend_pk: &[u8; 32],
     ) -> bool {
-        match self.used_maker_xmr_spend_pks.get(maker_xmr_spend_pk) {
-            Some(existing) => existing == swap_id,
-            None => {
-                self.used_maker_xmr_spend_pks
-                    .insert(*maker_xmr_spend_pk, *swap_id);
-                true
-            }
+        if self.used_maker_xmr_spend_pks.contains_key(maker_xmr_spend_pk)
+            || self
+                .used_maker_xmr_spend_pks
+                .values()
+                .any(|used_swap| used_swap == swap_id)
+        {
+            return false;
         }
+        self.used_maker_xmr_spend_pks
+            .insert(*maker_xmr_spend_pk, *swap_id);
+        true
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -717,11 +826,13 @@ impl MakerSwapState {
         false
     }
 
-    /// Shared Monero lock view secret to convey to the taker, verified against
-    /// the configured lock view public key. Fails closed when no configured
-    /// secret (config or live backend) matches `xmr_view_pk`, so a lock
-    /// address the taker could never scan or refund-sweep is never handed out.
-    fn lock_view_secret_le(&self) -> Option<[u8; 32]> {
+    /// Daemon master Monero view secret, verified against the configured
+    /// master view public key. This is a derivation seed only (712-F4): it
+    /// is never conveyed to a caller and never used as a lock view key
+    /// directly. Fails closed when no configured secret (config or live
+    /// backend) matches `xmr_view_pk`, so a lock address the taker could
+    /// never scan or refund-sweep is never handed out.
+    fn lock_view_master_le(&self) -> Option<[u8; 32]> {
         let secret = self.config.xmr_lock_view_sk_le.or_else(|| {
             self.live
                 .as_ref()
@@ -731,6 +842,18 @@ impl MakerSwapState {
             return None;
         }
         Some(secret)
+    }
+
+    /// Per-swap lock view `(secret, public)` pair for `swap_id` (712-F4):
+    /// the secret is derived from the daemon master secret and opens only
+    /// this swap's lock view key. `None` when no valid master secret is
+    /// configured (propose then fails closed).
+    fn per_swap_view_keys(&self, swap_id: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+        let mut master = self.lock_view_master_le()?;
+        let sk_le = derive_per_swap_view_secret_le(&master, swap_id);
+        zeroize_bytes(&mut master);
+        let pk = monero_public_from_secret_le(&sk_le);
+        Some((sk_le, pk))
     }
 
     fn persist_record(
@@ -752,7 +875,9 @@ impl MakerSwapState {
                 adaptor_secret_be: rec.adaptor_secret_be,
                 btc_internal_sk_be: Some(self.config.internal_sk.to_be_bytes()),
                 btc_refund_sk_be: live.refund_sk.map(|s| s.to_be_bytes()),
-                xmr_view_sk_le: live.xmr_view_sk_le.or(self.config.xmr_lock_view_sk_le),
+                // Per-swap view secret (712-F4): journal the secret bound to
+                // this record's lock, never the daemon master secret.
+                xmr_view_sk_le: self.per_swap_view_keys(swap_id).map(|(sk, _)| sk),
                 // Per-swap share (CP-10a): journal the share bound to this
                 // record, never the daemon-wide static share.
                 xmr_spend_share_le: Some(rec.maker_xmr_spend_share_le),
@@ -809,12 +934,15 @@ impl MakerSwapState {
             csv_refund_blocks: self.config.csv_refund_blocks,
             btc_min_confs: live.btc_min_confs,
             xmr_min_confs: live.xmr_min_confs,
-            btc_internal_xonly: self.config.internal_xonly(),
+            // Per-record keys (712-F2/F4): the aggregate internal key this
+            // swap's descriptor was actually built from, and this swap's
+            // own lock view public key — never daemon-wide identities.
+            btc_internal_xonly: rec.btc_internal_xonly,
             btc_refund_xonly: self.config.refund_xonly,
             btc_p2tr_address: rec.btc_p2tr_address.clone(),
             btc_output_xonly: rec.btc_output_xonly,
             xmr_lock_spend_pk: rec.xmr_lock_spend_pk,
-            xmr_lock_view_pk: self.config.xmr_view_pk,
+            xmr_lock_view_pk: rec.xmr_lock_view_pk,
             xmr_lock_address: rec.xmr_lock_address.clone(),
             t_secp: rec.t_secp,
             t_ed: rec.t_ed,
@@ -833,11 +961,13 @@ impl MakerSwapState {
             xmr_restore_height: rec.xmr_restore_height,
             xmr_claim_dest_address: live.xmr_claim_dest_address.clone(),
             xmr_sweep_txid: rec.xmr_sweep_txid.clone(),
-            taker_refund_xonly: None,
-            refund_presig: None,
+            taker_refund_xonly: rec.taker_refund_xonly,
+            refund_presig: rec.refund_presig.clone(),
             maker_share_secp: None,
-            maker_xmr_spend_pk: None,
-            agg_internal_claim: false,
+            // Journaled so the used-spend-share registry can be rebuilt
+            // from disk after a restart (712-F5).
+            maker_xmr_spend_pk: Some(rec.maker_xmr_spend_pk),
+            agg_internal_claim: rec.agg_internal_claim,
             xmr_refund_sweep_txid: None,
             xmr_refund_dest_address: None,
             omni_property,
@@ -1201,7 +1331,34 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
 
-        let internal_x = st.config.internal_xonly();
+        // 712-F3: refuse the gameable mainnet Omni lock form and any
+        // timeout ordering where the BTC CSV refund expires before the
+        // taker's XMR refund becomes sweepable.
+        if matches!(st.asset_mode, SwapAssetMode::L1Omni { .. }) {
+            if let Err(e) = validate_omni_lock_form(st.config.btc_network) {
+                write_error(stream, "503 Service Unavailable", &e.to_string());
+                return;
+            }
+        }
+        let xmr_min_confs = st
+            .live
+            .as_ref()
+            .map(|l| l.xmr_min_confs)
+            .unwrap_or(crate::omni_leg::XMR_UNLOCK_CONFIRMATIONS);
+        if let Err(e) = validate_timeout_ordering(st.config.csv_refund_blocks, xmr_min_confs) {
+            write_error(stream, "503 Service Unavailable", &e.to_string());
+            return;
+        }
+
+        // 712-F2: the Taproot internal key is the aggregate
+        // `lift_x(P_maker) + T_secp`. There is no maker-only key path on
+        // this daemon: the maker cannot sweep the lock at block +0, and
+        // the taker cannot spend without the maker's partial pre-sig.
+        let maker_internal_x = st.config.internal_xonly();
+        let Some(internal_x) = agg_internal_xonly(&maker_internal_x, t_secp_pt) else {
+            write_error(stream, "400 Bad Request", "degenerate aggregate internal key");
+            return;
+        };
         let desc = match TaprootLockDescriptor::derive(
             st.config.btc_network,
             internal_x,
@@ -1214,24 +1371,16 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 return;
             }
         };
-        let (mut tweaked_sk, tweaked_xonly) =
-            match taproot_tweak_seckey(st.config.internal_sk, Some(&desc.merkle_root)) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    write_error(stream, "500 Internal Server Error", &e);
-                    return;
-                }
-            };
-        if tweaked_xonly != desc.output_xonly {
-            tweaked_sk.zeroize();
-            write_error(stream, "500 Internal Server Error", "taproot tweak mismatch");
-            return;
-        }
 
         let mut nonce_seed = [0u8; 32];
         fill_os_random(&mut nonce_seed);
-        let presig_res = bip340_adaptor_presign(tweaked_sk, t_secp_pt, &claim_sighash, &nonce_seed);
-        tweaked_sk.zeroize();
+        let presig_res = bip340_adaptor_presign_agg_internal(
+            st.config.internal_sk,
+            t_secp_pt,
+            Some(&desc.merkle_root),
+            &claim_sighash,
+            &nonce_seed,
+        );
         zeroize_bytes(&mut nonce_seed);
 
         let presig = match presig_res {
@@ -1241,16 +1390,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 return;
             }
         };
-        let xmr_lock_addr = encode_monero_standard_address(
-            st.config.xmr_network,
-            &xmr_lock_spend_pk,
-            &st.config.xmr_view_pk,
-        );
-
-        // Convey the shared lock view secret with the lock address, before the
-        // taker funds any XMR; fail closed (no record, no lock address) when
-        // the maker holds no secret matching the quoted view public key.
-        let Some(mut lock_view_sk_le) = st.lock_view_secret_le() else {
+        // 712-F4: this swap's lock is built under a fresh per-swap view
+        // key. Only the per-swap secret is conveyed, in this direct
+        // response to the DLEQ-proven proposer; the daemon master view
+        // secret is never sent anywhere. Fail closed (no record, no lock
+        // address) when no valid master secret is configured.
+        let Some((mut lock_view_sk_le, lock_view_pk)) = st.per_swap_view_keys(&swap_id) else {
             write_error(
                 stream,
                 "503 Service Unavailable",
@@ -1258,16 +1403,22 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             );
             return;
         };
+        let xmr_lock_addr = encode_monero_standard_address(
+            st.config.xmr_network,
+            &xmr_lock_spend_pk,
+            &lock_view_pk,
+        );
         let mut lock_view_hex = hex::encode(&lock_view_sk_le);
         zeroize_bytes(&mut lock_view_sk_le);
 
         let mut resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            r#"{{"ok":true,"swap_id":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true,"presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
             hex::encode(&swap_id),
             desc.address,
             hex::encode(&desc.output_xonly),
             hex::encode(&maker_xmr_spend_pk),
             xmr_lock_addr,
+            hex::encode(&lock_view_pk),
             lock_view_hex,
             hex::encode(&presig.r_compressed),
             hex::encode(&presig.s_hat),
@@ -1291,7 +1442,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             maker_xmr_spend_pk,
             maker_xmr_spend_share_le: st.config.xmr_spend_share_le_for_swap(&swap_id),
             xmr_lock_address: xmr_lock_addr,
+            xmr_lock_view_pk: lock_view_pk,
+            btc_internal_xonly: internal_x,
+            agg_internal_claim: true,
             presig,
+            taker_refund_xonly: None,
+            refund_presig: None,
             taker_msc1_address: None,
             shielded_lock_in_progress: false,
             shielded_swap_id: None,
@@ -1326,6 +1482,79 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         unsafe {
             zeroize_bytes(resp.as_bytes_mut());
         }
+        return;
+    }
+
+    if req_line.starts_with("POST /swap/refund_presig ") {
+        // 712-F2: register the taker's refund x-only key + refund adaptor
+        // pre-signature for an existing proposal. XMR funding stays
+        // refused until this lands, so the taker never funds a swap whose
+        // refund path is unarmed.
+        let (Some(id_hex), Some(rx_hex), Some(r_hex), Some(s_hex)) = (
+            extract_json_str(&body, "swap_id"),
+            extract_json_str(&body, "taker_refund_xonly"),
+            extract_json_str(&body, "refund_presig_r"),
+            extract_json_str(&body, "refund_presig_s_hat"),
+        ) else {
+            write_error(stream, "400 Bad Request", "missing refund_presig fields");
+            return;
+        };
+        let Some(negated_t) = extract_json_bool(&body, "refund_presig_negated_t") else {
+            write_error(stream, "400 Bad Request", "missing refund_presig_negated_t");
+            return;
+        };
+        let (Ok(id_v), Ok(rx_v), Ok(r_v), Ok(s_v)) = (
+            hex::decode(&id_hex),
+            hex::decode(&rx_hex),
+            hex::decode(&r_hex),
+            hex::decode(&s_hex),
+        ) else {
+            write_error(stream, "400 Bad Request", "invalid hex in refund_presig");
+            return;
+        };
+        if id_v.len() != 32 || rx_v.len() != 32 || r_v.len() != 33 || s_v.len() != 32 {
+            write_error(stream, "400 Bad Request", "invalid refund_presig field lengths");
+            return;
+        }
+        let swap_id: [u8; 32] = id_v.try_into().unwrap();
+        let taker_refund_xonly: [u8; 32] = rx_v.try_into().unwrap();
+        if AffinePoint::lift_x(&taker_refund_xonly).is_none() {
+            write_error(stream, "400 Bad Request", "invalid taker_refund_xonly point");
+            return;
+        }
+        let refund_presig = Bip340AdaptorPreSig {
+            r_compressed: r_v.try_into().unwrap(),
+            s_hat: s_v.try_into().unwrap(),
+            negated_t,
+        };
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = st.records.get_mut(&swap_id) else {
+            write_error(stream, "404 Not Found", "unknown swap_id");
+            return;
+        };
+        if rec.claimed {
+            write_error(stream, "409 Conflict", "swap already settled; cannot register refund presig");
+            return;
+        }
+        if let Some(existing) = &rec.refund_presig {
+            if *existing != refund_presig || rec.taker_refund_xonly != Some(taker_refund_xonly) {
+                write_error(stream, "409 Conflict", "a different refund presig is already registered for this swap");
+                return;
+            }
+            // Identical re-registration is an idempotent no-op.
+            let resp = format!(r#"{{"ok":true,"swap_id":"{}","refund_presig_registered":true}}"#, hex::encode(&swap_id));
+            write_json(stream, "200 OK", &resp);
+            return;
+        }
+        rec.taker_refund_xonly = Some(taker_refund_xonly);
+        rec.refund_presig = Some(refund_presig);
+        let rec_clone = rec.clone();
+        if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::Proposed) {
+            write_error(stream, "500 Internal Server Error", &format!("journal save failed: {e}"));
+            return;
+        }
+        let resp = format!(r#"{{"ok":true,"swap_id":"{}","refund_presig_registered":true}}"#, hex::encode(&swap_id));
+        write_json(stream, "200 OK", &resp);
         return;
     }
 
@@ -1408,6 +1637,17 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 stream,
                 "409 Conflict",
                 "swap already settled; cannot update funding",
+            );
+            return;
+        }
+        // 712-F2: never accept XMR funding for an aggregate-internal swap
+        // whose refund pre-signature is not yet registered — the taker
+        // must arm its refund path before any XMR moves.
+        if xmr_txid.is_some() && rec.agg_internal_claim && rec.refund_presig.is_none() {
+            write_error(
+                stream,
+                "409 Conflict",
+                "refund presig required before XMR funding is accepted (POST /swap/refund_presig first)",
             );
             return;
         }
@@ -1521,7 +1761,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
         let sig: [u8; 64] = sig_v.try_into().unwrap();
 
-        let (rec_snapshot, live_snapshot, xmr_rpc_mutex, xmr_net, mut maker_xmr_share_le) = {
+        let (rec_snapshot, live_snapshot, xmr_rpc_mutex, xmr_net, mut maker_xmr_share_le, swap_view_sk_le) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.records.get(&swap_id) else {
                 write_error(stream, "404 Not Found", "unknown swap_id");
@@ -1534,6 +1774,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 st.config.xmr_network,
                 // Per-swap share bound to this record (CP-10a).
                 rec.maker_xmr_spend_share_le,
+                // Per-swap lock view secret for this record's lock (712-F4).
+                st.per_swap_view_keys(&swap_id).map(|(sk, _)| sk),
             )
         };
 
@@ -1542,7 +1784,19 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "400 Bad Request", "invalid BIP-340 claim signature");
             return;
         }
-        let Ok(mut t_secp_scalar) = bip340_adaptor_extract(&rec_snapshot.presig, &sig) else {
+        // 712-F2: aggregate-internal records extract via the agg relation;
+        // the legacy extractor remains only for pre-agg records.
+        let extract_res = if rec_snapshot.agg_internal_claim {
+            bip340_adaptor_extract_agg_internal(
+                &rec_snapshot.presig,
+                &sig,
+                &rec_snapshot.btc_output_xonly,
+                &rec_snapshot.claim_sighash,
+            )
+        } else {
+            bip340_adaptor_extract(&rec_snapshot.presig, &sig)
+        };
+        let Ok(mut t_secp_scalar) = extract_res else {
             zeroize_bytes(&mut maker_xmr_share_le);
             write_error(stream, "400 Bad Request", "adaptor extraction failed");
             return;
@@ -1567,14 +1821,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
 
-        let has_live_xmr_sweep = live_snapshot
-            .as_ref()
-            .map(|l| {
-                l.xmr_rpc.is_some()
-                    && l.xmr_view_sk_le.is_some()
-                    && l.xmr_claim_dest_address.is_some()
-            })
-            .unwrap_or(false);
+        let has_live_xmr_sweep = swap_view_sk_le.is_some()
+            && live_snapshot
+                .as_ref()
+                .map(|l| l.xmr_rpc.is_some() && l.xmr_claim_dest_address.is_some())
+                .unwrap_or(false);
 
         // Idempotent short-circuit: never re-run live RPCs or Monero sweep on duplicate settle.
         if rec_snapshot.claimed && (!has_live_xmr_sweep || rec_snapshot.xmr_sweep_txid.is_some()) {
@@ -1718,9 +1969,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             }
             let live = live_snapshot.as_ref().unwrap();
             let xmr_rpc = live.xmr_rpc.as_ref().unwrap();
-            let view_sk_le = live.xmr_view_sk_le.unwrap();
+            let view_sk_le = swap_view_sk_le.unwrap();
             let dest_addr = live.xmr_claim_dest_address.as_ref().unwrap();
-            let view_pk = crate::monero_leg::monero_public_from_secret_le(&view_sk_le);
+            let view_pk = rec_snapshot.xmr_lock_view_pk;
             let wallet_name = format!("maker-sweep-{}", &hex::encode(&swap_id)[..16]);
             let sweep_res = sweep_monero_lock_with_secret(
                 xmr_rpc,
@@ -1860,7 +2111,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let addr_tag = sha256(taker_msc1.as_bytes());
         let proposal_id = compute_swap_id(&t_secp, &t_ed, &addr_tag);
 
-        let (context_bytes, pool_addr, asset_id, shielded_amount, xmr_net, maker_xmr_spend_pk, xmr_view_pk) = {
+        let (context_bytes, pool_addr, asset_id, shielded_amount, xmr_net, maker_xmr_spend_pk, xmr_view_pk_opt) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let SwapAssetMode::ShieldedPool {
                 ref pool_addr,
@@ -1887,7 +2138,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 shielded_amount,
                 st.config.xmr_network,
                 st.config.xmr_spend_pk_for_swap(&proposal_id),
-                st.config.xmr_view_pk,
+                st.per_swap_view_keys(&proposal_id).map(|(_, pk)| pk),
             )
         };
 
@@ -1903,6 +2154,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "400 Bad Request", &e.to_string());
                 return;
             }
+        };
+        let Some(xmr_view_pk) = xmr_view_pk_opt else {
+            write_error(stream, "503 Service Unavailable", "maker has no lock view secret matching its quoted view key to convey to the taker");
+            return;
         };
         let xmr_lock_addr = encode_monero_standard_address(xmr_net, &xmr_lock_spend_pk, &xmr_view_pk);
 
@@ -1927,9 +2182,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             );
             return;
         }
-        // Same lock-view-secret conveyance as `/swap/propose`: fail closed
-        // before recording a proposal whose XMR lock the taker cannot scan.
-        let Some(mut lock_view_sk_le) = st.lock_view_secret_le() else {
+        // Same per-swap lock-view-secret conveyance as `/swap/propose`
+        // (712-F4): fail closed before recording a proposal whose XMR
+        // lock the taker cannot scan.
+        let Some((mut lock_view_sk_le, rec_view_pk)) = st.per_swap_view_keys(&proposal_id) else {
             write_error(
                 stream,
                 "503 Service Unavailable",
@@ -1952,6 +2208,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             maker_xmr_spend_pk,
             maker_xmr_spend_share_le: st.config.xmr_spend_share_le_for_swap(&proposal_id),
             xmr_lock_address: xmr_lock_addr.clone(),
+            xmr_lock_view_pk: rec_view_pk,
+            btc_internal_xonly: st.config.internal_xonly(),
+            agg_internal_claim: false,
+            taker_refund_xonly: None,
+            refund_presig: None,
             presig: Bip340AdaptorPreSig {
                 r_compressed: [0x02; 33],
                 s_hat: [0u8; 32],
@@ -1988,13 +2249,14 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         st.records.insert(proposal_id, rec);
 
         let mut resp = format!(
-            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_sk_le":"{}"}}"#,
+            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}"}}"#,
             hex::encode(&proposal_id),
             json_escape(&pool_addr),
             asset_id,
             shielded_amount,
             hex::encode(&maker_xmr_spend_pk),
             json_escape(&xmr_lock_addr),
+            hex::encode(&xmr_view_pk),
             lock_view_hex
         );
         // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
@@ -2052,6 +2314,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             expected_xmr_piconero,
             live_snapshot,
             xmr_rpc_mutex,
+            swap_view_sk_le,
         ) = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             let (pool_addr, asset_id, shielded_amount, refund_delta) = match st.asset_mode {
@@ -2120,6 +2383,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 expected_xmr_piconero,
                 live_snapshot,
                 xmr_rpc_mutex,
+                st.per_swap_view_keys(&proposal_id).map(|(sk, _)| sk),
             )
         };
 
@@ -2132,9 +2396,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         // Fail closed unless Maker has a live `monero-wallet-rpc` + view key to verify Taker's
         // confirmed Monero lock at `xmr_lock_address` BEFORE exposing `AdaptorBalancePreSig` (`s_hat`)!
         let (xmr_rpc, mut view_sk_le, xmr_min_confs) = match live_snapshot {
-            Some(ref l) if l.xmr_rpc.is_some() && l.xmr_view_sk_le.is_some() => (
+            Some(ref l) if l.xmr_rpc.is_some() && swap_view_sk_le.is_some() => (
                 l.xmr_rpc.as_ref().unwrap().clone(),
-                l.xmr_view_sk_le.unwrap(),
+                swap_view_sk_le.unwrap(),
                 l.xmr_min_confs,
             ),
             _ => {
@@ -2351,6 +2615,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             xmr_rpc_mutex,
             xmr_net,
             mut maker_xmr_share_le,
+            swap_view_sk_le,
         ) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let SwapAssetMode::ShieldedPool {
@@ -2390,6 +2655,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 st.config.xmr_network,
                 // Per-swap share bound to this record (CP-10a).
                 rec_share_le,
+                st.per_swap_view_keys(&pkey).map(|(sk, _)| sk),
             )
         };
 
@@ -2450,10 +2716,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         if let Some(live) = &live_snapshot {
             if let (Some(xmr_rpc), Some(view_sk_le), Some(dest_addr)) = (
                 &live.xmr_rpc,
-                live.xmr_view_sk_le,
+                swap_view_sk_le,
                 &live.xmr_claim_dest_address,
             ) {
-                let view_pk = crate::monero_leg::monero_public_from_secret_le(&view_sk_le);
+                let view_pk = rec_snapshot.xmr_lock_view_pk;
                 let wallet_name =
                     format!("maker-shielded-sweep-{}", &hex::encode(&shielded_swap_id)[..16]);
                 let sweep_res = {
@@ -2715,6 +2981,12 @@ impl TakerSwapClient {
                 )?,
                 xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
                     .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".to_string()))?,
+                xmr_lock_view_pk: parse_json_hex32(&body, "xmr_lock_view_pk").map_err(|_| {
+                    SwapError::Rpc(
+                        "maker did not convey per-swap xmr_lock_view_pk in propose response"
+                            .to_string(),
+                    )
+                })?,
                 xmr_lock_view_sk_le: parse_json_hex32(&body, "xmr_lock_view_sk_le")
                     .map_err(|_| {
                         SwapError::Rpc(
@@ -2734,6 +3006,30 @@ impl TakerSwapClient {
             zeroize_bytes(body.as_bytes_mut());
         }
         parsed
+    }
+
+    /// Register the taker refund x-only key + refund adaptor pre-signature
+    /// via `POST /swap/refund_presig` (required before the maker accepts
+    /// XMR funding for the swap, 712-F2).
+    pub fn submit_refund_presig(
+        &self,
+        swap_id: &[u8; 32],
+        taker_refund_xonly: &[u8; 32],
+        refund_presig: &Bip340AdaptorPreSig,
+    ) -> Result<(), SwapError> {
+        let req_body = format!(
+            r#"{{"swap_id":"{}","taker_refund_xonly":"{}","refund_presig_r":"{}","refund_presig_s_hat":"{}","refund_presig_negated_t":{}}}"#,
+            hex::encode(swap_id),
+            hex::encode(taker_refund_xonly),
+            hex::encode(&refund_presig.r_compressed),
+            hex::encode(&refund_presig.s_hat),
+            refund_presig.negated_t
+        );
+        let (code, body) = self.http_call("POST", "/swap/refund_presig", Some(&req_body))?;
+        if code != 200 {
+            return Err(SwapError::Rpc(format!("refund_presig HTTP {code}: {body}")));
+        }
+        Ok(())
     }
 
     /// Submit completed 64-byte BIP-340 claim signature to `POST /swap/settle`.
@@ -2807,6 +3103,12 @@ impl TakerSwapClient {
                 )?,
                 xmr_lock_address: extract_json_str(&body, "xmr_lock_address")
                     .ok_or_else(|| SwapError::Rpc("missing xmr_lock_address".into()))?,
+                xmr_lock_view_pk: parse_json_hex32(&body, "xmr_lock_view_pk").map_err(|_| {
+                    SwapError::Rpc(
+                        "maker did not convey per-swap xmr_lock_view_pk in propose_shielded response"
+                            .to_string(),
+                    )
+                })?,
                 xmr_lock_view_sk_le: parse_json_hex32(&body, "xmr_lock_view_sk_le")
                     .map_err(|_| {
                         SwapError::Rpc(
@@ -2982,17 +3284,17 @@ impl TakerSwapClient {
         let expected_xmr_addr = encode_monero_standard_address(
             quote.xmr_network,
             &expected_xmr_spend_pk,
-            &quote.maker_xmr_view_pk,
+            &proposal.xmr_lock_view_pk,
         );
         // CP-10b: mint the pre-funding verification token (re-derived lock
-        // address + view secret opening the quoted view key). XMR funding
-        // below goes through the token-gated path only.
+        // address + per-swap view secret opening the conveyed per-swap
+        // view key). XMR funding below goes through the token-gated path only.
         let verified_funding = crate::live::verify_shielded_xmr_funding_target(
             proposal.proposal_id,
             &expected_xmr_addr,
             &proposal.xmr_lock_address,
             &proposal.xmr_lock_view_sk_le,
-            &quote.maker_xmr_view_pk,
+            &proposal.xmr_lock_view_pk,
             quote.xmr_amount_piconero,
         )?;
 
@@ -3072,9 +3374,21 @@ impl TakerSwapClient {
         if proposal.swap_id != swap_id {
             return Err(SwapError::Crypto("maker returned mismatched swap_id".to_string()));
         }
+        // 712-F2: re-derive the aggregate internal key; a maker still
+        // offering its solo key path produces a different descriptor and
+        // is refused below.
+        let t_secp_pt_early = parse_secp_compressed(&t_secp)
+            .ok_or_else(|| SwapError::Crypto("invalid local t_secp".to_string()))?;
+        let agg_internal_x = agg_internal_xonly(&quote.maker_internal_xonly, t_secp_pt_early)
+            .ok_or_else(|| SwapError::Crypto("degenerate aggregate internal key".to_string()))?;
+        if agg_internal_x == quote.maker_internal_xonly {
+            return Err(SwapError::Crypto(
+                "aggregate internal key equals maker solo key; refusing".to_string(),
+            ));
+        }
         let expected_desc = TaprootLockDescriptor::derive(
             quote.btc_network,
-            quote.maker_internal_xonly,
+            agg_internal_x,
             quote.maker_refund_xonly,
             quote.csv_refund_blocks,
         )?;
@@ -3097,7 +3411,7 @@ impl TakerSwapClient {
         let expected_xmr_addr = encode_monero_standard_address(
             quote.xmr_network,
             &expected_xmr_spend_pk,
-            &quote.maker_xmr_view_pk,
+            &proposal.xmr_lock_view_pk,
         );
         if proposal.xmr_lock_address != expected_xmr_addr {
             return Err(SwapError::Crypto(
@@ -3105,19 +3419,21 @@ impl TakerSwapClient {
                     .to_string(),
             ));
         }
-        // The conveyed lock view secret must open the quoted lock view key, or
-        // the taker could never scan/sweep this lock after a maker abort.
-        if monero_public_from_secret_le(&proposal.xmr_lock_view_sk_le) != quote.maker_xmr_view_pk {
+        // The conveyed per-swap lock view secret must open the conveyed
+        // per-swap lock view key (712-F4), or the taker could never
+        // scan/sweep this lock after a maker abort. It must never be the
+        // secret opening the daemon-wide quoted master view key.
+        if monero_public_from_secret_le(&proposal.xmr_lock_view_sk_le) != proposal.xmr_lock_view_pk
+            || proposal.xmr_lock_view_pk == quote.maker_xmr_view_pk
+        {
             return Err(SwapError::Crypto(
-                "maker conveyed lock view secret does not match quoted maker_xmr_view_pk"
-                    .to_string(),
+                "maker conveyed lock view secret/key is not a fresh per-swap pair".to_string(),
             ));
         }
 
         // Taker MUST independently verify Maker's BIP-340 adaptor pre-signature before completing!
-        let t_secp_pt = parse_secp_compressed(&t_secp)
-            .ok_or_else(|| SwapError::Crypto("invalid local t_secp".to_string()))?;
-        if !bip340_adaptor_preverify(
+        let t_secp_pt = t_secp_pt_early;
+        if !bip340_adaptor_preverify_agg_internal(
             &expected_desc.output_xonly,
             t_secp_pt,
             &claim_sighash,
@@ -3128,9 +3444,14 @@ impl TakerSwapClient {
             ));
         }
 
-        let completed_sig =
-            bip340_adaptor_complete(&proposal.presig, secret.to_secp_scalar(), t_secp_pt)
-                .map_err(SwapError::Crypto)?;
+        let completed_sig = bip340_adaptor_complete_agg_internal(
+            &proposal.presig,
+            secret.to_secp_scalar(),
+            t_secp_pt,
+            &expected_desc.output_xonly,
+            &claim_sighash,
+        )
+        .map_err(SwapError::Crypto)?;
         let settlement = self.settle_swap(&swap_id, &completed_sig)?;
         Ok((quote, proposal, settlement))
     }

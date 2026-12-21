@@ -416,7 +416,19 @@ pub fn extract_secret_from_confirmed_taproot_tx_in_block(
         )));
     }
 
-    let mut t_secp = bip340_adaptor_extract(presig, &sig64).map_err(SwapError::Crypto)?;
+    // Accept either the legacy solo-internal extraction or the
+    // aggregate-internal extraction (712-F2); the cross-curve check
+    // against both expected points below is the binding verification.
+    let mut t_secp = match bip340_adaptor_extract(presig, &sig64) {
+        Ok(t) if extract_cross_curve_scalar(t, expected_t_secp, expected_t_ed).is_some() => t,
+        _ => crate::secp340::bip340_adaptor_extract_agg_internal(
+            presig,
+            &sig64,
+            output_xonly,
+            claim_sighash,
+        )
+        .map_err(SwapError::Crypto)?,
+    };
     let cross_ok = extract_cross_curve_scalar(t_secp, expected_t_secp, expected_t_ed).is_some();
     let t_be = t_secp.to_be_bytes();
     t_secp.zeroize();
@@ -671,7 +683,7 @@ pub fn rebuild_omni_leg_from_journal(
         adaptor_point: base.adaptor_point,
         adaptor_presig: base.adaptor_presig,
         maker_refund_sk: base.maker_refund_sk,
-            agg_internal_claim: false,
+            agg_internal_claim: base.agg_internal_claim,
     })
 }
 

@@ -593,7 +593,9 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
     let (_q, proposal, settlement) = client.execute_full_negotiation(claim_sighash).unwrap();
     assert_eq!(settlement.status, "claimed");
     assert!(settlement.cross_curve_secret_verified);
-    assert_eq!(proposal.btc_p2tr_address, desc.address);
+    // 712-F2: the daemon lock uses the aggregate internal key, so its address
+    // must differ from the solo-internal descriptor derived above.
+    assert_ne!(proposal.btc_p2tr_address, desc.address);
 
     // Also verify live RPC helpers (`poll_omni_lock_confirmations`, `broadcast_omni_taproot_claim`,
     // and `extract_secret_from_confirmed_taproot_tx`) against a mock `omnicored` JSON-RPC endpoint!
@@ -1104,11 +1106,11 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     let unsafe_1of1_xmr_addr =
         encode_monero_standard_address(quote.xmr_network, &t_ed, &quote.maker_xmr_view_pk);
     let expected_2of2_xmr_pk =
-        derive_2of2_monero_lock_spend_pk(&quote.maker_xmr_spend_pk, &t_ed).unwrap();
+        derive_2of2_monero_lock_spend_pk(&prop.maker_xmr_spend_pk, &t_ed).unwrap();
     let expected_2of2_xmr_addr = encode_monero_standard_address(
         quote.xmr_network,
         &expected_2of2_xmr_pk,
-        &quote.maker_xmr_view_pk,
+        &prop.xmr_lock_view_pk,
     );
     assert_ne!(prop.xmr_lock_address, unsafe_1of1_xmr_addr);
     assert_eq!(prop.xmr_lock_address, expected_2of2_xmr_addr);
@@ -1283,6 +1285,13 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         xmr_restore_height: Some(0),
         xmr_claim_dest_address: None,
         xmr_sweep_txid: None,
+        taker_refund_xonly: None,
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: Some(OmniJournalMeta {
             property_id: 31,
             property_amount: 1_000_000,

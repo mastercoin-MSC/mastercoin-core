@@ -66,12 +66,13 @@ fn taker_receives_lock_view_secret_matching_quoted_view_key() {
         .expect("full negotiation conveys the lock view secret");
     assert!(settlement.cross_curve_secret_verified);
 
-    // The taker now holds exactly the maker's lock view secret (no printing),
-    // and it opens the quoted lock view public key: it can import the 2-of-2
-    // lock wallet for an abort refund sweep without maker cooperation.
-    assert!(proposal.xmr_lock_view_sk_le == secret);
+    // 712-F4: the taker holds a fresh per-swap view secret, never the
+    // daemon master secret. It opens only this swap's conveyed per-swap
+    // view key, which differs from the quoted master view key.
+    assert!(proposal.xmr_lock_view_sk_le != secret);
+    assert!(proposal.xmr_lock_view_pk != quote.maker_xmr_view_pk);
     assert!(
-        monero_public_from_secret_le(&proposal.xmr_lock_view_sk_le) == quote.maker_xmr_view_pk
+        monero_public_from_secret_le(&proposal.xmr_lock_view_sk_le) == proposal.xmr_lock_view_pk
     );
 
     // Debug output must redact the secret.

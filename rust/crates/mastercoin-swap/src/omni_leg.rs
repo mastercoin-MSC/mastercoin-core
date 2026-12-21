@@ -43,6 +43,52 @@ use crate::taproot_leg::{taproot_sighash_default, TaprootLockDescriptor};
 /// Standard Omni Class C reference output dust value (546 satoshis).
 pub const OMNI_REFERENCE_DUST_SATS: u64 = 546;
 
+/// Monero outputs become spendable after this many confirmations (the
+/// unlock rule `sweep_monero_lock_with_secret` already waits on).
+pub const XMR_UNLOCK_CONFIRMATIONS: u64 = 10;
+
+/// Order the Bitcoin-side CSV refund clock against the Monero clocks
+/// (712-F3). Monero blocks target ~2 minutes and Bitcoin ~10, so the XMR
+/// lock becomes refund-sweepable after roughly
+/// `(xmr_min_confs + XMR_UNLOCK_CONFIRMATIONS) * 2` minutes. The BTC/Omni
+/// CSV refund must expire strictly after that window, or the maker could
+/// refund the Bitcoin leg before the taker's XMR refund is even spendable
+/// and keep both legs. Refuses misordered configurations fail-closed.
+pub fn validate_timeout_ordering(
+    csv_refund_blocks: u32,
+    xmr_min_confs: u64,
+) -> Result<(), SwapError> {
+    let btc_minutes = (csv_refund_blocks as u64).saturating_mul(10);
+    let xmr_minutes = xmr_min_confs
+        .saturating_add(XMR_UNLOCK_CONFIRMATIONS)
+        .saturating_mul(2);
+    if btc_minutes <= xmr_minutes {
+        return Err(SwapError::InvalidProof(format!(
+            "swap timeout ordering refused: csv_refund_blocks={csv_refund_blocks} (~{btc_minutes} min) must expire strictly after the XMR refund window (~{xmr_minutes} min at xmr_min_confs={xmr_min_confs})"
+        )));
+    }
+    Ok(())
+}
+
+/// Production lock-form gate for the Omni leg (712-F3). The decided
+/// mainnet production form is the P2SH HTLC leg proven by #711: mainnet
+/// `omnicored` ignores witness reference outputs, and a relative-CSV
+/// Tapscript leaf under Omni address-balance semantics can be satisfied
+/// by aged dust at the lock address, so this branch's P2TR + `OP_CSV`
+/// [`OmniPropertyLeg`] must never be offered on mainnet. Test networks
+/// (where Omni activates witness outputs) keep the development form.
+pub fn validate_omni_lock_form(
+    network: crate::taproot_leg::TaprootNetwork,
+) -> Result<(), SwapError> {
+    if network == crate::taproot_leg::TaprootNetwork::Mainnet {
+        return Err(SwapError::InvalidProof(
+            "Omni P2TR+CSV lock form refused on mainnet: production Omni swaps use the P2SH HTLC leg (#711); mainnet Omni ignores witness reference outputs and relative CSV is gameable under address-balance semantics"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Pair-agnostic [`SwapLeg`] implementation for Omni / Mastercoin properties
 /// (e.g. Property #1 MSC, Property #31 USDT, or any issued smart property).
 #[derive(Clone, Debug)]
