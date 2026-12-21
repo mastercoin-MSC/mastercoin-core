@@ -26,24 +26,34 @@ use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
 
 use crate::error::PqsbError;
 use crate::grinder::PrototypeGrindHit;
-use crate::nonce::GrindNonce;
 use crate::prover::SpendWitness;
 use crate::script::{
     P2shP2wshWrapper, MAX_STANDARD_WITNESS_ITEM_SIZE, MAX_STANDARD_WITNESS_STACK_ITEMS,
 };
 
+/// 20-byte P2PKH hash160 of Mainnet `1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P`.
+const EXODUS_MAINNET_HASH160: [u8; 20] = [
+    0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b, 0xcb, 0x67, 0xeb, 0x2b,
+    0x23, 0x39, 0xd2, 0x42,
+];
+
+/// 20-byte P2PKH hash160 of Testnet/Regtest `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`.
+const EXODUS_TESTNET_HASH160: [u8; 20] = [
+    0x64, 0x3c, 0xe1, 0x2b, 0x15, 0x90, 0x63, 0x30, 0x77, 0xb8, 0x62, 0x03, 0x16, 0xf4, 0x3a, 0x93,
+    0x62, 0xef, 0x18, 0xe5,
+];
+
 /// Exodus addresses whose use as recipient (or placeholder) silently
-/// misroutes Class C tokens (AGENTS.md). Checked by parsed address so
-/// the test/regtest form is covered by the same code path.
+/// misroutes Class C tokens (AGENTS.md). Checked both by parsed address
+/// and directly by 20-byte P2PKH script hash in [`validate_recipient_script`].
 fn is_exodus_address(addr: &str) -> bool {
-    // Mainnet and testnet/regtest Exodus spinner addresses.
     addr == "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P" || addr == "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"
 }
 
-/// Validate a recipient *scriptPubKey* for the prototype spend:
+/// Validate a recipient *scriptPubKey* for the spend:
 /// exactly a P2PKH (25 B) or P2SH (23 B) pattern with a nonzero hash,
-/// and — if the caller also knows the address string — not Exodus
-/// (use [`validate_recipient_address`] when available).
+/// and never the Mainnet or Testnet/Regtest Exodus P2PKH scriptPubKey
+/// (which `omnicored` explicitly skips during Class C reference selection).
 pub fn validate_recipient_script(script_pubkey: &[u8]) -> Result<(), PqsbError> {
     let p2pkh = script_pubkey.len() == 25
         && script_pubkey[0] == 0x76 // OP_DUP
@@ -70,6 +80,11 @@ pub fn validate_recipient_script(script_pubkey: &[u8]) -> Result<(), PqsbError> 
     if hash.iter().all(|&b| b == 0) {
         return Err(PqsbError::InvalidRecipient(
             "recipient hash is all zeros (empty-script class)".into(),
+        ));
+    }
+    if p2pkh && (hash == EXODUS_MAINNET_HASH160 || hash == EXODUS_TESTNET_HASH160) {
+        return Err(PqsbError::InvalidRecipient(
+            "Exodus scriptPubKey: omnicored explicitly skips Exodus as a Class C reference, which would misroute tokens".into(),
         ));
     }
     Ok(())
@@ -135,6 +150,11 @@ pub fn build_class_c_template(
     median_time_past: u32,
 ) -> Result<Transaction, PqsbError> {
     validate_recipient_script(&args.recipient_script_pubkey)?;
+    if args.recipient_script_pubkey == args.wrapper.script_pubkey {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient cannot be the retiring one-time PQSB lock itself (HORS single-use retirement rule)".into(),
+        ));
+    }
     if args.recipient_value_sats == 0 {
         return Err(PqsbError::InvalidRecipient(
             "recipient value is zero; a zero-value spendable output cannot be the Class C reference".into(),
@@ -143,6 +163,11 @@ pub fn build_class_c_template(
     if let Some((change_script, change_value)) = &args.change {
         validate_recipient_script(change_script)
             .map_err(|e| PqsbError::InvalidTemplate(format!("invalid change output: {e}")))?;
+        if change_script == &args.wrapper.script_pubkey {
+            return Err(PqsbError::InvalidTemplate(
+                "change output cannot pay back into the retiring one-time PQSB lock".into(),
+            ));
+        }
         if *change_value == 0 {
             return Err(PqsbError::InvalidTemplate(
                 "change value is zero; omit the output instead".into(),
@@ -151,11 +176,7 @@ pub fn build_class_c_template(
     }
     let op_return = omni_class_c_script(&args.omni_payload, true)
         .map_err(|e| PqsbError::InvalidTemplate(format!("Omni payload framing failed: {e}")))?;
-    let first_nonce = GrindNonce {
-        locktime: median_time_past,
-        sequence_vin0: 0xFFFF_FFFF,
-    };
-    first_nonce.validate(median_time_past)?;
+    let first_nonce = crate::grinder::nonce_at(median_time_past, 0)?;
 
     let mut outputs = Vec::with_capacity(3);
     outputs.push(TxOut {
@@ -302,7 +323,7 @@ mod tests {
         assert!(validate_recipient_script(&[]).is_err());
         assert!(validate_recipient_script(&omni_class_c_script(&[0u8; 4], true).unwrap()).is_err());
         assert!(validate_recipient_script(&p2pkh_script_pubkey(&[0u8; 20])).is_err());
-        // Exodus by address string (both network forms).
+        // Exodus by address string AND directly by raw P2PKH scriptPubKey (both network forms).
         assert!(matches!(
             validate_recipient_address("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"),
             Err(PqsbError::InvalidRecipient(_))
@@ -311,6 +332,17 @@ mod tests {
             validate_recipient_address("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"),
             Err(PqsbError::InvalidRecipient(_))
         ));
+        assert!(matches!(
+            validate_recipient_script(&p2pkh_script_pubkey(&EXODUS_MAINNET_HASH160)),
+            Err(PqsbError::InvalidRecipient(_))
+        ));
+        assert!(matches!(
+            validate_recipient_script(&p2pkh_script_pubkey(&EXODUS_TESTNET_HASH160)),
+            Err(PqsbError::InvalidRecipient(_))
+        ));
+        let mut ex_args = args(setup().2);
+        ex_args.recipient_script_pubkey = p2pkh_script_pubkey(&EXODUS_TESTNET_HASH160);
+        assert!(build_class_c_template(&ex_args, MTP).is_err());
         assert!(validate_recipient_address("not an address").is_err());
     }
 
@@ -335,8 +367,8 @@ mod tests {
         let tx2 = build_class_c_template(&args(wrapper), MTP).unwrap();
         assert_eq!(tx2.outputs.len(), 2);
         assert_eq!(tx2.outputs[1].value, 546);
-        // First-candidate nonce fields.
-        assert_eq!(tx2.lock_time, MTP);
+        // First-candidate nonce fields (strictly < MTP per BIP 113 finality).
+        assert_eq!(tx2.lock_time, MTP - 1);
         assert_eq!(tx2.inputs[0].sequence, 0xFFFF_FFFF);
     }
 
@@ -349,6 +381,13 @@ mod tests {
         let mut a = args(wrapper.clone());
         a.recipient_value_sats = 0;
         assert!(build_class_c_template(&a, MTP).is_err());
+        // Paying recipient or change back into the retiring one-time PQSB lock is refused.
+        let mut self_recip = args(wrapper.clone());
+        self_recip.recipient_script_pubkey = wrapper.script_pubkey.clone();
+        assert!(build_class_c_template(&self_recip, MTP).is_err());
+        let mut self_change = args(wrapper.clone());
+        self_change.change = Some((wrapper.script_pubkey.clone(), 1000));
+        assert!(build_class_c_template(&self_change, MTP).is_err());
         let mut a = args(wrapper);
         a.change = Some((p2pkh_script_pubkey(&[0x77; 20]), 0));
         assert!(build_class_c_template(&a, MTP).is_err());

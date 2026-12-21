@@ -1,14 +1,13 @@
-﻿//! Witness-script and P2SH-P2WSH wrapper construction.
+//! Witness-script (`schedule-v0` prototype), opcode helpers, and BIP 141
+//! `P2SH-P2WSH` wrapper construction.
 //!
-//! ## What sub-job 2 builds here â€” and what it does not claim
-//!
-//! The published PQSB-segwit script (2,526 B, exactly 201 counted ops)
-//! reaches N=105/h=8 inside relay policy via a pool-of-commitments
-//! stack schedule with witness-supplied depths and c=3 multi-position
-//! pins, whose exact pin-index arithmetic lives in the paper's section
-//! 6.4 tables. Those tables have *not* been transcribed here, and no
-//! Espresso source was consulted for them (clean-room rule). Inventing
-//! that schedule from summaries would be fabrication.
+//! **Looking for the full 2,526-byte, 201-counted-op, 105-commitment, 3-pin,
+//! 33-ECDSA-check on-chain `PQSB-SegWit` witness script?** See
+//! [`crate::segwit_v0::build_published_witness_script`]. This module retains
+//! the shared [`CommitmentPool`], [`P2shP2wshWrapper`], [`count_ops`], and
+//! [`codeseparator_suffix_starts`] primitives together with sub-job 2's
+//! small-parameter `schedule-v0` membership builder
+//! ([`build_prototype_witness_script`]).
 //!
 //! What this module builds instead is an original *prototype schedule
 //! v0* of our own design, small enough to be obviously correct:
@@ -49,13 +48,31 @@ pub type Tag = [u8; 32];
 
 pub const OP_0: u8 = 0x00;
 pub const OP_1: u8 = 0x51;
+pub const OP_2: u8 = 0x52;
+pub const OP_3: u8 = 0x53;
+pub const OP_4: u8 = 0x54;
 pub const OP_VERIFY: u8 = 0x69;
+pub const OP_2DROP: u8 = 0x6d;
+pub const OP_3DUP: u8 = 0x6f;
+pub const OP_2OVER: u8 = 0x70;
+pub const OP_DUP: u8 = 0x76;
 pub const OP_NIP: u8 = 0x77;
 pub const OP_OVER: u8 = 0x78;
+pub const OP_PICK: u8 = 0x79;
+pub const OP_ROLL: u8 = 0x7a;
+pub const OP_ROT: u8 = 0x7b;
+pub const OP_SIZE: u8 = 0x82;
 pub const OP_EQUAL: u8 = 0x87;
-pub const OP_CODESEPARATOR: u8 = 0xab;
-pub const OP_HASH160: u8 = 0xa9;
+pub const OP_EQUALVERIFY: u8 = 0x88;
+pub const OP_ABS: u8 = 0x90;
+pub const OP_ADD: u8 = 0x93;
+pub const OP_SUB: u8 = 0x94;
 pub const OP_BOOLOR: u8 = 0x9b;
+pub const OP_RIPEMD160: u8 = 0xa6;
+pub const OP_HASH160: u8 = 0xa9;
+pub const OP_CODESEPARATOR: u8 = 0xab;
+pub const OP_CHECKSIG: u8 = 0xac;
+pub const OP_CHECKSIGVERIFY: u8 = 0xad;
 
 /// Standard P2WSH relay-policy ceilings (Bitcoin Core policy, not
 /// consensus): script size, counted ops, witness stack elements, and

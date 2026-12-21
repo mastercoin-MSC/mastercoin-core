@@ -160,6 +160,33 @@ impl U256 {
     pub fn double_mod_q(self) -> Self {
         self.add_mod_q(self)
     }
+
+    /// `(q - 1) / 2`: the BIP 62 low-S upper bound on ECDSA signature scalars.
+    pub fn half_q() -> Self {
+        Self::q().shr(1)
+    }
+
+    /// Test bit `i` (`0 <= i < 256`, little-endian bit numbering).
+    pub fn bit(self, i: usize) -> bool {
+        assert!(i < 256, "bit index out of range");
+        ((self.0[i / 64] >> (i % 64)) & 1) == 1
+    }
+
+    /// `(self * rhs) mod q` via textbook double-and-add. Used once per
+    /// position during post-grind ECDSA witness key assembly (`A_l`, `B_l`),
+    /// never inside the pure-integer grind loop.
+    pub fn mul_mod_q(self, rhs: U256) -> Self {
+        let mut res = Self::ZERO;
+        let mut base = self.reduce_mod_q();
+        let mult = rhs.reduce_mod_q();
+        for i in 0..256 {
+            if mult.bit(i) {
+                res = res.add_mod_q(base);
+            }
+            base = base.double_mod_q();
+        }
+        res
+    }
 }
 
 impl Ord for U256 {
@@ -203,13 +230,17 @@ mod tests {
         assert!(U256::pow2(255) > U256::pow2(254));
         // q >> 12 and q >> 14 cross-checked against an independent
         // bignum (Python) when this test was written:
-        //   q>>12 = 0xffff...ffeba aedce6af48a03bbfd25e8cd0364 (29 bytes)
-        //   q>>14 = 0x3fff...fffaeabb739abd2280eeff497a3340d9
+        //   q>>12 = 0x000fffff...ffebaaedce6af48a03bbfd25e8cd0364 (30.5 bytes -> byte[0]=0x00, byte[1]=0x0f)
+        //   q>>14 = 0x0003ffff...fffaeabb739abd2280eeff497a3340d9 (30.25 bytes -> byte[0]=0x00, byte[1]=0x03)
         let l12 = U256::q().shr(12).to_be_bytes();
-        assert_eq!(l12[3], 0x0f);
+        assert_eq!(l12[0], 0x00);
+        assert_eq!(l12[1], 0x0f);
+        assert_eq!(l12[2], 0xff);
         assert_eq!(l12[31], 0x64);
         let l14 = U256::q().shr(14).to_be_bytes();
-        assert_eq!(l14[0], 0x3f);
+        assert_eq!(l14[0], 0x00);
+        assert_eq!(l14[1], 0x03);
+        assert_eq!(l14[2], 0xff);
         assert_eq!(l14[31], 0xd9);
         assert_eq!(U256::pow2(200).shr(200), U256::ONE);
         assert_eq!(U256::pow2(200).shr(0), U256::pow2(200));
