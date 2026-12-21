@@ -16,21 +16,23 @@ were handled or printed.
 | Item | Result | Evidence |
 | --- | --- | --- |
 | Sync to merged `main` incl. #741 | DONE | Branch `muse/pqsb-65-signet-rehearsal` at `584ced027e` ("Muse Code: 20261220-2221-734-lock-repair (#741)"), up to date with local `origin/main` |
-| `cargo test -p mastercoin-pqsb` (local sandbox) | **NOT TESTED in sandbox** | `cargo` is not on PATH here (`Get-Command cargo` finds nothing; `$env:USERPROFILE\.cargo\bin\cargo.exe` absent). Exact first failure: `cargo : The term 'cargo' is not recognized…`. GitHub Actions on the draft PR / the host `host_build` block is the tester of record for Rust in this lane. Do **not** read any earlier green as re-verified here. |
+| `cargo test -p mastercoin-pqsb` | **PASS (observed)** | Workspace-local Rust 1.100.1 (`stable-x86_64-pc-windows-gnu`, installed under `.rustlocal/` — untracked, not committed; the MSVC toolchain can't link here because this host's VS 2022 has no C++ workload / `link.exe`). `cargo +stable-x86_64-pc-windows-gnu test --release --manifest-path rust/Cargo.toml -p mastercoin-pqsb` → **66 unit + 3 `prototype_e2e` passed, 0 failed** (incl. `full_2526_byte_segwit_grind_prove_execute_and_adversarial_tamper_suite`, `published_witness_script_is_exact_2526_bytes_and_201_ops_across_all_profiles`, burn/replay and network-mismatch tests). PowerShell shows the run's exit as 1 from stderr-as-`NativeCommandError` noise; the test-result lines above are cargo's own verdict. GitHub Actions on the draft PR remains the cross-platform tester of record. |
 | Gate 2 math (`pqsb_gate2_math.py`) | **PASS (observed)** | Ran `python contrib/mastercoin/tools/pqsb_gate2_math.py` (Python 3.12.10) → ends `GATE 2 DERIVATION OK`; numbers in §2 |
-| Live Signet broadcast / faucet spend | **NOT RUN** | No Signet node credentials/faucet configured in this sandbox; lane rules also forbid touching the public-signet node in WSL from here. §3 is therefore an **offline Signet dry-run** (commands produce unsigned/inspectable artefacts; broadcasting is a separate, human step on a host that has a Signet node). |
-| Live regtest `omnicored` Gate 1 re-run | **NOT RE-RUN here** | No `omnicored` binary and no `cargo`-built `mastercoin-pqsb` binary in this sandbox, so `regtest_pqsb_gate1.py` could not execute. The Gate 1 numbers quoted below are the **recorded #741 commit result**, labelled as recorded, not observed in this job. |
+| Offline Signet dry-run (built CLI, §3) | **PASS (observed)** | `lock-info --create-lock-registry … --network signet --profile rehearsal56` (public fixture seed `51…`, `HOME` pointed inside the workspace so the one-time registry stayed sandboxed) → `p2sh_address=2NFE7XhdtYsmHxYAPsUfu2VUQLzSrCmKoyQ`, `witness_script_len=2526`, `witness_script_ops=201`, `is_rehearsal=true`, `nominal_in_flight_bits=56`. Then offline `spend-class-c` against a **fictional** prevout (`11…:0`, 100 000 sat, MTP 1796000000) → `vsize=1243`, `weight=4971`, `serialized_bytes=4416`, `trials=31`, `mu=1`, `locktime=1795999999` (`< MTP`), `witness_items_before_script=44`, txid `1c84d939…fbf9c14` — independently reproducing the recorded Gate 1 size. A second spend on the same lock was refused (`one-time PQSB lock already used or burned`), and a mainnet attempt was refused before any burn (§4.1). **Nothing was broadcast** — the prevout does not exist on any chain. |
+| Live Signet broadcast / faucet spend | **NOT RUN** | No Signet node credentials/faucet configured here; lane rules also forbid touching the public-signet node in WSL from this sandbox. Funding the lock address above and broadcasting remain human steps on a host that has a Signet node (§3, step 3). |
+| Live regtest `omnicored` Gate 1 re-run | **NOT RUN here** | `regtest_pqsb_gate1.py` needs a built `src/omnicored` (`--omnicored`) plus the Rust bins in `rust/target/release`; no `omnicored` exists on this host and the C++ Core 24.1 autotools build can't run in this Windows sandbox (no WSL, no MSVC C++ workload). The Gate 1 attribution/tamper verdicts quoted from the **recorded #741 result** are labelled recorded wherever used; the offline dry-run above does independently reproduce its 1,243 vB / 4,971 WU spend size. Re-run on a Linux/build host: `python3 contrib/mastercoin/tools/regtest_pqsb_gate1.py`. |
 | Mainnet broadcast / real funds | **NOT DONE (by rule)** | — |
 
-Re-run the Rust suite on a host with cargo before treating §2's unit
-vectors as live-verified at this commit:
+Reproduce the Rust run exactly (sandbox-local toolchain; a normal host
+can drop the `+stable-x86_64-pc-windows-gnu` and `CARGO_*` overrides):
 
 ```sh
-cargo test  --release --manifest-path rust/Cargo.toml -p mastercoin-pqsb
-cargo build --release --manifest-path rust/Cargo.toml --bin mastercoin-pqsb
+export RUSTUP_HOME=$PWD/.rustlocal/rustup CARGO_HOME=$PWD/.rustlocal/cargo \
+  CARGO_TARGET_DIR=$PWD/.rustlocal/target TEMP=$PWD/.rustlocal/tmp TMP=$PWD/.rustlocal/tmp
+cargo +stable-x86_64-pc-windows-gnu test  --release --manifest-path rust/Cargo.toml -p mastercoin-pqsb
+cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.toml --bin mastercoin-pqsb
 python3 contrib/mastercoin/tools/pqsb_gate2_math.py
-# Needs a built omnicored on PATH / OMNICORED env as the script documents:
-python3 contrib/mastercoin/tools/regtest_pqsb_gate1.py
+python3 contrib/mastercoin/tools/regtest_pqsb_gate1.py   # needs built src/omnicored
 ```
 
 ## 2. Verified vectors (source constants + observed Gate 2 output)
@@ -275,7 +277,7 @@ before any lock state is touched.
 N/A here: (3) reorg journal, (5) note nullifiers, (6) tree anchors —
 shielded-pool machinery the PQSB Class C path does not touch.
 (12) Mutation anchors are asserted in-crate (e.g. network-mismatch,
-mu-in-the-bound tests) but were **not re-executed in this sandbox**
-(§1); CI on the draft PR must show them green before merge.
+mu-in-the-bound tests) and **passed in the observed cargo run** (§1);
+CI on the draft PR must still show them green cross-platform.
 No audit or red-team claim is made anywhere in this report (§C).
 
