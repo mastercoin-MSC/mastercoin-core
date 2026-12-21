@@ -8,6 +8,7 @@
 #include <QUrl>
 #include <QWidget>
 
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QNetworkAccessManager;
@@ -16,6 +17,8 @@ class QProcess;
 class QPushButton;
 class QSpinBox;
 class QTableWidget;
+class QTimer;
+class QRImageWidget;
 
 /**
  * Thin Mastercoin-Qt tab for the Phase 4 Shielded Layer.
@@ -61,6 +64,20 @@ public:
                                        QString& errOut,
                                        const QString& expectedHrp = QStringLiteral("msc"));
 
+    /** Exact decimal (8 dp) -> atomic base units, string math only (no float). */
+    static bool parseDecimalToAtomic(const QString& raw, quint64& atomicOut, QString& errOut);
+    /** Atomic base units -> trimmed human decimal, e.g. 125000000 -> "1.25". */
+    static QString formatAtomicHuman(quint64 atomic);
+
+    static bool backupConfirmed();
+    static void setBackupConfirmed(bool confirmed);
+    static bool backupReminderDismissed();
+    static void setBackupReminderDismissed(bool dismissed);
+    static bool shouldShowBackupReminder();
+
+    void refreshBackupReminder();
+    void setUnifiedAddressForDisplay(const QString& unifiedAddr);
+
 private Q_SLOTS:
     void onToggleDaemonClicked();
     void onBrowseWalletFileClicked();
@@ -73,6 +90,9 @@ private Q_SLOTS:
     void onRestoreFromFileClicked();
     void onRestoreFromCodeClicked();
     void onExportAuditKeyClicked();
+    void onDismissBackupReminderClicked();
+    void onBackupReminderClicked();
+    void onAmountTextChanged(const QString& text);
 
 private:
     bool validateEndpoint(QUrl& baseOut, QString& tokenOut);
@@ -95,8 +115,14 @@ private:
     QLabel* m_statusLabel{nullptr};
     QLabel* m_backupStatusLabel{nullptr};
 
+    QFrame* m_backupBanner{nullptr};
+
     QPlainTextEdit* m_addressDisplay{nullptr};
     QPushButton* m_copyAddrBtn{nullptr};
+    QRImageWidget* m_qrWidget{nullptr};
+    QLabel* m_qrFallbackLabel{nullptr};
+    QLabel* m_copyBadge{nullptr};
+    QTimer* m_copyBadgeTimer{nullptr};
     QString m_lastUnifiedAddress;
 
     QTableWidget* m_balancesTable{nullptr};
@@ -106,6 +132,7 @@ private:
     QSpinBox* m_assetIdSpin{nullptr};
     QLineEdit* m_amountEdit{nullptr};
     QLineEdit* m_memoEdit{nullptr};
+    QLabel* m_amountHintLabel{nullptr};
     QPushButton* m_sendBtn{nullptr};
     QLabel* m_sendResultLabel{nullptr};
 

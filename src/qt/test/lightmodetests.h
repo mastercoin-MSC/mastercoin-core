@@ -18,6 +18,8 @@ private Q_SLOTS:
     void rpcRequestAndResponseParsing();
     void lightModeArgsDisableP2PAndRespectOverride();
     void lightModeDialogLiveMockProxyCheck();
+    void shieldedDecimalToAtomicExact();
+    void shieldedBackupReminderAndCopyBadge();
 };
 
 #endif // BITCOIN_QT_TEST_LIGHTMODETESTS_H
