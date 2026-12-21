@@ -36,6 +36,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-ledger-core"
+version = "0.1.0"
+
+[[package]]
 name = "mastercoin-mcp"
 version = "0.1.0"
 dependencies = [
@@ -50,6 +54,13 @@ version = "0.1.0"
 dependencies = [
  "mastercoin-shielded",
  "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
+name = "mastercoin-pqsb"
+version = "0.1.0"
+dependencies = [
  "mastercoin-wire",
 ]
 

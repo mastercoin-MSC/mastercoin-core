@@ -62,9 +62,19 @@ fn l1_exit_proof(
 // ---------- deterministic fakes (evidence enters only via traits) ----------
 
 fn fake_sign(account: &AccountId, message: &[u8]) -> Signature {
+    // Fold EVERY message byte into the signature: the previous sampling
+    // (message[i] for i in 0..64) never reached the amount/nonce tail of
+    // a transfer signing message (bytes 76..92), so a signature could be
+    // transplanted to a larger amount and still verify under this fake.
     let mut sig = [0u8; 64];
     for i in 0..64 {
-        sig[i] = message[i % message.len()] ^ account[i % 33] ^ 0xA5;
+        let mut v = account[i % 33] ^ 0xA5;
+        for (j, byte) in message.iter().enumerate() {
+            if j % 64 == i {
+                v ^= byte ^ (j as u8);
+            }
+        }
+        sig[i] = v;
     }
     sig
 }

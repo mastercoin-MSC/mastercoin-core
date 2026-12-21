@@ -89,10 +89,10 @@ pub(crate) fn compute(
     h.update(&epoch.to_be_bytes());
     h.update(&(live_balances.len() as u64).to_be_bytes());
     for ((account, asset), balance) in &live_balances {
-        h.update(*account);
+        h.update(account);
         h.update(&asset.to_be_bytes());
         h.update(&balance.to_be_bytes());
-        let nn = next_nonce.get(*account).copied().unwrap_or(0);
+        let nn = next_nonce.get(account).copied().unwrap_or(0);
         h.update(&nn.to_be_bytes());
     }
     h.update(&(live_nonces.len() as u64).to_be_bytes());
