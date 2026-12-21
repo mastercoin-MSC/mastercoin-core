@@ -1283,6 +1283,13 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         xmr_restore_height: Some(0),
         xmr_claim_dest_address: None,
         xmr_sweep_txid: None,
+        taker_refund_xonly: None,
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: Some(OmniJournalMeta {
             property_id: 31,
             property_amount: 1_000_000,

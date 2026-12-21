@@ -671,7 +671,7 @@ pub fn rebuild_omni_leg_from_journal(
         adaptor_point: base.adaptor_point,
         adaptor_presig: base.adaptor_presig,
         maker_refund_sk: base.maker_refund_sk,
-            agg_internal_claim: false,
+        agg_internal_claim: base.agg_internal_claim,
     })
 }
 
