@@ -71,12 +71,16 @@ pub struct PrototypeGrindHit {
 pub fn nonce_at(median_time_past: u32, trial: u64) -> Result<GrindNonce, PqsbError> {
     // The BIP 68-disabled sequence space holds exactly 2^31 values
     // (0x8000_0000..=0xFFFF_FFFF); enumerate it fastest, then step
-    // the locktime down. This map is injective: no candidate repeats.
+    // the locktime down from `median_time_past - 1` (BIP 113 strict `< MTP`).
+    // This map is injective: no candidate repeats.
     let seq_steps = (trial & 0x7FFF_FFFF) as u32;
-    let lock_steps = (trial >> 31) as u32;
+    let lock_steps = u32::try_from(trial >> 31).map_err(|_| {
+        PqsbError::InvalidNonce("trial index overflowed 32-bit locktime step range".into())
+    })?;
     let sequence_vin0 = 0xFFFF_FFFFu32 - seq_steps;
     let locktime = median_time_past
-        .checked_sub(lock_steps)
+        .checked_sub(1)
+        .and_then(|ceil| ceil.checked_sub(lock_steps))
         .ok_or_else(|| PqsbError::InvalidNonce("locktime underflowed the epoch".into()))?;
     let nonce = GrindNonce {
         locktime,
@@ -219,14 +223,17 @@ mod tests {
             let n = nonce_at(MTP, trial).unwrap();
             n.validate(MTP).unwrap();
             assert!(n.sequence_vin0 >= crate::nonce::SEQUENCE_BIP68_DISABLED_MIN);
-            assert!(n.locktime <= MTP && n.locktime >= crate::nonce::LOCKTIME_TIMESTAMP_MIN);
+            assert!(n.locktime < MTP && n.locktime >= crate::nonce::LOCKTIME_TIMESTAMP_MIN);
         }
         // Distinct trials give distinct stamps in the tested range.
         let a = nonce_at(MTP, 7).unwrap();
         let b = nonce_at(MTP, 8).unwrap();
         assert_ne!(a, b);
         assert_eq!(nonce_at(MTP, 0).unwrap().sequence_vin0, 0xFFFF_FFFF);
-        assert_eq!(nonce_at(MTP, 0).unwrap().locktime, MTP);
+        assert_eq!(nonce_at(MTP, 0).unwrap().locktime, MTP - 1);
+        // Literal upper-bound trials must fail closed instead of truncating/wrapping.
+        assert!(nonce_at(MTP, 1u64 << 63).is_err());
+        assert!(nonce_at(MTP, u64::MAX).is_err());
     }
 
     fn trivial_setup() -> (Transaction, Vec<u8>, DistanceProver) {

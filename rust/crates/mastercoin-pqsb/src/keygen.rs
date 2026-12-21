@@ -55,9 +55,31 @@ fn acceptable_scalar(bytes: &Scalar) -> Option<U256> {
 
 /// Owner-side secret pool. Scalars are secret key material with
 /// HORS-class hygiene: one lock, one spend, ever (see `lock.rs`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Redacted `Debug` and volatile `Drop` zeroization prevent heap/log leaks.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretPool {
     scalars: Vec<Scalar>,
+}
+
+impl std::fmt::Debug for SecretPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretPool")
+            .field("len", &self.scalars.len())
+            .field("scalars", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SecretPool {
+    fn drop(&mut self) {
+        for s in &mut self.scalars {
+            for b in s {
+                // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SecretPool {
@@ -233,7 +255,7 @@ pub fn intervals_disjoint(scalars: &[Scalar], l: U256) -> bool {
 }
 
 /// One signed target in the solver table: the ring point +s_j or -s_j.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
     point: U256,
     pool_index: usize,
@@ -243,9 +265,34 @@ struct Target {
 /// The prover's sorted 2N-target table (see module provenance note).
 /// Built once per pool; each challenge then costs one binary search
 /// plus a short neighbourhood scan — no EC arithmetic anywhere.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SolverTable {
     targets: Vec<Target>, // sorted by point
+}
+
+impl std::fmt::Debug for SolverTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SolverTable")
+            .field("target_count", &self.targets.len())
+            .field("targets", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SolverTable {
+    fn drop(&mut self) {
+        for t in &mut self.targets {
+            for limb in &mut t.point.0 {
+                // SAFETY: `limb` is a valid, aligned mutable reference to `u64`.
+                unsafe { std::ptr::write_volatile(limb, 0) };
+            }
+            unsafe {
+                std::ptr::write_volatile(&mut t.pool_index, 0);
+                std::ptr::write_volatile(&mut t.positive, false);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SolverTable {
@@ -296,7 +343,7 @@ impl SolverTable {
             .partition_point(|t| t.point < d);
         let mut out: Vec<Catch> = Vec::new();
         let mut seen: Vec<usize> = Vec::new();
-        let mut consider = |t: &Target, out: &mut Vec<Catch>, seen: &mut Vec<usize>| {
+        let consider = |t: &Target, out: &mut Vec<Catch>, seen: &mut Vec<usize>| {
             if short_difference(d, t.point, l).is_some() {
                 if let Some(c) = catch_at(t.pool_index, pool.scalar(t.pool_index), d, l) {
                     // Prefer the table's sign view only insofar as the

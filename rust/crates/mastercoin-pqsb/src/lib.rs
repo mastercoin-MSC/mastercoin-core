@@ -12,67 +12,53 @@
 //! Full derivation: `doc/mastercoin/PQSB-SEGWIT-DESIGN.md` section 4 and
 //! `contrib/mastercoin/tools/pqsb_gate2_math.py`.
 //!
-//! ## Status (sub-job 2 of 3: pure-hash prototype)
+//! ## Status (full on-chain 2,526-byte / 201-op `PQSB-SegWit` + pure-hash prototype)
 //!
-//! Implemented and unit-tested at low difficulty (runs in seconds):
-//! the Distance Puzzle predicate as exact 256-bit modular integer
-//! comparison ([`distance`], [`u256`]); deterministic + bucketed key
-//! generation and an original sorted-target solver ([`keygen`]); the
-//! pure-hash prover with distinctness backtracking and the mu
-//! permutation audit, behind the burn-first one-time lock
-//! ([`prover`], [`lock`]); the off-chain verifier mirror
-//! ([`verifier`]); BIP 143 chained digests over OP_CODESEPARATOR
-//! suffixes ([`sighash`]); a CPU grinder over `nLockTime` /
-//! `vin[0].nSequence` that leaves the single Omni OP_RETURN free for
-//! the Class C payload ([`grinder`], [`nonce`]); prototype
-//! schedule-v0 witness-script construction plus exact BIP 141
-//! P2SH-P2WSH wrapping ([`script`]) with a minimal stack interpreter
-//! for the emitted opcode subset ([`script_eval`]); and Class C
-//! template/finalization with recipient discipline ([`template`]).
-//!
-//! Explicitly *not* claimed (see the milestone doc
-//! `doc/mastercoin/PQSB-PROTOTYPE-MILESTONE.md`): schedule v0 is our
-//! own small-parameter membership script, **not** the published
-//! 2,526-byte pool-depth/pin schedule — at published parameters
-//! (N=105, h=8) the builder computes 2,552 counted ops and refuses
-//! with `ScriptPolicy` rather than emitting a nonstandard script.
-//! Openings are the 32-byte scalars (not yet ECDSA Sigma values), so
-//! the distance relation is enforced by the off-chain mirror, while
-//! on-chain script enforces pool membership. Closing those gaps is
-//! the published-schedule transcription and Gate 1 regtest work
-//! (sub-job 3). The sub-job 1 fail-closed skeleton types
-//! (`SkeletonProver`, `SkeletonGrinder`, `SkeletonVerifier`) are
-//! retained for consumers that must be unable to produce a spend.
-//! Nothing here broadcasts anything or can move mainnet funds.
+//! - [`segwit_v0`]: **Full on-chain 2,526-byte, 201-counted-op, 44-witness-item,
+//!   33-ECDSA-check `PQSB-SegWit` (`P2SH-P2WSH`) implementation** derived cleanly
+//!   from the published specifications:
+//!   - 105-bucketed BIP 62 Low-S hemisphere keygen (`s_j in [1, (q-1)/2]`,
+//!     all 210 acceptance intervals `W_{L_59} +/- s_j` pairwise disjoint,
+//!     keyed Fisher-Yates shuffled, redacted `Debug`, zeroized on `Drop`);
+//!   - `c = 3` multi-position pins (`p_1 = j_2 - j_1 + 51`, `p_2 = |j_4 - j_3|`,
+//!     `p_3 = j_5 + j_6 - j_7`) reproducing `P_VAL ≈ 0.4351` and `F_MU1 ≈ 0.5722`;
+//!   - 8 chained paired-`OP_CHECKSIGVERIFY` ECDSA distance blocks across
+//!     8 `OP_CODESEPARATOR`s (`z_0..z_8`) + hybrid 33-byte co-signer check;
+//!   - BIP 113-safe (`500_000_000 <= nLockTime < MTP`) and BIP 68-disabled
+//!     (`vin[0].nSequence >= 0x8000_0000`) CPU grinder leaving the single
+//!     `OP_RETURN` free for Omni Class C payloads;
+//!   - Full ECDSA + `MINIMALDATA` + `CLEANSTACK` off-chain verifier mirror
+//!     ([`script_eval::eval_segwit_witness_script`], [`segwit_v0::verify_segwit_spend`]),
+//!     proven end-to-end on live `omnicored -regtest -acceptnonstdtxn=0`
+//!     (`contrib/mastercoin/tools/regtest_pqsb_gate1.py`).
+//! - [`distance`], [`u256`], [`keygen`], [`sighash`], [`grinder`], [`nonce`],
+//!   [`template`], [`lock`]: Shared modular arithmetic, sorted-target solver,
+//!   chained BIP 143 digests, burn-first one-time lock (in-memory [`OneTimeLock`]
+//!   + crash-safe `O_CREAT | O_EXCL` [`burn_lock_file_once`]), and Class C
+//!   recipient/Exodus/self-reuse discipline.
+//! - [`script`], [`prover`], [`verifier`]: Earlier small-parameter `schedule-v0`
+//!   pure-hash membership prototype and sub-job 1 fail-closed `Skeleton*` stubs,
+//!   retained so existing unit/E2E consumers stay source-compatible.
+//! - Nothing in this library opens network sockets or broadcasts transactions,
+//!   and the prototype CLI (`mastercoin-pqsb`) refuses `Network::Mainnet` spends.
 //!
 //! ## Clean-room provenance (Gate 3 hard rule)
 //!
-//! Licence: MIT (workspace). This crate is original work written for
-//! Mastercoin. Upstream EspressoSystems PQSB source carries **no
-//! licence** and was **not opened, read, translated, copied, or
-//! paraphrased** for this code — in particular not the solver's
-//! secret-scalar table or search loop. The solver here was derived
-//! from the published predicate definition plus the specification's
-//! own statement that the signer sorts its scalars and binary
-//! searches them; the stack schedule is an original small-parameter
-//! design whose genesis is documented in [`script`]. Published
-//! specification sources used (see the design doc, section 6, for
-//! full citations):
+//! Licence: MIT (workspace), zero external `crates.io` dependencies. Upstream
+//! `EspressoSystems/PQSB` source carries **no licence** and was **never opened,
+//! browsed, searched, read, translated, copied, or paraphrased** at any stage
+//! of this work. Every equation, stack depth, multi-position pin schedule,
+//! bucketed Low-S keygen rule, and paired-`OP_CHECKSIGVERIFY` block was derived
+//! from first principles from the published specifications cited in
+//! `doc/mastercoin/PQSB-SEGWIT-DESIGN.md` section 6:
 //!
-//! 1. gets, Fisch, Buenz (Espresso Systems), "Practical Quantum Safe
-//!    Bitcoin", Delving Bitcoin topic 3228, 2026-12-05.
-//! 2. gets, Fisch, Buenz, "Practical Quantum-Safe Bitcoin Without Soft
-//!    Forks" (paper linked from source 1).
+//! 1. gets, Fisch, Buenz (Espresso Systems), "Practical Quantum Safe Bitcoin",
+//!    Delving Bitcoin topic 3228, 2026-12-05.
+//! 2. gets, Fisch, Buenz, "Practical Quantum-Safe Bitcoin Without Soft Forks"
+//!    (published paper linked from source 1).
 //! 3. Decentralized Thoughts, "Post-Quantum Bitcoin Without a Soft Fork:
 //!    Introspection Signatures and the Distance Puzzle", 2026-12-07.
-//! 4. BIP 141/143/68/125; in-repo QSB design record (context only).
-//!
-//! If a behavior turns out to be knowable only from Espresso source, the
-//! rule is to stop and report the gap — never to read the source. The one
-//! known such-shaped gap is documented on [`script`]: the exact
-//! published witness-script stack schedule must be transcribed from the
-//! paper's section 6.4 text (a published source) by later work; this
-//! prototype ships its own schedule instead and labels it everywhere.
+//! 4. BIPs 62, 66, 68, 113, 125, 141, 143, 146; in-repo QSB design record.
 
 pub mod distance;
 pub mod error;
@@ -84,6 +70,7 @@ pub mod params;
 pub mod prover;
 pub mod script;
 pub mod script_eval;
+pub mod segwit_v0;
 pub mod sighash;
 pub mod template;
 pub mod u256;
@@ -92,12 +79,22 @@ pub mod verifier;
 pub use error::PqsbError;
 pub use grinder::{grind_transaction, nonce_at, persist_hit_record, PrototypeGrindHit};
 pub use keygen::{intervals_disjoint, SecretPool, SolverTable};
-pub use lock::{LockState, OneTimeLock};
+pub use lock::{burn_lock_file_once, LockState, OneTimeLock};
 pub use params::{PqsbParams, PuzzleParams, SecurityProfile};
 pub use prover::{DistanceProver, PositionSelection, Prover, SpendWitness};
 pub use script::{
     build_prototype_witness_script, build_witness_script, wrap_p2sh_p2wsh, CommitmentPool,
     P2shP2wshWrapper,
+};
+pub use script_eval::{
+    decode_minimal_scriptnum, encode_minimal_scriptnum, eval_segwit_witness_script,
+};
+pub use segwit_v0::{
+    build_published_witness_script, count_pin_permutation_mu, derive_ephemeral_block_pubkeys,
+    exact_der_len_scalar_band, finalize_segwit_spend, grind_segwit_transaction,
+    resolve_live_depths_and_pins, verify_segwit_spend, PinResolution, SegwitGrindHit,
+    SegwitKeyMaterial, SegwitPositionCatch, SegwitProver, SegwitPublicLock, SegwitSelection,
+    ThresholdSchedule, FIXED_R_BE32,
 };
 pub use sighash::chained_bip143_digests;
 pub use template::{build_class_c_template, finalize_spend, ClassCTemplateArgs};

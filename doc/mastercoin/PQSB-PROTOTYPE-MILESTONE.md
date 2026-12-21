@@ -1,4 +1,4 @@
-# PQSB-SegWit Pure-Hash Prototype — Milestone (issue #65, sub-job 2)
+# PQSB-SegWit Clean-Room Implementation & Gate 1 Regtest Proof — Milestone (issue #65, sub-jobs 2 & 3)
 
 ## 0. READ THIS FIRST — the 80–96-bit in-flight window, and Config A
 
@@ -6,127 +6,122 @@
 resistance while that spend is unconfirmed in the mempool**, and at
 ~150-bit classical security at rest before anything is revealed. The
 in-flight window is the deliberate price of standard P2WSH mempool
-relay, and it must be stated up front in every document that describes
-this construction — including this milestone, here, not buried.
+relay, and it must be stated up front in every document, CLI banner,
+and release note that describes this construction — including here,
+not buried.
 
 **Config A QSB remains Mastercoin's high-assurance treasury line, and
-this prototype does not supersede, demote, or remove it.** PQSB-SegWit
-is the relay-friendly *operational-spend* line (standard P2SH-P2WSH,
-bounded honest in-flight window); Config A is the *high-assurance
-treasury* line (bare ~9.8 kB legacy script, miner handoff, deep HORS
-margin). Neither line's parameters may be quoted as the other's. Full
-comparison table and Gate 2 derivation:
+this implementation does not supersede, demote, or remove it.**
+PQSB-SegWit is the relay-friendly *operational-spend* line (standard
+`P2SH-P2WSH`, bounded honest in-flight window); Config A is the
+*high-assurance treasury* line (bare ~9.8 kB legacy script, miner
+handoff, deep HORS margin). Neither line's parameters may be quoted as
+the other's. Full comparison table and Gate 2 derivation:
 [PQSB-SEGWIT-DESIGN.md](PQSB-SEGWIT-DESIGN.md) sections 0 and 4,
 `contrib/mastercoin/tools/pqsb_gate2_math.py`.
 
-**Prototype test parameters are not a security profile.** The tests in
-this milestone run at `PuzzleParams::prototype_test()` (N=16, h=3,
-L=2^248), whose grind needs on the order of 10^2 candidates so the
-suite finishes in seconds. Quoting that grind time as forgery
-resistance would be a category error; the production numbers are the
-80–96-bit profiles above.
+**Test/rehearsal parameters are not a production security profile.**
+Automated tests exercise two deliberately fast schedules so CI finishes
+in seconds:
+- `ThresholdSchedule::rehearsal_56()` in `segwit_v0.rs` (`[59; 8]`,
+  `mu = 1`, ~56-bit in-flight, ~27 expected owner trials on CPU), which
+  runs the **exact same 2,526-byte, 201-counted-op, 105-commitment,
+  3-pin, 44-witness-item, 33-ECDSA-check `P2SH-P2WSH` witness script**
+  on live `omnicored` regtest and is explicitly forbidden on
+  `Network::Mainnet`.
+- `PuzzleParams::prototype_test()` (`N=16, h=3, L=2^248`) for the
+  earlier `schedule-v0` pure-hash membership tests.
 
-## 1. What this milestone delivers (sub-job 2 of 3)
+Quoting either test schedule's grind time as production forgery
+resistance would be a category error; the production profiles are the
+80–96-bit `SecurityProfile` targets (`Bits80`, `Bits88`, `Bits95`,
+`Bits96`).
 
-In `rust/crates/mastercoin-pqsb/` (MIT, std-only, zero external crates;
-workspace-internal reuse of `mastercoin-wire` hashing and
-`mastercoin-tx`'s BIP 143 sighash only):
+## 1. What this milestone delivers (sub-jobs 2 & 3 of 3)
 
-| Piece | Module(s) | Notes |
+In `rust/crates/mastercoin-pqsb/` (MIT, `std`-only, zero external
+`crates.io` dependencies; workspace-internal reuse of `mastercoin-wire`
+and `mastercoin-tx` only) and `contrib/mastercoin/tools/`:
+
+| Piece | Module(s) / Tool | Notes |
 | --- | --- | --- |
-| 256-bit arithmetic mod q | `u256.rs` | compare/add/sub/neg/double/shift only; no EC math anywhere in the search loop |
-| Distance predicate d = 2(z0−z1) mod q, 1 ≤ t ≤ L | `distance.rs` | planted hand-computed vectors for both signs, boundary and tamper cases |
-| Keygen + sorted solver table | `keygen.rs` | deterministic (test) and bucketed/disjoint-enforcing generation; sorted 2N signed-target binary-search table, brute-force-agreement tested |
-| Prover | `prover.rs` | distinct-index backtracking selection, mu permutation audit (h! DFS), burn-first `prove_with_lock` over the one-time lock |
-| Verifier mirror | `verifier.rs` | shape, distinct pool membership, per-position predicate recomputation, mu bound; forgery cases (stranger opening, duplicate opening, tampered digest, wrong scalar, shape attacks) |
-| BIP 143 chained digests | `sighash.rs` | z_0..z_h over OP_CODESEPARATOR scriptCode suffixes; nonce fields re-roll the whole chain (tested) |
-| Grind nonce on locktime/sequence | `grinder.rs`, `nonce.rs` | injective enumeration inside the safe space (timestamp-form locktime ≤ MTP, BIP 68 disable flag always set); the single Omni OP_RETURN is never touched (tested byte-identical outputs) |
-| Witness script + wrapper | `script.rs`, `script_eval.rs` | our own schedule-v0 membership script (156 counted ops, ~1.17 kB at prototype parameters) + exact BIP 141 P2SH-P2WSH wrapper; minimal interpreter executes the emitted subset |
-| Class C template/finalize | `template.rs` | recipient classical-only, Exodus refused, change before recipient, recipient = highest-vout spendable, exactly one OP_RETURN re-validated on the final tx |
-| End-to-end + demo | `tests/prototype_e2e.rs`, `examples/prototype_demo.rs` | full keygen→script→wrap→template→grind→prove→verify→finalize path; demo prints summary |
+| 256-bit arithmetic mod `q` | `u256.rs` | `add/sub/neg/double/shr` for the pure-integer grind loop; `half_q` and `mul_mod_q` used once post-grind for ECDSA witness assembly |
+| Distance predicate `d = 2(z0 - z1) mod q` | `distance.rs` | planted positive & wrapping negative catch vectors, boundary and tamper cases |
+| Keygen + sorted solver table | `keygen.rs`, `segwit_v0.rs` | 105-bucketed BIP 62 Low-S hemisphere keygen (`s_j in [1, (q-1)/2]`, `W_{L_59} +/- s_j` pairwise disjoint across all 210 intervals, keyed Fisher-Yates shuffled, zeroized on `Drop`) + sorted `2N` target binary-search table |
+| Published 2,526 B / 201-op witness script | `segwit_v0.rs` | `105` `HASH160(Sigma_j)` pushes (`2,205 B, 0 ops`) + `8` selections & `3` multi-position pins (`119 B, 65 ops`, 26 fixed stack depths in `95..=126`, pigeonhole-sound tag depths) + `47 x OP_2DROP` (`47 B, 47 ops`) + `8` paired-`OP_CHECKSIGVERIFY` distance blocks (`120 B, 88 ops`) + `<33B cosigner> OP_CHECKSIG` (`35 B, 1 op`) = **2,526 B, 201 ops** across all profiles |
+| Multi-position pins & `mu` audit | `segwit_v0.rs` | `p_1 = j_2 - j_1 + 51`, `p_2 = \|j_4 - j_3\|`, `p_3 = j_5 + j_6 - j_7`; empirical check reproduces published `P_VAL ≈ 0.4351`, `F_MU1 ≈ 0.5722`, `P_TOT(mu=1) ≈ 0.2490`, `P_TOT(mu<=2) ≈ 0.3719` |
+| Burn-first one-time lock (memory + disk) | `lock.rs` | `OneTimeLock` in-memory state machine + `burn_lock_file_once` atomic `O_CREAT \| O_EXCL` (`create_new` + `sync_all`) crash-safe on-disk single-use guard |
+| BIP 143 chained digests & BIP 113-safe grinder | `sighash.rs`, `nonce.rs`, `grinder.rs`, `segwit_v0.rs` | 9 chained digests `z_0..z_8` over 8 `OP_CODESEPARATOR` suffixes; strict BIP 113 mempool finality (`500_000_000 <= nLockTime < MTP`) and BIP 68-disabled `vin[0].nSequence >= 0x8000_0000`, leaving the single `OP_RETURN` untouched for Omni Class C |
+| Full ECDSA + `MINIMALDATA` verifier mirror | `script_eval.rs`, `segwit_v0.rs` | Executes all 201 opcodes and 33 real `secp256k1` ECDSA checks (`MINIMALDATA`, `LOW_S`, `STRICTENC`, `NULLFAIL`, `WITNESS_PUBKEYTYPE`, `CLEANSTACK`) plus independent algebraic Distance Puzzle and `mu` audit |
+| Class C template & CLI | `template.rs`, `src/bin/mastercoin-pqsb.rs` | Classical-only recipient, Exodus & self-lock reuse refused, change placed before recipient, highest-`vout` classical recipient, single `OP_RETURN`, synchronous `persist_hit_record` + `fsync` before cleanup |
+| Gate 1 live `omnicored` regtest proof | `contrib/mastercoin/tools/regtest_pqsb_gate1.py` | Live `omnicored -regtest -acceptnonstdtxn=0` proof of standard mempool relay, `P2SH-P2WSH` Omni sender attribution, highest-`vout` recipient attribution, adversarial misrouting fixtures, tamper rejection, and crash-safe burn persistence |
 
-**Result-handling rule, implemented as code:** a grind hit is flushed
-to its destination *before* any best-effort temp cleanup
-(`grinder::persist_hit_record` writes and flushes synchronously; the
-demo flushes its stdout result, including a persisted hit record,
-before removing its scratch file, and a unit test asserts the
-write-then-flush order). Cleanup never eats the outcome.
+## 2. Gate 1 findings on live `omnicored`
 
-## 2. What this milestone explicitly does NOT claim
+Running `contrib/mastercoin/tools/regtest_pqsb_gate1.py` against a live
+`src/omnicored -regtest -acceptnonstdtxn=0` daemon proved every
+hypothesis from [PQSB-SEGWIT-DESIGN.md](PQSB-SEGWIT-DESIGN.md) §5 — and
+caught a real BIP 113 finality off-by-one bug in the initial nonce
+ceiling:
 
-These are the honest gaps between this prototype and a spendable
-published-profile PQSB-SegWit lock. They are stated here so no reader
-— and no release note — over-claims:
-
-1. **Schedule v0 is not the published witness script.** The published
-   construction fits N=105/h=8 into a 2,526 B script at exactly 201
-   counted ops via a pool-of-commitments stack schedule with
-   witness-supplied depths and c=3 multi-position pins. Our original
-   schedule v0 checks pool membership by OR-accumulation at 3 counted
-   ops per commitment per position; at published parameters the builder
-   *computes* 2,552 counted ops (and 20,201 bytes) and refuses with
-   `ScriptPolicy`. The pin-index arithmetic and full stack schedule
-   must still be transcribed from the paper's section 6.4 text (a
-   published source) — recognised in the design doc since sub-job 1.
-2. **Openings are scalars, not ECDSA Sigma values.** In the full
-   construction each entry opens to Σ_j = (r, s_j) for the fixed point
-   R = 2^-1·G and paired CHECKSIGs force the distance relation
-   on-chain. In this pure-hash prototype the opening is the 32-byte
-   scalar and HASH160(scalar) is the commitment; on-chain, schedule v0
-   therefore enforces *pool membership*, while the distance relation,
-   distinctness, t bounds, and mu bound are enforced by the off-chain
-   verifier mirror. A schedule-v0 lock must not hold value.
-3. **No regtest attribution proof (Gate 1).** Whether `omnicored`
-   attributes a P2SH-P2WSH prevout spend as expected for Omni sender
-   accounting is sub-job 3's burden against a live daemon; the
-   interpreter in `script_eval.rs` is a mirror of the emitted subset,
-   not a differential against stock Script execution.
-4. **No production entropy, persistence, or wallet integration.**
-   `SecretPool::from_seed` is deterministic-by-design for reproducible
-   tests; production keygen must use OS entropy with the bucketed
-   generator, and the one-time lock's burn state must be persisted
-   crash-safely by the wallet layer before any mainnet consideration.
-5. **No mainnet broadcast, no spends.** Nothing in this crate opens a
-   socket or signs with a funded key; all fixtures are regtest-shaped
-   values in memory.
+1. **BIP 113 `IsFinalTx` strict inequality (`nLockTime < MTP`) caught
+   and fixed:** Bitcoin Core's mempool `CheckFinalTx` evaluates
+   `tx.nLockTime < tip.GetMedianTimePast()` (strict `<`) whenever any
+   input sequence is below `0xFFFF_FFFF`. Allowing `nLockTime == MTP`
+   caused `omnicored` to reject every ground sequence `< 0xFFFF_FFFF`
+   with `reject-reason: non-final`. `GrindNonce::validate` and
+   `grinder::nonce_at` now enforce strict `nLockTime < MTP` (`<= MTP - 1`)
+   with a dedicated regression test.
+2. **Sender & recipient attribution proven on live `omnicored`:**
+   Funding the 2,526-byte / 201-op `P2SH-P2WSH` PQSB lock (`2...`
+   address) with BTC + Omni tokens and broadcasting the ground 44-item
+   witness Class C spend passes `testmempoolaccept` under
+   `-acceptnonstdtxn=0` (~1,243 vB with change + Class C `OP_RETURN`),
+   confirming in `omni_gettransaction` with `valid: true`,
+   `sendingaddress == <PQSB P2SH-P2WSH lock>`, and
+   `referenceaddress == <classical recipient>`.
+3. **Adversarial Class C misrouting proven & excluded:** On live
+   `omnicored`, placing a fresh non-sender change output after the
+   recipient (`vout[2] = fresh_change`) or placing `ExodusAddress` at
+   highest `vout` silently misroutes tokens to `fresh_change`;
+   `mastercoin-pqsb` refuses `ExodusAddress`, Bech32 witness
+   destinations, cross-network addresses, and lock self-reuse, and
+   always places change before the recipient.
+4. **Crash-safe burn-first persistence proven across processes:** A
+   forced grind failure (`--max-trials 0`) leaves the lock file burned
+   on disk (`BURNED ...`), and subsequent retries exit non-zero with
+   `LockAlreadyUsed`.
 
 ## 3. Clean-room provenance (Gate 3 hard rule)
 
 Licence: MIT (workspace). **ZERO Espresso source code:** upstream
-EspressoSystems/PQSB carries no licence, and no file from it was
-opened, read, translated, copied, or paraphrased for this milestone —
-especially not around the solver's secret-scalar table. The solver
-here derives from two published-specification inputs only: (a) the
-Distance Puzzle predicate definition (design doc section 1.1), from
-which correctness is fully determined, and (b) the specification's own
-published statement that the signer holds its scalars sorted and
-binary-searches them, implemented as an original sorted-neighbourhood
-search in `keygen::SolverTable` and cross-checked against brute-force
-linear scan in tests. The schedule-v0 stack design (OVER/EQUAL/BOOLOR
-membership accumulation) is original to this prototype and documented
-as such in `script.rs`; it was stack-simulated independently before
-implementation. BIP 143 sighash construction reuses this repository's
-own `mastercoin-tx` implementation. Published sources: Delving
-Bitcoin topic 3228 (gets/Fisch/Buenz, 2026-12-05); the PQSB paper
-linked from it; Decentralized Thoughts explainer (2026-12-07);
-BIPs 141/143/68/125. If a future behaviour turns out knowable only
-from Espresso source, the rule stands: stop and report the gap.
+`EspressoSystems/PQSB` carries no licence, and no file from it was ever
+opened, browsed, searched, read, translated, copied, or paraphrased for
+this implementation. Every equation, stack depth, multi-position pin
+formula, bucketed Low-S hemisphere keygen rule, and paired
+`OP_CHECKSIGVERIFY` block was derived from first principles from the
+published specifications listed in
+[PQSB-SEGWIT-DESIGN.md](PQSB-SEGWIT-DESIGN.md) §6:
+
+1. gets, B. Fisch, B. Bünz, *Practical Quantum Safe Bitcoin*, Delving
+   Bitcoin topic 3228 (2026-12-05).
+2. gets, B. Fisch, B. Bünz, *Practical Quantum-Safe Bitcoin Without
+   Soft Forks* (published paper).
+3. Decentralized Thoughts, *Post-Quantum Bitcoin Without a Soft Fork:
+   Introspection Signatures and the Distance Puzzle* (2026-12-07).
+4. BIPs 62, 66, 68, 113, 125, 141, 143, 146.
 
 ## 4. Run it
 
 ```sh
+# 1. Gate 2 reproducible security derivation:
+python3 contrib/mastercoin/tools/pqsb_gate2_math.py
+
+# 2. Crate unit + E2E tests & CLI build:
 cargo test  --release --manifest-path rust/Cargo.toml -p mastercoin-pqsb
-cargo run   --release --manifest-path rust/Cargo.toml -p mastercoin-pqsb --example prototype_demo
+cargo build --release --manifest-path rust/Cargo.toml \
+  --bin mastercoin-pqsb --bin mastercoin-tx --bin mastercoin-issuer
+
+# 3. Gate 1 live regtest proof on omnicored (-acceptnonstdtxn=0):
+python3 contrib/mastercoin/tools/regtest_pqsb_gate1.py
 ```
-
-Expected: all unit + integration tests pass in seconds; the demo
-grinds at prototype difficulty (hundreds of candidates), verifies,
-flushes its printed result, then cleans its scratch file.
-
-## 5. Next (sub-job 3 / Gate 1)
-
-Transcribe the published section 6.4 stack schedule from the paper
-text; Sigma-value openings and CHECKSIG distance blocks; live
-regtest proof that `omnicored` relays, accepts, and attributes the
-spend; differential the Rust verifier mirror against stock Script
-execution. Config A treasury documentation is unchanged throughout.

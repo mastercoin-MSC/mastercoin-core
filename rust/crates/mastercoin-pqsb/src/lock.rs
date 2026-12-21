@@ -70,6 +70,46 @@ impl OneTimeLock {
     }
 }
 
+/// Atomically reserve and burn a persistent one-time lock marker on disk
+/// (`O_CREAT | O_EXCL` via `create_new(true)` + `sync_all()`) *before* any
+/// grind/prove path releases witness material (checklist items 4 and 9).
+///
+/// If `path` already exists — whether from an earlier broadcast spend, an
+/// aborted grind, or a mid-flight process crash — this immediately returns
+/// `Err(PqsbError::LockAlreadyUsed)` without touching or overwriting the
+/// existing burn record.
+pub fn burn_lock_file_once(path: &std::path::Path, context_tag: &str) -> Result<(), PqsbError> {
+    use std::fs::OpenOptions;
+    use std::io::{ErrorKind, Write};
+
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return Err(PqsbError::LockAlreadyUsed);
+        }
+        Err(e) => {
+            return Err(PqsbError::InvalidParams(format!(
+                "failed to create burn-lock file {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let record = format!("BURNED {context_tag}\n");
+    file.write_all(record.as_bytes()).map_err(|e| {
+        PqsbError::InvalidParams(format!(
+            "failed to write burn-lock file {}: {e}",
+            path.display()
+        ))
+    })?;
+    file.sync_all().map_err(|e| {
+        PqsbError::InvalidParams(format!(
+            "failed to fsync burn-lock file {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
