@@ -17,11 +17,11 @@ use std::process;
 use mastercoin_pqsb::script::count_ops;
 use mastercoin_pqsb::template::validate_recipient_address;
 use mastercoin_pqsb::{
-    build_class_c_template, burn_lock_file_once, finalize_segwit_spend, grind_segwit_transaction,
-    nonce_at, persist_hit_record, verify_segwit_spend, ClassCTemplateArgs, OneTimeLock, PqsbParams,
+    build_class_c_template, burn_lock_once, create_lock_registry, finalize_segwit_spend,
+    grind_segwit_transaction, lock_registry_path, nonce_at, open_lock_registry,
+    persist_hit_record, verify_segwit_spend, ClassCTemplateArgs, OneTimeLock, PqsbParams,
     SecurityProfile, SegwitKeyMaterial, SegwitProver, ThresholdSchedule,
 };
-use mastercoin_wire::address::Address;
 use mastercoin_wire::hex;
 use mastercoin_wire::script::omni_class_c_script;
 use mastercoin_wire::tx::OutPoint;
@@ -143,22 +143,26 @@ fn parse_schedule(s: &str) -> (&'static str, ThresholdSchedule, SecurityProfile)
 }
 
 fn validate_addr_for_network(addr: &str, net: Network) -> Vec<u8> {
-    let spk = validate_recipient_address(addr)
-        .unwrap_or_else(|e| die(&format!("invalid classical address '{addr}': {e}")));
-    let parsed = Address::parse(addr).unwrap_or_else(|e| die(&format!("address parse error: {e}")));
-    let lock_is_main = net == Network::Mainnet;
-    let addr_is_main = parsed.network == Network::Mainnet;
-    if lock_is_main != addr_is_main {
-        die(&format!(
-            "network mismatch: lock network is {net:?} but address '{addr}' parsed as {:?}",
-            parsed.network
-        ));
-    }
-    spk
+    // Network enforcement lives in the library validator (it reads
+    // `parsed.network` against the active chain); the CLI must not re-derive
+    // or skip it.
+    validate_recipient_address(addr, net)
+        .unwrap_or_else(|e| die(&format!("invalid classical address '{addr}': {e}")))
 }
 
 fn cmd_lock_info(args: &[String]) {
-    let flags = parse_strict_flags(args, &["--seed-hex", "--network", "--profile"]);
+    // `--create-lock-registry` is a valueless explicit-create switch (the only
+    // path that creates a lock's SingleUseStore registry); strip it before the
+    // value-taking flag parser runs. Without it, lock-info opens the existing
+    // registry and refuses a missing one, so lock-info can never silently
+    // resurrect a deleted (possibly burned) registry.
+    let create_registry = args.iter().any(|a| a == "--create-lock-registry");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--create-lock-registry")
+        .cloned()
+        .collect();
+    let flags = parse_strict_flags(&filtered, &["--seed-hex", "--network", "--profile"]);
     let mut seed = parse_seed32(req_flag(&flags, "--seed-hex"));
     let net_str = req_flag(&flags, "--network");
     let net = parse_network(net_str);
@@ -167,6 +171,19 @@ fn cmd_lock_info(args: &[String]) {
     let keys_res = SegwitKeyMaterial::from_seed_105(&seed, net);
     zeroize_seed(&mut seed);
     let keys = keys_res.unwrap_or_else(|e| die(&format!("keygen failed: {e}")));
+    let cosigner_pubkey = *keys.cosigner_pubkey();
+    let registry_path = lock_registry_path(&cosigner_pubkey)
+        .unwrap_or_else(|e| die(&format!("lock registry path failed: {e}")));
+    let _registry = if create_registry {
+        create_lock_registry(cosigner_pubkey)
+    } else {
+        open_lock_registry(cosigner_pubkey)
+    }
+    .unwrap_or_else(|e| {
+        die(&format!(
+            "one-time lock registry refused: {e} (a new lock needs lock-info --create-lock-registry)"
+        ))
+    });
     let lock = keys
         .public_lock(schedule)
         .unwrap_or_else(|e| die(&format!("lock build failed: {e}")));
@@ -204,7 +221,11 @@ fn cmd_lock_info(args: &[String]) {
         hex::encode(&lock.witness_script)
     );
     println!("  \"witness_script_len\": {},", lock.witness_script.len());
-    println!("  \"witness_script_ops\": {ops}");
+    println!("  \"witness_script_ops\": {ops},");
+    println!(
+        "  \"lock_registry_path\": \"{}\"",
+        registry_path.display().to_string().replace('\\', "\\\\")
+    );
     println!("}}");
 }
 
@@ -213,7 +234,6 @@ fn cmd_spend_class_c(args: &[String]) {
         args,
         &[
             "--seed-hex",
-            "--lock-state",
             "--hit-out",
             "--network",
             "--profile",
@@ -239,7 +259,6 @@ fn cmd_spend_class_c(args: &[String]) {
 
     let mut seed = parse_seed32(req_flag(&flags, "--seed-hex"));
     let (prof_name, schedule, lock_profile) = parse_schedule(req_flag(&flags, "--profile"));
-    let lock_state_path = PathBuf::from(req_flag(&flags, "--lock-state"));
     let hit_out_path = PathBuf::from(req_flag(&flags, "--hit-out"));
 
     let prev_txid = req_flag(&flags, "--prev-txid");
@@ -353,18 +372,20 @@ fn cmd_spend_class_c(args: &[String]) {
             die(&format!("--hit-out path '{}' is not writable: {e}", hit_out_path.display()));
         });
 
-    // --- Phase 2: Burn-first one-time lock reservation BEFORE touching secret pool material ---
-    burn_lock_file_once(&lock_state_path, &format!("{prev_txid}:{prev_vout}")).unwrap_or_else(
-        |e| {
-            zeroize_seed(&mut seed);
-            die(&format!("one-time lock guard refused spend: {e}"));
-        },
-    );
-
+    // --- Phase 2: Derive the lock identity, then burn-first in its canonical
+    // SingleUseStore registry BEFORE any grind/prove path releases witness
+    // material. The spend path only ever *opens* the existing registry (created
+    // explicitly by `lock-info --create-lock-registry` when the lock was made):
+    // a deleted registry therefore refuses the spend instead of resurrecting
+    // the pool, and there is no caller-supplied lock/registry path to repoint.
     let keys_res = SegwitKeyMaterial::from_seed_105(&seed, net);
     zeroize_seed(&mut seed);
-    let keys =
-        keys_res.unwrap_or_else(|e| die(&format!("keygen failed (lock remains burned): {e}")));
+    let keys = keys_res.unwrap_or_else(|e| die(&format!("keygen failed: {e}")));
+    let cosigner_pubkey = *keys.cosigner_pubkey();
+    let registry = open_lock_registry(cosigner_pubkey)
+        .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
+    burn_lock_once(&registry, &cosigner_pubkey)
+        .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
     let prover = SegwitProver::new(keys, schedule)
         .unwrap_or_else(|e| die(&format!("prover init failed (lock remains burned): {e}")));
     let pub_lock = prover

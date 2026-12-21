@@ -21,6 +21,7 @@
 //! mainnet funds.
 
 use mastercoin_wire::address::{Address, AddressKind};
+use mastercoin_wire::Network;
 use mastercoin_wire::script::{omni_class_c_script, OP_RETURN};
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
 
@@ -90,11 +91,20 @@ pub fn validate_recipient_script(script_pubkey: &[u8]) -> Result<(), PqsbError> 
     Ok(())
 }
 
-/// Validate a recipient address string: classical kind on the lock's
-/// own network family is the caller's concern (network binding lives
-/// in `PqsbParams`); here we refuse Exodus, witness kinds, and
-/// unparsable strings, then defer to the script pattern check.
-pub fn validate_recipient_address(addr: &str) -> Result<Vec<u8>, PqsbError> {
+/// Validate a recipient address string for the active chain `network`:
+/// refuse Exodus, witness kinds, unparsable strings, and any address whose
+/// parsed network does not match `network`, then defer to the script
+/// pattern check.
+///
+/// Testnet and Regtest share the classical base58 version bytes
+/// (`0x6f`/`0xc4`, see `Network::p2pkh_version`), so a classical address
+/// cannot distinguish them and they form one network family here; Mainnet
+/// never matches either. There is no network-free overload: every caller
+/// must name the active chain.
+pub fn validate_recipient_address(
+    addr: &str,
+    network: Network,
+) -> Result<Vec<u8>, PqsbError> {
     if is_exodus_address(addr) {
         return Err(PqsbError::InvalidRecipient(
             "Exodus address: omnicored explicitly skips it as a Class C reference, which would misroute the tokens".into(),
@@ -102,6 +112,14 @@ pub fn validate_recipient_address(addr: &str) -> Result<Vec<u8>, PqsbError> {
     }
     let parsed = Address::parse(addr)
         .map_err(|e| PqsbError::InvalidRecipient(format!("unparsable address: {e}")))?;
+    let expected_main = network == Network::Mainnet;
+    let parsed_main = parsed.network == Network::Mainnet;
+    if parsed_main != expected_main {
+        return Err(PqsbError::InvalidRecipient(format!(
+            "network mismatch: active chain is {network:?} but recipient address parses as {:?}",
+            parsed.network
+        )));
+    }
     match parsed.kind {
         AddressKind::P2pkh(_) | AddressKind::P2sh(_) => {}
         _ => {
@@ -325,11 +343,11 @@ mod tests {
         assert!(validate_recipient_script(&p2pkh_script_pubkey(&[0u8; 20])).is_err());
         // Exodus by address string AND directly by raw P2PKH scriptPubKey (both network forms).
         assert!(matches!(
-            validate_recipient_address("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"),
+            validate_recipient_address("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", Network::Mainnet),
             Err(PqsbError::InvalidRecipient(_))
         ));
         assert!(matches!(
-            validate_recipient_address("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"),
+            validate_recipient_address("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv", Network::Regtest),
             Err(PqsbError::InvalidRecipient(_))
         ));
         assert!(matches!(
@@ -343,7 +361,32 @@ mod tests {
         let mut ex_args = args(setup().2);
         ex_args.recipient_script_pubkey = p2pkh_script_pubkey(&EXODUS_TESTNET_HASH160);
         assert!(build_class_c_template(&ex_args, MTP).is_err());
-        assert!(validate_recipient_address("not an address").is_err());
+        assert!(validate_recipient_address("not an address", Network::Regtest).is_err());
+    }
+
+    #[test]
+    fn mainnet_recipient_on_testnet_params_is_refused() {
+        // Canonical cross-network attack: a Mainnet recipient template spent
+        // under signet/testnet (Network::Testnet) or regtest params, and the
+        // mirror image. All refused; same-network forms accepted.
+        const MAINNET_ADDR: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        const TESTNET_ADDR: &str = "mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H";
+        assert!(matches!(
+            validate_recipient_address(MAINNET_ADDR, Network::Testnet),
+            Err(PqsbError::InvalidRecipient(_))
+        ));
+        assert!(matches!(
+            validate_recipient_address(MAINNET_ADDR, Network::Regtest),
+            Err(PqsbError::InvalidRecipient(_))
+        ));
+        assert!(matches!(
+            validate_recipient_address(TESTNET_ADDR, Network::Mainnet),
+            Err(PqsbError::InvalidRecipient(_))
+        ));
+        assert!(validate_recipient_address(MAINNET_ADDR, Network::Mainnet).is_ok());
+        assert!(validate_recipient_address(TESTNET_ADDR, Network::Testnet).is_ok());
+        // Regtest shares testnet's classical version bytes (one family).
+        assert!(validate_recipient_address(TESTNET_ADDR, Network::Regtest).is_ok());
     }
 
     #[test]

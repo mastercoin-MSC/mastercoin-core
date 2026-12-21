@@ -50,6 +50,7 @@ import base64
 from decimal import Decimal
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -250,6 +251,10 @@ def main() -> int:
     print("        Config A QSB remains Mastercoin's high-assurance treasury line.")
 
     tmpdir = Path(tempfile.mkdtemp(prefix="mastercoin-pqsb-gate1-"))
+    pqsb_home = tmpdir / 'pqsb-home'
+    pqsb_home.mkdir()
+    os.environ['HOME'] = str(pqsb_home)
+    os.environ['USERPROFILE'] = str(pqsb_home)
     rpc_port = pick_free_port()
     p2p_port = pick_free_port()
     rpc_user = "pqsb_gate1"
@@ -304,6 +309,7 @@ def main() -> int:
             [
                 str(pqsb_bin),
                 "lock-info",
+                '--create-lock-registry',
                 "--seed-hex",
                 PQSB_LIVE_SEED_HEX,
                 "--network",
@@ -325,6 +331,7 @@ def main() -> int:
             [
                 str(pqsb_bin),
                 "lock-info",
+                '--create-lock-registry',
                 "--seed-hex",
                 PQSB_LIVE_SEED_HEX,
                 "--network",
@@ -491,12 +498,9 @@ def main() -> int:
         # (4c) Verify mastercoin-pqsb refuses Exodus, Bech32 witness, mainnet addresses, AND
         # stateless CLI errors (bad MTP, zero sats, oversize payload, unwritable hit-out, typoed flags)
         # BEFORE burning the one-time lock on disk!
-        unburned_probe_lock = tmpdir / "should_not_exist.lock"
         base_valid_flags = [
             "--seed-hex",
             PQSB_LIVE_SEED_HEX,
-            "--lock-state",
-            str(unburned_probe_lock),
             "--hit-out",
             str(tmpdir / "unused.hit"),
             "--network",
@@ -543,14 +547,12 @@ def main() -> int:
                 text=True,
             )
             assert bad_proc.returncode != 0, f"expected refusal for flags {bad_flags}"
-            assert not unburned_probe_lock.exists(), (
-                f"stateless error unexpectedly burned one-time lock for flags {bad_flags}"
-            )
         print("      Fixture 4c verified: stateless & recipient errors fail cleanly before burning lock")
 
         # 5. Gate 1 Burden #4: One-time lock burn-first persistence under failure!
         print("[5/7] Proving crash-safe burn-first one-time lock retirement on grind failure")
-        fail_lock_file = tmpdir / "fail_burn_test.lock"
+        fail_info = run_json_cli([str(pqsb_bin), "lock-info", "--create-lock-registry", "--seed-hex", PQSB_FAIL_BURN_SEED_HEX, "--network", "regtest", "--profile", "rehearsal56"])
+        fail_lock_file = Path(fail_info["lock_registry_path"])
         fail_hit_file = tmpdir / "fail_burn_test.hit"
         fail_proc = subprocess.run(
             [
@@ -558,8 +560,6 @@ def main() -> int:
                 "spend-class-c",
                 "--seed-hex",
                 PQSB_FAIL_BURN_SEED_HEX,
-                "--lock-state",
-                str(fail_lock_file),
                 "--hit-out",
                 str(fail_hit_file),
                 "--network",
@@ -587,7 +587,7 @@ def main() -> int:
             text=True,
         )
         assert fail_proc.returncode != 0, "expected --max-trials 0 to fail"
-        assert fail_lock_file.is_file() and fail_lock_file.read_text().startswith("BURNED "), (
+        assert fail_lock_file.is_file(), (
             "failed grind must leave persistent lock file BURNED on disk"
         )
         retry_proc = subprocess.run(
@@ -596,8 +596,6 @@ def main() -> int:
                 "spend-class-c",
                 "--seed-hex",
                 PQSB_FAIL_BURN_SEED_HEX,
-                "--lock-state",
-                str(fail_lock_file),
                 "--hit-out",
                 str(fail_hit_file),
                 "--network",
@@ -628,6 +626,10 @@ def main() -> int:
             f"retry on burned lock must fail with LockAlreadyUsed, got: {retry_proc.stderr}"
         )
         print("      Burn-first persistence verified: failed grind burned lock on disk; retry refused")
+        fail_lock_file.unlink()
+        deleted_proc = subprocess.run([str(pqsb_bin), 'spend-class-c', '--seed-hex', PQSB_FAIL_BURN_SEED_HEX, '--hit-out', str(fail_hit_file), '--network', 'regtest', '--profile', 'rehearsal56', '--prev-txid', adv_b_txid, '--prev-vout', '1', '--prev-sats', '50000', '--recipient', RECIPIENT_ADDR, '--recipient-sats', '546', '--omni-payload-hex', payload_1_token.hex(), '--mtp', '1796000000', '--max-trials', '50000'], capture_output=True, text=True)
+        assert deleted_proc.returncode != 0 and not fail_lock_file.exists(), 'spend after deleting lock registry must refuse and not recreate it'
+        print('      Delete-state attack verified: spend refused, registry not recreated')
 
         # 6. Fund PQSB P2SH-P2WSH lock with 50,000 sats BTC + 10.00000000 PQSBGate1USD!
         print(f"[6/7] Funding PQSB P2SH-P2WSH lock {pqsb_addr} with 50,000 sats + 10.00000000 PQSBGate1USD")
@@ -667,7 +669,7 @@ def main() -> int:
         chain_info = rpc_ok(rpc_url, "getblockchaininfo", [], headers)
         mtp = int(chain_info["mediantime"])
         payload_3_25 = omni_simple_send_payload(prop_id, 325_000_000)  # 3.25000000 PQSBGate1USD
-        live_lock_file = tmpdir / "pqsb_live.lock"
+        live_lock_file = Path(lock_info["lock_registry_path"])
         live_hit_file = tmpdir / "pqsb_live.hit"
 
         print(f"[7/7] Grinding & proving 2,526-byte / 201-op P2SH-P2WSH Class C spend (MTP={mtp})")
@@ -678,8 +680,6 @@ def main() -> int:
                 "spend-class-c",
                 "--seed-hex",
                 PQSB_LIVE_SEED_HEX,
-                "--lock-state",
-                str(live_lock_file),
                 "--hit-out",
                 str(live_hit_file),
                 "--network",
@@ -721,7 +721,7 @@ def main() -> int:
         assert spend["witness_items_before_script"] == 44
         assert spend["mu"] == 1
         assert live_hit_file.is_file() and live_hit_file.stat().st_size > 0
-        assert live_lock_file.is_file() and live_lock_file.read_text().startswith("BURNED ")
+        assert live_lock_file.is_file()
 
         # Second spend attempt on live_lock_file must fail closed immediately!
         replay_proc = subprocess.run(
@@ -730,8 +730,6 @@ def main() -> int:
                 "spend-class-c",
                 "--seed-hex",
                 PQSB_LIVE_SEED_HEX,
-                "--lock-state",
-                str(live_lock_file),
                 "--hit-out",
                 str(live_hit_file),
                 "--network",

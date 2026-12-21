@@ -34,8 +34,10 @@
 //! - [`distance`], [`u256`], [`keygen`], [`sighash`], [`grinder`], [`nonce`],
 //!   [`template`], [`lock`]: Shared modular arithmetic, sorted-target solver,
 //!   chained BIP 143 digests, burn-first one-time lock (in-memory [`OneTimeLock`]
-//!   + crash-safe `O_CREAT | O_EXCL` [`burn_lock_file_once`]), and Class C
-//!   recipient/Exodus/self-reuse discipline.
+//!   + [`burn_lock_once`]), and Class C
+//!   recipient/Exodus/self-reuse discipline. The persistent burn lives in
+//!   the OS-locked SR-1 `SingleUseStore` registry canonical to the lock's
+//!   co-signer key; there is no caller-supplied lock-file path.
 //! - [`script`], [`prover`], [`verifier`]: Earlier small-parameter `schedule-v0`
 //!   pure-hash membership prototype and sub-job 1 fail-closed `Skeleton*` stubs,
 //!   retained so existing unit/E2E consumers stay source-compatible.
@@ -79,7 +81,11 @@ pub mod verifier;
 pub use error::PqsbError;
 pub use grinder::{grind_transaction, nonce_at, persist_hit_record, PrototypeGrindHit};
 pub use keygen::{intervals_disjoint, SecretPool, SolverTable};
-pub use lock::{burn_lock_file_once, LockState, OneTimeLock};
+pub use lock::{
+    burn_lock_once, create_lock_registry, create_lock_registry_in, lock_registry_dir,
+    lock_registry_path, lock_registry_path_in, open_lock_registry, open_lock_registry_in,
+    LockState, OneTimeLock,
+};
 pub use params::{PqsbParams, PuzzleParams, SecurityProfile};
 pub use prover::{DistanceProver, PositionSelection, Prover, SpendWitness};
 pub use script::{

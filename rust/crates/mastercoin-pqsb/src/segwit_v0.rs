@@ -1780,25 +1780,30 @@ mod tests {
     }
 
     #[test]
-    fn burn_lock_file_once_enforces_exclusive_single_use_on_disk() {
-        let mut path = std::env::temp_dir();
+    fn burn_lock_once_enforces_exclusive_single_use_on_disk() {
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        path.push(format!("mastercoin-pqsb-burn-test-{uniq}.lock"));
-        let _ = std::fs::remove_file(&path);
+        let dir = std::env::temp_dir().join(format!("mastercoin-pqsb-burn-test-{uniq}"));
+        let keys = SegwitKeyMaterial::from_seed_105(&[0x77; 32], Network::Regtest).unwrap();
+        let pk = *keys.cosigner_pubkey();
+        let store = crate::lock::create_lock_registry_in(&dir, pk).unwrap();
 
-        crate::lock::burn_lock_file_once(&path, "txid:0").unwrap();
-        let contents = std::fs::read_to_string(&path).unwrap();
-        assert!(contents.starts_with("BURNED txid:0"));
-
+        crate::lock::burn_lock_once(&store, &pk).unwrap();
         // Second attempt MUST fail closed with LockAlreadyUsed.
         assert_eq!(
-            crate::lock::burn_lock_file_once(&path, "txid:0"),
+            crate::lock::burn_lock_once(&store, &pk),
             Err(PqsbError::LockAlreadyUsed)
         );
-        let _ = std::fs::remove_file(&path);
+        drop(store);
+        // Deleting the registry must not resurrect the lock: the spend-side
+        // open refuses and does not recreate it.
+        let path = crate::lock::lock_registry_path_in(&dir, &pk);
+        std::fs::remove_file(&path).unwrap();
+        assert!(crate::lock::open_lock_registry_in(&dir, pk).is_err());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
