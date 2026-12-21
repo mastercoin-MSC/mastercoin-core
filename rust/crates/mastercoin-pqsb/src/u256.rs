@@ -202,14 +202,19 @@ mod tests {
         assert!(U256::from_u64(2) > U256::from_u64(1));
         assert!(U256::pow2(255) > U256::pow2(254));
         // q >> 12 and q >> 14 cross-checked against an independent
-        // bignum (Python) when this test was written:
-        //   q>>12 = 0xffff...ffeba aedce6af48a03bbfd25e8cd0364 (29 bytes)
-        //   q>>14 = 0x3fff...fffaeabb739abd2280eeff497a3340d9
+        // bignum (Python) when this test was written (32-byte
+        // big-endian renderings, as `to_be_bytes` returns):
+        //   q>>12 = 000fff...ffebaaedce6af48a03bbfd25e8cd0364
+        //   q>>14 = 0003ff...fffaeabb739abd2280eeff497a3340d9
         let l12 = U256::q().shr(12).to_be_bytes();
-        assert_eq!(l12[3], 0x0f);
+        assert_eq!(l12[0], 0x00);
+        assert_eq!(l12[1], 0x0f);
+        assert_eq!(l12[2], 0xff);
         assert_eq!(l12[31], 0x64);
         let l14 = U256::q().shr(14).to_be_bytes();
-        assert_eq!(l14[0], 0x3f);
+        assert_eq!(l14[0], 0x00);
+        assert_eq!(l14[1], 0x03);
+        assert_eq!(l14[2], 0xff);
         assert_eq!(l14[31], 0xd9);
         assert_eq!(U256::pow2(200).shr(200), U256::ONE);
         assert_eq!(U256::pow2(200).shr(0), U256::pow2(200));
