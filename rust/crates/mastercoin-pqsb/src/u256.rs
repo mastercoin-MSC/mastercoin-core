@@ -160,6 +160,65 @@ impl U256 {
     pub fn double_mod_q(self) -> Self {
         self.add_mod_q(self)
     }
+
+    /// Bit `i` of the integer (`i < 256`, 0 = least significant).
+    pub fn bit(self, i: usize) -> bool {
+        debug_assert!(i < 256);
+        (self.0[i / 64] >> (i % 64)) & 1 == 1
+    }
+
+    /// `(self * rhs) mod q` by double-and-add over `rhs`; both inputs
+    /// must be in `[0, q)`. No 512-bit intermediate is needed: the
+    /// Sigma key derivation (see `sigma.rs`) does a few dozen such
+    /// products per spend, never in the grind loop.
+    pub fn mul_mod_q(self, rhs: U256) -> Self {
+        let mut acc = U256::ZERO;
+        let mut cur = self;
+        for i in 0..256 {
+            if rhs.bit(i) {
+                acc = acc.add_mod_q(cur);
+            }
+            if i != 255 {
+                cur = cur.double_mod_q();
+            }
+        }
+        acc
+    }
+
+    /// `(self ^ e) mod q` by square-and-multiply; `self` in `[0, q)`.
+    pub fn pow_mod_q(self, e: U256) -> Self {
+        let mut acc = U256::ONE;
+        let mut cur = self;
+        for i in 0..256 {
+            if e.bit(i) {
+                acc = acc.mul_mod_q(cur);
+            }
+            if i != 255 {
+                cur = cur.mul_mod_q(cur);
+            }
+        }
+        acc
+    }
+
+    /// Modular inverse mod q via Fermat's little theorem
+    /// (`self^(q-2)`); input must be in `[1, q)`. Zero has no inverse
+    /// and is rejected by the caller-visible debug assertion path —
+    /// use [`U256::inv_mod_q_checked`] where zero is possible.
+    pub fn inv_mod_q(self) -> Self {
+        debug_assert!(!self.is_zero(), "zero has no inverse mod q");
+        let q_minus_2 = Self::q().sub_wrapping(U256::from_u64(2)).0;
+        self.pow_mod_q(q_minus_2)
+    }
+
+    /// Checked inverse: `None` for zero (or any input outside
+    /// `[1, q)`).
+    pub fn inv_mod_q_checked(self) -> Option<Self> {
+        if self.is_zero() || self >= Self::q() {
+            None
+        } else {
+            Some(self.inv_mod_q())
+        }
+    }
 }
 
 impl Ord for U256 {
@@ -202,14 +261,20 @@ mod tests {
         assert!(U256::from_u64(2) > U256::from_u64(1));
         assert!(U256::pow2(255) > U256::pow2(254));
         // q >> 12 and q >> 14 cross-checked against an independent
-        // bignum (Python) when this test was written:
-        //   q>>12 = 0xffff...ffeba aedce6af48a03bbfd25e8cd0364 (29 bytes)
-        //   q>>14 = 0x3fff...fffaeabb739abd2280eeff497a3340d9
+        // bignum (Python): in the full 32-byte big-endian array,
+        //   q>>12 = 000f ffff...ffeb aaed...0364  (so [1]=0x0f, [3]=0xff)
+        //   q>>14 = 0003 ffff...fffa eabb...40d9  (so [1]=0x03)
+        // (Earlier assertions indexed a trimmed representation and
+        // failed against the correct `shr`; indices fixed, values
+        // reverified against Python's bignum.)
         let l12 = U256::q().shr(12).to_be_bytes();
-        assert_eq!(l12[3], 0x0f);
+        assert_eq!(l12[0], 0x00);
+        assert_eq!(l12[1], 0x0f);
+        assert_eq!(l12[3], 0xff);
         assert_eq!(l12[31], 0x64);
         let l14 = U256::q().shr(14).to_be_bytes();
-        assert_eq!(l14[0], 0x3f);
+        assert_eq!(l14[0], 0x00);
+        assert_eq!(l14[1], 0x03);
         assert_eq!(l14[31], 0xd9);
         assert_eq!(U256::pow2(200).shr(200), U256::ONE);
         assert_eq!(U256::pow2(200).shr(0), U256::pow2(200));
@@ -235,5 +300,51 @@ mod tests {
         let max = U256([u64::MAX; 4]);
         assert_eq!(max.reduce_mod_q(), max.sub_wrapping(q).0);
         assert_eq!(U256::from_u64(5).reduce_mod_q(), U256::from_u64(5));
+    }
+
+    #[test]
+    fn mul_and_inv_mod_q_against_independent_bignum() {
+        // Vectors computed with Python's bignum (independent oracle):
+        //   a = 0x0102...20 (bytes 1..=32), b = 0x201f...01
+        //   a*b mod q = 0xfcedad88...0517f18, a^-1 mod q = 0x778bccb9...755191
+        fn from_hex(s: &str) -> U256 {
+            let mut bytes = [0u8; 32];
+            for i in 0..32 {
+                bytes[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+            }
+            U256::from_be_bytes(&bytes)
+        }
+        let mut ab = [0u8; 32];
+        let mut bb = [0u8; 32];
+        for i in 0..32 {
+            ab[i] = (i + 1) as u8;
+            bb[i] = (32 - i) as u8;
+        }
+        let a = U256::from_be_bytes(&ab);
+        let b = U256::from_be_bytes(&bb);
+        assert_eq!(
+            a.mul_mod_q(b),
+            from_hex("fcedad8818f461c151faf3b8ed0b99e78d6bffc1ca02c13c8840e125e0517f18")
+        );
+        assert_eq!(
+            a.inv_mod_q(),
+            from_hex("778bccb9e6a24c5053c062837abc188e2971b071784e4534a518cf6e6a755191")
+        );
+        assert_eq!(a.mul_mod_q(a.inv_mod_q()), U256::ONE);
+        // Identities and edges.
+        let qm1 = U256::q().sub_wrapping(U256::ONE).0;
+        assert_eq!(qm1.mul_mod_q(qm1), U256::ONE); // (-1)*(-1)
+        assert_eq!(a.mul_mod_q(U256::ZERO), U256::ZERO);
+        assert_eq!(a.mul_mod_q(U256::ONE), a);
+        assert_eq!(U256::ONE.inv_mod_q(), U256::ONE);
+        assert_eq!(U256::ZERO.inv_mod_q_checked(), None);
+        assert_eq!(U256::q().inv_mod_q_checked(), None);
+        // 2^-1 mod q is (q+1)/2 -- the kappa of the distance puzzle.
+        let two_inv = U256::from_u64(2).inv_mod_q();
+        assert_eq!(
+            two_inv,
+            U256::q().shr(1).add_wrapping(U256::ONE).0,
+            "kappa = (q+1)/2"
+        );
     }
 }

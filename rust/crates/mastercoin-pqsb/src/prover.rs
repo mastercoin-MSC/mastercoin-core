@@ -15,16 +15,27 @@
 //! failed prove (no catch, mu too high, parameter mismatch) still
 //! retires the pool.
 //!
-//! Prototype scope: witness items are the 32-byte scalar openings
-//! themselves. The full construction's ECDSA witness assembly
-//! (Sigma values, A/B keys for the CHECKSIG blocks) is not part of
-//! the pure-hash prototype; see `keygen.rs` and the milestone doc.
+//! Prototype scope: on the v0 path witness items are the 32-byte
+//! scalar openings themselves. The Sigma path in this module
+//! (`select_pairs_exact`, `assemble_sigma`, `prove_sigma_with_lock`)
+//! performs the full construction's ECDSA witness assembly (Sigma
+//! values, A/B keys for the CHECKSIG blocks) with EC arithmetic
+//! only at assembly time; the search loop stays integer-only.
 
 use crate::distance::{catch_at, challenge_d, Catch, ChallengeSet, DigestPair};
 use crate::error::PqsbError;
 use crate::keygen::{SecretPool, SolverTable};
 use crate::lock::OneTimeLock;
 use crate::params::{PuzzleParams, POSITIONS_H};
+use crate::script::{schedule64_witness_layout, WitnessSlot};
+use crate::script_eval::encode_script_num;
+use crate::sigma::{
+    canonical_low_scalar, count_arrangements, d_lengths_for_profile, derive_ab, scalar_in_band,
+    short_sig_bytes, sigma_bytes, simulate_pool_rule, t_range,
+};
+use crate::u256::U256;
+use mastercoin_tx::crypto::SecretKey;
+use mastercoin_wire::hash::sha256;
 
 /// A complete selection at published shape: one catch per position,
 /// in position order, with the mu the permutation audit measured.
@@ -290,6 +301,243 @@ impl DistanceProver {
             )));
         }
         self.assemble_pairs(&selection)
+    }
+
+    /// Exact-length catch test for the Sigma path at one position:
+    /// pool entry `idx` catches `d` with a short value whose DER
+    /// payload is *exactly* the byte width `D` leaves for it, and
+    /// the scalar is canonical and in the key-generation band.
+    fn exact_catch(&self, idx: usize, d: U256, d_len: u8) -> Option<Catch> {
+        let (lo, hi) = t_range(d_len);
+        let s_be = self.pool.scalar(idx);
+        if canonical_low_scalar(s_be) != *s_be {
+            return None;
+        }
+        let s = U256::from_be_bytes(s_be);
+        if !scalar_in_band(s, hi) {
+            return None;
+        }
+        let c = catch_at(idx, s_be, d, hi)?;
+        let t = U256::from_be_bytes(&c.t);
+        if t < lo || t > hi {
+            return None;
+        }
+        Some(c)
+    }
+
+    /// Catch matrix `ok[pos][k]` over the selected entries under the
+    /// exact-length rule (input to the arrangement count).
+    fn exact_ok_matrix(
+        &self,
+        pairs: &[DigestPair],
+        selected: &[Catch],
+        d_lengths: &[u8; POSITIONS_H],
+    ) -> Vec<Vec<bool>> {
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(pos, pair)| {
+                let d = challenge_d(pair);
+                selected
+                    .iter()
+                    .map(|c| self.exact_catch(c.pool_index, d, d_lengths[pos]).is_some())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Sigma-path selection: like [`Self::select_pairs`], but every
+    /// catch must meet its position's exact-length range, the
+    /// ordered selection must be pool-valid (pins land inside the
+    /// pool on unselected entries), and `mu` is the *arrangement*
+    /// count of `sigma::count_arrangements`. `Ok(None)` remains the
+    /// ordinary grind miss -- including a first-found assignment
+    /// that turns out pool-invalid (the grinder simply moves on).
+    pub fn select_pairs_exact(
+        &self,
+        pairs: &[DigestPair],
+        d_lengths: &[u8; POSITIONS_H],
+    ) -> Result<Option<PositionSelection>, PqsbError> {
+        if pairs.len() != POSITIONS_H || self.puzzle.positions != POSITIONS_H {
+            return Err(PqsbError::InvalidParams(format!(
+                "exact Sigma selection is defined at h={POSITIONS_H}, got {} pairs / {} positions",
+                pairs.len(),
+                self.puzzle.positions
+            )));
+        }
+        let mut candidates: Vec<Vec<Catch>> = Vec::with_capacity(pairs.len());
+        for (pos, pair) in pairs.iter().enumerate() {
+            let d = challenge_d(pair);
+            let (_, hi) = t_range(d_lengths[pos]);
+            let mut cands = self.table.candidates_for(&self.pool, d, hi);
+            cands.retain(|c| self.exact_catch(c.pool_index, d, d_lengths[pos]) == Some(*c));
+            if cands.is_empty() {
+                return Ok(None);
+            }
+            candidates.push(cands);
+        }
+        let Some(catches) = find_assignment(&candidates) else {
+            return Ok(None);
+        };
+        let selected: Vec<usize> = catches.iter().map(|c| c.pool_index).collect();
+        let Some(plan) = simulate_pool_rule(&selected, self.pool.len()) else {
+            return Ok(None);
+        };
+        let ok = self.exact_ok_matrix(pairs, &catches, d_lengths);
+        let mu = count_arrangements(&ok, &selected, &plan.pin_entries, self.pool.len());
+        Ok(Some(PositionSelection { catches, mu }))
+    }
+
+    /// Assemble the 44-item schedule witness from an exact
+    /// selection: Sigma openings, short signatures at their exact
+    /// lengths, derived ephemeral keys `A`/`B`, witness numbers from
+    /// the pool rule, pin tags, and the ordinary co-signature over
+    /// the final chained digest. Recomputes (never trusts) every
+    /// catch, the pool plan, and the arrangement bound.
+    pub fn assemble_sigma(
+        &self,
+        selection: &PositionSelection,
+        digests: &[[u8; 32]],
+        d_lengths: &[u8; POSITIONS_H],
+        ordinary_sk: &SecretKey,
+    ) -> Result<SpendWitness, PqsbError> {
+        if digests.len() != POSITIONS_H + 1 {
+            return Err(PqsbError::InvalidWitness(format!(
+                "expected {} chained digests, got {}",
+                POSITIONS_H + 1,
+                digests.len()
+            )));
+        }
+        if selection.catches.len() != POSITIONS_H {
+            return Err(PqsbError::InvalidWitness(format!(
+                "selection has {} catches for {POSITIONS_H} positions",
+                selection.catches.len()
+            )));
+        }
+        let pairs = crate::distance::chained_pairs(digests);
+        let mut seen: Vec<usize> = Vec::new();
+        for (pos, c) in selection.catches.iter().enumerate() {
+            if c.pool_index >= self.pool.len() || seen.contains(&c.pool_index) {
+                return Err(PqsbError::InvalidWitness(format!(
+                    "pool index {} out of range or opened twice",
+                    c.pool_index
+                )));
+            }
+            seen.push(c.pool_index);
+            let d = challenge_d(&pairs[pos]);
+            if self.exact_catch(c.pool_index, d, d_lengths[pos]) != Some(*c) {
+                return Err(PqsbError::InvalidWitness(format!(
+                    "catch at position {} does not recompute under the exact-length rule",
+                    pos + 1
+                )));
+            }
+        }
+        let plan = simulate_pool_rule(&seen, self.pool.len()).ok_or_else(|| {
+            PqsbError::InvalidWitness("selection is not pool-valid (pin rule)".into())
+        })?;
+        let ok = self.exact_ok_matrix(&pairs, &selection.catches, d_lengths);
+        let mu = count_arrangements(&ok, &seen, &plan.pin_entries, self.pool.len());
+        if mu == 0 || mu > self.puzzle.max_mu {
+            return Err(PqsbError::InvalidWitness(format!(
+                "arrangement count {mu} outside release bound 1..={}",
+                self.puzzle.max_mu
+            )));
+        }
+
+        // Per-position material.
+        let mut sigmas: Vec<Vec<u8>> = Vec::with_capacity(POSITIONS_H);
+        let mut shorts: Vec<Vec<u8>> = Vec::with_capacity(POSITIONS_H);
+        let mut keys_a: Vec<[u8; 33]> = Vec::with_capacity(POSITIONS_H);
+        let mut keys_b: Vec<[u8; 33]> = Vec::with_capacity(POSITIONS_H);
+        for (pos, c) in selection.catches.iter().enumerate() {
+            let s_be = self.pool.scalar(c.pool_index);
+            sigmas.push(sigma_bytes(s_be));
+            let t = short_sig_bytes(U256::from_be_bytes(&c.t));
+            if t.len() != d_lengths[pos] as usize {
+                return Err(PqsbError::InvalidWitness(format!(
+                    "short signature at position {} is {} bytes, D requires {}",
+                    pos + 1,
+                    t.len(),
+                    d_lengths[pos]
+                )));
+            }
+            shorts.push(t);
+            let (a, b) = derive_ab(s_be, c.positive, &digests[pos], &digests[pos + 1])?;
+            keys_a.push(a);
+            keys_b.push(b);
+        }
+        let tags: Vec<Vec<u8>> = plan
+            .pin_entries
+            .iter()
+            .map(|&e| sha256(&sigma_bytes(self.pool.scalar(e))).to_vec())
+            .collect();
+        let mut sig_ord = ordinary_sk.sign_ecdsa_der(&digests[POSITIONS_H]);
+        sig_ord.push(crate::sigma::SIGHASH_ALL);
+
+        let items: Vec<Vec<u8>> = schedule64_witness_layout()
+            .into_iter()
+            .map(|slot| match slot {
+                WitnessSlot::SigOrd => sig_ord.clone(),
+                WitnessSlot::Tag(k) => tags[(k - 1) as usize].clone(),
+                WitnessSlot::T(l) => shorts[(l - 1) as usize].clone(),
+                WitnessSlot::A(l) => keys_a[(l - 1) as usize].to_vec(),
+                WitnessSlot::Sigma(l) => sigmas[(l - 1) as usize].clone(),
+                WitnessSlot::B(l) => keys_b[(l - 1) as usize].to_vec(),
+                WitnessSlot::W(l) => encode_script_num(plan.depths[(l - 1) as usize] as i64),
+            })
+            .collect();
+        if items.iter().any(|i| i.len() > 80) {
+            return Err(PqsbError::InvalidWitness(
+                "a witness item exceeds the 80-byte standardness cap".into(),
+            ));
+        }
+        Ok(SpendWitness { items })
+    }
+
+    /// Burn-first Sigma release path, mirroring
+    /// [`Self::prove_with_lock`]: burn, then exact-select and
+    /// assemble at the lock profile's published lengths. The exact
+    /// path derives each position's half-width from its `D`, so the
+    /// lock agreement is checked on pool size, positions, and mu.
+    pub fn prove_sigma_with_lock(
+        &self,
+        lock: &mut OneTimeLock,
+        digests: &[[u8; 32]],
+        ordinary_sk: &SecretKey,
+    ) -> Result<SpendWitness, PqsbError> {
+        let lock_params = lock.begin_spend()?; // burn first, always
+        let expected = PuzzleParams::published(lock_params.profile);
+        if self.puzzle.pool_size != expected.pool_size
+            || self.puzzle.positions != expected.positions
+            || self.puzzle.max_mu != expected.max_mu
+        {
+            return Err(PqsbError::InvalidParams(format!(
+                "lock profile {:?} implies pool={} positions={} max_mu={}, prover holds pool={} positions={} max_mu={}; refusing (lock remains burned)",
+                lock_params.profile,
+                expected.pool_size,
+                expected.positions,
+                expected.max_mu,
+                self.puzzle.pool_size,
+                self.puzzle.positions,
+                self.puzzle.max_mu
+            )));
+        }
+        let pairs = crate::distance::chained_pairs(digests);
+        let d_lengths = d_lengths_for_profile(lock_params.profile);
+        let selection = self
+            .select_pairs_exact(&pairs, &d_lengths)?
+            .ok_or_else(|| {
+                PqsbError::InvalidWitness(
+                    "challenge set does not catch pool-validly on all positions".into(),
+                )
+            })?;
+        if selection.mu > self.puzzle.max_mu {
+            return Err(PqsbError::InvalidWitness(format!(
+                "arrangement count {} exceeds release bound {}",
+                selection.mu, self.puzzle.max_mu
+            )));
+        }
+        self.assemble_sigma(&selection, digests, &d_lengths, ordinary_sk)
     }
 }
 

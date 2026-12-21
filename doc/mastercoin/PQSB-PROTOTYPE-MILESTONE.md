@@ -54,6 +54,16 @@ write-then-flush order). Cleanup never eats the outcome.
 
 ## 2. What this milestone explicitly does NOT claim
 
+**Addendum (schedule-6.4 milestone, stacked PR):** gaps 1 and 2
+below are closed by
+[PQSB-SCHEDULE64-SIGMA-MILESTONE.md](PQSB-SCHEDULE64-SIGMA-MILESTONE.md)
+— the builder now emits the published 2,526-byte / 201-op pool
+schedule at N=105/h=8, openings are Sigma values, and the distance
+relation is enforced on-chain by paired CHECKSIGs with the
+verifier mirror and script interpreter updated to match. Gaps
+3–5 stand. The original text below is kept as the record of the
+prototype milestone.
+
 These are the honest gaps between this prototype and a spendable
 published-profile PQSB-SegWit lock. They are stated here so no reader
 — and no release note — over-claims:
@@ -130,3 +140,6 @@ text; Sigma-value openings and CHECKSIG distance blocks; live
 regtest proof that `omnicored` relays, accepts, and attributes the
 spend; differential the Rust verifier mirror against stock Script
 execution. Config A treasury documentation is unchanged throughout.
+
+*(First two items done by the stacked schedule-6.4 milestone above;
+the regtest/Gate 1 items remain next.)*

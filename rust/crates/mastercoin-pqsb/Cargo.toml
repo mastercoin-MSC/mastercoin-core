@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room MIT pure-hash prototype for PQSB-SegWit (Distance Puzzle in P2SH-P2WSH): keygen, sorted-target prover with mu audit, BIP 143 chained digests, locktime/sequence CPU grinder, schedule-v0 witness script + verifier mirror for Omni Class C spends (issue #65); 80-96-bit in-flight profiles, Config A remains the treasury line"
+description = "Clean-room MIT prototype for PQSB-SegWit (Distance Puzzle in P2SH-P2WSH): keygen, sorted-target prover with mu audit, BIP 143 chained digests, locktime/sequence CPU grinder, published section-6.4 pool witness script (2526 B/201 ops) with Sigma openings + on-chain CHECKSIG distance enforcement and verifier mirror (schedule v0 retained) for Omni Class C spends (issue #65); 80-96-bit in-flight profiles, Config A remains the treasury line"
 
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }

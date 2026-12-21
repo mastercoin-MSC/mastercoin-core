@@ -24,12 +24,19 @@
 
 use crate::distance::{chained_pairs, challenge_d, scalar_catches, Catch};
 use crate::error::PqsbError;
-use crate::params::{PqsbParams, PuzzleParams};
+use crate::params::{PqsbParams, PuzzleParams, POOL_SIZE_N, POSITIONS_H};
 use crate::prover::{audit_mu, SpendWitness};
 use crate::script::{
-    CommitmentPool, MAX_STANDARD_WITNESS_ITEM_SIZE, MAX_STANDARD_WITNESS_STACK_ITEMS,
+    schedule64_witness_layout, CommitmentPool, WitnessSlot, OP_CHECKSIG,
+    MAX_STANDARD_WITNESS_ITEM_SIZE, MAX_STANDARD_WITNESS_STACK_ITEMS,
 };
-use crate::script_eval::eval_witness_script;
+use crate::script_eval::{decode_script_num, eval_witness_script, eval_witness_script_ctx, EvalContext};
+use crate::sigma::{
+    count_arrangements, fixed_r_scalar, parse_der_sig, simulate_pool_rule, t_range, SIGHASH_ALL,
+};
+use crate::u256::U256;
+use mastercoin_tx::crypto::verify_ecdsa_der_sec1;
+use mastercoin_wire::hash::ripemd160;
 
 /// Off-chain verification mirror interface (published shape).
 pub trait Verifier {
@@ -135,6 +142,210 @@ pub fn verify_prototype_spend(
         return Ok(None);
     }
     Ok(Some(catches))
+}
+
+fn verify_sig_item(sig_item: &[u8], pubkey: &[u8], digest: &[u8; 32]) -> bool {
+    if sig_item.is_empty() || *sig_item.last().unwrap() != SIGHASH_ALL {
+        return false;
+    }
+    matches!(
+        verify_ecdsa_der_sec1(pubkey, digest, &sig_item[..sig_item.len() - 1]),
+        Ok(true)
+    )
+}
+
+/// Full Sigma-path mirror checks of a schedule-6.4 spend. Mirrors
+/// the on-chain enforcement check for check, in script order:
+///
+/// 1. witness shape (the 44-item published layout, policy sizes);
+/// 2. each Sigma opening parses as `(r, s)` with the fixed `r`, its
+///    HASH160 is in the pool at a *distinct* index, the ordered
+///    selection runs the pool rule to the witness numbers actually
+///    supplied, and each pin's tag hashes to the commitment the
+///    rule removes;
+/// 3. per position, all four ECDSA equations the script's paired
+///    CHECKSIGVERIFYs run -- `Sigma/A/za`, `T/B/za`, `Sigma/B/zb`,
+///    `T/A/zb` -- with `|T| = D_l` exactly, plus the ordinary
+///    co-signature at the final digest under the pubkey parsed
+///    from the script tail;
+/// 4. the ideal distance predicate recomputed from the opened
+///    scalars (the chain enforces the paper's relaxed form; for an
+///    honest witness the two coincide, and the mirror never
+///    green-lights a spend on a relaxed-only acceptance);
+/// 5. the arrangement (mu) bound over the disclosed entries.
+///
+/// Returns the reconstructed catches, or `Ok(None)` on any failed
+/// check; structural nonsense is an `Err`.
+pub fn verify_sigma_spend(
+    pool: &CommitmentPool,
+    witness_script: &[u8],
+    digests: &[[u8; 32]],
+    witness: &SpendWitness,
+    d_lengths: &[u8; POSITIONS_H],
+    max_mu: u32,
+) -> Result<Option<Vec<Catch>>, PqsbError> {
+    if pool.commitments.len() != POOL_SIZE_N {
+        return Err(PqsbError::InvalidParams(format!(
+            "pool holds {} commitments but the schedule requires {POOL_SIZE_N}",
+            pool.commitments.len()
+        )));
+    }
+    if digests.len() != POSITIONS_H + 1 {
+        return Err(PqsbError::InvalidWitness(format!(
+            "expected {} chained digests, got {}",
+            POSITIONS_H + 1,
+            digests.len()
+        )));
+    }
+    // Ordinary pubkey from the script tail (<33> OP_CHECKSIG).
+    if witness_script.len() < 35
+        || witness_script[witness_script.len() - 35] != 33
+        || *witness_script.last().unwrap() != OP_CHECKSIG
+    {
+        return Err(PqsbError::InvalidTemplate(
+            "witness script does not end with the ordinary pubkey + OP_CHECKSIG".into(),
+        ));
+    }
+    let ordinary_pubkey = &witness_script[witness_script.len() - 34..witness_script.len() - 1];
+
+    let layout = schedule64_witness_layout();
+    if witness.items.len() != layout.len()
+        || witness
+            .items
+            .iter()
+            .any(|i| i.len() > MAX_STANDARD_WITNESS_ITEM_SIZE)
+    {
+        return Ok(None);
+    }
+    let slot = |want: WitnessSlot| -> &[u8] {
+        let idx = layout.iter().position(|&s| s == want).expect("layout slot");
+        &witness.items[idx]
+    };
+
+    // 2. Openings: parse, locate in the pool, distinctness.
+    let mut selected: Vec<usize> = Vec::with_capacity(POSITIONS_H);
+    let mut scalars: Vec<U256> = Vec::with_capacity(POSITIONS_H);
+    for l in 1..=POSITIONS_H as u8 {
+        let item = slot(WitnessSlot::Sigma(l));
+        if item.is_empty() || *item.last().unwrap() != SIGHASH_ALL {
+            return Ok(None);
+        }
+        let Some((x, s)) = parse_der_sig(&item[..item.len() - 1]) else {
+            return Ok(None);
+        };
+        if x != fixed_r_scalar() {
+            return Ok(None);
+        }
+        let Some(idx) = pool.index_of_opening(item) else {
+            return Ok(None);
+        };
+        if selected.contains(&idx) {
+            return Ok(None);
+        }
+        selected.push(idx);
+        scalars.push(s);
+    }
+    // Pool rule: witness numbers and pin tags must match the run.
+    let Some(plan) = simulate_pool_rule(&selected, POOL_SIZE_N) else {
+        return Ok(None);
+    };
+    for l in 1..=POSITIONS_H as u8 {
+        let Ok(w) = decode_script_num(slot(WitnessSlot::W(l))) else {
+            return Ok(None);
+        };
+        if w != plan.depths[(l - 1) as usize] as i64 {
+            return Ok(None);
+        }
+    }
+    for k in 1..=crate::params::PINS_C as u8 {
+        if ripemd160(slot(WitnessSlot::Tag(k)))
+            != pool.commitments[plan.pin_entries[(k - 1) as usize]]
+        {
+            return Ok(None);
+        }
+    }
+
+    // 3+4. ECDSA blocks and the ideal predicate.
+    let pairs = chained_pairs(digests);
+    let mut catches: Vec<Catch> = Vec::with_capacity(POSITIONS_H);
+    for (pos, pair) in pairs.iter().enumerate() {
+        let l = (pos + 1) as u8;
+        let (za, zb) = (&digests[pos], &digests[pos + 1]);
+        let sigma = slot(WitnessSlot::Sigma(l));
+        let short = slot(WitnessSlot::T(l));
+        if short.len() != d_lengths[pos] as usize {
+            return Ok(None);
+        }
+        let (a, b) = (slot(WitnessSlot::A(l)), slot(WitnessSlot::B(l)));
+        if !verify_sig_item(sigma, a, za)
+            || !verify_sig_item(short, b, za)
+            || !verify_sig_item(sigma, b, zb)
+            || !verify_sig_item(short, a, zb)
+        {
+            return Ok(None);
+        }
+        let (lo, hi) = t_range(d_lengths[pos]);
+        let d = challenge_d(pair);
+        let Some((positive, t)) = scalar_catches(d, scalars[pos], hi) else {
+            return Ok(None);
+        };
+        if t < lo {
+            return Ok(None);
+        }
+        catches.push(Catch {
+            pool_index: selected[pos],
+            positive,
+            t: t.to_be_bytes(),
+        });
+    }
+    if !verify_sig_item(
+        slot(WitnessSlot::SigOrd),
+        ordinary_pubkey,
+        &digests[POSITIONS_H],
+    ) {
+        return Ok(None);
+    }
+
+    // 5. Arrangement bound.
+    let ok: Vec<Vec<bool>> = pairs
+        .iter()
+        .enumerate()
+        .map(|(pos, pair)| {
+            let (lo, hi) = t_range(d_lengths[pos]);
+            let d = challenge_d(pair);
+            scalars
+                .iter()
+                .map(|&s| {
+                    scalar_catches(d, s, hi)
+                        .map(|(_, t)| t >= lo)
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .collect();
+    let mu = count_arrangements(&ok, &selected, &plan.pin_entries, POOL_SIZE_N);
+    if mu == 0 || mu > max_mu {
+        return Ok(None);
+    }
+    Ok(Some(catches))
+}
+
+/// The Sigma mirror checks plus actual schedule-6.4 script
+/// execution against the spending transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_sigma_with_script(
+    pool: &CommitmentPool,
+    witness_script: &[u8],
+    digests: &[[u8; 32]],
+    witness: &SpendWitness,
+    d_lengths: &[u8; POSITIONS_H],
+    max_mu: u32,
+    ctx: &EvalContext<'_>,
+) -> Result<bool, PqsbError> {
+    if verify_sigma_spend(pool, witness_script, digests, witness, d_lengths, max_mu)?.is_none() {
+        return Ok(false);
+    }
+    eval_witness_script_ctx(witness_script, &witness.items, Some(ctx))
 }
 
 /// The mirror checks plus schedule-v0 script execution.
