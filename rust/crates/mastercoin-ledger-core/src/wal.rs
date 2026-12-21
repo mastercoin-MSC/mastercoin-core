@@ -118,17 +118,274 @@ impl WalRecord {
         ]
     }
 
-    /// Serialize one framed record. Slice B body.
+    /// Serialize one framed record: `length(u32 BE, tag+payload) || tag ||
+    /// payload || checksum(u32 BE)`. The payload's first byte repeats the
+    /// tag as a domain byte; all payload integers are big-endian.
     pub fn encode(&self) -> Result<Vec<u8>, LedgerError> {
-        Err(LedgerError::NotImplemented)
+        let tag = self.tag();
+        let mut payload = Vec::new();
+        payload.push(tag);
+        match self {
+            WalRecord::PegInCredited {
+                deposit_id,
+                account,
+                asset,
+                amount,
+                exit_precommitment,
+            } => {
+                payload.extend_from_slice(deposit_id);
+                payload.extend_from_slice(account);
+                payload.extend_from_slice(&asset.to_be_bytes());
+                payload.extend_from_slice(&amount.to_be_bytes());
+                match exit_precommitment {
+                    None => payload.push(0),
+                    Some(p) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&p.account);
+                        payload.extend_from_slice(&p.asset.to_be_bytes());
+                        payload.extend_from_slice(&p.l1_destination);
+                        payload.extend_from_slice(&p.exit_template_hash);
+                    }
+                }
+            }
+            WalRecord::TransferApplied {
+                from,
+                to,
+                asset,
+                amount,
+                nonce,
+            } => {
+                payload.extend_from_slice(from);
+                payload.extend_from_slice(to);
+                payload.extend_from_slice(&asset.to_be_bytes());
+                payload.extend_from_slice(&amount.to_be_bytes());
+                payload.extend_from_slice(&nonce.to_be_bytes());
+            }
+            WalRecord::ExitApplied {
+                from,
+                asset,
+                amount,
+                nonce,
+                l1_destination,
+            }
+            | WalRecord::PegOutApplied {
+                from,
+                asset,
+                amount,
+                nonce,
+                l1_destination,
+            } => {
+                payload.extend_from_slice(from);
+                payload.extend_from_slice(&asset.to_be_bytes());
+                payload.extend_from_slice(&amount.to_be_bytes());
+                payload.extend_from_slice(&nonce.to_be_bytes());
+                payload.extend_from_slice(l1_destination);
+            }
+            WalRecord::EpochAnchored {
+                epoch,
+                state_commitment,
+                payload_commitment,
+                anchor_txid,
+            } => {
+                payload.extend_from_slice(&epoch.to_be_bytes());
+                payload.extend_from_slice(state_commitment);
+                payload.extend_from_slice(payload_commitment);
+                payload.extend_from_slice(anchor_txid);
+            }
+            WalRecord::EpochUnwound { epoch } => {
+                payload.extend_from_slice(&epoch.to_be_bytes());
+            }
+            WalRecord::L1ExitImported {
+                exit_id,
+                account,
+                asset,
+                amount,
+                l1_destination,
+                l1_height,
+            } => {
+                payload.extend_from_slice(exit_id);
+                payload.extend_from_slice(account);
+                payload.extend_from_slice(&asset.to_be_bytes());
+                payload.extend_from_slice(&amount.to_be_bytes());
+                payload.extend_from_slice(l1_destination);
+                payload.extend_from_slice(&l1_height.to_be_bytes());
+            }
+        }
+        let len = u32::try_from(1 + payload.len()).map_err(|_| LedgerError::WalTruncated)?;
+        let mut tag_payload = Vec::with_capacity(1 + payload.len());
+        tag_payload.push(tag);
+        tag_payload.extend_from_slice(&payload);
+        let checksum = fnv1a32(&tag_payload);
+        let mut out = Vec::with_capacity(4 + tag_payload.len() + 4);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&tag_payload);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        Ok(out)
     }
 
     /// Decode exactly one framed record from the front of `bytes`,
     /// returning the record and the number of bytes consumed, following
     /// the frozen precedence in this module's docs: truncation, then
-    /// `WalUnknownTag` (before checksum), then `WalChecksumMismatch`.
-    /// Never yields a record of a different kind. Slice B body.
-    pub fn decode(_bytes: &[u8]) -> Result<(WalRecord, usize), LedgerError> {
-        Err(LedgerError::NotImplemented)
+    /// `WalUnknownTag` (before checksum), then `WalChecksumMismatch`,
+    /// then payload domain byte / exact length. Never yields a record of
+    /// a different kind.
+    pub fn decode(bytes: &[u8]) -> Result<(WalRecord, usize), LedgerError> {
+        // (1) Framing.
+        if bytes.len() < 4 {
+            return Err(LedgerError::WalTruncated);
+        }
+        let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        if len == 0 {
+            return Err(LedgerError::WalTruncated);
+        }
+        let total = 4usize
+            .checked_add(len)
+            .and_then(|n| n.checked_add(4))
+            .ok_or(LedgerError::WalTruncated)?;
+        if bytes.len() < total {
+            return Err(LedgerError::WalTruncated);
+        }
+        // (2) Tag allocation — before the checksum, so a re-tagged record
+        // with a stale checksum still reports the unknown tag.
+        let tag = bytes[4];
+        if !Self::all_tags().contains(&tag) {
+            return Err(LedgerError::WalUnknownTag(tag));
+        }
+        // (3) Checksum over tag+payload.
+        let tag_payload = &bytes[4..4 + len];
+        let stored = u32::from_be_bytes([
+            bytes[4 + len],
+            bytes[4 + len + 1],
+            bytes[4 + len + 2],
+            bytes[4 + len + 3],
+        ]);
+        if fnv1a32(tag_payload) != stored {
+            return Err(LedgerError::WalChecksumMismatch);
+        }
+        // (4) Payload domain byte and exact payload length for the tag.
+        let payload = &tag_payload[1..];
+        if payload.is_empty() || payload[0] != tag {
+            return Err(LedgerError::WalChecksumMismatch);
+        }
+        let mut cur = Cursor { buf: &payload[1..], pos: 0 };
+        let record = match tag {
+            TAG_PEG_IN_CREDITED => {
+                let deposit_id = cur.take36()?;
+                let account = cur.take33()?;
+                let asset = cur.u32be()?;
+                let amount = cur.u64be()?;
+                let flag = cur.byte()?;
+                let exit_precommitment = match flag {
+                    0 => None,
+                    1 => Some(ExitPrecommitment {
+                        account: cur.take33()?,
+                        asset: cur.u32be()?,
+                        l1_destination: cur.take32()?,
+                        exit_template_hash: cur.take32()?,
+                    }),
+                    _ => return Err(LedgerError::WalChecksumMismatch),
+                };
+                WalRecord::PegInCredited {
+                    deposit_id,
+                    account,
+                    asset,
+                    amount,
+                    exit_precommitment,
+                }
+            }
+            TAG_TRANSFER_APPLIED => WalRecord::TransferApplied {
+                from: cur.take33()?,
+                to: cur.take33()?,
+                asset: cur.u32be()?,
+                amount: cur.u64be()?,
+                nonce: cur.u64be()?,
+            },
+            TAG_EXIT_APPLIED => WalRecord::ExitApplied {
+                from: cur.take33()?,
+                asset: cur.u32be()?,
+                amount: cur.u64be()?,
+                nonce: cur.u64be()?,
+                l1_destination: cur.take32()?,
+            },
+            TAG_PEG_OUT_APPLIED => WalRecord::PegOutApplied {
+                from: cur.take33()?,
+                asset: cur.u32be()?,
+                amount: cur.u64be()?,
+                nonce: cur.u64be()?,
+                l1_destination: cur.take32()?,
+            },
+            TAG_EPOCH_ANCHORED => WalRecord::EpochAnchored {
+                epoch: cur.u64be()?,
+                state_commitment: cur.take32()?,
+                payload_commitment: cur.take32()?,
+                anchor_txid: cur.take32()?,
+            },
+            TAG_EPOCH_UNWOUND => WalRecord::EpochUnwound { epoch: cur.u64be()? },
+            TAG_L1_EXIT_IMPORTED => WalRecord::L1ExitImported {
+                exit_id: cur.take36()?,
+                account: cur.take33()?,
+                asset: cur.u32be()?,
+                amount: cur.u64be()?,
+                l1_destination: cur.take32()?,
+                l1_height: cur.u64be()?,
+            },
+            _ => return Err(LedgerError::WalUnknownTag(tag)),
+        };
+        if cur.pos != cur.buf.len() {
+            return Err(LedgerError::WalChecksumMismatch);
+        }
+        Ok((record, total))
+    }
+}
+
+fn fnv1a32(data: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in data {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl Cursor<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], LedgerError> {
+        let end = self.pos.checked_add(n).ok_or(LedgerError::WalTruncated)?;
+        if end > self.buf.len() {
+            return Err(LedgerError::WalTruncated);
+        }
+        let out = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+    fn byte(&mut self) -> Result<u8, LedgerError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32be(&mut self) -> Result<u32, LedgerError> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64be(&mut self) -> Result<u64, LedgerError> {
+        let b = self.take(8)?;
+        Ok(u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    fn take32(&mut self) -> Result<[u8; 32], LedgerError> {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(self.take(32)?);
+        Ok(out)
+    }
+    fn take33(&mut self) -> Result<[u8; 33], LedgerError> {
+        let mut out = [0u8; 33];
+        out.copy_from_slice(self.take(33)?);
+        Ok(out)
+    }
+    fn take36(&mut self) -> Result<[u8; 36], LedgerError> {
+        let mut out = [0u8; 36];
+        out.copy_from_slice(self.take(36)?);
+        Ok(out)
     }
 }

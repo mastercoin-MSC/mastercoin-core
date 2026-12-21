@@ -5,12 +5,9 @@
 //! ONE `WalRecord` enum with spec-allocated never-reused tags. Balances,
 //! not notes: no shielded machinery lives in this crate.
 //!
-//! Slice A ships the spec'd API only — types, traits, errors — with
-//! transition/replay/codec bodies returning typed
-//! `LedgerError::NotImplemented`. The attack suite in `tests/` is written
-//! to fail against this skeleton on its security assertions; that red
-//! list is Slice B's acceptance contract. Not wired into the daemon;
-//! activation parked at `NEVER_ACTIVATED_BLOCK`.
+//! Slice B implements the frozen spec against the Slice A attack suite
+//! in `tests/`. Not wired into the daemon; activation parked at
+//! `NEVER_ACTIVATED_BLOCK`.
 
 pub(crate) mod commitment;
 pub mod error;

@@ -5,9 +5,6 @@ use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedgerError {
-    /// Skeleton-only: the operation is specified but not yet implemented.
-    /// Must not survive Slice B.
-    NotImplemented,
     BadSignature,
     NonceReplay { expected: u64, got: u64 },
     NonceGap { expected: u64, got: u64 },
