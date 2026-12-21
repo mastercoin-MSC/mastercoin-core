@@ -447,15 +447,117 @@ fn attack_amount_overflow_mint_refused() {
     assert!(matches!(e, LedgerError::AmountOverflow), "got {e:?}");
     assert_eq!(h.state.balance_of(&alice, ASSET), u64::MAX);
     assert_eq!(h.state.reserve(ASSET), u64::MAX, "wrap must never mint or burn");
-    // Credit-side overflow via transfer: bob at MAX-5 cannot receive 10.
+    // Reserve-side overflow across holders ([745-F1]): bob alone holds
+    // MAX-5 of ASSET_B, so a further confirmed peg-in of 100 to alice
+    // would overflow reserve(ASSET_B) by 95. I3/I4 (and Shadow::admit
+    // below) require AmountOverflow — a fixture demanding success here
+    // contradicts the frozen spec and forces a saturating reserve,
+    // after which sum(balances) > reserve and bob's exit locks up.
     h.fund(bob, ASSET_B, u64::MAX - 5, 3);
-    h.fund(alice, ASSET_B, 100, 4);
+    let wal_before: Vec<u8> = h
+        .wal
+        .records
+        .iter()
+        .flat_map(|r| r.encode().expect("WAL record encodes"))
+        .collect();
+    let commitment_before =
+        h.state.state_commitment().expect("state_commitment must succeed");
+    let mut deposit_id4 = [0u8; 36];
+    deposit_id4[0] = 4;
+    deposit_id4[1] = 0xDE;
+    let proof4 = deposit_proof(deposit_id4, alice, ASSET_B, 100);
+    h.deposits.confirmed.push(proof4.clone());
     let e2 = expect_refused(
-        &h.apply(&Transition::Transfer(signed_transfer(alice, bob, ASSET_B, 10, 0))),
-        "transfer whose credit side overflows the recipient",
+        &h.apply(&Transition::PegInCredit { proof: proof4, exit_precommitment: None }),
+        "peg-in that would overflow the asset reserve past u64::MAX",
     );
     assert!(matches!(e2, LedgerError::AmountOverflow), "got {e2:?}");
+    // A refused transition changes nothing, anywhere (I4): balances,
+    // reserve, spent-deposit set, commitment, and WAL bytes identical.
+    assert_eq!(h.state.balance_of(&bob, ASSET_B), u64::MAX - 5);
+    assert_eq!(h.state.balance_of(&alice, ASSET_B), 0, "refused peg-in must not credit");
+    assert_eq!(h.state.reserve(ASSET_B), u64::MAX - 5, "refused peg-in must not move reserve");
     assert_eq!(h.state.total_balances(ASSET_B), h.state.reserve(ASSET_B));
+    assert!(
+        !h.state.deposit_already_credited(&deposit_id4),
+        "a refused peg-in must not burn the deposit"
+    );
+    assert_eq!(
+        h.state.state_commitment().expect("state_commitment must succeed"),
+        commitment_before,
+        "refused peg-in must leave committed state byte-identical"
+    );
+    let wal_after: Vec<u8> = h
+        .wal
+        .records
+        .iter()
+        .flat_map(|r| r.encode().expect("WAL record encodes"))
+        .collect();
+    assert_eq!(wal_after, wal_before, "refused peg-in must leave the WAL byte-identical");
+    // Paired boundary liveness: exactly filling the reserve to MAX is
+    // admissible, and transferring those 5 lands bob exactly at MAX.
+    // Transfer credit-side overflow itself is unreachable through the
+    // public API under I4 (sender balance <= MAX - recipient balance
+    // whenever sum(balances) == reserve <= MAX); its checked credit is
+    // pinned white-box in state.rs unit tests.
+    h.fund(alice, ASSET_B, 5, 5);
+    assert_eq!(h.state.reserve(ASSET_B), u64::MAX);
+    must_ok(
+        &h.apply(&Transition::Transfer(signed_transfer(alice, bob, ASSET_B, 5, 0))),
+        "transfer landing the recipient exactly at u64::MAX",
+    );
+    assert_eq!(h.state.balance_of(&bob, ASSET_B), u64::MAX);
+    assert_eq!(h.state.balance_of(&alice, ASSET_B), 0);
+    assert_eq!(h.state.total_balances(ASSET_B), h.state.reserve(ASSET_B));
+}
+
+/// Gemini's [745-F1] lockup case: with a saturating reserve, the bogus
+/// overflow fund above left sum(balances) > reserve, so the first
+/// holder's exit of MAX-5 then underflowed reserve and failed with
+/// ConservationViolated forever. With the overflow fund refused, that
+/// exit must stay live.
+#[test]
+fn scenario_overflow_fund_refusal_keeps_first_holder_exit_live() {
+    let (alice, bob) = (acct(1), acct(2));
+    let dest = [0xD0; 32];
+    let mut h = Harness::new();
+    h.fund_with_precommitment(
+        bob,
+        ASSET_B,
+        u64::MAX - 5,
+        3,
+        Some(precommitment(bob, ASSET_B, dest)),
+    );
+    let wal_len = h.wal.records.len();
+    let mut deposit_id = [0u8; 36];
+    deposit_id[0] = 4;
+    deposit_id[1] = 0xDE;
+    let proof = deposit_proof(deposit_id, alice, ASSET_B, 100);
+    h.deposits.confirmed.push(proof.clone());
+    let e = expect_refused(
+        &h.apply(&Transition::PegInCredit { proof: proof.clone(), exit_precommitment: None }),
+        "peg-in overflowing reserve by 95 after bob holds MAX-5",
+    );
+    assert!(matches!(e, LedgerError::AmountOverflow), "got {e:?}");
+    assert_eq!(h.state.balance_of(&bob, ASSET_B), u64::MAX - 5);
+    assert_eq!(h.state.reserve(ASSET_B), u64::MAX - 5);
+    assert_eq!(h.wal.records.len(), wal_len, "refused peg-in must not append to the WAL");
+    // The lockup assertion: bob's full exit still succeeds.
+    must_ok(
+        &h.apply(&Transition::Exit(signed_exit(bob, ASSET_B, u64::MAX - 5, 0, dest))),
+        "first holder's exit of u64::MAX - 5 after the refused overflow fund",
+    );
+    assert_eq!(h.state.balance_of(&bob, ASSET_B), 0);
+    assert_eq!(h.state.reserve(ASSET_B), 0);
+    assert_eq!(h.state.total_balances(ASSET_B), h.state.reserve(ASSET_B));
+    // And the refused deposit was not burned: with reserve headroom
+    // restored by the exit, the same confirmed deposit credits once.
+    must_ok(
+        &h.apply(&Transition::PegInCredit { proof, exit_precommitment: None }),
+        "the previously refused deposit once reserve headroom exists",
+    );
+    assert_eq!(h.state.balance_of(&alice, ASSET_B), 100);
+    assert_eq!(h.state.reserve(ASSET_B), 100);
 }
 
 // ---------- conservation (I4) ----------

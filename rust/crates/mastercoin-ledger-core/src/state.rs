@@ -169,12 +169,15 @@ impl LedgerState {
                     .balance_of(&proof.account, proof.asset)
                     .checked_add(proof.amount)
                     .ok_or(LedgerError::AmountOverflow)?;
-                // Overflow gate is the balance credit above. Reserve
-                // saturates like the `total_balances` read: the suite
-                // funds two accounts of one asset past u64::MAX total
-                // (attack_amount_overflow_mint_refused) and asserts
-                // total==reserve there, which only saturating reads meet.
-                let new_reserve = self.reserve(proof.asset).saturating_add(proof.amount);
+                // Reserve is checked too (I3/I4, [745-F1]): a credit to
+                // a second holder can fit that holder's balance yet
+                // overflow the asset reserve. Saturating here would
+                // leave sum(balances) > reserve and lock the first
+                // holder's exit behind a reserve underflow.
+                let new_reserve = self
+                    .reserve(proof.asset)
+                    .checked_add(proof.amount)
+                    .ok_or(LedgerError::AmountOverflow)?;
                 let record = WalRecord::PegInCredited {
                     deposit_id: proof.deposit_id,
                     account: proof.account,
@@ -437,7 +440,13 @@ impl LedgerState {
                     .balance_of(account, *asset)
                     .checked_add(*amount)
                     .ok_or(LedgerError::AmountOverflow)?;
-                let new_reserve = self.reserve(*asset).saturating_add(*amount);
+                // Checked like the live path (I3, [745-F1]): a WAL
+                // whose credits overflow the reserve could not have
+                // been produced by apply_transition, so refuse replay.
+                let new_reserve = self
+                    .reserve(*asset)
+                    .checked_add(*amount)
+                    .ok_or(LedgerError::AmountOverflow)?;
                 self.balances.insert((*account, *asset), new_balance);
                 self.reserve.insert(*asset, new_reserve);
                 self.credited_deposits.insert(*deposit_id);
@@ -569,10 +578,18 @@ impl LedgerState {
     }
 
     pub fn total_balances(&self, asset: AssetId) -> Amount {
+        // Checked, never saturating ([745-F1]): saturation here masked
+        // sum(balances) > reserve behind a total == reserve read. The
+        // frozen signature returns u64 (spec §4), and under I3/I4 the
+        // sum cannot overflow — every credit is checked against both
+        // the holder balance and the reserve, live and on replay — so
+        // an overflow is an internal invariant break and must fail
+        // loudly rather than silently clamp.
         self.balances
             .iter()
             .filter(|((_, a), _)| *a == asset)
-            .fold(0u64, |acc, (_, v)| acc.saturating_add(*v))
+            .try_fold(0u64, |acc, (_, v)| acc.checked_add(*v))
+            .expect("conservation invariant: sum(balances) exceeds u64::MAX")
     }
 
     pub fn current_epoch(&self) -> EpochId {
@@ -698,6 +715,76 @@ mod tests {
         assert_eq!(state.balance_of(&alice, 31), 10, "exhaustion refusal must change nothing");
         assert_eq!(state.nonce_of(&alice), u64::MAX);
         assert!(wal.records.is_empty(), "exhaustion refusal must not append to the WAL");
+    }
+
+    /// White-box only ([745-F1]): transfer credit-side overflow is
+    /// unreachable through the public API under I4 — sum(balances) ==
+    /// reserve <= u64::MAX bounds any sender by MAX - recipient — so
+    /// pin the checked credit here with a directly constructed state
+    /// whose balances deliberately exceed that bound. The transfer
+    /// must refuse with AmountOverflow and change nothing.
+    #[test]
+    fn transfer_credit_overflow_refused_white_box() {
+        let alice = [0x11u8; 33];
+        let bob = [0x22u8; 33];
+        let mut state = LedgerState::new();
+        state.balances.insert((alice, 31), 100);
+        state.balances.insert((bob, 31), u64::MAX - 5);
+        state.reserve.insert(31, u64::MAX);
+        let mut wal = VecWal::default();
+        let t = Transition::Transfer(SignedTransfer {
+            transfer: Transfer {
+                from: alice,
+                to: bob,
+                asset: 31,
+                amount: 10,
+                nonce: 0,
+            },
+            signature: [0u8; 64],
+        });
+        let r = state.apply_transition(&t, &AcceptSigs, &NoDeposits, &NoExits, &mut wal);
+        assert!(
+            matches!(r, Err(LedgerError::AmountOverflow)),
+            "credit past u64::MAX must fail as AmountOverflow, got {r:?}"
+        );
+        assert_eq!(state.balance_of(&alice, 31), 100, "overflow refusal must change nothing");
+        assert_eq!(state.balance_of(&bob, 31), u64::MAX - 5);
+        assert_eq!(state.nonce_of(&alice), 0, "overflow refusal must not consume the nonce");
+        assert!(wal.records.is_empty(), "overflow refusal must not append to the WAL");
+    }
+
+    /// A hand-built WAL whose peg-in credits overflow the asset
+    /// reserve across two holders could not have been produced by
+    /// `apply_transition` ([745-F1]); replay must refuse it with
+    /// AmountOverflow, not saturate the reserve and serve the state.
+    #[test]
+    fn replay_refuses_reserve_overflow_wal() {
+        let alice = [0x11u8; 33];
+        let bob = [0x22u8; 33];
+        let recs = vec![
+            WalRecord::PegInCredited {
+                deposit_id: [3; 36],
+                account: bob,
+                asset: 31,
+                amount: u64::MAX - 5,
+                exit_precommitment: None,
+            },
+            WalRecord::PegInCredited {
+                deposit_id: [4; 36],
+                account: alice,
+                asset: 31,
+                amount: 100,
+                exit_precommitment: None,
+            },
+        ];
+        let mut bytes = Vec::new();
+        for r in &recs {
+            bytes.extend_from_slice(&r.encode().expect("encode"));
+        }
+        assert!(
+            matches!(LedgerState::replay(&bytes), Err(LedgerError::AmountOverflow)),
+            "reserve-overflow WAL must refuse replay as AmountOverflow"
+        );
     }
 
     /// Replay must reproduce live state across an anchor, and must
