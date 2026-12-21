@@ -31,7 +31,8 @@ fn config() -> (MakerConfig, [u8; 32]) {
         csv_refund_blocks: 144,
         context: "mastercoin-swap:cp10:test".to_string(),
     };
-    (cfg, cfg.xmr_spend_pk())
+    let spend_pk = cfg.xmr_spend_pk();
+    (cfg, spend_pk)
 }
 
 #[test]

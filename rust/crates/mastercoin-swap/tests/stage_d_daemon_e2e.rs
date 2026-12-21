@@ -157,29 +157,31 @@ fn test_stage_d_rejects_tampered_dleq_forged_sig_and_duplicate_swap_id() {
             .expect("prove dleq");
     let sighash = sha256(b"taproot-claim-sighash-adversarial");
     let swap_id = compute_swap_id(&t_secp, &t_ed, &sighash);
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-d-taker-refund"))).x_only_bytes();
 
     // 0. Mismatched swap_id (replay under fresh swap_id) MUST be rejected
     let bogus_id = sha256(b"bogus-swap-id");
     assert!(
-        taker.propose_swap(&bogus_id, &t_secp, &t_ed, &proof, &sighash).is_err(),
+        taker.propose_swap(&bogus_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly).is_err(),
         "mismatched swap_id must be rejected"
     );
 
     // 1. Tamper 1 bit of DLEQ proof -> Maker MUST reject with 400 and never create a record
     let mut bad_proof = proof.clone();
     bad_proof.r_ed[0][0] ^= 0x01;
-    let bad_prop = taker.propose_swap(&swap_id, &t_secp, &t_ed, &bad_proof, &sighash);
+    let bad_prop = taker.propose_swap(&swap_id, &t_secp, &t_ed, &bad_proof, &sighash, &taker_refund_xonly);
     assert!(bad_prop.is_err(), "tampered DLEQ proof must be rejected");
     assert_eq!(maker.state.lock().unwrap().active_swap_count(), 0);
 
     // 2. Valid proposal succeeds
     let valid_prop = taker
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly)
         .expect("valid proposal");
     assert_eq!(valid_prop.swap_id, swap_id);
 
     // 3. Duplicate swap_id rejected (409 Conflict)
-    let dup = taker.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash);
+    let dup = taker.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly);
     assert!(dup.is_err(), "duplicate swap_id must be rejected");
 
     // 4. Forged 64-byte BIP-340 claim signature rejected (400 Bad Request)

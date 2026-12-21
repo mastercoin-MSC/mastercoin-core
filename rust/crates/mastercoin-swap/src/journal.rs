@@ -224,7 +224,9 @@ pub struct SwapJournalRecord {
     pub xmr_claim_dest_address: Option<String>,
     pub xmr_sweep_txid: Option<String>,
     /// Taker Tapscript refund x-only key for the dual-key CSV refund leaf.
-    /// `Some` selects `TaprootLockDescriptor::derive_dual_refund` on rebuild.
+    /// Journal rebuild re-derives the descriptor with
+    /// `TaprootLockDescriptor::derive_dual_refund` and fails closed when
+    /// this is `None` (a legacy single-key refund lock, 737-F2).
     pub taker_refund_xonly: Option<[u8; 32]>,
     /// Taker's refund adaptor pre-signature (encrypted under the maker's
     /// per-swap spend-share secp point), exchanged via `/swap/refund_presig`.

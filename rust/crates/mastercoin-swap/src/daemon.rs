@@ -14,11 +14,17 @@
 //!                           `lift_x(P_maker) + T_secp` (712-F2: no maker-only key path
 //!                           exists on this daemon), and the conveyed Monero view
 //!                           secret is derived per swap (712-F4).
-//! 2b. `POST /swap/refund_presig` — Taker registers its refund x-only key and
-//!                           refund adaptor pre-signature for the proposed swap.
-//!                           The daemon refuses to accept XMR funding (`/swap/fund`
-//!                           with an `xmr_lock_txid`) for a swap whose refund
-//!                           pre-signature is not yet registered (712-F2).
+//! 2b. `POST /swap/refund_presig` — Taker registers the refund adaptor
+//!                           pre-signature for the refund x-only key it bound into
+//!                           the lock at `/swap/propose` (the descriptor is always
+//!                           the dual-key refund form, `737-F2`). The daemon
+//!                           recomputes the canonical dual-refund sighash from the
+//!                           recorded funding outpoint and pre-verifies the
+//!                           pre-signature against the taker key and the maker's
+//!                           per-swap spend-share point before storing anything
+//!                           (`737-F3`). The daemon refuses to accept XMR funding
+//!                           (`/swap/fund` with an `xmr_lock_txid`) for a swap whose
+//!                           refund pre-signature is not yet registered (712-F2).
 //! 3. `POST /swap/settle`  — Taker independently re-derives the quoted P2TR + Monero lock
 //!                           addresses, verifies the Maker's pre-signature, completes the
 //!                           64-byte BIP-340 claim signature with secret `t`, and submits it;
@@ -38,6 +44,7 @@ use std::time::{Duration, Instant};
 use mastercoin_shielded::wallet_daemon::{http_request_via, ShieldedRecipient, ShieldedWallet};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
+use mastercoin_wire::tx::OutPoint;
 
 use crate::btc_rpc::{connect_tcp_or_socks5, BitcoinRpcClient};
 use crate::dleq::{
@@ -57,7 +64,7 @@ use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
     MoneroWalletRpcClient,
 };
-use crate::omni_leg::{validate_omni_lock_form, validate_timeout_ordering};
+use crate::omni_leg::{validate_omni_lock_form, validate_timeout_ordering, OmniPropertyLeg};
 use crate::secp340::{
     agg_internal_xonly, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
     bip340_adaptor_extract_agg_internal, bip340_adaptor_presign_agg_internal,
@@ -66,7 +73,9 @@ use crate::secp340::{
 };
 use crate::shielded_leg::{shielded_asset_symbol, ShieldedPoolLeg};
 use crate::swap_leg::{ClaimArtifact, SwapError, SwapLeg};
-use crate::taproot_leg::{TaprootLockDescriptor, TaprootNetwork};
+use crate::taproot_leg::{
+    verify_refund_adaptor_presig, BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork,
+};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16_384;
 const MAX_HTTP_BODY_BYTES: usize = 128_000;
@@ -126,6 +135,115 @@ fn p2tr_spk_from_xonly(xonly: &[u8; 32]) -> Vec<u8> {
     spk.push(0x20);
     spk.extend_from_slice(xonly);
     spk
+}
+
+/// Refund fee used for the canonical refund sighash when no live backend is
+/// configured. Matches the journal default (`btc_fee_sats` parse fallback),
+/// so the sighash verified at `/swap/refund_presig` equals the sighash the
+/// journal-rebuilt refund execution will later sign over (737-F3).
+const DEFAULT_BTC_REFUND_FEE_SATS: u64 = 500;
+
+/// Recompute the canonical dual-key CSV refund sighash for a daemon swap
+/// from first principles (737-F3): re-derive the descriptor with
+/// `derive_dual_refund`, require it to reproduce the lock address handed
+/// out at propose time, then hash the same refund template the
+/// journal-rebuilt leg will execute (funding outpoint from the record,
+/// quoted amount, journaled fee, maker P2TR refund destination). Building
+/// the sighash through the production leg types — never a parallel
+/// template — keeps verification and execution in lockstep.
+#[allow(clippy::too_many_arguments)]
+fn canonical_daemon_refund_sighash(
+    asset_mode: &SwapAssetMode,
+    btc_network: TaprootNetwork,
+    btc_internal_xonly: [u8; 32],
+    maker_refund_xonly: [u8; 32],
+    taker_refund_xonly: [u8; 32],
+    csv_refund_blocks: u32,
+    expected_output_xonly: &[u8; 32],
+    expected_address: &str,
+    funding_txid: &str,
+    funding_vout: u32,
+    btc_amount_sats: u64,
+    fee_sats: u64,
+    t_secp: &[u8; 33],
+    claim_presig: &Bip340AdaptorPreSig,
+) -> Result<[u8; 32], SwapError> {
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        btc_network,
+        btc_internal_xonly,
+        maker_refund_xonly,
+        taker_refund_xonly,
+        csv_refund_blocks,
+    )?;
+    if &desc.output_xonly != expected_output_xonly || desc.address != expected_address {
+        return Err(SwapError::InvalidProof(
+            "re-derived dual-refund descriptor does not reproduce the proposed lock".to_string(),
+        ));
+    }
+    let funding_outpoint = OutPoint::from_display_hex(funding_txid, funding_vout)
+        .map_err(|e| SwapError::InvalidState(format!("invalid recorded funding txid: {e}")))?;
+    let refund_dest_script_pubkey = p2tr_spk_from_xonly(&maker_refund_xonly);
+    let adaptor_point = parse_secp_compressed(t_secp)
+        .ok_or_else(|| SwapError::InvalidProof("invalid recorded t_secp point".to_string()))?;
+    match asset_mode {
+        SwapAssetMode::L1Omni {
+            property_id,
+            property_amount,
+        } => {
+            let leg = OmniPropertyLeg {
+                property_id: *property_id,
+                property_amount: *property_amount,
+                descriptor: desc,
+                funding_outpoint,
+                funding_btc_sats: btc_amount_sats,
+                funding_confirmations: 0,
+                min_confs: 1,
+                claim_dest_script_pubkey: Vec::new(),
+                refund_dest_script_pubkey,
+                fee_sats,
+                adaptor_point,
+                adaptor_presig: claim_presig.clone(),
+                maker_refund_sk: None,
+                agg_internal_claim: true,
+            };
+            leg.refund_sighash()
+        }
+        _ => {
+            let leg = BitcoinTaprootLeg {
+                descriptor: desc,
+                funding_outpoint,
+                funding_amount_sats: btc_amount_sats,
+                funding_confirmations: 0,
+                min_confs: 1,
+                claim_dest_script_pubkey: Vec::new(),
+                refund_dest_script_pubkey,
+                fee_sats,
+                adaptor_point,
+                adaptor_presig: claim_presig.clone(),
+                maker_refund_sk: None,
+                agg_internal_claim: true,
+            };
+            leg.refund_sighash()
+        }
+    }
+}
+
+/// Maker per-swap spend-share secp256k1 point for `share_le` (the Ed25519
+/// little-endian encoding of the same integer). This is the adaptor point
+/// the taker's refund pre-signature must be encrypted under: completing it
+/// on a maker refund is what reveals the share to the taker (737-F3).
+fn maker_share_secp_point(share_le: &[u8; 32]) -> Option<AffinePoint> {
+    let mut share_be = *share_le;
+    share_be.reverse();
+    let scalar = Scalar::from_be_bytes_exact(&share_be);
+    zeroize_bytes(&mut share_be);
+    let mut scalar = scalar?;
+    if scalar.is_zero() {
+        return None;
+    }
+    let point = mul_g_ct(scalar);
+    scalar.zeroize();
+    Some(point)
 }
 
 /// Escape a string for safe embedding inside a JSON string literal.
@@ -617,7 +735,9 @@ struct MakerSwapRecord {
     /// proposals, which have no Taproot leg.
     agg_internal_claim: bool,
     presig: Bip340AdaptorPreSig,
-    /// Taker refund x-only key registered via `/swap/refund_presig`.
+    /// Taker refund x-only key bound into the dual-key refund leaf at
+    /// `/swap/propose` (737-F2); `None` only for shielded proposals, which
+    /// have no Taproot leg.
     taker_refund_xonly: Option<[u8; 32]>,
     /// Taker refund adaptor pre-signature registered via
     /// `/swap/refund_presig`; XMR funding is refused until present (712-F2).
@@ -963,7 +1083,11 @@ impl MakerSwapState {
             xmr_sweep_txid: rec.xmr_sweep_txid.clone(),
             taker_refund_xonly: rec.taker_refund_xonly,
             refund_presig: rec.refund_presig.clone(),
-            maker_share_secp: None,
+            // Secp point of this record's per-swap spend share (737-F3):
+            // journaled so crash-recovery refund completion can cross-check
+            // the share secret it completes the refund presig with.
+            maker_share_secp: maker_share_secp_point(&rec.maker_xmr_spend_share_le)
+                .map(|pt| pt.to_compressed_bytes()),
             // Journaled so the used-spend-share registry can be rebuilt
             // from disk after a restart (712-F5).
             maker_xmr_spend_pk: Some(rec.maker_xmr_spend_pk),
@@ -1236,28 +1360,33 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
     }
 
     if req_line.starts_with("POST /swap/propose ") {
-        let (Some(id_hex), Some(ts_hex), Some(te_hex), Some(dleq_hex), Some(sh_hex)) = (
+        let (Some(id_hex), Some(ts_hex), Some(te_hex), Some(dleq_hex), Some(sh_hex), Some(rx_hex)) = (
             extract_json_str(&body, "swap_id"),
             extract_json_str(&body, "t_secp"),
             extract_json_str(&body, "t_ed"),
             extract_json_str(&body, "dleq_hex"),
             extract_json_str(&body, "claim_sighash"),
+            // 737-F2: the taker refund key is bound into the lock descriptor
+            // here, before any lock address exists — the refund leaf is
+            // dual-key from birth, never upgraded later.
+            extract_json_str(&body, "taker_refund_xonly"),
         ) else {
             write_error(stream, "400 Bad Request", "missing propose fields");
             return;
         };
 
-        let (Ok(id_v), Ok(ts_v), Ok(te_v), Ok(dleq_v), Ok(sh_v)) = (
+        let (Ok(id_v), Ok(ts_v), Ok(te_v), Ok(dleq_v), Ok(sh_v), Ok(rx_v)) = (
             hex::decode(&id_hex),
             hex::decode(&ts_hex),
             hex::decode(&te_hex),
             hex::decode(&dleq_hex),
             hex::decode(&sh_hex),
+            hex::decode(&rx_hex),
         ) else {
             write_error(stream, "400 Bad Request", "invalid hex in propose");
             return;
         };
-        if id_v.len() != 32 || ts_v.len() != 33 || te_v.len() != 32 || sh_v.len() != 32 {
+        if id_v.len() != 32 || ts_v.len() != 33 || te_v.len() != 32 || sh_v.len() != 32 || rx_v.len() != 32 {
             write_error(stream, "400 Bad Request", "invalid field lengths");
             return;
         }
@@ -1265,6 +1394,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let t_secp: [u8; 33] = ts_v.try_into().unwrap();
         let t_ed: [u8; 32] = te_v.try_into().unwrap();
         let claim_sighash: [u8; 32] = sh_v.try_into().unwrap();
+        let taker_refund_xonly: [u8; 32] = rx_v.try_into().unwrap();
+        if AffinePoint::lift_x(&taker_refund_xonly).is_none() {
+            write_error(stream, "400 Bad Request", "invalid taker_refund_xonly point");
+            return;
+        }
 
         // Bind swap_id deterministically to (t_secp, t_ed, claim_sighash)
         if swap_id != compute_swap_id(&t_secp, &t_ed, &claim_sighash) {
@@ -1359,10 +1493,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "400 Bad Request", "degenerate aggregate internal key");
             return;
         };
-        let desc = match TaprootLockDescriptor::derive(
+        // 737-F2: the refund leaf is the dual-key form — after the CSV
+        // deadline the maker must also complete the taker's refund
+        // adaptor pre-signature, revealing its Monero spend share. There
+        // is no 1-key maker refund on this daemon.
+        let desc = match TaprootLockDescriptor::derive_dual_refund(
             st.config.btc_network,
             internal_x,
             st.config.refund_xonly,
+            taker_refund_xonly,
             st.config.csv_refund_blocks,
         ) {
             Ok(d) => d,
@@ -1446,7 +1585,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_internal_xonly: internal_x,
             agg_internal_claim: true,
             presig,
-            taker_refund_xonly: None,
+            taker_refund_xonly: Some(taker_refund_xonly),
             refund_presig: None,
             taker_msc1_address: None,
             shielded_lock_in_progress: false,
@@ -1527,29 +1666,202 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             s_hat: s_v.try_into().unwrap(),
             negated_t,
         };
+        // 737-F3: snapshot everything verification needs, verify OUTSIDE
+        // the state mutex (pure-Rust field arithmetic must not serialize
+        // the daemon), and only then re-lock to store. Nothing is
+        // accepted — and nothing is mutated — before the pre-signature
+        // pre-verifies against the counterparty key over the recomputed
+        // canonical refund sighash.
+        enum PresigGate {
+            UnknownSwap,
+            AlreadySettled,
+            NoTaprootRefundLeg,
+            KeyMismatch,
+            AlreadyRegistered,
+            ConflictingRegistration,
+            BtcFundingMissing,
+            Verify {
+                asset_mode: SwapAssetMode,
+                btc_network: TaprootNetwork,
+                btc_internal_xonly: [u8; 32],
+                maker_refund_xonly: [u8; 32],
+                csv_refund_blocks: u32,
+                btc_output_xonly: [u8; 32],
+                btc_p2tr_address: String,
+                btc_funding_txid: String,
+                btc_funding_vout: u32,
+                btc_amount_sats: u64,
+                fee_sats: u64,
+                t_secp: [u8; 33],
+                claim_presig: Bip340AdaptorPreSig,
+                maker_share_le: [u8; 32],
+            },
+        }
+        let gate = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            match st.records.get(&swap_id) {
+                None => PresigGate::UnknownSwap,
+                Some(rec) if rec.claimed => PresigGate::AlreadySettled,
+                Some(rec) if !rec.agg_internal_claim => PresigGate::NoTaprootRefundLeg,
+                Some(rec) if rec.taker_refund_xonly != Some(taker_refund_xonly) => {
+                    PresigGate::KeyMismatch
+                }
+                Some(rec) => match &rec.refund_presig {
+                    Some(existing) if *existing == refund_presig => {
+                        PresigGate::AlreadyRegistered
+                    }
+                    Some(_) => PresigGate::ConflictingRegistration,
+                    None => match (&rec.btc_funding_txid, rec.btc_funding_vout) {
+                        (Some(txid), Some(vout)) => PresigGate::Verify {
+                            asset_mode: st.asset_mode.clone(),
+                            btc_network: st.config.btc_network,
+                            btc_internal_xonly: rec.btc_internal_xonly,
+                            maker_refund_xonly: st.config.refund_xonly,
+                            csv_refund_blocks: st.config.csv_refund_blocks,
+                            btc_output_xonly: rec.btc_output_xonly,
+                            btc_p2tr_address: rec.btc_p2tr_address.clone(),
+                            btc_funding_txid: txid.clone(),
+                            btc_funding_vout: vout,
+                            btc_amount_sats: st.config.btc_amount_sats,
+                            fee_sats: st
+                                .live
+                                .as_ref()
+                                .map(|l| l.btc_fee_sats)
+                                .unwrap_or(DEFAULT_BTC_REFUND_FEE_SATS),
+                            t_secp: rec.t_secp,
+                            claim_presig: rec.presig.clone(),
+                            maker_share_le: rec.maker_xmr_spend_share_le,
+                        },
+                        _ => PresigGate::BtcFundingMissing,
+                    },
+                },
+            }
+        };
+        let mut gate = gate;
+        match &mut gate {
+            PresigGate::UnknownSwap => {
+                write_error(stream, "404 Not Found", "unknown swap_id");
+                return;
+            }
+            PresigGate::AlreadySettled => {
+                write_error(stream, "409 Conflict", "swap already settled; cannot register refund presig");
+                return;
+            }
+            PresigGate::NoTaprootRefundLeg => {
+                write_error(stream, "409 Conflict", "swap has no Taproot refund leg");
+                return;
+            }
+            PresigGate::KeyMismatch => {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "taker_refund_xonly does not match the refund key bound into the lock at propose",
+                );
+                return;
+            }
+            PresigGate::AlreadyRegistered => {
+                // Identical re-registration of an already-verified
+                // pre-signature is an idempotent no-op.
+                let resp = format!(r#"{{"ok":true,"swap_id":"{}","refund_presig_registered":true}}"#, hex::encode(&swap_id));
+                write_json(stream, "200 OK", &resp);
+                return;
+            }
+            PresigGate::ConflictingRegistration => {
+                write_error(stream, "409 Conflict", "a different refund presig is already registered for this swap");
+                return;
+            }
+            PresigGate::BtcFundingMissing => {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "register BTC funding (POST /swap/fund with btc_funding_txid) before the refund presig so its sighash can be recomputed and verified",
+                );
+                return;
+            }
+            PresigGate::Verify {
+                asset_mode,
+                btc_network,
+                btc_internal_xonly,
+                maker_refund_xonly,
+                csv_refund_blocks,
+                btc_output_xonly,
+                btc_p2tr_address,
+                btc_funding_txid,
+                btc_funding_vout,
+                btc_amount_sats,
+                fee_sats,
+                t_secp,
+                claim_presig,
+                maker_share_le,
+            } => {
+                let sighash = canonical_daemon_refund_sighash(
+                    asset_mode,
+                    *btc_network,
+                    *btc_internal_xonly,
+                    *maker_refund_xonly,
+                    taker_refund_xonly,
+                    *csv_refund_blocks,
+                    btc_output_xonly,
+                    btc_p2tr_address,
+                    btc_funding_txid,
+                    *btc_funding_vout,
+                    *btc_amount_sats,
+                    *fee_sats,
+                    t_secp,
+                    claim_presig,
+                );
+                let share_point = maker_share_secp_point(maker_share_le);
+                zeroize_bytes(maker_share_le);
+                let verified = match (sighash, share_point) {
+                    (Ok(sighash), Some(share_point)) => verify_refund_adaptor_presig(
+                        &taker_refund_xonly,
+                        share_point,
+                        &sighash,
+                        &refund_presig,
+                    ),
+                    _ => false,
+                };
+                if !verified {
+                    write_error(
+                        stream,
+                        "400 Bad Request",
+                        "refund presig failed BIP-340 adaptor pre-verification against the taker refund key and recomputed refund sighash",
+                    );
+                    return;
+                }
+            }
+        }
+        // Verified. Re-lock and re-check the record still matches the
+        // snapshot before storing (a settle or conflicting registration
+        // may have landed while verification ran unlocked).
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = st.records.get_mut(&swap_id) else {
             write_error(stream, "404 Not Found", "unknown swap_id");
             return;
         };
-        if rec.claimed {
-            write_error(stream, "409 Conflict", "swap already settled; cannot register refund presig");
+        if rec.claimed || rec.taker_refund_xonly != Some(taker_refund_xonly) {
+            write_error(stream, "409 Conflict", "swap state changed during refund presig verification");
             return;
         }
         if let Some(existing) = &rec.refund_presig {
-            if *existing != refund_presig || rec.taker_refund_xonly != Some(taker_refund_xonly) {
+            if *existing != refund_presig {
                 write_error(stream, "409 Conflict", "a different refund presig is already registered for this swap");
                 return;
             }
-            // Identical re-registration is an idempotent no-op.
             let resp = format!(r#"{{"ok":true,"swap_id":"{}","refund_presig_registered":true}}"#, hex::encode(&swap_id));
             write_json(stream, "200 OK", &resp);
             return;
         }
-        rec.taker_refund_xonly = Some(taker_refund_xonly);
         rec.refund_presig = Some(refund_presig);
         let rec_clone = rec.clone();
-        if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::Proposed) {
+        let phase = if rec_clone.xmr_lock_txid.is_some() {
+            SwapPhase::XmrFunded
+        } else if rec_clone.btc_funding_txid.is_some() {
+            SwapPhase::BtcFunded
+        } else {
+            SwapPhase::Proposed
+        };
+        if let Err(e) = st.persist_record(&swap_id, &rec_clone, phase) {
             write_error(stream, "500 Internal Server Error", &format!("journal save failed: {e}"));
             return;
         }
@@ -2930,7 +3242,10 @@ impl TakerSwapClient {
         })
     }
 
-    /// Submit `(T_secp, T_ed, dleq_proof, claim_sighash)` to `POST /swap/propose`.
+    /// Submit `(T_secp, T_ed, dleq_proof, claim_sighash, taker_refund_xonly)`
+    /// to `POST /swap/propose`. The taker refund x-only key is bound into
+    /// the dual-key CSV refund leaf of the lock descriptor the maker
+    /// derives in response (737-F2).
     pub fn propose_swap(
         &self,
         swap_id: &[u8; 32],
@@ -2938,15 +3253,17 @@ impl TakerSwapClient {
         t_ed: &[u8; 32],
         proof: &CrossCurveDLEQProof,
         claim_sighash: &[u8; 32],
+        taker_refund_xonly: &[u8; 32],
     ) -> Result<SwapProposalResponse, SwapError> {
         let dleq_bytes = encode_dleq_proof(proof)?;
         let req_body = format!(
-            r#"{{"swap_id":"{}","t_secp":"{}","t_ed":"{}","dleq_hex":"{}","claim_sighash":"{}"}}"#,
+            r#"{{"swap_id":"{}","t_secp":"{}","t_ed":"{}","dleq_hex":"{}","claim_sighash":"{}","taker_refund_xonly":"{}"}}"#,
             hex::encode(swap_id),
             hex::encode(t_secp),
             hex::encode(t_ed),
             hex::encode(&dleq_bytes),
-            hex::encode(claim_sighash)
+            hex::encode(claim_sighash),
+            hex::encode(taker_refund_xonly)
         );
         let (code, mut body) = self.http_call("POST", "/swap/propose", Some(&req_body))?;
         if code != 200 {
@@ -3008,9 +3325,13 @@ impl TakerSwapClient {
         parsed
     }
 
-    /// Register the taker refund x-only key + refund adaptor pre-signature
-    /// via `POST /swap/refund_presig` (required before the maker accepts
-    /// XMR funding for the swap, 712-F2).
+    /// Register the refund adaptor pre-signature for the refund key bound
+    /// at propose via `POST /swap/refund_presig` (required before the
+    /// maker accepts XMR funding for the swap, 712-F2). The maker
+    /// recomputes the canonical dual-refund sighash and pre-verifies the
+    /// pre-signature before storing it (737-F3), so BTC funding must be
+    /// registered first and `taker_refund_xonly` must be the exact key
+    /// passed to [`Self::propose_swap`].
     pub fn submit_refund_presig(
         &self,
         swap_id: &[u8; 32],
@@ -3367,7 +3688,25 @@ impl TakerSwapClient {
         assert_eq!(p_ed, t_ed);
 
         let swap_id = compute_swap_id(&t_secp, &t_ed, &claim_sighash);
-        let proposal = self.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)?;
+        // 737-F2: this convenience flow settles by claim immediately, so
+        // it binds a fresh ephemeral taker refund key into the dual-key
+        // refund leaf and drops the secret. Takers that must survive to
+        // the refund path drive `propose_swap` themselves with a refund
+        // key whose secret they retain.
+        let mut refund_seed = [0u8; 32];
+        fill_os_random(&mut refund_seed);
+        let mut ephemeral_refund_sk = Scalar::from_be_bytes_mod_n(&refund_seed);
+        zeroize_bytes(&mut refund_seed);
+        let taker_refund_xonly = mul_g_ct(ephemeral_refund_sk).x_only_bytes();
+        ephemeral_refund_sk.zeroize();
+        let proposal = self.propose_swap(
+            &swap_id,
+            &t_secp,
+            &t_ed,
+            &proof,
+            &claim_sighash,
+            &taker_refund_xonly,
+        )?;
 
         // Taker MUST independently re-derive BOTH lock descriptors from `quote` + `t_ed`
         // before verifying the pre-signature or revealing `t`!
@@ -3386,10 +3725,14 @@ impl TakerSwapClient {
                 "aggregate internal key equals maker solo key; refusing".to_string(),
             ));
         }
-        let expected_desc = TaprootLockDescriptor::derive(
+        // 737-F2: re-derive the DUAL-key refund descriptor. A maker still
+        // offering the 1-key maker refund leaf produces a different
+        // descriptor and is refused below.
+        let expected_desc = TaprootLockDescriptor::derive_dual_refund(
             quote.btc_network,
             agg_internal_x,
             quote.maker_refund_xonly,
+            taker_refund_xonly,
             quote.csv_refund_blocks,
         )?;
         if proposal.btc_output_xonly != expected_desc.output_xonly

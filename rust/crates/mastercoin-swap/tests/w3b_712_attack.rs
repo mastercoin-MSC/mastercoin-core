@@ -14,8 +14,15 @@ use mastercoin_swap::dleq::{
 use mastercoin_swap::journal::SwapJournal;
 use mastercoin_swap::monero_leg::{monero_public_from_secret_le, MoneroNetwork};
 use mastercoin_swap::omni_leg::{validate_omni_lock_form, validate_timeout_ordering};
-use mastercoin_swap::secp340::{bip340_sign, bip340_verify, mul_g_ct, taproot_tweak_seckey, Scalar};
-use mastercoin_swap::taproot_leg::{TaprootLockDescriptor, TaprootNetwork};
+use mastercoin_swap::secp340::{
+    agg_internal_xonly, bip340_sign, bip340_verify, mul_g_ct, taproot_tweak_seckey,
+    Bip340AdaptorPreSig, Scalar,
+};
+use mastercoin_swap::swap_leg::SwapLeg;
+use mastercoin_swap::taproot_leg::{
+    presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork,
+};
+use mastercoin_wire::tx::OutPoint;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
@@ -84,19 +91,82 @@ fn f2_attack_maker_solo_key_cannot_sweep_daemon_lock_at_block_zero() {
     );
 }
 
-#[test]
-fn f2_attack_xmr_funding_refused_until_refund_presig_registered() {
-    let server = MakerSwapServer::start("127.0.0.1:0", config()).expect("start maker");
-    let client = TakerSwapClient::new(server.bind_addr.clone());
+/// 737 repair helpers: rebuild, taker-side, the exact dual-refund leg the
+/// daemon re-derives server-side, so tests can mint a refund pre-signature
+/// the daemon's 737-F3 verification must accept (and variants it must
+/// refuse). The maker share point is derived from the test's own
+/// `MakerConfig` via its public per-swap share derivation.
+fn daemon_dual_leg(
+    quote: &mastercoin_swap::daemon::MakerQuote,
+    t_scalar: Scalar,
+    taker_refund_xonly: [u8; 32],
+    btc_txid: &str,
+) -> BitcoinTaprootLeg {
+    let agg_x = agg_internal_xonly(&quote.maker_internal_xonly, mul_g_ct(t_scalar)).unwrap();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        quote.btc_network,
+        agg_x,
+        quote.maker_refund_xonly,
+        taker_refund_xonly,
+        quote.csv_refund_blocks,
+    )
+    .unwrap();
+    let mut refund_dest = vec![0x51, 0x20];
+    refund_dest.extend_from_slice(&quote.maker_refund_xonly);
+    BitcoinTaprootLeg {
+        descriptor: desc,
+        funding_outpoint: OutPoint::from_display_hex(btc_txid, 0).unwrap(),
+        funding_amount_sats: quote.btc_amount_sats,
+        funding_confirmations: 1,
+        min_confs: 1,
+        claim_dest_script_pubkey: Vec::new(),
+        refund_dest_script_pubkey: refund_dest,
+        fee_sats: 500,
+        adaptor_point: mul_g_ct(t_scalar),
+        adaptor_presig: Bip340AdaptorPreSig {
+            r_compressed: [0x02; 33],
+            s_hat: [0u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: None,
+        agg_internal_claim: true,
+    }
+}
+
+fn maker_share_point(swap_id: &[u8; 32]) -> mastercoin_swap::secp340::AffinePoint {
+    let share_le = config().xmr_spend_share_le_for_swap(swap_id);
+    let mut share_be = share_le;
+    share_be.reverse();
+    mul_g_ct(Scalar::from_be_bytes_exact(&share_be).expect("share scalar"))
+}
+
+fn propose_with_refund_key(
+    client: &TakerSwapClient,
+    sighash: [u8; 32],
+    taker_refund_xonly: &[u8; 32],
+) -> ([u8; 32], Scalar, mastercoin_swap::daemon::MakerQuote, mastercoin_swap::daemon::SwapProposalResponse) {
     let quote = client.fetch_quote().unwrap();
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
     let (_, _, proof) =
         prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
-    let sighash = sha256(b"w3b-f2-fund-sighash");
     let swap_id = compute_swap_id(&t_secp, &t_ed, &sighash);
     let proposal = client
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, taker_refund_xonly)
         .unwrap();
+    (swap_id, secret.to_secp_scalar(), quote, proposal)
+}
+
+#[test]
+fn f2_attack_xmr_funding_refused_until_refund_presig_registered() {
+    let server = MakerSwapServer::start("127.0.0.1:0", config()).expect("start maker");
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w3b-taker-refund"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let (swap_id, t_scalar, quote, proposal) = propose_with_refund_key(
+        &client,
+        sha256(b"w3b-f2-fund-sighash"),
+        &taker_refund_xonly,
+    );
     let id_hex = hex::encode(&swap_id);
     let xmr_txid = "cd".repeat(32);
 
@@ -109,11 +179,28 @@ fn f2_attack_xmr_funding_refused_until_refund_presig_registered() {
     assert!(refused.starts_with("HTTP/1.1 409"), "got: {refused}");
     assert!(refused.contains("refund presig required"));
 
-    let taker_refund_xonly =
-        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w3b-taker-refund"))).x_only_bytes();
+    // 737-F3 ordering: register BTC funding, then a REAL refund presig
+    // (the claim presig this test previously submitted is now refused —
+    // see the dedicated F3 attack test).
+    let btc_txid = "ab".repeat(32);
+    let btc_funded = post_raw(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{id_hex}","btc_funding_txid":"{btc_txid}","btc_funding_vout":0}}"#),
+    );
+    assert!(btc_funded.starts_with("HTTP/1.1 200"), "got: {btc_funded}");
+    let leg = daemon_dual_leg(&quote, t_scalar, taker_refund_xonly, &btc_txid);
+    assert_eq!(proposal.btc_output_xonly, leg.descriptor.output_xonly);
+    let refund_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        maker_share_point(&swap_id),
+        &leg.refund_sighash().unwrap(),
+        &sha256(b"w3b-f2-refund-presig-nonce"),
+    )
+    .unwrap();
     client
-        .submit_refund_presig(&swap_id, &taker_refund_xonly, &proposal.presig)
-        .expect("register refund presig");
+        .submit_refund_presig(&swap_id, &taker_refund_xonly, &refund_presig)
+        .expect("register verified refund presig");
 
     let accepted = post_raw(
         &server.bind_addr,
@@ -167,8 +254,10 @@ fn f5_attack_replayed_proposal_after_restart_cannot_rebind_used_share() {
     let quote = client1.fetch_quote().unwrap();
     let (_, _, proof) =
         prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w3b-f5-taker-refund"))).x_only_bytes();
     client1
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly)
         .expect("first proposal binds the share");
     server1.stop();
 
@@ -177,7 +266,7 @@ fn f5_attack_replayed_proposal_after_restart_cannot_rebind_used_share() {
     let server2 =
         MakerSwapServer::start_with_live("127.0.0.1:0", config(), live()).expect("start 2");
     let client2 = TakerSwapClient::new(server2.bind_addr.clone());
-    let replay = client2.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash);
+    let replay = client2.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly);
     assert!(replay.is_err(), "replayed proposal after restart must be refused");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -192,4 +281,174 @@ fn f3_attack_mainnet_omni_p2tr_csv_and_misordered_timeouts_refused() {
     assert!(validate_timeout_ordering(144, 10).is_ok());
     // Existing regtest harness shape (6 blocks vs 10 XMR confs) stays valid.
     assert!(validate_timeout_ordering(6, 10).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// 737 repair attack tests (dispatch of 2026-12-20). Each attack is run
+// against the live daemon and shown refused.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f3_attack_refund_presig_garbage_wrong_sighash_wrong_key_rejected_valid_accepted() {
+    let server = MakerSwapServer::start("127.0.0.1:0", config()).expect("start maker");
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w3b-737-taker-refund"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let (swap_id, t_scalar, quote, proposal) =
+        propose_with_refund_key(&client, sha256(b"w3b-737-f3-sighash"), &taker_refund_xonly);
+    let id_hex = hex::encode(&swap_id);
+    let share_pt = maker_share_point(&swap_id);
+    let btc_txid = "ef".repeat(32);
+    let leg = daemon_dual_leg(&quote, t_scalar, taker_refund_xonly, &btc_txid);
+    assert_eq!(proposal.btc_output_xonly, leg.descriptor.output_xonly);
+    let refund_sighash = leg.refund_sighash().unwrap();
+    let valid_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        share_pt,
+        &refund_sighash,
+        &sha256(b"w3b-737-valid-nonce"),
+    )
+    .unwrap();
+    let submit = |xonly: &[u8; 32], pre: &Bip340AdaptorPreSig| -> String {
+        post_raw(
+            &server.bind_addr,
+            "/swap/refund_presig",
+            &format!(
+                r#"{{"swap_id":"{id_hex}","taker_refund_xonly":"{}","refund_presig_r":"{}","refund_presig_s_hat":"{}","refund_presig_negated_t":{}}}"#,
+                hex::encode(xonly),
+                hex::encode(&pre.r_compressed),
+                hex::encode(&pre.s_hat),
+                pre.negated_t
+            ),
+        )
+    };
+    let xmr_fund = || -> String {
+        post_raw(
+            &server.bind_addr,
+            "/swap/fund",
+            &format!(r#"{{"swap_id":"{id_hex}","xmr_lock_txid":"{}"}}"#, "cd".repeat(32)),
+        )
+    };
+
+    // (0) Ordering: even a VALID presig is refused before BTC funding is
+    // registered — the daemon cannot recompute the sighash yet.
+    let early = submit(&taker_refund_xonly, &valid_presig);
+    assert!(early.starts_with("HTTP/1.1 409"), "got: {early}");
+    assert!(early.contains("register BTC funding"), "got: {early}");
+
+    let btc_funded = post_raw(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{id_hex}","btc_funding_txid":"{btc_txid}","btc_funding_vout":0}}"#),
+    );
+    assert!(btc_funded.starts_with("HTTP/1.1 200"), "got: {btc_funded}");
+
+    // (1) Garbage signature (length-valid, cryptographically void).
+    let garbage = Bip340AdaptorPreSig {
+        r_compressed: mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"garbage-r"))).to_compressed_bytes(),
+        s_hat: sha256(b"garbage-s"),
+        negated_t: false,
+    };
+    let refused = submit(&taker_refund_xonly, &garbage);
+    assert!(refused.starts_with("HTTP/1.1 400"), "got: {refused}");
+    assert!(refused.contains("pre-verification"), "got: {refused}");
+
+    // (2) Genuine taker signature over the WRONG sighash.
+    let wrong_sighash_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        share_pt,
+        &sha256(b"not-the-refund-sighash"),
+        &sha256(b"w3b-737-wrong-sighash-nonce"),
+    )
+    .unwrap();
+    let refused = submit(&taker_refund_xonly, &wrong_sighash_presig);
+    assert!(refused.starts_with("HTTP/1.1 400"), "got: {refused}");
+    // The claim presig the old test passed off as a refund presig is a
+    // wrong-sighash/wrong-key hybrid and is refused too.
+    let refused = submit(&taker_refund_xonly, &proposal.presig);
+    assert!(refused.starts_with("HTTP/1.1 400"), "got: {refused}");
+
+    // (3) Signature from the WRONG key over the correct sighash.
+    let attacker_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w3b-737-attacker"));
+    let wrong_key_presig = presign_refund_adaptor(
+        attacker_sk,
+        share_pt,
+        &refund_sighash,
+        &sha256(b"w3b-737-wrong-key-nonce"),
+    )
+    .unwrap();
+    let refused = submit(&taker_refund_xonly, &wrong_key_presig);
+    assert!(refused.starts_with("HTTP/1.1 400"), "got: {refused}");
+    // (3b) Valid presig presented under a DIFFERENT refund key than the
+    // one bound into the lock at propose: refused before verification.
+    let refused = submit(&mul_g_ct(attacker_sk).x_only_bytes(), &valid_presig);
+    assert!(refused.starts_with("HTTP/1.1 409"), "got: {refused}");
+
+    // Nothing was stored by any refusal: XMR funding is still gated.
+    let gated = xmr_fund();
+    assert!(gated.starts_with("HTTP/1.1 409"), "got: {gated}");
+    assert!(gated.contains("refund presig required"), "got: {gated}");
+
+    // (4) The valid counterparty presig is accepted, arms XMR funding,
+    // and identical re-registration is an idempotent no-op.
+    let accepted = submit(&taker_refund_xonly, &valid_presig);
+    assert!(accepted.starts_with("HTTP/1.1 200"), "got: {accepted}");
+    let again = submit(&taker_refund_xonly, &valid_presig);
+    assert!(again.starts_with("HTTP/1.1 200"), "got: {again}");
+    let funded = xmr_fund();
+    assert!(funded.starts_with("HTTP/1.1 200"), "got: {funded}");
+}
+
+#[test]
+fn f2_repair_attack_maker_solo_refund_sweep_refused_after_taker_funds_xmr() {
+    let server = MakerSwapServer::start("127.0.0.1:0", config()).expect("start maker");
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w3b-737-f2-taker-refund"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let (swap_id, t_scalar, quote, proposal) =
+        propose_with_refund_key(&client, sha256(b"w3b-737-f2-sighash"), &taker_refund_xonly);
+    let id_hex = hex::encode(&swap_id);
+    let btc_txid = "ab".repeat(32);
+    let btc_funded = post_raw(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{id_hex}","btc_funding_txid":"{btc_txid}","btc_funding_vout":0}}"#),
+    );
+    assert!(btc_funded.starts_with("HTTP/1.1 200"), "got: {btc_funded}");
+    let mut leg = daemon_dual_leg(&quote, t_scalar, taker_refund_xonly, &btc_txid);
+    assert_eq!(proposal.btc_output_xonly, leg.descriptor.output_xonly);
+    let refund_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        maker_share_point(&swap_id),
+        &leg.refund_sighash().unwrap(),
+        &sha256(b"w3b-737-f2-presig-nonce"),
+    )
+    .unwrap();
+    client
+        .submit_refund_presig(&swap_id, &taker_refund_xonly, &refund_presig)
+        .expect("register verified refund presig");
+    // Taker funds XMR — the exact moment the old 1-key refund let the
+    // maker walk away with both legs.
+    let xmr_funded = post_raw(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{id_hex}","xmr_lock_txid":"{}"}}"#, "cd".repeat(32)),
+    );
+    assert!(xmr_funded.starts_with("HTTP/1.1 200"), "got: {xmr_funded}");
+
+    // Attack: maker builds the old single-signature CSV refund with its
+    // own refund secret alone. The dual-key leaf refuses it.
+    let maker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w3b-refund"));
+    leg.maker_refund_sk = Some(maker_refund_sk);
+    let solo = leg.build_refund();
+    assert!(
+        solo.is_err(),
+        "maker solo refund must be refused on the dual-key daemon lock"
+    );
+    assert!(solo.unwrap_err().to_string().contains("not the single-key leaf"));
+    // And the daemon lock is not the single-key descriptor at all: a
+    // maker-only refund signature does not verify as a dual witness.
+    let sighash = leg.refund_sighash().unwrap();
+    let maker_only_sig = bip340_sign(maker_refund_sk, &sighash, &sha256(b"w3b-737-solo-aux")).unwrap();
+    assert!(leg.build_refund_dual(&taker_refund_xonly, &maker_only_sig).is_err());
 }

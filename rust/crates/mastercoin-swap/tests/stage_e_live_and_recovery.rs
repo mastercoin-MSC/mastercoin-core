@@ -123,10 +123,15 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     let refund_x = mul_g_ct(refund_sk).x_only_bytes();
     let csv_blocks = 6u32;
 
-    let desc = TaprootLockDescriptor::derive(
+    // 737-F2: journal rebuilds are dual-key only, so the fixture lock is
+    // the dual-key refund form from the start.
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-taker-refund-sk"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
         TaprootNetwork::Regtest,
         internal_x,
         refund_x,
+        taker_refund_xonly,
         csv_blocks,
     )
     .expect("derive desc");
@@ -179,6 +184,21 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     )
     .unwrap();
     leg.adaptor_presig = presig.clone();
+
+    // 737-F2: taker refund adaptor pre-signature over the dual-refund
+    // sighash, encrypted under the maker share secp point (the share
+    // scalar is the integer whose LE encoding is `local_xmr_share`).
+    let mut share_be = local_xmr_share;
+    share_be.reverse();
+    let maker_share_scalar = Scalar::from_be_bytes_exact(&share_be).expect("share scalar");
+    let maker_share_secp = mul_g_ct(maker_share_scalar).to_compressed_bytes();
+    let refund_presig = mastercoin_swap::taproot_leg::presign_refund_adaptor(
+        taker_refund_sk,
+        mul_g_ct(maker_share_scalar),
+        &leg.refund_sighash().expect("refund sighash"),
+        &sha256(b"stage-e-refund-presig-nonce"),
+    )
+    .expect("presign refund adaptor");
 
     // 2. Start mock bitcoind and mock monero-wallet-rpc
     let btc_state = Arc::new(Mutex::new(MockBtcState {
@@ -355,9 +375,9 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         xmr_restore_height: Some(2_271_340),
         xmr_claim_dest_address: Some("5TakerDestAddress".to_string()),
         xmr_sweep_txid: None,
-        taker_refund_xonly: None,
-        refund_presig: None,
-        maker_share_secp: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
+        refund_presig: Some(refund_presig),
+        maker_share_secp: Some(maker_share_secp),
         maker_xmr_spend_pk: None,
         agg_internal_claim: false,
         xmr_refund_sweep_txid: None,
@@ -645,8 +665,10 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     .unwrap();
     let claim_sighash = sha256(b"stage-e-sec-claim-sighash");
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-sec-taker-refund"))).x_only_bytes();
     let proposal = client
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash, &taker_refund_xonly)
         .unwrap();
     let swap_id_hex = hex::encode(&swap_id);
 
@@ -814,10 +836,14 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
     let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"live-stage-e-refund-sk-v1"));
     let refund_x = mul_g_ct(refund_sk).x_only_bytes();
     let csv_blocks = 6u32;
-    let desc = TaprootLockDescriptor::derive(
+    // 737-F2: dual-key refund form (journal rebuilds are dual-only).
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"live-stage-e-taker-refund-sk-v1"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
         TaprootNetwork::Regtest,
         internal_x,
         refund_x,
+        taker_refund_xonly,
         csv_blocks,
     )
     .expect("derive live P2TR");
@@ -958,7 +984,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         xmr_restore_height: xmr_funding.as_ref().map(|f| f.restore_height),
         xmr_claim_dest_address: xmr_primary_addr.clone(),
         xmr_sweep_txid: None,
-        taker_refund_xonly: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
         refund_presig: None,
         maker_share_secp: None,
         maker_xmr_spend_pk: None,
@@ -1041,6 +1067,28 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
     refund_rec.btc_claim_txid = None;
     refund_rec.xmr_lock_txid = None;
     refund_rec.xmr_sweep_txid = None;
+    // 737-F2: arm the dual refund for THIS funding outpoint — taker
+    // presig over the refund sighash, encrypted under the maker share
+    // point (share scalar LE encoding is `taker_xmr_share` in secrets).
+    {
+        let mut share_be = taker_xmr_share;
+        share_be.reverse();
+        let share_scalar = Scalar::from_be_bytes_exact(&share_be).expect("share scalar");
+        let mut refund_leg_template = leg.clone();
+        refund_leg_template.funding_outpoint =
+            OutPoint::from_display_hex(&refund_fund.txid, refund_fund.vout).unwrap();
+        refund_leg_template.funding_amount_sats = refund_fund.amount_sats;
+        refund_rec.refund_presig = Some(
+            mastercoin_swap::taproot_leg::presign_refund_adaptor(
+                taker_refund_sk,
+                mul_g_ct(share_scalar),
+                &refund_leg_template.refund_sighash().expect("refund sighash"),
+                &sha256(b"live-stage-e-refund-presig-nonce"),
+            )
+            .expect("presign live refund adaptor"),
+        );
+        refund_rec.maker_share_secp = Some(mul_g_ct(share_scalar).to_compressed_bytes());
+    }
     journal.save(&refund_rec).expect("save refund journal");
 
     // Must reject premature CSV refund before 6 confirmations
@@ -1180,8 +1228,10 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     .unwrap();
     let claim_sighash = sha256(b"stage-e-rem-claim-sighash");
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-rem-taker-refund"))).x_only_bytes();
     let proposal = client
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash, &taker_refund_xonly)
         .unwrap();
     let swap_id_hex = hex::encode(&swap_id);
 
@@ -1239,10 +1289,14 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     );
 
     // 2. Test `-txindex=0` `bitcoind` compatibility + 1-RPC fast-fail when UTXO is unspent!
-    let desc = TaprootLockDescriptor::derive(
+    // 737-F2: journal rebuilds are dual-key only.
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-rem-taker-refund-key"))).x_only_bytes();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
         TaprootNetwork::Regtest,
         mul_g_ct(internal_sk).x_only_bytes(),
         mul_g_ct(refund_sk).x_only_bytes(),
+        taker_refund_xonly,
         6,
     )
     .unwrap();
@@ -1371,7 +1425,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_restore_height: Some(100),
         xmr_claim_dest_address: Some("5dest".to_string()),
         xmr_sweep_txid: None,
-        taker_refund_xonly: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
         refund_presig: None,
         maker_share_secp: None,
         maker_xmr_spend_pk: None,
