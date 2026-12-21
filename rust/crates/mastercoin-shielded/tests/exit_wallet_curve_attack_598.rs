@@ -1,13 +1,16 @@
 //! Adversarial follow-ups stacked on PR #598 (`b552921be3`):
 //!
-//! * 540-F3 — `ExitPosition::validate` must refuse a holder or
-//!   operator pubkey that is not on secp256k1 (`is_on_curve`),
-//!   and `build_unsigned_exit` must refuse the same package
-//!   instead of emitting an unsignable `UnsignedExit` that
-//!   SegWit `STRICTENC` would reject. Mutation check: deleting
-//!   the `require_on_curve_pubkey` calls in `validate` makes
-//!   `validate_and_build_refuse_off_curve_pubkeys` fail — the
-//!   off-curve packages below then validate and build.
+//! * 540-F3 — a holder or operator pubkey that is not on
+//!   secp256k1 (`is_on_curve`) must be refused, and no
+//!   unsignable `UnsignedExit` may be emitted for it that
+//!   SegWit `STRICTENC` would reject. Since 494-F3 the first
+//!   gate is `VaultDescriptor::new` (`validate_quorum`), so no
+//!   vault, package, or position naming such a key can be
+//!   built; `ExitPosition::validate` (`require_on_curve_pubkey`)
+//!   re-checks the same keys as defence in depth. Mutation
+//!   check: deleting the curve check in `validate_quorum`
+//!   makes `validate_and_build_refuse_off_curve_pubkeys` fail —
+//!   the off-curve vaults below then construct.
 //! * Verify-pack gap 1 (#662) — mutating the *raw signed bytes*
 //!   after signing (payout output, nullifier `OP_RETURN`, or
 //!   witness signature byte) must be refused directly by
@@ -24,7 +27,7 @@ use mastercoin_shielded::exit_wallet::*;
 use mastercoin_shielded::force_exit::*;
 use mastercoin_shielded::secp256k1::AffinePoint;
 use mastercoin_shielded::sha256::sha256;
-use mastercoin_tx::SecretKey;
+use mastercoin_tx::{validate_compressed_pubkey, SecretKey};
 use mastercoin_wire::address::Address;
 use mastercoin_wire::Network;
 
@@ -64,18 +67,25 @@ fn anchor_address(network: Network) -> Address {
 /// A 33-byte `0x02 || x` slot whose `x` has no curve point:
 /// `x^3 + 7` is a quadratic non-residue mod p, so
 /// `AffinePoint::from_bytes` cannot lift it and no `y` satisfies
-/// `is_on_curve`. Found by search so the test does not hard-code
-/// an `x` whose residue status a reader must take on faith.
+/// `is_on_curve`.
 fn off_curve_pubkey() -> [u8; 33] {
-    for i in 0u8..=255 {
-        let mut label = b"598-off-curve-candidate-".to_vec();
-        label.push(i);
-        let k = synthetic_pubkey(&label);
-        if AffinePoint::from_bytes(&k).is_err() {
-            return k;
-        }
-    }
-    panic!("no off-curve candidate found");
+    // Deterministic off-curve point: x = 5, so x^3 + 7 = 132, which is
+    // a quadratic non-residue mod p (Legendre symbol -1), hence no y
+    // satisfies y^2 = x^3 + 7 and the point cannot be lifted.
+    // `synthetic_pubkey` always returns an on-curve point (it is
+    // secret*G), so searching its outputs can never find one.
+    let mut k = [0u8; 33];
+    k[0] = 0x02;
+    k[32] = 5;
+    assert!(
+        validate_compressed_pubkey(&k).is_err(),
+        "x=5 must be off-curve (x^3+7=132 is a non-residue mod p)"
+    );
+    assert!(
+        AffinePoint::from_bytes(&k).is_err(),
+        "x=5 must not lift to an AffinePoint"
+    );
+    k
 }
 
 fn make_pkg_with(
@@ -171,9 +181,14 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> usize {
 
 // 540-F3 attack: a mirrored package whose holder (or any
 // operator) pubkey is off-curve, `x >= p`, `0x04`-prefixed, or
-// the all-zero infinity encoding must be refused by
-// `validate` — and, end to end, `build_unsigned_exit` must
-// refuse rather than emit unsignable unsigned bytes.
+// the all-zero infinity encoding must be refused — and, end to
+// end, no `UnsignedExit` may be emitted for it. Since 494-F3,
+// `VaultDescriptor::new` runs `validate_quorum`, which refuses
+// such keys at construction: no vault, package, or position
+// naming one can ever be built. That is the first gate;
+// `ExitPosition::validate` re-checks the same keys
+// (`require_on_curve_pubkey`) as defence in depth. Assert the
+// exact construction refusal for each bad slot below.
 #[test]
 fn validate_and_build_refuse_off_curve_pubkeys() {
     let at = FUNDING_HEIGHT + CLTV_INITIAL_DELAY;
@@ -191,6 +206,16 @@ fn validate_and_build_refuse_off_curve_pubkeys() {
         }),
         ("all-zero infinity encoding", [0u8; 33]),
     ];
+    let vault_with = |holder: [u8; 33], operators: [[u8; 33]; 3]| {
+        VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            1_000_000,
+            holder,
+            operators,
+            FUNDING_HEIGHT,
+            sha256(b"598-f3-vault"),
+        )
+    };
     for (kind, bad) in bad_keys {
         // Sanity: the bad slot is really not a usable point.
         assert!(
@@ -199,23 +224,17 @@ fn validate_and_build_refuse_off_curve_pubkeys() {
                 .unwrap_or(true),
             "{kind}: test key must not be an on-curve point"
         );
-        // Attack 1: off-curve holder.
-        let pkg = make_pkg_with(b"598-f3-holder", 1_000_000, bad, ops());
-        let pos = unchecked_position(
-            pkg,
-            payout_address(Network::Regtest),
-            anchor_address(Network::Regtest),
-            Network::Regtest,
+        assert!(
+            validate_compressed_pubkey(&bad).is_err(),
+            "{kind}: test key must fail compressed-pubkey validation"
         );
+        // Attack 1: off-curve holder. Construction refuses, so
+        // no package or position naming it can exist and no
+        // UnsignedExit can be built from one.
         assert_eq!(
-            pos.validate(),
-            Err(ExitWalletError::InvalidPubkey("holder pubkey")),
-            "{kind}: holder pubkey must be refused by validate"
-        );
-        assert_eq!(
-            build_unsigned_exit(&pos, &live_state(&pos), 2, at),
-            Err(ExitWalletError::InvalidPubkey("holder pubkey")),
-            "{kind}: no UnsignedExit may be emitted for an off-curve holder"
+            vault_with(bad, ops()),
+            Err(ForceExitError::InvalidPubkey),
+            "{kind}: off-curve holder pubkey must be refused at construction"
         );
         // Attack 2: off-curve operator, in each of the 3 slots.
         for slot in 0..3 {
@@ -226,26 +245,15 @@ fn validate_and_build_refuse_off_curve_pubkeys() {
             if bad_ops.contains(&holder_pubkey()) {
                 continue;
             }
-            let pkg = make_pkg_with(b"598-f3-op", 1_000_000, holder_pubkey(), bad_ops);
-            let pos = unchecked_position(
-                pkg,
-                payout_address(Network::Regtest),
-                anchor_address(Network::Regtest),
-                Network::Regtest,
-            );
             assert_eq!(
-                pos.validate(),
-                Err(ExitWalletError::InvalidPubkey("operator pubkey")),
-                "{kind}: operator slot {slot} must be refused by validate"
-            );
-            assert!(
-                build_unsigned_exit(&pos, &live_state(&pos), 2, at).is_err(),
-                "{kind}: no UnsignedExit may be emitted for off-curve operator slot {slot}"
+                vault_with(holder_pubkey(), bad_ops),
+                Err(ForceExitError::InvalidPubkey),
+                "{kind}: off-curve operator slot {slot} must be refused at construction"
             );
         }
     }
     // Control: the same shape with genuine on-curve keys in
-    // every slot validates and builds.
+    // every slot constructs, validates, and builds.
     let pos = position_on(make_pkg(b"598-f3-ok", 1_000_000), Network::Regtest);
     assert!(pos.validate().is_ok());
     assert!(build_unsigned_exit(&pos, &live_state(&pos), 2, at).is_ok());
