@@ -15,6 +15,7 @@ use mastercoin_shielded::l1_bridge::{
 };
 use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::wallet_daemon::{HybridShieldedAddress, ShieldedWallet};
 use mastercoin_wire::hex;
 
@@ -191,7 +192,8 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
         "tb1qbridgepeg",
         &[BTC_ASSET_ID],
         1,
-    );
+    )
+    .with_network(ShieldedNetwork::Signet);
     watcher.register_btc_deposit_address("tb1qdavidbridge", david.address());
     watcher.register_btc_deposit_address("tb1qdecoy1", decoy1.address());
     watcher.register_btc_deposit_address("tb1qdecoy2", decoy2.address());

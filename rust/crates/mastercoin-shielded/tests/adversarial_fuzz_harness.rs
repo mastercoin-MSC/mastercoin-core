@@ -22,6 +22,7 @@ use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::shielded::RingProof;
 use mastercoin_shielded::shielded_m2::ShieldedTransferM2;
 use mastercoin_shielded::shielded_v2::ShieldedTransferV2;
+use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::surjection::AssetSurjectionProof;
 use mastercoin_shielded::triptych::TriptychProof;
 use mastercoin_shielded::wal::decode_checkpoint_opreturn;
@@ -140,15 +141,18 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
         OmniRpcClient::new(ep),
         "127.0.0.1:1",
         "00",
-        "tb1qpeg",
+        "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
         &[1],
         1,
-    );
+    )
+    .with_network(ShieldedNetwork::Testnet);
     watcher.pegout_delay_epochs = 2;
     watcher.canonical_split_enabled = true;
 
-    // Queue at epoch 1 -> matures at epoch 3
-    watcher.queue_pegout_at_epoch(1, 25_0000_0000, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 1).unwrap(); // 25 MSC -> [10, 10, 1, 1, 1, 2]
+    // Queue at epoch 1 -> matures at epoch 3. Asset 1 is an Omni token
+    // property, so the bound exit must be a legacy testnet address (#689:
+    // witness exits for token properties are refused).
+    watcher.queue_pegout_at_epoch(1, 25_0000_0000, "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", 1).unwrap(); // 25 MSC -> [10, 10, 1, 1, 1, 2]
     let (sent_e2, _) = watcher.flush_pegouts_for_epoch(2).unwrap();
     assert!(sent_e2.is_empty(), "must NOT release before delay expires");
     assert_eq!(watcher.pending_pegouts.len(), 1);

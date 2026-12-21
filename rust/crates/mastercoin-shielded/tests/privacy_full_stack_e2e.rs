@@ -20,6 +20,7 @@ use mastercoin_shielded::l1_bridge::{
 };
 use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::wal::encode_checkpoint_opreturn;
 use mastercoin_shielded::wallet_daemon::{build_hybrid_pegin_note, http_request, ShieldedWallet};
 use mastercoin_shielded::wallet_store::{load_encrypted_wallet, save_encrypted_wallet};
@@ -278,9 +279,12 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         "tb1qpeg2of3",
         &[1, 31],
         2,
-    );
+    )
+    .with_network(ShieldedNetwork::Testnet);
     watcher.register_pegin_intent("tb1qalice", alice_wallet.address());
-    watcher.frozen_exit_addresses.insert("tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string());
+    // Asset 1 is an Omni token property, so bound exits must be legacy
+    // testnet addresses (#689: witness exits for tokens are refused).
+    watcher.frozen_exit_addresses.insert("2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc".to_string());
 
     // 1. Scan blocks 100..=101 -> auto-mints Alice's 25.0 MSC peg-in note into ShieldedPoolServer!
     let (minted, reorged) = watcher.scan_and_mint_pegins(100).unwrap();
@@ -303,19 +307,19 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
         amount_atomic: 10 * 100_000_000,
-        exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
+        exit_address: "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn".to_string(),
         release_after_epoch: 0,
     }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
         amount_atomic: 5 * 100_000_000,
-        exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
+        exit_address: "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc".to_string(),
         release_after_epoch: 0,
     }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent, vec!["tx_pegout_clean".to_string()]);
     assert_eq!(blocked.len(), 1);
-    assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
+    assert_eq!(blocked[0].exit_address, "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc");
 
     // 5. RustL1AnchorVerifier reorg rollback + equivocation rejection
     let mut anchor_v = RustL1AnchorVerifier::default();

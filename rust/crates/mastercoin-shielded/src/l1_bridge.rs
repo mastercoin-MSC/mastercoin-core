@@ -1106,6 +1106,13 @@ impl L1BridgeWatcher {
     /// via `sendtoaddress` (for `BTC_ASSET_ID = 0`) or `omni_send` (for Mastercoin properties),
     /// applying optional canonical denomination splitting and Fisher-Yates shuffling to
     /// decorrelate L1 broadcast order and amounts from L2 epochs.
+    ///
+    /// Every mature exit is revalidated against this bridge's current
+    /// `(network, asset_id, peg_address)` binding at the broadcast boundary
+    /// (see [`validate_exit_address_for`]): an exit that fails — pushed
+    /// directly into `pending_pegouts` past the queue checks, or made
+    /// invalid by a later network/peg reconfiguration — is returned in
+    /// `blocked` and never broadcast.
     pub fn flush_pegouts_for_epoch(
         &mut self,
         current_epoch: u32,
@@ -1117,6 +1124,17 @@ impl L1BridgeWatcher {
         for exit in queued {
             if exit.release_after_epoch > current_epoch {
                 self.pending_pegouts.push(exit);
+            } else if let Err(e) = validate_exit_address_for(
+                &exit.exit_address,
+                self.network,
+                exit.asset_id,
+                &self.peg_address,
+            ) {
+                // Broadcast-boundary revalidation: queue/load checks can be
+                // bypassed by a direct `pending_pegouts` push or invalidated
+                // by a network/peg change after queueing. Never broadcast.
+                eprintln!("l1_bridge: peg-out blocked at flush time: {e}");
+                blocked.push(exit);
             } else if self.frozen_exit_addresses.contains(&exit.exit_address) {
                 blocked.push(exit);
             } else if self.canonical_split_enabled {
@@ -2548,6 +2566,72 @@ mod exit_address_tests {
         writer.save_state().expect("persist valid peg-out");
         loader.load_state_from_path(&path).expect("valid state loads");
         assert_eq!(loader.pending_pegouts.len(), 1);
+
+        // The same file must be refused by a bridge whose peg address is
+        // the persisted exit itself (mismatched peg configuration turns
+        // the exit into a self-loop under this bridge).
+        loader.peg_address = MAINNET_SEGWIT.to_string();
+        let err = loader.load_state_from_path(&path).unwrap_err();
+        assert!(
+            err.contains("persisted pending peg-out refused on load"),
+            "mismatched-peg load must revalidate, got: {err}"
+        );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn flush_never_broadcasts_unbound_pending_pegouts() {
+        // Broadcast-boundary binding: exits pushed directly into the pub
+        // `pending_pegouts` queue (bypassing queue_pegout) must still
+        // never reach the L1 send path. Covers cross-network,
+        // cross-asset (witness-on-token, both bc1q and bc1p), Exodus and
+        // mismatched-peg (self-loop) attacks on a mainnet bridge. The RPC
+        // endpoint is unreachable, so any attempted broadcast errors out
+        // instead of returning Ok.
+        let mut w = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            MAINNET_EXIT,
+            &[0, 31],
+            1,
+        );
+        for (asset_id, exit_address) in [
+            (BTC_ASSET_ID, TESTNET_SEGWIT),
+            (BTC_ASSET_ID, TESTNET_EXIT),
+            (31, MAINNET_SEGWIT),
+            (31, MAINNET_TAPROOT),
+            (BTC_ASSET_ID, EXODUS_ADDRESS_MAINNET),
+            (BTC_ASSET_ID, MAINNET_EXIT),
+        ] {
+            w.pending_pegouts.push(PendingPegout {
+                asset_id,
+                amount_atomic: 500,
+                exit_address: exit_address.to_string(),
+                release_after_epoch: 0,
+            });
+        }
+        let (sent, blocked) = w
+            .flush_pegouts()
+            .expect("flush must block unbound exits, not broadcast or error");
+        assert!(sent.is_empty(), "no unbound exit may be broadcast: {sent:?}");
+        assert_eq!(blocked.len(), 6, "every unbound exit must be blocked");
+        assert!(w.pending_pegouts.is_empty());
+    }
+
+    #[test]
+    fn flush_blocks_exit_made_self_loop_by_peg_reconfiguration() {
+        // An exit that was valid at queue time becomes a self-loop if the
+        // operator reconfigures the bridge peg address to the queued exit
+        // before flush; flush-time revalidation must block it.
+        let mut w = watcher();
+        w.queue_pegout(exit(1, 500)).expect("bound testnet exit queues");
+        w.peg_address = TESTNET_EXIT.to_string();
+        let (sent, blocked) = w
+            .flush_pegouts()
+            .expect("flush must block the new self-loop, not broadcast it");
+        assert!(sent.is_empty());
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].exit_address, TESTNET_EXIT);
     }
 }
