@@ -299,6 +299,7 @@ fn test_omni_property_xmr_atomic_swap_and_refund() {
         adaptor_point,
         adaptor_presig: dummy_presig,
         maker_refund_sk: Some(maker_sk),
+            agg_internal_claim: false,
     };
     let sighash = omni_leg.claim_sighash().unwrap();
     omni_leg.adaptor_presig = bip340_adaptor_presign(

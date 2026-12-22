@@ -69,6 +69,9 @@ pub enum SwapPhase {
     BtcClaimed,
     XmrSwept,
     BtcRefunded,
+    /// Taker swept its Monero refund after the maker's dual-key BTC refund
+    /// revealed the maker spend share. Terminal.
+    XmrRefunded,
     Aborted,
 }
 
@@ -81,6 +84,7 @@ impl SwapPhase {
             SwapPhase::BtcClaimed => "btc_claimed",
             SwapPhase::XmrSwept => "xmr_swept",
             SwapPhase::BtcRefunded => "btc_refunded",
+            SwapPhase::XmrRefunded => "xmr_refunded",
             SwapPhase::Aborted => "aborted",
         }
     }
@@ -93,13 +97,20 @@ impl SwapPhase {
             "btc_claimed" => Ok(SwapPhase::BtcClaimed),
             "xmr_swept" => Ok(SwapPhase::XmrSwept),
             "btc_refunded" => Ok(SwapPhase::BtcRefunded),
+            "xmr_refunded" => Ok(SwapPhase::XmrRefunded),
             "aborted" => Ok(SwapPhase::Aborted),
             other => Err(SwapError::InvalidState(format!("unknown swap phase '{other}'"))),
         }
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(self, SwapPhase::XmrSwept | SwapPhase::BtcRefunded | SwapPhase::Aborted)
+        matches!(
+            self,
+            SwapPhase::XmrSwept
+                | SwapPhase::BtcRefunded
+                | SwapPhase::XmrRefunded
+                | SwapPhase::Aborted
+        )
     }
 }
 
@@ -212,6 +223,24 @@ pub struct SwapJournalRecord {
     pub xmr_restore_height: Option<u64>,
     pub xmr_claim_dest_address: Option<String>,
     pub xmr_sweep_txid: Option<String>,
+    /// Taker Tapscript refund x-only key for the dual-key CSV refund leaf.
+    /// `Some` selects `TaprootLockDescriptor::derive_dual_refund` on rebuild.
+    pub taker_refund_xonly: Option<[u8; 32]>,
+    /// Taker's refund adaptor pre-signature (encrypted under the maker's
+    /// per-swap spend-share secp point), exchanged via `/swap/refund_presig`.
+    pub refund_presig: Option<Bip340AdaptorPreSig>,
+    /// Maker per-swap Monero spend-share secp256k1 point (33-byte compressed),
+    /// DLEQ-bound to `maker_xmr_spend_pk`.
+    pub maker_share_secp: Option<[u8; 33]>,
+    /// Maker per-swap Monero spend-share Ed25519 point used in the 2-of-2 lock.
+    pub maker_xmr_spend_pk: Option<[u8; 32]>,
+    /// Claim uses the aggregated internal key `lift_x(P_maker) + T`
+    /// (`btc_internal_xonly` then holds that aggregate x-only key).
+    pub agg_internal_claim: bool,
+    /// Taker's Monero refund sweep transaction id, once swept.
+    pub xmr_refund_sweep_txid: Option<String>,
+    /// Taker's Monero refund destination address.
+    pub xmr_refund_dest_address: Option<String>,
     pub omni_property: Option<OmniJournalMeta>,
     pub shielded_swap: Option<ShieldedJournalMeta>,
     pub secrets: SwapJournalSecrets,
@@ -285,6 +314,27 @@ impl SwapJournalRecord {
         }
         if let Some(v) = &self.xmr_sweep_txid {
             push_kv_str(&mut s, "xmr_sweep_txid", v, true);
+        }
+        if let Some(v) = &self.taker_refund_xonly {
+            push_kv_str(&mut s, "taker_refund_xonly", &hex::encode(v), true);
+        }
+        if let Some(pre) = &self.refund_presig {
+            push_kv_str(&mut s, "refund_presig_r", &hex::encode(&pre.r_compressed), true);
+            push_kv_str(&mut s, "refund_presig_s_hat", &hex::encode(&pre.s_hat), true);
+            push_kv_bool(&mut s, "refund_presig_negated_t", pre.negated_t, true);
+        }
+        if let Some(v) = &self.maker_share_secp {
+            push_kv_str(&mut s, "maker_share_secp", &hex::encode(v), true);
+        }
+        if let Some(v) = &self.maker_xmr_spend_pk {
+            push_kv_str(&mut s, "maker_xmr_spend_pk", &hex::encode(v), true);
+        }
+        push_kv_bool(&mut s, "agg_internal_claim", self.agg_internal_claim, true);
+        if let Some(v) = &self.xmr_refund_sweep_txid {
+            push_kv_str(&mut s, "xmr_refund_sweep_txid", v, true);
+        }
+        if let Some(v) = &self.xmr_refund_dest_address {
+            push_kv_str(&mut s, "xmr_refund_dest_address", v, true);
         }
         if let Some(om) = &self.omni_property {
             push_kv_u64(&mut s, "omni_property_id", om.property_id as u64, true);
@@ -499,6 +549,55 @@ impl SwapJournalRecord {
             xmr_restore_height: extract_u64(json, "xmr_restore_height"),
             xmr_claim_dest_address: extract_str(json, "xmr_claim_dest_address"),
             xmr_sweep_txid: extract_str(json, "xmr_sweep_txid"),
+            taker_refund_xonly: parse_opt_hex32(json, "taker_refund_xonly")?,
+            refund_presig: match (
+                extract_str(json, "refund_presig_r"),
+                extract_str(json, "refund_presig_s_hat"),
+                extract_bool(json, "refund_presig_negated_t"),
+            ) {
+                (Some(r_hex), Some(s_hex), Some(neg)) => {
+                    let r_v = hex::decode(&r_hex).map_err(|e| {
+                        SwapError::InvalidState(format!("invalid refund_presig_r: {e}"))
+                    })?;
+                    let s_v = hex::decode(&s_hex).map_err(|e| {
+                        SwapError::InvalidState(format!("invalid refund_presig_s_hat: {e}"))
+                    })?;
+                    if r_v.len() != 33 || s_v.len() != 32 {
+                        return Err(SwapError::InvalidState(
+                            "invalid refund presig field lengths in journal".to_string(),
+                        ));
+                    }
+                    Some(Bip340AdaptorPreSig {
+                        r_compressed: r_v.try_into().unwrap(),
+                        s_hat: s_v.try_into().unwrap(),
+                        negated_t: neg,
+                    })
+                }
+                (None, None, None) => None,
+                _ => {
+                    return Err(SwapError::InvalidState(
+                        "partial refund presig fields in journal".to_string(),
+                    ))
+                }
+            },
+            maker_share_secp: match extract_str(json, "maker_share_secp") {
+                Some(h) => {
+                    let v = hex::decode(&h).map_err(|e| {
+                        SwapError::InvalidState(format!("invalid maker_share_secp: {e}"))
+                    })?;
+                    if v.len() != 33 {
+                        return Err(SwapError::InvalidState(
+                            "'maker_share_secp' must be 33 bytes".to_string(),
+                        ));
+                    }
+                    Some(v.try_into().unwrap())
+                }
+                None => None,
+            },
+            maker_xmr_spend_pk: parse_opt_hex32(json, "maker_xmr_spend_pk")?,
+            agg_internal_claim: extract_bool(json, "agg_internal_claim").unwrap_or(false),
+            xmr_refund_sweep_txid: extract_str(json, "xmr_refund_sweep_txid"),
+            xmr_refund_dest_address: extract_str(json, "xmr_refund_dest_address"),
             omni_property,
             shielded_swap,
             secrets,
@@ -608,6 +707,9 @@ impl SwapJournal {
         }
         if let Some(addr) = &record.xmr_claim_dest_address {
             out.push(format!("xmr_claim:{addr}"));
+        }
+        if let Some(addr) = &record.xmr_refund_dest_address {
+            out.push(format!("xmr_refund:{addr}"));
         }
         if let Some(sh) = &record.shielded_swap {
             out.push(format!("shielded_taker:{}", sh.taker_msc1_address));
@@ -912,6 +1014,17 @@ mod tests {
             xmr_restore_height: Some(2_271_341),
             xmr_claim_dest_address: Some("5dest".to_string()),
             xmr_sweep_txid: None,
+            taker_refund_xonly: Some([0x24; 32]),
+            refund_presig: Some(Bip340AdaptorPreSig {
+                r_compressed: [0x02; 33],
+                s_hat: [0x89; 32],
+                negated_t: false,
+            }),
+            maker_share_secp: Some([0x03; 33]),
+            maker_xmr_spend_pk: Some([0x45; 32]),
+            agg_internal_claim: true,
+            xmr_refund_sweep_txid: Some("cc".repeat(32)),
+            xmr_refund_dest_address: Some("5refund".to_string()),
             omni_property: None,
             shielded_swap: None,
             secrets: SwapJournalSecrets {
@@ -959,6 +1072,7 @@ mod tests {
         fresh.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xcc]);
         fresh.btc_refund_dest_spk = Some(vec![0x51, 0x20, 0xdd]);
         fresh.xmr_claim_dest_address = Some("5fresh".to_string());
+        fresh.xmr_refund_dest_address = Some("5freshrefund".to_string());
         journal.save_guarded(&fresh, false).expect("fresh save ok");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -988,6 +1102,13 @@ mod tests {
         assert_eq!(loaded.secrets.adaptor_secret_be, Some([0x99; 32]));
         assert_eq!(loaded.secrets.btc_refund_sk_be, Some([0xbb; 32]));
         assert_eq!(loaded.btc_funding_vout, Some(1));
+        assert_eq!(loaded.taker_refund_xonly, rec.taker_refund_xonly);
+        assert_eq!(loaded.refund_presig, rec.refund_presig);
+        assert_eq!(loaded.maker_share_secp, rec.maker_share_secp);
+        assert_eq!(loaded.maker_xmr_spend_pk, rec.maker_xmr_spend_pk);
+        assert_eq!(loaded.agg_internal_claim, rec.agg_internal_claim);
+        assert_eq!(loaded.xmr_refund_sweep_txid, rec.xmr_refund_sweep_txid);
+        assert_eq!(loaded.xmr_refund_dest_address, rec.xmr_refund_dest_address);
 
         // Debug must redact secrets
         let dbg = format!("{:?}", loaded.secrets);

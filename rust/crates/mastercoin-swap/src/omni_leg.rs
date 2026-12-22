@@ -31,8 +31,10 @@ use mastercoin_wire::script::omni_class_c_script;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
 
 use crate::secp340::{
-    bip340_adaptor_complete, bip340_adaptor_extract, bip340_adaptor_preverify, bip340_sign,
-    bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar,
+    bip340_adaptor_complete, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
+    bip340_adaptor_extract_agg_internal, bip340_adaptor_preverify,
+    bip340_adaptor_preverify_agg_internal, bip340_sign, bip340_verify, mul_g_ct, AffinePoint,
+    Bip340AdaptorPreSig, Scalar,
 };
 use crate::dest_rule::{validate_omni_dest_script, validate_omni_refund_dest};
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
@@ -58,6 +60,8 @@ pub struct OmniPropertyLeg {
     pub adaptor_point: AffinePoint,
     pub adaptor_presig: Bip340AdaptorPreSig,
     pub maker_refund_sk: Option<Scalar>,
+    /// See `BitcoinTaprootLeg::agg_internal_claim`.
+    pub agg_internal_claim: bool,
 }
 
 impl OmniPropertyLeg {
@@ -187,6 +191,52 @@ impl OmniPropertyLeg {
         })
     }
 
+    /// Build the dual-key CSV refund for a descriptor created with
+    /// `TaprootLockDescriptor::derive_dual_refund`, mirroring
+    /// `BitcoinTaprootLeg::build_refund_dual` over the Omni refund template.
+    pub fn build_refund_dual(
+        &self,
+        taker_refund_xonly: &[u8; 32],
+        taker_completed_sig: &[u8; 64],
+    ) -> Result<RefundArtifact, SwapError> {
+        let expected_script = crate::taproot_leg::build_csv_refund_tapscript_dual(
+            self.descriptor.refund_blocks,
+            &self.descriptor.maker_refund_xonly,
+            taker_refund_xonly,
+        );
+        if self.descriptor.refund_script != expected_script {
+            return Err(SwapError::InvalidProof(
+                "descriptor refund leaf is not the dual-key leaf for this taker key".to_string(),
+            ));
+        }
+        let sk = self.maker_refund_sk.ok_or_else(|| {
+            SwapError::InvalidState("maker_refund_sk required to sign Omni CSV refund".to_string())
+        })?;
+        let sighash = self.refund_sighash()?;
+        if !bip340_verify(taker_refund_xonly, &sighash, taker_completed_sig) {
+            return Err(SwapError::InvalidProof(
+                "taker refund signature failed BIP-340 verification".to_string(),
+            ));
+        }
+        let aux = sha256(&sighash);
+        let maker_sig = bip340_sign(sk, &sighash, &aux).map_err(SwapError::Crypto)?;
+        if !bip340_verify(&self.descriptor.maker_refund_xonly, &sighash, &maker_sig) {
+            return Err(SwapError::Crypto(
+                "Omni CSV refund BIP-340 signature failed verification".to_string(),
+            ));
+        }
+        let mut tx = self.refund_tx_template()?;
+        tx.inputs[0].witness = vec![
+            taker_completed_sig.to_vec(),
+            maker_sig.to_vec(),
+            self.descriptor.refund_script.clone(),
+            self.descriptor.control_block.to_vec(),
+        ];
+        Ok(RefundArtifact {
+            txid_or_hex: hex::encode(&tx.serialize()),
+        })
+    }
+
     /// BIP-341 script-path sighash for the CSV Omni refund transaction.
     pub fn refund_sighash(&self) -> Result<[u8; 32], SwapError> {
         let tx = self.refund_tx_template()?;
@@ -223,12 +273,22 @@ impl SwapLeg for OmniPropertyLeg {
             )));
         }
         let sighash = self.claim_sighash()?;
-        if !bip340_adaptor_preverify(
-            &self.descriptor.output_xonly,
-            self.adaptor_point,
-            &sighash,
-            &self.adaptor_presig,
-        ) {
+        let presig_ok = if self.agg_internal_claim {
+            bip340_adaptor_preverify_agg_internal(
+                &self.descriptor.output_xonly,
+                self.adaptor_point,
+                &sighash,
+                &self.adaptor_presig,
+            )
+        } else {
+            bip340_adaptor_preverify(
+                &self.descriptor.output_xonly,
+                self.adaptor_point,
+                &sighash,
+                &self.adaptor_presig,
+            )
+        };
+        if !presig_ok {
             return Err(SwapError::InvalidProof(
                 "Omni Taproot adaptor pre-signature failed verification".to_string(),
             ));
@@ -250,8 +310,19 @@ impl SwapLeg for OmniPropertyLeg {
             ));
         }
         let sighash = self.claim_sighash()?;
-        let sig = bip340_adaptor_complete(&self.adaptor_presig, t, self.adaptor_point)
-            .map_err(SwapError::Crypto)?;
+        let sig = if self.agg_internal_claim {
+            bip340_adaptor_complete_agg_internal(
+                &self.adaptor_presig,
+                t,
+                self.adaptor_point,
+                &self.descriptor.output_xonly,
+                &sighash,
+            )
+            .map_err(SwapError::Crypto)?
+        } else {
+            bip340_adaptor_complete(&self.adaptor_presig, t, self.adaptor_point)
+                .map_err(SwapError::Crypto)?
+        };
         if !bip340_verify(&self.descriptor.output_xonly, &sighash, &sig) {
             return Err(SwapError::Crypto(
                 "completed Omni Taproot BIP-340 signature failed verification".to_string(),
@@ -283,7 +354,18 @@ impl SwapLeg for OmniPropertyLeg {
         }
         let mut sig64 = [0u8; 64];
         sig64.copy_from_slice(sig_vec);
-        let t = bip340_adaptor_extract(&self.adaptor_presig, &sig64).map_err(SwapError::Crypto)?;
+        let t = if self.agg_internal_claim {
+            let sighash = self.claim_sighash()?;
+            bip340_adaptor_extract_agg_internal(
+                &self.adaptor_presig,
+                &sig64,
+                &self.descriptor.output_xonly,
+                &sighash,
+            )
+            .map_err(SwapError::Crypto)?
+        } else {
+            bip340_adaptor_extract(&self.adaptor_presig, &sig64).map_err(SwapError::Crypto)?
+        };
         if mul_g_ct(t) != self.adaptor_point {
             return Err(SwapError::InvalidProof(
                 "extracted scalar does not match adaptor_point T".to_string(),
@@ -293,6 +375,21 @@ impl SwapLeg for OmniPropertyLeg {
     }
 
     fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
+        // Fail closed on dual-key descriptors (CP-10c, same guard as
+        // `BitcoinTaprootLeg::build_refund` from #544): the single-signature
+        // witness built here can never satisfy the dual-key leaf, so
+        // returning it would hand the caller an unbroadcastable transaction
+        // presented as a refund.
+        let expected_single = crate::taproot_leg::build_csv_refund_tapscript(
+            self.descriptor.refund_blocks,
+            &self.descriptor.maker_refund_xonly,
+        );
+        if self.descriptor.refund_script != expected_single {
+            return Err(SwapError::InvalidProof(
+                "descriptor refund leaf is not the single-key leaf; use build_refund_dual"
+                    .to_string(),
+            ));
+        }
         let sk = self.maker_refund_sk.ok_or_else(|| {
             SwapError::InvalidState("maker_refund_sk required to sign Omni CSV refund".to_string())
         })?;
@@ -390,6 +487,7 @@ mod tests {
             adaptor_point,
             adaptor_presig: dummy_presig,
             maker_refund_sk: Some(maker_sk),
+            agg_internal_claim: false,
         };
         let sighash = leg.claim_sighash().unwrap();
         leg.adaptor_presig = bip340_adaptor_presign(
@@ -527,6 +625,7 @@ mod tests {
             adaptor_point,
             adaptor_presig: presig,
             maker_refund_sk: Some(maker_sk),
+            agg_internal_claim: false,
         }
     }
 

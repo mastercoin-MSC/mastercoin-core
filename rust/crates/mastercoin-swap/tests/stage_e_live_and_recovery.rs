@@ -167,6 +167,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = leg.claim_sighash().unwrap();
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -354,6 +355,13 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         xmr_restore_height: Some(2_271_340),
         xmr_claim_dest_address: Some("5TakerDestAddress".to_string()),
         xmr_sweep_txid: None,
+        taker_refund_xonly: None,
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
         secrets: SwapJournalSecrets {
@@ -387,8 +395,24 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         Err(SwapError::InsufficientConfirmations { .. })
     ));
 
-    // Confirm claim tx on-chain, then resume from disk journal after crash!
-    btc_state.lock().unwrap().claim_confs = 1;
+    // F3: a claim below the 6-confirmation sweep floor must not trigger the XMR
+    // sweep on resume, even though the journal was written with btc_min_confs = 1.
+    btc_state.lock().unwrap().claim_confs = 5;
+    assert!(matches!(
+        resume_swap_from_journal(
+            &journal,
+            &swap_id,
+            &btc_rpc,
+            Some(&xmr_rpc),
+            false,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        ),
+        Err(SwapError::InsufficientConfirmations { need: 6, .. })
+    ));
+
+    // Confirm claim tx to the F3 sweep floor, then resume from disk journal after crash!
+    btc_state.lock().unwrap().claim_confs = 6;
     let resumed = resume_swap_from_journal(
         &journal,
         &swap_id,
@@ -489,6 +513,7 @@ fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
         csv_refund_blocks: 6,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:test".to_string(),
     };
     let live = MakerLiveBackend {
@@ -588,6 +613,7 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
         csv_refund_blocks: 6,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:sec".to_string(),
     };
     let live = MakerLiveBackend {
@@ -855,6 +881,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = leg.claim_sighash().expect("claim_sighash");
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -929,6 +956,13 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         xmr_restore_height: xmr_funding.as_ref().map(|f| f.restore_height),
         xmr_claim_dest_address: xmr_primary_addr.clone(),
         xmr_sweep_txid: None,
+        taker_refund_xonly: None,
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
         secrets: SwapJournalSecrets {
@@ -1113,6 +1147,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
         csv_refund_blocks: 6,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:rem".to_string(),
     };
     let live = MakerLiveBackend {
@@ -1226,6 +1261,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let real_sighash = leg_for_claim.claim_sighash().unwrap();
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -1278,7 +1314,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
                     .to_string()
             } else if body.contains(",true,") {
                 format!(
-                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":2}},"error":null,"id":1}}"#
+                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":12}},"error":null,"id":1}}"#
                 )
             } else {
                 format!(r#"{{"result":"{claim_hex_bg}","error":null,"id":1}}"#)
@@ -1331,6 +1367,13 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_restore_height: Some(100),
         xmr_claim_dest_address: Some("5dest".to_string()),
         xmr_sweep_txid: None,
+        taker_refund_xonly: None,
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
         secrets: SwapJournalSecrets {

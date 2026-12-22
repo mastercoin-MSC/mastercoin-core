@@ -15,9 +15,11 @@ use mastercoin_wire::hex;
 use mastercoin_wire::tx::{write_compact_size, OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
 
 use crate::secp340::{
-    bip340_adaptor_complete, bip340_adaptor_extract, bip340_adaptor_presign,
-    bip340_adaptor_preverify, bip340_sign, bip340_verify, encode_bech32m_p2tr, mul_g_ct,
-    tagged_hash, tapleaf_hash, taproot_tweak_pubkey, AffinePoint, Bip340AdaptorPreSig, Scalar,
+    bip340_adaptor_complete, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
+    bip340_adaptor_extract_agg_internal, bip340_adaptor_presign, bip340_adaptor_preverify,
+    bip340_adaptor_preverify_agg_internal, bip340_sign, bip340_verify, encode_bech32m_p2tr,
+    mul_g_ct, tagged_hash, tapleaf_hash, taproot_tweak_pubkey, AffinePoint,
+    Bip340AdaptorPreSig, Scalar,
 };
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 
@@ -289,6 +291,11 @@ pub struct BitcoinTaprootLeg {
     pub adaptor_presig: Bip340AdaptorPreSig,
     /// Optional maker secret key for signing the CSV Tapscript refund path.
     pub maker_refund_sk: Option<Scalar>,
+    /// True when the descriptor internal key is the aggregate
+    /// `lift_x(P_maker) + T` and `adaptor_presig` is a maker partial
+    /// pre-signature under that aggregate (see `secp340` agg-internal
+    /// adaptor functions). No single party then holds a key-path secret.
+    pub agg_internal_claim: bool,
 }
 
 impl BitcoinTaprootLeg {
@@ -498,12 +505,22 @@ impl SwapLeg for BitcoinTaprootLeg {
             )));
         }
         let sighash = self.claim_sighash()?;
-        if !bip340_adaptor_preverify(
-            &self.descriptor.output_xonly,
-            self.adaptor_point,
-            &sighash,
-            &self.adaptor_presig,
-        ) {
+        let presig_ok = if self.agg_internal_claim {
+            bip340_adaptor_preverify_agg_internal(
+                &self.descriptor.output_xonly,
+                self.adaptor_point,
+                &sighash,
+                &self.adaptor_presig,
+            )
+        } else {
+            bip340_adaptor_preverify(
+                &self.descriptor.output_xonly,
+                self.adaptor_point,
+                &sighash,
+                &self.adaptor_presig,
+            )
+        };
+        if !presig_ok {
             return Err(SwapError::InvalidProof(
                 "BIP-340 Taproot adaptor pre-signature failed verification".to_string(),
             ));
@@ -525,8 +542,19 @@ impl SwapLeg for BitcoinTaprootLeg {
             ));
         }
         let sighash = self.claim_sighash()?;
-        let sig = bip340_adaptor_complete(&self.adaptor_presig, t, self.adaptor_point)
-            .map_err(SwapError::Crypto)?;
+        let sig = if self.agg_internal_claim {
+            bip340_adaptor_complete_agg_internal(
+                &self.adaptor_presig,
+                t,
+                self.adaptor_point,
+                &self.descriptor.output_xonly,
+                &sighash,
+            )
+            .map_err(SwapError::Crypto)?
+        } else {
+            bip340_adaptor_complete(&self.adaptor_presig, t, self.adaptor_point)
+                .map_err(SwapError::Crypto)?
+        };
         if !bip340_verify(&self.descriptor.output_xonly, &sighash, &sig) {
             return Err(SwapError::Crypto(
                 "completed BIP-340 signature failed verification".to_string(),
@@ -559,7 +587,18 @@ impl SwapLeg for BitcoinTaprootLeg {
         }
         let mut sig64 = [0u8; 64];
         sig64.copy_from_slice(sig_vec);
-        let t = bip340_adaptor_extract(&self.adaptor_presig, &sig64).map_err(SwapError::Crypto)?;
+        let t = if self.agg_internal_claim {
+            let sighash = self.claim_sighash()?;
+            bip340_adaptor_extract_agg_internal(
+                &self.adaptor_presig,
+                &sig64,
+                &self.descriptor.output_xonly,
+                &sighash,
+            )
+            .map_err(SwapError::Crypto)?
+        } else {
+            bip340_adaptor_extract(&self.adaptor_presig, &sig64).map_err(SwapError::Crypto)?
+        };
         if mul_g_ct(t) != self.adaptor_point {
             return Err(SwapError::InvalidProof(
                 "extracted scalar does not match adaptor_point T".to_string(),
