@@ -16,6 +16,10 @@ description = "Hash-based STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC): 
 # Notes on versions: p3 0.8.0 itself requires rand ^0.10, so rand is
 # pinned to the 0.10 series the p3 crates use (the spec's draft
 # "0.8" predates the published p3 0.8.0 rand requirement).
+[[bin]]
+name = "mastercoin-stark-rehearsal"
+path = "src/bin/mastercoin-stark-rehearsal.rs"
+
 [dependencies]
 mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
 
