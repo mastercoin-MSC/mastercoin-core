@@ -1,0 +1,9 @@
+[package]
+name = "mastercoin-ledger-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Frictionless account-model transfer ledger core: ONE LedgerState, ONE apply_transition boundary, WAL-atomic (spec: doc/mastercoin/design/LEDGER-CORE-SPEC.md)"
+
+[dependencies]

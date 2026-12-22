@@ -1,0 +1,38 @@
+[package]
+name = "mastercoin-stark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hash-based STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC): Slice P1 — Plonky3 (pinned =0.8.0) AIR + uni-stark prover/verifier behind PrivateProofVerifier; mainnet gated off"
+
+# Maintainer ruling (Antony, 21 Dec 2026, issue #751): the
+# zero-external-crates rule is deliberately excepted for THIS crate
+# only, so the proof engine is the vetted Plonky3 library instead of
+# a hand-rolled prover. Every external dependency below is either a
+# Plonky3 crate pinned EXACTLY ("=0.8.0", spec SS2.3) or the
+# rand/serde/bincode support crates the spec pins alongside them.
+# No other workspace crate gains external dependencies.
+# Notes on versions: p3 0.8.0 itself requires rand ^0.10, so rand is
+# pinned to the 0.10 series the p3 crates use (the spec's draft
+# "0.8" predates the published p3 0.8.0 rand requirement).
+[dependencies]
+mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
+
+p3-air = "=0.8.0"
+p3-baby-bear = "=0.8.0"
+p3-challenger = "=0.8.0"
+p3-commit = "=0.8.0"
+p3-dft = "=0.8.0"
+p3-field = "=0.8.0"
+p3-fri = "=0.8.0"
+p3-matrix = "=0.8.0"
+p3-merkle-tree = "=0.8.0"
+p3-poseidon2 = "=0.8.0"
+p3-poseidon2-air = "=0.8.0"
+p3-sha256 = "=0.8.0"
+p3-symmetric = "=0.8.0"
+p3-uni-stark = "=0.8.0"
+rand = { version = "0.10", features = ["std_rng", "os_rng", "thread_rng"] }
+serde = { version = "1.0", features = ["derive"] }
+bincode = "1.3"

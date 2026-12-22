@@ -1,0 +1,210 @@
+//! Plonky3 prover for the unified transfer AIR (spec §2): builds
+//! the 128-row trace natively, runs `p3-uni-stark::prove` under
+//! the hiding PCS, and serializes with bincode. Refuses witnesses
+//! `statement_for_witness` rejects, and refuses to emit a proof
+//! over `MAX_STARK_PROOF_BYTES`.
+
+use crate::air::*;
+use crate::config::{prover_config, Val};
+use crate::digest::StarkDigest;
+use crate::params::*;
+use crate::poseidon2::{absorb, digest_lanes, permute, sponge_init, Poseidon2State};
+use crate::public_inputs::build_public_inputs;
+use crate::witness::{statement_for_witness, TransferWitness};
+use mastercoin_ledger_core::{
+    AccountId, Amount, AssetId, LedgerError, LedgerNetwork, PrivateDeltaMode,
+    PrivateTransferStatement, MAX_STARK_PROOF_BYTES, NOTE_TREE_DEPTH,
+};
+use p3_field::PrimeCharacteristicRing;
+use p3_matrix::dense::RowMajorMatrix;
+use p3_poseidon2_air::generate_trace_rows;
+
+fn limbs_lsb(amount: u64) -> [u32; 4] {
+    core::array::from_fn(|k| ((amount >> (16 * k)) & 0xFFFF) as u32)
+}
+
+fn f(v: u32) -> Val {
+    Val::new(v)
+}
+
+fn place_digest(side: &mut [Val], off: usize, d: &StarkDigest) {
+    for j in 0..8 {
+        side[off + j] = f(d.0[j]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prove_private_transfer(
+    network: LedgerNetwork,
+    asset: AssetId,
+    mode: PrivateDeltaMode,
+    delta_amount: Amount,
+    bound_account: Option<AccountId>,
+    merkle_root: [u8; 32],
+    witness: &TransferWitness,
+) -> Result<(PrivateTransferStatement, Vec<u8>), LedgerError> {
+    if !private_transfers_activated(network) {
+        return Err(LedgerError::InvalidStarkProof);
+    }
+    let statement = statement_for_witness(
+        network,
+        asset,
+        mode,
+        delta_amount,
+        bound_account,
+        merkle_root,
+        witness,
+    )?;
+    let pi_u32 = build_public_inputs(network, &statement)?;
+    let pi: Vec<Val> = pi_u32.iter().map(|&x| f(x)).collect();
+
+    let amounts = [
+        witness.inputs[0].amount,
+        witness.inputs[1].amount,
+        witness.outputs[0].amount,
+        witness.outputs[1].amount,
+    ];
+    let limbs: [[u32; 4]; 4] = core::array::from_fn(|n| limbs_lsb(amounts[n]));
+    // Carries for the ripple (mirrors the AIR equations).
+    let delta_limbs = limbs_lsb(delta_amount);
+    let (sh, un) = match mode {
+        PrivateDeltaMode::Shield => (1u64, 0u64),
+        PrivateDeltaMode::Unshield => (0, 1),
+        PrivateDeltaMode::Transfer => (0, 0),
+    };
+    let mut carries = [0u32; 3];
+    let mut carry_in = 0u64;
+    for k in 0..4 {
+        let lhs = limbs[0][k] as u64
+            + limbs[1][k] as u64
+            + sh * delta_limbs[k] as u64
+            + carry_in;
+        let base = limbs[2][k] as u64 + limbs[3][k] as u64 + un * delta_limbs[k] as u64;
+        let c = lhs.wrapping_sub(base) / 65536;
+        if k < 3 {
+            carries[k] = c as u32;
+        }
+        carry_in = c;
+    }
+
+    let pk_in: [StarkDigest; 2] = core::array::from_fn(|i| witness.inputs[i].pk_hash(network));
+    let cm_in: [StarkDigest; 2] =
+        core::array::from_fn(|i| witness.inputs[i].commitment(network, asset));
+
+    // Permutation inputs per row, mirroring the AIR bindings.
+    let mut inputs: Vec<Poseidon2State> = vec![[Val::ZERO; 24]; TRACE_HEIGHT];
+    let mut pb = [false; TRACE_HEIGHT];
+    let mut sib: [[Val; 8]; TRACE_HEIGHT] = [[Val::ZERO; 8]; TRACE_HEIGHT];
+    let mut cur: [[Val; 8]; TRACE_HEIGHT] = [[Val::ZERO; 8]; TRACE_HEIGHT];
+    let mut set_hash =
+        |row: usize, op: u32, meta: u32, rate: &[Val], inputs: &mut Vec<Poseidon2State>| {
+            let mut st = sponge_init(network, op, meta);
+            absorb(&mut st, rate);
+            inputs[row] = st;
+        };
+    for i in 0..2 {
+        let b = in_base(i);
+        let w = &witness.inputs[i];
+        set_hash(b, OP_TAG_PK, 8, &digest_lanes(&w.secret_key), &mut inputs);
+        let rate_full = crate::poseidon2::note_rate_inputs(asset, w.amount, &pk_in[i], &w.salt);
+        set_hash(b + 1, OP_TAG_NOTE, 22, &rate_full[0..16], &mut inputs);
+        let mid = permute(&inputs[b + 1]);
+        let mut second = mid;
+        absorb(&mut second, &rate_full[16..22]);
+        inputs[b + 2] = second;
+        let mut nf_rate = [Val::ZERO; 16];
+        nf_rate[0..8].copy_from_slice(&digest_lanes(&w.secret_key));
+        nf_rate[8..16].copy_from_slice(&digest_lanes(&cm_in[i]));
+        set_hash(b + 3, OP_TAG_NULLIFIER, 16, &nf_rate, &mut inputs);
+        let mut running = digest_lanes(&cm_in[i]);
+        for lvl in 0..NOTE_TREE_DEPTH {
+            let row = b + 4 + lvl;
+            pb[row] = w.path_bits[lvl];
+            sib[row] = digest_lanes(&w.siblings[lvl]);
+            cur[row] = running;
+            let (left, right) = if w.path_bits[lvl] {
+                (sib[row], running)
+            } else {
+                (running, sib[row])
+            };
+            let mut rate = [Val::ZERO; 16];
+            rate[0..8].copy_from_slice(&left);
+            rate[8..16].copy_from_slice(&right);
+            set_hash(
+                row,
+                OP_TAG_MERKLE_NODE,
+                (16u32 << 8) | lvl as u32,
+                &rate,
+                &mut inputs,
+            );
+            let out_state = permute(&inputs[row]);
+            running = core::array::from_fn(|j| out_state[j]);
+        }
+    }
+    for j in 0..2 {
+        let b = out_base(j);
+        let w = &witness.outputs[j];
+        let rate_full = crate::poseidon2::note_rate_inputs(asset, w.amount, &w.pk_hash, &w.salt);
+        set_hash(b, OP_TAG_NOTE, 22, &rate_full[0..16], &mut inputs);
+        let mut second = permute(&inputs[b]);
+        absorb(&mut second, &rate_full[16..22]);
+        inputs[b + 1] = second;
+    }
+
+    let poseidon = generate_trace_rows::<Val, LinearLayers, W, SBOX_DEGREE, SBOX_REGISTERS, HALF_FULL, PARTIAL>(
+        inputs,
+        &round_constants(),
+        0,
+    );
+
+    // Assemble the full trace: Poseidon2 columns then side columns.
+    let mut values = vec![Val::ZERO; TRACE_HEIGHT * WIDTH];
+    for r in 0..TRACE_HEIGHT {
+        let row = &mut values[r * WIDTH..(r + 1) * WIDTH];
+        row[..P_COLS].copy_from_slice(&poseidon.values[r * P_COLS..(r + 1) * P_COLS]);
+        row[C_STEP] = f(r as u32);
+        for k in 0..7 {
+            row[C_BITS + k] = f(((r >> k) & 1) as u32);
+        }
+        for i in 0..2 {
+            row[C_DUMMY + i] = f(witness.inputs[i].is_dummy as u32);
+            place_digest(row, C_PKIN + 8 * i, &pk_in[i]);
+            place_digest(row, C_CMIN + 8 * i, &cm_in[i]);
+            place_digest(row, C_SK + 8 * i, &witness.inputs[i].secret_key);
+            place_digest(row, C_SALTIN + 8 * i, &witness.inputs[i].salt);
+            place_digest(row, C_PKOUT + 8 * i, &witness.outputs[i].pk_hash);
+            place_digest(row, C_SALTOUT + 8 * i, &witness.outputs[i].salt);
+        }
+        for n in 0..4 {
+            for k in 0..4 {
+                row[C_LIMBS + 4 * n + k] = f(limbs[n][k]);
+            }
+        }
+        for k in 0..3 {
+            row[C_CARRY + k] = f(carries[k]);
+        }
+        row[C_PB] = f(pb[r] as u32);
+        for j in 0..8 {
+            row[C_SIB + j] = sib[r][j];
+            row[C_CUR + j] = cur[r][j];
+        }
+        if (RANGE_BASE..RANGE_BASE + 16).contains(&r) {
+            let idx = r - RANGE_BASE;
+            let limb = limbs[idx / 4][idx % 4];
+            for j in 0..16 {
+                row[C_RBITS + j] = f((limb >> j) & 1);
+            }
+        }
+    }
+    let trace = RowMajorMatrix::new(values, WIDTH);
+
+    let config = prover_config();
+    let air = TransferAir::new();
+    let proof = p3_uni_stark::prove(&config, &air, trace, &pi)
+        .map_err(|_| LedgerError::InvalidStarkProof)?;
+    let bytes = bincode::serialize(&proof).map_err(|_| LedgerError::InvalidStarkProof)?;
+    if bytes.len() > MAX_STARK_PROOF_BYTES {
+        return Err(LedgerError::ProofTooLarge);
+    }
+    Ok((statement, bytes))
+}

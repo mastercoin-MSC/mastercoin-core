@@ -1,0 +1,46 @@
+//! Hash-based STARK private transfer on `mastercoin-ledger-core`.
+//!
+//! Spec: `doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md` (FROZEN).
+//! Slice P1 (issue #751, maintainer ruling 21 Dec 2026): the proof
+//! engine is Plonky3 pinned `=0.8.0` (`p3-uni-stark` + AIR +
+//! hiding FRI PCS + SHA-256 challenger), behind the ledger's
+//! existing `PrivateProofVerifier` trait. The hand-rolled field /
+//! FRI / prover of the `#750`/`#754` line is deleted, not kept as
+//! a second engine. This crate is the ONLY workspace crate with
+//! external dependencies, by that ruling. Mainnet stays disabled
+//! (`params::private_transfers_activated`), L1 activation parked
+//! at `NEVER_ACTIVATED_BLOCK`, epoch carrier stays the 79-byte
+//! `MCL1A` OP_RETURN (proofs live in the DA bundle, §3.2).
+
+#![forbid(unsafe_code)]
+
+pub mod address;
+pub mod air;
+pub mod balance;
+pub mod config;
+pub mod digest;
+pub mod keccak;
+pub mod params;
+pub mod poseidon2;
+pub mod prover;
+pub mod public_inputs;
+pub mod sha256;
+pub mod verifier;
+pub mod witness;
+
+pub use address::{
+    decode_private_address, decode_private_address_for, encode_private_address, AddressError,
+    PrivateAddressClass,
+};
+pub use balance::{
+    check_conservation_limbs, check_conservation_u64, check_dummy_amount,
+    check_note_asset_binding,
+};
+pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDigest};
+pub use prover::prove_private_transfer;
+pub use public_inputs::{account_binding_limbs, build_public_inputs};
+pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
+pub use witness::{
+    fold_merkle_path, keypair_from_seed, statement_for_witness, InputNoteWitness, NoteTree,
+    OutputNoteWitness, TransferWitness,
+};
