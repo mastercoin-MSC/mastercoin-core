@@ -16,6 +16,7 @@
 #include <script/standard.h>
 #include <thread>
 #include <validation.h>
+#include <validationinterface.h>
 #include <wallet/coincontrol.h>
 #include <wallet/spend.h>
 #include <wallet/wallet.h>
@@ -29,21 +30,16 @@ class FundedSendTestingSetup : public TestChain100Setup
 public:
     void ProccessAndSyncBlocks(const std::vector<CMutableTransaction>& txns)
     {
+        // Sync with the validation interface queue before and after
+        // processing the block, so the Omni chain view (updated by
+        // BlockConnected callbacks on the validation interface thread)
+        // has caught up with the new tip instead of polling for it.
+        const int height = GetActiveChain().Height();
+        SyncWithValidationInterfaceQueue();
         CreateAndProcessBlock(txns, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-        // GetActiveChain() reads the OmniCore validation interface's cached
-        // chain view, which is updated on a background thread and can lag
-        // the real chain tip by several blocks after mining. The wallet
-        // setup below snapshots the wallet's last processed block from this
-        // view, while the rescan reads the real chain; if the view is still
-        // behind, coinbase transactions end up confirmed at heights above
-        // the wallet's last processed height (negative chain depth) or no
-        // coinbase is considered mature yet. Wait until the cached view has
-        // caught up with the chainstate tip before proceeding.
-        const int target_height = m_node.chainman->ActiveChain().Height();
-        for (int i = 0; i < 10000 && GetActiveChain().Height() != target_height; i++) {
-            std::this_thread::sleep_for(1ms);
-        }
-        BOOST_REQUIRE_EQUAL(GetActiveChain().Height(), target_height);
+        SyncWithValidationInterfaceQueue();
+        BOOST_REQUIRE_EQUAL(GetActiveChain().Height(), height + 1);
+        BOOST_REQUIRE(GetActiveChain().Tip()->GetBlockHash() == m_node.chainman->ActiveChain().Tip()->GetBlockHash());
     }
     FundedSendTestingSetup()
     {

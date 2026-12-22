@@ -133,6 +133,8 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
         },
     }.Check(request);
 
+    EnsureNotProcessingBlock();
+
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
@@ -160,7 +162,6 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
         }
     }
 
-    EnsureNotProcessingBlock();
     std::vector<std::pair<uint256, unsigned>> addresses;
 
     if (!getAddressesFromParams(request.params, addresses)) {
@@ -254,11 +255,12 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
         },
     }.Check(request);
 
+    EnsureNotProcessingBlock();
+
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
 
-    EnsureNotProcessingBlock();
     std::vector<std::pair<uint256, unsigned>> addresses;
 
     if (!getAddressesFromParams(request.params, addresses)) {
@@ -334,6 +336,8 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
         },
     }.Check(request);
 
+    EnsureNotProcessingBlock();
+
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
@@ -346,7 +350,6 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
         }
     }
 
-    EnsureNotProcessingBlock();
     std::vector<std::pair<uint256, unsigned>> addresses;
 
     if (!getAddressesFromParams(request.params, addresses)) {
@@ -427,11 +430,12 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
         },
     }.Check(request);
 
+    EnsureNotProcessingBlock();
+
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
 
-    EnsureNotProcessingBlock();
     std::vector<std::pair<uint256, unsigned>> addresses;
 
     if (!getAddressesFromParams(request.params, addresses)) {
@@ -499,6 +503,8 @@ UniValue getblockhashes(const JSONRPCRequest& request)
         },
     }.Check(request);
 
+    EnsureNotProcessingBlock();
+
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
@@ -521,7 +527,6 @@ UniValue getblockhashes(const JSONRPCRequest& request)
         }
     }
 
-    EnsureNotProcessingBlock();
     std::vector<std::pair<uint256, unsigned int> > blockHashes;
 
     if (!pDbAddress->ReadTimestampIndex(high, low, fActiveOnly, blockHashes)) {
@@ -569,6 +574,8 @@ UniValue getspentinfo(const JSONRPCRequest& request)
             + HelpExampleRpc("getspentinfo", "{\"txid\": \"0437cd7f8525ceed2324359c2d0ba26006d92d856a9c20fa0241106ee5a597c9\", \"index\": 0}")
         },
     }.Check(request);
+
+    EnsureNotProcessingBlock();
 
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
@@ -628,11 +635,12 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
         },
     }.Check(request);
 
+    EnsureNotProcessingBlock();
+
     if (!fAddressIndex) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address index not enabled");
     }
 
-    EnsureNotProcessingBlock();
     std::vector<std::pair<uint256, unsigned>> addresses;
 
     if (!getAddressesFromParams(request.params, addresses)) {
@@ -706,6 +714,8 @@ static UniValue clearmempool(const JSONRPCRequest& request)
             + HelpExampleRpc("clearmempool", "")
         }
     ).Check(request);
+
+    EnsureNotProcessingBlock();
 
     auto& context = EnsureAnyNodeContext(request.context);
     if (auto& mempool = context.mempool) {
