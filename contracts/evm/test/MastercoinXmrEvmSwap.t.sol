@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {MastercoinXmrEvmSwap} from "../MastercoinXmrEvmSwap.sol";
+import {MastercoinXmrEvmSwap, SafeERC20} from "../MastercoinXmrEvmSwap.sol";
 import {MockERC20, MockNoReturnUSDT, ReentrantRecipient, TestBase} from "./Mocks.sol";
 
-/// @notice 10-test adversarial attack matrix (MULTICHAIN-XMR-SWAP-SPEC §5.2).
+/// @notice 11-test adversarial attack matrix (MULTICHAIN-XMR-SWAP-SPEC §5.2
+///         attacks 01-10, plus attack 11 pinning the `_lock` input guards
+///         and `setReady` authorization so deleting them fails a test).
 ///         Test secrets: s_b = 1, s_a = 2 (well-known eth addresses for 1*G, 2*G;
 ///         the Rust suite asserts the same vectors via `eth_address`).
 ///         Cross-layer halves of attacks 02/05/06/09 (blacklist pre-checks, XMR
@@ -97,7 +99,9 @@ contract MastercoinXmrEvmSwapTest is TestBase {
 
         usd.setReturnFalse(true);
         vm.startPrank(alice);
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(SafeERC20.SafeERC20FailedOperation.selector, address(usd))
+        );
         escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
         vm.stopPrank();
         usd.setReturnFalse(false);
@@ -105,7 +109,11 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         address eoa = address(0xE0A);
         assertTrue(eoa.code.length == 0, "EOA must be codeless");
         vm.startPrank(alice);
-        vm.expectRevert();
+        // `_lock` first calls `IERC20(eoa).balanceOf(..)`: a high-level call
+        // to a codeless address reverts with empty revert data (Solidity
+        // extcodesize/returndata check), so the exact reason pinned here
+        // is the empty revert, not a custom error.
+        vm.expectRevert(bytes(""));
         escrow.lock(bob, eoa, AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
         vm.stopPrank();
     }
@@ -117,7 +125,11 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
         _ready(s);
         usd.setBlacklisted(bob, true);
-        vm.expectRevert();
+        // MockERC20 `require(!blacklisted)` fails the low-level call, and
+        // SafeERC20 surfaces that as SafeERC20FailedOperation(token).
+        vm.expectRevert(
+            abi.encodeWithSelector(SafeERC20.SafeERC20FailedOperation.selector, address(usd))
+        );
         escrow.claim(s, S_B, address(0));
         // Failed payout rolled back: swap still Ready, no secret stored,
         // then Bob rescues it.
@@ -135,7 +147,7 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         MastercoinXmrEvmSwap.Swap memory s2 = _lock(address(usd), bob);
         _ready(s2);
         vm.startPrank(attacker);
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.UnauthorizedPayoutOverride.selector);
         escrow.claim(s2, S_B, fresh);
         vm.stopPrank();
     }
@@ -145,7 +157,7 @@ contract MastercoinXmrEvmSwapTest is TestBase {
     function test_attack_03_arbitrum_sequencer_downtime_across_claim_window() public {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
         vm.warp(uint256(_t1()) + 1);
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.claim(s, S_B, address(0));
         uint256 before = usd.balanceOf(alice);
         escrow.refund(s, S_A, address(0)); // emits SwapRefunded(id, s_a, alice)
@@ -153,9 +165,9 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         assertEq(usd.balanceOf(alice), before + AMT, "post-t1 refund payout");
         // Refunded is a tombstone: neither path can run again (the explicit
         // Pending/Ready check refuses Claimed/Refunded/Invalid alike).
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.refund(s, S_A, address(0));
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.claim(s, S_B, address(0));
         _assertRefunded(s);
     }
@@ -166,7 +178,7 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
         _ready(s);
         vm.startPrank(attacker);
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.UnauthorizedPayoutOverride.selector);
         escrow.claim(s, S_B, attacker);
         escrow.claim(s, S_B, address(0)); // front-runner pays Bob, not itself
         vm.stopPrank();
@@ -187,7 +199,7 @@ contract MastercoinXmrEvmSwapTest is TestBase {
     /// claim stays shut before t0 and the depositor aborts via early refund.
     function test_attack_05_monero_10_block_reorg_and_shallow_conf_refusal() public {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.claim(s, S_B, address(0)); // Pending && now < t0
         uint256 before = usd.balanceOf(alice);
         escrow.refund(s, S_A, address(0));
@@ -202,14 +214,14 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
         _ready(s);
         vm.chainId(84_530_000); // pretend this payload landed on another chain
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.claim(s, S_B, address(0));
         vm.chainId(31_337);
         escrow.claim(s, S_B, address(0));
         _assertClaimed(s);
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.claim(s, S_B, address(0));
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.refund(s, S_A, address(0));
         _assertClaimed(s); // failed replay must not overwrite s_b with s_a
     }
@@ -219,7 +231,11 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         usd.setFeeBps(10); // 0.1% skim: delivers less than `amount`
         uint256 bal = usd.balanceOf(alice);
         vm.startPrank(alice);
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MastercoinXmrEvmSwap.FeeOnTransferUnsupported.selector, AMT, AMT - (AMT * 10) / 10_000
+            )
+        );
         escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
         vm.stopPrank();
         assertEq(usd.balanceOf(alice), bal, "fee lock must roll back fully");
@@ -232,13 +248,13 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
         MastercoinXmrEvmSwap.Swap memory s2 = _lock(address(usd), bob);
         vm.warp(uint256(_t0()) - 1);
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.claim(s, S_B, address(0)); // too early, still Pending
         vm.warp(uint256(_t0()));
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.refund(s, S_A, address(0)); // claim window owns [t0, t1)
         vm.warp(uint256(_t1()));
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.claim(s, S_B, address(0)); // t1 itself is already refund time
         escrow.refund(s, S_A, address(0));
         _assertRefunded(s);
@@ -255,13 +271,13 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
         _ready(s);
         bytes32 n = bytes32(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141);
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidSecret.selector);
         escrow.claim(s, bytes32(0), address(0));
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidSecret.selector);
         escrow.claim(s, n, address(0));
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidSecret.selector);
         escrow.claim(s, bytes32(type(uint256).max), address(0));
-        vm.expectRevert();
+        vm.expectRevert(MastercoinXmrEvmSwap.SecretMismatch.selector);
         escrow.claim(s, S_A, address(0)); // valid scalar, wrong commitment
         // Wrong scalars above must not have stored anything.
         assertEq(escrow.revealedSecret(escrow.computeSwapId(s)), bytes32(0), "bad secret: stored");
@@ -288,5 +304,75 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         assertTrue(evil.reentryBlocked(), "reentrant claim must revert InvalidStage");
         assertEq(address(evil).balance, AMT, "exactly one ETH payout");
         assertEq(address(escrow).balance, 0, "escrow drained once only");
+    }
+
+    /// Attack 11 (mutation guards): deleting the zero-address, zero-amount,
+    /// timelock-floor, msg.value, or `setReady` authorization checks in
+    /// `_lock`/`lockWithPermit`/`setReady` must fail this test. Selector-less
+    /// `expectRevert()` cannot catch those deletions, so every refusal pins
+    /// its exact custom error, and the exact timelock floor is shown to pass.
+    function test_attack_11_lock_input_guards_and_setready_authorization() public {
+        vm.startPrank(alice);
+        vm.expectRevert(MastercoinXmrEvmSwap.ZeroAddress.selector);
+        escrow.lock(address(0), address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.ZeroAddress.selector);
+        escrow.lock(bob, address(usd), AMT, address(0), COMMIT_A, _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.ZeroAddress.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_B, address(0), _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.ZeroAddress.selector);
+        escrow.lockWithPermit(
+            bob, address(0), AMT, COMMIT_B, COMMIT_A, _t0(), _t1(), block.timestamp + 600, 27, bytes32(0), bytes32(0)
+        );
+
+        vm.expectRevert(MastercoinXmrEvmSwap.ZeroAmount.selector);
+        escrow.lock(bob, address(usd), 0, COMMIT_B, COMMIT_A, _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.ZeroAmount.selector);
+        escrow.lock{value: 0}(bob, address(0), 0, COMMIT_B, COMMIT_A, _t0(), _t1());
+
+        // Timelock floors: t0 must be >= now + 300 and t1 >= t0 + 300.
+        uint64 nowTs = uint64(block.timestamp);
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidTimelocks.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, nowTs + 299, nowTs + 299 + 3_600);
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidTimelocks.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, nowTs + 300, nowTs + 300 + 299);
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidTimelocks.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, _t1(), _t0());
+        // The exact floor passes: both windows at precisely 300 seconds.
+        (bytes32 floorId,) =
+            escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, nowTs + 300, nowTs + 600);
+        assertTrue(escrow.swaps(floorId) == MastercoinXmrEvmSwap.Stage.Pending, "timelock floor must pass");
+
+        vm.expectRevert(MastercoinXmrEvmSwap.UnexpectedMsgValue.selector);
+        escrow.lock{value: 1}(bob, address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidEthAmount.selector);
+        escrow.lock{value: AMT - 1}(bob, address(0), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
+        vm.stopPrank();
+
+        // setReady: only the depositor, only from Pending, only before t0.
+        MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
+        vm.startPrank(attacker);
+        vm.expectRevert(MastercoinXmrEvmSwap.Unauthorized.selector);
+        escrow.setReady(s);
+        // Refund payout override by a non-depositor is refused the same way
+        // claim override is in attacks 02/04 (early-abort window, now < t0).
+        vm.expectRevert(MastercoinXmrEvmSwap.UnauthorizedPayoutOverride.selector);
+        escrow.refund(s, S_A, attacker);
+        vm.stopPrank();
+        vm.startPrank(bob);
+        vm.expectRevert(MastercoinXmrEvmSwap.Unauthorized.selector);
+        escrow.setReady(s);
+        vm.stopPrank();
+        _ready(s); // depositor succeeds
+        vm.startPrank(alice);
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
+        escrow.setReady(s); // already Ready
+        vm.stopPrank();
+
+        MastercoinXmrEvmSwap.Swap memory s2 = _lock(address(usd), bob);
+        vm.warp(uint256(_t0()));
+        vm.startPrank(alice);
+        vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
+        escrow.setReady(s2); // t0 reached: fast path is closed
+        vm.stopPrank();
     }
 }

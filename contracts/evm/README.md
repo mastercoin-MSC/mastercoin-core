@@ -14,5 +14,7 @@ forge test --match-contract MastercoinXmrEvmSwapTest -vvv
 ```
 
 `test/MastercoinXmrEvmSwap.t.sol` covers the spec §5.2 10-test adversarial
-attack matrix (contract-observable halves; Monero/RPC halves live in
-`rust/crates/mastercoin-swap`).
+attack matrix plus an 11th lock-guard/`setReady`-authorization mutation test
+(contract-observable halves; Monero/RPC halves live in
+`rust/crates/mastercoin-swap`). Every `vm.expectRevert` pins its exact
+custom error (or, for a codeless asset, the empty revert).

@@ -77,7 +77,8 @@ pub trait CounterpartySettlementAdapter: Send + Sync {
     fn adapter_id(&self) -> &'static str;
     fn curve_mode(&self) -> CounterpartyCurve;
     /// Domain-separated transcript bytes bound into the DLEQ context
-    /// (chain + escrow + asset + amounts + quote nonce + role tag).
+    /// (chain + escrow + asset + counterparty amount + Monero network +
+    /// XMR amount + participants + timelocks + quote nonce + role tag).
     fn dleq_domain_context(&self, params: &Self::LockParams, role_tag: &[u8]) -> Vec<u8>;
     /// Minimum seconds/blocks that must remain before `t0` to lock XMR.
     fn min_xmr_lock_lead_time(&self) -> u64;

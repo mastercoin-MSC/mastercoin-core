@@ -10,6 +10,7 @@ use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
     CounterpartySettlementStatus, VerifiedCounterpartyLock,
 };
+use crate::monero_leg::MoneroNetwork;
 use crate::secp340::AffinePoint;
 use crate::swap_leg::SwapError;
 
@@ -73,6 +74,15 @@ pub struct EvmLockParams {
     /// `[0; 20]` = native ETH, else the ERC-20 token address.
     pub asset: [u8; 20],
     pub amount_atomic: u128,
+    /// Monero leg network (spec §3 Step 0 `xmr_net`), bound into the DLEQ
+    /// context as its 1-byte standard address prefix.
+    pub monero_network: MoneroNetwork,
+    /// Monero leg amount in piconero (spec §3 Step 0 `xmr_piconero`),
+    /// bound into the DLEQ context as 16-byte big-endian. The escrow
+    /// contract never sees the Monero leg, so this binding lives only in
+    /// the off-chain DLEQ handshake: a proof made for another network or
+    /// another XMR amount must not verify for these params.
+    pub xmr_amount_piconero: u128,
     pub depositor: [u8; 20],
     pub recipient: [u8; 20],
     pub claim_commitment: [u8; 20],
@@ -126,6 +136,11 @@ impl EvmAdapter {
         if p.amount_atomic == 0 {
             return Err(SwapError::InvalidState("EVM amount_atomic must be > 0".into()));
         }
+        if p.xmr_amount_piconero == 0 {
+            return Err(SwapError::InvalidState(
+                "EVM xmr_amount_piconero must be > 0".into(),
+            ));
+        }
         if p.depositor == [0u8; 20] {
             return Err(SwapError::InvalidState("EVM depositor must be non-zero".into()));
         }
@@ -167,7 +182,11 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         // Length-prefix the variable-length role tag and bind depositor +
         // recipient, so a relay cannot replay a DLEQ proof under substituted
         // participant addresses or a shifted role/chain boundary (T2-H1).
-        let mut ctx = Vec::with_capacity(204 + role_tag.len());
+        // The Monero network (1-byte standard prefix) and XMR amount
+        // (16-byte BE piconero) follow the EVM amount in spec §3 Step 0
+        // order, so a proof quoted for another Monero network or another
+        // XMR amount does not verify against these params.
+        let mut ctx = Vec::with_capacity(221 + role_tag.len());
         ctx.extend_from_slice(b"Mastercoin:XmrEvmSwap:DLEQ:v1:");
         ctx.extend_from_slice(&(role_tag.len() as u32).to_be_bytes());
         ctx.extend_from_slice(role_tag);
@@ -175,6 +194,8 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         ctx.extend_from_slice(&p.escrow);
         ctx.extend_from_slice(&p.asset);
         ctx.extend_from_slice(&p.amount_atomic.to_be_bytes());
+        ctx.push(p.monero_network.standard_prefix());
+        ctx.extend_from_slice(&p.xmr_amount_piconero.to_be_bytes());
         ctx.extend_from_slice(&p.depositor);
         ctx.extend_from_slice(&p.recipient);
         ctx.extend_from_slice(&p.t0.to_be_bytes());
@@ -264,6 +285,8 @@ mod tests {
             escrow: [0xEE; 20],
             asset: [0xAA; 20],
             amount_atomic: 1_000_000_000,
+            monero_network: MoneroNetwork::Mainnet,
+            xmr_amount_piconero: 150_000_000_000,
             depositor: [0x11; 20],
             recipient: [0x22; 20],
             claim_commitment: [0x33; 20],
@@ -393,6 +416,10 @@ mod tests {
         assert!(a.validate_params(&bad).is_err(), "zero amount must be rejected");
 
         let mut bad = ok.clone();
+        bad.xmr_amount_piconero = 0;
+        assert!(a.validate_params(&bad).is_err(), "zero XMR amount must be rejected");
+
+        let mut bad = ok.clone();
         bad.depositor = [0u8; 20];
         assert!(a.validate_params(&bad).is_err(), "zero depositor must be rejected");
 
@@ -415,5 +442,58 @@ mod tests {
         let mut edge = ok.clone();
         edge.t1 = edge.t0 + 300;
         assert!(a.validate_params(&edge).is_ok(), "t1 == t0 + 300 is the minimum allowed");
+    }
+
+    #[test]
+    fn dleq_proof_bound_to_other_xmr_network_or_amount_is_refused() {
+        use crate::dleq::{
+            generate_adaptor_secret, prove_cross_curve_dleq, verify_cross_curve_dleq,
+            REQUIRED_DLEQ_ROUNDS,
+        };
+
+        let a = EvmAdapter::new(42161, "http://localhost".into(), [0xEE; 20]).unwrap();
+        let honest = params(42161); // MoneroNetwork::Mainnet, 150_000_000_000 piconero
+        let (secret, _secp, _ed) = generate_adaptor_secret();
+        let ctx = a.dleq_domain_context(&honest, b"recipient");
+        let (t_secp, t_ed, proof) =
+            prove_cross_curve_dleq(&secret, &ctx, REQUIRED_DLEQ_ROUNDS).unwrap();
+        assert!(
+            verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &ctx),
+            "honest-context proof must verify"
+        );
+
+        // Attack: replay the same proof for a swap quoted on another
+        // Monero network (e.g. stagenet XMR for mainnet-priced USDT).
+        let mut evil_net = honest.clone();
+        evil_net.monero_network = MoneroNetwork::Stagenet;
+        let evil_net_ctx = a.dleq_domain_context(&evil_net, b"recipient");
+        assert_ne!(ctx, evil_net_ctx, "context must bind Monero network");
+        assert!(
+            !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &evil_net_ctx),
+            "proof bound to mainnet must be refused for stagenet params"
+        );
+
+        // Attack: replay the same proof for a different XMR amount
+        // (e.g. lock less XMR than the EVM leg was priced against).
+        let mut evil_amt = honest.clone();
+        evil_amt.xmr_amount_piconero = honest.xmr_amount_piconero - 1;
+        let evil_amt_ctx = a.dleq_domain_context(&evil_amt, b"recipient");
+        assert_ne!(ctx, evil_amt_ctx, "context must bind XMR amount");
+        assert!(
+            !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &evil_amt_ctx),
+            "proof bound to the quoted XMR amount must be refused for another amount"
+        );
+
+        let mut evil_testnet = honest.clone();
+        evil_testnet.monero_network = MoneroNetwork::Testnet;
+        assert!(
+            !verify_cross_curve_dleq(
+                &t_secp,
+                &t_ed,
+                &proof,
+                &a.dleq_domain_context(&evil_testnet, b"recipient")
+            ),
+            "proof bound to mainnet must be refused for testnet params"
+        );
     }
 }

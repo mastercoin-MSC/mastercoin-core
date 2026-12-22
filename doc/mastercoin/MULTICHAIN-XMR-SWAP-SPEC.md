@@ -1,5 +1,27 @@
 <!-- Source: Gemini spec job 20261221-1944-mcb-gemini-multichain-xmr-swap-spec (approved by Antony Vo 2026-12-21). Stacked on PR #747. Desk-bridge transport header and handoff log stripped on commit; spec body below is verbatim. -->
 
+> **Implementation status / errata (Slice 1, PR #753 — read before citing the body as built).**
+> The verbatim body below is the approved *design target* for all three adapters. Slice 1
+> landed only: the `CounterpartySettlementAdapter` trait (`adapter/mod.rs`), the
+> `EvmAdapter` scaffold (`adapter/evm.rs`, chain I/O deferred to Slice 3), the
+> `MastercoinXmrEvmSwap.sol` escrow, and its Foundry attack tests. In particular the
+> `SwapJournal` v2 upgrade described in §1 **has not landed**: `journal.rs` still sets
+> `JOURNAL_SCHEMA_VERSION = 1` and rejects other versions on load; there is no
+> `UniversalSwapRecord`/`UniversalSwapPhase` persistence, no v1-reading v2 journal, and
+> no `engine.rs`, `adapter/bitcoin.rs`, or `adapter/solana.rs` yet.
+> `CounterpartyJournalEnvelope` currently exists only as an in-memory type in
+> `adapter/mod.rs`; `journal.rs` does not write it. Treat every "UPGRADED"/v2 journal
+> statement below as planned, not implemented.
+>
+> **DLEQ context as built** (`EvmAdapter::dleq_domain_context`, the only place this
+> context is computed — the escrow contract never sees the Monero leg and computes no
+> DLEQ context, so there is no Solidity encoding to keep in sync):
+> `"Mastercoin:XmrEvmSwap:DLEQ:v1:" || u32_be(role_len) || role || u64_be(chain_id) || escrow[20] || asset[20] || u128_be(amount_atomic) || u8(monero_network standard prefix: 0x12 mainnet / 0x18 stagenet / 0x35 testnet) || u128_be(xmr_amount_piconero) || depositor[20] || recipient[20] || u64_be(t0) || u64_be(t1) || quote_nonce[32]`.
+> This differs from the §3 Step 0 shorthand in three descriptive respects: the role is
+> length-prefixed, the EVM amount is a 16-byte big-endian `u128` (not `amount_u256`),
+> and `depositor`/`recipient`/`t0`/`t1` are additionally bound. The Monero network and
+> XMR amount binding that §3 requires is included as shown.
+
 # Universal 3-Adapter Trustless XMR Swap Specification (`Arbitrum USDT -> XMR` Hero Flow)
 
 - **Job ID:** `20261221-1944-mcb-gemini-multichain-xmr-swap-spec`

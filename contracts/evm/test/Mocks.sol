@@ -12,6 +12,8 @@ interface Vm {
     function startPrank(address who) external;
     function stopPrank() external;
     function expectRevert() external;
+    function expectRevert(bytes4 revertData) external;
+    function expectRevert(bytes calldata revertData) external;
 }
 
 /// @dev Tiny assertion base replacing forge-std/Test.
