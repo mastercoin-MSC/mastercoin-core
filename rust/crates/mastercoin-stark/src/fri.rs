@@ -3,8 +3,8 @@
 //! the callers, 16-bit grinding handled in the proof flow).
 //!
 //! Layout facts both sides rely on:
-//! - Trace domain `H` (64 points, `omega^i` in row order); the next
-//!   row of LDE point `j` is `j + 16 (mod 1024)` because the LDE
+//! - Trace domain `H` (128 points, `omega^i` in row order); the next
+//!   row of LDE point `j` is `j + 16 (mod 2048)` because the LDE
 //!   generator's 16th power is `omega`.
 //! - FRI layer domains are successive squarings; a fold pair is
 //!   `(f(x), f(-x))` at positions `(j, j + size/2)`, committed as one
@@ -38,8 +38,8 @@ pub fn lde_domain() -> Vec<BabyBear> {
     BabyBear::subgroup(LDE_SIZE).into_iter().map(|x| shift * x).collect()
 }
 
-/// FRI domains: `[1024, 512, 256, 128, 64]` points, each the squares
-/// of the first half of the previous one.
+/// FRI domains: `[2048, 1024, 512, 256, 128, 64]` points, each the
+/// squares of the first half of the previous one.
 pub fn fri_domains() -> Vec<Vec<BabyBear>> {
     let mut domains = vec![lde_domain()];
     while domains.last().expect("nonempty").len() > 64 {

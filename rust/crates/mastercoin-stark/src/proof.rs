@@ -1,7 +1,7 @@
 //! Proof wire format: fixed-size binary, strict parsing.
 //!
-//! Every count in the format is a protocol constant (64 rows, 331
-//! columns, 5 OOD points, 7 quotient chunks, 4 FRI folds, 34
+//! Every count in the format is a protocol constant (128 rows, 331
+//! columns, 5 OOD points, 7 quotient chunks, 5 FRI folds, 34
 //! queries), so a valid proof has exactly `PROOF_LEN` bytes; the
 //! parser rejects any other length and any non-canonical field
 //! word. No length prefixes are trusted from the wire.
@@ -13,12 +13,12 @@ use mastercoin_ledger_core::LedgerError;
 
 pub const PROOF_MAGIC: &[u8; 8] = b"MCSTARK1";
 pub const PROOF_VERSION: u8 = 1;
-pub const TRACE_PATH_LEN: usize = 10; // log2(1024)
-pub const QUOTIENT_PATH_LEN: usize = 10;
+pub const TRACE_PATH_LEN: usize = 11; // log2(2048)
+pub const QUOTIENT_PATH_LEN: usize = 11;
 
 /// FRI pair-tree path length at layer `l` (domain halves each fold).
 pub const fn fri_path_len(layer: usize) -> usize {
-    9 - layer
+    10 - layer
 }
 
 pub const PROOF_LEN: usize = 8
@@ -36,6 +36,7 @@ pub const PROOF_LEN: usize = 8
             + TRACE_PATH_LEN * 32
             + NUM_QUOTIENT_CHUNKS * 4
             + QUOTIENT_PATH_LEN * 32
+            + (8 + 10 * 32)
             + (8 + 9 * 32)
             + (8 + 8 * 32)
             + (8 + 7 * 32)
@@ -258,7 +259,7 @@ mod tests {
     fn proof_len_fits_intake_cap() {
         assert!(PROOF_LEN <= MAX_STARK_PROOF_BYTES, "PROOF_LEN={PROOF_LEN}");
         // Layout arithmetic pinned from the design prototype.
-        assert_eq!(PROOF_LEN, 115_845);
+        assert_eq!(PROOF_LEN, 129_205);
     }
 
     #[test]

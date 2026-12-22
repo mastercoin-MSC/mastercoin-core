@@ -1,6 +1,7 @@
 //! The unified 2-in/2-out AIR (STARK-PRIVATE-TRANSFER-SPEC §2.2),
-//! as one wide-row trace: 64 rows (52 Poseidon2 permutation rows in
-//! the fixed schedule, one finalize row, padding) by 331 columns.
+//! as one wide-row trace: 128 rows (52 Poseidon2 permutation rows in
+//! the fixed schedule, one finalize row, and 75 zero-knowledge
+//! randomizer rows filled by the prover) by 331 columns.
 //! Each permutation row stores its input state, the state after
 //! each external round, and the 21 internal S-box outputs, so every
 //! constraint is an explicit polynomial identity over the columns
@@ -25,14 +26,18 @@ use mastercoin_ledger_core::{
     LedgerError, LedgerNetwork, PrivateDeltaMode, PrivateTransferStatement, NOTE_TREE_DEPTH,
 };
 
-pub const TRACE_ROWS: usize = 64;
-pub const LDE_SIZE: usize = 1024;
+pub const TRACE_ROWS: usize = 128;
+pub const LDE_SIZE: usize = 2048;
 /// LDE coset shift: the field generator itself, so the coset is
-/// disjoint from both the trace domain and the size-1024 subgroup.
+/// disjoint from both the trace domain and the size-2048 subgroup.
 pub const LDE_SHIFT: u32 = crate::field::GENERATOR;
 pub const NUM_OOD_POINTS: usize = 5;
+// Max constraint degree is 8 * 127 = 1016, so the quotient degree is
+// at most 1016 - 128 = 888 < 7 * 128 = 896: 7 chunks still suffice.
 pub const NUM_QUOTIENT_CHUNKS: usize = 7;
-pub const FRI_FOLDS: usize = 4;
+// 5 folds take the 2048-point LDE down to the 64-point final domain
+// and the DEEP polynomial (degree < 128) down to degree < 4.
+pub const FRI_FOLDS: usize = 5;
 pub const FRI_FINAL_EVALS: usize = 64;
 
 // Column layout (offsets into a 331-wide row).
@@ -165,7 +170,10 @@ pub fn eval_constraints(
     let one = BabyBear::ONE;
 
     let sel_hash = lrange(lag, 0, HASH_ROWS);
-    let tg = one - lag[TRACE_ROWS - 1]; // transition gate: 0 on the last row
+    // Transition gate: 1 only on active rows 0..ROW_FINAL, so no
+    // transition constraint reads the finalize row's successor or
+    // any zero-knowledge randomizer row (53..TRACE_ROWS).
+    let tg = lrange(lag, 0, ROW_FINAL);
     let sel_input_rows = lrange(lag, 0, 48);
     let sel_abits = lsum(lag, &[row_note_a(0), row_note_a(1), row_out_a(0), row_out_a(1)]);
 
@@ -374,12 +382,17 @@ pub fn eval_constraints(
     }
     let sel_next_in_note = lag[row_pk(0)] + lag[row_pk(1)];
     let sel_next_out_note = lag[row_merkle(1, NOTE_TREE_DEPTH - 1)] + lag[row_out_b(0)];
+    // Accumulator steps stop at ROW_FINAL: rows 53..TRACE_ROWS are
+    // unconstrained randomizer rows, free in every column.
+    let sel_acc_step = lrange(lag, 0, ROW_FINAL);
     for j in 0..4 {
         acc.push(
-            tg * (nxt[COL_ACCL + j] - cur[COL_ACCL + j] - sel_next_in_note * nxt_s0[2 + j]),
+            sel_acc_step
+                * (nxt[COL_ACCL + j] - cur[COL_ACCL + j] - sel_next_in_note * nxt_s0[2 + j]),
         );
         acc.push(
-            tg * (nxt[COL_ACCR + j] - cur[COL_ACCR + j] - sel_next_out_note * nxt_s0[2 + j]),
+            sel_acc_step
+                * (nxt[COL_ACCR + j] - cur[COL_ACCR + j] - sel_next_out_note * nxt_s0[2 + j]),
         );
     }
 
@@ -437,10 +450,13 @@ fn fill_amount_bits(row: &mut [BabyBear], amount: u64) {
     }
 }
 
-/// Execute the witness into the 64x331 trace. Callers must have
+/// Execute the witness into the 128x331 trace. Callers must have
 /// validated the witness with `statement_for_witness` first; this
 /// builder still computes the finalize carries by exact integer
-/// arithmetic and asserts they telescope to zero.
+/// arithmetic and asserts they telescope to zero. Rows
+/// `53..TRACE_ROWS` are left zero here; the prover overwrites every
+/// cell of those rows with uniform randomness before interpolation,
+/// which is what makes the opened evaluations zero-knowledge.
 pub fn build_trace(
     network: LedgerNetwork,
     statement: &PrivateTransferStatement,

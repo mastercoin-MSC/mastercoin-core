@@ -10,7 +10,9 @@ use mastercoin_stark::address::{
     decode_private_address, decode_private_address_for, encode_private_address, AddressError,
     PrivateAddressClass,
 };
+use mastercoin_stark::air::{NUM_OOD_POINTS, ROW_FINAL, TRACE_ROWS};
 use mastercoin_stark::digest::StarkDigest;
+use mastercoin_stark::params::FRI_NUM_QUERIES;
 use mastercoin_stark::poseidon2::empty_root;
 use mastercoin_stark::rng::StarkRng;
 use mastercoin_stark::witness::{
@@ -172,9 +174,24 @@ fn attack_overflowing_and_noncanonical_values_rejected() {
 
 #[test]
 fn zk_two_proofs_differ_and_witness_not_in_proof() {
+    // Perfect witness hiding needs strictly more independent
+    // randomizer rows than evaluations a proof opens per column
+    // (2 per OOD point, at z and omega*z, plus one per query).
+    // Pinning this invariant here fails any future parameter edit
+    // that would let an observer interpolate witness columns such
+    // as COL_SKC or COL_BITS from the opened evaluations alone.
+    assert_eq!(TRACE_ROWS, 128);
+    assert_eq!(ROW_FINAL, 52);
+    let randomizer_rows = TRACE_ROWS - (ROW_FINAL + 1);
+    assert_eq!(randomizer_rows, 75);
+    let opened_evals_per_column = 2 * NUM_OOD_POINTS + FRI_NUM_QUERIES;
+    assert!(
+        randomizer_rows > opened_evals_per_column,
+        "randomizer rows {randomizer_rows} must exceed opened evals {opened_evals_per_column}"
+    );
     let (statement, proof1, witness) = fresh_shield();
     let proof2 = prove_private_transfer(NET, &statement, &witness, [8u8; 32]).expect("prove again");
-    assert_ne!(proof1, proof2, "hiding salts must randomize the proof");
+    assert_ne!(proof1, proof2, "randomizer rows + hiding salts must randomize the proof");
     assert!(verify_stark_proof(NET, &statement, &proof2).is_ok());
     // Raw witness secrets/salts never appear verbatim in the proof.
     for input in &witness.inputs {

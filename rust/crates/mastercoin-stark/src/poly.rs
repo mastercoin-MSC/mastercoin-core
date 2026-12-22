@@ -1,6 +1,6 @@
 //! Small dense polynomial arithmetic over `BabyBear`, coefficients
 //! low-degree-first. Sizes in this crate are tiny (trace degree
-//! `< 64`, LDE `1024`), so naive `O(n^2)` algorithms are used
+//! `< 128`, LDE `2048`), so naive `O(n^2)` algorithms are used
 //! throughout; correctness over speed, no NTT machinery to audit.
 
 use crate::field::BabyBear;
@@ -83,9 +83,9 @@ pub fn add_scaled(acc: &mut Poly, poly: &[BabyBear], scale: BabyBear) {
     }
 }
 
-/// All 64 Lagrange basis values `L_i(z)` for the trace domain
+/// All `n` Lagrange basis values `L_i(z)` for the trace domain
 /// `H = {omega^i}` at a point `z` outside `H`:
-/// `L_i(z) = omega^i * (z^64 - 1) / (64 * (z - omega^i))`.
+/// `L_i(z) = omega^i * (z^n - 1) / (n * (z - omega^i))`.
 pub fn lagrange_all(z: BabyBear, h: &[BabyBear]) -> Vec<BabyBear> {
     let n = h.len();
     let zn = z.pow(n as u64) - BabyBear::ONE;

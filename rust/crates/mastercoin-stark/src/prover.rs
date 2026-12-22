@@ -1,17 +1,21 @@
 //! The STARK prover (spec §2). Pipeline: execute the witness into
-//! the 64x331 trace, commit the LDE trace under a salted SHA-256
-//! Merkle tree (hiding, so opened rows leak nothing beyond the
-//! queried evaluations), build the constraint quotient, open trace
-//! and quotient at 5 out-of-domain points, DEEP-combine, run FRI
-//! with 4 folds, grind 16 bits, and answer 34 queries.
+//! the 128x331 trace, fill the 75 unconstrained rows past
+//! `ROW_FINAL` with uniform randomizers (more randomizer rows than
+//! evaluations any proof opens per column, so every opened trace
+//! evaluation is statistically independent of the witness), commit
+//! the LDE trace under a salted SHA-256 Merkle tree, build the
+//! constraint quotient, open trace and quotient at 5 out-of-domain
+//! points, DEEP-combine, run FRI with 5 folds, grind 16 bits, and
+//! answer 34 queries.
 //!
-//! The seed only drives hiding salts; it must come from OS entropy
-//! in production wallets. Deterministic seeds are used by tests and
-//! the rehearsal transcript so runs reproduce byte-for-byte.
+//! The seed drives the randomizer rows and hiding salts; it must
+//! come from OS entropy in production wallets. Deterministic seeds
+//! are used by tests and the rehearsal transcript so runs reproduce
+//! byte-for-byte.
 
 use crate::air::{
     build_trace, eval_constraints, PublicCtx, FRI_FOLDS, LDE_SIZE, NUM_OOD_POINTS,
-    NUM_QUOTIENT_CHUNKS, TRACE_ROWS, TRACE_WIDTH,
+    NUM_QUOTIENT_CHUNKS, ROW_FINAL, TRACE_ROWS, TRACE_WIDTH,
 };
 use crate::field::BabyBear;
 use crate::fri::{
@@ -76,8 +80,18 @@ fn prove_inner(
     let lde = lde_domain();
     let domains = fri_domains();
 
-    // 1. Trace + column polynomials + LDE evaluations.
-    let rows = build_trace(network, statement, witness);
+    // 1. Trace + column polynomials + LDE evaluations. The RNG is
+    // seeded before interpolation: rows 53..TRACE_ROWS (75 rows,
+    // strictly more than the 2 * NUM_OOD_POINTS + 34 evaluations a
+    // proof opens per column) get independent uniform values in
+    // every cell, so the interpolated columns hide the witness.
+    let mut rng = StarkRng::new(seed);
+    let mut rows = build_trace(network, statement, witness);
+    for row in rows.iter_mut().skip(ROW_FINAL + 1) {
+        for cell in row.iter_mut() {
+            *cell = rng.next_field();
+        }
+    }
     let mut trace_polys: Vec<Poly> = Vec::with_capacity(TRACE_WIDTH);
     for c in 0..TRACE_WIDTH {
         let col: Vec<BabyBear> = rows.iter().map(|r| r[c]).collect();
@@ -88,8 +102,8 @@ fn prove_inner(
         trace_polys.iter().map(|p| lde.iter().map(|x| eval(p, *x)).collect()).collect();
     let lde_row = |j: usize| -> Vec<BabyBear> { lde_cols.iter().map(|col| col[j]).collect() };
 
-    // 2. Hiding commitment to the LDE trace.
-    let mut rng = StarkRng::new(seed);
+    // 2. Hiding commitment to the LDE trace (salts continue the
+    // same RNG stream that filled the randomizer rows).
     let salts: Vec<[u8; 16]> = (0..LDE_SIZE).map(|_| rng.next_salt16()).collect();
     let trace_leaves: Vec<[u8; 32]> =
         (0..LDE_SIZE).map(|j| trace_leaf_hash(&lde_row(j), &salts[j])).collect();
@@ -113,8 +127,8 @@ fn prove_inner(
     let q_coeffs = interpolate(&lde, &q_evals);
     let chunk_span = NUM_QUOTIENT_CHUNKS * TRACE_ROWS;
     if q_coeffs[chunk_span..].iter().any(|c| !c.is_zero()) {
-        // The degree bound (max constraint degree 504, quotient
-        // 440 < 7*64) is part of the protocol; a violation means the
+        // The degree bound (max constraint degree 1016, quotient
+        // 888 < 7*128) is part of the protocol; a violation means the
         // trace or constraint code is broken. Never emit such proof.
         return Err(LedgerError::InvalidStarkProof);
     }
@@ -170,7 +184,7 @@ fn prove_inner(
     // 6. Grinding, then query indices.
     let pow_nonce = grind_pow(t.state());
     t.absorb("pow-nonce", &pow_nonce.to_be_bytes());
-    let indices: Vec<usize> = (0..FRI_NUM_QUERIES).map(|_| t.challenge_index_1024()).collect();
+    let indices: Vec<usize> = (0..FRI_NUM_QUERIES).map(|_| t.challenge_index_2048()).collect();
 
     // 7. Openings.
     let mut queries = Vec::with_capacity(FRI_NUM_QUERIES);

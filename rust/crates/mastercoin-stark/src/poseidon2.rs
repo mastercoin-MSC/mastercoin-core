@@ -343,6 +343,23 @@ mod tests {
     }
 
     #[test]
+    fn internal_diffusion_matrix_is_invertible_sherman_morrison() {
+        // M_I = D + 1*1^T with D = diag(diag); by Sherman-Morrison it
+        // is invertible iff every diag entry is nonzero and
+        // 1 + sum_i diag[i].inv() != 0.
+        let diag = &consts().diag;
+        let mut sherman_morrison = BabyBear::ONE;
+        for d in diag.iter() {
+            assert!(!d.is_zero(), "internal diag entries must be nonzero");
+            sherman_morrison = sherman_morrison + d.inv();
+        }
+        assert!(
+            !sherman_morrison.is_zero(),
+            "1 + sum diag[i].inv() must be nonzero for internal_diffuse to be invertible"
+        );
+    }
+
+    #[test]
     fn hashes_are_domain_separated() {
         let sk = StarkDigest([1, 2, 3, 4, 5, 6, 7, 8]);
         let pk_signet = hash_pk(LedgerNetwork::Signet, &sk);

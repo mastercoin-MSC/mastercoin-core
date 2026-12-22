@@ -56,10 +56,10 @@ impl Transcript {
         }
     }
 
-    /// Uniform index into a domain of size 1024 (power of two, so the
+    /// Uniform index into a domain of size 2048 (power of two, so the
     /// mask is exact).
-    pub fn challenge_index_1024(&mut self) -> usize {
-        (self.squeeze_u32() & 1023) as usize
+    pub fn challenge_index_2048(&mut self) -> usize {
+        (self.squeeze_u32() & 2047) as usize
     }
 }
 
@@ -87,7 +87,7 @@ mod tests {
         assert_ne!(a2.challenge_field(), c.challenge_field());
         for _ in 0..50 {
             assert!(a.challenge_field().value() < P);
-            assert!(a.challenge_index_1024() < 1024);
+            assert!(a.challenge_index_2048() < 2048);
         }
     }
 }

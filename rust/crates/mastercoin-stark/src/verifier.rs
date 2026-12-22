@@ -4,7 +4,8 @@
 //! verifier: it re-derives the 69 public inputs from the statement
 //! (refusing non-canonical digests before any proof work), replays
 //! the Fiat-Shamir transcript, checks the constraint identity at 5
-//! out-of-domain points, checks the FRI final polynomial's degree,
+//! out-of-domain points, checks the FRI final polynomial's degree
+//! after 5 folds,
 //! verifies the 16-bit grinding, and opens 34 DEEP/FRI queries
 //! against the commitments. Only a proof produced from a satisfying
 //! witness for exactly this statement on exactly this network can
@@ -69,12 +70,12 @@ pub fn verify_stark_proof(
         let c = eval_constraints(&proof.ood_trace[i][0], &proof.ood_trace[i][1], &lag, &ctx, alpha);
         let mut qz = BabyBear::ZERO;
         let mut z_pow = BabyBear::ONE;
-        let z64 = z.pow(TRACE_ROWS as u64);
+        let z_rows = z.pow(TRACE_ROWS as u64);
         for chunk_val in &proof.ood_quotient[i] {
             qz = qz + z_pow * *chunk_val;
-            z_pow = z_pow * z64;
+            z_pow = z_pow * z_rows;
         }
-        if c != (z64 - BabyBear::ONE) * qz {
+        if c != (z_rows - BabyBear::ONE) * qz {
             return Err(ERR);
         }
     }
@@ -105,7 +106,7 @@ pub fn verify_stark_proof(
         return Err(ERR);
     }
     t.absorb("pow-nonce", &proof.pow_nonce.to_be_bytes());
-    let indices: Vec<usize> = (0..FRI_NUM_QUERIES).map(|_| t.challenge_index_1024()).collect();
+    let indices: Vec<usize> = (0..FRI_NUM_QUERIES).map(|_| t.challenge_index_2048()).collect();
 
     for (qi, idx) in indices.iter().enumerate() {
         let q = &proof.queries[qi];
