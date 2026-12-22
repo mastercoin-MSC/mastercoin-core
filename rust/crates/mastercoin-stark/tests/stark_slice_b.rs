@@ -218,8 +218,8 @@ fn transfer_with_real_merkle_path_verifies() {
             InputNoteWitness::dummy(rng.next_digest(), rng.next_digest()),
         ],
         outputs: [
-            OutputNoteWitness { amount: 65_535 % 50 + 20, pk_hash: pk, salt: rng.next_digest() },
-            OutputNoteWitness { amount: 50 - (65_535 % 50 + 20), pk_hash: pk, salt: rng.next_digest() },
+            OutputNoteWitness { amount: 35, pk_hash: pk, salt: rng.next_digest() },
+            OutputNoteWitness { amount: 15, pk_hash: pk, salt: rng.next_digest() },
         ],
     };
     let spend_st = statement_for_witness(NET, ASSET, PrivateDeltaMode::Transfer, 0, None, root1, &spend)

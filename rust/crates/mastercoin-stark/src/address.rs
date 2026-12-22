@@ -186,7 +186,11 @@ pub fn decode_private_address(addr: &str) -> Result<(PrivateAddressClass, StarkD
     }
     let payload_words = &data[..data.len() - 6];
     let payload_u8: Vec<u8> = payload_words.iter().map(|w| *w as u8).collect();
-    let payload = convert_bits(&payload_u8, 5, 8, false).ok_or(AddressError::InvalidPadding)?;
+    let payload: Vec<u8> = convert_bits(&payload_u8, 5, 8, false)
+        .ok_or(AddressError::InvalidPadding)?
+        .into_iter()
+        .map(|v| v as u8)
+        .collect();
     if payload.len() != 33 {
         return Err(AddressError::InvalidLength);
     }
