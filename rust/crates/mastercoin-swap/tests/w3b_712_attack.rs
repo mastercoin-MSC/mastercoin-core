@@ -6,7 +6,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use mastercoin_swap::daemon::{
-    compute_swap_id, MakerConfig, MakerLiveBackend, MakerSwapServer, TakerSwapClient,
+    compute_swap_id, compute_swap_id_with_maker_nonce, verify_maker_share_conveyance, MakerConfig,
+    MakerLiveBackend, MakerSwapServer, TakerSwapClient,
 };
 use mastercoin_swap::dleq::{
     ed_reduce_mod_l, generate_adaptor_secret, prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
@@ -94,8 +95,9 @@ fn f2_attack_maker_solo_key_cannot_sweep_daemon_lock_at_block_zero() {
 /// 737 repair helpers: rebuild, taker-side, the exact dual-refund leg the
 /// daemon re-derives server-side, so tests can mint a refund pre-signature
 /// the daemon's 737-F3 verification must accept (and variants it must
-/// refuse). The maker share point is derived from the test's own
-/// `MakerConfig` via its public per-swap share derivation.
+/// refuse). The maker share point comes from the proposal's verified
+/// DLEQ conveyance (742-F2), never from the maker's secret config;
+/// `maker_share_point` below remains only as an independent oracle.
 fn daemon_dual_leg(
     quote: &mastercoin_swap::daemon::MakerQuote,
     t_scalar: Scalar,
@@ -149,10 +151,17 @@ fn propose_with_refund_key(
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
     let (_, _, proof) =
         prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
-    let swap_id = compute_swap_id(&t_secp, &t_ed, &sighash);
+    let commitment = compute_swap_id(&t_secp, &t_ed, &sighash);
     let proposal = client
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, taker_refund_xonly)
+        .propose_swap(&commitment, &t_secp, &t_ed, &proof, &sighash, taker_refund_xonly)
         .unwrap();
+    // 742-F3: callers act on the authoritative nonce-bound id, never
+    // the submitted commitment.
+    assert_eq!(
+        proposal.swap_id,
+        compute_swap_id_with_maker_nonce(&commitment, &proposal.maker_nonce)
+    );
+    let swap_id = proposal.swap_id;
     (swap_id, secret.to_secp_scalar(), quote, proposal)
 }
 
@@ -193,7 +202,8 @@ fn f2_attack_xmr_funding_refused_until_refund_presig_registered() {
     assert_eq!(proposal.btc_output_xonly, leg.descriptor.output_xonly);
     let refund_presig = presign_refund_adaptor(
         taker_refund_sk,
-        maker_share_point(&swap_id),
+        verify_maker_share_conveyance(&proposal, quote.context.as_bytes())
+            .expect("maker share DLEQ conveyance verifies"),
         &leg.refund_sighash().unwrap(),
         &sha256(b"w3b-f2-refund-presig-nonce"),
     )
@@ -297,7 +307,8 @@ fn f3_attack_refund_presig_garbage_wrong_sighash_wrong_key_rejected_valid_accept
     let (swap_id, t_scalar, quote, proposal) =
         propose_with_refund_key(&client, sha256(b"w3b-737-f3-sighash"), &taker_refund_xonly);
     let id_hex = hex::encode(&swap_id);
-    let share_pt = maker_share_point(&swap_id);
+    let share_pt = verify_maker_share_conveyance(&proposal, quote.context.as_bytes())
+        .expect("maker share DLEQ conveyance verifies");
     let btc_txid = "ef".repeat(32);
     let leg = daemon_dual_leg(&quote, t_scalar, taker_refund_xonly, &btc_txid);
     assert_eq!(proposal.btc_output_xonly, leg.descriptor.output_xonly);
@@ -419,7 +430,8 @@ fn f2_repair_attack_maker_solo_refund_sweep_refused_after_taker_funds_xmr() {
     assert_eq!(proposal.btc_output_xonly, leg.descriptor.output_xonly);
     let refund_presig = presign_refund_adaptor(
         taker_refund_sk,
-        maker_share_point(&swap_id),
+        verify_maker_share_conveyance(&proposal, quote.context.as_bytes())
+            .expect("maker share DLEQ conveyance verifies"),
         &leg.refund_sighash().unwrap(),
         &sha256(b"w3b-737-f2-presig-nonce"),
     )
@@ -451,4 +463,34 @@ fn f2_repair_attack_maker_solo_refund_sweep_refused_after_taker_funds_xmr() {
     let sighash = leg.refund_sighash().unwrap();
     let maker_only_sig = bip340_sign(maker_refund_sk, &sighash, &sha256(b"w3b-737-solo-aux")).unwrap();
     assert!(leg.build_refund_dual(&taker_refund_xonly, &maker_only_sig).is_err());
+}
+
+#[test]
+fn f2_742_maker_share_dleq_conveyance_verified_and_tamper_refused() {
+    let server = MakerSwapServer::start("127.0.0.1:0", config()).expect("start maker");
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w3b-742-taker-refund"))).x_only_bytes();
+    let (swap_id, _t_scalar, quote, proposal) =
+        propose_with_refund_key(&client, sha256(b"w3b-742-f2-sighash"), &taker_refund_xonly);
+    assert_eq!(swap_id, proposal.swap_id);
+
+    // The conveyed point verifies under the quote context and matches
+    // both the conveyed bytes and the independent per-swap derivation.
+    let verified = verify_maker_share_conveyance(&proposal, quote.context.as_bytes())
+        .expect("honest maker share conveyance verifies");
+    assert_eq!(verified.to_compressed_bytes(), proposal.maker_share_secp);
+    assert_eq!(
+        verified.to_compressed_bytes(),
+        maker_share_point(&proposal.swap_id).to_compressed_bytes()
+    );
+
+    // Tampered proof, tampered secp point, and wrong context all refuse.
+    let mut bad_proof = proposal.clone();
+    bad_proof.maker_share_dleq.r_ed[0][0] ^= 0x01;
+    assert!(verify_maker_share_conveyance(&bad_proof, quote.context.as_bytes()).is_err());
+    let mut bad_point = proposal.clone();
+    bad_point.maker_share_secp[1] ^= 0x01;
+    assert!(verify_maker_share_conveyance(&bad_point, quote.context.as_bytes()).is_err());
+    assert!(verify_maker_share_conveyance(&proposal, b"wrong-context").is_err());
 }

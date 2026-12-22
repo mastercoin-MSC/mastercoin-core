@@ -1,0 +1,15 @@
+[package]
+name = "mastercoin-pqsb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room MIT PQSB-SegWit (Distance Puzzle in P2SH-P2WSH, 2,526 B / 201 ops / 44 witness items / 33 ECDSA checks): bucketed Low-S keygen, multi-position pin prover with mu audit, BIP 143 chained digests, locktime/sequence CPU grinder, and Omni Class C spend tooling (issue #65); 80-96-bit in-flight profiles, Config A remains the treasury line"
+
+[[bin]]
+name = "mastercoin-pqsb"
+path = "src/bin/mastercoin-pqsb.rs"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }

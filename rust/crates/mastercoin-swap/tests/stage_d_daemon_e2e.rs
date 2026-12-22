@@ -14,7 +14,10 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::Command;
 use std::thread;
 
-use mastercoin_swap::daemon::{compute_swap_id, MakerConfig, MakerSwapServer, TakerSwapClient};
+use mastercoin_swap::daemon::{
+    compute_swap_id, compute_swap_id_with_maker_nonce, verify_maker_share_conveyance, MakerConfig,
+    MakerSwapServer, TakerSwapClient,
+};
 use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, generate_adaptor_secret,
     prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
@@ -178,7 +181,13 @@ fn test_stage_d_rejects_tampered_dleq_forged_sig_and_duplicate_swap_id() {
     let valid_prop = taker
         .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly)
         .expect("valid proposal");
-    assert_eq!(valid_prop.swap_id, swap_id);
+    // 742-F3: the authoritative id binds the submitted commitment to
+    // the maker nonce; 742-F2: the share conveyance DLEQ-verifies.
+    assert_eq!(
+        valid_prop.swap_id,
+        compute_swap_id_with_maker_nonce(&swap_id, &valid_prop.maker_nonce)
+    );
+    assert!(verify_maker_share_conveyance(&valid_prop, quote.context.as_bytes()).is_ok());
 
     // 3. Duplicate swap_id rejected (409 Conflict)
     let dup = taker.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly);
@@ -186,9 +195,9 @@ fn test_stage_d_rejects_tampered_dleq_forged_sig_and_duplicate_swap_id() {
 
     // 4. Forged 64-byte BIP-340 claim signature rejected (400 Bad Request)
     let forged_sig = [0x42u8; 64];
-    let bad_settle = taker.settle_swap(&swap_id, &forged_sig);
+    let bad_settle = taker.settle_swap(&valid_prop.swap_id, &forged_sig);
     assert!(bad_settle.is_err(), "forged BIP-340 sig must be rejected");
-    assert!(!maker.state.lock().unwrap().is_claimed(&swap_id));
+    assert!(!maker.state.lock().unwrap().is_claimed(&valid_prop.swap_id));
 
     maker.stop();
 }

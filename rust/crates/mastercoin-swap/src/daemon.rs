@@ -1747,11 +1747,14 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         zeroize_bytes(&mut lock_view_sk_le);
 
         let mut resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true,"presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            r#"{{"ok":true,"swap_id":"{}","maker_nonce":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","maker_share_secp":"{}","maker_share_dleq":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true,"presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
             hex::encode(&swap_id),
+            hex::encode(&maker_nonce),
             desc.address,
             hex::encode(&desc.output_xonly),
             hex::encode(&maker_xmr_spend_pk),
+            hex::encode(&maker_share_secp),
+            maker_share_dleq_hex,
             xmr_lock_addr,
             hex::encode(&lock_view_pk),
             lock_view_hex,
@@ -3439,7 +3442,12 @@ impl TakerSwapClient {
     }
 
     /// Submit `(T_secp, T_ed, dleq_proof, claim_sighash, taker_refund_xonly)`
-    /// to `POST /swap/propose`. The taker refund x-only key is bound into
+    /// to `POST /swap/propose`. `swap_id` here is the taker proposal
+    /// commitment ([`compute_swap_id`]); the response carries the
+    /// authoritative nonce-bound `swap_id` (742-F3) plus the maker
+    /// spend-share DLEQ conveyance (742-F2), both verified by the caller
+    /// (nonce binding here, DLEQ via [`verify_maker_share_conveyance`]).
+    /// The taker refund x-only key is bound into
     /// the dual-key CSV refund leaf of the lock descriptor the maker
     /// derives in response (737-F2).
     pub fn propose_swap(
@@ -3479,8 +3487,52 @@ impl TakerSwapClient {
             let negated_t = extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
                 SwapError::Rpc("missing or invalid presig_negated_t".to_string())
             })?;
+            // 742-F2/F3: the maker nonce and spend-share DLEQ conveyance
+            // are required — a maker that omits them leaves the taker
+            // unable to verify the authoritative swap_id or to build its
+            // refund pre-signature without the maker's secret config.
+            let maker_nonce = parse_json_hex32(&body, "maker_nonce").map_err(|_| {
+                SwapError::Rpc(
+                    "maker did not convey maker_nonce in propose response".to_string(),
+                )
+            })?;
+            let share_secp_hex = extract_json_str(&body, "maker_share_secp").ok_or_else(|| {
+                SwapError::Rpc(
+                    "maker did not convey maker_share_secp in propose response".to_string(),
+                )
+            })?;
+            let share_secp_v =
+                hex::decode(&share_secp_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
+            if share_secp_v.len() != 33 {
+                return Err(SwapError::Rpc(
+                    "maker_share_secp must be 33 bytes".to_string(),
+                ));
+            }
+            let maker_share_secp: [u8; 33] = share_secp_v.try_into().unwrap();
+            let share_dleq_hex = extract_json_str(&body, "maker_share_dleq").ok_or_else(|| {
+                SwapError::Rpc(
+                    "maker did not convey maker_share_dleq in propose response".to_string(),
+                )
+            })?;
+            let share_dleq_v =
+                hex::decode(&share_dleq_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
+            let maker_share_dleq = decode_dleq_proof(&share_dleq_v).map_err(|e| {
+                SwapError::Rpc(format!("maker conveyed invalid maker_share_dleq: {e}"))
+            })?;
+            let resp_swap_id = parse_json_hex32(&body, "swap_id")?;
+            // The authoritative id must bind to exactly the commitment
+            // this taker submitted, under the conveyed maker nonce.
+            if resp_swap_id != compute_swap_id_with_maker_nonce(swap_id, &maker_nonce) {
+                return Err(SwapError::Rpc(
+                    "maker returned swap_id not bound to the submitted proposal commitment by maker_nonce"
+                        .to_string(),
+                ));
+            }
             Ok(SwapProposalResponse {
-                swap_id: parse_json_hex32(&body, "swap_id")?,
+                swap_id: resp_swap_id,
+                maker_nonce,
+                maker_share_secp,
+                maker_share_dleq,
                 btc_p2tr_address: extract_json_str(&body, "btc_p2tr_address")
                     .ok_or_else(|| SwapError::Rpc("missing btc_p2tr_address".to_string()))?,
                 btc_output_xonly: parse_json_hex32(&body, "btc_output_xonly")?,
@@ -3906,8 +3958,11 @@ impl TakerSwapClient {
 
         // Taker MUST independently re-derive BOTH lock descriptors from `quote` + `t_ed`
         // before verifying the pre-signature or revealing `t`!
-        if proposal.swap_id != swap_id {
-            return Err(SwapError::Crypto("maker returned mismatched swap_id".to_string()));
+        if proposal.swap_id != compute_swap_id_with_maker_nonce(&swap_id, &proposal.maker_nonce) {
+            return Err(SwapError::Crypto(
+                "maker returned swap_id not bound to the proposal commitment by maker_nonce"
+                    .to_string(),
+            ));
         }
         // 712-F2: re-derive the aggregate internal key; a maker still
         // offering its solo key path produces a different descriptor and
@@ -3945,6 +4000,13 @@ impl TakerSwapClient {
                 "maker reused its static Monero spend share for this swap; refusing".to_string(),
             ));
         }
+        // 742-F2: the conveyed secp spend-share point must DLEQ-bind to
+        // the Ed25519 share inside the 2-of-2 lock, under the quote
+        // context, before any funding or pre-signature handling. This
+        // is the point a refund-path taker encrypts its refund
+        // pre-signature under; an unbound point is refused here.
+        let _verified_maker_share =
+            verify_maker_share_conveyance(&proposal, quote.context.as_bytes())?;
         let expected_xmr_spend_pk =
             derive_2of2_monero_lock_spend_pk(&proposal.maker_xmr_spend_pk, &t_ed)?;
         let expected_xmr_addr = encode_monero_standard_address(
@@ -3991,7 +4053,7 @@ impl TakerSwapClient {
             &claim_sighash,
         )
         .map_err(SwapError::Crypto)?;
-        let settlement = self.settle_swap(&swap_id, &completed_sig)?;
+        let settlement = self.settle_swap(&proposal.swap_id, &completed_sig)?;
         Ok((quote, proposal, settlement))
     }
 }

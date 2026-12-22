@@ -670,7 +670,8 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     let proposal = client
         .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash, &taker_refund_xonly)
         .unwrap();
-    let swap_id_hex = hex::encode(&swap_id);
+    // 742-F3: daemon records key on the authoritative nonce-bound id.
+    let swap_id_hex = hex::encode(&proposal.swap_id);
 
     // 1. Reject JSON-RPC injection / non-64-hex txids and overflowing vout on /swap/fund
     let bad_fund_txid = post_raw_http(
@@ -747,7 +748,7 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     );
     assert!(post_settle_fund.starts_with("HTTP/1.1 409"), "got: {post_settle_fund}");
 
-    let persisted = journal.load(&swap_id).unwrap();
+    let persisted = journal.load(&proposal.swap_id).unwrap();
     assert_eq!(persisted.phase, SwapPhase::XmrSwept);
     assert!(persisted.secrets.is_empty(), "scrubbed secrets must not be re-persisted");
 
@@ -1233,7 +1234,8 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     let proposal = client
         .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash, &taker_refund_xonly)
         .unwrap();
-    let swap_id_hex = hex::encode(&swap_id);
+    // 742-F3: daemon records key on the authoritative nonce-bound id.
+    let swap_id_hex = hex::encode(&proposal.swap_id);
 
     // Empty /swap/fund (no btc_funding_txid or xmr_lock_txid) MUST return 400 Bad Request
     let empty_fund = post_raw_http(
@@ -1265,7 +1267,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         first_settle.starts_with("HTTP/1.1 502"),
         "expected 502 on first sweep failure, got: {first_settle}"
     );
-    let mid_journal = journal.load(&swap_id).expect("journal saved pre-sweep");
+    let mid_journal = journal.load(&proposal.swap_id).expect("journal saved pre-sweep");
     assert_eq!(mid_journal.phase, SwapPhase::BtcClaimed);
     assert_eq!(mid_journal.secrets.adaptor_secret_be, Some(t_bytes));
 
@@ -1281,7 +1283,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         "expected 200 on settle retry, got: {retry_settle}"
     );
     assert!(open_calls.load(Ordering::SeqCst) >= 1, "expected open_wallet fallback");
-    let final_journal = journal.load(&swap_id).expect("journal saved post-sweep");
+    let final_journal = journal.load(&proposal.swap_id).expect("journal saved post-sweep");
     assert_eq!(final_journal.phase, SwapPhase::XmrSwept);
     assert!(
         final_journal.secrets.is_empty(),
