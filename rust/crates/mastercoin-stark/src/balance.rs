@@ -43,8 +43,17 @@ pub fn check_note_asset_binding(
 
 /// Constraint 5, carry-ripple form. All amounts are big-endian limb
 /// arrays; the ripple runs least-significant limb first with carries
-/// in `{0, 1, 2}` and a forced zero top carry, so neither mod-`p` nor
-/// `u64` overflow can satisfy it.
+/// in `{-2, -1, 0, 1, 2}` and a forced zero top carry, so neither
+/// mod-`p` nor `u64` overflow can satisfy it.
+///
+/// Slice B correction: the Slice A form restricted carries to
+/// `{0, 1, 2}` and rejected `diff < 0`, which also refuses honest
+/// transfers whose low output limbs exceed the low input limbs
+/// (e.g. spending `65536` as `65535 + 1` borrows `65536` at limb 0).
+/// Signed carries in `{-2..2}` are complete for honest transfers:
+/// with three addends per side, the telescoped carry after limb `k`
+/// is a difference of two values in `{0, 1, 2}`. The AIR mirrors
+/// this with the range constraint `c(c-1)(c+1)(c-2)(c+2) == 0`.
 pub fn check_conservation_limbs(
     in_amounts: &[[u32; 4]; 2],
     out_amounts: &[[u32; 4]; 2],
@@ -75,12 +84,12 @@ pub fn check_conservation_limbs(
             + carry;
         let rhs = i64::from(out_amounts[0][be]) + i64::from(out_amounts[1][be]) + unshield;
         let diff = lhs - rhs;
-        // diff must be exactly 65536 * c_k with c_k in {0, 1, 2}.
-        if diff < 0 || diff % 65_536 != 0 {
+        // diff must be exactly 65536 * c_k with c_k in {-2, .., 2}.
+        if diff % 65_536 != 0 {
             return Err(LedgerError::InvalidStarkProof);
         }
         carry = diff / 65_536;
-        if carry > 2 {
+        if !(-2..=2).contains(&carry) {
             return Err(LedgerError::InvalidStarkProof);
         }
     }
@@ -127,6 +136,23 @@ mod tests {
             0
         )
         .is_ok());
+    }
+
+    #[test]
+    fn conservation_accepts_borrow_across_limbs() {
+        // Regression for the Slice A unsigned-carry lacuna: spending
+        // 65536 as 65535 + 1 needs a -1 carry (borrow) at limb 0.
+        assert!(
+            check_conservation_u64([65_536, 0], [65_535, 1], PrivateDeltaMode::Transfer, 0).is_ok()
+        );
+        assert!(
+            check_conservation_u64([131_072, 0], [65_535, 65_537], PrivateDeltaMode::Transfer, 0)
+                .is_ok()
+        );
+        // The mirror image (carry +1 at limb 0) keeps passing too.
+        assert!(
+            check_conservation_u64([65_535, 1], [65_536, 0], PrivateDeltaMode::Transfer, 0).is_ok()
+        );
     }
 
     #[test]

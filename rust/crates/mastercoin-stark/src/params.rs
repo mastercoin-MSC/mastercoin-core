@@ -60,6 +60,15 @@ pub const PINNED_PLONKY3_VERSION: &str = "=0.8.0";
 /// Number of BabyBear public inputs in the unified AIR (§2.1).
 pub const PUBLIC_INPUTS_LEN: usize = 69;
 
+/// Slice B activation gate (#751): private transfers are enabled for
+/// signet/testnet/regtest rehearsal only. Mainnet stays disabled
+/// behind issue #306 and the Slice C audit; the prover and the
+/// verifier both refuse `Mainnet` before doing any work, and L1
+/// activation remains parked at `NEVER_ACTIVATED_BLOCK`.
+pub fn private_transfers_activated(network: mastercoin_ledger_core::LedgerNetwork) -> bool {
+    !matches!(network, mastercoin_ledger_core::LedgerNetwork::Mainnet)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

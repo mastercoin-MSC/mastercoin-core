@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Hash-based STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC): Slice A scaffold — canonical BabyBear digests, 16-bit limbs, 69-element public inputs, carry-ripple conservation; Plonky3 =0.8.0 prover/verifier lands in Slice B"
+description = "Hash-based STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC): Slice B — real std-only STARK prover/verifier, Bech32m private addresses, signet/regtest rehearsal; mainnet gated off"
+
+[[bin]]
+name = "mastercoin-stark-rehearsal"
+path = "src/bin/mastercoin_stark_rehearsal.rs"
 
 # Slice A is std-only like the rest of the workspace (zero external
 # crates.io dependencies, AGENTS.md rule 4). The frozen spec §2.3 pins
