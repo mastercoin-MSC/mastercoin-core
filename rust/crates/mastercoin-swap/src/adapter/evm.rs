@@ -110,6 +110,41 @@ impl EvmAdapter {
             .ok_or_else(|| SwapError::InvalidState(format!("unsupported EVM chain_id {chain_id}")))?;
         Ok(Self { chain, rpc_url, escrow })
     }
+
+    /// Reject lock params that do not match this adapter or carry zero /
+    /// degenerate fields, before any DLEQ proof or lock is built on them.
+    pub fn validate_params(&self, p: &EvmLockParams) -> Result<(), SwapError> {
+        if p.chain_id != self.chain.chain_id {
+            return Err(SwapError::InvalidState(format!(
+                "EVM chain_id mismatch: params {} != adapter {}",
+                p.chain_id, self.chain.chain_id
+            )));
+        }
+        if p.escrow != self.escrow {
+            return Err(SwapError::InvalidState("EVM escrow mismatch".into()));
+        }
+        if p.amount_atomic == 0 {
+            return Err(SwapError::InvalidState("EVM amount_atomic must be > 0".into()));
+        }
+        if p.depositor == [0u8; 20] {
+            return Err(SwapError::InvalidState("EVM depositor must be non-zero".into()));
+        }
+        if p.recipient == [0u8; 20] {
+            return Err(SwapError::InvalidState("EVM recipient must be non-zero".into()));
+        }
+        if p.claim_commitment == [0u8; 20] {
+            return Err(SwapError::InvalidState("EVM claim_commitment must be non-zero".into()));
+        }
+        if p.refund_commitment == [0u8; 20] {
+            return Err(SwapError::InvalidState("EVM refund_commitment must be non-zero".into()));
+        }
+        if p.t1 < p.t0.saturating_add(300) {
+            return Err(SwapError::InvalidState(
+                "EVM t1 must be >= t0 + 300 seconds".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn slice3<T>(what: &str) -> Result<T, SwapError> {
@@ -129,13 +164,19 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         CounterpartyCurve::Secp256k1CrossCurveDleq
     }
     fn dleq_domain_context(&self, p: &EvmLockParams, role_tag: &[u8]) -> Vec<u8> {
-        let mut ctx = Vec::with_capacity(160);
+        // Length-prefix the variable-length role tag and bind depositor +
+        // recipient, so a relay cannot replay a DLEQ proof under substituted
+        // participant addresses or a shifted role/chain boundary (T2-H1).
+        let mut ctx = Vec::with_capacity(204 + role_tag.len());
         ctx.extend_from_slice(b"Mastercoin:XmrEvmSwap:DLEQ:v1:");
+        ctx.extend_from_slice(&(role_tag.len() as u32).to_be_bytes());
         ctx.extend_from_slice(role_tag);
         ctx.extend_from_slice(&p.chain_id.to_be_bytes());
         ctx.extend_from_slice(&p.escrow);
         ctx.extend_from_slice(&p.asset);
         ctx.extend_from_slice(&p.amount_atomic.to_be_bytes());
+        ctx.extend_from_slice(&p.depositor);
+        ctx.extend_from_slice(&p.recipient);
         ctx.extend_from_slice(&p.t0.to_be_bytes());
         ctx.extend_from_slice(&p.t1.to_be_bytes());
         ctx.extend_from_slice(&p.quote_nonce);
@@ -288,5 +329,91 @@ mod tests {
         let (p2, h2) = a.rebuild_from_journal(&env).unwrap();
         assert_eq!((p2, h2), (p.clone(), h.clone()));
         assert!(a.fund_counterparty_lock(&p).is_err(), "chain I/O must not silently succeed in Slice 1");
+    }
+
+    #[test]
+    fn dleq_context_binds_depositor_recipient_and_length_prefixed_role() {
+        let a = EvmAdapter::new(42161, "http://localhost".into(), [0xEE; 20]).unwrap();
+        let base = params(42161);
+        let ctx = a.dleq_domain_context(&base, b"depositor");
+
+        // Attack T2-H1: a relay substitutes depositor or recipient and
+        // replays Bob's DLEQ proof. The context must change, so verifying
+        // the replayed proof against the substituted params fails.
+        let mut evil_depositor = base.clone();
+        evil_depositor.depositor = [0x99; 20];
+        assert_ne!(
+            ctx,
+            a.dleq_domain_context(&evil_depositor, b"depositor"),
+            "context must bind depositor (MITM replay)"
+        );
+        let mut evil_recipient = base.clone();
+        evil_recipient.recipient = [0x99; 20];
+        assert_ne!(
+            ctx,
+            a.dleq_domain_context(&evil_recipient, b"depositor"),
+            "context must bind recipient (MITM replay)"
+        );
+
+        // The variable-length role tag is length-prefixed, so tags can't
+        // be shifted into the fixed-width fields that follow them.
+        let dom = b"Mastercoin:XmrEvmSwap:DLEQ:v1:";
+        assert!(ctx.starts_with(dom));
+        assert_eq!(
+            &ctx[dom.len()..dom.len() + 4],
+            &(b"depositor".len() as u32).to_be_bytes()
+        );
+        let ctx_short = a.dleq_domain_context(&base, b"a");
+        let ctx_long = a.dleq_domain_context(&base, b"ab");
+        assert_ne!(ctx_short, ctx_long);
+        assert_eq!(ctx_long.len(), ctx_short.len() + 1);
+        assert_ne!(
+            &ctx_short[dom.len()..dom.len() + 4],
+            &ctx_long[dom.len()..dom.len() + 4],
+            "length prefix must change when role_tag length changes"
+        );
+    }
+
+    #[test]
+    fn validate_params_rejects_mismatched_and_zero_fields() {
+        let a = EvmAdapter::new(42161, "http://localhost".into(), [0xEE; 20]).unwrap();
+        let ok = params(42161);
+        assert!(a.validate_params(&ok).is_ok());
+
+        let mut bad = ok.clone();
+        bad.chain_id = 8453;
+        assert!(a.validate_params(&bad).is_err(), "chain_id mismatch must be rejected");
+
+        let mut bad = ok.clone();
+        bad.escrow = [0xDD; 20];
+        assert!(a.validate_params(&bad).is_err(), "escrow mismatch must be rejected");
+
+        let mut bad = ok.clone();
+        bad.amount_atomic = 0;
+        assert!(a.validate_params(&bad).is_err(), "zero amount must be rejected");
+
+        let mut bad = ok.clone();
+        bad.depositor = [0u8; 20];
+        assert!(a.validate_params(&bad).is_err(), "zero depositor must be rejected");
+
+        let mut bad = ok.clone();
+        bad.recipient = [0u8; 20];
+        assert!(a.validate_params(&bad).is_err(), "zero recipient must be rejected");
+
+        let mut bad = ok.clone();
+        bad.claim_commitment = [0u8; 20];
+        assert!(a.validate_params(&bad).is_err(), "zero claim_commitment must be rejected");
+
+        let mut bad = ok.clone();
+        bad.refund_commitment = [0u8; 20];
+        assert!(a.validate_params(&bad).is_err(), "zero refund_commitment must be rejected");
+
+        let mut bad = ok.clone();
+        bad.t1 = bad.t0 + 299;
+        assert!(a.validate_params(&bad).is_err(), "t1 < t0 + 300 must be rejected");
+
+        let mut edge = ok.clone();
+        edge.t1 = edge.t0 + 300;
+        assert!(a.validate_params(&edge).is_ok(), "t1 == t0 + 300 is the minimum allowed");
     }
 }
