@@ -42,9 +42,15 @@ impl GrindNonce {
                 self.locktime
             )));
         }
-        if self.locktime > median_time_past {
+        // BIP 113 finality (`IsFinalTx` / mempool `CheckFinalTx`): Bitcoin Core
+        // compares `tx.nLockTime < tip.GetMedianTimePast()` (strict `<`) whenever
+        // any input sequence is below `0xFFFF_FFFF`. Enforce strict
+        // `locktime < median_time_past` across the whole grind space so no
+        // ground sequence in `0x8000_0000..=0xFFFF_FFFE` can ever be rejected
+        // as `non-final` by the mempool.
+        if self.locktime >= median_time_past {
             return Err(PqsbError::InvalidNonce(format!(
-                "locktime {} is in the future (MTP {median_time_past}); spend would be locked",
+                "locktime {} is not strictly below MTP {median_time_past} (BIP 113 IsFinalTx requires locktime < MTP)",
                 self.locktime
             )));
         }
@@ -61,7 +67,7 @@ impl GrindNonce {
     /// checks against a profile's expected trials. `headroom_times` is
     /// how much larger the space is than the expected search.
     pub fn space_log2(median_time_past: u32) -> f64 {
-        let locktimes = (median_time_past - LOCKTIME_TIMESTAMP_MIN + 1) as f64;
+        let locktimes = median_time_past.saturating_sub(LOCKTIME_TIMESTAMP_MIN) as f64;
         let sequences = (u32::MAX - SEQUENCE_BIP68_DISABLED_MIN + 1) as f64;
         locktimes.log2() + sequences.log2()
     }
@@ -82,6 +88,12 @@ mod tests {
             sequence_vin0: 0xFFFF_FFFD,
         };
         assert!(n.validate(MTP).is_ok());
+        // Highest BIP 113-final timestamp is MTP - 1.
+        let at_ceiling = GrindNonce {
+            locktime: MTP - 1,
+            sequence_vin0: 0xFFFF_FFF3,
+        };
+        assert!(at_ceiling.validate(MTP).is_ok());
     }
 
     #[test]
@@ -92,13 +104,19 @@ mod tests {
         // Locktime zero: also height-form.
         let n = GrindNonce { locktime: 0, sequence_vin0: 0xFFFF_FFFF };
         assert!(n.validate(MTP).is_err());
+        // BIP 113 off-by-one regression (caught by Gate 1 live omnicored):
+        // locktime == MTP is rejected as `non-final` when sequence != 0xFFFF_FFFF.
+        let eq_mtp = GrindNonce { locktime: MTP, sequence_vin0: 0xFFFF_FFF3 };
+        assert!(eq_mtp.validate(MTP).is_err());
+        let eq_mtp_final_seq = GrindNonce { locktime: MTP, sequence_vin0: 0xFFFF_FFFF };
+        assert!(eq_mtp_final_seq.validate(MTP).is_err());
         // Future locktime would actually lock the spend.
         let n = GrindNonce { locktime: MTP + 1, sequence_vin0: 0xFFFF_FFFF };
         assert!(n.validate(MTP).is_err());
         // BIP 68 enabled: anything below the disable flag, incl. 0.
-        let n = GrindNonce { locktime: MTP, sequence_vin0: 0x7FFF_FFFF };
+        let n = GrindNonce { locktime: MTP - 1, sequence_vin0: 0x7FFF_FFFF };
         assert!(n.validate(MTP).is_err());
-        let n = GrindNonce { locktime: MTP, sequence_vin0: 0 };
+        let n = GrindNonce { locktime: MTP - 1, sequence_vin0: 0 };
         assert!(n.validate(MTP).is_err());
         // Exact boundaries pass.
         let n = GrindNonce { locktime: 500_000_000, sequence_vin0: 0x8000_0000 };
