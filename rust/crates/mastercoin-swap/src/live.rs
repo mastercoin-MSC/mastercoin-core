@@ -1091,7 +1091,11 @@ pub fn resume_swap_from_journal(
     // witness[0] completed under the maker's spend share reveals
     // `s_maker` against the journaled refund presig, and `t + s_maker`
     // is the lock spend key.
-    'b4: loop {
+    // Single-pass guard block: a labelled `for` over one item (not a
+    // labelled block, whose `break` in `let-else` position is E0308,
+    // and not `loop`, which would rely on the final `return` to
+    // terminate). This can never iterate twice or hang on fallthrough.
+    'b4: for _ in 0..1 {
         if rec.role != SwapRole::Taker || force_refund {
             break 'b4;
         }
