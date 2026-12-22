@@ -54,12 +54,29 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         assertTrue(
             escrow.swaps(escrow.computeSwapId(s)) == MastercoinXmrEvmSwap.Stage.Pending, "lock: not Pending"
         );
+        assertEq(escrow.revealedSecret(escrow.computeSwapId(s)), bytes32(0), "lock: secret must be unset");
     }
 
     function _ready(MastercoinXmrEvmSwap.Swap memory s) internal {
         vm.startPrank(alice);
         escrow.setReady(s);
         vm.stopPrank();
+    }
+
+    /// O(1) crash recovery: a claimed swap must expose s_b via
+    /// `revealedSecret(id)` (single `eth_call`, no `eth_getLogs` scan).
+    function _assertClaimed(MastercoinXmrEvmSwap.Swap memory s) internal view {
+        bytes32 id = escrow.computeSwapId(s);
+        assertTrue(escrow.swaps(id) == MastercoinXmrEvmSwap.Stage.Claimed, "claim: not Claimed");
+        assertEq(escrow.revealedSecret(id), S_B, "claim: revealedSecret != s_b");
+    }
+
+    /// O(1) crash recovery: a refunded swap must expose s_a via
+    /// `revealedSecret(id)` (single `eth_call`, no `eth_getLogs` scan).
+    function _assertRefunded(MastercoinXmrEvmSwap.Swap memory s) internal view {
+        bytes32 id = escrow.computeSwapId(s);
+        assertTrue(escrow.swaps(id) == MastercoinXmrEvmSwap.Stage.Refunded, "refund: not Refunded");
+        assertEq(escrow.revealedSecret(id), S_A, "refund: revealedSecret != s_a");
     }
 
     /// Happy path + attack 01: no-return USDT works end to end; false-return
@@ -75,6 +92,7 @@ contract MastercoinXmrEvmSwapTest is TestBase {
             MastercoinXmrEvmSwap.Swap(alice, bob, address(usdt), AMT, COMMIT_B, COMMIT_A, _t0(), _t1(), nonce);
         _ready(s);
         escrow.claim(s, S_B, address(0));
+        _assertClaimed(s);
         assertEq(usdt.balanceOf(bob), AMT, "no-return USDT claim payout");
 
         usd.setReturnFalse(true);
@@ -101,10 +119,16 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         usd.setBlacklisted(bob, true);
         vm.expectRevert();
         escrow.claim(s, S_B, address(0));
-        // Failed payout rolled back: swap still Ready, then Bob rescues it.
+        // Failed payout rolled back: swap still Ready, no secret stored,
+        // then Bob rescues it.
+        assertTrue(
+            escrow.swaps(escrow.computeSwapId(s)) == MastercoinXmrEvmSwap.Stage.Ready, "failed claim: not Ready"
+        );
+        assertEq(escrow.revealedSecret(escrow.computeSwapId(s)), bytes32(0), "failed claim: secret leaked");
         vm.startPrank(bob);
         escrow.claim(s, S_B, fresh);
         vm.stopPrank();
+        _assertClaimed(s);
         assertEq(usd.balanceOf(fresh), AMT, "blacklist rescue payout");
         assertEq(usd.balanceOf(bob), 0, "blacklisted recipient untouched");
         // Payout override by anyone else is refused (fresh swap).
@@ -125,7 +149,15 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         escrow.claim(s, S_B, address(0));
         uint256 before = usd.balanceOf(alice);
         escrow.refund(s, S_A, address(0)); // emits SwapRefunded(id, s_a, alice)
+        _assertRefunded(s);
         assertEq(usd.balanceOf(alice), before + AMT, "post-t1 refund payout");
+        // Refunded is a tombstone: neither path can run again (the explicit
+        // Pending/Ready check refuses Claimed/Refunded/Invalid alike).
+        vm.expectRevert();
+        escrow.refund(s, S_A, address(0));
+        vm.expectRevert();
+        escrow.claim(s, S_B, address(0));
+        _assertRefunded(s);
     }
 
     /// Attack 04: MEV front-run of claim cannot redirect funds; relayed claim
@@ -138,6 +170,7 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         escrow.claim(s, S_B, attacker);
         escrow.claim(s, S_B, address(0)); // front-runner pays Bob, not itself
         vm.stopPrank();
+        _assertClaimed(s);
         assertEq(usd.balanceOf(bob), AMT, "frontrun still pays recipient");
         assertEq(usd.balanceOf(attacker), 0, "attacker got nothing");
 
@@ -158,12 +191,13 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         escrow.claim(s, S_B, address(0)); // Pending && now < t0
         uint256 before = usd.balanceOf(alice);
         escrow.refund(s, S_A, address(0));
+        _assertRefunded(s);
         assertEq(usd.balanceOf(alice), before + AMT, "early abort refund");
     }
 
     /// Attack 06 (contract half): chainid/escrow domain separation + nonce
     /// tombstone. Same Swap on another chain id hashes to Invalid; a
-    /// Completed swap can never be re-claimed or re-refunded.
+    /// Claimed swap can never be re-claimed or re-refunded.
     function test_attack_06_cross_chain_replay_and_maker_share_reuse_refusal() public {
         MastercoinXmrEvmSwap.Swap memory s = _lock(address(usd), bob);
         _ready(s);
@@ -172,10 +206,12 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         escrow.claim(s, S_B, address(0));
         vm.chainId(31_337);
         escrow.claim(s, S_B, address(0));
+        _assertClaimed(s);
         vm.expectRevert();
         escrow.claim(s, S_B, address(0));
         vm.expectRevert();
         escrow.refund(s, S_A, address(0));
+        _assertClaimed(s); // failed replay must not overwrite s_b with s_a
     }
 
     /// Attack 07: fee-on-transfer tokens are rejected atomically at lock.
@@ -205,9 +241,11 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         vm.expectRevert();
         escrow.claim(s, S_B, address(0)); // t1 itself is already refund time
         escrow.refund(s, S_A, address(0));
+        _assertRefunded(s);
         // And claim exactly at t0 works on the second pre-locked swap.
         vm.warp(uint256(_t0()));
         escrow.claim(s2, S_B, address(0));
+        _assertClaimed(s2);
         assertEq(usd.balanceOf(bob), AMT, "claim at t0");
     }
 
@@ -225,11 +263,14 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         escrow.claim(s, bytes32(type(uint256).max), address(0));
         vm.expectRevert();
         escrow.claim(s, S_A, address(0)); // valid scalar, wrong commitment
+        // Wrong scalars above must not have stored anything.
+        assertEq(escrow.revealedSecret(escrow.computeSwapId(s)), bytes32(0), "bad secret: stored");
         escrow.claim(s, S_B, address(0));
+        _assertClaimed(s);
         assertEq(usd.balanceOf(bob), AMT, "correct secret still claims");
     }
 
-    /// Attack 10: ETH payout reentrancy hits Stage.Completed (CEI) and can
+    /// Attack 10: ETH payout reentrancy hits Stage.Claimed (CEI) and can
     /// never double-pay.
     function test_attack_10_eth_fallback_and_erc777_reentrancy_on_claim_refund() public {
         ReentrantRecipient evil = new ReentrantRecipient();
@@ -243,6 +284,7 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         _ready(s);
         evil.arm(escrow, s, S_B);
         evil.claim();
+        _assertClaimed(s);
         assertTrue(evil.reentryBlocked(), "reentrant claim must revert InvalidStage");
         assertEq(address(evil).balance, AMT, "exactly one ETH payout");
         assertEq(address(escrow).balance, 0, "escrow drained once only");

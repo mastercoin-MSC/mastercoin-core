@@ -24,6 +24,9 @@ abstract contract TestBase {
     function assertEq(address a, address b, string memory m) internal pure {
         require(a == b, m);
     }
+    function assertEq(bytes32 a, bytes32 b, string memory m) internal pure {
+        require(a == b, m);
+    }
     function assertTrue(bool c, string memory m) internal pure {
         require(c, m);
     }
@@ -132,7 +135,7 @@ contract ReentrantRecipient {
         try escrow.claim(_s, _secret, address(0)) {
             reentryBlocked = false;
         } catch {
-            reentryBlocked = true; // expected: Stage.Completed -> InvalidStage
+            reentryBlocked = true; // expected: Stage.Claimed -> InvalidStage
         }
         try escrow.refund(_s, _secret, address(0)) {} catch {}
         try escrow.setReady(_s) {} catch {}

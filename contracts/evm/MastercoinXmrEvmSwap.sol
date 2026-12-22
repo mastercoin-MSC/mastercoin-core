@@ -51,7 +51,8 @@ contract MastercoinXmrEvmSwap {
         Invalid,
         Pending,
         Ready,
-        Completed
+        Claimed,
+        Refunded
     }
 
     struct Swap {
@@ -73,6 +74,11 @@ contract MastercoinXmrEvmSwap {
 
     uint256 public nextNonce;
     mapping(bytes32 => Stage) public swaps;
+    /// @notice Secret revealed by the terminal transition (`s_b` on claim,
+    ///         `s_a` on refund), stored for O(1) `eth_call` crash recovery
+    ///         without `eth_getLogs` block-range scans (e.g. Arbitrum's
+    ///         374,400-block 26h window vs the 10,000-block RPC cap).
+    mapping(bytes32 => bytes32) public revealedSecret;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -157,7 +163,8 @@ contract MastercoinXmrEvmSwap {
         address payout = to == address(0) ? s.recipient : to;
         if (payout != s.recipient && msg.sender != s.recipient) revert UnauthorizedPayoutOverride();
         _verifySecret(secret, s.claimCommitment);
-        swaps[id] = Stage.Completed;
+        swaps[id] = Stage.Claimed;
+        revealedSecret[id] = secret;
         emit SwapClaimed(id, secret, payout);
         _payout(s.asset, payout, s.amount);
     }
@@ -167,13 +174,14 @@ contract MastercoinXmrEvmSwap {
     function refund(Swap calldata s, bytes32 secret, address to) external {
         bytes32 id = computeSwapId(s);
         Stage st = swaps[id];
-        if (!((st == Stage.Pending && block.timestamp < s.t0) || (st != Stage.Completed && st != Stage.Invalid && block.timestamp >= s.t1))) {
+        if (!((st == Stage.Pending && block.timestamp < s.t0) || ((st == Stage.Pending || st == Stage.Ready) && block.timestamp >= s.t1))) {
             revert InvalidStage();
         }
         address payout = to == address(0) ? s.depositor : to;
         if (payout != s.depositor && msg.sender != s.depositor) revert UnauthorizedPayoutOverride();
         _verifySecret(secret, s.refundCommitment);
-        swaps[id] = Stage.Completed;
+        swaps[id] = Stage.Refunded;
+        revealedSecret[id] = secret;
         emit SwapRefunded(id, secret, payout);
         _payout(s.asset, payout, s.amount);
     }
