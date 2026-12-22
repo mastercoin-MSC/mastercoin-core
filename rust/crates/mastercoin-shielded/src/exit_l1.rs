@@ -85,15 +85,22 @@ pub const DUST_LIMIT_SATS: u64 = 546;
 pub const MAX_OPRETURN_LEN: usize = 80;
 /// Serialized block header length.
 pub const BLOCK_HEADER_LEN: usize = 80;
+/// Depth of the bounded reorg window the re-confirmation search
+/// in [`rollback_reorged_scanned_exit`] may inspect: every height
+/// it queries lies in `tip.saturating_sub(MAX_REORG_SCAN_DEPTH)
+/// ..=tip`, so the search never descends toward genesis on a
+/// long chain (approved bounded-window spec, 22 Dec 2026). 144
+/// blocks is roughly a day of Bitcoin blocks, far beyond any
+/// plausible re-confirmation shift.
+pub const MAX_REORG_SCAN_DEPTH: u32 = 144;
 /// Hard bound on raw blocks the reorg re-confirmation search in
 /// [`rollback_reorged_scanned_exit`] will fetch and parse. This
 /// is a work/DoS bound, NOT a reorg-depth safety assumption:
 /// when the bounded search cannot prove the exit absent (the
-/// whole best chain was not covered and the chain view gives
-/// no vault-UTXO proof), rollback fails closed and the note
-/// stays spent. 144 blocks is roughly a day of Bitcoin blocks,
-/// far beyond any plausible re-confirmation shift.
-pub const MAX_RECONFIRMATION_SCAN_BLOCKS: u32 = 144;
+/// bounded window does not reach genesis or was not fully
+/// covered, and the chain view gives no vault-UTXO proof),
+/// rollback fails closed and the note stays spent.
+pub const MAX_RECONFIRMATION_SCAN_BLOCKS: u32 = MAX_REORG_SCAN_DEPTH;
 /// How many times [`rollback_reorged_scanned_exit`] restarts
 /// its check when the best-chain tip moves mid-scan before
 /// failing closed (the caller may simply retry).
@@ -1235,9 +1242,14 @@ pub fn import_scanned_exit_canonical(
 /// - a best-chain vault-UTXO proof
 ///   ([`ConfirmedChainView::vault_outpoint_unspent`]) — the O(1)
 ///   path that also works on pruned nodes; or
-/// - a nearest-first re-confirmation search that covered the
-///   WHOLE best chain within [`MAX_RECONFIRMATION_SCAN_BLOCKS`]
-///   without finding any unilateral spend of the vault.
+/// - a nearest-first re-confirmation search, confined to the
+///   bounded window `tip.saturating_sub(MAX_REORG_SCAN_DEPTH)
+///   ..=tip` and to [`MAX_RECONFIRMATION_SCAN_BLOCKS`] raw
+///   blocks, that covered the WHOLE best chain (the window
+///   reaches genesis) without finding any unilateral spend of
+///   the vault. A window that stops above genesis can never by
+///   itself prove absence — the exit may confirm below it — so
+///   on long chains only the vault-UTXO proof above can.
 ///
 /// If the search instead FINDS a still-confirmed unilateral
 /// spend of the same vault (same tx at a shifted height, a
@@ -1271,7 +1283,16 @@ pub fn rollback_reorged_scanned_exit(
         let tip_hash = chain
             .block_hash_at_height(tip)
             .map_err(ExitL1Error::Chain)?;
-        if scanned.block_height <= tip {
+        // Bounded window (approved spec): no height below
+        // `window_start` is queried anywhere in this check. A
+        // scan whose confirming block sits below the window
+        // skips this fast path and must prove itself through
+        // `assess_vault_exit` (vault-UTXO proof or a
+        // re-confirmation inside the window), failing closed
+        // otherwise — it is never un-spent on an unexamined
+        // height.
+        let window_start = tip.saturating_sub(MAX_REORG_SCAN_DEPTH);
+        if scanned.block_height >= window_start && scanned.block_height <= tip {
             match chain
                 .block_hash_at_height(scanned.block_height)
                 .map_err(ExitL1Error::Chain)?
@@ -1354,9 +1375,10 @@ fn tip_unchanged(
 /// unilateral exit of `scanned`'s vault is still confirmed:
 /// `Ok(Some(found))` with its current provenance,
 /// `Ok(None)` only when absence is proven (vault-UTXO proof,
-/// or an exhaustive whole-chain search), and `Err` whenever
-/// absence is unproven so rollback fails closed. Presence is
-/// matched by vault outpoint, never by `scanned.txid`.
+/// or an exhaustive search whose bounded window reached
+/// genesis), and `Err` whenever absence is unproven so
+/// rollback fails closed. Presence is matched by vault
+/// outpoint, never by `scanned.txid`.
 fn assess_vault_exit(
     registry: &BindingRegistry,
     chain: &dyn ConfirmedChainView,
@@ -1382,25 +1404,36 @@ fn assess_vault_exit(
     if exhaustive {
         return Ok(None);
     }
+    let window_start = tip.saturating_sub(MAX_REORG_SCAN_DEPTH);
     Err(ExitL1Error::Chain(format!(
-        "refusing L1-exit rollback: no vault-UTXO proof and the \
-         {MAX_RECONFIRMATION_SCAN_BLOCKS}-block re-confirmation search did not \
-         cover the whole best chain (tip {tip}), so absence of a confirmed \
-         vault exit is unproven"
+        "refusing L1-exit rollback: no vault-UTXO proof and the bounded \
+         re-confirmation search over window {window_start}..={tip} (at most \
+         {MAX_RECONFIRMATION_SCAN_BLOCKS} raw blocks) did not prove absence \
+         of a confirmed vault exit"
     )))
 }
 
 /// Nearest-first search for ANY proven unilateral exit of
-/// `vault` on the best chain `0..=tip`, fetching at most
+/// `vault` inside the bounded reorg window
+/// `window_start..=tip`, where `window_start =
+/// tip.saturating_sub(MAX_REORG_SCAN_DEPTH)`, fetching at most
 /// [`MAX_RECONFIRMATION_SCAN_BLOCKS`] raw blocks, each height
-/// at most once. Returns the found exit plus whether the
-/// search covered every height (`exhaustive`). The anchor is
-/// clamped to the tip so a scan imported above a since-shortened
-/// chain still starts on a real best-chain block. A height with
-/// no block in the view cannot contain the exit and is skipped,
-/// while a block the view names but cannot produce, or whose
-/// bytes do not hash/parse to it, aborts (`Err`) so rollback
-/// never rests on unproven absence.
+/// at most once. No height outside the window is ever queried,
+/// so the search never descends toward genesis on a long chain
+/// and a scan imported above a since-shortened chain (a heavier
+/// shorter fork, `origin > tip`) still scans the whole window
+/// before absence can be claimed. The anchor is `origin`
+/// clamped into the window and checked first. Returns the
+/// found exit plus whether the search PROVED absence
+/// (`exhaustive`): that requires covering every height in the
+/// window while `window_start == 0`, i.e. the whole best chain;
+/// covering a window that stops above genesis proves nothing
+/// about heights below it and reports `exhaustive == false`.
+/// Every height in the window is at or below the tip, so a
+/// height with no block in the view, a block the view names but
+/// cannot produce, or bytes that do not hash/parse to it abort
+/// (`Err`): a missing or pruned in-window block is unavailable
+/// evidence, never proof of absence.
 fn scan_for_vault_exit(
     registry: &BindingRegistry,
     chain: &dyn ConfirmedChainView,
@@ -1408,32 +1441,41 @@ fn scan_for_vault_exit(
     origin: u32,
     tip: u32,
 ) -> ExitL1Result<(Option<ScannedExit>, bool)> {
-    let anchor = u64::from(origin.min(tip));
-    let tip = u64::from(tip);
+    let window_start = tip.saturating_sub(MAX_REORG_SCAN_DEPTH);
+    let anchor = u64::from(origin.clamp(window_start, tip));
+    let tip64 = u64::from(tip);
+    let window_start64 = u64::from(window_start);
+    let window_len = tip64 - window_start64 + 1;
     let mut searched: u32 = 0;
+    let mut visited: u64 = 0;
     let mut d: u64 = 0;
     loop {
         // Heights at distance `d` from the anchor, upward first,
         // each visited exactly once (`d == 0` yields only the
-        // anchor itself).
+        // anchor itself). Both directions stop at the window
+        // bounds — never below `window_start`, never above tip.
         let up = anchor + d;
         let down = if d == 0 { None } else { anchor.checked_sub(d) };
         for h in [Some(up), down].into_iter().flatten() {
-            if h > tip {
+            if h > tip64 || h < window_start64 {
                 continue;
             }
             if searched >= MAX_RECONFIRMATION_SCAN_BLOCKS {
                 return Ok((None, false));
             }
             searched += 1;
+            visited += 1;
             let h32 = u32::try_from(h)
                 .map_err(|_| ExitL1Error::Chain(format!("best-chain height {h} overflows u32")))?;
-            let Some(hash) = chain
+            let hash = chain
                 .block_hash_at_height(h32)
                 .map_err(ExitL1Error::Chain)?
-            else {
-                continue;
-            };
+                .ok_or_else(|| {
+                    ExitL1Error::Chain(format!(
+                        "best-chain block at height {h32} in bounded reorg \
+                         window {window_start}..={tip} is unavailable"
+                    ))
+                })?;
             let raw = chain
                 .raw_block(&hash)
                 .map_err(ExitL1Error::Chain)?
@@ -1455,10 +1497,11 @@ fn scan_for_vault_exit(
                 return Ok((Some(found), false));
             }
         }
-        // Both directions exhausted: every height in `0..=tip`
-        // was visited, so absence is proven by the search.
-        if d >= anchor && anchor + d >= tip {
-            return Ok((None, true));
+        // Every height in the window was visited. Absence is
+        // proven only when the window reaches genesis; above
+        // genesis the exit may still confirm below the window.
+        if visited >= window_len {
+            return Ok((None, window_start == 0));
         }
         d += 1;
     }
