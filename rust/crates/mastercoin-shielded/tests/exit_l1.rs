@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::merkle::hash_note_leaf;
 use mastercoin_shielded::pool_server::{
-    link_token_binding_for_sk, LineageState, ShieldedPoolState, SpentHow,
+    link_token_binding_for_sk, LineageState, PoolNoteRecord, ShieldedPoolState, SpentHow,
 };
 use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
@@ -25,7 +26,18 @@ fn register_synthetic_lineage(
 ) -> [u8; 33] {
     let sk = Scalar::from_u64(4242);
     let (token, proof) = link_token_binding_for_sk(sk, commitment);
-    pool.register_bound_note(commitment, &mul_g_ct(sk).to_bytes(), token, &proof)
+    // Gemini B-1: registration now requires the note to already
+    // be in the pool under the proof's key. These fixtures use
+    // synthetic (not necessarily on-curve) commitments, so admit
+    // the note record directly instead of via `peg_in`.
+    let note_pk = mul_g_ct(sk).to_bytes();
+    pool.note_tree.append(hash_note_leaf(commitment, &note_pk));
+    pool.notes.push(PoolNoteRecord {
+        commitment: *commitment,
+        note_pk,
+        envelope_bytes: vec![0xAA; 16],
+    });
+    pool.register_bound_note(commitment, &note_pk, token, &proof)
         .unwrap();
     compute_triptych_nullifier(sk).to_bytes()
 }
@@ -1367,4 +1379,84 @@ fn b2_reorg_with_reconfirmation_keeps_exit_spent() {
     );
     assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
     assert!(!ledger.is_note_spent(&pkg.note_commitment));
+}
+
+/// Gemini B-3: reconfirmation at a SHIFTED height via a
+/// REPLACEMENT exit tx (different txid, same vault) keeps the
+/// exit spent, and a rollback farther than
+/// `ROLLBACK_RESCAN_WINDOW` from tip refuses outright.
+/// Mutation: rescanning only the original height/txid, or
+/// dropping the window refusal, fails this test.
+#[test]
+fn gemini_b3_shifted_reconfirmation_and_out_of_window_rollback() {
+    let pkg = make_pkg(b"vault-gemini-b3-shift", 100_000);
+    let registry = registry_with(&pkg);
+    let (mut chain, exit_height) = chain_with_exit(&pkg);
+    let scanned = scan_block_at_height(&chain, exit_height, &registry, 6)
+        .unwrap()
+        .exits[0]
+        .clone();
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+    let mut ledger = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 6),
+        Ok(true)
+    );
+
+    // Reorg the exit block out; a replacement exit (higher fee
+    // => different txid) re-confirms two heights later.
+    chain.reorg_replace(exit_height, &[], 55);
+    chain.append(&[], 56);
+    let replacement = build_and_serialize_exit(
+        &pkg,
+        &holder_secret(),
+        5,
+        pkg.vault.cltv_height(),
+        &payout_spk(),
+        &payout_spk(),
+    )
+    .unwrap()
+    .tx;
+    assert_ne!(replacement.txid_hex(), signed_exit_tx(&pkg).txid_hex());
+    chain.append(&[replacement], 57);
+    for n in 58..=62 {
+        chain.append(&[], n);
+    }
+    assert_eq!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+        Ok(false),
+        "shifted-height replacement spend must keep the exit spent"
+    );
+    assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+
+    // Out of window: push tip beyond scanned height + 1008 with
+    // the vault genuinely unspent in a fresh scenario; rollback
+    // must refuse rather than un-spend on an incomplete rescan.
+    let pkg2 = make_pkg(b"vault-gemini-b3-window", 100_000);
+    let registry2 = registry_with(&pkg2);
+    let (mut chain2, exit_height2) = chain_with_exit(&pkg2);
+    let scanned2 = scan_block_at_height(&chain2, exit_height2, &registry2, 6)
+        .unwrap()
+        .exits[0]
+        .clone();
+    let mut pool2 = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    register_synthetic_lineage(&mut pool2, &pkg2.note_commitment);
+    let mut ledger2 = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool2, &mut ledger2, &registry2, &chain2, &scanned2, 6),
+        Ok(true)
+    );
+    chain2.reorg_replace(exit_height2, &[], 91);
+    for n in 0..(ROLLBACK_RESCAN_WINDOW + 10) {
+        chain2.append(&[], 1000 + n);
+    }
+    assert!(
+        matches!(
+            rollback_reorged_scanned_exit(&mut pool2, &mut ledger2, &registry2, &chain2, &scanned2),
+            Err(ExitL1Error::CanonicalRegistry(_))
+        ),
+        "out-of-window rollback must fail closed"
+    );
+    assert!(pool2.spent_registry.is_note_spent(&pkg2.note_commitment));
 }

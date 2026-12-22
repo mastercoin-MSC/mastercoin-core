@@ -25,7 +25,8 @@ use crate::force_exit::{
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
 use crate::secp256k1::{
-    hash_scalar, mul_g, mul_g_ct, point_add, scalar_mul, AffinePoint, Scalar,
+    hash_scalar, mul_g, mul_g_ct, point_add, scalar_mul, scalar_mul_ct, AffinePoint,
+    Scalar,
 };
 use crate::triptych::{compute_triptych_nullifier, generator_u};
 use crate::sha256::Sha256;
@@ -45,7 +46,7 @@ use crate::timing::{
 use crate::wal::{
     append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate, MAX_WAL_RECORD_LEN,
 };
-use crate::zeroize::{ct_eq_bytes, SecretBytes};
+use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes};
 
 const WAL_REC_PEGIN: u8 = 0x01;
 const WAL_REC_TRANSFER_M2: u8 = 0x02;
@@ -317,20 +318,23 @@ fn link_binding_challenge(
 /// note always produces the same proof. `note_sk` must be
 /// non-zero (every real note key is).
 pub fn prove_link_token_binding(
-    note_sk: Scalar,
+    mut note_sk: Scalar,
     note_commitment: &[u8; 33],
 ) -> LinkTokenBindingProof {
     let note_pk = mul_g_ct(note_sk).to_bytes();
     let key_image = compute_triptych_nullifier(note_sk).to_bytes();
     let link_token = key_image_link_token(&key_image);
-    let sk_bytes = note_sk.to_be_bytes();
-    let k = hash_scalar(
+    let mut sk_bytes = note_sk.to_be_bytes();
+    let mut k = hash_scalar(
         b"Mastercoin:306:LinkTokenBinding:Nonce:v1",
         &[&sk_bytes, note_commitment, &key_image],
     );
     let j_pt = AffinePoint::from_bytes(&key_image).expect("own key image is on curve");
-    let a_point = mul_g(k).to_bytes();
-    let b_point = scalar_mul(k, j_pt).to_bytes();
+    // B-4: `k` is as secret as `note_sk` (`z = k + c*note_sk`),
+    // so both nonce multiplications are constant-time and every
+    // secret copy is scrubbed before returning.
+    let a_point = mul_g_ct(k).to_bytes();
+    let b_point = scalar_mul_ct(k, j_pt).to_bytes();
     let c = link_binding_challenge(
         note_commitment,
         &note_pk,
@@ -340,6 +344,9 @@ pub fn prove_link_token_binding(
         &b_point,
     );
     let z = k.add(c.mul(note_sk));
+    zeroize_bytes(&mut sk_bytes);
+    zeroize_u64s(&mut k.0);
+    zeroize_u64s(&mut note_sk.0);
     LinkTokenBindingProof {
         key_image,
         a_point,
@@ -899,6 +906,29 @@ impl SpentRegistry {
         pair_nullifier: &[u8; 32],
     ) -> Result<(), String> {
         self.check_l1_exit_rollback(note_commitment, pair_nullifier)?;
+        // Gemini B-2: this legacy hash-less entry may only ever
+        // un-spend a legacy hash-less record (`mark_l1_exit_spent`).
+        // A block-bound record (`mark_l1_exit_spent_at` with a real
+        // block hash or txid) must go through the exact-tuple
+        // `rollback_l1_exit_spent_at`, never this shortcut.
+        match self.l1_exit_records.get(pair_nullifier) {
+            Some((_, block_hash, _, txid))
+                if *block_hash == [0u8; 32] && *txid == [0u8; 32] => {}
+            Some(_) => {
+                return Err(
+                    "block-bound L1 exit requires exact-tuple rollback (canonical \
+                     spent registry): legacy rollback refused"
+                        .into(),
+                );
+            }
+            None => {
+                return Err(
+                    "no L1 exit record for this pair nullifier (canonical spent \
+                     registry): legacy rollback refused"
+                        .into(),
+                );
+            }
+        }
         self.rollback_l1_exit_spent_inner(note_commitment, pair_nullifier)
     }
 
@@ -1058,15 +1088,18 @@ impl ShieldedPoolState {
         link_token: [u8; 32],
         proof: &LinkTokenBindingProof,
     ) -> Result<(), String> {
-        // #761 B-1: when the note is already in the pool, the
-        // proof must bind the token to THAT pool note's key —
-        // a proof against some other `note_pk` the caller
-        // invented registers nothing.
-        if let Some(note) = self
-            .notes
-            .iter()
-            .find(|n| &n.commitment == note_commitment)
-        {
+        // Gemini B-1 (fail closed): the note must ALREADY be in
+        // the pool and every pool note carrying this commitment
+        // must carry exactly `note_pk`. Registering a token for a
+        // commitment the pool has never admitted — against a
+        // caller-invented dummy key — would later let a transfer
+        // mint the same commitment under the real key, splitting
+        // the lineage token from the spend key (RT-01 both ways).
+        // Bound peg-ins that arrive with their note use the atomic
+        // `peg_in_with_link_token` path instead.
+        let mut found = false;
+        for note in self.notes.iter().filter(|n| &n.commitment == note_commitment) {
+            found = true;
             if note.note_pk != *note_pk {
                 return Err(
                     "link-token binding note_pk does not match the pool note's key \
@@ -1074,6 +1107,13 @@ impl ShieldedPoolState {
                         .into(),
                 );
             }
+        }
+        if !found {
+            return Err(
+                "link-token binding for a note commitment not in the pool \
+                 (canonical spent registry): registration refused"
+                    .into(),
+            );
         }
         // B-3: no lineage is registered on a holder's say-so —
         // the DLEQ binding proof is verified first.
@@ -1209,11 +1249,13 @@ impl ShieldedPoolState {
         binding_registry: &BindingRegistry,
         evidence: Option<&ConfirmedExitEvidence>,
     ) -> Result<bool, String> {
-        // Legacy form: rolls back the tuple the registry itself
-        // recorded for the verified pair (B-2). Callers that know
-        // the confirming block (the L1 scanner) must use
-        // `rollback_confirmed_l1_exit_at`, which additionally
-        // requires the caller's tuple to match the record.
+        // Legacy form (Gemini B-2, fail closed): may only roll
+        // back a legacy hash-less record written by
+        // `import_confirmed_l1_exit`. It must NEVER auto-supply
+        // the recorded tuple for a block-bound exit — that would
+        // un-spend it with zero caller-side verification of the
+        // confirming block. Block-bound exits require
+        // `rollback_confirmed_l1_exit_at` with the exact tuple.
         let Some(verified) = exit_ledger
             .verify_rollback_exit(binding_registry, evidence)
             .map_err(|e| format!("{e:?}"))?
@@ -1224,8 +1266,8 @@ impl ShieldedPoolState {
             .spent_registry
             .l1_exit_record(&verified.pair_nullifier)
         else {
-            // No block-bound record: fall through to the exact
-            // check so the refusal names the missing record.
+            // No record at all: fall through to the exact check
+            // so the refusal names the missing record.
             return self.rollback_confirmed_l1_exit_at(
                 exit_ledger,
                 binding_registry,
@@ -1235,6 +1277,13 @@ impl ShieldedPoolState {
                 [0u8; 32],
             );
         };
+        if block_hash != [0u8; 32] || txid != [0u8; 32] {
+            return Err(
+                "block-bound L1 exit requires exact-tuple rollback via \
+                 rollback_confirmed_l1_exit_at: legacy rollback refused"
+                    .to_string(),
+            );
+        }
         self.rollback_confirmed_l1_exit_at(
             exit_ledger,
             binding_registry,
@@ -1308,6 +1357,47 @@ impl ShieldedPoolState {
             out.push((c, p));
         }
         Ok(out)
+    }
+
+    /// Gemini B-1: every newly minted output commitment (M2
+    /// transfer, swap claim/refund) must be FRESH — not already a
+    /// pool note, not a registered lineage, not spent in the
+    /// canonical registry, and not repeated within the same
+    /// batch. Re-minting an existing commitment under a different
+    /// `note_pk` would split the registered link token from the
+    /// real spend key and reopen RT-01 in both directions.
+    /// Checked BEFORE any WAL append or state mutation.
+    fn check_output_commitments_fresh(
+        &self,
+        commitments: &[[u8; 33]],
+    ) -> Result<(), String> {
+        let mut seen: BTreeSet<[u8; 33]> = BTreeSet::new();
+        for c in commitments {
+            if !seen.insert(*c) {
+                return Err(
+                    "duplicate output commitment within one transaction: refused"
+                        .to_string(),
+                );
+            }
+            if self.notes.iter().any(|n| &n.commitment == c) {
+                return Err(
+                    "output commitment already exists in pool: refused".to_string(),
+                );
+            }
+            if self.spent_registry.lineage(c).is_some() {
+                return Err(
+                    "output commitment already has a registered lineage: refused"
+                        .to_string(),
+                );
+            }
+            if self.spent_registry.is_note_spent(c) {
+                return Err(
+                    "output commitment already spent (canonical spent registry): refused"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Append a peg-in note (validates curve points, persists to WAL if configured).
@@ -1539,6 +1629,11 @@ impl ShieldedPoolState {
         }
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
+        // Gemini B-1: fail fast at queue time too (flush would
+        // evict it later via `apply_transfer_m2_inner` anyway).
+        let out_commitments: Vec<[u8; 33]> =
+            tx.outputs.iter().map(|o| o.commitment).collect();
+        self.check_output_commitments_fresh(&out_commitments)?;
         let digest = tx.digest(&ring_pts)?;
         for inp in &tx.inputs {
             self.spent_registry.reserve_key_image(&inp.nullifier);
@@ -1571,6 +1666,12 @@ impl ShieldedPoolState {
         }
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
+        // Gemini B-1: refuse re-minting an existing/registered/
+        // spent commitment BEFORE the WAL append, so a refused
+        // transfer leaves neither a WAL frame nor state behind.
+        let out_commitments: Vec<[u8; 33]> =
+            tx.outputs.iter().map(|o| o.commitment).collect();
+        self.check_output_commitments_fresh(&out_commitments)?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -1828,6 +1929,10 @@ impl ShieldedPoolState {
         )?;
         let claim_digest = rec.claim_digest;
         let outputs = rec.lock.claim_tx_unsigned.outputs.clone();
+        // Gemini B-1: swap outputs obey the same freshness rule.
+        let out_commitments: Vec<[u8; 33]> =
+            outputs.iter().map(|o| o.commitment).collect();
+        self.check_output_commitments_fresh(&out_commitments)?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -1885,6 +1990,10 @@ impl ShieldedPoolState {
         }
         let refund_digest = rec.refund_digest;
         let outputs = rec.lock.refund_tx.outputs.clone();
+        // Gemini B-1: swap outputs obey the same freshness rule.
+        let out_commitments: Vec<[u8; 33]> =
+            outputs.iter().map(|o| o.commitment).collect();
+        self.check_output_commitments_fresh(&out_commitments)?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -2011,6 +2120,34 @@ impl ShieldedPoolState {
                     let link_token: [u8; 32] = rec[67..99].try_into().unwrap();
                     let proof = LinkTokenBindingProof::from_bytes(&rec[99..230])?;
                     verify_link_token_binding(&commitment, &note_pk, &link_token, &proof)?;
+                    // Gemini B-1: replay enforces the same binding
+                    // as `register_bound_note` — the note must
+                    // already be in the pool (its peg-in frame
+                    // precedes this one) under exactly `note_pk`.
+                    // A lineage frame for an unknown or mismatched
+                    // note fails closed, never restores unbound.
+                    let mut found = false;
+                    for note in state
+                        .notes
+                        .iter()
+                        .filter(|n| n.commitment == commitment)
+                    {
+                        found = true;
+                        if note.note_pk != note_pk {
+                            return Err(
+                                "WAL register-lineage note_pk does not match the \
+                                 pool note's key: replay refused"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if !found {
+                        return Err(
+                            "WAL register-lineage for a note commitment not in \
+                             the pool: replay refused"
+                                .to_string(),
+                        );
+                    }
                     state
                         .spent_registry
                         .register_lineage(&commitment, link_token)?;
@@ -2905,6 +3042,13 @@ fn process_transfer(
             );
         }
     }
+    // Gemini B-1: the HTTP path duplicates `apply_transfer_m2_inner`
+    // inline, so it needs the same output-freshness gate BEFORE
+    // its WAL append and state commit.
+    let out_commitments: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
+    if let Err(e) = st.check_output_commitments_fresh(&out_commitments) {
+        return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
+    }
     if let Some(ref path) = st.wal_path {
         let mut rec = Vec::with_capacity(1 + tx_bytes.len());
         rec.push(WAL_REC_TRANSFER_M2);
@@ -3052,43 +3196,310 @@ fn process_epoch_flush(
     }
 }
 
-fn json_key_present(json: &str, key: &str) -> bool {
-    let needle = format!(r#""{key}""#);
-    json.find(&needle)
-        .map(|idx| json[idx + needle.len()..].trim_start().starts_with(':'))
-        .unwrap_or(false)
+/// Gemini B-3: minimal STRICT top-level JSON object tokenizer.
+///
+/// The old substring search (`json.find("\"key\"")`) matched key
+/// names appearing inside string VALUES and then misread later
+/// fields — a decoy `"link_token"` string value could hide the
+/// real bound-peg-in fields and silently downgrade the request
+/// to an unbound peg-in. This tokenizer walks the top-level
+/// object properly: it respects string boundaries and escapes,
+/// skips nested arrays/objects as opaque values, and reports
+/// every top-level key. Duplicate keys are preserved as
+/// separate entries so callers can fail closed on them
+/// (`extract_json_str` returns `None` unless the key occurs
+/// exactly once, as a string).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JsonTopValue {
+    Str(String),
+    Bool(bool),
+    Other,
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
+fn parse_json_string_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if chars.get(start) != Some(&'"') {
         return None;
     }
-    let inner = &after[1..];
-    let end = inner.find('"')?;
-    Some(inner[..end].to_string())
-}
-
-fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let val = after_colon.trim_start();
-    if val.starts_with("true") {
-        let next = val[4..].chars().next();
-        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
-            return Some(true);
-        }
-    } else if val.starts_with("false") {
-        let next = val[5..].chars().next();
-        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
-            return Some(false);
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => return Some((out, i + 1)),
+            '\\' => {
+                i += 1;
+                match *chars.get(i)? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex: String = chars.get(i + 1..i + 5)?.iter().collect();
+                        let cp = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(cp)?);
+                        i += 4;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
     None
+}
+
+fn skip_json_value_at(chars: &[char], start: usize) -> Option<usize> {
+    match *chars.get(start)? {
+        '"' => parse_json_string_at(chars, start).map(|(_, next)| next),
+        '{' | '[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        i = parse_json_string_at(chars, i)?.1;
+                        continue;
+                    }
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < chars.len() && !matches!(chars[i], ',' | '}' | ']') {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+/// Parse the top-level object into `(key, value)` pairs in order.
+/// Returns `None` for anything that is not a well-formed flat
+/// scan of a JSON object (nested values are `Other`).
+fn parse_json_top_object(json: &str) -> Option<Vec<(String, JsonTopValue)>> {
+    let chars: Vec<char> = json.chars().collect();
+    let mut i = 0usize;
+    let skip_ws = |chars: &[char], mut i: usize| {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(&chars, i);
+    if chars.get(i) != Some(&'{') {
+        return None;
+    }
+    i += 1;
+    let mut out: Vec<(String, JsonTopValue)> = Vec::new();
+    loop {
+        i = skip_ws(&chars, i);
+        match chars.get(i) {
+            Some('}') => return Some(out),
+            Some('"') => {}
+            _ => return None,
+        }
+        let (key, next) = parse_json_string_at(&chars, i)?;
+        i = skip_ws(&chars, next);
+        if chars.get(i) != Some(&':') {
+            return None;
+        }
+        i = skip_ws(&chars, i + 1);
+        let value = match chars.get(i) {
+            Some('"') => {
+                let (s, next) = parse_json_string_at(&chars, i)?;
+                i = next;
+                JsonTopValue::Str(s)
+            }
+            Some(_) => {
+                let next = skip_json_value_at(&chars, i)?;
+                let raw: String = chars[i..next].iter().collect();
+                let raw = raw.trim();
+                i = next;
+                match raw {
+                    "true" => JsonTopValue::Bool(true),
+                    "false" => JsonTopValue::Bool(false),
+                    _ => JsonTopValue::Other,
+                }
+            }
+            None => return None,
+        };
+        out.push((key, value));
+        i = skip_ws(&chars, i);
+        match chars.get(i) {
+            Some(',') => i += 1,
+            Some('}') => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
+fn json_key_present(json: &str, key: &str) -> bool {
+    // Fail closed on unparseable bodies that merely MENTION the
+    // key: presence-without-a-string-value must refuse, never
+    // downgrade (see `process_pegin`).
+    match parse_json_top_object(json) {
+        Some(pairs) => pairs.iter().any(|(k, _)| k == key),
+        None => json.contains(&format!(r#""{key}""#)),
+    }
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let pairs = parse_json_top_object(json)?;
+    let mut found: Option<String> = None;
+    for (k, v) in &pairs {
+        if k == key {
+            match v {
+                // Exactly one string occurrence wins; a duplicate
+                // key (of any type) fails closed to `None`.
+                JsonTopValue::Str(s) if found.is_none() => found = Some(s.clone()),
+                _ => return None,
+            }
+        }
+    }
+    found
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let pairs = parse_json_top_object(json)?;
+    let mut found: Option<bool> = None;
+    for (k, v) in &pairs {
+        if k == key {
+            match v {
+                JsonTopValue::Bool(b) if found.is_none() => found = Some(*b),
+                _ => return None,
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod gemini_b3_http_tests {
+    use super::*;
+    use crate::secp256k1::pedersen_commit_asset;
+
+    fn bound_fields() -> ([u8; 33], [u8; 33], [u8; 32], LinkTokenBindingProof) {
+        let sk = Scalar::from_u64(0xB3B3_0001);
+        let c = pedersen_commit_asset(100, Scalar::from_u64(0xB3B3_0002), 3).to_bytes();
+        let (token, proof) = link_token_binding_for_sk(sk, &c);
+        (c, mul_g_ct(sk).to_bytes(), token, proof)
+    }
+
+    fn run_pegin(body: String) -> ((&'static str, String), Arc<Mutex<ShieldedPoolState>>, [u8; 33]) {
+        let (c, _, _, _) = bound_fields();
+        let secret = SecretBytes::new([0x42u8; 32]);
+        let headers = format!("Authorization: Bearer {}", hex::encode(secret.as_bytes()));
+        let state = Arc::new(Mutex::new(
+            ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap(),
+        ));
+        let resp = process_pegin(&headers, &body, &state, &secret);
+        (resp, state, c)
+    }
+
+    fn base_json(extra: &str) -> String {
+        let (c, pk, _, _) = bound_fields();
+        format!(
+            r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"aa"{}}}"#,
+            hex::encode(&c),
+            hex::encode(&pk),
+            extra
+        )
+    }
+
+    /// Gemini B-3 PoC 1: decoy string VALUES named like the
+    /// bound fields must not hide the real fields. The old
+    /// substring parser downgraded this to an UNBOUND peg-in.
+    #[test]
+    fn pegin_decoy_string_values_do_not_downgrade_bound_pegin() {
+        let (c, pk, token, proof) = bound_fields();
+        let body = format!(
+            r#"{{"a":"link_token","b":1,"c":"link_token_proof","d":2,"commitment":"{}","note_pk":"{}","envelope_hex":"aa","link_token":"{}","link_token_proof":"{}"}}"#,
+            hex::encode(&c), hex::encode(&pk), hex::encode(&token), hex::encode(&proof.to_bytes())
+        );
+        let _ = body.clone();
+        let ((status, _), state, cc) = run_pegin(body);
+        assert_eq!(status, "200 OK");
+        let st = state.lock().unwrap();
+        assert_eq!(st.notes.len(), 1);
+        assert!(
+            st.spent_registry.lineage(&cc).is_some(),
+            "ATTACK SUCCEEDED: bound peg-in silently downgraded to unbound"
+        );
+    }
+
+    /// Gemini B-3 PoC 2 + fail-closed matrix: non-string token,
+    /// token without proof, orphan proof, duplicate keys.
+    #[test]
+    fn pegin_link_token_fail_closed_matrix() {
+        let (_, _, token, proof) = bound_fields();
+        // Decoy value first, real key present but null.
+        let (c, pk, _, _) = bound_fields();
+        let body = format!(
+            r#"{{"x":"link_token","commitment":"{}","note_pk":"{}","envelope_hex":"aa","link_token":null}}"#,
+            hex::encode(&c), hex::encode(&pk)
+        );
+        let ((status, _), state, _) = run_pegin(body);
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(state.lock().unwrap().notes.len(), 0);
+        // Token without proof.
+        let ((status, _), state, _) = run_pegin(base_json(&format!(
+            r#","link_token":"{}""#,
+            hex::encode(&token)
+        )));
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(state.lock().unwrap().notes.len(), 0);
+        // Orphan proof without token.
+        let ((status, _), state, _) = run_pegin(base_json(&format!(
+            r#","link_token_proof":"{}""#,
+            hex::encode(&proof.to_bytes())
+        )));
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(state.lock().unwrap().notes.len(), 0);
+        // Duplicate link_token keys.
+        let ((status, _), state, _) = run_pegin(base_json(&format!(
+            r#","link_token":"{}","link_token":"{}","link_token_proof":"{}""#,
+            hex::encode(&token), hex::encode(&token), hex::encode(&proof.to_bytes())
+        )));
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(state.lock().unwrap().notes.len(), 0);
+        // Honest unbound peg-in still works and stays unbound.
+        let ((status, _), state, cc) = run_pegin(base_json(""));
+        assert_eq!(status, "200 OK");
+        let st = state.lock().unwrap();
+        assert_eq!(st.notes.len(), 1);
+        assert!(st.spent_registry.lineage(&cc).is_none());
+    }
+
+    #[test]
+    fn json_tokenizer_respects_strings_and_nesting() {
+        assert_eq!(
+            extract_json_str(r#"{"a":{"link_token":"nested"},"link_token":"top"}"#, "link_token"),
+            Some("top".to_string())
+        );
+        assert_eq!(
+            extract_json_str(r#"{"a":"x\"link_token\":\"y","link_token":"real"}"#, "link_token"),
+            Some("real".to_string())
+        );
+        assert!(!json_key_present(r#"{"a":"link_token"}"#, "link_token"));
+        assert!(json_key_present(r#"{"link_token":null}"#, "link_token"));
+        assert_eq!(extract_json_bool(r#"{"force":true}"#, "force"), Some(true));
+        assert_eq!(extract_json_bool(r#"{"a":"force","force":false}"#, "force"), Some(false));
+    }
 }

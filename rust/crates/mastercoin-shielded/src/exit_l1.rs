@@ -1238,8 +1238,15 @@ fn vault_unilaterally_spent_in_range(
         }
         for tx in &block.txs {
             for inp in &tx.inputs {
+                // Fail closed: an `Ambiguous` spend of the bound
+                // vault cannot be distinguished from a unilateral
+                // exit, so it also blocks the rollback (the spent
+                // mark stands until the spend is classifiable).
                 if from_wire_outpoint(&inp.previous_output) == vault
-                    && matches!(classify_vault_spend(inp), VaultSpendBranch::UnilateralExit)
+                    && matches!(
+                        classify_vault_spend(inp),
+                        VaultSpendBranch::UnilateralExit | VaultSpendBranch::Ambiguous
+                    )
                 {
                     return Ok(true);
                 }

@@ -17,7 +17,10 @@
 //! - rotating twice in sequence works with only the latest live.
 
 use mastercoin_shielded::force_exit::*;
-use mastercoin_shielded::pool_server::{link_token_binding_for_sk, ShieldedPoolState};
+use mastercoin_shielded::merkle::hash_note_leaf;
+use mastercoin_shielded::pool_server::{
+    link_token_binding_for_sk, PoolNoteRecord, ShieldedPoolState,
+};
 use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
 
@@ -29,7 +32,17 @@ fn register_synthetic_lineage(
 ) -> [u8; 33] {
     let sk = Scalar::from_u64(777);
     let (token, proof) = link_token_binding_for_sk(sk, commitment);
-    pool.register_bound_note(commitment, &mul_g_ct(sk).to_bytes(), token, &proof)
+    // Gemini B-1: registration requires the note already in the
+    // pool under the proof's key (synthetic commitments here are
+    // admitted as records directly, as in `tests/exit_l1.rs`).
+    let note_pk = mul_g_ct(sk).to_bytes();
+    pool.note_tree.append(hash_note_leaf(commitment, &note_pk));
+    pool.notes.push(PoolNoteRecord {
+        commitment: *commitment,
+        note_pk,
+        envelope_bytes: vec![0xAA; 16],
+    });
+    pool.register_bound_note(commitment, &note_pk, token, &proof)
         .unwrap();
     compute_triptych_nullifier(sk).to_bytes()
 }

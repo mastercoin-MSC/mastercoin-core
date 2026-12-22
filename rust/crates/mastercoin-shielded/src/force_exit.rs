@@ -2488,6 +2488,37 @@ mod tests {
         }
         assert_eq!(err, Some(ForceExitError::CltvScheduleExhausted));
     }
+
+    /// Gemini B-3: a DIVERGENT mirror (exactly one of
+    /// note/nullifier recorded) is filled by
+    /// `import_confirmed_exit_mirror`, never a veto. Mutation:
+    /// restoring a `DoubleClaim` on the divergent branch fails
+    /// both halves below.
+    #[test]
+    fn gemini_b3_divergent_mirror_is_filled_not_vetoed() {
+        let op = Outpoint { tx_hash: [0xD1; 32], vout: 0 };
+        let mut note = [0u8; 33];
+        note[0] = 2;
+        note[1] = 0xD1;
+        let nf = derive_nullifier(&note, &op);
+        let mut reg = BindingRegistry::new(0);
+        reg.bind(&note, &op, 100_000).unwrap();
+        let mut payload = EXIT_MARKER.to_vec();
+        payload.extend_from_slice(&nf);
+        let ev = ConfirmedExitEvidence::from_l1_observation(op, payload).unwrap();
+
+        // Note-only divergent mirror.
+        let mut ledger = ExitLedger::new();
+        ledger.spent_notes.insert(note);
+        assert_eq!(ledger.import_confirmed_exit_mirror(&reg, Some(&ev)), Ok(true));
+        assert!(ledger.is_note_spent(&note) && ledger.is_nullifier_spent(&nf));
+
+        // Nullifier-only divergent mirror.
+        let mut ledger = ExitLedger::new();
+        ledger.spent_nullifiers.insert(nf);
+        assert_eq!(ledger.import_confirmed_exit_mirror(&reg, Some(&ev)), Ok(true));
+        assert!(ledger.is_note_spent(&note) && ledger.is_nullifier_spent(&nf));
+    }
 }
 
 

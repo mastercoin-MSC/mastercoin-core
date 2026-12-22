@@ -68,7 +68,7 @@
 //! canonical attack in BOTH orders against a note pegged in ONLY
 //! through the production `peg_in_bound` entry point — no
 //! `register_bound_note` call anywhere in their setup. Mutation
-//! check for D1: deleting the `register_bound_note` call inside
+//! check for D1: deleting the lineage registration inside
 //! `peg_in_with_link_token` must make BOTH of those tests fail
 //! (the second spend stops being refused), while the older
 //! manually-registered tests above keep passing.
@@ -78,15 +78,15 @@ use mastercoin_shielded::force_exit::{
     EXIT_MARKER,
 };
 use mastercoin_shielded::pool_server::{
-    key_image_link_token, link_token_binding_for_sk, prove_link_token_binding,
-    verify_link_token_binding, LineageState, LinkTokenBindingProof, ShieldedPoolState,
-    SpentHow,
+    link_token_binding_for_sk, prove_link_token_binding, verify_link_token_binding,
+    LineageState, LinkTokenBindingProof, ShieldedPoolState, SpentHow,
 };
 use mastercoin_shielded::secp256k1::{mul_g_ct, pedersen_commit_asset, Scalar};
 use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
+use mastercoin_shielded::wal::append_wal_record;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1227,9 +1227,10 @@ fn b4_bound_pegin_is_one_atomic_wal_frame() {
 /// PROOF-BOUND note. Honest queue succeeds once; re-queue and
 /// immediate submit of the same spend are refused while
 /// reserved, an L1 exit import is refused while queued, and
-/// after flush the exit stays refused. (`process_epoch_submit`
-/// / `process_transfer` are thin HTTP wrappers over exactly
-/// these entry points.)
+/// after flush the exit stays refused. (The HTTP handlers
+/// `process_epoch_submit` / `process_transfer` duplicate this
+/// verification inline; the Gemini B-3 HTTP-level tests in
+/// `pool_server`'s unit tests exercise those handlers directly.)
 #[test]
 fn n1_bound_note_queue_and_submit_paths() {
     let (mut f, binding, mut ledger, vault, pair_nf) = bound_fixture();
@@ -1262,4 +1263,350 @@ fn n1_bound_note_queue_and_submit_paths() {
             EXIT_HEIGHT,
         )
         .is_err());
+}
+
+// --- Gemini red-team on bb7d892: blocking findings B-1..B-3 ---
+//
+// Mutation map (deleting the named check must fail the named
+// test):
+// - B-1 `register_bound_note` pool-presence / `note_pk` gate ->
+//   `gemini_b1_preregistration_and_fresh_key_mismatch_refused`.
+// - B-1 output-freshness gate in `apply_transfer_m2_inner` /
+//   `queue_transfer_m2` ->
+//   `gemini_b1_transfer_output_commitment_collision_refused`.
+// - B-1 WAL replay presence/`note_pk` gate + legacy/tampered
+//   frame refusal -> `gemini_b3_wal_replay_fails_closed`.
+// - B-2 legacy-rollback hash-less restriction (pool + registry)
+//   -> `gemini_b2_legacy_rollback_cannot_unspend_block_bound_exit`.
+// - B-3 `flush_epoch` snapshot eviction ->
+//   `gemini_b3_flush_epoch_evicts_invalidated_queued_transfer`.
+
+/// Gemini B-1: (a) a VALID DLEQ proof for a commitment that is
+/// not in the pool yet (pre-registration under a dummy key) and
+/// (b) a VALID proof for an in-pool commitment under a FRESH
+/// attacker key (not the note's key, token never registered)
+/// must both be refused. Before the fix, (a) registered the
+/// dummy token and no test built (b) at all, so deleting the
+/// `note_pk` check passed the whole suite.
+#[test]
+fn gemini_b1_preregistration_and_fresh_key_mismatch_refused() {
+    // (a) Pre-registration: pool has never admitted `c_new`.
+    let mut pool = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, None).unwrap();
+    let sk_dummy = Scalar::from_u64(0xD0D0_0001);
+    let c_new = pedersen_commit_asset(100, Scalar::from_u64(0xD0D0_0002), ASSET).to_bytes();
+    let (token_dummy, proof_dummy) = link_token_binding_for_sk(sk_dummy, &c_new);
+    let pk_dummy = mul_g_ct(sk_dummy).to_bytes();
+    assert!(
+        verify_link_token_binding(&c_new, &pk_dummy, &token_dummy, &proof_dummy).is_ok(),
+        "the dummy proof is genuinely valid DLEQ — only the pool-presence gate may refuse it"
+    );
+    let err = pool
+        .register_bound_note(&c_new, &pk_dummy, token_dummy, &proof_dummy)
+        .expect_err("ATTACK SUCCEEDED: lineage registered before the note entered the pool");
+    assert!(err.contains("not in the pool"), "got: {err}");
+    assert!(pool.spent_registry.lineage(&c_new).is_none());
+
+    // (b) Fresh-key mismatch against an in-pool note.
+    let mut f = fixture();
+    let c0 = f.commitments[0];
+    let sk_fake = Scalar::from_u64(0xFA7E_0001);
+    let (token_fake, proof_fake) = link_token_binding_for_sk(sk_fake, &c0);
+    let pk_fake = mul_g_ct(sk_fake).to_bytes();
+    assert!(
+        verify_link_token_binding(&c0, &pk_fake, &token_fake, &proof_fake).is_ok(),
+        "the fake-key proof is genuinely valid for (c0, pk_fake)"
+    );
+    let err = f
+        .pool
+        .register_bound_note(&c0, &pk_fake, token_fake, &proof_fake)
+        .expect_err("ATTACK SUCCEEDED: lineage bound to a key the pool note does not carry");
+    assert!(err.contains("does not match"), "got: {err}");
+    assert!(f.pool.spent_registry.lineage(&c0).is_none());
+
+    // The honest registration still works.
+    let (token0, proof0, pk0) = binding_for(&f, 0);
+    f.pool.register_bound_note(&c0, &pk0, token0, &proof0).unwrap();
+}
+
+/// Gemini B-1: an M2 transfer whose output commitment collides
+/// with an existing pool note (chosen via `r_v = blind_target -
+/// v*r_a`, exactly the red-team construction) must be refused on
+/// BOTH the immediate and queued paths, mutating nothing.
+#[test]
+fn gemini_b1_transfer_output_commitment_collision_refused() {
+    let mut f = fixture();
+    let ring_pts = f.pool.ring_points().unwrap();
+    let r_a = Scalar::from_u64(7);
+    let r_v = f.meta[1]
+        .0
+        .sub(Scalar::from_u64(100).mul(r_a));
+    let (tx, _) = prove_transfer_m2(
+        &ring_pts,
+        POOL_ID,
+        &[ASSET],
+        &[DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3],
+            secret_pos_in_ring: 0,
+            amount: 100,
+            asset_id: ASSET,
+            blinding: f.meta[0].0,
+            note_sk: f.meta[0].1,
+        }],
+        &[BlindedOutputSpecM2 {
+            amount: 100,
+            asset_id: ASSET,
+            // A different spend key than note 1's — the RT-01 split.
+            note_pk: mul_g_ct(Scalar::from_u64(0xBAD5_EED)).to_bytes(),
+            envelope_bytes: vec![0xBB; 16],
+            r_a: Some(r_a),
+            r_v: Some(r_v),
+        }],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        tx.outputs[0].commitment, f.commitments[1],
+        "construction drift: output must collide with note 1's commitment"
+    );
+    let bytes = tx.serialize();
+    let root_before = f.pool.state_root();
+    let err = f
+        .pool
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED: transfer re-minted an existing commitment");
+    assert!(err.contains("already exists"), "got: {err}");
+    let err = f
+        .pool
+        .queue_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED via queue: colliding output queued");
+    assert!(err.contains("already exists"), "got: {err}");
+    assert_eq!(f.pool.notes.len(), 4, "refusals must not mint outputs");
+    assert_eq!(f.pool.pending_epoch_txs.len(), 0, "refusals must not queue");
+    assert_eq!(f.pool.state_root(), root_before, "refusals must not move state");
+    assert!(!f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+}
+
+/// Gemini B-2: the legacy hash-less rollback entries (pool-level
+/// `rollback_confirmed_l1_exit` and registry-level
+/// `rollback_l1_exit_spent`) must refuse a BLOCK-BOUND exit —
+/// only the exact-tuple `*_at` forms may un-spend it — while a
+/// genuinely legacy (zero hash/txid) exit still rolls back.
+#[test]
+fn gemini_b2_legacy_rollback_cannot_unspend_block_bound_exit() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let c0 = f.commitments[0];
+    let block_hash = [0x61u8; 32];
+    let txid = [0x62u8; 32];
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit_at(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+            block_hash,
+            txid,
+        ),
+        Ok(true)
+    );
+
+    // ATTACK: legacy pool rollback (auto-supplied the tuple
+    // before the fix) and legacy registry rollback.
+    let err = f
+        .pool
+        .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf)))
+        .expect_err("ATTACK SUCCEEDED: legacy rollback un-spent a block-bound exit");
+    assert!(err.contains("legacy rollback refused"), "got: {err}");
+    let err = f
+        .pool
+        .spent_registry
+        .rollback_l1_exit_spent(&c0, &pair_nf)
+        .expect_err("ATTACK SUCCEEDED: registry legacy rollback un-spent a block-bound exit");
+    assert!(err.contains("legacy rollback refused"), "got: {err}");
+    assert!(f.pool.spent_registry.is_note_spent(&c0), "refusals must not un-spend");
+    assert!(ledger.is_note_spent(&c0), "refusals must not un-mark the ledger");
+
+    // The exact tuple still rolls back.
+    assert_eq!(
+        f.pool.rollback_confirmed_l1_exit_at(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            block_hash,
+            EXIT_HEIGHT,
+            txid,
+        ),
+        Ok(true)
+    );
+    assert!(!f.pool.spent_registry.is_note_spent(&c0));
+
+    // A legacy hash-less import still legacy-rolls-back.
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        f.pool
+            .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf))),
+        Ok(true),
+        "legacy rollback of a legacy record must keep working"
+    );
+    assert!(!f.pool.spent_registry.is_note_spent(&c0));
+}
+
+/// Gemini B-3: `flush_epoch` must evict a queued transfer that
+/// was invalidated after queueing, still commit the surviving
+/// batch, advance the epoch, and leave a WAL that replays to
+/// the same committed state (the evicted tx never lands).
+#[test]
+fn gemini_b3_flush_epoch_evicts_invalidated_queued_transfer() {
+    let guard = TempWalGuard::new("flush-evict");
+    let mut f = fixture_with_wal(Some(guard.0.clone()));
+    let bytes0 = spend_bytes(&f, 0);
+    let bytes1 = spend_bytes(&f, 1);
+    f.pool.queue_transfer_m2(&bytes0).expect("queue spend 0");
+    f.pool.queue_transfer_m2(&bytes1).expect("queue spend 1");
+    assert_eq!(f.pool.pending_epoch_txs.len(), 2);
+
+    // Invalidate spend 0 behind the queue's back (its key image
+    // is spent through another race the queue cannot see).
+    let ki0 = key_image_of(&f, 0);
+    f.pool.spent_registry.mark_pool_spent(&ki0);
+
+    // Flush must NOT brick: spend 0 is evicted, spend 1 commits.
+    let (cp, _) = f.pool.flush_epoch(None).expect("flush must evict, not brick");
+    assert_eq!(cp.epoch, 1);
+    assert_eq!(f.pool.epoch, 1);
+    assert_eq!(f.pool.pending_epoch_txs.len(), 0);
+    assert_eq!(
+        f.pool.notes.len(),
+        5,
+        "only the surviving transfer's output may mint"
+    );
+
+    // WAL replay: the epoch record carries only the committed
+    // tx, so replay reproduces the committed notes/epoch and
+    // spend 1 stays spent. (The direct `mark_pool_spent` above
+    // is a test-only, non-WAL mutation, so roots are not
+    // compared — notes/epoch/spent-1 are the replay contract.)
+    let (mut replayed, torn) =
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(replayed.epoch, 1);
+    assert_eq!(replayed.notes.len(), f.pool.notes.len());
+    assert!(
+        replayed.submit_transfer_m2(&bytes1).is_err(),
+        "committed spend must stay spent after replay"
+    );
+
+    // The pool is not bricked for later epochs either.
+    let bytes2 = spend_bytes(&f, 2);
+    f.pool.queue_transfer_m2(&bytes2).expect("queue after evicting flush");
+    f.pool.flush_epoch(None).expect("second flush after eviction");
+    assert_eq!(f.pool.epoch, 2);
+}
+
+/// Gemini B-3: WAL replay fails closed on (a) the legacy short
+/// `0x07` lineage frame, (b) a tampered DLEQ proof in `0x07`,
+/// (c) an orphan `0x07` whose note was never pegged in,
+/// (d) a `0x07` whose `note_pk` does not match the pool note,
+/// (e) a tampered proof in the atomic `0x0A` bound peg-in, and
+/// (f) the legacy short `0x08` exit-spent frame.
+#[test]
+fn gemini_b3_wal_replay_fails_closed() {
+    let blind = Scalar::from_u64(97 + 13);
+    let sk = Scalar::from_u64(131 + 29);
+    let c = pedersen_commit_asset(100, blind, ASSET).to_bytes();
+    let pk = mul_g_ct(sk).to_bytes();
+    let (token, proof) = link_token_binding_for_sk(sk, &c);
+    let pegin_frame = |commitment: &[u8; 33], note_pk: &[u8; 33]| -> Vec<u8> {
+        let mut rec = vec![0x01u8];
+        rec.extend_from_slice(commitment);
+        rec.extend_from_slice(note_pk);
+        rec.extend_from_slice(&16u32.to_be_bytes());
+        rec.extend_from_slice(&[0xAA; 16]);
+        rec
+    };
+    let lineage_frame = |note_pk: &[u8; 33],
+                         tok: &[u8; 32],
+                         pr: &LinkTokenBindingProof|
+     -> Vec<u8> {
+        let mut rec = vec![0x07u8];
+        rec.extend_from_slice(&c);
+        rec.extend_from_slice(note_pk);
+        rec.extend_from_slice(tok);
+        rec.extend_from_slice(&pr.to_bytes());
+        rec
+    };
+    let replay = |label: &str, frames: &[Vec<u8>]| -> Result<(), String> {
+        let guard = TempWalGuard::new(label);
+        for fr in frames {
+            append_wal_record(&guard.0, fr).unwrap();
+        }
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).map(|_| ())
+    };
+
+    // Honest frames replay fine (control).
+    replay("wal-ok", &[pegin_frame(&c, &pk), lineage_frame(&pk, &token, &proof)])
+        .expect("honest WAL must replay");
+
+    // (a) Legacy short 0x07 (commitment || token, no proof).
+    let mut short07 = vec![0x07u8];
+    short07.extend_from_slice(&c);
+    short07.extend_from_slice(&token);
+    let err = replay("wal-short07", &[pegin_frame(&c, &pk), short07])
+        .expect_err("legacy short 0x07 frame replayed");
+    assert!(err.contains("register-lineage"), "got: {err}");
+
+    // (b) Tampered DLEQ proof in 0x07.
+    let mut tampered = proof;
+    tampered.z[0] ^= 1;
+    assert!(
+        replay("wal-tamper07", &[pegin_frame(&c, &pk), lineage_frame(&pk, &token, &tampered)])
+            .is_err(),
+        "tampered 0x07 proof replayed"
+    );
+
+    // (c) Orphan 0x07: valid proof, but the note was never pegged in.
+    let err = replay("wal-orphan07", &[lineage_frame(&pk, &token, &proof)])
+        .expect_err("orphan lineage frame replayed");
+    assert!(err.contains("not in"), "got: {err}");
+
+    // (d) 0x07 under a fresh fake key after the honest peg-in.
+    let sk_fake = Scalar::from_u64(0xFA7E_0002);
+    let (token_fake, proof_fake) = link_token_binding_for_sk(sk_fake, &c);
+    let pk_fake = mul_g_ct(sk_fake).to_bytes();
+    let err = replay(
+        "wal-fakepk07",
+        &[pegin_frame(&c, &pk), lineage_frame(&pk_fake, &token_fake, &proof_fake)],
+    )
+    .expect_err("mismatched-note_pk lineage frame replayed");
+    assert!(err.contains("does not match"), "got: {err}");
+
+    // (e) Tampered proof in the atomic 0x0A bound peg-in frame.
+    let mut bound = vec![0x0Au8];
+    bound.extend_from_slice(&c);
+    bound.extend_from_slice(&pk);
+    bound.extend_from_slice(&token);
+    bound.extend_from_slice(&tampered.to_bytes());
+    bound.extend_from_slice(&16u32.to_be_bytes());
+    bound.extend_from_slice(&[0xAA; 16]);
+    assert!(
+        replay("wal-tamper0a", &[bound]).is_err(),
+        "tampered 0x0A proof replayed"
+    );
+
+    // (f) Legacy short 0x08 (no block hash / txid).
+    let mut short08 = vec![0x08u8];
+    short08.extend_from_slice(&c);
+    short08.extend_from_slice(&[0x11u8; 32]);
+    short08.extend_from_slice(&EXIT_HEIGHT.to_be_bytes());
+    let err = replay("wal-short08", &[pegin_frame(&c, &pk), short08])
+        .expect_err("legacy short 0x08 frame replayed");
+    assert!(err.contains("L1-exit"), "got: {err}");
 }
