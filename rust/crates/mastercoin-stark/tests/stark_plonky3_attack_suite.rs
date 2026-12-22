@@ -222,6 +222,10 @@ fn attack_t1c2_parameters_and_forgery_refused() {
         verify_stark_proof(NET, &stmt, &proof[..proof.len() / 2]),
         Err(LedgerError::InvalidStarkProof)
     );
+    // Trailing garbage byte: canonical encoding rejects it.
+    let mut padded = proof.clone();
+    padded.push(0);
+    assert_eq!(verify_stark_proof(NET, &stmt, &padded), Err(LedgerError::InvalidStarkProof));
     // Cross-network replay.
     assert_eq!(
         verify_stark_proof(LedgerNetwork::Regtest, &stmt, &proof),

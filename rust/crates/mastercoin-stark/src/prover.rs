@@ -12,6 +12,7 @@ use crate::params::*;
 use crate::poseidon2::{absorb, digest_lanes, permute, sponge_init, Poseidon2State};
 use crate::public_inputs::build_public_inputs;
 use crate::witness::{statement_for_witness, TransferWitness};
+use bincode::Options;
 use mastercoin_ledger_core::{
     AccountId, Amount, AssetId, LedgerError, LedgerNetwork, PrivateDeltaMode,
     PrivateTransferStatement, BABY_BEAR_P, MAX_STARK_PROOF_BYTES, NOTE_TREE_DEPTH,
@@ -225,7 +226,13 @@ pub fn prove_private_transfer(
     let air = TransferAir::new();
     let proof = p3_uni_stark::prove(&config, &air, trace, &pi)
         .map_err(|_| LedgerError::InvalidStarkProof)?;
-    let bytes = bincode::serialize(&proof).map_err(|_| LedgerError::InvalidStarkProof)?;
+    // Pin the same bincode flavor the verifier reads (verifier.rs):
+    // bincode 1.3's bare `serialize` is fixint while `options()`
+    // defaults to varint, so state fixint explicitly on both sides.
+    let bytes = bincode::options()
+        .with_fixint_encoding()
+        .serialize(&proof)
+        .map_err(|_| LedgerError::InvalidStarkProof)?;
     if bytes.len() > MAX_STARK_PROOF_BYTES {
         return Err(LedgerError::ProofTooLarge);
     }

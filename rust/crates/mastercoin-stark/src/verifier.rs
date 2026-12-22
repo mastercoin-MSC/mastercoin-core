@@ -29,15 +29,28 @@ pub fn verify_stark_proof(
     let pi_u32 = build_public_inputs(network, statement)?;
     let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
     // Cap attacker-controlled allocations before deserializing.
+    // Encoding must match the prover exactly: bincode 1.3's bare
+    // `serialize`/`deserialize` use fixint encoding, while
+    // `options()` defaults to varint, and the two cannot read each
+    // other's output. The prover (prover.rs) and proof_inspect.rs
+    // use the fixint form, so pin it here too.
     let proof: StarkProof = bincode::options()
+        .with_fixint_encoding()
         .with_limit(MAX_STARK_PROOF_BYTES as u64)
         .reject_trailing_bytes()
         .deserialize(stark_proof)
-        .map_err(|_| LedgerError::InvalidStarkProof)?;
+        .map_err(|_e| {
+            #[cfg(debug_assertions)]
+            eprintln!("verify_stark_proof: proof deserialization failed: {}", _e);
+            LedgerError::InvalidStarkProof
+        })?;
     let config = verifier_config();
     let air = TransferAir::new();
-    p3_uni_stark::verify(&config, &air, &proof, &pi)
-        .map_err(|_| LedgerError::InvalidStarkProof)
+    p3_uni_stark::verify(&config, &air, &proof, &pi).map_err(|_e| {
+        #[cfg(debug_assertions)]
+        eprintln!("verify_stark_proof: Plonky3 verification failed: {:?}", _e);
+        LedgerError::InvalidStarkProof
+    })
 }
 
 /// Drop-in `PrivateProofVerifier` for `LedgerState`.
