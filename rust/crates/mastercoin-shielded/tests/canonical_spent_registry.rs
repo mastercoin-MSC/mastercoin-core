@@ -1469,14 +1469,25 @@ fn gemini_b3_flush_epoch_evicts_invalidated_queued_transfer() {
     let mut f = fixture_with_wal(Some(guard.0.clone()));
     let bytes0 = spend_bytes(&f, 0);
     let bytes1 = spend_bytes(&f, 1);
-    f.pool.queue_transfer_m2(&bytes0).expect("queue spend 0");
     f.pool.queue_transfer_m2(&bytes1).expect("queue spend 1");
+    // Spend 0 entered the pending batch before its key image was
+    // spent elsewhere. The queue APIs reserve the key image (so
+    // no later spend of it is admitted), hence the test stages
+    // the queued bytes directly, exactly as the HTTP epoch-submit
+    // handler pushes them, and leaves the invalidation to a real
+    // WAL-recorded spend below.
+    f.pool.pending_epoch_txs.push(bytes0.clone());
     assert_eq!(f.pool.pending_epoch_txs.len(), 2);
 
-    // Invalidate spend 0 behind the queue's back (its key image
-    // is spent through another race the queue cannot see).
-    let ki0 = key_image_of(&f, 0);
-    f.pool.spent_registry.mark_pool_spent(&ki0);
+    // Invalidate the queued spend 0 behind the queue's back: the
+    // same transfer lands immediately, WAL-recorded like every
+    // production spend, so its key image is spent and its output
+    // minted before the flush runs.
+    f.pool
+        .submit_transfer_m2(&bytes0)
+        .expect("immediate spend 0 lands first");
+    assert_eq!(f.pool.notes.len(), 5);
+    assert!(f.pool.spent_registry.is_key_image_spent(&key_image_of(&f, 0)));
 
     // Flush must NOT brick: spend 0 is evicted, spend 1 commits.
     let (cp, _) = f.pool.flush_epoch(None).expect("flush must evict, not brick");
@@ -1485,15 +1496,15 @@ fn gemini_b3_flush_epoch_evicts_invalidated_queued_transfer() {
     assert_eq!(f.pool.pending_epoch_txs.len(), 0);
     assert_eq!(
         f.pool.notes.len(),
-        5,
-        "only the surviving transfer's output may mint"
+        6,
+        "the evicted transfer must not mint a second copy of its output"
     );
 
-    // WAL replay: the epoch record carries only the committed
-    // tx, so replay reproduces the committed notes/epoch and
-    // spend 1 stays spent. (The direct `mark_pool_spent` above
-    // is a test-only, non-WAL mutation, so roots are not
-    // compared — notes/epoch/spent-1 are the replay contract.)
+    // WAL replay: the WAL carries spend 0's immediate transfer
+    // frame plus an epoch record holding only the surviving
+    // spend 1, so replay reproduces the committed notes/epoch
+    // (and, inside `replay_from_wal`, the checkpoint root) and
+    // spend 1 stays spent.
     let (mut replayed, torn) =
         ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
     assert_eq!(torn, 0);
