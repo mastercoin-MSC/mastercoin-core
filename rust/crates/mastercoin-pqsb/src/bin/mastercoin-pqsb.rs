@@ -12,11 +12,11 @@
 //! change, bounded fee) — see `doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md`
 //! section 4. This CLI never broadcasts; it only builds transaction hex.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use mastercoin_pqsb::grinder::stamp_nonce;
@@ -147,54 +147,139 @@ fn read_seed_file(path: &str) -> [u8; 32] {
     out
 }
 
-fn flag_value_indices(args: &[String], flag: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 1 < args.len() {
-        if args[i] == flag {
-            out.push(i + 1);
-        }
-        i += 1;
-    }
-    out
+/// The single, canonical parse of one subcommand's arguments.
+///
+/// There is exactly one token grammar for the whole CLI: valueless
+/// switches and `--key <value>` pairs are recognized only at flag
+/// positions in one left-to-right pass, and a flag-like token in a
+/// value position is refused. Every later decision (network, seed
+/// source, mainnet opt-in) reads this parse and nothing re-scans
+/// `args` with a second grammar, so no interleaving of switches or
+/// flag-shaped values can desync a guard from the values it guards.
+struct ParsedCli {
+    /// Owned `--key -> value` map. The `--seed-hex` value is never
+    /// cloned into it; its entry is an empty presence marker and the
+    /// secret stays only at `seed_hex_value_index` in `args`, where
+    /// `extract_seed` scrubs it in place.
+    flags: BTreeMap<String, String>,
+    switches: BTreeSet<String>,
+    seed_hex_value_index: Option<usize>,
 }
 
-/// Resolve the seed from `--seed-file` or `--seed-hex` before the
-/// long-lived flag map is built, scrubbing any `--seed-hex` value
-/// from the caller's `args` in place. On mainnet `--seed-hex` is
-/// refused outright: a plaintext seed on `argv` is visible in
-/// process listings and shell history for the whole grind, so a
-/// real mainnet seed may only arrive via `--seed-file`.
-/// `--seed-hex` remains available for regtest/testnet/signet and
-/// bench fixtures only. Returns `None` when neither flag is present.
-fn extract_seed(args: &mut [String]) -> Option<[u8; 32]> {
-    let hex_values = flag_value_indices(args, "--seed-hex");
-    let file_values = flag_value_indices(args, "--seed-file");
-    if hex_values.len() > 1 {
-        for &i in &hex_values {
-            scrub_secret_string(&mut args[i]);
+fn die_scrubbing_seed(args: &mut [String], seed_hex_value_index: Option<usize>, msg: &str) -> ! {
+    if let Some(i) = seed_hex_value_index {
+        if let Some(arg) = args.get_mut(i) {
+            scrub_secret_string(arg);
         }
-        die("duplicate flag '--seed-hex'");
     }
-    if file_values.len() > 1 {
-        die("duplicate flag '--seed-file'");
+    die(msg)
+}
+
+fn parse_cli_args(args: &mut [String], allowed: &[&str], switches: &[&str]) -> ParsedCli {
+    let mut flags: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_switches: BTreeSet<String> = BTreeSet::new();
+    let mut seed_hex_value_index: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].clone();
+        if switches.contains(&key.as_str()) {
+            if !seen_switches.insert(key.clone()) {
+                die_scrubbing_seed(
+                    args,
+                    seed_hex_value_index,
+                    &format!("duplicate flag '{key}'"),
+                );
+            }
+            i += 1;
+            continue;
+        }
+        if !allowed.contains(&key.as_str()) {
+            let mut all: Vec<&str> = allowed.to_vec();
+            all.extend_from_slice(switches);
+            die_scrubbing_seed(
+                args,
+                seed_hex_value_index,
+                &format!(
+                    "unknown or unsupported flag '{key}' (allowed: {})",
+                    all.join(", ")
+                ),
+            );
+        }
+        if flags.contains_key(&key) {
+            if key == "--seed-hex" {
+                if let Some(dup) = args.get_mut(i + 1) {
+                    scrub_secret_string(dup);
+                }
+            }
+            die_scrubbing_seed(
+                args,
+                seed_hex_value_index,
+                &format!("duplicate flag '{key}'"),
+            );
+        }
+        let Some(val) = args.get(i + 1).cloned() else {
+            die_scrubbing_seed(
+                args,
+                seed_hex_value_index,
+                &format!("dangling CLI argument '{key}' (expected --flag <value> pairs)"),
+            );
+        };
+        if val.starts_with("--") {
+            die_scrubbing_seed(
+                args,
+                seed_hex_value_index,
+                &format!(
+                    "flag '{key}' must be followed by a value, not flag/switch '{val}'"
+                ),
+            );
+        }
+        if key == "--seed-hex" {
+            seed_hex_value_index = Some(i + 1);
+            flags.insert(key, String::new());
+        } else {
+            flags.insert(key, val);
+        }
+        i += 2;
     }
-    if !hex_values.is_empty() && !file_values.is_empty() {
-        scrub_secret_string(&mut args[hex_values[0]]);
-        die("pass only one of --seed-file or --seed-hex");
+    ParsedCli {
+        flags,
+        switches: seen_switches,
+        seed_hex_value_index,
     }
-    if let Some(&i) = file_values.first() {
-        let path = args[i].clone();
+}
+
+/// Resolve the seed from the canonical parse, scrubbing any
+/// `--seed-hex` value from the caller's `args` in place. On mainnet
+/// `--seed-hex` is refused outright: a plaintext seed on `argv` is
+/// visible in process listings and shell history for the whole
+/// grind, so a real mainnet seed may only arrive via `--seed-file`.
+/// The mainnet determination reads `--network` from the same parse
+/// every other decision uses. `--seed-hex` remains available for
+/// regtest/testnet/signet and bench fixtures only (grind-bench has
+/// no `--network` flag and always runs regtest-shaped fixtures).
+/// Returns `None` when neither seed flag is present.
+fn extract_seed(args: &mut [String], parsed: &ParsedCli) -> Option<[u8; 32]> {
+    let file_path = parsed.flags.get("--seed-file").cloned();
+    if parsed.seed_hex_value_index.is_some() && file_path.is_some() {
+        die_scrubbing_seed(
+            args,
+            parsed.seed_hex_value_index,
+            "pass only one of --seed-file or --seed-hex",
+        );
+    }
+    if let Some(path) = file_path {
         return Some(read_seed_file(&path));
     }
-    if let Some(&i) = hex_values.first() {
-        let mainnet = flag_value_indices(args, "--network")
-            .first()
-            .map(|&n| args[n] == "mainnet")
+    if let Some(i) = parsed.seed_hex_value_index {
+        let mainnet = parsed
+            .flags
+            .get("--network")
+            .map(|n| n == "mainnet")
             .unwrap_or(false);
         if mainnet {
-            scrub_secret_string(&mut args[i]);
-            die(
+            die_scrubbing_seed(
+                args,
+                parsed.seed_hex_value_index,
                 "--seed-hex is refused on mainnet (the seed would be exposed in process \
                  listings and shell history); store it in a file and pass --seed-file <path> instead",
             );
@@ -206,41 +291,146 @@ fn extract_seed(args: &mut [String]) -> Option<[u8; 32]> {
     None
 }
 
-/// Strictly parse `--key value` pairs against an explicit allowlist, refusing
-/// unknown/typoed flags, duplicate flags, or dangling tokens before any lock
-/// state is touched.
-fn parse_strict_flags<'a>(
-    args: &'a [String],
-    allowed: &[&str],
-) -> BTreeMap<&'a str, &'a str> {
-    if args.len() % 2 != 0 {
-        die(&format!(
-            "dangling CLI argument '{}' (expected --flag <value> pairs)",
-            args.last().map(String::as_str).unwrap_or("")
-        ));
-    }
-    let mut out = BTreeMap::new();
-    for pair in args.chunks_exact(2) {
-        let key = pair[0].as_str();
-        let val = pair[1].as_str();
-        if !key.starts_with("--") || !allowed.contains(&key) {
-            die(&format!(
-                "unknown or unsupported flag '{key}' (allowed: {})",
-                allowed.join(", ")
-            ));
-        }
-        if out.insert(key, val).is_some() {
-            die(&format!("duplicate flag '{key}'"));
-        }
-    }
-    out
-}
-
-fn req_flag<'a>(flags: &BTreeMap<&'a str, &'a str>, key: &str) -> &'a str {
+fn req_flag<'a>(flags: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     flags
         .get(key)
-        .copied()
+        .map(String::as_str)
         .unwrap_or_else(|| die(&format!("missing required flag {key}")))
+}
+
+fn opt_flag<'a>(flags: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    flags.get(key).map(String::as_str)
+}
+
+/// True when two paths name the same filesystem object: canonical
+/// path equality when both resolve (covers symlinks and `.`/`..`
+/// spellings), plus same device+inode on Unix (covers hardlinks,
+/// whose canonical paths differ).
+fn paths_alias(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_windows_device_path(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = name.trim_end_matches(['.', ' ']);
+    let stem = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "NUL" | "CON" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+/// Open and fully validate `--hit-out` *before* the one-time lock is
+/// burned. The file must be (or become) a regular, seekable file —
+/// a bare `open()` also succeeds on character devices such as `NUL`
+/// or `/dev/null`, which then fail to rewind/truncate/fsync after a
+/// multi-hour grind, after the burn. It must also not alias the
+/// lock's WAL registry or the seed file, either of which the
+/// post-grind truncate+write would destroy. Opening with
+/// create+write but *without* truncate keeps an earlier saved hit
+/// record intact if a later pre-burn check refuses the spend.
+fn open_hit_out_pre_burn(
+    hit_out_path: &Path,
+    registry_path: &Path,
+    seed_file_path: Option<&Path>,
+) -> File {
+    let shown = hit_out_path.display();
+    if is_windows_device_path(hit_out_path) {
+        die(&format!(
+            "--hit-out path '{shown}' is not a regular file (devices, pipes and directories are refused before the lock is burned)"
+        ));
+    }
+    if let Ok(md) = std::fs::metadata(hit_out_path) {
+        if !md.is_file() {
+            die(&format!(
+                "--hit-out path '{shown}' is not a regular file (devices, pipes and directories are refused before the lock is burned)"
+            ));
+        }
+    }
+    if paths_alias(hit_out_path, registry_path) {
+        die(&format!(
+            "--hit-out must not be the one-time lock registry file '{}' (the post-grind hit record would overwrite the single-use state)",
+            registry_path.display()
+        ));
+    }
+    if let Some(seed_path) = seed_file_path {
+        if paths_alias(hit_out_path, seed_path) {
+            die(&format!(
+                "--hit-out must not overwrite the --seed-file '{}' (the post-grind hit record would destroy the seed)",
+                seed_path.display()
+            ));
+        }
+    }
+    let mut hit_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(hit_out_path)
+        .unwrap_or_else(|e| die(&format!("--hit-out path '{shown}' is not writable: {e}")));
+    match hit_file.metadata() {
+        Ok(md) if md.is_file() => {}
+        Ok(_) => die(&format!(
+            "--hit-out path '{shown}' is not a regular file (devices, pipes and directories are refused before the lock is burned)"
+        )),
+        Err(e) => die(&format!(
+            "--hit-out path '{shown}' is not a regular file (cannot stat the opened file: {e})"
+        )),
+    }
+    // Probe seekability without modifying any existing content: the
+    // post-grind persist rewinds before it writes, so a target that
+    // cannot seek must be refused now, while the lock is unburned.
+    hit_file
+        .seek(SeekFrom::Start(0))
+        .unwrap_or_else(|e| die(&format!("--hit-out path '{shown}' is not a regular file (not seekable: {e})")));
+    // The create above may have materialized the file (or followed a
+    // symlink); re-check collisions now that it certainly exists.
+    if paths_alias(hit_out_path, registry_path) {
+        die(&format!(
+            "--hit-out must not be the one-time lock registry file '{}' (the post-grind hit record would overwrite the single-use state)",
+            registry_path.display()
+        ));
+    }
+    if let Some(seed_path) = seed_file_path {
+        if paths_alias(hit_out_path, seed_path) {
+            die(&format!(
+                "--hit-out must not overwrite the --seed-file '{}' (the post-grind hit record would destroy the seed)",
+                seed_path.display()
+            ));
+        }
+    }
+    hit_file
+}
+
+/// Truncate, rewind, write and fsync the hit record, returning any
+/// failure to the caller. This runs *after* the burn and the grind,
+/// so its failures must be reported, never fatal: the caller warns
+/// loudly and still emits the finalized `tx_hex`, the only spend
+/// the burned lock will ever authorize.
+fn try_persist_hit_record(hit_file: &mut File, record: &[u8]) -> std::io::Result<()> {
+    hit_file.set_len(0)?;
+    hit_file.seek(SeekFrom::Start(0))?;
+    persist_hit_record(hit_file, record)?;
+    hit_file.sync_all()
 }
 
 fn parse_network(s: &str) -> Network {
@@ -309,27 +499,25 @@ fn validate_addr_for_network(
 
 fn cmd_lock_info(args: &mut [String]) {
     // `--create-lock-registry` is a valueless explicit-create switch (the only
-    // path that creates a lock's SingleUseStore registry); strip it before the
-    // value-taking flag parser runs. Without it, lock-info opens the existing
-    // registry and refuses a missing one, so lock-info can never silently
-    // resurrect a deleted (possibly burned) registry.
-    let create_registry = args.iter().any(|a| a == "--create-lock-registry");
-    // Resolve (and, for --seed-hex, scrub) the seed first: on mainnet
-    // --seed-hex is refused here, before any registry is touched.
-    let mut seed =
-        extract_seed(args).unwrap_or_else(|| die("missing required flag --seed-file (or --seed-hex off mainnet)"));
-    let filtered: Vec<String> = args
-        .iter()
-        .filter(|a| a.as_str() != "--create-lock-registry")
-        .cloned()
-        .collect();
-    let flags = parse_strict_flags(
-        &filtered,
+    // path that creates a lock's SingleUseStore registry), recognized only at
+    // a flag position by the single-pass parser. Without it, lock-info opens
+    // the existing registry and refuses a missing one, so lock-info can never
+    // silently resurrect a deleted (possibly burned) registry.
+    let parsed = parse_cli_args(
+        args,
         &["--seed-hex", "--seed-file", "--network", "--profile"],
+        &["--create-lock-registry"],
     );
-    let net_str = req_flag(&flags, "--network");
+    let create_registry = parsed.switches.contains("--create-lock-registry");
+    // Resolve (and, for --seed-hex, scrub) the seed from that same
+    // parse: on mainnet --seed-hex is refused here, before any
+    // registry is touched.
+    let mut seed = extract_seed(args, &parsed)
+        .unwrap_or_else(|| die("missing required flag --seed-file (or --seed-hex off mainnet)"));
+    let flags = &parsed.flags;
+    let net_str = req_flag(flags, "--network");
     let net = parse_network(net_str);
-    let (prof_name, schedule, _) = parse_schedule(req_flag(&flags, "--profile"));
+    let (prof_name, schedule, _) = parse_schedule(req_flag(flags, "--profile"));
     if net == Network::Mainnet && schedule.is_rehearsal() {
         // Refuse before touching any registry state: a rehearsal lock
         // can never exist on mainnet (library enforces the same rule).
@@ -399,39 +587,14 @@ fn cmd_lock_info(args: &mut [String]) {
 }
 
 fn cmd_spend_class_c(args: &mut [String]) {
-    // `--enable-mainnet` is a valueless explicit opt-in switch (the
-    // mainnet guard also demands the typed `--mainnet-confirmation`);
-    // strip it before the value-taking flag parser runs, refusing
-    // duplicates. Mainnet stays refused by default: without this
-    // switch and the exact confirmation phrase, the guard below dies
-    // in Phase 1, before the lock is burned.
-    let enable_mainnet_count = args.iter().filter(|a| a.as_str() == "--enable-mainnet").count();
-    if enable_mainnet_count > 1 {
-        die("duplicate flag '--enable-mainnet'");
-    }
-    let enable_mainnet = enable_mainnet_count == 1;
-    let accept_undersized_count = args
-        .iter()
-        .filter(|a| a.as_str() == "--accept-undersized-max-trials")
-        .count();
-    if accept_undersized_count > 1 {
-        die("duplicate flag '--accept-undersized-max-trials'");
-    }
-    let accept_undersized_max_trials = accept_undersized_count == 1;
-    // Resolve (and, for --seed-hex, scrub) the seed before cloning
-    // `args` into the long-lived flag map: on mainnet --seed-hex is
-    // refused here, before any lock state is touched.
-    let mut seed =
-        extract_seed(args).unwrap_or_else(|| die("missing required flag --seed-file (or --seed-hex off mainnet)"));
-    let filtered: Vec<String> = args
-        .iter()
-        .filter(|a| {
-            a.as_str() != "--enable-mainnet" && a.as_str() != "--accept-undersized-max-trials"
-        })
-        .cloned()
-        .collect();
-    let flags = parse_strict_flags(
-        &filtered,
+    // `--enable-mainnet` and `--accept-undersized-max-trials` are
+    // valueless explicit opt-in switches, recognized only at flag
+    // positions by the single-pass parser (which also refuses their
+    // duplicates). Mainnet stays refused by default: without the
+    // opt-in switch and the exact confirmation phrase, the guard
+    // below dies in Phase 1, before the lock is burned.
+    let parsed = parse_cli_args(
+        args,
         &[
             "--seed-hex",
             "--seed-file",
@@ -450,23 +613,34 @@ fn cmd_spend_class_c(args: &mut [String]) {
             "--max-trials",
             "--mainnet-confirmation",
         ],
+        &["--enable-mainnet", "--accept-undersized-max-trials"],
     );
+    let enable_mainnet = parsed.switches.contains("--enable-mainnet");
+    let accept_undersized_max_trials =
+        parsed.switches.contains("--accept-undersized-max-trials");
+    // Resolve (and, for --seed-hex, scrub) the seed from that same
+    // parse: on mainnet --seed-hex is refused here, before any lock
+    // state is touched.
+    let mut seed = extract_seed(args, &parsed)
+        .unwrap_or_else(|| die("missing required flag --seed-file (or --seed-hex off mainnet)"));
+    let flags = &parsed.flags;
 
-    // --- Phase 1: Complete ALL stateless input & path validation BEFORE burning the lock ---
-    let net_str = req_flag(&flags, "--network");
+    // --- Phase 1: Complete ALL stateless input validation BEFORE burning the lock ---
+    let net_str = req_flag(flags, "--network");
     let net = parse_network(net_str);
 
-    let (prof_name, schedule, lock_profile) = parse_schedule(req_flag(&flags, "--profile"));
-    let hit_out_path = PathBuf::from(req_flag(&flags, "--hit-out"));
+    let (prof_name, schedule, lock_profile) = parse_schedule(req_flag(flags, "--profile"));
+    let hit_out_path = PathBuf::from(req_flag(flags, "--hit-out"));
+    let seed_file_path = opt_flag(flags, "--seed-file").map(PathBuf::from);
 
-    let prev_txid = req_flag(&flags, "--prev-txid");
-    let prev_vout: u32 = req_flag(&flags, "--prev-vout")
+    let prev_txid = req_flag(flags, "--prev-txid");
+    let prev_vout: u32 = req_flag(flags, "--prev-vout")
         .parse()
         .unwrap_or_else(|e| {
             zeroize_seed(&mut seed);
             die(&format!("invalid --prev-vout: {e}"));
         });
-    let prev_sats: u64 = req_flag(&flags, "--prev-sats")
+    let prev_sats: u64 = req_flag(flags, "--prev-sats")
         .parse()
         .unwrap_or_else(|e| {
             zeroize_seed(&mut seed);
@@ -477,9 +651,9 @@ fn cmd_spend_class_c(args: &mut [String]) {
         die(&format!("invalid --prev-txid: {e}"));
     });
 
-    let recipient_addr = req_flag(&flags, "--recipient");
+    let recipient_addr = req_flag(flags, "--recipient");
     let recipient_spk = validate_addr_for_network(recipient_addr, net, Some(&mut seed));
-    let recipient_sats: u64 = req_flag(&flags, "--recipient-sats")
+    let recipient_sats: u64 = req_flag(flags, "--recipient-sats")
         .parse()
         .unwrap_or_else(|e| {
             zeroize_seed(&mut seed);
@@ -490,7 +664,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
         die("--recipient-sats must be greater than zero");
     }
 
-    let change = match (flags.get("--change").copied(), flags.get("--change-sats").copied()) {
+    let change = match (opt_flag(flags, "--change"), opt_flag(flags, "--change-sats")) {
         (Some(c_addr), Some(c_sats_str)) => {
             let c_spk = validate_addr_for_network(c_addr, net, Some(&mut seed));
             let c_sats: u64 = c_sats_str.parse().unwrap_or_else(|e| {
@@ -524,9 +698,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
     }
     let fee_sats = prev_sats - total_out;
 
-    let max_trials: u64 = flags
-        .get("--max-trials")
-        .copied()
+    let max_trials: u64 = opt_flag(flags, "--max-trials")
         .unwrap_or("100000")
         .parse()
         .unwrap_or_else(|e| {
@@ -546,7 +718,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
             network: net,
             schedule,
             enable_mainnet,
-            confirmation: flags.get("--mainnet-confirmation").copied(),
+            confirmation: opt_flag(flags, "--mainnet-confirmation"),
             recipient_script_pubkey: &recipient_spk,
             change_script_pubkey: change.as_ref().map(|c| c.0.as_slice()),
             lock_script_pubkey: None,
@@ -563,7 +735,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
         die(&format!("{e}"));
     });
 
-    let omni_payload = hex::decode(req_flag(&flags, "--omni-payload-hex")).unwrap_or_else(|e| {
+    let omni_payload = hex::decode(req_flag(flags, "--omni-payload-hex")).unwrap_or_else(|e| {
         zeroize_seed(&mut seed);
         die(&format!("invalid --omni-payload-hex: {e}"));
     });
@@ -573,7 +745,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
         die(&format!("invalid --omni-payload-hex for Class C OP_RETURN: {e}"));
     });
 
-    let mtp: u32 = req_flag(&flags, "--mtp").parse().unwrap_or_else(|e| {
+    let mtp: u32 = req_flag(flags, "--mtp").parse().unwrap_or_else(|e| {
         zeroize_seed(&mut seed);
         die(&format!("invalid --mtp: {e}"));
     });
@@ -588,17 +760,11 @@ fn cmd_spend_class_c(args: &mut [String]) {
         die(&format!("invalid params: {e}"));
     });
 
-    // Verify --hit-out path is openable/writable *without* truncating any existing file yet
-    // (so a refused replay attempt never clobbers an earlier saved hit record, and a missing
-    // parent directory fails cleanly before burning the lock).
-    let mut hit_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&hit_out_path)
-        .unwrap_or_else(|e| {
-            zeroize_seed(&mut seed);
-            die(&format!("--hit-out path '{}' is not writable: {e}", hit_out_path.display()));
-        });
+    // --hit-out is opened and validated in Phase 2, after the lock
+    // identity (and therefore the registry path it must not alias)
+    // is known and after every other pre-burn refusal, so a refused
+    // spend never leaves a stray hit file behind — still strictly
+    // before the burn.
 
     // --- Phase 2: Derive the lock identity, then burn-first in its canonical
     // SingleUseStore registry BEFORE any grind/prove path releases witness
@@ -623,7 +789,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
                 network: net,
                 schedule,
                 enable_mainnet,
-                confirmation: flags.get("--mainnet-confirmation").copied(),
+                confirmation: opt_flag(flags, "--mainnet-confirmation"),
                 recipient_script_pubkey: &recipient_spk,
                 change_script_pubkey: change.as_ref().map(|c| c.0.as_slice()),
                 lock_script_pubkey: Some(preburn_pub_lock.wrapper.script_pubkey.as_slice()),
@@ -647,19 +813,29 @@ fn cmd_spend_class_c(args: &mut [String]) {
             }
         }
     }
+    let registry_path = lock_registry_path(&cosigner_pubkey)
+        .unwrap_or_else(|e| die(&format!("lock registry path failed: {e}")));
     if net == Network::Mainnet {
         // Existing-registry half of the mainnet guard: the registry
         // must already exist (created at lock creation). Checked here,
         // after the co-signer pubkey is known and strictly before the
         // burn; open_lock_registry below enforces the same rule for
         // every network by never creating on the spend path.
-        let registry_path = lock_registry_path(&cosigner_pubkey)
-            .unwrap_or_else(|e| die(&format!("lock registry path failed: {e}")));
         validate_existing_lock_registry(registry_path.exists())
             .unwrap_or_else(|e| die(&format!("{e}")));
     }
     let registry = open_lock_registry(cosigner_pubkey)
         .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
+    // Last pre-burn validation: --hit-out must be a regular,
+    // seekable file that aliases neither this lock's registry nor
+    // the seed file. Only now is the file created/opened, so every
+    // refusal above leaves no stray hit file, and every hit-out
+    // refusal here leaves the lock unburned.
+    let mut hit_file = open_hit_out_pre_burn(
+        &hit_out_path,
+        &registry_path,
+        seed_file_path.as_deref(),
+    );
     burn_lock_once(&registry, &cosigner_pubkey)
         .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
     let prover = SegwitProver::new(keys, schedule)
@@ -694,23 +870,10 @@ fn cmd_spend_class_c(args: &mut [String]) {
     )
     .unwrap_or_else(|e| die(&format!("grind failed (lock remains burned): {e}")));
 
-    // Flush-before-cleanup rule: synchronously truncate, write & fsync hit record before assembling or exiting.
-    {
-        let hit_json = format!(
-            "{{\"prevout\":\"{prev_txid}:{prev_vout}\",\"profile\":\"{prof_name}\",\"locktime\":{},\"sequence\":{},\"trials\":{},\"mu\":{}}}\n",
-            hit.nonce.locktime, hit.nonce.sequence_vin0, hit.trials, hit.selection.mu
-        );
-        hit_file
-            .set_len(0)
-            .and_then(|()| hit_file.seek(SeekFrom::Start(0)))
-            .unwrap_or_else(|e| die(&format!("failed to rewind --hit-out: {e}")));
-        persist_hit_record(&mut hit_file, hit_json.as_bytes())
-            .unwrap_or_else(|e| die(&format!("failed to flush --hit-out: {e}")));
-        hit_file
-            .sync_all()
-            .unwrap_or_else(|e| die(&format!("failed to fsync --hit-out: {e}")));
-    }
-
+    // The lock is burned and the grind has succeeded: from here no
+    // I/O failure may exit before the witness is assembled and the
+    // finalized tx hex is emitted. Hit-record persistence therefore
+    // happens after finalization, below, as a best-effort write.
     let witness = prover
         .prove_and_assemble_with_lock(&mut mem_lock, &hit.digests)
         .unwrap_or_else(|e| die(&format!("witness assembly failed (lock remains burned): {e}")));
@@ -728,6 +891,33 @@ fn cmd_spend_class_c(args: &mut [String]) {
     let mut wtxid = mastercoin_wire::hash::sha256d(&raw_bytes);
     wtxid.reverse();
     let wtxid_hex = hex::encode(&wtxid);
+    let tx_hex = hex::encode(&raw_bytes);
+
+    // Best-effort durable copy of the one authorized spend,
+    // including the finalized tx hex itself. A failure here (disk
+    // full after hours of grinding, media removed) must not strand
+    // the spend: warn loudly on stderr and still emit the complete
+    // tx_hex JSON on stdout so the operator can save it.
+    let hit_json = format!(
+        "{{\"prevout\":\"{prev_txid}:{prev_vout}\",\"profile\":\"{prof_name}\",\"locktime\":{},\"sequence\":{},\"trials\":{},\"mu\":{},\"txid\":\"{}\",\"tx_hex\":\"{tx_hex}\"}}\n",
+        hit.nonce.locktime,
+        hit.nonce.sequence_vin0,
+        hit.trials,
+        hit.selection.mu,
+        tx.txid_hex()
+    );
+    let hit_out_persisted = match try_persist_hit_record(&mut hit_file, hit_json.as_bytes()) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "warning: failed to persist --hit-out record to '{}': {e}; the one-time lock \
+                 is already burned, so save the complete tx_hex JSON printed to stdout -- \
+                 it is the only copy of the only spend this lock will ever authorize",
+                hit_out_path.display()
+            );
+            false
+        }
+    };
 
     println!("{{");
     println!("  \"security_notice\": \"{SECURITY_BANNER}\",");
@@ -756,7 +946,8 @@ fn cmd_spend_class_c(args: &mut [String]) {
         "  \"witness_script_ops\": {},",
         count_ops(&pub_lock.witness_script).unwrap_or(0)
     );
-    println!("  \"tx_hex\": \"{}\"", hex::encode(&raw_bytes));
+    println!("  \"hit_out_persisted\": {hit_out_persisted},");
+    println!("  \"tx_hex\": \"{tx_hex}\"");
     println!("}}");
 }
 
@@ -770,13 +961,16 @@ fn cmd_spend_class_c(args: &mut [String]) {
 /// protects nothing. Projected times are `expected_trials / measured
 /// rate` — projections, not measurements.
 fn cmd_grind_bench(args: &mut [String]) {
-    let bench_seed = extract_seed(args);
-    let flags = parse_strict_flags(args, &["--profile", "--trials", "--seed-hex", "--seed-file"]);
+    let parsed = parse_cli_args(
+        args,
+        &["--profile", "--trials", "--seed-hex", "--seed-file"],
+        &[],
+    );
+    let bench_seed = extract_seed(args, &parsed);
+    let flags = &parsed.flags;
     let (prof_name, schedule, _) =
-        parse_schedule(flags.get("--profile").copied().unwrap_or("bits80"));
-    let trials: u64 = flags
-        .get("--trials")
-        .copied()
+        parse_schedule(opt_flag(flags, "--profile").unwrap_or("bits80"));
+    let trials: u64 = opt_flag(flags, "--trials")
         .unwrap_or("2000")
         .parse()
         .unwrap_or_else(|e| die(&format!("invalid --trials: {e}")));
@@ -785,8 +979,8 @@ fn cmd_grind_bench(args: &mut [String]) {
     }
     // Bench runs on regtest only; an explicit --seed-file/--seed-hex
     // was already resolved (and scrubbed) by extract_seed above.
-    let _ = flags.get("--seed-hex").copied();
-    let _ = flags.get("--seed-file").copied();
+    let _ = opt_flag(flags, "--seed-hex");
+    let _ = opt_flag(flags, "--seed-file");
     let mut seed = bench_seed.unwrap_or([0x51u8; 32]);
     let keys_res = SegwitKeyMaterial::from_seed_105(&seed, Network::Regtest);
     zeroize_seed(&mut seed);
@@ -889,5 +1083,57 @@ fn main() {
         other => die(&format!(
             "unknown subcommand '{other}' (expected lock-info, spend-class-c, or grind-bench)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The post-burn persist step must surface I/O failures as a
+    // returned error the caller can warn about, never as a process
+    // exit before the finalized tx hex is emitted. A character
+    // device cannot be truncated/rewound, so it deterministically
+    // fails here while the caller-side policy stays non-fatal.
+    #[test]
+    fn hit_record_persist_failure_is_returned_not_fatal() {
+        let device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let mut file = OpenOptions::new().write(true).open(device).unwrap();
+        assert!(try_persist_hit_record(&mut file, b"{}\n").is_err());
+    }
+
+    #[test]
+    fn hit_record_persist_truncates_rewinds_and_roundtrips() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir()
+            .join(format!("mastercoin-pqsb-hit-test-{}-{nanos}", process::id()));
+        std::fs::write(&path, b"stale longer previous record").unwrap();
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        try_persist_hit_record(&mut file, b"{}\n").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn paths_alias_covers_same_and_distinct_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("mastercoin-pqsb-alias-test-{}-{nanos}", process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert!(paths_alias(&a, &a));
+        assert!(paths_alias(&a, &dir.join("./a.bin")));
+        assert!(!paths_alias(&a, &b));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

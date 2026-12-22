@@ -26,6 +26,7 @@ const TAPROOT_MAIN: &str = "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwu
 const EXODUS_MAIN: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
 const RECIPIENT_TEST: &str = "mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H";
 const CHANGE_TEST: &str = "2NFE7XhdtYsmHxYAPsUfu2VUQLzSrCmKoyQ";
+const CHANGE_REGTEST: &str = "mrzKXEpXfEDHk7vFS3LBXVXoa4YXFcCkje";
 
 fn uniq_home(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -477,6 +478,216 @@ fn mainnet_seed_hex_refused_before_registry_and_off_mainnet_seed_hex_still_works
         ],
     );
     assert!(out.status.success(), "regtest lock-info failed: {}", stderr(&out));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn replace_seed_file_with_seed_hex(args: &mut Vec<String>) {
+    let pos = args.iter().position(|a| a == "--seed-file").unwrap();
+    args[pos] = "--seed-hex".into();
+    args[pos + 1] = fixture_seed();
+}
+
+#[test]
+fn seed_hex_mainnet_ban_cannot_be_bypassed_by_parser_differential() {
+    let home = uniq_home("seed-hex-differential");
+
+    // Attack 1 (lock-info switch interleaving): a valueless switch
+    // placed between `--network` and `mainnet` must not desync the
+    // seed guard from the real flag parse into accepting a mainnet
+    // plaintext `--seed-hex` and creating a mainnet registry.
+    let out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--network".into(),
+            "--create-lock-registry".into(),
+            "mainnet".into(),
+            "--seed-hex".into(),
+            fixture_seed(),
+            "--profile".into(),
+            "bits80".into(),
+        ],
+    );
+    assert_refused(&out, "must be followed by a value");
+    assert!(
+        !home.join(".mastercoin-pqsb").exists(),
+        "parser-differential attack must not create a lock registry"
+    );
+
+    // A duplicated valueless switch is refused, not silently folded.
+    let out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--create-lock-registry".into(),
+            "--seed-hex".into(),
+            fixture_seed(),
+            "--network".into(),
+            "regtest".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+        ],
+    );
+    assert_refused(&out, "duplicate flag '--create-lock-registry'");
+    assert!(!home.join(".mastercoin-pqsb").exists());
+
+    let _ = lock_info_mainnet_bits80(&home);
+
+    // Attack 2 (spend switch interleaving): `--enable-mainnet`
+    // between `--network` and `mainnet` with a plaintext seed.
+    let mut args = valid_spend_args(&home);
+    replace_seed_file_with_seed_hex(&mut args);
+    remove_switch(&mut args, "--enable-mainnet");
+    let net_pos = args.iter().position(|a| a == "--network").unwrap();
+    args.insert(net_pos + 1, "--enable-mainnet".into());
+    assert_refused(&run(&home, &args), "must be followed by a value");
+
+    // Attack 3 (value-position collision): `--network` supplied as
+    // the *value* of `--hit-out` must not shadow the real
+    // `--network mainnet` pair for the seed guard.
+    let mut args = valid_spend_args(&home);
+    replace_seed_file_with_seed_hex(&mut args);
+    set_flag(&mut args, "--hit-out", "--network");
+    assert_refused(&run(&home, &args), "must be followed by a value");
+
+    // Attack 4 (seed flag in value position): `--seed-hex` supplied
+    // as the value of `--hit-out` on an otherwise seed-file mainnet
+    // spend is refused as a flag-like value, not misread as a second
+    // seed source that scrubs a neighbouring token.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--hit-out", "--seed-hex");
+    assert_refused(&run(&home, &args), "must be followed by a value");
+
+    // None of the attacks burned the lock: a fully guarded attempt
+    // still reaches the grind (failing only on --max-trials 0), and
+    // its replay is then refused as already used.
+    let args = valid_spend_args(&home);
+    assert_refused(&run(&home, &args), "grind failed (lock remains burned)");
+    assert_refused(&run(&home, &args), "already used or burned");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn lock_info_regtest_rehearsal(home: &PathBuf) -> PathBuf {
+    let out = run(
+        home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-hex".into(),
+            fixture_seed(),
+            "--network".into(),
+            "regtest".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+        ],
+    );
+    assert!(out.status.success(), "regtest lock-info failed: {}", stderr(&out));
+    let text = stdout(&out);
+    let marker = "\"lock_registry_path\": \"";
+    let start = text.find(marker).unwrap() + marker.len();
+    let end = text[start..].find('"').unwrap() + start;
+    PathBuf::from(text[start..end].replace("\\\\", "\\"))
+}
+
+fn regtest_spend_args(hit_out: &str) -> Vec<String> {
+    vec![
+        "spend-class-c".into(),
+        "--seed-hex".into(),
+        fixture_seed(),
+        "--network".into(),
+        "regtest".into(),
+        "--profile".into(),
+        "rehearsal56".into(),
+        "--prev-txid".into(),
+        "11".repeat(32),
+        "--prev-vout".into(),
+        "0".into(),
+        "--prev-sats".into(),
+        "100000".into(),
+        "--recipient".into(),
+        RECIPIENT_TEST.into(),
+        "--recipient-sats".into(),
+        "546".into(),
+        "--change".into(),
+        CHANGE_REGTEST.into(),
+        "--change-sats".into(),
+        "95000".into(),
+        "--omni-payload-hex".into(),
+        "00000000000000020000000098968000".into(),
+        "--mtp".into(),
+        "1796000000".into(),
+        "--max-trials".into(),
+        "100000".into(),
+        "--hit-out".into(),
+        hit_out.into(),
+    ]
+}
+
+#[test]
+fn hit_out_attacks_refused_before_burn_then_valid_regtest_spend_succeeds() {
+    let home = uniq_home("hit-out-attacks");
+    let registry_path = lock_info_regtest_rehearsal(&home);
+    let registry_before = std::fs::read(&registry_path).unwrap();
+    let seed_file = write_seed_file(&home);
+    let seed_before = std::fs::read(&seed_file).unwrap();
+
+    // Attack 1: a character device passes a bare open() but cannot
+    // be rewound/truncated/fsynced after the grind. It must be
+    // refused as not-a-regular-file before the burn, not strand the
+    // one-time lock after it.
+    let device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    assert_refused(&run(&home, &regtest_spend_args(device)), "not a regular file");
+
+    // Attack 2: a directory as --hit-out.
+    let dir_arg = home.display().to_string();
+    assert_refused(&run(&home, &regtest_spend_args(&dir_arg)), "--hit-out");
+
+    // Attack 3: --hit-out aliasing the lock's own WAL registry would
+    // truncate/overwrite the single-use state after the burn.
+    let registry_arg = registry_path.display().to_string();
+    assert_refused(&run(&home, &regtest_spend_args(&registry_arg)), "lock registry");
+    assert_eq!(
+        std::fs::read(&registry_path).unwrap(),
+        registry_before,
+        "refused --hit-out collision must not touch the lock registry"
+    );
+
+    // Attack 4: --hit-out aliasing the --seed-file would destroy the
+    // only copy of the seed after the burn.
+    let mut args = regtest_spend_args(&seed_file);
+    let pos = args.iter().position(|a| a == "--seed-hex").unwrap();
+    args[pos] = "--seed-file".into();
+    args[pos + 1] = seed_file.clone();
+    assert_refused(&run(&home, &args), "--seed-file");
+    assert_eq!(
+        std::fs::read(&seed_file).unwrap(),
+        seed_before,
+        "refused --hit-out collision must not touch the seed file"
+    );
+    assert_eq!(std::fs::read(&registry_path).unwrap(), registry_before);
+
+    // None of the attacks burned the lock: a valid rehearsal spend
+    // grinds, assembles, persists the hit record (including the
+    // finalized tx hex), and emits the transaction.
+    let hit_path = home.join("pqsb-hit.json");
+    let args = regtest_spend_args(&hit_path.display().to_string());
+    let out = run(&home, &args);
+    assert!(out.status.success(), "valid regtest spend failed: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("\"tx_hex\": \""), "got: {text}");
+    let hit_text = std::fs::read_to_string(&hit_path).unwrap();
+    assert!(hit_text.contains("\"tx_hex\""), "hit record: {hit_text}");
+    // The persisted tx hex is the one emitted on stdout.
+    let marker = "\"tx_hex\": \"";
+    let start = text.find(marker).unwrap() + marker.len();
+    let end = text[start..].find('"').unwrap() + start;
+    assert!(hit_text.contains(&text[start..end]), "hit record: {hit_text}");
+
+    // The valid spend did burn the lock: replay is refused.
+    assert_refused(&run(&home, &args), "already used or burned");
 
     let _ = std::fs::remove_dir_all(&home);
 }
