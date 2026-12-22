@@ -403,6 +403,39 @@ impl Scalar {
         }
         Scalar(out)
     }
+
+    /// Modular inverse mod `N` via Fermat's little theorem (`self^(N-2)`).
+    /// Returns `None` for zero. Variable-time: only ever applied to the
+    /// public BIP-340 challenge scalar during adaptor extraction.
+    pub fn inv(self) -> Option<Scalar> {
+        if self.is_zero() {
+            return None;
+        }
+        // N - 2 (little-endian limbs).
+        const N_MINUS_2: [u64; 4] = [
+            0xBFD2_5E8C_D036_413F,
+            0xBAAE_DCE6_AF48_A03B,
+            0xFFFF_FFFF_FFFF_FFFE,
+            0xFFFF_FFFF_FFFF_FFFF,
+        ];
+        let mut acc = Scalar::ONE;
+        let mut base = self;
+        for limb in N_MINUS_2 {
+            let mut w = limb;
+            for _ in 0..64 {
+                if (w & 1) == 1 {
+                    acc = acc.mul(base);
+                }
+                base = base.mul(base);
+                w >>= 1;
+            }
+        }
+        if acc.mul(self) == Scalar::ONE {
+            Some(acc)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -972,6 +1005,230 @@ pub fn bip340_adaptor_extract(
     } else {
         s.sub(s_hat)
     })
+}
+
+// ---------------------------------------------------------------------------
+// Aggregated-internal-key adaptor signatures (no maker-only key path)
+// ---------------------------------------------------------------------------
+//
+// The Taproot internal key is the aggregate `P_agg = lift_x(P_maker) + T`,
+// where `T = t*G` is the taker's adaptor point. The tweaked output secret is
+// therefore `q = d_partial + sigma*t` with `sigma in {+1, -1}` fixed by the
+// BIP-340/341 even-y normalizations, and `d_partial` known only to the maker.
+// Neither party knows `q` alone: the maker cannot spend the key path without
+// `t`, and the taker cannot spend it without the maker's partial
+// pre-signature. The maker pre-signs `s_partial = k + e*d_partial`; the taker
+// completes with `s = s_partial + sigma*e*t`, which is a plain BIP-340
+// signature under the output key and reveals `t = sigma*(s - s_partial)/e` to
+// the pre-signature holder. `Bip340AdaptorPreSig.negated_t` stores
+// `sigma == -1`; `r_compressed` stores the even-y nonce point `R`;
+// `s_hat` stores `s_partial`.
+
+/// Aggregated Taproot internal x-only key `x(P_agg)` for
+/// `P_agg = lift_x(maker_internal_xonly) + t_pt`.
+pub fn agg_internal_xonly(maker_internal_xonly: &[u8; 32], t_pt: AffinePoint) -> Option<[u8; 32]> {
+    if !t_pt.is_on_curve() || t_pt.infinity {
+        return None;
+    }
+    let p_maker = AffinePoint::lift_x(maker_internal_xonly)?;
+    let p_agg = point_add(p_maker, t_pt);
+    if p_agg.infinity || !p_agg.is_on_curve() {
+        return None;
+    }
+    Some(p_agg.x_only_bytes())
+}
+
+fn agg_challenge(r_x: &[u8; 32], output_xonly: &[u8; 32], msg: &[u8; 32]) -> Scalar {
+    let e_hash = tagged_hash(b"BIP0340/challenge", &[r_x, output_xonly, msg]);
+    Scalar::from_be_bytes_mod_n(&e_hash)
+}
+
+fn parse_agg_r_even(pre: &Bip340AdaptorPreSig) -> Option<AffinePoint> {
+    if pre.r_compressed[0] != 0x02 {
+        return None;
+    }
+    let rx: [u8; 32] = pre.r_compressed[1..33].try_into().ok()?;
+    AffinePoint::lift_x(&rx)
+}
+
+/// Maker-side partial adaptor pre-signature for the aggregated internal key.
+/// `internal_sk` is the maker's raw internal secret (whose even-y point is
+/// `lift_x(internal_xonly)` inside `P_agg`); `merkle_root` must match the
+/// descriptor the output key was derived from. Returns the pre-signature;
+/// the caller must check the descriptor output key matches
+/// [`agg_internal_xonly`] + tweak (the descriptor derivation already does).
+pub fn bip340_adaptor_presign_agg_internal(
+    internal_sk: Scalar,
+    t_pt: AffinePoint,
+    merkle_root: Option<&[u8; 32]>,
+    msg: &[u8; 32],
+    nonce_seed: &[u8; 32],
+) -> Result<Bip340AdaptorPreSig, String> {
+    if internal_sk.is_zero() || !t_pt.is_on_curve() || t_pt.infinity {
+        return Err("invalid internal_sk or adaptor point".to_string());
+    }
+    let p_maker = mul_g_ct(internal_sk);
+    if p_maker.infinity {
+        return Err("zero internal key".to_string());
+    }
+    // Even-y maker secret matching lift_x(p_maker.x).
+    let d_even = if p_maker.is_odd_y() {
+        internal_sk.neg()
+    } else {
+        internal_sk
+    };
+    let maker_xonly = p_maker.x_only_bytes();
+    let internal_xonly = agg_internal_xonly(&maker_xonly, t_pt)
+        .ok_or("aggregated internal key is degenerate")?;
+    let p_agg = point_add(AffinePoint::lift_x(&maker_xonly).unwrap(), t_pt);
+    // sign_p = -1 iff P_agg had odd y (lift_x(internal_xonly) = -P_agg).
+    let neg_p = p_agg.is_odd_y();
+    let (q_pt, tweak, odd_q) = taproot_tweak_pubkey(&internal_xonly, merkle_root)?;
+    let output_xonly = q_pt.x_only_bytes();
+
+    // d_partial = sign_q * (sign_p * d_even + tweak); sigma = sign_q * sign_p.
+    let mut d_partial = if neg_p { d_even.neg() } else { d_even };
+    d_partial = d_partial.add(tweak);
+    if odd_q {
+        d_partial = d_partial.neg();
+    }
+    let negated_t = neg_p != odd_q;
+
+    let k_hash = tagged_hash(
+        b"BIP0340/nonce",
+        &[
+            nonce_seed,
+            &d_partial.to_be_bytes(),
+            &output_xonly,
+            msg,
+            &t_pt.to_compressed_bytes(),
+        ],
+    );
+    let mut k = Scalar::from_be_bytes_mod_n(&k_hash);
+    if k.is_zero() {
+        return Err("zero nonce".to_string());
+    }
+    let r_pt = mul_g_ct(k);
+    let r_even = if r_pt.is_odd_y() {
+        k = k.neg();
+        r_pt.neg()
+    } else {
+        r_pt
+    };
+    let r_x = r_pt.x_only_bytes();
+    let e = agg_challenge(&r_x, &output_xonly, msg);
+    if e.is_zero() {
+        return Err("zero challenge".to_string());
+    }
+    let s_partial = k.add(e.mul(d_partial));
+    Ok(Bip340AdaptorPreSig {
+        r_compressed: r_even.to_compressed_bytes(),
+        s_hat: s_partial.to_be_bytes(),
+        negated_t,
+    })
+}
+
+/// Verify an aggregated-internal-key partial pre-signature against the
+/// tweaked output key, without knowing `t`:
+/// `s_partial*G == R + e*(Q_even - sigma*T)`.
+pub fn bip340_adaptor_preverify_agg_internal(
+    output_xonly: &[u8; 32],
+    t_pt: AffinePoint,
+    msg: &[u8; 32],
+    pre: &Bip340AdaptorPreSig,
+) -> bool {
+    if !t_pt.is_on_curve() || t_pt.infinity {
+        return false;
+    }
+    let Some(q_even) = AffinePoint::lift_x(output_xonly) else {
+        return false;
+    };
+    let Some(r_pt) = parse_agg_r_even(pre) else {
+        return false;
+    };
+    let Some(s_partial) = Scalar::from_be_bytes_exact(&pre.s_hat) else {
+        return false;
+    };
+    let sigma_t = if pre.negated_t { t_pt.neg() } else { t_pt };
+    let partial_pt = point_add(q_even, sigma_t.neg());
+    if partial_pt.infinity {
+        return false;
+    }
+    let r_x = r_pt.x_only_bytes();
+    let e = agg_challenge(&r_x, output_xonly, msg);
+    if e.is_zero() {
+        return false;
+    }
+    let lhs = scalar_mul_public(s_partial, AffinePoint::G);
+    let rhs = point_add(r_pt, scalar_mul_public(e, partial_pt));
+    lhs == rhs
+}
+
+/// Complete an aggregated-internal-key partial pre-signature with the
+/// adaptor secret `t`, yielding a plain 64-byte BIP-340 signature under
+/// `output_xonly` (taker side).
+pub fn bip340_adaptor_complete_agg_internal(
+    pre: &Bip340AdaptorPreSig,
+    t: Scalar,
+    t_pt: AffinePoint,
+    output_xonly: &[u8; 32],
+    msg: &[u8; 32],
+) -> Result<[u8; 64], String> {
+    if t.is_zero() || !t_pt.is_on_curve() || t_pt.infinity {
+        return Err("invalid adaptor secret or adaptor point".to_string());
+    }
+    if mul_g_ct(t) != t_pt {
+        return Err("adaptor secret does not match adaptor point".to_string());
+    }
+    if !bip340_adaptor_preverify_agg_internal(output_xonly, t_pt, msg, pre) {
+        return Err("aggregated pre-signature failed verification".to_string());
+    }
+    let r_pt = parse_agg_r_even(pre).ok_or("invalid R in pre-sig")?;
+    let r_x = r_pt.x_only_bytes();
+    let e = agg_challenge(&r_x, output_xonly, msg);
+    let s_partial = Scalar::from_be_bytes_exact(&pre.s_hat).ok_or("invalid s_hat")?;
+    let delta = e.mul(t);
+    let s_final = if pre.negated_t {
+        s_partial.sub(delta)
+    } else {
+        s_partial.add(delta)
+    };
+    let mut sig = [0u8; 64];
+    sig[0..32].copy_from_slice(&r_x);
+    sig[32..64].copy_from_slice(&s_final.to_be_bytes());
+    if !bip340_verify(output_xonly, msg, &sig) {
+        return Err("completed aggregated signature failed verification".to_string());
+    }
+    Ok(sig)
+}
+
+/// Extract `t` from an aggregated-internal-key claim:
+/// `t = sigma * (s - s_partial) / e` (maker side, from the on-chain sig).
+pub fn bip340_adaptor_extract_agg_internal(
+    pre: &Bip340AdaptorPreSig,
+    completed_sig: &[u8; 64],
+    output_xonly: &[u8; 32],
+    msg: &[u8; 32],
+) -> Result<Scalar, String> {
+    let r_pt = parse_agg_r_even(pre).ok_or("invalid R in pre-sig")?;
+    let r_x = r_pt.x_only_bytes();
+    if completed_sig[0..32] != r_x {
+        return Err("completed signature R does not match pre-signature R".to_string());
+    }
+    if !bip340_verify(output_xonly, msg, completed_sig) {
+        return Err("completed signature failed BIP-340 verification".to_string());
+    }
+    let s_partial = Scalar::from_be_bytes_exact(&pre.s_hat).ok_or("invalid s_hat")?;
+    let s_bytes: [u8; 32] = completed_sig[32..64].try_into().unwrap();
+    let s = Scalar::from_be_bytes_exact(&s_bytes).ok_or("invalid s in sig")?;
+    let e = agg_challenge(&r_x, output_xonly, msg);
+    let e_inv = e.inv().ok_or("zero challenge is not invertible")?;
+    let diff = if pre.negated_t {
+        s_partial.sub(s)
+    } else {
+        s.sub(s_partial)
+    };
+    Ok(diff.mul(e_inv))
 }
 
 // ---------------------------------------------------------------------------

@@ -22,13 +22,13 @@ use crate::monero_leg::{
     combine_monero_spend_keys, encode_monero_standard_address, monero_public_from_secret_le,
     MoneroNetwork, MoneroWalletRpcClient,
 };
-use crate::omni_leg::OmniPropertyLeg;
+use crate::omni_leg::{validate_omni_lock_form, OmniPropertyLeg};
 use crate::secp340::{
-    bip340_adaptor_extract, bip340_verify, AffinePoint, Bip340AdaptorPreSig, Scalar,
+    bip340_adaptor_extract, bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar,
 };
 use crate::shielded_leg::ShieldedPoolLeg;
 use crate::swap_leg::{ClaimArtifact, SwapError, SwapLeg};
-use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor};
+use crate::taproot_leg::{complete_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor};
 
 /// 32-byte secret buffer that zeroizes itself on [`Drop`].
 #[derive(Clone, PartialEq, Eq)]
@@ -44,6 +44,22 @@ impl fmt::Debug for ZeroizingSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ZeroizingSecret([redacted])")
     }
+}
+
+/// Minimum Bitcoin confirmations the maker must observe on the Taproot claim
+/// transaction before sweeping the Monero lock (swap audit F3).
+///
+/// One confirmation left a routine reorg able to evict the claim after the XMR was
+/// swept, racing the maker's CSV refund against the taker's claim rebroadcast. Six
+/// confirmations is the standard Bitcoin settlement rule of thumb and puts the claim
+/// beyond ordinary 1–2 block signet/mainnet reorgs; callers may configure more, never
+/// less (see [`effective_btc_sweep_min_confs`]).
+pub const DEFAULT_BTC_SWEEP_MIN_CONFS: u64 = 6;
+
+/// Confirmation count actually enforced before a maker XMR sweep: the configured
+/// value raised to at least [`DEFAULT_BTC_SWEEP_MIN_CONFS`].
+pub fn effective_btc_sweep_min_confs(configured: u64) -> u64 {
+    configured.max(DEFAULT_BTC_SWEEP_MIN_CONFS)
 }
 
 /// On-chain Bitcoin P2TR funding receipt.
@@ -137,7 +153,135 @@ pub fn poll_btc_lock_confirmations(
     }
 }
 
+/// Proof that the maker's Bitcoin lock was verified confirmed on-chain (swap audit F2).
+///
+/// Constructible only via [`verify_btc_lock_confirmed`], which checks the funding UTXO
+/// is unspent, pays the expected lock script and amount, and has at least the required
+/// confirmations. [`fund_monero_lock_after_btc_lock`] requires this token, so the
+/// taker-side XMR funding path cannot run before the maker's BTC lock is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedBtcLock {
+    pub txid: String,
+    pub vout: u32,
+    pub confirmations: u64,
+}
+
+/// Verify the maker's Bitcoin lock is confirmed on-chain, returning the
+/// [`VerifiedBtcLock`] token the XMR funding path requires.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_btc_lock_confirmed(
+    btc_rpc: &BitcoinRpcClient,
+    funding_txid: &str,
+    funding_vout: u32,
+    expected_spk: &[u8],
+    expected_sats: u64,
+    min_confs: u64,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<VerifiedBtcLock, SwapError> {
+    let confirmations = poll_btc_lock_confirmations(
+        btc_rpc,
+        funding_txid,
+        funding_vout,
+        expected_spk,
+        expected_sats,
+        min_confs,
+        poll_interval,
+        timeout,
+    )?;
+    Ok(VerifiedBtcLock {
+        txid: funding_txid.to_string(),
+        vout: funding_vout,
+        confirmations,
+    })
+}
+
+/// Fund a Monero lock address, gated on a verified-confirmed maker Bitcoin lock
+/// (swap audit F2: safe funding order, enforced in code). Taker paths must use this
+/// function; [`fund_monero_lock`] remains only as the low-level transfer primitive.
+pub fn fund_monero_lock_after_btc_lock(
+    xmr_rpc: &MoneroWalletRpcClient,
+    lock_address: &str,
+    amount_piconero: u64,
+    _verified_btc_lock: &VerifiedBtcLock,
+) -> Result<XmrFundingInfo, SwapError> {
+    fund_monero_lock(xmr_rpc, lock_address, amount_piconero)
+}
+
+/// Proof that the taker verified the shielded-swap Monero lock target before
+/// funding it (CP-10b): the 2-of-2 lock address was independently re-derived
+/// and the conveyed lock view secret opens the quoted lock view key, so the
+/// taker can scan and refund-sweep the lock after a maker abort. Minted only
+/// by [`verify_shielded_xmr_funding_target`]; [`fund_monero_lock_after_shielded_verification`]
+/// requires it and funds only the verified address and amount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedShieldedXmrFunding {
+    pub proposal_id: [u8; 32],
+    pub lock_address: String,
+    pub amount_piconero: u64,
+}
+
+/// Verify the pre-funding shielded lock bundle and mint the funding token.
+/// Fails closed when the maker's lock address differs from the taker's
+/// independently re-derived address, when the conveyed view secret does not
+/// open the quoted view key, or when the amount is zero.
+pub fn verify_shielded_xmr_funding_target(
+    proposal_id: [u8; 32],
+    expected_lock_address: &str,
+    maker_lock_address: &str,
+    lock_view_sk_le: &[u8; 32],
+    quoted_view_pk: &[u8; 32],
+    amount_piconero: u64,
+) -> Result<VerifiedShieldedXmrFunding, SwapError> {
+    if amount_piconero == 0 {
+        return Err(SwapError::InvalidProof(
+            "shielded XMR funding amount must be > 0".to_string(),
+        ));
+    }
+    if expected_lock_address.is_empty() || maker_lock_address != expected_lock_address {
+        return Err(SwapError::InvalidProof(
+            "maker Monero lock address does not match taker-verified 2-of-2 lock address"
+                .to_string(),
+        ));
+    }
+    if crate::monero_leg::monero_public_from_secret_le(lock_view_sk_le) != *quoted_view_pk {
+        return Err(SwapError::Crypto(
+            "maker conveyed lock view secret does not match quoted maker_xmr_view_pk".to_string(),
+        ));
+    }
+    Ok(VerifiedShieldedXmrFunding {
+        proposal_id,
+        lock_address: expected_lock_address.to_string(),
+        amount_piconero,
+    })
+}
+
+/// Fund a shielded-swap Monero lock, gated on [`VerifiedShieldedXmrFunding`]
+/// (CP-10b). Refuses — before any wallet RPC — when the requested address or
+/// amount differs from the verified bundle, so XMR can never be sent to an
+/// unverified lock address ahead of shielded-lock verification.
+pub fn fund_monero_lock_after_shielded_verification(
+    xmr_rpc: &MoneroWalletRpcClient,
+    verified: &VerifiedShieldedXmrFunding,
+    lock_address: &str,
+    amount_piconero: u64,
+) -> Result<XmrFundingInfo, SwapError> {
+    if lock_address != verified.lock_address || amount_piconero != verified.amount_piconero {
+        return Err(SwapError::InvalidProof(
+            "XMR funding refused: target does not match the verified shielded lock bundle"
+                .to_string(),
+        ));
+    }
+    fund_monero_lock(xmr_rpc, &verified.lock_address, verified.amount_piconero)
+}
+
 /// Fund a Monero lock address on-chain via `monero-wallet-rpc` `transfer`.
+///
+/// Low-level primitive with no funding-order check: taker swap paths must go through
+/// [`fund_monero_lock_after_btc_lock`] so XMR is never funded before the maker's
+/// Bitcoin lock is verified confirmed.
 pub fn fund_monero_lock(
     xmr_rpc: &MoneroWalletRpcClient,
     lock_address: &str,
@@ -272,7 +416,19 @@ pub fn extract_secret_from_confirmed_taproot_tx_in_block(
         )));
     }
 
-    let mut t_secp = bip340_adaptor_extract(presig, &sig64).map_err(SwapError::Crypto)?;
+    // Accept either the legacy solo-internal extraction or the
+    // aggregate-internal extraction (712-F2); the cross-curve check
+    // against both expected points below is the binding verification.
+    let mut t_secp = match bip340_adaptor_extract(presig, &sig64) {
+        Ok(t) if extract_cross_curve_scalar(t, expected_t_secp, expected_t_ed).is_some() => t,
+        _ => crate::secp340::bip340_adaptor_extract_agg_internal(
+            presig,
+            &sig64,
+            output_xonly,
+            claim_sighash,
+        )
+        .map_err(SwapError::Crypto)?,
+    };
     let cross_ok = extract_cross_curve_scalar(t_secp, expected_t_secp, expected_t_ed).is_some();
     let t_be = t_secp.to_be_bytes();
     t_secp.zeroize();
@@ -405,30 +561,31 @@ pub fn sweep_monero_lock_with_secret(
     xmr_rpc.sweep_all(claim_dest_address)
 }
 
-/// Execute the BIP-68 CSV Tapscript refund after `descriptor.refund_blocks` confirmations.
-///
-/// If the funding UTXO is already spent (for example by a counterparty Taproot claim), returns
-/// an error so the caller can locate the claim transaction and extract `t` instead.
-pub fn execute_csv_refund(
+/// Wait until the funding UTXO reaches the BIP-68 CSV maturity
+/// (`need_confs` confirmations). If the UTXO is already spent (for
+/// example by a counterparty Taproot claim), returns an error so the
+/// caller can locate the claim transaction and extract `t` instead.
+fn wait_for_csv_maturity(
     btc_rpc: &BitcoinRpcClient,
-    leg: &BitcoinTaprootLeg,
+    funding_outpoint: &OutPoint,
+    need_confs: u64,
+    spent_message: &str,
     wait_for_csv: bool,
     poll_interval: Duration,
     timeout: Duration,
-) -> Result<BroadcastTxResult, SwapError> {
-    let funding_txid = leg.funding_outpoint.display_txid();
-    let funding_vout = leg.funding_outpoint.vout;
-    let need_confs = leg.descriptor.refund_blocks as u64;
+) -> Result<(), SwapError> {
+    let funding_txid = funding_outpoint.display_txid();
+    let funding_vout = funding_outpoint.vout;
     let deadline = Instant::now() + timeout;
 
     loop {
         let Some(utxo) = btc_rpc.get_tx_out(&funding_txid, funding_vout)? else {
             return Err(SwapError::InvalidState(format!(
-                "funding UTXO {funding_txid}:{funding_vout} is already spent or unknown; inspect spending tx for adaptor secret"
+                "{spent_message} {funding_txid}:{funding_vout}"
             )));
         };
         if utxo.confirmations >= need_confs {
-            break;
+            return Ok(());
         }
         if !wait_for_csv || Instant::now() >= deadline {
             return Err(SwapError::InsufficientConfirmations {
@@ -438,8 +595,60 @@ pub fn execute_csv_refund(
         }
         thread::sleep(poll_interval);
     }
+}
 
+/// Execute the BIP-68 CSV Tapscript refund after `descriptor.refund_blocks` confirmations.
+///
+/// Single-key form: only usable with a single-key refund descriptor
+/// ([`TaprootLockDescriptor::derive`]); on a dual-key descriptor
+/// `build_refund` fails closed — use [`execute_csv_refund_dual`].
+pub fn execute_csv_refund(
+    btc_rpc: &BitcoinRpcClient,
+    leg: &BitcoinTaprootLeg,
+    wait_for_csv: bool,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<BroadcastTxResult, SwapError> {
+    wait_for_csv_maturity(
+        btc_rpc,
+        &leg.funding_outpoint,
+        leg.descriptor.refund_blocks as u64,
+        "funding UTXO is already spent or unknown; inspect spending tx for adaptor secret:",
+        wait_for_csv,
+        poll_interval,
+        timeout,
+    )?;
     let refund = leg.build_refund()?;
+    let txid = btc_rpc.send_raw_transaction(&refund.txid_or_hex)?;
+    Ok(BroadcastTxResult {
+        txid,
+        raw_tx_hex: refund.txid_or_hex,
+    })
+}
+
+/// Execute the dual-key BIP-68 CSV Tapscript refund (737-F2): maker refund
+/// signature plus the taker's adaptor-completed refund signature.
+/// Broadcasting reveals the maker's Monero spend share to the taker, which
+/// is the taker's unilateral XMR refund path.
+pub fn execute_csv_refund_dual(
+    btc_rpc: &BitcoinRpcClient,
+    leg: &BitcoinTaprootLeg,
+    taker_refund_xonly: &[u8; 32],
+    taker_completed_sig: &[u8; 64],
+    wait_for_csv: bool,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<BroadcastTxResult, SwapError> {
+    wait_for_csv_maturity(
+        btc_rpc,
+        &leg.funding_outpoint,
+        leg.descriptor.refund_blocks as u64,
+        "funding UTXO is already spent or unknown; inspect spending tx for adaptor secret:",
+        wait_for_csv,
+        poll_interval,
+        timeout,
+    )?;
+    let refund = leg.build_refund_dual(taker_refund_xonly, taker_completed_sig)?;
     let txid = btc_rpc.send_raw_transaction(&refund.txid_or_hex)?;
     Ok(BroadcastTxResult {
         txid,
@@ -449,13 +658,25 @@ pub fn execute_csv_refund(
 
 /// Reconstruct a [`BitcoinTaprootLeg`] from a persisted [`SwapJournalRecord`], verifying
 /// deterministic Taproot descriptor parity before allowing any claim or refund.
+///
+/// 737-F2: the descriptor is always re-derived in its dual-key refund
+/// form. A journal record without a taker refund key describes a legacy
+/// 1-key maker refund lock; rebuilding it here would resurrect the maker
+/// solo sweep, so it fails closed instead.
 pub fn rebuild_taproot_leg_from_journal(
     rec: &SwapJournalRecord,
 ) -> Result<BitcoinTaprootLeg, SwapError> {
-    let desc = TaprootLockDescriptor::derive(
+    let taker_refund_xonly = rec.taker_refund_xonly.ok_or_else(|| {
+        SwapError::InvalidState(
+            "journal record has no taker refund key; refusing to rebuild a legacy single-key refund lock"
+                .to_string(),
+        )
+    })?;
+    let desc = TaprootLockDescriptor::derive_dual_refund(
         rec.btc_network,
         rec.btc_internal_xonly,
         rec.btc_refund_xonly,
+        taker_refund_xonly,
         rec.csv_refund_blocks,
     )?;
     if desc.output_xonly != rec.btc_output_xonly || desc.address != rec.btc_p2tr_address {
@@ -503,6 +724,7 @@ pub fn rebuild_taproot_leg_from_journal(
         adaptor_point,
         adaptor_presig: presig,
         maker_refund_sk,
+        agg_internal_claim: rec.agg_internal_claim,
     })
 }
 
@@ -511,6 +733,9 @@ pub fn rebuild_omni_leg_from_journal(
     rec: &SwapJournalRecord,
     omni: crate::journal::OmniJournalMeta,
 ) -> Result<OmniPropertyLeg, SwapError> {
+    // 742-F1: a journaled mainnet Omni P2TR+CSV lock must never be
+    // resurrected into a usable leg.
+    validate_omni_lock_form(rec.btc_network)?;
     let base = rebuild_taproot_leg_from_journal(rec)?;
     Ok(OmniPropertyLeg {
         property_id: omni.property_id,
@@ -526,7 +751,63 @@ pub fn rebuild_omni_leg_from_journal(
         adaptor_point: base.adaptor_point,
         adaptor_presig: base.adaptor_presig,
         maker_refund_sk: base.maker_refund_sk,
+            agg_internal_claim: base.agg_internal_claim,
     })
+}
+
+/// Complete the taker's journaled refund adaptor pre-signature with the
+/// maker's journaled Monero spend share (737-F2). Fails closed — before
+/// any RPC — when the record lacks the taker refund key, the verified
+/// refund pre-signature, or the share secret, or when the share secret
+/// does not open the journaled share secp point. The returned signature
+/// is the taker half of the dual-key CSV refund witness; broadcasting it
+/// is what reveals the share to the taker.
+fn completed_taker_refund_sig_from_journal(
+    rec: &SwapJournalRecord,
+) -> Result<([u8; 32], [u8; 64]), SwapError> {
+    let taker_refund_xonly = rec.taker_refund_xonly.ok_or_else(|| {
+        SwapError::InvalidState(
+            "journal record has no taker refund key; dual-key refund cannot be built".to_string(),
+        )
+    })?;
+    let refund_presig = rec.refund_presig.as_ref().ok_or_else(|| {
+        SwapError::InvalidState(
+            "journal record has no verified refund presig; dual-key refund cannot be built"
+                .to_string(),
+        )
+    })?;
+    let share_le = rec.secrets.xmr_spend_share_le.ok_or_else(|| {
+        SwapError::InvalidState(
+            "journal record has no maker spend-share secret to complete the refund presig"
+                .to_string(),
+        )
+    })?;
+    let mut share_be = share_le;
+    share_be.reverse();
+    let share_scalar = Scalar::from_be_bytes_exact(&share_be);
+    zeroize_slice(&mut share_be);
+    let mut share_scalar = share_scalar.ok_or_else(|| {
+        SwapError::Crypto("journal maker spend share is not a valid secp256k1 scalar".to_string())
+    })?;
+    if share_scalar.is_zero() {
+        return Err(SwapError::Crypto(
+            "journal maker spend share is zero".to_string(),
+        ));
+    }
+    let share_point = mul_g_ct(share_scalar);
+    if let Some(expected) = rec.maker_share_secp {
+        if share_point.to_compressed_bytes() != expected {
+            share_scalar.zeroize();
+            return Err(SwapError::InvalidProof(
+                "journal maker spend share secret does not match journaled share secp point"
+                    .to_string(),
+            ));
+        }
+    }
+    let completed = complete_refund_adaptor(refund_presig, share_scalar, share_point);
+    share_scalar.zeroize();
+    let completed = completed?;
+    Ok((taker_refund_xonly, completed))
 }
 
 /// Resume a persisted swap (`L1Btc`, `L1Omni`, or `ShieldedPool`) after a crash/restart:
@@ -535,11 +816,11 @@ pub fn rebuild_omni_leg_from_journal(
 ///   * Otherwise, polls `GET /v2/swap/<swap_id>` for a settled claim, extracts `t = s - s_hat (mod N)`
 ///     with cross-curve `secp256k1 <-> Ed25519` verification, and sweeps the 2-of-2 Monero lock.
 /// - **L1Omni mode:**
-///   * If `force_refund == true`, executes `execute_omni_csv_refund` (constructing the Class C
+///   * If `force_refund == true`, executes `execute_omni_csv_refund_dual` (constructing the Class C
 ///     `OP_RETURN` SimpleSend refund so Omni tokens return to `btc_refund_dest_spk`, never burned!).
 ///   * Otherwise, extracts `t` from the confirmed Taproot claim witness and sweeps Monero.
 /// - **L1Btc mode:**
-///   * If `force_refund == true`, executes `execute_csv_refund`.
+///   * If `force_refund == true`, executes `execute_csv_refund_dual`.
 ///   * Otherwise, extracts `t` from the confirmed Taproot claim witness and sweeps Monero.
 /// - For the L1 modes, if `rec.secrets.adaptor_secret_be` was already durably persisted (for
 ///   example by `POST /swap/settle` or an earlier interrupted sweep), cross-curve parity is
@@ -632,12 +913,34 @@ pub fn resume_swap_from_journal(
                 "journal missing non-empty btc_refund_dest_spk required for CSV refund".to_string(),
             ));
         }
+        // 737-F2: journal rebuilds are dual-key only, so the refund is
+        // executed in its dual form — maker signature plus the taker's
+        // adaptor-completed signature (which reveals the maker's Monero
+        // spend share to the taker on broadcast).
+        let (taker_refund_xonly, taker_completed_sig) =
+            completed_taker_refund_sig_from_journal(&rec)?;
         let refund_res = if let Some(omni_meta) = rec.omni_property {
             let omni_leg = rebuild_omni_leg_from_journal(&rec, omni_meta)?;
-            execute_omni_csv_refund(btc_rpc, &omni_leg, true, poll_interval, timeout)?
+            execute_omni_csv_refund_dual(
+                btc_rpc,
+                &omni_leg,
+                &taker_refund_xonly,
+                &taker_completed_sig,
+                true,
+                poll_interval,
+                timeout,
+            )?
         } else {
             let leg = rebuild_taproot_leg_from_journal(&rec)?;
-            execute_csv_refund(btc_rpc, &leg, true, poll_interval, timeout)?
+            execute_csv_refund_dual(
+                btc_rpc,
+                &leg,
+                &taker_refund_xonly,
+                &taker_completed_sig,
+                true,
+                poll_interval,
+                timeout,
+            )?
         };
         rec.btc_refund_txid = Some(refund_res.txid);
         rec.phase = SwapPhase::BtcRefunded;
@@ -708,7 +1011,9 @@ pub fn resume_swap_from_journal(
             presig,
             &rec.t_secp,
             &rec.t_ed,
-            rec.btc_min_confs,
+            // F3: never sweep XMR off a shallow claim confirmation, even when the
+            // journal was written with a 1-confirmation configuration.
+            effective_btc_sweep_min_confs(rec.btc_min_confs),
             poll_interval,
             timeout,
         )?;
@@ -848,30 +1153,45 @@ pub fn execute_omni_csv_refund(
     poll_interval: Duration,
     timeout: Duration,
 ) -> Result<BroadcastTxResult, SwapError> {
-    let funding_txid = leg.funding_outpoint.display_txid();
-    let funding_vout = leg.funding_outpoint.vout;
-    let need_confs = leg.descriptor.refund_blocks as u64;
-    let deadline = Instant::now() + timeout;
-
-    loop {
-        let Some(utxo) = btc_rpc.get_tx_out(&funding_txid, funding_vout)? else {
-            return Err(SwapError::InvalidState(format!(
-                "Omni lock UTXO {funding_txid}:{funding_vout} already spent; inspect spending tx for adaptor secret"
-            )));
-        };
-        if utxo.confirmations >= need_confs {
-            break;
-        }
-        if !wait_for_csv || Instant::now() >= deadline {
-            return Err(SwapError::InsufficientConfirmations {
-                have: utxo.confirmations,
-                need: need_confs,
-            });
-        }
-        thread::sleep(poll_interval);
-    }
-
+    wait_for_csv_maturity(
+        btc_rpc,
+        &leg.funding_outpoint,
+        leg.descriptor.refund_blocks as u64,
+        "Omni lock UTXO already spent; inspect spending tx for adaptor secret:",
+        wait_for_csv,
+        poll_interval,
+        timeout,
+    )?;
     let refund = leg.build_refund()?;
+    let txid = btc_rpc.send_raw_transaction(&refund.txid_or_hex)?;
+    Ok(BroadcastTxResult {
+        txid,
+        raw_tx_hex: refund.txid_or_hex,
+    })
+}
+
+/// Execute the dual-key Omni CSV refund (737-F2): maker refund signature
+/// plus the taker's adaptor-completed refund signature over the Omni
+/// Class C refund template.
+pub fn execute_omni_csv_refund_dual(
+    btc_rpc: &BitcoinRpcClient,
+    leg: &OmniPropertyLeg,
+    taker_refund_xonly: &[u8; 32],
+    taker_completed_sig: &[u8; 64],
+    wait_for_csv: bool,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<BroadcastTxResult, SwapError> {
+    wait_for_csv_maturity(
+        btc_rpc,
+        &leg.funding_outpoint,
+        leg.descriptor.refund_blocks as u64,
+        "Omni lock UTXO already spent; inspect spending tx for adaptor secret:",
+        wait_for_csv,
+        poll_interval,
+        timeout,
+    )?;
+    let refund = leg.build_refund_dual(taker_refund_xonly, taker_completed_sig)?;
     let txid = btc_rpc.send_raw_transaction(&refund.txid_or_hex)?;
     Ok(BroadcastTxResult {
         txid,

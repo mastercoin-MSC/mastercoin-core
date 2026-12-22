@@ -601,6 +601,7 @@ mod tests {
                 negated_t: false,
             },
             maker_refund_sk: Some(omni_ref_sk),
+            agg_internal_claim: false,
         };
         let sighash_a = leg_a.claim_sighash().unwrap();
         leg_a.adaptor_presig =

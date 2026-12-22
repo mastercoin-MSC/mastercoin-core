@@ -211,6 +211,7 @@ fn test_use_case_1_shielded_bitcoin_sbtc_to_monero_xmr_full_daemon_and_subaddres
         btc_amount_sats: 150_000,
         xmr_amount_piconero: 750_000_000_000,
         csv_refund_blocks: 144,
+        xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:sbtc-xmr:v1".to_string(),
     };
     let live = MakerLiveBackend {
@@ -533,6 +534,7 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
         btc_amount_sats: OMNI_REFERENCE_DUST_SATS + 1_200,
         xmr_amount_piconero: 1_500_000_000_000,
         csv_refund_blocks: 144,
+        xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:l1-omni-xmr:v1".to_string(),
     };
     let mut server = MakerSwapServer::start_with_mode(
@@ -585,12 +587,15 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = omni_leg.claim_sighash().unwrap();
     let (_q, proposal, settlement) = client.execute_full_negotiation(claim_sighash).unwrap();
     assert_eq!(settlement.status, "claimed");
     assert!(settlement.cross_curve_secret_verified);
-    assert_eq!(proposal.btc_p2tr_address, desc.address);
+    // 712-F2: the daemon lock uses the aggregate internal key, so its address
+    // must differ from the solo-internal descriptor derived above.
+    assert_ne!(proposal.btc_p2tr_address, desc.address);
 
     // Also verify live RPC helpers (`poll_omni_lock_confirmations`, `broadcast_omni_taproot_claim`,
     // and `extract_secret_from_confirmed_taproot_tx`) against a mock `omnicored` JSON-RPC endpoint!
@@ -745,6 +750,7 @@ fn test_use_case_5_cross_layer_l1_taproot_btc_to_shielded_susdt_and_sbtc_submari
             negated_t: false,
         },
         maker_refund_sk: Some(btc_ref_sk),
+            agg_internal_claim: false,
     };
     let sh_a = leg_a.claim_sighash().unwrap();
     leg_a.adaptor_presig =
@@ -1055,6 +1061,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         btc_amount_sats: 80_000,
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
+        xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:qa-reg:v1".to_string(),
     };
     let live_underconf = MakerLiveBackend {
@@ -1099,11 +1106,11 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     let unsafe_1of1_xmr_addr =
         encode_monero_standard_address(quote.xmr_network, &t_ed, &quote.maker_xmr_view_pk);
     let expected_2of2_xmr_pk =
-        derive_2of2_monero_lock_spend_pk(&quote.maker_xmr_spend_pk, &t_ed).unwrap();
+        derive_2of2_monero_lock_spend_pk(&prop.maker_xmr_spend_pk, &t_ed).unwrap();
     let expected_2of2_xmr_addr = encode_monero_standard_address(
         quote.xmr_network,
         &expected_2of2_xmr_pk,
-        &quote.maker_xmr_view_pk,
+        &prop.xmr_lock_view_pk,
     );
     assert_ne!(prop.xmr_lock_address, unsafe_1of1_xmr_addr);
     assert_eq!(prop.xmr_lock_address, expected_2of2_xmr_addr);
@@ -1278,6 +1285,13 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         xmr_restore_height: Some(0),
         xmr_claim_dest_address: None,
         xmr_sweep_txid: None,
+        taker_refund_xonly: None,
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: Some(OmniJournalMeta {
             property_id: 31,
             property_amount: 1_000_000,
@@ -1598,6 +1612,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
             negated_t: false,
         },
         maker_refund_sk: None,
+            agg_internal_claim: false,
     };
     let bad_omni_rpc = BitcoinRpcClient::new(bad_omni_addr);
     let invalid_omni_err = poll_omni_lock_confirmations(

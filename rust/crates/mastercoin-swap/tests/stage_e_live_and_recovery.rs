@@ -25,6 +25,7 @@ use mastercoin_swap::monero_leg::{
     combine_monero_spend_keys, encode_monero_standard_address, monero_public_from_secret_le,
     MoneroNetwork, MoneroWalletRpcClient,
 };
+use mastercoin_swap::omni_leg::validate_timeout_ordering;
 use mastercoin_swap::secp340::{
     bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey, Scalar,
 };
@@ -33,6 +34,12 @@ use mastercoin_swap::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, Tap
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
+
+/// CSV fixture that satisfies the production Poisson safety margin at
+/// `xmr_min_confs = 10`: `csv_refund_blocks = 6` is refused there with
+/// race probability `2.280e-1 > 1e-6`, while 144 (~24 h of Bitcoin
+/// blocks, the sibling daemon-test convention) is safely accepted.
+const SAFE_CSV_REFUND_BLOCKS: u32 = 144;
 
 struct MockHttpServer {
     addr: String,
@@ -123,10 +130,15 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     let refund_x = mul_g_ct(refund_sk).x_only_bytes();
     let csv_blocks = 6u32;
 
-    let desc = TaprootLockDescriptor::derive(
+    // 737-F2: journal rebuilds are dual-key only, so the fixture lock is
+    // the dual-key refund form from the start.
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-taker-refund-sk"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
         TaprootNetwork::Regtest,
         internal_x,
         refund_x,
+        taker_refund_xonly,
         csv_blocks,
     )
     .expect("derive desc");
@@ -167,6 +179,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = leg.claim_sighash().unwrap();
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -178,6 +191,21 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     )
     .unwrap();
     leg.adaptor_presig = presig.clone();
+
+    // 737-F2: taker refund adaptor pre-signature over the dual-refund
+    // sighash, encrypted under the maker share secp point (the share
+    // scalar is the integer whose LE encoding is `local_xmr_share`).
+    let mut share_be = local_xmr_share;
+    share_be.reverse();
+    let maker_share_scalar = Scalar::from_be_bytes_exact(&share_be).expect("share scalar");
+    let maker_share_secp = mul_g_ct(maker_share_scalar).to_compressed_bytes();
+    let refund_presig = mastercoin_swap::taproot_leg::presign_refund_adaptor(
+        taker_refund_sk,
+        mul_g_ct(maker_share_scalar),
+        &leg.refund_sighash().expect("refund sighash"),
+        &sha256(b"stage-e-refund-presig-nonce"),
+    )
+    .expect("presign refund adaptor");
 
     // 2. Start mock bitcoind and mock monero-wallet-rpc
     let btc_state = Arc::new(Mutex::new(MockBtcState {
@@ -354,6 +382,13 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         xmr_restore_height: Some(2_271_340),
         xmr_claim_dest_address: Some("5TakerDestAddress".to_string()),
         xmr_sweep_txid: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
+        refund_presig: Some(refund_presig),
+        maker_share_secp: Some(maker_share_secp),
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
         secrets: SwapJournalSecrets {
@@ -387,8 +422,24 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         Err(SwapError::InsufficientConfirmations { .. })
     ));
 
-    // Confirm claim tx on-chain, then resume from disk journal after crash!
-    btc_state.lock().unwrap().claim_confs = 1;
+    // F3: a claim below the 6-confirmation sweep floor must not trigger the XMR
+    // sweep on resume, even though the journal was written with btc_min_confs = 1.
+    btc_state.lock().unwrap().claim_confs = 5;
+    assert!(matches!(
+        resume_swap_from_journal(
+            &journal,
+            &swap_id,
+            &btc_rpc,
+            Some(&xmr_rpc),
+            false,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        ),
+        Err(SwapError::InsufficientConfirmations { need: 6, .. })
+    ));
+
+    // Confirm claim tx to the F3 sweep floor, then resume from disk journal after crash!
+    btc_state.lock().unwrap().claim_confs = 6;
     let resumed = resume_swap_from_journal(
         &journal,
         &swap_id,
@@ -472,6 +523,23 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
 }
 
 #[test]
+fn test_stage_e_csv_refund_blocks_6_still_rejected_by_poisson_safety_margin() {
+    // Negative test: the production Poisson guard must still refuse the
+    // old fixture value; the fix above changes fixtures, not the guard.
+    let err = validate_timeout_ordering(6, 10)
+        .expect_err("csv_refund_blocks=6 must be refused at xmr_min_confs=10");
+    assert!(
+        err.to_string().contains("Poisson safety margin"),
+        "got: {err}"
+    );
+    assert!(
+        err.to_string().contains("csv_refund_blocks=6"),
+        "got: {err}"
+    );
+    assert!(validate_timeout_ordering(SAFE_CSV_REFUND_BLOCKS, 10).is_ok());
+}
+
+#[test]
 fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
     let journal_dir = std::env::temp_dir().join(format!("mc-stage-e-daemon-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&journal_dir);
@@ -488,7 +556,8 @@ fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:test".to_string(),
     };
     let live = MakerLiveBackend {
@@ -587,7 +656,8 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:sec".to_string(),
     };
     let live = MakerLiveBackend {
@@ -619,10 +689,13 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     .unwrap();
     let claim_sighash = sha256(b"stage-e-sec-claim-sighash");
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-sec-taker-refund"))).x_only_bytes();
     let proposal = client
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash, &taker_refund_xonly)
         .unwrap();
-    let swap_id_hex = hex::encode(&swap_id);
+    // 742-F3: daemon records key on the authoritative nonce-bound id.
+    let swap_id_hex = hex::encode(&proposal.swap_id);
 
     // 1. Reject JSON-RPC injection / non-64-hex txids and overflowing vout on /swap/fund
     let bad_fund_txid = post_raw_http(
@@ -657,10 +730,12 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     assert!(conflict_fund.starts_with("HTTP/1.1 409"), "got: {conflict_fund}");
 
     // 2. Reject invalid/injection btc_claim_txid on /swap/settle
-    let final_sig = mastercoin_swap::secp340::bip340_adaptor_complete(
+    let final_sig = mastercoin_swap::secp340::bip340_adaptor_complete_agg_internal(
         &proposal.presig,
         t_scalar,
         mul_g_ct(t_scalar),
+        &proposal.btc_output_xonly,
+        &claim_sighash,
     )
     .unwrap();
     let sig_hex = hex::encode(&final_sig);
@@ -697,7 +772,7 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     );
     assert!(post_settle_fund.starts_with("HTTP/1.1 409"), "got: {post_settle_fund}");
 
-    let persisted = journal.load(&swap_id).unwrap();
+    let persisted = journal.load(&proposal.swap_id).unwrap();
     assert_eq!(persisted.phase, SwapPhase::XmrSwept);
     assert!(persisted.secrets.is_empty(), "scrubbed secrets must not be re-persisted");
 
@@ -786,10 +861,14 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
     let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"live-stage-e-refund-sk-v1"));
     let refund_x = mul_g_ct(refund_sk).x_only_bytes();
     let csv_blocks = 6u32;
-    let desc = TaprootLockDescriptor::derive(
+    // 737-F2: dual-key refund form (journal rebuilds are dual-only).
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"live-stage-e-taker-refund-sk-v1"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
         TaprootNetwork::Regtest,
         internal_x,
         refund_x,
+        taker_refund_xonly,
         csv_blocks,
     )
     .expect("derive live P2TR");
@@ -855,6 +934,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let claim_sighash = leg.claim_sighash().expect("claim_sighash");
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -929,6 +1009,13 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         xmr_restore_height: xmr_funding.as_ref().map(|f| f.restore_height),
         xmr_claim_dest_address: xmr_primary_addr.clone(),
         xmr_sweep_txid: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
         secrets: SwapJournalSecrets {
@@ -1005,6 +1092,28 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
     refund_rec.btc_claim_txid = None;
     refund_rec.xmr_lock_txid = None;
     refund_rec.xmr_sweep_txid = None;
+    // 737-F2: arm the dual refund for THIS funding outpoint — taker
+    // presig over the refund sighash, encrypted under the maker share
+    // point (share scalar LE encoding is `taker_xmr_share` in secrets).
+    {
+        let mut share_be = taker_xmr_share;
+        share_be.reverse();
+        let share_scalar = Scalar::from_be_bytes_exact(&share_be).expect("share scalar");
+        let mut refund_leg_template = leg.clone();
+        refund_leg_template.funding_outpoint =
+            OutPoint::from_display_hex(&refund_fund.txid, refund_fund.vout).unwrap();
+        refund_leg_template.funding_amount_sats = refund_fund.amount_sats;
+        refund_rec.refund_presig = Some(
+            mastercoin_swap::taproot_leg::presign_refund_adaptor(
+                taker_refund_sk,
+                mul_g_ct(share_scalar),
+                &refund_leg_template.refund_sighash().expect("refund sighash"),
+                &sha256(b"live-stage-e-refund-presig-nonce"),
+            )
+            .expect("presign live refund adaptor"),
+        );
+        refund_rec.maker_share_secp = Some(mul_g_ct(share_scalar).to_compressed_bytes());
+    }
     journal.save(&refund_rec).expect("save refund journal");
 
     // Must reject premature CSV refund before 6 confirmations
@@ -1112,7 +1221,8 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:rem".to_string(),
     };
     let live = MakerLiveBackend {
@@ -1143,10 +1253,13 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     .unwrap();
     let claim_sighash = sha256(b"stage-e-rem-claim-sighash");
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-rem-taker-refund"))).x_only_bytes();
     let proposal = client
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash, &taker_refund_xonly)
         .unwrap();
-    let swap_id_hex = hex::encode(&swap_id);
+    // 742-F3: daemon records key on the authoritative nonce-bound id.
+    let swap_id_hex = hex::encode(&proposal.swap_id);
 
     // Empty /swap/fund (no btc_funding_txid or xmr_lock_txid) MUST return 400 Bad Request
     let empty_fund = post_raw_http(
@@ -1157,10 +1270,12 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     assert!(empty_fund.starts_with("HTTP/1.1 400"), "got: {empty_fund}");
 
     // Complete adaptor signature
-    let final_sig = mastercoin_swap::secp340::bip340_adaptor_complete(
+    let final_sig = mastercoin_swap::secp340::bip340_adaptor_complete_agg_internal(
         &proposal.presig,
         t_scalar,
         mul_g_ct(t_scalar),
+        &proposal.btc_output_xonly,
+        &claim_sighash,
     )
     .unwrap();
     let sig_hex = hex::encode(&final_sig);
@@ -1176,7 +1291,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         first_settle.starts_with("HTTP/1.1 502"),
         "expected 502 on first sweep failure, got: {first_settle}"
     );
-    let mid_journal = journal.load(&swap_id).expect("journal saved pre-sweep");
+    let mid_journal = journal.load(&proposal.swap_id).expect("journal saved pre-sweep");
     assert_eq!(mid_journal.phase, SwapPhase::BtcClaimed);
     assert_eq!(mid_journal.secrets.adaptor_secret_be, Some(t_bytes));
 
@@ -1192,7 +1307,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         "expected 200 on settle retry, got: {retry_settle}"
     );
     assert!(open_calls.load(Ordering::SeqCst) >= 1, "expected open_wallet fallback");
-    let final_journal = journal.load(&swap_id).expect("journal saved post-sweep");
+    let final_journal = journal.load(&proposal.swap_id).expect("journal saved post-sweep");
     assert_eq!(final_journal.phase, SwapPhase::XmrSwept);
     assert!(
         final_journal.secrets.is_empty(),
@@ -1200,11 +1315,15 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     );
 
     // 2. Test `-txindex=0` `bitcoind` compatibility + 1-RPC fast-fail when UTXO is unspent!
-    let desc = TaprootLockDescriptor::derive(
+    // 737-F2: journal rebuilds are dual-key only.
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-rem-taker-refund-key"))).x_only_bytes();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
         TaprootNetwork::Regtest,
         mul_g_ct(internal_sk).x_only_bytes(),
         mul_g_ct(refund_sk).x_only_bytes(),
-        6,
+        taker_refund_xonly,
+        SAFE_CSV_REFUND_BLOCKS,
     )
     .unwrap();
     let funding_txid = "cc".repeat(32);
@@ -1226,6 +1345,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             negated_t: false,
         },
         maker_refund_sk: Some(refund_sk),
+            agg_internal_claim: false,
     };
     let real_sighash = leg_for_claim.claim_sighash().unwrap();
     let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
@@ -1278,7 +1398,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
                     .to_string()
             } else if body.contains(",true,") {
                 format!(
-                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":2}},"error":null,"id":1}}"#
+                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":12}},"error":null,"id":1}}"#
                 )
             } else {
                 format!(r#"{{"result":"{claim_hex_bg}","error":null,"id":1}}"#)
@@ -1300,7 +1420,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         btc_min_confs: 1,
         xmr_min_confs: 10,
         btc_internal_xonly: mul_g_ct(internal_sk).x_only_bytes(),
@@ -1331,6 +1451,13 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_restore_height: Some(100),
         xmr_claim_dest_address: Some("5dest".to_string()),
         xmr_sweep_txid: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
         secrets: SwapJournalSecrets {

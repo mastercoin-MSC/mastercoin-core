@@ -14,15 +14,22 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::Command;
 use std::thread;
 
-use mastercoin_swap::daemon::{compute_swap_id, MakerConfig, MakerSwapServer, TakerSwapClient};
+use mastercoin_swap::daemon::{
+    compute_swap_id, compute_swap_id_with_maker_nonce, verify_maker_share_conveyance, MakerConfig,
+    MakerSwapServer, TakerSwapClient,
+};
 use mastercoin_swap::dleq::{
-    ed_mul_g_ct, ed_point_to_bytes, generate_adaptor_secret, prove_cross_curve_dleq,
-    DEFAULT_DLEQ_ROUNDS, U256,
+    ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, generate_adaptor_secret,
+    prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
 use mastercoin_swap::monero_leg::MoneroNetwork;
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
+
+fn test_view_sk_le() -> [u8; 32] {
+    ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"stage-d-maker-xmr-view-sk"))).to_le_bytes()
+}
 
 fn test_maker_config() -> MakerConfig {
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"stage-d-maker-internal-sk"));
@@ -34,6 +41,7 @@ fn test_maker_config() -> MakerConfig {
         internal_sk,
         refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
         xmr_view_pk,
+        xmr_lock_view_sk_le: Some(test_view_sk_le()),
         btc_network: TaprootNetwork::Signet,
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
@@ -152,36 +160,44 @@ fn test_stage_d_rejects_tampered_dleq_forged_sig_and_duplicate_swap_id() {
             .expect("prove dleq");
     let sighash = sha256(b"taproot-claim-sighash-adversarial");
     let swap_id = compute_swap_id(&t_secp, &t_ed, &sighash);
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-d-taker-refund"))).x_only_bytes();
 
     // 0. Mismatched swap_id (replay under fresh swap_id) MUST be rejected
     let bogus_id = sha256(b"bogus-swap-id");
     assert!(
-        taker.propose_swap(&bogus_id, &t_secp, &t_ed, &proof, &sighash).is_err(),
+        taker.propose_swap(&bogus_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly).is_err(),
         "mismatched swap_id must be rejected"
     );
 
     // 1. Tamper 1 bit of DLEQ proof -> Maker MUST reject with 400 and never create a record
     let mut bad_proof = proof.clone();
     bad_proof.r_ed[0][0] ^= 0x01;
-    let bad_prop = taker.propose_swap(&swap_id, &t_secp, &t_ed, &bad_proof, &sighash);
+    let bad_prop = taker.propose_swap(&swap_id, &t_secp, &t_ed, &bad_proof, &sighash, &taker_refund_xonly);
     assert!(bad_prop.is_err(), "tampered DLEQ proof must be rejected");
     assert_eq!(maker.state.lock().unwrap().active_swap_count(), 0);
 
     // 2. Valid proposal succeeds
     let valid_prop = taker
-        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash)
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly)
         .expect("valid proposal");
-    assert_eq!(valid_prop.swap_id, swap_id);
+    // 742-F3: the authoritative id binds the submitted commitment to
+    // the maker nonce; 742-F2: the share conveyance DLEQ-verifies.
+    assert_eq!(
+        valid_prop.swap_id,
+        compute_swap_id_with_maker_nonce(&swap_id, &valid_prop.maker_nonce)
+    );
+    assert!(verify_maker_share_conveyance(&valid_prop, quote.context.as_bytes()).is_ok());
 
     // 3. Duplicate swap_id rejected (409 Conflict)
-    let dup = taker.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash);
+    let dup = taker.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly);
     assert!(dup.is_err(), "duplicate swap_id must be rejected");
 
     // 4. Forged 64-byte BIP-340 claim signature rejected (400 Bad Request)
     let forged_sig = [0x42u8; 64];
-    let bad_settle = taker.settle_swap(&swap_id, &forged_sig);
+    let bad_settle = taker.settle_swap(&valid_prop.swap_id, &forged_sig);
     assert!(bad_settle.is_err(), "forged BIP-340 sig must be rejected");
-    assert!(!maker.state.lock().unwrap().is_claimed(&swap_id));
+    assert!(!maker.state.lock().unwrap().is_claimed(&valid_prop.swap_id));
 
     maker.stop();
 }
