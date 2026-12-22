@@ -7,8 +7,8 @@
 //! transcript instead of scanning proof bytes. This exposes only
 //! what any verifier (or attacker) already sees in the proof.
 
-use crate::config::{Challenge, StarkProof};
-use p3_field::{ExtensionAlgebra, PrimeField32};
+use crate::config::{Challenge, StarkProof, Val};
+use p3_field::{BasedVectorSpace, PrimeField32};
 
 /// One opened evaluation: the 5 BabyBear basis coefficients of a
 /// `BinomialExtensionField<_, 5>` challenge element, canonical u32.
@@ -23,7 +23,7 @@ pub struct OpenedEvaluations {
 }
 
 fn lane(x: &Challenge) -> OpenedLane {
-    let coeffs = x.as_basis_coefficients_slice();
+    let coeffs = <Challenge as BasedVectorSpace<Val>>::as_basis_coefficients_slice(x);
     let mut out = [0u32; 5];
     for (i, c) in coeffs.iter().enumerate().take(5) {
         out[i] = c.as_canonical_u32();
@@ -37,7 +37,16 @@ pub fn parse_opened_evaluations(proof_bytes: &[u8]) -> Option<OpenedEvaluations>
     let proof: StarkProof = bincode::deserialize(proof_bytes).ok()?;
     Some(OpenedEvaluations {
         trace_local: proof.opened_values.trace_local.iter().map(lane).collect(),
-        trace_next: proof.opened_values.trace_next.iter().map(lane).collect(),
+        // `trace_next` is optional in p3-uni-stark 0.8.0 (absent
+        // only for AIRs without transition constraints); this AIR
+        // has them, so an absent row surfaces as an empty vector
+        // and the attack test's width assertion catches it.
+        trace_next: proof
+            .opened_values
+            .trace_next
+            .as_ref()
+            .map(|row| row.iter().map(lane).collect())
+            .unwrap_or_default(),
     })
 }
 
