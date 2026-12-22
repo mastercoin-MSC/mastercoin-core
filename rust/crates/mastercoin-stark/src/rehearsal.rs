@@ -162,14 +162,21 @@ pub fn digest_from_hex(s: &str) -> Result<StarkDigest, RehearsalError> {
 
 pub fn parse_kv(text: &str) -> Result<BTreeMap<String, String>, RehearsalError> {
     let mut out = BTreeMap::new();
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (k, v) = line
-            .split_once('=')
-            .ok_or_else(|| err(format!("expected key=value line, got '{line}'")))?;
+        // Never echo the line itself: witness files hold
+        // spending keys, so a malformed line may *be* secret
+        // material. Report line number and length only (B-3).
+        let (k, v) = line.split_once('=').ok_or_else(|| {
+            err(format!(
+                "expected key=value line at line {} ({} bytes)",
+                idx + 1,
+                line.len()
+            ))
+        })?;
         let (k, v) = (k.trim().to_string(), v.trim().to_string());
         if out.insert(k.clone(), v).is_some() {
             return Err(err(format!("duplicate key '{k}'")));

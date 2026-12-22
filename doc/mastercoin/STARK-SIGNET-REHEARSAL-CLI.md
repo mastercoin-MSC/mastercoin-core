@@ -21,8 +21,9 @@ cap and exits non-zero unless every check passes.
 
 ## Subcommands
 
-- `keygen --network signet|regtest|testnet [--seed-file <file> | --seed-hex <hex>]`
-  derives a keypair from a 32-byte seed (seed file or stdin hex) and
+- `keygen --network signet|regtest|testnet [--seed-file <file>]`
+  derives a keypair from a 32-byte seed (seed file or stdin hex;
+  secrets are refused on the command line) and
   prints the private address (`smscp1...` on signet, `tmscp1...` on
   testnet, `rmscp1...` on regtest — one HRP per network, since the
   key hash binds the network). The secret key is never printed.

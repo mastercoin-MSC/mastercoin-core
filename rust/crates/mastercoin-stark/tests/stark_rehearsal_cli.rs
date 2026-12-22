@@ -94,8 +94,15 @@ fn witness_and_statement_files_roundtrip() {
 fn binary_keygen_prints_address_only_and_refuses_mainnet() {
     let bin = env!("CARGO_BIN_EXE_mastercoin-stark-rehearsal");
     let seed_hex = "01".repeat(32);
+    // Seeds arrive via --seed-file (or stdin), never argv (B-3).
+    let dir = std::env::temp_dir()
+        .join(format!("mcb-stark-keygen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let seed_path = dir.join("seed.hex").to_string_lossy().into_owned();
+    std::fs::write(&seed_path, &seed_hex).expect("write seed file");
     let out = std::process::Command::new(bin)
-        .args(["keygen", "--network", "signet", "--seed-hex", &seed_hex])
+        .args(["keygen", "--network", "signet", "--seed-file", &seed_path])
         .output()
         .expect("keygen runs");
     assert!(out.status.success(), "keygen failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -106,12 +113,51 @@ fn binary_keygen_prints_address_only_and_refuses_mainnet() {
     assert!(!stdout.contains(&seed_hex), "seed material must never be printed: {stdout}");
 
     let out = std::process::Command::new(bin)
-        .args(["keygen", "--network", "mainnet", "--seed-hex", &seed_hex])
+        .args(["keygen", "--network", "mainnet", "--seed-file", &seed_path])
         .output()
         .expect("mainnet keygen runs");
     assert!(!out.status.success(), "mainnet keygen must exit non-zero");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("mainnet"), "refusal names mainnet: {stderr}");
+
+    // B-3 attack: a raw seed on argv is refused by name (spec
+    // §5) and never echoed back.
+    let out = std::process::Command::new(bin)
+        .args(["keygen", "--network", "signet", "--seed-hex", &seed_hex])
+        .output()
+        .expect("seed-hex keygen runs");
+    assert_eq!(out.status.code(), Some(2), "--seed-hex must be a usage refusal");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--seed-hex is refused"), "refusal names the flag: {stderr}");
+    assert!(!stderr.contains(&seed_hex), "seed must not be echoed: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// B-3 attacks: `parse_kv` must never echo a malformed witness
+/// line (it may be secret key material), and the public
+/// `proof_inspect` parsers must refuse crafted/oversized
+/// inputs without unbounded allocation.
+#[test]
+fn attack_secret_echo_and_unbounded_deserialize_refused() {
+    use mastercoin_stark::proof_inspect::{
+        parse_degree_bits, parse_opened_evaluations, with_degree_bits,
+    };
+    use mastercoin_stark::rehearsal::parse_kv;
+    let secret = "ab".repeat(32);
+    let err = parse_kv(&format!("mode=shield\n{secret}\n")).expect_err("malformed line refuses");
+    assert!(!err.0.contains(&secret), "error must not echo input: {}", err.0);
+    assert!(err.0.contains("line 2"), "error names line only: {}", err.0);
+
+    // Crafted bincode length prefix (Vec len = u64::MAX) and
+    // an over-cap input: both refuse as `None`, no abort.
+    let crafted = u64::MAX.to_le_bytes().repeat(4);
+    assert_eq!(parse_degree_bits(&crafted), None);
+    assert!(parse_opened_evaluations(&crafted).is_none());
+    assert!(with_degree_bits(&crafted, 8).is_none());
+    let oversized = vec![0u8; 262_145];
+    assert_eq!(parse_degree_bits(&oversized), None);
+    assert!(parse_opened_evaluations(&oversized).is_none());
+    assert!(with_degree_bits(&oversized, 8).is_none());
 }
 
 fn run_bin(args: &[&str]) -> (i32, String, String) {
