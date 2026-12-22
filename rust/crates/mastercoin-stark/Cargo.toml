@@ -1,0 +1,22 @@
+[package]
+name = "mastercoin-stark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hash-based STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC): Slice B — real std-only STARK prover/verifier, Bech32m private addresses, signet/regtest rehearsal; mainnet gated off"
+
+[[bin]]
+name = "mastercoin-stark-rehearsal"
+path = "src/bin/mastercoin_stark_rehearsal.rs"
+
+# Slice A is std-only like the rest of the workspace (zero external
+# crates.io dependencies, AGENTS.md rule 4). The frozen spec §2.3 pins
+# Plonky3 "=0.8.0" (p3-air, p3-baby-bear, p3-challenger, p3-commit,
+# p3-dft, p3-field, p3-fri, p3-matrix, p3-merkle-tree, p3-poseidon2,
+# p3-poseidon2-air, p3-sha256, p3-symmetric, p3-uni-stark) for the
+# Slice B prover/verifier; those pins are recorded in src/params.rs and
+# are added here only in Slice B, behind the same PrivateProofVerifier
+# boundary, so this crate's public data model does not change.
+[dependencies]
+mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }

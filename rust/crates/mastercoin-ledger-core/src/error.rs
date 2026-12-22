@@ -42,6 +42,37 @@ pub enum LedgerError {
     /// Internal invariant trip (sum(balances) != reserve). Returning it
     /// means the implementation is broken; it must be unreachable in tests.
     ConservationViolated,
+    // --- STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC §3/§4) ---
+    /// The `PrivateProofVerifier` refused the STARK proof for the
+    /// statement (including the fail-closed `RejectPrivateProofs`).
+    InvalidStarkProof,
+    /// `stark_proof` exceeded `MAX_STARK_PROOF_BYTES` (DoS ceiling,
+    /// checked before any verification work).
+    ProofTooLarge,
+    /// A `[u8; 32]` digest carried a 4-byte word `>= BABY_BEAR_P`; such
+    /// an alias of a canonical digest must never reach the spent set.
+    NonCanonicalFieldEncoding,
+    /// The statement's Merkle root was never produced by this state (or
+    /// was evicted from the `MAX_HISTORICAL_MERKLE_ROOTS` window).
+    UnknownMerkleRoot,
+    /// A nullifier in the statement is already in the spent set.
+    NullifierAlreadySpent,
+    /// Both input nullifiers of one 2-in transfer are identical.
+    DuplicateNullifierInTx,
+    /// An output commitment is the empty leaf `[0u8; 32]`.
+    InvalidNoteCommitment,
+    /// An output commitment repeats its sibling or an existing note.
+    DuplicateNoteCommitment,
+    /// An unshield tried to release more than the shielded pool holds
+    /// for the asset (turnstile, spec §1.3).
+    ShieldedTurnstileExceeded,
+    /// Mode / `delta_amount` / `bound_account` / `shield_auth` are
+    /// mutually inconsistent, the memo exceeds its cap, or the note
+    /// tree is full.
+    InvalidPrivateStatement,
+    /// WAL replay hit a private-transfer record but no
+    /// `PrivateProofVerifier` was supplied to rebuild the note tree.
+    PrivateVerifierRequired,
 }
 
 impl fmt::Display for LedgerError {

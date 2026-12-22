@@ -1,0 +1,93 @@
+//! Frozen protocol and security parameters
+//! (STARK-PRIVATE-TRANSFER-SPEC §1.2, §2.3). Changing any value here
+//! is a spec amendment.
+
+use crate::sha256::sha256;
+
+/// Domain-separation string for every SAFE sponge header (§1.2).
+pub const PROTOCOL_DOMAIN: &[u8] = b"MCL1-STARK-v1";
+
+/// `u32_be(SHA256("MCL1-STARK-v1")[0..4]) & 0x3fff_ffff`, recomputed and
+/// pinned by the vector test below. (The source memo's draft values
+/// did not survive recomputation; these are the recomputed ones.)
+pub const PROTO_0: u32 = 0x383c_3c16;
+/// `u32_be(SHA256("MCL1-STARK-v1")[4..8]) & 0x3fff_ffff`.
+pub const PROTO_1: u32 = 0x1b84_bae6;
+
+/// Recompute `(PROTO_0, PROTO_1)` from the domain string (§1.2).
+pub fn proto_constants() -> (u32, u32) {
+    let h = sha256(PROTOCOL_DOMAIN);
+    let w0 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x3fff_ffff;
+    let w1 = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) & 0x3fff_ffff;
+    (w0, w1)
+}
+
+/// SAFE sponge operation tags, capacity lane `state[18]` (§1.2).
+pub const OP_TAG_PK: u32 = 0x01;
+pub const OP_TAG_NOTE: u32 = 0x02;
+pub const OP_TAG_NULLIFIER: u32 = 0x03;
+pub const OP_TAG_MERKLE_NODE: u32 = 0x04;
+
+/// `Poseidon2BabyBear<24>` geometry (§1.2): width 24, rate 16,
+/// capacity 8, S-box `x^7`, 8 external + 21 internal rounds.
+pub const POSEIDON2_WIDTH: usize = 24;
+pub const POSEIDON2_RATE: usize = 16;
+pub const POSEIDON2_CAPACITY: usize = 8;
+pub const POSEIDON2_SBOX_DEGREE: usize = 7;
+pub const POSEIDON2_EXTERNAL_ROUNDS: usize = 8;
+pub const POSEIDON2_INTERNAL_ROUNDS: usize = 21;
+
+/// FRI parameters (§2.3): blowup `2^4 = 16`, 34 queries
+/// (136 bits of query soundness), 16 bits of grinding, max arity 8.
+pub const FRI_LOG_BLOWUP: usize = 4;
+pub const FRI_NUM_QUERIES: usize = 34;
+pub const FRI_QUERY_POW_BITS: usize = 16;
+pub const FRI_MAX_LOG_ARITY: usize = 3;
+
+/// Challenge extension field degree: `BinomialExtensionField<BabyBear, 5>`
+/// (§2.3, ~154.5-bit field, ~140.5-bit algebraic soundness).
+pub const EXTENSION_DEGREE: usize = 5;
+
+/// True zero-knowledge is mandatory (§2.2): the Slice B verifier must
+/// use `HidingFriPcs` with dual `MerkleTreeHidingMmcs`; the plain
+/// `TwoAdicFriPcs` leaks trace evaluations and must never be wired.
+pub const HIDING_REQUIRED: bool = true;
+
+/// Exact Plonky3 pin for Slice B (§2.3). `0.9.0-rc` deprecates
+/// `p3-poseidon2-air`, so the minor series is locked to `0.8.0`.
+pub const PINNED_PLONKY3_VERSION: &str = "=0.8.0";
+
+/// Number of BabyBear public inputs in the unified AIR (§2.1).
+pub const PUBLIC_INPUTS_LEN: usize = 69;
+
+/// Slice B activation gate (#751): private transfers are enabled for
+/// signet/testnet/regtest rehearsal only. Mainnet stays disabled
+/// behind issue #306 and the Slice C audit; the prover and the
+/// verifier both refuse `Mainnet` before doing any work, and L1
+/// activation remains parked at `NEVER_ACTIVATED_BLOCK`.
+pub fn private_transfers_activated(network: mastercoin_ledger_core::LedgerNetwork) -> bool {
+    !matches!(network, mastercoin_ledger_core::LedgerNetwork::Mainnet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proto_constants_pinned_by_recomputation() {
+        let (w0, w1) = proto_constants();
+        assert_eq!(w0, PROTO_0, "PROTO_0 must equal SHA256-derived word 0");
+        assert_eq!(w1, PROTO_1, "PROTO_1 must equal SHA256-derived word 1");
+        // Both words are masked below 2^30, hence canonical BabyBear.
+        assert!(PROTO_0 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert!(PROTO_1 < mastercoin_ledger_core::BABY_BEAR_P);
+    }
+
+    #[test]
+    fn fri_parameters_meet_128_bit_floor() {
+        // Query soundness alone (34 * 4 = 136) clears the 128-bit
+        // floor before proof-of-work grinding (§2.3).
+        assert!(FRI_NUM_QUERIES * FRI_LOG_BLOWUP >= 128);
+        assert_eq!(POSEIDON2_RATE + POSEIDON2_CAPACITY, POSEIDON2_WIDTH);
+    }
+}
