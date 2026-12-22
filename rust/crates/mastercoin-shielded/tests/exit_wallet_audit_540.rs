@@ -162,15 +162,19 @@ fn high_s_malleation(der_with_sighash: &[u8]) -> Vec<u8> {
 }
 
 fn off_curve_pubkey() -> [u8; 33] {
-    for i in 0u8..=255 {
-        let mut label = b"540-off-curve-candidate-".to_vec();
-        label.push(i);
-        let k = synthetic_pubkey(&label);
-        if validate_compressed_pubkey(&k).is_err() {
-            return k;
-        }
-    }
-    panic!("no off-curve candidate found");
+    // Deterministic off-curve point: x = 5, so x^3 + 7 = 132, which is
+    // a quadratic non-residue mod p (Legendre symbol -1), hence no y
+    // satisfies y^2 = x^3 + 7 and the point cannot be lifted.
+    // `synthetic_pubkey` always returns an on-curve point (it is
+    // secret*G), so searching its outputs can never find one.
+    let mut k = [0u8; 33];
+    k[0] = 0x02;
+    k[32] = 5;
+    assert!(
+        validate_compressed_pubkey(&k).is_err(),
+        "x=5 must be off-curve (x^3+7=132 is a non-residue mod p)"
+    );
+    k
 }
 
 // 540-F1: garbage DER, high-S and wrong-key signatures must all be
@@ -300,32 +304,42 @@ fn position_refuses_wrong_network_payout_or_anchor() {
 // secp256k1 points (on-curve, 0x02/0x03 prefix).
 #[test]
 fn position_refuses_off_curve_or_uncompressed_pubkeys() {
+    // Since 494-F3, `VaultDescriptor::new` runs `validate_quorum`,
+    // which refuses off-curve keys at construction: no vault, package
+    // or position naming one can ever be built. That is the first
+    // gate; `ExitPosition::validate` re-checks the same keys
+    // (`require_on_curve_pubkey`) as defence in depth. Assert the
+    // exact construction refusal for each bad slot below.
+    let vault_with = |label: &[u8], holder: [u8; 33], operators: [[u8; 33]; 3]| {
+        VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            100_000,
+            holder,
+            operators,
+            FUNDING_HEIGHT,
+            sha256(&sha256(label)),
+        )
+    };
     // Off-curve holder.
-    let pkg = make_pkg_with(b"540-f3-holder", 100_000, off_curve_pubkey(), ops());
-    assert!(
-        matches!(
-            ExitPosition::new(pkg, payout_address(), anchor_address(), Network::Regtest),
-            Err(ExitWalletError::InvalidPubkey("holder pubkey"))
-        ),
+    assert_eq!(
+        vault_with(b"540-f3-holder", off_curve_pubkey(), ops()),
+        Err(ForceExitError::InvalidPubkey),
         "off-curve holder pubkey must be refused"
     );
     // Uncompressed-prefix holder (0x04 in a 33-byte slot).
     let mut uncompressed = holder_pubkey();
     uncompressed[0] = 0x04;
-    let pkg = make_pkg_with(b"540-f3-uncomp", 100_000, uncompressed, ops());
-    assert!(
-        ExitPosition::new(pkg, payout_address(), anchor_address(), Network::Regtest).is_err(),
+    assert_eq!(
+        vault_with(b"540-f3-uncomp", uncompressed, ops()),
+        Err(ForceExitError::InvalidPubkey),
         "uncompressed-prefix holder pubkey must be refused"
     );
     // Off-curve operator.
     let mut bad_ops = ops();
     bad_ops[1] = off_curve_pubkey();
-    let pkg = make_pkg_with(b"540-f3-op", 100_000, holder_pubkey(), bad_ops);
-    assert!(
-        matches!(
-            ExitPosition::new(pkg, payout_address(), anchor_address(), Network::Regtest),
-            Err(ExitWalletError::InvalidPubkey("operator pubkey"))
-        ),
+    assert_eq!(
+        vault_with(b"540-f3-op", holder_pubkey(), bad_ops),
+        Err(ForceExitError::InvalidPubkey),
         "off-curve operator pubkey must be refused"
     );
     // A position whose stored package is corrupted after
