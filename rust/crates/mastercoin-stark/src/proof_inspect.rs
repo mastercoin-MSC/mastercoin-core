@@ -50,6 +50,27 @@ pub fn parse_opened_evaluations(proof_bytes: &[u8]) -> Option<OpenedEvaluations>
     })
 }
 
+/// The `degree_bits` a serialized proof claims (Plonky3 v0.8.0:
+/// `log2(trace height)`). `None` on malformed input. Lets the
+/// B-2 height-pin regression assert what an honest proof carries
+/// and what a truncated-trace forgery would have to claim.
+pub fn parse_degree_bits(proof_bytes: &[u8]) -> Option<usize> {
+    let proof: StarkProof = bincode::deserialize(proof_bytes).ok()?;
+    Some(proof.degree_bits)
+}
+
+/// Re-serialize `proof_bytes` with its `degree_bits` replaced.
+/// Attack-regression helper for B-2: a proof that is otherwise
+/// the honest transcript but claims a different trace height
+/// must be refused by `verify_stark_proof`'s explicit pin.
+/// Encoding matches the prover/verifier (bincode fixint).
+pub fn with_degree_bits(proof_bytes: &[u8], degree_bits: usize) -> Option<Vec<u8>> {
+    use bincode::Options;
+    let mut proof: StarkProof = bincode::deserialize(proof_bytes).ok()?;
+    proof.degree_bits = degree_bits;
+    bincode::options().with_fixint_encoding().serialize(&proof).ok()
+}
+
 /// A base-field value read from an opened lane, if the lane lies
 /// in the base field (all extension coefficients above 0 vanish).
 /// The tx-loop Pass 1 recovery needs exactly this: it treated

@@ -111,6 +111,26 @@ pub fn prove_private_transfer(
         carry_in = c;
     }
 
+    let values = build_trace_values(network, asset, witness, limbs, carries);
+    let bytes = prove_trace_values(values, TRACE_HEIGHT, &pi)?;
+    Ok((statement, bytes))
+}
+
+/// Assemble the full `TRACE_HEIGHT x WIDTH` trace values for a
+/// witness with the given amount limbs and conservation carries.
+/// Poseidon2 rows are generated honestly from the witness amounts
+/// and keys; `limbs`/`carries` fill the side columns verbatim, so
+/// the honest prover passes the values it validated above while
+/// the B-3 attack regressions can pass malicious ones through
+/// `build_raw_trace_for_test` without `statement_for_witness`
+/// short-circuiting them.
+fn build_trace_values(
+    network: LedgerNetwork,
+    asset: AssetId,
+    witness: &TransferWitness,
+    limbs: [[u32; 4]; 4],
+    carries: [u32; 3],
+) -> Vec<Val> {
     let pk_in: [StarkDigest; 2] = core::array::from_fn(|i| witness.inputs[i].pk_hash(network));
     let cm_in: [StarkDigest; 2] =
         core::array::from_fn(|i| witness.inputs[i].commitment(network, asset));
@@ -220,11 +240,24 @@ pub fn prove_private_transfer(
             }
         }
     }
-    let trace = RowMajorMatrix::new(values, WIDTH);
+    values
+}
+
+/// Run `p3_uni_stark::prove` over the first `height` rows of
+/// `values` and serialize the proof, enforcing the 256 KiB cap.
+fn prove_trace_values(
+    values: Vec<Val>,
+    height: usize,
+    pi: &[Val],
+) -> Result<Vec<u8>, LedgerError> {
+    if values.len() < height * WIDTH {
+        return Err(LedgerError::InvalidStarkProof);
+    }
+    let trace = RowMajorMatrix::new(values[..height * WIDTH].to_vec(), WIDTH);
 
     let config = prover_config();
     let air = TransferAir::new();
-    let proof = p3_uni_stark::prove(&config, &air, trace, &pi)
+    let proof = p3_uni_stark::prove(&config, &air, trace, pi)
         .map_err(|_| LedgerError::InvalidStarkProof)?;
     // Pin the same bincode flavor the verifier reads (verifier.rs):
     // bincode 1.3's bare `serialize` is fixint while `options()`
@@ -236,5 +269,61 @@ pub fn prove_private_transfer(
     if bytes.len() > MAX_STARK_PROOF_BYTES {
         return Err(LedgerError::ProofTooLarge);
     }
-    Ok((statement, bytes))
+    Ok(bytes)
+}
+
+/// Raw trace handed to the B-2/B-3 attack regressions (Gemini
+/// red-team, PR #757 Round 9): public inputs plus the full
+/// 128-row trace values, built WITHOUT `statement_for_witness`
+/// or the prover's carry refusals, so a test can mutate side
+/// columns and then run the real `p3_uni_stark::prove` +
+/// `verify_stark_proof` against a malicious trace. Test support
+/// only; not part of the proving API.
+#[doc(hidden)]
+pub struct RawTraceForTest {
+    pub public_inputs: Vec<Val>,
+    pub values: Vec<Val>,
+}
+
+/// Build a raw trace for `statement`/`witness` with caller-chosen
+/// `limbs` and `carries`, bypassing every witness-level refusal
+/// (see `RawTraceForTest`). The only refusals left are the
+/// public-input canonicalization inside `build_public_inputs`.
+#[doc(hidden)]
+pub fn build_raw_trace_for_test(
+    network: LedgerNetwork,
+    asset: AssetId,
+    statement: &PrivateTransferStatement,
+    witness: &TransferWitness,
+    limbs: [[u32; 4]; 4],
+    carries: [u32; 3],
+) -> Result<RawTraceForTest, LedgerError> {
+    let pi_u32 = build_public_inputs(network, statement)?;
+    let public_inputs: Vec<Val> = pi_u32.iter().map(|&x| f(x)).collect();
+    let values = build_trace_values(network, asset, witness, limbs, carries);
+    Ok(RawTraceForTest { public_inputs, values })
+}
+
+/// Prove the first `height` rows of a raw trace with the real
+/// prover config (see `RawTraceForTest`). A malicious trace may
+/// make Plonky3's prover fail or panic on an internal assertion;
+/// both surface here as `InvalidStarkProof`, so a test can assert
+/// the single property that matters — no proof of a malicious
+/// trace ever verifies — without depending on where Plonky3
+/// stops it.
+#[doc(hidden)]
+pub fn prove_raw_trace_for_test(
+    values: &[Val],
+    height: usize,
+    pi: &[Val],
+) -> Result<Vec<u8>, LedgerError> {
+    let owned = values.to_vec();
+    let pi_owned = pi.to_vec();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        prove_trace_values(owned, height, &pi_owned)
+    }));
+    match result {
+        Ok(r) => r,
+        Err(_) => Err(LedgerError::InvalidStarkProof),
+    }
 }

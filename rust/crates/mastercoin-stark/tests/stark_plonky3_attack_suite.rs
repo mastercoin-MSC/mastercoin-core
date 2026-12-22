@@ -60,6 +60,59 @@ fn shield_proof() -> (mastercoin_ledger_core::PrivateTransferStatement, Vec<u8>,
     (stmt, proof, w)
 }
 
+/// B-3 helpers (Gemini red-team, PR #757 Round 9): build public
+/// statements and raw traces WITHOUT `statement_for_witness`, so
+/// malicious witnesses reach the real AIR instead of being
+/// refused by witness-level checks in <1 ms.
+fn limbs_of(amounts: [u64; 4]) -> [[u32; 4]; 4] {
+    core::array::from_fn(|n| {
+        core::array::from_fn(|k| ((amounts[n] >> (16 * k)) & 0xFFFF) as u32)
+    })
+}
+
+fn manual_statement(
+    w: &TransferWitness,
+    mode: PrivateDeltaMode,
+    delta_amount: u64,
+    bound_account: Option<[u8; 33]>,
+    merkle_root: [u8; 32],
+) -> mastercoin_ledger_core::PrivateTransferStatement {
+    mastercoin_ledger_core::PrivateTransferStatement {
+        asset: ASSET,
+        mode,
+        delta_amount,
+        bound_account,
+        merkle_root,
+        nullifiers: [
+            w.inputs[0].nullifier(NET, ASSET).to_bytes(),
+            w.inputs[1].nullifier(NET, ASSET).to_bytes(),
+        ],
+        new_commitments: [
+            w.outputs[0].commitment(NET, ASSET).to_bytes(),
+            w.outputs[1].commitment(NET, ASSET).to_bytes(),
+        ],
+    }
+}
+
+/// A raw malicious trace is refused iff the real prover errors
+/// on it or the real verifier rejects its proof. No mock
+/// verifier and no local stand-in for the AIR anywhere here.
+fn assert_raw_trace_refused(
+    stmt: &mastercoin_ledger_core::PrivateTransferStatement,
+    raw: &mastercoin_stark::prover::RawTraceForTest,
+) {
+    use mastercoin_stark::params::TRACE_HEIGHT;
+    use mastercoin_stark::prover::prove_raw_trace_for_test;
+    match prove_raw_trace_for_test(&raw.values, TRACE_HEIGHT, &raw.public_inputs) {
+        Ok(bytes) => assert_eq!(
+            verify_stark_proof(NET, stmt, &bytes),
+            Err(LedgerError::InvalidStarkProof),
+            "malicious raw trace produced a verifying proof"
+        ),
+        Err(_) => {}
+    }
+}
+
 #[test]
 fn valid_proof_verifies_and_fits_cap() {
     let (stmt, proof, _) = shield_proof();
@@ -265,6 +318,29 @@ fn attack_conservation_forgery_mint_refused() {
         &w,
     )
     .is_err());
+
+    // B-3 (Gemini red-team, PR #757 Round 9): the same mint as a
+    // RAW 128-row trace that bypasses `statement_for_witness`.
+    // Outputs 61 + 40 against a shield delta of 100, with note
+    // commitments, nullifiers, and limb range checks all honest
+    // for those amounts, so the carry-ripple conservation
+    // equations are the only AIR constraints that can refuse it:
+    // deleting the conservation block in `TransferAir::eval`
+    // makes this trace prove and verify, failing this test.
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (mut w, root) = shield_witness();
+    w.outputs[0].amount = 61; // 61 + 40 != 0 + 0 + 100
+    let stmt = manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([0, 0, 61, 40]),
+        [0, 0, 0],
+    )
+    .expect("raw mint trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
 }
 
 /// One real input note of `in_amount` (in a fresh tree) plus a
@@ -410,5 +486,235 @@ fn attack_carry_outside_signed_range_and_nonzero_top_refused() {
         )
         .is_err(),
         "nonzero-top-carry wrap mint must never produce a proof"
+    );
+
+    // B-3 (Gemini red-team, PR #757 Round 9): the same attacks as
+    // RAW 128-row traces through the real prover + verifier. The
+    // carry columns are the only mutated values, so only the
+    // carry-ripple block of `TransferAir::eval` (the per-limb
+    // equations plus the signed-range polynomial) can refuse
+    // them: deleting that block makes each trace below prove and
+    // verify, failing this test. (Deleting only the range
+    // polynomial is still caught by the equations themselves —
+    // defense in depth, since no honest u64 limbs can satisfy
+    // the equations with |carry| = 3.)
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (w, root) = shield_witness();
+    let stmt =
+        manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    // Carry outside the signed range: c_0 = 3.
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([0, 0, 60, 40]),
+        [3, 0, 0],
+    )
+    .expect("raw c0=3 trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+    // Wrong but in-range carry: c_0 = 1 unbalances limb 0 by
+    // 65536 while satisfying the range polynomial, so only the
+    // ripple equations refuse it.
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([0, 0, 60, 40]),
+        [1, 0, 0],
+    )
+    .expect("raw c0=1 trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+    // Nonzero top carry: u64::MAX in, shield 1, 0 + 0 out.
+    // Limbs 0..3 ripple with carries [1, 1, 1]; limb 3 balances
+    // only with a top carry of 1, which the AIR forces to 0, so
+    // the forced-zero top carry is the only refusing constraint.
+    let (w, root) = spend_witness(u64::MAX, [0, 0]);
+    let stmt =
+        manual_statement(&w, PrivateDeltaMode::Shield, 1, Some([2u8; 33]), root);
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([u64::MAX, 0, 0, 0]),
+        [1, 1, 1],
+    )
+    .expect("raw top-carry trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+}
+
+/// B-3 valued dummy, raw (Gemini red-team, PR #757 Round 9): a
+/// dummy input carrying 500, spent as 300 + 200 in Transfer
+/// mode. u64 conservation, note commitments, nullifiers, and
+/// range checks are all honest for these amounts, and the
+/// Merkle root binding is (correctly) skipped for dummies, so
+/// the dummy-zero block (`dummy * limb == 0`) is the only AIR
+/// constraint that can refuse it: deleting that block makes
+/// this trace prove and verify, failing this test.
+#[test]
+fn attack_valued_dummy_raw_trace_refused() {
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (mut w, root) = shield_witness();
+    w.inputs[0].amount = 500; // still is_dummy == true
+    w.outputs[0].amount = 300;
+    w.outputs[1].amount = 200;
+    let stmt = manual_statement(&w, PrivateDeltaMode::Transfer, 0, None, root);
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([500, 0, 300, 200]),
+        [0, 0, 0],
+    )
+    .expect("raw valued-dummy trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+}
+
+/// B-3 out-of-range limb, raw (Gemini red-team, PR #757
+/// Round 9): output 0's low limb set to 65536 in every row of
+/// an otherwise honest shield trace. The 16-bit range-check
+/// rows (limb == sum of 16 bits) and the note bindings refuse
+/// it; deleting the limb range-check block is caught here in
+/// combination with the bindings that read the same columns.
+#[test]
+fn attack_out_of_range_limb_raw_trace_refused() {
+    use mastercoin_stark::air::{C_LIMBS, WIDTH};
+    use mastercoin_stark::config::Val;
+    use mastercoin_stark::params::TRACE_HEIGHT;
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (w, root) = shield_witness();
+    let stmt =
+        manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    let mut raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([0, 0, 60, 40]),
+        [0, 0, 0],
+    )
+    .expect("raw trace builds");
+    // Note index 2 (output 0), limb 0: C_LIMBS + 4*2 + 0.
+    for r in 0..TRACE_HEIGHT {
+        raw.values[r * WIDTH + C_LIMBS + 8] = Val::new(65_536);
+    }
+    assert_raw_trace_refused(&stmt, &raw);
+}
+
+/// B-2 trace-height pin (Gemini red-team, PR #757 Round 9). An
+/// honest proof claims `degree_bits == 7 == log2(128)`; a proof
+/// claiming any other height, and a real 64-row trace, are both
+/// refused. This distinguishes the explicit pins from the
+/// HidingFriPcs hiding-budget coincidence in two ways: the
+/// tampered honest proof below was produced at height 128
+/// (where the budget is satisfied), so its refusal comes from
+/// the claimed height, and the AIR's `when_last_row` step pin
+/// makes a 64-row trace algebraically unsatisfiable (last step
+/// 63 != 127) regardless of any PCS parameter.
+#[test]
+fn attack_trace_height_pin_refuses_short_trace() {
+    use mastercoin_stark::params::{
+        EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT, TRACE_HEIGHT,
+    };
+    use mastercoin_stark::proof_inspect::{parse_degree_bits, with_degree_bits};
+    use mastercoin_stark::prover::{build_raw_trace_for_test, prove_raw_trace_for_test};
+
+    assert_eq!(EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT);
+    assert_eq!(1usize << EXPECTED_PROOF_DEGREE_BITS, TRACE_HEIGHT);
+    let (stmt, proof, _) = shield_proof();
+    let honest_bits = parse_degree_bits(&proof).expect("honest proof parses");
+    println!("honest proof degree_bits: {honest_bits} (expect {EXPECTED_PROOF_DEGREE_BITS})");
+    assert_eq!(
+        honest_bits, EXPECTED_PROOF_DEGREE_BITS,
+        "Plonky3 degree_bits for a 128-row trace must be log2(128) == 7"
+    );
+    verify_stark_proof(NET, &stmt, &proof).expect("honest proof still verifies");
+
+    // Same honest transcript, lying about its height.
+    for bits in [LOG_TRACE_HEIGHT - 1, LOG_TRACE_HEIGHT + 1] {
+        let forged = with_degree_bits(&proof, bits).expect("re-serialize");
+        assert_eq!(parse_degree_bits(&forged), Some(bits));
+        assert_eq!(
+            verify_stark_proof(NET, &stmt, &forged),
+            Err(LedgerError::InvalidStarkProof),
+            "proof claiming degree_bits={bits} must be refused by the height pin"
+        );
+    }
+
+    // A real truncated trace: the first 64 rows of the honest
+    // shield trace, proved at height 64. Rows 64..68 (output
+    // limb range checks) never execute in such a trace, which
+    // is exactly the forgery surface B-2 names.
+    let (w, root) = shield_witness();
+    let stmt64 =
+        manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt64,
+        &w,
+        limbs_of([0, 0, 60, 40]),
+        [0, 0, 0],
+    )
+    .expect("raw trace builds");
+    match prove_raw_trace_for_test(&raw.values, 64, &raw.public_inputs) {
+        Ok(bytes) => {
+            assert_eq!(
+                parse_degree_bits(&bytes),
+                Some(LOG_TRACE_HEIGHT - 1),
+                "a 64-row proof must claim degree_bits == 6"
+            );
+            assert_eq!(
+                verify_stark_proof(NET, &stmt64, &bytes),
+                Err(LedgerError::InvalidStarkProof),
+                "64-row proof must be refused"
+            );
+        }
+        Err(_) => {
+            // The prover itself refused the truncated trace;
+            // either way no 64-row proof verifies.
+        }
+    }
+}
+
+/// B-3 real-verifier coverage (Gemini red-team, PR #757
+/// Round 9): statement substitutions, the Mainnet gate, and
+/// the proof-size cap, all through `verify_stark_proof` on a
+/// real honest proof.
+#[test]
+fn attack_verifier_statement_substitutions_refused() {
+    let (stmt, proof, _) = shield_proof();
+    // Cross-asset mix: the notes were committed under ASSET.
+    let mut forged = stmt.clone();
+    forged.asset = ASSET + 1;
+    assert_eq!(
+        verify_stark_proof(NET, &forged, &proof),
+        Err(LedgerError::InvalidStarkProof),
+        "cross-asset statement must be refused"
+    );
+    // Bound-account substitution (relay hijack of the shield).
+    let mut forged = stmt.clone();
+    forged.bound_account = Some([3u8; 33]);
+    assert_eq!(
+        verify_stark_proof(NET, &forged, &proof),
+        Err(LedgerError::InvalidStarkProof),
+        "bound-account substitution must be refused"
+    );
+    // Mainnet is gated off before any proof work.
+    assert_eq!(
+        verify_stark_proof(LedgerNetwork::Mainnet, &stmt, &proof),
+        Err(LedgerError::InvalidStarkProof),
+        "Mainnet must refuse private-transfer proofs"
+    );
+    // One byte over the 256 KiB cap: ProofTooLarge, exactly.
+    let oversized = vec![0u8; MAX_STARK_PROOF_BYTES + 1];
+    assert_eq!(oversized.len(), 262_145);
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &oversized),
+        Err(LedgerError::ProofTooLarge),
+        "262145-byte proof must hit the cap"
     );
 }

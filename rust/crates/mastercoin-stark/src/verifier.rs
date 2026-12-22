@@ -6,7 +6,7 @@
 use crate::air::TransferAir;
 use crate::config::{verifier_config, StarkProof, Val};
 use crate::digest::StarkDigest;
-use crate::params::private_transfers_activated;
+use crate::params::{private_transfers_activated, EXPECTED_PROOF_DEGREE_BITS};
 use crate::poseidon2::{empty_root, hash_merkle_digest};
 use crate::public_inputs::build_public_inputs;
 use bincode::Options;
@@ -44,6 +44,16 @@ pub fn verify_stark_proof(
             eprintln!("verify_stark_proof: proof deserialization failed: {}", _e);
             LedgerError::InvalidStarkProof
         })?;
+    // Trace-height pin (Gemini red-team B-2, PR #757 Round 9):
+    // reject any proof that does not claim trace height 128
+    // before Plonky3 sees it, so a shorter-trace forgery (rows
+    // whose limb range checks, Merkle folds, or output
+    // commitments never execute) cannot ride on PCS parameter
+    // coincidences. The AIR enforces the same pin algebraically
+    // via its `when_last_row` step constraint.
+    if proof.degree_bits != EXPECTED_PROOF_DEGREE_BITS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     let config = verifier_config();
     let air = TransferAir::new();
     p3_uni_stark::verify(&config, &air, &proof, &pi).map_err(|_e| {

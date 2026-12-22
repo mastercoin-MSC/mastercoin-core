@@ -72,6 +72,22 @@ pub const PINNED_PLONKY3_VERSION: &str = "=0.8.0";
 /// Antony approval t794s2755, 9:15 AM ET 22 Dec 2026).
 pub const TRACE_HEIGHT: usize = 128;
 pub const LOG_TRACE_HEIGHT: usize = 7;
+
+/// The only `degree_bits` a valid proof may carry. In Plonky3
+/// v0.8.0 `p3_uni_stark::Proof.degree_bits` is `log2(trace
+/// height)` (the prover sets it from the trace's row count, and
+/// the verifier reconstructs the trace domain as
+/// `1 << degree_bits`), so trace height 128 pins it to exactly
+/// `LOG_TRACE_HEIGHT` (7) — not 7 + 1; the +1 forms that appear
+/// in the PCS layer are LDE/hiding domain sizes, not this field.
+/// `verify_stark_proof` rejects any other value before calling
+/// Plonky3, and the `attack_trace_height_pin_refuses_short_trace`
+/// regression asserts an honest proof carries exactly this value.
+/// (Gemini red-team B-2, PR #757 Round 9.)
+pub const EXPECTED_PROOF_DEGREE_BITS: usize = LOG_TRACE_HEIGHT;
+
+const _: () = assert!(TRACE_HEIGHT == 1 << LOG_TRACE_HEIGHT);
+const _: () = assert!(EXPECTED_PROOF_DEGREE_BITS == 7);
 pub const FRI_LOG_FINAL_POLY_LEN: usize = 0;
 /// HidingFriPcs requires at least `Challenge::DIMENSION` (5)
 /// random codewords to mask extension-field batching.

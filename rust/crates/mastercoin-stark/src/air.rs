@@ -235,6 +235,17 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for TransferAir {
         builder
             .when_transition()
             .assert_eq(vn(C_STEP), step.clone() + E::<AB>::ONE);
+        // Trace-height pin (Gemini red-team B-2, PR #757 Round 9):
+        // first row step == 0, every transition adds exactly 1, and
+        // the last row must be step == TRACE_HEIGHT - 1 (127), so
+        // the trace height is algebraically forced to exactly 128
+        // inside the AIR. A truncated trace (e.g. 64 rows, whose
+        // last step is 63) is unsatisfiable no matter what PCS
+        // parameters the prover uses; without this row the height
+        // rested on a HidingFriPcs hiding-budget coincidence.
+        builder
+            .when_last_row()
+            .assert_eq(step.clone(), k((crate::params::TRACE_HEIGHT - 1) as u32));
 
         // Constant side columns never change between rows.
         for c in CONST_START..CONST_END {
