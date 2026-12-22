@@ -1091,7 +1091,7 @@ pub fn resume_swap_from_journal(
     // witness[0] completed under the maker's spend share reveals
     // `s_maker` against the journaled refund presig, and `t + s_maker`
     // is the lock spend key.
-    'b4: {
+    'b4: loop {
         if rec.role != SwapRole::Taker || force_refund {
             break 'b4;
         }
