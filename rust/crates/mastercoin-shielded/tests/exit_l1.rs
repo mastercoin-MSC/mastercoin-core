@@ -1576,3 +1576,403 @@ fn gemini_b2_same_height_replacement_exit_txid_keeps_spent() {
     assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
     assert!(!ledger.is_note_spent(&pkg.note_commitment));
 }
+
+/// Gemini round 4 B-1: a heavier SHORTER fork (tip below the
+/// imported scan's height by 2+) that still confirms the exit
+/// must not un-spend it. Before the fix the re-confirmation
+/// search visited zero blocks whenever
+/// `scanned.block_height >= tip + 2` and rolled back a
+/// still-confirmed exit (RT-01 double-spend). Mutation:
+/// restoring the unclamped search anchor fails this test.
+#[test]
+fn gemini_r4_b1_shorter_fork_still_confirming_exit_keeps_spent() {
+    let pkg = make_pkg(b"vault-gemini-r4-b1", 100_000);
+    let registry = registry_with(&pkg);
+    // Exit at height 10, tip 12.
+    let mut chain = FakeChain::default();
+    for n in 1..=10 {
+        chain.append(&[], n);
+    }
+    chain.append(&[signed_exit_tx(&pkg)], 11); // height 10
+    chain.append(&[], 12);
+    chain.append(&[], 13); // tip 12
+    let scanned = scan_block_at_height(&chain, 10, &registry, 1)
+        .unwrap()
+        .exits[0]
+        .clone();
+    assert_eq!(scanned.block_height, 10);
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+    let mut ledger = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+        Ok(true)
+    );
+
+    // ATTACK: shorter heavier fork — the exit re-confirms at
+    // height 8 and that block is the tip (origin 10 >= tip 8 + 2).
+    chain.reorg_replace(8, &[signed_exit_tx(&pkg)], 99);
+    assert_eq!(chain.tip_height().unwrap(), 8);
+    let rescanned = scan_block_at_height(&chain, 8, &registry, 1).unwrap().exits[0].clone();
+    assert_eq!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+        Ok(false),
+        "ATTACK SUCCEEDED (B-1): exit still confirmed on shorter fork was un-spent"
+    );
+    assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    assert!(pool.spent_registry.is_pair_nullifier_spent(&pkg.nullifier));
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+    assert_eq!(
+        pool.spent_registry.l1_exit_record(&pkg.nullifier),
+        Some((pkg.note_commitment, rescanned.block_hash, 8)),
+        "recorded tuple must rebind to the shorter fork's confirming block"
+    );
+
+    // Genuine reorg-out on the shorter fork still rolls back.
+    chain.reorg_replace(8, &[], 77);
+    for n in 200..=202 {
+        chain.append(&[], n);
+    }
+    assert_eq!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &rescanned),
+        Ok(true)
+    );
+    assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+}
+
+/// Counting chain view for the B-2 bound test: records every
+/// raw-block fetch so the test can assert the re-confirmation
+/// scan is bounded and never fetches one block twice.
+struct CountingChain<'a> {
+    inner: &'a FakeChain,
+    raw_calls: std::cell::Cell<usize>,
+    fetched: std::cell::RefCell<Vec<[u8; 32]>>,
+}
+
+impl ConfirmedChainView for CountingChain<'_> {
+    fn tip_height(&self) -> Result<u32, String> {
+        self.inner.tip_height()
+    }
+    fn block_hash_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, String> {
+        self.inner.block_hash_at_height(height)
+    }
+    fn raw_block(&self, block_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+        self.raw_calls.set(self.raw_calls.get() + 1);
+        self.fetched.borrow_mut().push(*block_hash);
+        self.inner.raw_block(block_hash)
+    }
+}
+
+/// Gemini round 4 B-2: on a chain longer than the scan bound, a
+/// genuine reorg-out must NOT scan back to genesis (unbounded
+/// RPC/parse work, permanent failure on pruned nodes) and must
+/// NOT roll back on unproven absence either. With no vault-UTXO
+/// proof available from this view, the only sound outcomes are
+/// a bounded search that finds the exit or a fail-closed error
+/// that keeps the note spent. Boundary is asserted with the
+/// literal 144, not the constant under test (checklist B.10).
+/// Mutation: restoring the unbounded genesis scan fails the
+/// fetch-bound and duplicate-fetch assertions (and rolls back).
+#[test]
+fn gemini_r4_b2_long_chain_rollback_is_bounded_and_fails_closed() {
+    let pkg = make_pkg(b"vault-gemini-r4-b2", 100_000);
+    let registry = registry_with(&pkg);
+    // Exit at height 190 on a 200-block chain (tip 199).
+    let mut chain = FakeChain::default();
+    for n in 1..=190u32 {
+        chain.append(&[], n);
+    }
+    chain.append(&[signed_exit_tx(&pkg)], 191); // height 190
+    for n in 192..=200u32 {
+        chain.append(&[], n);
+    }
+    assert_eq!(chain.tip_height().unwrap(), 199);
+    let scanned = scan_block_at_height(&chain, 190, &registry, 1)
+        .unwrap()
+        .exits[0]
+        .clone();
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+    let mut ledger = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+        Ok(true)
+    );
+
+    // Genuine reorg-out: the exit block is replaced, tip rebuilt.
+    chain.reorg_replace(190, &[], 99);
+    for n in 300..=308u32 {
+        chain.append(&[], n);
+    }
+    assert_eq!(chain.tip_height().unwrap(), 199);
+
+    let counting = CountingChain {
+        inner: &chain,
+        raw_calls: std::cell::Cell::new(0),
+        fetched: std::cell::RefCell::new(Vec::new()),
+    };
+    let result =
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &counting, &scanned);
+    assert!(
+        result.is_err(),
+        "ATTACK/DoS SUCCEEDED (B-2): unbounded scan rolled back on a long chain: {result:?}"
+    );
+    assert!(
+        pool.spent_registry.is_note_spent(&pkg.note_commitment),
+        "fail-closed rollback refusal must keep the note spent"
+    );
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+    assert!(
+        counting.raw_calls.get() <= 144,
+        "re-confirmation scan fetched {} raw blocks, bound is 144",
+        counting.raw_calls.get()
+    );
+    let fetched = counting.fetched.borrow();
+    let unique: std::collections::BTreeSet<_> = fetched.iter().collect();
+    assert_eq!(
+        unique.len(),
+        fetched.len(),
+        "re-confirmation scan fetched the same block more than once"
+    );
+}
+
+/// Chain view whose tip ADVANCES mid-scan: the first raw-block
+/// fetch appends a new tip block containing the exit tx, as if
+/// the orphaned exit re-confirmed while the rollback scan ran.
+struct AdvancingChain {
+    inner: std::cell::RefCell<FakeChain>,
+    exit_tx: Transaction,
+    armed: std::cell::Cell<bool>,
+}
+
+impl ConfirmedChainView for AdvancingChain {
+    fn tip_height(&self) -> Result<u32, String> {
+        self.inner.borrow().tip_height()
+    }
+    fn block_hash_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, String> {
+        self.inner.borrow().block_hash_at_height(height)
+    }
+    fn raw_block(&self, block_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+        if self.armed.get() {
+            self.armed.set(false);
+            self.inner.borrow_mut().append(&[self.exit_tx.clone()], 555);
+        }
+        self.inner.borrow().raw_block(block_hash)
+    }
+}
+
+/// Gemini round 4 B-2 stale-tip race: the exit re-confirms in a
+/// new block mined WHILE the rollback scan is running. Reading
+/// the tip once and scanning only up to that stale tip un-spends
+/// a now-confirmed exit. Mutation: deleting the pre-commit tip
+/// re-check fails this test.
+#[test]
+fn gemini_r4_b2_reconfirmation_above_stale_tip_keeps_spent() {
+    let pkg = make_pkg(b"vault-gemini-r4-race", 100_000);
+    let registry = registry_with(&pkg);
+    let (mut chain, exit_height) = chain_with_exit(&pkg);
+    let scanned = scan_block_at_height(&chain, exit_height, &registry, 1)
+        .unwrap()
+        .exits[0]
+        .clone();
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+    let mut ledger = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+        Ok(true)
+    );
+
+    // Exit block reorgs out; the view will mine it back in at
+    // the new tip during the rollback scan.
+    chain.reorg_replace(exit_height, &[], 99);
+    for n in 100..=104 {
+        chain.append(&[], n);
+    }
+    let advancing = AdvancingChain {
+        inner: std::cell::RefCell::new(chain),
+        exit_tx: signed_exit_tx(&pkg),
+        armed: std::cell::Cell::new(true),
+    };
+    assert_eq!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &advancing, &scanned),
+        Ok(false),
+        "ATTACK SUCCEEDED (B-2 race): exit re-confirmed above the stale tip was un-spent"
+    );
+    assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+    // Rebound to the newly mined tip block (old tip 7 + 1).
+    let record = pool.spent_registry.l1_exit_record(&pkg.nullifier).unwrap();
+    assert_eq!(
+        record.2, 8,
+        "recorded tuple must rebind to the new tip block"
+    );
+}
+
+/// Chain view with a vault-UTXO proof (the `gettxout` answer a
+/// production `RpcChainView` gives), counting raw fetches so the
+/// pruned-node test can prove rollback needs no raw blocks.
+struct UtxoChain<'a> {
+    inner: &'a FakeChain,
+    unspent: Option<bool>,
+    raw_calls: std::cell::Cell<usize>,
+}
+
+impl ConfirmedChainView for UtxoChain<'_> {
+    fn tip_height(&self) -> Result<u32, String> {
+        self.inner.tip_height()
+    }
+    fn block_hash_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, String> {
+        self.inner.block_hash_at_height(height)
+    }
+    fn raw_block(&self, block_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+        self.raw_calls.set(self.raw_calls.get() + 1);
+        self.inner.raw_block(block_hash)
+    }
+    fn vault_outpoint_unspent(&self, _vault: &Outpoint) -> Result<Option<bool>, String> {
+        Ok(self.unspent)
+    }
+}
+
+fn long_chain_with_exit(pkg: &ExitPackage, registry: &BindingRegistry) -> (FakeChain, ScannedExit) {
+    let mut chain = FakeChain::default();
+    for n in 1..=190u32 {
+        chain.append(&[], n);
+    }
+    chain.append(&[signed_exit_tx(pkg)], 191); // height 190
+    for n in 192..=200u32 {
+        chain.append(&[], n);
+    }
+    let scanned = scan_block_at_height(&chain, 190, registry, 1)
+        .unwrap()
+        .exits[0]
+        .clone();
+    (chain, scanned)
+}
+
+/// Gemini round 4 B-2, pruned-node half: on a chain far longer
+/// than the scan bound, a genuine reorg-out still rolls back
+/// when the view proves the vault output unspent (the
+/// production `gettxout` path — no historical raw blocks, so
+/// pruning cannot strand the note); with the vault provably
+/// SPENT and no exit inside the bounded window, rollback
+/// fails closed instead. Mutation: treating a spent/unknown
+/// UTXO answer as proof of absence fails the second half.
+#[test]
+fn gemini_r4_b2_utxo_proof_rolls_back_long_chain_without_raw_scan() {
+    // (a) Vault unspent -> rollback succeeds, zero raw fetches.
+    {
+        let pkg = make_pkg(b"vault-gemini-r4-utxo", 100_000);
+        let registry = registry_with(&pkg);
+        let (mut chain, scanned) = long_chain_with_exit(&pkg, &registry);
+        let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+        register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+        let mut ledger = ExitLedger::new();
+        assert_eq!(
+            import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+            Ok(true)
+        );
+        chain.reorg_replace(190, &[], 99);
+        for n in 300..=308u32 {
+            chain.append(&[], n);
+        }
+        let view = UtxoChain {
+            inner: &chain,
+            unspent: Some(true),
+            raw_calls: std::cell::Cell::new(0),
+        };
+        assert_eq!(
+            rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &view, &scanned),
+            Ok(true),
+            "pruned-node rollback via vault-UTXO proof must succeed on a long chain"
+        );
+        assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
+        assert!(!ledger.is_note_spent(&pkg.note_commitment));
+        assert_eq!(
+            view.raw_calls.get(),
+            0,
+            "UTXO-proven rollback must not fetch any raw block (pruned-node safe)"
+        );
+    }
+    // (b) Vault spent, no exit in the bounded window -> Err,
+    //     note stays spent.
+    {
+        let pkg = make_pkg(b"vault-gemini-r4-utxo-b", 100_000);
+        let registry = registry_with(&pkg);
+        let (mut chain, scanned) = long_chain_with_exit(&pkg, &registry);
+        let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+        register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+        let mut ledger = ExitLedger::new();
+        assert_eq!(
+            import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+            Ok(true)
+        );
+        chain.reorg_replace(190, &[], 99);
+        for n in 300..=308u32 {
+            chain.append(&[], n);
+        }
+        let view = UtxoChain {
+            inner: &chain,
+            unspent: Some(false),
+            raw_calls: std::cell::Cell::new(0),
+        };
+        let result =
+            rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &view, &scanned);
+        assert!(
+            result.is_err(),
+            "ATTACK SUCCEEDED (B-2): rollback un-spent a vault provably spent on L1: {result:?}"
+        );
+        assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+        assert!(ledger.is_note_spent(&pkg.note_commitment));
+        assert!(view.raw_calls.get() <= 144);
+    }
+    // (c) Even with a vault-unspent proof, a FORGED scan whose
+    //     tuple does not match the recorded exit cannot roll
+    //     back: the pool's exact-tuple check still gates it.
+    {
+        let pkg = make_pkg(b"vault-gemini-r4-utxo-c", 100_000);
+        let registry = registry_with(&pkg);
+        let (mut chain, exit_height) = chain_with_exit(&pkg);
+        let scanned = scan_block_at_height(&chain, exit_height, &registry, 1)
+            .unwrap()
+            .exits[0]
+            .clone();
+        let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+        register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+        let mut ledger = ExitLedger::new();
+        assert_eq!(
+            import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+            Ok(true)
+        );
+        chain.reorg_replace(exit_height, &[], 99);
+        for n in 100..=104 {
+            chain.append(&[], n);
+        }
+        let mut forged = scanned.clone();
+        forged.block_hash = [0xEE; 32];
+        let view = UtxoChain {
+            inner: &chain,
+            unspent: Some(true),
+            raw_calls: std::cell::Cell::new(0),
+        };
+        assert!(
+            matches!(
+                rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &view, &forged),
+                Err(ExitL1Error::CanonicalRegistry(_))
+            ),
+            "ATTACK SUCCEEDED: forged scan rolled back via the UTXO path"
+        );
+        assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+        // The genuine scan still rolls back.
+        assert_eq!(
+            rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &view, &scanned),
+            Ok(true)
+        );
+        assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    }
+}
+

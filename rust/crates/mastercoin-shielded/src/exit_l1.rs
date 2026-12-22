@@ -85,6 +85,19 @@ pub const DUST_LIMIT_SATS: u64 = 546;
 pub const MAX_OPRETURN_LEN: usize = 80;
 /// Serialized block header length.
 pub const BLOCK_HEADER_LEN: usize = 80;
+/// Hard bound on raw blocks the reorg re-confirmation search in
+/// [`rollback_reorged_scanned_exit`] will fetch and parse. This
+/// is a work/DoS bound, NOT a reorg-depth safety assumption:
+/// when the bounded search cannot prove the exit absent (the
+/// whole best chain was not covered and the chain view gives
+/// no vault-UTXO proof), rollback fails closed and the note
+/// stays spent. 144 blocks is roughly a day of Bitcoin blocks,
+/// far beyond any plausible re-confirmation shift.
+pub const MAX_RECONFIRMATION_SCAN_BLOCKS: u32 = 144;
+/// How many times [`rollback_reorged_scanned_exit`] restarts
+/// its check when the best-chain tip moves mid-scan before
+/// failing closed (the caller may simply retry).
+pub const MAX_ROLLBACK_TIP_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExitL1Error {
@@ -569,6 +582,22 @@ pub trait ConfirmedChainView {
     fn block_hash_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, String>;
     /// Raw serialized block for `block_hash`, if the view has it.
     fn raw_block(&self, block_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String>;
+    /// Whether `vault` is provably still an unspent output of
+    /// the best chain: `Ok(Some(true))` only for a confirmed
+    /// best-chain UTXO proof at the view's current tip (never a
+    /// mempool answer), `Ok(Some(false))` when the output is
+    /// spent or does not exist, and `Ok(None)` when this view
+    /// cannot prove either (the default). The reorg rollback
+    /// uses `Some(true)` as an O(1) proof that no vault spend
+    /// is confirmed anywhere on the best chain, which is what
+    /// makes rollback work on pruned nodes that cannot serve
+    /// historical raw blocks; `None` always degrades to the
+    /// bounded block search plus fail-closed refusal, never to
+    /// an assumption. Implementations must return `None`, not
+    /// a guess, whenever the proof is stale or ambiguous.
+    fn vault_outpoint_unspent(&self, _vault: &Outpoint) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
 }
 
 /// A parsed block header (80-byte serialized form).
@@ -1199,10 +1228,32 @@ pub fn import_scanned_exit_canonical(
 /// Returns `Ok(false)` — touching nothing — while the best chain
 /// still has `scanned.block_hash` at `scanned.block_height` (the
 /// exit stands; confirmation depth is irrelevant to rollback).
-/// Once that height holds a different block (or none), the exit is
-/// reorged out and `ShieldedPoolState::rollback_confirmed_l1_exit`
-/// un-spends the note on both the canonical registry and the
-/// ledger, returning `Ok(true)`.
+/// Once that height holds a different block (or none), the exit
+/// is un-spent on both the canonical registry and the ledger
+/// (`Ok(true)`) only after absence is PROVEN, by one of:
+///
+/// - a best-chain vault-UTXO proof
+///   ([`ConfirmedChainView::vault_outpoint_unspent`]) — the O(1)
+///   path that also works on pruned nodes; or
+/// - a nearest-first re-confirmation search that covered the
+///   WHOLE best chain within [`MAX_RECONFIRMATION_SCAN_BLOCKS`]
+///   without finding any unilateral spend of the vault.
+///
+/// If the search instead FINDS a still-confirmed unilateral
+/// spend of the same vault (same tx at a shifted height, a
+/// different exit tx, a heavier shorter fork, or a
+/// re-confirmation above the tip snapshotted when the check
+/// started), the note stays spent, the recorded confirming
+/// tuple rebinds to the block that confirms it now, and the
+/// result is `Ok(false)`. If neither proof is available — the
+/// bounded search did not cover the chain and no UTXO proof
+/// exists, a named block cannot be fetched/parsed, or the tip
+/// keeps moving — the result is `Err` and nothing is un-spent
+/// (fail closed; the caller may retry). Before either commit
+/// the tip (height AND hash) is re-checked against the
+/// snapshot the decision was made on, and the whole check
+/// restarts if it moved, so an exit that re-confirms mid-scan
+/// is never un-spent from a stale view.
 ///
 /// The rollback is refused (`CanonicalRegistry(..)`, mutating
 /// neither side) when the registry holds no rollable L1-exit mark
@@ -1215,87 +1266,170 @@ pub fn rollback_reorged_scanned_exit(
     chain: &dyn ConfirmedChainView,
     scanned: &ScannedExit,
 ) -> ExitL1Result<bool> {
-    let tip = chain.tip_height().map_err(ExitL1Error::Chain)?;
-    if scanned.block_height <= tip {
-        match chain
-            .block_hash_at_height(scanned.block_height)
-            .map_err(ExitL1Error::Chain)?
-        {
-            Some(h) if h == scanned.block_hash => return Ok(false),
-            _ => {}
+    for _attempt in 0..MAX_ROLLBACK_TIP_ATTEMPTS {
+        let tip = chain.tip_height().map_err(ExitL1Error::Chain)?;
+        let tip_hash = chain
+            .block_hash_at_height(tip)
+            .map_err(ExitL1Error::Chain)?;
+        if scanned.block_height <= tip {
+            match chain
+                .block_hash_at_height(scanned.block_height)
+                .map_err(ExitL1Error::Chain)?
+            {
+                // The confirming block stands; keeping the note
+                // spent is safe regardless of later tip motion.
+                Some(h) if h == scanned.block_hash => return Ok(false),
+                _ => {}
+            }
+        }
+        match assess_vault_exit(registry, chain, scanned, tip)? {
+            Some(found) => {
+                if !tip_unchanged(chain, tip, tip_hash)? {
+                    continue;
+                }
+                // Still confirmed: keep it spent and rebind the
+                // recorded tuple to the block that confirms it
+                // now, so a later genuine reorg-out rolls back
+                // by naming the CURRENT block. A rebind refusal
+                // (e.g. no rollable mark was ever imported)
+                // propagates and un-spends nothing.
+                pool.rebind_confirmed_l1_exit_at(
+                    ledger,
+                    registry,
+                    Some(&scanned.evidence),
+                    found.block_hash,
+                    found.block_height,
+                )
+                .map_err(ExitL1Error::CanonicalRegistry)?;
+                return Ok(false);
+            }
+            None => {
+                if !tip_unchanged(chain, tip, tip_hash)? {
+                    continue;
+                }
+                // The pool additionally requires the scanned
+                // (block_hash, height) to match the recorded
+                // spent tuple, so a forged or cross-note scan
+                // cannot un-spend an exit even when this
+                // function's chain check passes.
+                return pool
+                    .rollback_confirmed_l1_exit_at(
+                        ledger,
+                        registry,
+                        Some(&scanned.evidence),
+                        scanned.block_hash,
+                        scanned.block_height,
+                    )
+                    .map_err(ExitL1Error::CanonicalRegistry);
+            }
         }
     }
-    // Gemini round 3 B-2: the original block is gone from its
-    // height, but the exit may still be confirmed — the same
-    // tx at a shifted height, or a DIFFERENT unilateral exit
-    // tx spending the same vault. Search the WHOLE best chain
-    // (nearest heights first) for any proven unilateral spend
-    // of this vault before un-spending anything; presence is
-    // matched by vault outpoint, never by `scanned.txid`.
-    // Any chain-view/parse failure aborts (fail closed: no
-    // rollback on unproven absence).
-    if let Some(found) = find_confirmed_vault_exit(registry, chain, scanned, tip)? {
-        // Still confirmed: keep it spent and rebind the
-        // recorded tuple to the block that confirms it now,
-        // so a later genuine reorg-out rolls back by naming
-        // the CURRENT block. A rebind refusal (e.g. no
-        // rollable mark was ever imported) propagates and
-        // un-spends nothing.
-        pool.rebind_confirmed_l1_exit_at(
-            ledger,
-            registry,
-            Some(&scanned.evidence),
-            found.block_hash,
-            found.block_height,
-        )
-        .map_err(ExitL1Error::CanonicalRegistry)?;
-        return Ok(false);
-    }
-    // B-2: the pool additionally requires the scanned
-    // (block_hash, height) to match the recorded spent tuple,
-    // so a forged or cross-note scan cannot un-spend an exit
-    // even when this function's chain check passes.
-    pool.rollback_confirmed_l1_exit_at(
-        ledger,
-        registry,
-        Some(&scanned.evidence),
-        scanned.block_hash,
-        scanned.block_height,
-    )
-    .map_err(ExitL1Error::CanonicalRegistry)
+    Err(ExitL1Error::Chain(
+        "best-chain tip kept moving during the rollback re-confirmation check; \
+         refusing to roll back from a stale view (retry)"
+            .to_string(),
+    ))
 }
 
-/// Gemini round 3 B-2: search the whole best chain for ANY
-/// proven unilateral exit of `scanned`'s vault (same tx at a
-/// shifted height, or a different exit tx for the same vault),
-/// returning its current provenance. Heights are visited
-/// nearest-first from `scanned.block_height`; a height with no
-/// block in the view cannot contain the exit and is skipped,
-/// while a block the view names but cannot produce, or whose
-/// bytes do not hash/parse to it, aborts the search (`Err`) so
-/// rollback never rests on unproven absence.
-fn find_confirmed_vault_exit(
+/// Whether the best chain still ends at exactly (`tip`,
+/// `tip_hash`). Equal tip hash cryptographically binds the
+/// whole chain below it, so a decision made against that
+/// snapshot still describes the current best chain.
+fn tip_unchanged(
+    chain: &dyn ConfirmedChainView,
+    tip: u32,
+    tip_hash: Option<[u8; 32]>,
+) -> ExitL1Result<bool> {
+    let now = chain.tip_height().map_err(ExitL1Error::Chain)?;
+    if now != tip {
+        return Ok(false);
+    }
+    Ok(chain
+        .block_hash_at_height(tip)
+        .map_err(ExitL1Error::Chain)?
+        == tip_hash)
+}
+
+/// Decide, against the best chain up to `tip`, whether a
+/// unilateral exit of `scanned`'s vault is still confirmed:
+/// `Ok(Some(found))` with its current provenance,
+/// `Ok(None)` only when absence is proven (vault-UTXO proof,
+/// or an exhaustive whole-chain search), and `Err` whenever
+/// absence is unproven so rollback fails closed. Presence is
+/// matched by vault outpoint, never by `scanned.txid`.
+fn assess_vault_exit(
     registry: &BindingRegistry,
     chain: &dyn ConfirmedChainView,
     scanned: &ScannedExit,
     tip: u32,
 ) -> ExitL1Result<Option<ScannedExit>> {
     let vault = scanned.evidence.vault_outpoint;
-    let origin = scanned.block_height;
-    let mut d: u32 = 0;
+    // O(1) proof of absence: a vault output that is still an
+    // unspent best-chain UTXO cannot have ANY confirmed spend.
+    // This is also the only absence proof available on pruned
+    // nodes, which cannot serve historical raw blocks.
+    if let Some(true) = chain
+        .vault_outpoint_unspent(&vault)
+        .map_err(ExitL1Error::Chain)?
+    {
+        return Ok(None);
+    }
+    let (found, exhaustive) =
+        scan_for_vault_exit(registry, chain, &vault, scanned.block_height, tip)?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    if exhaustive {
+        return Ok(None);
+    }
+    Err(ExitL1Error::Chain(format!(
+        "refusing L1-exit rollback: no vault-UTXO proof and the \
+         {MAX_RECONFIRMATION_SCAN_BLOCKS}-block re-confirmation search did not \
+         cover the whole best chain (tip {tip}), so absence of a confirmed \
+         vault exit is unproven"
+    )))
+}
+
+/// Nearest-first search for ANY proven unilateral exit of
+/// `vault` on the best chain `0..=tip`, fetching at most
+/// [`MAX_RECONFIRMATION_SCAN_BLOCKS`] raw blocks, each height
+/// at most once. Returns the found exit plus whether the
+/// search covered every height (`exhaustive`). The anchor is
+/// clamped to the tip so a scan imported above a since-shortened
+/// chain still starts on a real best-chain block. A height with
+/// no block in the view cannot contain the exit and is skipped,
+/// while a block the view names but cannot produce, or whose
+/// bytes do not hash/parse to it, aborts (`Err`) so rollback
+/// never rests on unproven absence.
+fn scan_for_vault_exit(
+    registry: &BindingRegistry,
+    chain: &dyn ConfirmedChainView,
+    vault: &Outpoint,
+    origin: u32,
+    tip: u32,
+) -> ExitL1Result<(Option<ScannedExit>, bool)> {
+    let anchor = u64::from(origin.min(tip));
+    let tip = u64::from(tip);
+    let mut searched: u32 = 0;
+    let mut d: u64 = 0;
     loop {
-        let mut tried_any = false;
-        for h in [origin.checked_add(d), origin.checked_sub(d)] {
-            let Some(h) = h else { continue };
-            if d > 0 && h == origin {
-                continue;
-            }
+        // Heights at distance `d` from the anchor, upward first,
+        // each visited exactly once (`d == 0` yields only the
+        // anchor itself).
+        let up = anchor + d;
+        let down = if d == 0 { None } else { anchor.checked_sub(d) };
+        for h in [Some(up), down].into_iter().flatten() {
             if h > tip {
                 continue;
             }
-            tried_any = true;
+            if searched >= MAX_RECONFIRMATION_SCAN_BLOCKS {
+                return Ok((None, false));
+            }
+            searched += 1;
+            let h32 = u32::try_from(h)
+                .map_err(|_| ExitL1Error::Chain(format!("best-chain height {h} overflows u32")))?;
             let Some(hash) = chain
-                .block_hash_at_height(h)
+                .block_hash_at_height(h32)
                 .map_err(ExitL1Error::Chain)?
             else {
                 continue;
@@ -1305,29 +1439,28 @@ fn find_confirmed_vault_exit(
                 .map_err(ExitL1Error::Chain)?
                 .ok_or_else(|| {
                     ExitL1Error::Chain(format!(
-                        "best-chain block at height {h} could not be fetched"
+                        "best-chain block at height {h32} could not be fetched"
                     ))
                 })?;
             let block = parse_block(&raw)?;
             if block.block_hash != hash {
                 return Err(ExitL1Error::WrongBlock);
             }
-            let scan = extract_exits(&block, h, 1, registry);
+            let scan = extract_exits(&block, h32, 1, registry);
             if let Some(found) = scan
                 .exits
                 .into_iter()
-                .find(|e| e.evidence.vault_outpoint == vault)
+                .find(|e| e.evidence.vault_outpoint == *vault)
             {
-                return Ok(Some(found));
+                return Ok((Some(found), false));
             }
         }
-        if !tried_any && d > 0 {
-            return Ok(None);
+        // Both directions exhausted: every height in `0..=tip`
+        // was visited, so absence is proven by the search.
+        if d >= anchor && anchor + d >= tip {
+            return Ok((None, true));
         }
-        d = match d.checked_add(1) {
-            Some(next) => next,
-            None => return Ok(None),
-        };
+        d += 1;
     }
 }
 
@@ -1471,6 +1604,21 @@ impl RpcChainView {
             .ok_or("unterminated result")?;
         Ok(resp[start..end].to_string())
     }
+    fn str_field(resp: &str, field: &str) -> Option<String> {
+        let marker = format!("\"{field}\":\"");
+        let start = resp.find(&marker).map(|i| i + marker.len())?;
+        let end = resp[start..].find('"').map(|i| start + i)?;
+        Some(resp[start..end].to_string())
+    }
+    fn u64_field(resp: &str, field: &str) -> Option<u64> {
+        let marker = format!("\"{field}\":");
+        let start = resp.find(&marker).map(|i| i + marker.len())?;
+        let digits: String = resp[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse().ok()
+    }
 }
 
 impl ConfirmedChainView for RpcChainView {
@@ -1479,13 +1627,55 @@ impl ConfirmedChainView for RpcChainView {
         u32::try_from(n).map_err(|_| "block count overflows u32".to_string())
     }
     fn block_hash_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, String> {
-        if height > self.tip_height()? {
+        // No per-call `getblockcount`: `getblockhash` itself
+        // refuses heights above the tip, and that refusal maps
+        // to `None` (no best-chain block at this height). Any
+        // other RPC failure propagates so callers fail closed.
+        match self.client.get_block_hash(height as u64) {
+            Ok(hex) => Ok(Some(
+                hash_from_display_hex(&hex).map_err(|e| e.to_string())?,
+            )),
+            Err(e) if e.to_lowercase().contains("out of range") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn vault_outpoint_unspent(&self, vault: &Outpoint) -> Result<Option<bool>, String> {
+        // `gettxout <txid> <vout> false`: best-chain UTXO set
+        // only (no mempool), served by pruned nodes too.
+        let resp = self.client.call_raw(
+            "gettxout",
+            &format!(
+                r#"["{}",{},false]"#,
+                display_hex(&vault.tx_hash),
+                vault.vout
+            ),
+        )?;
+        let idx = resp
+            .find("\"result\":")
+            .ok_or_else(|| format!("missing gettxout result: {resp}"))?;
+        let rest = resp[idx + "\"result\":".len()..].trim_start();
+        if rest.starts_with("null") {
+            return Ok(Some(false));
+        }
+        if !rest.starts_with('{') {
+            return Err(format!("unexpected gettxout result: {resp}"));
+        }
+        let best = Self::str_field(&resp, "bestblock")
+            .ok_or_else(|| format!("gettxout without bestblock: {resp}"))?;
+        let confs = Self::u64_field(&resp, "confirmations")
+            .ok_or_else(|| format!("gettxout without confirmations: {resp}"))?;
+        if confs == 0 {
             return Ok(None);
         }
-        let hex = self.client.get_block_hash(height as u64)?;
-        Ok(Some(
-            hash_from_display_hex(&hex).map_err(|e| e.to_string())?,
-        ))
+        let best_hash = hash_from_display_hex(&best).map_err(|e| e.to_string())?;
+        // The proof counts only at the CURRENT tip: if the
+        // chain moved since `gettxout` answered, say `None`
+        // (unknown) and let the caller retry/fall back.
+        let tip = self.tip_height()?;
+        match self.block_hash_at_height(tip)? {
+            Some(h) if h == best_hash => Ok(Some(true)),
+            _ => Ok(None),
+        }
     }
     fn raw_block(&self, block_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
         let resp = self

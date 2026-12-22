@@ -78,7 +78,7 @@ use mastercoin_shielded::force_exit::{
     EXIT_MARKER,
 };
 use mastercoin_shielded::pool_server::{
-    key_image_link_token, link_token_binding_for_sk, prove_link_token_binding,
+    link_token_binding_for_sk, prove_link_token_binding,
     verify_link_token_binding, LineageState, LinkTokenBindingProof, ShieldedPoolServer,
     ShieldedPoolState, SpentHow,
 };
