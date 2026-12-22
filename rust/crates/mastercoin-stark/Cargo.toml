@@ -33,6 +33,6 @@ p3-poseidon2-air = "=0.8.0"
 p3-sha256 = "=0.8.0"
 p3-symmetric = "=0.8.0"
 p3-uni-stark = "=0.8.0"
-rand = { version = "0.10", features = ["std_rng", "os_rng", "thread_rng"] }
+rand = { version = "0.10", features = ["std_rng", "sys_rng", "thread_rng"] }
 serde = { version = "1.0", features = ["derive"] }
 bincode = "1.3"

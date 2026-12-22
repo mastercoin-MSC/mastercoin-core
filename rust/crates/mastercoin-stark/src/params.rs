@@ -72,7 +72,9 @@ pub const PINNED_PLONKY3_VERSION: &str = "=0.8.0";
 pub const TRACE_HEIGHT: usize = 128;
 pub const LOG_TRACE_HEIGHT: usize = 7;
 pub const FRI_LOG_FINAL_POLY_LEN: usize = 0;
-pub const NUM_RANDOM_CODEWORDS: usize = 4;
+/// HidingFriPcs requires at least `Challenge::DIMENSION` (5)
+/// random codewords to mask extension-field batching.
+pub const NUM_RANDOM_CODEWORDS: usize = 5;
 
 /// Number of BabyBear public inputs in the unified AIR (§2.1).
 pub const PUBLIC_INPUTS_LEN: usize = 69;

@@ -17,7 +17,7 @@
 use core::borrow::Borrow;
 
 use crate::params::{OP_TAG_MERKLE_NODE, OP_TAG_NOTE, OP_TAG_NULLIFIER, OP_TAG_PK};
-use p3_air::{Air, AirBuilder, BaseAir};
+use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_baby_bear::{
     BabyBear, GenericPoseidon2LinearLayersBabyBear, BABYBEAR_POSEIDON2_RC_24_EXTERNAL_FINAL,
     BABYBEAR_POSEIDON2_RC_24_EXTERNAL_INITIAL, BABYBEAR_POSEIDON2_RC_24_INTERNAL,
@@ -94,6 +94,10 @@ impl Default for TransferAir {
 impl<F> BaseAir<F> for TransferAir {
     fn width(&self) -> usize {
         WIDTH
+    }
+
+    fn num_public_values(&self) -> usize {
+        crate::params::PUBLIC_INPUTS_LEN
     }
 }
 
