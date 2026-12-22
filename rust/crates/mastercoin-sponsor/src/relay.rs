@@ -537,6 +537,7 @@ impl GaslessRelay {
     ) -> Result<Self, String> {
         policy.validate()?;
         let epoch_budget = EpochBudgetTracker::open(budget_wal_path)?;
+        let initial_ratchet_step = epoch_budget.ratchet_high_water();
         let mut observed_utxo_kinds = Vec::new();
         for u in &initial_utxos {
             if !observed_utxo_kinds.contains(&u.kind) {
@@ -565,7 +566,7 @@ impl GaslessRelay {
                 fee_quote_override: None,
                 live_fee_quote_conf_target: None,
                 quantum_hygiene: QuantumHygienePolicy::Permissive,
-                next_ratchet_step: 0,
+                next_ratchet_step: initial_ratchet_step,
                 utxo_ratchet_steps: HashMap::new(),
                 lease_change_steps: HashMap::new(),
             }),
@@ -783,6 +784,9 @@ impl GaslessRelay {
         }
         if let Some(step) = ratchet_step {
             let _ = derive_sponsor_ratchet_key(&self.sponsor_key, self.network, step)?;
+            if step > guard.epoch_budget.ratchet_high_water() {
+                guard.epoch_budget.reserve_ratchet_step(step, &utxo.outpoint.txid, utxo.outpoint.vout)?;
+            }
             guard
                 .utxo_ratchet_steps
                 .insert((utxo.outpoint.txid, utxo.outpoint.vout), step);
@@ -1026,6 +1030,13 @@ impl GaslessRelay {
                         ));
                     }
                 };
+                // Reserve + fsync BEFORE deriving/exposing the ratcheted change key.
+                if let Err(e) = guard.epoch_budget.reserve_ratchet_step(next_step, &sponsor_utxo.outpoint.txid, sponsor_utxo.outpoint.vout) {
+                    guard.pool.return_utxo(sponsor_utxo);
+                    guard.quotas.rollback_last(&canonical_sender, now_unix);
+                    return Err(PrepareError::Rejected(e));
+                }
+                guard.next_ratchet_step = next_step;
                 match derive_sponsor_ratchet_address(
                     &self.sponsor_key,
                     self.network,

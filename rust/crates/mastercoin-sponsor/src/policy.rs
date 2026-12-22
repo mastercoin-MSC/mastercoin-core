@@ -270,6 +270,7 @@ pub struct EpochBudgetTracker {
     pinned_expired_sats: u64,
     reservations: HashMap<String, BudgetReservation>,
     wal_path: Option<PathBuf>,
+    ratchet_high_water: u64,
 }
 
 impl EpochBudgetTracker {
@@ -288,6 +289,7 @@ impl EpochBudgetTracker {
             pinned_expired_sats: 0,
             reservations: HashMap::new(),
             wal_path: None,
+            ratchet_high_water: 0,
         };
 
         if let Some(path) = wal_path {
@@ -484,6 +486,38 @@ impl EpochBudgetTracker {
                         .ok_or_else(|| {
                             "corrupted budget WAL: pinned_expired_sats overflow".to_string()
                         })?;
+                }
+                "RATCHET" => {
+                    if parts.len() != 4 {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: invalid RATCHET arity",
+                            line_no + 1
+                        ));
+                    }
+                    let step = Self::parse_strict_wal_u64(parts[2], "ratchet_step")?;
+                    if step == 0 {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: zero RATCHET step",
+                            line_no + 1
+                        ));
+                    }
+                    let (txid_hex, vout_str) = parts[3].split_once(':').ok_or_else(|| {
+                        format!("corrupted budget WAL at line {}: invalid RATCHET outpoint", line_no + 1)
+                    })?;
+                    if txid_hex.len() != 64 || !txid_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("corrupted budget WAL at line {}: invalid RATCHET txid", line_no + 1));
+                    }
+                    let _vout = Self::parse_strict_wal_u64(vout_str, "ratchet_vout")?;
+                    if _vout > u32::MAX as u64 {
+                        return Err(format!("corrupted budget WAL at line {}: RATCHET vout overflow", line_no + 1));
+                    }
+                    if step <= self.ratchet_high_water {
+                        return Err(format!(
+                            "corrupted budget WAL at line {}: RATCHET step {} not above high-water {}",
+                            line_no + 1, step, self.ratchet_high_water
+                        ));
+                    }
+                    self.ratchet_high_water = step;
                 }
                 other => {
                     return Err(format!(
@@ -731,6 +765,29 @@ impl EpochBudgetTracker {
         self.reservations.remove(reservation_id);
         self.pinned_expired_sats = new_pinned;
         Ok(true)
+    }
+
+    /// Highest quantum-ratchet step reserved (and fsynced) so far; `0` means none.
+    pub fn ratchet_high_water(&self) -> u64 {
+        self.ratchet_high_water
+    }
+
+    /// Reserve `step` in the WAL (fsynced) BEFORE any key at that step is exposed or used to sign.
+    /// Fails closed if `step` was already reserved, so a crash/restart can never reuse a step.
+    pub fn reserve_ratchet_step(&mut self, step: u64, txid: &[u8; 32], vout: u32) -> Result<u64, String> {
+        if step == 0 {
+            return Err("ratchet step must be >= 1".to_string());
+        }
+        if step <= self.ratchet_high_water {
+            return Err(format!(
+                "ratchet step {} already reserved (high-water {})",
+                step, self.ratchet_high_water
+            ));
+        }
+        let txid_hex: String = txid.iter().map(|b| format!("{b:02x}")).collect();
+        self.append_wal_line(&format!("V1 RATCHET {} {}:{}", step, txid_hex, vout))?;
+        self.ratchet_high_water = step;
+        Ok(step)
     }
 
     /// Return a synchronized point-in-time snapshot of the current epoch budget state.
