@@ -1222,21 +1222,34 @@ pub fn rollback_reorged_scanned_exit(
             .map_err(ExitL1Error::Chain)?
         {
             Some(h) if h == scanned.block_hash => return Ok(false),
-            Some(replacement) => {
-                // B-2 (1-block reorg with re-confirmation): the
-                // same exit tx commonly re-confirms in the
-                // replacement block. Rescan that block for this
-                // exact exit before un-spending anything: if it
-                // still verifies on the best chain, the exit
-                // stands and the stale scan changes nothing.
-                let mut candidate = scanned.clone();
-                candidate.block_hash = replacement;
-                if verify_scanned_exit(registry, chain, &candidate, 1).is_ok() {
-                    return Ok(false);
-                }
-            }
-            None => {}
+            _ => {}
         }
+    }
+    // Gemini round 3 B-2: the original block is gone from its
+    // height, but the exit may still be confirmed — the same
+    // tx at a shifted height, or a DIFFERENT unilateral exit
+    // tx spending the same vault. Search the WHOLE best chain
+    // (nearest heights first) for any proven unilateral spend
+    // of this vault before un-spending anything; presence is
+    // matched by vault outpoint, never by `scanned.txid`.
+    // Any chain-view/parse failure aborts (fail closed: no
+    // rollback on unproven absence).
+    if let Some(found) = find_confirmed_vault_exit(registry, chain, scanned, tip)? {
+        // Still confirmed: keep it spent and rebind the
+        // recorded tuple to the block that confirms it now,
+        // so a later genuine reorg-out rolls back by naming
+        // the CURRENT block. A rebind refusal (e.g. no
+        // rollable mark was ever imported) propagates and
+        // un-spends nothing.
+        pool.rebind_confirmed_l1_exit_at(
+            ledger,
+            registry,
+            Some(&scanned.evidence),
+            found.block_hash,
+            found.block_height,
+        )
+        .map_err(ExitL1Error::CanonicalRegistry)?;
+        return Ok(false);
     }
     // B-2: the pool additionally requires the scanned
     // (block_hash, height) to match the recorded spent tuple,
@@ -1250,6 +1263,72 @@ pub fn rollback_reorged_scanned_exit(
         scanned.block_height,
     )
     .map_err(ExitL1Error::CanonicalRegistry)
+}
+
+/// Gemini round 3 B-2: search the whole best chain for ANY
+/// proven unilateral exit of `scanned`'s vault (same tx at a
+/// shifted height, or a different exit tx for the same vault),
+/// returning its current provenance. Heights are visited
+/// nearest-first from `scanned.block_height`; a height with no
+/// block in the view cannot contain the exit and is skipped,
+/// while a block the view names but cannot produce, or whose
+/// bytes do not hash/parse to it, aborts the search (`Err`) so
+/// rollback never rests on unproven absence.
+fn find_confirmed_vault_exit(
+    registry: &BindingRegistry,
+    chain: &dyn ConfirmedChainView,
+    scanned: &ScannedExit,
+    tip: u32,
+) -> ExitL1Result<Option<ScannedExit>> {
+    let vault = scanned.evidence.vault_outpoint;
+    let origin = scanned.block_height;
+    let mut d: u32 = 0;
+    loop {
+        let mut tried_any = false;
+        for h in [origin.checked_add(d), origin.checked_sub(d)] {
+            let Some(h) = h else { continue };
+            if d > 0 && h == origin {
+                continue;
+            }
+            if h > tip {
+                continue;
+            }
+            tried_any = true;
+            let Some(hash) = chain
+                .block_hash_at_height(h)
+                .map_err(ExitL1Error::Chain)?
+            else {
+                continue;
+            };
+            let raw = chain
+                .raw_block(&hash)
+                .map_err(ExitL1Error::Chain)?
+                .ok_or_else(|| {
+                    ExitL1Error::Chain(format!(
+                        "best-chain block at height {h} could not be fetched"
+                    ))
+                })?;
+            let block = parse_block(&raw)?;
+            if block.block_hash != hash {
+                return Err(ExitL1Error::WrongBlock);
+            }
+            let scan = extract_exits(&block, h, 1, registry);
+            if let Some(found) = scan
+                .exits
+                .into_iter()
+                .find(|e| e.evidence.vault_outpoint == vault)
+            {
+                return Ok(Some(found));
+            }
+        }
+        if !tried_any && d > 0 {
+            return Ok(None);
+        }
+        d = match d.checked_add(1) {
+            Some(next) => next,
+            None => return Ok(None),
+        };
+    }
 }
 
 /// Every best-chain check `import_scanned_exit` performed before

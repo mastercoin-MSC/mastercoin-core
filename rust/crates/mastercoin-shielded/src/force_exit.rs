@@ -1838,12 +1838,20 @@ impl ExitLedger {
     ) -> FxResult<Option<VerifiedExit>> {
         self.verify_exit_evidence(registry, evidence)
     }
-    /// B-1: idempotently mirror a verified exit into this ledger's
-    /// audit sets. Re-mirroring the exact same (note, nullifier)
-    /// is a no-op success; a note spent under a DIFFERENT
-    /// nullifier (or a nullifier spent for a different note) is
-    /// still a `DoubleClaim`, so idempotence cannot launder a
-    /// second, distinct claim.
+    /// B-1 + Gemini round 3 B-3: mirror a verified exit into
+    /// this ledger's audit sets WITHOUT vetoing the caller's
+    /// canonical write. Re-mirroring the exact same (note,
+    /// nullifier) is a no-op success. A DIVERGENT ledger —
+    /// exactly one of (note, nullifier) present, e.g. the note
+    /// recorded under an older pair nullifier after a rotation
+    /// or a partial rescan — is REPAIRED by inserting the
+    /// missing half for this verified pair (older pair records
+    /// are kept as history): this ledger is a demoted audit
+    /// mirror, and the pool's `SpentRegistry::check_l1_exit_unspent`
+    /// is the sole double-claim gate for canonical imports, so
+    /// divergence here must never refuse a confirmed exit.
+    /// (Ledger-only callers keep the strict `DoubleClaim`
+    /// behavior through `import_confirmed_exit`.)
     pub fn import_confirmed_exit_mirror(
         &mut self,
         registry: &BindingRegistry,
@@ -1852,19 +1860,13 @@ impl ExitLedger {
         let Some(verified) = self.verify_exit_evidence(registry, evidence)? else {
             return Ok(false);
         };
-        let has_note = self.spent_notes.contains(&verified.note_commitment);
-        let has_nullifier = self.spent_nullifiers.contains(&verified.pair_nullifier);
-        if has_note && has_nullifier {
-            return Ok(true);
+        self.spent_notes.insert(verified.note_commitment);
+        if self.spent_nullifiers.insert(verified.pair_nullifier) {
+            self.first_spent_by.insert(
+                verified.pair_nullifier,
+                (verified.vault_outpoint.tx_hash, verified.vault_outpoint.vout),
+            );
         }
-        if has_note != has_nullifier {
-            return Err(ForceExitError::DoubleClaim);
-        }
-        self.mark_spent(
-            &verified.note_commitment,
-            verified.pair_nullifier,
-            &verified.vault_outpoint,
-        )?;
         Ok(true)
     }
     /// Evidence checks shared by import and reorg rollback: the note

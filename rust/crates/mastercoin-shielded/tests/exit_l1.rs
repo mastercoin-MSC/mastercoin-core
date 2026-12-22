@@ -9,25 +9,29 @@ use std::collections::BTreeMap;
 
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
-use mastercoin_shielded::pool_server::{
-    link_token_binding_for_sk, LineageState, ShieldedPoolState, SpentHow,
-};
-use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
+use mastercoin_shielded::pool_server::{LineageState, ShieldedPoolState, SpentHow};
+use mastercoin_shielded::secp256k1::Scalar;
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
 
-/// B-3: register a lineage for `commitment` under a synthetic
-/// note secret (these exit fixtures have no pool note key of
-/// their own; the DLEQ proof binds token to this key).
-/// Returns the key image bytes for pool-spend marking.
+/// Register a lineage for `commitment` under a synthetic note
+/// secret, at REGISTRY level: these exit fixtures have no pool
+/// note (the commitment is synthetic bytes, never pegged in),
+/// and production `register_bound_note` now rightly requires
+/// the stored pool note's `note_pk` (Gemini round 3 B-1 — the
+/// DLEQ-bound production path is attacked in
+/// `tests/canonical_spent_registry.rs`). What these tests need
+/// from the setup is only the lineage itself. Returns the key
+/// image bytes for pool-spend marking.
 fn register_synthetic_lineage(
     pool: &mut ShieldedPoolState,
     commitment: &[u8; 33],
 ) -> [u8; 33] {
     let sk = Scalar::from_u64(4242);
-    let (token, proof) = link_token_binding_for_sk(sk, commitment);
-    pool.register_bound_note(commitment, &mul_g_ct(sk).to_bytes(), token, &proof)
+    let key_image = compute_triptych_nullifier(sk).to_bytes();
+    pool.spent_registry
+        .register_lineage_for_key_image(commitment, &key_image)
         .unwrap();
-    compute_triptych_nullifier(sk).to_bytes()
+    key_image
 }
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_tx::SecretKey;
@@ -1286,13 +1290,16 @@ fn importer_refusal_branches() {
     );
 }
 
-/// B-2 (#759 round 2), re-confirmation case: a 1-block reorg
-/// whose replacement block re-includes the SAME exit tx must
-/// NOT un-spend the exit, and neither must a stale/forged scan
-/// naming a block that was never best-chain. Before the fix,
-/// `rollback_reorged_scanned_exit` un-spent both sides whenever
-/// the hash at the height merely differed. Mutation: deleting
-/// the replacement-block rescan in
+/// B-2 (#759 round 2 + Gemini round 3), re-confirmation case:
+/// a 1-block reorg whose replacement block re-includes the
+/// SAME exit tx must NOT un-spend the exit, and neither must a
+/// stale/forged scan naming a block that was never best-chain.
+/// Before the round-2 fix, `rollback_reorged_scanned_exit`
+/// un-spent both sides whenever the hash at the height merely
+/// differed; Gemini round 3 additionally requires the recorded
+/// tuple to REBIND to the replacement block (and the
+/// height-shifted / different-txid cases in the next test).
+/// Mutation: deleting the best-chain re-confirmation search in
 /// `rollback_reorged_scanned_exit` (or the exact-tuple check in
 /// `rollback_confirmed_l1_exit_at`) fails this test.
 #[test]
@@ -1348,21 +1355,222 @@ fn b2_reorg_with_reconfirmation_keeps_exit_spent() {
         .unwrap()
         .exits[0]
         .clone();
+    // Gemini round 3 B-2: the ATTACK 2 rollback call above found
+    // the re-confirmed exit and REBOUND the recorded tuple to the
+    // replacement block (previously it stayed stuck on the
+    // orphaned block, so only the dead scan could ever roll back).
+    assert_eq!(
+        pool.spent_registry.l1_exit_record(&pkg.nullifier),
+        Some((pkg.note_commitment, rescanned.block_hash, exit_height))
+    );
     chain.reorg_replace(exit_height, &[], 77);
     for n in 200..=204 {
         chain.append(&[], n);
     }
-    // The recorded tuple names the ORIGINAL block, so the
-    // rescan (replacement hash) alone cannot roll it back...
-    assert!(matches!(
+    // The CURRENT scan — whose tuple matches the rebound record
+    // and whose block is now truly gone — rolls back.
+    assert_eq!(
         rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &rescanned),
+        Ok(true)
+    );
+    assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    // The stale original scan has no rollable mark left.
+    assert!(matches!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
         Err(ExitL1Error::CanonicalRegistry(_))
     ));
-    assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
-    // ...but the original scan, whose block is now truly gone
-    // and whose tuple matches the record, does.
+}
+
+/// Gemini round 3 B-2: a still-confirmed exit must never be
+/// un-spent just because the ORIGINAL scan's (block, txid) moved:
+/// (A) the same tx re-confirms one height LATER, (B) one height
+/// EARLIER, (C) a DIFFERENT valid unilateral exit tx for the
+/// same vault confirms at the same height. In each case the
+/// rollback attempt on the stale scan returns `Ok(false)`, the
+/// note stays spent on both sides, and the recorded tuple
+/// rebinds to the block that actually confirms the exit now —
+/// so a later genuine reorg-out rolls back via the CURRENT
+/// scan. Before the fix all three rolled back (`Ok(true)`) and
+/// the note could spend in-pool (RT-01). Mutation: narrowing
+/// the re-confirmation search in `rollback_reorged_scanned_exit`
+/// to the original height/txid fails this test.
+#[test]
+fn gemini_b2_height_shift_and_replacement_txid_keep_exit_spent() {
+    // (A) H -> H+1: replacement block at H is empty, the exit
+    // tx confirms in the NEXT block.
+    {
+        let pkg = make_pkg(b"vault-gemini-b2-up", 100_000);
+        let registry = registry_with(&pkg);
+        let (mut chain, exit_height) = chain_with_exit(&pkg);
+        let scanned = scan_block_at_height(&chain, exit_height, &registry, 1)
+            .unwrap()
+            .exits[0]
+            .clone();
+        let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+        register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+        let mut ledger = ExitLedger::new();
+        assert_eq!(
+            import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+            Ok(true)
+        );
+
+        chain.reorg_replace(exit_height, &[], 99);
+        chain.append(&[signed_exit_tx(&pkg)], 100); // exit now at H+1
+        for n in 101..=104 {
+            chain.append(&[], n);
+        }
+        let rescanned = scan_block_at_height(&chain, exit_height + 1, &registry, 1)
+            .unwrap()
+            .exits[0]
+            .clone();
+        assert_eq!(
+            rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+            Ok(false),
+            "ATTACK SUCCEEDED (B-2): exit re-confirmed at H+1 was un-spent"
+        );
+        assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+        assert!(ledger.is_note_spent(&pkg.note_commitment));
+        assert_eq!(
+            pool.spent_registry.l1_exit_record(&pkg.nullifier),
+            Some((pkg.note_commitment, rescanned.block_hash, exit_height + 1)),
+            "recorded tuple must rebind to the H+1 block"
+        );
+        assert_eq!(
+            pool.spent_registry.lineage(&pkg.note_commitment).unwrap().state,
+            LineageState::Spent { how: SpentHow::L1Exit, height: exit_height + 1 }
+        );
+
+        // Genuine reorg-out of the H+1 block rolls back via the
+        // CURRENT scan.
+        chain.reorg_replace(exit_height + 1, &[], 77);
+        for n in 200..=204 {
+            chain.append(&[], n);
+        }
+        assert_eq!(
+            rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &rescanned),
+            Ok(true)
+        );
+        assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));
+        assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    }
+
+    // (B) H -> H-1: a two-block reorg mines the exit one
+    // height EARLIER than the imported scan.
+    {
+        let pkg = make_pkg(b"vault-gemini-b2-down", 100_000);
+        let registry = registry_with(&pkg);
+        let mut chain = FakeChain::default();
+        chain.append(&[], 1);
+        chain.append(&[], 2);
+        chain.append(&[], 3);
+        chain.append(&[signed_exit_tx(&pkg)], 4); // exit at height 3
+        for n in 5..=8 {
+            chain.append(&[], n);
+        }
+        let scanned = scan_block_at_height(&chain, 3, &registry, 1)
+            .unwrap()
+            .exits[0]
+            .clone();
+        let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+        register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+        let mut ledger = ExitLedger::new();
+        assert_eq!(
+            import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+            Ok(true)
+        );
+
+        chain.reorg_replace(2, &[signed_exit_tx(&pkg)], 55); // exit now at height 2
+        for n in 56..=60 {
+            chain.append(&[], n);
+        }
+        let rescanned = scan_block_at_height(&chain, 2, &registry, 1)
+            .unwrap()
+            .exits[0]
+            .clone();
+        assert_eq!(
+            rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+            Ok(false),
+            "ATTACK SUCCEEDED (B-2): exit re-confirmed at H-1 was un-spent"
+        );
+        assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+        assert_eq!(
+            pool.spent_registry.l1_exit_record(&pkg.nullifier),
+            Some((pkg.note_commitment, rescanned.block_hash, 2)),
+            "recorded tuple must rebind to the H-1 block"
+        );
+    }
+}
+
+/// Gemini round 3 B-2, case (C): the holder signs TWO valid
+/// unilateral exits for the same vault (different fee => 
+/// different txid). `T1` confirms and is imported; a 1-block
+/// reorg mines `T2` at the SAME height. Matching rollback
+/// presence by `scanned.txid` (the old behavior) misses `T2`
+/// and un-spends a vault that has already exited on L1.
+#[test]
+fn gemini_b2_same_height_replacement_exit_txid_keeps_spent() {
+    let pkg = make_pkg(b"vault-gemini-b2-t2", 100_000);
+    let registry = registry_with(&pkg);
+    let (mut chain, exit_height) = chain_with_exit(&pkg);
+    let scanned = scan_block_at_height(&chain, exit_height, &registry, 1)
+        .unwrap()
+        .exits[0]
+        .clone();
+
+    // T2: same package/vault, higher fee rate => different
+    // payout and signature => different txid, same vault input.
+    let t2 = build_and_serialize_exit(
+        &pkg,
+        &holder_secret(),
+        3,
+        pkg.vault.cltv_height(),
+        &payout_spk(),
+        &payout_spk(),
+    )
+    .unwrap()
+    .tx;
+    assert_ne!(t2.txid_bytes(), scanned.txid, "fixture drift: T2 must differ from T1");
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    register_synthetic_lineage(&mut pool, &pkg.note_commitment);
+    let mut ledger = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit_canonical(&mut pool, &mut ledger, &registry, &chain, &scanned, 1),
+        Ok(true)
+    );
+
+    chain.reorg_replace(exit_height, &[t2], 99);
+    for n in 100..=104 {
+        chain.append(&[], n);
+    }
+    let rescanned = scan_block_at_height(&chain, exit_height, &registry, 1)
+        .unwrap()
+        .exits[0]
+        .clone();
+    assert_ne!(rescanned.txid, scanned.txid);
+    assert_eq!(rescanned.evidence, scanned.evidence, "same vault, same derived evidence");
+
     assert_eq!(
         rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &scanned),
+        Ok(false),
+        "ATTACK SUCCEEDED (B-2): replacement exit T2 at same height was un-spent"
+    );
+    assert!(pool.spent_registry.is_note_spent(&pkg.note_commitment));
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+    assert_eq!(
+        pool.spent_registry.l1_exit_record(&pkg.nullifier),
+        Some((pkg.note_commitment, rescanned.block_hash, exit_height)),
+        "recorded tuple must rebind to T2's block"
+    );
+
+    // Genuine reorg-out of T2's block rolls back via T2's scan.
+    chain.reorg_replace(exit_height, &[], 77);
+    for n in 200..=204 {
+        chain.append(&[], n);
+    }
+    assert_eq!(
+        rollback_reorged_scanned_exit(&mut pool, &mut ledger, &registry, &chain, &rescanned),
         Ok(true)
     );
     assert!(!pool.spent_registry.is_note_spent(&pkg.note_commitment));

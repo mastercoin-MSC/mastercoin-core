@@ -17,21 +17,26 @@
 //! - rotating twice in sequence works with only the latest live.
 
 use mastercoin_shielded::force_exit::*;
-use mastercoin_shielded::pool_server::{link_token_binding_for_sk, ShieldedPoolState};
-use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
+use mastercoin_shielded::pool_server::ShieldedPoolState;
+use mastercoin_shielded::secp256k1::Scalar;
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
 
-/// B-3: register `commitment` under a synthetic note secret;
-/// returns its key image.
+/// Register `commitment` under a synthetic note secret, at
+/// REGISTRY level (these rotation fixtures hold no pool note
+/// for the commitment, and production `register_bound_note`
+/// requires the stored pool note's `note_pk` — Gemini round 3
+/// B-1; the DLEQ-bound production path is attacked in
+/// `tests/canonical_spent_registry.rs`). Returns its key image.
 fn register_synthetic_lineage(
     pool: &mut ShieldedPoolState,
     commitment: &[u8; 33],
 ) -> [u8; 33] {
     let sk = Scalar::from_u64(777);
-    let (token, proof) = link_token_binding_for_sk(sk, commitment);
-    pool.register_bound_note(commitment, &mul_g_ct(sk).to_bytes(), token, &proof)
+    let key_image = compute_triptych_nullifier(sk).to_bytes();
+    pool.spent_registry
+        .register_lineage_for_key_image(commitment, &key_image)
         .unwrap();
-    compute_triptych_nullifier(sk).to_bytes()
+    key_image
 }
 use mastercoin_shielded::sha256::sha256;
 

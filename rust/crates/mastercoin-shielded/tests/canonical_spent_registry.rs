@@ -68,7 +68,7 @@
 //! canonical attack in BOTH orders against a note pegged in ONLY
 //! through the production `peg_in_bound` entry point — no
 //! `register_bound_note` call anywhere in their setup. Mutation
-//! check for D1: deleting the `register_bound_note` call inside
+//! check for D1: deleting the `register_lineage` call inside
 //! `peg_in_with_link_token` must make BOTH of those tests fail
 //! (the second spend stops being refused), while the older
 //! manually-registered tests above keep passing.
@@ -79,14 +79,17 @@ use mastercoin_shielded::force_exit::{
 };
 use mastercoin_shielded::pool_server::{
     key_image_link_token, link_token_binding_for_sk, prove_link_token_binding,
-    verify_link_token_binding, LineageState, LinkTokenBindingProof, ShieldedPoolState,
-    SpentHow,
+    verify_link_token_binding, LineageState, LinkTokenBindingProof, ShieldedPoolServer,
+    ShieldedPoolState, SpentHow,
 };
 use mastercoin_shielded::secp256k1::{mul_g_ct, pedersen_commit_asset, Scalar};
 use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
+use mastercoin_shielded::wal::append_wal_record;
+use mastercoin_shielded::wallet_daemon::http_request;
+use mastercoin_wire::hex;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1079,6 +1082,23 @@ fn b3_forged_swapped_tampered_replayed_tokens_rejected() {
         .pool
         .register_bound_note(&c0, &pk1, token1, &proof1)
         .is_err());
+    // Gemini round 3 B-1: the assertion above alone is vacuous
+    // (`proof1` hashed `c1`). A proof computed FOR `c0` under
+    // note 1's secret verifies standalone against `pk1`, so only
+    // the pool-note `note_pk` check in `register_bound_note` can
+    // refuse it. Deleting that check makes this fail (and
+    // re-opens the RT-01 double-spend in both directions).
+    let proof1_for_c0 = prove_link_token_binding(f.meta[1].1, &c0);
+    assert!(
+        verify_link_token_binding(&c0, &pk1, &token1, &proof1_for_c0).is_ok(),
+        "fixture drift: swapped-key proof for c0 must verify standalone"
+    );
+    assert!(
+        f.pool
+            .register_bound_note(&c0, &pk1, token1, &proof1_for_c0)
+            .expect_err("ATTACK SUCCEEDED (B-1): note 0 bound to note 1's key image")
+            .contains("note_pk")
+    );
     // Tampered z.
     let mut tampered = proof0;
     tampered.z[0] ^= 1;
@@ -1219,9 +1239,12 @@ fn b4_bound_pegin_is_one_atomic_wal_frame() {
 /// PROOF-BOUND note. Honest queue succeeds once; re-queue and
 /// immediate submit of the same spend are refused while
 /// reserved, an L1 exit import is refused while queued, and
-/// after flush the exit stays refused. (`process_epoch_submit`
-/// / `process_transfer` are thin HTTP wrappers over exactly
-/// these entry points.)
+/// after flush the exit stays refused. These are the LIBRARY
+/// entry points; the HTTP handlers (`process_epoch_submit` /
+/// `process_transfer`) duplicate verify/commit logic inline
+/// rather than delegating here, so they are covered separately
+/// by the HTTP attack test at the end of this file (Gemini
+/// round 3 B-4).
 #[test]
 fn n1_bound_note_queue_and_submit_paths() {
     let (mut f, binding, mut ledger, vault, pair_nf) = bound_fixture();
@@ -1254,4 +1277,396 @@ fn n1_bound_note_queue_and_submit_paths() {
             EXIT_HEIGHT,
         )
         .is_err());
+}
+
+// --- Gemini round 3 (#759): B-1 / B-3 / B-4 attack tests ---
+
+/// Gemini round 3 B-1: an unrelated secret's DLEQ proof for a
+/// POOL note must not register. The proof verifies standalone
+/// (it is a valid Chaum-Pedersen proof — for the WRONG key), so
+/// only binding `note_pk` to the stored pool note refuses it.
+/// Before the fix this registered `H(J_fake)` and the real key
+/// image spent on both paths. Mutation: deleting the pool-note
+/// `note_pk` check in `register_bound_note` fails this test in
+/// both spend directions below.
+#[test]
+fn gemini_b1_unrelated_key_cannot_register_pool_note() {
+    let mut f = fixture();
+    let c0 = f.commitments[0];
+    let sk_fake = Scalar::from_u64(31_337);
+    let pk_fake = mul_g_ct(sk_fake).to_bytes();
+    let (token_fake, proof_fake) = link_token_binding_for_sk(sk_fake, &c0);
+    assert!(
+        verify_link_token_binding(&c0, &pk_fake, &token_fake, &proof_fake).is_ok(),
+        "fixture drift: fake-key proof must verify standalone"
+    );
+    let err = f
+        .pool
+        .register_bound_note(&c0, &pk_fake, token_fake, &proof_fake)
+        .expect_err("ATTACK SUCCEEDED (B-1): pool note bound to an unrelated key");
+    assert!(err.contains("note_pk"), "got: {err}");
+    assert!(f.pool.spent_registry.lineage(&c0).is_none());
+
+    // A commitment that is not a pool note at all is refused
+    // too (no pre-registration bricks or shadows a future note).
+    let c_unknown = pedersen_commit_asset(100, Scalar::from_u64(777), ASSET).to_bytes();
+    let (token_u, proof_u) = link_token_binding_for_sk(Scalar::from_u64(888), &c_unknown);
+    assert!(f
+        .pool
+        .register_bound_note(
+            &c_unknown,
+            &mul_g_ct(Scalar::from_u64(888)).to_bytes(),
+            token_u,
+            &proof_u,
+        )
+        .expect_err("ATTACK SUCCEEDED (B-1): lineage for a non-pool commitment")
+        .contains("not in pool"));
+
+    // Direction A with the honest binding: exit, then pool spend.
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert!(f.pool.submit_transfer_m2(&bytes).is_err());
+    assert!(f.pool.queue_transfer_m2(&bytes).is_err());
+
+    // Direction B on a fresh pool: pool spend, then exit.
+    let mut f2 = fixture();
+    let (binding2, mut ledger2, vault2, pair_nf2) = bind_note0(&mut f2);
+    let bytes2 = spend_bytes(&f2, 0);
+    f2.pool.submit_transfer_m2(&bytes2).unwrap();
+    assert!(f2
+        .pool
+        .import_confirmed_l1_exit(
+            &mut ledger2,
+            &binding2,
+            Some(&evidence(vault2, pair_nf2)),
+            EXIT_HEIGHT,
+        )
+        .is_err());
+}
+
+/// Gemini round 3 B-1 (WAL half): a forged
+/// `WAL_REC_REGISTER_LINEAGE` frame (tag `0x07`) binding a pool
+/// note to an unrelated key must fail `replay_from_wal` closed.
+/// Before the fix replay restored the fake lineage and the
+/// double-spend survived restart. Mutation: deleting the
+/// pool-note `note_pk` check in the replay arm fails this test.
+#[test]
+fn gemini_b1_wal_replay_rejects_fake_note_pk() {
+    let guard = TempWalGuard::new("gemini-b1-wal");
+    let f = fixture_with_wal(Some(guard.0.clone()));
+    let c0 = f.commitments[0];
+    let sk_fake = Scalar::from_u64(31_337);
+    let pk_fake = mul_g_ct(sk_fake).to_bytes();
+    let (token_fake, proof_fake) = link_token_binding_for_sk(sk_fake, &c0);
+
+    // Hand-append the forged registration frame, exactly as a
+    // pre-fix `register_bound_note` call would have persisted it.
+    let mut rec = vec![0x07u8];
+    rec.extend_from_slice(&c0);
+    rec.extend_from_slice(&pk_fake);
+    rec.extend_from_slice(&token_fake);
+    rec.extend_from_slice(&proof_fake.to_bytes());
+    append_wal_record(&guard.0, &rec).unwrap();
+
+    let err = ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0)
+        .expect_err("ATTACK SUCCEEDED (B-1): WAL replay restored a fake-key lineage");
+    assert!(err.contains("note_pk"), "got: {err}");
+}
+
+/// Gemini round 3 B-3: a divergent `ExitLedger` audit mirror
+/// (note spent, pair-nullifier not — the rotation/rescan shape)
+/// must NOT veto the canonical import. Before the fix
+/// `import_confirmed_l1_exit_at` refused here and the confirmed
+/// L1 exit stayed spendable in-pool. Mutation: restoring the
+/// divergent-mirror pre-check (or the strict mirror) fails
+/// this test: the import errors and the spend succeeds.
+#[test]
+fn gemini_b3_divergent_ledger_does_not_veto_canonical_import() {
+    let mut f = fixture();
+    let c0 = f.commitments[0];
+    // Vault V0 binding + honest pool lineage for note 0.
+    let vault0 = Outpoint { tx_hash: [0xE1; 32], vout: 0 };
+    let mut binding0 = BindingRegistry::new(0);
+    binding0.bind(&c0, &vault0, 100_000).unwrap();
+    let (token, proof, note_pk) = binding_for(&f, 0);
+    f.pool.register_bound_note(&c0, &note_pk, token, &proof).unwrap();
+    let nf0 = derive_nullifier(&c0, &vault0);
+
+    // A ledger-only watcher imports the V0 exit: the ledger
+    // marks (note, nf0) spent while the canonical registry
+    // stays clean (the rescan-divergence precondition).
+    let mut ledger = ExitLedger::new();
+    assert!(ledger
+        .import_confirmed_exit(&binding0, Some(&evidence(vault0, nf0)))
+        .unwrap());
+    assert!(!f.pool.spent_registry.is_note_spent(&c0));
+
+    // Post-rotation registry view: the same note bound to V1,
+    // which then exits on L1 (nf1 != nf0).
+    let vault1 = Outpoint { tx_hash: [0xE9; 32], vout: 0 };
+    let mut binding1 = BindingRegistry::new(0);
+    binding1.bind(&c0, &vault1, 100_000).unwrap();
+    let nf1 = derive_nullifier(&c0, &vault1);
+    assert_ne!(nf1, nf0);
+    assert!(
+        ledger.is_note_spent(&c0) && !ledger.is_nullifier_spent(&nf1),
+        "fixture drift: ledger must be divergent for (note, nf1)"
+    );
+
+    // The canonical import lands despite the divergent mirror,
+    // and the mirror is repaired (nf1 recorded, nf0 history kept).
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit_at(
+            &mut ledger,
+            &binding1,
+            Some(&evidence(vault1, nf1)),
+            EXIT_HEIGHT,
+            [0xB3; 32],
+        ),
+        Ok(true),
+        "ATTACK SUCCEEDED (B-3): divergent mirror vetoed the canonical import"
+    );
+    assert!(f.pool.spent_registry.is_note_spent(&c0));
+    assert!(f.pool.spent_registry.is_pair_nullifier_spent(&nf1));
+    assert!(ledger.is_nullifier_spent(&nf1), "mirror must be repaired");
+    assert!(ledger.is_nullifier_spent(&nf0), "mirror history must be kept");
+
+    // And the exited note cannot spend in-pool.
+    let bytes = spend_bytes(&f, 0);
+    assert!(f.pool.submit_transfer_m2(&bytes).is_err());
+    assert!(f.pool.queue_transfer_m2(&bytes).is_err());
+}
+
+/// (blinding, note_sk, commitment, note_pk) for the HTTP test's
+/// four notes — the fixture scalars, without a library pool.
+fn http_note_material() -> Vec<(Scalar, Scalar, [u8; 33], [u8; 33])> {
+    (0..4u64)
+        .map(|i| {
+            let blind = Scalar::from_u64((i + 1) * 97 + 13);
+            let sk = Scalar::from_u64((i + 1) * 131 + 29);
+            (
+                blind,
+                sk,
+                pedersen_commit_asset(100, blind, ASSET).to_bytes(),
+                mul_g_ct(sk).to_bytes(),
+            )
+        })
+        .collect()
+}
+
+fn http_pegin_body(c: &[u8; 33], p: &[u8; 33], extra: &str) -> String {
+    format!(
+        r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"{extra}}}"#,
+        hex::encode(c),
+        hex::encode(p),
+        hex::encode(&[0xAAu8; 16])
+    )
+}
+
+/// A valid M2 spend of note 0 against the LIVE server's ring.
+fn http_spend_bytes(
+    pool: &ShieldedPoolServer,
+    material: &[(Scalar, Scalar, [u8; 33], [u8; 33])],
+) -> Vec<u8> {
+    let ring_pts = {
+        let st = pool.state.lock().unwrap();
+        st.ring_points().unwrap()
+    };
+    let (tx, _) = prove_transfer_m2(
+        &ring_pts,
+        POOL_ID,
+        &[ASSET],
+        &[DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3],
+            secret_pos_in_ring: 0,
+            amount: 100,
+            asset_id: ASSET,
+            blinding: material[0].0,
+            note_sk: material[0].1,
+        }],
+        &[BlindedOutputSpecM2 {
+            amount: 100,
+            asset_id: ASSET,
+            note_pk: mul_g_ct(Scalar::from_u64(9001)).to_bytes(),
+            envelope_bytes: vec![0xBB; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        tx.inputs[0].nullifier,
+        compute_triptych_nullifier(material[0].1).to_bytes()
+    );
+    tx.serialize()
+}
+
+/// Gemini round 3 B-4: `POST /v2/pegin` must fail closed on
+/// partial/non-string bound payloads instead of silently
+/// downgrading to an unbound peg-in, and the bound note's HTTP
+/// spend paths (`/v2/transfer`, `/v2/epoch/submit`) must honor
+/// the canonical registry in both RT-01 directions. Before the
+/// fix, the proof-without-token and non-string-token bodies
+/// below returned `200 OK` with NO lineage registered.
+/// Mutation: restoring the `(None, _) => None` downgrade in
+/// `process_pegin` fails the first block of this test.
+#[test]
+fn gemini_b4_http_bound_pegin_fails_closed() {
+    let material = http_note_material();
+    let (c0, pk0) = (material[0].2, material[0].3);
+    let (token0, proof0) = link_token_binding_for_sk(material[0].1, &c0);
+    let token_hex = hex::encode(&token0);
+    let proof_hex = hex::encode(&proof0.to_bytes());
+    let admin = [0xA5; 32];
+    let admin_hex = hex::encode(&admin);
+
+    let state = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, None).unwrap();
+    let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin, None).unwrap();
+    let pegin = |pool: &ShieldedPoolServer, body: &str| {
+        http_request(&pool.bind_addr, "POST", "/v2/pegin", Some(&admin_hex), Some(body))
+    };
+
+    // Every partial/malformed BOUND shape is a 400, never a
+    // silent unbound peg-in.
+    let mut tampered = proof0.to_bytes();
+    tampered[130] ^= 1;
+    let bad_bodies = [
+        // proof without token
+        http_pegin_body(&c0, &pk0, &format!(r#","link_token_proof":"{proof_hex}""#)),
+        // non-string token (with proof)
+        http_pegin_body(
+            &c0,
+            &pk0,
+            &format!(r#","link_token":123,"link_token_proof":"{proof_hex}""#),
+        ),
+        // null token (with proof)
+        http_pegin_body(
+            &c0,
+            &pk0,
+            &format!(r#","link_token":null,"link_token_proof":"{proof_hex}""#),
+        ),
+        // token without proof
+        http_pegin_body(&c0, &pk0, &format!(r#","link_token":"{token_hex}""#)),
+        // non-string proof
+        http_pegin_body(
+            &c0,
+            &pk0,
+            &format!(r#","link_token":"{token_hex}","link_token_proof":false"#),
+        ),
+        // duplicate token key (smuggled second value)
+        http_pegin_body(
+            &c0,
+            &pk0,
+            &format!(
+                r#","link_token":123,"link_token":"{token_hex}","link_token_proof":"{proof_hex}""#
+            ),
+        ),
+        // tampered DLEQ proof
+        http_pegin_body(
+            &c0,
+            &pk0,
+            &format!(
+                r#","link_token":"{token_hex}","link_token_proof":"{}""#,
+                hex::encode(&tampered)
+            ),
+        ),
+    ];
+    for body in &bad_bodies {
+        let err = pegin(&pool, body)
+            .expect_err("ATTACK SUCCEEDED (B-4): malformed bound pegin accepted");
+        assert!(err.contains("400"), "got: {err}");
+    }
+    {
+        let st = pool.state.lock().unwrap();
+        assert_eq!(st.notes.len(), 0, "refused pegins must mint nothing");
+        assert!(st.spent_registry.lineage(&c0).is_none());
+    }
+
+    // Valid bound peg-in over HTTP registers the lineage in the
+    // same request; the decoys peg in unbound as before.
+    let bound = http_pegin_body(
+        &c0,
+        &pk0,
+        &format!(r#","link_token":"{token_hex}","link_token_proof":"{proof_hex}""#),
+    );
+    assert!(pegin(&pool, &bound).expect("valid bound pegin").contains(r#""ok":true"#));
+    for m in &material[1..] {
+        assert!(pegin(&pool, &http_pegin_body(&m.2, &m.3, ""))
+            .expect("unbound decoy pegin")
+            .contains(r#""ok":true"#));
+    }
+    {
+        let st = pool.state.lock().unwrap();
+        assert_eq!(st.notes.len(), 4);
+        assert!(st.spent_registry.lineage(&c0).is_some(), "HTTP bound pegin must register");
+    }
+
+    // Direction B over HTTP: the bound note spends via
+    // /v2/transfer once; the replay and the L1 exit are refused.
+    let bytes = http_spend_bytes(&pool, &material);
+    let tx_body = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&bytes));
+    assert!(http_request(&pool.bind_addr, "POST", "/v2/transfer", None, Some(&tx_body))
+        .expect("honest bound HTTP transfer")
+        .contains(r#""ok":true"#));
+    assert!(http_request(&pool.bind_addr, "POST", "/v2/transfer", None, Some(&tx_body))
+        .expect_err("ATTACK SUCCEEDED: bound note spent twice over HTTP")
+        .contains("400"));
+    assert!(http_request(&pool.bind_addr, "POST", "/v2/epoch/submit", None, Some(&tx_body))
+        .expect_err("ATTACK SUCCEEDED: spent bound note queued over HTTP")
+        .contains("400"));
+    let vault = Outpoint { tx_hash: [0xE7; 32], vout: 0 };
+    let mut binding = BindingRegistry::new(0);
+    binding.bind(&c0, &vault, 100_000).unwrap();
+    let pair_nf = derive_nullifier(&c0, &vault);
+    {
+        let mut st = pool.state.lock().unwrap();
+        let mut ledger = ExitLedger::new();
+        assert!(st
+            .import_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf)), EXIT_HEIGHT)
+            .is_err());
+    }
+    pool.stop();
+
+    // Direction A over HTTP on a fresh server: exit first, then
+    // both HTTP spend paths refuse the bound note.
+    let state2 = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, None).unwrap();
+    let mut pool2 = ShieldedPoolServer::start("127.0.0.1:0", state2, admin, None).unwrap();
+    assert!(pegin(&pool2, &bound).expect("valid bound pegin").contains(r#""ok":true"#));
+    for m in &material[1..] {
+        assert!(pegin(&pool2, &http_pegin_body(&m.2, &m.3, ""))
+            .expect("unbound decoy pegin")
+            .contains(r#""ok":true"#));
+    }
+    let bytes2 = http_spend_bytes(&pool2, &material);
+    {
+        let mut st = pool2.state.lock().unwrap();
+        let mut ledger = ExitLedger::new();
+        assert_eq!(
+            st.import_confirmed_l1_exit(
+                &mut ledger,
+                &binding,
+                Some(&evidence(vault, pair_nf)),
+                EXIT_HEIGHT,
+            ),
+            Ok(true)
+        );
+    }
+    let tx_body2 = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&bytes2));
+    assert!(http_request(&pool2.bind_addr, "POST", "/v2/transfer", None, Some(&tx_body2))
+        .expect_err("ATTACK SUCCEEDED: exited bound note spent via /v2/transfer")
+        .contains("400"));
+    assert!(http_request(&pool2.bind_addr, "POST", "/v2/epoch/submit", None, Some(&tx_body2))
+        .expect_err("ATTACK SUCCEEDED: exited bound note queued via /v2/epoch/submit")
+        .contains("400"));
+    pool2.stop();
 }
