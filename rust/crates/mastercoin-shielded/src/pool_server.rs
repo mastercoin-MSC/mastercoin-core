@@ -323,6 +323,108 @@ impl SpentRegistry {
         self.reserved_link_tokens.clear();
     }
 
+    /// Whether `note_commitment` carries an L1-exit spent fact
+    /// (as opposed to a pool spend, whose key image the spent-key
+    /// index already refuses on its own).
+    pub fn is_commitment_exit_spent(&self, note_commitment: &[u8; 33]) -> bool {
+        match self.lineages.get(note_commitment) {
+            Some(lineage) => matches!(
+                lineage.state,
+                LineageState::Spent { how: SpentHow::L1Exit, .. }
+            ),
+            // Without a lineage a spent commitment can only have
+            // been written by `mark_l1_exit_spent`: `mark_pool_spent`
+            // marks a commitment only through a registered lineage.
+            None => self.spent_commitments.contains(note_commitment),
+        }
+    }
+
+    /// Fail-closed binding between a presented key image and the
+    /// holder-supplied lineage link tokens (#306 N1), checked
+    /// where the key image is revealed: every in-pool spend path
+    /// (submit, queue, epoch flush, swap lock, and WAL replay of
+    /// each, which re-runs the same apply functions). A lineage's
+    /// token is supplied by the holder at registration and the
+    /// registry stores only that hash — never the raw key image —
+    /// so a forged token (not `key_image_link_token` of the
+    /// note's real key image) cannot be detected at registration:
+    /// with `P = sk*G` the note public key in the pool record and
+    /// `J = sk^-1*U` the key image, proving a token names THIS
+    /// note's `J` is proving the DH tuple `(G, P, J, U)`, which
+    /// needs a registration-time proof this protocol does not
+    /// have. What the spend DOES reveal — the key image and its
+    /// ring — makes three inconsistencies definite, and all
+    /// three refuse here:
+    ///
+    /// 1. The ring contains an L1-exited commitment. Spending
+    ///    that note requires its index in the ring, so after an
+    ///    exit no ring containing it can spend it again under any
+    ///    key image, forged token or not (exit-first). The cost
+    ///    is that an exited note can no longer serve as a decoy.
+    /// 2. The presented token is registered to a lineage whose
+    ///    commitment is NOT in the ring: the spent note must be
+    ///    in the ring, so this token cannot be its lineage's
+    ///    (swapped token).
+    /// 3. Every ring member is a bound lineage and the presented
+    ///    token matches none of them: the spent note is a ring
+    ///    member, so it is bound, and an honest bound token would
+    ///    match its own lineage (pool-first, where no unbound
+    ///    ring member could explain the spend).
+    ///
+    /// Residual (decision needed before bound-note issuance):
+    /// a forged-token note that spends in-pool FIRST through a
+    /// ring containing unbound notes is indistinguishable from
+    /// an honest unbound spend over the same ring (plan 2.8), so
+    /// its later exit cannot be refused without also refusing
+    /// honest exits after decoy spends. Closing that order
+    /// needs a registration-time binding proof (e.g. a DLEQ for
+    /// `(G, P, J, U)` with the pool deriving the token from a
+    /// transiently revealed `J`) or a decoy policy change; the
+    /// registry data alone cannot distinguish the two spends.
+    /// Until then a queued forged spend in a mixed ring can be
+    /// overtaken by an exit import, but gate 1 then refuses it
+    /// at epoch flush (the flush fails closed, it does not
+    /// double-spend), and a swap lock marks its key images spent
+    /// under these same gates at lock time.
+    pub fn check_key_image_link_binding(
+        &self,
+        key_image: &[u8; 33],
+        ring_commitments: &[[u8; 33]],
+    ) -> Result<(), String> {
+        for commitment in ring_commitments {
+            if self.is_commitment_exit_spent(commitment) {
+                return Err(
+                    "ring contains a note already spent by L1 exit (canonical spent \
+                     registry): spend refused (link-token binding, #306 N1)"
+                        .into(),
+                );
+            }
+        }
+        let token = key_image_link_token(key_image);
+        if let Some(owner) = self.token_to_lineage.get(&token) {
+            if !ring_commitments.contains(owner) {
+                return Err(
+                    "key-image link token is registered to a lineage outside the spend \
+                     ring (canonical spent registry): swapped link token refused (#306 N1)"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if !ring_commitments.is_empty()
+            && ring_commitments
+                .iter()
+                .all(|c| self.lineages.contains_key(c))
+        {
+            return Err(
+                "key-image link token does not match any bound lineage in the ring \
+                 (canonical spent registry): forged link token refused (#306 N1)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Record a pool-side spend of `key_image`. If the image belongs
     /// to a registered lineage, the lineage and its commitment are
     /// marked spent in the same mutation (closes RT-01 Direction B:
@@ -345,8 +447,13 @@ impl SpentRegistry {
 
     /// Register a bound lineage at peg-in bind time (plan section
     /// 2.3). The holder's wallet — the only party that can compute
-    /// the key image — supplies `link_token`. Refuses a commitment
-    /// or token that is already spent, reserved, or registered.
+    /// the key image — supplies `link_token`, which registration
+    /// cannot verify against the note (only its hash is stored,
+    /// never the raw key image; see #306 N1 on
+    /// `check_key_image_link_binding`, which enforces the binding
+    /// fail-closed where the key image is revealed). Refuses a
+    /// commitment or token that is already spent, reserved, or
+    /// registered.
     /// Every refusal `register_lineage` can raise, checked WITHOUT
     /// mutating, so the pool can WAL-record the registration before
     /// applying it (slice 2 crash-consistency: record, then mutate).
@@ -826,6 +933,17 @@ impl ShieldedPoolState {
         Ok(true)
     }
 
+    /// Resolve spend-ring indices to note commitments for the
+    /// #306 N1 link-binding gate. Out-of-range indices resolve to
+    /// nothing here; `verify_transfer_m2` refuses them right
+    /// after, before anything mutates.
+    fn ring_commitments(&self, ring_indices: &[u32]) -> Vec<[u8; 33]> {
+        ring_indices
+            .iter()
+            .filter_map(|&i| self.notes.get(i as usize).map(|n| n.commitment))
+            .collect()
+    }
+
     /// Return `(commitment, note_pk)` affine pairs for M2 verification.
     pub fn ring_points(&self) -> Result<Vec<(AffinePoint, AffinePoint)>, String> {
         let mut out = Vec::with_capacity(self.notes.len());
@@ -1006,6 +1124,12 @@ impl ShieldedPoolState {
             {
                 return Err(format!("input {} nullifier already spent or queued", i));
             }
+            self.spent_registry
+                .check_key_image_link_binding(
+                    &inp.nullifier,
+                    &self.ring_commitments(&inp.ring_indices),
+                )
+                .map_err(|e| format!("input {} {}", i, e))?;
         }
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
@@ -1038,6 +1162,15 @@ impl ShieldedPoolState {
             {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
+            // #306 N1: before the WAL append below, so a refused
+            // forged-token spend is never recorded; WAL replay
+            // re-runs this same function and refuses it too.
+            self.spent_registry
+                .check_key_image_link_binding(
+                    &inp.nullifier,
+                    &self.ring_commitments(&inp.ring_indices),
+                )
+                .map_err(|e| format!("input {} {}", i, e))?;
         }
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
@@ -1199,6 +1332,24 @@ impl ShieldedPoolState {
                     i
                 ));
             }
+            // #306 N1: a swap lock marks its key images spent
+            // below, so it gates on the same binding as a spend —
+            // on both branches (they share the nullifier set but
+            // may carry different rings).
+            self.spent_registry
+                .check_key_image_link_binding(
+                    &inp.nullifier,
+                    &self.ring_commitments(&inp.ring_indices),
+                )
+                .map_err(|e| format!("swap input {} {}", i, e))?;
+        }
+        for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
+            self.spent_registry
+                .check_key_image_link_binding(
+                    &inp.nullifier,
+                    &self.ring_commitments(&inp.ring_indices),
+                )
+                .map_err(|e| format!("swap refund input {} {}", i, e))?;
         }
         let ring_pts = self.ring_points()?;
         let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
@@ -2247,6 +2398,18 @@ fn process_transfer(
                 format!(r#"{{"error":"input {} nullifier already spent or queued (double-spend rejected)"}}"#, i),
             );
         }
+        // #306 N1: this handler duplicates `apply_transfer_m2_inner`
+        // instead of calling it, so it re-runs the same binding
+        // gate under the lock, before the WAL append.
+        if let Err(e) = st.spent_registry.check_key_image_link_binding(
+            &inp.nullifier,
+            &st.ring_commitments(&inp.ring_indices),
+        ) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"input {} {}"}}"#, i, e),
+            );
+        }
     }
     if let Some(ref path) = st.wal_path {
         let mut rec = Vec::with_capacity(1 + tx_bytes.len());
@@ -2342,6 +2505,17 @@ fn process_epoch_submit(
             return (
                 "400 Bad Request",
                 format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
+            );
+        }
+        // #306 N1: same binding gate as `queue_transfer_m2`,
+        // before the reservation below.
+        if let Err(e) = st.spent_registry.check_key_image_link_binding(
+            &inp.nullifier,
+            &st.ring_commitments(&inp.ring_indices),
+        ) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"input {} {}"}}"#, i, e),
             );
         }
     }

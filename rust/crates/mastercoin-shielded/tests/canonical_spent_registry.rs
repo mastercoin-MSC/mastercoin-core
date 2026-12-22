@@ -72,6 +72,29 @@
 //! `peg_in_with_link_token` must make BOTH of those tests fail
 //! (the second spend stops being refused), while the older
 //! manually-registered tests above keep passing.
+//!
+//! The #306 N1 tests after them attack the holder-supplied link
+//! token itself: a lineage registered under a forged token (not
+//! `key_image_link_token` of the note's real key image) or a
+//! swapped token (another note's). The fail-closed gates in
+//! `SpentRegistry::check_key_image_link_binding` refuse every
+//! spend the registry can DEFINITELY attribute as inconsistent:
+//! a ring containing an L1-exited commitment (exit-first, in any
+//! ring), an unmatched token in an all-bound ring (pool-first
+//! where no unbound ring member could explain the spend), and a
+//! token registered to a lineage outside the spend's ring
+//! (swapped). Mutation check for N1: deleting the exit-spent-ring
+//! gate fails `forged_link_token_exit_first_pool_spend_refused`
+//! and its WAL-replay twin; deleting the all-bound-ring gate
+//! fails `forged_link_token_all_bound_ring_pool_spend_refused_*`
+//! and the replay/rollback test; deleting the outside-ring gate
+//! fails `swapped_link_token_rejected`. What no registry gate
+//! can refuse without a registration-time proof — a forged
+//! token whose note spends in-pool FIRST through a ring that
+//! also contains unbound notes, which is indistinguishable from
+//! an honest unbound decoy spend (plan 2.8) — is documented on
+//! `check_key_image_link_binding` itself and stays open pending
+//! a maintainer decision on that proof.
 
 use mastercoin_shielded::force_exit::{
     derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger, Outpoint,
@@ -909,4 +932,404 @@ fn pegin_bound_note_cannot_double_spend_pool_first() {
         "refused import must not write the exit ledger"
     );
     assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+}
+
+// --- #306 N1: the holder-supplied link token itself is forged ---
+
+/// A link token for a key image that belongs to NO pool note:
+/// well-formed (it really is `key_image_link_token` of some key
+/// image), but not of the note it gets registered against.
+fn forged_token() -> [u8; 32] {
+    key_image_link_token(&compute_triptych_nullifier(Scalar::from_u64(777_777)).to_bytes())
+}
+
+/// `bind_note0` with a caller-chosen (forged or swapped) token.
+fn bind_note0_with_token(
+    f: &mut Fixture,
+    token: [u8; 32],
+) -> (BindingRegistry, ExitLedger, Outpoint, [u8; 32]) {
+    let vault = Outpoint { tx_hash: [0xE1; 32], vout: 0 };
+    let mut binding = BindingRegistry::new(0);
+    binding.bind(&f.commitments[0], &vault, 100_000).unwrap();
+    f.pool.register_bound_note(&f.commitments[0], token).unwrap();
+    let pair_nf = derive_nullifier(&f.commitments[0], &vault);
+    (binding, ExitLedger::new(), vault, pair_nf)
+}
+
+/// Register honest lineages for notes 1..4 so the fixture's ring
+/// `[0, 1, 2, 3]` is all-bound.
+fn register_honest_lineages_1_to_3(f: &mut Fixture) {
+    for i in 1..4 {
+        let token = key_image_link_token(&key_image_of(f, i));
+        f.pool.register_bound_note(&f.commitments[i], token).unwrap();
+    }
+}
+
+fn fixture8_with_wal(wal_path: Option<PathBuf>) -> Fixture {
+    let mut pool = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, wal_path).unwrap();
+    let mut meta = Vec::new();
+    let mut commitments = Vec::new();
+    for i in 0..8u64 {
+        let blind = Scalar::from_u64((i + 1) * 97 + 13);
+        let sk = Scalar::from_u64((i + 1) * 131 + 29);
+        let c = pedersen_commit_asset(100, blind, ASSET).to_bytes();
+        let p = mul_g_ct(sk).to_bytes();
+        pool.peg_in(c, p, vec![0xAA; 16]).unwrap();
+        meta.push((blind, sk));
+        commitments.push(c);
+    }
+    Fixture { pool, meta, commitments }
+}
+
+/// `spend_bytes` over a caller-chosen ring; `secret_pos` is the
+/// position of note `pos` inside `ring`.
+fn spend_bytes_with_ring(
+    f: &Fixture,
+    pos: usize,
+    ring: Vec<u32>,
+    secret_pos: usize,
+) -> Vec<u8> {
+    let ring_pts = f.pool.ring_points().unwrap();
+    let (tx, _) = prove_transfer_m2(
+        &ring_pts,
+        POOL_ID,
+        &[ASSET],
+        &[DecoyInputWitnessM2 {
+            ring_indices: ring,
+            secret_pos_in_ring: secret_pos,
+            amount: 100,
+            asset_id: ASSET,
+            blinding: f.meta[pos].0,
+            note_sk: f.meta[pos].1,
+        }],
+        &[BlindedOutputSpecM2 {
+            amount: 100,
+            asset_id: ASSET,
+            note_pk: mul_g_ct(Scalar::from_u64(9001 + pos as u64)).to_bytes(),
+            envelope_bytes: vec![0xBB; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(tx.inputs[0].nullifier, key_image_of(f, pos));
+    tx.serialize()
+}
+
+/// N1, exit first: note 0's lineage carries a forged token, so
+/// the exit burns a token the note's real key image will never
+/// present. Before the N1 gates the in-pool spend below
+/// succeeded (the spent-token index missed the real key image);
+/// now every ring that could spend the note contains its
+/// exit-spent commitment and is refused. Mutation check:
+/// deleting the exit-spent-ring gate in
+/// `check_key_image_link_binding` makes this test fail.
+#[test]
+fn forged_link_token_exit_first_pool_spend_refused() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0_with_token(&mut f, forged_token());
+    assert_ne!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().live_link_token,
+        key_image_link_token(&key_image_of(&f, 0)),
+        "fixture drift: lineage token must be forged"
+    );
+    let bytes = spend_bytes(&f, 0);
+
+    // The exit path alone cannot see the forgery (no key image is
+    // revealed on L1), so the exit lands — the binding is
+    // enforced where the key image IS revealed, the pool spend.
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Spent { how: SpentHow::L1Exit, height: EXIT_HEIGHT }
+    );
+
+    // ATTACK: spend the same note in-pool under its real key
+    // image, whose token was never marked spent.
+    let root_before = f.pool.state_root();
+    let notes_before = f.pool.notes.len();
+    let submit_err = f
+        .pool
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED (N1): forged-token note exited, then spent in-pool");
+    assert!(submit_err.contains("already spent"), "got: {submit_err}");
+    let queue_err = f
+        .pool
+        .queue_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED (N1) via queue: forged-token note exited, then queued");
+    assert!(queue_err.contains("already spent"), "got: {queue_err}");
+    assert_eq!(f.pool.notes.len(), notes_before, "refusals must not mint outputs");
+    assert_eq!(f.pool.pending_epoch_txs.len(), 0, "refusals must not queue");
+    assert_eq!(f.pool.state_root(), root_before, "refusals must not move state");
+}
+
+/// N1, pool spend first, in the ring where attribution is
+/// definite: every ring member is a bound lineage, so a spend
+/// whose token matches none of them can only be a bound note
+/// under a forged token. It is refused at submit AND queue
+/// time, the honest bound note in the same ring still spends,
+/// and the forged-lineage note can then spend exactly once —
+/// via its L1 exit. Mutation check: deleting the all-bound-ring
+/// gate in `check_key_image_link_binding` makes this test fail.
+#[test]
+fn forged_link_token_all_bound_ring_pool_spend_refused_then_exit_consistent() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0_with_token(&mut f, forged_token());
+    register_honest_lineages_1_to_3(&mut f);
+    let bytes0 = spend_bytes(&f, 0);
+
+    // ATTACK: spend note 0 in-pool first, under its real key
+    // image, hoping the later exit checks only the forged token.
+    let root_before = f.pool.state_root();
+    let submit_err = f
+        .pool
+        .submit_transfer_m2(&bytes0)
+        .expect_err("ATTACK SUCCEEDED (N1): forged-token note spent in-pool (all-bound ring)");
+    assert!(submit_err.contains("link token does not match"), "got: {submit_err}");
+    let queue_err = f
+        .pool
+        .queue_transfer_m2(&bytes0)
+        .expect_err("ATTACK SUCCEEDED (N1) via queue: forged-token note queued (all-bound ring)");
+    assert!(queue_err.contains("link token does not match"), "got: {queue_err}");
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Unspent,
+        "refused spends must not move the lineage"
+    );
+    assert_eq!(f.pool.state_root(), root_before, "refusals must not move state");
+
+    // The honest-token bound note in the SAME all-bound ring
+    // still spends exactly as before.
+    let bytes1 = spend_bytes(&f, 1);
+    f.pool
+        .submit_transfer_m2(&bytes1)
+        .expect("honest bound note must still spend in an all-bound ring");
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[1]).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 }
+    );
+
+    // And note 0 spends exactly once: via its exit, after which
+    // the pool spend is refused as spent.
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    let err = f
+        .pool
+        .submit_transfer_m2(&bytes0)
+        .expect_err("ATTACK SUCCEEDED (N1): forged-token note exited, then spent in-pool");
+    assert!(err.contains("already spent"), "got: {err}");
+}
+
+/// N1, swapped token: note 0's lineage carries NOTE 1's link
+/// token. A spend presenting that token from a ring that does
+/// not even contain note 0 is refused (the token's lineage is
+/// outside the ring — the spend cannot be the lineage's note);
+/// presenting it from a ring WITH note 0 burns note 0's lineage
+/// in the same mutation, so note 0's exit is then refused and
+/// the swapped pair can never both spend. Registering the swap
+/// against an already-registered lineage is refused outright.
+/// Mutation check: deleting the outside-ring gate in
+/// `check_key_image_link_binding` fails the first half.
+#[test]
+fn swapped_link_token_rejected() {
+    // Registration-time swap against a live lineage:
+    let mut f0 = fixture();
+    let (_b, _l, _v, _p) = bind_note0(&mut f0);
+    let token0 = key_image_link_token(&key_image_of(&f0, 0));
+    assert!(
+        f0.pool.register_bound_note(&f0.commitments[1], token0).is_err(),
+        "one key image, one lineage: swapped duplicate token must be refused"
+    );
+
+    // swapped token registered while its real owner is unbound:
+    let mut f = fixture8_with_wal(None);
+    let token1 = key_image_link_token(&key_image_of(&f, 1));
+    let (binding, mut ledger, vault, pair_nf) = bind_note0_with_token(&mut f, token1);
+
+    // ATTACK 1: spend note 1 from a ring that excludes note 0 —
+    // its token names note 0's lineage, which is not in the ring.
+    let bytes_outside = spend_bytes_with_ring(&f, 1, vec![1, 2, 3, 4], 0);
+    let root_before = f.pool.state_root();
+    let submit_err = f
+        .pool
+        .submit_transfer_m2(&bytes_outside)
+        .expect_err("ATTACK SUCCEEDED (N1): swapped token spent outside its lineage's ring");
+    assert!(submit_err.contains("outside the spend ring"), "got: {submit_err}");
+    let queue_err = f
+        .pool
+        .queue_transfer_m2(&bytes_outside)
+        .expect_err("ATTACK SUCCEEDED (N1) via queue: swapped token outside its lineage's ring");
+    assert!(queue_err.contains("outside the spend ring"), "got: {queue_err}");
+    assert_eq!(f.pool.state_root(), root_before, "refusals must not move state");
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Unspent
+    );
+
+    // Spending note 1 from a ring WITH note 0 burns note 0's
+    // lineage under the swapped token in the same mutation, so
+    // note 0's L1 exit is refused afterwards and mutates nothing.
+    let bytes_inside = spend_bytes_with_ring(&f, 1, vec![0, 1, 2, 3], 1);
+    f.pool
+        .submit_transfer_m2(&bytes_inside)
+        .expect("the swapped token's one spend lands against its registered lineage");
+    assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    let err = f
+        .pool
+        .import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        )
+        .expect_err("ATTACK SUCCEEDED (N1): swapped-token note exited after its token spent");
+    assert!(err.contains("already spent"), "got: {err}");
+    assert!(!ledger.is_note_spent(&f.commitments[0]));
+    assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+}
+
+/// N1 across a restart, exit first: WAL replay re-runs the same
+/// binding gate, so a forged-token lineage restored from the
+/// WAL still cannot spend in-pool after its exit. Mutation
+/// check: deleting the exit-spent-ring gate (or exempting the
+/// replay path from it) makes this test fail.
+#[test]
+fn forged_link_token_exit_first_survives_wal_replay() {
+    let guard = TempWalGuard::new("n1-forged-exit-restart");
+    let mut f = fixture_with_wal(Some(guard.0.clone()));
+    let (binding, mut ledger, vault, pair_nf) = bind_note0_with_token(&mut f, forged_token());
+    let bytes = spend_bytes(&f, 0);
+    let commitment0 = f.commitments[0];
+
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    let root_before_restart = f.pool.state_root();
+    drop(f);
+
+    let (mut replayed, torn) =
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(replayed.state_root(), root_before_restart);
+    assert_eq!(
+        replayed.spent_registry.lineage(&commitment0).unwrap().state,
+        LineageState::Spent { how: SpentHow::L1Exit, height: EXIT_HEIGHT }
+    );
+
+    let submit_err = replayed
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED (N1) after restart: forged-token note spent in-pool");
+    assert!(submit_err.contains("already spent"), "got: {submit_err}");
+    let queue_err = replayed
+        .queue_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED (N1) after restart via queue");
+    assert!(queue_err.contains("already spent"), "got: {queue_err}");
+    assert_eq!(replayed.state_root(), root_before_restart);
+}
+
+/// N1 across reorg rollback AND a restart: a forged-token note's
+/// exit rolls back (the lineage is unspent again on both sides),
+/// the rollback replays from the WAL, and the note still cannot
+/// spend in-pool under its real key image in the all-bound ring
+/// — it can only re-exit, once, after which the pool spend is
+/// refused as spent. An honest bound note spends on the
+/// replayed pool throughout. Mutation check: deleting either
+/// the all-bound-ring or the exit-spent-ring gate, or the
+/// rollback's replay arm, makes this test fail.
+#[test]
+fn forged_link_token_rollback_and_replay_still_refuse_pool_spend() {
+    let guard = TempWalGuard::new("n1-forged-rollback-restart");
+    let mut f = fixture_with_wal(Some(guard.0.clone()));
+    let (binding, mut ledger, vault, pair_nf) = bind_note0_with_token(&mut f, forged_token());
+    register_honest_lineages_1_to_3(&mut f);
+    let bytes0 = spend_bytes(&f, 0);
+    let bytes1 = spend_bytes(&f, 1);
+    let commitment0 = f.commitments[0];
+
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        f.pool
+            .rollback_confirmed_l1_exit(&mut ledger, &binding, Some(&evidence(vault, pair_nf))),
+        Ok(true)
+    );
+    assert_eq!(
+        f.pool.spent_registry.lineage(&commitment0).unwrap().state,
+        LineageState::Unspent,
+        "rollback must un-spend the forged-token lineage on the registry too"
+    );
+    let root_before_restart = f.pool.state_root();
+    drop(f);
+
+    let (mut replayed, torn) =
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
+    assert_eq!(torn, 0);
+    assert_eq!(replayed.state_root(), root_before_restart);
+    assert_eq!(
+        replayed.spent_registry.lineage(&commitment0).unwrap().state,
+        LineageState::Unspent,
+        "replayed rollback must keep the lineage unspent"
+    );
+
+    // ATTACK: spend the rolled-back note in-pool on the replayed
+    // pool. Every ring member is bound and the presented token
+    // matches none of them, so the forgery is definite.
+    let err = replayed
+        .submit_transfer_m2(&bytes0)
+        .expect_err("ATTACK SUCCEEDED (N1): forged-token note spent in-pool after rollback+replay");
+    assert!(err.contains("link token does not match"), "got: {err}");
+
+    // The honest bound note still spends on the replayed pool.
+    replayed
+        .submit_transfer_m2(&bytes1)
+        .expect("honest bound note must still spend after replay");
+
+    // The rolled-back exit re-confirms against a fresh binding
+    // registry and ledger (rebuilt from L1, knowing nothing of
+    // the pool rollback): the note's one spend, via the exit.
+    let mut fresh_binding = BindingRegistry::new(0);
+    fresh_binding.bind(&commitment0, &vault, 100_000).unwrap();
+    let mut fresh_ledger = ExitLedger::new();
+    assert_eq!(
+        replayed.import_confirmed_l1_exit(
+            &mut fresh_ledger,
+            &fresh_binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT + 3,
+        ),
+        Ok(true)
+    );
+    let err = replayed
+        .submit_transfer_m2(&bytes0)
+        .expect_err("ATTACK SUCCEEDED (N1): re-exited forged-token note spent in-pool");
+    assert!(err.contains("already spent"), "got: {err}");
 }
