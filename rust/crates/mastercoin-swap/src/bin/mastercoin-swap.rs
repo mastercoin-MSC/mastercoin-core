@@ -19,7 +19,10 @@ use mastercoin_swap::daemon::{
     prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
 use mastercoin_swap::journal::SwapJournal;
-use mastercoin_swap::live::{resume_swap_from_journal, DEFAULT_BTC_SWEEP_MIN_CONFS};
+use mastercoin_swap::live::{
+    drive_omni_claim_and_sweep, drive_omni_csv_refund, drive_omni_lock_funding,
+    resume_swap_from_journal, DEFAULT_BTC_SWEEP_MIN_CONFS,
+};
 use mastercoin_swap::monero_leg::{
     encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
 };
@@ -67,6 +70,21 @@ USAGE:\n\
       Resume a persisted swap after crash/restart (extract adaptor secret & sweep XMR across L1 BTC, L1 Omni, or Shielded).\n\n\
   mastercoin-swap refund --journal-dir <dir> --swap-id <64hex> --btc-rpc <host:port> [--btc-auth <u:p>] [--socks5 <host:port>]\n\
       Execute timeout refund (BIP-68 CSV Tapscript or Shielded Pool epoch refund) for a persisted swap.\n\n\
+  mastercoin-swap fund-omni-lock --journal-dir <dir> --swap-id <64hex> --btc-rpc <host:port> [--btc-auth <u:p>]\n\
+                                 --omni-from <funding-wallet-address> [--omni-indivisible] [--socks5 <host:port>]\n\
+                                 [--timeout-secs 3600]\n\
+      Fund a persisted L1Omni swap's Taproot lock: BTC-fund it, omni_send the property there,\n\
+      and poll until confirmed. Journal-stepped and safe to re-run after a crash (never double-funds).\n\
+      Mainnet Omni P2TR+CSV form is refused (712-F3). Pair with claim-omni / omni-refund / resume.\n\n\
+  mastercoin-swap claim-omni --journal-dir <dir> --swap-id <64hex> --btc-rpc <host:port> [--btc-auth <u:p>]\n\
+                             [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--socks5 <host:port>] [--timeout-secs 3600]\n\
+      Broadcast the Omni Taproot key-path claim for a persisted L1Omni swap (secret holder side),\n\
+      extract/verify the adaptor secret from the confirmed claim, and sweep the XMR lock when\n\
+      --xmr-rpc is given. Re-running never re-broadcasts a journaled claim.\n\n\
+  mastercoin-swap omni-refund --journal-dir <dir> --swap-id <64hex> --btc-rpc <host:port> [--btc-auth <u:p>]\n\
+                              [--socks5 <host:port>] [--timeout-secs 3600]\n\
+      Execute the dual-key Omni CSV refund for a persisted L1Omni swap that did not complete.\n\
+      Refused when a claim was already broadcast (exactly one spend).\n\n\
   mastercoin-swap list-swaps --journal-dir <dir>\n\
       List all persisted swaps and their phases from a crash-safe swap journal directory.\n\n\
   mastercoin-swap btc-status --rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
@@ -710,6 +728,119 @@ fn run(args: &[String]) -> Result<(), String> {
                 updated.btc_claim_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
                 updated.btc_refund_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
                 updated.xmr_sweep_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),            );
+            Ok(())
+        }
+        "fund-omni-lock" => {
+            let journal_dir = flag_value(rest, "--journal-dir")
+                .ok_or("missing --journal-dir <dir>")?;
+            let swap_id_hex = flag_value(rest, "--swap-id")
+                .ok_or("missing --swap-id <64hex>")?;
+            let swap_id = parse_hex32(&swap_id_hex, "--swap-id")?;
+            let btc_ep = flag_value(rest, "--btc-rpc")
+                .ok_or("missing --btc-rpc <host:port>")?;
+            let omni_from = flag_value(rest, "--omni-from")
+                .ok_or("missing --omni-from <funding-wallet-address>")?;
+            let divisible = !rest.iter().any(|a| a == "--omni-indivisible");
+            let timeout_secs: u64 = match flag_value(rest, "--timeout-secs") {
+                Some(s) => s.parse().map_err(|_| "invalid --timeout-secs integer")?,
+                None => 3600,
+            };
+            let socks5 = flag_value(rest, "--socks5");
+            let mut btc_rpc = BitcoinRpcClient::new(btc_ep);
+            if let Some(auth) = flag_value(rest, "--btc-auth") {
+                if let Some((u, p)) = auth.split_once(':') {
+                    btc_rpc = btc_rpc.with_basic_auth(u, p);
+                }
+            }
+            if let Some(ref px) = socks5 {
+                btc_rpc = btc_rpc.with_socks5_proxy(px.clone());
+            }
+            let journal = SwapJournal::open(&journal_dir).map_err(|e| e.to_string())?;
+            let (leg, confs) = drive_omni_lock_funding(
+                &journal,
+                &swap_id,
+                &btc_rpc,
+                &omni_from,
+                divisible,
+                Duration::from_secs(5),
+                Duration::from_secs(timeout_secs),
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{{\n  \"swap_id\": \"{}\",\n  \"omni_lock_address\": \"{}\",\n  \"omni_property_id\": {},\n  \"omni_property_amount\": {},\n  \"btc_funding_txid\": \"{}\",\n  \"btc_funding_vout\": {},\n  \"btc_funding_sats\": {},\n  \"confirmations\": {}\n}}",
+                hex::encode(&swap_id),
+                cli_json_escape(&leg.descriptor.address),
+                leg.property_id,
+                leg.property_amount,
+                cli_json_escape(&leg.funding_outpoint.display_txid()),
+                leg.funding_outpoint.vout,
+                leg.funding_btc_sats,
+                confs
+            );
+            Ok(())
+        }
+        "claim-omni" | "omni-refund" => {
+            let journal_dir = flag_value(rest, "--journal-dir")
+                .ok_or("missing --journal-dir <dir>")?;
+            let swap_id_hex = flag_value(rest, "--swap-id")
+                .ok_or("missing --swap-id <64hex>")?;
+            let swap_id = parse_hex32(&swap_id_hex, "--swap-id")?;
+            let btc_ep = flag_value(rest, "--btc-rpc")
+                .ok_or("missing --btc-rpc <host:port>")?;
+            let timeout_secs: u64 = match flag_value(rest, "--timeout-secs") {
+                Some(s) => s.parse().map_err(|_| "invalid --timeout-secs integer")?,
+                None => 3600,
+            };
+            let socks5 = flag_value(rest, "--socks5");
+            let mut btc_rpc = BitcoinRpcClient::new(btc_ep);
+            if let Some(auth) = flag_value(rest, "--btc-auth") {
+                if let Some((u, p)) = auth.split_once(':') {
+                    btc_rpc = btc_rpc.with_basic_auth(u, p);
+                }
+            }
+            if let Some(ref px) = socks5 {
+                btc_rpc = btc_rpc.with_socks5_proxy(px.clone());
+            }
+            let journal = SwapJournal::open(&journal_dir).map_err(|e| e.to_string())?;
+            let updated = if cmd == "claim-omni" {
+                let xmr_rpc = flag_value(rest, "--xmr-rpc").map(|ep| {
+                    let mut c = MoneroWalletRpcClient::new(ep);
+                    if let Some(auth) = flag_value(rest, "--xmr-auth") {
+                        if let Some((u, p)) = auth.split_once(':') {
+                            c = c.with_basic_auth(u, p);
+                        }
+                    }
+                    if let Some(ref px) = socks5 {
+                        c = c.with_socks5_proxy(px.clone());
+                    }
+                    c
+                });
+                drive_omni_claim_and_sweep(
+                    &journal,
+                    &swap_id,
+                    &btc_rpc,
+                    xmr_rpc.as_ref(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(timeout_secs),
+                )
+            } else {
+                drive_omni_csv_refund(
+                    &journal,
+                    &swap_id,
+                    &btc_rpc,
+                    Duration::from_secs(5),
+                    Duration::from_secs(timeout_secs),
+                )
+            }
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{{\n  \"swap_id\": \"{}\",\n  \"phase\": \"{}\",\n  \"btc_claim_txid\": {},\n  \"btc_refund_txid\": {},\n  \"xmr_sweep_txid\": {}\n}}",
+                hex::encode(&updated.swap_id),
+                updated.phase.as_str(),
+                updated.btc_claim_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
+                updated.btc_refund_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
+                updated.xmr_sweep_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
+            );
             Ok(())
         }
         "list-swaps" => {

@@ -22,7 +22,7 @@ use crate::monero_leg::{
     combine_monero_spend_keys, encode_monero_standard_address, monero_public_from_secret_le,
     MoneroNetwork, MoneroWalletRpcClient,
 };
-use crate::omni_leg::{validate_omni_lock_form, OmniPropertyLeg};
+use crate::omni_leg::{validate_omni_lock_form, OmniPropertyLeg, OMNI_REFERENCE_DUST_SATS};
 use crate::secp340::{
     bip340_adaptor_extract, bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar,
 };
@@ -1229,4 +1229,404 @@ pub fn extract_secret_from_shielded_pool_claim(
         }
         thread::sleep(poll_interval);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Track B — L1Omni live driver (Mastercoin Signet <-> Monero Stagenet).
+//
+// The leg, polling, claim, refund, and journal-recovery primitives above
+// existed, but nothing funded an Omni lock (`omni_send` was never called)
+// or broadcast the taker-side Omni claim end to end. The functions below
+// close that gap without touching the `L1Btc` or `ShieldedPool` paths.
+//
+// Funding model (address-balance Omni semantics): the claim/refund spend
+// a single Taproot UTXO at the lock address, so funding is two steps —
+// (1) a BTC `sendtoaddress` UTXO carrying at least reference dust + fee
+// (this is the leg's `funding_outpoint`), then (2) `omni_send` moving the
+// property balance to the same lock address. Each step is journaled
+// before the next begins, and replay never double-funds: step (1) is
+// skipped when the journal already records a funding outpoint and step
+// (2) is skipped when the lock balance already covers the amount.
+// ---------------------------------------------------------------------------
+
+/// Format an atomic Omni amount as the decimal string `omni_send` expects:
+/// 8-decimal fixed point for divisible properties, integer for indivisible.
+pub fn format_omni_amount_str(property_amount_atomic: u64, divisible: bool) -> String {
+    if divisible {
+        format!(
+            "{}.{:08}",
+            property_amount_atomic / 100_000_000,
+            property_amount_atomic % 100_000_000
+        )
+    } else {
+        property_amount_atomic.to_string()
+    }
+}
+
+/// Minimum BTC sats the Omni lock UTXO must carry (reference dust + fee),
+/// or `None` on overflow.
+pub fn omni_lock_min_btc_sats(fee_sats: u64) -> Option<u64> {
+    OMNI_REFERENCE_DUST_SATS.checked_add(fee_sats)
+}
+
+/// Receipt for a funded Omni lock: the BTC UTXO funding plus the
+/// `omni_send` txid (`None` when the token balance was already present,
+/// e.g. crash replay after a successful `omni_send`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmniLockFundingInfo {
+    pub btc_funding: BtcFundingInfo,
+    pub omni_txid: Option<String>,
+}
+
+/// Refuse — before any RPC — an Omni funding request that can never
+/// produce a claimable lock: mainnet P2TR+CSV form (712-F3), zero amount,
+/// empty funding source, or BTC funding below dust + fee.
+fn omni_funding_preflight(
+    network: crate::taproot_leg::TaprootNetwork,
+    from_address: &str,
+    property_amount: u64,
+    funding_btc_sats: u64,
+    fee_sats: u64,
+) -> Result<(), SwapError> {
+    validate_omni_lock_form(network)?;
+    if from_address.trim().is_empty() {
+        return Err(SwapError::InvalidProof(
+            "Omni funding source address must not be empty".to_string(),
+        ));
+    }
+    if property_amount == 0 {
+        return Err(SwapError::InvalidProof(
+            "Omni property_amount must be > 0".to_string(),
+        ));
+    }
+    let min_needed = omni_lock_min_btc_sats(fee_sats)
+        .ok_or_else(|| SwapError::InvalidProof("Omni fee_sats overflow".to_string()))?;
+    if funding_btc_sats < min_needed {
+        return Err(SwapError::InvalidProof(format!(
+            "Omni lock BTC funding {funding_btc_sats} sats < dust+fee {min_needed} sats"
+        )));
+    }
+    Ok(())
+}
+
+/// Move the property balance to the lock address via `omni_send`, unless
+/// `omni_getbalance` already shows at least `property_amount` there (in
+/// which case `Ok(None)` is returned and nothing is sent). The balance
+/// pre-check makes crash replay idempotent: tokens are never sent twice.
+fn omni_send_lock_tokens(
+    btc_rpc: &BitcoinRpcClient,
+    from_address: &str,
+    lock_address: &str,
+    property_id: u32,
+    property_amount: u64,
+    divisible: bool,
+) -> Result<Option<String>, SwapError> {
+    let existing = btc_rpc.omni_get_balance_atomic(lock_address, property_id)?;
+    if existing >= property_amount {
+        return Ok(None);
+    }
+    let amount_str = format_omni_amount_str(property_amount, divisible);
+    let txid = btc_rpc.omni_send(from_address, lock_address, property_id, &amount_str)?;
+    Ok(Some(txid))
+}
+
+/// Fund an [`OmniPropertyLeg`] lock on-chain (low-level, no journal):
+/// BTC-fund the Taproot lock address, then `omni_send` the property to
+/// it. If the `omni_send` step fails the BTC funding UTXO remains at the
+/// lock address (recoverable through the leg's CSV refund once a funding
+/// outpoint is recorded); the error names that outpoint so it is never
+/// lost. Callers wanting crash safety should use
+/// [`drive_omni_lock_funding`], which journals between the two steps.
+#[allow(clippy::too_many_arguments)]
+pub fn fund_omni_lock(
+    btc_rpc: &BitcoinRpcClient,
+    descriptor: &TaprootLockDescriptor,
+    from_address: &str,
+    property_id: u32,
+    property_amount: u64,
+    divisible: bool,
+    funding_btc_sats: u64,
+    fee_sats: u64,
+) -> Result<OmniLockFundingInfo, SwapError> {
+    omni_funding_preflight(
+        descriptor.network,
+        from_address,
+        property_amount,
+        funding_btc_sats,
+        fee_sats,
+    )?;
+    let btc_funding = fund_taproot_lock(btc_rpc, descriptor, funding_btc_sats)?;
+    let omni_txid = omni_send_lock_tokens(
+        btc_rpc,
+        from_address,
+        &descriptor.address,
+        property_id,
+        property_amount,
+        divisible,
+    )
+    .map_err(|e| {
+        SwapError::Rpc(format!(
+            "omni_send funding failed after BTC lock funding {}:{} ({} sats): {e}",
+            btc_funding.txid, btc_funding.vout, btc_funding.amount_sats
+        ))
+    })?;
+    Ok(OmniLockFundingInfo {
+        btc_funding,
+        omni_txid,
+    })
+}
+
+/// Journal-driven Omni lock funding for a persisted `L1Omni` swap:
+/// BTC-fund the lock (journaled), `omni_send` the property, then poll
+/// until [`poll_omni_lock_confirmations`] accepts the lock. Safe to
+/// re-run after a crash at any point — completed steps are detected and
+/// skipped, never repeated. On any failure the swap stays in its
+/// journaled pre-funding / BTC-only-funded phase and does not proceed.
+pub fn drive_omni_lock_funding(
+    journal: &SwapJournal,
+    swap_id: &[u8; 32],
+    btc_rpc: &BitcoinRpcClient,
+    from_address: &str,
+    divisible: bool,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<(OmniPropertyLeg, u64), SwapError> {
+    let mut rec = journal.load(swap_id)?;
+    if rec.phase.is_terminal() {
+        return Err(SwapError::InvalidState(format!(
+            "swap is terminal ({}); refusing to fund an Omni lock",
+            rec.phase.as_str()
+        )));
+    }
+    let omni_meta = rec.omni_property.ok_or_else(|| {
+        SwapError::InvalidState(
+            "journal record has no Omni property metadata; not an L1Omni swap".to_string(),
+        )
+    })?;
+    // 712-F3 gate first: a mainnet record must be refused before any RPC.
+    validate_omni_lock_form(rec.btc_network)?;
+
+    let funding_btc_sats = rec.btc_funding_sats.unwrap_or(rec.btc_amount_sats);
+    omni_funding_preflight(
+        rec.btc_network,
+        from_address,
+        omni_meta.property_amount,
+        funding_btc_sats,
+        rec.btc_fee_sats,
+    )?;
+
+    // Step 1: BTC funding UTXO (skipped when already journaled).
+    if rec.btc_funding_txid.is_none() {
+        let taker_refund_xonly = rec.taker_refund_xonly.ok_or_else(|| {
+            SwapError::InvalidState(
+                "journal record has no taker refund key; refusing to fund a legacy single-key refund lock"
+                    .to_string(),
+            )
+        })?;
+        let desc = TaprootLockDescriptor::derive_dual_refund(
+            rec.btc_network,
+            rec.btc_internal_xonly,
+            rec.btc_refund_xonly,
+            taker_refund_xonly,
+            rec.csv_refund_blocks,
+        )?;
+        if desc.output_xonly != rec.btc_output_xonly || desc.address != rec.btc_p2tr_address {
+            return Err(SwapError::InvalidProof(
+                "journal Taproot descriptor does not match persisted output_xonly/address"
+                    .to_string(),
+            ));
+        }
+        let fund = fund_taproot_lock(btc_rpc, &desc, funding_btc_sats)?;
+        rec.btc_funding_txid = Some(fund.txid);
+        rec.btc_funding_vout = Some(fund.vout);
+        rec.btc_funding_sats = Some(fund.amount_sats);
+        if rec.btc_funding_height.is_none() {
+            rec.btc_funding_height = Some(fund.start_height);
+        }
+        if rec.phase == SwapPhase::Proposed {
+            rec.phase = SwapPhase::BtcFunded;
+        }
+        journal.save(&rec)?;
+    }
+
+    // Step 2: move the property balance to the lock address. A failure
+    // here leaves the swap BTC-funded but token-unfunded; the caller
+    // sees the error and the swap does not proceed.
+    let _omni_txid = omni_send_lock_tokens(
+        btc_rpc,
+        from_address,
+        &rec.btc_p2tr_address,
+        omni_meta.property_id,
+        omni_meta.property_amount,
+        divisible,
+    )?;
+
+    // Step 3: rebuild the leg from the journal and poll until the lock
+    // (token balance + BTC UTXO + confirmations) verifies.
+    let mut leg = rebuild_omni_leg_from_journal(&rec, omni_meta)?;
+    let confs = poll_omni_lock_confirmations(btc_rpc, &leg, poll_interval, timeout)?;
+    leg.funding_confirmations = confs;
+    Ok((leg, confs))
+}
+
+/// Taker/rehearsal-side Omni claim driver: complete and broadcast the
+/// Omni Taproot key-path claim ([`broadcast_omni_taproot_claim`]), wait
+/// for it to confirm, extract and cross-verify the adaptor secret from
+/// its witness, then sweep the Monero lock when `xmr_rpc` and the
+/// journaled sweep inputs are present (otherwise the record stops at
+/// `BtcClaimed` with the secret persisted, exactly like
+/// [`resume_swap_from_journal`]).
+///
+/// Fail-closed properties:
+/// - Only the secret holder can broadcast: with no journaled
+///   `adaptor_secret_be` and no journaled claim, this refuses before any
+///   RPC (the maker side must use `resume` after the taker's claim).
+/// - An invalid adaptor secret is refused inside
+///   `claim_with_secret` before `sendrawtransaction` is ever called.
+/// - A lock UTXO that is already spent (claim/refund race lost) is
+///   refused instead of double-spending against the winner.
+/// - Re-running after a crash never re-broadcasts: a journaled
+///   `btc_claim_txid` goes straight to extraction/sweep.
+pub fn drive_omni_claim_and_sweep(
+    journal: &SwapJournal,
+    swap_id: &[u8; 32],
+    btc_rpc: &BitcoinRpcClient,
+    xmr_rpc: Option<&MoneroWalletRpcClient>,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<SwapJournalRecord, SwapError> {
+    let mut rec = journal.load(swap_id)?;
+    if rec.phase.is_terminal() {
+        return Ok(rec);
+    }
+    let omni_meta = rec.omni_property.ok_or_else(|| {
+        SwapError::InvalidState(
+            "journal record has no Omni property metadata; not an L1Omni swap".to_string(),
+        )
+    })?;
+    // 712-F3 gate first: refuse mainnet before any RPC.
+    validate_omni_lock_form(rec.btc_network)?;
+
+    if rec.btc_claim_txid.is_none() {
+        let secret_be = rec.secrets.adaptor_secret_be.ok_or_else(|| {
+            SwapError::InvalidState(
+                "adaptor secret not in journal; only the secret holder can broadcast the Omni claim (counterparty side: use resume after the claim lands)"
+                    .to_string(),
+            )
+        })?;
+        let funding_txid = rec.btc_funding_txid.clone().ok_or_else(|| {
+            SwapError::InvalidState(
+                "Omni lock is not funded yet; fund it before claiming".to_string(),
+            )
+        })?;
+        let funding_vout = rec.btc_funding_vout.ok_or_else(|| {
+            SwapError::InvalidState("journal missing btc_funding_vout".to_string())
+        })?;
+        // Exactly-one-spend guard: a spent lock means the refund (or a
+        // claim someone else broadcast) already won the race.
+        if btc_rpc.get_tx_out(&funding_txid, funding_vout)?.is_none() {
+            return Err(SwapError::InvalidState(format!(
+                "Omni lock UTXO {funding_txid}:{funding_vout} already spent; claim refused (inspect the spending transaction via resume)"
+            )));
+        }
+        let leg = rebuild_omni_leg_from_journal(&rec, omni_meta)?;
+        let claim = broadcast_omni_taproot_claim(btc_rpc, &leg, &secret_be)?;
+        rec.btc_claim_txid = Some(claim.txid);
+        rec.phase = SwapPhase::BtcClaimed;
+        journal.save(&rec)?;
+    }
+
+    let claim_txid = rec
+        .btc_claim_txid
+        .clone()
+        .ok_or_else(|| SwapError::InvalidState("journal missing btc_claim_txid".to_string()))?;
+    let presig = rec
+        .presig
+        .as_ref()
+        .ok_or_else(|| SwapError::InvalidState("journal missing adaptor presig".to_string()))?;
+    let extracted = extract_secret_from_confirmed_taproot_tx(
+        btc_rpc,
+        &claim_txid,
+        &rec.btc_output_xonly,
+        &rec.claim_sighash,
+        presig,
+        &rec.t_secp,
+        &rec.t_ed,
+        effective_btc_sweep_min_confs(rec.btc_min_confs),
+        poll_interval,
+        timeout,
+    )?;
+    if let Some(persisted) = rec.secrets.adaptor_secret_be {
+        if extracted.0 != persisted {
+            return Err(SwapError::InvalidProof(
+                "witness-extracted adaptor secret does not match the journaled secret"
+                    .to_string(),
+            ));
+        }
+    }
+    rec.secrets.adaptor_secret_be = Some(extracted.0);
+    rec.phase = SwapPhase::BtcClaimed;
+    journal.save(&rec)?;
+
+    if let (Some(xmr_rpc), Some(view_sk_le), Some(dest_addr)) = (
+        xmr_rpc,
+        rec.secrets.xmr_view_sk_le,
+        rec.xmr_claim_dest_address.clone(),
+    ) {
+        let wallet_name = format!("swap-sweep-{}", &hex::encode(&rec.swap_id)[..16]);
+        let sweep_txid = sweep_monero_lock_with_secret(
+            xmr_rpc,
+            rec.xmr_network,
+            &rec.xmr_lock_spend_pk,
+            &rec.xmr_lock_view_pk,
+            rec.secrets.xmr_spend_share_le.as_ref(),
+            &view_sk_le,
+            rec.xmr_restore_height.unwrap_or(0),
+            &wallet_name,
+            "",
+            &dest_addr,
+            &extracted.0,
+            true,
+            poll_interval,
+            timeout,
+        )?;
+        rec.xmr_sweep_txid = Some(sweep_txid);
+        rec.phase = SwapPhase::XmrSwept;
+        rec.secrets.zeroize_all();
+        journal.save(&rec)?;
+    }
+    Ok(rec)
+}
+
+/// Omni CSV refund driver: refuse (before any broadcast) when a claim
+/// was already journaled, then delegate to the journaled dual-key
+/// refund path ([`resume_swap_from_journal`] with `force_refund`),
+/// which waits for BIP-68 CSV maturity, broadcasts
+/// `execute_omni_csv_refund_dual`, and journals `BtcRefunded`. A lock
+/// already spent by a claim is likewise refused by the maturity check,
+/// so claim-vs-refund resolves to exactly one on-chain spend.
+pub fn drive_omni_csv_refund(
+    journal: &SwapJournal,
+    swap_id: &[u8; 32],
+    btc_rpc: &BitcoinRpcClient,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<SwapJournalRecord, SwapError> {
+    let rec = journal.load(swap_id)?;
+    if rec.phase.is_terminal() {
+        return Ok(rec);
+    }
+    if rec.omni_property.is_none() {
+        return Err(SwapError::InvalidState(
+            "journal record has no Omni property metadata; not an L1Omni swap".to_string(),
+        ));
+    }
+    validate_omni_lock_form(rec.btc_network)?;
+    if rec.btc_claim_txid.is_some() {
+        return Err(SwapError::InvalidState(
+            "Omni claim already broadcast for this swap; CSV refund refused (exactly one spend)"
+                .to_string(),
+        ));
+    }
+    resume_swap_from_journal(journal, swap_id, btc_rpc, None, true, poll_interval, timeout)
 }
