@@ -11,6 +11,7 @@
 //!   zero-dependency HTTP/1.1 `monero-wallet-rpc` JSON-RPC 2.0 client, original
 //!   Keccak-256 (`0x01` pad), and Monero Base58 standard address encoder.
 
+pub mod adapter;
 pub mod btc_rpc;
 pub mod daemon;
 pub mod dest_rule;
