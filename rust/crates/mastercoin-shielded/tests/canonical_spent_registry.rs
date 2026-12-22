@@ -290,6 +290,40 @@ fn pool_spent_note_must_not_exit_on_l1() {
     assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
 }
 
+/// Double-spend inside the pool alone (#306 consolidation,
+/// acceptance 3): the same note submitted twice — and queued
+/// after being spent — is refused by the canonical registry,
+/// with no state movement. Mutation check: dropping the
+/// registry spent-check on the submit/queue paths lets the
+/// second spend mint fresh outputs and fails this test.
+#[test]
+fn pool_note_cannot_be_spent_twice_in_pool() {
+    let mut f = fixture();
+    let (_binding, _ledger, _vault, _pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+
+    f.pool.submit_transfer_m2(&bytes).expect("first spend is legitimate");
+    assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+
+    // ATTACK: spend the same note in-pool a second time, on both
+    // the immediate and the queued path.
+    let root_before = f.pool.state_root();
+    let notes_before = f.pool.notes.len();
+    let submit_err = f
+        .pool
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED: note spent twice in-pool");
+    assert!(submit_err.contains("already spent"), "got: {submit_err}");
+    let queue_err = f
+        .pool
+        .queue_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED via queue: note queued twice in-pool");
+    assert!(queue_err.contains("already spent"), "got: {queue_err}");
+    assert_eq!(f.pool.notes.len(), notes_before, "refusals must not mint outputs");
+    assert_eq!(f.pool.pending_epoch_txs.len(), 0, "refusals must not queue");
+    assert_eq!(f.pool.state_root(), root_before, "refusals must not move state");
+}
+
 /// Slice-1 registration negatives + the bound/unbound boundary
 /// (plan 2.8). DB-1 rotation states proper are Job 4.
 #[test]
