@@ -19,7 +19,7 @@ use p3_sha256::Sha256;
 use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
 use p3_uni_stark::StarkConfig;
 use rand::SeedableRng;
-use rand::rngs::StdRng;
+use rand::rngs::{StdRng, SysRng};
 
 pub type Val = BabyBear;
 pub type Challenge = BinomialExtensionField<Val, 5>;
@@ -36,12 +36,18 @@ pub type Challenger = SerializingChallenger32<Val, HashChallenger<u8, ByteHash, 
 pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 pub type StarkProof = p3_uni_stark::Proof<Config>;
 
-fn build(rng: StdRng) -> Config {
+fn build(mut rng: StdRng) -> Config {
+    // StdRng is not Clone in rand 0.10: derive independent child
+    // RNGs from the parent stream for each hiding consumer.
+    let rng_challenge = StdRng::from_rng(&mut rng);
+    let rng_pcs = StdRng::from_rng(&mut rng);
     let byte_hash = ByteHash {};
     let field_hash = FieldHash::new(byte_hash);
     let compress = MyCompress::new(byte_hash);
-    let val_mmcs = ValMmcs::new(field_hash, compress, 0, rng.clone());
-    let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
+    let val_mmcs = ValMmcs::new(field_hash, compress, 0, rng);
+    let challenge_val_mmcs =
+        ValMmcs::new(FieldHash::new(ByteHash {}), MyCompress::new(ByteHash {}), 0, rng_challenge);
+    let challenge_mmcs = ChallengeMmcs::new(challenge_val_mmcs);
     let dft = Dft::default();
     let fri_params = FriParameters {
         log_blowup: FRI_LOG_BLOWUP,
@@ -53,8 +59,8 @@ fn build(rng: StdRng) -> Config {
         query_proof_of_work_bits: FRI_QUERY_POW_BITS,
         mmcs: challenge_mmcs,
     };
-    let pcs = Pcs::new(dft, val_mmcs, fri_params, NUM_RANDOM_CODEWORDS, rng);
-    let challenger = Challenger::new(HashChallenger::new(Vec::new()));
+    let pcs = Pcs::new(dft, val_mmcs, fri_params, NUM_RANDOM_CODEWORDS, rng_pcs);
+    let challenger = Challenger::new(HashChallenger::new(Vec::new(), ByteHash {}));
     Config::new(pcs, challenger)
 }
 
@@ -62,7 +68,7 @@ fn build(rng: StdRng) -> Config {
 /// fresh for every proof (T1-C1: a deterministic blinding seed
 /// would make two proofs of one witness byte-identical).
 pub fn prover_config() -> Config {
-    build(StdRng::try_from_os_rng().expect("OS CSPRNG unavailable"))
+    build(StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG unavailable"))
 }
 
 /// Verifier-side config: the hiding RNGs are never sampled on the

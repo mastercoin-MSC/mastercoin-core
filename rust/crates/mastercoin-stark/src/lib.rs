@@ -22,6 +22,7 @@ pub mod digest;
 pub mod keccak;
 pub mod params;
 pub mod poseidon2;
+pub mod proof_inspect;
 pub mod prover;
 pub mod public_inputs;
 pub mod sha256;

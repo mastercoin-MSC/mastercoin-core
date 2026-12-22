@@ -199,10 +199,17 @@ fn bind<AB: AirBuilder>(builder: &mut AB, s: E<AB>, diff: E<AB>) {
 
 impl<AB: AirBuilder<F = BabyBear>> Air<AB> for TransferAir {
     fn eval(&self, builder: &mut AB) {
-        let pi = builder.public_values();
-        let main = builder.main();
-        let local = main.current_slice();
-        let next = main.next_slice();
+        // Copy public values and both rows out first: public_values()
+        // and main() borrow the builder immutably, while the
+        // Poseidon2 eval and every assert below need it mutably.
+        let pi_owned: Vec<AB::PublicVar> = builder.public_values().to_vec();
+        let pi: &[AB::PublicVar] = &pi_owned;
+        let (local_owned, next_owned): (Vec<AB::Var>, Vec<AB::Var>) = {
+            let main = builder.main();
+            (main.current_slice().to_vec(), main.next_slice().to_vec())
+        };
+        let local: &[AB::Var] = &local_owned;
+        let next: &[AB::Var] = &next_owned;
         let cols: &Cols<AB::Var> = local[..P_COLS].borrow();
         let cols_n: &Cols<AB::Var> = next[..P_COLS].borrow();
         eval_poseidon(self, builder, cols);
