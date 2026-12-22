@@ -65,7 +65,10 @@ use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
     MoneroWalletRpcClient,
 };
-use crate::omni_leg::{validate_omni_lock_form, validate_timeout_ordering, OmniPropertyLeg};
+use crate::omni_leg::{
+    validate_omni_lock_form, validate_timeout_ordering, validate_timeout_ordering_elapsed,
+    OmniPropertyLeg,
+};
 use crate::secp340::{
     agg_internal_xonly, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
     bip340_adaptor_extract_agg_internal, bip340_adaptor_presign_agg_internal,
@@ -1209,6 +1212,7 @@ impl MakerSwapState {
             btc_refund_dest_spk: Some(p2tr_spk_from_xonly(&self.config.refund_xonly)),
             btc_claim_txid: rec.btc_claim_txid.clone(),
             btc_refund_txid: None,
+            btc_refund_tx_hex: None,
             xmr_lock_txid: rec.xmr_lock_txid.clone(),
             xmr_restore_height: rec.xmr_restore_height,
             xmr_claim_dest_address: live.xmr_claim_dest_address.clone(),
@@ -1657,7 +1661,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             .as_ref()
             .map(|l| l.xmr_min_confs)
             .unwrap_or(crate::omni_leg::XMR_UNLOCK_CONFIRMATIONS);
-        if let Err(e) = validate_timeout_ordering(st.config.csv_refund_blocks, xmr_min_confs) {
+        let btc_min_confs = st.live.as_ref().map(|l| l.btc_min_confs).unwrap_or(0);
+        if let Err(e) = validate_timeout_ordering_elapsed(st.config.csv_refund_blocks, btc_min_confs, xmr_min_confs) {
             zeroize_bytes(&mut maker_share_le);
             write_error(stream, "503 Service Unavailable", &e.to_string());
             return;
@@ -2124,6 +2129,32 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             );
             return;
         }
+        // B1: with live RPCs configured, verify funding txids on-chain
+        // before any state mutation so bogus txids cannot poison the record.
+        {
+            let (live_snap, rec_snap) = {
+                let st0 = state.lock().unwrap_or_else(|e| e.into_inner());
+                (st0.live.clone(), st0.records.get(&swap_id).cloned())
+            };
+            if let (Some(live), Some(rec0)) = (&live_snap, &rec_snap) {
+                if let (Some(btc_rpc), Some(txid)) = (&live.btc_rpc, &btc_txid) {
+                    let vout = btc_vout.unwrap_or(0);
+                    let expected_spk_hex = hex::encode(p2tr_spk_from_xonly(&rec0.btc_output_xonly));
+                    let ok = matches!(btc_rpc.get_tx_out(txid, vout), Ok(Some(info)) if info.script_pubkey_hex.eq_ignore_ascii_case(&expected_spk_hex) && info.value_sats > 0);
+                    if !ok {
+                        write_error(stream, "400 Bad Request", "btc_funding_txid does not verify on-chain as an unspent output paying this swap lock");
+                        return;
+                    }
+                }
+                if let (Some(xmr_rpc), Some(txid)) = (&live.xmr_rpc, &xmr_txid) {
+                    let ok = matches!(xmr_rpc.get_incoming_transfers(), Ok(ts) if ts.iter().any(|t| &t.txid == txid && t.acceptable_for_lock(0) && t.amount_piconero > 0));
+                    if !ok {
+                        write_error(stream, "400 Bad Request", "xmr_lock_txid does not verify on-chain as an unlock_time=0 non-double-spend incoming transfer");
+                        return;
+                    }
+                }
+            }
+        }
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref new_xmr_txid) = xmr_txid {
             if st
@@ -2356,6 +2387,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
 
         // Optional Stage E live on-chain witness verification (supports `-txindex=0` via blockhash).
         if let Some(live) = &live_snapshot {
+            if live.btc_rpc.is_some() && claim_txid_opt.is_none() {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
+                write_error(stream, "400 Bad Request", "btc_claim_txid required when maker has a live Bitcoin RPC; F3 floor cannot be skipped");
+                return;
+            }
             if let (Some(claim_txid), Some(btc_rpc)) = (&claim_txid_opt, &live.btc_rpc) {
                 let mut resolved_bhash = claim_bhash_opt;
                 if resolved_bhash.is_none()
@@ -2375,10 +2412,23 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                         }
                     }
                 }
+                let funding_outpoint = match OutPoint::from_display_hex(
+                    rec_snapshot.btc_funding_txid.as_deref().unwrap_or_default(),
+                    rec_snapshot.btc_funding_vout.unwrap_or(0),
+                ) {
+                    Ok(op) => op,
+                    Err(e) => {
+                        zeroize_bytes(&mut t_be);
+                        zeroize_bytes(&mut maker_xmr_share_le);
+                        write_error(stream, "400 Bad Request", &format!("recorded BTC funding outpoint invalid: {e}"));
+                        return;
+                    }
+                };
                 if let Err(e) = crate::live::extract_secret_from_confirmed_taproot_tx_in_block(
                     btc_rpc,
                     claim_txid,
                     resolved_bhash.as_deref(),
+                    &funding_outpoint,
                     &rec_snapshot.btc_output_xonly,
                     &rec_snapshot.claim_sighash,
                     &rec_snapshot.presig,
@@ -2520,12 +2570,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
         rec.claimed = true;
         rec.xmr_sweep_txid = Some(sweep_txid.clone());
-        if let Some(sec) = rec.adaptor_secret_be.as_mut() {
-            zeroize_bytes(sec);
-        }
-        rec.adaptor_secret_be = None;
+        // B3: 0-conf sweep; keep adaptor_secret_be until >=10 XMR confs in resume.
         let rec_clone = rec.clone();
-        if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::XmrSwept) {
+        if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::XmrSweepBroadcast) {
             write_error(
                 stream,
                 "500 Internal Server Error",

@@ -558,6 +558,8 @@ fn xmr_funding_is_gated_on_confirmed_btc_lock() {
         &fx.btc_leg.descriptor.script_pubkey,
         100_000,
         DEFAULT_BTC_SWEEP_MIN_CONFS,
+        144,
+        10,
         Duration::from_millis(10),
         Duration::from_millis(300),
     );

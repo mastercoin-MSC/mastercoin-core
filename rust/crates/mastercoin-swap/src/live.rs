@@ -17,10 +17,11 @@ use mastercoin_wire::tx::{OutPoint, Transaction};
 
 use crate::btc_rpc::BitcoinRpcClient;
 use crate::dleq::extract_cross_curve_scalar;
-use crate::journal::{zeroize_slice, SwapJournal, SwapJournalRecord, SwapPhase};
+use crate::journal::{zeroize_slice, SwapJournal, SwapJournalRecord, SwapPhase, SwapRole};
 use crate::monero_leg::{
-    combine_monero_spend_keys, encode_monero_standard_address, monero_public_from_secret_le,
-    MoneroNetwork, MoneroWalletRpcClient,
+    combine_monero_spend_keys, combine_monero_spend_keys_from_shares_be,
+    encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
+    MoneroWalletRpcClient,
 };
 use crate::omni_leg::{validate_omni_lock_form, OmniPropertyLeg, OMNI_REFERENCE_DUST_SATS};
 use crate::secp340::{
@@ -28,7 +29,10 @@ use crate::secp340::{
 };
 use crate::shielded_leg::ShieldedPoolLeg;
 use crate::swap_leg::{ClaimArtifact, SwapError, SwapLeg};
-use crate::taproot_leg::{complete_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor};
+use crate::taproot_leg::{
+    complete_refund_adaptor, extract_maker_share_from_refund_sig, BitcoinTaprootLeg,
+    TaprootLockDescriptor,
+};
 
 /// 32-byte secret buffer that zeroizes itself on [`Drop`].
 #[derive(Clone, PartialEq, Eq)]
@@ -60,6 +64,24 @@ pub const DEFAULT_BTC_SWEEP_MIN_CONFS: u64 = 6;
 /// value raised to at least [`DEFAULT_BTC_SWEEP_MIN_CONFS`].
 pub fn effective_btc_sweep_min_confs(configured: u64) -> u64 {
     configured.max(DEFAULT_BTC_SWEEP_MIN_CONFS)
+}
+
+/// B3: Monero confirmations required before a broadcast sweep (maker
+/// claim sweep or taker refund sweep) may be marked terminal and its
+/// secrets zeroized. Matches Monero's standard 10-block unlock.
+pub const XMR_SWEEP_TERMINAL_CONFS: u64 = 10;
+
+/// B3 helper: confirmations of a broadcast Monero sweep tx, or `None`
+/// when the wallet cannot find it (dropped/never propagated — the
+/// caller may re-sweep because secrets were retained).
+fn xmr_sweep_confirmations(
+    xmr_rpc: &MoneroWalletRpcClient,
+    sweep_txid: &str,
+) -> Option<u64> {
+    match xmr_rpc.get_transfer_by_txid(sweep_txid) {
+        Ok((_amount, confs, _unlocked)) => Some(confs),
+        Err(_) => None,
+    }
 }
 
 /// On-chain Bitcoin P2TR funding receipt.
@@ -177,6 +199,8 @@ pub fn verify_btc_lock_confirmed(
     expected_spk: &[u8],
     expected_sats: u64,
     min_confs: u64,
+    csv_refund_blocks: u32,
+    xmr_min_confs: u64,
     poll_interval: Duration,
     timeout: Duration,
 ) -> Result<VerifiedBtcLock, SwapError> {
@@ -189,6 +213,15 @@ pub fn verify_btc_lock_confirmed(
         min_confs,
         poll_interval,
         timeout,
+    )?;
+    // B6: the CSV clock started when the funding UTXO confirmed, so
+    // only `csv_refund_blocks - confirmations` blocks of refund
+    // lead-time remain. Refuse to mint the token (and thus to fund
+    // XMR) when the remaining window fails the timeout ordering.
+    crate::omni_leg::validate_timeout_ordering_elapsed(
+        csv_refund_blocks,
+        confirmations,
+        xmr_min_confs,
     )?;
     Ok(VerifiedBtcLock {
         txid: funding_txid.to_string(),
@@ -322,6 +355,7 @@ pub fn poll_xmr_lock_confirmations(
             .filter(|t| {
                 t.amount_piconero >= expected_piconero
                     && (t.address.is_empty() || t.address == lock_address)
+                    && t.acceptable_for_lock(min_confs)
             })
             .max_by_key(|t| t.confirmations)
         {
@@ -363,6 +397,7 @@ pub fn extract_secret_from_confirmed_taproot_tx_in_block(
     btc_rpc: &BitcoinRpcClient,
     claim_txid: &str,
     block_hash: Option<&str>,
+    expected_funding_outpoint: &OutPoint,
     output_xonly: &[u8; 32],
     claim_sighash: &[u8; 32],
     presig: &Bip340AdaptorPreSig,
@@ -394,13 +429,29 @@ pub fn extract_secret_from_confirmed_taproot_tx_in_block(
     let tx = Transaction::deserialize(&raw_bytes)
         .map_err(|e| SwapError::InvalidProof(format!("invalid claim tx serialization: {e}")))?;
 
-    let sig_vec = tx
+    // B5: the claimed spend must be a Taproot key-path spend (exactly
+    // one witness item) of *this swap's* funding outpoint — never an
+    // unrelated confirmed tx that happens to carry the signature.
+    let claim_input = tx
         .inputs
-        .first()
-        .and_then(|inp| inp.witness.first())
+        .iter()
+        .find(|inp| &inp.previous_output == expected_funding_outpoint)
         .ok_or_else(|| {
-            SwapError::InvalidProof(format!("claim tx {claim_txid} missing Taproot witness"))
+            SwapError::InvalidProof(format!(
+                "claim tx {claim_txid} does not spend the swap funding outpoint {}:{}",
+                expected_funding_outpoint.display_txid(),
+                expected_funding_outpoint.vout
+            ))
         })?;
+    if claim_input.witness.len() != 1 {
+        return Err(SwapError::InvalidProof(format!(
+            "claim tx {claim_txid} funding input must be a Taproot key-path spend (1 witness item), got {}",
+            claim_input.witness.len()
+        )));
+    }
+    let sig_vec = claim_input.witness.first().ok_or_else(|| {
+        SwapError::InvalidProof(format!("claim tx {claim_txid} missing Taproot witness"))
+    })?;
     if sig_vec.len() != 64 {
         return Err(SwapError::InvalidProof(format!(
             "claim tx {claim_txid} witness item must be 64-byte BIP-340 sig, got {} bytes",
@@ -451,6 +502,7 @@ pub fn extract_secret_from_confirmed_taproot_tx_in_block(
 pub fn extract_secret_from_confirmed_taproot_tx(
     btc_rpc: &BitcoinRpcClient,
     claim_txid: &str,
+    expected_funding_outpoint: &OutPoint,
     output_xonly: &[u8; 32],
     claim_sighash: &[u8; 32],
     presig: &Bip340AdaptorPreSig,
@@ -464,6 +516,7 @@ pub fn extract_secret_from_confirmed_taproot_tx(
         btc_rpc,
         claim_txid,
         None,
+        expected_funding_outpoint,
         output_xonly,
         claim_sighash,
         presig,
@@ -496,7 +549,44 @@ pub fn sweep_monero_lock_with_secret(
     poll_interval: Duration,
     timeout: Duration,
 ) -> Result<String, SwapError> {
-    let mut combined_sk_le = combine_monero_spend_keys(local_spend_share_le, adaptor_secret_be)?;
+    let combined_sk_le = combine_monero_spend_keys(local_spend_share_le, adaptor_secret_be)?;
+    sweep_monero_lock_with_combined_key(
+        xmr_rpc,
+        network,
+        lock_spend_pk,
+        lock_view_pk,
+        combined_sk_le,
+        view_sk_le,
+        restore_height,
+        wallet_filename,
+        wallet_password,
+        claim_dest_address,
+        wait_for_unlock,
+        poll_interval,
+        timeout,
+    )
+}
+
+/// Sweep a Monero 2-of-2 lock with an already-combined spend key
+/// (B4 taker refund path: `t + s_maker` via
+/// `combine_monero_spend_keys_from_shares_be`). Verifies the key opens
+/// `lock_spend_pk` before any wallet RPC and zeroizes its copy.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_monero_lock_with_combined_key(
+    xmr_rpc: &MoneroWalletRpcClient,
+    network: MoneroNetwork,
+    lock_spend_pk: &[u8; 32],
+    lock_view_pk: &[u8; 32],
+    mut combined_sk_le: [u8; 32],
+    view_sk_le: &[u8; 32],
+    restore_height: u64,
+    wallet_filename: &str,
+    wallet_password: &str,
+    claim_dest_address: &str,
+    wait_for_unlock: bool,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<String, SwapError> {
     let derived_spend_pk = monero_public_from_secret_le(&combined_sk_le);
     if derived_spend_pk != *lock_spend_pk {
         zeroize_slice(&mut combined_sk_le);
@@ -842,6 +932,98 @@ pub fn resume_swap_from_journal(
         return Ok(rec);
     }
 
+    // B3: settle broadcast-but-unconfirmed phases before anything
+    // else. Secrets were deliberately retained at broadcast time, so
+    // every outcome (confirm, still-pending, dropped, race lost) is
+    // recoverable here.
+    if rec.phase == SwapPhase::XmrSweepBroadcast {
+        match (xmr_rpc, rec.xmr_sweep_txid.clone()) {
+            (Some(xmr_rpc), Some(sweep_txid)) => {
+                match xmr_sweep_confirmations(xmr_rpc, &sweep_txid) {
+                    Some(confs) if confs >= XMR_SWEEP_TERMINAL_CONFS => {
+                        rec.phase = SwapPhase::XmrSwept;
+                        rec.secrets.zeroize_all();
+                        journal.save(&rec)?;
+                        return Ok(rec);
+                    }
+                    Some(_) => return Ok(rec),
+                    None => {
+                        // Sweep tx unknown to the wallet (dropped):
+                        // fall through and re-sweep with retained secrets.
+                        rec.xmr_sweep_txid = None;
+                        rec.phase = SwapPhase::BtcClaimed;
+                    }
+                }
+            }
+            _ => return Ok(rec),
+        }
+    }
+    if rec.phase == SwapPhase::XmrRefundBroadcast {
+        match (xmr_rpc, rec.xmr_refund_sweep_txid.clone()) {
+            (Some(xmr_rpc), Some(sweep_txid)) => {
+                match xmr_sweep_confirmations(xmr_rpc, &sweep_txid) {
+                    Some(confs) if confs >= XMR_SWEEP_TERMINAL_CONFS => {
+                        rec.phase = SwapPhase::XmrRefunded;
+                        rec.secrets.zeroize_all();
+                        journal.save(&rec)?;
+                        return Ok(rec);
+                    }
+                    Some(_) => return Ok(rec),
+                    None => {
+                        rec.xmr_refund_sweep_txid = None;
+                        rec.phase = SwapPhase::XmrFunded;
+                    }
+                }
+            }
+            _ => return Ok(rec),
+        }
+    }
+    if rec.phase == SwapPhase::BtcRefundBroadcast && rec.role == SwapRole::Maker {
+        if let Some(refund_txid) = rec.btc_refund_txid.clone() {
+            let confs = btc_rpc
+                .get_raw_transaction_confirmations(&refund_txid)
+                .unwrap_or(0);
+            if confs >= effective_btc_sweep_min_confs(rec.btc_min_confs) {
+                rec.phase = SwapPhase::BtcRefunded;
+                rec.secrets.zeroize_all();
+                journal.save(&rec)?;
+                return Ok(rec);
+            }
+        }
+        let funding_txid = rec.btc_funding_txid.clone().unwrap_or_default();
+        let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+        if btc_rpc.get_tx_out(&funding_txid, funding_vout)?.is_some() {
+            // Refund still pending, or evicted: rebroadcast the
+            // persisted signed raw tx when the node no longer knows it.
+            if let (Some(raw_hex), Some(refund_txid)) =
+                (rec.btc_refund_tx_hex.clone(), rec.btc_refund_txid.clone())
+            {
+                if btc_rpc
+                    .get_raw_transaction_confirmations(&refund_txid)
+                    .is_err()
+                {
+                    let txid = btc_rpc.send_raw_transaction(&raw_hex)?;
+                    rec.btc_refund_txid = Some(txid);
+                    journal.save(&rec)?;
+                }
+            }
+            return Ok(rec);
+        }
+        // Funding UTXO spent: if the spender is our refund it is still
+        // confirming; otherwise the taker claim won the race and we
+        // pivot to secret extraction + XMR sweep below.
+        if let Ok(Some((spend_txid, _))) = btc_rpc.find_spending_txid_with_block(
+            &funding_txid,
+            funding_vout,
+            rec.btc_funding_height.unwrap_or(0),
+        ) {
+            if Some(&spend_txid) == rec.btc_refund_txid.as_ref() {
+                return Ok(rec);
+            }
+        }
+        rec.phase = SwapPhase::XmrFunded;
+    }
+
     // 1. Shielded Pool crash recovery (`sBTC`, `sMSC`, `sUSDT`, Smart Property <-> XMR)
     if let Some(sh) = rec.shielded_swap.clone() {
         let leg = ShieldedPoolLeg {
@@ -894,10 +1076,168 @@ pub fn resume_swap_from_journal(
                 timeout,
             )?;
             rec.xmr_sweep_txid = Some(sweep_txid);
-            rec.phase = SwapPhase::XmrSwept;
-            rec.secrets.zeroize_all();
+            // B3: 0-conf sweep broadcast; terminal XmrSwept + secret
+            // zeroization wait for >=10 Monero confirmations (resume).
+            rec.phase = SwapPhase::XmrSweepBroadcast;
             journal.save(&rec)?;
         }
+        return Ok(rec);
+    }
+
+    // B4: taker-side XMR refund recovery. The taker cannot sweep the
+    // 2-of-2 Monero lock until the maker's dual-key CSV refund spends
+    // the BTC funding UTXO with the 4-item witness
+    // [taker_completed_sig, maker_sig, refund_script, control_block]:
+    // witness[0] completed under the maker's spend share reveals
+    // `s_maker` against the journaled refund presig, and `t + s_maker`
+    // is the lock spend key.
+    if rec.role == SwapRole::Taker {
+        let funding_txid = rec.btc_funding_txid.clone().ok_or_else(|| {
+            SwapError::InvalidState("taker journal missing btc_funding_txid".to_string())
+        })?;
+        let funding_vout = rec.btc_funding_vout.ok_or_else(|| {
+            SwapError::InvalidState("taker journal missing btc_funding_vout".to_string())
+        })?;
+        if btc_rpc.get_tx_out(&funding_txid, funding_vout)?.is_some() {
+            return Err(SwapError::InvalidState(
+                "swap funding UTXO is still unspent; taker XMR refund requires the maker dual-key BTC refund first"
+                    .to_string(),
+            ));
+        }
+        let (spend_txid, spend_bhash) = match rec.btc_refund_txid.clone() {
+            Some(txid) => (txid, None),
+            None => btc_rpc
+                .find_spending_txid_with_block(
+                    &funding_txid,
+                    funding_vout,
+                    rec.btc_funding_height.unwrap_or(0),
+                )?
+                .ok_or_else(|| {
+                    SwapError::InvalidState(
+                        "funding UTXO spent but spending transaction not found".to_string(),
+                    )
+                })
+                .map(|(txid, bhash)| (txid, bhash))?,
+        };
+        let raw_hex =
+            btc_rpc.get_raw_transaction_hex_in_block(&spend_txid, spend_bhash.as_deref())?;
+        let raw_bytes = hex::decode(&raw_hex)
+            .map_err(|e| SwapError::InvalidProof(format!("invalid spending tx hex: {e}")))?;
+        let spend_tx = Transaction::deserialize(&raw_bytes).map_err(|e| {
+            SwapError::InvalidProof(format!("invalid spending tx serialization: {e}"))
+        })?;
+        let funding_outpoint = OutPoint::from_display_hex(&funding_txid, funding_vout)
+            .map_err(|e| SwapError::InvalidState(format!("invalid funding txid: {e}")))?;
+        let spend_input = spend_tx
+            .inputs
+            .iter()
+            .find(|inp| inp.previous_output == funding_outpoint)
+            .ok_or_else(|| {
+                SwapError::InvalidProof(format!(
+                    "spending tx {spend_txid} does not spend the swap funding outpoint"
+                ))
+            })?;
+        if spend_input.witness.len() == 1 {
+            // Key-path claim (the taker's own BTC claim): the Bitcoin
+            // leg settled to the taker and the XMR belongs to the
+            // maker's sweep. There is no taker XMR refund.
+            rec.btc_claim_txid = Some(spend_txid);
+            rec.phase = SwapPhase::BtcClaimed;
+            journal.save(&rec)?;
+            return Ok(rec);
+        }
+        if spend_input.witness.len() != 4 {
+            return Err(SwapError::InvalidProof(format!(
+                "spending tx {spend_txid} funding input has {} witness items; expected 1 (key-path claim) or 4 (dual-key CSV refund)",
+                spend_input.witness.len()
+            )));
+        }
+        let leg = rebuild_taproot_leg_from_journal(&rec)?;
+        if spend_input.witness[2] != leg.descriptor.refund_script
+            || spend_input.witness[3].as_slice() != leg.descriptor.control_block.as_slice()
+        {
+            return Err(SwapError::InvalidProof(
+                "spending tx witness does not carry this swap's dual-key refund script/control block"
+                    .to_string(),
+            ));
+        }
+        let taker_sig_vec = &spend_input.witness[0];
+        if taker_sig_vec.len() != 64 {
+            return Err(SwapError::InvalidProof(
+                "dual-refund witness[0] must be the 64-byte completed taker signature"
+                    .to_string(),
+            ));
+        }
+        let mut taker_completed_sig = [0u8; 64];
+        taker_completed_sig.copy_from_slice(taker_sig_vec);
+        let taker_refund_xonly = rec.taker_refund_xonly.ok_or_else(|| {
+            SwapError::InvalidState("taker journal missing taker_refund_xonly".to_string())
+        })?;
+        let refund_sighash = if let Some(omni_meta) = rec.omni_property {
+            rebuild_omni_leg_from_journal(&rec, omni_meta)?.refund_sighash()?
+        } else {
+            leg.refund_sighash()?
+        };
+        if !bip340_verify(&taker_refund_xonly, &refund_sighash, &taker_completed_sig) {
+            return Err(SwapError::InvalidProof(
+                "dual-refund witness[0] failed BIP-340 verification against the taker refund key"
+                    .to_string(),
+            ));
+        }
+        let refund_presig = rec.refund_presig.as_ref().ok_or_else(|| {
+            SwapError::InvalidState("taker journal missing refund_presig".to_string())
+        })?;
+        let maker_share_secp = rec.maker_share_secp.ok_or_else(|| {
+            SwapError::InvalidState("taker journal missing maker_share_secp".to_string())
+        })?;
+        let maker_share_point = parse_secp_compressed(&maker_share_secp).ok_or_else(|| {
+            SwapError::InvalidProof("invalid maker_share_secp in taker journal".to_string())
+        })?;
+        let mut s_maker_be = extract_maker_share_from_refund_sig(
+            refund_presig,
+            &taker_completed_sig,
+            maker_share_point,
+        )?;
+        rec.btc_refund_txid = Some(spend_txid);
+        journal.save(&rec)?;
+
+        let (Some(xmr_rpc), Some(mut t_be), Some(view_sk_le), Some(dest_addr)) = (
+            xmr_rpc,
+            rec.secrets.adaptor_secret_be,
+            rec.secrets.xmr_view_sk_le,
+            rec.xmr_refund_dest_address.clone(),
+        ) else {
+            zeroize_slice(&mut s_maker_be);
+            return Err(SwapError::InvalidState(
+                "maker share revealed by BTC refund, but taker XMR refund sweep inputs are incomplete (need xmr_rpc, adaptor_secret_be, xmr_view_sk_le, xmr_refund_dest_address)"
+                    .to_string(),
+            ));
+        };
+        let combined_res = combine_monero_spend_keys_from_shares_be(&t_be, &s_maker_be);
+        zeroize_slice(&mut t_be);
+        zeroize_slice(&mut s_maker_be);
+        let combined_sk_le = combined_res?;
+        let wallet_name = format!("swap-refund-{}", &hex::encode(&rec.swap_id)[..16]);
+        let sweep_txid = sweep_monero_lock_with_combined_key(
+            xmr_rpc,
+            rec.xmr_network,
+            &rec.xmr_lock_spend_pk,
+            &rec.xmr_lock_view_pk,
+            combined_sk_le,
+            &view_sk_le,
+            rec.xmr_restore_height.unwrap_or(0),
+            &wallet_name,
+            "",
+            &dest_addr,
+            true,
+            poll_interval,
+            timeout,
+        )?;
+        rec.xmr_refund_sweep_txid = Some(sweep_txid);
+        // B3: terminal XmrRefunded + zeroization only after the
+        // refund sweep reaches >=10 Monero confirmations (resume top).
+        rec.phase = SwapPhase::XmrRefundBroadcast;
+        journal.save(&rec)?;
         return Ok(rec);
     }
 
@@ -942,9 +1282,12 @@ pub fn resume_swap_from_journal(
                 timeout,
             )?
         };
+        // B3: broadcast is not settlement. Persist the signed raw
+        // refund tx and keep every secret until the refund reaches
+        // the confirmation floor (handled at the top of resume).
         rec.btc_refund_txid = Some(refund_res.txid);
-        rec.phase = SwapPhase::BtcRefunded;
-        rec.secrets.zeroize_all();
+        rec.btc_refund_tx_hex = Some(refund_res.raw_tx_hex);
+        rec.phase = SwapPhase::BtcRefundBroadcast;
         journal.save(&rec)?;
         return Ok(rec);
     }
@@ -1002,10 +1345,16 @@ pub fn resume_swap_from_journal(
             .presig
             .as_ref()
             .ok_or_else(|| SwapError::InvalidState("journal missing adaptor presig".to_string()))?;
+        let funding_outpoint = OutPoint::from_display_hex(
+            rec.btc_funding_txid.as_deref().unwrap_or_default(),
+            rec.btc_funding_vout.unwrap_or(0),
+        )
+        .map_err(|e| SwapError::InvalidState(format!("invalid journal funding_txid: {e}")))?;
         let extracted = extract_secret_from_confirmed_taproot_tx_in_block(
             btc_rpc,
             &claim_txid,
             claim_bhash.as_deref(),
+            &funding_outpoint,
             &rec.btc_output_xonly,
             &rec.claim_sighash,
             presig,
@@ -1047,8 +1396,8 @@ pub fn resume_swap_from_journal(
             timeout,
         )?;
         rec.xmr_sweep_txid = Some(sweep_txid);
-        rec.phase = SwapPhase::XmrSwept;
-        rec.secrets.zeroize_all();
+        // B3: 0-conf sweep broadcast; see resume broadcast handling.
+        rec.phase = SwapPhase::XmrSweepBroadcast;
         journal.save(&rec)?;
     }
     Ok(rec)
@@ -1507,6 +1856,29 @@ pub fn drive_omni_claim_and_sweep(
     // 712-F3 gate first: refuse mainnet before any RPC.
     validate_omni_lock_form(rec.btc_network)?;
 
+    // B3: a previously broadcast sweep settles here, exactly as in
+    // resume; never re-sweep while it is still confirming.
+    if rec.phase == SwapPhase::XmrSweepBroadcast {
+        match (xmr_rpc, rec.xmr_sweep_txid.clone()) {
+            (Some(xmr_rpc), Some(sweep_txid)) => {
+                match xmr_sweep_confirmations(xmr_rpc, &sweep_txid) {
+                    Some(confs) if confs >= XMR_SWEEP_TERMINAL_CONFS => {
+                        rec.phase = SwapPhase::XmrSwept;
+                        rec.secrets.zeroize_all();
+                        journal.save(&rec)?;
+                        return Ok(rec);
+                    }
+                    Some(_) => return Ok(rec),
+                    None => {
+                        rec.xmr_sweep_txid = None;
+                        rec.phase = SwapPhase::BtcClaimed;
+                    }
+                }
+            }
+            _ => return Ok(rec),
+        }
+    }
+
     if rec.btc_claim_txid.is_none() {
         let secret_be = rec.secrets.adaptor_secret_be.ok_or_else(|| {
             SwapError::InvalidState(
@@ -1544,9 +1916,15 @@ pub fn drive_omni_claim_and_sweep(
         .presig
         .as_ref()
         .ok_or_else(|| SwapError::InvalidState("journal missing adaptor presig".to_string()))?;
+    let funding_outpoint = OutPoint::from_display_hex(
+        rec.btc_funding_txid.as_deref().unwrap_or_default(),
+        rec.btc_funding_vout.unwrap_or(0),
+    )
+    .map_err(|e| SwapError::InvalidState(format!("invalid journal funding_txid: {e}")))?;
     let extracted = extract_secret_from_confirmed_taproot_tx(
         btc_rpc,
         &claim_txid,
+        &funding_outpoint,
         &rec.btc_output_xonly,
         &rec.claim_sighash,
         presig,
@@ -1591,8 +1969,8 @@ pub fn drive_omni_claim_and_sweep(
             timeout,
         )?;
         rec.xmr_sweep_txid = Some(sweep_txid);
-        rec.phase = SwapPhase::XmrSwept;
-        rec.secrets.zeroize_all();
+        // B3: 0-conf sweep broadcast; see resume broadcast handling.
+        rec.phase = SwapPhase::XmrSweepBroadcast;
         journal.save(&rec)?;
     }
     Ok(rec)

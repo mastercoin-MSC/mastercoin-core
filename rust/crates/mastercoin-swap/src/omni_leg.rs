@@ -148,6 +148,22 @@ pub fn validate_timeout_ordering(
     csv_refund_blocks: u32,
     xmr_min_confs: u64,
 ) -> Result<(), SwapError> {
+    validate_timeout_ordering_elapsed(csv_refund_blocks, 0, xmr_min_confs)
+}
+
+/// B6: like [`validate_timeout_ordering`], but the BIP-68 CSV clock has
+/// already burned `btc_elapsed_confs` Bitcoin confirmations (the taker
+/// waits `btc_min_confs` before funding XMR, and the funding UTXO may
+/// be far older when verified). The race is evaluated on the
+/// *remaining* CSV window, never the nominal one. Fails closed when
+/// nothing (or too little) remains.
+pub fn validate_timeout_ordering_elapsed(
+    csv_refund_blocks: u32,
+    btc_elapsed_confs: u64,
+    xmr_min_confs: u64,
+) -> Result<(), SwapError> {
+    let elapsed32 = u32::try_from(btc_elapsed_confs).unwrap_or(u32::MAX);
+    let csv_refund_blocks = csv_refund_blocks.saturating_sub(elapsed32);
     let btc_minutes = (csv_refund_blocks as u64).saturating_mul(10);
     let xmr_minutes = xmr_min_confs
         .saturating_add(XMR_UNLOCK_CONFIRMATIONS)

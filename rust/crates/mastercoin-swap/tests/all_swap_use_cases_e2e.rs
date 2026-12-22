@@ -676,6 +676,7 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
     let extracted = extract_secret_from_confirmed_taproot_tx(
         &btc_rpc,
         &claim_tx.txid,
+        &omni_leg.funding_outpoint,
         &desc.output_xonly,
         &claim_sighash,
         &omni_leg.adaptor_presig,
@@ -1281,6 +1282,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         btc_refund_dest_spk: None,
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_refund_tx_hex: None,
         xmr_lock_txid: None,
         xmr_restore_height: Some(0),
         xmr_claim_dest_address: None,

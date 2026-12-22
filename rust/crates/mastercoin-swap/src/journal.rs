@@ -67,6 +67,16 @@ pub enum SwapPhase {
     BtcFunded,
     XmrFunded,
     BtcClaimed,
+    /// B3: CSV refund broadcast but not yet confirmed to the sweep
+    /// floor. Non-terminal: secrets stay journaled so an evicted
+    /// refund can be rebroadcast and a winning taker claim can still
+    /// be pivoted into secret extraction + XMR sweep.
+    BtcRefundBroadcast,
+    /// B3: Monero sweep broadcast but below 10 confirmations.
+    /// Non-terminal for the same reason.
+    XmrSweepBroadcast,
+    /// B4/B3: taker Monero refund sweep broadcast but unconfirmed.
+    XmrRefundBroadcast,
     XmrSwept,
     BtcRefunded,
     /// Taker swept its Monero refund after the maker's dual-key BTC refund
@@ -82,6 +92,9 @@ impl SwapPhase {
             SwapPhase::BtcFunded => "btc_funded",
             SwapPhase::XmrFunded => "xmr_funded",
             SwapPhase::BtcClaimed => "btc_claimed",
+            SwapPhase::BtcRefundBroadcast => "btc_refund_broadcast",
+            SwapPhase::XmrSweepBroadcast => "xmr_sweep_broadcast",
+            SwapPhase::XmrRefundBroadcast => "xmr_refund_broadcast",
             SwapPhase::XmrSwept => "xmr_swept",
             SwapPhase::BtcRefunded => "btc_refunded",
             SwapPhase::XmrRefunded => "xmr_refunded",
@@ -95,6 +108,9 @@ impl SwapPhase {
             "btc_funded" => Ok(SwapPhase::BtcFunded),
             "xmr_funded" => Ok(SwapPhase::XmrFunded),
             "btc_claimed" => Ok(SwapPhase::BtcClaimed),
+            "btc_refund_broadcast" => Ok(SwapPhase::BtcRefundBroadcast),
+            "xmr_sweep_broadcast" => Ok(SwapPhase::XmrSweepBroadcast),
+            "xmr_refund_broadcast" => Ok(SwapPhase::XmrRefundBroadcast),
             "xmr_swept" => Ok(SwapPhase::XmrSwept),
             "btc_refunded" => Ok(SwapPhase::BtcRefunded),
             "xmr_refunded" => Ok(SwapPhase::XmrRefunded),
@@ -219,6 +235,10 @@ pub struct SwapJournalRecord {
     pub btc_refund_dest_spk: Option<Vec<u8>>,
     pub btc_claim_txid: Option<String>,
     pub btc_refund_txid: Option<String>,
+    /// B3: signed raw CSV refund transaction hex, persisted at
+    /// broadcast so an evicted/dropped refund can be rebroadcast
+    /// byte-for-byte after a crash. Optional for pre-B3 records.
+    pub btc_refund_tx_hex: Option<String>,
     pub xmr_lock_txid: Option<String>,
     pub xmr_restore_height: Option<u64>,
     pub xmr_claim_dest_address: Option<String>,
@@ -304,6 +324,9 @@ impl SwapJournalRecord {
         }
         if let Some(v) = &self.btc_refund_txid {
             push_kv_str(&mut s, "btc_refund_txid", v, true);
+        }
+        if let Some(v) = &self.btc_refund_tx_hex {
+            push_kv_str(&mut s, "btc_refund_tx_hex", v, true);
         }
         if let Some(v) = &self.xmr_lock_txid {
             push_kv_str(&mut s, "xmr_lock_txid", v, true);
@@ -547,6 +570,7 @@ impl SwapJournalRecord {
             btc_refund_dest_spk,
             btc_claim_txid: extract_str(json, "btc_claim_txid"),
             btc_refund_txid: extract_str(json, "btc_refund_txid"),
+            btc_refund_tx_hex: extract_str(json, "btc_refund_tx_hex"),
             xmr_lock_txid: extract_str(json, "xmr_lock_txid"),
             xmr_restore_height: extract_u64(json, "xmr_restore_height"),
             xmr_claim_dest_address: extract_str(json, "xmr_claim_dest_address"),
@@ -1009,6 +1033,7 @@ mod tests {
             btc_refund_dest_spk: Some(vec![0x51, 0x20, 0xbb]),
             btc_claim_txid: None,
             btc_refund_txid: None,
+            btc_refund_tx_hex: None,
             xmr_lock_txid: Some("bb".repeat(32)),
             xmr_restore_height: Some(2_271_341),
             xmr_claim_dest_address: Some("5dest".to_string()),

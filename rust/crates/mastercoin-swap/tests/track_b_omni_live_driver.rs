@@ -317,6 +317,7 @@ fn base_record(keys: &Keys, swap_id: [u8; 32], network: TaprootNetwork) -> SwapJ
         btc_refund_dest_spk: Some(vec![0x51, 0x20, 0x77, 0x66]),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_refund_tx_hex: None,
         xmr_lock_txid: None,
         xmr_restore_height: None,
         xmr_claim_dest_address: None,
