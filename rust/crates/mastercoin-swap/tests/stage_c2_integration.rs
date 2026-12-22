@@ -176,7 +176,7 @@ fn start_mock_monero_rpc(lock_addr: String, amount_piconero: u64, confirmations:
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let body = if req.contains(r#""get_transfers""#) {
                         format!(
-                            r#"{{"id":"0","jsonrpc":"2.0","result":{{"in":[{{"txid":"1122334455667788990011223344556677889900112233445566778899001122","amount":{amount_piconero},"confirmations":{confirmations},"address":"{lock_addr}"}}]}}}}"#
+                            r#"{{"id":"0","jsonrpc":"2.0","result":{{"in":[{{"txid":"1122334455667788990011223344556677889900112233445566778899001122","amount":{amount_piconero},"confirmations":{confirmations},"address":"{lock_addr}"},"unlock_time":0,"locked":false,"double_spend_seen":false}]}}}}"#
                         )
                     } else if req.contains(r#""sweep_all""#) {
                         r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["9988776655443322110099887766554433221100998877665544332211009988"]}}"#.to_string()

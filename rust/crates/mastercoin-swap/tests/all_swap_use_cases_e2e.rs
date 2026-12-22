@@ -143,7 +143,7 @@ fn spawn_mock_monero_rpc_with_confs(
                         )
                     } else if req.contains(r#""method":"get_transfers""#) {
                         format!(
-                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{}}}]}}}}"#,
+                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{}},"unlock_time":0,"locked":false,"double_spend_seen":false}]}}}}"#,
                             "c".repeat(64),
                             expected_piconero,
                             confs

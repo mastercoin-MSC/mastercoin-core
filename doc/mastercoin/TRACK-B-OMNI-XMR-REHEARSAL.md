@@ -39,3 +39,7 @@ Still manual before a headline live run: point real Signet/Stagenet
 nodes at it and do one full pass; the daemon negotiation binds the
 claim sighash supplied during propose, so verify it matches the funded
 lock before broadcast.
+
+## Signet CSV lead-time (B6)
+
+Signet block intervals are controlled by the Signet authority, not a true 10-minute Poisson process. Rehearsals must use generous `csv_refund_blocks >= 144`, and the taker must re-check the *remaining* CSV window (`csv_refund_blocks - current_btc_confs`, enforced by `verify_btc_lock_confirmed` via `validate_timeout_ordering_elapsed`) before locking XMR.

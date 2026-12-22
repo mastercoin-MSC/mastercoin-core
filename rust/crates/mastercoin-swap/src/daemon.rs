@@ -1751,8 +1751,22 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let mut lock_view_hex = hex::encode(&lock_view_sk_le);
         zeroize_bytes(&mut lock_view_sk_le);
 
+        // B1: with a live backend the claim presig is never released at
+        // propose time; it is available only via POST /swap/claim_presig
+        // after the refund presig is registered and XMR funding verifies.
+        // Offline (no-live) negotiation keeps the legacy inline presig.
+        let presig_fields = if st.live.is_some() {
+            r#","claim_presig_deferred":true"#.to_string()
+        } else {
+            format!(
+                r#","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}"#,
+                hex::encode(&presig.r_compressed),
+                hex::encode(&presig.s_hat),
+                presig.negated_t
+            )
+        };
         let mut resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","maker_nonce":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","maker_share_secp":"{}","maker_share_dleq":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true,"presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            r#"{{"ok":true,"swap_id":"{}","maker_nonce":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","maker_share_secp":"{}","maker_share_dleq":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true{}}}"#,
             hex::encode(&swap_id),
             hex::encode(&maker_nonce),
             desc.address,
@@ -1763,9 +1777,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             xmr_lock_addr,
             hex::encode(&lock_view_pk),
             lock_view_hex,
-            hex::encode(&presig.r_compressed),
-            hex::encode(&presig.s_hat),
-            presig.negated_t
+            presig_fields
         );
         // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
         unsafe {
@@ -1825,6 +1837,57 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         unsafe {
             zeroize_bytes(resp.as_bytes_mut());
         }
+        return;
+    }
+
+    if req_line.starts_with("POST /swap/claim_presig ") {
+        let Some(id_hex) = extract_json_str(&body, "swap_id") else {
+            write_error(stream, "400 Bad Request", "missing swap_id in claim_presig");
+            return;
+        };
+        let Ok(id_v) = hex::decode(&id_hex) else {
+            write_error(stream, "400 Bad Request", "invalid swap_id hex");
+            return;
+        };
+        if id_v.len() != 32 {
+            write_error(stream, "400 Bad Request", "swap_id must be 32 bytes");
+            return;
+        }
+        let swap_id: [u8; 32] = id_v.try_into().unwrap();
+        let (rec_snap, live_snap) = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.records.get(&swap_id).cloned(), st.live.clone())
+        };
+        let Some(rec) = rec_snap else {
+            write_error(stream, "404 Not Found", "unknown swap_id");
+            return;
+        };
+        if rec.refund_presig.is_none() {
+            write_error(stream, "409 Conflict", "refund presig required before claim presig release");
+            return;
+        }
+        let Some(xmr_txid) = rec.xmr_lock_txid.clone() else {
+            write_error(stream, "409 Conflict", "claim presig unavailable before XMR lock funding is recorded");
+            return;
+        };
+        if let Some(live) = &live_snap {
+            if let Some(xmr_rpc) = &live.xmr_rpc {
+                let ok = matches!(xmr_rpc.get_incoming_transfers(), Ok(ts) if ts.iter().any(|t| t.txid == xmr_txid && t.acceptable_for_lock(live.xmr_min_confs) && t.confirmations >= live.xmr_min_confs && t.amount_piconero > 0));
+                if !ok {
+                    write_error(stream, "409 Conflict", "claim presig unavailable before verified confirmed unlocked XMR lock");
+                    return;
+                }
+            }
+        }
+        let resp = format!(
+            r#"{{"ok":true,"swap_id":"{}","claim_sighash":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            hex::encode(&swap_id),
+            hex::encode(&rec.claim_sighash),
+            hex::encode(&rec.presig.r_compressed),
+            hex::encode(&rec.presig.s_hat),
+            rec.presig.negated_t
+        );
+        write_json(stream, "200 OK", &resp);
         return;
     }
 
@@ -3524,16 +3587,25 @@ impl TakerSwapClient {
         // maker that does not convey it leaves the taker unable to sweep an
         // XMR refund after an abort), then scrub the raw body.
         let parsed = (|| -> Result<SwapProposalResponse, SwapError> {
-            let r_hex = extract_json_str(&body, "presig_r")
-                .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
-            let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
-            if r_v.len() != 33 {
-                return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
-            }
-            let s_hat = parse_json_hex32(&body, "presig_s_hat")?;
-            let negated_t = extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
-                SwapError::Rpc("missing or invalid presig_negated_t".to_string())
-            })?;
+            // B1: live makers defer the claim presig (claim_presig_deferred);
+            // the placeholder below is never completable and callers must
+            // use fetch_claim_presig after XMR funding verifies.
+            let deferred = extract_json_bool(&body, "claim_presig_deferred").unwrap_or(false);
+            let (r_v, s_hat, negated_t) = if deferred {
+                (vec![0x02u8; 33], [0u8; 32], false)
+            } else {
+                let r_hex = extract_json_str(&body, "presig_r")
+                    .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
+                let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
+                if r_v.len() != 33 {
+                    return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
+                }
+                let s_hat = parse_json_hex32(&body, "presig_s_hat")?;
+                let negated_t = extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
+                    SwapError::Rpc("missing or invalid presig_negated_t".to_string())
+                })?;
+                (r_v, s_hat, negated_t)
+            };
             // 742-F2/F3: the maker nonce and spend-share DLEQ conveyance
             // are required — a maker that omits them leaves the taker
             // unable to verify the authoritative swap_id or to build its
@@ -3646,6 +3718,37 @@ impl TakerSwapClient {
             return Err(SwapError::Rpc(format!("refund_presig HTTP {code}: {body}")));
         }
         Ok(())
+    }
+
+    /// B1: fetch the claim adaptor pre-signature via
+    /// `POST /swap/claim_presig`. Live makers release it only after the
+    /// refund presig is registered and the XMR lock verifies confirmed
+    /// and unlocked; earlier calls fail with HTTP 409.
+    pub fn fetch_claim_presig(
+        &self,
+        swap_id: &[u8; 32],
+    ) -> Result<([u8; 32], Bip340AdaptorPreSig), SwapError> {
+        let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
+        let (code, body) = self.http_call("POST", "/swap/claim_presig", Some(&req_body))?;
+        if code != 200 {
+            return Err(SwapError::Rpc(format!("claim_presig HTTP {code}: {body}")));
+        }
+        let r_hex = extract_json_str(&body, "presig_r")
+            .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
+        let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
+        if r_v.len() != 33 {
+            return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
+        }
+        Ok((
+            parse_json_hex32(&body, "claim_sighash")?,
+            Bip340AdaptorPreSig {
+                r_compressed: r_v.try_into().unwrap(),
+                s_hat: parse_json_hex32(&body, "presig_s_hat")?,
+                negated_t: extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
+                    SwapError::Rpc("missing or invalid presig_negated_t".to_string())
+                })?,
+            },
+        ))
     }
 
     /// Submit completed 64-byte BIP-340 claim signature to `POST /swap/settle`.
