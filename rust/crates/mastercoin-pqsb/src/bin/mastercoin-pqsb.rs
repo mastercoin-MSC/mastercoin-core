@@ -5,7 +5,12 @@
 //! PQSB-SegWit provides **80-96 bits of classical forgery resistance while a
 //! spend is unconfirmed in the mempool** (~150-bit classical security at rest).
 //! Config A QSB remains Mastercoin's high-assurance treasury line.
-//! Mainnet spending is disabled in this prototype CLI.
+//! Mainnet spending is refused by default: it may proceed only through the
+//! guarded opt-in in `mastercoin_pqsb::mainnet_guard` (explicit
+//! `--enable-mainnet` flag plus typed `--mainnet-confirmation`, `bits80`+
+//! profile, existing lock registry, classical P2PKH/P2SH destination and
+//! change, bounded fee) — see `doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md`
+//! section 4. This CLI never broadcasts; it only builds transaction hex.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -14,16 +19,20 @@ use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process;
 
+use mastercoin_pqsb::grinder::stamp_nonce;
+use mastercoin_pqsb::params::POSITIONS_H;
 use mastercoin_pqsb::script::count_ops;
 use mastercoin_pqsb::template::validate_recipient_address;
 use mastercoin_pqsb::{
-    build_class_c_template, burn_lock_once, create_lock_registry, finalize_segwit_spend,
-    grind_segwit_transaction, lock_registry_path, nonce_at, open_lock_registry,
-    persist_hit_record, verify_segwit_spend, ClassCTemplateArgs, OneTimeLock, PqsbParams,
-    SecurityProfile, SegwitKeyMaterial, SegwitProver, ThresholdSchedule,
+    build_class_c_template, burn_lock_once, chained_bip143_digests, create_lock_registry,
+    finalize_segwit_spend, grind_segwit_transaction, lock_registry_path, nonce_at,
+    open_lock_registry, persist_hit_record, validate_existing_lock_registry,
+    validate_mainnet_spend, verify_segwit_spend, ClassCTemplateArgs, MainnetSpendRequest,
+    OneTimeLock, PqsbParams, SecurityProfile, SegwitKeyMaterial, SegwitProver, ThresholdSchedule,
+    MAINNET_CONFIRMATION_PHRASE,
 };
 use mastercoin_wire::hex;
-use mastercoin_wire::script::omni_class_c_script;
+use mastercoin_wire::script::{omni_class_c_script, p2pkh_script_pubkey};
 use mastercoin_wire::tx::OutPoint;
 use mastercoin_wire::Network;
 
@@ -167,6 +176,12 @@ fn cmd_lock_info(args: &[String]) {
     let net_str = req_flag(&flags, "--network");
     let net = parse_network(net_str);
     let (prof_name, schedule, _) = parse_schedule(req_flag(&flags, "--profile"));
+    if net == Network::Mainnet && schedule.is_rehearsal() {
+        // Refuse before touching any registry state: a rehearsal lock
+        // can never exist on mainnet (library enforces the same rule).
+        zeroize_seed(&mut seed);
+        die("rehearsal profile (rehearsal56) is always refused on mainnet; use bits80 or stronger");
+    }
 
     let keys_res = SegwitKeyMaterial::from_seed_105(&seed, net);
     zeroize_seed(&mut seed);
@@ -230,8 +245,24 @@ fn cmd_lock_info(args: &[String]) {
 }
 
 fn cmd_spend_class_c(args: &[String]) {
+    // `--enable-mainnet` is a valueless explicit opt-in switch (the
+    // mainnet guard also demands the typed `--mainnet-confirmation`);
+    // strip it before the value-taking flag parser runs, refusing
+    // duplicates. Mainnet stays refused by default: without this
+    // switch and the exact confirmation phrase, the guard below dies
+    // in Phase 1, before the lock is burned.
+    let enable_mainnet_count = args.iter().filter(|a| a.as_str() == "--enable-mainnet").count();
+    if enable_mainnet_count > 1 {
+        die("duplicate flag '--enable-mainnet'");
+    }
+    let enable_mainnet = enable_mainnet_count == 1;
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--enable-mainnet")
+        .cloned()
+        .collect();
     let flags = parse_strict_flags(
-        args,
+        &filtered,
         &[
             "--seed-hex",
             "--hit-out",
@@ -247,15 +278,13 @@ fn cmd_spend_class_c(args: &[String]) {
             "--omni-payload-hex",
             "--mtp",
             "--max-trials",
+            "--mainnet-confirmation",
         ],
     );
 
     // --- Phase 1: Complete ALL stateless input & path validation BEFORE burning the lock ---
     let net_str = req_flag(&flags, "--network");
     let net = parse_network(net_str);
-    if net == Network::Mainnet {
-        die("mainnet spending is disabled in this prototype CLI; Config A QSB remains the treasury line");
-    }
 
     let mut seed = parse_seed32(req_flag(&flags, "--seed-hex"));
     let (prof_name, schedule, lock_profile) = parse_schedule(req_flag(&flags, "--profile"));
@@ -324,6 +353,32 @@ fn cmd_spend_class_c(args: &[String]) {
             "outputs ({total_out} sats) must be strictly less than prevout ({prev_sats} sats) to pay miner fee"
         ));
     }
+    let fee_sats = prev_sats - total_out;
+
+    // Mainnet guard (still Phase 1, before any lock state): mainnet is
+    // refused by default and proceeds only with --enable-mainnet plus
+    // the exact typed confirmation, a bits80+ (never rehearsal)
+    // profile, classical recipient/change scripts, and a bounded fee.
+    // The existing-registry half of the guard runs in Phase 2, once
+    // the co-signer pubkey locates the registry — still pre-burn.
+    validate_mainnet_spend(
+        &MainnetSpendRequest {
+            network: net,
+            schedule,
+            enable_mainnet,
+            confirmation: flags.get("--mainnet-confirmation").copied(),
+            recipient_script_pubkey: &recipient_spk,
+            change_script_pubkey: change.as_ref().map(|c| c.0.as_slice()),
+            prev_sats,
+            recipient_sats,
+            change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
+        },
+        None,
+    )
+    .unwrap_or_else(|e| {
+        zeroize_seed(&mut seed);
+        die(&format!("{e}"));
+    });
 
     let omni_payload = hex::decode(req_flag(&flags, "--omni-payload-hex")).unwrap_or_else(|e| {
         zeroize_seed(&mut seed);
@@ -382,6 +437,17 @@ fn cmd_spend_class_c(args: &[String]) {
     zeroize_seed(&mut seed);
     let keys = keys_res.unwrap_or_else(|e| die(&format!("keygen failed: {e}")));
     let cosigner_pubkey = *keys.cosigner_pubkey();
+    if net == Network::Mainnet {
+        // Existing-registry half of the mainnet guard: the registry
+        // must already exist (created at lock creation). Checked here,
+        // after the co-signer pubkey is known and strictly before the
+        // burn; open_lock_registry below enforces the same rule for
+        // every network by never creating on the spend path.
+        let registry_path = lock_registry_path(&cosigner_pubkey)
+            .unwrap_or_else(|e| die(&format!("lock registry path failed: {e}")));
+        validate_existing_lock_registry(registry_path.exists())
+            .unwrap_or_else(|e| die(&format!("{e}")));
+    }
     let registry = open_lock_registry(cosigner_pubkey)
         .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
     burn_lock_once(&registry, &cosigner_pubkey)
@@ -468,6 +534,8 @@ fn cmd_spend_class_c(args: &[String]) {
     println!("  \"vsize\": {},", tx.vsize());
     println!("  \"weight\": {},", tx.weight());
     println!("  \"serialized_bytes\": {},", raw_bytes.len());
+    println!("  \"fee_sats\": {fee_sats},");
+    println!("  \"broadcast\": false,");
     println!("  \"locktime\": {},", hit.nonce.locktime);
     println!("  \"sequence_vin0\": {},", hit.nonce.sequence_vin0);
     println!("  \"trials\": {},", hit.trials);
@@ -482,17 +550,130 @@ fn cmd_spend_class_c(args: &[String]) {
     println!("}}");
 }
 
+/// Grind throughput measurement only (rehearsal doc section 4.4).
+///
+/// Runs the real per-trial grind loop (`nonce_at` -> `stamp_nonce` ->
+/// chained BIP 143 digests -> `select_for_digests`) over a fictional
+/// regtest template and reports trials/sec on this host. It creates
+/// no registry, burns no lock, releases no witness, and broadcasts
+/// nothing; the default seed is the public regtest fixture that
+/// protects nothing. Projected times are `expected_trials / measured
+/// rate` — projections, not measurements.
+fn cmd_grind_bench(args: &[String]) {
+    let flags = parse_strict_flags(args, &["--profile", "--trials", "--seed-hex"]);
+    let (prof_name, schedule, _) =
+        parse_schedule(flags.get("--profile").copied().unwrap_or("bits80"));
+    let trials: u64 = flags
+        .get("--trials")
+        .copied()
+        .unwrap_or("2000")
+        .parse()
+        .unwrap_or_else(|e| die(&format!("invalid --trials: {e}")));
+    if trials == 0 || trials > 10_000_000 {
+        die("--trials must be in 1..=10000000");
+    }
+    let mut seed = match flags.get("--seed-hex").copied() {
+        Some(hex_str) => parse_seed32(hex_str),
+        // Public regtest fixture seed (protects nothing; bench only).
+        None => [0x51u8; 32],
+    };
+    let keys_res = SegwitKeyMaterial::from_seed_105(&seed, Network::Regtest);
+    zeroize_seed(&mut seed);
+    let keys = keys_res.unwrap_or_else(|e| die(&format!("keygen failed: {e}")));
+    let prover = SegwitProver::new(keys, schedule)
+        .unwrap_or_else(|e| die(&format!("prover init failed: {e}")));
+    let pub_lock = prover
+        .public_lock()
+        .unwrap_or_else(|e| die(&format!("public lock failed: {e}")));
+
+    const BENCH_MTP: u32 = 1_796_000_000;
+    const BENCH_PREV_SATS: u64 = 100_000;
+    let template = build_class_c_template(
+        &ClassCTemplateArgs {
+            lock_prevout: OutPoint {
+                txid: [0x11; 32],
+                vout: 0,
+            },
+            wrapper: pub_lock.wrapper.clone(),
+            recipient_script_pubkey: p2pkh_script_pubkey(&[0x66; 20]),
+            recipient_value_sats: 546,
+            omni_payload: vec![0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0x98, 0x96, 0x80, 0],
+            change: Some((p2pkh_script_pubkey(&[0x77; 20]), 90_000)),
+        },
+        BENCH_MTP,
+    )
+    .unwrap_or_else(|e| die(&format!("bench template failed: {e}")));
+
+    let started = std::time::Instant::now();
+    let mut hits: u64 = 0;
+    for trial in 0..trials {
+        let nonce = nonce_at(BENCH_MTP, trial).unwrap_or_else(|e| die(&format!("bench nonce: {e}")));
+        let candidate =
+            stamp_nonce(&template, nonce).unwrap_or_else(|e| die(&format!("bench stamp: {e}")));
+        let digest_vec = chained_bip143_digests(
+            &candidate,
+            0,
+            &pub_lock.witness_script,
+            BENCH_PREV_SATS,
+            POSITIONS_H,
+        )
+        .unwrap_or_else(|e| die(&format!("bench digests: {e}")));
+        let mut digests = [[0u8; 32]; POSITIONS_H + 1];
+        digests.copy_from_slice(&digest_vec);
+        if prover
+            .select_for_digests(&digests)
+            .unwrap_or_else(|e| die(&format!("bench select: {e}")))
+            .is_some()
+        {
+            hits += 1;
+        }
+    }
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    if elapsed_secs <= 0.0 {
+        die("bench elapsed time did not advance; increase --trials");
+    }
+    let trials_per_sec = trials as f64 / elapsed_secs;
+    let log2_expected = schedule.log2_expected_owner_trials();
+    let expected_trials = schedule.expected_owner_trials();
+    let projected_secs = expected_trials / trials_per_sec;
+
+    println!("{{");
+    println!("  \"security_notice\": \"{SECURITY_BANNER}\",");
+    println!("  \"bench_only\": true,");
+    println!("  \"lock_burned\": false,");
+    println!("  \"broadcast\": false,");
+    println!("  \"profile\": \"{prof_name}\",");
+    println!("  \"is_rehearsal\": {},", schedule.is_rehearsal());
+    println!(
+        "  \"nominal_in_flight_bits\": {},",
+        schedule.nominal_in_flight_bits()
+    );
+    println!("  \"trials\": {trials},");
+    println!("  \"hits\": {hits},");
+    println!("  \"elapsed_secs\": {elapsed_secs:.6},");
+    println!("  \"trials_per_sec\": {trials_per_sec:.2},");
+    println!("  \"log2_expected_owner_trials\": {log2_expected:.2},");
+    println!("  \"expected_owner_trials\": {expected_trials:.6e},");
+    println!("  \"projected_expected_seconds_at_measured_rate\": {projected_secs:.6e}");
+    println!("}}");
+}
+
 fn main() {
     eprintln!("{SECURITY_BANNER}");
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        die("usage: mastercoin-pqsb <lock-info|spend-class-c> [flags...]");
+        die(&format!(
+            "usage: mastercoin-pqsb <lock-info|spend-class-c|grind-bench> [flags...] \
+             (mainnet spend-class-c additionally requires --enable-mainnet and \
+             --mainnet-confirmation '{MAINNET_CONFIRMATION_PHRASE}'; this CLI never broadcasts)"
+        ));
     }
     match args[1].as_str() {
         "lock-info" => cmd_lock_info(&args[2..]),
         "spend-class-c" => cmd_spend_class_c(&args[2..]),
+        "grind-bench" => cmd_grind_bench(&args[2..]),
         other => die(&format!(
-            "unknown subcommand '{other}' (expected lock-info or spend-class-c)"
+            "unknown subcommand '{other}' (expected lock-info, spend-class-c, or grind-bench)"
         )),
     }
 }

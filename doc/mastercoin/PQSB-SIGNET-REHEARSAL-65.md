@@ -7,9 +7,10 @@ were handled or printed.
 
 > **HARD RULE (unchanged):** NEVER broadcast a mainnet transaction from
 > this checklist until every STOP gate in §4 is cleared by a maintainer
-> in a separate, explicit change. The shipped CLI refuses mainnet spends
-> today (see §4.1) — that refusal is a safety feature, not a bug to work
-> around in the ceremony.
+> in a separate, explicit change. The CLI refuses mainnet spends by
+> default; the guarded opt-in in §4.1 (draft, owner-approved
+> 2026-12-21) is a safety feature, not a formality to work around in
+> the ceremony.
 
 ## 1. What was actually run (this job, 2026-12-21)
 
@@ -144,29 +145,55 @@ Negative rehearsal cases worth keeping in the ceremony muscle memory
 (`tb1…`) or Taproot recipient → `InvalidRecipient`; Exodus recipient by
 address *or* raw script → refused; mainnet (`1…`/`3…`) recipient under
 `--network signet` → network mismatch; recipient or change equal to the
-lock's own P2SH script → refused; `--network mainnet` spend → CLI dies
-before burning (next section); second `spend-class-c` on a burned lock →
-`LockAlreadyUsed`; 1-byte recipient or witness-pin tamper after signing →
-`testmempoolaccept` rejection (recorded Gate 1 fixture).
+lock's own P2SH script → refused; `--network mainnet` spend without the
+§4.1 opt-in → CLI dies before burning (next section); second
+`spend-class-c` on a burned lock → `LockAlreadyUsed`; 1-byte recipient
+or witness-pin tamper after signing → `testmempoolaccept` rejection
+(recorded Gate 1 fixture).
 
 ## 4. Mainnet Preflight & Ceremonial Send Checklist (Antony → David)
 
-**Read this as a preflight, not a launch sequence.** As shipped at
-`584ced027e`, a mainnet ceremonial send **cannot** be executed with this
-CLI, for three independent reasons (STOP gates). Each needs its own
-maintainer-reviewed change; bypassing any of them ad hoc voids the
-rehearsal.
+**Read this as a preflight, not a launch sequence.** The draft
+mainnet-enable change (owner-approved Antony, 2026-12-21) replaces the
+blanket CLI mainnet refusal at `584ced027e` with a guarded opt-in
+(§4.1, gate 1). Until that draft is reviewed, QA'd, and merged, a
+mainnet ceremonial send still **cannot** be executed with a shipped
+CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
 
 ### 4.1 STOP gates — all must clear before any mainnet step
 
-1. **CLI mainnet refusal.** `spend-class-c --network mainnet` exits with
-   `mainnet spending is disabled in this prototype CLI; Config A QSB
-   remains the treasury line` *before* any burn. `lib.rs` states the same
-   ("nothing in this crate can spend mainnet funds" via the CLI path).
-   Clearing this means a deliberate, reviewed mainnet-enable change —
-   plus the two-QA-verdict treatment this repo requires for
-   cryptographic/funds-touching code. **Do not patch the check out
-   locally for the ceremony.**
+1. **Guarded CLI mainnet opt-in (draft; merge + QA still gate).**
+   `spend-class-c --network mainnet` still exits *before* any burn by
+   default. It may proceed only when every check in
+   `rust/crates/mastercoin-pqsb/src/mainnet_guard.rs`
+   (`validate_mainnet_spend`, wired into Phase 1 of `spend-class-c`,
+   plus the pre-burn registry check in Phase 2) passes:
+   - the explicit valueless flag `--enable-mainnet`;
+   - the typed confirmation
+     `--mainnet-confirmation I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT`
+     (exact, case-sensitive — friction against muscle-memory flag
+     reuse, not a secret);
+   - a `bits80` or stronger profile (§4.1 gate 3);
+   - an existing one-time lock registry (created once by
+     `lock-info --create-lock-registry`; the spend path never creates
+     one, so a deleted registry still refuses the spend);
+   - classical P2PKH/P2SH recipient and change scripts only
+     (§4.1 gate 2; bech32/Taproot/Exodus/empty refused by the same
+     `template.rs` validator as every other network);
+   - a sane fee: `0 < fee ≤ 100,000 sat` (`MAINNET_MAX_FEE_SATS`,
+     ~80 sat/vB at 1,243 vB — a typo/missing-change bound, not fee
+     estimation; raising it needs a reviewed code change).
+   Mainnet opt-in flags supplied on a non-mainnet spend are also
+   refused (operator confusion fails closed). The CLI still never
+   broadcasts: it prints `tx_hex` (plus `fee_sats` and
+   `"broadcast": false`) and exits. Every refusal above is covered by
+   negative tests in `mainnet_guard.rs` and
+   `rust/crates/mastercoin-pqsb/tests/mainnet_guard_e2e.rs`, which
+   prove each refusal happens *before* the burn and that a replay
+   after a failed attempt is refused as already-used. Clearing this
+   gate for real still means merging that draft with the two-QA-verdict
+   treatment this repo requires for cryptographic/funds-touching code.
+   **Do not patch the check out locally for the ceremony.**
 2. **Mainnet Omni ignores witness-output destinations (security
    checklist B2).** This does *not* block PQSB's shape, but it strictly
    bounds it: the lock is spent **from** a classical **P2SH** address
@@ -178,19 +205,22 @@ rehearsal.
    tokens being ignored/misattributed on mainnet Omni. "PQSB-SegWit"
    describes the lock's witness, **not** a SegWit destination.
 3. **Production grind + rehearsal ban.** `rehearsal56` (~56-bit) is
-   refused on mainnet and must never protect real value. A real send
-   needs a `bits80`+ lock (fresh seed, generated offline, never printed
-   or shared) and a grind budget of `2^28.7` (80-bit) to `2^44.7`
-   (96-bit) expected trials — plan GPU/time accordingly, and state the
-   chosen profile's **80–96-bit in-flight window** (≈150-bit at rest)
-   in any announcement. Config A QSB remains the high-assurance treasury
+   refused on mainnet (in the guard, in `lock-info`, and in
+   `segwit_v0.rs` lock/prover construction) and must never protect real
+   value. A real send needs a `bits80`+ lock (fresh seed, generated
+   offline, never printed or shared) and the grind budget sized in
+   §4.4 — plan GPU/time accordingly, and state the chosen profile's
+   **80–96-bit in-flight window** (≈150-bit at rest) in any
+   announcement. Config A QSB remains the high-assurance treasury
    line; PQSB-SegWit does not supersede it.
 4. **One lock, one attempt.** The burn happens before grinding: a failed
-   or aborted mainnet attempt retires that lock's pool forever (funds
-   then need the pre-agreed recovery path, **not** a re-grind). Decide
-   the abort/recovery procedure with the maintainer *before* funding,
-   and rehearse the exact command lines on Signet with the production
-   profile's CLI flags (rehearsal schedule) end-to-end first.
+   or aborted mainnet attempt retires that lock's pool forever. The
+   recovery/abort plan is §4.5 — read its headline now: **the current
+   2,526-byte script has no recovery path**, so there is no pre-agreed
+   on-chain way back for funds in a burned-but-unspent lock. Agree that
+   with the maintainer *before* funding, fund only the ceremonial
+   amount, and rehearse the exact command lines on Signet with the
+   production profile's CLI flags (rehearsal schedule) end-to-end first.
 
 ### 4.2 What David Johnston needs to provide (no secrets, ever)
 
@@ -219,7 +249,17 @@ rehearsal.
 ### 4.3 Preflight checklist (tick in order; stop at the first failure)
 
 - [ ] Maintainer-approved mainnet-enable change merged (STOP gate 1) and
-      this checklist re-validated against that exact binary/commit.
+      this checklist re-validated against that exact binary/commit,
+      including its `mainnet_guard` / `mainnet_guard_e2e` negative
+      tests green in CI on that commit.
+- [ ] Grind sized and measured per §4.4 on the actual ceremony host
+      (`grind-bench` output archived: profile, trials/sec,
+      projected seconds); `--max-trials` chosen at ≥20× the profile's
+      expected trials and written into the command line (the CLI
+      default of 100,000 suits `rehearsal56` only).
+- [ ] Recovery/abort plan (§4.5) read and accepted by both parties,
+      including the no-recovery-path headline; funded amount limited
+      to what the ceremony can afford to strand.
 - [ ] Fresh production-profile lock (`bits80` minimum; record which)
       generated **offline**; seed stored by Antony only, never printed,
       pasted, or committed; lock registry created via
@@ -239,24 +279,155 @@ rehearsal.
 - [ ] Fresh classical change address ready (never the lock address,
       never David's address); `change_sats = prev_sats − 546 − fee > 0`
       (or omit `--change/--change-sats` together only if intentionally
-      leaving `prev − 546` as fee — not recommended).
+      leaving `prev − 546` as fee — not recommended). The resulting
+      fee must be ≤100,000 sat or the guard refuses the spend; whoever
+      controls the change output must be reachable for a CPFP fee-bump
+      during the broadcast window (§4.5).
 - [ ] Node fully synced; `<MTP>` read from the current tip immediately
       before building; both parties online for the mempool window
       (in-flight security is the profile's 80–96 bits only until buried).
 - [ ] Full Signet dress rehearsal of the *identical* flags (except
       `--network`/`--profile`) already done and decoded output archived.
-- [ ] Build the spend offline; before any broadcast, decode `tx_hex`
-      and verify: single input (the lock prevout), outputs exactly
+- [ ] Build the spend offline with the guarded opt-in on the command
+      line (`--network mainnet --profile bitsNN --max-trials <sized
+      per §4.4> --enable-mainnet --mainnet-confirmation
+      I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT`); capture the full stdout
+      JSON redundantly *immediately* — `tx_hex` is the one attempt
+      (§4.5). Before any broadcast, decode `tx_hex` and verify: single
+      input (the lock prevout), outputs exactly
       `[OP_RETURN omni…, change, David]` in that order, recipient last,
-      amounts and fee as planned, `vsize/weight` as expected, witness
-      44 items + 2,526 B script. `testmempoolaccept` on a synced node
-      (`allowed=true`) is a *check*, not a broadcast.
+      amounts and fee as planned (`fee_sats` in the JSON),
+      `vsize/weight` as expected, witness 44 items + 2,526 B script.
+      `testmempoolaccept` on a synced node (`allowed=true`) is a
+      *check*, not a broadcast.
 - [ ] **Human go/no-go by Antony.** Only then broadcast, watch for
       1+ confirmations, and have David confirm via `omni_gettransaction`
       (`valid: true`, sending/reference addresses as above). Archive
       txid, `pqsb-hit.json`, and both confirmations; treat the lock/seed
-      as permanently retired afterwards — residual balances, if any,
-      follow the pre-agreed recovery path, never a second spend.
+      and the lock address as permanently retired afterwards — any
+      funds later sent to that address are stranded (§4.5), never a
+      second spend.
+
+### 4.4 Grind sizing (expected trials + measured throughput)
+
+Expected owner trials come from the code, not from folklore:
+`ThresholdSchedule::log2_expected_owner_trials()` in `segwit_v0.rs`
+derives `1 / ((105)_8 · Π p_l · p_tot)` from the schedule's actual
+DER-length bands (`D=59 → p=2^-7`, `D=58 → p=2^-15` per position),
+agreeing with `SecurityProfile::log2_expected_owner_trials()` in
+`params.rs` and with `contrib/mastercoin/tools/pqsb_gate2_math.py`.
+The Gate 2 script was re-run for this draft (2026-12-21, Python
+3.12, ends `GATE 2 DERIVATION OK`) and printed the production
+exponents below; the rehearsal row is the same formula at 56 bits
+(`log2(105)_8 = 53.3197` observed in that run).
+
+| Profile | DER schedule | mu | Expected trials (code) |
+| --- | --- | ---: | --- |
+| `rehearsal56` (never mainnet) | `[59; 8]` | 1 | `2^4.69 ≈ 26` |
+| `bits80` | `5×59 + 3×58` | 1 | `2^28.69 ≈ 4.32×10^8` |
+| `bits88` | `4×59 + 4×58` | 1 | `2^36.69 ≈ 1.11×10^11` |
+| `bits95` | `3×59 + 5×58` | ≤2 | `2^44.11 ≈ 1.90×10^13` |
+| `bits96` | `3×59 + 5×58` | 1 | `2^44.69 ≈ 2.83×10^13` |
+
+Throughput must be measured on the ceremony host — do not carry a
+number from another machine:
+
+```sh
+cargo build --release --manifest-path rust/Cargo.toml --bin mastercoin-pqsb
+PQSB=rust/target/release/mastercoin-pqsb        # .exe on Windows
+$PQSB grind-bench --profile bits80 --trials 20000
+# Sanity first: $PQSB grind-bench --profile rehearsal56 --trials 2000
+```
+
+`grind-bench` runs the real per-trial CPU grind loop (`nonce_at` →
+stamp → chained BIP 143 digests → `select_for_digests`) over a
+fictional regtest template and prints `trials_per_sec`,
+`log2_expected_owner_trials`, `expected_owner_trials`, and
+`projected_expected_seconds_at_measured_rate` (= expected ÷ measured
+rate; a projection, not a measurement). It creates no registry,
+burns no lock, releases no witness, and broadcasts nothing, so it is
+safe to run any number of times. **Status for this draft: throughput
+is UNMEASURED** — the sandbox that prepared it had no Rust toolchain
+and could not download one, so no trials/sec figure is claimed here;
+the ceremony host must run the bench and archive its JSON (§4.3).
+The design doc's GPU figures (§2: ~0.11 s at 80-bit to ~2 h at 96-bit
+on an RTX-5090-class GPU) are likewise quoted, not measured here;
+note the shipped `spend-class-c` grinder is the CPU loop the bench
+measures.
+
+Budget rule: with expected trials `E`, the chance of no hit in `N`
+trials is ≈ `e^(−N/E)`, so set `--max-trials ≥ 20·E` (failure odds
+≈ 2×10^-9; 10·E ≈ 4.5×10^-5, 5·E ≈ 0.7%). Because a failed grind
+burns the lock (§4.5), an undersized budget is a funds-loss risk,
+not a retry prompt. The `(locktime, sequence)` nonce space is not
+the constraint at these sizes (`nonce_at` stays valid for roughly
+`2^31 · (MTP − 500,000,000)` trials, far past `20 · 2^44.69`).
+
+### 4.5 Recovery / abort plan (one lock, one attempt)
+
+**Plainly: no recovery path exists in the current script.** Verified
+against `build_published_witness_script` in `segwit_v0.rs`, the
+2,526-byte witness script is a single linear path — 105 `HASH160`
+commitment pushes, the 8 selections and 3 pins, 47× `OP_2DROP`, the
+8 paired-`OP_CHECKSIGVERIFY` distance blocks across 8
+`OP_CODESEPARATOR`s, and the final co-signer `OP_CHECKSIG`. There is
+no `OP_IF`/`OP_ELSE` branch, no `OP_CHECKLOCKTIMEVERIFY` or
+`OP_CHECKSEQUENCEVERIFY` timeout, and no alternate key path: the
+co-signer signature is a conjoint final check that is unreachable
+unless every distance check passes, so **the co-signer key alone
+cannot spend, sweep, or rescue a lock**. The P2SH-P2WSH wrapper in
+`script.rs` commits to exactly that one script, and funding pays
+`HASH160(redeemScript)`, so no recovery branch can be retrofitted
+onto an already-funded UTXO by any software change. A future lock
+design could add a timelocked fallback, but that is a different
+script, a different address, and a separate reviewed design.
+
+With that fixed, the plan by stage:
+
+1. **Before funding:** abort is free. A lock exists only as a seed, a
+   registry entry, and an unfunded `3…` address.
+2. **Funded, before `spend-class-c`:** the lock is intact and nothing
+   expires. Re-plan, re-price the fee, or wait indefinitely; every
+   guard refusal (§4.1) also lands here — refusals burn nothing, as
+   the `mainnet_guard_e2e` tests prove by reaching the grind stage
+   after ten consecutive refusals on one lock.
+3. **Burned, grind/prove failed, no `tx_hex`:** **stop.** The pool is
+   retired and there is no on-chain recovery path (headline above);
+   the BTC and Omni balances on that UTXO must be treated as
+   stranded. Never delete the registry file, never re-run
+   `lock-info --create-lock-registry` at a fresh path, and never
+   re-grind — resurrecting a burned one-time pool is exactly what the
+   single-use registry rules out, and the operator cannot prove from
+   outside the process that no witness material was released.
+   Record the incident (commit, command line with the seed redacted,
+   stderr) and write the amount off. This is why §4.4's margin rule
+   and the fund-only-the-ceremonial-amount rule exist: prevention is
+   the entire recovery budget at this stage.
+4. **Burned, `tx_hex` built, not yet broadcast:** the exact hex —
+   and only that hex — is the attempt. Save the full stdout JSON in
+   at least two places immediately (the hit record is already
+   `fsync`ed to `--hit-out` before witness emission, but it does not
+   contain the transaction). Broadcasting that same hex later is the
+   same attempt, not a second spend; its `nLockTime < MTP` stays
+   final as MTP only grows. Building anything else is forbidden.
+5. **Broadcast, unconfirmed:** wait for confirmation inside the
+   profile's in-flight window. Whether the transaction signals
+   BIP 125 depends on the winning sequence value, but replacement is
+   unusable either way: a replacement changes the sighash chain, so
+   it would need a fresh witness — exactly the second proof the
+   burned lock forbids. The fee-bump lever is CPFP: Antony's change
+   output (or David's recipient output) spent again at a high fee to
+   pull the parent in. Rebroadcasting the identical hex (same txid)
+   after a mempool eviction is also the same attempt.
+6. **Confirmed:** done. Retire the seed, the lock address, and the
+   registry record. Never reuse the `3…` address and tell both
+   parties never to pay it again: later funds sent there have no
+   spend path under the one-attempt rule.
+
+If any stage-3+ outcome is unacceptable for the amount involved,
+the correct action is *not to fund this lock design with that
+amount* — keep the value on the Config A QSB line and use PQSB-SegWit
+only for amounts whose loss the ceremony has accepted in advance.
 
 ## 5. Security-checklist notes (lane §B, PQSB scope)
 

@@ -1,0 +1,407 @@
+//! Guarded mainnet enable for the `spend-class-c` CLI path (issue #65,
+//! owner-approved 2026-12-21; see
+//! `doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md` section 4).
+//!
+//! Mainnet stays refused by default. A mainnet spend may proceed only
+//! when *every* check in [`validate_mainnet_spend`] passes:
+//!
+//! * an explicit `--enable-mainnet` opt-in flag (CLI side), mapped to
+//!   `MainnetSpendRequest::enable_mainnet`;
+//! * a typed confirmation exactly matching [`MAINNET_CONFIRMATION_PHRASE`]
+//!   (friction against muscle-memory flag reuse, not a secret);
+//! * a production profile of `bits80` or stronger — the rehearsal
+//!   schedule (`ThresholdSchedule::rehearsal_56`, ~56-bit) is always
+//!   refused on mainnet (the library already refuses it in
+//!   `segwit_v0.rs`; this guard refuses it *before* the lock burns);
+//! * an existing one-time lock registry (checked again at the spend
+//!   call site via [`validate_existing_lock_registry`] just before
+//!   `open_lock_registry`/`burn_lock_once`, because the registry is
+//!   keyed by the co-signer pubkey derived from the seed);
+//! * classical P2PKH/P2SH recipient and change scripts only —
+//!   witness programs (bech32 `bc1q...`, Taproot `bc1p...`), empty
+//!   scripts, zero hashes, and the Exodus script are refused by
+//!   deferring to `template::validate_recipient_script`;
+//! * a sane fee: `0 < fee <= MAINNET_MAX_FEE_SATS` where
+//!   `fee = prev_sats - recipient_sats - change_sats`.
+//!
+//! Every refusal here is raised before any lock state is touched, so
+//! a refused mainnet attempt never burns the one-time lock. Nothing
+//! in this module broadcasts anything; the CLI only ever builds hex.
+
+use mastercoin_wire::Network;
+
+use crate::error::PqsbError;
+use crate::params::SecurityProfile;
+use crate::segwit_v0::ThresholdSchedule;
+use crate::template::validate_recipient_script;
+
+/// Exact typed confirmation required for a mainnet spend, in addition
+/// to the `--enable-mainnet` opt-in flag. Case-sensitive.
+pub const MAINNET_CONFIRMATION_PHRASE: &str = "I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT";
+
+/// Minimum in-flight forgery resistance (bits) a mainnet lock's
+/// profile must claim. Every production [`SecurityProfile`] meets
+/// this today; the bound exists so a future weaker profile cannot
+/// quietly become mainnet-spendable.
+pub const MAINNET_MIN_IN_FLIGHT_BITS: u32 = 80;
+
+/// Hard fee ceiling for a mainnet ceremonial spend, in satoshis.
+/// At the recorded Gate 1 spend size (1,243 vB with change) this is
+/// ~80 sat/vB — far above the 1-10 sat/vB planning rates in the
+/// rehearsal doc section 2 — so its only job is catching
+/// missing-change and decimal-place typos before they burn value as
+/// miner fee. Raising it requires a reviewed code change.
+pub const MAINNET_MAX_FEE_SATS: u64 = 100_000;
+
+/// Everything the mainnet guard needs to decide one spend request.
+/// Amounts are explicit satoshi values from the CLI; scripts are the
+/// already network-validated `scriptPubKey` bytes (re-validated here
+/// as defence in depth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainnetSpendRequest<'a> {
+    pub network: Network,
+    pub schedule: ThresholdSchedule,
+    /// The explicit `--enable-mainnet` opt-in flag was present.
+    pub enable_mainnet: bool,
+    /// Value of `--mainnet-confirmation`, if supplied.
+    pub confirmation: Option<&'a str>,
+    pub recipient_script_pubkey: &'a [u8],
+    pub change_script_pubkey: Option<&'a [u8]>,
+    pub prev_sats: u64,
+    pub recipient_sats: u64,
+    pub change_sats: u64,
+}
+
+fn refused(msg: impl Into<String>) -> PqsbError {
+    PqsbError::MainnetRefused(msg.into())
+}
+
+/// Validate one spend request against the mainnet guard.
+///
+/// * Non-mainnet networks pass unchanged, *unless* mainnet opt-in
+///   material was supplied with them (operator confusion fails closed).
+/// * Mainnet must clear every check listed in the module docs.
+/// * `registry_exists`: `Some(false)` refuses, `Some(true)` passes
+///   that check, `None` defers it to [`validate_existing_lock_registry`]
+///   at the point where the caller has derived the lock's co-signer
+///   pubkey (still strictly before the burn).
+pub fn validate_mainnet_spend(
+    req: &MainnetSpendRequest<'_>,
+    registry_exists: Option<bool>,
+) -> Result<(), PqsbError> {
+    if req.network != Network::Mainnet {
+        if req.enable_mainnet || req.confirmation.is_some() {
+            return Err(refused(
+                "--enable-mainnet/--mainnet-confirmation supplied for a non-mainnet spend; \
+                 refusing (check --network)",
+            ));
+        }
+        return Ok(());
+    }
+
+    if !req.enable_mainnet {
+        return Err(refused(
+            "mainnet spending is refused by default; pass --enable-mainnet to opt in \
+             (Config A QSB remains the treasury line)",
+        ));
+    }
+    match req.confirmation {
+        Some(phrase) if phrase == MAINNET_CONFIRMATION_PHRASE => {}
+        Some(_) => {
+            return Err(refused(format!(
+                "--mainnet-confirmation does not match the required phrase \
+                 '{MAINNET_CONFIRMATION_PHRASE}'"
+            )))
+        }
+        None => {
+            return Err(refused(format!(
+                "mainnet spend requires --mainnet-confirmation '{MAINNET_CONFIRMATION_PHRASE}'"
+            )))
+        }
+    }
+
+    match req.schedule.security_profile() {
+        Some(profile) if profile.in_flight_bits() >= MAINNET_MIN_IN_FLIGHT_BITS => {}
+        Some(profile) => {
+            return Err(refused(format!(
+                "profile {profile:?} claims {} in-flight bits, below the mainnet minimum of {MAINNET_MIN_IN_FLIGHT_BITS}",
+                profile.in_flight_bits()
+            )))
+        }
+        None => {
+            return Err(refused(
+                "rehearsal profile (rehearsal56, ~56-bit) is always refused on mainnet; \
+                 use bits80 or stronger",
+            ))
+        }
+    }
+    // Defence in depth: never let a schedule that merely *says* it is
+    // a production profile through at rehearsal strength.
+    if req.schedule.is_rehearsal()
+        || req.schedule.nominal_in_flight_bits() < MAINNET_MIN_IN_FLIGHT_BITS
+    {
+        return Err(refused(format!(
+            "schedule claims {} nominal in-flight bits, below the mainnet minimum of {MAINNET_MIN_IN_FLIGHT_BITS}",
+            req.schedule.nominal_in_flight_bits()
+        )));
+    }
+
+    validate_existing_lock_registry(registry_exists.unwrap_or(true))?;
+
+    validate_recipient_script(req.recipient_script_pubkey).map_err(|e| {
+        refused(format!(
+            "mainnet recipient must be classical P2PKH/P2SH (bech32/Taproot/Exodus refused): {e}"
+        ))
+    })?;
+    if let Some(change_script) = req.change_script_pubkey {
+        validate_recipient_script(change_script).map_err(|e| {
+            refused(format!(
+                "mainnet change must be classical P2PKH/P2SH (bech32/Taproot/Exodus refused): {e}"
+            ))
+        })?;
+    }
+
+    let total_out = req
+        .recipient_sats
+        .checked_add(req.change_sats)
+        .ok_or_else(|| refused("output value overflow"))?;
+    let fee_sats = req
+        .prev_sats
+        .checked_sub(total_out)
+        .filter(|fee| *fee > 0)
+        .ok_or_else(|| {
+            refused(format!(
+                "outputs ({total_out} sats) must be strictly less than prevout ({} sats) to pay miner fee",
+                req.prev_sats
+            ))
+        })?;
+    if fee_sats > MAINNET_MAX_FEE_SATS {
+        return Err(refused(format!(
+            "fee {fee_sats} sats exceeds the mainnet sanity bound of {MAINNET_MAX_FEE_SATS} sats \
+             (~80 sat/vB at 1,243 vB); check --change/--change-sats"
+        )));
+    }
+    Ok(())
+}
+
+/// The pre-burn existing-registry check, split out because the CLI
+/// can only locate the registry after deriving the lock's co-signer
+/// pubkey from the seed. A missing registry must refuse the spend;
+/// it must never be recreated on the spend path.
+pub fn validate_existing_lock_registry(registry_exists: bool) -> Result<(), PqsbError> {
+    if !registry_exists {
+        return Err(refused(
+            "one-time lock registry does not exist for this lock; a mainnet spend requires \
+             the registry created by lock-info --create-lock-registry at lock creation",
+        ));
+    }
+    Ok(())
+}
+
+/// Convenience for callers that only have a [`SecurityProfile`]:
+/// production profiles are exactly the non-rehearsal schedules.
+pub fn profile_is_mainnet_eligible(profile: SecurityProfile) -> bool {
+    profile.in_flight_bits() >= MAINNET_MIN_IN_FLIGHT_BITS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_wire::script::{p2pkh_script_pubkey, p2sh_script_pubkey};
+
+    const EXODUS_MAINNET_HASH160: [u8; 20] = [
+        0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b, 0xcb, 0x67, 0xeb,
+        0x2b, 0x23, 0x39, 0xd2, 0x42,
+    ];
+
+    fn p2wpkh_script() -> Vec<u8> {
+        let mut s = vec![0x00, 0x14];
+        s.extend_from_slice(&[0x11u8; 20]);
+        s
+    }
+
+    fn p2tr_script() -> Vec<u8> {
+        let mut s = vec![0x51, 0x20];
+        s.extend_from_slice(&[0x22u8; 32]);
+        s
+    }
+
+    struct Fixture {
+        recipient: Vec<u8>,
+        change: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                recipient: p2pkh_script_pubkey(&[0x33u8; 20]),
+                change: p2sh_script_pubkey(&[0x44u8; 20]),
+            }
+        }
+        fn valid(&self) -> MainnetSpendRequest<'_> {
+            MainnetSpendRequest {
+                network: Network::Mainnet,
+                schedule: ThresholdSchedule::from_profile(SecurityProfile::Bits80),
+                enable_mainnet: true,
+                confirmation: Some(MAINNET_CONFIRMATION_PHRASE),
+                recipient_script_pubkey: &self.recipient,
+                change_script_pubkey: Some(&self.change),
+                prev_sats: 100_000,
+                recipient_sats: 546,
+                change_sats: 95_000, // fee = 4_454 sats
+            }
+        }
+    }
+
+    fn assert_refused(res: Result<(), PqsbError>, needle: &str) {
+        match res {
+            Err(PqsbError::MainnetRefused(m)) => {
+                assert!(m.contains(needle), "refusal '{m}' should mention '{needle}'")
+            }
+            other => panic!("expected MainnetRefused mentioning '{needle}', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fully_guarded_mainnet_request_passes() {
+        let f = Fixture::new();
+        assert!(validate_mainnet_spend(&f.valid(), Some(true)).is_ok());
+        // Deferred registry check form (checked pre-burn at call site).
+        assert!(validate_mainnet_spend(&f.valid(), None).is_ok());
+        for profile in [
+            SecurityProfile::Bits80,
+            SecurityProfile::Bits88,
+            SecurityProfile::Bits95,
+            SecurityProfile::Bits96,
+        ] {
+            let mut req = f.valid();
+            req.schedule = ThresholdSchedule::from_profile(profile);
+            assert!(validate_mainnet_spend(&req, Some(true)).is_ok(), "{profile:?}");
+            assert!(profile_is_mainnet_eligible(profile));
+        }
+        // No-change form passes while the fee stays inside the bound.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        req.prev_sats = 10_000; // fee = 9_454 sats
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+        // Fee exactly at the bound passes; one sat over refuses (below).
+        let mut req = f.valid();
+        req.prev_sats = req.recipient_sats + req.change_sats + MAINNET_MAX_FEE_SATS;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+    }
+
+    #[test]
+    fn mainnet_refused_by_default_and_on_bad_confirmation() {
+        let f = Fixture::new();
+        let mut req = f.valid();
+        req.enable_mainnet = false;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "refused by default");
+
+        let mut req = f.valid();
+        req.confirmation = None;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "--mainnet-confirmation");
+
+        let mut req = f.valid();
+        req.confirmation = Some("I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMP"); // truncated
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "does not match");
+
+        let mut req = f.valid();
+        req.confirmation = Some("i-understand-mainnet-pqsb-one-attempt"); // case differs
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "does not match");
+
+        let mut req = f.valid();
+        req.confirmation = Some("");
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "does not match");
+    }
+
+    #[test]
+    fn rehearsal_profile_always_refused_on_mainnet() {
+        let f = Fixture::new();
+        let mut req = f.valid();
+        req.schedule = ThresholdSchedule::rehearsal_56();
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "rehearsal");
+    }
+
+    #[test]
+    fn missing_lock_registry_refused() {
+        let f = Fixture::new();
+        assert_refused(validate_mainnet_spend(&f.valid(), Some(false)), "registry");
+        assert_refused(validate_existing_lock_registry(false), "registry");
+        assert!(validate_existing_lock_registry(true).is_ok());
+    }
+
+    #[test]
+    fn non_classical_recipient_and_change_refused() {
+        let f = Fixture::new();
+        let wpkh = p2wpkh_script();
+        let tr = p2tr_script();
+        let exodus = p2pkh_script_pubkey(&EXODUS_MAINNET_HASH160);
+        let empty: Vec<u8> = vec![];
+        let zero_hash = p2pkh_script_pubkey(&[0u8; 20]);
+        for (bad, label) in [
+            (&wpkh, "bech32 P2WPKH"),
+            (&tr, "Taproot P2TR"),
+            (&exodus, "Exodus"),
+            (&empty, "empty"),
+            (&zero_hash, "zero hash"),
+        ] {
+            let mut req = f.valid();
+            req.recipient_script_pubkey = bad;
+            assert_refused(validate_mainnet_spend(&req, Some(true)), "recipient");
+            let mut req = f.valid();
+            req.change_script_pubkey = Some(bad);
+            assert_refused(validate_mainnet_spend(&req, Some(true)), "change");
+            let _ = label;
+        }
+    }
+
+    #[test]
+    fn insane_fee_refused() {
+        let f = Fixture::new();
+        // One sat over the bound.
+        let mut req = f.valid();
+        req.prev_sats = req.recipient_sats + req.change_sats + MAINNET_MAX_FEE_SATS + 1;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "sanity bound");
+        // Classic missing-change typo: almost the whole prevout as fee.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        req.prev_sats = 10_000_000;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "sanity bound");
+        // Zero / negative fee (outputs >= prevout).
+        let mut req = f.valid();
+        req.prev_sats = req.recipient_sats + req.change_sats;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "miner fee");
+        let mut req = f.valid();
+        req.prev_sats = 1;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "miner fee");
+        // Output overflow cannot wrap into a small fee.
+        let mut req = f.valid();
+        req.recipient_sats = u64::MAX;
+        req.change_sats = 1;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "overflow");
+    }
+
+    #[test]
+    fn non_mainnet_unchanged_unless_mainnet_flags_supplied() {
+        let f = Fixture::new();
+        for network in [Network::Regtest, Network::Testnet] {
+            let mut req = f.valid();
+            req.network = network;
+            req.enable_mainnet = false;
+            req.confirmation = None;
+            req.schedule = ThresholdSchedule::rehearsal_56();
+            // Even a fee far over the mainnet bound is not this guard's
+            // business off mainnet (rehearsal/e2e amounts are fixtures).
+            req.prev_sats = 10_000_000;
+            assert!(validate_mainnet_spend(&req, Some(false)).is_ok(), "{network:?}");
+            // Mainnet opt-in material on the wrong network fails closed.
+            req.enable_mainnet = true;
+            assert_refused(validate_mainnet_spend(&req, Some(true)), "non-mainnet");
+            req.enable_mainnet = false;
+            req.confirmation = Some(MAINNET_CONFIRMATION_PHRASE);
+            assert_refused(validate_mainnet_spend(&req, Some(true)), "non-mainnet");
+        }
+    }
+}

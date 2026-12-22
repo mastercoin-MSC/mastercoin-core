@@ -179,6 +179,38 @@ impl ThresholdSchedule {
             None => 56,
         }
     }
+
+    /// log2 of the owner's expected grind trials for this schedule,
+    /// `1 / ((N)_h * prod_l p_l * p_tot)` — the same accounting as
+    /// [`SecurityProfile::log2_expected_owner_trials`] and
+    /// `contrib/mastercoin/tools/pqsb_gate2_math.py`, but derived from
+    /// this schedule's actual DER-length bands so the rehearsal
+    /// schedule is covered too. Each position contributes
+    /// `p_l = 4 * W_l / q` with band width `W_l ~= 2^(8k-1)`,
+    /// `k = D_l - 28`: `D = 59` gives `p = 2^-7`, `D = 58` gives
+    /// `p = 2^-15` (the 7/15-bit split documented on
+    /// [`Self::from_profile`]). `p_tot` is the published pin-filter
+    /// pass fraction for this schedule's `max_mu`.
+    pub fn log2_expected_owner_trials(&self) -> f64 {
+        let log_falling: f64 = (0..POSITIONS_H)
+            .map(|i| ((POOL_SIZE_N - i) as f64).log2())
+            .sum();
+        let sum_log_p: f64 = self
+            .der_lengths
+            .iter()
+            .map(|&d| -f64::from(255u32.saturating_sub(8 * (u32::from(d).saturating_sub(28)))))
+            .sum();
+        let p_tot = match self.max_mu {
+            2 => 0.3719_f64,
+            _ => 0.2490_f64,
+        };
+        -(log_falling + sum_log_p + p_tot.log2())
+    }
+
+    /// Expected owner grind trials (`2^log2_expected_owner_trials`).
+    pub fn expected_owner_trials(&self) -> f64 {
+        self.log2_expected_owner_trials().exp2()
+    }
 }
 
 /// Exact positive low-`S` scalar band `[l_min, l_max]` whose canonical DER
@@ -1580,6 +1612,43 @@ mod tests {
                 assert_eq!(sig_above.len(), (d + 1) as usize);
             }
         }
+    }
+
+    #[test]
+    fn schedule_expected_trials_match_gate2_and_profile_accounting() {
+        // Published exponents (Gate 2 script assertion targets).
+        let published = [
+            (SecurityProfile::Bits80, 28.73),
+            (SecurityProfile::Bits88, 36.73),
+            (SecurityProfile::Bits95, 44.15),
+            (SecurityProfile::Bits96, 44.73),
+        ];
+        for (profile, want) in published {
+            let schedule = ThresholdSchedule::from_profile(profile);
+            let got = schedule.log2_expected_owner_trials();
+            assert!(
+                (got - want).abs() < 0.25,
+                "{profile:?}: schedule-derived 2^{got:.2} trials, published 2^{want}"
+            );
+            // And it agrees with the profile-level accounting in params.rs.
+            let via_profile = profile.log2_expected_owner_trials();
+            assert!(
+                (got - via_profile).abs() < 0.25,
+                "{profile:?}: schedule 2^{got:.2} vs profile 2^{via_profile:.2}"
+            );
+            assert_eq!(schedule.expected_owner_trials(), got.exp2());
+            // Nominal in-flight bits are the per-position sum net of mu.
+            assert_eq!(schedule.nominal_in_flight_bits(), profile.in_flight_bits());
+        }
+        // Rehearsal: ~26 expected trials from the same formula (the
+        // code comments quote ~27 including the paper's Delta term).
+        let rehearsal = ThresholdSchedule::rehearsal_56();
+        let log2_trials = rehearsal.log2_expected_owner_trials();
+        assert!(
+            (4.0..5.5).contains(&log2_trials),
+            "rehearsal expected ~2^4.7 trials, got 2^{log2_trials:.2}"
+        );
+        assert!((16.0..45.0).contains(&rehearsal.expected_owner_trials()));
     }
 
     #[test]

@@ -28,6 +28,11 @@ pub enum PqsbError {
     GrindExhausted { trials: u64 },
     /// Template transaction shape is not a grindable Class C spend.
     InvalidTemplate(String),
+    /// A mainnet spend was refused by the mainnet guard (issue #65):
+    /// missing opt-in/confirmation, rehearsal or sub-80-bit profile,
+    /// missing lock registry, non-classical destination/change, or an
+    /// out-of-bound fee. Always raised before the lock is burned.
+    MainnetRefused(String),
 }
 
 impl fmt::Display for PqsbError {
@@ -51,6 +56,7 @@ impl fmt::Display for PqsbError {
                 write!(f, "grind exhausted after {trials} candidates")
             }
             PqsbError::InvalidTemplate(m) => write!(f, "invalid spend template: {m}"),
+            PqsbError::MainnetRefused(m) => write!(f, "mainnet spend refused: {m}"),
         }
     }
 }
