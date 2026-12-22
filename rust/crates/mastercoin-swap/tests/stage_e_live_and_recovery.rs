@@ -25,6 +25,7 @@ use mastercoin_swap::monero_leg::{
     combine_monero_spend_keys, encode_monero_standard_address, monero_public_from_secret_le,
     MoneroNetwork, MoneroWalletRpcClient,
 };
+use mastercoin_swap::omni_leg::validate_timeout_ordering;
 use mastercoin_swap::secp340::{
     bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey, Scalar,
 };
@@ -33,6 +34,12 @@ use mastercoin_swap::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, Tap
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
+
+/// CSV fixture that satisfies the production Poisson safety margin at
+/// `xmr_min_confs = 10`: `csv_refund_blocks = 6` is refused there with
+/// race probability `2.280e-1 > 1e-6`, while 144 (~24 h of Bitcoin
+/// blocks, the sibling daemon-test convention) is safely accepted.
+const SAFE_CSV_REFUND_BLOCKS: u32 = 144;
 
 struct MockHttpServer {
     addr: String,
@@ -516,6 +523,23 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
 }
 
 #[test]
+fn test_stage_e_csv_refund_blocks_6_still_rejected_by_poisson_safety_margin() {
+    // Negative test: the production Poisson guard must still refuse the
+    // old fixture value; the fix above changes fixtures, not the guard.
+    let err = validate_timeout_ordering(6, 10)
+        .expect_err("csv_refund_blocks=6 must be refused at xmr_min_confs=10");
+    assert!(
+        err.to_string().contains("Poisson safety margin"),
+        "got: {err}"
+    );
+    assert!(
+        err.to_string().contains("csv_refund_blocks=6"),
+        "got: {err}"
+    );
+    assert!(validate_timeout_ordering(SAFE_CSV_REFUND_BLOCKS, 10).is_ok());
+}
+
+#[test]
 fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
     let journal_dir = std::env::temp_dir().join(format!("mc-stage-e-daemon-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&journal_dir);
@@ -532,7 +556,7 @@ fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:test".to_string(),
     };
@@ -632,7 +656,7 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:sec".to_string(),
     };
@@ -1197,7 +1221,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:rem".to_string(),
     };
@@ -1299,7 +1323,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         mul_g_ct(internal_sk).x_only_bytes(),
         mul_g_ct(refund_sk).x_only_bytes(),
         taker_refund_xonly,
-        6,
+        SAFE_CSV_REFUND_BLOCKS,
     )
     .unwrap();
     let funding_txid = "cc".repeat(32);
@@ -1396,7 +1420,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_network: MoneroNetwork::Stagenet,
         btc_amount_sats: 100_000,
         xmr_amount_piconero: 50_000_000_000,
-        csv_refund_blocks: 6,
+        csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         btc_min_confs: 1,
         xmr_min_confs: 10,
         btc_internal_xonly: mul_g_ct(internal_sk).x_only_bytes(),
