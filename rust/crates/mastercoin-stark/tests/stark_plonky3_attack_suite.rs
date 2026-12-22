@@ -604,37 +604,61 @@ fn attack_out_of_range_limb_raw_trace_refused() {
     assert_raw_trace_refused(&stmt, &raw);
 }
 
-/// B-2 trace-height pin (Gemini red-team, PR #757 Round 9). An
-/// honest proof claims `degree_bits == 7 == log2(128)`; a proof
-/// claiming any other height, and a real 64-row trace, are both
-/// refused. This distinguishes the explicit pins from the
-/// HidingFriPcs hiding-budget coincidence in two ways: the
-/// tampered honest proof below was produced at height 128
-/// (where the budget is satisfied), so its refusal comes from
-/// the claimed height, and the AIR's `when_last_row` step pin
-/// makes a 64-row trace algebraically unsatisfiable (last step
-/// 63 != 127) regardless of any PCS parameter.
+/// B-2 trace-height pin (Gemini red-team, PR #757 Round 9;
+/// pinned value corrected in Round 10). Plonky3 v0.8.0 stores
+/// the EXTENDED degree `log2(trace height) + is_zk` in
+/// `degree_bits` (p3-uni-stark `src/prover.rs`:
+/// `log_ext_degree = log_degree + config.is_zk()`; `is_zk` is 1
+/// because `HidingFriPcs` sets `ZK = true` in p3-fri
+/// `src/hiding_pcs.rs`), so an honest 128-row proof claims
+/// `degree_bits == 8 == log2(128) + 1` and a real 64-row proof
+/// claims 7. Round 9 pinned 7 and CI measured honest proofs at
+/// 8, rejecting every honest proof.
+///
+/// This distinguishes the explicit pins from the HidingFriPcs
+/// hiding-budget coincidence in three ways. (1) The tampered
+/// honest proofs below were produced at height 128, where the
+/// hiding budget is already satisfied, and only the claimed
+/// `degree_bits` field changes, so no prover-side hiding
+/// budget can explain their refusal: `verify_stark_proof`
+/// rejects them at its explicit pin before Plonky3 runs (the
+/// pin precedes `p3_uni_stark::verify` in `verifier.rs`).
+/// (2) A real 64-row proof, when the prover emits one, exists
+/// as bytes carrying 7, so its refusal cannot be a prover-side
+/// budget failure either. (3) Relabelling that 64-row proof to
+/// the pinned 8 passes the degree pin yet still refuses,
+/// because the AIR's `when_last_row` step pin makes a 64-row
+/// trace algebraically unsatisfiable (last step 63 != 127)
+/// regardless of any PCS parameter. Deleting both pins would
+/// let the honest 64-row prefix verify, failing this test.
 #[test]
 fn attack_trace_height_pin_refuses_short_trace() {
     use mastercoin_stark::params::{
-        EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT, TRACE_HEIGHT,
+        EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT, TRACE_HEIGHT, ZK_DEGREE_BITS_OFFSET,
     };
     use mastercoin_stark::proof_inspect::{parse_degree_bits, with_degree_bits};
     use mastercoin_stark::prover::{build_raw_trace_for_test, prove_raw_trace_for_test};
 
-    assert_eq!(EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT);
-    assert_eq!(1usize << EXPECTED_PROOF_DEGREE_BITS, TRACE_HEIGHT);
+    assert_eq!(ZK_DEGREE_BITS_OFFSET, 1, "HidingFriPcs sets ZK = true in Plonky3 0.8.0");
+    assert_eq!(EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT + ZK_DEGREE_BITS_OFFSET);
+    assert_eq!(
+        1usize << (EXPECTED_PROOF_DEGREE_BITS - ZK_DEGREE_BITS_OFFSET),
+        TRACE_HEIGHT,
+        "extended degree minus the ZK offset is the base trace height"
+    );
     let (stmt, proof, _) = shield_proof();
     let honest_bits = parse_degree_bits(&proof).expect("honest proof parses");
     println!("honest proof degree_bits: {honest_bits} (expect {EXPECTED_PROOF_DEGREE_BITS})");
     assert_eq!(
         honest_bits, EXPECTED_PROOF_DEGREE_BITS,
-        "Plonky3 degree_bits for a 128-row trace must be log2(128) == 7"
+        "Plonky3 degree_bits for a 128-row trace under HidingFriPcs must be log2(128) + is_zk == 8"
     );
     verify_stark_proof(NET, &stmt, &proof).expect("honest proof still verifies");
 
-    // Same honest transcript, lying about its height.
-    for bits in [LOG_TRACE_HEIGHT - 1, LOG_TRACE_HEIGHT + 1] {
+    // Same honest transcript, lying about its height. 7 is the
+    // value a real 64-row proof carries and 9 would claim a
+    // 256-row base trace; both must hit the explicit pin.
+    for bits in [EXPECTED_PROOF_DEGREE_BITS - 1, EXPECTED_PROOF_DEGREE_BITS + 1] {
         let forged = with_degree_bits(&proof, bits).expect("re-serialize");
         assert_eq!(parse_degree_bits(&forged), Some(bits));
         assert_eq!(
@@ -664,18 +688,33 @@ fn attack_trace_height_pin_refuses_short_trace() {
         Ok(bytes) => {
             assert_eq!(
                 parse_degree_bits(&bytes),
-                Some(LOG_TRACE_HEIGHT - 1),
-                "a 64-row proof must claim degree_bits == 6"
+                Some(EXPECTED_PROOF_DEGREE_BITS - 1),
+                "a 64-row proof must claim degree_bits == log2(64) + is_zk == 7"
             );
             assert_eq!(
                 verify_stark_proof(NET, &stmt64, &bytes),
                 Err(LedgerError::InvalidStarkProof),
-                "64-row proof must be refused"
+                "64-row proof must be refused by the height pin"
+            );
+            // Relabelling the short proof to the pinned value
+            // passes the degree pin but must still refuse: the
+            // AIR step pin (last step 63 != 127) and Plonky3's
+            // domain reconstruction reject it, so the degree
+            // pin is not the only line of defence.
+            let relabelled =
+                with_degree_bits(&bytes, EXPECTED_PROOF_DEGREE_BITS).expect("re-serialize");
+            assert_eq!(parse_degree_bits(&relabelled), Some(EXPECTED_PROOF_DEGREE_BITS));
+            assert_eq!(
+                verify_stark_proof(NET, &stmt64, &relabelled),
+                Err(LedgerError::InvalidStarkProof),
+                "64-row proof relabelled to degree_bits=8 must still be refused"
             );
         }
         Err(_) => {
             // The prover itself refused the truncated trace;
-            // either way no 64-row proof verifies.
+            // either way no 64-row proof verifies. The tamper
+            // cases above still cover the explicit pin without
+            // relying on this prover-side refusal.
         }
     }
 }

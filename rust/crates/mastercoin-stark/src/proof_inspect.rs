@@ -51,9 +51,11 @@ pub fn parse_opened_evaluations(proof_bytes: &[u8]) -> Option<OpenedEvaluations>
 }
 
 /// The `degree_bits` a serialized proof claims (Plonky3 v0.8.0:
-/// `log2(trace height)`). `None` on malformed input. Lets the
-/// B-2 height-pin regression assert what an honest proof carries
-/// and what a truncated-trace forgery would have to claim.
+/// `log2(trace height) + is_zk`, i.e. 8 for this crate's 128-row
+/// trace under `HidingFriPcs`; see `params::ZK_DEGREE_BITS_OFFSET`).
+/// `None` on malformed input. Lets the B-2 height-pin regression
+/// assert what an honest proof carries and what a truncated-trace
+/// forgery would have to claim.
 pub fn parse_degree_bits(proof_bytes: &[u8]) -> Option<usize> {
     let proof: StarkProof = bincode::deserialize(proof_bytes).ok()?;
     Some(proof.degree_bits)

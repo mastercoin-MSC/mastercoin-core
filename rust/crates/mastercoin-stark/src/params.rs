@@ -73,21 +73,38 @@ pub const PINNED_PLONKY3_VERSION: &str = "=0.8.0";
 pub const TRACE_HEIGHT: usize = 128;
 pub const LOG_TRACE_HEIGHT: usize = 7;
 
-/// The only `degree_bits` a valid proof may carry. In Plonky3
-/// v0.8.0 `p3_uni_stark::Proof.degree_bits` is `log2(trace
-/// height)` (the prover sets it from the trace's row count, and
-/// the verifier reconstructs the trace domain as
-/// `1 << degree_bits`), so trace height 128 pins it to exactly
-/// `LOG_TRACE_HEIGHT` (7) — not 7 + 1; the +1 forms that appear
-/// in the PCS layer are LDE/hiding domain sizes, not this field.
-/// `verify_stark_proof` rejects any other value before calling
-/// Plonky3, and the `attack_trace_height_pin_refuses_short_trace`
-/// regression asserts an honest proof carries exactly this value.
-/// (Gemini red-team B-2, PR #757 Round 9.)
-pub const EXPECTED_PROOF_DEGREE_BITS: usize = LOG_TRACE_HEIGHT;
+/// Zero-knowledge offset in Plonky3 v0.8.0 `Proof.degree_bits`.
+/// The uni-stark prover sets `log_ext_degree = log_degree +
+/// config.is_zk()` and stores it as `degree_bits`
+/// (p3-uni-stark 0.8.0 `src/prover.rs`), where `is_zk()` is
+/// `Self::Pcs::ZK as usize` (p3-uni-stark 0.8.0 `src/config.rs`)
+/// and `HidingFriPcs` declares `const ZK: bool = true`
+/// (p3-fri 0.8.0 `src/hiding_pcs.rs`). The verifier mirrors
+/// this: `validate_degree_bits` treats `degree_bits` as the
+/// extended (ZK) domain and `degree_bits - is_zk` as the base
+/// trace domain (p3-uni-stark 0.8.0 `src/verifier.rs`). Because
+/// hiding is mandatory here (`HIDING_REQUIRED`, `HidingFriPcs`
+/// in `config.rs`), the offset is exactly 1, not 0. Round 9
+/// pinned 0 and CI measured an honest 128-row proof carrying
+/// `degree_bits == 8`, confirming this offset (PR #757 Round 10).
+pub const ZK_DEGREE_BITS_OFFSET: usize = 1;
+
+/// The only `degree_bits` a valid proof may carry: the extended
+/// degree `log2(TRACE_HEIGHT) + is_zk` = 7 + 1 = 8 for the
+/// 128-row trace under the hiding PCS (see
+/// `ZK_DEGREE_BITS_OFFSET`). A 64-row trace under the same PCS
+/// would carry 6 + 1 = 7, so pinning 8 still refuses every
+/// shorter trace. `verify_stark_proof` rejects any other value
+/// before calling Plonky3, and the
+/// `attack_trace_height_pin_refuses_short_trace` regression
+/// asserts an honest proof carries exactly this value.
+/// (Gemini red-team B-2, PR #757 Round 9; value corrected in
+/// Round 10.)
+pub const EXPECTED_PROOF_DEGREE_BITS: usize = LOG_TRACE_HEIGHT + ZK_DEGREE_BITS_OFFSET;
 
 const _: () = assert!(TRACE_HEIGHT == 1 << LOG_TRACE_HEIGHT);
-const _: () = assert!(EXPECTED_PROOF_DEGREE_BITS == 7);
+const _: () = assert!(EXPECTED_PROOF_DEGREE_BITS == 8);
+const _: () = assert!(TRACE_HEIGHT == 1 << (EXPECTED_PROOF_DEGREE_BITS - ZK_DEGREE_BITS_OFFSET));
 pub const FRI_LOG_FINAL_POLY_LEN: usize = 0;
 /// HidingFriPcs requires at least `Challenge::DIMENSION` (5)
 /// random codewords to mask extension-field batching.
