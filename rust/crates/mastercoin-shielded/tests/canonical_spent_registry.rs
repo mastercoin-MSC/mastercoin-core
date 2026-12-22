@@ -78,7 +78,9 @@ use mastercoin_shielded::force_exit::{
     EXIT_MARKER,
 };
 use mastercoin_shielded::pool_server::{
-    key_image_link_token, LineageState, ShieldedPoolState, SpentHow,
+    key_image_link_token, link_token_binding_for_sk, prove_link_token_binding,
+    verify_link_token_binding, LineageState, LinkTokenBindingProof, ShieldedPoolState,
+    SpentHow,
 };
 use mastercoin_shielded::secp256k1::{mul_g_ct, pedersen_commit_asset, Scalar};
 use mastercoin_shielded::shielded_m2::{
@@ -187,6 +189,14 @@ fn key_image_of(f: &Fixture, pos: usize) -> [u8; 33] {
     compute_triptych_nullifier(f.meta[pos].1).to_bytes()
 }
 
+/// B-3: the holder-side `(link_token, DLEQ proof, note_pk)` for
+/// fixture note `pos`, exactly as a wallet presents them.
+fn binding_for(f: &Fixture, pos: usize) -> ([u8; 32], LinkTokenBindingProof, [u8; 33]) {
+    let sk = f.meta[pos].1;
+    let (token, proof) = link_token_binding_for_sk(sk, &f.commitments[pos]);
+    (token, proof, mul_g_ct(sk).to_bytes())
+}
+
 /// Bind note 0 to a vault AND register its link token — the peg-in
 /// bind of plan section 2.3, at library level. Returns everything
 /// an exit import needs.
@@ -196,8 +206,10 @@ fn bind_note0(
     let vault = Outpoint { tx_hash: [0xE1; 32], vout: 0 };
     let mut binding = BindingRegistry::new(0);
     binding.bind(&f.commitments[0], &vault, 100_000).unwrap();
-    let token = key_image_link_token(&key_image_of(f, 0));
-    f.pool.register_bound_note(&f.commitments[0], token).unwrap();
+    let (token, proof, note_pk) = binding_for(f, 0);
+    f.pool
+        .register_bound_note(&f.commitments[0], &note_pk, token, &proof)
+        .unwrap();
     let pair_nf = derive_nullifier(&f.commitments[0], &vault);
     (binding, ExitLedger::new(), vault, pair_nf)
 }
@@ -332,10 +344,19 @@ fn registration_refusals_and_unbound_spend_still_works() {
     let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
 
     // Duplicate lineage and token-reuse registrations are refused.
-    let token0 = key_image_link_token(&key_image_of(&f, 0));
-    assert!(f.pool.register_bound_note(&f.commitments[0], token0).is_err());
+    let (token0, proof0, pk0) = binding_for(&f, 0);
     assert!(
-        f.pool.register_bound_note(&f.commitments[1], token0).is_err(),
+        f.pool
+            .register_bound_note(&f.commitments[0], &pk0, token0, &proof0)
+            .is_err()
+    );
+    // A proof valid for commitment 1 but carrying note 0's key
+    // image still refuses at the token-reuse gate.
+    let proof0_for_c1 = prove_link_token_binding(f.meta[0].1, &f.commitments[1]);
+    assert!(
+        f.pool
+            .register_bound_note(&f.commitments[1], &pk0, token0, &proof0_for_c1)
+            .is_err(),
         "one key image, one lineage"
     );
 
@@ -347,8 +368,12 @@ fn registration_refusals_and_unbound_spend_still_works() {
         .expect("unbound spend must keep working (plan 2.8)");
     // ...but its now-spent key image can never be bound-and-exited
     // retroactively.
-    let token1 = key_image_link_token(&key_image_of(&f, 1));
-    assert!(f.pool.register_bound_note(&f.commitments[1], token1).is_err());
+    let (token1, proof1, pk1) = binding_for(&f, 1);
+    assert!(
+        f.pool
+            .register_bound_note(&f.commitments[1], &pk1, token1, &proof1)
+            .is_err()
+    );
 
     // After note 0 exits on L1, its lineage can never be
     // re-registered (the slice-1 form of "no rotation of a spent
@@ -362,7 +387,11 @@ fn registration_refusals_and_unbound_spend_still_works() {
         ),
         Ok(true)
     );
-    assert!(f.pool.register_bound_note(&f.commitments[0], token0).is_err());
+    assert!(
+        f.pool
+            .register_bound_note(&f.commitments[0], &pk0, token0, &proof0)
+            .is_err()
+    );
 }
 
 /// Direction A across a restart (slice 2): the L1-exit spent mark
@@ -723,9 +752,11 @@ fn l1_exit_rollback_without_pool_lineage_pair_gate() {
     assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
     assert!(f.pool.spent_registry.lineage(&f.commitments[0]).is_none());
     assert!(ledger.is_nullifier_spent(&pair_nf));
-    let token = key_image_link_token(&key_image_of(&f, 0));
+    let (token, proof, note_pk) = binding_for(&f, 0);
     assert!(
-        f.pool.register_bound_note(&f.commitments[0], token).is_err(),
+        f.pool
+            .register_bound_note(&f.commitments[0], &note_pk, token, &proof)
+            .is_err(),
         "an exited note must not become bindable afterwards"
     );
 
@@ -791,9 +822,18 @@ fn bound_fixture() -> (Fixture, BindingRegistry, ExitLedger, Outpoint, [u8; 32])
         if i == 0 {
             // The holder's wallet computes the link token from its
             // own key image; the peg-in call does the rest.
-            let token = key_image_link_token(&compute_triptych_nullifier(sk).to_bytes());
+            let (token, proof) = link_token_binding_for_sk(sk, &c);
             let (note_idx, bind_idx) = pool
-                .peg_in_bound(&mut binding, c, p, vec![0xAA; 16], &vault, 100_000, token)
+                .peg_in_bound(
+                    &mut binding,
+                    c,
+                    p,
+                    vec![0xAA; 16],
+                    &vault,
+                    100_000,
+                    token,
+                    &proof,
+                )
                 .unwrap();
             assert_eq!((note_idx, bind_idx), (0, 0));
         } else {
@@ -832,7 +872,7 @@ fn pegin_bound_note_cannot_double_spend_exit_first() {
     // Re-pegging the same bound commitment (fresh vault, same
     // token) is refused and mints nothing.
     let notes_before = f.pool.notes.len();
-    let token0 = key_image_link_token(&key_image_of(&f, 0));
+    let (token0, proof0, _) = binding_for(&f, 0);
     let mut binding2 = BindingRegistry::new(0);
     let vault2 = Outpoint { tx_hash: [0xE3; 32], vout: 0 };
     let (_, sk0) = f.meta[0];
@@ -846,6 +886,7 @@ fn pegin_bound_note_cannot_double_spend_exit_first() {
             &vault2,
             100_000,
             token0,
+            &proof0,
         )
         .is_err());
     assert_eq!(f.pool.notes.len(), notes_before);
@@ -909,4 +950,267 @@ fn pegin_bound_note_cannot_double_spend_pool_first() {
         "refused import must not write the exit ledger"
     );
     assert!(!f.pool.spent_registry.is_pair_nullifier_spent(&pair_nf));
+}
+
+// --- #759 round 2: Gemini red-team blockers B-1..B-5 ---
+//
+// Mutation map (which deleted check fails which test):
+// - B-1: reverting pool import to `verify_confirmed_exit` /
+//   non-idempotent ledger import fails
+//   `b1_prepopulated_exit_ledger_cannot_veto_canonical_import`.
+// - B-2: dropping the `l1_exit_records` tuple check in
+//   `check_l1_exit_rollback_at` (or the commitment binding in
+//   `check_l1_exit_rollback`) fails
+//   `b2_rollback_requires_exact_recorded_tuple`.
+// - B-3: dropping `verify_link_token_binding` from
+//   `peg_in_with_link_token`/`register_bound_note` fails
+//   `b3_forged_swapped_tampered_replayed_tokens_rejected`.
+// - B-4: dropping the duplicate/spent/registered refusals in
+//   `apply_pegin_inner`/`peg_in` fails
+//   `b4_unbound_pegin_refuses_duplicate_registered_spent`;
+//   reverting bound peg-in to two WAL frames fails
+//   `b4_bound_pegin_is_one_atomic_wal_frame` (replay would need
+//   the old 0x07+0x01 pair this test never writes).
+// - B-5: `rotation_binding::queued_spend_blocks_rotation_b5`.
+
+/// B-1: an ExitLedger that already recorded the exit through
+/// its PUBLIC import must not veto the canonical import with
+/// DoubleClaim, leaving the note spendable in-pool.
+#[test]
+fn b1_prepopulated_exit_ledger_cannot_veto_canonical_import() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let bytes = spend_bytes(&f, 0);
+    let ev = evidence(vault, pair_nf);
+
+    // The ledger learns the exit FIRST (standalone watcher /
+    // post-restart rescan), without the pool.
+    assert_eq!(ledger.import_confirmed_exit(&binding, Some(&ev)), Ok(true));
+    assert!(ledger.is_note_spent(&f.commitments[0]));
+    assert!(!f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+
+    // ATTACK SETUP: on the old code this import now failed with
+    // DoubleClaim and the spend below succeeded. It must
+    // succeed and mark the canonical registry.
+    assert_eq!(
+        f.pool
+            .import_confirmed_l1_exit(&mut ledger, &binding, Some(&ev), EXIT_HEIGHT),
+        Ok(true),
+        "B-1: pre-populated ExitLedger vetoed the canonical import"
+    );
+    assert!(f.pool.spent_registry.is_note_spent(&f.commitments[0]));
+    assert!(f
+        .pool
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED (B-1): exited note spent in-pool")
+        .contains("already spent"));
+}
+
+/// B-2 (registry level): rollback must name the exact recorded
+/// (commitment, pair, block_hash, height); cross-note pairs and
+/// stale/forged block tuples are refused.
+#[test]
+fn b2_rollback_requires_exact_recorded_tuple() {
+    let mut f = fixture();
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    let block_hash = [0xB2u8; 32];
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit_at(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+            block_hash,
+        ),
+        Ok(true)
+    );
+    let c0 = f.commitments[0];
+    let c1 = f.commitments[1];
+    let reg = &mut f.pool.spent_registry;
+    // Cross-note: note 1's commitment with note 0's pair.
+    assert!(
+        reg.rollback_l1_exit_spent_at(&c1, &pair_nf, &block_hash, EXIT_HEIGHT)
+            .is_err(),
+        "B-2: cross-note pair rollback accepted"
+    );
+    // Forged block hash / wrong height.
+    assert!(
+        reg.rollback_l1_exit_spent_at(&c0, &pair_nf, &[0xFF; 32], EXIT_HEIGHT)
+            .is_err(),
+        "B-2: forged block_hash rollback accepted"
+    );
+    assert!(
+        reg.rollback_l1_exit_spent_at(&c0, &pair_nf, &block_hash, EXIT_HEIGHT + 1)
+            .is_err(),
+        "B-2: wrong-height rollback accepted"
+    );
+    assert!(reg.is_note_spent(&c0), "refusals must not un-spend");
+    // The exact tuple rolls back.
+    reg.rollback_l1_exit_spent_at(&c0, &pair_nf, &block_hash, EXIT_HEIGHT)
+        .unwrap();
+    assert!(!reg.is_note_spent(&c0));
+}
+
+/// B-3: forged, swapped, tampered and replayed link tokens are
+/// refused at registration. This is also the #761 closure: the
+/// forged-token note can never enter the pool bound, so the
+/// "spend in-pool first inside an unbound-decoy ring, then
+/// exit" order has no bound note to attack with. The honest
+/// bound note still spends in a ring of unbound decoys
+/// (`pegin_bound_note_cannot_double_spend_pool_first` above).
+#[test]
+fn b3_forged_swapped_tampered_replayed_tokens_rejected() {
+    let mut f = fixture();
+    let (token0, proof0, pk0) = binding_for(&f, 0);
+    let (token1, proof1, pk1) = binding_for(&f, 1);
+    let c0 = f.commitments[0];
+    let c1 = f.commitments[1];
+
+    // Honest proof verifies in isolation.
+    assert!(verify_link_token_binding(&c0, &pk0, &token0, &proof0).is_ok());
+    // Forged dummy token with the honest proof.
+    assert!(verify_link_token_binding(&c0, &pk0, &[0xFA; 32], &proof0).is_err());
+    assert!(f
+        .pool
+        .register_bound_note(&c0, &pk0, [0xFA; 32], &proof0)
+        .is_err());
+    // Swapped: note 1's token+proof presented for note 0.
+    assert!(f
+        .pool
+        .register_bound_note(&c0, &pk1, token1, &proof1)
+        .is_err());
+    // Tampered z.
+    let mut tampered = proof0;
+    tampered.z[0] ^= 1;
+    assert!(f
+        .pool
+        .register_bound_note(&c0, &pk0, token0, &tampered)
+        .is_err());
+    // Replayed: note 0's proof replayed onto commitment 1.
+    assert!(verify_link_token_binding(&c1, &pk0, &token0, &proof0).is_err());
+    assert!(f
+        .pool
+        .register_bound_note(&c1, &pk0, token0, &proof0)
+        .is_err());
+    // Nothing registered by any refusal; the honest one works.
+    assert!(f.pool.spent_registry.lineage(&c0).is_none());
+    assert!(f.pool.spent_registry.lineage(&c1).is_none());
+    f.pool.register_bound_note(&c0, &pk0, token0, &proof0).unwrap();
+
+    // #761 order: a forged-token bound peg-in is refused at the
+    // door, so there is no bound note to spend-then-exit.
+    let mut pool2 = ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, None).unwrap();
+    assert!(pool2
+        .peg_in_with_link_token(c1, pk1, vec![0xAA; 16], [0xFA; 32], &proof1)
+        .is_err());
+    assert_eq!(pool2.notes.len(), 0);
+    assert!(pool2.spent_registry.lineage(&c1).is_none());
+}
+
+/// B-4 (unbound half): `peg_in` refuses duplicate, registered
+/// and spent commitments instead of silently accepting them.
+#[test]
+fn b4_unbound_pegin_refuses_duplicate_registered_spent() {
+    let mut f = fixture();
+    let (_, _, pk0) = binding_for(&f, 0);
+    // Duplicate of an in-pool commitment.
+    assert!(f.pool.peg_in(f.commitments[0], pk0, vec![0xAA; 16]).is_err());
+    // Registered lineage cannot be re-pegged unbound.
+    let (binding, mut ledger, vault, pair_nf) = bind_note0(&mut f);
+    assert!(f.pool.peg_in(f.commitments[0], pk0, vec![0xAA; 16]).is_err());
+    // Spent (L1-exited) commitment cannot be pegged back in.
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        ),
+        Ok(true)
+    );
+    assert!(f.pool.peg_in(f.commitments[0], pk0, vec![0xAA; 16]).is_err());
+    assert_eq!(f.pool.notes.len(), 4, "refusals must not mint notes");
+}
+
+/// B-4 (atomic half) + B-3/B-2 durability: a bound peg-in is a
+/// single WAL frame. After restart the note AND its lineage
+/// are both present (never a bricked lineage-only state), a
+/// retry is a clean duplicate refusal with the note usable,
+/// and an L1 exit recorded with its block hash still blocks
+/// the in-pool spend after replay.
+#[test]
+fn b4_bound_pegin_is_one_atomic_wal_frame() {
+    let guard = TempWalGuard::new("bound-atomic");
+    let mut pool =
+        ShieldedPoolState::new(POOL_ID, vec![ASSET], 4, Some(guard.0.clone())).unwrap();
+    let mut binding = BindingRegistry::new(0);
+    let vault = Outpoint { tx_hash: [0xE4; 32], vout: 0 };
+    let mut meta = Vec::new();
+    let mut commitments = Vec::new();
+    for i in 0..4u64 {
+        let blind = Scalar::from_u64((i + 1) * 97 + 13);
+        let sk = Scalar::from_u64((i + 1) * 131 + 29);
+        let c = pedersen_commit_asset(100, blind, ASSET).to_bytes();
+        let p = mul_g_ct(sk).to_bytes();
+        if i == 0 {
+            let (token, proof) = link_token_binding_for_sk(sk, &c);
+            pool.peg_in_bound(
+                &mut binding,
+                c,
+                p,
+                vec![0xAA; 16],
+                &vault,
+                100_000,
+                token,
+                &proof,
+            )
+            .unwrap();
+        } else {
+            pool.peg_in(c, p, vec![0xAA; 16]).unwrap();
+        }
+        meta.push((blind, sk));
+        commitments.push(c);
+    }
+    let pair_nf = derive_nullifier(&commitments[0], &vault);
+    let mut f = Fixture { pool, meta, commitments };
+    let bytes = spend_bytes(&f, 0);
+    let block_hash = [0xB4u8; 32];
+    let mut ledger = ExitLedger::new();
+    assert_eq!(
+        f.pool.import_confirmed_l1_exit_at(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+            block_hash,
+        ),
+        Ok(true)
+    );
+    let root_before = f.pool.state_root();
+    let c0 = f.commitments[0];
+    let sk0 = f.meta[0].1;
+
+    // Restart: bound peg-in + block-bound exit both replay.
+    let (mut replayed, _torn) =
+        ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0).unwrap();
+    assert_eq!(replayed.state_root(), root_before);
+    assert_eq!(replayed.notes.len(), 4);
+    assert!(replayed.spent_registry.lineage(&c0).is_some());
+    assert_eq!(
+        replayed.spent_registry.l1_exit_record(&pair_nf),
+        Some((c0, block_hash, EXIT_HEIGHT))
+    );
+    assert!(replayed
+        .submit_transfer_m2(&bytes)
+        .expect_err("ATTACK SUCCEEDED: exited bound note spent after WAL replay")
+        .contains("already spent"));
+
+    // Retry of the same bound peg-in after restart: refused as
+    // a duplicate (the note exists), never wedged in a
+    // lineage-only state.
+    let (token0, proof0) = link_token_binding_for_sk(sk0, &c0);
+    assert!(replayed
+        .peg_in_with_link_token(c0, mul_g_ct(sk0).to_bytes(), vec![0xAA; 16], token0, &proof0)
+        .is_err());
+    assert_eq!(replayed.notes.len(), 4);
 }

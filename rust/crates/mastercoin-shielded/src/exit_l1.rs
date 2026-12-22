@@ -1182,11 +1182,14 @@ pub fn import_scanned_exit_canonical(
     min_confirmations: u32,
 ) -> ExitL1Result<bool> {
     verify_scanned_exit(registry, chain, scanned, min_confirmations)?;
-    pool.import_confirmed_l1_exit(
+    // B-2: record the confirming (block_hash, height) with the
+    // spent mark so rollback must name that exact block.
+    pool.import_confirmed_l1_exit_at(
         ledger,
         registry,
         Some(&scanned.evidence),
         scanned.block_height,
+        scanned.block_hash,
     )
     .map_err(ExitL1Error::CanonicalRegistry)
 }
@@ -1219,11 +1222,34 @@ pub fn rollback_reorged_scanned_exit(
             .map_err(ExitL1Error::Chain)?
         {
             Some(h) if h == scanned.block_hash => return Ok(false),
-            _ => {}
+            Some(replacement) => {
+                // B-2 (1-block reorg with re-confirmation): the
+                // same exit tx commonly re-confirms in the
+                // replacement block. Rescan that block for this
+                // exact exit before un-spending anything: if it
+                // still verifies on the best chain, the exit
+                // stands and the stale scan changes nothing.
+                let mut candidate = scanned.clone();
+                candidate.block_hash = replacement;
+                if verify_scanned_exit(registry, chain, &candidate, 1).is_ok() {
+                    return Ok(false);
+                }
+            }
+            None => {}
         }
     }
-    pool.rollback_confirmed_l1_exit(ledger, registry, Some(&scanned.evidence))
-        .map_err(ExitL1Error::CanonicalRegistry)
+    // B-2: the pool additionally requires the scanned
+    // (block_hash, height) to match the recorded spent tuple,
+    // so a forged or cross-note scan cannot un-spend an exit
+    // even when this function's chain check passes.
+    pool.rollback_confirmed_l1_exit_at(
+        ledger,
+        registry,
+        Some(&scanned.evidence),
+        scanned.block_hash,
+        scanned.block_height,
+    )
+    .map_err(ExitL1Error::CanonicalRegistry)
 }
 
 /// Every best-chain check `import_scanned_exit` performed before

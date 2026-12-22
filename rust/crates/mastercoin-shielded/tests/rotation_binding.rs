@@ -17,7 +17,24 @@
 //! - rotating twice in sequence works with only the latest live.
 
 use mastercoin_shielded::force_exit::*;
-use mastercoin_shielded::pool_server::{key_image_link_token, ShieldedPoolState};
+use mastercoin_shielded::pool_server::{
+    key_image_link_token, link_token_binding_for_sk, ShieldedPoolState,
+};
+use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
+use mastercoin_shielded::triptych::compute_triptych_nullifier;
+
+/// B-3: register `commitment` under a synthetic note secret;
+/// returns its key image.
+fn register_synthetic_lineage(
+    pool: &mut ShieldedPoolState,
+    commitment: &[u8; 33],
+) -> [u8; 33] {
+    let sk = Scalar::from_u64(777);
+    let (token, proof) = link_token_binding_for_sk(sk, commitment);
+    pool.register_bound_note(commitment, &mul_g_ct(sk).to_bytes(), token, &proof)
+        .unwrap();
+    compute_triptych_nullifier(sk).to_bytes()
+}
 use mastercoin_shielded::sha256::sha256;
 
 fn ops() -> [[u8; 33]; 3] {
@@ -581,12 +598,7 @@ fn pool_spent_note_cannot_rotate_via_canonical_registry() {
     // The note is spent in-pool: only the canonical registry
     // knows (a fresh ExitLedger says unspent, pinned below).
     let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
-    let key_image = synthetic_pubkey(b"rotation-key-image");
-    pool.register_bound_note(
-        &old_pkg.note_commitment,
-        key_image_link_token(&key_image),
-    )
-    .unwrap();
+    let key_image = register_synthetic_lineage(&mut pool, &old_pkg.note_commitment);
     pool.spent_registry.mark_pool_spent(&key_image);
     assert!(pool.spent_registry.is_note_spent(&old_pkg.note_commitment));
     assert!(
@@ -629,5 +641,60 @@ fn pool_spent_note_cannot_rotate_via_canonical_registry() {
     assert_eq!(f.reg.root(), root_before);
     assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
     assert!(f.reg.superseded_bindings().is_empty());
+    assert!(f.reg.audit().is_ok());
+}
+
+/// B-5 (#759 round 2): a note whose in-pool spend is QUEUED
+/// (reserved, not yet flushed) must count as spent for
+/// rotation. Before the fix, `SpentOracle for SpentRegistry`
+/// ignored `reserved_link_tokens`, so rotation succeeded and
+/// the recipient got a binding for a note the next epoch flush
+/// was about to spend. Mutation: reverting `note_is_spent` to
+/// `is_note_spent` makes this test fail. `reserve_key_image`
+/// is exactly the mutation `queue_transfer_m2` performs.
+#[test]
+fn queued_spend_blocks_rotation_b5() {
+    let mut f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+    let root_before = f.reg.root();
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    let key_image = register_synthetic_lineage(&mut pool, &old_pkg.note_commitment);
+    // Queued (reserved) but NOT spent: the B-5 window.
+    pool.spent_registry.reserve_key_image(&key_image);
+    assert!(!pool.spent_registry.is_note_spent(&old_pkg.note_commitment));
+    assert!(pool
+        .spent_registry
+        .is_note_spent_or_reserved(&old_pkg.note_commitment));
+
+    assert_eq!(
+        pool.plan_note_rotation(
+            &mut f.reg,
+            &old_pkg.note_commitment,
+            &(old_op, old_vault.clone()),
+            op(0xD5, 0),
+            holder_b(),
+            [55u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::DoubleClaim),
+        "ATTACK SUCCEEDED (B-5): note with a queued spend rotated"
+    );
+    assert_eq!(
+        plan_note_rotation(
+            &mut f.reg,
+            &pool.spent_registry,
+            &old_pkg.note_commitment,
+            &(old_op, old_vault),
+            op(0xD5, 0),
+            holder_b(),
+            [55u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::DoubleClaim)
+    );
+    assert_eq!(f.reg.root(), root_before);
+    assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
     assert!(f.reg.audit().is_ok());
 }

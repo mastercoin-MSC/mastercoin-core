@@ -24,7 +24,10 @@ use crate::force_exit::{
 };
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
-use crate::secp256k1::{AffinePoint, Scalar};
+use crate::secp256k1::{
+    hash_scalar, mul_g, mul_g_ct, point_add, scalar_mul, AffinePoint, Scalar,
+};
+use crate::triptych::{compute_triptych_nullifier, generator_u};
 use crate::sha256::Sha256;
 use crate::shielded::SchnorrProof;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
@@ -50,15 +53,29 @@ const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
-/// #306 slice 2: bound-lineage registration (`commitment || link_token`).
+/// #306 slice 2: bound-lineage registration. B-3/B-4 layout
+/// (#759 round 2): `commitment || note_pk || link_token || proof`
+/// where `proof` is the 131-byte `LinkTokenBindingProof`; replay
+/// re-verifies the proof and FAILS CLOSED on the old short
+/// (`commitment || link_token`) layout, which carried no proof.
 const WAL_REC_REGISTER_LINEAGE: u8 = 0x07;
-/// #306 slice 2: verified L1-exit spent mark
-/// (`commitment || pair_nullifier || height_be`).
+/// #306 slice 2: verified L1-exit spent mark. B-2 layout (#759
+/// round 2): `commitment || pair_nullifier || height_be ||
+/// block_hash`; replay fails closed on the old layout without
+/// the confirming block hash.
 const WAL_REC_L1_EXIT_SPENT: u8 = 0x08;
-/// #306 slice 3: reorg rollback of one L1-exit spent mark
-/// (`commitment || pair_nullifier`). Without this record a
-/// rolled-back exit would resurrect as spent on WAL replay.
+/// #306 slice 3: reorg rollback of one L1-exit spent mark. B-2
+/// layout: `commitment || pair_nullifier || height_be ||
+/// block_hash` (the exact tuple the spent mark recorded).
+/// Without this record a rolled-back exit would resurrect as
+/// spent on WAL replay.
 const WAL_REC_L1_EXIT_ROLLBACK: u8 = 0x09;
+/// B-4 (#759 round 2): ONE atomic bound peg-in frame —
+/// `commitment || note_pk || link_token || proof || env_len_be
+/// || envelope` — replacing the old two-frame
+/// register-then-pegin sequence a crash could split. Tag 0x0A
+/// is unused by landed records (0x01..=0x09 above).
+const WAL_REC_PEGIN_BOUND: u8 = 0x0A;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -212,6 +229,182 @@ pub fn key_image_link_token(key_image: &[u8; 33]) -> [u8; 32] {
     h.finalize()
 }
 
+/// Domain separator for the registration-time link-token binding
+/// proof (B-3, #759 round 2).
+pub const LINK_TOKEN_BINDING_DOMAIN: &[u8] = b"Mastercoin:306:LinkTokenBinding:v1";
+
+/// Registration-time proof that a holder-supplied `link_token`
+/// really belongs to the pegged-in note (B-3). Construction:
+/// standard Chaum-Pedersen DLEQ. With `note_pk = sk*G` and the
+/// Triptych key image `J = sk^-1 * U` (so `sk * J = U`), the
+/// holder proves `log_G(note_pk) == log_J(U)` — both discrete
+/// logs are the note secret `sk` — and the verifier additionally
+/// checks `link_token == key_image_link_token(&J)`. The key
+/// image `J` is therefore revealed to the pool at bind time.
+/// Privacy consequence: `J` is revealed at spend time anyway (it
+/// IS the spend nullifier); revealing it earlier lets the pool
+/// operator — who already sees the peg-in — link that peg-in to
+/// the note's later spend, but publishes nothing new to anyone
+/// else and does not link two different notes to each other.
+/// A hidden-`J` ZK variant was rejected: no such proof system
+/// exists in this std-only crate, and inventing one is out of
+/// scope. Serialized form: `J || A || B || z` (131 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkTokenBindingProof {
+    pub key_image: [u8; 33],
+    pub a_point: [u8; 33],
+    pub b_point: [u8; 33],
+    pub z: [u8; 32],
+}
+
+impl LinkTokenBindingProof {
+    pub const LEN: usize = 33 + 33 + 33 + 32;
+
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..33].copy_from_slice(&self.key_image);
+        out[33..66].copy_from_slice(&self.a_point);
+        out[66..99].copy_from_slice(&self.b_point);
+        out[99..131].copy_from_slice(&self.z);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != Self::LEN {
+            return Err(format!(
+                "link-token binding proof must be {} bytes, got {}",
+                Self::LEN,
+                bytes.len()
+            ));
+        }
+        Ok(Self {
+            key_image: bytes[0..33].try_into().unwrap(),
+            a_point: bytes[33..66].try_into().unwrap(),
+            b_point: bytes[66..99].try_into().unwrap(),
+            z: bytes[99..131].try_into().unwrap(),
+        })
+    }
+}
+
+fn link_binding_challenge(
+    note_commitment: &[u8; 33],
+    note_pk: &[u8; 33],
+    key_image: &[u8; 33],
+    link_token: &[u8; 32],
+    a_point: &[u8; 33],
+    b_point: &[u8; 33],
+) -> Scalar {
+    let u_bytes = generator_u().to_bytes();
+    hash_scalar(
+        LINK_TOKEN_BINDING_DOMAIN,
+        &[
+            note_commitment,
+            note_pk,
+            key_image,
+            &u_bytes,
+            link_token,
+            a_point,
+            b_point,
+        ],
+    )
+}
+
+/// Holder (wallet) side: build the binding proof for the note
+/// whose spend secret is `note_sk`. Returns the proof; the
+/// matching token is `key_image_link_token(&proof.key_image)`.
+/// The nonce is derived deterministically from the secret
+/// (RFC-6979 style) so no OS randomness is needed and the same
+/// note always produces the same proof. `note_sk` must be
+/// non-zero (every real note key is).
+pub fn prove_link_token_binding(
+    note_sk: Scalar,
+    note_commitment: &[u8; 33],
+) -> LinkTokenBindingProof {
+    let note_pk = mul_g_ct(note_sk).to_bytes();
+    let key_image = compute_triptych_nullifier(note_sk).to_bytes();
+    let link_token = key_image_link_token(&key_image);
+    let sk_bytes = note_sk.to_be_bytes();
+    let k = hash_scalar(
+        b"Mastercoin:306:LinkTokenBinding:Nonce:v1",
+        &[&sk_bytes, note_commitment, &key_image],
+    );
+    let j_pt = AffinePoint::from_bytes(&key_image).expect("own key image is on curve");
+    let a_point = mul_g(k).to_bytes();
+    let b_point = scalar_mul(k, j_pt).to_bytes();
+    let c = link_binding_challenge(
+        note_commitment,
+        &note_pk,
+        &key_image,
+        &link_token,
+        &a_point,
+        &b_point,
+    );
+    let z = k.add(c.mul(note_sk));
+    LinkTokenBindingProof {
+        key_image,
+        a_point,
+        b_point,
+        z: z.to_be_bytes(),
+    }
+}
+
+/// Convenience for holders/tests: `(link_token, proof)` for a
+/// note secret, exactly as a wallet computes them at peg-in.
+pub fn link_token_binding_for_sk(
+    note_sk: Scalar,
+    note_commitment: &[u8; 33],
+) -> ([u8; 32], LinkTokenBindingProof) {
+    let proof = prove_link_token_binding(note_sk, note_commitment);
+    (key_image_link_token(&proof.key_image), proof)
+}
+
+/// Pool side: verify that `link_token` is bound to `note_pk`
+/// under `note_commitment` (B-3). Rejects forged tokens, tokens
+/// of another note, malformed/off-curve points, out-of-range
+/// scalars, and proofs replayed from another commitment or
+/// note key (all are inside the Fiat-Shamir transcript).
+pub fn verify_link_token_binding(
+    note_commitment: &[u8; 33],
+    note_pk: &[u8; 33],
+    link_token: &[u8; 32],
+    proof: &LinkTokenBindingProof,
+) -> Result<(), String> {
+    if !ct_eq_bytes(&key_image_link_token(&proof.key_image), link_token) {
+        return Err("link_token does not match the proof key image (B-3 binding)".into());
+    }
+    let parse = |b: &[u8; 33], what: &str| -> Result<AffinePoint, String> {
+        let p = AffinePoint::from_bytes(b)
+            .map_err(|e| format!("link-token binding {what}: {e}"))?;
+        if !p.is_on_curve() {
+            return Err(format!("link-token binding {what} not on secp256k1"));
+        }
+        Ok(p)
+    };
+    let pk_pt = parse(note_pk, "note_pk")?;
+    let j_pt = parse(&proof.key_image, "key image")?;
+    let a_pt = parse(&proof.a_point, "A")?;
+    let b_pt = parse(&proof.b_point, "B")?;
+    let z = Scalar::from_be_bytes_exact(&proof.z)
+        .filter(|s| !s.is_zero())
+        .ok_or_else(|| "link-token binding z out of range".to_string())?;
+    let c = link_binding_challenge(
+        note_commitment,
+        note_pk,
+        &proof.key_image,
+        link_token,
+        &proof.a_point,
+        &proof.b_point,
+    );
+    // z*G == A + c*note_pk  and  z*J == B + c*U  (Chaum-Pedersen).
+    if mul_g(z) != point_add(a_pt, scalar_mul(c, pk_pt)) {
+        return Err("link-token binding DLEQ failed against note_pk (B-3)".into());
+    }
+    if scalar_mul(z, j_pt) != point_add(b_pt, scalar_mul(c, generator_u())) {
+        return Err("link-token binding DLEQ failed against key image (B-3)".into());
+    }
+    Ok(())
+}
+
 /// How a bound lineage was spent (#306 plan section 2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpentHow {
@@ -283,6 +476,10 @@ pub struct SpentRegistry {
     /// former `pending_nullifiers`, in token form.
     reserved_link_tokens: BTreeSet<[u8; 32]>,
     spent_pair_nullifiers: BTreeSet<[u8; 32]>,
+    /// B-2 (#759 round 2): pair_nullifier -> (note_commitment,
+    /// confirming block_hash, height). Rollback must match this
+    /// exact tuple; a pair can never un-spend another note.
+    l1_exit_records: BTreeMap<[u8; 32], ([u8; 33], [u8; 32], u32)>,
     spent_commitments: BTreeSet<[u8; 33]>,
     lineages: BTreeMap<[u8; 33], LineageRecord>,
     token_to_lineage: BTreeMap<[u8; 32], [u8; 33]>,
@@ -410,6 +607,31 @@ impl SpentRegistry {
             )
     }
 
+    /// B-5 (#759 round 2): spent OR queued (reserved). A bound
+    /// note whose in-pool spend is queued in the pending epoch
+    /// must count as spent for rotation, matching the reserved
+    /// check in `check_l1_exit_unspent`; otherwise rotation
+    /// hands the recipient a binding for a note the next
+    /// `flush_epoch` is about to spend.
+    pub fn is_note_spent_or_reserved(&self, note_commitment: &[u8; 33]) -> bool {
+        self.is_note_spent(note_commitment)
+            || self.lineages.get(note_commitment).is_some_and(|l| {
+                self.reserved_link_tokens.contains(&l.live_link_token)
+                    || l.retired_link_tokens
+                        .iter()
+                        .any(|t| self.reserved_link_tokens.contains(t))
+            })
+    }
+
+    /// B-2: the recorded (note_commitment, block_hash, height)
+    /// for an L1-exit pair nullifier, if any.
+    pub fn l1_exit_record(
+        &self,
+        pair_nullifier: &[u8; 32],
+    ) -> Option<([u8; 33], [u8; 32], u32)> {
+        self.l1_exit_records.get(pair_nullifier).copied()
+    }
+
     pub fn is_pair_nullifier_spent(&self, pair_nullifier: &[u8; 32]) -> bool {
         self.spent_pair_nullifiers.contains(pair_nullifier)
     }
@@ -469,8 +691,27 @@ impl SpentRegistry {
         pair_nullifier: [u8; 32],
         height: u32,
     ) -> Result<(), String> {
+        // Legacy entry (no confirming block known): records the
+        // zero hash, which only an equally hash-less legacy
+        // rollback can match. Production scanned imports use
+        // `mark_l1_exit_spent_at` with the real block hash (B-2).
+        self.mark_l1_exit_spent_at(note_commitment, pair_nullifier, height, [0u8; 32])
+    }
+
+    /// B-2: as `mark_l1_exit_spent`, additionally binding the
+    /// pair nullifier to `(note_commitment, block_hash, height)`
+    /// so a later rollback must name that exact tuple.
+    pub fn mark_l1_exit_spent_at(
+        &mut self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: [u8; 32],
+        height: u32,
+        block_hash: [u8; 32],
+    ) -> Result<(), String> {
         self.check_l1_exit_unspent(note_commitment, &pair_nullifier)?;
         self.spent_pair_nullifiers.insert(pair_nullifier);
+        self.l1_exit_records
+            .insert(pair_nullifier, (*note_commitment, block_hash, height));
         self.spent_commitments.insert(*note_commitment);
         if let Some(lineage) = self.lineages.get_mut(note_commitment) {
             self.spent_link_tokens.insert(lineage.live_link_token);
@@ -505,6 +746,17 @@ impl SpentRegistry {
                     .into(),
             );
         }
+        // B-2 cross-note binding: a pair nullifier may only ever
+        // un-spend the note its own exit spent.
+        if let Some((recorded_commitment, _, _)) = self.l1_exit_records.get(pair_nullifier) {
+            if recorded_commitment != note_commitment {
+                return Err(
+                    "pair nullifier is bound to a different note (canonical spent \
+                     registry): rollback refused"
+                        .into(),
+                );
+            }
+        }
         if let Some(lineage) = self.lineages.get(note_commitment) {
             match lineage.state {
                 LineageState::Spent { how: SpentHow::L1Exit, .. } => {}
@@ -527,6 +779,82 @@ impl SpentRegistry {
         Ok(())
     }
 
+    /// B-2 exact-tuple rollback gate: the caller must name the
+    /// `(note_commitment, pair_nullifier, block_hash, height)`
+    /// the spent mark recorded. A stale pre-reorg tuple, a
+    /// forged block hash, or another note's pair all refuse, so
+    /// a still-confirmed (re-confirmed) exit cannot be un-spent
+    /// by replaying an old scan.
+    pub fn check_l1_exit_rollback_at(
+        &self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: &[u8; 32],
+        block_hash: &[u8; 32],
+        height: u32,
+    ) -> Result<(), String> {
+        self.check_l1_exit_rollback(note_commitment, pair_nullifier)?;
+        match self.l1_exit_records.get(pair_nullifier) {
+            Some((c, h, ht)) if c == note_commitment && h == block_hash && *ht == height => {}
+            Some(_) => {
+                return Err(
+                    "rollback (block_hash, height) does not match the recorded L1 exit \
+                     (canonical spent registry): rollback refused"
+                        .into(),
+                );
+            }
+            None => {
+                return Err(
+                    "no block-bound L1 exit record for this pair nullifier (canonical \
+                     spent registry): rollback refused"
+                        .into(),
+                );
+            }
+        }
+        if let Some(lineage) = self.lineages.get(note_commitment) {
+            if let LineageState::Spent {
+                how: SpentHow::L1Exit,
+                height: spent_height,
+            } = lineage.state
+            {
+                if spent_height != height {
+                    return Err(
+                        "rollback height does not match the spent lineage height \
+                         (canonical spent registry): rollback refused"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// B-2 exact-tuple inverse of `mark_l1_exit_spent_at`.
+    pub fn rollback_l1_exit_spent_at(
+        &mut self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: &[u8; 32],
+        block_hash: &[u8; 32],
+        height: u32,
+    ) -> Result<(), String> {
+        self.check_l1_exit_rollback_at(note_commitment, pair_nullifier, block_hash, height)?;
+        self.rollback_l1_exit_spent_inner(note_commitment, pair_nullifier)
+    }
+
+    fn rollback_l1_exit_spent_inner(
+        &mut self,
+        note_commitment: &[u8; 33],
+        pair_nullifier: &[u8; 32],
+    ) -> Result<(), String> {
+        self.spent_pair_nullifiers.remove(pair_nullifier);
+        self.l1_exit_records.remove(pair_nullifier);
+        self.spent_commitments.remove(note_commitment);
+        if let Some(lineage) = self.lineages.get_mut(note_commitment) {
+            self.spent_link_tokens.remove(&lineage.live_link_token);
+            lineage.state = LineageState::Unspent;
+        }
+        Ok(())
+    }
+
     /// Inverse of `mark_l1_exit_spent` for one exit whose
     /// confirming block left the best chain (slice 3 reorg
     /// rollback): pair-nullifier, commitment and the lineage's
@@ -544,13 +872,7 @@ impl SpentRegistry {
         pair_nullifier: &[u8; 32],
     ) -> Result<(), String> {
         self.check_l1_exit_rollback(note_commitment, pair_nullifier)?;
-        self.spent_pair_nullifiers.remove(pair_nullifier);
-        self.spent_commitments.remove(note_commitment);
-        if let Some(lineage) = self.lineages.get_mut(note_commitment) {
-            self.spent_link_tokens.remove(&lineage.live_link_token);
-            lineage.state = LineageState::Unspent;
-        }
-        Ok(())
+        self.rollback_l1_exit_spent_inner(note_commitment, pair_nullifier)
     }
 
     fn has_exit_facts(&self) -> bool {
@@ -565,7 +887,10 @@ impl SpentRegistry {
 /// this registry, never the ledger.
 impl SpentOracle for SpentRegistry {
     fn note_is_spent(&self, note_commitment: &[u8; 33]) -> bool {
-        self.is_note_spent(note_commitment)
+        // B-5: a queued (reserved) spend counts as spent here,
+        // so rotation cannot move a binding out from under a
+        // pending epoch flush.
+        self.is_note_spent_or_reserved(note_commitment)
     }
 
     fn nullifier_is_spent(&self, nullifier: &[u8; 32]) -> bool {
@@ -702,15 +1027,22 @@ impl ShieldedPoolState {
     pub fn register_bound_note(
         &mut self,
         note_commitment: &[u8; 33],
+        note_pk: &[u8; 33],
         link_token: [u8; 32],
+        proof: &LinkTokenBindingProof,
     ) -> Result<(), String> {
+        // B-3: no lineage is registered on a holder's say-so —
+        // the DLEQ binding proof is verified first.
+        verify_link_token_binding(note_commitment, note_pk, &link_token, proof)?;
         self.spent_registry
             .check_lineage_registrable(note_commitment, &link_token)?;
         if let Some(ref path) = self.wal_path {
-            let mut rec = Vec::with_capacity(1 + 33 + 32);
+            let mut rec = Vec::with_capacity(1 + 33 + 33 + 32 + LinkTokenBindingProof::LEN);
             rec.push(WAL_REC_REGISTER_LINEAGE);
             rec.extend_from_slice(note_commitment);
+            rec.extend_from_slice(note_pk);
             rec.extend_from_slice(&link_token);
+            rec.extend_from_slice(&proof.to_bytes());
             append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
         }
         self.spent_registry
@@ -737,8 +1069,35 @@ impl ShieldedPoolState {
         evidence: Option<&ConfirmedExitEvidence>,
         height: u32,
     ) -> Result<bool, String> {
+        self.import_confirmed_l1_exit_at(
+            exit_ledger,
+            binding_registry,
+            evidence,
+            height,
+            [0u8; 32],
+        )
+    }
+
+    /// B-1/B-2 (#759 round 2): import with the confirming block
+    /// known. Evidence is verified with the spent-state-FREE
+    /// `verify_exit_evidence_only`, so an `ExitLedger` that
+    /// already recorded this exit (public scanned import or a
+    /// post-restart rescan) can no longer veto the canonical
+    /// write with `DoubleClaim`; `check_l1_exit_unspent` on the
+    /// `SpentRegistry` is the SOLE double-claim gate, and the
+    /// ledger is then mirrored idempotently. The spent mark
+    /// records `(commitment, pair, block_hash, height)` in the
+    /// registry and in the WAL frame.
+    pub fn import_confirmed_l1_exit_at(
+        &mut self,
+        exit_ledger: &mut ExitLedger,
+        binding_registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+        height: u32,
+        block_hash: [u8; 32],
+    ) -> Result<bool, String> {
         let Some(verified) = exit_ledger
-            .verify_confirmed_exit(binding_registry, evidence)
+            .verify_exit_evidence_only(binding_registry, evidence)
             .map_err(|e| format!("{e:?}"))?
         else {
             return Ok(false);
@@ -747,25 +1106,36 @@ impl ShieldedPoolState {
             &verified.note_commitment,
             &verified.pair_nullifier,
         )?;
-        // Record before mutating either side: after the verify +
-        // pre-check above, the ledger import below cannot refuse
-        // (same checks, no interleaving mutation under `&mut`).
+        // Mirror-consistency pre-check (not a spent gate): a
+        // ledger holding exactly one of (note, nullifier) is a
+        // divergent audit record; refuse before any WAL write so
+        // the mirror below cannot fail after the registry marks.
+        if exit_ledger.is_note_spent(&verified.note_commitment)
+            != exit_ledger.is_nullifier_spent(&verified.pair_nullifier)
+        {
+            return Err(
+                "exit ledger audit record is divergent for this exit: import refused"
+                    .to_string(),
+            );
+        }
         if let Some(ref path) = self.wal_path {
-            let mut rec = Vec::with_capacity(1 + 33 + 32 + 4);
+            let mut rec = Vec::with_capacity(1 + 33 + 32 + 4 + 32);
             rec.push(WAL_REC_L1_EXIT_SPENT);
             rec.extend_from_slice(&verified.note_commitment);
             rec.extend_from_slice(&verified.pair_nullifier);
             rec.extend_from_slice(&height.to_be_bytes());
+            rec.extend_from_slice(&block_hash);
             append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
         }
-        exit_ledger
-            .import_confirmed_exit(binding_registry, evidence)
-            .map_err(|e| format!("{e:?}"))?;
-        self.spent_registry.mark_l1_exit_spent(
+        self.spent_registry.mark_l1_exit_spent_at(
             &verified.note_commitment,
             verified.pair_nullifier,
             height,
+            block_hash,
         )?;
+        exit_ledger
+            .import_confirmed_exit_mirror(binding_registry, evidence)
+            .map_err(|e| format!("{e:?}"))?;
         Ok(true)
     }
 
@@ -795,34 +1165,86 @@ impl ShieldedPoolState {
         binding_registry: &BindingRegistry,
         evidence: Option<&ConfirmedExitEvidence>,
     ) -> Result<bool, String> {
+        // Legacy form: rolls back the tuple the registry itself
+        // recorded for the verified pair (B-2). Callers that know
+        // the confirming block (the L1 scanner) must use
+        // `rollback_confirmed_l1_exit_at`, which additionally
+        // requires the caller's tuple to match the record.
         let Some(verified) = exit_ledger
             .verify_rollback_exit(binding_registry, evidence)
             .map_err(|e| format!("{e:?}"))?
         else {
             return Ok(false);
         };
-        self.spent_registry.check_l1_exit_rollback(
+        let Some((_, block_hash, height)) = self
+            .spent_registry
+            .l1_exit_record(&verified.pair_nullifier)
+        else {
+            // No block-bound record: fall through to the exact
+            // check so the refusal names the missing record.
+            return self.rollback_confirmed_l1_exit_at(
+                exit_ledger,
+                binding_registry,
+                evidence,
+                [0u8; 32],
+                0,
+            );
+        };
+        self.rollback_confirmed_l1_exit_at(
+            exit_ledger,
+            binding_registry,
+            evidence,
+            block_hash,
+            height,
+        )
+    }
+
+    /// B-2 (#759 round 2): rollback naming the confirming
+    /// `(block_hash, height)`; the registry refuses unless they
+    /// exactly match the recorded spent tuple. Order: the
+    /// canonical registry un-spends first, then the ledger audit
+    /// record (its removal is idempotent); a crash between the
+    /// WAL frame and the ledger un-mark can no longer wedge a
+    /// re-import, because import now verifies evidence
+    /// spent-state-free and mirrors idempotently (B-1).
+    pub fn rollback_confirmed_l1_exit_at(
+        &mut self,
+        exit_ledger: &mut ExitLedger,
+        binding_registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+        block_hash: [u8; 32],
+        height: u32,
+    ) -> Result<bool, String> {
+        let Some(verified) = exit_ledger
+            .verify_rollback_exit(binding_registry, evidence)
+            .map_err(|e| format!("{e:?}"))?
+        else {
+            return Ok(false);
+        };
+        self.spent_registry.check_l1_exit_rollback_at(
             &verified.note_commitment,
             &verified.pair_nullifier,
+            &block_hash,
+            height,
         )?;
-        // Record before mutating either side: after the verify +
-        // pre-check above, neither un-mark below can refuse (the
-        // ledger removal is idempotent by design, and the registry
-        // rollback re-runs the same check under `&mut`).
         if let Some(ref path) = self.wal_path {
-            let mut rec = Vec::with_capacity(1 + 33 + 32);
+            let mut rec = Vec::with_capacity(1 + 33 + 32 + 4 + 32);
             rec.push(WAL_REC_L1_EXIT_ROLLBACK);
             rec.extend_from_slice(&verified.note_commitment);
             rec.extend_from_slice(&verified.pair_nullifier);
+            rec.extend_from_slice(&height.to_be_bytes());
+            rec.extend_from_slice(&block_hash);
             append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
         }
+        self.spent_registry.rollback_l1_exit_spent_at(
+            &verified.note_commitment,
+            &verified.pair_nullifier,
+            &block_hash,
+            height,
+        )?;
         exit_ledger
             .rollback_confirmed_exit(binding_registry, evidence)
             .map_err(|e| format!("{e:?}"))?;
-        self.spent_registry.rollback_l1_exit_spent(
-            &verified.note_commitment,
-            &verified.pair_nullifier,
-        )?;
         Ok(true)
     }
 
@@ -848,6 +1270,17 @@ impl ShieldedPoolState {
         note_pk: [u8; 33],
         envelope_bytes: Vec<u8>,
     ) -> Result<usize, String> {
+        // B-4: the unbound path must not silently re-admit a
+        // commitment that already has a bound lineage — that
+        // would resurrect a spendable copy of a bound (possibly
+        // spent) note. Duplicate/spent are refused in
+        // `apply_pegin_inner` for every path.
+        if self.spent_registry.lineage(&commitment).is_some() {
+            return Err(
+                "pegin commitment already has a registered lineage: unbound peg-in refused"
+                    .to_string(),
+            );
+        }
         self.apply_pegin_inner(commitment, note_pk, envelope_bytes, true)
     }
 
@@ -874,6 +1307,7 @@ impl ShieldedPoolState {
         note_pk: [u8; 33],
         envelope_bytes: Vec<u8>,
         link_token: [u8; 32],
+        proof: &LinkTokenBindingProof,
     ) -> Result<usize, String> {
         let c = AffinePoint::from_bytes(&commitment)
             .map_err(|e| format!("pegin commitment: {e}"))?;
@@ -881,11 +1315,39 @@ impl ShieldedPoolState {
         if !c.is_on_curve() || !p.is_on_curve() {
             return Err("pegin points must be on secp256k1".to_string());
         }
+        // B-3: the token is bound to this note key by DLEQ proof
+        // before anything registers or mutates.
+        verify_link_token_binding(&commitment, &note_pk, &link_token, proof)?;
         if self.notes.iter().any(|n| n.commitment == commitment) {
             return Err("pegin commitment already in pool".to_string());
         }
-        self.register_bound_note(&commitment, link_token)?;
-        self.peg_in(commitment, note_pk, envelope_bytes)
+        if self.spent_registry.is_note_spent(&commitment) {
+            return Err("pegin commitment already spent (canonical spent registry)".to_string());
+        }
+        self.spent_registry
+            .check_lineage_registrable(&commitment, &link_token)?;
+        // B-4: ONE atomic checksummed WAL frame carries the
+        // registration (with its proof) and the peg-in together.
+        // A crash can no longer land between two frames and
+        // brick the retry with "lineage already registered":
+        // either the whole frame replayed (note + lineage both
+        // present) or neither did (a clean retry succeeds).
+        if let Some(ref path) = self.wal_path {
+            let mut rec = Vec::with_capacity(
+                1 + 33 + 33 + 32 + LinkTokenBindingProof::LEN + 4 + envelope_bytes.len(),
+            );
+            rec.push(WAL_REC_PEGIN_BOUND);
+            rec.extend_from_slice(&commitment);
+            rec.extend_from_slice(&note_pk);
+            rec.extend_from_slice(&link_token);
+            rec.extend_from_slice(&proof.to_bytes());
+            rec.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
+            rec.extend_from_slice(&envelope_bytes);
+            append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
+        }
+        self.spent_registry
+            .register_lineage(&commitment, link_token)?;
+        self.apply_pegin_inner(commitment, note_pk, envelope_bytes, false)
     }
 
     /// The production vault-bound peg-in (#650 D1, plan Job 6):
@@ -907,12 +1369,18 @@ impl ShieldedPoolState {
         vault_outpoint: &Outpoint,
         denomination_sats: u64,
         link_token: [u8; 32],
+        proof: &LinkTokenBindingProof,
     ) -> Result<(usize, u64), String> {
         binding_registry
             .check_bindable(&commitment, vault_outpoint)
             .map_err(|e| format!("{e:?}"))?;
-        let note_index =
-            self.peg_in_with_link_token(commitment, note_pk, envelope_bytes, link_token)?;
+        let note_index = self.peg_in_with_link_token(
+            commitment,
+            note_pk,
+            envelope_bytes,
+            link_token,
+            proof,
+        )?;
         let binding_index = binding_registry
             .bind(&commitment, vault_outpoint, denomination_sats)
             .map_err(|e| format!("{e:?}"))?;
@@ -959,6 +1427,17 @@ impl ShieldedPoolState {
         let p = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
         if !c.is_on_curve() || !p.is_on_curve() {
             return Err("pegin points must be on secp256k1".to_string());
+        }
+        // B-4: every peg-in path (unbound, bound, WAL replay)
+        // refuses a duplicate commitment and one the canonical
+        // registry already spent. (A just-registered bound
+        // lineage is unspent by `check_lineage_registrable`, so
+        // the bound path is unaffected.)
+        if self.notes.iter().any(|n| n.commitment == commitment) {
+            return Err("pegin commitment already in pool".to_string());
+        }
+        if self.spent_registry.is_note_spent(&commitment) {
+            return Err("pegin commitment already spent (canonical spent registry)".to_string());
         }
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -1445,35 +1924,90 @@ impl ShieldedPoolState {
                     state.latest_checkpoint = Some(cp);
                 }
                 WAL_REC_REGISTER_LINEAGE => {
-                    if rec.len() != 1 + 33 + 32 {
-                        return Err("WAL register-lineage length mismatch".to_string());
+                    // B-3: replay RE-VERIFIES the stored DLEQ
+                    // proof; the old short layout (no note_pk, no
+                    // proof) fails closed instead of restoring an
+                    // unproved token as bound.
+                    if rec.len() != 1 + 33 + 33 + 32 + LinkTokenBindingProof::LEN {
+                        return Err(
+                            "WAL register-lineage length mismatch (pre-B-3 records \
+                             without a binding proof are refused)"
+                                .to_string(),
+                        );
                     }
                     let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
-                    let link_token: [u8; 32] = rec[34..66].try_into().unwrap();
+                    let note_pk: [u8; 33] = rec[34..67].try_into().unwrap();
+                    let link_token: [u8; 32] = rec[67..99].try_into().unwrap();
+                    let proof = LinkTokenBindingProof::from_bytes(&rec[99..230])?;
+                    verify_link_token_binding(&commitment, &note_pk, &link_token, &proof)?;
                     state
                         .spent_registry
                         .register_lineage(&commitment, link_token)?;
                 }
+                WAL_REC_PEGIN_BOUND => {
+                    // B-4 atomic bound peg-in: proof + lineage +
+                    // note land together, or the frame is absent.
+                    if rec.len() < 1 + 33 + 33 + 32 + LinkTokenBindingProof::LEN + 4 {
+                        return Err("truncated WAL bound-pegin record".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let note_pk: [u8; 33] = rec[34..67].try_into().unwrap();
+                    let link_token: [u8; 32] = rec[67..99].try_into().unwrap();
+                    let proof = LinkTokenBindingProof::from_bytes(&rec[99..230])?;
+                    let ev_len = u32::from_be_bytes(rec[230..234].try_into().unwrap()) as usize;
+                    if rec.len() != 234 + ev_len {
+                        return Err("WAL bound-pegin length mismatch".to_string());
+                    }
+                    verify_link_token_binding(&commitment, &note_pk, &link_token, &proof)?;
+                    state
+                        .spent_registry
+                        .register_lineage(&commitment, link_token)?;
+                    state.apply_pegin_inner(
+                        commitment,
+                        note_pk,
+                        rec[234..].to_vec(),
+                        false,
+                    )?;
+                }
                 WAL_REC_L1_EXIT_SPENT => {
-                    if rec.len() != 1 + 33 + 32 + 4 {
-                        return Err("WAL L1-exit spent length mismatch".to_string());
+                    // B-2: the confirming block hash is part of
+                    // the record; old short frames fail closed.
+                    if rec.len() != 1 + 33 + 32 + 4 + 32 {
+                        return Err(
+                            "WAL L1-exit spent length mismatch (pre-B-2 records \
+                             without a block hash are refused)"
+                                .to_string(),
+                        );
                     }
                     let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
                     let pair_nullifier: [u8; 32] = rec[34..66].try_into().unwrap();
                     let height = u32::from_be_bytes(rec[66..70].try_into().unwrap());
-                    state
-                        .spent_registry
-                        .mark_l1_exit_spent(&commitment, pair_nullifier, height)?;
+                    let block_hash: [u8; 32] = rec[70..102].try_into().unwrap();
+                    state.spent_registry.mark_l1_exit_spent_at(
+                        &commitment,
+                        pair_nullifier,
+                        height,
+                        block_hash,
+                    )?;
                 }
                 WAL_REC_L1_EXIT_ROLLBACK => {
-                    if rec.len() != 1 + 33 + 32 {
-                        return Err("WAL L1-exit rollback length mismatch".to_string());
+                    if rec.len() != 1 + 33 + 32 + 4 + 32 {
+                        return Err(
+                            "WAL L1-exit rollback length mismatch (pre-B-2 records \
+                             without a block hash are refused)"
+                                .to_string(),
+                        );
                     }
                     let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
                     let pair_nullifier: [u8; 32] = rec[34..66].try_into().unwrap();
-                    state
-                        .spent_registry
-                        .rollback_l1_exit_spent(&commitment, &pair_nullifier)?;
+                    let height = u32::from_be_bytes(rec[66..70].try_into().unwrap());
+                    let block_hash: [u8; 32] = rec[70..102].try_into().unwrap();
+                    state.spent_registry.rollback_l1_exit_spent_at(
+                        &commitment,
+                        &pair_nullifier,
+                        &block_hash,
+                        height,
+                    )?;
                 }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }
@@ -2144,17 +2678,42 @@ fn process_pegin(
             }
         },
     };
+    // B-3: a bound peg-in must also carry the 131-byte DLEQ
+    // binding proof (`link_token_proof`, hex); a bare token is
+    // refused, never silently downgraded to an unbound peg-in.
+    let link_proof = match (link_token, extract_json_str(body, "link_token_proof")) {
+        (None, _) => None,
+        (Some(_), Some(p_hex)) => match hex::decode(&p_hex)
+            .ok()
+            .and_then(|v| LinkTokenBindingProof::from_bytes(&v).ok())
+        {
+            Some(proof) => Some(proof),
+            None => {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"link_token_proof must be 131 bytes hex"}"#.to_string(),
+                )
+            }
+        },
+        (Some(_), None) => {
+            return (
+                "400 Bad Request",
+                r#"{"error":"link_token_proof required with link_token"}"#.to_string(),
+            )
+        }
+    };
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
-    let pegin = match link_token {
-        Some(token) => st.peg_in_with_link_token(
+    let pegin = match (link_token, link_proof) {
+        (Some(token), Some(proof)) => st.peg_in_with_link_token(
             c_v.try_into().unwrap(),
             p_v.try_into().unwrap(),
             ev_v,
             token,
+            &proof,
         ),
-        None => st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v),
+        _ => st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v),
     };
     match pegin {
         Ok(idx) => {
