@@ -96,7 +96,7 @@ pub fn prove_private_transfer(
     let mut pb = [false; TRACE_HEIGHT];
     let mut sib: [[Val; 8]; TRACE_HEIGHT] = [[Val::ZERO; 8]; TRACE_HEIGHT];
     let mut cur: [[Val; 8]; TRACE_HEIGHT] = [[Val::ZERO; 8]; TRACE_HEIGHT];
-    let mut set_hash =
+    let set_hash =
         |row: usize, op: u32, meta: u32, rate: &[Val], inputs: &mut Vec<Poseidon2State>| {
             let mut st = sponge_init(network, op, meta);
             absorb(&mut st, rate);

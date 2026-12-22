@@ -41,12 +41,12 @@ fn build(mut rng: StdRng) -> Config {
     // RNGs from the parent stream for each hiding consumer.
     let rng_challenge = StdRng::from_rng(&mut rng);
     let rng_pcs = StdRng::from_rng(&mut rng);
-    let byte_hash = ByteHash;
+    let byte_hash = Sha256;
     let field_hash = FieldHash::new(byte_hash);
     let compress = MyCompress::new(byte_hash);
     let val_mmcs = ValMmcs::new(field_hash, compress, 0, rng);
     let challenge_val_mmcs =
-        ValMmcs::new(FieldHash::new(ByteHash), MyCompress::new(ByteHash), 0, rng_challenge);
+        ValMmcs::new(FieldHash::new(Sha256), MyCompress::new(Sha256), 0, rng_challenge);
     let challenge_mmcs = ChallengeMmcs::new(challenge_val_mmcs);
     let dft = Dft::default();
     let fri_params = FriParameters {
@@ -60,7 +60,7 @@ fn build(mut rng: StdRng) -> Config {
         mmcs: challenge_mmcs,
     };
     let pcs = Pcs::new(dft, val_mmcs, fri_params, NUM_RANDOM_CODEWORDS, rng_pcs);
-    let challenger = Challenger::new(HashChallenger::new(Vec::new(), ByteHash));
+    let challenger = Challenger::new(HashChallenger::new(Vec::new(), Sha256));
     Config::new(pcs, challenger)
 }
 
