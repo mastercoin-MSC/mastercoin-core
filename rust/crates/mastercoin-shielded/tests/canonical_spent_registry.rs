@@ -1378,7 +1378,10 @@ fn gemini_b1_wal_replay_rejects_fake_note_pk() {
     append_wal_record(&guard.0, &rec).unwrap();
 
     let err = ShieldedPoolState::replay_from_wal(POOL_ID, vec![ASSET], 4, &guard.0)
-        .expect_err("ATTACK SUCCEEDED (B-1): WAL replay restored a fake-key lineage");
+        .err()
+        .unwrap_or_else(|| {
+            panic!("ATTACK SUCCEEDED (B-1): WAL replay restored a fake-key lineage")
+        });
     assert!(err.contains("note_pk"), "got: {err}");
 }
 
