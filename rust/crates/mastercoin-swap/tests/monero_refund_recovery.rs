@@ -8,6 +8,8 @@
 //!   the BIP-68 CSV sequence, the refund adaptor pre-signature alone reveals nothing,
 //!   and the Monero leg fails closed while no share has been revealed.
 //! - After a completed swap the refund path is dead on both legs.
+//! - F2 (brought in from PR #506): XMR funding is gated on a verified-confirmed
+//!   maker Bitcoin lock. F3: the maker XMR sweep confirmation floor is 6.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -18,7 +20,12 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
+use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::derive_2of2_monero_lock_spend_pk;
+use mastercoin_swap::live::{
+    effective_btc_sweep_min_confs, fund_monero_lock_after_btc_lock, verify_btc_lock_confirmed,
+    DEFAULT_BTC_SWEEP_MIN_CONFS,
+};
 use mastercoin_swap::dleq::{
     generate_adaptor_secret, prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS,
 };
@@ -533,4 +540,38 @@ fn refund_path_is_dead_after_completed_swap() {
     ));
     assert_eq!(session.state, SwapState::Claimed);
     assert_eq!(mock.count_method("sweep_all"), sweeps_after_settle);
+}
+
+#[test]
+fn xmr_funding_is_gated_on_confirmed_btc_lock() {
+    let fx = fixture();
+    let mock = MockMoneroRpc::start(fx.lock_addr.clone(), 500_000_000_000, 12);
+    let xmr_rpc = MoneroWalletRpcClient::new(mock.endpoint.clone());
+    // Unreachable bitcoind: verification fails (short timeout) before any XMR moves.
+    let mut btc_rpc = BitcoinRpcClient::new("127.0.0.1:1");
+    btc_rpc.timeout_ms = 250;
+    let verified = verify_btc_lock_confirmed(
+        &btc_rpc,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        0,
+        &fx.btc_leg.descriptor.script_pubkey,
+        100_000,
+        DEFAULT_BTC_SWEEP_MIN_CONFS,
+        Duration::from_millis(10),
+        Duration::from_millis(300),
+    );
+    assert!(verified.is_err(), "unconfirmed/unreachable BTC lock must refuse");
+    if let Ok(v) = verified {
+        let _ = fund_monero_lock_after_btc_lock(&xmr_rpc, &fx.lock_addr, 500_000_000_000, &v);
+    }
+    assert!(!mock.saw_method("transfer"), "XMR must not be funded");
+}
+
+#[test]
+fn maker_sweep_confirmation_floor_closes_single_conf_window() {
+    assert_eq!(DEFAULT_BTC_SWEEP_MIN_CONFS, 6);
+    assert_eq!(effective_btc_sweep_min_confs(0), 6);
+    assert_eq!(effective_btc_sweep_min_confs(1), 6);
+    assert_eq!(effective_btc_sweep_min_confs(6), 6);
+    assert_eq!(effective_btc_sweep_min_confs(12), 12);
 }
