@@ -1182,11 +1182,15 @@ pub fn import_scanned_exit_canonical(
     min_confirmations: u32,
 ) -> ExitL1Result<bool> {
     verify_scanned_exit(registry, chain, scanned, min_confirmations)?;
-    pool.import_confirmed_l1_exit(
+    // B-2: record the confirming (block_hash, height) with the
+    // spent mark so rollback must name that exact block.
+    pool.import_confirmed_l1_exit_at(
         ledger,
         registry,
         Some(&scanned.evidence),
         scanned.block_height,
+        scanned.block_hash,
+        scanned.txid,
     )
     .map_err(ExitL1Error::CanonicalRegistry)
 }
@@ -1205,6 +1209,46 @@ pub fn import_scanned_exit_canonical(
 /// neither side) when the registry holds no rollable L1-exit mark
 /// for the evidence's pair — for example when the note spent
 /// in-pool instead, so there is no L1 credit to roll back.
+/// #761 B-3: how far back (and forward to tip) a rollback
+/// rescans the best chain for a unilateral spend of the
+/// exit's vault before un-spending anything. A rollback whose
+/// confirming height is further than this from the tip is
+/// refused outright (fail closed) rather than un-spending on
+/// an incomplete rescan.
+pub const ROLLBACK_RESCAN_WINDOW: u32 = 1008;
+
+fn vault_unilaterally_spent_in_range(
+    chain: &dyn ConfirmedChainView,
+    vault: Outpoint,
+    from_height: u32,
+    to_height: u32,
+) -> ExitL1Result<bool> {
+    for height in from_height..=to_height {
+        let hash = chain
+            .block_hash_at_height(height)
+            .map_err(ExitL1Error::Chain)?
+            .ok_or(ExitL1Error::UnknownBlock)?;
+        let raw = chain
+            .raw_block(&hash)
+            .map_err(ExitL1Error::Chain)?
+            .ok_or(ExitL1Error::UnknownBlock)?;
+        let block = parse_block(&raw)?;
+        if block.block_hash != hash {
+            return Err(ExitL1Error::WrongBlock);
+        }
+        for tx in &block.txs {
+            for inp in &tx.inputs {
+                if from_wire_outpoint(&inp.previous_output) == vault
+                    && matches!(classify_vault_spend(inp), VaultSpendBranch::UnilateralExit)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn rollback_reorged_scanned_exit(
     pool: &mut ShieldedPoolState,
     ledger: &mut ExitLedger,
@@ -1213,6 +1257,7 @@ pub fn rollback_reorged_scanned_exit(
     scanned: &ScannedExit,
 ) -> ExitL1Result<bool> {
     let tip = chain.tip_height().map_err(ExitL1Error::Chain)?;
+    // The exact scanned block is still best-chain: exit stands.
     if scanned.block_height <= tip {
         match chain
             .block_hash_at_height(scanned.block_height)
@@ -1222,8 +1267,49 @@ pub fn rollback_reorged_scanned_exit(
             _ => {}
         }
     }
-    pool.rollback_confirmed_l1_exit(ledger, registry, Some(&scanned.evidence))
-        .map_err(ExitL1Error::CanonicalRegistry)
+    // #761 B-3: the exit (or a replacement unilateral spend of
+    // the same vault) commonly re-confirms at the same height
+    // or a shifted height on the winning fork. Never un-spend
+    // while the vault is unilaterally spent anywhere in the
+    // rescan window on the new best chain; refuse outright
+    // when the window cannot cover the gap to tip.
+    if tip > scanned.block_height.saturating_add(ROLLBACK_RESCAN_WINDOW)
+        || scanned.block_height > tip.saturating_add(ROLLBACK_RESCAN_WINDOW)
+    {
+        return Err(ExitL1Error::CanonicalRegistry(
+            "rollback refused: confirming height outside the best-chain rescan window"
+                .to_string(),
+        ));
+    }
+    let from_height = scanned
+        .block_height
+        .min(tip)
+        .saturating_sub(ROLLBACK_RESCAN_WINDOW);
+    if vault_unilaterally_spent_in_range(
+        chain,
+        scanned.evidence.vault_outpoint,
+        from_height,
+        tip,
+    )? {
+        // Still spent on the best chain: the exit stands (its
+        // recorded tuple may be stale, but spent is the
+        // fail-closed fact) and the stale scan changes nothing.
+        return Ok(false);
+    }
+    // The pool additionally requires the scanned
+    // (block_hash, height, txid) to match the recorded spent
+    // tuple, so a forged, cross-note, or stale scan cannot
+    // un-spend a later canonical exit even when the vault
+    // rescan above passes.
+    pool.rollback_confirmed_l1_exit_at(
+        ledger,
+        registry,
+        Some(&scanned.evidence),
+        scanned.block_hash,
+        scanned.block_height,
+        scanned.txid,
+    )
+    .map_err(ExitL1Error::CanonicalRegistry)
 }
 
 /// Every best-chain check `import_scanned_exit` performed before

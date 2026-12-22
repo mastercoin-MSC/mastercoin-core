@@ -1821,6 +1821,55 @@ impl ExitLedger {
         }
         Ok(Some(verified))
     }
+    /// B-1 (#759 Gemini round 2): spent-state-FREE evidence
+    /// verification for pool-owned imports. Unlike
+    /// `verify_confirmed_exit`, this never consults this ledger's
+    /// spent sets, so a ledger that already recorded the exit (a
+    /// public scanned import, or a post-restart L1 rescan) cannot
+    /// veto the pool's canonical `SpentRegistry` write with
+    /// `DoubleClaim`. Pool owners use this plus
+    /// `SpentRegistry::check_l1_exit_unspent` as the SOLE
+    /// double-claim gate, then mirror with
+    /// `import_confirmed_exit_mirror`.
+    pub fn verify_exit_evidence_only(
+        &self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<Option<VerifiedExit>> {
+        self.verify_exit_evidence(registry, evidence)
+    }
+    /// B-1: idempotently mirror a verified exit into this ledger's
+    /// audit sets. Re-mirroring the exact same (note, nullifier)
+    /// is a no-op success; a note spent under a DIFFERENT
+    /// nullifier (or a nullifier spent for a different note) is
+    /// still a `DoubleClaim`, so idempotence cannot launder a
+    /// second, distinct claim.
+    pub fn import_confirmed_exit_mirror(
+        &mut self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<bool> {
+        let Some(verified) = self.verify_exit_evidence(registry, evidence)? else {
+            return Ok(false);
+        };
+        let has_note = self.spent_notes.contains(&verified.note_commitment);
+        let has_nullifier = self.spent_nullifiers.contains(&verified.pair_nullifier);
+        if has_note && has_nullifier {
+            return Ok(true);
+        }
+        // #761 B-4: a divergent mirror (exactly one side
+        // recorded) is FILLED, never a veto: the canonical
+        // SpentRegistry already gated this verified exit, and
+        // refusing here would leave a confirmed L1 exit
+        // spendable in-pool.
+        self.spent_notes.insert(verified.note_commitment);
+        self.spent_nullifiers.insert(verified.pair_nullifier);
+        self.first_spent_by.entry(verified.pair_nullifier).or_insert((
+            verified.vault_outpoint.tx_hash,
+            verified.vault_outpoint.vout,
+        ));
+        Ok(true)
+    }
     /// Evidence checks shared by import and reorg rollback: the note
     /// is sourced from the registry's bound pair for the evidence
     /// vault, the evidence nullifier must be that pair's derived
