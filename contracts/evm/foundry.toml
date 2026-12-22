@@ -1,0 +1,10 @@
+# Mastercoin XMR EVM swap escrow (MULTICHAIN-XMR-SWAP-SPEC §2, §5).
+# Zero external Solidity dependencies: SafeERC20 semantics and the Foundry
+# cheatcode surface are declared in-tree, so `forge test` needs no network.
+[profile.default]
+src = "."
+test = "test"
+out = "out"
+solc_version = "0.8.24"
+optimizer = true
+optimizer_runs = 200

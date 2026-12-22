@@ -668,6 +668,23 @@ impl AffinePoint {
         out
     }
 
+    /// Ethereum address of this point: `keccak256(X_be || Y_be)[12..32]`.
+    /// Returns `None` for the point at infinity. Used by the EVM swap
+    /// adapter to derive `ecrecover` claim/refund commitments from the
+    /// full secp256k1 points exchanged (and DLEQ-verified) off-chain.
+    pub fn eth_address(self) -> Option<[u8; 20]> {
+        if self.infinity {
+            return None;
+        }
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(&self.x.to_be_bytes());
+        buf[32..].copy_from_slice(&self.y.to_be_bytes());
+        let hash = crate::monero_leg::keccak256(&buf);
+        let mut addr = [0u8; 20];
+        addr.copy_from_slice(&hash[12..32]);
+        Some(addr)
+    }
+
     /// BIP-340 `lift_x`: recover the unique curve point with x-coordinate `x_bytes` and even y.
     pub fn lift_x(x_bytes: &[u8; 32]) -> Option<AffinePoint> {
         let x = Fe::from_be_bytes_exact(x_bytes)?;

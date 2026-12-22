@@ -1,0 +1,131 @@
+//! Universal 3-Adapter settlement boundary (MULTICHAIN-XMR-SWAP-SPEC §1).
+//!
+//! Separates the shared, chain-independent Monero + cross-curve DLEQ engine
+//! (`dleq`, `monero_leg`, `journal`) from chain-specific counterparty
+//! settlement. Slice 1 lands this trait boundary plus the `EvmAdapter`
+//! scaffold; the existing Bitcoin Taproot code paths are untouched and keep
+//! working through `swap_leg::SwapLeg` until `BitcoinAdapter` wraps them.
+
+pub mod evm;
+
+use crate::swap_leg::SwapError;
+
+/// Curve coupling between the counterparty chain and Monero's Ed25519 curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CounterpartyCurve {
+    /// Bitcoin/EVM: 128-round `Mastercoin:CrossCurveDLEQ:v2` binds
+    /// `S_secp = s * G_secp` and `S_ed = s * G_ed` for both shares.
+    Secp256k1CrossCurveDleq,
+    /// Solana: same Ed25519 group on both legs; cross-curve DLEQ elided.
+    Ed25519NativeSameCurve,
+}
+
+/// Value-flow direction from the local participant's perspective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapDirection {
+    /// Hero flow (Arbitrum USDT -> XMR): local locks counterparty asset
+    /// with `s_a`; peer locks XMR and claims with `s_b`.
+    CounterpartyToXmr,
+    /// Maker/reverse flow: local locks XMR (`s_b`); peer deposits (`s_a`).
+    XmrToCounterparty,
+}
+
+/// Capability token proving the counterparty lock was verified on-chain at
+/// the required finality depth with sufficient time remaining before `t0`.
+/// `#[non_exhaustive]`: only `verify_lock_finalized` mints one, so the XMR
+/// leg cannot be funded without passing through adapter verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedCounterpartyLock {
+    pub adapter_id: &'static str,
+    pub chain_domain_id: String,
+    pub lock_tx_id: String,
+    pub asset_id: String,
+    pub amount_atomic: u128,
+    pub finalized_at_height_or_slot: u64,
+    pub t0_unix_or_height: u64,
+    pub t1_unix_or_height: u64,
+}
+
+/// Observed state of the counterparty escrow leg.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CounterpartySettlementStatus {
+    LockedPending { confirmations: u64 },
+    ClaimWindowOpen { confirmations: u64 },
+    /// Claim finalized, revealing `s_b`: depositor sweeps XMR with `s_a + s_b`.
+    Claimed { claim_tx_id: String, revealed_s_b_be: [u8; 32] },
+    /// Refund finalized, revealing `s_a`: XMR locker recovers XMR with `s_b + s_a`.
+    Refunded { refund_tx_id: String, revealed_s_a_be: [u8; 32] },
+}
+
+/// Chain-specific persisted state for crash recovery. Slice 1 defines the
+/// EVM payload; Bitcoin/Solana payloads land with their adapters and ride
+/// as opaque bytes until then. (`SwapJournal` v2 envelope: spec §1.3.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CounterpartyJournalEnvelope {
+    Evm(evm::EvmJournalState),
+    Opaque { adapter_id: String, payload: Vec<u8> },
+}
+
+/// Universal counterparty settlement adapter: `BitcoinAdapter`,
+/// `EvmAdapter`, `SolanaAdapter` (spec §1.2).
+pub trait CounterpartySettlementAdapter: Send + Sync {
+    type LockParams: Clone + std::fmt::Debug;
+    type LockHandle: Clone + std::fmt::Debug;
+
+    /// Canonical slug: `"bitcoin-utxo"`, `"evm-escrow-v1"`, `"solana-anchor-v1"`.
+    fn adapter_id(&self) -> &'static str;
+    fn curve_mode(&self) -> CounterpartyCurve;
+    /// Domain-separated transcript bytes bound into the DLEQ context
+    /// (chain + escrow + asset + counterparty amount + Monero network +
+    /// XMR amount + participants + timelocks + quote nonce + role tag).
+    fn dleq_domain_context(&self, params: &Self::LockParams, role_tag: &[u8]) -> Vec<u8>;
+    /// Minimum seconds/blocks that must remain before `t0` to lock XMR.
+    fn min_xmr_lock_lead_time(&self) -> u64;
+    fn verify_lock_finalized(
+        &self,
+        params: &Self::LockParams,
+        handle: &Self::LockHandle,
+        expected_s_a_secp: Option<&[u8; 33]>,
+        expected_s_a_ed: &[u8; 32],
+        expected_s_b_secp: Option<&[u8; 33]>,
+        expected_s_b_ed: &[u8; 32],
+    ) -> Result<VerifiedCounterpartyLock, SwapError>;
+    /// Alice: lock the counterparty asset under `(S_b, S_a, t0, t1)`.
+    fn fund_counterparty_lock(
+        &self,
+        params: &Self::LockParams,
+    ) -> Result<(Self::LockHandle, CounterpartyJournalEnvelope), SwapError>;
+    /// Alice fast-path after >=10 XMR confs; `Ok(None)` where not applicable.
+    fn signal_xmr_locked_ready(
+        &self,
+        params: &Self::LockParams,
+        handle: &Self::LockHandle,
+    ) -> Result<Option<String>, SwapError>;
+    /// Bob: claim by revealing `s_b`. `payout_override` rescues funds if the
+    /// recipient was blacklisted mid-swap by a centralized token issuer.
+    fn claim_with_secret_s_b(
+        &self,
+        params: &Self::LockParams,
+        handle: &Self::LockHandle,
+        s_b_be: &[u8; 32],
+        payout_override: Option<&str>,
+    ) -> Result<String, SwapError>;
+    /// Alice: refund by revealing `s_a`, so locked XMR is never stranded.
+    fn refund_with_secret_s_a(
+        &self,
+        params: &Self::LockParams,
+        handle: &Self::LockHandle,
+        s_a_be: &[u8; 32],
+        payout_override: Option<&str>,
+    ) -> Result<String, SwapError>;
+    fn inspect_settlement(
+        &self,
+        params: &Self::LockParams,
+        handle: &Self::LockHandle,
+    ) -> Result<CounterpartySettlementStatus, SwapError>;
+    fn rebuild_from_journal(
+        &self,
+        envelope: &CounterpartyJournalEnvelope,
+    ) -> Result<(Self::LockParams, Self::LockHandle), SwapError>;
+}
