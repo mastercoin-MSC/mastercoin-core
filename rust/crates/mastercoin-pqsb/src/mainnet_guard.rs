@@ -29,8 +29,11 @@
 //! * `--max-trials` at or above the schedule's expected owner
 //!   trials, unless the caller explicitly accepts the undersized
 //!   value (`accept_undersized_max_trials`);
-//! * a sane fee: `0 < fee <= MAINNET_MAX_FEE_SATS` where
-//!   `fee = prev_sats - recipient_sats - change_sats`.
+//! * no phantom change: `change_sats` must be zero when no change
+//!   output (`change_script_pubkey`) is present, so the fee below
+//!   cannot be understated by value that no output actually pays;
+//! * a sane fee: `MAINNET_MIN_FEE_SATS <= fee <= MAINNET_MAX_FEE_SATS`
+//!   where `fee = prev_sats - recipient_sats - change_sats`.
 //!
 //! Every refusal here is raised before any lock state is touched, so
 //! a refused mainnet attempt never burns the one-time lock. Nothing
@@ -60,6 +63,17 @@ pub const MAINNET_MIN_IN_FLIGHT_BITS: u32 = 80;
 /// missing-change and decimal-place typos before they burn value as
 /// miner fee. Raising it requires a reviewed code change.
 pub const MAINNET_MAX_FEE_SATS: u64 = 100_000;
+
+/// Minimum relay-fee floor for a mainnet ceremonial spend, in
+/// satoshis. The recorded Gate 1 spend is ~1,243 vB with change
+/// (~1,217 vB without), and `omnicored` (Bitcoin Core 24.1) enforces
+/// `DEFAULT_MIN_RELAY_TX_FEE = 1000 sat/kvB` (1 sat/vB), so a spend
+/// paying less than this floor is refused by standard relay with
+/// `min relay fee not met`. Letting one through would burn the
+/// one-time lock and then strand, exactly like a sub-dust output.
+/// 1,250 sats covers the with-change size at 1 sat/vB with a small
+/// margin. Lowering it requires a reviewed code change.
+pub const MAINNET_MIN_FEE_SATS: u64 = 1_250;
 
 /// Dust bound for mainnet recipient/change outputs, in satoshis.
 /// Sub-dust outputs are refused by node relay policy, so letting
@@ -169,6 +183,19 @@ pub fn validate_mainnet_spend(
         )));
     }
 
+    // Phantom change: `change_sats` with no change output would be
+    // subtracted from the fee below even though no output pays it,
+    // so the real miner fee (everything not paid to an output)
+    // could silently exceed MAINNET_MAX_FEE_SATS. Refuse before any
+    // fee arithmetic so the invalid pairing can never validate.
+    if req.change_script_pubkey.is_none() && req.change_sats != 0 {
+        return Err(refused(format!(
+            "change_sats {} supplied without a change output (phantom change refused); \
+             set change_sats to 0 or supply a change script",
+            req.change_sats
+        )));
+    }
+
     validate_existing_lock_registry(registry_exists.unwrap_or(true))?;
 
     validate_recipient_script(req.recipient_script_pubkey).map_err(|e| {
@@ -242,6 +269,13 @@ pub fn validate_mainnet_spend(
                 req.prev_sats
             ))
         })?;
+    if fee_sats < MAINNET_MIN_FEE_SATS {
+        return Err(refused(format!(
+            "fee {fee_sats} sats is below the mainnet minimum relay fee floor of \
+             {MAINNET_MIN_FEE_SATS} sats (~1 sat/vB at 1,243 vB); a sub-relay-fee spend \
+             would burn the one-time lock and then strand on 'min relay fee not met'"
+        )));
+    }
     if fee_sats > MAINNET_MAX_FEE_SATS {
         return Err(refused(format!(
             "fee {fee_sats} sats exceeds the mainnet sanity bound of {MAINNET_MAX_FEE_SATS} sats \
@@ -541,5 +575,57 @@ mod tests {
         let expected = req.schedule.expected_owner_trials().ceil() as u64;
         req.max_trials = Some(expected);
         assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+    }
+
+    #[test]
+    fn phantom_change_sats_without_change_output_refused() {
+        let f = Fixture::new();
+        // Attack: no change output, but 9_900_000 sats claimed as
+        // change. Naive fee arithmetic would report 99_454 sats
+        // (inside the cap) while the real miner fee would be
+        // 9_999_454 sats. Must refuse, not validate.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 9_900_000;
+        req.prev_sats = 10_000_000;
+        req.recipient_sats = 546;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "phantom change");
+        // Even a sub-dust phantom amount is refused: the pairing
+        // itself is invalid, whatever its size.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 100;
+        req.prev_sats = 10_000;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "phantom change");
+        // Zero change with no change output remains the valid form.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        req.prev_sats = 10_000; // fee = 9_454 sats
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+    }
+
+    #[test]
+    fn sub_minimum_relay_fee_refused() {
+        let f = Fixture::new();
+        // Attack: a 1-sat fee passes a bare `fee > 0` check but is
+        // refused by every standard node for a ~1,243 vB spend, so
+        // it would burn the lock and strand. Must refuse pre-burn.
+        let mut req = f.valid();
+        req.prev_sats = req.recipient_sats + req.change_sats + 1; // fee = 1
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
+        // One sat below the floor refuses; exactly at it passes.
+        // Literal 1249/1250 pins the floor: lowering
+        // MAINNET_MIN_FEE_SATS must redden this suite.
+        let mut req = f.valid();
+        req.prev_sats = req.recipient_sats + req.change_sats + 1_249;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
+        let mut req = f.valid();
+        req.prev_sats = req.recipient_sats + req.change_sats + 1_250;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+        // A standard-wallet-sized fee budget also refuses.
+        let mut req = f.valid();
+        req.prev_sats = req.recipient_sats + req.change_sats + 500;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
     }
 }

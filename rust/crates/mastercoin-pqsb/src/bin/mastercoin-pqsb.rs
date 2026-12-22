@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process;
 
@@ -44,30 +44,166 @@ fn die(msg: &str) -> ! {
     process::exit(1);
 }
 
-fn zeroize_seed(seed: &mut [u8; 32]) {
-    for b in seed {
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
         // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+fn zeroize_seed(seed: &mut [u8; 32]) {
+    zeroize_bytes(seed);
+}
+
+/// Volatile-scrub a heap string that held secret text, then drop its
+/// length. Scrubbing cannot undo OS-level `argv` or shell-history
+/// exposure — that is why `--seed-hex` is refused on mainnet — but it
+/// stops the `Vec<String>` copy in `main` from holding the seed for
+/// the whole multi-hour grind.
+fn scrub_secret_string(s: &mut String) {
+    // SAFETY: writing zero bytes keeps the buffer valid UTF-8.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
+}
+
 fn parse_seed32(hex_str: &str) -> [u8; 32] {
     let mut bytes =
-        hex::decode(hex_str).unwrap_or_else(|e| die(&format!("invalid --seed-hex: {e}")));
+        hex::decode(hex_str).unwrap_or_else(|e| die(&format!("invalid seed hex: {e}")));
     if bytes.len() != 32 {
-        die(&format!(
-            "--seed-hex must decode to 32 bytes, got {}",
-            bytes.len()
-        ));
+        let got = bytes.len();
+        zeroize_bytes(&mut bytes);
+        die(&format!("seed must decode to 32 bytes, got {got}"));
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
-    for b in &mut bytes {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize_bytes(&mut bytes);
     out
+}
+
+/// Read a 32-byte seed from a file: either exactly 32 raw bytes or
+/// 64 hex characters (surrounding ASCII whitespace allowed). The
+/// read is bounded and the heap buffer is volatile-zeroized on
+/// every path, including errors.
+fn read_seed_file(path: &str) -> [u8; 32] {
+    let file = std::fs::File::open(path)
+        .unwrap_or_else(|e| die(&format!("cannot open --seed-file '{path}': {e}")));
+    let mut buf: Vec<u8> = Vec::new();
+    // One byte past the cap so an oversized file is detected, not
+    // silently truncated into a valid-looking seed.
+    file.take(4097)
+        .read_to_end(&mut buf)
+        .unwrap_or_else(|e| die(&format!("cannot read --seed-file '{path}': {e}")));
+    if buf.len() > 4096 {
+        zeroize_bytes(&mut buf);
+        die("--seed-file is too large (expected 32 raw bytes or 64 hex characters)");
+    }
+    if buf.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&buf);
+        zeroize_bytes(&mut buf);
+        return out;
+    }
+    let start = buf.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(buf.len());
+    let end = buf
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    let trimmed_len = end.saturating_sub(start);
+    let out = if trimmed_len == 64 {
+        let decoded = match std::str::from_utf8(&buf[start..end]) {
+            Ok(text) => hex::decode(text),
+            Err(_) => {
+                zeroize_bytes(&mut buf);
+                die("--seed-file hex content is not valid UTF-8")
+            }
+        };
+        match decoded {
+            Ok(mut bytes) if bytes.len() == 32 => {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                zeroize_bytes(&mut bytes);
+                out
+            }
+            Ok(mut bytes) => {
+                let got = bytes.len();
+                zeroize_bytes(&mut bytes);
+                zeroize_bytes(&mut buf);
+                die(&format!("seed must decode to 32 bytes, got {got}"))
+            }
+            Err(e) => {
+                zeroize_bytes(&mut buf);
+                die(&format!("invalid seed hex in --seed-file: {e}"))
+            }
+        }
+    } else {
+        zeroize_bytes(&mut buf);
+        die(&format!(
+            "--seed-file must contain 32 raw bytes or 64 hex characters, got {trimmed_len} bytes"
+        ))
+    };
+    zeroize_bytes(&mut buf);
+    out
+}
+
+fn flag_value_indices(args: &[String], flag: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            out.push(i + 1);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Resolve the seed from `--seed-file` or `--seed-hex` before the
+/// long-lived flag map is built, scrubbing any `--seed-hex` value
+/// from the caller's `args` in place. On mainnet `--seed-hex` is
+/// refused outright: a plaintext seed on `argv` is visible in
+/// process listings and shell history for the whole grind, so a
+/// real mainnet seed may only arrive via `--seed-file`.
+/// `--seed-hex` remains available for regtest/testnet/signet and
+/// bench fixtures only. Returns `None` when neither flag is present.
+fn extract_seed(args: &mut [String]) -> Option<[u8; 32]> {
+    let hex_values = flag_value_indices(args, "--seed-hex");
+    let file_values = flag_value_indices(args, "--seed-file");
+    if hex_values.len() > 1 {
+        for &i in &hex_values {
+            scrub_secret_string(&mut args[i]);
+        }
+        die("duplicate flag '--seed-hex'");
+    }
+    if file_values.len() > 1 {
+        die("duplicate flag '--seed-file'");
+    }
+    if !hex_values.is_empty() && !file_values.is_empty() {
+        scrub_secret_string(&mut args[hex_values[0]]);
+        die("pass only one of --seed-file or --seed-hex");
+    }
+    if let Some(&i) = file_values.first() {
+        let path = args[i].clone();
+        return Some(read_seed_file(&path));
+    }
+    if let Some(&i) = hex_values.first() {
+        let mainnet = flag_value_indices(args, "--network")
+            .first()
+            .map(|&n| args[n] == "mainnet")
+            .unwrap_or(false);
+        if mainnet {
+            scrub_secret_string(&mut args[i]);
+            die(
+                "--seed-hex is refused on mainnet (the seed would be exposed in process \
+                 listings and shell history); store it in a file and pass --seed-file <path> instead",
+            );
+        }
+        let seed = parse_seed32(&args[i]);
+        scrub_secret_string(&mut args[i]);
+        return Some(seed);
+    }
+    None
 }
 
 /// Strictly parse `--key value` pairs against an explicit allowlist, refusing
@@ -151,28 +287,46 @@ fn parse_schedule(s: &str) -> (&'static str, ThresholdSchedule, SecurityProfile)
     }
 }
 
-fn validate_addr_for_network(addr: &str, net: Network) -> Vec<u8> {
+fn validate_addr_for_network(
+    addr: &str,
+    net: Network,
+    seed: Option<&mut [u8; 32]>,
+) -> Vec<u8> {
     // Network enforcement lives in the library validator (it reads
     // `parsed.network` against the active chain); the CLI must not re-derive
-    // or skip it.
-    validate_recipient_address(addr, net)
-        .unwrap_or_else(|e| die(&format!("invalid classical address '{addr}': {e}")))
+    // or skip it. On refusal the seed is zeroized before exit, like
+    // every other post-seed error path in the spend command.
+    match validate_recipient_address(addr, net) {
+        Ok(spk) => spk,
+        Err(e) => {
+            if let Some(seed) = seed {
+                zeroize_seed(seed);
+            }
+            die(&format!("invalid classical address '{addr}': {e}"))
+        }
+    }
 }
 
-fn cmd_lock_info(args: &[String]) {
+fn cmd_lock_info(args: &mut [String]) {
     // `--create-lock-registry` is a valueless explicit-create switch (the only
     // path that creates a lock's SingleUseStore registry); strip it before the
     // value-taking flag parser runs. Without it, lock-info opens the existing
     // registry and refuses a missing one, so lock-info can never silently
     // resurrect a deleted (possibly burned) registry.
     let create_registry = args.iter().any(|a| a == "--create-lock-registry");
+    // Resolve (and, for --seed-hex, scrub) the seed first: on mainnet
+    // --seed-hex is refused here, before any registry is touched.
+    let mut seed =
+        extract_seed(args).unwrap_or_else(|| die("missing required flag --seed-file (or --seed-hex off mainnet)"));
     let filtered: Vec<String> = args
         .iter()
         .filter(|a| a.as_str() != "--create-lock-registry")
         .cloned()
         .collect();
-    let flags = parse_strict_flags(&filtered, &["--seed-hex", "--network", "--profile"]);
-    let mut seed = parse_seed32(req_flag(&flags, "--seed-hex"));
+    let flags = parse_strict_flags(
+        &filtered,
+        &["--seed-hex", "--seed-file", "--network", "--profile"],
+    );
     let net_str = req_flag(&flags, "--network");
     let net = parse_network(net_str);
     let (prof_name, schedule, _) = parse_schedule(req_flag(&flags, "--profile"));
@@ -244,7 +398,7 @@ fn cmd_lock_info(args: &[String]) {
     println!("}}");
 }
 
-fn cmd_spend_class_c(args: &[String]) {
+fn cmd_spend_class_c(args: &mut [String]) {
     // `--enable-mainnet` is a valueless explicit opt-in switch (the
     // mainnet guard also demands the typed `--mainnet-confirmation`);
     // strip it before the value-taking flag parser runs, refusing
@@ -264,6 +418,11 @@ fn cmd_spend_class_c(args: &[String]) {
         die("duplicate flag '--accept-undersized-max-trials'");
     }
     let accept_undersized_max_trials = accept_undersized_count == 1;
+    // Resolve (and, for --seed-hex, scrub) the seed before cloning
+    // `args` into the long-lived flag map: on mainnet --seed-hex is
+    // refused here, before any lock state is touched.
+    let mut seed =
+        extract_seed(args).unwrap_or_else(|| die("missing required flag --seed-file (or --seed-hex off mainnet)"));
     let filtered: Vec<String> = args
         .iter()
         .filter(|a| {
@@ -275,6 +434,7 @@ fn cmd_spend_class_c(args: &[String]) {
         &filtered,
         &[
             "--seed-hex",
+            "--seed-file",
             "--hit-out",
             "--network",
             "--profile",
@@ -296,7 +456,6 @@ fn cmd_spend_class_c(args: &[String]) {
     let net_str = req_flag(&flags, "--network");
     let net = parse_network(net_str);
 
-    let mut seed = parse_seed32(req_flag(&flags, "--seed-hex"));
     let (prof_name, schedule, lock_profile) = parse_schedule(req_flag(&flags, "--profile"));
     let hit_out_path = PathBuf::from(req_flag(&flags, "--hit-out"));
 
@@ -319,7 +478,7 @@ fn cmd_spend_class_c(args: &[String]) {
     });
 
     let recipient_addr = req_flag(&flags, "--recipient");
-    let recipient_spk = validate_addr_for_network(recipient_addr, net);
+    let recipient_spk = validate_addr_for_network(recipient_addr, net, Some(&mut seed));
     let recipient_sats: u64 = req_flag(&flags, "--recipient-sats")
         .parse()
         .unwrap_or_else(|e| {
@@ -333,7 +492,7 @@ fn cmd_spend_class_c(args: &[String]) {
 
     let change = match (flags.get("--change").copied(), flags.get("--change-sats").copied()) {
         (Some(c_addr), Some(c_sats_str)) => {
-            let c_spk = validate_addr_for_network(c_addr, net);
+            let c_spk = validate_addr_for_network(c_addr, net, Some(&mut seed));
             let c_sats: u64 = c_sats_str.parse().unwrap_or_else(|e| {
                 zeroize_seed(&mut seed);
                 die(&format!("invalid --change-sats: {e}"));
@@ -610,8 +769,9 @@ fn cmd_spend_class_c(args: &[String]) {
 /// nothing; the default seed is the public regtest fixture that
 /// protects nothing. Projected times are `expected_trials / measured
 /// rate` — projections, not measurements.
-fn cmd_grind_bench(args: &[String]) {
-    let flags = parse_strict_flags(args, &["--profile", "--trials", "--seed-hex"]);
+fn cmd_grind_bench(args: &mut [String]) {
+    let bench_seed = extract_seed(args);
+    let flags = parse_strict_flags(args, &["--profile", "--trials", "--seed-hex", "--seed-file"]);
     let (prof_name, schedule, _) =
         parse_schedule(flags.get("--profile").copied().unwrap_or("bits80"));
     let trials: u64 = flags
@@ -623,11 +783,11 @@ fn cmd_grind_bench(args: &[String]) {
     if trials == 0 || trials > 10_000_000 {
         die("--trials must be in 1..=10000000");
     }
-    let mut seed = match flags.get("--seed-hex").copied() {
-        Some(hex_str) => parse_seed32(hex_str),
-        // Public regtest fixture seed (protects nothing; bench only).
-        None => [0x51u8; 32],
-    };
+    // Bench runs on regtest only; an explicit --seed-file/--seed-hex
+    // was already resolved (and scrubbed) by extract_seed above.
+    let _ = flags.get("--seed-hex").copied();
+    let _ = flags.get("--seed-file").copied();
+    let mut seed = bench_seed.unwrap_or([0x51u8; 32]);
     let keys_res = SegwitKeyMaterial::from_seed_105(&seed, Network::Regtest);
     zeroize_seed(&mut seed);
     let keys = keys_res.unwrap_or_else(|e| die(&format!("keygen failed: {e}")));
@@ -711,7 +871,7 @@ fn cmd_grind_bench(args: &[String]) {
 
 fn main() {
     eprintln!("{SECURITY_BANNER}");
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         die(&format!(
             "usage: mastercoin-pqsb <lock-info|spend-class-c|grind-bench> [flags...] \
@@ -719,10 +879,13 @@ fn main() {
              --mainnet-confirmation '{MAINNET_CONFIRMATION_PHRASE}'; this CLI never broadcasts)"
         ));
     }
-    match args[1].as_str() {
-        "lock-info" => cmd_lock_info(&args[2..]),
-        "spend-class-c" => cmd_spend_class_c(&args[2..]),
-        "grind-bench" => cmd_grind_bench(&args[2..]),
+    // Clone the subcommand so the seed-scrubbing `&mut` borrows of
+    // the remaining args do not conflict with it.
+    let subcommand = args[1].clone();
+    match subcommand.as_str() {
+        "lock-info" => cmd_lock_info(&mut args[2..]),
+        "spend-class-c" => cmd_spend_class_c(&mut args[2..]),
+        "grind-bench" => cmd_grind_bench(&mut args[2..]),
         other => die(&format!(
             "unknown subcommand '{other}' (expected lock-info, spend-class-c, or grind-bench)"
         )),

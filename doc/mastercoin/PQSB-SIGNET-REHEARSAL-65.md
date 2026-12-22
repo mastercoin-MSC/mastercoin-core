@@ -180,9 +180,18 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
    - classical P2PKH/P2SH recipient and change scripts only
      (§4.1 gate 2; bech32/Taproot/Exodus/empty refused by the same
      `template.rs` validator as every other network);
-   - a sane fee: `0 < fee ≤ 100,000 sat` (`MAINNET_MAX_FEE_SATS`,
+   - a sane fee: `1,250 ≤ fee ≤ 100,000 sat`
+     (`MAINNET_MIN_FEE_SATS` / `MAINNET_MAX_FEE_SATS`; the ceiling is
      ~80 sat/vB at 1,243 vB — a typo/missing-change bound, not fee
-     estimation; raising it needs a reviewed code change).
+     estimation — and the floor is ~1 sat/vB at that size, matching
+     `omnicored`'s 1,000 sat/kvB minimum relay fee, so a sub-relay
+     spend cannot burn the lock and then strand; changing either
+     needs a reviewed code change). Claimed change value with no
+     change output is refused, so the fee cannot be understated;
+   - the seed supplied via `--seed-file <path>` only — `--seed-hex`
+     is refused on mainnet because a plaintext seed on the command
+     line is exposed in process listings and shell history for the
+     whole grind (it remains available off mainnet for fixtures).
    Mainnet opt-in flags supplied on a non-mainnet spend are also
    refused (operator confusion fails closed). The CLI still never
    broadcasts: it prints `tx_hex` (plus `fee_sats` and
@@ -261,9 +270,11 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
       including the no-recovery-path headline; funded amount limited
       to what the ceremony can afford to strand.
 - [ ] Fresh production-profile lock (`bits80` minimum; record which)
-      generated **offline**; seed stored by Antony only, never printed,
-      pasted, or committed; lock registry created via
-      `lock-info --create-lock-registry --network mainnet --profile bitsNN`;
+      generated **offline**; seed stored by Antony only in a file
+      (32 raw bytes or 64 hex characters), never printed, pasted, or
+      committed, and passed as `--seed-file <path>` (`--seed-hex` is
+      refused on mainnet); lock registry created via
+      `lock-info --create-lock-registry --seed-file <path> --network mainnet --profile bitsNN`;
       `p2sh_address` (`3…`), `witness_script_len == 2526`,
       `witness_script_ops == 201` verified from the JSON.
 - [ ] David's `1…`/`3…` destination received over an authenticated
@@ -280,7 +291,8 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
       never David's address); `change_sats = prev_sats − 546 − fee > 0`
       (or omit `--change/--change-sats` together only if intentionally
       leaving `prev − 546` as fee — not recommended). The resulting
-      fee must be ≤100,000 sat or the guard refuses the spend; whoever
+      fee must be between 1,250 and 100,000 sat or the guard refuses
+      the spend; whoever
       controls the change output must be reachable for a CPFP fee-bump
       during the broadcast window (§4.5).
 - [ ] Node fully synced; `<MTP>` read from the current tip immediately
@@ -289,9 +301,10 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
 - [ ] Full Signet dress rehearsal of the *identical* flags (except
       `--network`/`--profile`) already done and decoded output archived.
 - [ ] Build the spend offline with the guarded opt-in on the command
-      line (`--network mainnet --profile bitsNN --max-trials <sized
-      per §4.4> --enable-mainnet --mainnet-confirmation
-      I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT`); capture the full stdout
+      line (`--seed-file <path> --network mainnet --profile bitsNN
+      --max-trials <sized per §4.4> --enable-mainnet
+      --mainnet-confirmation I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT`);
+      capture the full stdout
       JSON redundantly *immediately* — `tx_hex` is the one attempt
       (§4.5). Before any broadcast, decode `tx_hex` and verify: single
       input (the lock prevout), outputs exactly

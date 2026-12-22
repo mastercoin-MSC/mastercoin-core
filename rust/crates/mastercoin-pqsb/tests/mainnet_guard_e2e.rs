@@ -74,14 +74,23 @@ fn fixture_seed() -> String {
     "51".repeat(32)
 }
 
+/// Mainnet seed material may only arrive via `--seed-file`
+/// (`--seed-hex` is refused on mainnet), so the mainnet helpers
+/// write the public fixture seed to a file under the test HOME.
+fn write_seed_file(home: &PathBuf) -> String {
+    let path = home.join("pqsb-seed.hex");
+    std::fs::write(&path, format!("{}\n", fixture_seed())).unwrap();
+    path.display().to_string()
+}
+
 fn lock_info_mainnet_bits80(home: &PathBuf) -> String {
     let out = run(
         home,
         &[
             "lock-info".into(),
             "--create-lock-registry".into(),
-            "--seed-hex".into(),
-            fixture_seed(),
+            "--seed-file".into(),
+            write_seed_file(home),
             "--network".into(),
             "mainnet".into(),
             "--profile".into(),
@@ -105,8 +114,8 @@ fn lock_info_mainnet_bits80(home: &PathBuf) -> String {
 fn valid_spend_args(home: &PathBuf) -> Vec<String> {
     vec![
         "spend-class-c".into(),
-        "--seed-hex".into(),
-        fixture_seed(),
+        "--seed-file".into(),
+        write_seed_file(home),
         "--network".into(),
         "mainnet".into(),
         "--profile".into(),
@@ -241,6 +250,25 @@ fn guard_refusals_never_burn_then_replay_after_failed_grind_is_refused() {
     remove_switch(&mut args, "--accept-undersized-max-trials");
     assert_refused(&run(&home, &args), "undersized");
 
+    // (n2) Sub-minimum relay fee: 1 sat, and one sat below the
+    // 1,250-sat floor. Both would burn-and-strand on
+    // 'min relay fee not met' if they reached the grind.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--prev-sats", "95547"); // 546 + 95_000 + 1
+    assert_refused(&run(&home, &args), "minimum relay fee");
+
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--prev-sats", "96795"); // 546 + 95_000 + 1_249
+    assert_refused(&run(&home, &args), "minimum relay fee");
+
+    // (n3) Mainnet seed on the command line: --seed-hex is refused
+    // on mainnet, before any burn.
+    let mut args = valid_spend_args(&home);
+    let pos = args.iter().position(|a| a == "--seed-file").unwrap();
+    args[pos] = "--seed-hex".into();
+    args[pos + 1] = fixture_seed();
+    assert_refused(&run(&home, &args), "--seed-hex is refused on mainnet");
+
     // (o) Duplicate --enable-mainnet switch.
     let mut args = valid_spend_args(&home);
     args.push("--enable-mainnet".into());
@@ -316,8 +344,8 @@ fn lock_info_mainnet_rehearsal_refused_before_registry_created() {
         &[
             "lock-info".into(),
             "--create-lock-registry".into(),
-            "--seed-hex".into(),
-            fixture_seed(),
+            "--seed-file".into(),
+            write_seed_file(&home),
             "--network".into(),
             "mainnet".into(),
             "--profile".into(),
@@ -371,6 +399,84 @@ fn grind_bench_measures_without_registry_burn_or_broadcast() {
     let text = stdout(&out);
     assert!(text.contains("\"profile\": \"bits80\""), "got: {text}");
     assert!(text.contains("\"log2_expected_owner_trials\": 28."), "got: {text}");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn mainnet_seed_hex_refused_before_registry_and_off_mainnet_seed_hex_still_works() {
+    let home = uniq_home("seed-hex-mainnet");
+    // Attack: a mainnet seed passed on argv is exposed in process
+    // listings and shell history, so lock creation must refuse it
+    // before creating any registry.
+    let out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-hex".into(),
+            fixture_seed(),
+            "--network".into(),
+            "mainnet".into(),
+            "--profile".into(),
+            "bits80".into(),
+        ],
+    );
+    assert_refused(&out, "--seed-hex is refused on mainnet");
+    assert!(
+        !home.join(".mastercoin-pqsb").exists(),
+        "refused mainnet --seed-hex lock-info must not create a lock registry"
+    );
+
+    // A missing --seed-file fails closed too.
+    let out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-file".into(),
+            home.join("no-such-seed.hex").display().to_string(),
+            "--network".into(),
+            "mainnet".into(),
+            "--profile".into(),
+            "bits80".into(),
+        ],
+    );
+    assert_refused(&out, "cannot open --seed-file");
+    assert!(!home.join(".mastercoin-pqsb").exists());
+
+    // Both seed sources together are refused, not silently resolved.
+    let out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--seed-file".into(),
+            write_seed_file(&home),
+            "--seed-hex".into(),
+            fixture_seed(),
+            "--network".into(),
+            "regtest".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+        ],
+    );
+    assert_refused(&out, "only one of --seed-file or --seed-hex");
+
+    // Off mainnet, the fixture --seed-hex path remains available.
+    let out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-hex".into(),
+            fixture_seed(),
+            "--network".into(),
+            "regtest".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+        ],
+    );
+    assert!(out.status.success(), "regtest lock-info failed: {}", stderr(&out));
 
     let _ = std::fs::remove_dir_all(&home);
 }
