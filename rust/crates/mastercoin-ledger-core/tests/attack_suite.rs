@@ -706,8 +706,8 @@ impl Shadow {
                 self.imported_exits.insert(proof.exit_id);
                 true
             }
-            Transition::EpochAnchor { .. } | Transition::UnwindEpoch { .. } => {
-                unreachable!("anchors are covered by dedicated tests, not the random sequence")
+            Transition::EpochAnchor { .. } | Transition::UnwindEpoch { .. } | Transition::PrivateTransfer(_) => {
+                unreachable!("anchors and private transfers are covered by dedicated suites, not the random transparent sequence")
             }
         }
     }

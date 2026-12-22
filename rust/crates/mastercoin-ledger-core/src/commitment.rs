@@ -48,9 +48,38 @@ use crate::types::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const DOMAIN: &[u8] = b"MCL1STATE1";
+const DOMAIN_V2: &[u8] = b"MCL1STATE2";
 const DOMAIN_DEPOSITS: &[u8] = b"MCL1DEP1";
 const DOMAIN_IMPORTED: &[u8] = b"MCL1IMP1";
 const DOMAIN_PRECOMMITMENTS: &[u8] = b"MCL1PRE1";
+const DOMAIN_NULLIFIERS: &[u8] = b"MCL1NF1";
+
+/// Private-pool inputs for the `"MCL1STATE2"` layout
+/// (STARK-PRIVATE-TRANSFER-SPEC §3.2). The v2 preimage is the v1 body
+/// under the v2 domain, with this tail appended after the
+/// precommitment root:
+///
+/// ```text
+/// shielded_count: u64 BE              assets with shielded supply > 0
+///   per entry: asset(u32 BE) || shielded_supply(u64 BE)
+/// note_count: u64 BE
+/// current_note_merkle_root(32)
+/// nullifier_root(32)                  SHA256("MCL1NF1" || count(u64 BE)
+///                                       || sorted nullifier(32)...)
+/// ```
+pub(crate) struct PrivateCommitmentData<'a> {
+    pub shielded_supply: &'a BTreeMap<AssetId, Amount>,
+    pub note_count: u64,
+    pub note_root: [u8; 32],
+    pub nullifiers: &'a BTreeSet<[u8; 32]>,
+}
+
+/// One-shot SHA-256 over `data` (for `proof_sha256` in WAL records).
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
 
 fn set_root(domain: &[u8], items: impl Iterator<Item = Vec<u8>>) -> [u8; 32] {
     let items: Vec<Vec<u8>> = items.collect();
@@ -76,6 +105,63 @@ pub(crate) fn compute(
     imported_l1_exits: &BTreeSet<ExitId>,
     exit_precommitments: &BTreeMap<(AccountId, AssetId), ExitPrecommitment>,
 ) -> [u8; 32] {
+    compute_inner(
+        DOMAIN,
+        network,
+        epoch,
+        balances,
+        next_nonce,
+        reserve,
+        credited_deposits,
+        imported_l1_exits,
+        exit_precommitments,
+        None,
+    )
+}
+
+/// `"MCL1STATE2"` commitment (spec §3.2): emitted once any private note
+/// has landed. While `note_count == 0` and no nullifier is spent,
+/// callers emit the frozen v1 `compute` instead, so the four Slice B
+/// vectors below keep passing byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_with_private(
+    network: LedgerNetwork,
+    epoch: EpochId,
+    balances: &BTreeMap<(AccountId, AssetId), Amount>,
+    next_nonce: &BTreeMap<AccountId, Nonce>,
+    reserve: &BTreeMap<AssetId, Amount>,
+    credited_deposits: &BTreeSet<DepositId>,
+    imported_l1_exits: &BTreeSet<ExitId>,
+    exit_precommitments: &BTreeMap<(AccountId, AssetId), ExitPrecommitment>,
+    private: &PrivateCommitmentData,
+) -> [u8; 32] {
+    compute_inner(
+        DOMAIN_V2,
+        network,
+        epoch,
+        balances,
+        next_nonce,
+        reserve,
+        credited_deposits,
+        imported_l1_exits,
+        exit_precommitments,
+        Some(private),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_inner(
+    domain: &[u8],
+    network: LedgerNetwork,
+    epoch: EpochId,
+    balances: &BTreeMap<(AccountId, AssetId), Amount>,
+    next_nonce: &BTreeMap<AccountId, Nonce>,
+    reserve: &BTreeMap<AssetId, Amount>,
+    credited_deposits: &BTreeSet<DepositId>,
+    imported_l1_exits: &BTreeSet<ExitId>,
+    exit_precommitments: &BTreeMap<(AccountId, AssetId), ExitPrecommitment>,
+    private: Option<&PrivateCommitmentData>,
+) -> [u8; 32] {
     let live_balances: Vec<(&(AccountId, AssetId), &Amount)> =
         balances.iter().filter(|(_, v)| **v > 0).collect();
     let live_nonces: Vec<(&AccountId, &Nonce)> =
@@ -84,7 +170,7 @@ pub(crate) fn compute(
         reserve.iter().filter(|(_, v)| **v > 0).collect();
 
     let mut h = Sha256::new();
-    h.update(DOMAIN);
+    h.update(domain);
     h.update(&[network.tag_byte()]);
     h.update(&epoch.to_be_bytes());
     h.update(&(live_balances.len() as u64).to_be_bytes());
@@ -124,6 +210,21 @@ pub(crate) fn compute(
             v
         }),
     ));
+    if let Some(p) = private {
+        let live_shielded: Vec<(&AssetId, &Amount)> =
+            p.shielded_supply.iter().filter(|(_, v)| **v > 0).collect();
+        h.update(&(live_shielded.len() as u64).to_be_bytes());
+        for (asset, amount) in &live_shielded {
+            h.update(&asset.to_be_bytes());
+            h.update(&amount.to_be_bytes());
+        }
+        h.update(&p.note_count.to_be_bytes());
+        h.update(&p.note_root);
+        h.update(&set_root(
+            DOMAIN_NULLIFIERS,
+            p.nullifiers.iter().map(|d| d.to_vec()),
+        ));
+    }
     h.finalize()
 }
 

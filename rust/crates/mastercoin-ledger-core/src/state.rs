@@ -12,12 +12,15 @@
 use crate::commitment;
 use crate::error::LedgerError;
 use crate::types::{
-    AccountId, Amount, AssetId, DepositVerifier, EpochId, ExitId, ExitPrecommitment,
-    L1ExitVerifier, LedgerNetwork, Nonce, PayloadAvailability, PayloadStatus, SignatureVerifier,
-    SignedExit, Transition, TransitionKind, TransitionReceipt, WalSink, MIN_L1_CONFIRMATIONS,
+    shield_signing_bytes, validate_canonical_digest, AccountId, Amount, AssetId, DepositVerifier,
+    EpochId, ExitId, ExitPrecommitment, L1ExitVerifier, LedgerNetwork, Nonce, PayloadAvailability,
+    PayloadStatus, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, RejectPrivateProofs,
+    SignatureVerifier, SignedExit, Transition, TransitionKind, TransitionReceipt, WalSink,
+    EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_PROOF_BYTES,
+    MIN_L1_CONFIRMATIONS, NOTE_TREE_DEPTH,
 };
 use crate::wal::WalRecord;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Binary canonical key for a balance entry: account(33) || asset(u32 BE).
 type BalanceKey = ([u8; 33], u32);
@@ -40,6 +43,25 @@ pub struct LedgerState {
     /// so an unwind restores the reopened epoch's own activity count (a
     /// further unwind of the *previous* anchor must still see it).
     anchored_transition_counts: BTreeMap<EpochId, u64>,
+    // --- STARK private pool (STARK-PRIVATE-TRANSFER-SPEC §1.3/§3) ---
+    /// Per-asset turnstile supply. Extended invariant I4':
+    /// `total_balances(a) + shielded_supply(a) == reserve(a)`.
+    shielded_pool_supply: BTreeMap<AssetId, Amount>,
+    /// Spent nullifiers; append-only, never rolled back (I9).
+    nullifiers: BTreeSet<[u8; 32]>,
+    /// Every note commitment ever appended (global uniqueness, §1.2).
+    note_commitments: BTreeSet<[u8; 32]>,
+    note_count: u64,
+    /// Incremental Merkle frontier, built lazily through the verifier
+    /// on the first private transfer (this crate has no hash of its own
+    /// for the note tree). `None` until then.
+    note_frontier: Option<[[u8; 32]; NOTE_TREE_DEPTH]>,
+    /// Empty-subtree root per height `0..=NOTE_TREE_DEPTH`.
+    empty_subtree_hashes: Option<[[u8; 32]; NOTE_TREE_DEPTH + 1]>,
+    current_note_root: Option<[u8; 32]>,
+    /// Every root that was ever current, oldest first, capped at
+    /// `MAX_HISTORICAL_MERKLE_ROOTS` (spec §2.1).
+    valid_merkle_roots: VecDeque<[u8; 32]>,
 }
 
 impl Default for LedgerState {
@@ -74,6 +96,14 @@ impl LedgerState {
             current_epoch: 0,
             transitions_in_current_epoch: 0,
             anchored_transition_counts: BTreeMap::new(),
+            shielded_pool_supply: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            note_commitments: BTreeSet::new(),
+            note_count: 0,
+            note_frontier: None,
+            empty_subtree_hashes: None,
+            current_note_root: None,
+            valid_merkle_roots: VecDeque::new(),
         }
     }
 
@@ -97,6 +127,26 @@ impl LedgerState {
         wal_bytes: &[u8],
         network: LedgerNetwork,
     ) -> Result<LedgerState, LedgerError> {
+        Self::replay_inner(wal_bytes, network, None)
+    }
+
+    /// Replay a WAL that may contain private-transfer records (`0x09`):
+    /// rebuilding the note tree needs the verifier's Merkle hash, so a
+    /// WAL with such records refuses plain replay with
+    /// `PrivateVerifierRequired` instead of serving a partial state.
+    pub fn replay_for_network_with_private(
+        wal_bytes: &[u8],
+        network: LedgerNetwork,
+        private: &dyn PrivateProofVerifier,
+    ) -> Result<LedgerState, LedgerError> {
+        Self::replay_inner(wal_bytes, network, Some(private))
+    }
+
+    fn replay_inner(
+        wal_bytes: &[u8],
+        network: LedgerNetwork,
+        private: Option<&dyn PrivateProofVerifier>,
+    ) -> Result<LedgerState, LedgerError> {
         let mut state = Self::with_network(network);
         let mut offset = 0usize;
         while offset < wal_bytes.len() {
@@ -104,7 +154,7 @@ impl LedgerState {
             if used == 0 {
                 return Err(LedgerError::WalTruncated);
             }
-            state.apply_record(&record)?;
+            state.apply_record(&record, private)?;
             offset += used;
         }
         Ok(state)
@@ -139,6 +189,31 @@ impl LedgerState {
         sig: &dyn SignatureVerifier,
         deposits: &dyn DepositVerifier,
         l1_exits: &dyn L1ExitVerifier,
+        wal: &mut dyn WalSink,
+    ) -> Result<TransitionReceipt, LedgerError> {
+        // Parked by default (STARK-PRIVATE-TRANSFER-SPEC §3.2): without
+        // an explicit private verifier, `Transition::PrivateTransfer`
+        // refuses with `InvalidStarkProof` and changes nothing.
+        self.apply_transition_with_private(
+            transition,
+            sig,
+            deposits,
+            l1_exits,
+            &RejectPrivateProofs,
+            wal,
+        )
+    }
+
+    /// The transition boundary with a STARK private-proof verifier
+    /// (spec §3). Identical to `apply_transition` for every other
+    /// variant; only `Transition::PrivateTransfer` consults `private`.
+    pub fn apply_transition_with_private(
+        &mut self,
+        transition: &Transition,
+        sig: &dyn SignatureVerifier,
+        deposits: &dyn DepositVerifier,
+        l1_exits: &dyn L1ExitVerifier,
+        private: &dyn PrivateProofVerifier,
         wal: &mut dyn WalSink,
     ) -> Result<TransitionReceipt, LedgerError> {
         match transition {
@@ -336,7 +411,257 @@ impl LedgerState {
                     kind: TransitionKind::UnwindEpoch,
                 })
             }
+            Transition::PrivateTransfer(pt) => {
+                self.apply_private_transfer(pt, sig, private, wal)
+            }
         }
+    }
+
+    /// Note-tree state as `(frontier, empty_subtree_hashes, root)`,
+    /// computing the empty tree through the verifier on first use.
+    /// Pure: returns owned copies; callers store them only after the
+    /// WAL append succeeds, so a refusal never half-initializes state.
+    fn tree_snapshot(
+        &self,
+        private: &dyn PrivateProofVerifier,
+    ) -> Result<
+        (
+            [[u8; 32]; NOTE_TREE_DEPTH],
+            [[u8; 32]; NOTE_TREE_DEPTH + 1],
+            [u8; 32],
+        ),
+        LedgerError,
+    > {
+        if let (Some(frontier), Some(empties), Some(root)) = (
+            self.note_frontier,
+            self.empty_subtree_hashes,
+            self.current_note_root,
+        ) {
+            return Ok((frontier, empties, root));
+        }
+        let mut empties = [EMPTY_LEAF; NOTE_TREE_DEPTH + 1];
+        for lvl in 0..NOTE_TREE_DEPTH {
+            empties[lvl + 1] =
+                private.hash_merkle_node(self.network, lvl as u8, &empties[lvl], &empties[lvl])?;
+            validate_canonical_digest(&empties[lvl + 1])?;
+        }
+        let root = empties[NOTE_TREE_DEPTH];
+        // A verifier whose empty root disagrees with its own Merkle
+        // hash is inconsistent; refuse rather than anchor wrong roots.
+        if root != private.empty_merkle_root(self.network) {
+            return Err(LedgerError::InvalidStarkProof);
+        }
+        let mut frontier = [EMPTY_LEAF; NOTE_TREE_DEPTH];
+        frontier.copy_from_slice(&empties[..NOTE_TREE_DEPTH]);
+        Ok((frontier, empties, root))
+    }
+
+    fn insert_note(
+        &self,
+        private: &dyn PrivateProofVerifier,
+        frontier: &mut [[u8; 32]; NOTE_TREE_DEPTH],
+        empties: &[[u8; 32]; NOTE_TREE_DEPTH + 1],
+        index: u64,
+        commitment: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        let mut idx = index;
+        let mut cur = *commitment;
+        for lvl in 0..NOTE_TREE_DEPTH {
+            cur = if idx % 2 == 0 {
+                frontier[lvl] = cur;
+                private.hash_merkle_node(self.network, lvl as u8, &cur, &empties[lvl])?
+            } else {
+                private.hash_merkle_node(self.network, lvl as u8, &frontier[lvl], &cur)?
+            };
+            validate_canonical_digest(&cur)?;
+            idx >>= 1;
+        }
+        Ok(cur)
+    }
+
+    /// STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC §1.3/§3).
+    /// Check order is deliberate: cheap intake caps and canonicality
+    /// first, then statement/state consistency, then shield signature,
+    /// then the STARK verifier — so aliasing, unknown-root, and
+    /// double-spend attacks are refused with their exact errors before
+    /// any proof work, and every failure changes nothing (I4).
+    fn apply_private_transfer(
+        &mut self,
+        pt: &PrivateTransfer,
+        sig: &dyn SignatureVerifier,
+        private: &dyn PrivateProofVerifier,
+        wal: &mut dyn WalSink,
+    ) -> Result<TransitionReceipt, LedgerError> {
+        let st = &pt.statement;
+        if pt.stark_proof.len() > MAX_STARK_PROOF_BYTES {
+            return Err(LedgerError::ProofTooLarge);
+        }
+        if pt.encrypted_memos.len() > MAX_ENCRYPTED_MEMO_BYTES {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        validate_canonical_digest(&st.merkle_root)?;
+        validate_canonical_digest(&st.nullifiers[0])?;
+        validate_canonical_digest(&st.nullifiers[1])?;
+        validate_canonical_digest(&st.new_commitments[0])?;
+        validate_canonical_digest(&st.new_commitments[1])?;
+        // Mode / delta / binding / auth must agree exactly (§3.1).
+        let shield_next_nonce = match st.mode {
+            PrivateDeltaMode::Transfer => {
+                if st.delta_amount != 0
+                    || st.bound_account.is_some()
+                    || pt.shield_auth.is_some()
+                {
+                    return Err(LedgerError::InvalidPrivateStatement);
+                }
+                None
+            }
+            PrivateDeltaMode::Shield => {
+                let auth = pt
+                    .shield_auth
+                    .as_ref()
+                    .ok_or(LedgerError::InvalidPrivateStatement)?;
+                if st.bound_account != Some(auth.from) {
+                    return Err(LedgerError::InvalidPrivateStatement);
+                }
+                if st.delta_amount == 0 {
+                    return Err(LedgerError::ZeroAmount);
+                }
+                let message = shield_signing_bytes(
+                    self.network,
+                    &auth.from,
+                    st.asset,
+                    st.delta_amount,
+                    auth.nonce,
+                    &st.new_commitments,
+                );
+                if !sig.verify(&auth.from, &message, &auth.signature) {
+                    return Err(LedgerError::BadSignature);
+                }
+                Some(self.check_nonce(&auth.from, auth.nonce)?)
+            }
+            PrivateDeltaMode::Unshield => {
+                if st.bound_account.is_none() || pt.shield_auth.is_some() {
+                    return Err(LedgerError::InvalidPrivateStatement);
+                }
+                if st.delta_amount == 0 {
+                    return Err(LedgerError::ZeroAmount);
+                }
+                None
+            }
+        };
+        if st.nullifiers[0] == st.nullifiers[1] {
+            return Err(LedgerError::DuplicateNullifierInTx);
+        }
+        if self.nullifiers.contains(&st.nullifiers[0])
+            || self.nullifiers.contains(&st.nullifiers[1])
+        {
+            return Err(LedgerError::NullifierAlreadySpent);
+        }
+        if st.new_commitments[0] == EMPTY_LEAF || st.new_commitments[1] == EMPTY_LEAF {
+            return Err(LedgerError::InvalidNoteCommitment);
+        }
+        if st.new_commitments[0] == st.new_commitments[1]
+            || self.note_commitments.contains(&st.new_commitments[0])
+            || self.note_commitments.contains(&st.new_commitments[1])
+        {
+            return Err(LedgerError::DuplicateNoteCommitment);
+        }
+        if self.note_count > (1u64 << NOTE_TREE_DEPTH) - 2 {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
+        let tree_was_uninitialized = self.note_frontier.is_none();
+        if st.merkle_root != current_root
+            && !self.valid_merkle_roots.contains(&st.merkle_root)
+        {
+            return Err(LedgerError::UnknownMerkleRoot);
+        }
+        // Turnstile accounting, precomputed with checked arithmetic.
+        let supply = self.shielded_supply(st.asset);
+        let (debit, credit, new_supply) = match st.mode {
+            PrivateDeltaMode::Transfer => (None, None, supply),
+            PrivateDeltaMode::Shield => {
+                let from = st.bound_account.expect("checked above");
+                let balance = self.balance_of(&from, st.asset);
+                if balance < st.delta_amount {
+                    return Err(LedgerError::InsufficientBalance);
+                }
+                let new_supply = supply
+                    .checked_add(st.delta_amount)
+                    .ok_or(LedgerError::AmountOverflow)?;
+                (Some((from, balance - st.delta_amount)), None, new_supply)
+            }
+            PrivateDeltaMode::Unshield => {
+                let to = st.bound_account.expect("checked above");
+                let new_supply = supply
+                    .checked_sub(st.delta_amount)
+                    .ok_or(LedgerError::ShieldedTurnstileExceeded)?;
+                let new_balance = self
+                    .balance_of(&to, st.asset)
+                    .checked_add(st.delta_amount)
+                    .ok_or(LedgerError::AmountOverflow)?;
+                (None, Some((to, new_balance)), new_supply)
+            }
+        };
+        private.verify_private_transfer(self.network, st, &pt.stark_proof)?;
+        self.insert_note(
+            private,
+            &mut frontier,
+            &empties,
+            self.note_count,
+            &st.new_commitments[0],
+        )?;
+        let new_root = self.insert_note(
+            private,
+            &mut frontier,
+            &empties,
+            self.note_count + 1,
+            &st.new_commitments[1],
+        )?;
+        let record = WalRecord::PrivateTransferApplied {
+            asset: st.asset,
+            mode: st.mode,
+            delta_amount: st.delta_amount,
+            bound_account: st.bound_account,
+            merkle_root: st.merkle_root,
+            nullifiers: st.nullifiers,
+            new_commitments: st.new_commitments,
+            shield_nonce: pt.shield_auth.as_ref().map(|a| a.nonce),
+            new_merkle_root: new_root,
+            proof_sha256: commitment::sha256(&pt.stark_proof),
+        };
+        append_wal(wal, &record)?;
+        // Infallible mutation of precomputed values only.
+        if tree_was_uninitialized {
+            self.empty_subtree_hashes = Some(empties);
+            self.valid_merkle_roots.push_back(current_root);
+        }
+        self.note_frontier = Some(frontier);
+        self.current_note_root = Some(new_root);
+        self.valid_merkle_roots.push_back(new_root);
+        while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
+            self.valid_merkle_roots.pop_front();
+        }
+        self.nullifiers.insert(st.nullifiers[0]);
+        self.nullifiers.insert(st.nullifiers[1]);
+        self.note_commitments.insert(st.new_commitments[0]);
+        self.note_commitments.insert(st.new_commitments[1]);
+        self.note_count += 2;
+        self.shielded_pool_supply.insert(st.asset, new_supply);
+        if let Some((from, balance)) = debit {
+            self.balances.insert((from, st.asset), balance);
+        }
+        if let Some((to, balance)) = credit {
+            self.balances.insert((to, st.asset), balance);
+        }
+        if let (Some(auth), Some(next)) = (&pt.shield_auth, shield_next_nonce) {
+            self.next_nonce.insert(auth.from, next);
+        }
+        self.transitions_in_current_epoch = self.transitions_in_current_epoch.saturating_add(1);
+        Ok(TransitionReceipt {
+            epoch: self.current_epoch,
+            kind: TransitionKind::PrivateTransfer,
+        })
     }
 
     /// Shared accounting for `Exit` (pre-committed force-exit, tag 0x02)
@@ -411,7 +736,11 @@ impl LedgerState {
     /// Replay one decoded record, re-validating it against the state it
     /// produces. Only reachable from `replay_for_network`; failed replay
     /// yields no state at all (I11).
-    fn apply_record(&mut self, record: &WalRecord) -> Result<(), LedgerError> {
+    fn apply_record(
+        &mut self,
+        record: &WalRecord,
+        private: Option<&dyn PrivateProofVerifier>,
+    ) -> Result<(), LedgerError> {
         match record {
             WalRecord::PegInCredited {
                 deposit_id,
@@ -560,6 +889,156 @@ impl LedgerState {
                     self.transitions_in_current_epoch.saturating_add(1);
                 Ok(())
             }
+            WalRecord::PrivateTransferApplied {
+                asset,
+                mode,
+                delta_amount,
+                bound_account,
+                merkle_root,
+                nullifiers,
+                new_commitments,
+                shield_nonce,
+                new_merkle_root,
+                ..
+            } => {
+                let private = private.ok_or(LedgerError::PrivateVerifierRequired)?;
+                validate_canonical_digest(merkle_root)?;
+                validate_canonical_digest(&nullifiers[0])?;
+                validate_canonical_digest(&nullifiers[1])?;
+                validate_canonical_digest(&new_commitments[0])?;
+                validate_canonical_digest(&new_commitments[1])?;
+                validate_canonical_digest(new_merkle_root)?;
+                let shield_next = match mode {
+                    PrivateDeltaMode::Transfer => {
+                        if *delta_amount != 0
+                            || bound_account.is_some()
+                            || shield_nonce.is_some()
+                        {
+                            return Err(LedgerError::InvalidPrivateStatement);
+                        }
+                        None
+                    }
+                    PrivateDeltaMode::Shield => {
+                        if *delta_amount == 0 {
+                            return Err(LedgerError::ZeroAmount);
+                        }
+                        let from = bound_account
+                            .ok_or(LedgerError::InvalidPrivateStatement)?;
+                        let nonce = shield_nonce
+                            .ok_or(LedgerError::InvalidPrivateStatement)?;
+                        Some((from, self.check_nonce(&from, nonce)?))
+                    }
+                    PrivateDeltaMode::Unshield => {
+                        if *delta_amount == 0 {
+                            return Err(LedgerError::ZeroAmount);
+                        }
+                        if bound_account.is_none() || shield_nonce.is_some() {
+                            return Err(LedgerError::InvalidPrivateStatement);
+                        }
+                        None
+                    }
+                };
+                if nullifiers[0] == nullifiers[1] {
+                    return Err(LedgerError::DuplicateNullifierInTx);
+                }
+                if self.nullifiers.contains(&nullifiers[0])
+                    || self.nullifiers.contains(&nullifiers[1])
+                {
+                    return Err(LedgerError::NullifierAlreadySpent);
+                }
+                if new_commitments[0] == EMPTY_LEAF || new_commitments[1] == EMPTY_LEAF {
+                    return Err(LedgerError::InvalidNoteCommitment);
+                }
+                if new_commitments[0] == new_commitments[1]
+                    || self.note_commitments.contains(&new_commitments[0])
+                    || self.note_commitments.contains(&new_commitments[1])
+                {
+                    return Err(LedgerError::DuplicateNoteCommitment);
+                }
+                if self.note_count > (1u64 << NOTE_TREE_DEPTH) - 2 {
+                    return Err(LedgerError::InvalidPrivateStatement);
+                }
+                let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
+                let tree_was_uninitialized = self.note_frontier.is_none();
+                if *merkle_root != current_root
+                    && !self.valid_merkle_roots.contains(merkle_root)
+                {
+                    return Err(LedgerError::UnknownMerkleRoot);
+                }
+                let supply = self.shielded_supply(*asset);
+                let (debit, credit, new_supply) = match mode {
+                    PrivateDeltaMode::Transfer => (None, None, supply),
+                    PrivateDeltaMode::Shield => {
+                        let from = bound_account.expect("checked above");
+                        let balance = self.balance_of(&from, *asset);
+                        if balance < *delta_amount {
+                            return Err(LedgerError::InsufficientBalance);
+                        }
+                        let new_supply = supply
+                            .checked_add(*delta_amount)
+                            .ok_or(LedgerError::AmountOverflow)?;
+                        (Some((from, balance - delta_amount)), None, new_supply)
+                    }
+                    PrivateDeltaMode::Unshield => {
+                        let to = bound_account.expect("checked above");
+                        let new_supply = supply
+                            .checked_sub(*delta_amount)
+                            .ok_or(LedgerError::ShieldedTurnstileExceeded)?;
+                        let new_balance = self
+                            .balance_of(&to, *asset)
+                            .checked_add(*delta_amount)
+                            .ok_or(LedgerError::AmountOverflow)?;
+                        (None, Some((to, new_balance)), new_supply)
+                    }
+                };
+                self.insert_note(
+                    private,
+                    &mut frontier,
+                    &empties,
+                    self.note_count,
+                    &new_commitments[0],
+                )?;
+                let computed_root = self.insert_note(
+                    private,
+                    &mut frontier,
+                    &empties,
+                    self.note_count + 1,
+                    &new_commitments[1],
+                )?;
+                // A WAL whose stored root the verifier cannot reproduce
+                // could not have been produced by apply_transition.
+                if computed_root != *new_merkle_root {
+                    return Err(LedgerError::InvalidStarkProof);
+                }
+                if tree_was_uninitialized {
+                    self.empty_subtree_hashes = Some(empties);
+                    self.valid_merkle_roots.push_back(current_root);
+                }
+                self.note_frontier = Some(frontier);
+                self.current_note_root = Some(computed_root);
+                self.valid_merkle_roots.push_back(computed_root);
+                while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
+                    self.valid_merkle_roots.pop_front();
+                }
+                self.nullifiers.insert(nullifiers[0]);
+                self.nullifiers.insert(nullifiers[1]);
+                self.note_commitments.insert(new_commitments[0]);
+                self.note_commitments.insert(new_commitments[1]);
+                self.note_count += 2;
+                self.shielded_pool_supply.insert(*asset, new_supply);
+                if let Some((from, balance)) = debit {
+                    self.balances.insert((from, *asset), balance);
+                }
+                if let Some((to, balance)) = credit {
+                    self.balances.insert((to, *asset), balance);
+                }
+                if let Some((from, next)) = shield_next {
+                    self.next_nonce.insert(from, next);
+                }
+                self.transitions_in_current_epoch =
+                    self.transitions_in_current_epoch.saturating_add(1);
+                Ok(())
+            }
         }
     }
 
@@ -615,7 +1094,29 @@ impl LedgerState {
     /// Commitment over the produced state (spec §4); anchors must name
     /// exactly this value (I7). Byte layout pinned in `commitment.rs`.
     pub fn state_commitment(&self) -> Result<[u8; 32], LedgerError> {
-        Ok(commitment::compute(
+        // v1 layout while the private pool is untouched, so the frozen
+        // Slice B vectors and every pre-private anchor keep verifying;
+        // v2 once any note has landed (spec §3.2, irreversible because
+        // the tree is append-only).
+        if self.note_count == 0 && self.nullifiers.is_empty() {
+            return Ok(commitment::compute(
+                self.network,
+                self.current_epoch,
+                &self.balances,
+                &self.next_nonce,
+                &self.reserve,
+                &self.credited_deposits,
+                &self.imported_l1_exits,
+                &self.exit_precommitments,
+            ));
+        }
+        let private = commitment::PrivateCommitmentData {
+            shielded_supply: &self.shielded_pool_supply,
+            note_count: self.note_count,
+            note_root: self.current_note_root.unwrap_or(EMPTY_LEAF),
+            nullifiers: &self.nullifiers,
+        };
+        Ok(commitment::compute_with_private(
             self.network,
             self.current_epoch,
             &self.balances,
@@ -624,7 +1125,35 @@ impl LedgerState {
             &self.credited_deposits,
             &self.imported_l1_exits,
             &self.exit_precommitments,
+            &private,
         ))
+    }
+
+    /// Shielded (private) pool supply for `asset` (spec §1.3, I4').
+    pub fn shielded_supply(&self, asset: AssetId) -> Amount {
+        self.shielded_pool_supply.get(&asset).copied().unwrap_or(0)
+    }
+
+    pub fn nullifier_spent(&self, nullifier: &[u8; 32]) -> bool {
+        self.nullifiers.contains(nullifier)
+    }
+
+    pub fn note_commitment_exists(&self, commitment: &[u8; 32]) -> bool {
+        self.note_commitments.contains(commitment)
+    }
+
+    pub fn note_count(&self) -> u64 {
+        self.note_count
+    }
+
+    /// Current note-tree root; `None` until the first private transfer
+    /// initializes the tree through a verifier.
+    pub fn current_note_root(&self) -> Option<[u8; 32]> {
+        self.current_note_root
+    }
+
+    pub fn is_known_merkle_root(&self, root: &[u8; 32]) -> bool {
+        self.current_note_root == Some(*root) || self.valid_merkle_roots.contains(root)
     }
 
     /// Hash-by-default DA status (spec §8, I8).
