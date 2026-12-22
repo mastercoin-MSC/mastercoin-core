@@ -6,8 +6,60 @@
 use crate::digest::{split_u32_be, split_u64_be, StarkDigest};
 use crate::params::{PROTO_0, PROTO_1, PUBLIC_INPUTS_LEN};
 use mastercoin_ledger_core::{
-    AccountId, LedgerError, LedgerNetwork, PrivateTransferStatement,
+    AccountId, LedgerError, LedgerNetwork, PrivateDeltaMode, PrivateTransferStatement,
+    EMPTY_LEAF,
 };
+
+/// The §2.1 statement invariants that are statements about the
+/// public inputs themselves, checked with the ledger's exact
+/// error variants (`state.rs`, `witness::statement_for_witness`):
+/// `Transfer` carries `delta_amount == 0` and no bound account;
+/// `Shield`/`Unshield` carry a bound account and a non-zero
+/// delta; the two nullifiers differ; the two output commitments
+/// differ and neither is the empty leaf.
+///
+/// `verify_stark_proof` runs this before any proof work (Gemini
+/// red-team B-3 on PR #757). It cannot live in the AIR alone:
+/// "differs from" and "is non-zero" are inequalities a
+/// polynomial identity cannot express without extra inverse
+/// witnesses, and in `Transfer` mode the AIR multiplies the
+/// delta limbs by zero, so without this check a raw prover
+/// could obtain a verifying proof for a §2.1-invalid statement
+/// and any direct caller of the verifier would accept it. The
+/// AIR additionally pins the `Transfer` equalities
+/// (`delta == 0`, `account_binding == 0`, `mode in {0,1,2}`)
+/// algebraically as defence in depth (`air.rs`).
+pub fn validate_statement_shape(
+    statement: &PrivateTransferStatement,
+) -> Result<(), LedgerError> {
+    match statement.mode {
+        PrivateDeltaMode::Transfer => {
+            if statement.delta_amount != 0 || statement.bound_account.is_some() {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
+        }
+        PrivateDeltaMode::Shield | PrivateDeltaMode::Unshield => {
+            if statement.bound_account.is_none() {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
+            if statement.delta_amount == 0 {
+                return Err(LedgerError::ZeroAmount);
+            }
+        }
+    }
+    if statement.nullifiers[0] == statement.nullifiers[1] {
+        return Err(LedgerError::DuplicateNullifierInTx);
+    }
+    if statement.new_commitments[0] == EMPTY_LEAF
+        || statement.new_commitments[1] == EMPTY_LEAF
+    {
+        return Err(LedgerError::InvalidNoteCommitment);
+    }
+    if statement.new_commitments[0] == statement.new_commitments[1] {
+        return Err(LedgerError::DuplicateNoteCommitment);
+    }
+    Ok(())
+}
 
 /// Raw 33-byte `AccountId` (+1 zero pad byte) as 17 big-endian `u16`
 /// limbs; all zero when unbound (`Transfer` mode). Binding the raw

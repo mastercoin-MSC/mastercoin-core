@@ -97,13 +97,28 @@ pub fn note_rate_inputs(
     pk_hash: &StarkDigest,
     salt: &StarkDigest,
 ) -> [F; 22] {
+    note_rate_inputs_from_limbs(asset, split_u64_be(amount), pk_hash, salt)
+}
+
+/// The note rate input built from caller-supplied amount limbs
+/// (big-endian `u16`-lane values, as field words). Identical to
+/// `note_rate_inputs` when the limbs are an honest amount's;
+/// the B-4 out-of-range-limb attack regression uses it to build
+/// a commitment whose amount lanes are *not* 16-bit limbs, so
+/// only the AIR's limb range checks can refuse the resulting
+/// trace. Honest callers use `note_rate_inputs`/`hash_note`.
+pub fn note_rate_inputs_from_limbs(
+    asset: u32,
+    amount_limbs_be: [u32; 4],
+    pk_hash: &StarkDigest,
+    salt: &StarkDigest,
+) -> [F; 22] {
     let mut out = [F::default(); 22];
     let a = split_u32_be(asset);
     out[0] = f(a[0]);
     out[1] = f(a[1]);
-    let m = split_u64_be(amount);
     for i in 0..4 {
-        out[2 + i] = f(m[i]);
+        out[2 + i] = f(amount_limbs_be[i]);
     }
     out[6..14].copy_from_slice(&digest_lanes(pk_hash));
     out[14..22].copy_from_slice(&digest_lanes(salt));
@@ -118,7 +133,19 @@ pub fn hash_note(
     pk_hash: &StarkDigest,
     salt: &StarkDigest,
 ) -> StarkDigest {
-    let inputs = note_rate_inputs(asset, amount, pk_hash, salt);
+    hash_note_from_limbs(network, asset, split_u64_be(amount), pk_hash, salt)
+}
+
+/// `H_note` over caller-supplied amount limbs; see
+/// `note_rate_inputs_from_limbs`.
+pub fn hash_note_from_limbs(
+    network: LedgerNetwork,
+    asset: u32,
+    amount_limbs_be: [u32; 4],
+    pk_hash: &StarkDigest,
+    salt: &StarkDigest,
+) -> StarkDigest {
+    let inputs = note_rate_inputs_from_limbs(asset, amount_limbs_be, pk_hash, salt);
     let mut state = sponge_init(network, OP_TAG_NOTE, 22);
     absorb(&mut state, &inputs[0..16]);
     state = permute(&state);

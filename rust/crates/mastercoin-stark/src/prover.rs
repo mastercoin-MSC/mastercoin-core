@@ -150,7 +150,16 @@ fn build_trace_values(
         let b = in_base(i);
         let w = &witness.inputs[i];
         set_hash(b, OP_TAG_PK, 8, &digest_lanes(&w.secret_key), &mut inputs);
-        let rate_full = crate::poseidon2::note_rate_inputs(asset, w.amount, &pk_in[i], &w.salt);
+        // Note rate lanes come from the caller's `limbs`, not
+        // from `w.amount` re-split: identical for the honest
+        // prover (it passes `limbs_lsb(amount)`), and it lets
+        // the raw-trace attack regressions build traces whose
+        // `H_note` lanes agree with malicious limb columns, so
+        // the specific AIR block under test is the only thing
+        // that can refuse them (B-4, PR #757).
+        let be_limbs = [limbs[i][3], limbs[i][2], limbs[i][1], limbs[i][0]];
+        let rate_full =
+            crate::poseidon2::note_rate_inputs_from_limbs(asset, be_limbs, &pk_in[i], &w.salt);
         set_hash(b + 1, OP_TAG_NOTE, 22, &rate_full[0..16], &mut inputs);
         let mid = permute(&inputs[b + 1]);
         let mut second = mid;
@@ -188,7 +197,13 @@ fn build_trace_values(
     for j in 0..2 {
         let b = out_base(j);
         let w = &witness.outputs[j];
-        let rate_full = crate::poseidon2::note_rate_inputs(asset, w.amount, &w.pk_hash, &w.salt);
+        let limbs_be = [limbs[2 + j][3], limbs[2 + j][2], limbs[2 + j][1], limbs[2 + j][0]];
+        let rate_full = crate::poseidon2::note_rate_inputs_from_limbs(
+            asset,
+            limbs_be,
+            &w.pk_hash,
+            &w.salt,
+        );
         set_hash(b, OP_TAG_NOTE, 22, &rate_full[0..16], &mut inputs);
         let mut second = permute(&inputs[b]);
         absorb(&mut second, &rate_full[16..22]);
@@ -304,26 +319,69 @@ pub fn build_raw_trace_for_test(
     Ok(RawTraceForTest { public_inputs, values })
 }
 
+/// How a raw-trace proving attempt ended (see
+/// `prove_raw_trace_for_test`). The variants are kept distinct
+/// on purpose: an earlier revision folded every outcome into
+/// `Err(InvalidStarkProof)`, which let the attack regressions
+/// pass on *any* panic — an unrelated index panic or config
+/// bug looked exactly like an AIR refusal, and in debug builds
+/// (where Plonky3's `check_constraints` panics inside `prove`)
+/// `verify_stark_proof` was never exercised at all (Gemini
+/// red-team B-4, PR #757). Callers must now say which endings
+/// they accept and why.
+#[doc(hidden)]
+pub enum RawProveOutcome {
+    /// The prover emitted proof bytes; the caller must still
+    /// run them through the real verifier.
+    Proved(Vec<u8>),
+    /// The prover returned an error (no panic).
+    Refused(LedgerError),
+    /// The prover panicked; payload rendered for inspection.
+    Panicked(String),
+}
+
 /// Prove the first `height` rows of a raw trace with the real
-/// prover config (see `RawTraceForTest`). A malicious trace may
-/// make Plonky3's prover fail or panic on an internal assertion;
-/// both surface here as `InvalidStarkProof`, so a test can assert
-/// the single property that matters — no proof of a malicious
-/// trace ever verifies — without depending on where Plonky3
-/// stops it.
+/// prover config (see `RawTraceForTest`), reporting *how* it
+/// ended instead of masking panics as refusals. In debug
+/// builds Plonky3 runs `check_constraints` under
+/// `debug_assertions`, so a constraint-violating trace panics
+/// there; in release builds the same trace proves and the
+/// verifier must reject it. Both endings can be evidence of a
+/// refusal — an unrelated panic cannot.
 #[doc(hidden)]
 pub fn prove_raw_trace_for_test(
     values: &[Val],
     height: usize,
     pi: &[Val],
-) -> Result<Vec<u8>, LedgerError> {
+) -> RawProveOutcome {
     let owned = values.to_vec();
     let pi_owned = pi.to_vec();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         prove_trace_values(owned, height, &pi_owned)
     }));
     match result {
-        Ok(r) => r,
-        Err(_) => Err(LedgerError::InvalidStarkProof),
+        Ok(Ok(bytes)) => RawProveOutcome::Proved(bytes),
+        Ok(Err(e)) => RawProveOutcome::Refused(e),
+        Err(payload) => {
+            let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::from("<non-string panic payload>")
+            };
+            RawProveOutcome::Panicked(message)
+        }
     }
+}
+
+/// Does this panic payload read as Plonky3's debug constraint
+/// check refusing an unsatisfiable trace, rather than an
+/// unrelated bug? The attack regressions accept a panic as a
+/// refusal only when this holds (B-4); anything else fails the
+/// test loudly with the payload in the message.
+#[doc(hidden)]
+pub fn is_constraint_check_panic(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("constraint") || lower.contains("constraints were not satisfied")
 }

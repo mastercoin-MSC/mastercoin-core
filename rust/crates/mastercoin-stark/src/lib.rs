@@ -30,8 +30,8 @@ pub mod verifier;
 pub mod witness;
 
 pub use address::{
-    decode_private_address, decode_private_address_for, encode_private_address, AddressError,
-    PrivateAddressClass,
+    decode_private_address, decode_private_address_for, encode_private_address, hrp_for_network,
+    AddressError, HRP_MAINNET, HRP_REGTEST, HRP_SIGNET, HRP_TESTNET,
 };
 pub use balance::{
     check_conservation_limbs, check_conservation_u64, check_dummy_amount,
@@ -39,7 +39,7 @@ pub use balance::{
 };
 pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDigest};
 pub use prover::prove_private_transfer;
-pub use public_inputs::{account_binding_limbs, build_public_inputs};
+pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
 pub use witness::{
     fold_merkle_path, keypair_from_seed, statement_for_witness, InputNoteWitness, NoteTree,

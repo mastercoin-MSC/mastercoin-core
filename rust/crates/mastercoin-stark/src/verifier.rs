@@ -8,7 +8,7 @@ use crate::config::{verifier_config, StarkProof, Val};
 use crate::digest::StarkDigest;
 use crate::params::{private_transfers_activated, EXPECTED_PROOF_DEGREE_BITS};
 use crate::poseidon2::{empty_root, hash_merkle_digest};
-use crate::public_inputs::build_public_inputs;
+use crate::public_inputs::{build_public_inputs, validate_statement_shape};
 use bincode::Options;
 use mastercoin_ledger_core::{
     LedgerError, LedgerNetwork, PrivateProofVerifier, PrivateTransferStatement,
@@ -26,6 +26,14 @@ pub fn verify_stark_proof(
     if stark_proof.len() > MAX_STARK_PROOF_BYTES {
         return Err(LedgerError::ProofTooLarge);
     }
+    // §2.1 statement invariants first (Gemini red-team B-3, PR
+    // #757): this standalone verifier is a public API, so it may
+    // not outsource statement validity to `LedgerState`. A proof
+    // honestly generated for a shape-invalid statement (e.g.
+    // `Transfer` with a non-zero delta, which the AIR's
+    // conservation block multiplies by zero) must refuse here,
+    // with the ledger's exact error variant.
+    validate_statement_shape(statement)?;
     let pi_u32 = build_public_inputs(network, statement)?;
     let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
     // Cap attacker-controlled allocations before deserializing.

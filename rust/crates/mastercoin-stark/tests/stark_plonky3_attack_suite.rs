@@ -94,22 +94,39 @@ fn manual_statement(
     }
 }
 
-/// A raw malicious trace is refused iff the real prover errors
-/// on it or the real verifier rejects its proof. No mock
-/// verifier and no local stand-in for the AIR anywhere here.
+/// A raw malicious trace counts as refused only through an
+/// identified mechanism (B-4, PR #757): either the prover
+/// emits bytes and the real verifier rejects them (the
+/// release-profile path), or Plonky3's debug constraint check
+/// panics while proving (the debug-profile path, accepted
+/// only when the panic payload identifies itself as that
+/// check). A prover error or an unrelated panic fails the
+/// test: earlier revisions folded both into a silent pass, so
+/// any bug in the test harness itself looked like a refusal.
+/// No mock verifier and no local stand-in for the AIR here.
 fn assert_raw_trace_refused(
     stmt: &mastercoin_ledger_core::PrivateTransferStatement,
     raw: &mastercoin_stark::prover::RawTraceForTest,
 ) {
     use mastercoin_stark::params::TRACE_HEIGHT;
-    use mastercoin_stark::prover::prove_raw_trace_for_test;
+    use mastercoin_stark::prover::{
+        is_constraint_check_panic, prove_raw_trace_for_test, RawProveOutcome,
+    };
     match prove_raw_trace_for_test(&raw.values, TRACE_HEIGHT, &raw.public_inputs) {
-        Ok(bytes) => assert_eq!(
+        RawProveOutcome::Proved(bytes) => assert_eq!(
             verify_stark_proof(NET, stmt, &bytes),
             Err(LedgerError::InvalidStarkProof),
             "malicious raw trace produced a verifying proof"
         ),
-        Err(_) => {}
+        RawProveOutcome::Panicked(message) => assert!(
+            is_constraint_check_panic(&message),
+            "raw-trace prover panicked for a non-constraint reason \
+             (not an AIR refusal): {message}"
+        ),
+        RawProveOutcome::Refused(e) => panic!(
+            "raw-trace prover returned {e:?} instead of proving or \
+             tripping the constraint check; cannot attribute the refusal"
+        ),
     }
 }
 
@@ -573,34 +590,55 @@ fn attack_valued_dummy_raw_trace_refused() {
     assert_raw_trace_refused(&stmt, &raw);
 }
 
-/// B-3 out-of-range limb, raw (Gemini red-team, PR #757
-/// Round 9): output 0's low limb set to 65536 in every row of
-/// an otherwise honest shield trace. The 16-bit range-check
-/// rows (limb == sum of 16 bits) and the note bindings refuse
-/// it; deleting the limb range-check block is caught here in
-/// combination with the bindings that read the same columns.
+/// B-4 out-of-range limb, raw, non-vacuous (Gemini red-team,
+/// PR #757). The Round-9 version only overwrote one limb
+/// column with 65536, so the note bindings and conservation
+/// refused it even with the range-check block deleted. This
+/// version builds the full forgery the range checks exist to
+/// stop: output 0 carries LSB-first limbs
+/// `[65536 + 60, p - 1, 0, 0]` with carry `c_0 = p - 1`
+/// (i.e. `-1`). Field conservation for the shield of 100
+/// then holds exactly — limb 0: `100 == 65596 + 40 -
+/// 65536`, limb 1: `-1 == (p - 1) (mod p)` with `c_1 = 0` —
+/// the signed-carry polynomial accepts `p - 1`, and the
+/// statement's output commitment is `H_note` computed over
+/// these very lanes (`hash_note_from_limbs`), so the note
+/// bindings hold too. The 16-bit range-check rows
+/// (`air.rs`, limb == sum of 16 bits) are the ONLY
+/// constraints that can refuse this trace: deleting that
+/// block makes the trace prove and verify — output 0 would
+/// carry `65596 - 65536 = 60` at limb 0 while its limb-1
+/// field lane `p - 1` impersonates `-1 * 65536` of value
+/// out of thin air — and this test fails.
 #[test]
 fn attack_out_of_range_limb_raw_trace_refused() {
-    use mastercoin_stark::air::{C_LIMBS, WIDTH};
-    use mastercoin_stark::config::Val;
-    use mastercoin_stark::params::TRACE_HEIGHT;
+    use mastercoin_stark::poseidon2::hash_note_from_limbs;
     use mastercoin_stark::prover::build_raw_trace_for_test;
     let (w, root) = shield_witness();
-    let stmt =
+    let p_minus_1 = BABY_BEAR_P - 1;
+    // Statement whose output-0 commitment matches the forged
+    // lanes (big-endian here), output 1 and nullifiers honest.
+    let mut stmt =
         manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
-    let mut raw = build_raw_trace_for_test(
+    stmt.new_commitments[0] = hash_note_from_limbs(
+        NET,
+        ASSET,
+        [0, 0, p_minus_1, 65_536 + 60],
+        &w.outputs[0].pk_hash,
+        &w.outputs[0].salt,
+    )
+    .to_bytes();
+    let mut limbs = limbs_of([0, 0, 60, 40]);
+    limbs[2] = [65_536 + 60, p_minus_1, 0, 0];
+    let raw = build_raw_trace_for_test(
         NET,
         ASSET,
         &stmt,
         &w,
-        limbs_of([0, 0, 60, 40]),
-        [0, 0, 0],
+        limbs,
+        [p_minus_1, 0, 0],
     )
-    .expect("raw trace builds");
-    // Note index 2 (output 0), limb 0: C_LIMBS + 4*2 + 0.
-    for r in 0..TRACE_HEIGHT {
-        raw.values[r * WIDTH + C_LIMBS + 8] = Val::new(65_536);
-    }
+    .expect("raw out-of-range-limb trace builds");
     assert_raw_trace_refused(&stmt, &raw);
 }
 
@@ -637,7 +675,10 @@ fn attack_trace_height_pin_refuses_short_trace() {
         EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT, TRACE_HEIGHT, ZK_DEGREE_BITS_OFFSET,
     };
     use mastercoin_stark::proof_inspect::{parse_degree_bits, with_degree_bits};
-    use mastercoin_stark::prover::{build_raw_trace_for_test, prove_raw_trace_for_test};
+    use mastercoin_stark::prover::{
+        build_raw_trace_for_test, is_constraint_check_panic, prove_raw_trace_for_test,
+        RawProveOutcome,
+    };
 
     assert_eq!(ZK_DEGREE_BITS_OFFSET, 1, "HidingFriPcs sets ZK = true in Plonky3 0.8.0");
     assert_eq!(EXPECTED_PROOF_DEGREE_BITS, LOG_TRACE_HEIGHT + ZK_DEGREE_BITS_OFFSET);
@@ -685,7 +726,7 @@ fn attack_trace_height_pin_refuses_short_trace() {
     )
     .expect("raw trace builds");
     match prove_raw_trace_for_test(&raw.values, 64, &raw.public_inputs) {
-        Ok(bytes) => {
+        RawProveOutcome::Proved(bytes) => {
             assert_eq!(
                 parse_degree_bits(&bytes),
                 Some(EXPECTED_PROOF_DEGREE_BITS - 1),
@@ -710,12 +751,23 @@ fn attack_trace_height_pin_refuses_short_trace() {
                 "64-row proof relabelled to degree_bits=8 must still be refused"
             );
         }
-        Err(_) => {
-            // The prover itself refused the truncated trace;
-            // either way no 64-row proof verifies. The tamper
-            // cases above still cover the explicit pin without
-            // relying on this prover-side refusal.
+        RawProveOutcome::Panicked(message) => {
+            // Debug profile: the truncated trace trips
+            // Plonky3's constraint check (the AIR step pin makes
+            // its last row unsatisfiable). Accept only an
+            // identified constraint-check panic (B-4); an
+            // unrelated panic must fail here, not pass silently.
+            // The tamper cases above cover the explicit
+            // verifier pin either way.
+            assert!(
+                is_constraint_check_panic(&message),
+                "64-row prover panicked for a non-constraint reason: {message}"
+            );
         }
+        RawProveOutcome::Refused(e) => panic!(
+            "64-row prover returned {e:?}; cannot attribute the refusal \
+             to the height pins"
+        ),
     }
 }
 
@@ -755,5 +807,187 @@ fn attack_verifier_statement_substitutions_refused() {
         verify_stark_proof(NET, &stmt, &oversized),
         Err(LedgerError::ProofTooLarge),
         "262145-byte proof must hit the cap"
+    );
+}
+
+/// B-3 statement shape, exact errors (Gemini red-team, PR
+/// #757): the standalone verifier must refuse §2.1-invalid
+/// statements itself, with the ledger's frozen variants, not
+/// lean on `LedgerState` having checked first. Each case
+/// mutates one field of an honest shield statement; before
+/// the fix every case fell through to Plonky3 and surfaced
+/// as `InvalidStarkProof` (and a proof honestly generated
+/// *for* the mutated statement verified — see the forged
+/// proof test below), so these exact-variant assertions fail
+/// if `validate_statement_shape` is removed from
+/// `verify_stark_proof`.
+#[test]
+fn attack_statement_shape_invariants_exact_errors() {
+    use mastercoin_ledger_core::PrivateProofVerifier as _;
+    let (stmt, proof, _) = shield_proof();
+    let cases: Vec<(
+        &str,
+        mastercoin_ledger_core::PrivateTransferStatement,
+        LedgerError,
+    )> = {
+        let mut v = Vec::new();
+        let mut s = stmt.clone();
+        s.mode = PrivateDeltaMode::Transfer; // keeps delta 100 + bound account
+        v.push(("transfer with delta and bound account", s, LedgerError::InvalidPrivateStatement));
+        let mut s = stmt.clone();
+        s.bound_account = None;
+        v.push(("shield without bound account", s, LedgerError::InvalidPrivateStatement));
+        let mut s = stmt.clone();
+        s.mode = PrivateDeltaMode::Unshield;
+        s.bound_account = None;
+        v.push(("unshield without bound account", s, LedgerError::InvalidPrivateStatement));
+        let mut s = stmt.clone();
+        s.delta_amount = 0;
+        v.push(("shield with zero delta", s, LedgerError::ZeroAmount));
+        let mut s = stmt.clone();
+        s.nullifiers[1] = s.nullifiers[0];
+        v.push(("duplicate nullifier in tx", s, LedgerError::DuplicateNullifierInTx));
+        let mut s = stmt.clone();
+        s.new_commitments[0] = [0u8; 32];
+        v.push(("empty-leaf output commitment", s, LedgerError::InvalidNoteCommitment));
+        let mut s = stmt.clone();
+        s.new_commitments[1] = s.new_commitments[0];
+        v.push(("duplicate output commitment", s, LedgerError::DuplicateNoteCommitment));
+        v
+    };
+    for (name, forged, expected) in cases {
+        assert_eq!(
+            verify_stark_proof(NET, &forged, &proof),
+            Err(expected.clone()),
+            "{name} must be refused by the standalone verifier"
+        );
+        // The trait object wired into `LedgerState` is the same
+        // code path and owes callers the same refusal.
+        assert_eq!(
+            mastercoin_stark::Plonky3PrivateVerifier.verify_private_transfer(
+                NET, &forged, &proof
+            ),
+            Err(expected),
+            "{name} must be refused via Plonky3PrivateVerifier"
+        );
+    }
+    // And the untouched statement still verifies (liveness).
+    verify_stark_proof(NET, &stmt, &proof).expect("honest statement still verifies");
+}
+
+/// Prove a raw trace that is expected to be AIR-satisfiable,
+/// returning its bytes. Anything else is a test failure: the
+/// forged-statement cases below only mean something if a real
+/// proof for the invalid statement actually exists.
+fn prove_raw_expect_bytes(
+    raw: &mastercoin_stark::prover::RawTraceForTest,
+    what: &str,
+) -> Vec<u8> {
+    use mastercoin_stark::params::TRACE_HEIGHT;
+    use mastercoin_stark::prover::{prove_raw_trace_for_test, RawProveOutcome};
+    match prove_raw_trace_for_test(&raw.values, TRACE_HEIGHT, &raw.public_inputs) {
+        RawProveOutcome::Proved(bytes) => bytes,
+        RawProveOutcome::Panicked(m) => {
+            panic!("{what}: expected an AIR-satisfiable trace, prover panicked: {m}")
+        }
+        RawProveOutcome::Refused(e) => {
+            panic!("{what}: expected an AIR-satisfiable trace, prover refused: {e:?}")
+        }
+    }
+}
+
+/// B-3 forged proofs (Gemini red-team, PR #757): raw-prove
+/// statements that violate §2.1 in ways the AIR cannot see
+/// (duplicate nullifiers/commitments are equalities *between*
+/// public inputs; a missing bound account is all-zero limbs).
+/// The traces are AIR-satisfiable, so real proofs exist; the
+/// standalone verifier must still refuse them with the exact
+/// shape errors. Before the fix, `verify_stark_proof`
+/// returned `Ok(())` for every one of these bytes.
+#[test]
+fn attack_forged_proofs_for_invalid_statements_refused() {
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+
+    // Same-tx double spend: both inputs are the same dummy, so
+    // nf_0 == nf_1 while every AIR constraint holds.
+    let (mut w, root) = shield_witness();
+    w.inputs[1] = w.inputs[0].clone();
+    let stmt = manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    assert_eq!(stmt.nullifiers[0], stmt.nullifiers[1], "forgery setup");
+    let raw = build_raw_trace_for_test(NET, ASSET, &stmt, &w, limbs_of([0, 0, 60, 40]), [0, 0, 0])
+        .expect("raw dup-nullifier trace builds");
+    let bytes = prove_raw_expect_bytes(&raw, "duplicate nullifier");
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &bytes),
+        Err(LedgerError::DuplicateNullifierInTx)
+    );
+
+    // Duplicate output commitment: both outputs identical.
+    let (mut w, root) = shield_witness();
+    w.outputs[0].amount = 50;
+    w.outputs[1] = w.outputs[0].clone();
+    let stmt = manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    assert_eq!(stmt.new_commitments[0], stmt.new_commitments[1], "forgery setup");
+    let raw = build_raw_trace_for_test(NET, ASSET, &stmt, &w, limbs_of([0, 0, 50, 50]), [0, 0, 0])
+        .expect("raw dup-commitment trace builds");
+    let bytes = prove_raw_expect_bytes(&raw, "duplicate commitment");
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &bytes),
+        Err(LedgerError::DuplicateNoteCommitment)
+    );
+
+    // Shield with no bound account: account-binding limbs are
+    // all zero, which the AIR's conservation never reads.
+    let (w, root) = shield_witness();
+    let stmt = manual_statement(&w, PrivateDeltaMode::Shield, 100, None, root);
+    let raw = build_raw_trace_for_test(NET, ASSET, &stmt, &w, limbs_of([0, 0, 60, 40]), [0, 0, 0])
+        .expect("raw unbound-shield trace builds");
+    let bytes = prove_raw_expect_bytes(&raw, "shield without bound account");
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &bytes),
+        Err(LedgerError::InvalidPrivateStatement)
+    );
+
+    // Transfer carrying a delta and a bound account (Gemini's
+    // example values). Two lines now refuse it: the AIR pins
+    // Transfer delta/account limbs to zero (debug profile:
+    // constraint-check panic while proving), and the
+    // verifier's shape check refuses any emitted proof
+    // (release profile) before Plonky3 runs.
+    use mastercoin_stark::prover::{
+        is_constraint_check_panic, prove_raw_trace_for_test, RawProveOutcome,
+    };
+    let (w, root) = spend_witness(100, [60, 40]);
+    let stmt = manual_statement(
+        &w,
+        PrivateDeltaMode::Transfer,
+        999_999,
+        Some([0xAA; 33]),
+        root,
+    );
+    let raw = build_raw_trace_for_test(NET, ASSET, &stmt, &w, limbs_of([100, 0, 60, 40]), [0, 0, 0])
+        .expect("raw transfer-with-delta trace builds");
+    match prove_raw_trace_for_test(
+        &raw.values,
+        mastercoin_stark::params::TRACE_HEIGHT,
+        &raw.public_inputs,
+    ) {
+        RawProveOutcome::Proved(bytes) => assert_eq!(
+            verify_stark_proof(NET, &stmt, &bytes),
+            Err(LedgerError::InvalidPrivateStatement),
+            "transfer with delta/bound account must refuse at the verifier"
+        ),
+        RawProveOutcome::Panicked(message) => assert!(
+            is_constraint_check_panic(&message),
+            "transfer-with-delta prover panicked off-constraint: {message}"
+        ),
+        RawProveOutcome::Refused(e) => panic!("transfer-with-delta prover returned {e:?}"),
+    }
+    // Regardless of proving, the verifier owes the exact shape
+    // error for this statement on any proof bytes at all.
+    let (_honest_stmt, honest_proof, _) = shield_proof();
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &honest_proof),
+        Err(LedgerError::InvalidPrivateStatement)
     );
 }

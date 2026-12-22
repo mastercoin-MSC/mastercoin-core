@@ -8,7 +8,27 @@
 //! what any verifier (or attacker) already sees in the proof.
 
 use crate::config::{Challenge, StarkProof, Val};
+use bincode::Options;
+use mastercoin_ledger_core::MAX_STARK_PROOF_BYTES;
 use p3_field::{BasedVectorSpace, PrimeField32};
+
+/// Deserialize with the verifier's bounds: this module is
+/// public, so its parsers may meet untrusted bytes. Without a
+/// limit, a crafted length prefix drives attacker-sized
+/// allocations before any check runs; cap the input first,
+/// then decode with the prover's fixint flavor and no
+/// trailing bytes — exactly `verifier.rs`.
+fn deserialize_bounded(proof_bytes: &[u8]) -> Option<StarkProof> {
+    if proof_bytes.len() > MAX_STARK_PROOF_BYTES {
+        return None;
+    }
+    bincode::options()
+        .with_fixint_encoding()
+        .with_limit(MAX_STARK_PROOF_BYTES as u64)
+        .reject_trailing_bytes()
+        .deserialize(proof_bytes)
+        .ok()
+}
 
 /// One opened evaluation: the 5 BabyBear basis coefficients of a
 /// `BinomialExtensionField<_, 5>` challenge element, canonical u32.
@@ -34,7 +54,7 @@ fn lane(x: &Challenge) -> OpenedLane {
 /// Parse `proof_bytes` (bincode, as emitted by the prover) and
 /// return its opened trace evaluations. `None` on malformed input.
 pub fn parse_opened_evaluations(proof_bytes: &[u8]) -> Option<OpenedEvaluations> {
-    let proof: StarkProof = bincode::deserialize(proof_bytes).ok()?;
+    let proof = deserialize_bounded(proof_bytes)?;
     Some(OpenedEvaluations {
         trace_local: proof.opened_values.trace_local.iter().map(lane).collect(),
         // `trace_next` is optional in p3-uni-stark 0.8.0 (absent
@@ -57,8 +77,7 @@ pub fn parse_opened_evaluations(proof_bytes: &[u8]) -> Option<OpenedEvaluations>
 /// assert what an honest proof carries and what a truncated-trace
 /// forgery would have to claim.
 pub fn parse_degree_bits(proof_bytes: &[u8]) -> Option<usize> {
-    let proof: StarkProof = bincode::deserialize(proof_bytes).ok()?;
-    Some(proof.degree_bits)
+    Some(deserialize_bounded(proof_bytes)?.degree_bits)
 }
 
 /// Re-serialize `proof_bytes` with its `degree_bits` replaced.
@@ -67,8 +86,7 @@ pub fn parse_degree_bits(proof_bytes: &[u8]) -> Option<usize> {
 /// must be refused by `verify_stark_proof`'s explicit pin.
 /// Encoding matches the prover/verifier (bincode fixint).
 pub fn with_degree_bits(proof_bytes: &[u8], degree_bits: usize) -> Option<Vec<u8>> {
-    use bincode::Options;
-    let mut proof: StarkProof = bincode::deserialize(proof_bytes).ok()?;
+    let mut proof = deserialize_bounded(proof_bytes)?;
     proof.degree_bits = degree_bits;
     bincode::options().with_fixint_encoding().serialize(&proof).ok()
 }

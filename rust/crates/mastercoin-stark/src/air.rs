@@ -410,9 +410,43 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for TransferAir {
             }
         }
 
+        // §2.1 mode shape, pinned algebraically (Gemini
+        // red-team B-3, PR #757): mode itself must be one of
+        // {0, 1, 2} — without this the `is_shield`/`is_unshield`
+        // indicators below take values outside {0, 1} for a
+        // raw prover who sets `p(7)` freely — and in `Transfer`
+        // mode the delta limbs and every account-binding limb
+        // must be zero. Otherwise `p(12..29)` would be bound
+        // only through the Fiat-Shamir transcript, which stops
+        // post-hoc substitution on an existing proof but never
+        // stopped a prover from proving a `Transfer` carrying
+        // a bound account, or any mode carrying a delta the
+        // conservation block multiplies by zero. The
+        // inequalities of §2.1 (`Shield`/`Unshield` delta > 0,
+        // bound account present, `nf_0 != nf_1`,
+        // `cm_0 != cm_1`, `cm_j != EMPTY_LEAF`) are not
+        // polynomial identities; `verify_stark_proof` enforces
+        // them in `validate_statement_shape` before Plonky3
+        // runs, and the statement-shape attack tests prove a
+        // proof honestly generated for each invalid statement
+        // is refused there.
+        let mode: E<AB> = p(7);
+        builder.assert_zero(
+            mode.clone() * (mode.clone() - E::<AB>::ONE) * (mode.clone() - k(2)),
+        );
+        // (mode-1)(mode-2)/2 is 1 exactly at mode == 0 on the
+        // now-enforced domain {0, 1, 2} (1006632961 = inv2).
+        let is_transfer =
+            (mode.clone() - E::<AB>::ONE) * (mode.clone() - k(2)) * k(1006632961);
+        for kk in 0..4 {
+            builder.assert_zero(is_transfer.clone() * p(8 + kk));
+        }
+        for j in 0..17 {
+            builder.assert_zero(is_transfer.clone() * p(12 + j));
+        }
+
         // Carry-ripple conservation (§2.2.5), signed carries in
         // {-2, -1, 0, 1, 2}, top carry forced 0.
-        let mode: E<AB> = p(7);
         let is_shield = mode.clone() * (k(2) - mode.clone());
         let is_unshield = mode.clone() * (mode - E::<AB>::ONE) * k(1006632961);
         let mut carry_in = E::<AB>::ZERO;

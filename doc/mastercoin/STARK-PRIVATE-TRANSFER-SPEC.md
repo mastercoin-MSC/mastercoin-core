@@ -279,7 +279,7 @@ Following `#748` Slice A rules, every test pairs a valid liveness assertion with
 
 ## 5. UX Spec for the Antony <-> David Demo (Zero-Friction CLI)
 
-To preserve **100% hash-only Tier-3 security** with **zero ECDH and zero lattices**, note openings travel either inside a one-time pure-hash invoice AEAD (`SHAKE256` stream + `HMAC-SHA256` tag over a 256-bit one-time key `otk` embedded in David's invoice string `mscpinv1...`) or as a self-contained portable note packet (`.pctx`) for static `mscp1...` addresses. Secret files enforce `0600`/user-only ACLs, reject secrets on CLI `argv` (reading passphrases via env/TTY), zeroize on `Drop`, and bind network HRPs (`mscp1` mainnet, `tmscp1` signet/testnet, `rmscp1` regtest).
+To preserve **100% hash-only Tier-3 security** with **zero ECDH and zero lattices**, note openings travel either inside a one-time pure-hash invoice AEAD (`SHAKE256` stream + `HMAC-SHA256` tag over a 256-bit one-time key `otk` embedded in David's invoice string `mscpinv1...`) or as a self-contained portable note packet (`.pctx`) for static `mscp1...` addresses. Secret files enforce `0600`/user-only ACLs, reject secrets on CLI `argv` (reading passphrases via env/TTY), zeroize on `Drop`, and bind one distinct network HRP per `LedgerNetwork` (`mscp1` mainnet, `tmscp1` testnet, `smscp1` signet, `rmscp1` regtest; an address minted for any other network — including another test network — must refuse to decode, because `H_pk` domain-separates on `network_tag`/`chain_id` so a foreign `pk_hash` has no spendable key on the presented network).
 
 ### 5.1 Minimal Command Surface (`mastercoin` CLI + `mastercoin send --private` Alias)
 1. **`mastercoin pq-shielded-keygen --network <signet|mainnet> --wallet <path>`**
