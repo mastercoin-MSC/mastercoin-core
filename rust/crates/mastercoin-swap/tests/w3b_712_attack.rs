@@ -289,8 +289,13 @@ fn f3_attack_mainnet_omni_p2tr_csv_and_misordered_timeouts_refused() {
     assert!(validate_timeout_ordering(1, 10).is_err());
     assert!(validate_timeout_ordering(0, 10).is_err());
     assert!(validate_timeout_ordering(144, 10).is_ok());
-    // Existing regtest harness shape (6 blocks vs 10 XMR confs) stays valid.
-    assert!(validate_timeout_ordering(6, 10).is_ok());
+    // 6 BTC blocks vs 10+10 XMR blocks has a 22.8% Poisson race and is
+    // rightly refused by 742-F1 (pre-Poisson code only compared means).
+    assert!(validate_timeout_ordering(6, 10).is_err());
+    // Exact 1e-6 boundary at xmr_min_confs = 10: 19 blocks gives
+    // 2.23e-6 > 1e-6 (refused), 20 blocks gives 7.17e-7 <= 1e-6.
+    assert!(validate_timeout_ordering(19, 10).is_err());
+    assert!(validate_timeout_ordering(20, 10).is_ok());
 }
 
 // ---------------------------------------------------------------------------
