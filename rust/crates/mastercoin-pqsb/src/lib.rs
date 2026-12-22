@@ -93,7 +93,7 @@ pub use lock::{
 };
 pub use mainnet_guard::{
     profile_is_mainnet_eligible, validate_existing_lock_registry, validate_mainnet_spend,
-    MainnetSpendRequest, MAINNET_CONFIRMATION_PHRASE, MAINNET_MAX_FEE_SATS,
+    MainnetSpendRequest, MAINNET_CONFIRMATION_PHRASE, MAINNET_DUST_SATS, MAINNET_MAX_FEE_SATS,
     MAINNET_MIN_IN_FLIGHT_BITS,
 };
 pub use params::{PqsbParams, PuzzleParams, SecurityProfile};

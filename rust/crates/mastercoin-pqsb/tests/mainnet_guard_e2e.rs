@@ -74,7 +74,7 @@ fn fixture_seed() -> String {
     "51".repeat(32)
 }
 
-fn lock_info_mainnet_bits80(home: &PathBuf) {
+fn lock_info_mainnet_bits80(home: &PathBuf) -> String {
     let out = run(
         home,
         &[
@@ -93,10 +93,15 @@ fn lock_info_mainnet_bits80(home: &PathBuf) {
     assert!(text.contains("\"p2sh_address\": \"3"), "got: {text}");
     assert!(text.contains("\"witness_script_len\": 2526"), "got: {text}");
     assert!(text.contains("\"is_rehearsal\": false"), "got: {text}");
+    let marker = "\"p2sh_address\": \"";
+    let start = text.find(marker).unwrap() + marker.len();
+    let end = text[start..].find('"').unwrap() + start;
+    text[start..end].to_string()
 }
 
 /// A fully guarded mainnet spend attempt (fictional prevout,
-/// `--max-trials 0` so a *passing* guard fails at the grind stage).
+/// `--max-trials 0` plus the explicit undersized override, so a
+/// *passing* guard fails at the grind stage).
 fn valid_spend_args(home: &PathBuf) -> Vec<String> {
     vec![
         "spend-class-c".into(),
@@ -129,6 +134,7 @@ fn valid_spend_args(home: &PathBuf) -> Vec<String> {
         "--hit-out".into(),
         home.join("pqsb-hit.json").display().to_string(),
         "--enable-mainnet".into(),
+        "--accept-undersized-max-trials".into(),
         "--mainnet-confirmation".into(),
         PHRASE.into(),
     ]
@@ -157,7 +163,7 @@ fn remove_switch(args: &mut Vec<String>, flag: &str) {
 #[test]
 fn guard_refusals_never_burn_then_replay_after_failed_grind_is_refused() {
     let home = uniq_home("refusals");
-    lock_info_mainnet_bits80(&home);
+    let lock_addr = lock_info_mainnet_bits80(&home);
 
     // (a) No explicit opt-in flag: refused by default.
     let mut args = valid_spend_args(&home);
@@ -210,6 +216,36 @@ fn guard_refusals_never_burn_then_replay_after_failed_grind_is_refused() {
     set_flag(&mut args, "--change", CHANGE_TEST);
     assert_refused(&run(&home, &args), "non-mainnet");
 
+    // (k) Self-recipient: recipient is the lock's own retiring P2SH.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--recipient", &lock_addr);
+    assert_refused(&run(&home, &args), "lock itself");
+
+    // (l) Self-change: change pays back into the retiring lock.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--change", &lock_addr);
+    assert_refused(&run(&home, &args), "lock itself");
+
+    // (m) Sub-dust recipient and change.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--recipient-sats", "545");
+    assert_refused(&run(&home, &args), "dust");
+
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--change-sats", "545");
+    set_flag(&mut args, "--prev-sats", "10000");
+    assert_refused(&run(&home, &args), "dust");
+
+    // (n) Undersized --max-trials without the explicit override.
+    let mut args = valid_spend_args(&home);
+    remove_switch(&mut args, "--accept-undersized-max-trials");
+    assert_refused(&run(&home, &args), "undersized");
+
+    // (o) Duplicate --enable-mainnet switch.
+    let mut args = valid_spend_args(&home);
+    args.push("--enable-mainnet".into());
+    assert_refused(&run(&home, &args), "duplicate flag '--enable-mainnet'");
+
     // None of the refusals above may have burned the lock: a fully
     // guarded attempt must still reach the grind stage (and only
     // fail there because --max-trials is 0).
@@ -244,9 +280,55 @@ fn missing_lock_registry_refuses_mainnet_spend_without_creating_one() {
         matches!(registry_files, Err(_) | Ok(false)),
         "spend path created a lock registry"
     );
-    lock_info_mainnet_bits80(&home);
+    let _ = lock_info_mainnet_bits80(&home);
     assert_refused(&run(&home, &args), "grind failed (lock remains burned)");
 
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn lock_self_recipient_and_change_refused_before_burn() {
+    let home = uniq_home("lock-self");
+    let lock_addr = lock_info_mainnet_bits80(&home);
+
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--recipient", &lock_addr);
+    assert_refused(&run(&home, &args), "lock itself");
+
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--change", &lock_addr);
+    assert_refused(&run(&home, &args), "lock itself");
+
+    // Neither self-pay refusal burned the lock: a valid guarded
+    // attempt on the same lock still reaches the grind.
+    let args = valid_spend_args(&home);
+    assert_refused(&run(&home, &args), "grind failed (lock remains burned)");
+    assert_refused(&run(&home, &args), "already used or burned");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn lock_info_mainnet_rehearsal_refused_before_registry_created() {
+    let home = uniq_home("lock-info-rehearsal");
+    let out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-hex".into(),
+            fixture_seed(),
+            "--network".into(),
+            "mainnet".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+        ],
+    );
+    assert_refused(&out, "rehearsal");
+    assert!(
+        !home.join(".mastercoin-pqsb").exists(),
+        "refused lock-info must not create a lock registry"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 

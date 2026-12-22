@@ -21,6 +21,14 @@
 //!   witness programs (bech32 `bc1q...`, Taproot `bc1p...`), empty
 //!   scripts, zero hashes, and the Exodus script are refused by
 //!   deferring to `template::validate_recipient_script`;
+//! * neither recipient nor change pays the lock's own retiring
+//!   P2SH script (`lock_script_pubkey`), which would strand value
+//!   in the one-time lock being retired;
+//! * recipient (and change, when present) at or above the
+//!   546-sat dust bound ([`MAINNET_DUST_SATS`]);
+//! * `--max-trials` at or above the schedule's expected owner
+//!   trials, unless the caller explicitly accepts the undersized
+//!   value (`accept_undersized_max_trials`);
 //! * a sane fee: `0 < fee <= MAINNET_MAX_FEE_SATS` where
 //!   `fee = prev_sats - recipient_sats - change_sats`.
 //!
@@ -53,6 +61,11 @@ pub const MAINNET_MIN_IN_FLIGHT_BITS: u32 = 80;
 /// miner fee. Raising it requires a reviewed code change.
 pub const MAINNET_MAX_FEE_SATS: u64 = 100_000;
 
+/// Dust bound for mainnet recipient/change outputs, in satoshis.
+/// Sub-dust outputs are refused by node relay policy, so letting
+/// one through would burn the one-time lock and then strand.
+pub const MAINNET_DUST_SATS: u64 = 546;
+
 /// Everything the mainnet guard needs to decide one spend request.
 /// Amounts are explicit satoshi values from the CLI; scripts are the
 /// already network-validated `scriptPubKey` bytes (re-validated here
@@ -67,9 +80,19 @@ pub struct MainnetSpendRequest<'a> {
     pub confirmation: Option<&'a str>,
     pub recipient_script_pubkey: &'a [u8],
     pub change_script_pubkey: Option<&'a [u8]>,
+    /// The lock's own retiring P2SH `scriptPubKey` (public material
+    /// from `keys.public_lock(schedule)`). `Some` enables the
+    /// lock-self refusal; `None` defers it to a later pre-burn call
+    /// that supplies it, mirroring the deferred registry check.
+    pub lock_script_pubkey: Option<&'a [u8]>,
     pub prev_sats: u64,
     pub recipient_sats: u64,
     pub change_sats: u64,
+    /// `--max-trials` for the grind. `Some` enables the undersized
+    /// check; `None` defers/skips it.
+    pub max_trials: Option<u64>,
+    /// Explicit override for an undersized `max_trials`.
+    pub accept_undersized_max_trials: bool,
 }
 
 fn refused(msg: impl Into<String>) -> PqsbError {
@@ -90,7 +113,7 @@ pub fn validate_mainnet_spend(
     registry_exists: Option<bool>,
 ) -> Result<(), PqsbError> {
     if req.network != Network::Mainnet {
-        if req.enable_mainnet || req.confirmation.is_some() {
+        if req.enable_mainnet || req.confirmation.is_some() || req.accept_undersized_max_trials {
             return Err(refused(
                 "--enable-mainnet/--mainnet-confirmation supplied for a non-mainnet spend; \
                  refusing (check --network)",
@@ -161,6 +184,50 @@ pub fn validate_mainnet_spend(
         })?;
     }
 
+    // Lock-self: paying the retiring one-time lock itself would
+    // strand value in a lock that can never be spent again. This
+    // is checked here (pre-burn) as well as in the template builder
+    // (defence in depth).
+    if let Some(lock_script) = req.lock_script_pubkey {
+        if req.recipient_script_pubkey == lock_script {
+            return Err(refused(
+                "mainnet recipient cannot be the retiring one-time PQSB lock itself (lock-self refused)",
+            ));
+        }
+        if req.change_script_pubkey == Some(lock_script) {
+            return Err(refused(
+                "mainnet change cannot be the retiring one-time PQSB lock itself (lock-self refused)",
+            ));
+        }
+    }
+
+    // Dust: sub-dust outputs fail node relay policy after the burn.
+    if req.recipient_sats < MAINNET_DUST_SATS {
+        return Err(refused(format!(
+            "mainnet recipient output {} sats is below the dust bound of {MAINNET_DUST_SATS} sats",
+            req.recipient_sats
+        )));
+    }
+    if req.change_script_pubkey.is_some() && req.change_sats < MAINNET_DUST_SATS {
+        return Err(refused(format!(
+            "mainnet change output {} sats is below the dust bound of {MAINNET_DUST_SATS} sats",
+            req.change_sats
+        )));
+    }
+
+    // Undersized grind budget: near-certain burn-and-strand.
+    if let Some(max_trials) = req.max_trials {
+        if !req.accept_undersized_max_trials {
+            let expected = req.schedule.expected_owner_trials().ceil();
+            if (max_trials as f64) < expected {
+                return Err(refused(format!(
+                    "--max-trials {max_trials} is undersized for this schedule (expected owner trials ~{expected:.0}); \
+                     refusing before the lock burns (pass --accept-undersized-max-trials to override explicitly)"
+                )));
+            }
+        }
+    }
+
     let total_out = req
         .recipient_sats
         .checked_add(req.change_sats)
@@ -229,6 +296,7 @@ mod tests {
     struct Fixture {
         recipient: Vec<u8>,
         change: Vec<u8>,
+        lock_script: Vec<u8>,
     }
 
     impl Fixture {
@@ -236,6 +304,7 @@ mod tests {
             Self {
                 recipient: p2pkh_script_pubkey(&[0x33u8; 20]),
                 change: p2sh_script_pubkey(&[0x44u8; 20]),
+                lock_script: p2sh_script_pubkey(&[0x55u8; 20]),
             }
         }
         fn valid(&self) -> MainnetSpendRequest<'_> {
@@ -246,9 +315,12 @@ mod tests {
                 confirmation: Some(MAINNET_CONFIRMATION_PHRASE),
                 recipient_script_pubkey: &self.recipient,
                 change_script_pubkey: Some(&self.change),
+                lock_script_pubkey: Some(&self.lock_script),
                 prev_sats: 100_000,
                 recipient_sats: 546,
                 change_sats: 95_000, // fee = 4_454 sats
+                max_trials: Some(u64::MAX),
+                accept_undersized_max_trials: false,
             }
         }
     }
@@ -286,8 +358,10 @@ mod tests {
         req.prev_sats = 10_000; // fee = 9_454 sats
         assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
         // Fee exactly at the bound passes; one sat over refuses (below).
+        // Literal 100000 pins the bound: raising MAINNET_MAX_FEE_SATS
+        // must redden this suite.
         let mut req = f.valid();
-        req.prev_sats = req.recipient_sats + req.change_sats + MAINNET_MAX_FEE_SATS;
+        req.prev_sats = req.recipient_sats + req.change_sats + 100_000;
         assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
     }
 
@@ -359,9 +433,9 @@ mod tests {
     #[test]
     fn insane_fee_refused() {
         let f = Fixture::new();
-        // One sat over the bound.
+        // One sat over the bound (literal pins the bound).
         let mut req = f.valid();
-        req.prev_sats = req.recipient_sats + req.change_sats + MAINNET_MAX_FEE_SATS + 1;
+        req.prev_sats = req.recipient_sats + req.change_sats + 100_001;
         assert_refused(validate_mainnet_spend(&req, Some(true)), "sanity bound");
         // Classic missing-change typo: almost the whole prevout as fee.
         let mut req = f.valid();
@@ -379,7 +453,7 @@ mod tests {
         // Output overflow cannot wrap into a small fee.
         let mut req = f.valid();
         req.recipient_sats = u64::MAX;
-        req.change_sats = 1;
+        req.change_sats = 1_000;
         assert_refused(validate_mainnet_spend(&req, Some(true)), "overflow");
     }
 
@@ -403,5 +477,69 @@ mod tests {
             req.confirmation = Some(MAINNET_CONFIRMATION_PHRASE);
             assert_refused(validate_mainnet_spend(&req, Some(true)), "non-mainnet");
         }
+    }
+
+    #[test]
+    fn lock_self_recipient_and_change_refused() {
+        let f = Fixture::new();
+        let mut req = f.valid();
+        req.recipient_script_pubkey = &f.lock_script;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "lock itself");
+
+        let mut req = f.valid();
+        req.change_script_pubkey = Some(&f.lock_script);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "lock itself");
+
+        // Distinct lock script passes (fixture default).
+        assert!(validate_mainnet_spend(&f.valid(), Some(true)).is_ok());
+    }
+
+    #[test]
+    fn dust_outputs_refused() {
+        let f = Fixture::new();
+        let mut req = f.valid();
+        req.recipient_sats = 545;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "dust");
+
+        let mut req = f.valid();
+        req.recipient_sats = 546;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        let mut req = f.valid();
+        req.change_sats = 545;
+        // Keep fee inside bound so dust is the refusal reason.
+        req.prev_sats = req.recipient_sats + req.change_sats + 5_000;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "dust");
+
+        // Absent (zero) change is not a dust output.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        req.prev_sats = 10_000;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+    }
+
+    #[test]
+    fn undersized_max_trials_refused_unless_explicitly_accepted() {
+        let f = Fixture::new();
+        let mut req = f.valid();
+        req.max_trials = Some(100_000);
+        req.accept_undersized_max_trials = false;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "undersized");
+
+        let mut req = f.valid();
+        req.max_trials = Some(0);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "undersized");
+
+        let mut req = f.valid();
+        req.max_trials = Some(100_000);
+        req.accept_undersized_max_trials = true;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        // A budget at/above the expected owner trials passes.
+        let mut req = f.valid();
+        let expected = req.schedule.expected_owner_trials().ceil() as u64;
+        req.max_trials = Some(expected);
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
     }
 }

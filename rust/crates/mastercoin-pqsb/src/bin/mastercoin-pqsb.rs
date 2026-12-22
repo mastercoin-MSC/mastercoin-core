@@ -256,9 +256,19 @@ fn cmd_spend_class_c(args: &[String]) {
         die("duplicate flag '--enable-mainnet'");
     }
     let enable_mainnet = enable_mainnet_count == 1;
+    let accept_undersized_count = args
+        .iter()
+        .filter(|a| a.as_str() == "--accept-undersized-max-trials")
+        .count();
+    if accept_undersized_count > 1 {
+        die("duplicate flag '--accept-undersized-max-trials'");
+    }
+    let accept_undersized_max_trials = accept_undersized_count == 1;
     let filtered: Vec<String> = args
         .iter()
-        .filter(|a| a.as_str() != "--enable-mainnet")
+        .filter(|a| {
+            a.as_str() != "--enable-mainnet" && a.as_str() != "--accept-undersized-max-trials"
+        })
         .cloned()
         .collect();
     let flags = parse_strict_flags(
@@ -355,12 +365,23 @@ fn cmd_spend_class_c(args: &[String]) {
     }
     let fee_sats = prev_sats - total_out;
 
+    let max_trials: u64 = flags
+        .get("--max-trials")
+        .copied()
+        .unwrap_or("100000")
+        .parse()
+        .unwrap_or_else(|e| {
+            zeroize_seed(&mut seed);
+            die(&format!("invalid --max-trials: {e}"));
+        });
+
     // Mainnet guard (still Phase 1, before any lock state): mainnet is
     // refused by default and proceeds only with --enable-mainnet plus
     // the exact typed confirmation, a bits80+ (never rehearsal)
     // profile, classical recipient/change scripts, and a bounded fee.
-    // The existing-registry half of the guard runs in Phase 2, once
-    // the co-signer pubkey locates the registry — still pre-burn.
+    // The existing-registry and lock-self halves of the guard run in
+    // Phase 2, once the co-signer pubkey / public lock are known —
+    // still strictly pre-burn.
     validate_mainnet_spend(
         &MainnetSpendRequest {
             network: net,
@@ -369,9 +390,12 @@ fn cmd_spend_class_c(args: &[String]) {
             confirmation: flags.get("--mainnet-confirmation").copied(),
             recipient_script_pubkey: &recipient_spk,
             change_script_pubkey: change.as_ref().map(|c| c.0.as_slice()),
+            lock_script_pubkey: None,
             prev_sats,
             recipient_sats,
             change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
+            max_trials: Some(max_trials),
+            accept_undersized_max_trials,
         },
         None,
     )
@@ -400,16 +424,6 @@ fn cmd_spend_class_c(args: &[String]) {
         die(&format!("invalid --mtp {mtp}: {e}"));
     });
 
-    let max_trials: u64 = flags
-        .get("--max-trials")
-        .copied()
-        .unwrap_or("100000")
-        .parse()
-        .unwrap_or_else(|e| {
-            zeroize_seed(&mut seed);
-            die(&format!("invalid --max-trials: {e}"));
-        });
-
     let mem_params = PqsbParams::new(lock_profile, net).unwrap_or_else(|e| {
         zeroize_seed(&mut seed);
         die(&format!("invalid params: {e}"));
@@ -437,6 +451,43 @@ fn cmd_spend_class_c(args: &[String]) {
     zeroize_seed(&mut seed);
     let keys = keys_res.unwrap_or_else(|e| die(&format!("keygen failed: {e}")));
     let cosigner_pubkey = *keys.cosigner_pubkey();
+    // Derive the lock's public (retiring) P2SH script BEFORE any burn
+    // so a self-recipient/self-change attempt is refused while the
+    // one-time lock is still spendable. Public material only, as in
+    // lock-info.
+    let preburn_pub_lock = keys
+        .public_lock(schedule)
+        .unwrap_or_else(|e| die(&format!("public lock failed: {e}")));
+    if net == Network::Mainnet {
+        validate_mainnet_spend(
+            &MainnetSpendRequest {
+                network: net,
+                schedule,
+                enable_mainnet,
+                confirmation: flags.get("--mainnet-confirmation").copied(),
+                recipient_script_pubkey: &recipient_spk,
+                change_script_pubkey: change.as_ref().map(|c| c.0.as_slice()),
+                lock_script_pubkey: Some(preburn_pub_lock.wrapper.script_pubkey.as_slice()),
+                prev_sats,
+                recipient_sats,
+                change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
+                max_trials: Some(max_trials),
+                accept_undersized_max_trials,
+            },
+            None,
+        )
+        .unwrap_or_else(|e| die(&format!("{e}")));
+    } else {
+        // Same lock-self discipline off mainnet, also pre-burn.
+        if recipient_spk == preburn_pub_lock.wrapper.script_pubkey {
+            die("recipient cannot be the retiring one-time PQSB lock itself (HORS single-use retirement rule)");
+        }
+        if let Some((c_spk, _)) = &change {
+            if *c_spk == preburn_pub_lock.wrapper.script_pubkey {
+                die("change output cannot pay back into the retiring one-time PQSB lock");
+            }
+        }
+    }
     if net == Network::Mainnet {
         // Existing-registry half of the mainnet guard: the registry
         // must already exist (created at lock creation). Checked here,

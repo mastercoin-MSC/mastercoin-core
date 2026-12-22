@@ -16,9 +16,10 @@
 //! `finalize_spend` attaches the witness (openings, then the witness
 //! script as the final witness item per BIP 141 P2WSH) and re-checks
 //! the result: witness item sizes, single OP_RETURN, recipient last.
-//! It produces a transaction value for inspection/regtest; nothing
-//! here broadcasts anything, and no code path in this crate can spend
-//! mainnet funds.
+//! It produces a transaction value for inspection; nothing here
+//! broadcasts anything. Mainnet use of the resulting transaction
+//! is possible only through the guarded CLI path
+//! (`mainnet_guard`), which refuses mainnet by default.
 
 use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::Network;
