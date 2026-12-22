@@ -1,8 +1,9 @@
 //! Signet rehearsal CLI coverage (issue #751): the library-level
 //! rehearse flow (honest ACCEPT plus flipped-byte, wrong-network,
 //! and oversized-proof refusals), witness/statement file
-//! roundtrips, mainnet refusal, and a binary `keygen` smoke test.
-//! Exactly one proof is generated here (inside `run_rehearsal`).
+//! roundtrips, mainnet refusal, and binary-level `keygen`,
+//! `prove`, `verify`, and `rehearse` tests (exit codes, file
+//! handoff, and ACCEPT/REFUSED output).
 
 use mastercoin_ledger_core::{LedgerError, LedgerNetwork, MAX_STARK_PROOF_BYTES};
 use mastercoin_stark::rehearsal::{
@@ -31,10 +32,11 @@ fn rehearsal_honest_accept_and_three_refusals() {
         report.proof_len
     );
     assert!(report.all_passed());
-    // Both rehearsal addresses are signet (test-network) addresses
-    // that decode back under the signet network class.
-    assert!(report.sender_address.starts_with("tmscp1"), "sender: {}", report.sender_address);
-    assert!(report.recipient_address.starts_with("tmscp1"), "recipient: {}", report.recipient_address);
+    // Both rehearsal addresses are signet addresses (`smscp1`,
+    // distinct from testnet `tmscp1` and regtest `rmscp1`) that
+    // decode back under exactly the signet network.
+    assert!(report.sender_address.starts_with("smscp1"), "sender: {}", report.sender_address);
+    assert!(report.recipient_address.starts_with("smscp1"), "recipient: {}", report.recipient_address);
     decode_private_address_for(LedgerNetwork::Signet, &report.sender_address).expect("sender decodes");
     decode_private_address_for(LedgerNetwork::Signet, &report.recipient_address)
         .expect("recipient decodes");
@@ -109,5 +111,108 @@ fn binary_keygen_prints_address_only_and_refuses_mainnet() {
         .expect("mainnet keygen runs");
     assert!(!out.status.success(), "mainnet keygen must exit non-zero");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mainnet"), "refusal names mainnet: {stderr}");
+}
+
+fn run_bin(args: &[&str]) -> (i32, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mastercoin-stark-rehearsal"))
+        .args(args)
+        .output()
+        .expect("rehearsal binary runs");
+    (
+        out.status.code().expect("binary exits with a code"),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Binary-level `prove` -> `verify` roundtrip plus tampered-proof,
+/// tampered-statement, and oversized-proof refusals: exit code 0
+/// with ACCEPT for the honest files, exit code 1 with REFUSED for
+/// every attack. Drives the real binary and its file handoff, not
+/// the library functions behind it.
+#[test]
+fn binary_prove_verify_roundtrip_and_refusals() {
+    let dir = std::env::temp_dir()
+        .join(format!("mcb-stark-cli-prove-verify-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+
+    let demo = demo_transfer(LedgerNetwork::Signet);
+    std::fs::write(p("witness.txt"), encode_witness(&demo.request)).expect("write witness");
+
+    // prove: exit 0, reports the size, writes both files.
+    let (code, stdout, stderr) = run_bin(&[
+        "prove",
+        "--network", "signet",
+        "--witness", &p("witness.txt"),
+        "--proof-out", &p("proof.bin"),
+        "--public-inputs-out", &p("statement.txt"),
+    ]);
+    assert_eq!(code, 0, "prove must succeed: {stdout} {stderr}");
+    assert!(stdout.contains("proof size:"), "prove reports size: {stdout}");
+    let proof = std::fs::read(p("proof.bin")).expect("proof file written");
+    assert!(!proof.is_empty() && proof.len() <= MAX_STARK_PROOF_BYTES, "proof within cap");
+    let statement_text = std::fs::read_to_string(p("statement.txt")).expect("statement written");
+    decode_statement(&statement_text).expect("written statement decodes");
+
+    // verify honest: exit 0, ACCEPT.
+    let verify = |proof: &str, inputs: &str| {
+        run_bin(&["verify", "--network", "signet", "--proof", proof, "--public-inputs", inputs])
+    };
+    let (code, stdout, stderr) = verify(&p("proof.bin"), &p("statement.txt"));
+    assert_eq!(code, 0, "honest verify exits 0: {stdout} {stderr}");
+    assert!(stdout.contains("ACCEPT"), "honest verify prints ACCEPT: {stdout}");
+
+    // Tampered proof byte: exit 1, REFUSED.
+    let mut flipped = proof.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 1;
+    std::fs::write(p("proof-flipped.bin"), &flipped).expect("write flipped proof");
+    let (code, stdout, _) = verify(&p("proof-flipped.bin"), &p("statement.txt"));
+    assert_eq!(code, 1, "flipped proof exits 1: {stdout}");
+    assert!(stdout.contains("REFUSED"), "flipped proof prints REFUSED: {stdout}");
+
+    // Tampered statement (zeroed output commitment): exit 1, REFUSED.
+    let mut forged = decode_statement(&statement_text).expect("decode statement");
+    forged.new_commitments[1] = [0u8; 32];
+    std::fs::write(p("statement-forged.txt"), encode_statement(&forged))
+        .expect("write forged statement");
+    let (code, stdout, _) = verify(&p("proof.bin"), &p("statement-forged.txt"));
+    assert_eq!(code, 1, "forged statement exits 1: {stdout}");
+    assert!(stdout.contains("REFUSED"), "forged statement prints REFUSED: {stdout}");
+
+    // Oversized proof (one byte over the cap): exit 1, REFUSED.
+    std::fs::write(p("proof-oversized.bin"), vec![0u8; 262_145]).expect("write oversized");
+    let (code, stdout, _) = verify(&p("proof-oversized.bin"), &p("statement.txt"));
+    assert_eq!(code, 1, "oversized proof exits 1: {stdout}");
+    assert!(stdout.contains("REFUSED"), "oversized proof prints REFUSED: {stdout}");
+    assert!(stdout.contains("ProofTooLarge"), "oversized names the cap error: {stdout}");
+
+    // Wrong network: exit 1, REFUSED.
+    let (code, stdout, _) = run_bin(&[
+        "verify",
+        "--network", "regtest",
+        "--proof", &p("proof.bin"),
+        "--public-inputs", &p("statement.txt"),
+    ]);
+    assert_eq!(code, 1, "wrong-network verify exits 1: {stdout}");
+    assert!(stdout.contains("REFUSED"), "wrong network prints REFUSED: {stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Binary-level `rehearse`: exit 0 with a PASS transcript on
+/// signet, and a non-zero refusal on mainnet.
+#[test]
+fn binary_rehearse_passes_and_refuses_mainnet() {
+    let (code, stdout, stderr) = run_bin(&["rehearse", "--network", "signet"]);
+    assert_eq!(code, 0, "rehearse exits 0: {stdout} {stderr}");
+    assert!(stdout.contains("honest verify: ACCEPT"), "transcript: {stdout}");
+    assert!(stdout.contains("result: PASS"), "transcript: {stdout}");
+
+    let (code, _stdout, stderr) = run_bin(&["rehearse", "--network", "mainnet"]);
+    assert_ne!(code, 0, "mainnet rehearse must exit non-zero");
     assert!(stderr.contains("mainnet"), "refusal names mainnet: {stderr}");
 }

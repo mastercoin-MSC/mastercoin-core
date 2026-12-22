@@ -23,8 +23,9 @@ cap and exits non-zero unless every check passes.
 
 - `keygen --network signet|regtest|testnet [--seed-file <file> | --seed-hex <hex>]`
   derives a keypair from a 32-byte seed (seed file or stdin hex) and
-  prints the `tmscp1...` private address. The secret key is never
-  printed.
+  prints the private address (`smscp1...` on signet, `tmscp1...` on
+  testnet, `rmscp1...` on regtest — one HRP per network, since the
+  key hash binds the network). The secret key is never printed.
 - `prove --network ... --witness <file> --proof-out <file> --public-inputs-out <file>`
   proves one transfer, writes raw proof bytes plus the statement
   (public-inputs) file, and prints the proof size.

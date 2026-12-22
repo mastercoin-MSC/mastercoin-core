@@ -2,7 +2,7 @@
 //! (STARK-PRIVATE-TRANSFER-SPEC §4): tests #1, #2, #5, #6, #7, #8,
 //! #9, #10, #11, #14 with their exact frozen names, plus the
 //! turnstile and parked-default legs. Circuit-logic tests (#3, #4,
-//! #12, #13) live in `mastercoin-stark/tests/stark_attack_suite.rs`.
+//! #12, #13) live in `mastercoin-stark/tests/stark_plonky3_attack_suite.rs`.
 //!
 //! Every test pairs a liveness assertion (a valid private operation
 //! must succeed) with its attack assertion (the malicious operation
