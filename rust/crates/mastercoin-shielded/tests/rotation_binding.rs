@@ -17,9 +17,7 @@
 //! - rotating twice in sequence works with only the latest live.
 
 use mastercoin_shielded::force_exit::*;
-use mastercoin_shielded::pool_server::{
-    key_image_link_token, link_token_binding_for_sk, ShieldedPoolState,
-};
+use mastercoin_shielded::pool_server::{link_token_binding_for_sk, ShieldedPoolState};
 use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
 use mastercoin_shielded::triptych::compute_triptych_nullifier;
 

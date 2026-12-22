@@ -10,8 +10,7 @@ use std::collections::BTreeMap;
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
 use mastercoin_shielded::pool_server::{
-    key_image_link_token, link_token_binding_for_sk, LineageState, ShieldedPoolState,
-    SpentHow,
+    link_token_binding_for_sk, LineageState, ShieldedPoolState, SpentHow,
 };
 use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
 use mastercoin_shielded::triptych::compute_triptych_nullifier;

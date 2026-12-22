@@ -1214,3 +1214,44 @@ fn b4_bound_pegin_is_one_atomic_wal_frame() {
         .is_err());
     assert_eq!(replayed.notes.len(), 4);
 }
+
+/// N-1: the epoch-submit (queued) and immediate paths for a
+/// PROOF-BOUND note. Honest queue succeeds once; re-queue and
+/// immediate submit of the same spend are refused while
+/// reserved, an L1 exit import is refused while queued, and
+/// after flush the exit stays refused. (`process_epoch_submit`
+/// / `process_transfer` are thin HTTP wrappers over exactly
+/// these entry points.)
+#[test]
+fn n1_bound_note_queue_and_submit_paths() {
+    let (mut f, binding, mut ledger, vault, pair_nf) = bound_fixture();
+    let bytes = spend_bytes(&f, 0);
+    f.pool.queue_transfer_m2(&bytes).expect("honest bound queue");
+    assert!(f.pool.queue_transfer_m2(&bytes).is_err(), "double queue accepted");
+    assert!(f.pool.submit_transfer_m2(&bytes).is_err(), "submit while queued accepted");
+    assert!(
+        f.pool
+            .import_confirmed_l1_exit(
+                &mut ledger,
+                &binding,
+                Some(&evidence(vault, pair_nf)),
+                EXIT_HEIGHT,
+            )
+            .is_err(),
+        "exit while queued accepted"
+    );
+    f.pool.flush_epoch(None).expect("flush queued bound spend");
+    assert_eq!(
+        f.pool.spent_registry.lineage(&f.commitments[0]).unwrap().state,
+        LineageState::Spent { how: SpentHow::PoolSpend, height: 0 }
+    );
+    assert!(f
+        .pool
+        .import_confirmed_l1_exit(
+            &mut ledger,
+            &binding,
+            Some(&evidence(vault, pair_nf)),
+            EXIT_HEIGHT,
+        )
+        .is_err());
+}
