@@ -430,8 +430,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 context,
             };
 
+            let allow_reuse = rest.iter().any(|a| a == "--allow-address-reuse");
             let live_opt = if journal_dir.is_some() || btc_rpc_ep.is_some() || xmr_rpc_ep.is_some() {                let journal = match journal_dir {
-                    Some(dir) => Some(SwapJournal::open(&dir).map_err(|e| e.to_string())?),
+                    Some(dir) => Some(if allow_reuse { SwapJournal::open_allowing_address_reuse(&dir) } else { SwapJournal::open(&dir) }.map_err(|e| e.to_string())?),
                     None => None,
                 };
                 let btc_rpc = btc_rpc_ep.map(|ep| {

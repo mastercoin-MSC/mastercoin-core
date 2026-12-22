@@ -35,7 +35,8 @@ Usage:
       [--quantum-safe-hygiene] [--ratchet-start-step <u64>] \\
       [--allow-property <id>] [--rate <sat/vB>] [--max-cost-sats <5000>] \\
       [--max-txs-per-sender <20>] [--max-epoch-budget-sats <500000>] [--epoch-secs <86400>] \\
-      [--budget-wal <path>] [--proxy <host:port> --api-key <key>]
+      [--budget-wal <path> [--create-budget-wal]] [--proxy <host:port> --api-key <key>]
+  (--quantum-safe-hygiene requires --budget-wal; first run also needs --create-budget-wal)
 
   mastercoin-sponsor derive-ratchet \\
       --network <mainnet|testnet|regtest> \\
@@ -318,6 +319,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut proxy_addr: Option<SocketAddr> = None;
     let mut api_key: Option<String> = None;
     let mut budget_wal_path: Option<PathBuf> = None;
+    let mut create_budget_wal = false;
     let mut quantum_safe_hygiene = false;
     let mut ratchet_start_step: Option<u64> = None;
 
@@ -414,6 +416,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 }
                 budget_wal_path = Some(PathBuf::from(p));
             }
+            "--create-budget-wal" => {
+                create_budget_wal = true;
+            }
             "--proxy" => {
                 i += 1;
                 proxy_addr = Some(
@@ -438,6 +443,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--ratchet-start-step requires --quantum-safe-hygiene".to_string(),
         );
     }
+    if create_budget_wal && budget_wal_path.is_none() {
+        return Err("--create-budget-wal requires --budget-wal <path>".to_string());
+    }
+    // No WAL = refuse to run under quantum hygiene (708-F2): ratchet persistence is mandatory.
+    if quantum_safe_hygiene && budget_wal_path.is_none() {
+        return Err(
+            "--quantum-safe-hygiene requires --budget-wal <path>: one-time ratchet steps must persist across restarts (708-F2)"
+                .to_string(),
+        );
+    }
     if !allowed_properties.is_empty() {
         policy.allowed_properties = allowed_properties;
     }
@@ -458,15 +473,30 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         _ => return Err("--proxy and --api-key must be provided together".to_string()),
     };
 
-    let relay = Arc::new(GaslessRelay::with_budget_wal(
-        network,
-        sponsor_key,
-        sponsor_kind,
-        Vec::new(),
-        policy,
-        proxy_client,
-        budget_wal_path,
-    )?);
+    let relay = Arc::new(if create_budget_wal {
+        let path = budget_wal_path
+            .clone()
+            .ok_or_else(|| "--create-budget-wal requires --budget-wal <path>".to_string())?;
+        GaslessRelay::with_new_budget_wal(
+            network,
+            sponsor_key,
+            sponsor_kind,
+            Vec::new(),
+            policy,
+            proxy_client,
+            path,
+        )?
+    } else {
+        GaslessRelay::with_budget_wal(
+            network,
+            sponsor_key,
+            sponsor_kind,
+            Vec::new(),
+            policy,
+            proxy_client,
+            budget_wal_path,
+        )?
+    });
     if quantum_safe_hygiene {
         relay.enable_quantum_hygiene(ratchet_start_step.unwrap_or(0))?;
     }
@@ -679,5 +709,39 @@ mod tests {
             "p2tr".to_string(),
         ])
         .is_err());
+    }
+
+    // Canonical 708-F2 CLI attack: `serve --quantum-safe-hygiene` without `--budget-wal`
+    // previously ran with silently unpersisted ratchet steps. It must refuse to run,
+    // as must a named-but-missing WAL without explicit `--create-budget-wal`.
+    #[test]
+    fn attack_serve_quantum_hygiene_without_budget_wal_refused() {
+        let wif = SecretKey::from_bytes([0x11; 32], Network::Regtest).unwrap().to_wif();
+        let err = cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif.clone(),
+            "--quantum-safe-hygiene".to_string(),
+        ])
+        .expect_err("quantum hygiene without --budget-wal must refuse to run");
+        assert!(err.contains("--budget-wal"), "got: {err}");
+
+        let missing = std::env::temp_dir().join(format!("mastercoin-sponsor-f2-missing-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif.clone(),
+            "--quantum-safe-hygiene".to_string(),
+            "--budget-wal".to_string(),
+            missing.to_string_lossy().to_string(),
+        ])
+        .is_err(), "missing WAL without --create-budget-wal must refuse, not restart at step 0");
+        assert!(!missing.exists(), "refused serve must not recreate the WAL");
+
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif,
+            "--create-budget-wal".to_string(),
+        ])
+        .is_err(), "--create-budget-wal without --budget-wal must refuse");
     }
 }

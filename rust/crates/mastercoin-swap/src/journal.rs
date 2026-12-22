@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, Ordering};
 
+use mastercoin_shielded::wallet_daemon::ShieldedRecipient;
 use mastercoin_wire::hex;
 
 use crate::monero_leg::MoneroNetwork;
@@ -506,6 +507,47 @@ impl SwapJournalRecord {
     }
 }
 
+/// Canonical destination key for the destination-reuse guard. Keys are typed bytes, never
+/// raw user strings, so re-encoding or whitespace variation cannot bypass the guard.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DestinationKey {
+    BtcScriptPubKey(Vec<u8>),
+    XmrRawAddress(String),
+    ShieldedSubaddress([u8; 33]),
+}
+
+impl SwapJournalRecord {
+    /// Extract canonical destination keys from this record (fail-closed on a malformed `msc1...`).
+    pub fn destination_keys(&self) -> Result<Vec<DestinationKey>, SwapError> {
+        let mut keys = Vec::new();
+        if let Some(spk) = &self.btc_claim_dest_spk {
+            if !spk.is_empty() { keys.push(DestinationKey::BtcScriptPubKey(spk.clone())); }
+        }
+        if let Some(spk) = &self.btc_refund_dest_spk {
+            if !spk.is_empty() { keys.push(DestinationKey::BtcScriptPubKey(spk.clone())); }
+        }
+        if let Some(addr) = &self.xmr_claim_dest_address {
+            let t = addr.trim();
+            if !t.is_empty() { keys.push(DestinationKey::XmrRawAddress(t.to_string())); }
+        }
+        if let Some(sh) = &self.shielded_swap {
+            let t = sh.taker_msc1_address.trim();
+            if !t.is_empty() {
+                // Fail closed (708-F1): a non-empty taker shielded address must decode as a
+                // unified `msc1`/`tmsc1`/`rmsc1` recipient. Anything else is refused here,
+                // never silently downgraded to a raw-string destination key.
+                let (_, rec) = ShieldedRecipient::decode_unified_any(t)
+                    .map_err(|e| SwapError::InvalidState(format!("invalid shielded taker_msc1_address: {e}")))?;
+                let spend_pk = match rec { ShieldedRecipient::Primary(p) => p.spend_pk, ShieldedRecipient::Subaddress(s) => s.spend_pk };
+                keys.push(DestinationKey::ShieldedSubaddress(spend_pk));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+}
+
 /// Crash-safe atomic swap journal directory manager.
 ///
 /// Each swap is persisted in `<dir>/<swap_id_hex>.json`. Writes go through a
@@ -514,11 +556,22 @@ impl SwapJournalRecord {
 #[derive(Clone, Debug)]
 pub struct SwapJournal {
     dir: PathBuf,
+    allow_address_reuse: bool,
 }
 
 impl SwapJournal {
     /// Open or create a journal directory (with `0700` permissions on Unix).
+    /// Destination reuse across distinct swaps is refused by default.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, SwapError> {
+        Self::open_inner(dir, false)
+    }
+
+    /// Open with destination reuse explicitly allowed (only via `--allow-address-reuse`).
+    pub fn open_allowing_address_reuse(dir: impl AsRef<Path>) -> Result<Self, SwapError> {
+        Self::open_inner(dir, true)
+    }
+
+    fn open_inner(dir: impl AsRef<Path>, allow_address_reuse: bool) -> Result<Self, SwapError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)
             .map_err(|e| SwapError::InvalidState(format!("create journal dir {}: {e}", dir.display())))?;
@@ -527,7 +580,30 @@ impl SwapJournal {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { dir })
+        Ok(Self { dir, allow_address_reuse })
+    }
+
+    pub fn allow_address_reuse(&self) -> bool { self.allow_address_reuse }
+
+    fn check_destination_reuse(&self, record: &SwapJournalRecord) -> Result<(), SwapError> {
+        // Never skip this check for a same-swap update (708-F1): a phase update that newly
+        // sets a destination already recorded for a DIFFERENT swap must be refused. The
+        // loop below skips only this swap's own prior record, so re-saving the same swap
+        // with unchanged (or fresh) destinations still passes.
+        let new_keys = record.destination_keys()?;
+        if new_keys.is_empty() { return Ok(()); }
+        for existing in self.list()? {
+            if existing.swap_id == record.swap_id { continue; }
+            for k in existing.destination_keys()? {
+                if new_keys.contains(&k) {
+                    return Err(SwapError::InvalidState(format!(
+                        "destination reuse refused: {k:?} already used by swap {} (pass --allow-address-reuse to override)",
+                        hex::encode(&existing.swap_id)
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -538,8 +614,20 @@ impl SwapJournal {
         self.dir.join(format!("{}.json", hex::encode(swap_id)))
     }
 
-    /// Atomically persist `record` with `0600` permissions and full `sync_all`.
+    /// Atomically persist `record`, refusing destination reuse across distinct swaps by default.
     pub fn save(&self, record: &SwapJournalRecord) -> Result<PathBuf, SwapError> {
+        if !self.allow_address_reuse {
+            self.check_destination_reuse(record)?;
+        }
+        self.save_inner(record)
+    }
+
+    /// Persist without the destination-reuse guard (explicit `--allow-address-reuse` opt-in only).
+    pub fn save_allowing_address_reuse(&self, record: &SwapJournalRecord) -> Result<PathBuf, SwapError> {
+        self.save_inner(record)
+    }
+
+    fn save_inner(&self, record: &SwapJournalRecord) -> Result<PathBuf, SwapError> {
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let final_path = self.record_path(&record.swap_id);
         let pid = std::process::id();
@@ -620,6 +708,10 @@ impl SwapJournal {
     /// or an `msc1...` subaddress across swaps links the swaps on-chain.
     /// The same swap re-saving its own record is not reuse.
     pub fn check_address_reuse(&self, record: &SwapJournalRecord) -> Result<(), SwapError> {
+        // Fail closed on a malformed shielded taker address on this path too (708-F1):
+        // canonical key extraction rejects any non-empty `taker_msc1_address` that does
+        // not decode as a unified shielded recipient.
+        record.destination_keys()?;
         let mine = Self::record_destinations(record);
         if mine.is_empty() {
             return Ok(());
@@ -1000,6 +1092,151 @@ mod tests {
         assert!(scrubbed.secrets.is_empty());
         assert_eq!(journal.list().unwrap().len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_destination_reuse_refused_by_default_save() {
+        use mastercoin_shielded::wallet_daemon::HybridShieldedAddress;
+        let dir = std::env::temp_dir().join(format!("mastercoin-swap-journal-reuse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let journal = SwapJournal::open(&dir).expect("open");
+        let mut a = sample_record();
+        a.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xcc]);
+        a.btc_refund_dest_spk = None;
+        journal.save(&a).expect("first save");
+
+        // Distinct swap_id, same BTC claim scriptPubKey -> refused by default.
+        let mut b = sample_record();
+        b.swap_id = sha256(b"reuse-btc");
+        b.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xcc]);
+        b.btc_refund_dest_spk = None;
+        b.xmr_claim_dest_address = None;
+        assert!(journal.save(&b).is_err(), "same BTC claim spk across swaps must be refused");
+        // Whitespace-varied XMR destination -> refused.
+        let mut c = sample_record();
+        c.swap_id = sha256(b"reuse-xmr");
+        c.btc_claim_dest_spk = None; c.btc_refund_dest_spk = None;
+        c.xmr_claim_dest_address = Some("  5dest  ".to_string());
+        assert!(journal.save(&c).is_err(), "whitespace-varied XMR dest must be refused");
+        // Same-swap update and explicit opt-in still work.
+        journal.save(&a).expect("same swap update");
+        journal.save_allowing_address_reuse(&b).expect("explicit reuse opt-in");
+
+        // Shielded: same spend_pk via re-encoded (uppercase + whitespace) msc1 -> refused.
+        let dir2 = std::env::temp_dir().join(format!("mastercoin-swap-journal-shielded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        let j2 = SwapJournal::open(&dir2).expect("open2");
+        let addr = HybridShieldedAddress { spend_pk: [0x02; 33], x25519_pk: [7u8; 32], mlkem768_ek: vec![3u8; 1184] }.encode_unified().expect("encode msc1");
+        let mk = |id: [u8; 32], a: String| {
+            let mut r = sample_record();
+            r.swap_id = id; r.btc_claim_dest_spk = None; r.btc_refund_dest_spk = None; r.xmr_claim_dest_address = None;
+            r.shielded_swap = Some(ShieldedJournalMeta { pool_addr: "pool".into(), expected_pool_id: [1u8; 32], shielded_swap_id: [2u8; 32], asset_id: 3, shielded_amount: 10, refund_epoch: 1, taker_msc1_address: a });
+            r
+        };
+        j2.save(&mk(sha256(b"shielded-a"), addr.clone())).expect("shielded first");
+        assert!(j2.save(&mk(sha256(b"shielded-b"), format!("  {}  ", addr.to_ascii_uppercase()))).is_err(), "re-encoded shielded spend_pk must be refused");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    // Canonical 708-F1 attack: a swap first persisted before its destinations are
+    // populated, then phase-updated to reuse another swap's destination. The old
+    // `record_path(...).exists()` early return accepted the update unchecked.
+    #[test]
+    fn attack_phase_update_destination_reuse_refused() {
+        let dir = std::env::temp_dir().join(format!("mastercoin-swap-journal-phaseupd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let journal = SwapJournal::open(&dir).expect("open");
+
+        // Swap A records its BTC claim + XMR claim destinations.
+        let mut a = sample_record();
+        a.swap_id = sha256(b"phaseupd-a");
+        a.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xa1]);
+        a.btc_refund_dest_spk = None;
+        a.xmr_claim_dest_address = Some("5phaseA".to_string());
+        journal.save(&a).expect("swap A first save");
+
+        // Swap B is persisted early (Proposed) with no destinations yet, so its
+        // journal file exists before any destination is chosen.
+        let mut b = sample_record();
+        b.swap_id = sha256(b"phaseupd-b");
+        b.phase = SwapPhase::Proposed;
+        b.btc_claim_dest_spk = None;
+        b.btc_refund_dest_spk = None;
+        b.xmr_claim_dest_address = None;
+        journal.save(&b).expect("swap B proposed save");
+        assert!(journal.record_path(&b.swap_id).exists());
+
+        // Attack: B's phase update now points its BTC claim at A's destination.
+        let mut b_btc_attack = b.clone();
+        b_btc_attack.phase = SwapPhase::BtcFunded;
+        b_btc_attack.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xa1]);
+        let err = journal.save(&b_btc_attack).expect_err("phase-update BTC destination reuse must be refused");
+        assert!(format!("{err}").contains("destination reuse refused"), "got: {err}");
+
+        // Attack variant: B's phase update reuses A's XMR claim destination.
+        let mut b_xmr_attack = b.clone();
+        b_xmr_attack.phase = SwapPhase::BtcFunded;
+        b_xmr_attack.xmr_claim_dest_address = Some("5phaseA".to_string());
+        assert!(journal.save(&b_xmr_attack).is_err(), "phase-update XMR destination reuse must be refused");
+
+        // The refused updates must not have been persisted over B's record.
+        let on_disk_b = journal.load(&b.swap_id).expect("load B");
+        assert_eq!(on_disk_b.btc_claim_dest_spk, None);
+        assert_eq!(on_disk_b.xmr_claim_dest_address, None);
+
+        // Legitimate flows still work: B updates to fresh destinations, re-saves
+        // unchanged, advances phase keeping its own destinations; A re-saves.
+        let mut b_ok = b.clone();
+        b_ok.phase = SwapPhase::BtcFunded;
+        b_ok.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xb1]);
+        b_ok.xmr_claim_dest_address = Some("5phaseB".to_string());
+        journal.save(&b_ok).expect("B fresh-destination update");
+        journal.save(&b_ok).expect("B unchanged re-save");
+        let mut b_next = b_ok.clone();
+        b_next.phase = SwapPhase::XmrFunded;
+        journal.save(&b_next).expect("B phase advance with own destinations");
+        journal.save(&a).expect("A unchanged re-save");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Canonical 708-F1 msc1 sub-claim: a non-empty `taker_msc1_address` that is not a
+    // valid unified shielded recipient must fail closed, never fall through to a
+    // raw-string destination key.
+    #[test]
+    fn attack_malformed_taker_msc1_fails_closed() {
+        use mastercoin_shielded::wallet_daemon::HybridShieldedAddress;
+        let dir = std::env::temp_dir().join(format!("mastercoin-swap-journal-badmsc1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let journal = SwapJournal::open(&dir).expect("open");
+        let mk = |seed: &[u8], taker: String| {
+            let mut r = sample_record();
+            r.swap_id = sha256(seed);
+            r.btc_claim_dest_spk = None;
+            r.btc_refund_dest_spk = None;
+            r.xmr_claim_dest_address = None;
+            r.shielded_swap = Some(ShieldedJournalMeta { pool_addr: "pool".into(), expected_pool_id: [1u8; 32], shielded_swap_id: [2u8; 32], asset_id: 3, shielded_amount: 10, refund_epoch: 1, taker_msc1_address: taker });
+            r
+        };
+
+        for (seed, bad) in [
+            (b"badmsc1-plain".as_slice(), "not-an-msc1-address".to_string()),
+            (b"badmsc1-xmr".as_slice(), "47CQt9Lxfbby7opa7nw7EQbi1qVsyvDP7Xo7Qow2PddbgK91PBzAPFNUD5mSqQcLsYsDaC3xTA44gr4kKB8KBQaFFFoJmb".to_string()),
+            (b"badmsc1-btc".as_slice(), "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq".to_string()),
+            (b"badmsc1-short".as_slice(), "msc1qqqq".to_string()),
+        ] {
+            let rec = mk(seed, bad);
+            assert!(rec.destination_keys().is_err(), "malformed taker_msc1_address must fail key extraction");
+            assert!(journal.save(&rec).is_err(), "malformed taker_msc1_address must refuse save");
+            assert!(journal.save_guarded(&rec, false).is_err(), "malformed taker_msc1_address must refuse guarded save");
+            assert!(!journal.record_path(&rec.swap_id).exists(), "refused record must not be persisted");
+        }
+        assert_eq!(journal.list().expect("list").len(), 0, "no malformed record may reach disk");
+
+        // Positive control: a well-formed unified shielded address still saves.
+        let addr = HybridShieldedAddress { spend_pk: [0x02; 33], x25519_pk: [7u8; 32], mlkem768_ek: vec![3u8; 1184] }.encode_unified().expect("encode msc1");
+        journal.save(&mk(b"badmsc1-valid", addr)).expect("valid msc1 saves");
         let _ = fs::remove_dir_all(&dir);
     }
 }
