@@ -1,0 +1,38 @@
+name: Foundry EVM CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'contracts/evm/**'
+      - '.github/workflows/foundry-evm.yml'
+  pull_request:
+    paths:
+      - 'contracts/evm/**'
+      - '.github/workflows/foundry-evm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  foundry-evm:
+    name: Foundry (contracts/evm)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts/evm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+      - name: Build contracts
+        run: forge build
+      - name: Run tests
+        run: forge test -vvv
