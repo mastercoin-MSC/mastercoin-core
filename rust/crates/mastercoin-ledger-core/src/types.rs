@@ -47,8 +47,9 @@ pub const BABY_BEAR_P: u32 = 0x7800_0001;
 pub const NOTE_TREE_DEPTH: usize = 20;
 /// Historical Merkle roots a proof may reference (spec §2.1).
 pub const MAX_HISTORICAL_MERKLE_ROOTS: usize = 128;
-/// Intake cap for one STARK proof blob: 128 KiB (spec §2.3).
-pub const MAX_STARK_PROOF_BYTES: usize = 131_072;
+/// Intake cap for one STARK proof blob: 256 KiB (spec §2.3; raised
+/// from 128 KiB per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026).
+pub const MAX_STARK_PROOF_BYTES: usize = 262_144;
 /// Intake cap for the encrypted memo blob (spec §3.1).
 pub const MAX_ENCRYPTED_MEMO_BYTES: usize = 512;
 /// The empty note leaf; never a valid output commitment (spec §1.2).

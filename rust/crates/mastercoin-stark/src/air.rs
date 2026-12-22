@@ -399,7 +399,8 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for TransferAir {
             }
         }
 
-        // Carry-ripple conservation (§2.2.5), top carry forced 0.
+        // Carry-ripple conservation (§2.2.5), signed carries in
+        // {-2, -1, 0, 1, 2}, top carry forced 0.
         let mode: E<AB> = p(7);
         let is_shield = mode.clone() * (k(2) - mode.clone());
         let is_unshield = mode.clone() * (mode - E::<AB>::ONE) * k(1006632961);
@@ -417,8 +418,21 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for TransferAir {
                 + carry_out.clone() * k(65536);
             builder.assert_eq(lhs, rhs);
             if kk < 3 {
+                // Signed carries in {-2, -1, 0, 1, 2} (spec §2.2.5,
+                // Antony approval t794s2755, 9:15 AM ET 22 Dec 2026;
+                // matches balance.rs): c(c-1)(c+1)(c-2)(c+2) == 0.
+                // Negative carries are field elements p-1 and p-2.
+                // Degree 5, still below the AIR's degree-9 maximum
+                // (degree-7 row selectors times degree-2 bindings),
+                // so the quotient chunk count is unchanged.
                 let c = v(C_CARRY + kk);
-                builder.assert_zero(c.clone() * (c.clone() - E::<AB>::ONE) * (c - k(2)));
+                builder.assert_zero(
+                    c.clone()
+                        * (c.clone() - E::<AB>::ONE)
+                        * (c.clone() + E::<AB>::ONE)
+                        * (c.clone() - k(2))
+                        * (c + k(2)),
+                );
             }
             carry_in = carry_out;
         }

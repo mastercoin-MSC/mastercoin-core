@@ -4,7 +4,8 @@
 //! grinding/soundness, and a conservation forgery attempt.
 
 use mastercoin_ledger_core::{
-    LedgerError, LedgerNetwork, PrivateDeltaMode, MAX_STARK_PROOF_BYTES,
+    LedgerError, LedgerNetwork, PrivateDeltaMode, BABY_BEAR_P, MAX_STARK_PROOF_BYTES,
+    NOTE_TREE_DEPTH,
 };
 use mastercoin_stark::digest::StarkDigest;
 use mastercoin_stark::params::{
@@ -12,8 +13,8 @@ use mastercoin_stark::params::{
 };
 use mastercoin_stark::poseidon2::{hash_note, hash_pk};
 use mastercoin_stark::{
-    keypair_from_seed, prove_private_transfer, verify_stark_proof, InputNoteWitness, NoteTree,
-    OutputNoteWitness, TransferWitness,
+    check_conservation_u64, keypair_from_seed, prove_private_transfer, verify_stark_proof,
+    InputNoteWitness, NoteTree, OutputNoteWitness, TransferWitness,
 };
 
 const NET: LedgerNetwork = LedgerNetwork::Signet;
@@ -260,4 +261,150 @@ fn attack_conservation_forgery_mint_refused() {
         &w,
     )
     .is_err());
+}
+
+/// One real input note of `in_amount` (in a fresh tree) plus a
+/// dummy, spent to `out_amounts`.
+fn spend_witness(in_amount: u64, out_amounts: [u64; 2]) -> (TransferWitness, [u8; 32]) {
+    let mut tree = NoteTree::new(NET);
+    let (sk, _pk) = keypair_from_seed(NET, &[7u8; 32]);
+    let (_sk_out, pk_out) = keypair_from_seed(NET, &[8u8; 32]);
+    let mut input = InputNoteWitness {
+        is_dummy: false,
+        amount: in_amount,
+        secret_key: sk,
+        salt: dg(111),
+        path_bits: [false; NOTE_TREE_DEPTH],
+        siblings: [StarkDigest::zero(); NOTE_TREE_DEPTH],
+    };
+    let cm = input.commitment(NET, ASSET);
+    let idx = tree.push(cm);
+    let (bits, siblings) = tree.path(idx);
+    input.path_bits = bits;
+    input.siblings = siblings;
+    let root = tree.root().to_bytes();
+    let w = TransferWitness {
+        inputs: [input, InputNoteWitness::dummy(dg(303), dg(404))],
+        outputs: [
+            OutputNoteWitness { amount: out_amounts[0], pk_hash: pk_out, salt: dg(505) },
+            OutputNoteWitness {
+                amount: out_amounts[1],
+                pk_hash: hash_pk(NET, &dg(606)),
+                salt: dg(707),
+            },
+        ],
+    };
+    (w, root)
+}
+
+/// Signed carries (Antony approval t794s2755, 9:15 AM ET 22 Dec
+/// 2026): an honest transfer that borrows across a limb must prove
+/// AND verify end to end. Spending 65536 as 65535 + 1 needs carry
+/// -1 at limb 0 in all three modes.
+#[test]
+fn borrow_across_limb_proves_and_verifies() {
+    // Transfer: 65536 -> 65535 + 1.
+    let (w, root) = spend_witness(65_536, [65_535, 1]);
+    let (stmt, proof) = prove_private_transfer(
+        NET,
+        ASSET,
+        PrivateDeltaMode::Transfer,
+        0,
+        None,
+        root,
+        &w,
+    )
+    .expect("honest borrow transfer proves");
+    println!(
+        "measured stark proof size (borrow transfer): {} bytes (cap {})",
+        proof.len(),
+        MAX_STARK_PROOF_BYTES
+    );
+    assert!(proof.len() <= MAX_STARK_PROOF_BYTES, "proof {} exceeds cap", proof.len());
+    verify_stark_proof(NET, &stmt, &proof).expect("honest borrow transfer verifies");
+
+    // Shield: delta 65536 -> 65535 + 1 (two dummies in).
+    let tree = NoteTree::new(NET);
+    let (_sk_b, pk_b) = keypair_from_seed(NET, &[2u8; 32]);
+    let w = TransferWitness {
+        inputs: [
+            InputNoteWitness::dummy(dg(101), dg(202)),
+            InputNoteWitness::dummy(dg(303), dg(404)),
+        ],
+        outputs: [
+            OutputNoteWitness { amount: 65_535, pk_hash: pk_b, salt: dg(505) },
+            OutputNoteWitness { amount: 1, pk_hash: hash_pk(NET, &dg(606)), salt: dg(707) },
+        ],
+    };
+    let (stmt, proof) = prove_private_transfer(
+        NET,
+        ASSET,
+        PrivateDeltaMode::Shield,
+        65_536,
+        Some([2u8; 33]),
+        tree.root().to_bytes(),
+        &w,
+    )
+    .expect("honest borrow shield proves");
+    assert!(proof.len() <= MAX_STARK_PROOF_BYTES, "proof {} exceeds cap", proof.len());
+    verify_stark_proof(NET, &stmt, &proof).expect("honest borrow shield verifies");
+
+    // Unshield: 65536 -> 65534 + 1 out, 1 unshielded. Limb 0 needs
+    // 65534 + 1 + 1 = 65536 against input limb 0, so it borrows too.
+    let (w, root) = spend_witness(65_536, [65_534, 1]);
+    let (stmt, proof) = prove_private_transfer(
+        NET,
+        ASSET,
+        PrivateDeltaMode::Unshield,
+        1,
+        Some([2u8; 33]),
+        root,
+        &w,
+    )
+    .expect("honest borrow unshield proves");
+    assert!(proof.len() <= MAX_STARK_PROOF_BYTES, "proof {} exceeds cap", proof.len());
+    verify_stark_proof(NET, &stmt, &proof).expect("honest borrow unshield verifies");
+}
+
+/// Adversarial counterpart: a carry outside {-2, -1, 0, 1, 2} or a
+/// nonzero top carry has no satisfying trace. The AIR range
+/// constraint is c(c-1)(c+1)(c-2)(c+2) == 0 over BabyBear; check it
+/// is zero exactly on the signed range (negative carries are
+/// p-1 / p-2) and nonzero for 3 / -3 and neighbours. No u64 amounts
+/// can force |carry| = 3 through the prover (|limb diff| <=
+/// 3*65535 + 2 = 196607 < 3*65536), so the prover/conservation
+/// refusal is exercised with a nonzero top carry (u64 wrap mint).
+#[test]
+fn attack_carry_outside_signed_range_and_nonzero_top_refused() {
+    let p = u64::from(BABY_BEAR_P);
+    let carry_poly = |c: u64| -> u64 {
+        let factors = [c, (c + p - 1) % p, (c + 1) % p, (c + p - 2) % p, (c + 2) % p];
+        factors.iter().fold(1u64, |acc, &f| (acc * f) % p)
+    };
+    for c in [p - 2, p - 1, 0, 1, 2] {
+        assert_eq!(carry_poly(c), 0, "carry {c} must be in the signed range");
+    }
+    for c in [3, p - 3, 4, p - 4, 65_536] {
+        assert_ne!(carry_poly(c), 0, "carry {c} must be outside the signed range");
+    }
+    // Nonzero top carry: in = u64::MAX, shield 1 more, out = 0 only
+    // "balances" with top carry 1 (mod-2^64 wrap), so it refuses.
+    assert!(matches!(
+        check_conservation_u64([u64::MAX, 0], [0, 0], PrivateDeltaMode::Shield, 1),
+        Err(LedgerError::InvalidStarkProof)
+    ));
+    let (w, root) = spend_witness(u64::MAX, [0, 0]);
+    assert!(
+        prove_private_transfer(
+            NET,
+            ASSET,
+            PrivateDeltaMode::Shield,
+            1,
+            Some([2u8; 33]),
+            root,
+            &w,
+        )
+        .is_err(),
+        "nonzero-top-carry wrap mint must never produce a proof"
+    );
 }

@@ -67,8 +67,9 @@ pub const PINNED_PLONKY3_VERSION: &str = "=0.8.0";
 /// Trace geometry: one Poseidon2 permutation per row over
 /// `TRACE_HEIGHT` rows (52 scheduled permutations + 16 limb
 /// range-check rows, padded). Proof size is measured by the
-/// `proof_size_within_cap` test and must stay under
-/// `MAX_STARK_PROOF_BYTES` (131072).
+/// `valid_proof_verifies_and_fits_cap` test and must stay under
+/// `MAX_STARK_PROOF_BYTES` (262144 = 256 KiB; raised from 131072 per
+/// Antony approval t794s2755, 9:15 AM ET 22 Dec 2026).
 pub const TRACE_HEIGHT: usize = 128;
 pub const LOG_TRACE_HEIGHT: usize = 7;
 pub const FRI_LOG_FINAL_POLY_LEN: usize = 0;

@@ -46,8 +46,10 @@ pub enum LedgerError {
     /// The `PrivateProofVerifier` refused the STARK proof for the
     /// statement (including the fail-closed `RejectPrivateProofs`).
     InvalidStarkProof,
-    /// `stark_proof` exceeded `MAX_STARK_PROOF_BYTES` (DoS ceiling,
-    /// checked before any verification work).
+    /// `stark_proof` exceeded `MAX_STARK_PROOF_BYTES` (262144 =
+    /// 256 KiB DoS ceiling, checked before any verification work;
+    /// raised from 131072 per Antony approval t794s2755,
+    /// 9:15 AM ET 22 Dec 2026).
     ProofTooLarge,
     /// A `[u8; 32]` digest carried a 4-byte word `>= BABY_BEAR_P`; such
     /// an alias of a canonical digest must never reach the spent set.

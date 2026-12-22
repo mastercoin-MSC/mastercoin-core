@@ -117,9 +117,10 @@ A single fixed-shape **`2-in / 2-out`** univariate AIR (`p3-uni-stark`) handles 
 - **Per Output ($j \in \{0, 1\}$):** `out_amount_j: u64` (64 boolean bits $\to$ 4 `u16` limbs), `out_pk_hash_j: [BabyBear; 8]`, `out_salt_j: [BabyBear; 8]`.
   4. `H_note(asset_id, out_amount_j, out_pk_hash_j, out_salt_j) == public.new_commitment_j`.
 - **Exact `u64` Carry-Ripple Balance Conservation (Zero Mod-$p$ Wrap):**
-  5. Define `shield_limb[k] = is_mode_1 * delta_limb[k]` and `unshield_limb[k] = is_mode_2 * delta_limb[k]`. Across limbs $k = 0..3$ (LSB to MSB) with carries $c_0, c_1, c_2 \in \{0, 1, 2\}$ ($c_k(c_k - 1)(c_k - 2) = 0$) and **top carry $c_3 = 0$**:
+  5. Define `shield_limb[k] = is_mode_1 * delta_limb[k]` and `unshield_limb[k] = is_mode_2 * delta_limb[k]`. Across limbs $k = 0..3$ (LSB to MSB) with signed carries $c_0, c_1, c_2 \in \{-2, -1, 0, 1, 2\}$ ($c_k(c_k - 1)(c_k + 1)(c_k - 2)(c_k + 2) = 0$; negative carries are the field elements $p - 1$ and $p - 2$) and **top carry $c_3 = 0$**:
+     *(Amended 22 Dec 2026 per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026: carries were $\{0, 1, 2\}$ with $c_k(c_k - 1)(c_k - 2) = 0$, which refuses honest transfers that borrow across a limb, e.g. spending $65536$ as $65535 + 1$ needs $c_0 = -1$. The signed range $\{-2, -1, 0, 1, 2\}$ matches `balance.rs` `check_conservation_limbs` and is complete for honest transfers: with three addends per side, the telescoped carry is a difference of two values in $\{0, 1, 2\}$.)*
      $$\text{in}_{0,k} + \text{in}_{1,k} + \text{shield}_k + c_{k-1} == \text{out}_{0,k} + \text{out}_{1,k} + \text{unshield}_k + 65536 \cdot c_k$$
-     Since max limb sum $3 \times 65535 + 2 = 196{,}607 \ll p = 2{,}013{,}265{,}921$, equality in $\mathbb{F}_p$ holds **if and only if** exact integer conservation holds in $\mathbb{Z}$ with zero `u64` overflow.
+     Since max limb sum $3 \times 65535 + 2 = 196{,}607 \ll p = 2{,}013{,}265{,}921$ (and, with signed carries, both sides stay within a few hundred thousand of zero in absolute value, still $\ll p$), equality in $\mathbb{F}_p$ holds **if and only if** exact integer conservation holds in $\mathbb{Z}$ with zero `u64` overflow.
 - **Trace Geometry & Zero-Knowledge Masking:**
   - `52` Poseidon2 rows (`2 × 24` input + `2 × 2` output) using `p3-poseidon2-air::Poseidon2Cols` (`SBOX_DEGREE = 7`, `SBOX_REGISTERS = 2` $\implies$ max constraint degree **3**) + `4` bit-decomposition / conservation rows = `56` active rows, padded to `64` active rows (`N_active = 64`), plus randomizer rows via **`HidingFriPcs` + dual `MerkleTreeHidingMmcs`** (`N_total = 128` or `256`, width $\approx 310$ columns, raw trace $\approx 155\text{--}310\text{ KB}$).
   - **Mandatory ZK Wiring Rule:** Standard `TwoAdicFriPcs` is *not* zero-knowledge (opened LDE leaves leak trace evaluations). Both `ValMmcs` and `ChallengeMmcs` **must** use `MerkleTreeHidingMmcs` wrapped in `HidingFriPcs` seeded from OS CSPRNG.
@@ -160,7 +161,7 @@ bincode = "1.3"
   - **FRI Config (`FriParameters`):** `log_blowup = 4` (blowup $16\times$, rate $\rho = 1/16$), `num_queries = 34` ($34 \times 4 = \mathbf{136\text{ bits}}$ pure query soundness before PoW), `query_proof_of_work_bits = 16` ($+16$ classical / $+8$ Grover quantum bits $\implies \mathbf{144\text{-bit}}$ PQ conjectured soundness), `max_log_arity = 3`.
   - **In-Circuit Sponge Security:** `Poseidon2BabyBear<24>` capacity $= 8 \times 30.91 = 247.3$ bits; 8-limb digest $= 247.3$ bits ($\approx 2^{123.6}$ quantum oracle calls $\times 2^{13}$ permutation T-gates $\approx 2^{136.6}$ quantum gates, exceeding NIST PQ Category-1's $2^{128}$ gate floor).
 - **Expected Performance (M2/M3 MacBook or `vo-lenovo` AVX2, `--release`):**
-  - **Proof Size:** **~52 – 74 KB** (enforced intake cap `MAX_STARK_PROOF_BYTES = 131_072` = 128 KB).
+  - **Proof Size:** **measured size reported by `valid_proof_verifies_and_fits_cap`** (the earlier ~52-74 KB estimate did not survive the 608-column trace at constraint degree 9) (enforced intake cap `MAX_STARK_PROOF_BYTES = 262_144` = 256 KiB; raised from `131_072` = 128 KiB per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026, because the 608-column trace at constraint degree 9 serializes above 128 KiB — the measured proof size is reported by `valid_proof_verifies_and_fits_cap` in `mastercoin-stark/tests/stark_plonky3_attack_suite.rs`). FRI parameters are unchanged by the cap raise.
   - **Laptop Prove Time:** **~0.06 – 0.15 seconds (60 – 150 ms)**.
   - **Verify Time:** **~1.8 – 4.0 ms**.
 
@@ -184,7 +185,7 @@ To keep `mastercoin-ledger-core` **100% `std`-only** and keep all 35+ Slice A/B 
 ```rust
 pub const MESSAGE_TAG_SHIELD: u8 = 0x04;
 pub const MAX_HISTORICAL_MERKLE_ROOTS: usize = 128;
-pub const MAX_STARK_PROOF_BYTES: usize = 131_072; // 128 KiB DoS ceiling
+pub const MAX_STARK_PROOF_BYTES: usize = 262_144; // 256 KiB DoS ceiling (raised from 131_072 per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -264,7 +265,7 @@ Following `#748` Slice A rules, every test pairs a valid liveness assertion with
 | 3 | `attack_conservation_u64_and_mod_p_wrap_mint_refused` | Witness `out_0 = in_0 + p` (mod-$p$ wrap), `out_0 + out_1 = 2^64 + in_0` (`u64` wrap), or `Unshield` exceeding `shielded_pool_supply[asset]`. | `Err(InvalidStarkProof)` / `Err(AmountOverflow)` / `Err(ShieldedTurnstileExceeded)` |
 | 4 | `attack_cross_asset_note_mix_refused` | Spend input note committed to `asset_id = 2` while declaring public `statement.asset = 1`. | `Err(InvalidStarkProof)` (`cm_in` mismatch) |
 | 5 | `attack_forged_or_evicted_merkle_root_refused` | Prove valid note membership against an attacker-built Merkle root never produced by `LedgerState` (or evicted past `128`-root window). | `Err(UnknownMerkleRoot)` |
-| 6 | `attack_malformed_truncated_mutated_and_oversized_fri_proof_refused` | Flip 1 bit in FRI query opening, OOD evaluation, or PoW nonce; truncate bytes; or send `131_073`-byte proof blob. | `Err(InvalidStarkProof)` / `Err(ProofTooLarge)` |
+| 6 | `attack_malformed_truncated_mutated_and_oversized_fri_proof_refused` | Flip 1 bit in FRI query opening, OOD evaluation, or PoW nonce; truncate bytes; or send `262_145`-byte proof blob (`MAX_STARK_PROOF_BYTES + 1`; was `131_073` before the 256 KiB cap raise per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026). | `Err(InvalidStarkProof)` / `Err(ProofTooLarge)` |
 | 7 | `attack_cross_network_and_chain_id_proof_replay_refused` | Replay a valid Signet (`0x02`, `0x4D53_4302`) `PrivateTransfer` or `Unshield` proof on Mainnet (`0x00`) or Testnet (`0x01`). | `Err(InvalidStarkProof)` / `Err(UnknownMerkleRoot)` |
 | 8 | `attack_reorg_unwind_and_wal_replay_never_resurrect_nullifier` | Spend `nf_0`, anchor epoch $E$, apply `UnwindEpoch { epoch: E }`, replay WAL from bytes, and re-submit `nf_0`. | `Err(NullifierAlreadySpent)` (`I9`: unwind never rolls back transitions) |
 | 9 | `attack_unshield_recipient_substitution_malleability_refused` | Intercept valid `Unshield` proof for David's `AccountId` and replace `bound_account` with attacker's `AccountId`. | `Err(InvalidStarkProof)` (17-limb `account_binding` public input fails) |

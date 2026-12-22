@@ -515,12 +515,26 @@ fn attack_malformed_truncated_mutated_and_oversized_fri_proof_refused() {
     assert!(matches!(r, Err(LedgerError::InvalidStarkProof)), "got {r:?}");
 
     // One byte over the intake cap: refused by size, before verify.
+    // Cap raised to 262_144 = 256 KiB per Antony approval t794s2755,
+    // 9:15 AM ET 22 Dec 2026, so oversized is now 262_145 bytes.
     let mut oversized = as_private(&h.transfer_tx(500, 600));
     oversized.stark_proof = vec![0u8; MAX_STARK_PROOF_BYTES + 1];
     let r = h.apply_private(&Transition::PrivateTransfer(oversized));
     assert!(
         matches!(r, Err(LedgerError::ProofTooLarge)),
-        "131_073-byte proof must refuse as ProofTooLarge, got {r:?}"
+        "262_145-byte proof must refuse as ProofTooLarge, got {r:?}"
+    );
+    // The old oversized size (131_073 bytes, one over the former
+    // 128 KiB cap) now passes the size gate: it must be refused by
+    // the verifier as InvalidStarkProof, never as ProofTooLarge,
+    // and never accepted.
+    let mut formerly_oversized = as_private(&h.transfer_tx(500, 600));
+    formerly_oversized.stark_proof = vec![0u8; 131_073];
+    let r = h.apply_private(&Transition::PrivateTransfer(formerly_oversized));
+    assert!(
+        matches!(r, Err(LedgerError::InvalidStarkProof)),
+        "131_073-byte proof must pass the 256 KiB size gate and refuse as \
+         InvalidStarkProof (not ProofTooLarge, not accepted), got {r:?}"
     );
     assert_eq!(h.state.note_count(), notes, "every refusal changes nothing");
     h.assert_conservation();

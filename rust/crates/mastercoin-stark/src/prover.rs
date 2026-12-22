@@ -2,7 +2,8 @@
 //! the 128-row trace natively, runs `p3-uni-stark::prove` under
 //! the hiding PCS, and serializes with bincode. Refuses witnesses
 //! `statement_for_witness` rejects, and refuses to emit a proof
-//! over `MAX_STARK_PROOF_BYTES`.
+//! over `MAX_STARK_PROOF_BYTES` (262144 = 256 KiB; raised from
+//! 131072 per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026).
 
 use crate::air::*;
 use crate::config::{prover_config, Val};
@@ -13,7 +14,7 @@ use crate::public_inputs::build_public_inputs;
 use crate::witness::{statement_for_witness, TransferWitness};
 use mastercoin_ledger_core::{
     AccountId, Amount, AssetId, LedgerError, LedgerNetwork, PrivateDeltaMode,
-    PrivateTransferStatement, MAX_STARK_PROOF_BYTES, NOTE_TREE_DEPTH,
+    PrivateTransferStatement, BABY_BEAR_P, MAX_STARK_PROOF_BYTES, NOTE_TREE_DEPTH,
 };
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
@@ -65,24 +66,46 @@ pub fn prove_private_transfer(
         witness.outputs[1].amount,
     ];
     let limbs: [[u32; 4]; 4] = core::array::from_fn(|n| limbs_lsb(amounts[n]));
-    // Carries for the ripple (mirrors the AIR equations).
+    // Signed carries for the ripple (mirrors the AIR equations and
+    // balance.rs `check_conservation_limbs`; spec §2.2.5, Antony
+    // approval t794s2755, 9:15 AM ET 22 Dec 2026). Computed as i64
+    // so a borrow yields a negative carry, encoded as the field
+    // element p + c. Refuses (never wraps) any carry outside
+    // {-2, -1, 0, 1, 2} or a nonzero top carry.
     let delta_limbs = limbs_lsb(delta_amount);
     let (sh, un) = match mode {
-        PrivateDeltaMode::Shield => (1u64, 0u64),
+        PrivateDeltaMode::Shield => (1i64, 0i64),
         PrivateDeltaMode::Unshield => (0, 1),
         PrivateDeltaMode::Transfer => (0, 0),
     };
     let mut carries = [0u32; 3];
-    let mut carry_in = 0u64;
+    let mut carry_in: i64 = 0;
     for k in 0..4 {
-        let lhs = limbs[0][k] as u64
-            + limbs[1][k] as u64
-            + sh * delta_limbs[k] as u64
+        let lhs = i64::from(limbs[0][k])
+            + i64::from(limbs[1][k])
+            + sh * i64::from(delta_limbs[k])
             + carry_in;
-        let base = limbs[2][k] as u64 + limbs[3][k] as u64 + un * delta_limbs[k] as u64;
-        let c = lhs.wrapping_sub(base) / 65536;
+        let base =
+            i64::from(limbs[2][k]) + i64::from(limbs[3][k]) + un * i64::from(delta_limbs[k]);
+        let diff = lhs - base;
+        if diff % 65_536 != 0 {
+            return Err(LedgerError::InvalidStarkProof);
+        }
+        let c = diff / 65_536;
+        if !(-2..=2).contains(&c) {
+            return Err(LedgerError::InvalidStarkProof);
+        }
+        if k == 3 && c != 0 {
+            // Top carry c_3 is forced zero.
+            return Err(LedgerError::InvalidStarkProof);
+        }
         if k < 3 {
-            carries[k] = c as u32;
+            carries[k] = if c >= 0 {
+                c as u32
+            } else {
+                // Negative carry as field element p + c (p-1 or p-2).
+                (i64::from(BABY_BEAR_P) + c) as u32
+            };
         }
         carry_in = c;
     }
