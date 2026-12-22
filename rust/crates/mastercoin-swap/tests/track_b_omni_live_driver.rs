@@ -827,19 +827,18 @@ fn test_refund_broadcasts_after_csv_maturity_and_journals() {
         Duration::from_secs(5),
     )
     .expect("mature omni CSV refund");
-    assert_eq!(updated.phase, SwapPhase::BtcRefunded);
+    assert_eq!(updated.phase, SwapPhase::BtcRefundBroadcast);
     assert!(updated.btc_refund_txid.is_some());
     assert_eq!(state.lock().unwrap().broadcast_hexes.len(), 1);
     // Terminal: replaying either driver is a no-op (exactly one spend).
-    let again = drive_omni_claim_and_sweep(
+    let again = drive_omni_csv_refund(
         &journal,
         &swap_id,
         &btc_rpc,
-        None,
         Duration::from_millis(10),
         Duration::from_secs(2),
     )
-    .expect("terminal record replay");
+    .expect("broadcast refund settles at the confirmation floor");
     assert_eq!(again.phase, SwapPhase::BtcRefunded);
     assert_eq!(state.lock().unwrap().broadcast_hexes.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1180,7 +1179,7 @@ fn test_track_b_live_omni_signet_xmr_stagenet_rehearsal() {
         done.xmr_sweep_txid
     );
     if xmr_funded {
-        assert_eq!(done.phase, SwapPhase::XmrSwept);
+        assert_eq!(done.phase, SwapPhase::XmrSweepBroadcast);
     } else {
         assert_eq!(done.phase, SwapPhase::BtcClaimed);
     }
@@ -1227,7 +1226,7 @@ fn test_track_b_live_omni_signet_xmr_stagenet_rehearsal() {
             refunded.phase.as_str(),
             refunded.btc_refund_txid
         );
-        assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
+        assert_eq!(refunded.phase, SwapPhase::BtcRefundBroadcast);
     }
 
     stop_miner.store(true, Ordering::Relaxed);

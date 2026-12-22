@@ -1091,18 +1091,19 @@ pub fn resume_swap_from_journal(
     // witness[0] completed under the maker's spend share reveals
     // `s_maker` against the journaled refund presig, and `t + s_maker`
     // is the lock spend key.
-    if rec.role == SwapRole::Taker {
-        let funding_txid = rec.btc_funding_txid.clone().ok_or_else(|| {
-            SwapError::InvalidState("taker journal missing btc_funding_txid".to_string())
-        })?;
-        let funding_vout = rec.btc_funding_vout.ok_or_else(|| {
-            SwapError::InvalidState("taker journal missing btc_funding_vout".to_string())
-        })?;
+    'b4: {
+        if rec.role != SwapRole::Taker || force_refund {
+            break 'b4;
+        }
+        let (Some(funding_txid), Some(funding_vout)) =
+            (rec.btc_funding_txid.clone(), rec.btc_funding_vout)
+        else {
+            break 'b4;
+        };
         if btc_rpc.get_tx_out(&funding_txid, funding_vout)?.is_some() {
-            return Err(SwapError::InvalidState(
-                "swap funding UTXO is still unspent; taker XMR refund requires the maker dual-key BTC refund first"
-                    .to_string(),
-            ));
+            // No refund spend yet: the generic paths below decide
+            // (persisted-secret sweep or the unspent-lock error).
+            break 'b4;
         }
         let (spend_txid, spend_bhash) = match rec.btc_refund_txid.clone() {
             Some(txid) => (txid, None),
@@ -1138,13 +1139,9 @@ pub fn resume_swap_from_journal(
                 ))
             })?;
         if spend_input.witness.len() == 1 {
-            // Key-path claim (the taker's own BTC claim): the Bitcoin
-            // leg settled to the taker and the XMR belongs to the
-            // maker's sweep. There is no taker XMR refund.
-            rec.btc_claim_txid = Some(spend_txid);
-            rec.phase = SwapPhase::BtcClaimed;
-            journal.save(&rec)?;
-            return Ok(rec);
+            // Key-path claim, not a dual-key refund: fall through to
+            // the generic F3-floored witness-extraction/sweep path.
+            break 'b4;
         }
         if spend_input.witness.len() != 4 {
             return Err(SwapError::InvalidProof(format!(

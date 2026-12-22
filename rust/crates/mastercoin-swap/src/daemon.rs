@@ -1755,7 +1755,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         // propose time; it is available only via POST /swap/claim_presig
         // after the refund presig is registered and XMR funding verifies.
         // Offline (no-live) negotiation keeps the legacy inline presig.
-        let presig_fields = if st.live.is_some() {
+        let presig_fields = if st
+            .live
+            .as_ref()
+            .map(|l| l.btc_rpc.is_some() && l.xmr_rpc.is_some())
+            .unwrap_or(false)
+        {
             r#","claim_presig_deferred":true"#.to_string()
         } else {
             format!(
@@ -2200,6 +2205,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 (st0.live.clone(), st0.records.get(&swap_id).cloned())
             };
             if let (Some(live), Some(rec0)) = (&live_snap, &rec_snap) {
+                if rec0.claimed {
+                    write_error(stream, "409 Conflict", "swap already settled; cannot update funding");
+                    return;
+                }
                 if let (Some(btc_rpc), Some(txid)) = (&live.btc_rpc, &btc_txid) {
                     let vout = btc_vout.unwrap_or(0);
                     let expected_spk_hex = hex::encode(p2tr_spk_from_xonly(&rec0.btc_output_xonly));
