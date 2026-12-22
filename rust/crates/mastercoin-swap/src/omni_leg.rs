@@ -57,10 +57,33 @@ pub const MAX_BTC_REFUND_RACE_PROBABILITY: f64 = 1e-6;
 ///
 /// Each next block is Bitcoin with probability
 /// `p = (1/10) / (1/10 + 1/2) = 1/6`, so the race is negative-binomial:
-/// `sum_{i=0}^{n-1} C(k+i-1, i) p^k (1-p)^i`. For very large parameters a
-/// normal approximation to that distribution is used instead of an
-/// unbounded summation (742-F1).
+/// `sum_{i=0}^{n-1} C(k+i-1, i) p^k (1-p)^i`.
+///
+/// The sum is evaluated in log space (log-recurrence with online
+/// log-sum-exp accumulation). Seeding the recurrence in linear space
+/// with `p.powi(k)` underflows f64 to 0.0 for `k >= ~430`
+/// (`(1/6)^430 < 1e-334`), which pinned every term at zero and let
+/// [`validate_timeout_ordering`] accept configurations whose true
+/// race probability is far above the tolerated bound (QA B1 on
+/// PR #747). In log space no term is materialised until the final
+/// scaled exponentiation, so the computation is exact (to f64
+/// rounding) for the whole BIP-68 CSV range `1..=65535`: there the
+/// mean is `5k <= 327675`, so every central case has
+/// `n <= EXACT_TERM_LIMIT` and takes the exact path, and any
+/// `n > EXACT_TERM_LIMIT` lies hundreds of sigma above the mean,
+/// where the probability is 1.
+///
+/// Only parameters beyond any on-chain CSV (`n` above the exact term
+/// limit with `k` correspondingly huge) fall back to the pre-existing
+/// conservative normal-approximation step: 0.0 only below -6 sigma,
+/// 1.0 otherwise. That step never underestimates a probability the
+/// exact sum would place above [`MAX_BTC_REFUND_RACE_PROBABILITY`],
+/// so the guard stays as strict as or stricter than the exact bound.
 pub fn btc_refund_race_probability(csv_refund_blocks: u32, xmr_min_confs: u64) -> f64 {
+    // Upper bound on exact summation terms. Covers the whole BIP-68
+    // range (see above) while keeping the loop bounded.
+    const EXACT_TERM_LIMIT: u64 = 1_000_000;
+
     let k = csv_refund_blocks as u64;
     if k == 0 {
         return 1.0;
@@ -69,37 +92,48 @@ pub fn btc_refund_race_probability(csv_refund_blocks: u32, xmr_min_confs: u64) -
     if n == 0 {
         return 0.0;
     }
-    // Mean / variance of Monero blocks seen before the k-th Bitcoin block.
-    let mu = 5.0 * k as f64;
-    let sigma = (30.0 * k as f64).sqrt();
-    if k > 2000 || n > 200_000 {
-        // Normal approximation: P(NB <= n-1) ~ Phi((n - mu) / sigma),
-        // evaluated only through conservative sigma thresholds so no
-        // error-function implementation is needed.
+    if n > EXACT_TERM_LIMIT {
+        // Mean / standard deviation of Monero blocks seen before the
+        // k-th Bitcoin block. Conservative normal-approximation step
+        // (unchanged semantics): evaluated only through sigma
+        // thresholds so no error-function implementation is needed.
+        // `z < -6` here forces `5k > n > EXACT_TERM_LIMIT`, i.e. a
+        // huge `k` whose distribution is normal to far better than
+        // the gap between Phi(-6) ~ 1e-9 and the 1e-6 bound.
+        let mu = 5.0 * k as f64;
+        let sigma = (30.0 * k as f64).sqrt();
         let z = (n as f64 - mu) / sigma;
-        return if z < -6.0 {
-            0.0
-        } else if z > 0.0 {
-            1.0
-        } else {
-            // Between -6 sigma and the mean the probability is far above
-            // the tolerated bound for any sound configuration.
-            1.0
-        };
+        return if z < -6.0 { 0.0 } else { 1.0 };
     }
-    let p: f64 = 1.0 / 6.0;
-    let q: f64 = 1.0 - p;
-    // term_i = C(k+i-1, i) p^k q^i, updated by recurrence.
-    let mut term = p.powi(csv_refund_blocks as i32);
-    let mut sum = term;
+    // log term_i = log C(k+i-1, i) + k log p + i log q, updated by the
+    // log of the linear recurrence ratio. `max_log` / `scaled_sum`
+    // accumulate sum_i exp(log term_i) in log-sum-exp form, so terms
+    // far below f64 range in linear space (e.g. `(1/6)^65535`) still
+    // contribute exactly once the recurrence ratio lifts them.
+    let log_p = (1.0f64 / 6.0).ln();
+    let log_q = (5.0f64 / 6.0).ln();
+    let mut log_term = k as f64 * log_p;
+    let mut max_log = log_term;
+    let mut scaled_sum = 1.0f64;
     for i in 0..(n - 1) {
-        term *= ((k + i) as f64 / (i + 1) as f64) * q;
-        sum += term;
-        if sum >= 1.0 {
+        log_term += ((k + i) as f64).ln() - ((i + 1) as f64).ln() + log_q;
+        if log_term > max_log {
+            scaled_sum = scaled_sum * (max_log - log_term).exp() + 1.0;
+            max_log = log_term;
+        } else {
+            scaled_sum += (log_term - max_log).exp();
+        }
+        // Terms are probabilities, so the exact sum never exceeds 1;
+        // once the accumulated log-sum reaches 0 the remaining terms
+        // cannot change the clamped result.
+        if max_log + scaled_sum.ln() >= 0.0 {
             return 1.0;
         }
     }
-    sum.clamp(0.0, 1.0)
+    // A log-sum below ~-745 exponentiates to 0.0; that is the exact
+    // f64 result for a probability far under the tolerated bound,
+    // not an underflow of an intermediate term.
+    (max_log + scaled_sum.ln()).exp().clamp(0.0, 1.0)
 }
 
 /// Order the Bitcoin-side CSV refund clock against the Monero clocks

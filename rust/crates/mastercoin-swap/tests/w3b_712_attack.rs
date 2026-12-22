@@ -14,7 +14,9 @@ use mastercoin_swap::dleq::{
 };
 use mastercoin_swap::journal::SwapJournal;
 use mastercoin_swap::monero_leg::{monero_public_from_secret_le, MoneroNetwork};
-use mastercoin_swap::omni_leg::{validate_omni_lock_form, validate_timeout_ordering};
+use mastercoin_swap::omni_leg::{
+    btc_refund_race_probability, validate_omni_lock_form, validate_timeout_ordering,
+};
 use mastercoin_swap::secp340::{
     agg_internal_xonly, bip340_sign, bip340_verify, mul_g_ct, taproot_tweak_seckey,
     Bip340AdaptorPreSig, Scalar,
@@ -296,6 +298,71 @@ fn f3_attack_mainnet_omni_p2tr_csv_and_misordered_timeouts_refused() {
     // 2.23e-6 > 1e-6 (refused), 20 blocks gives 7.17e-7 <= 1e-6.
     assert!(validate_timeout_ordering(19, 10).is_err());
     assert!(validate_timeout_ordering(20, 10).is_ok());
+}
+
+// QA B1 on PR #747: seeding the negative-binomial recurrence with
+// `p.powi(k)`, `p = 1/6`, underflows f64 to 0.0 for k >= ~430, so the
+// old computation returned ~0.0 and `validate_timeout_ordering`
+// accepted configurations whose true race probability is far above
+// the 1e-6 bound. Each attack case below passes the bare mean
+// ordering (`10k > 2(xmr_min_confs + 10)`) yet must be refused by the
+// Poisson margin. Expected probabilities are the exact
+// negative-binomial sums, computed independently in log space.
+// Mutation check: restoring the underflowing `p.powi(k)` seed makes
+// the probability assertions here fail (it returns 0.0 on the exact
+// branch for the 430..=2000 attack cases).
+#[test]
+fn f3_attack_large_csv_poisson_race_not_underflowed_to_zero() {
+    let attacks: [(u32, u64, f64); 5] = [
+        (430, 2000, 0.10630666174247497),
+        (500, 2400, 0.23200722936479243),
+        (1000, 4900, 0.30333940902241024),
+        (2000, 9900, 0.35830192217083184),
+        // BIP-68 maximum CSV (taproot_leg caps refund_blocks at
+        // 0xffff), XMR window just below the 5k mean.
+        (65535, 327600, 0.48189065430863504),
+    ];
+    for (csv, xmr_min_confs, expected) in attacks {
+        let race = btc_refund_race_probability(csv, xmr_min_confs);
+        assert!(
+            (race - expected).abs() < 1e-3,
+            "csv={csv} xmr_min_confs={xmr_min_confs}: race probability {race} != exact {expected}"
+        );
+        assert!(
+            race > 1e-6,
+            "csv={csv} xmr_min_confs={xmr_min_confs}: race probability {race} must exceed the 1e-6 bound"
+        );
+        let err = validate_timeout_ordering(csv, xmr_min_confs)
+            .expect_err("large-CSV Poisson race must be refused");
+        assert!(
+            err.to_string().contains("Poisson safety margin"),
+            "csv={csv} xmr_min_confs={xmr_min_confs}: got {err}"
+        );
+    }
+
+    // The fix must not turn into a blanket refusal of large CSV
+    // values: with a short XMR window the true probability is far
+    // below 1e-6 at every size, so these stay accepted.
+    assert!(validate_timeout_ordering(500, 10).is_ok());
+    assert!(validate_timeout_ordering(65535, 10).is_ok());
+    assert!(btc_refund_race_probability(65535, 10) <= 1e-6);
+
+    // Small cases keep their exact pre-fix results.
+    assert!((btc_refund_race_probability(6, 10) - 0.22804485764081428).abs() < 1e-12);
+    assert!((btc_refund_race_probability(19, 10) - 2.230257487165887e-6).abs() < 1e-15);
+    assert!((btc_refund_race_probability(20, 10) - 7.172797098547734e-7).abs() < 1e-15);
+    assert!(validate_timeout_ordering(6, 10).is_err());
+    assert!(validate_timeout_ordering(19, 10).is_err());
+    assert!(validate_timeout_ordering(20, 10).is_ok());
+    assert!(validate_timeout_ordering(144, 10).is_ok());
+
+    // Bounds: degenerate and saturating inputs fail closed, never
+    // panic and never report a NaN the guard could wave through.
+    assert_eq!(btc_refund_race_probability(0, 10), 1.0);
+    assert!(validate_timeout_ordering(0, 10).is_err());
+    assert_eq!(btc_refund_race_probability(u32::MAX, u64::MAX), 1.0);
+    assert!(validate_timeout_ordering(u32::MAX, u64::MAX).is_err());
+    assert_eq!(btc_refund_race_probability(65535, u64::MAX), 1.0);
 }
 
 // ---------------------------------------------------------------------------
