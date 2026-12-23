@@ -41,8 +41,12 @@
 //! - [`script`], [`prover`], [`verifier`]: Earlier small-parameter `schedule-v0`
 //!   pure-hash membership prototype and sub-job 1 fail-closed `Skeleton*` stubs,
 //!   retained so existing unit/E2E consumers stay source-compatible.
-//! - Nothing in this library opens network sockets or broadcasts transactions,
-//!   and the prototype CLI (`mastercoin-pqsb`) refuses `Network::Mainnet` spends.
+//! - Nothing in this library opens network sockets or broadcasts transactions.
+//!   The CLI (`mastercoin-pqsb`) refuses `Network::Mainnet` spends by default;
+//!   a mainnet spend may proceed only through the guarded opt-in in
+//!   [`mainnet_guard`] (explicit `--enable-mainnet` flag + typed confirmation,
+//!   `bits80`+ profile, existing lock registry, classical P2PKH/P2SH
+//!   destination/change, bounded fee) and still only ever builds hex.
 //!
 //! ## Clean-room provenance (Gate 3 hard rule)
 //!
@@ -67,6 +71,7 @@ pub mod error;
 pub mod grinder;
 pub mod keygen;
 pub mod lock;
+pub mod mainnet_guard;
 pub mod nonce;
 pub mod params;
 pub mod prover;
@@ -85,6 +90,14 @@ pub use lock::{
     burn_lock_once, create_lock_registry, create_lock_registry_in, lock_registry_dir,
     lock_registry_path, lock_registry_path_in, open_lock_registry, open_lock_registry_in,
     LockState, OneTimeLock,
+};
+pub use mainnet_guard::{
+    mainnet_min_fee_floor_sats, profile_is_mainnet_eligible, serialized_spend_vsize_upper_bound,
+    validate_existing_lock_registry, validate_mainnet_grind_nonce_space,
+    validate_mainnet_omni_payload, validate_mainnet_spend, MainnetSpendRequest,
+    MAINNET_CONFIRMATION_PHRASE, MAINNET_DUST_SATS, MAINNET_MAX_FEE_SATS,
+    MAINNET_MAX_TRIALS_EXPECTED_MULTIPLE, MAINNET_MIN_FEE_SATS, MAINNET_MIN_IN_FLIGHT_BITS,
+    MAINNET_MIN_RELAY_FEE_RATE_SATS_PER_KVB,
 };
 pub use params::{PqsbParams, PuzzleParams, SecurityProfile};
 pub use prover::{DistanceProver, PositionSelection, Prover, SpendWitness};
