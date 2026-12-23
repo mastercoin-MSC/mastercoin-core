@@ -22,7 +22,7 @@
 use crate::error::LedgerError;
 use crate::types::{
     AccountId, Amount, AssetId, DepositId, EpochId, ExitId, ExitPrecommitment, L1Destination,
-    Nonce,
+    Nonce, PrivateDeltaMode,
 };
 
 pub const TAG_PEG_IN_CREDITED: u8 = 0x01;
@@ -37,6 +37,10 @@ pub const TAG_EPOCH_UNWOUND: u8 = 0x06;
 /// atomicity ([743-F3]). Replay must report it as `WalUnknownTag(0x07)`.
 pub const TAG_EXIT_PRECOMMITMENT_REGISTERED_RESERVED: u8 = 0x07;
 pub const TAG_L1_EXIT_IMPORTED: u8 = 0x08;
+/// STARK private transfer applied (STARK-PRIVATE-TRANSFER-SPEC §3.2).
+/// Stores the compact validated effect plus `proof_sha256`, never the
+/// proof blob itself.
+pub const TAG_PRIVATE_TRANSFER_APPLIED: u8 = 0x09;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalRecord {
@@ -87,6 +91,19 @@ pub enum WalRecord {
         l1_destination: L1Destination,
         l1_height: u64,
     },
+    PrivateTransferApplied {
+        asset: AssetId,
+        mode: PrivateDeltaMode,
+        delta_amount: Amount,
+        bound_account: Option<AccountId>,
+        merkle_root: [u8; 32],
+        nullifiers: [[u8; 32]; 2],
+        new_commitments: [[u8; 32]; 2],
+        /// Present iff `mode == Shield` (the consumed holder nonce).
+        shield_nonce: Option<Nonce>,
+        new_merkle_root: [u8; 32],
+        proof_sha256: [u8; 32],
+    },
 }
 
 impl WalRecord {
@@ -100,13 +117,14 @@ impl WalRecord {
             WalRecord::EpochAnchored { .. } => TAG_EPOCH_ANCHORED,
             WalRecord::EpochUnwound { .. } => TAG_EPOCH_UNWOUND,
             WalRecord::L1ExitImported { .. } => TAG_L1_EXIT_IMPORTED,
+            WalRecord::PrivateTransferApplied { .. } => TAG_PRIVATE_TRANSFER_APPLIED,
         }
     }
 
     /// Every tag an encoder may emit, frozen by the spec. Excludes the
     /// reserved `0x07`. Tests assert these are pairwise distinct and that
     /// no record cross-decodes as another kind.
-    pub fn all_tags() -> [u8; 7] {
+    pub fn all_tags() -> [u8; 8] {
         [
             TAG_PEG_IN_CREDITED,
             TAG_TRANSFER_APPLIED,
@@ -115,6 +133,7 @@ impl WalRecord {
             TAG_EPOCH_ANCHORED,
             TAG_EPOCH_UNWOUND,
             TAG_L1_EXIT_IMPORTED,
+            TAG_PRIVATE_TRANSFER_APPLIED,
         ]
     }
 
@@ -209,6 +228,49 @@ impl WalRecord {
                 payload.extend_from_slice(&amount.to_be_bytes());
                 payload.extend_from_slice(l1_destination);
                 payload.extend_from_slice(&l1_height.to_be_bytes());
+            }
+            WalRecord::PrivateTransferApplied {
+                asset,
+                mode,
+                delta_amount,
+                bound_account,
+                merkle_root,
+                nullifiers,
+                new_commitments,
+                shield_nonce,
+                new_merkle_root,
+                proof_sha256,
+            } => {
+                payload.extend_from_slice(&asset.to_be_bytes());
+                payload.push(mode.tag_byte());
+                payload.extend_from_slice(&delta_amount.to_be_bytes());
+                match bound_account {
+                    None => {
+                        payload.push(0);
+                        payload.extend_from_slice(&[0u8; 33]);
+                    }
+                    Some(account) => {
+                        payload.push(1);
+                        payload.extend_from_slice(account);
+                    }
+                }
+                payload.extend_from_slice(merkle_root);
+                payload.extend_from_slice(&nullifiers[0]);
+                payload.extend_from_slice(&nullifiers[1]);
+                payload.extend_from_slice(&new_commitments[0]);
+                payload.extend_from_slice(&new_commitments[1]);
+                match shield_nonce {
+                    None => {
+                        payload.push(0);
+                        payload.extend_from_slice(&0u64.to_be_bytes());
+                    }
+                    Some(nonce) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&nonce.to_be_bytes());
+                    }
+                }
+                payload.extend_from_slice(new_merkle_root);
+                payload.extend_from_slice(proof_sha256);
             }
         }
         let len = u32::try_from(1 + payload.len()).map_err(|_| LedgerError::WalTruncated)?;
@@ -329,6 +391,41 @@ impl WalRecord {
                 l1_destination: cur.take32()?,
                 l1_height: cur.u64be()?,
             },
+            TAG_PRIVATE_TRANSFER_APPLIED => {
+                let asset = cur.u32be()?;
+                let mode = PrivateDeltaMode::from_tag_byte(cur.byte()?)
+                    .ok_or(LedgerError::WalChecksumMismatch)?;
+                let delta_amount = cur.u64be()?;
+                let bound_flag = cur.byte()?;
+                let bound_bytes = cur.take33()?;
+                let bound_account = match bound_flag {
+                    0 => None,
+                    1 => Some(bound_bytes),
+                    _ => return Err(LedgerError::WalChecksumMismatch),
+                };
+                let merkle_root = cur.take32()?;
+                let nullifiers = [cur.take32()?, cur.take32()?];
+                let new_commitments = [cur.take32()?, cur.take32()?];
+                let nonce_flag = cur.byte()?;
+                let nonce_value = cur.u64be()?;
+                let shield_nonce = match nonce_flag {
+                    0 => None,
+                    1 => Some(nonce_value),
+                    _ => return Err(LedgerError::WalChecksumMismatch),
+                };
+                WalRecord::PrivateTransferApplied {
+                    asset,
+                    mode,
+                    delta_amount,
+                    bound_account,
+                    merkle_root,
+                    nullifiers,
+                    new_commitments,
+                    shield_nonce,
+                    new_merkle_root: cur.take32()?,
+                    proof_sha256: cur.take32()?,
+                }
+            }
             _ => return Err(LedgerError::WalUnknownTag(tag)),
         };
         if cur.pos != cur.buf.len() {

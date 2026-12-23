@@ -34,6 +34,44 @@ pub const MESSAGE_TAG_EXIT: u8 = 0x02;
 /// Distinct from `MESSAGE_TAG_EXIT` ([743-F4]): an Exit signature must never
 /// verify as a PegOut, or vice versa.
 pub const MESSAGE_TAG_PEGOUT: u8 = 0x03;
+/// Shield (private peg-in) authorization (STARK-PRIVATE-TRANSFER-SPEC
+/// §1.3): binding the output commitments under this tag prevents
+/// cross-tag replay of `0x01..0x03` signatures and mempool
+/// commitment-replacement front-running.
+pub const MESSAGE_TAG_SHIELD: u8 = 0x04;
+
+/// BabyBear prime `p = 2^31 - 2^27 + 1` (spec §1.1). Every public
+/// `[u8; 32]` digest is 8 big-endian `u32` words, each strictly `< p`.
+pub const BABY_BEAR_P: u32 = 0x7800_0001;
+/// Depth of the note-commitment Merkle tree (`2^20` leaves, spec §1.2).
+pub const NOTE_TREE_DEPTH: usize = 20;
+/// Historical Merkle roots a proof may reference (spec §2.1).
+pub const MAX_HISTORICAL_MERKLE_ROOTS: usize = 128;
+/// Intake cap for one STARK proof blob: 256 KiB (spec §2.3; raised
+/// from 128 KiB per Antony approval t794s2755, 9:15 AM ET 22 Dec 2026).
+pub const MAX_STARK_PROOF_BYTES: usize = 262_144;
+/// Intake cap for the encrypted memo blob (spec §3.1).
+pub const MAX_ENCRYPTED_MEMO_BYTES: usize = 512;
+/// The empty note leaf; never a valid output commitment (spec §1.2).
+pub const EMPTY_LEAF: [u8; 32] = [0u8; 32];
+
+/// Strict canonicality check for a public digest (spec §1.1): reject
+/// any big-endian word `>= BABY_BEAR_P` instead of reducing mod `p`, so
+/// `nf` and `nf + p` can never alias inside the spent set.
+pub fn validate_canonical_digest(digest: &[u8; 32]) -> Result<(), LedgerError> {
+    for i in 0..8 {
+        let w = u32::from_be_bytes([
+            digest[i * 4],
+            digest[i * 4 + 1],
+            digest[i * 4 + 2],
+            digest[i * 4 + 3],
+        ]);
+        if w >= BABY_BEAR_P {
+            return Err(LedgerError::NonCanonicalFieldEncoding);
+        }
+    }
+    Ok(())
+}
 
 /// L1 finality floor (spec §4/§6): deposits and L1 exits with fewer
 /// confirmations are not final and never move in-layer balances.
@@ -55,6 +93,12 @@ pub enum LedgerNetwork {
 impl LedgerNetwork {
     pub fn tag_byte(self) -> u8 {
         self as u8
+    }
+
+    /// STARK `chain_id` bound into every SAFE sponge header and public
+    /// input (STARK-PRIVATE-TRANSFER-SPEC §1.2): `"MSC\0"` + tag byte.
+    pub fn chain_id(self) -> u32 {
+        0x4D53_4300 | u32::from(self.tag_byte())
     }
 
     pub fn from_tag_byte(tag: u8) -> Option<Self> {
@@ -182,6 +226,96 @@ pub struct ExitPrecommitment {
     pub exit_template_hash: [u8; 32],
 }
 
+// --- STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC §3.1) ---
+
+/// How a private transfer moves value across the shielded turnstile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PrivateDeltaMode {
+    /// Pure private transfer: `delta_amount == 0`, no account binding.
+    Transfer = 0x00,
+    /// `+delta_amount` from a transparent account (signed, nonce-bound).
+    Shield = 0x01,
+    /// `-delta_amount` to the account bound in the STARK public inputs.
+    Unshield = 0x02,
+}
+
+impl PrivateDeltaMode {
+    pub fn tag_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_tag_byte(tag: u8) -> Option<Self> {
+        match tag {
+            0x00 => Some(PrivateDeltaMode::Transfer),
+            0x01 => Some(PrivateDeltaMode::Shield),
+            0x02 => Some(PrivateDeltaMode::Unshield),
+            _ => None,
+        }
+    }
+}
+
+/// Holder authorization for `Shield` (spec §1.3). The signature covers
+/// `shield_signing_bytes`, which binds the output commitments, so a
+/// relay cannot swap in its own notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShieldAuth {
+    pub from: AccountId,
+    pub nonce: Nonce,
+    pub signature: Signature,
+}
+
+/// Canonical shield signing bytes:
+/// `"MCL1" || network(u8) || 0x04 || from(33) || asset(u32 BE) ||
+/// delta_amount(u64 BE) || nonce(u64 BE) || cm_out_0(32) || cm_out_1(32)`.
+pub fn shield_signing_bytes(
+    network: LedgerNetwork,
+    from: &AccountId,
+    asset: AssetId,
+    delta_amount: Amount,
+    nonce: Nonce,
+    new_commitments: &[[u8; 32]; 2],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 1 + 1 + 33 + 4 + 8 + 8 + 32 + 32);
+    out.extend_from_slice(MESSAGE_DOMAIN);
+    out.push(network.tag_byte());
+    out.push(MESSAGE_TAG_SHIELD);
+    out.extend_from_slice(from);
+    out.extend_from_slice(&asset.to_be_bytes());
+    out.extend_from_slice(&delta_amount.to_be_bytes());
+    out.extend_from_slice(&nonce.to_be_bytes());
+    out.extend_from_slice(&new_commitments[0]);
+    out.extend_from_slice(&new_commitments[1]);
+    out
+}
+
+/// The public statement a STARK proof attests (spec §2.1/§3.1). All
+/// digests are canonical `[u8; 32]` (see `validate_canonical_digest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateTransferStatement {
+    pub asset: AssetId,
+    pub mode: PrivateDeltaMode,
+    pub delta_amount: Amount,
+    /// `from` for `Shield`, `unshield_to` for `Unshield`, `None` for
+    /// `Transfer`. Bound inside the STARK public inputs, so a relay
+    /// cannot substitute the destination of an unshield.
+    pub bound_account: Option<AccountId>,
+    pub merkle_root: [u8; 32],
+    pub nullifiers: [[u8; 32]; 2],
+    pub new_commitments: [[u8; 32]; 2],
+}
+
+/// One unified 2-in/2-out private transfer (spec §2). The proof is
+/// verified live and never stored in WAL, state commitment, or L1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateTransfer {
+    pub statement: PrivateTransferStatement,
+    pub shield_auth: Option<ShieldAuth>,
+    pub stark_proof: Vec<u8>,
+    /// At most `MAX_ENCRYPTED_MEMO_BYTES`; carried by the DA layer.
+    pub encrypted_memos: Vec<u8>,
+}
+
 /// The applied variant, carried in `TransitionReceipt` (spec §4, [743-F5]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransitionKind {
@@ -192,6 +326,7 @@ pub enum TransitionKind {
     ImportL1Exit,
     EpochAnchor,
     UnwindEpoch,
+    PrivateTransfer,
 }
 
 /// The frozen operation set (spec §4). Adding a variant is a spec amendment.
@@ -218,6 +353,10 @@ pub enum Transition {
     UnwindEpoch {
         epoch: EpochId,
     },
+    /// STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC §3). Reachable
+    /// only through `apply_transition_with_private`; the plain
+    /// `apply_transition` passes `RejectPrivateProofs` and refuses it.
+    PrivateTransfer(PrivateTransfer),
 }
 
 impl Transition {
@@ -230,6 +369,7 @@ impl Transition {
             Transition::ImportL1Exit { .. } => TransitionKind::ImportL1Exit,
             Transition::EpochAnchor { .. } => TransitionKind::EpochAnchor,
             Transition::UnwindEpoch { .. } => TransitionKind::UnwindEpoch,
+            Transition::PrivateTransfer(_) => TransitionKind::PrivateTransfer,
         }
     }
 }
@@ -264,6 +404,65 @@ pub trait L1ExitVerifier {
     /// `Ok` only for a confirmed, final L1 force-exit binding exactly
     /// `(exit_id, account, asset, amount, l1_destination)` ([743-F2]).
     fn verify_l1_exit(&self, proof: &L1ExitProof) -> Result<(), LedgerError>;
+}
+
+/// STARK evidence enters only through this trait
+/// (STARK-PRIVATE-TRANSFER-SPEC §3.1), keeping this crate
+/// zero-dependency: the Poseidon2/FRI implementation lives in
+/// `mastercoin-stark`, and the ledger only ever sees `[u8; 32]` digests
+/// and opaque proof bytes.
+pub trait PrivateProofVerifier {
+    /// Root of the empty depth-`NOTE_TREE_DEPTH` tree for `network`.
+    fn empty_merkle_root(&self, network: LedgerNetwork) -> [u8; 32];
+    /// `H_merkle(level, left, right)` (`level` is the height above the
+    /// leaves, `0..NOTE_TREE_DEPTH`). Inputs are canonical digests.
+    fn hash_merkle_node(
+        &self,
+        network: LedgerNetwork,
+        level: u8,
+        left: &[u8; 32],
+        right: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError>;
+    /// `Ok` only for a valid STARK proof of exactly `statement` on
+    /// `network` (network tag and `chain_id` are public inputs, spec
+    /// §2.1, so a proof made for another network must refuse here).
+    fn verify_private_transfer(
+        &self,
+        network: LedgerNetwork,
+        statement: &PrivateTransferStatement,
+        stark_proof: &[u8],
+    ) -> Result<(), LedgerError>;
+}
+
+/// Fail-closed default used by `LedgerState::apply_transition`: every
+/// private transfer is refused with `InvalidStarkProof`. This is also
+/// the parked behaviour while activation sits at
+/// `NEVER_ACTIVATED_BLOCK`.
+pub struct RejectPrivateProofs;
+
+impl PrivateProofVerifier for RejectPrivateProofs {
+    fn empty_merkle_root(&self, _network: LedgerNetwork) -> [u8; 32] {
+        EMPTY_LEAF
+    }
+
+    fn hash_merkle_node(
+        &self,
+        _network: LedgerNetwork,
+        _level: u8,
+        _left: &[u8; 32],
+        _right: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        Err(LedgerError::InvalidStarkProof)
+    }
+
+    fn verify_private_transfer(
+        &self,
+        _network: LedgerNetwork,
+        _statement: &PrivateTransferStatement,
+        _stark_proof: &[u8],
+    ) -> Result<(), LedgerError> {
+        Err(LedgerError::InvalidStarkProof)
+    }
 }
 
 pub trait PayloadAvailability {

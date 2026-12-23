@@ -1,0 +1,79 @@
+//! The pinned Plonky3 stack for Slice P1 (spec §2.3): BabyBear,
+//! `BinomialExtensionField<_, 5>` challenges, SHA-256 outer FRI
+//! commitments and challenger, and hiding PCS/MMCS on both sides
+//! (`HidingFriPcs` + `MerkleTreeHidingMmcs`, §2.2 mandatory ZK
+//! wiring). The plain `TwoAdicFriPcs` is never constructed here.
+
+use crate::params::{
+    FRI_LOG_BLOWUP, FRI_LOG_FINAL_POLY_LEN, FRI_MAX_LOG_ARITY, FRI_NUM_QUERIES,
+    FRI_QUERY_POW_BITS, NUM_RANDOM_CODEWORDS,
+};
+use p3_baby_bear::BabyBear;
+use p3_challenger::{HashChallenger, SerializingChallenger32};
+use p3_commit::ExtensionMmcs;
+use p3_dft::Radix2DitParallel;
+use p3_field::extension::BinomialExtensionField;
+use p3_fri::{FriParameters, HidingFriPcs};
+use p3_merkle_tree::MerkleTreeHidingMmcs;
+use p3_sha256::Sha256;
+use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
+use p3_uni_stark::StarkConfig;
+use rand::SeedableRng;
+use rand::rngs::{StdRng, SysRng};
+
+pub type Val = BabyBear;
+pub type Challenge = BinomialExtensionField<Val, 5>;
+
+pub type ByteHash = Sha256;
+pub type FieldHash = SerializingHasher<ByteHash>;
+pub type MyCompress = CompressionFunctionFromHasher<ByteHash, 2, 32>;
+pub type ValMmcs =
+    MerkleTreeHidingMmcs<Val, u8, FieldHash, MyCompress, StdRng, 2, 32, 4>;
+pub type ChallengeMmcs = ExtensionMmcs<Val, Challenge, ValMmcs>;
+pub type Dft = Radix2DitParallel<Val>;
+pub type Pcs = HidingFriPcs<Val, Dft, ValMmcs, ChallengeMmcs, StdRng>;
+pub type Challenger = SerializingChallenger32<Val, HashChallenger<u8, ByteHash, 32>>;
+pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
+pub type StarkProof = p3_uni_stark::Proof<Config>;
+
+fn build(mut rng: StdRng) -> Config {
+    // StdRng is not Clone in rand 0.10: derive independent child
+    // RNGs from the parent stream for each hiding consumer.
+    let rng_challenge = StdRng::from_rng(&mut rng);
+    let rng_pcs = StdRng::from_rng(&mut rng);
+    let byte_hash = Sha256;
+    let field_hash = FieldHash::new(byte_hash);
+    let compress = MyCompress::new(byte_hash);
+    let val_mmcs = ValMmcs::new(field_hash, compress, 0, rng);
+    let challenge_val_mmcs =
+        ValMmcs::new(FieldHash::new(Sha256), MyCompress::new(Sha256), 0, rng_challenge);
+    let challenge_mmcs = ChallengeMmcs::new(challenge_val_mmcs);
+    let dft = Dft::default();
+    let fri_params = FriParameters {
+        log_blowup: FRI_LOG_BLOWUP,
+        log_final_poly_len: FRI_LOG_FINAL_POLY_LEN,
+        max_log_arity: FRI_MAX_LOG_ARITY,
+        num_queries: FRI_NUM_QUERIES,
+        batch_proof_of_work_bits: 0,
+        commit_proof_of_work_bits: 0,
+        query_proof_of_work_bits: FRI_QUERY_POW_BITS,
+        mmcs: challenge_mmcs,
+    };
+    let pcs = Pcs::new(dft, val_mmcs, fri_params, NUM_RANDOM_CODEWORDS, rng_pcs);
+    let challenger = Challenger::new(HashChallenger::new(Vec::new(), Sha256));
+    Config::new(pcs, challenger)
+}
+
+/// Prover-side config: hiding randomness comes from the OS CSPRNG,
+/// fresh for every proof (T1-C1: a deterministic blinding seed
+/// would make two proofs of one witness byte-identical).
+pub fn prover_config() -> Config {
+    build(StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG unavailable"))
+}
+
+/// Verifier-side config: the hiding RNGs are never sampled on the
+/// verification path (salts travel inside the proof), so a fixed
+/// seed is safe here and keeps verifier construction total.
+pub fn verifier_config() -> Config {
+    build(StdRng::seed_from_u64(0))
+}
