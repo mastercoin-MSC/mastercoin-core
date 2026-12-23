@@ -431,6 +431,7 @@ const STORE_MAGIC: &[u8; 6] = b"MCSU1\0";
 const RECORD_KIND_BURN_NONCE: u8 = 0x01;
 const RECORD_KIND_PIN_DIGEST: u8 = 0x02;
 const RECORD_KIND_BIND_ISSUER: u8 = 0x03;
+const RECORD_KIND_BIND_CONTEXT: u8 = 0x04;
 /// Refuse to load (or allocate for) a WAL larger than this; checked from metadata first.
 pub const MAX_SINGLE_USE_STORE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LOCK_ATTEMPTS: u32 = 100;
@@ -441,6 +442,7 @@ enum Record {
     BurnNonce(NoncePoint33),
     PinDigest(WotsLeafKey, [u8; 32]),
     BindIssuer([u8; 33]),
+    BindContext([u8; 33], [u8; 32]),
 }
 
 fn sha256_of(bytes: &[u8]) -> [u8; 32] {
@@ -490,6 +492,7 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
             RECORD_KIND_BURN_NONCE => NoncePoint33::ENCODED_LEN,
             RECORD_KIND_PIN_DIGEST => WotsLeafKey::ENCODED_LEN,
             RECORD_KIND_BIND_ISSUER => 33,
+            RECORD_KIND_BIND_CONTEXT => 33,
             _ => {
                 return Err(err(format!(
                     "SingleUseStore: unknown record kind 0x{:02x}",
@@ -530,6 +533,30 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
                 let mut pk = [0u8; 33];
                 pk.copy_from_slice(key);
                 records.push(Record::BindIssuer(pk));
+            }
+            RECORD_KIND_BIND_CONTEXT => {
+                if digest == [0u8; 32] {
+                    return Err(err("SingleUseStore: context bind record with zero digest"));
+                }
+                if key[0] != 0x02 && key[0] != 0x03 {
+                    return Err(err("SingleUseStore: bad context key prefix (corrupt)"));
+                }
+                if records
+                    .iter()
+                    .any(|r| matches!(r, Record::BindContext(_, _)))
+                {
+                    return Err(err("SingleUseStore: duplicate context bind record (corrupt)"));
+                }
+                if let Some(Record::BindIssuer(pk)) = records.first() {
+                    if key != pk.as_slice() {
+                        return Err(err(
+                            "SingleUseStore: context bind key differs from issuer (corrupt)",
+                        ));
+                    }
+                }
+                let mut pk = [0u8; 33];
+                pk.copy_from_slice(key);
+                records.push(Record::BindContext(pk, digest));
             }
             RECORD_KIND_BURN_NONCE => {
                 if digest != [0u8; 32] {
@@ -791,6 +818,83 @@ impl SingleUseStore {
             &bytes,
             &encode_record(RECORD_KIND_BURN_NONCE, nonce.as_bytes(), &[0u8; 32]),
         )
+    }
+
+    /// Whether `nonce` already has a burn record. Reads fresh state under
+    /// the OS lock, so a burn by another handle or process is seen.
+    pub fn is_burned(&self, nonce: NoncePoint33) -> Result<bool, WireError> {
+        let mut f = self.lock_store_file()?;
+        let (records, _bytes) = self.read_and_verify_locked(&mut f)?;
+        Ok(records
+            .iter()
+            .any(|r| matches!(r, Record::BurnNonce(n) if *n == nonce)))
+    }
+
+    /// Bind this store to one opaque 32-byte context digest under
+    /// `context_key` (the issuer pubkey for issuer-bound stores).
+    /// Idempotent for the same `(key, digest)`; a different digest, a
+    /// zero digest, or any existing burn record refuses. The record is
+    /// appended and synced under the OS lock before `Ok`.
+    pub fn claim_bind_context(
+        &self,
+        context_key: &[u8; 33],
+        digest: [u8; 32],
+    ) -> Result<(), WireError> {
+        if digest == [0u8; 32] {
+            return Err(err("SingleUseStore: context digest must be non-zero"));
+        }
+        if let Some(pk) = self.issuer {
+            if pk != *context_key {
+                return Err(err(
+                    "SingleUseStore: context key differs from bound issuer key",
+                ));
+            }
+        }
+        let mut f = self.lock_store_file()?;
+        let (records, bytes) = self.read_and_verify_locked(&mut f)?;
+        if records.iter().any(|r| matches!(r, Record::BurnNonce(_))) {
+            return Err(err(
+                "SingleUseStore: nonce point already burned; cannot bind context after burn",
+            ));
+        }
+        for r in &records {
+            if let Record::BindContext(k, d) = r {
+                return if *k == *context_key && *d == digest {
+                    Ok(())
+                } else {
+                    Err(err(
+                        "SingleUseStore: store already bound to a different context",
+                    ))
+                };
+            }
+        }
+        self.append_and_sync_locked(
+            &mut f,
+            &bytes,
+            &encode_record(RECORD_KIND_BIND_CONTEXT, context_key, &digest),
+        )
+    }
+
+    /// The context digest bound under `context_key`, if any. Reads fresh
+    /// state under the OS lock. A context record under a different key
+    /// is an error, never silently ignored.
+    pub fn bound_context_digest(
+        &self,
+        context_key: &[u8; 33],
+    ) -> Result<Option<[u8; 32]>, WireError> {
+        let mut f = self.lock_store_file()?;
+        let (records, _bytes) = self.read_and_verify_locked(&mut f)?;
+        for r in &records {
+            if let Record::BindContext(k, d) = r {
+                if *k != *context_key {
+                    return Err(err(
+                        "SingleUseStore: context bind key differs from requested key",
+                    ));
+                }
+                return Ok(Some(*d));
+            }
+        }
+        Ok(None)
     }
 
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;

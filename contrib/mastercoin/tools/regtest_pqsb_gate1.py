@@ -79,6 +79,7 @@ REGTEST_EXODUS_ADDR = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"
 # Deterministic 32-byte test seeds (regtest only).
 PQSB_LIVE_SEED_HEX = "51" * 32
 PQSB_FAIL_BURN_SEED_HEX = "52" * 32
+PQSB_BITS88_SEED_HEX = "53" * 32
 
 B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -333,7 +334,7 @@ def main() -> int:
                 "lock-info",
                 '--create-lock-registry',
                 "--seed-hex",
-                PQSB_LIVE_SEED_HEX,
+                PQSB_BITS88_SEED_HEX,
                 "--network",
                 "regtest",
                 "--profile",
