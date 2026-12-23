@@ -6,6 +6,7 @@
 #include <omnicore/dbbase.h>
 #include <omnicore/dbspinfo.h>
 #include <omnicore/omnicore.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/rules.h>
 #include <omnicore/snapshot.h>
 #include <omnicore/sp.h>
@@ -51,6 +52,11 @@ public:
         // differ and the tamper cases fail for a timing reason instead
         // of the attack under test.
         SyncWithValidationInterfaceQueue();
+        // The shielded pool is process-global FFI state and the
+        // snapshot now carries its WAL (privatepool payload, bound
+        // into the snapshot state hash): start each case from the
+        // empty pool so cases cannot leak pool state into one another.
+        ResetPrivatePool();
         mp_tally_map.clear();
         if (pDbSpInfo) pDbSpInfo->Clear();
         dir = fs::temp_directory_path() / "omni_snapshot_tests";
@@ -180,6 +186,12 @@ BOOST_AUTO_TEST_CASE(snapshot_export_import_verify_accept_and_differential)
     BOOST_CHECK(manifest.block_hash == tip->GetBlockHash());
     BOOST_CHECK(manifest.consensus_hash == replayHash);
     BOOST_CHECK(manifest.state_hash == oracleHash);
+    // Every MP_persist payload must be exported and listed,
+    // including the privatepool WAL (issue #751): a snapshot that
+    // silently skipped it would restart the shielded pool empty
+    // while its notes/nullifiers were live at the cutover.
+    BOOST_CHECK(manifest.file_sha256.count(
+            strprintf("privatepool-%s.dat", tip->GetBlockHash().ToString())));
     BOOST_CHECK(manifest.balances_hashes.count(g_property));
     BOOST_CHECK(manifest.balances_hashes.at(g_property) == GetBalancesHash(g_property));
 
@@ -316,6 +328,48 @@ BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_spinfo_fields_outside_legacy
     }
     BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 0);
     BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_BOB, g_property, BALANCE), 0);
+}
+
+// Forged privatepool payload refused: the shielded-pool WAL line is
+// replaced with attacker bytes and both self-consistency hash layers
+// are repaired, so file verification passes with the genuine oracle.
+// The forged WAL either fails to replay at restore or, if it replayed,
+// changes the pool line the snapshot state hash commits to (Stage 9);
+// either way the import must be refused and the partially restored
+// state (balances and pool alike) discarded in full. Dropping
+// "privatepool" from the snapshot payload set, or accepting a pool
+// the state hash does not bind, breaks this case.
+BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_privatepool_payload)
+{
+    PopulateState(*this);
+    const uint256 oracleHash = GetSnapshotStateHash();
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    std::string error;
+    BOOST_REQUIRE(ExportSnapshot(dir, tip, error));
+
+    const std::string poolName = strprintf("privatepool-%s.dat", tip->GetBlockHash().ToString());
+    const fs::path poolPath = dir / fs::u8path(poolName);
+    std::vector<std::string> lines = ReadLines(poolPath);
+    bool edited = false;
+    for (std::string& line : lines) {
+        if (line.empty() || line[0] == '!' || line[0] == '#') continue;
+        line = "deadbeefdeadbeef";
+        edited = true;
+    }
+    BOOST_REQUIRE(edited);
+    WriteLines(poolPath, lines);
+    RehashEmbedded(poolPath);
+    RehashManifestFileEntry(dir, poolName);
+
+    SnapshotManifest verified;
+    BOOST_REQUIRE_MESSAGE(VerifySnapshotFiles(dir, oracleHash, true, tip->nHeight, verified, error), error);
+
+    int importedHeight = -1;
+    BOOST_CHECK(!ImportSnapshot(dir, oracleHash, true, tip->nHeight, importedHeight, error));
+    BOOST_CHECK_EQUAL(importedHeight, -1);
+    BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 0);
+    BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_BOB, g_property, BALANCE), 0);
+    BOOST_CHECK(PrivatePoolSnapshotHex().empty());
 }
 
 // Forged manifest state_hash label refused at the anchor: the oracle

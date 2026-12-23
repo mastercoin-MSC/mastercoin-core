@@ -4,7 +4,7 @@
  * Verified state snapshot export/import (Fast sync Phase 2, issue #425;
  * design: doc/mastercoin/design/FAST-SYNC-STATE-SNAPSHOT.md).
  *
- * A snapshot is a directory containing manifest.txt, the seven
+ * A snapshot is a directory containing manifest.txt, the eight
  * MP_persist payload files for the cutover block (written by the
  * existing PersistInMemoryState() writers, each carrying its embedded
  * "!<hash>" line), and spinfo.dat, a versioned export of the full
@@ -23,6 +23,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/peg.h>
 #include <omnicore/persistence.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
 #include <omnicore/utilsbitcoin.h>
@@ -53,8 +54,13 @@ const int SNAPSHOT_CUTOVER_WORKING_HEIGHT = 562708;
 const int SNAPSHOT_MAINNET_MIN_CUTOVER_HEIGHT = 627250;
 
 // Must match statePrefix[] in persistence.cpp (enum FILETYPES order).
-static const char* const SNAPSHOT_FILE_PREFIX[NUM_FILETYPES] = {
-    "balances", "offers", "accepts", "globals", "crowdsales", "mdexorders", "pegstate",
+// Deliberately unsized: with an explicit [NUM_FILETYPES] bound a
+// missing initializer is zero-filled to nullptr and the assert below
+// passes vacuously (that is how FILETYPE_PRIVATEPOOL, issue #751,
+// shipped without a prefix and broke ExportSnapshot on the null
+// entry). Unsized, std::size counts the initializers actually given.
+static const char* const SNAPSHOT_FILE_PREFIX[] = {
+    "balances", "offers", "accepts", "globals", "crowdsales", "mdexorders", "pegstate", "privatepool",
 };
 // Guard the prefix table against FILETYPES growth: the loops below
 // index SNAPSHOT_FILE_PREFIX[i] for every i < NUM_FILETYPES, so a new
@@ -121,6 +127,7 @@ static void ClearRestoredState()
     my_crowds.clear();
     metadex.clear();
     ClearPegRuntimeState();
+    ResetPrivatePool();
     if (pDbSpInfo) pDbSpInfo->Clear();
 }
 
