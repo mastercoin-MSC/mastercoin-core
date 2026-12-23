@@ -25,7 +25,6 @@ use mastercoin_stark::{
 };
 use mastercoin_tx::{bip143_p2wsh_sighash, SecretKey};
 use mastercoin_wire::hash::sha256;
-use mastercoin_wire::script::p2wsh_script_pubkey;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
 use mastercoin_wire::{hex, Address, Network};
 
@@ -34,22 +33,13 @@ pub const ASSET_MSC: u32 = 1; // Property ID 1 is MSC (Mastercoin)
 
 pub type SResult<T> = Result<T, String>;
 
-// --- OS randomness (same std-only idiom as mastercoin-shielded) ---
-#[cfg(windows)]
+// --- OS randomness ---
+// Delegated to mastercoin-shielded's safe wrapper (BCryptGenRandom on
+// Windows, /dev/urandom on Unix) so this crate keeps
+// #![forbid(unsafe_code)] with no unsafe of its own and no new
+// external dependency.
 pub fn fill_os_random(buf: &mut [u8]) {
-    #[link(name = "bcrypt")]
-    extern "system" {
-        fn BCryptGenRandom(h: *mut core::ffi::c_void, p: *mut u8, n: u32, f: u32) -> i32;
-    }
-    if buf.is_empty() { return; }
-    let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 0x2) };
-    assert!(status >= 0, "BCryptGenRandom failed");
-}
-#[cfg(not(windows))]
-pub fn fill_os_random(buf: &mut [u8]) {
-    use std::io::Read;
-    if buf.is_empty() { return; }
-    fs::File::open("/dev/urandom").expect("/dev/urandom").read_exact(buf).expect("read /dev/urandom");
+    mastercoin_shielded::secp256k1::fill_os_random(buf)
 }
 
 fn random_digest(network: LedgerNetwork) -> StarkDigest {
@@ -418,6 +408,7 @@ pub fn parse_pubkey33(s: &str) -> SResult<[u8; 33]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mastercoin_wire::script::p2wsh_script_pubkey;
     #[test]
     fn shield_transfer_unshield_accepted_by_consensus_pool() {
         let net = LedgerNetwork::Regtest;
@@ -441,7 +432,7 @@ mod tests {
         let wire = vec![9u8; CHUNK_BYTES * 2 + 5];
         let utxos: Vec<CarrierUtxo> = (0..3).map(|i| CarrierUtxo {
             outpoint: OutPoint::from_display_hex(&format!("{:064x}", i + 1), 0).unwrap(), sats: 100_000 }).collect();
-        let change = p2wsh_script_pubkey(sha256(&w.carrier_script().unwrap()));
+        let change = p2wsh_script_pubkey(&sha256(&w.carrier_script().unwrap()));
         let (tx, used) = build_carrier_tx(&wire, &utxos, &key, change, 1).expect("carrier");
         assert_eq!(used, 3);
         let mut joined = Vec::new();

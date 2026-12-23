@@ -74,7 +74,7 @@ fn send(args: Vec<String>, via_alias: bool) -> SResult<()> {
     let utxos: Vec<CarrierUtxo> = utxo_text.lines().filter(|l| !l.trim().is_empty()).map(parse_utxo).collect::<SResult<Vec<_>>>()?;
     let change_script = match get(rest, "--change") {
         Some(a) => Address::parse(&a).map_err(|e| e.to_string())?.script_pubkey(),
-        None => mastercoin_wire::script::p2wsh_script_pubkey(mastercoin_wire::hash::sha256(&w.carrier_script()?)),
+        None => mastercoin_wire::script::p2wsh_script_pubkey(&mastercoin_wire::hash::sha256(&w.carrier_script()?)),
     };
     let rate: u64 = get(rest, "--fee-rate").unwrap_or_else(|| "2".into()).parse().map_err(|_| "bad --fee-rate")?;
     let (tx, used) = build_carrier_tx(&wire, &utxos, &w.btc_key()?, change_script, rate)?;

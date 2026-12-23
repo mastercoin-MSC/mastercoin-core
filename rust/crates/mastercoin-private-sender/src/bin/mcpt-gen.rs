@@ -56,7 +56,7 @@ fn run(args: Vec<String>) -> SResult<()> {
             let text = std::fs::read_to_string(&utxos_path).map_err(|e| e.to_string())?;
             let lines: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
             let utxos: Vec<CarrierUtxo> = lines.iter().map(|l| parse_utxo(l)).collect::<SResult<Vec<_>>>()?;
-            let change = mastercoin_wire::script::p2wsh_script_pubkey(mastercoin_wire::hash::sha256(&w.carrier_script()?));
+            let change = mastercoin_wire::script::p2wsh_script_pubkey(&mastercoin_wire::hash::sha256(&w.carrier_script()?));
             let (tx, used) = build_carrier_tx(&wire, &utxos, &w.btc_key()?, change, 2)?;
             std::fs::write(&utxos_path, lines[used..].join("\n") + "\n").map_err(|e| e.to_string())?;
             println!("{}", hex::encode(&tx.serialize()));
