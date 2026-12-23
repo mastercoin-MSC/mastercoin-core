@@ -93,9 +93,11 @@ pub use lock::{
 };
 pub use mainnet_guard::{
     mainnet_min_fee_floor_sats, profile_is_mainnet_eligible, serialized_spend_vsize_upper_bound,
-    validate_existing_lock_registry, validate_mainnet_spend, MainnetSpendRequest,
-    MAINNET_CONFIRMATION_PHRASE, MAINNET_DUST_SATS, MAINNET_MAX_FEE_SATS, MAINNET_MIN_FEE_SATS,
-    MAINNET_MIN_IN_FLIGHT_BITS, MAINNET_MIN_RELAY_FEE_RATE_SATS_PER_KVB,
+    validate_existing_lock_registry, validate_mainnet_grind_nonce_space,
+    validate_mainnet_omni_payload, validate_mainnet_spend, MainnetSpendRequest,
+    MAINNET_CONFIRMATION_PHRASE, MAINNET_DUST_SATS, MAINNET_MAX_FEE_SATS,
+    MAINNET_MAX_TRIALS_EXPECTED_MULTIPLE, MAINNET_MIN_FEE_SATS, MAINNET_MIN_IN_FLIGHT_BITS,
+    MAINNET_MIN_RELAY_FEE_RATE_SATS_PER_KVB,
 };
 pub use params::{PqsbParams, PuzzleParams, SecurityProfile};
 pub use prover::{DistanceProver, PositionSelection, Prover, SpendWitness};

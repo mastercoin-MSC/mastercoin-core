@@ -26,9 +26,20 @@
 //!   in the one-time lock being retired;
 //! * recipient (and change, when present) at or above the
 //!   546-sat dust bound ([`MAINNET_DUST_SATS`]);
-//! * `--max-trials` at or above the schedule's expected owner
-//!   trials, unless the caller explicitly accepts the undersized
-//!   value (`accept_undersized_max_trials`);
+//! * a decodable Omni Class C payload of at least 4 bytes that
+//!   `mastercoin_wire::payload::OmniPayload::decode` recognizes
+//!   (never `Unknown`); a Simple Send payload must be exactly
+//!   16 bytes with a non-zero property id and an amount in
+//!   `1..=i64::MAX` (see [`validate_mainnet_omni_payload`]);
+//! * change, when present, is not the recipient script itself
+//!   (omitting change remains allowed);
+//! * `--max-trials` at or above 20x the schedule's expected owner
+//!   trials (`doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md` section
+//!   4.4), unless the caller explicitly accepts the undersized
+//!   value (`accept_undersized_max_trials`), and the grind nonce
+//!   space from `--mtp` can cover `max_trials` — that nonce-space
+//!   bound is never overridden (see
+//!   [`validate_mainnet_grind_nonce_space`]);
 //! * no phantom change: `change_sats` must be zero when no change
 //!   output (`change_script_pubkey`) is present, so the fee below
 //!   cannot be understated by value that no output actually pays;
@@ -51,11 +62,14 @@
 //! a refused mainnet attempt never burns the one-time lock. Nothing
 //! in this module broadcasts anything; the CLI only ever builds hex.
 
+use mastercoin_wire::payload::OmniPayload;
 use mastercoin_wire::script::omni_class_c_script;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, MAX_MONEY_SATS};
 use mastercoin_wire::Network;
 
 use crate::error::PqsbError;
+use crate::grinder::nonce_at;
+use crate::nonce::LOCKTIME_TIMESTAMP_MIN;
 use crate::params::{SecurityProfile, PINS_C, POSITIONS_H, WITNESS_ITEMS, WITNESS_SCRIPT_LEN};
 use crate::segwit_v0::ThresholdSchedule;
 use crate::template::validate_recipient_script;
@@ -104,6 +118,13 @@ pub const MAINNET_MIN_RELAY_FEE_RATE_SATS_PER_KVB: u64 = 1_000;
 /// one through would burn the one-time lock and then strand.
 pub const MAINNET_DUST_SATS: u64 = 546;
 
+/// Mainnet `--max-trials` floor as a multiple of the schedule's
+/// expected owner trials (`doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md`
+/// section 4.4: failure odds at 20x expected are about `e^-20`).
+/// `--accept-undersized-max-trials` is the only explicit override
+/// for this floor; it never overrides the nonce-space bound.
+pub const MAINNET_MAX_TRIALS_EXPECTED_MULTIPLE: f64 = 20.0;
+
 /// Everything the mainnet guard needs to decide one spend request.
 /// Amounts are explicit satoshi values from the CLI; scripts are the
 /// already network-validated `scriptPubKey` bytes (re-validated here
@@ -139,10 +160,113 @@ pub struct MainnetSpendRequest<'a> {
     pub max_trials: Option<u64>,
     /// Explicit override for an undersized `max_trials`.
     pub accept_undersized_max_trials: bool,
+    /// `--mtp` (median-time-past) for the grind. `Some` enables the
+    /// nonce-space check against `max_trials`; `None` defers it to
+    /// a later pre-burn call that supplies it, mirroring the
+    /// deferred registry and lock-script checks. The CLI supplies
+    /// it in Phase 1, strictly before the burn.
+    pub mtp: Option<u32>,
 }
 
 fn refused(msg: impl Into<String>) -> PqsbError {
     PqsbError::MainnetRefused(msg.into())
+}
+
+/// Validate the Omni Class C payload of a mainnet spend, pre-burn.
+///
+/// `payload` is the raw payload *without* the `omni` marker (the
+/// CLI's `--omni-payload-hex` value). A payload `omnicored` would
+/// ignore or reject (too short to hold a version/type header,
+/// undecodable, an unrecognized `Unknown` type, or a malformed
+/// Simple Send) must refuse here: letting it through would burn
+/// the one-time lock on a transaction that moves no property.
+/// The standard OP_RETURN relay-framing bound (an 83-byte script
+/// at most) stays enforced separately by `omni_class_c_script`.
+pub fn validate_mainnet_omni_payload(payload: &[u8]) -> Result<(), PqsbError> {
+    if payload.len() < 4 {
+        return Err(refused(format!(
+            "Omni payload is {} byte(s), below the 4-byte minimum for a version/type \
+             header; refusing before the lock burns",
+            payload.len()
+        )));
+    }
+    match OmniPayload::decode(payload) {
+        Err(e) => Err(refused(format!(
+            "Omni payload ({} bytes) does not decode as a recognized Omni payload: {e}; \
+             refusing before the lock burns",
+            payload.len()
+        ))),
+        Ok(OmniPayload::Unknown {
+            version, tx_type, ..
+        }) => Err(refused(format!(
+            "Omni payload decodes as Unknown (version {version}, type {tx_type}), which \
+             is refused on mainnet; refusing before the lock burns"
+        ))),
+        Ok(OmniPayload::SimpleSend {
+            property_id,
+            amount,
+        }) => {
+            if payload.len() != 16 {
+                return Err(refused(format!(
+                    "Simple Send Omni payload must be exactly 16 bytes, got {}; \
+                     refusing before the lock burns",
+                    payload.len()
+                )));
+            }
+            if property_id == 0 {
+                return Err(refused(
+                    "Simple Send Omni payload has property_id 0, which is refused on \
+                     mainnet; refusing before the lock burns",
+                ));
+            }
+            if amount == 0 {
+                return Err(refused(
+                    "Simple Send Omni payload has amount 0, which is refused on \
+                     mainnet; refusing before the lock burns",
+                ));
+            }
+            if amount > i64::MAX as u64 {
+                return Err(refused(format!(
+                    "Simple Send Omni payload amount {amount} exceeds i64::MAX ({}); \
+                     refusing before the lock burns",
+                    i64::MAX
+                )));
+            }
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Refuse, pre-burn, when the grind nonce space reachable from
+/// `mtp` cannot enumerate `max_trials` candidates.
+///
+/// The available space is
+/// `(mtp - LOCKTIME_TIMESTAMP_MIN) << 31` candidates (each
+/// timestamp-form locktime below `mtp` pairs with 2^31 BIP 68-
+/// disabled sequences); this validates the last candidate
+/// directly with the grinder's own enumeration, `nonce_at`. A
+/// budget the space cannot cover would always exhaust without a
+/// hit, so grinding it would burn the one-time lock and strand.
+/// `--accept-undersized-max-trials` never overrides this bound.
+/// A zero budget needs no candidate and is left to the
+/// undersized floor (and the grind itself) to refuse.
+pub fn validate_mainnet_grind_nonce_space(
+    mtp: u32,
+    max_trials: u64,
+) -> Result<(), PqsbError> {
+    if max_trials == 0 {
+        return Ok(());
+    }
+    let available = u128::from(mtp.saturating_sub(LOCKTIME_TIMESTAMP_MIN)) << 31;
+    nonce_at(mtp, max_trials - 1).map_err(|e| {
+        refused(format!(
+            "grind nonce space from --mtp {mtp} cannot cover --max-trials {max_trials} \
+             (available nonce space is {available} candidate(s)): {e}; refusing before \
+             the lock burns (the nonce-space bound is never overridden)"
+        ))
+    })?;
+    Ok(())
 }
 
 /// Worst-case serialized lengths of the 44 witness items that
@@ -375,6 +499,14 @@ pub fn validate_mainnet_spend(
 
     validate_existing_lock_registry(registry_exists.unwrap_or(true))?;
 
+    // Payload: a payload `omnicored` would ignore or reject must
+    // refuse here, before the lock burns on a spend that moves no
+    // property. A missing payload keeps refusing below, at the
+    // fee-sizing call that cannot size it.
+    if let Some(payload) = req.omni_payload {
+        validate_mainnet_omni_payload(payload)?;
+    }
+
     validate_recipient_script(req.recipient_script_pubkey).map_err(|e| {
         refused(format!(
             "mainnet recipient must be classical P2PKH/P2SH (bech32/Taproot/Exodus refused): {e}"
@@ -386,6 +518,19 @@ pub fn validate_mainnet_spend(
                 "mainnet change must be classical P2PKH/P2SH (bech32/Taproot/Exodus refused): {e}"
             ))
         })?;
+    }
+
+    // Change == recipient: two spendable outputs paying the same
+    // script leave no distinct Class C reference output for the
+    // recipient (the reference is selected among the spendable
+    // outputs), and the split between recipient value and change
+    // value becomes meaningless. Refuse pre-burn; omitting change
+    // remains allowed.
+    if req.change_script_pubkey == Some(req.recipient_script_pubkey) {
+        return Err(refused(
+            "mainnet change cannot equal the recipient (change == recipient refused); \
+             use a distinct change script or omit change",
+        ));
     }
 
     // Lock-self: paying the retiring one-time lock itself would
@@ -419,14 +564,24 @@ pub fn validate_mainnet_spend(
         )));
     }
 
-    // Undersized grind budget: near-certain burn-and-strand.
+    // Grind budget: the nonce space from --mtp must be able to
+    // cover max_trials at all (never overridden), and the budget
+    // must clear the 20x-expected floor unless explicitly
+    // accepted. Either failure is a certain or near-certain
+    // burn-and-strand.
     if let Some(max_trials) = req.max_trials {
+        if let Some(mtp) = req.mtp {
+            validate_mainnet_grind_nonce_space(mtp, max_trials)?;
+        }
         if !req.accept_undersized_max_trials {
-            let expected = req.schedule.expected_owner_trials().ceil();
-            if (max_trials as f64) < expected {
+            let expected = req.schedule.expected_owner_trials();
+            let floor = (MAINNET_MAX_TRIALS_EXPECTED_MULTIPLE * expected).ceil();
+            if (max_trials as f64) < floor {
                 return Err(refused(format!(
-                    "--max-trials {max_trials} is undersized for this schedule (expected owner trials ~{expected:.0}); \
-                     refusing before the lock burns (pass --accept-undersized-max-trials to override explicitly)"
+                    "--max-trials {max_trials} is undersized for this schedule (expected owner trials \
+                     ~{expected:.0}; mainnet floor is {MAINNET_MAX_TRIALS_EXPECTED_MULTIPLE:.0}x expected, \
+                     ~{floor:.0}); refusing before the lock burns (pass \
+                     --accept-undersized-max-trials to override explicitly)"
                 )));
             }
         }
@@ -505,6 +660,17 @@ mod tests {
         s
     }
 
+    /// A decodable, recognized payload of exactly `len` bytes:
+    /// version 0, type 200 (AnyData), then filler. Fee-size tests
+    /// use it so payload validation passes and only the size
+    /// accounting they pin can refuse.
+    fn any_data_payload(len: usize) -> Vec<u8> {
+        assert!(len >= 4);
+        let mut p = vec![0xabu8; len];
+        p[..4].copy_from_slice(&[0, 0, 0, 200]);
+        p
+    }
+
     struct Fixture {
         recipient: Vec<u8>,
         change: Vec<u8>,
@@ -540,6 +706,7 @@ mod tests {
                 change_sats: 95_000, // fee = 4_454 sats
                 max_trials: Some(u64::MAX),
                 accept_undersized_max_trials: false,
+                mtp: None,
             }
         }
     }
@@ -815,10 +982,28 @@ mod tests {
         req.accept_undersized_max_trials = true;
         assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
 
-        // A budget at/above the expected owner trials passes.
+        // The mainnet floor is 20x the expected owner trials
+        // (PQSB-SIGNET-REHEARSAL-65.md section 4.4): a budget at
+        // the bare expected value, or one below the 20x floor,
+        // refuses without the override; exactly at the floor it
+        // passes. The literal 20 pins the multiple.
+        assert_eq!(MAINNET_MAX_TRIALS_EXPECTED_MULTIPLE, 20.0);
+        let expected = f.valid().schedule.expected_owner_trials();
+        let floor = (20.0 * expected).ceil() as u64;
         let mut req = f.valid();
-        let expected = req.schedule.expected_owner_trials().ceil() as u64;
-        req.max_trials = Some(expected);
+        req.max_trials = Some(expected.ceil() as u64);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "undersized");
+        let mut req = f.valid();
+        req.max_trials = Some(floor - 1);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "undersized");
+        let mut req = f.valid();
+        req.max_trials = Some(floor);
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+        // Below the floor with the explicit override still passes
+        // the trial floor (the override's only job).
+        let mut req = f.valid();
+        req.max_trials = Some(floor - 1);
+        req.accept_undersized_max_trials = true;
         assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
     }
 
@@ -881,7 +1066,7 @@ mod tests {
         // a 76-byte payload frames to the full 83-byte script
         // (OP_RETURN + PUSHDATA1 header + "omni" marker + payload),
         // 61 base bytes larger than the 16-byte Gate 1 fixture.
-        let max_payload = vec![0u8; 76];
+        let max_payload = any_data_payload(76);
         assert_eq!(omni_class_c_script(&max_payload, true).unwrap().len(), 83);
 
         // Serialized-size accounting for this fixture shape
@@ -948,9 +1133,138 @@ mod tests {
 
         // One byte over the relay-framing maximum refuses as a
         // payload error, never as a spendable request.
-        let oversize_payload = vec![0u8; 77];
+        let oversize_payload = any_data_payload(77);
         let mut req = f.valid();
         req.omni_payload = Some(&oversize_payload);
         assert_refused(validate_mainnet_spend(&req, Some(true)), "OP_RETURN");
+    }
+
+    #[test]
+    fn invalid_mainnet_payloads_refused() {
+        let f = Fixture::new();
+        // Empty payload: no version/type header at all.
+        let empty: Vec<u8> = Vec::new();
+        let mut req = f.valid();
+        req.omni_payload = Some(&empty);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "4-byte minimum");
+
+        // 1-byte payload `00`.
+        let one = vec![0u8];
+        let mut req = f.valid();
+        req.omni_payload = Some(&one);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "4-byte minimum");
+
+        // 15-byte truncated Simple Send (valid fixture minus its
+        // last amount byte): decoding runs out of bytes.
+        let truncated = f.payload[..15].to_vec();
+        let mut req = f.valid();
+        req.omni_payload = Some(&truncated);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "does not decode");
+
+        // 17-byte Simple Send: decodes, but is not exactly 16 bytes.
+        let mut long = f.payload.clone();
+        long.push(0);
+        let mut req = f.valid();
+        req.omni_payload = Some(&long);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "exactly 16 bytes");
+
+        // Zero-property Simple Send.
+        let mut zero_prop = f.payload.clone();
+        zero_prop[4..8].copy_from_slice(&0u32.to_be_bytes());
+        let mut req = f.valid();
+        req.omni_payload = Some(&zero_prop);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "property_id 0");
+
+        // Zero-amount Simple Send.
+        let mut zero_amt = f.payload.clone();
+        zero_amt[8..16].copy_from_slice(&0u64.to_be_bytes());
+        let mut req = f.valid();
+        req.omni_payload = Some(&zero_amt);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "amount 0");
+
+        // Simple Send amount above i64::MAX.
+        let mut big_amt = f.payload.clone();
+        big_amt[8..16].copy_from_slice(&(i64::MAX as u64 + 1).to_be_bytes());
+        let mut req = f.valid();
+        req.omni_payload = Some(&big_amt);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "i64::MAX");
+
+        // Unrecognized version/type decodes as Unknown.
+        let unknown = vec![0u8, 0, 0x27, 0x0f, 1, 2, 3, 4];
+        let mut req = f.valid();
+        req.omni_payload = Some(&unknown);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "Unknown");
+
+        // The valid fixture, and a recognized non-Simple-Send
+        // payload, still pass payload validation.
+        assert!(validate_mainnet_spend(&f.valid(), Some(true)).is_ok());
+        let any = any_data_payload(20);
+        let mut req = f.valid();
+        req.omni_payload = Some(&any);
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+    }
+
+    #[test]
+    fn change_equals_recipient_refused() {
+        let f = Fixture::new();
+        let mut req = f.valid();
+        req.change_script_pubkey = Some(&f.recipient);
+        assert_refused(
+            validate_mainnet_spend(&req, Some(true)),
+            "change == recipient",
+        );
+
+        // Omitting change remains allowed, as does distinct change.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        req.prev_sats = 10_000; // fee = 9_454 sats
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+        assert!(validate_mainnet_spend(&f.valid(), Some(true)).is_ok());
+    }
+
+    #[test]
+    fn grind_nonce_space_too_small_refused_and_never_overridden() {
+        let f = Fixture::new();
+        // MTP 500_000_001 leaves exactly one timestamp-form
+        // locktime below it, so the space holds exactly 2^31
+        // candidates. One trial beyond it refuses on a bits88
+        // schedule even with the undersized override set: the
+        // nonce-space bound is never overridden.
+        let mut req = f.valid();
+        req.schedule = ThresholdSchedule::from_profile(SecurityProfile::Bits88);
+        req.mtp = Some(500_000_001);
+        req.max_trials = Some((1u64 << 31) + 1);
+        req.accept_undersized_max_trials = true;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "nonce space");
+
+        // A realistic bits88 budget against that MTP also refuses.
+        let mut req = f.valid();
+        req.schedule = ThresholdSchedule::from_profile(SecurityProfile::Bits88);
+        req.mtp = Some(500_000_001);
+        req.max_trials = Some(100_000_000_000);
+        req.accept_undersized_max_trials = true;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "never overridden");
+
+        // Exactly the available space is coverable (with the
+        // undersized override for the separate trial floor).
+        let mut req = f.valid();
+        req.schedule = ThresholdSchedule::from_profile(SecurityProfile::Bits88);
+        req.mtp = Some(500_000_001);
+        req.max_trials = Some(1u64 << 31);
+        req.accept_undersized_max_trials = true;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        // A present-day MTP covers a 20x-expected bits88 budget.
+        let mut req = f.valid();
+        req.schedule = ThresholdSchedule::from_profile(SecurityProfile::Bits88);
+        req.mtp = Some(1_796_000_000);
+        req.max_trials = Some((20.0 * req.schedule.expected_owner_trials()).ceil() as u64);
+        req.accept_undersized_max_trials = false;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        // The helper itself: zero trials need no candidate.
+        assert!(validate_mainnet_grind_nonce_space(500_000_001, 0).is_ok());
+        assert!(validate_mainnet_grind_nonce_space(500_000_001, 1).is_ok());
     }
 }

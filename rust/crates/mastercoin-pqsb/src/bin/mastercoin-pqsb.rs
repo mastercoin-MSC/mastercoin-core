@@ -27,7 +27,8 @@ use mastercoin_pqsb::{
     build_class_c_template, burn_lock_once, chained_bip143_digests, create_lock_registry,
     finalize_segwit_spend, grind_segwit_transaction, lock_registry_path, nonce_at,
     open_lock_registry, persist_hit_record, validate_existing_lock_registry,
-    validate_mainnet_spend, verify_segwit_spend, ClassCTemplateArgs, MainnetSpendRequest,
+    validate_mainnet_grind_nonce_space, validate_mainnet_omni_payload, validate_mainnet_spend,
+    verify_segwit_spend, ClassCTemplateArgs, MainnetSpendRequest,
     OneTimeLock, PqsbParams, SecurityProfile, SegwitKeyMaterial, SegwitProver, ThresholdSchedule,
     MAINNET_CONFIRMATION_PHRASE,
 };
@@ -719,6 +720,38 @@ fn cmd_spend_class_c(args: &mut [String]) {
         zeroize_seed(&mut seed);
         die(&format!("invalid --omni-payload-hex for Class C OP_RETURN: {e}"));
     });
+    // Pre-burn mainnet payload validation (Phase 1): the payload
+    // must decode as a recognized Omni payload (never Unknown),
+    // and a Simple Send must be a well-formed 16-byte payload.
+    // `validate_mainnet_spend` below applies the same check; this
+    // direct call keeps the refusal on the CLI path even before
+    // the guard's fee sizing runs.
+    if net == Network::Mainnet {
+        validate_mainnet_omni_payload(&omni_payload).unwrap_or_else(|e| {
+            zeroize_seed(&mut seed);
+            die(&format!("{e}"));
+        });
+    }
+
+    let mtp: u32 = req_flag(flags, "--mtp").parse().unwrap_or_else(|e| {
+        zeroize_seed(&mut seed);
+        die(&format!("invalid --mtp: {e}"));
+    });
+    // Pre-validate BIP 113 timestamp-form MTP floor before touching lock state.
+    let _ = nonce_at(mtp, 0).unwrap_or_else(|e| {
+        zeroize_seed(&mut seed);
+        die(&format!("invalid --mtp {mtp}: {e}"));
+    });
+    // Pre-burn grind nonce-space bound (Phase 1, mainnet): the
+    // space reachable from --mtp must cover --max-trials. This
+    // bound is never overridden by --accept-undersized-max-trials;
+    // `validate_mainnet_spend` below applies it again via `mtp`.
+    if net == Network::Mainnet {
+        validate_mainnet_grind_nonce_space(mtp, max_trials).unwrap_or_else(|e| {
+            zeroize_seed(&mut seed);
+            die(&format!("{e}"));
+        });
+    }
 
     // Mainnet guard (still Phase 1, before any lock state): mainnet is
     // refused by default and proceeds only with --enable-mainnet plus
@@ -742,22 +775,13 @@ fn cmd_spend_class_c(args: &mut [String]) {
             change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
             max_trials: Some(max_trials),
             accept_undersized_max_trials,
+            mtp: Some(mtp),
         },
         None,
     )
     .unwrap_or_else(|e| {
         zeroize_seed(&mut seed);
         die(&format!("{e}"));
-    });
-
-    let mtp: u32 = req_flag(flags, "--mtp").parse().unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid --mtp: {e}"));
-    });
-    // Pre-validate BIP 113 timestamp-form MTP floor before touching lock state.
-    let _ = nonce_at(mtp, 0).unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid --mtp {mtp}: {e}"));
     });
 
     let mem_params = PqsbParams::new(lock_profile, net).unwrap_or_else(|e| {
@@ -804,6 +828,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
                 change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
                 max_trials: Some(max_trials),
                 accept_undersized_max_trials,
+                mtp: Some(mtp),
             },
             None,
         )

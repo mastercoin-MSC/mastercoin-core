@@ -348,15 +348,18 @@ fn max_payload_spend_at_old_fee_floor_refused_before_burn() {
     // 1,304 vB, so a fee at the old 1,250-sat floor (sized from
     // the 16-byte Gate 1 fixture) would pass the guard, burn the
     // one-time lock, and strand on 'min relay fee not met'. It
-    // must refuse pre-burn instead.
+    // must refuse pre-burn instead. The payload is a decodable
+    // AnyData payload (version 0, type 200, then filler) so the
+    // refusal here is the fee floor, not payload validation.
+    let max_payload_hex = format!("000000c8{}", "ab".repeat(72));
     let mut args = valid_spend_args(&home);
-    set_flag(&mut args, "--omni-payload-hex", &"ab".repeat(76));
+    set_flag(&mut args, "--omni-payload-hex", &max_payload_hex);
     set_flag(&mut args, "--prev-sats", "96796"); // 546 + 95_000 + 1_250
     assert_refused(&run(&home, &args), "minimum relay fee");
 
     // One sat below this shape's size-derived floor also refuses.
     let mut args = valid_spend_args(&home);
-    set_flag(&mut args, "--omni-payload-hex", &"ab".repeat(76));
+    set_flag(&mut args, "--omni-payload-hex", &max_payload_hex);
     set_flag(&mut args, "--prev-sats", "96849"); // 546 + 95_000 + 1_303
     assert_refused(&run(&home, &args), "minimum relay fee");
 
@@ -390,6 +393,82 @@ fn over_max_money_mainnet_spend_refused_before_burn() {
     // The refusal did not burn the lock: a fully guarded attempt
     // on the same lock still reaches the grind, and its replay is
     // then refused.
+    let args = valid_spend_args(&home);
+    assert_refused(&run(&home, &args), "grind failed (lock remains burned)");
+    assert_refused(&run(&home, &args), "already used or burned");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn payload_change_and_grind_budget_refusals_never_burn() {
+    let home = uniq_home("gemini-blockers");
+    let _lock_addr = lock_info_mainnet_bits80(&home);
+
+    // Empty Omni payload.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--omni-payload-hex", "");
+    assert_refused(&run(&home, &args), "4-byte minimum");
+
+    // 1-byte payload `00`.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--omni-payload-hex", "00");
+    assert_refused(&run(&home, &args), "4-byte minimum");
+
+    // 15-byte truncated Simple Send (the valid fixture payload
+    // minus its last amount byte).
+    let mut args = valid_spend_args(&home);
+    set_flag(
+        &mut args,
+        "--omni-payload-hex",
+        "000000000000000200000000989680",
+    );
+    assert_refused(&run(&home, &args), "does not decode");
+
+    // Zero-property Simple Send (property 0, amount 0x98968000).
+    let mut args = valid_spend_args(&home);
+    set_flag(
+        &mut args,
+        "--omni-payload-hex",
+        "00000000000000000000000098968000",
+    );
+    assert_refused(&run(&home, &args), "property_id 0");
+
+    // Zero-amount Simple Send (property 2, amount 0).
+    let mut args = valid_spend_args(&home);
+    set_flag(
+        &mut args,
+        "--omni-payload-hex",
+        "00000000000000020000000000000000",
+    );
+    assert_refused(&run(&home, &args), "amount 0");
+
+    // Change output paying the recipient address itself.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--change", RECIPIENT_MAIN);
+    assert_refused(&run(&home, &args), "change == recipient");
+
+    // Low --mtp on bits88: 500000001 leaves only 2^31 candidates,
+    // far below this budget. The undersized override is present
+    // (as in every valid fixture attempt) and must not override
+    // the nonce-space bound.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--profile", "bits88");
+    set_flag(&mut args, "--mtp", "500000001");
+    set_flag(&mut args, "--max-trials", "100000000000");
+    assert_refused(&run(&home, &args), "nonce space");
+
+    // --max-trials above the bits80 expected owner trials
+    // (~2^28.7) but below the 20x mainnet floor, without the
+    // explicit override.
+    let mut args = valid_spend_args(&home);
+    remove_switch(&mut args, "--accept-undersized-max-trials");
+    set_flag(&mut args, "--max-trials", "1000000000");
+    assert_refused(&run(&home, &args), "undersized");
+
+    // None of the refusals above burned the lock: a fully guarded
+    // attempt still reaches the grind, and its replay is then
+    // refused as already used.
     let args = valid_spend_args(&home);
     assert_refused(&run(&home, &args), "grind failed (lock remains burned)");
     assert_refused(&run(&home, &args), "already used or burned");
