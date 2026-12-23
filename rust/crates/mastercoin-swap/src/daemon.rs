@@ -58,16 +58,15 @@ use crate::journal::{
     SwapPhase, SwapRole,
 };
 use crate::live::{
-    effective_btc_sweep_min_confs, extract_secret_from_confirmed_taproot_tx,
-    poll_xmr_lock_confirmations, sweep_monero_lock_with_secret,
+    effective_btc_sweep_min_confs, poll_xmr_lock_confirmations, swap_sweep_wallet_name,
+    sweep_monero_lock_with_secret,
 };
 use crate::monero_leg::{
-    encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
-    MoneroWalletRpcClient,
+    encode_monero_standard_address, monero_public_from_secret_le, MoneroIncomingTransfer,
+    MoneroNetwork, MoneroWalletRpcClient,
 };
 use crate::omni_leg::{
-    validate_omni_lock_form, validate_timeout_ordering, validate_timeout_ordering_elapsed,
-    OmniPropertyLeg,
+    validate_omni_lock_form, validate_timeout_ordering_elapsed, OmniPropertyLeg,
 };
 use crate::secp340::{
     agg_internal_xonly, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
@@ -853,6 +852,9 @@ struct MakerSwapRecord {
     btc_funding_txid: Option<String>,
     btc_funding_vout: Option<u32>,
     btc_funding_height: Option<u64>,
+    /// On-chain verified funding output value, once `POST /swap/fund`
+    /// checks it against the agreed amount.
+    btc_funding_sats: Option<u64>,
     btc_claim_txid: Option<String>,
     xmr_lock_txid: Option<String>,
     xmr_restore_height: Option<u64>,
@@ -1136,6 +1138,7 @@ impl MakerSwapState {
                 // Per-swap share (CP-10a): journal the share bound to this
                 // record, never the daemon-wide static share.
                 xmr_spend_share_le: Some(rec.maker_xmr_spend_share_le),
+                extracted_maker_share_be: None,
             }
         };
         let omni_property = match self.asset_mode {
@@ -1205,7 +1208,7 @@ impl MakerSwapState {
             presig: Some(rec.presig.clone()),
             btc_funding_txid: rec.btc_funding_txid.clone(),
             btc_funding_vout: rec.btc_funding_vout,
-            btc_funding_sats: Some(self.config.btc_amount_sats),
+            btc_funding_sats: rec.btc_funding_sats.or(Some(self.config.btc_amount_sats)),
             btc_funding_height: rec.btc_funding_height,
             btc_fee_sats: live.btc_fee_sats,
             btc_claim_dest_spk: None,
@@ -1213,6 +1216,9 @@ impl MakerSwapState {
             btc_claim_txid: rec.btc_claim_txid.clone(),
             btc_refund_txid: None,
             btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
             xmr_lock_txid: rec.xmr_lock_txid.clone(),
             xmr_restore_height: rec.xmr_restore_height,
             xmr_claim_dest_address: live.xmr_claim_dest_address.clone(),
@@ -1243,6 +1249,85 @@ impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Strict XMR lock predicate: exact txid, exact per-swap lock
+/// address, full agreed amount, enough confirmations, and the B2
+/// timelock/double-spend/pool gate. Anything weaker (e.g. a
+/// 1-piconero or wrong-address transfer) must never release value.
+pub fn xmr_lock_transfer_verified(
+    transfers: &[MoneroIncomingTransfer],
+    txid: &str,
+    lock_address: &str,
+    expected_piconero: u64,
+    min_confs: u64,
+) -> bool {
+    transfers.iter().any(|t| {
+        t.txid == txid
+            && t.address == lock_address
+            && t.amount_piconero >= expected_piconero
+            && t.confirmations >= min_confs
+            && t.acceptable_for_lock(min_confs)
+    })
+}
+
+/// Strict BTC funding-output predicate: pays this swap's lock script
+/// and carries at least the full agreed amount (a dust output must
+/// never pin the write-once funding outpoint).
+pub fn btc_funding_output_verified(
+    value_sats: u64,
+    spk_hex: &str,
+    expected_spk_hex: &str,
+    expected_sats: u64,
+) -> bool {
+    spk_hex.eq_ignore_ascii_case(expected_spk_hex) && value_sats >= expected_sats
+}
+
+/// Verify an XMR lock transfer inside the swap's own per-swap
+/// view-only watch wallet (never whatever wallet happens to be open),
+/// serialized on `xmr_rpc_mutex` like `POST /swap/lock_shielded`.
+#[allow(clippy::too_many_arguments)]
+fn verify_xmr_lock_on_watch_wallet(
+    xmr_rpc: &MoneroWalletRpcClient,
+    xmr_rpc_mutex: &Arc<Mutex<()>>,
+    swap_id: &[u8; 32],
+    mut view_sk_le: [u8; 32],
+    lock_address: &str,
+    restore_height: u64,
+    txid: &str,
+    expected_piconero: u64,
+    min_confs: u64,
+) -> Result<bool, SwapError> {
+    let watch_wallet = format!("maker-watch-{}", &hex::encode(swap_id)[..16]);
+    let mut view_sk_hex = hex::encode(&view_sk_le);
+    zeroize_bytes(&mut view_sk_le);
+    let _xmr_guard = xmr_rpc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let gen_res = xmr_rpc.generate_from_keys(
+        &watch_wallet,
+        lock_address,
+        "",
+        &view_sk_hex,
+        "",
+        restore_height,
+    );
+    // SAFETY: scrubbing ASCII hex of the view secret before drop.
+    unsafe {
+        zeroize_bytes(view_sk_hex.as_bytes_mut());
+    }
+    gen_res?;
+    let res = (|| {
+        xmr_rpc.refresh()?;
+        let transfers = xmr_rpc.get_incoming_transfers()?;
+        Ok(xmr_lock_transfer_verified(
+            &transfers,
+            txid,
+            lock_address,
+            expected_piconero,
+            min_confs,
+        ))
+    })();
+    let _ = xmr_rpc.close_wallet();
+    res
 }
 
 /// Running Stage D Maker HTTP/1.1 swap coordination daemon.
@@ -1755,10 +1840,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         // propose time; it is available only via POST /swap/claim_presig
         // after the refund presig is registered and XMR funding verifies.
         // Offline (no-live) negotiation keeps the legacy inline presig.
+        // Defer whenever a BTC chain backend is configured: with one,
+        // the maker funds/verifies the BTC lock on-chain, so releasing
+        // the claim presig at propose time (before XMR locks) would let
+        // a taker claim the lock without ever funding XMR. Journal-only
+        // / XMR-only backends keep the legacy offline-negotiation form.
         let presig_fields = if st
             .live
             .as_ref()
-            .map(|l| l.btc_rpc.is_some() && l.xmr_rpc.is_some())
+            .map(|l| l.btc_rpc.is_some())
             .unwrap_or(false)
         {
             r#","claim_presig_deferred":true"#.to_string()
@@ -1818,6 +1908,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_funding_txid: None,
             btc_funding_vout: None,
             btc_funding_height: None,
+            btc_funding_sats: None,
             btc_claim_txid: None,
             xmr_lock_txid: None,
             xmr_restore_height: None,
@@ -1859,9 +1950,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
-        let (rec_snap, live_snap) = {
+        let (rec_snap, live_snap, xmr_mutex_snap, expected_xmr, view_keys_snap) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.records.get(&swap_id).cloned(), st.live.clone())
+            (
+                st.records.get(&swap_id).cloned(),
+                st.live.clone(),
+                st.xmr_rpc_mutex.clone(),
+                st.config.xmr_amount_piconero,
+                st.per_swap_view_keys(&swap_id),
+            )
         };
         let Some(rec) = rec_snap else {
             write_error(stream, "404 Not Found", "unknown swap_id");
@@ -1876,10 +1973,33 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         };
         if let Some(live) = &live_snap {
-            if let Some(xmr_rpc) = &live.xmr_rpc {
-                let ok = matches!(xmr_rpc.get_incoming_transfers(), Ok(ts) if ts.iter().any(|t| t.txid == xmr_txid && t.acceptable_for_lock(live.xmr_min_confs) && t.confirmations >= live.xmr_min_confs && t.amount_piconero > 0));
-                if !ok {
-                    write_error(stream, "409 Conflict", "claim presig unavailable before verified confirmed unlocked XMR lock");
+            // Fail closed: a live maker that cannot verify the XMR lock
+            // on the per-swap watch wallet never releases the presig.
+            let (Some(xmr_rpc), Some((view_sk_le, _view_pk))) =
+                (&live.xmr_rpc, view_keys_snap)
+            else {
+                write_error(stream, "503 Service Unavailable", "claim presig verification unavailable: live Monero watch wallet not configured");
+                return;
+            };
+            let need_confs = live.xmr_min_confs.max(10);
+            match verify_xmr_lock_on_watch_wallet(
+                xmr_rpc,
+                &xmr_mutex_snap,
+                &swap_id,
+                view_sk_le,
+                &rec.xmr_lock_address,
+                rec.xmr_restore_height.unwrap_or(0),
+                &xmr_txid,
+                expected_xmr,
+                need_confs,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    write_error(stream, "409 Conflict", "claim presig unavailable before verified confirmed unlocked full-amount XMR lock at this swap address");
+                    return;
+                }
+                Err(e) => {
+                    write_error(stream, "502 Bad Gateway", &format!("XMR lock verification failed: {e}"));
                     return;
                 }
             }
@@ -2199,10 +2319,18 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         // B1: with live RPCs configured, verify funding txids on-chain
         // before any state mutation so bogus txids cannot poison the record.
+        let mut verified_btc_sats: Option<u64> = None;
         {
-            let (live_snap, rec_snap) = {
+            let (live_snap, rec_snap, cfg_btc_sats, cfg_xmr_pico, xmr_mutex_snap, view_keys_snap) = {
                 let st0 = state.lock().unwrap_or_else(|e| e.into_inner());
-                (st0.live.clone(), st0.records.get(&swap_id).cloned())
+                (
+                    st0.live.clone(),
+                    st0.records.get(&swap_id).cloned(),
+                    st0.config.btc_amount_sats,
+                    st0.config.xmr_amount_piconero,
+                    st0.xmr_rpc_mutex.clone(),
+                    st0.per_swap_view_keys(&swap_id),
+                )
             };
             if let (Some(live), Some(rec0)) = (&live_snap, &rec_snap) {
                 if rec0.claimed {
@@ -2212,17 +2340,48 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 if let (Some(btc_rpc), Some(txid)) = (&live.btc_rpc, &btc_txid) {
                     let vout = btc_vout.unwrap_or(0);
                     let expected_spk_hex = hex::encode(&p2tr_spk_from_xonly(&rec0.btc_output_xonly));
-                    let ok = matches!(btc_rpc.get_tx_out(txid, vout), Ok(Some(info)) if info.script_pubkey_hex.eq_ignore_ascii_case(&expected_spk_hex) && info.value_sats > 0);
-                    if !ok {
-                        write_error(stream, "400 Bad Request", "btc_funding_txid does not verify on-chain as an unspent output paying this swap lock");
-                        return;
+                    match btc_rpc.get_tx_out(txid, vout) {
+                        Ok(Some(info))
+                            if btc_funding_output_verified(
+                                info.value_sats,
+                                &info.script_pubkey_hex,
+                                &expected_spk_hex,
+                                cfg_btc_sats,
+                            ) =>
+                        {
+                            verified_btc_sats = Some(info.value_sats);
+                        }
+                        _ => {
+                            write_error(stream, "400 Bad Request", "btc_funding_txid does not verify on-chain as an unspent full-amount output paying this swap lock");
+                            return;
+                        }
                     }
                 }
                 if let (Some(xmr_rpc), Some(txid)) = (&live.xmr_rpc, &xmr_txid) {
-                    let ok = matches!(xmr_rpc.get_incoming_transfers(), Ok(ts) if ts.iter().any(|t| &t.txid == txid && t.acceptable_for_lock(0) && t.amount_piconero > 0));
-                    if !ok {
-                        write_error(stream, "400 Bad Request", "xmr_lock_txid does not verify on-chain as an unlock_time=0 non-double-spend incoming transfer");
+                    let Some((view_sk_le, _view_pk)) = view_keys_snap else {
+                        write_error(stream, "503 Service Unavailable", "XMR funding verification unavailable: per-swap watch wallet not configured");
                         return;
+                    };
+                    match verify_xmr_lock_on_watch_wallet(
+                        xmr_rpc,
+                        &xmr_mutex_snap,
+                        &swap_id,
+                        view_sk_le,
+                        &rec0.xmr_lock_address,
+                        rec0.xmr_restore_height.unwrap_or(0),
+                        txid,
+                        cfg_xmr_pico,
+                        live.xmr_min_confs,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            write_error(stream, "400 Bad Request", "xmr_lock_txid does not verify on-chain as a full-amount unlock_time=0 non-double-spend transfer to this swap lock address");
+                            return;
+                        }
+                        Err(e) => {
+                            write_error(stream, "502 Bad Gateway", &format!("XMR funding verification failed: {e}"));
+                            return;
+                        }
                     }
                 }
             }
@@ -2297,6 +2456,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         if let Some(txid) = btc_txid {
             rec.btc_funding_txid = Some(txid);
+        }
+        if verified_btc_sats.is_some() {
+            rec.btc_funding_sats = verified_btc_sats;
         }
         if let Some(vout) = btc_vout {
             rec.btc_funding_vout = Some(vout);
@@ -2605,7 +2767,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             let view_sk_le = swap_view_sk_le.unwrap();
             let dest_addr = live.xmr_claim_dest_address.as_ref().unwrap();
             let view_pk = rec_snapshot.xmr_lock_view_pk;
-            let wallet_name = format!("maker-sweep-{}", &hex::encode(&swap_id)[..16]);
+            let wallet_name = swap_sweep_wallet_name(&swap_id);
             let sweep_res = sweep_monero_lock_with_secret(
                 xmr_rpc,
                 xmr_net,
@@ -2858,6 +3020,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_funding_txid: None,
             btc_funding_vout: None,
             btc_funding_height: None,
+            btc_funding_sats: None,
             btc_claim_txid: None,
             xmr_lock_txid: None,
             xmr_restore_height: None,

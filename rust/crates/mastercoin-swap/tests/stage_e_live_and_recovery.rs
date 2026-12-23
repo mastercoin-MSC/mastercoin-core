@@ -379,6 +379,9 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         btc_claim_txid: None,
         btc_refund_txid: None,
         btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: Some("22".repeat(32)),
         xmr_restore_height: Some(2_271_340),
         xmr_claim_dest_address: Some("5TakerDestAddress".to_string()),
@@ -398,6 +401,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             btc_refund_sk_be: Some(refund_sk.to_be_bytes()),
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: Some(local_xmr_share),
+            extracted_maker_share_be: None,
         },
     };
     journal.save(&rec).unwrap();
@@ -1008,6 +1012,9 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         btc_claim_txid: None,
         btc_refund_txid: None,
         btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: xmr_funding.as_ref().map(|f| f.txid.clone()),
         xmr_restore_height: xmr_funding.as_ref().map(|f| f.restore_height),
         xmr_claim_dest_address: xmr_primary_addr.clone(),
@@ -1027,6 +1034,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
             btc_refund_sk_be: Some(refund_sk.to_be_bytes()),
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: Some(taker_xmr_share),
+            extracted_maker_share_be: None,
         },
     };
     journal.save(&taker_rec).expect("save live journal");
@@ -1451,6 +1459,9 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         btc_claim_txid: None,
         btc_refund_txid: None,
         btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: Some("ee".repeat(32)),
         xmr_restore_height: Some(100),
         xmr_claim_dest_address: Some("5dest".to_string()),
@@ -1470,6 +1481,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             btc_refund_sk_be: Some(refund_sk.to_be_bytes()),
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: None,
+            extracted_maker_share_be: None,
         },
     };
     journal.save(&rec_no_txindex).unwrap();

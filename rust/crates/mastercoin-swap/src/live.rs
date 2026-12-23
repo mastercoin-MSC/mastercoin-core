@@ -71,16 +71,46 @@ pub fn effective_btc_sweep_min_confs(configured: u64) -> u64 {
 /// secrets zeroized. Matches Monero's standard 10-block unlock.
 pub const XMR_SWEEP_TERMINAL_CONFS: u64 = 10;
 
-/// B3 helper: confirmations of a broadcast Monero sweep tx, or `None`
-/// when the wallet cannot find it (dropped/never propagated — the
-/// caller may re-sweep because secrets were retained).
+/// Canonical sweep wallet filename for a swap (maker claim sweep).
+pub fn swap_sweep_wallet_name(swap_id: &[u8; 32]) -> String {
+    format!("swap-sweep-{}", &hex::encode(swap_id)[..16])
+}
+
+/// Canonical refund-sweep wallet filename for a swap (taker refund).
+pub fn swap_refund_wallet_name(swap_id: &[u8; 32]) -> String {
+    format!("swap-refund-{}", &hex::encode(swap_id)[..16])
+}
+
+/// B3 helper: confirmations of a broadcast Monero sweep tx.
+///
+/// `Ok(None)` means the wallet affirmatively does not know the tx
+/// (dropped/never propagated — the caller may re-sweep because secrets
+/// were retained). Transport/RPC failures return `Err` so callers fail
+/// closed and never downgrade state or double-sweep on a transient
+/// outage. `monero-wallet-rpc` holds one open wallet globally, so the
+/// swap's own sweep wallet is (re)opened and refreshed first — best
+/// effort, because the file may already be the open wallet.
 fn xmr_sweep_confirmations(
     xmr_rpc: &MoneroWalletRpcClient,
+    wallet_name: &str,
     sweep_txid: &str,
-) -> Option<u64> {
+) -> Result<Option<u64>, SwapError> {
+    let _ = xmr_rpc.open_wallet(wallet_name, "");
+    let _ = xmr_rpc.refresh();
     match xmr_rpc.get_transfer_by_txid(sweep_txid) {
-        Ok((_amount, confs, _unlocked)) => Some(confs),
-        Err(_) => None,
+        Ok((_amount, confs, _unlocked)) => Ok(Some(confs)),
+        Err(e) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            if msg.contains("not found")
+                || msg.contains("no transfer")
+                || msg.contains("transaction id not")
+                || msg.contains("tx not")
+            {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
     }
 }
 
@@ -939,7 +969,13 @@ pub fn resume_swap_from_journal(
     if rec.phase == SwapPhase::XmrSweepBroadcast {
         match (xmr_rpc, rec.xmr_sweep_txid.clone()) {
             (Some(xmr_rpc), Some(sweep_txid)) => {
-                match xmr_sweep_confirmations(xmr_rpc, &sweep_txid) {
+                // `?` fails closed on transport errors: state is never
+                // downgraded (and no re-sweep attempted) on an outage.
+                match xmr_sweep_confirmations(
+                    xmr_rpc,
+                    &swap_sweep_wallet_name(&rec.swap_id),
+                    &sweep_txid,
+                )? {
                     Some(confs) if confs >= XMR_SWEEP_TERMINAL_CONFS => {
                         rec.phase = SwapPhase::XmrSwept;
                         rec.secrets.zeroize_all();
@@ -961,7 +997,11 @@ pub fn resume_swap_from_journal(
     if rec.phase == SwapPhase::XmrRefundBroadcast {
         match (xmr_rpc, rec.xmr_refund_sweep_txid.clone()) {
             (Some(xmr_rpc), Some(sweep_txid)) => {
-                match xmr_sweep_confirmations(xmr_rpc, &sweep_txid) {
+                match xmr_sweep_confirmations(
+                    xmr_rpc,
+                    &swap_refund_wallet_name(&rec.swap_id),
+                    &sweep_txid,
+                )? {
                     Some(confs) if confs >= XMR_SWEEP_TERMINAL_CONFS => {
                         rec.phase = SwapPhase::XmrRefunded;
                         rec.secrets.zeroize_all();
@@ -980,8 +1020,14 @@ pub fn resume_swap_from_journal(
     }
     if rec.phase == SwapPhase::BtcRefundBroadcast && rec.role == SwapRole::Maker {
         if let Some(refund_txid) = rec.btc_refund_txid.clone() {
+            // `-txindex=0` nodes cannot serve a confirmed tx by txid
+            // alone; the journaled (or block-scanned) confirming block
+            // hash must ride along, or this branch stalls forever.
             let confs = btc_rpc
-                .get_raw_transaction_confirmations(&refund_txid)
+                .get_raw_transaction_confirmations_in_block(
+                    &refund_txid,
+                    rec.btc_refund_block_hash.as_deref(),
+                )
                 .unwrap_or(0);
             if confs >= effective_btc_sweep_min_confs(rec.btc_min_confs) {
                 rec.phase = SwapPhase::BtcRefunded;
@@ -999,7 +1045,10 @@ pub fn resume_swap_from_journal(
                 (rec.btc_refund_tx_hex.clone(), rec.btc_refund_txid.clone())
             {
                 if btc_rpc
-                    .get_raw_transaction_confirmations(&refund_txid)
+                    .get_raw_transaction_confirmations_in_block(
+                        &refund_txid,
+                        rec.btc_refund_block_hash.as_deref(),
+                    )
                     .is_err()
                 {
                     let txid = btc_rpc.send_raw_transaction(&raw_hex)?;
@@ -1011,17 +1060,43 @@ pub fn resume_swap_from_journal(
         }
         // Funding UTXO spent: if the spender is our refund it is still
         // confirming; otherwise the taker claim won the race and we
-        // pivot to secret extraction + XMR sweep below.
-        if let Ok(Some((spend_txid, _))) = btc_rpc.find_spending_txid_with_block(
+        // pivot to secret extraction + XMR sweep below. RPC errors
+        // propagate (fail closed) instead of being read as "claim won".
+        let spender = btc_rpc.find_spending_txid_with_block(
             &funding_txid,
             funding_vout,
             rec.btc_funding_height.unwrap_or(0),
-        ) {
-            if Some(&spend_txid) == rec.btc_refund_txid.as_ref() {
-                return Ok(rec);
+        )?;
+        match spender {
+            Some((spend_txid, spend_bhash)) => {
+                if Some(&spend_txid) == rec.btc_refund_txid.as_ref() {
+                    // Persist the confirming block so later confirmation
+                    // checks work without `-txindex`, then re-check.
+                    if spend_bhash.is_some()
+                        && rec.btc_refund_block_hash.as_deref()
+                            != spend_bhash.as_deref()
+                    {
+                        rec.btc_refund_block_hash = spend_bhash.clone();
+                        journal.save(&rec)?;
+                    }
+                    let confs = btc_rpc
+                        .get_raw_transaction_confirmations_in_block(
+                            &spend_txid,
+                            spend_bhash.as_deref(),
+                        )
+                        .unwrap_or(0);
+                    if confs >= effective_btc_sweep_min_confs(rec.btc_min_confs) {
+                        rec.phase = SwapPhase::BtcRefunded;
+                        rec.secrets.zeroize_all();
+                        journal.save(&rec)?;
+                    }
+                    return Ok(rec);
+                }
             }
+            None => return Ok(rec),
         }
         rec.phase = SwapPhase::XmrFunded;
+        journal.save(&rec)?;
     }
 
     // 1. Shielded Pool crash recovery (`sBTC`, `sMSC`, `sUSDT`, Smart Property <-> XMR)
@@ -1058,7 +1133,7 @@ pub fn resume_swap_from_journal(
             rec.secrets.xmr_view_sk_le,
             rec.xmr_claim_dest_address.clone(),
         ) {
-            let wallet_name = format!("swap-sweep-{}", &hex::encode(&rec.swap_id)[..16]);
+            let wallet_name = swap_sweep_wallet_name(&rec.swap_id);
             let sweep_txid = sweep_monero_lock_with_secret(
                 xmr_rpc,
                 rec.xmr_network,
@@ -1109,8 +1184,20 @@ pub fn resume_swap_from_journal(
             // (persisted-secret sweep or the unspent-lock error).
             break 'b4;
         }
-        let (spend_txid, spend_bhash) = match rec.btc_refund_txid.clone() {
-            Some(txid) => (txid, None),
+        // B6 retry fast path: a previous pass already extracted the
+        // maker share and journaled it (with the refund txid and its
+        // confirming block hash) before its sweep attempt failed.
+        // Reuse the journaled share and go straight to the sweep: the
+        // refund tx itself must never be re-fetched here, because a
+        // `-txindex=0` node cannot serve it by txid alone.
+        let mut s_maker_be = if let (Some(share), Some(_)) = (
+            rec.secrets.extracted_maker_share_be,
+            rec.btc_refund_txid.clone(),
+        ) {
+            share
+        } else {
+        let (spend_txid, mut spend_bhash) = match rec.btc_refund_txid.clone() {
+            Some(txid) => (txid, rec.btc_refund_block_hash.clone()),
             None => btc_rpc
                 .find_spending_txid_with_block(
                     &funding_txid,
@@ -1124,8 +1211,32 @@ pub fn resume_swap_from_journal(
                 })
                 .map(|(txid, bhash)| (txid, bhash))?,
         };
-        let raw_hex =
-            btc_rpc.get_raw_transaction_hex_in_block(&spend_txid, spend_bhash.as_deref())?;
+        // `-txindex=0` retry path: a journaled refund txid without its
+        // confirming block hash cannot be fetched by txid alone once
+        // confirmed. Resolve (and persist) the block by scanning for
+        // the spend instead of bricking the taker's XMR recovery.
+        let raw_hex = match btc_rpc
+            .get_raw_transaction_hex_in_block(&spend_txid, spend_bhash.as_deref())
+        {
+            Ok(h) => h,
+            Err(first_err) => {
+                let (found_txid, found_bhash) = btc_rpc
+                    .find_spending_txid_with_block(
+                        &funding_txid,
+                        funding_vout,
+                        rec.btc_funding_height.unwrap_or(0),
+                    )?
+                    .ok_or(first_err)?;
+                if found_txid != spend_txid {
+                    return Err(SwapError::InvalidProof(format!(
+                        "journaled refund txid {spend_txid} does not match on-chain spender {found_txid}"
+                    )));
+                }
+                spend_bhash = found_bhash;
+                btc_rpc
+                    .get_raw_transaction_hex_in_block(&spend_txid, spend_bhash.as_deref())?
+            }
+        };
         let raw_bytes = hex::decode(&raw_hex)
             .map_err(|e| SwapError::InvalidProof(format!("invalid spending tx hex: {e}")))?;
         let spend_tx = Transaction::deserialize(&raw_bytes).map_err(|e| {
@@ -1194,13 +1305,20 @@ pub fn resume_swap_from_journal(
         let maker_share_point = parse_secp_compressed(&maker_share_secp).ok_or_else(|| {
             SwapError::InvalidProof("invalid maker_share_secp in taker journal".to_string())
         })?;
-        let mut s_maker_be = extract_maker_share_from_refund_sig(
+        let s_maker_be = extract_maker_share_from_refund_sig(
             refund_presig,
             &taker_completed_sig,
             maker_share_point,
         )?;
+        // Persist txid + confirming block + extracted share BEFORE the
+        // sweep attempt, so a transient sweep failure retries without
+        // depending on `-txindex` to re-derive any of them.
         rec.btc_refund_txid = Some(spend_txid);
+        rec.btc_refund_block_hash = spend_bhash;
+        rec.secrets.extracted_maker_share_be = Some(s_maker_be);
         journal.save(&rec)?;
+        s_maker_be
+        };
 
         let (Some(xmr_rpc), Some(mut t_be), Some(view_sk_le), Some(dest_addr)) = (
             xmr_rpc,
@@ -1218,7 +1336,7 @@ pub fn resume_swap_from_journal(
         zeroize_slice(&mut t_be);
         zeroize_slice(&mut s_maker_be);
         let combined_sk_le = combined_res?;
-        let wallet_name = format!("swap-refund-{}", &hex::encode(&rec.swap_id)[..16]);
+        let wallet_name = swap_refund_wallet_name(&rec.swap_id);
         let sweep_txid = sweep_monero_lock_with_combined_key(
             xmr_rpc,
             rec.xmr_network,
@@ -1379,7 +1497,7 @@ pub fn resume_swap_from_journal(
         rec.secrets.xmr_view_sk_le,
         rec.xmr_claim_dest_address.clone(),
     ) {
-        let wallet_name = format!("swap-sweep-{}", &hex::encode(&rec.swap_id)[..16]);
+        let wallet_name = swap_sweep_wallet_name(&rec.swap_id);
         let sweep_txid = sweep_monero_lock_with_secret(
             xmr_rpc,
             rec.xmr_network,
@@ -1424,6 +1542,20 @@ pub fn poll_omni_lock_confirmations(
     poll_interval: Duration,
     timeout: Duration,
 ) -> Result<u64, SwapError> {
+    poll_omni_lock_confirmations_for(btc_rpc, leg, None, poll_interval, timeout)
+}
+
+/// [`poll_omni_lock_confirmations`] bound to the specific `omni_send`
+/// txid that funded the lock (B4): that transaction must itself be a
+/// valid Omni transfer of at least `property_amount` with at least
+/// `min_confs` confirmations.
+pub fn poll_omni_lock_confirmations_for(
+    btc_rpc: &BitcoinRpcClient,
+    leg: &OmniPropertyLeg,
+    omni_funding_txid: Option<&str>,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<u64, SwapError> {
     let funding_txid = leg.funding_outpoint.display_txid();
     let expected_spk_hex = hex::encode(&leg.descriptor.script_pubkey);
     let deadline = Instant::now() + timeout;
@@ -1446,20 +1578,25 @@ pub fn poll_omni_lock_confirmations(
                     )));
                 }
                 if utxo.confirmations >= leg.min_confs {
-                    match btc_rpc.omni_get_transaction_info(&funding_txid)? {
+                    // B4: the Omni transfer has its OWN txid and its own
+                    // confirmation count. When the caller knows it (the
+                    // journaled `omni_send` txid), that tx must verify;
+                    // the BTC funding UTXO's age never substitutes. A
+                    // `None` (not an Omni tx / not yet indexed) keeps
+                    // polling and times out fail-closed.
+                    let omni_txid = omni_funding_txid.unwrap_or(&funding_txid);
+                    match btc_rpc.omni_get_transaction_info(omni_txid)? {
                         Some((valid, pid, amt, omni_confs)) => {
                             if !valid || pid != leg.property_id || amt < leg.property_amount {
                                 return Err(SwapError::InvalidProof(format!(
-                                    "Omni funding tx {funding_txid} invalid or mismatched (valid={valid}, property={pid}, amount={amt})"
+                                    "Omni funding tx {omni_txid} invalid or mismatched (valid={valid}, property={pid}, amount={amt})"
                                 )));
                             }
                             if omni_confs >= leg.min_confs {
                                 return Ok(utxo.confirmations.min(omni_confs));
                             }
                         }
-                        None => {
-                            return Ok(utxo.confirmations);
-                        }
+                        None => {}
                     }
                 }
             } else {
@@ -1742,10 +1879,19 @@ pub fn drive_omni_lock_funding(
     timeout: Duration,
 ) -> Result<(OmniPropertyLeg, u64), SwapError> {
     let mut rec = journal.load(swap_id)?;
-    if rec.phase.is_terminal() {
+    // B3: funding is only ever valid before any spend exists. Non-
+    // terminal broadcast phases (BtcClaimed/BtcRefundBroadcast/
+    // XmrSweepBroadcast/...) already spent the lock: the Omni balance
+    // reads 0 again there, and re-sending would strand tokens forever.
+    if !matches!(rec.phase, SwapPhase::Proposed | SwapPhase::BtcFunded)
+        || rec.btc_claim_txid.is_some()
+        || rec.btc_refund_txid.is_some()
+    {
         return Err(SwapError::InvalidState(format!(
-            "swap is terminal ({}); refusing to fund an Omni lock",
-            rec.phase.as_str()
+            "swap phase {} (claim={:?}, refund={:?}); refusing to (re)fund an Omni lock",
+            rec.phase.as_str(),
+            rec.btc_claim_txid.is_some(),
+            rec.btc_refund_txid.is_some()
         )));
     }
     let omni_meta = rec.omni_property.ok_or_else(|| {
@@ -1799,22 +1945,51 @@ pub fn drive_omni_lock_funding(
         journal.save(&rec)?;
     }
 
-    // Step 2: move the property balance to the lock address. A failure
-    // here leaves the swap BTC-funded but token-unfunded; the caller
-    // sees the error and the swap does not proceed.
-    let _omni_txid = omni_send_lock_tokens(
-        btc_rpc,
-        from_address,
-        &rec.btc_p2tr_address,
-        omni_meta.property_id,
-        omni_meta.property_amount,
-        divisible,
-    )?;
+    // The journaled funding UTXO must still be unspent before any
+    // tokens move (a spent lock must never receive a fresh send).
+    if let (Some(ftxid), Some(fvout)) = (&rec.btc_funding_txid, rec.btc_funding_vout) {
+        if btc_rpc.get_tx_out(ftxid, fvout)?.is_none() {
+            return Err(SwapError::InvalidState(format!(
+                "Omni lock UTXO {ftxid}:{fvout} already spent; funding refused"
+            )));
+        }
+    }
+
+    // Step 2: move the property balance to the lock address. The
+    // `omni_send` txid is journaled IMMEDIATELY: `omni_getbalance`
+    // stays 0 until the send mines, so without the txid a crash/retry
+    // in that window would send again (double-funding, excess burned).
+    if rec.omni_funding_txid.is_none() {
+        if let Some(omni_txid) = omni_send_lock_tokens(
+            btc_rpc,
+            from_address,
+            &rec.btc_p2tr_address,
+            omni_meta.property_id,
+            omni_meta.property_amount,
+            divisible,
+        )? {
+            rec.omni_funding_txid = Some(omni_txid);
+            journal.save(&rec)?;
+        }
+    }
 
     // Step 3: rebuild the leg from the journal and poll until the lock
-    // (token balance + BTC UTXO + confirmations) verifies.
+    // verifies against the Omni transfer's OWN txid/confirmations.
     let mut leg = rebuild_omni_leg_from_journal(&rec, omni_meta)?;
-    let confs = poll_omni_lock_confirmations(btc_rpc, &leg, poll_interval, timeout)?;
+    let confs = poll_omni_lock_confirmations_for(
+        btc_rpc,
+        &leg,
+        rec.omni_funding_txid.as_deref(),
+        poll_interval,
+        timeout,
+    )?;
+    // B6: the CSV clock started at funding confirmation; refuse a lock
+    // whose remaining refund window no longer covers the XMR leg.
+    crate::omni_leg::validate_timeout_ordering_elapsed(
+        rec.csv_refund_blocks,
+        confs,
+        rec.xmr_min_confs,
+    )?;
     leg.funding_confirmations = confs;
     Ok((leg, confs))
 }
@@ -1857,12 +2032,34 @@ pub fn drive_omni_claim_and_sweep(
     // 712-F3 gate first: refuse mainnet before any RPC.
     validate_omni_lock_form(rec.btc_network)?;
 
+    // B6: exactly one spend. A journaled refund (broadcast or not)
+    // bars any claim broadcast, mirroring drive_omni_csv_refund.
+    if rec.btc_refund_txid.is_some() || rec.phase == SwapPhase::BtcRefundBroadcast {
+        return Err(SwapError::InvalidState(
+            "Omni refund already broadcast for this swap; claim refused (exactly one spend)"
+                .to_string(),
+        ));
+    }
+    if rec
+        .btc_claim_dest_spk
+        .as_ref()
+        .map(|s| s.is_empty())
+        .unwrap_or(true)
+    {
+        return Err(SwapError::InvalidState(
+            "journal missing non-empty btc_claim_dest_spk required for Omni claim".to_string(),
+        ));
+    }
     // B3: a previously broadcast sweep settles here, exactly as in
     // resume; never re-sweep while it is still confirming.
     if rec.phase == SwapPhase::XmrSweepBroadcast {
         match (xmr_rpc, rec.xmr_sweep_txid.clone()) {
             (Some(xmr_rpc), Some(sweep_txid)) => {
-                match xmr_sweep_confirmations(xmr_rpc, &sweep_txid) {
+                match xmr_sweep_confirmations(
+                    xmr_rpc,
+                    &swap_sweep_wallet_name(&rec.swap_id),
+                    &sweep_txid,
+                )? {
                     Some(confs) if confs >= XMR_SWEEP_TERMINAL_CONFS => {
                         rec.phase = SwapPhase::XmrSwept;
                         rec.secrets.zeroize_all();
@@ -1905,8 +2102,23 @@ pub fn drive_omni_claim_and_sweep(
         let leg = rebuild_omni_leg_from_journal(&rec, omni_meta)?;
         let claim = broadcast_omni_taproot_claim(btc_rpc, &leg, &secret_be)?;
         rec.btc_claim_txid = Some(claim.txid);
+        rec.btc_claim_tx_hex = Some(claim.raw_tx_hex);
         rec.phase = SwapPhase::BtcClaimed;
         journal.save(&rec)?;
+    } else if let (Some(raw_hex), Some(claim_txid)) =
+        (rec.btc_claim_tx_hex.clone(), rec.btc_claim_txid.clone())
+    {
+        // Replay after crash: rebroadcast an evicted claim byte-for-byte
+        // when the node no longer knows it and the lock is still unspent.
+        let funding_txid = rec.btc_funding_txid.clone().unwrap_or_default();
+        let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+        if btc_rpc.get_tx_out(&funding_txid, funding_vout)?.is_some()
+            && btc_rpc.get_raw_transaction_confirmations(&claim_txid).is_err()
+        {
+            let txid = btc_rpc.send_raw_transaction(&raw_hex)?;
+            rec.btc_claim_txid = Some(txid);
+            journal.save(&rec)?;
+        }
     }
 
     let claim_txid = rec
@@ -1922,9 +2134,22 @@ pub fn drive_omni_claim_and_sweep(
         rec.btc_funding_vout.unwrap_or(0),
     )
     .map_err(|e| SwapError::InvalidState(format!("invalid journal funding_txid: {e}")))?;
-    let extracted = extract_secret_from_confirmed_taproot_tx(
+    // `-txindex=0`: resolve the claim's confirming block by scanning
+    // for the spend when possible, so extraction does not depend on a
+    // txid-only lookup of a confirmed transaction.
+    let claim_bhash = btc_rpc
+        .find_spending_txid_with_block(
+            rec.btc_funding_txid.as_deref().unwrap_or_default(),
+            rec.btc_funding_vout.unwrap_or(0),
+            rec.btc_funding_height.unwrap_or(0),
+        )
+        .ok()
+        .flatten()
+        .and_then(|(txid, bhash)| (txid == claim_txid).then_some(bhash).flatten());
+    let extracted = extract_secret_from_confirmed_taproot_tx_in_block(
         btc_rpc,
         &claim_txid,
+        claim_bhash.as_deref(),
         &funding_outpoint,
         &rec.btc_output_xonly,
         &rec.claim_sighash,
@@ -1952,7 +2177,7 @@ pub fn drive_omni_claim_and_sweep(
         rec.secrets.xmr_view_sk_le,
         rec.xmr_claim_dest_address.clone(),
     ) {
-        let wallet_name = format!("swap-sweep-{}", &hex::encode(&rec.swap_id)[..16]);
+        let wallet_name = swap_sweep_wallet_name(&rec.swap_id);
         let sweep_txid = sweep_monero_lock_with_secret(
             xmr_rpc,
             rec.xmr_network,

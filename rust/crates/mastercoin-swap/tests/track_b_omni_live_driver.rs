@@ -22,9 +22,9 @@ use mastercoin_swap::journal::{
 };
 use mastercoin_swap::live::{
     drive_omni_claim_and_sweep, drive_omni_csv_refund, drive_omni_lock_funding,
-    format_omni_amount_str,
+    format_omni_amount_str, resume_swap_from_journal,
 };
-use mastercoin_swap::monero_leg::MoneroNetwork;
+use mastercoin_swap::monero_leg::{MoneroNetwork, MoneroWalletRpcClient};
 use mastercoin_swap::omni_leg::{OmniPropertyLeg, OMNI_REFERENCE_DUST_SATS};
 use mastercoin_swap::secp340::{
     bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey, AffinePoint, Bip340AdaptorPreSig,
@@ -122,6 +122,10 @@ struct MockOmniState {
     utxo_confs: u64,
     spent: bool,
     claim_confs: u64,
+    omni_confs: Option<u64>,
+    omni_pending: bool,
+    omni_mined: bool,
+    omni_polls_since_send: usize,
     broadcast_hexes: Vec<String>,
     omni_send_calls: usize,
     sendtoaddress_calls: usize,
@@ -134,19 +138,37 @@ fn mock_handler(state: Arc<Mutex<MockOmniState>>) -> impl Fn(&str) -> String {
         let mut st = state.lock().unwrap();
         st.total_requests += 1;
         if body.contains(r#""method":"omni_getbalance""#) {
+            // Real omnicored credits the balance only once omni_send
+            // mines: the first poll after broadcast still reads 0.
+            if st.omni_pending && !st.omni_mined {
+                st.omni_polls_since_send += 1;
+                if st.omni_polls_since_send >= 2 {
+                    st.omni_mined = true;
+                    st.omni_balance = st.omni_balance_after_send.clone();
+                }
+            }
             format!(
                 r#"{{"result":{{"balance":"{}","reserved":"0.00000000"}},"error":null}}"#,
                 st.omni_balance
             )
         } else if body.contains(r#""method":"omni_gettransaction""#) {
-            // The journaled funding tx is the BTC funding tx, not an Omni
-            // tx: a real node errors here and the client maps it to None.
-            r#"{"result":null,"error":{"code":-1,"message":"not an omni tx"}}"#.to_string()
+            // Resolve the omni_send txid itself, like omnicored: the BTC
+            // funding txid is not an Omni tx and errors to None.
+            if body.contains(st.omni_txid.as_str()) && (st.omni_pending || st.omni_mined) {
+                let confs = if st.omni_mined { st.omni_confs.unwrap_or(st.utxo_confs) } else { 0 };
+                format!(
+                    r#"{{"result":{{"valid":true,"propertyid":31,"amount":"{}","confirmations":{}}},"error":null}}"#,
+                    st.omni_balance_after_send, confs
+                )
+            } else {
+                r#"{"result":null,"error":{"code":-1,"message":"not an omni tx"}}"#.to_string()
+            }
         } else if body.contains(r#""method":"omni_send""#) {
             st.omni_send_calls += 1;
             st.last_omni_send_body = body.to_string();
             if st.omni_send_ok {
-                st.omni_balance = st.omni_balance_after_send.clone();
+                st.omni_pending = true;
+                st.omni_polls_since_send = 0;
                 format!(r#"{{"result":"{}","error":null}}"#, st.omni_txid)
             } else {
                 r#"{"result":null,"error":{"code":-6,"message":"Not enough funds"}}"#.to_string()
@@ -266,6 +288,10 @@ fn mock_state(keys: &Keys) -> Arc<Mutex<MockOmniState>> {
         utxo_confs: 3,
         spent: false,
         claim_confs: 6,
+        omni_confs: None,
+        omni_pending: false,
+        omni_mined: false,
+        omni_polls_since_send: 0,
         broadcast_hexes: Vec::new(),
         omni_send_calls: 0,
         sendtoaddress_calls: 0,
@@ -318,6 +344,9 @@ fn base_record(keys: &Keys, swap_id: [u8; 32], network: TaprootNetwork) -> SwapJ
         btc_claim_txid: None,
         btc_refund_txid: None,
         btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: None,
         xmr_restore_height: None,
         xmr_claim_dest_address: None,
@@ -340,6 +369,7 @@ fn base_record(keys: &Keys, swap_id: [u8; 32], network: TaprootNetwork) -> SwapJ
             btc_refund_sk_be: Some(keys.refund_sk.to_be_bytes()),
             xmr_view_sk_le: None,
             xmr_spend_share_le: None,
+            extracted_maker_share_be: None,
         },
     }
 }
@@ -984,6 +1014,122 @@ fn test_drivers_refuse_non_omni_journal_records() {
         Err(SwapError::InvalidState(_))
     ));
     assert_eq!(state.lock().unwrap().total_requests, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b3_replay_while_omni_send_unconfirmed_never_sends_twice() {
+    let keys = make_keys("b3-nodouble", TaprootNetwork::Regtest, 144);
+    let state = mock_state(&keys);
+    let server = MockHttpServer::start(mock_handler(state.clone()));
+    let btc_rpc = BitcoinRpcClient::new(server.addr.clone());
+    let (journal, dir) = open_journal("b3-nodouble");
+    let swap_id = sha256(b"tb-b3-nodouble");
+    journal.save(&base_record(&keys, swap_id, TaprootNetwork::Regtest)).unwrap();
+    drive_omni_lock_funding(&journal, &swap_id, &btc_rpc, FROM_ADDR, true, Duration::from_millis(10), Duration::from_secs(5)).expect("first fund");
+    assert_eq!(journal.load(&swap_id).unwrap().omni_funding_txid.as_deref(), Some("e".repeat(64).as_str()), "omni_send txid journaled at broadcast");
+    // Crash-replay in the unconfirmed window: balance reads 0 again.
+    { let mut st = state.lock().unwrap(); st.omni_balance = "0.00000000".into(); st.omni_mined = false; st.omni_pending = true; st.omni_polls_since_send = 0; }
+    drive_omni_lock_funding(&journal, &swap_id, &btc_rpc, FROM_ADDR, true, Duration::from_millis(10), Duration::from_secs(5)).expect("replay fund");
+    assert_eq!(state.lock().unwrap().omni_send_calls, 1, "journaled omni txid must bar any second send");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b3_funding_refused_after_claim_and_b4_low_omni_confs_refused() {
+    let keys = make_keys("b34", TaprootNetwork::Regtest, 144);
+    let state = mock_state(&keys);
+    let server = MockHttpServer::start(mock_handler(state.clone()));
+    let btc_rpc = BitcoinRpcClient::new(server.addr.clone());
+    let (journal, dir) = open_journal("b34");
+    // B3: BtcClaimed record (balance back to 0) must never re-fund.
+    let id1 = sha256(b"tb-b3-claimed");
+    let mut rec = base_record(&keys, id1, TaprootNetwork::Regtest);
+    rec.phase = SwapPhase::BtcClaimed;
+    rec.btc_claim_txid = Some("c".repeat(64));
+    journal.save(&rec).unwrap();
+    assert!(matches!(drive_omni_lock_funding(&journal, &id1, &btc_rpc, FROM_ADDR, true, Duration::from_millis(10), Duration::from_secs(1)), Err(SwapError::InvalidState(_))));
+    assert_eq!(state.lock().unwrap().omni_send_calls, 0);
+    // B4: BTC UTXO at 6 confs, omni_send tx itself at only 1 conf.
+    let id2 = sha256(b"tb-b4-lowconf");
+    let mut rec2 = base_record(&keys, id2, TaprootNetwork::Regtest);
+    rec2.btc_min_confs = 3;
+    journal.save(&rec2).unwrap();
+    { let mut st = state.lock().unwrap(); st.utxo_confs = 6; st.omni_confs = Some(1); }
+    let err = drive_omni_lock_funding(&journal, &id2, &btc_rpc, FROM_ADDR, true, Duration::from_millis(20), Duration::from_millis(400)).expect_err("1-conf omni tx must not pass on BTC age");
+    assert!(format!("{err}").contains("failed to reach"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b6_claim_refused_when_refund_exists_or_no_claim_dest() {
+    let keys = make_keys("b6-claim", TaprootNetwork::Regtest, 144);
+    let state = mock_state(&keys);
+    state.lock().unwrap().utxo_present = true;
+    let server = MockHttpServer::start(mock_handler(state.clone()));
+    let btc_rpc = BitcoinRpcClient::new(server.addr.clone());
+    let (journal, dir) = open_journal("b6-claim");
+    let funding_txid = "a".repeat(64);
+    let id1 = sha256(b"tb-b6-refund");
+    let mut rec = base_record(&keys, id1, TaprootNetwork::Regtest);
+    arm_claim(&mut rec, &keys, &funding_txid);
+    rec.btc_refund_txid = Some("d".repeat(64));
+    journal.save(&rec).unwrap();
+    let err = drive_omni_claim_and_sweep(&journal, &id1, &btc_rpc, None, Duration::from_millis(10), Duration::from_secs(1)).expect_err("claim after refund must refuse");
+    assert!(format!("{err}").contains("exactly one spend"), "{err}");
+    let id2 = sha256(b"tb-b6-nodest");
+    let mut rec2 = base_record(&keys, id2, TaprootNetwork::Regtest);
+    arm_claim(&mut rec2, &keys, &funding_txid);
+    rec2.btc_claim_dest_spk = None;
+    journal.save(&rec2).unwrap();
+    let err = drive_omni_claim_and_sweep(&journal, &id2, &btc_rpc, None, Duration::from_millis(10), Duration::from_secs(1)).expect_err("claim without dest must refuse");
+    assert!(format!("{err}").contains("btc_claim_dest_spk"), "{err}");
+    assert!(state.lock().unwrap().broadcast_hexes.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b5_sweep_rpc_outage_never_downgrades_and_refund_resolves_via_block_hash() {
+    let keys = make_keys("b5", TaprootNetwork::Regtest, 144);
+    let (journal, dir) = open_journal("b5");
+    // Monero mock: wallet opens/refreshes, transfer lookup is an outage.
+    let xmr_server = MockHttpServer::start(|body: &str| {
+        if body.contains("get_transfer_by_txid") {
+            r#"{"jsonrpc":"2.0","id":"0","error":{"code":-1,"message":"wallet daemon unavailable"}}"#.to_string()
+        } else { r#"{"jsonrpc":"2.0","id":"0","result":{}}"#.to_string() }
+    });
+    let xmr_rpc = MoneroWalletRpcClient::new(xmr_server.addr.clone());
+    let bhash = "f".repeat(64);
+    let bhash_c = bhash.clone();
+    let btc_server = MockHttpServer::start(move |body: &str| {
+        if body.contains(r#""method":"getrawtransaction""#) && body.contains(bhash_c.as_str()) {
+            r#"{"result":{"confirmations":6},"error":null}"#.to_string()
+        } else if body.contains(r#""method":"getrawtransaction""#) {
+            r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction"}}"#.to_string()
+        } else { r#"{"result":100,"error":null}"#.to_string() }
+    });
+    let btc_rpc = BitcoinRpcClient::new(btc_server.addr.clone());
+    // Sweep outage: Err, state untouched (no downgrade/re-sweep).
+    let id1 = sha256(b"tb-b5-sweep");
+    let mut rec = base_record(&keys, id1, TaprootNetwork::Regtest);
+    rec.phase = SwapPhase::XmrSweepBroadcast;
+    rec.xmr_sweep_txid = Some("9".repeat(64));
+    journal.save(&rec).unwrap();
+    assert!(resume_swap_from_journal(&journal, &id1, &btc_rpc, Some(&xmr_rpc), false, Duration::from_millis(10), Duration::from_secs(1)).is_err(), "RPC outage must fail closed");
+    let after = journal.load(&id1).unwrap();
+    assert_eq!(after.phase, SwapPhase::XmrSweepBroadcast);
+    assert_eq!(after.xmr_sweep_txid.as_deref(), Some("9".repeat(64).as_str()));
+    // -txindex=0 refund: resolves only through the journaled block hash.
+    let id2 = sha256(b"tb-b5-refund");
+    let mut rec2 = base_record(&keys, id2, TaprootNetwork::Regtest);
+    rec2.phase = SwapPhase::BtcRefundBroadcast;
+    rec2.btc_refund_txid = Some("d".repeat(64));
+    rec2.btc_refund_block_hash = Some(bhash);
+    rec2.btc_funding_txid = Some("a".repeat(64));
+    rec2.btc_funding_vout = Some(0);
+    journal.save(&rec2).unwrap();
+    let done = resume_swap_from_journal(&journal, &id2, &btc_rpc, None, false, Duration::from_millis(10), Duration::from_secs(2)).expect("refund resolves via block hash");
+    assert_eq!(done.phase, SwapPhase::BtcRefunded);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

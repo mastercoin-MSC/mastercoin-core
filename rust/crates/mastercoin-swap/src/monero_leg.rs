@@ -584,9 +584,10 @@ fn parse_incoming_transfers(json: &str) -> Vec<MoneroIncomingTransfer> {
                     confirmations: confs,
                     address,
                     unlock_time: extract_json_u64(obj, "unlock_time"),
-                    locked: extract_json_bool(obj, "locked").unwrap_or(false),
+                    // Fail closed when the wallet RPC omits these flags.
+                    locked: extract_json_bool(obj, "locked").unwrap_or(true),
                     double_spend_seen: extract_json_bool(obj, "double_spend_seen")
-                        .unwrap_or(false),
+                        .unwrap_or(true),
                     in_pool: default_zero_confs,
                 });
             }

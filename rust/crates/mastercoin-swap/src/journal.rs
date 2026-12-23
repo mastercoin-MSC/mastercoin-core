@@ -144,6 +144,11 @@ pub struct SwapJournalSecrets {
     pub xmr_view_sk_le: Option<[u8; 32]>,
     /// Optional local Monero Ed25519 private spend-key share (little-endian).
     pub xmr_spend_share_le: Option<[u8; 32]>,
+    /// Maker spend share `s_maker` (big-endian) extracted from a confirmed
+    /// dual-key CSV refund witness. Persisted before the taker XMR refund
+    /// sweep is attempted so a retry never has to re-fetch the refund tx
+    /// (which fails on `-txindex=0` nodes without its block hash).
+    pub extracted_maker_share_be: Option<[u8; 32]>,
 }
 
 impl SwapJournalSecrets {
@@ -153,6 +158,7 @@ impl SwapJournalSecrets {
         zeroize_opt_32(&mut self.btc_refund_sk_be);
         zeroize_opt_32(&mut self.xmr_view_sk_le);
         zeroize_opt_32(&mut self.xmr_spend_share_le);
+        zeroize_opt_32(&mut self.extracted_maker_share_be);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -161,6 +167,7 @@ impl SwapJournalSecrets {
             && self.btc_refund_sk_be.is_none()
             && self.xmr_view_sk_le.is_none()
             && self.xmr_spend_share_le.is_none()
+            && self.extracted_maker_share_be.is_none()
     }
 }
 
@@ -178,6 +185,10 @@ impl fmt::Debug for SwapJournalSecrets {
             .field("btc_refund_sk_be", &self.btc_refund_sk_be.as_ref().map(|_| "[redacted]"))
             .field("xmr_view_sk_le", &self.xmr_view_sk_le.as_ref().map(|_| "[redacted]"))
             .field("xmr_spend_share_le", &self.xmr_spend_share_le.as_ref().map(|_| "[redacted]"))
+            .field(
+                "extracted_maker_share_be",
+                &self.extracted_maker_share_be.as_ref().map(|_| "[redacted]"),
+            )
             .finish()
     }
 }
@@ -239,6 +250,17 @@ pub struct SwapJournalRecord {
     /// broadcast so an evicted/dropped refund can be rebroadcast
     /// byte-for-byte after a crash. Optional for pre-B3 records.
     pub btc_refund_tx_hex: Option<String>,
+    /// Signed raw claim transaction hex, persisted at broadcast so an
+    /// evicted claim can be rebroadcast byte-for-byte after a crash.
+    pub btc_claim_tx_hex: Option<String>,
+    /// Block hash confirming `btc_refund_txid`, persisted when known so
+    /// refund lookups keep working on `-txindex=0` nodes.
+    pub btc_refund_block_hash: Option<String>,
+    /// `omni_send` txid that moved the property balance to the lock
+    /// address. Persisted immediately at broadcast: `omni_getbalance`
+    /// stays 0 while the send is unconfirmed, so the balance alone can
+    /// never prove a send already happened (double-funding guard).
+    pub omni_funding_txid: Option<String>,
     pub xmr_lock_txid: Option<String>,
     pub xmr_restore_height: Option<u64>,
     pub xmr_claim_dest_address: Option<String>,
@@ -328,6 +350,15 @@ impl SwapJournalRecord {
         if let Some(v) = &self.btc_refund_tx_hex {
             push_kv_str(&mut s, "btc_refund_tx_hex", v, true);
         }
+        if let Some(v) = &self.btc_claim_tx_hex {
+            push_kv_str(&mut s, "btc_claim_tx_hex", v, true);
+        }
+        if let Some(v) = &self.btc_refund_block_hash {
+            push_kv_str(&mut s, "btc_refund_block_hash", v, true);
+        }
+        if let Some(v) = &self.omni_funding_txid {
+            push_kv_str(&mut s, "omni_funding_txid", v, true);
+        }
         if let Some(v) = &self.xmr_lock_txid {
             push_kv_str(&mut s, "xmr_lock_txid", v, true);
         }
@@ -388,6 +419,9 @@ impl SwapJournalRecord {
         }
         if let Some(v) = &self.secrets.xmr_spend_share_le {
             push_kv_str(&mut s, "secret_xmr_spend_share_le", &hex::encode(v), true);
+        }
+        if let Some(v) = &self.secrets.extracted_maker_share_be {
+            push_kv_str(&mut s, "secret_extracted_maker_share_be", &hex::encode(v), true);
         }
         // Final sentinel key without trailing comma so JSON is always strictly valid.
         push_kv_bool(&mut s, "secrets_scrubbed", self.secrets.is_empty(), false);
@@ -522,6 +556,7 @@ impl SwapJournalRecord {
             btc_refund_sk_be: parse_opt_hex32(json, "secret_btc_refund_sk_be")?,
             xmr_view_sk_le: parse_opt_hex32(json, "secret_xmr_view_sk_le")?,
             xmr_spend_share_le: parse_opt_hex32(json, "secret_xmr_spend_share_le")?,
+            extracted_maker_share_be: parse_opt_hex32(json, "secret_extracted_maker_share_be")?,
         };
 
         Ok(Self {
@@ -571,6 +606,9 @@ impl SwapJournalRecord {
             btc_claim_txid: extract_str(json, "btc_claim_txid"),
             btc_refund_txid: extract_str(json, "btc_refund_txid"),
             btc_refund_tx_hex: extract_str(json, "btc_refund_tx_hex"),
+            btc_claim_tx_hex: extract_str(json, "btc_claim_tx_hex"),
+            btc_refund_block_hash: extract_str(json, "btc_refund_block_hash"),
+            omni_funding_txid: extract_str(json, "omni_funding_txid"),
             xmr_lock_txid: extract_str(json, "xmr_lock_txid"),
             xmr_restore_height: extract_u64(json, "xmr_restore_height"),
             xmr_claim_dest_address: extract_str(json, "xmr_claim_dest_address"),
@@ -1034,6 +1072,9 @@ mod tests {
             btc_claim_txid: None,
             btc_refund_txid: None,
             btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
             xmr_lock_txid: Some("bb".repeat(32)),
             xmr_restore_height: Some(2_271_341),
             xmr_claim_dest_address: Some("5dest".to_string()),
@@ -1057,6 +1098,7 @@ mod tests {
                 btc_refund_sk_be: Some([0xbb; 32]),
                 xmr_view_sk_le: Some([0xcc; 32]),
                 xmr_spend_share_le: Some([0xdd; 32]),
+                extracted_maker_share_be: None,
             },
         }
     }
