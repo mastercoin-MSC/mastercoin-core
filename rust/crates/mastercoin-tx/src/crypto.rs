@@ -630,55 +630,31 @@ impl SecretKey {
         } else {
             d_tweaked_raw
         };
-        let qx_bytes = qx.to_be_bytes();
-        let mut d_bytes = d_eff.to_be_bytes();
+        bip340_sign_raw(d_eff, &qx.to_be_bytes(), msg)
+    }
 
-        // BIP-340 deterministic nonce with aux_rand = 0^32
-        let aux_hash = tagged_hash("BIP0340/aux", &[0u8; 32]);
-        let mut t_xor = [0u8; 32];
-        for i in 0..32 {
-            t_xor[i] = d_bytes[i] ^ aux_hash[i];
-        }
-        for b in &mut d_bytes {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-
-        let mut nonce_pre = [0u8; 96];
-        nonce_pre[..32].copy_from_slice(&t_xor);
-        nonce_pre[32..64].copy_from_slice(&qx_bytes);
-        nonce_pre[64..96].copy_from_slice(msg);
-        let rand = tagged_hash("BIP0340/nonce", &nonce_pre);
-        for b in &mut t_xor {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        for b in &mut nonce_pre[..32] {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-
-        let k0 = U256::reduce_mod(U256::from_be_bytes(&rand), N);
-        if k0.is_zero() {
-            return Err("BIP-340 nonce k0 == 0".to_string());
-        }
-        let (rx, ry) = Point::generator()
-            .mul_scalar(k0)
+    /// The 32-byte x-only public key for this secret (BIP-340 encoding).
+    pub fn xonly_pubkey(&self) -> [u8; 32] {
+        let d = U256::from_be_bytes(&self.bytes);
+        let (px, _) = Point::generator()
+            .mul_scalar(d)
             .to_affine()
-            .ok_or("BIP-340 R at infinity")?;
-        let k = if ry.is_odd() { U256::sub_raw(N, k0).0 } else { k0 };
-        let rx_bytes = rx.to_be_bytes();
+            .expect("valid secret key produces valid pubkey");
+        px.to_be_bytes()
+    }
 
-        let mut chal_pre = [0u8; 96];
-        chal_pre[..32].copy_from_slice(&rx_bytes);
-        chal_pre[32..64].copy_from_slice(&qx_bytes);
-        chal_pre[64..96].copy_from_slice(msg);
-        let e = U256::reduce_mod(U256::from_be_bytes(&tagged_hash("BIP0340/challenge", &chal_pre)), N);
-
-        let ed = U256::mul_mod(e, d_eff, N);
-        let s = U256::add_mod(k, ed, N);
-        let mut sig = [0u8; 64];
-        sig[..32].copy_from_slice(&rx_bytes);
-        sig[32..].copy_from_slice(&s.to_be_bytes());
-        Ok(sig)
+    /// Plain BIP-340 Schnorr signing under this key's x-only public
+    /// key (even-Y normalized secret, `aux_rand = [0u8; 32]`). Used
+    /// for tapscript `OP_CHECKSIG` in script-path spends, where the
+    /// leaf names the untweaked x-only key.
+    pub fn sign_bip340(&self, msg: &[u8; 32]) -> Result<[u8; 64], String> {
+        let d = U256::from_be_bytes(&self.bytes);
+        let (px, py) = Point::generator()
+            .mul_scalar(d)
+            .to_affine()
+            .ok_or("invalid internal secret key")?;
+        let d_eff = if py.is_odd() { U256::sub_raw(N, d).0 } else { d };
+        bip340_sign_raw(d_eff, &px.to_be_bytes(), msg)
     }
 
     /// Derive an additive tweaked secret key `d' = (d + tweak) mod n` (BIP-32 / stealth style).
@@ -882,6 +858,86 @@ pub fn tweak_compressed_pubkey_add(
     p.add(&tg)
         .to_compressed()
         .ok_or_else(|| "tweaked public key is point at infinity".to_string())
+}
+
+/// BIP-340 signing core over an already even-Y-normalized secret
+/// scalar `d_eff` and its x-only public key (deterministic nonce,
+/// `aux_rand = [0u8; 32]`).
+fn bip340_sign_raw(d_eff: U256, qx_bytes: &[u8; 32], msg: &[u8; 32]) -> Result<[u8; 64], String> {
+    let mut d_bytes = d_eff.to_be_bytes();
+    let aux_hash = tagged_hash("BIP0340/aux", &[0u8; 32]);
+    let mut t_xor = [0u8; 32];
+    for i in 0..32 {
+        t_xor[i] = d_bytes[i] ^ aux_hash[i];
+    }
+    for b in &mut d_bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+
+    let mut nonce_pre = [0u8; 96];
+    nonce_pre[..32].copy_from_slice(&t_xor);
+    nonce_pre[32..64].copy_from_slice(qx_bytes);
+    nonce_pre[64..96].copy_from_slice(msg);
+    let rand = tagged_hash("BIP0340/nonce", &nonce_pre);
+    for b in &mut t_xor {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    for b in &mut nonce_pre[..32] {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+
+    let k0 = U256::reduce_mod(U256::from_be_bytes(&rand), N);
+    if k0.is_zero() {
+        return Err("BIP-340 nonce k0 == 0".to_string());
+    }
+    let (rx, ry) = Point::generator()
+        .mul_scalar(k0)
+        .to_affine()
+        .ok_or("BIP-340 R at infinity")?;
+    let k = if ry.is_odd() { U256::sub_raw(N, k0).0 } else { k0 };
+    let rx_bytes = rx.to_be_bytes();
+
+    let mut chal_pre = [0u8; 96];
+    chal_pre[..32].copy_from_slice(&rx_bytes);
+    chal_pre[32..64].copy_from_slice(qx_bytes);
+    chal_pre[64..96].copy_from_slice(msg);
+    let e = U256::reduce_mod(U256::from_be_bytes(&tagged_hash("BIP0340/challenge", &chal_pre)), N);
+
+    let ed = U256::mul_mod(e, d_eff, N);
+    let s = U256::add_mod(k, ed, N);
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&rx_bytes);
+    sig[32..].copy_from_slice(&s.to_be_bytes());
+    Ok(sig)
+}
+
+/// BIP-341 output key for `internal_xonly` tweaked by an optional
+/// script-tree Merkle root: `Q = P + TapTweak(P_x [|| root]) * G`.
+/// Returns `(output_xonly, output_y_is_odd)`; the parity bit goes in
+/// script-path control blocks. With `None` this is the BIP-86 key.
+pub fn taproot_output_key(
+    internal_xonly: &[u8; 32],
+    merkle_root: Option<&[u8; 32]>,
+) -> Result<([u8; 32], bool), String> {
+    let mut comp = [0u8; 33];
+    comp[0] = 0x02;
+    comp[1..].copy_from_slice(internal_xonly);
+    let p = Point::from_compressed(&comp)?;
+    let mut tweak_pre = Vec::with_capacity(64);
+    tweak_pre.extend_from_slice(internal_xonly);
+    if let Some(root) = merkle_root {
+        tweak_pre.extend_from_slice(root);
+    }
+    let tweak = U256::from_be_bytes(&tagged_hash("TapTweak", &tweak_pre));
+    if tweak.cmp_u256(&N) != std::cmp::Ordering::Less {
+        return Err("TapTweak scalar >= n".to_string());
+    }
+    let (qx, qy) = p
+        .add(&Point::generator().mul_scalar(tweak))
+        .to_affine()
+        .ok_or("taproot output key at infinity")?;
+    Ok((qx.to_be_bytes(), qy.is_odd()))
 }
 
 /// BIP-340 / BIP-341 tagged SHA-256 hash: `SHA256(SHA256(tag) || SHA256(tag) || data)`.

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::exit;
 
 use mastercoin_private_sender::*;
-use mastercoin_wire::{hex, Address};
+use mastercoin_wire::hex;
 
 fn fail(msg: String) -> ! { eprintln!("error: {msg}"); exit(1) }
 fn main() {
@@ -72,17 +72,18 @@ fn send(args: Vec<String>, via_alias: bool) -> SResult<()> {
     let wire = wire_of(w.network, &p.pt);
     let utxo_text = std::fs::read_to_string(req(rest, "--utxos")?).map_err(|e| e.to_string())?;
     let utxos: Vec<CarrierUtxo> = utxo_text.lines().filter(|l| !l.trim().is_empty()).map(parse_utxo).collect::<SResult<Vec<_>>>()?;
-    let change_script = match get(rest, "--change") {
-        Some(a) => Address::parse(&a).map_err(|e| e.to_string())?.script_pubkey(),
-        None => mastercoin_wire::script::p2wsh_script_pubkey(&mastercoin_wire::hash::sha256(&w.carrier_script()?)),
-    };
+    if get(rest, "--change").is_some() {
+        return Err("--change is no longer supported: carrier change returns to the wallet funding script".into());
+    }
     let rate: u64 = get(rest, "--fee-rate").unwrap_or_else(|| "2".into()).parse().map_err(|_| "bad --fee-rate")?;
-    let (tx, used) = build_carrier_tx(&wire, &utxos, &w.btc_key()?, change_script, rate)?;
-    let tx_hex = hex::encode(&tx.serialize());
+    let (commit, reveal, used) = build_carrier_txs(&wire, &utxos, &w.btc_key()?, rate)?;
+    let tx_hex = format!("commit_tx={}\nreveal_tx={}\n",
+                         hex::encode(&commit.serialize()), hex::encode(&reveal.serialize()));
     if let Some(f) = get(rest, "--out-tx") { std::fs::write(f, &tx_hex).map_err(|e| e.to_string())?; }
     if let Some(f) = get(rest, "--out") { std::fs::write(f, w.packet(&p)?).map_err(|e| e.to_string())?; }
     w.apply_prepared(&p); w.save(&path)?;
-    eprintln!("consumed_utxos={used} wire_bytes={} txid={} (not broadcast)", wire.len(), tx.txid_hex());
-    println!("{tx_hex}");
+    eprintln!("consumed_utxos={used} wire_bytes={} commit_txid={} reveal_txid={} (not broadcast; send commit first, wait for confirmation, then reveal)",
+              wire.len(), commit.txid_hex(), reveal.txid_hex());
+    print!("{tx_hex}");
     Ok(())
 }

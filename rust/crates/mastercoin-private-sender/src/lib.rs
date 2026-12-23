@@ -3,12 +3,17 @@
 //! Builds Shield / Transfer / Unshield `PrivateTransfer`s with the
 //! frozen Plonky3 prover (`mastercoin-stark`, AIR untouched), encodes
 //! them with the consensus wire format (`mastercoin-consensus-ffi`),
-//! and carries the wire in 520-byte chunks as the second-to-last
-//! witness item of consecutive P2WSH inputs whose witnessScript is
-//! `OP_DROP <pk> OP_CHECKSIG` — exactly the carrier
-//! `src/omnicore/privatetransfer.cpp` extracts. Output is a raw
-//! transaction hex; this crate has no networking and never broadcasts.
-//! Mainnet is refused (PRIVATE_TRANSFER stays off there).
+//! and carries the whole wire in one tapscript envelope on input 0:
+//! `OP_0 OP_IF <520-byte wire slices> OP_ENDIF <x-only key>
+//! OP_CHECKSIG`, committed by a single-leaf P2TR output (leaf
+//! version `0xc0`, internal key = leaf key, 33-byte control block) —
+//! exactly the carrier `src/omnicore/privatetransfer.cpp` extracts.
+//! The sender builds both transactions of the pair: a commit tx
+//! funding that P2TR output from the wallet's P2WPKH funding UTXOs,
+//! then the reveal spend signed with BIP-341 script-path Schnorr.
+//! Output is raw transaction hex; this crate has no networking and
+//! never broadcasts. Mainnet is refused (PRIVATE_TRANSFER stays off
+//! there).
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -23,12 +28,22 @@ use mastercoin_stark::{
     decode_private_address_for, encode_private_address, keypair_from_seed,
     prove_private_transfer, InputNoteWitness, NoteTree, OutputNoteWitness, TransferWitness,
 };
-use mastercoin_tx::{bip143_p2wsh_sighash, SecretKey};
-use mastercoin_wire::hash::sha256;
+use mastercoin_tx::{
+    sign_p2tr_scriptpath_input, sign_p2wpkh_input, tapleaf_hash, taproot_output_key, PrevOut,
+    SecretKey,
+};
+use mastercoin_wire::hash::{hash160, sha256};
+use mastercoin_wire::script::{p2tr_script_pubkey, p2wpkh_script_pubkey};
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
 use mastercoin_wire::{hex, Address, Network};
 
-pub const CHUNK_BYTES: usize = 520; // MAX_SCRIPT_ELEMENT_SIZE (consensus)
+/// One MCPT wire slice per envelope push (MAX_SCRIPT_ELEMENT_SIZE).
+pub const SLICE_BYTES: usize = 520;
+/// Bitcoin Core standardness weight cap the reveal must fit under.
+pub const MAX_STANDARD_TX_WEIGHT: usize = 400_000;
+/// Satoshis the reveal returns to the funding script as change.
+const REVEAL_CHANGE_SATS: u64 = 100_000;
+const DUST_SATS: u64 = 546;
 pub const ASSET_MSC: u32 = 1; // Property ID 1 is MSC (Mastercoin)
 
 pub type SResult<T> = Result<T, String>;
@@ -67,8 +82,8 @@ fn wire_network(n: LedgerNetwork) -> Network {
               LedgerNetwork::Mainnet => Network::Mainnet, _ => Network::Testnet }
 }
 
-// Minimal BIP-173 bech32 encoder for the carrier P2WSH address.
-fn bech32_p2wsh_address(network: LedgerNetwork, program: &[u8; 32]) -> String {
+// Minimal BIP-173 bech32 encoder for a v0 witness program address.
+fn bech32_v0_address(network: LedgerNetwork, program: &[u8]) -> String {
     const CS: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     let hrp = wire_network(network).bech32_hrp();
     let mut data: Vec<u32> = vec![0];
@@ -121,9 +136,17 @@ impl Wallet {
     pub fn shield_address(&self) -> SResult<String> {
         Ok(Address::p2pkh_from_pubkey(&self.btc_key()?.compressed_pubkey(), wire_network(self.network)).encode())
     }
-    pub fn carrier_script(&self) -> SResult<Vec<u8>> { Ok(carrier_witness_script(&self.btc_key()?.compressed_pubkey())) }
+    /// P2WPKH scriptPubKey of the BTC key: the script the carrier
+    /// funding UTXOs must pay (the commit tx spends them).
+    pub fn funding_script(&self) -> SResult<Vec<u8>> {
+        Ok(p2wpkh_script_pubkey(&hash160(&self.btc_key()?.compressed_pubkey())))
+    }
+    /// Bech32 funding address to fund with BTC for carrier commits.
+    /// (Named `carrier_address` on the CLI surface for continuity;
+    /// the wire-specific P2TR commit output is derived per transfer,
+    /// so it has no static address.)
     pub fn carrier_address(&self) -> SResult<String> {
-        Ok(bech32_p2wsh_address(self.network, &sha256(&self.carrier_script()?)))
+        Ok(bech32_v0_address(self.network, &hash160(&self.btc_key()?.compressed_pubkey())))
     }
     pub fn tree(&self) -> NoteTree {
         let mut t = NoteTree::new(self.network);
@@ -175,8 +198,96 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> SResult<()> {
     #[cfg(not(unix))] { fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display())) }
 }
 
-pub fn carrier_witness_script(pubkey33: &[u8; 33]) -> Vec<u8> {
-    let mut s = vec![0x75, 33]; s.extend_from_slice(pubkey33); s.push(0xac); s
+/// Canonical minimal push of `data` (1..=520 bytes) onto `out`.
+fn push_slice(out: &mut Vec<u8>, data: &[u8]) {
+    match data.len() {
+        1..=75 => out.push(data.len() as u8),
+        76..=255 => { out.push(0x4c); out.push(data.len() as u8); }
+        256..=520 => { out.push(0x4d); out.extend_from_slice(&(data.len() as u16).to_le_bytes()); }
+        _ => unreachable!("wire slices are 1..=520 bytes"),
+    }
+    out.extend_from_slice(data);
+}
+
+/// The canonical tapscript carrier leaf for `wire` under `xonly`:
+/// `OP_0 OP_IF <520-byte slices> OP_ENDIF <xonly> OP_CHECKSIG`.
+pub fn carrier_leaf_script(wire: &[u8], xonly: &[u8; 32]) -> Vec<u8> {
+    assert!(!wire.is_empty(), "carrier wire must be non-empty");
+    let mut leaf = Vec::with_capacity(wire.len() + wire.len() / SLICE_BYTES * 3 + 40);
+    leaf.push(0x00); // OP_0
+    leaf.push(0x63); // OP_IF
+    for slice in wire.chunks(SLICE_BYTES) {
+        push_slice(&mut leaf, slice);
+    }
+    leaf.push(0x68); // OP_ENDIF
+    leaf.push(0x20);
+    leaf.extend_from_slice(xonly);
+    leaf.push(0xac); // OP_CHECKSIG
+    leaf
+}
+
+/// Strict canonical parse of a carrier leaf (the Rust mirror of the
+/// C++ consensus extractor): returns `(wire, xonly_key)` or refuses
+/// any non-minimal push, short non-final slice, extra opcode, or
+/// trailing byte.
+pub fn extract_carrier_wire(leaf: &[u8]) -> SResult<(Vec<u8>, [u8; 32])> {
+    if leaf.len() < 2 + 1 + 1 + 1 + 32 + 1 || leaf[0] != 0x00 || leaf[1] != 0x63 {
+        return Err("leaf does not start with OP_0 OP_IF".into());
+    }
+    let mut pos = 2usize;
+    let mut slices: Vec<&[u8]> = Vec::new();
+    loop {
+        let b = *leaf.get(pos).ok_or("unterminated envelope")?;
+        if b == 0x68 { pos += 1; break; } // OP_ENDIF
+        let (len, hdr) = match b {
+            1..=75 => (b as usize, 1),
+            0x4c => {
+                let l = *leaf.get(pos + 1).ok_or("truncated push")? as usize;
+                if l < 76 { return Err("non-minimal OP_PUSHDATA1".into()); }
+                (l, 2)
+            }
+            0x4d => {
+                let lo = *leaf.get(pos + 1).ok_or("truncated push")? as usize;
+                let hi = *leaf.get(pos + 2).ok_or("truncated push")? as usize;
+                let l = lo | (hi << 8);
+                if l < 256 { return Err("non-minimal OP_PUSHDATA2".into()); }
+                (l, 3)
+            }
+            _ => return Err("extra opcode inside envelope".into()),
+        };
+        if len == 0 || len > SLICE_BYTES { return Err("wire slice out of range".into()); }
+        let start = pos + hdr;
+        let end = start.checked_add(len).ok_or("push overflow")?;
+        slices.push(leaf.get(start..end).ok_or("truncated push")?);
+        pos = end;
+    }
+    if slices.is_empty() { return Err("empty envelope".into()); }
+    for s in &slices[..slices.len() - 1] {
+        if s.len() != SLICE_BYTES { return Err("non-final wire slice is not 520 bytes".into()); }
+    }
+    // Exactly <32-byte key> OP_CHECKSIG and nothing after.
+    if leaf.get(pos) != Some(&0x20) || leaf.get(pos + 33) != Some(&0xac) || pos + 34 != leaf.len() {
+        return Err("leaf does not end with <key> OP_CHECKSIG".into());
+    }
+    let mut xonly = [0u8; 32];
+    xonly.copy_from_slice(&leaf[pos + 1..pos + 33]);
+    let mut wire = Vec::with_capacity(slices.iter().map(|s| s.len()).sum());
+    for s in slices { wire.extend_from_slice(s); }
+    Ok((wire, xonly))
+}
+
+/// The single-leaf P2TR commitment for `wire` under `key`: returns
+/// `(script_pubkey, leaf_script, control_block)` with a 33-byte
+/// control block naming the leaf key as the internal key.
+pub fn carrier_commit(wire: &[u8], key: &SecretKey) -> SResult<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let xonly = key.xonly_pubkey();
+    let leaf = carrier_leaf_script(wire, &xonly);
+    let leaf_hash = tapleaf_hash(&leaf);
+    let (output_key, odd) = taproot_output_key(&xonly, Some(&leaf_hash))?;
+    let mut control = Vec::with_capacity(33);
+    control.push(0xc0 | u8::from(odd));
+    control.extend_from_slice(&xonly);
+    Ok((p2tr_script_pubkey(&output_key), leaf, control))
 }
 
 pub struct Prepared {
@@ -344,7 +455,7 @@ fn der_to_compact(der: &[u8]) -> SResult<[u8; 64]> {
 pub fn wire_of(network: LedgerNetwork, pt: &PrivateTransfer) -> Vec<u8> {
     mastercoin_consensus_ffi::wire::encode(network, pt)
 }
-pub fn chunks_needed(wire_len: usize) -> usize { wire_len.div_ceil(CHUNK_BYTES) }
+pub fn slices_needed(wire_len: usize) -> usize { wire_len.div_ceil(SLICE_BYTES) }
 
 #[derive(Clone, Debug)]
 pub struct CarrierUtxo { pub outpoint: OutPoint, pub sats: u64 }
@@ -355,32 +466,63 @@ pub fn parse_utxo(s: &str) -> SResult<CarrierUtxo> {
         .map_err(|e| e.to_string())?, sats: p[2].parse().map_err(|_| "bad satoshis")? })
 }
 
-/// Build and sign the carrier transaction. Uses exactly as many of
-/// `utxos` (in order) as the wire needs chunks; returns the count used.
-pub fn build_carrier_tx(wire: &[u8], utxos: &[CarrierUtxo], key: &SecretKey,
-                        change_script: Vec<u8>, fee_rate_sat_vb: u64) -> SResult<(Transaction, usize)> {
-    let need = chunks_needed(wire.len());
-    if utxos.len() < need {
-        return Err(format!("carrier needs {need} funded P2WSH inputs for {} wire bytes, only {} supplied", wire.len(), utxos.len()));
+/// Build and sign the carrier pair: a commit tx funding the
+/// single-leaf P2TR output for `wire` from P2WPKH funding `utxos`
+/// (consumed in order, as few as cover amount + fees), then the
+/// reveal tx spending commit vout 0 by the script path. Change of
+/// both txs returns to `key`'s P2WPKH funding script. Returns
+/// `(commit, reveal, funding_utxos_used)`. The commit must confirm
+/// before the reveal is broadcast (the node needs the P2TR prevout).
+pub fn build_carrier_txs(wire: &[u8], utxos: &[CarrierUtxo], key: &SecretKey,
+                         fee_rate_sat_vb: u64) -> SResult<(Transaction, Transaction, usize)> {
+    if wire.is_empty() { return Err("carrier wire must be non-empty".into()); }
+    let (commit_spk, leaf, control) = carrier_commit(wire, key)?;
+    let funding_spk = p2wpkh_script_pubkey(&hash160(&key.compressed_pubkey()));
+
+    // Reveal skeleton (prevout txid does not affect weight) sizes the
+    // amount the commit output must carry.
+    let mut reveal = Transaction { version: 2, lock_time: 0,
+        inputs: vec![TxIn { previous_output: OutPoint { txid: [0u8; 32], vout: 0 },
+                            script_sig: Vec::new(), sequence: 0xffff_fffe,
+                            witness: vec![vec![0u8; 64], leaf.clone(), control.clone()] }],
+        outputs: vec![TxOut { value: REVEAL_CHANGE_SATS, script_pubkey: funding_spk.clone() }] };
+    if reveal.weight() >= MAX_STANDARD_TX_WEIGHT {
+        return Err(format!("reveal weight {} WU is not standard (cap {MAX_STANDARD_TX_WEIGHT})", reveal.weight()));
     }
-    let used = &utxos[..need];
-    let script = carrier_witness_script(&key.compressed_pubkey());
-    let total: u64 = used.iter().map(|u| u.sats).sum();
-    let mut tx = Transaction { version: 2, lock_time: 0, outputs: vec![TxOut { value: 0, script_pubkey: change_script }],
-        inputs: used.iter().enumerate().map(|(i, u)| {
-            let start = i * CHUNK_BYTES; let end = ((i + 1) * CHUNK_BYTES).min(wire.len());
-            TxIn { previous_output: u.outpoint.clone(), script_sig: Vec::new(), sequence: 0xffff_fffe,
-                   witness: vec![vec![0u8; 72], wire[start..end].to_vec(), script.clone()] }
-        }).collect() };
-    let fee = fee_rate_sat_vb.saturating_mul(tx.vsize() as u64);
-    if total < fee + 546 { return Err(format!("carrier inputs {total} sats cannot cover fee {fee} sats plus dust change")); }
-    tx.outputs[0].value = total - fee;
-    for i in 0..need {
-        let sighash = bip143_p2wsh_sighash(&tx, i, &script, used[i].sats)?;
-        let mut sig = key.sign_ecdsa_der(&sighash); sig.push(0x01);
-        tx.inputs[i].witness[0] = sig;
+    let reveal_fee = fee_rate_sat_vb.saturating_mul(reveal.vsize() as u64);
+    let commit_amount = reveal_fee + REVEAL_CHANGE_SATS;
+
+    // Select funding UTXOs in order until they cover the commit
+    // amount plus the commit fee and a dust-or-better change output.
+    let mut used = 0usize;
+    let mut total = 0u64;
+    let mut commit;
+    loop {
+        if used >= utxos.len() {
+            return Err(format!("funding UTXOs {total} sats cannot cover commit {commit_amount} sats plus fees"));
+        }
+        total += utxos[used].sats;
+        used += 1;
+        commit = Transaction { version: 2, lock_time: 0,
+            inputs: utxos[..used].iter().map(|u| TxIn {
+                previous_output: u.outpoint.clone(), script_sig: Vec::new(), sequence: 0xffff_fffe,
+                witness: vec![vec![0u8; 72], key.compressed_pubkey().to_vec()] }).collect(),
+            outputs: vec![TxOut { value: commit_amount, script_pubkey: commit_spk.clone() },
+                          TxOut { value: 0, script_pubkey: funding_spk.clone() }] };
+        let commit_fee = fee_rate_sat_vb.saturating_mul(commit.vsize() as u64);
+        if total >= commit_amount + commit_fee + DUST_SATS {
+            commit.outputs[1].value = total - commit_amount - commit_fee;
+            break;
+        }
     }
-    Ok((tx, need))
+    for i in 0..used {
+        sign_p2wpkh_input(&mut commit, i, utxos[i].sats, key)?;
+    }
+
+    reveal.inputs[0].previous_output = OutPoint { txid: commit.txid_bytes(), vout: 0 };
+    let prevouts = vec![PrevOut { value_sats: commit_amount, script_pubkey: commit_spk }];
+    sign_p2tr_scriptpath_input(&mut reveal, 0, &prevouts, &leaf, &control, key)?;
+    Ok((commit, reveal, used))
 }
 
 /// Local consensus check: apply a wire to a fresh in-process pool
@@ -408,7 +550,6 @@ pub fn parse_pubkey33(s: &str) -> SResult<[u8; 33]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastercoin_wire::script::p2wsh_script_pubkey;
     #[test]
     fn shield_transfer_unshield_accepted_by_consensus_pool() {
         let net = LedgerNetwork::Regtest;
@@ -426,18 +567,66 @@ mod tests {
         assert_ne!(verify_with_pool(net, &[bad], funding), 0);
     }
     #[test]
-    fn carrier_chunks_reassemble_and_sign() {
+    fn taproot_carrier_real_sized_wire_roundtrips_and_is_standard() {
         let w = Wallet::generate(LedgerNetwork::Regtest);
         let key = w.btc_key().unwrap();
-        let wire = vec![9u8; CHUNK_BYTES * 2 + 5];
-        let utxos: Vec<CarrierUtxo> = (0..3).map(|i| CarrierUtxo {
-            outpoint: OutPoint::from_display_hex(&format!("{:064x}", i + 1), 0).unwrap(), sats: 100_000 }).collect();
-        let change = p2wsh_script_pubkey(&sha256(&w.carrier_script().unwrap()));
-        let (tx, used) = build_carrier_tx(&wire, &utxos, &key, change, 1).expect("carrier");
-        assert_eq!(used, 3);
-        let mut joined = Vec::new();
-        for inp in &tx.inputs { joined.extend_from_slice(&inp.witness[inp.witness.len() - 2]); }
-        assert_eq!(joined, wire);
-        assert!(build_carrier_tx(&wire, &utxos[..2], &key, tx.outputs[0].script_pubkey.clone(), 1).is_err());
+        // Real Shield wire size (~239 KB): pattern bytes so a slice
+        // mix-up cannot roundtrip by accident.
+        let wire: Vec<u8> = (0..238_958u32).map(|i| (i % 251) as u8).collect();
+        let utxos: Vec<CarrierUtxo> = (0..2).map(|i| CarrierUtxo {
+            outpoint: OutPoint::from_display_hex(&format!("{:064x}", i + 1), 0).unwrap(), sats: 5_000_000 }).collect();
+        let (commit, reveal, _used) = build_carrier_txs(&wire, &utxos, &key, 2).expect("carrier pair");
+        // Commit vout 0 is the P2TR output the reveal spends.
+        assert_eq!(commit.outputs[0].script_pubkey.len(), 34);
+        assert_eq!(commit.outputs[0].script_pubkey[0], 0x51);
+        assert_eq!(reveal.inputs[0].previous_output.txid, commit.txid_bytes());
+        assert_eq!(reveal.inputs[0].previous_output.vout, 0);
+        // Witness is exactly [sig(64), leaf, control(33)], no annex.
+        let wit = &reveal.inputs[0].witness;
+        assert_eq!(wit.len(), 3);
+        assert_eq!(wit[0].len(), 64);
+        assert_eq!(wit[2].len(), 33);
+        assert_eq!(wit[2][0] & 0xfe, 0xc0);
+        assert_eq!(&wit[2][1..], &key.xonly_pubkey()[..]);
+        // The entire wire is recovered from the one envelope.
+        let (back, xonly) = extract_carrier_wire(&wit[1]).expect("extract");
+        assert_eq!(back, wire);
+        assert_eq!(xonly, key.xonly_pubkey());
+        // Standard under Core policy weight cap.
+        assert!(reveal.weight() < MAX_STANDARD_TX_WEIGHT,
+                "reveal weight {} must be < {MAX_STANDARD_TX_WEIGHT}", reveal.weight());
+        // Commit scriptPubKey commits to exactly this leaf.
+        let (spk, _, _) = carrier_commit(&wire, &key).unwrap();
+        assert_eq!(commit.outputs[0].script_pubkey, spk);
+    }
+
+    #[test]
+    fn malformed_envelopes_are_refused() {
+        let key = Wallet::generate(LedgerNetwork::Regtest).btc_key().unwrap();
+        let xonly = key.xonly_pubkey();
+        let wire = vec![9u8; SLICE_BYTES * 2 + 5];
+        let good = carrier_leaf_script(&wire, &xonly);
+        assert_eq!(extract_carrier_wire(&good).unwrap().0, wire);
+        // Non-minimal push: OP_PUSHDATA1 for the 5-byte tail slice.
+        let mut bad = vec![0x00, 0x63, 0x4c, 5];
+        bad.extend_from_slice(&[9u8; 5]);
+        bad.push(0x68); bad.push(0x20); bad.extend_from_slice(&xonly); bad.push(0xac);
+        assert!(extract_carrier_wire(&bad).is_err(), "non-minimal push must refuse");
+        // Short non-final slice.
+        let mut bad2 = vec![0x00, 0x63];
+        push_slice(&mut bad2, &[9u8; 100]);
+        push_slice(&mut bad2, &[9u8; 100]);
+        bad2.push(0x68); bad2.push(0x20); bad2.extend_from_slice(&xonly); bad2.push(0xac);
+        assert!(extract_carrier_wire(&bad2).is_err(), "short non-final slice must refuse");
+        // Extra opcode inside the envelope.
+        let mut bad3 = carrier_leaf_script(&[9u8; 10], &xonly);
+        bad3.insert(2, 0x75); // OP_DROP before the slice
+        assert!(extract_carrier_wire(&bad3).is_err(), "extra opcode must refuse");
+        // Trailing byte after OP_CHECKSIG.
+        let mut bad4 = good.clone();
+        bad4.push(0x00);
+        assert!(extract_carrier_wire(&bad4).is_err(), "trailing byte must refuse");
+        // Truncated envelope (no OP_ENDIF).
+        assert!(extract_carrier_wire(&good[..good.len() - 34]).is_err(), "truncated must refuse");
     }
 }
