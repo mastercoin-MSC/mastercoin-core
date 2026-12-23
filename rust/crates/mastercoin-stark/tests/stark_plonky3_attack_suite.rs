@@ -661,14 +661,20 @@ fn attack_out_of_range_limb_raw_trace_refused() {
 /// budget can explain their refusal: `verify_stark_proof`
 /// rejects them at its explicit pin before Plonky3 runs (the
 /// pin precedes `p3_uni_stark::verify` in `verifier.rs`).
-/// (2) A real 64-row proof, when the prover emits one, exists
-/// as bytes carrying 7, so its refusal cannot be a prover-side
-/// budget failure either. (3) Relabelling that 64-row proof to
-/// the pinned 8 passes the degree pin yet still refuses,
-/// because the AIR's `when_last_row` step pin makes a 64-row
-/// trace algebraically unsatisfiable (last step 63 != 127)
-/// regardless of any PCS parameter. Deleting both pins would
-/// let the honest 64-row prefix verify, failing this test.
+/// (2) A real 256-row proof (height 256 >= 78, past the hiding
+/// budget `2 * (34 + 5 * 1) == 78`) exists as bytes carrying 9,
+/// so its refusal cannot be a prover-side budget failure
+/// either. (3) Relabelling that 256-row proof to the pinned 8
+/// passes the degree pin yet still refuses, because the AIR's
+/// `when_last_row` step pin makes a 256-row trace algebraically
+/// unsatisfiable regardless of any PCS parameter. Deleting
+/// both pins would let the doubled trace verify, failing this
+/// test. The 64-row prefix is kept only for the debug-profile
+/// constraint-panic path: with `debug_assertions` off,
+/// `HidingFriPcs::commit` hits `HidingBudgetExceeded`
+/// (mask_height 64 < 78) which `prove_trace_values` maps to
+/// `InvalidStarkProof`, so a `Proved` 64-row proof is
+/// unreachable in release builds (Gemini red-team B-1).
 #[test]
 fn attack_trace_height_pin_refuses_short_trace() {
     use mastercoin_stark::params::{
@@ -709,10 +715,22 @@ fn attack_trace_height_pin_refuses_short_trace() {
         );
     }
 
-    // A real truncated trace: the first 64 rows of the honest
+    // A real 64-row prefix: the first 64 rows of the honest
     // shield trace, proved at height 64. Rows 64..68 (output
     // limb range checks) never execute in such a trace, which
-    // is exactly the forgery surface B-2 names.
+    // is exactly the forgery surface B-2 names. Height 64 is
+    // below the hiding budget `2 * (34 + 5 * 1) == 78`, so in
+    // release builds (`debug_assertions` off) `HidingFriPcs`
+    // returns `HidingBudgetExceeded`, which `prove_trace_values`
+    // maps to `InvalidStarkProof`: a `Proved` 64-row proof is
+    // unreachable there (B-1). The `Refused(InvalidStarkProof)`
+    // arm is therefore the expected release outcome and is
+    // named explicitly below, not a bare panic. In debug builds
+    // Plonky3 runs `check_constraints` before `pcs.commit`, so
+    // the truncated trace panics on the AIR step pin instead.
+    // In either profile a `Proved` outcome still gets the full
+    // degree + relabel checks, and the tamper cases above cover
+    // the explicit verifier pin regardless.
     let (w, root) = shield_witness();
     let stmt64 =
         manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
@@ -760,13 +778,84 @@ fn attack_trace_height_pin_refuses_short_trace() {
             // The tamper cases above cover the explicit
             // verifier pin either way.
             assert!(
+                cfg!(debug_assertions),
+                "64-row prover panicked in a release build; check_constraints \
+                 is disabled there, so a panic is not an AIR refusal: {message}"
+            );
+            assert!(
                 is_constraint_check_panic(&message),
                 "64-row prover panicked for a non-constraint reason: {message}"
             );
         }
+        RawProveOutcome::Refused(e) => {
+            // Release profile: `HidingFriPcs::commit` rejects
+            // mask_height 64 < 78 with `HidingBudgetExceeded`,
+            // which `prove_trace_values` maps to
+            // `InvalidStarkProof`. Accept exactly that variant
+            // with `debug_assertions` off; in a debug build the
+            // constraint check runs before `pcs.commit`, so a
+            // `Refused` here would mask a harness bug.
+            assert!(
+                !cfg!(debug_assertions),
+                "64-row prover returned {e:?} in a debug build; expected the \
+                 constraint-check panic, not a hiding-budget refusal"
+            );
+            assert_eq!(
+                e,
+                LedgerError::InvalidStarkProof,
+                "64-row release refusal must be the mapped \
+                 HidingBudgetExceeded error"
+            );
+        }
+    }
+
+    // A real 256-row proof: height 256 clears the hiding budget
+    // (256 >= 78), so release builds emit genuine
+    // `degree_bits == 9` bytes covering the whole 128-row trace
+    // doubled. `verify_stark_proof` must refuse them at the
+    // explicit degree pin, and relabelling to the pinned 8 must
+    // still refuse via the AIR step pin (the step 127 -> 0 wrap
+    // between the doubled halves is unsatisfiable) plus domain
+    // reconstruction. In debug builds the same trace trips the
+    // constraint check instead (B-4), so both profiles converge
+    // on refusal without dead branches.
+    let mut values256 = raw.values.clone();
+    values256.extend_from_slice(&raw.values);
+    match prove_raw_trace_for_test(&values256, 256, &raw.public_inputs) {
+        RawProveOutcome::Proved(bytes) => {
+            assert_eq!(
+                parse_degree_bits(&bytes),
+                Some(EXPECTED_PROOF_DEGREE_BITS + 1),
+                "a 256-row proof must claim degree_bits == log2(256) + is_zk == 9"
+            );
+            assert_eq!(
+                verify_stark_proof(NET, &stmt64, &bytes),
+                Err(LedgerError::InvalidStarkProof),
+                "256-row proof must be refused by the height pin"
+            );
+            let relabelled =
+                with_degree_bits(&bytes, EXPECTED_PROOF_DEGREE_BITS).expect("re-serialize");
+            assert_eq!(parse_degree_bits(&relabelled), Some(EXPECTED_PROOF_DEGREE_BITS));
+            assert_eq!(
+                verify_stark_proof(NET, &stmt64, &relabelled),
+                Err(LedgerError::InvalidStarkProof),
+                "256-row proof relabelled to degree_bits=8 must still be refused"
+            );
+        }
+        RawProveOutcome::Panicked(message) => {
+            assert!(
+                cfg!(debug_assertions),
+                "256-row prover panicked in a release build; check_constraints \
+                 is disabled there, so a panic is not an AIR refusal: {message}"
+            );
+            assert!(
+                is_constraint_check_panic(&message),
+                "256-row prover panicked for a non-constraint reason: {message}"
+            );
+        }
         RawProveOutcome::Refused(e) => panic!(
-            "64-row prover returned {e:?}; cannot attribute the refusal \
-             to the height pins"
+            "256-row prover returned {e:?}; height 256 clears the hiding \
+             budget, so a refusal cannot be attributed to the height pins"
         ),
     }
 }
@@ -1163,5 +1252,50 @@ fn attack_cross_asset_notes_raw_trace_refused() {
         [0, 0, 0],
     )
     .expect("raw cross-asset trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+}
+
+/// B-QA-1 case 5 (Muse QA, PR #757): the carry-range polynomial
+/// in isolation through the real verifier. Output 0 carries
+/// LSB-first limbs `[101, 30720, 0, 0]` (all `< 65536`, so the
+/// 16-bit range checks pass) and the carries are `[30720, 0, 0]`.
+/// With a shield of 100 and output 1 empty, the ripple
+/// equations hold exactly in the field:
+/// `101 + 30720 * 65536 == 101 + (p - 1) == 100 (mod p)`
+/// at limb 0 and `30720` flows through limb 1, while both
+/// statement commitments are `H_note` over these very lanes,
+/// so the note bindings, limb equations, and range checks all
+/// hold. Only the signed-carry polynomial
+/// `c(c-1)(c+1)(c-2)(c+2) == 0` can refuse it (`30720` is
+/// outside `{-2, -1, 0, 1, 2}`): deleting that polynomial makes
+/// this trace prove and verify, failing this test.
+#[test]
+fn attack_carry_range_polynomial_raw_trace_refused() {
+    use mastercoin_stark::poseidon2::hash_note_from_limbs;
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (w, root) = shield_witness();
+    let mut stmt =
+        manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    stmt.new_commitments[0] = hash_note_from_limbs(
+        NET,
+        ASSET,
+        [0, 0, 30720, 101],
+        &w.outputs[0].pk_hash,
+        &w.outputs[0].salt,
+    )
+    .to_bytes();
+    stmt.new_commitments[1] = hash_note_from_limbs(
+        NET,
+        ASSET,
+        [0, 0, 0, 0],
+        &w.outputs[1].pk_hash,
+        &w.outputs[1].salt,
+    )
+    .to_bytes();
+    let mut limbs = limbs_of([0, 0, 0, 0]);
+    limbs[2] = [101, 30720, 0, 0];
+    limbs[3] = [0, 0, 0, 0];
+    let raw = build_raw_trace_for_test(NET, ASSET, &stmt, &w, limbs, [30720, 0, 0])
+        .expect("raw carry-range trace builds");
     assert_raw_trace_refused(&stmt, &raw);
 }
