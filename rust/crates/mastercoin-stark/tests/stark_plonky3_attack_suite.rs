@@ -991,3 +991,177 @@ fn attack_forged_proofs_for_invalid_statements_refused() {
         Err(LedgerError::InvalidPrivateStatement)
     );
 }
+
+/// B-QA-1 case 1 (Muse QA, PR #757): a non-member spend through
+/// the real verifier. One lane of sibling 0 of the real input is
+/// flipped in the trace witness, while the statement root stays
+/// the genuine tree root and everything else is honest, so the
+/// fold does not reach the public root. Only the level-19 Merkle
+/// binding (`air.rs`, `out(j) == p(29+j)` skipped for dummies)
+/// plus the `C_CUR` chaining can refuse it: deleting that
+/// binding makes this trace prove and verify, failing this test.
+/// `statement_for_witness` refuses this witness natively, but a
+/// raw prover bypasses it, so only a raw trace is evidence.
+#[test]
+fn attack_nonmember_spend_raw_trace_refused() {
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (w, root) = spend_witness(100, [60, 40]);
+    let stmt = manual_statement(&w, PrivateDeltaMode::Transfer, 0, None, root);
+    // Sanity: the honest witness folds to the statement root,
+    // so the flipped lane is the only forged material.
+    let mut w_bad = w.clone();
+    let mut lane = w_bad.inputs[0].siblings[0].0[0];
+    lane = if lane == 0 { 1 } else { 0 };
+    assert!(lane < BABY_BEAR_P);
+    w_bad.inputs[0].siblings[0].0[0] = lane;
+    assert_ne!(
+        w_bad.inputs[0].siblings[0], w.inputs[0].siblings[0],
+        "forgery setup: sibling must differ"
+    );
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w_bad,
+        limbs_of([100, 0, 60, 40]),
+        [0, 0, 0],
+    )
+    .expect("raw non-member trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+}
+
+/// B-QA-1 case 2 (Muse QA, PR #757): forged nullifier through
+/// the real verifier. The witness is honest; only
+/// `statement.nullifiers[0]` is replaced by an unrelated canonical
+/// digest, so the nullifier permutation output cannot equal the
+/// public nullifier. Only the nullifier binding (`air.rs`,
+/// `out(j) == p(37+j)`) can refuse it: deleting that binding
+/// makes this trace prove and verify, failing this test. The
+/// fresh digest also stands in for a repeated spend of one real
+/// note (the ledger spent set would never see the true nullifier
+/// twice).
+#[test]
+fn attack_forged_nullifier_raw_trace_refused() {
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (w, root) = spend_witness(100, [60, 40]);
+    let mut stmt = manual_statement(&w, PrivateDeltaMode::Transfer, 0, None, root);
+    let forged = dg(424242).to_bytes();
+    assert_ne!(forged, stmt.nullifiers[0], "forgery setup: must differ");
+    assert_ne!(forged, stmt.nullifiers[1], "forgery setup: no duplicate");
+    stmt.nullifiers[0] = forged;
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([100, 0, 60, 40]),
+        [0, 0, 0],
+    )
+    .expect("raw forged-nullifier trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+}
+
+/// B-QA-1 case 3 (Muse QA, PR #757): mismatched output
+/// commitment through the real verifier. The trace limbs stay
+/// honest for 60 + 40 against a shield of 100, but
+/// `statement.new_commitments[0]` is `H_note` of a larger amount
+/// (same pk/salt), so the published commitment encodes more
+/// value than the conservation block balanced. Only the
+/// output-commitment binding (`air.rs`, `out(j) == p(53+j)`)
+/// can refuse it: deleting that binding makes this trace prove
+/// and verify, failing this test.
+#[test]
+fn attack_mismatched_output_commitment_raw_trace_refused() {
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let (w, root) = shield_witness();
+    let mut stmt =
+        manual_statement(&w, PrivateDeltaMode::Shield, 100, Some([2u8; 33]), root);
+    let inflated = hash_note(NET, ASSET, 160, &w.outputs[0].pk_hash, &w.outputs[0].salt)
+        .to_bytes();
+    assert_ne!(inflated, stmt.new_commitments[0], "forgery setup: must differ");
+    assert_ne!(inflated, stmt.new_commitments[1], "forgery setup: no duplicate");
+    stmt.new_commitments[0] = inflated;
+    let raw = build_raw_trace_for_test(
+        NET,
+        ASSET,
+        &stmt,
+        &w,
+        limbs_of([0, 0, 60, 40]),
+        [0, 0, 0],
+    )
+    .expect("raw mismatched-commitment trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+}
+
+/// B-QA-1 case 4 (Muse QA, PR #757): raw cross-asset notes
+/// through the real verifier (spec attack matrix #4, `cm_in`
+/// mismatch). A real 100 note is committed under `ASSET + 1`
+/// (same keys/salts/amounts, inserted in a tree under that
+/// asset, with nullifiers/commitments/root all derived under
+/// `ASSET + 1`), the trace is built under `ASSET + 1`, but the
+/// statement declares `ASSET`. Every non-asset public still
+/// matches the trace honestly, so only the note-permutation
+/// rate-lane bindings (`air.rs`, `inp(0)-p(5)`, `inp(1)-p(6)`
+/// on the input and output note rows) can refuse it: deleting
+/// them makes this trace prove and verify, failing this test.
+#[test]
+fn attack_cross_asset_notes_raw_trace_refused() {
+    use mastercoin_stark::prover::build_raw_trace_for_test;
+    let asset_plus = ASSET + 1;
+    let (sk, _pk) = keypair_from_seed(NET, &[7u8; 32]);
+    let (_sk_out, pk_out) = keypair_from_seed(NET, &[8u8; 32]);
+    let mut tree = NoteTree::new(NET);
+    let mut input = InputNoteWitness {
+        is_dummy: false,
+        amount: 100,
+        secret_key: sk,
+        salt: dg(111),
+        path_bits: [false; NOTE_TREE_DEPTH],
+        siblings: [StarkDigest::zero(); NOTE_TREE_DEPTH],
+    };
+    let cm_plus = input.commitment(NET, asset_plus);
+    let idx = tree.push(cm_plus);
+    let (bits, siblings) = tree.path(idx);
+    input.path_bits = bits;
+    input.siblings = siblings;
+    let root_plus = tree.root().to_bytes();
+    let w = TransferWitness {
+        inputs: [input, InputNoteWitness::dummy(dg(303), dg(404))],
+        outputs: [
+            OutputNoteWitness { amount: 60, pk_hash: pk_out, salt: dg(505) },
+            OutputNoteWitness {
+                amount: 40,
+                pk_hash: hash_pk(NET, &dg(606)),
+                salt: dg(707),
+            },
+        ],
+    };
+    let stmt_plus = mastercoin_ledger_core::PrivateTransferStatement {
+        asset: asset_plus,
+        mode: PrivateDeltaMode::Transfer,
+        delta_amount: 0,
+        bound_account: None,
+        merkle_root: root_plus,
+        nullifiers: [
+            w.inputs[0].nullifier(NET, asset_plus).to_bytes(),
+            w.inputs[1].nullifier(NET, asset_plus).to_bytes(),
+        ],
+        new_commitments: [
+            w.outputs[0].commitment(NET, asset_plus).to_bytes(),
+            w.outputs[1].commitment(NET, asset_plus).to_bytes(),
+        ],
+    };
+    let mut stmt = stmt_plus.clone();
+    stmt.asset = ASSET; // declare the wrong asset; everything else honest
+    assert_ne!(stmt.asset, stmt_plus.asset, "forgery setup");
+    let raw = build_raw_trace_for_test(
+        NET,
+        asset_plus,
+        &stmt,
+        &w,
+        limbs_of([100, 0, 60, 40]),
+        [0, 0, 0],
+    )
+    .expect("raw cross-asset trace builds");
+    assert_raw_trace_refused(&stmt, &raw);
+}
