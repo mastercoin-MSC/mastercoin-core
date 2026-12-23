@@ -22,9 +22,10 @@ use std::sync::{Mutex, OnceLock};
 
 use mastercoin_ledger_core::wal::WalRecord;
 use mastercoin_ledger_core::{
-    AccountId, DepositProof, DepositVerifier, L1ExitProof, L1ExitVerifier, LedgerError,
-    LedgerNetwork, LedgerState, PrivateDeltaMode, Signature, SignatureVerifier, Transition,
-    WalSink, MIN_L1_CONFIRMATIONS,
+    shield_signing_bytes, validate_canonical_digest, AccountId, DepositProof, DepositVerifier,
+    L1ExitProof, L1ExitVerifier, LedgerError, LedgerNetwork, LedgerState, PrivateDeltaMode,
+    PrivateProofVerifier, PrivateTransfer, Signature, SignatureVerifier, Transition, WalSink,
+    EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES, MAX_STARK_PROOF_BYTES, MIN_L1_CONFIRMATIONS,
 };
 use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::Plonky3PrivateVerifier;
@@ -151,20 +152,153 @@ impl Pool {
         Ok(())
     }
 
+    pub fn shielded_supply(&self, asset: u32) -> u64 {
+        self.state.shielded_supply(asset)
+    }
+
+    pub fn reserve(&self, asset: u32) -> u64 {
+        self.state.reserve(asset)
+    }
+
+    pub fn balance_of(&self, account: &AccountId, asset: u32) -> u64 {
+        self.state.balance_of(account, asset)
+    }
+
     /// Decode + apply one transfer. Pure Rust twin of the C entry
-    /// point so tests need no FFI. Refusals change nothing.
+    /// point so tests need no FFI. Refusals change nothing: the
+    /// transfer is fully pre-validated read-only (B-12) and any
+    /// later refusal restores the cloned pre-call state — an
+    /// infallible assignment, never a whole-WAL replay, and its
+    /// (non-)error is never ignored because there is none.
     pub fn apply_wire(
         &mut self,
         wire_bytes: &[u8],
         funding_deposit_id: Option<[u8; 36]>,
     ) -> i32 {
-        let pre = self.wal.bytes.clone();
+        let pre_state = self.state.clone();
+        let pre_wal = self.wal.bytes.clone();
         let code = self.apply_wire_inner(wire_bytes, funding_deposit_id);
-        if code != MCPT_OK && self.wal.bytes != pre {
-            // Shield funding landed but the transfer refused: roll back.
-            let _ = self.restore(&pre);
+        if code != MCPT_OK {
+            self.state = pre_state;
+            self.wal.bytes = pre_wal;
         }
         code
+    }
+
+    /// Read-only validation of a decoded transfer against pool
+    /// state, mirroring the ledger's own check order (caps,
+    /// canonicality, mode/binding/auth, signature, nonce,
+    /// nullifier/commitment freshness, root, turnstile) plus the
+    /// STARK proof — everything before any state or WAL mutation.
+    fn pre_validate(&self, pt: &PrivateTransfer, funding: Option<&[u8; 36]>) -> i32 {
+        let st = &pt.statement;
+        let state = &self.state;
+        if pt.stark_proof.len() > MAX_STARK_PROOF_BYTES {
+            return map_error(&LedgerError::ProofTooLarge);
+        }
+        if pt.encrypted_memos.len() > MAX_ENCRYPTED_MEMO_BYTES {
+            return map_error(&LedgerError::InvalidPrivateStatement);
+        }
+        for d in [&st.merkle_root, &st.nullifiers[0], &st.nullifiers[1],
+                  &st.new_commitments[0], &st.new_commitments[1]] {
+            if let Err(e) = validate_canonical_digest(d) {
+                return map_error(&e);
+            }
+        }
+        match st.mode {
+            PrivateDeltaMode::Transfer => {
+                if st.delta_amount != 0 || st.bound_account.is_some() || pt.shield_auth.is_some() {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                }
+            }
+            PrivateDeltaMode::Shield => {
+                let Some(auth) = &pt.shield_auth else {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                };
+                if st.bound_account != Some(auth.from) {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                }
+                if st.delta_amount == 0 {
+                    return map_error(&LedgerError::ZeroAmount);
+                }
+                let Some(id) = funding else {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                };
+                if state.deposit_already_credited(id) {
+                    return map_error(&LedgerError::DepositAlreadyCredited);
+                }
+                let message = shield_signing_bytes(
+                    state.network(), &auth.from, st.asset, st.delta_amount,
+                    auth.nonce, &st.new_commitments,
+                );
+                if !EcdsaVerifier.verify(&auth.from, &message, &auth.signature) {
+                    return map_error(&LedgerError::BadSignature);
+                }
+                let expected = state.nonce_of(&auth.from);
+                if auth.nonce < expected {
+                    return map_error(&LedgerError::NonceReplay { expected, got: auth.nonce });
+                }
+                if auth.nonce > expected {
+                    return map_error(&LedgerError::NonceGap { expected, got: auth.nonce });
+                }
+                // Post-credit balance covers the debit by construction
+                // (the funding credit is exactly delta_amount), and the
+                // supply addition must not overflow.
+                if state.shielded_supply(st.asset).checked_add(st.delta_amount).is_none()
+                    || state.reserve(st.asset).checked_add(st.delta_amount).is_none()
+                    || state.balance_of(&auth.from, st.asset).checked_add(st.delta_amount).is_none()
+                {
+                    return map_error(&LedgerError::AmountOverflow);
+                }
+            }
+            PrivateDeltaMode::Unshield => {
+                let Some(to) = &st.bound_account else {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                };
+                if pt.shield_auth.is_some() {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                }
+                if st.delta_amount == 0 {
+                    return map_error(&LedgerError::ZeroAmount);
+                }
+                if state.shielded_supply(st.asset) < st.delta_amount {
+                    return map_error(&LedgerError::ShieldedTurnstileExceeded);
+                }
+                if state.balance_of(to, st.asset).checked_add(st.delta_amount).is_none() {
+                    return map_error(&LedgerError::AmountOverflow);
+                }
+            }
+        }
+        if st.nullifiers[0] == st.nullifiers[1] {
+            return map_error(&LedgerError::DuplicateNullifierInTx);
+        }
+        if state.nullifier_spent(&st.nullifiers[0]) || state.nullifier_spent(&st.nullifiers[1]) {
+            return map_error(&LedgerError::NullifierAlreadySpent);
+        }
+        if st.new_commitments[0] == EMPTY_LEAF || st.new_commitments[1] == EMPTY_LEAF {
+            return map_error(&LedgerError::InvalidNoteCommitment);
+        }
+        if st.new_commitments[0] == st.new_commitments[1]
+            || state.note_commitment_exists(&st.new_commitments[0])
+            || state.note_commitment_exists(&st.new_commitments[1])
+        {
+            return map_error(&LedgerError::DuplicateNoteCommitment);
+        }
+        // Root freshness once the tree exists (at genesis the ledger
+        // derives the empty root itself, so there is nothing to
+        // compare against without the verifier's tree view).
+        if state.note_count() > 0
+            && state.current_note_root() != Some(st.merkle_root)
+            && !state.is_known_merkle_root(&st.merkle_root)
+        {
+            return map_error(&LedgerError::UnknownMerkleRoot);
+        }
+        if let Err(e) = Plonky3PrivateVerifier.verify_private_transfer(
+            state.network(), st, &pt.stark_proof,
+        ) {
+            return map_error(&e);
+        }
+        MCPT_OK
     }
 
     fn apply_wire_inner(
@@ -179,6 +313,17 @@ impl Pool {
         if network != self.state.network() {
             return ERR_NETWORK_MISMATCH;
         }
+        // Validate everything (proof included) before any mutation.
+        let pre = self.pre_validate(&pt, funding_deposit_id.as_ref());
+        if pre != MCPT_OK {
+            return pre;
+        }
+        let settle = match pt.statement.mode {
+            PrivateDeltaMode::Unshield => pt.statement.bound_account.map(|to| {
+                (to, pt.statement.asset, pt.statement.delta_amount)
+            }),
+            _ => None,
+        };
         let deposits = ShieldFundingDeposits {
             expected: match (pt.statement.mode, funding_deposit_id) {
                 (PrivateDeltaMode::Shield, Some(id)) => {
@@ -214,17 +359,13 @@ impl Pool {
                 &Plonky3PrivateVerifier,
                 &mut self.wal,
             ) {
-                // A replayed carrier outpoint re-funding is fine only
-                // if this exact deposit already funded a shield whose
-                // balance is still there; the shield below will then
-                // refuse on nonce/nullifier grounds. Anything else is
-                // a hard refusal.
-                if e != LedgerError::DepositAlreadyCredited {
-                    return map_error(&e);
-                }
+                // No tolerated re-funding: pre-validation already
+                // refused an already-credited deposit id, so any
+                // failure here is a hard refusal.
+                return map_error(&e);
             }
         }
-        match self.state.apply_transition_with_private(
+        if let Err(e) = self.state.apply_transition_with_private(
             &Transition::PrivateTransfer(pt),
             &EcdsaVerifier,
             &deposits,
@@ -232,9 +373,18 @@ impl Pool {
             &Plonky3PrivateVerifier,
             &mut self.wal,
         ) {
-            Ok(_) => MCPT_OK,
-            Err(e) => map_error(&e),
+            return map_error(&e);
         }
+        // Settle an Unshield release out of the ledger in the same
+        // apply: the transparent credit happens on L1 tallies (C++),
+        // so the ledger balance/reserve the Unshield just created
+        // is burned here instead of accumulating across cycles.
+        if let Some((to, asset, amount)) = settle {
+            if let Err(e) = self.state.settle_private_unshield(&to, asset, amount, &mut self.wal) {
+                return map_error(&e);
+            }
+        }
+        MCPT_OK
     }
 }
 
@@ -243,13 +393,18 @@ fn pool() -> &'static Mutex<Option<Pool>> {
     POOL.get_or_init(|| Mutex::new(None))
 }
 
-fn ffi<T: Default>(f: impl FnOnce() -> T) -> T {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or_default()
+/// Panic barrier for C entrypoints. The `fallback` is mandatory and
+/// explicit per entrypoint (B-1): a panic must fail closed with that
+/// entrypoint's refusal value, never `T::default()` — for `i32`
+/// results the default `0` is `MCPT_OK`, which would turn a panic
+/// into an acceptance.
+fn ffi_or<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
 #[no_mangle]
 pub extern "C" fn mcpt_init(network_tag: u8) -> i32 {
-    ffi(|| {
+    ffi_or(ERR_INTERNAL, || {
         let Some(network) = LedgerNetwork::from_tag_byte(network_tag) else {
             return ERR_DECODE;
         };
@@ -264,7 +419,7 @@ pub extern "C" fn mcpt_apply_private_transfer(
     wire_len: usize,
     funding_deposit_id: *const u8,
 ) -> i32 {
-    ffi(|| {
+    ffi_or(ERR_INTERNAL, || {
         if wire_ptr.is_null() || wire_len == 0 {
             return ERR_DECODE;
         }
@@ -287,7 +442,7 @@ pub extern "C" fn mcpt_apply_private_transfer(
 
 #[no_mangle]
 pub extern "C" fn mcpt_snapshot(out: *mut u8, out_cap: usize) -> i64 {
-    ffi(|| {
+    ffi_or(-1, || {
         let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = guard.as_ref() else { return -1 };
         let snap = p.snapshot();
@@ -307,7 +462,7 @@ pub extern "C" fn mcpt_snapshot(out: *mut u8, out_cap: usize) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn mcpt_restore(snapshot: *const u8, snapshot_len: usize) -> i32 {
-    ffi(|| {
+    ffi_or(ERR_INTERNAL, || {
         if snapshot_len > 0 && snapshot.is_null() {
             return ERR_DECODE;
         }
@@ -330,7 +485,9 @@ pub extern "C" fn mcpt_restore(snapshot: *const u8, snapshot_len: usize) -> i32 
 
 #[no_mangle]
 pub extern "C" fn mcpt_pool_supply(asset: u32) -> u64 {
-    ffi(|| {
+    // Fail closed as an empty pool: callers refuse Unshields above
+    // the reported supply, so 0 can only refuse, never release.
+    ffi_or(0, || {
         let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         guard.as_ref().map_or(0, |p| p.state.shielded_supply(asset))
     })
@@ -338,7 +495,9 @@ pub extern "C" fn mcpt_pool_supply(asset: u32) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
-    ffi(|| {
+    // Fail closed as "spent": a caller acting on this refuses the
+    // spend instead of admitting a possible replay.
+    ffi_or(1, || {
         if nullifier.is_null() {
             return 0;
         }
@@ -348,4 +507,35 @@ pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
         let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         i32::from(guard.as_ref().map_or(false, |p| p.state.nullifier_spent(&nf)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_panic_is_a_refusal_not_mcpt_ok() {
+        // Silence the expected panic report; the assertion is the
+        // returned code, and a regression to unwrap_or_default()
+        // would return MCPT_OK (0) here and fail this test.
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let apply_code: i32 = ffi_or(ERR_INTERNAL, || panic!("simulated FFI panic"));
+        let snap_code: i64 = ffi_or(-1, || panic!("simulated FFI panic"));
+        let spent_code: i32 = ffi_or(1, || panic!("simulated FFI panic"));
+        std::panic::set_hook(prev_hook);
+        assert_eq!(apply_code, ERR_INTERNAL);
+        assert_ne!(apply_code, MCPT_OK, "a panic must never read as acceptance");
+        assert_eq!(snap_code, -1, "a panic must never read as a 0-byte snapshot");
+        assert_eq!(spent_code, 1, "a panic must read as spent (refuse), not unspent");
+    }
+
+    #[test]
+    fn apply_wire_refusals_leave_state_and_wal_untouched() {
+        let mut pool = Pool::new(LedgerNetwork::Regtest);
+        assert_ne!(pool.apply_wire(b"not a wire", None), MCPT_OK);
+        assert!(pool.snapshot().is_empty(), "a refused apply must not append to the WAL");
+        assert_eq!(pool.shielded_supply(1), 0);
+        assert_eq!(pool.reserve(1), 0);
+    }
 }

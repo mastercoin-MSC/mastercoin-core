@@ -41,6 +41,13 @@ pub const TAG_L1_EXIT_IMPORTED: u8 = 0x08;
 /// Stores the compact validated effect plus `proof_sha256`, never the
 /// proof blob itself.
 pub const TAG_PRIVATE_TRANSFER_APPLIED: u8 = 0x09;
+/// Private Unshield release settled out of the ledger (issue #751
+/// B-7): the consensus FFI burns the balance an Unshield credited to
+/// its bound account (and the backing reserve) in the same apply, so
+/// shield/unshield cycles do not grow ledger balances/reserve
+/// monotonically. Only the FFI emits this; generic users that keep
+/// the Unshield credit simply never write it.
+pub const TAG_PRIVATE_UNSHIELD_SETTLED: u8 = 0x0a;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalRecord {
@@ -104,6 +111,11 @@ pub enum WalRecord {
         new_merkle_root: [u8; 32],
         proof_sha256: [u8; 32],
     },
+    PrivateUnshieldSettled {
+        account: AccountId,
+        asset: AssetId,
+        amount: Amount,
+    },
 }
 
 impl WalRecord {
@@ -118,13 +130,14 @@ impl WalRecord {
             WalRecord::EpochUnwound { .. } => TAG_EPOCH_UNWOUND,
             WalRecord::L1ExitImported { .. } => TAG_L1_EXIT_IMPORTED,
             WalRecord::PrivateTransferApplied { .. } => TAG_PRIVATE_TRANSFER_APPLIED,
+            WalRecord::PrivateUnshieldSettled { .. } => TAG_PRIVATE_UNSHIELD_SETTLED,
         }
     }
 
     /// Every tag an encoder may emit, frozen by the spec. Excludes the
     /// reserved `0x07`. Tests assert these are pairwise distinct and that
     /// no record cross-decodes as another kind.
-    pub fn all_tags() -> [u8; 8] {
+    pub fn all_tags() -> [u8; 9] {
         [
             TAG_PEG_IN_CREDITED,
             TAG_TRANSFER_APPLIED,
@@ -134,6 +147,7 @@ impl WalRecord {
             TAG_EPOCH_UNWOUND,
             TAG_L1_EXIT_IMPORTED,
             TAG_PRIVATE_TRANSFER_APPLIED,
+            TAG_PRIVATE_UNSHIELD_SETTLED,
         ]
     }
 
@@ -271,6 +285,11 @@ impl WalRecord {
                 }
                 payload.extend_from_slice(new_merkle_root);
                 payload.extend_from_slice(proof_sha256);
+            }
+            WalRecord::PrivateUnshieldSettled { account, asset, amount } => {
+                payload.extend_from_slice(account);
+                payload.extend_from_slice(&asset.to_be_bytes());
+                payload.extend_from_slice(&amount.to_be_bytes());
             }
         }
         let len = u32::try_from(1 + payload.len()).map_err(|_| LedgerError::WalTruncated)?;
@@ -426,6 +445,11 @@ impl WalRecord {
                     proof_sha256: cur.take32()?,
                 }
             }
+            TAG_PRIVATE_UNSHIELD_SETTLED => WalRecord::PrivateUnshieldSettled {
+                account: cur.take33()?,
+                asset: cur.u32be()?,
+                amount: cur.u64be()?,
+            },
             _ => return Err(LedgerError::WalUnknownTag(tag)),
         };
         if cur.pos != cur.buf.len() {

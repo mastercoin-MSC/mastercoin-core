@@ -1159,6 +1159,7 @@ fn sample_records() -> Vec<WalRecord> {
         WalRecord::EpochAnchored { epoch: 0, state_commitment: [0x11; 32], payload_commitment: [0x12; 32], anchor_txid: [0x13; 32] },
         WalRecord::EpochUnwound { epoch: 0 },
         WalRecord::L1ExitImported { exit_id: [0xE9; 36], account: acct(1), asset: ASSET, amount: 10, l1_destination: [0xD0; 32], l1_height: 200 },
+        WalRecord::PrivateUnshieldSettled { account: acct(1), asset: ASSET, amount: 4 },
     ]
 }
 

@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Binary canonical key for a balance entry: account(33) || asset(u32 BE).
 type BalanceKey = ([u8; 33], u32);
 
+#[derive(Clone)]
 pub struct LedgerState {
     network: LedgerNetwork,
     balances: BTreeMap<BalanceKey, Amount>,
@@ -1039,7 +1040,50 @@ impl LedgerState {
                     self.transitions_in_current_epoch.saturating_add(1);
                 Ok(())
             }
+            WalRecord::PrivateUnshieldSettled { account, asset, amount } => {
+                if *amount == 0 {
+                    return Err(LedgerError::ZeroAmount);
+                }
+                let balance = self.balance_of(account, *asset);
+                if balance < *amount {
+                    return Err(LedgerError::InsufficientBalance);
+                }
+                let new_reserve = self.burn_reserve(*asset, *amount)?;
+                self.balances.insert((*account, *asset), balance - amount);
+                self.reserve.insert(*asset, new_reserve);
+                Ok(())
+            }
         }
+    }
+
+    /// Burn an Unshield release out of the ledger: debit `amount`
+    /// from `account`'s balance and from the asset reserve, WAL-first
+    /// like every other mutation. The consensus FFI calls this in the
+    /// same apply as an accepted Unshield (whose credit it reverses)
+    /// because the transparent side settles on L1 tallies instead —
+    /// without it, repeated shield/unshield cycles would leave
+    /// ever-growing ledger balances and reserve behind (issue #751
+    /// B-7). Preserves `total_balances + shielded_supply == reserve`.
+    pub fn settle_private_unshield(
+        &mut self,
+        account: &AccountId,
+        asset: AssetId,
+        amount: Amount,
+        wal: &mut dyn WalSink,
+    ) -> Result<(), LedgerError> {
+        if amount == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        let balance = self.balance_of(account, asset);
+        if balance < amount {
+            return Err(LedgerError::InsufficientBalance);
+        }
+        let new_reserve = self.burn_reserve(asset, amount)?;
+        let record = WalRecord::PrivateUnshieldSettled { account: *account, asset, amount };
+        append_wal(wal, &record)?;
+        self.balances.insert((*account, asset), balance - amount);
+        self.reserve.insert(asset, new_reserve);
+        Ok(())
     }
 
     // --- Pure reads over committed state (no security logic). ---
