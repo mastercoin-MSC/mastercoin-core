@@ -474,6 +474,13 @@ int64_t mastercore::getTotalTokens(uint32_t propertyId, int64_t* n_owners_total)
         }
         int64_t cachedFee = pDbFeeCache->GetCachedAmount(propertyId);
         totalTokens += cachedFee;
+        // Shielded tokens left the tallies at Shield time but are
+        // still issued supply held by the pool (B-6). Only counted
+        // while the feature is active; the fixed-property override
+        // below already reports the full issued amount either way.
+        if (IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, GetHeight())) {
+            totalTokens += static_cast<int64_t>(PrivatePoolSupply(propertyId));
+        }
     }
 
     if (property.fixed) {
@@ -1883,15 +1890,24 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
     mp_obj.unlockLogic();
     bool fFoundTx = false;
 
-    // Plonky3 private transfers (issue #751) ride in P2WSH input
-    // witnesses, outside the Omni marker encodings. Handled first so
-    // a carrier tx never reaches Omni payload parsing; refused
-    // carriers are recorded like other invalid meta transactions.
-    if (IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, nBlock) && HasPrivateTransferCarrier(tx)) {
+    // Plonky3 private transfers (issue #751) ride in one taproot
+    // script-path envelope on input 0, outside the Omni marker
+    // encodings. Handled first so a carrier tx never reaches Omni
+    // payload parsing; refused carriers are recorded like other
+    // invalid meta transactions. The Has check stays inside
+    // ProcessPrivateTransfer's return-1 contract: only a tx it
+    // actually classified (pt_ret != 1) is diverted from normal
+    // parsing, so a tx whose input 0 is not this exact carrier
+    // falls through untouched even if the candidate peek raced a
+    // coins-view change between the two calls.
+    if (IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, nBlock) && HasPrivateTransferCarrier(view, tx)) {
         int pt_ret = ProcessPrivateTransfer(view, tx, nBlock);
-        pDbTransaction->RecordTransaction(tx, nBlock, idx, pt_ret);
-        pCoinsCache->AddCoins(tx, nBlock);
-        return pt_ret == 0;
+        if (pt_ret != 1) {
+            pDbTransaction->RecordTransaction(tx, nBlock, idx, pt_ret);
+            pCoinsCache->AddInputs(tx.vin);
+            pCoinsCache->AddCoins(tx, nBlock);
+            return pt_ret == 0;
+        }
     }
 
     int pop_ret = parseTransaction(false, view, tx, nBlock, idx, mp_obj, nBlockTime);

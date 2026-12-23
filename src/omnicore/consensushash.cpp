@@ -282,7 +282,11 @@ std::string GenerateSnapshotStateString(const uint32_t propertyId, const CMPSPIn
  *            the privatepool payload restores (issue #751), in the
  *            persistence layer's canonical form (hex snapshot, or
  *            "-" for an empty pool), so a forged pool cannot ride
- *            in under a genuine oracle hash
+ *            in under a genuine oracle hash. The snapshot definition
+ *            always includes it; the legacy definition includes it
+ *            only while FEATURE_PRIVATE_TRANSFER is active, so the
+ *            consensus hash is byte-identical to v0.12 while the
+ *            feature is inactive (including all of mainnet today).
  *
  */
 static uint256 ComputeConsensusHash(bool snapshotExtended)
@@ -467,16 +471,18 @@ static uint256 ComputeConsensusHash(bool snapshotExtended)
         hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
     }
 
-    // Stage 9 (snapshot definition only) - shielded pool: the WAL
-    // snapshot line exactly as write_private_pool_state() persists
-    // it. Restore sets the WAL to the snapshot bytes verbatim, so
-    // this value round-trips through export/import; the empty pool
-    // hashes as "P|-" on both sides.
-    if (snapshotExtended) {
+    // Stage 9 - shielded pool: the WAL snapshot line exactly as
+    // write_private_pool_state() persists it (hex, or "-" for an
+    // empty pool). Restore sets the WAL to the snapshot bytes
+    // verbatim, so this value round-trips through export/import.
+    // The snapshot definition always includes it; the legacy
+    // definition includes it only while FEATURE_PRIVATE_TRANSFER
+    // is active (B-9), so mainnet stays unchanged while inactive.
+    if (snapshotExtended || IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, GetHeight())) {
         std::string poolLine = PrivatePoolSnapshotHex();
         if (poolLine.empty()) poolLine = "-";
         std::string dataStr = strprintf("P|%s", poolLine);
-        if (msc_debug_consensus_hash) PrintToLog("Adding private pool data to snapshot state hash: %s\n", dataStr);
+        if (msc_debug_consensus_hash) PrintToLog("Adding private pool data to consensus hash: %s\n", dataStr);
         hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
     }
 

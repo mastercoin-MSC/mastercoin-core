@@ -856,7 +856,7 @@ std::string GetFeatureName(uint16_t featureId)
         case FEATURE_NFTS: return "Activate NFT transactions";
         case FEATURE_AMOUNTBOUNDS: return "Reject oversized token amounts";
         case FEATURE_PEGGED: return "Protocol-level pegged currencies";
-        case FEATURE_PRIVATE_TRANSFER: return "Plonky3 private transfers (P2WSH witness carrier)";
+        case FEATURE_PRIVATE_TRANSFER: return "Plonky3 private transfers verified on-chain, carried in one taproot script envelope on input 0";
 
         default: return "Unknown feature";
     }
