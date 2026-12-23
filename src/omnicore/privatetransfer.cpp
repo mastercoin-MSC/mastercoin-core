@@ -236,10 +236,10 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
         // Replay-protected deposit id: L1 txid || vout of carrier input 0.
         const COutPoint& op = tx.vin[0].prevout;
         std::memcpy(fundingId, op.hash.begin(), 32);
-        fundingId[32] = unsigned char(op.n >> 24);
-        fundingId[33] = unsigned char(op.n >> 16);
-        fundingId[34] = unsigned char(op.n >> 8);
-        fundingId[35] = unsigned char(op.n);
+        fundingId[32] = static_cast<unsigned char>(op.n >> 24);
+        fundingId[33] = static_cast<unsigned char>(op.n >> 16);
+        fundingId[34] = static_cast<unsigned char>(op.n >> 8);
+        fundingId[35] = static_cast<unsigned char>(op.n);
         fundingPtr = fundingId;
     }
     std::string unshieldRecipient;
