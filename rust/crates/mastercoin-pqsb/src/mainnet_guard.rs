@@ -32,6 +32,11 @@
 //! * no phantom change: `change_sats` must be zero when no change
 //!   output (`change_script_pubkey`) is present, so the fee below
 //!   cannot be understated by value that no output actually pays;
+//! * amounts inside the Bitcoin money range: `prev_sats`,
+//!   `recipient_sats`, `change_sats`, and the recipient+change
+//!   output sum must each be at or below `MAX_MONEY_SATS`
+//!   (2,100,000,000,000,000 sats), or every node would reject the
+//!   transaction after the lock had already burned;
 //! * a sane fee: `fee_floor <= fee <= MAINNET_MAX_FEE_SATS`
 //!   where `fee = prev_sats - recipient_sats - change_sats` and
 //!   `fee_floor` is the larger of [`MAINNET_MIN_FEE_SATS`] and the
@@ -47,7 +52,7 @@
 //! in this module broadcasts anything; the CLI only ever builds hex.
 
 use mastercoin_wire::script::omni_class_c_script;
-use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, MAX_MONEY_SATS};
 use mastercoin_wire::Network;
 
 use crate::error::PqsbError;
@@ -339,6 +344,35 @@ pub fn validate_mainnet_spend(
         )));
     }
 
+    // Money range: Core's CheckTransaction rejects any output (and
+    // any output sum) above MAX_MONEY, so an over-range amount that
+    // passed here would burn the one-time lock and produce a
+    // transaction every node rejects. Bound every amount, and the
+    // output sum, before any fee arithmetic. The checked_add runs
+    // first so a wrapping pair still refuses as overflow.
+    let total_out = req
+        .recipient_sats
+        .checked_add(req.change_sats)
+        .ok_or_else(|| refused("output value overflow"))?;
+    for (label, sats) in [
+        ("prev_sats", req.prev_sats),
+        ("recipient_sats", req.recipient_sats),
+        ("change_sats", req.change_sats),
+    ] {
+        if sats > MAX_MONEY_SATS {
+            return Err(refused(format!(
+                "mainnet {label} {sats} sats exceeds Bitcoin MAX_MONEY_SATS ({MAX_MONEY_SATS}); \
+                 refusing before the lock burns"
+            )));
+        }
+    }
+    if total_out > MAX_MONEY_SATS {
+        return Err(refused(format!(
+            "mainnet output sum {total_out} sats exceeds Bitcoin MAX_MONEY_SATS ({MAX_MONEY_SATS}); \
+             refusing before the lock burns"
+        )));
+    }
+
     validate_existing_lock_registry(registry_exists.unwrap_or(true))?;
 
     validate_recipient_script(req.recipient_script_pubkey).map_err(|e| {
@@ -398,10 +432,6 @@ pub fn validate_mainnet_spend(
         }
     }
 
-    let total_out = req
-        .recipient_sats
-        .checked_add(req.change_sats)
-        .ok_or_else(|| refused("output value overflow"))?;
     let fee_sats = req
         .prev_sats
         .checked_sub(total_out)
@@ -644,6 +674,66 @@ mod tests {
         req.recipient_sats = u64::MAX;
         req.change_sats = 1_000;
         assert_refused(validate_mainnet_spend(&req, Some(true)), "overflow");
+    }
+
+    #[test]
+    fn over_max_money_amounts_refused() {
+        let f = Fixture::new();
+        // Literal pins the bound: changing MAX_MONEY_SATS must
+        // redden this suite, mirroring the 545/546 dust pinning.
+        const MAX_MONEY: u64 = 2_100_000_000_000_000;
+        assert_eq!(MAX_MONEY_SATS, MAX_MONEY);
+
+        // Boundary: a prevout of exactly MAX_MONEY is inside the
+        // money range and passes with an in-bound fee.
+        let mut req = f.valid();
+        req.prev_sats = MAX_MONEY;
+        req.recipient_sats = MAX_MONEY - 95_000 - 5_000; // fee = 5_000
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        // Boundary: a recipient of exactly MAX_MONEY is inside the
+        // money range, so it is refused only for paying no fee,
+        // not as over-range.
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        req.recipient_sats = MAX_MONEY;
+        req.prev_sats = MAX_MONEY;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "miner fee");
+
+        // QA F1 repro: a 3,000,000,000,000,000-sat recipient with a
+        // matching prevout and an in-bound fee used to pass every
+        // guard check, burn the lock, and strand on a transaction
+        // every node rejects. It must refuse as over-range.
+        let mut req = f.valid();
+        req.recipient_sats = 3_000_000_000_000_000;
+        req.prev_sats = req.recipient_sats + req.change_sats + 5_000;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "MAX_MONEY");
+
+        // One sat over the bound in each slot refuses.
+        let mut req = f.valid();
+        req.prev_sats = 2_100_000_000_000_001;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "MAX_MONEY");
+
+        let mut req = f.valid();
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        req.recipient_sats = 2_100_000_000_000_001;
+        req.prev_sats = MAX_MONEY;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "MAX_MONEY");
+
+        let mut req = f.valid();
+        req.change_sats = 2_100_000_000_000_001;
+        req.prev_sats = MAX_MONEY;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "MAX_MONEY");
+
+        // Output sum over the bound refuses even when each amount
+        // (and the prevout) is individually inside the range.
+        let mut req = f.valid();
+        req.prev_sats = MAX_MONEY;
+        req.recipient_sats = MAX_MONEY - 1_000;
+        req.change_sats = 2_000; // sum = MAX_MONEY + 1_000
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "MAX_MONEY");
     }
 
     #[test]

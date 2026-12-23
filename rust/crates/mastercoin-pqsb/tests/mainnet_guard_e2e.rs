@@ -371,6 +371,33 @@ fn max_payload_spend_at_old_fee_floor_refused_before_burn() {
 }
 
 #[test]
+fn over_max_money_mainnet_spend_refused_before_burn() {
+    let home = uniq_home("over-max-money");
+    let _lock_addr = lock_info_mainnet_bits80(&home);
+
+    // Regression (QA F1): a 3,000,000,000,000,000-sat recipient
+    // (above Bitcoin MAX_MONEY of 2,100,000,000,000,000 sats) with
+    // a matching prevout and an in-bound fee used to pass every
+    // guard check, burn the one-time lock, and produce a
+    // transaction every node rejects. It must refuse pre-burn.
+    let recipient_sats: u64 = 3_000_000_000_000_000;
+    let prev_sats = (recipient_sats + 95_000 + 5_000).to_string();
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--recipient-sats", &recipient_sats.to_string());
+    set_flag(&mut args, "--prev-sats", &prev_sats);
+    assert_refused(&run(&home, &args), "MAX_MONEY");
+
+    // The refusal did not burn the lock: a fully guarded attempt
+    // on the same lock still reaches the grind, and its replay is
+    // then refused.
+    let args = valid_spend_args(&home);
+    assert_refused(&run(&home, &args), "grind failed (lock remains burned)");
+    assert_refused(&run(&home, &args), "already used or burned");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn lock_info_mainnet_rehearsal_refused_before_registry_created() {
     let home = uniq_home("lock-info-rehearsal");
     let out = run(
