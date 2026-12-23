@@ -32,17 +32,26 @@
 //! * no phantom change: `change_sats` must be zero when no change
 //!   output (`change_script_pubkey`) is present, so the fee below
 //!   cannot be understated by value that no output actually pays;
-//! * a sane fee: `MAINNET_MIN_FEE_SATS <= fee <= MAINNET_MAX_FEE_SATS`
-//!   where `fee = prev_sats - recipient_sats - change_sats`.
+//! * a sane fee: `fee_floor <= fee <= MAINNET_MAX_FEE_SATS`
+//!   where `fee = prev_sats - recipient_sats - change_sats` and
+//!   `fee_floor` is the larger of [`MAINNET_MIN_FEE_SATS`] and the
+//!   minimum relay fee computed from the actual serialized spend
+//!   (real Class C payload, real output scripts, worst-case witness
+//!   item sizes for the schedule) at 1 sat/vB — see
+//!   [`serialized_spend_vsize_upper_bound`]. A request that does not
+//!   supply the payload (`omni_payload: None`) cannot be sized and
+//!   is refused on mainnet.
 //!
 //! Every refusal here is raised before any lock state is touched, so
 //! a refused mainnet attempt never burns the one-time lock. Nothing
 //! in this module broadcasts anything; the CLI only ever builds hex.
 
+use mastercoin_wire::script::omni_class_c_script;
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
 use mastercoin_wire::Network;
 
 use crate::error::PqsbError;
-use crate::params::SecurityProfile;
+use crate::params::{SecurityProfile, PINS_C, POSITIONS_H, WITNESS_ITEMS, WITNESS_SCRIPT_LEN};
 use crate::segwit_v0::ThresholdSchedule;
 use crate::template::validate_recipient_script;
 
@@ -64,16 +73,26 @@ pub const MAINNET_MIN_IN_FLIGHT_BITS: u32 = 80;
 /// miner fee. Raising it requires a reviewed code change.
 pub const MAINNET_MAX_FEE_SATS: u64 = 100_000;
 
-/// Minimum relay-fee floor for a mainnet ceremonial spend, in
-/// satoshis. The recorded Gate 1 spend is ~1,243 vB with change
+/// Absolute minimum relay-fee floor for a mainnet ceremonial spend,
+/// in satoshis. The recorded Gate 1 spend is ~1,243 vB with change
 /// (~1,217 vB without), and `omnicored` (Bitcoin Core 24.1) enforces
 /// `DEFAULT_MIN_RELAY_TX_FEE = 1000 sat/kvB` (1 sat/vB), so a spend
-/// paying less than this floor is refused by standard relay with
-/// `min relay fee not met`. Letting one through would burn the
-/// one-time lock and then strand, exactly like a sub-dust output.
-/// 1,250 sats covers the with-change size at 1 sat/vB with a small
-/// margin. Lowering it requires a reviewed code change.
+/// paying less than its serialized vsize in sats is refused by
+/// standard relay with `min relay fee not met`. Letting one through
+/// would burn the one-time lock and then strand, exactly like a
+/// sub-dust output. 1,250 sats covers the Gate 1 (16-byte payload)
+/// with-change size at 1 sat/vB with a small margin, but it does
+/// *not* cover larger Class C payloads: the effective floor is
+/// `max(MAINNET_MIN_FEE_SATS, serialized_spend_vsize_upper_bound)`
+/// computed from the actual payload and output scripts, so a
+/// maximum-payload spend (~83-byte OP_RETURN script, ~1,304 vB in
+/// the largest output shape) must pay correspondingly more.
+/// Lowering this constant requires a reviewed code change.
 pub const MAINNET_MIN_FEE_SATS: u64 = 1_250;
+
+/// Minimum relay fee rate enforced by `omnicored` (Bitcoin Core
+/// 24.1 `DEFAULT_MIN_RELAY_TX_FEE`), in satoshis per kvB.
+pub const MAINNET_MIN_RELAY_FEE_RATE_SATS_PER_KVB: u64 = 1_000;
 
 /// Dust bound for mainnet recipient/change outputs, in satoshis.
 /// Sub-dust outputs are refused by node relay policy, so letting
@@ -99,6 +118,14 @@ pub struct MainnetSpendRequest<'a> {
     /// lock-self refusal; `None` defers it to a later pre-burn call
     /// that supplies it, mirroring the deferred registry check.
     pub lock_script_pubkey: Option<&'a [u8]>,
+    /// The Omni Class C payload bytes *without* the `omni` marker
+    /// (the CLI's `--omni-payload-hex` value), used to size the
+    /// serialized OP_RETURN output for the minimum relay-fee floor.
+    /// `Some` is required on mainnet: a request that does not supply
+    /// the real payload cannot be fee-sized and is refused, so no
+    /// caller can validate against a smaller fixture payload and
+    /// then spend with a larger one.
+    pub omni_payload: Option<&'a [u8]>,
     pub prev_sats: u64,
     pub recipient_sats: u64,
     pub change_sats: u64,
@@ -111,6 +138,122 @@ pub struct MainnetSpendRequest<'a> {
 
 fn refused(msg: impl Into<String>) -> PqsbError {
     PqsbError::MainnetRefused(msg.into())
+}
+
+/// Worst-case serialized lengths of the 44 witness items that
+/// precede the witness script, in the exact stack order assembled
+/// by `SegwitProver::prove_and_assemble_with_lock`. Realized items
+/// can only be shorter (DER integers are minimal), never longer:
+///
+/// * co-signer signature: a DER ECDSA signature is at most 72 bytes
+///   (the BIP 66 decoder bound), plus the 1-byte sighash flag = 73;
+/// * per position: the `T` signature is *exactly* the schedule's
+///   DER-length threshold `D_l` (58/59, sighash byte included,
+///   enforced at assembly), the two ephemeral pubkeys are 33 bytes
+///   each, and a pool opening `Σ` is a fixed-`r` signature of at
+///   most 60 bytes (its decoder bound, sighash byte included);
+/// * each pin tag is a 32-byte SHA-256 digest;
+/// * each live depth `j` lies in `0..=104`, so its minimal
+///   script-number encoding is at most 1 byte (0 encodes empty).
+fn worst_case_witness_item_lens(schedule: &ThresholdSchedule) -> Vec<usize> {
+    let mut lens = Vec::with_capacity(WITNESS_ITEMS);
+    lens.push(73); // sig_cosig
+    for &d_len in schedule.der_lengths().iter().rev() {
+        lens.push(d_len as usize); // T_blk
+        lens.push(33); // B_blk
+        lens.push(33); // A_blk
+        lens.push(60); // Sigma_blk
+    }
+    for _ in 0..PINS_C {
+        lens.push(32); // pin tags
+    }
+    for _ in 0..POSITIONS_H {
+        lens.push(1); // live depths j
+    }
+    debug_assert_eq!(lens.len(), WITNESS_ITEMS);
+    lens
+}
+
+/// Virtual size (vB) upper bound of the actual serialized spend for
+/// `req`, built by serializing a transaction with this request's
+/// real Class C OP_RETURN script, real recipient/change scripts and
+/// values, the fixed 35-byte P2SH-P2WSH scriptSig shape, and a
+/// witness stack of worst-case item lengths (see
+/// [`worst_case_witness_item_lens`]) plus the published
+/// [`WITNESS_SCRIPT_LEN`]-byte witness script. Because every
+/// variable-length witness item is taken at its maximum, no
+/// realized spend of this shape can serialize larger, so a fee at
+/// or above this vsize at 1 sat/vB always clears the standard
+/// minimum relay fee. Returns the framing error when the payload
+/// does not fit one standard OP_RETURN output.
+pub fn serialized_spend_vsize_upper_bound(
+    req: &MainnetSpendRequest<'_>,
+) -> Result<usize, PqsbError> {
+    let payload = req.omni_payload.ok_or_else(|| {
+        refused(
+            "mainnet spend does not supply its Omni payload, so its serialized size \
+             and minimum relay fee cannot be computed; refusing before the lock burns",
+        )
+    })?;
+    let op_return_script = omni_class_c_script(payload, true).map_err(|e| {
+        refused(format!(
+            "Omni payload ({} bytes) does not fit one standard Class C OP_RETURN output: {e}",
+            payload.len()
+        ))
+    })?;
+
+    let mut outputs = Vec::with_capacity(3);
+    outputs.push(TxOut {
+        value: 0,
+        script_pubkey: op_return_script,
+    });
+    if let Some(change_script) = req.change_script_pubkey {
+        outputs.push(TxOut {
+            value: req.change_sats,
+            script_pubkey: change_script.to_vec(),
+        });
+    }
+    outputs.push(TxOut {
+        value: req.recipient_sats,
+        script_pubkey: req.recipient_script_pubkey.to_vec(),
+    });
+
+    let mut witness: Vec<Vec<u8>> = worst_case_witness_item_lens(&req.schedule)
+        .into_iter()
+        .map(|len| vec![0u8; len])
+        .collect();
+    witness.push(vec![0u8; WITNESS_SCRIPT_LEN]);
+
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: OutPoint {
+                txid: [0u8; 32],
+                vout: 0,
+            },
+            // P2SH-P2WSH scriptSig: one push of the 34-byte
+            // redeemScript (see `P2shP2wshWrapper::script_sig`).
+            script_sig: vec![0u8; 35],
+            sequence: 0xffff_ffff,
+            witness,
+        }],
+        outputs,
+        lock_time: 0,
+    };
+    Ok(tx.vsize())
+}
+
+/// The effective minimum relay-fee floor for `req`, in satoshis:
+/// the serialized-vsize upper bound at the 1,000 sat/kvB minimum
+/// relay rate (1 sat/vB, so the bound in sats is its vsize), never
+/// below the absolute [`MAINNET_MIN_FEE_SATS`] floor.
+pub fn mainnet_min_fee_floor_sats(req: &MainnetSpendRequest<'_>) -> Result<u64, PqsbError> {
+    let vsize = serialized_spend_vsize_upper_bound(req)? as u64;
+    let relay_fee = vsize
+        .checked_mul(MAINNET_MIN_RELAY_FEE_RATE_SATS_PER_KVB)
+        .map(|fee_x1000| fee_x1000.div_ceil(1_000))
+        .ok_or_else(|| refused("minimum relay fee computation overflow"))?;
+    Ok(relay_fee.max(MAINNET_MIN_FEE_SATS))
 }
 
 /// Validate one spend request against the mainnet guard.
@@ -269,11 +412,16 @@ pub fn validate_mainnet_spend(
                 req.prev_sats
             ))
         })?;
-    if fee_sats < MAINNET_MIN_FEE_SATS {
+    let fee_floor_sats = mainnet_min_fee_floor_sats(req)?;
+    if fee_sats < fee_floor_sats {
+        let vsize = serialized_spend_vsize_upper_bound(req)?;
         return Err(refused(format!(
             "fee {fee_sats} sats is below the mainnet minimum relay fee floor of \
-             {MAINNET_MIN_FEE_SATS} sats (~1 sat/vB at 1,243 vB); a sub-relay-fee spend \
-             would burn the one-time lock and then strand on 'min relay fee not met'"
+             {fee_floor_sats} sats (1 sat/vB for this spend's actual serialized size \
+             of {vsize} vB with a {}-byte Omni payload, and never below the absolute \
+             {MAINNET_MIN_FEE_SATS}-sat floor); a sub-relay-fee spend would burn the \
+             one-time lock and then strand on 'min relay fee not met'",
+            req.omni_payload.map_or(0, |p| p.len())
         )));
     }
     if fee_sats > MAINNET_MAX_FEE_SATS {
@@ -331,6 +479,9 @@ mod tests {
         recipient: Vec<u8>,
         change: Vec<u8>,
         lock_script: Vec<u8>,
+        /// The 16-byte Simple Send payload of the Gate 1 fixture
+        /// (`00000000000000020000000098968000`).
+        payload: Vec<u8>,
     }
 
     impl Fixture {
@@ -339,6 +490,9 @@ mod tests {
                 recipient: p2pkh_script_pubkey(&[0x33u8; 20]),
                 change: p2sh_script_pubkey(&[0x44u8; 20]),
                 lock_script: p2sh_script_pubkey(&[0x55u8; 20]),
+                payload: vec![
+                    0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0x98, 0x96, 0x80, 0,
+                ],
             }
         }
         fn valid(&self) -> MainnetSpendRequest<'_> {
@@ -350,6 +504,7 @@ mod tests {
                 recipient_script_pubkey: &self.recipient,
                 change_script_pubkey: Some(&self.change),
                 lock_script_pubkey: Some(&self.lock_script),
+                omni_payload: Some(&self.payload),
                 prev_sats: 100_000,
                 recipient_sats: 546,
                 change_sats: 95_000, // fee = 4_454 sats
@@ -627,5 +782,85 @@ mod tests {
         let mut req = f.valid();
         req.prev_sats = req.recipient_sats + req.change_sats + 500;
         assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
+    }
+
+    #[test]
+    fn max_payload_spend_at_old_fee_floor_refused() {
+        let f = Fixture::new();
+        // Largest payload that fits one standard Class C OP_RETURN:
+        // a 76-byte payload frames to the full 83-byte script
+        // (OP_RETURN + PUSHDATA1 header + "omni" marker + payload),
+        // 61 base bytes larger than the 16-byte Gate 1 fixture.
+        let max_payload = vec![0u8; 76];
+        assert_eq!(omni_class_c_script(&max_payload, true).unwrap().len(), 83);
+
+        // Serialized-size accounting for this fixture shape
+        // (P2PKH recipient, P2SH change, bits80 schedule),
+        // hand-checked against BIP 141 weight: the 16-byte fixture
+        // bounds at 1,241 vB (so the absolute 1,250-sat floor governs
+        // it), the maximum payload at 1,302 vB. Literals pin the
+        // computation: shrinking the witness/script allowances in
+        // serialized_spend_vsize_upper_bound must redden this suite.
+        assert_eq!(serialized_spend_vsize_upper_bound(&f.valid()).unwrap(), 1_241);
+        let mut req = f.valid();
+        req.omni_payload = Some(&max_payload);
+        assert_eq!(serialized_spend_vsize_upper_bound(&req).unwrap(), 1_302);
+        assert_eq!(mainnet_min_fee_floor_sats(&req).unwrap(), 1_302);
+
+        // Regression (QA B-1): a max-payload spend at the old
+        // 1,250-sat floor used to pass every guard check, burn the
+        // one-time lock, and strand on 'min relay fee not met'.
+        // It must refuse pre-burn, as must one sat below the
+        // size-derived floor; exactly at the floor it passes.
+        let mut req = f.valid();
+        req.omni_payload = Some(&max_payload);
+        req.prev_sats = req.recipient_sats + req.change_sats + 1_250;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
+        let mut req = f.valid();
+        req.omni_payload = Some(&max_payload);
+        req.prev_sats = req.recipient_sats + req.change_sats + 1_301;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
+        let mut req = f.valid();
+        req.omni_payload = Some(&max_payload);
+        req.prev_sats = req.recipient_sats + req.change_sats + 1_302;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        // The largest output shape (both outputs P2PKH) bounds at
+        // 1,304 vB with a maximum payload, matching the QA figure.
+        let change_p2pkh = p2pkh_script_pubkey(&[0x44u8; 20]);
+        let mut req = f.valid();
+        req.omni_payload = Some(&max_payload);
+        req.change_script_pubkey = Some(&change_p2pkh);
+        assert_eq!(serialized_spend_vsize_upper_bound(&req).unwrap(), 1_304);
+        req.prev_sats = req.recipient_sats + req.change_sats + 1_303;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
+        req.prev_sats = req.recipient_sats + req.change_sats + 1_304;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        // No-change form: a maximum payload still exceeds the old
+        // floor (1,270 vB bound), so 1,250 sats refuses there too.
+        let mut req = f.valid();
+        req.omni_payload = Some(&max_payload);
+        req.change_script_pubkey = None;
+        req.change_sats = 0;
+        assert_eq!(serialized_spend_vsize_upper_bound(&req).unwrap(), 1_270);
+        req.prev_sats = req.recipient_sats + 1_250;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "minimum relay fee");
+        req.prev_sats = req.recipient_sats + 1_270;
+        assert!(validate_mainnet_spend(&req, Some(true)).is_ok());
+
+        // A request that hides its payload cannot be fee-sized and
+        // refuses on mainnet instead of validating against the
+        // 16-byte fixture size.
+        let mut req = f.valid();
+        req.omni_payload = None;
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "does not supply");
+
+        // One byte over the relay-framing maximum refuses as a
+        // payload error, never as a spendable request.
+        let oversize_payload = vec![0u8; 77];
+        let mut req = f.valid();
+        req.omni_payload = Some(&oversize_payload);
+        assert_refused(validate_mainnet_spend(&req, Some(true)), "OP_RETURN");
     }
 }

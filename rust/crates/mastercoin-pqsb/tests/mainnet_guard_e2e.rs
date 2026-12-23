@@ -338,6 +338,39 @@ fn lock_self_recipient_and_change_refused_before_burn() {
 }
 
 #[test]
+fn max_payload_spend_at_old_fee_floor_refused_before_burn() {
+    let home = uniq_home("max-payload-fee-floor");
+    let _lock_addr = lock_info_mainnet_bits80(&home);
+
+    // Regression (QA B-1): the largest Class C payload the CLI
+    // accepts (76 bytes, framing to the full 83-byte OP_RETURN
+    // script) grows this spend shape (both outputs P2PKH) to
+    // 1,304 vB, so a fee at the old 1,250-sat floor (sized from
+    // the 16-byte Gate 1 fixture) would pass the guard, burn the
+    // one-time lock, and strand on 'min relay fee not met'. It
+    // must refuse pre-burn instead.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--omni-payload-hex", &"ab".repeat(76));
+    set_flag(&mut args, "--prev-sats", "96796"); // 546 + 95_000 + 1_250
+    assert_refused(&run(&home, &args), "minimum relay fee");
+
+    // One sat below this shape's size-derived floor also refuses.
+    let mut args = valid_spend_args(&home);
+    set_flag(&mut args, "--omni-payload-hex", &"ab".repeat(76));
+    set_flag(&mut args, "--prev-sats", "96849"); // 546 + 95_000 + 1_303
+    assert_refused(&run(&home, &args), "minimum relay fee");
+
+    // Neither refusal burned the lock: a fully guarded attempt on
+    // the same lock (16-byte fixture payload, fee 4,454 sats) still
+    // reaches the grind, and its replay is then refused.
+    let args = valid_spend_args(&home);
+    assert_refused(&run(&home, &args), "grind failed (lock remains burned)");
+    assert_refused(&run(&home, &args), "already used or burned");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn lock_info_mainnet_rehearsal_refused_before_registry_created() {
     let home = uniq_home("lock-info-rehearsal");
     let out = run(

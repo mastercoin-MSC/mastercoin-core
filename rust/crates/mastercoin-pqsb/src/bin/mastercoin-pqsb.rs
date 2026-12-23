@@ -706,6 +706,20 @@ fn cmd_spend_class_c(args: &mut [String]) {
             die(&format!("invalid --max-trials: {e}"));
         });
 
+    // Decode and pre-validate the Omni payload *before* the mainnet
+    // guard: the guard sizes its minimum relay-fee floor from the
+    // actual serialized spend, which includes this payload's
+    // OP_RETURN script, so it must see the real payload bytes.
+    let omni_payload = hex::decode(req_flag(flags, "--omni-payload-hex")).unwrap_or_else(|e| {
+        zeroize_seed(&mut seed);
+        die(&format!("invalid --omni-payload-hex: {e}"));
+    });
+    // Pre-validate Omni Class C OP_RETURN framing length before touching lock state.
+    let _ = omni_class_c_script(&omni_payload, true).unwrap_or_else(|e| {
+        zeroize_seed(&mut seed);
+        die(&format!("invalid --omni-payload-hex for Class C OP_RETURN: {e}"));
+    });
+
     // Mainnet guard (still Phase 1, before any lock state): mainnet is
     // refused by default and proceeds only with --enable-mainnet plus
     // the exact typed confirmation, a bits80+ (never rehearsal)
@@ -722,6 +736,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
             recipient_script_pubkey: &recipient_spk,
             change_script_pubkey: change.as_ref().map(|c| c.0.as_slice()),
             lock_script_pubkey: None,
+            omni_payload: Some(&omni_payload),
             prev_sats,
             recipient_sats,
             change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
@@ -733,16 +748,6 @@ fn cmd_spend_class_c(args: &mut [String]) {
     .unwrap_or_else(|e| {
         zeroize_seed(&mut seed);
         die(&format!("{e}"));
-    });
-
-    let omni_payload = hex::decode(req_flag(flags, "--omni-payload-hex")).unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid --omni-payload-hex: {e}"));
-    });
-    // Pre-validate Omni Class C OP_RETURN framing length before touching lock state.
-    let _ = omni_class_c_script(&omni_payload, true).unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid --omni-payload-hex for Class C OP_RETURN: {e}"));
     });
 
     let mtp: u32 = req_flag(flags, "--mtp").parse().unwrap_or_else(|e| {
@@ -793,6 +798,7 @@ fn cmd_spend_class_c(args: &mut [String]) {
                 recipient_script_pubkey: &recipient_spk,
                 change_script_pubkey: change.as_ref().map(|c| c.0.as_slice()),
                 lock_script_pubkey: Some(preburn_pub_lock.wrapper.script_pubkey.as_slice()),
+                omni_payload: Some(&omni_payload),
                 prev_sats,
                 recipient_sats,
                 change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),

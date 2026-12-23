@@ -180,14 +180,19 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
    - classical P2PKH/P2SH recipient and change scripts only
      (§4.1 gate 2; bech32/Taproot/Exodus/empty refused by the same
      `template.rs` validator as every other network);
-   - a sane fee: `1,250 ≤ fee ≤ 100,000 sat`
-     (`MAINNET_MIN_FEE_SATS` / `MAINNET_MAX_FEE_SATS`; the ceiling is
-     ~80 sat/vB at 1,243 vB — a typo/missing-change bound, not fee
-     estimation — and the floor is ~1 sat/vB at that size, matching
-     `omnicored`'s 1,000 sat/kvB minimum relay fee, so a sub-relay
-     spend cannot burn the lock and then strand; changing either
-     needs a reviewed code change). Claimed change value with no
-     change output is refused, so the fee cannot be understated;
+   - a sane fee: `fee_floor ≤ fee ≤ 100,000 sat`, where the floor
+     is the larger of `MAINNET_MIN_FEE_SATS` (1,250 sat) and the
+     minimum relay fee computed from the spend's actual serialized
+     size — real Class C payload (an 83-byte OP_RETURN script at the
+     maximum, ~1,304 vB in the largest output shape), real output
+     scripts, worst-case witness items — at `omnicored`'s
+     1,000 sat/kvB rate (`MAINNET_MAX_FEE_SATS` is the ceiling,
+     ~80 sat/vB at 1,243 vB, a typo/missing-change bound rather
+     than fee estimation). A sub-relay spend therefore cannot burn
+     the lock and then strand at any accepted payload size; changing
+     either bound needs a reviewed code change. Claimed change value
+     with no change output is refused, so the fee cannot be
+     understated;
    - the seed supplied via `--seed-file <path>` only — `--seed-hex`
      is refused on mainnet because a plaintext seed on the command
      line is exposed in process listings and shell history for the
@@ -291,8 +296,10 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
       never David's address); `change_sats = prev_sats − 546 − fee > 0`
       (or omit `--change/--change-sats` together only if intentionally
       leaving `prev − 546` as fee — not recommended). The resulting
-      fee must be between 1,250 and 100,000 sat or the guard refuses
-      the spend; whoever
+      fee must be at least the guard's size-derived floor (1,250 sat
+      for the 16-byte Simple Send payload, up to ~1,304 sat for a
+      maximum-size payload) and at most 100,000 sat or the guard
+      refuses the spend; whoever
       controls the change output must be reachable for a CPFP fee-bump
       during the broadcast window (§4.5).
 - [ ] Node fully synced; `<MTP>` read from the current tip immediately
