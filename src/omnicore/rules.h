@@ -58,7 +58,7 @@ const uint16_t FEATURE_AMOUNTBOUNDS = 21;
 //! Feature identifier to enable protocol-level pegged currencies (PEG-DESIGN.md, types 57-62 & type 54 peg flag)
 const uint16_t FEATURE_PEGGED = 22;
 //! Feature identifier to enable Plonky3 private transfers carried in P2WSH input witnesses (issue #751)
-const uint16_t FEATURE_PRIVATE_TRANSFER = 23;
+const uint16_t FEATURE_PRIVATE_TRANSFER = 26;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
