@@ -139,7 +139,7 @@ libbitcoin_node_a_SOURCES += \
 MASTERCOIN_FFI_A = $(top_builddir)/rust-ffi-target/release/libmastercoin_consensus_ffi.a
 libbitcoin_node_a_CPPFLAGS += -I$(top_srcdir)/rust/crates/mastercoin-consensus-ffi/include
 LIBS += $(MASTERCOIN_FFI_A) -ldl
-BUILT_SOURCES += $(MASTERCOIN_FFI_A)
+BUILT_SOURCES = $(MASTERCOIN_FFI_A)
 
 $(MASTERCOIN_FFI_A): $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/lib.rs $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/wire.rs $(top_srcdir)/rust/Cargo.lock
 	CARGO_TARGET_DIR=$(top_builddir)/rust-ffi-target $(CARGO) build --release --locked --manifest-path $(top_srcdir)/rust/Cargo.toml -p mastercoin-consensus-ffi
