@@ -144,6 +144,11 @@ BUILT_SOURCES = $(MASTERCOIN_FFI_A)
 $(MASTERCOIN_FFI_A): $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/lib.rs $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/wire.rs $(top_srcdir)/rust/Cargo.lock
 	CARGO_TARGET_DIR=$(top_builddir)/rust-ffi-target $(CARGO) build --release --locked --manifest-path $(top_srcdir)/rust/Cargo.toml -p mastercoin-consensus-ffi
 
+# BUILT_SOURCES only runs through the all/check targets; a direct
+# target build such as `make -C src qt/omnicore-qt` (the Qt CI job)
+# would otherwise link/archive against a missing FFI staticlib.
+$(LIBBITCOIN_NODE): $(MASTERCOIN_FFI_A)
+
 omnicore/libbitcoin_node_a-version.$(OBJEXT): obj/build.h # build info
 
 CLEAN_OMNICORE = omnicore/*.gcda omnicore/*.gcno

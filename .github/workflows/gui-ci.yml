@@ -32,6 +32,13 @@ jobs:
             bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev \
             qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev ccache
 
+      # Issue #751: the C++ build links the Rust consensus FFI
+      # staticlib, built by the Makefile rule via cargo (same as
+      # Linux CI); without a Rust toolchain the Qt link fails on
+      # the missing rust-ffi-target archive.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Restore ccache
         uses: actions/cache@v6
         with:
