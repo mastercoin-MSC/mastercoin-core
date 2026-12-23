@@ -208,6 +208,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-private-sender"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-consensus-ffi",
+ "mastercoin-ledger-core",
+ "mastercoin-stark",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-proxy"
 version = "0.1.0"
 dependencies = [
