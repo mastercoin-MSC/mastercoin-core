@@ -135,6 +135,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-consensus-ffi"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-ledger-core",
+ "mastercoin-stark",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-desktop"
 version = "0.1.0"
 dependencies = [
