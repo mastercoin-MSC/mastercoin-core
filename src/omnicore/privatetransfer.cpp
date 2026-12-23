@@ -156,7 +156,7 @@ std::string PrivatePoolSnapshotHex()
     EnsurePool();
     const int64_t need = mcpt_snapshot(nullptr, 0);
     if (need <= 0) return "";
-    std::vector<unsigned char> buf(size_t(need));
+    std::vector<unsigned char> buf(static_cast<size_t>(need));
     if (mcpt_snapshot(buf.data(), buf.size()) != need) return "";
     return HexStr(buf);
 }
