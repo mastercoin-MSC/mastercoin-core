@@ -69,6 +69,10 @@ jobs:
             git diff src/omnicore/parsing.h
           fi
 
+      # Issue #751: the C++ build links the Rust consensus FFI staticlib.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Restore ccache
         uses: actions/cache@v6
         with:

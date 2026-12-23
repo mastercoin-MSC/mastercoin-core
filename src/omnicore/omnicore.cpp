@@ -32,6 +32,7 @@
 #include <omnicore/peg.h>
 #include <omnicore/pending.h>
 #include <omnicore/persistence.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/qsb/qsb_wallet.h>
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
@@ -1411,6 +1412,7 @@ void clear_all_state()
     ClearAlerts();
     ClearFreezeState();
     ClearPegRuntimeState();
+    ResetPrivatePool();
 
     // LevelDB based storage
     pDbSpInfo->Clear();
@@ -1540,6 +1542,7 @@ int mastercore_init(node::NodeContext& node)
 {
     LOCK(cs_tally);
 
+    InitPrivatePool();
     PrintToConsole("Initializing Omni Core v%s [%s]\n", OmniCoreVersion(), Params().NetworkIDString());
     PrintToLog("\nInitializing Omni Core v%s [%s]\n", OmniCoreVersion(), Params().NetworkIDString());
     PrintToLog("Startup time: %s\n", FormatISO8601DateTime(GetTime()));
@@ -1879,6 +1882,17 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
     CMPTransaction mp_obj;
     mp_obj.unlockLogic();
     bool fFoundTx = false;
+
+    // Plonky3 private transfers (issue #751) ride in P2WSH input
+    // witnesses, outside the Omni marker encodings. Handled first so
+    // a carrier tx never reaches Omni payload parsing; refused
+    // carriers are recorded like other invalid meta transactions.
+    if (IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, nBlock) && HasPrivateTransferCarrier(tx)) {
+        int pt_ret = ProcessPrivateTransfer(view, tx, nBlock);
+        pDbTransaction->RecordTransaction(tx, nBlock, idx, pt_ret);
+        pCoinsCache->AddCoins(tx, nBlock);
+        return pt_ret == 0;
+    }
 
     int pop_ret = parseTransaction(false, view, tx, nBlock, idx, mp_obj, nBlockTime);
     if (pop_ret >= 0) {

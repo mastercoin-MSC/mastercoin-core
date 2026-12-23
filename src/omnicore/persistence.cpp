@@ -11,6 +11,7 @@
 #include <omnicore/log.h>
 #include <omnicore/mdex.h>
 #include <omnicore/peg.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
@@ -52,6 +53,7 @@ static char const * const statePrefix[NUM_FILETYPES] = {
     "crowdsales",
     "mdexorders",
     "pegstate",
+    "privatepool",
 };
 
 static bool is_state_prefix(std::string const &str)
@@ -227,6 +229,28 @@ static int write_peg_state(std::ofstream& file, CHash256& hasher)
     }
 
     return 0;
+}
+
+// Shielded pool WAL (issue #751): one line, hex snapshot from the
+// FFI, or "-" for an empty pool. Restoring a shorter WAL is how a
+// reorg rolls the private pool back; the reparse then re-applies
+// the surviving transfers in order.
+static int write_private_pool_state(std::ofstream& file, CHash256& hasher)
+{
+    std::string lineOut = PrivatePoolSnapshotHex();
+    if (lineOut.empty()) lineOut = "-";
+    hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+    file << lineOut << std::endl;
+    return 0;
+}
+
+static int input_private_pool_string(const std::string& s)
+{
+    if (s == "-") {
+        ResetPrivatePool();
+        return 0;
+    }
+    return RestorePrivatePoolHex(s) ? 0 : -1;
 }
 
 static int input_msc_balances_string(const std::string& s)
@@ -545,6 +569,10 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
         case FILETYPE_PEGSTATE:
             result = write_peg_state(file, hasher);
             break;
+
+        case FILETYPE_PRIVATEPOOL:
+            result = write_private_pool_state(file, hasher);
+            break;
     }
 
     // generate and write the double hash of all the contents written
@@ -635,6 +663,7 @@ int PersistInMemoryState(const CBlockIndex* pBlockIndex)
     write_state_file(pBlockIndex, FILETYPE_CROWDSALES);
     write_state_file(pBlockIndex, FILETYPE_MDEXORDERS);
     write_state_file(pBlockIndex, FILETYPE_PEGSTATE);
+    write_state_file(pBlockIndex, FILETYPE_PRIVATEPOOL);
 
     // clean-up the directory
     prune_state_files(pBlockIndex);
@@ -691,6 +720,10 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
         case FILETYPE_PEGSTATE:
             ClearPegRuntimeState();
             inputLineFunc = input_peg_state_string;
+            break;
+
+        case FILETYPE_PRIVATEPOOL:
+            inputLineFunc = input_private_pool_string;
             break;
 
         default:

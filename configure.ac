@@ -135,6 +135,12 @@ AC_PATH_PROG([XGETTEXT], [xgettext])
 AC_PATH_PROG([HEXDUMP], [hexdump])
 AC_PATH_TOOL([OBJCOPY], [objcopy])
 AC_PATH_PROG([DOXYGEN], [doxygen])
+dnl Issue #751: the Plonky3 private-transfer verifier is a Rust staticlib
+dnl (rust/crates/mastercoin-consensus-ffi) linked into omnicored.
+AC_PATH_PROG([CARGO], [cargo])
+if test -z "$CARGO"; then
+  AC_MSG_ERROR([cargo not found: install a Rust toolchain to build the Mastercoin consensus FFI (issue #751)])
+fi
 AM_CONDITIONAL([HAVE_DOXYGEN], [test -n "$DOXYGEN"])
 
 AC_ARG_VAR([PYTHONPATH], [Augments the default search path for python module files])
