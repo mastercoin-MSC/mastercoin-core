@@ -2211,7 +2211,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 }
                 if let (Some(btc_rpc), Some(txid)) = (&live.btc_rpc, &btc_txid) {
                     let vout = btc_vout.unwrap_or(0);
-                    let expected_spk_hex = hex::encode(p2tr_spk_from_xonly(&rec0.btc_output_xonly));
+                    let expected_spk_hex = hex::encode(&p2tr_spk_from_xonly(&rec0.btc_output_xonly));
                     let ok = matches!(btc_rpc.get_tx_out(txid, vout), Ok(Some(info)) if info.script_pubkey_hex.eq_ignore_ascii_case(&expected_spk_hex) && info.value_sats > 0);
                     if !ok {
                         write_error(stream, "400 Bad Request", "btc_funding_txid does not verify on-chain as an unspent output paying this swap lock");
