@@ -153,8 +153,9 @@ void main() {
     await tester.tap(submitBtn);
     await tester.pumpAndSettle();
 
-    // Recovery code backup modal appears
-    expect(find.text('Back Up Your Shielded Recovery Code'), findsOneWidget);
+    // 24-word recovery phrase backup modal appears
+    expect(find.text('Back Up Your 24-Word Recovery Phrase'), findsOneWidget);
+    expect(find.text('Copy 24-Word Phrase'), findsOneWidget);
     await tester.tap(find.text('I Saved It Offline'));
     await tester.pumpAndSettle();
 
@@ -162,25 +163,39 @@ void main() {
     expect(find.text('SHIELDED HYBRID-PQ VAULT'), findsOneWidget);
 
     // Switch to Receive tab and derive a PQ subaddress
-    await tester.tap(find.text('Receive'));
+    await tester.tap(find.descendant(
+      of: find.byType(NavigationBar),
+      matching: find.text('Receive'),
+    ));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('primary-msc1-address')), findsOneWidget);
     final deriveBtn = find.byKey(const Key('btn-derive-subaddress'));
-    await tester.ensureVisible(deriveBtn);
+    await tester.scrollUntilVisible(
+      deriveBtn,
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(deriveBtn);
     await tester.pumpAndSettle();
     expect(find.text('Account #0 / Index #1'), findsOneWidget);
 
     // Switch to QSB GPU tab and audit a public-only grind bundle
-    await tester.tap(find.text('QSB GPU'));
+    await tester.tap(find.descendant(
+      of: find.byType(NavigationBar),
+      matching: find.text('QSB GPU'),
+    ));
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const Key('qsb-bundle-input')),
       '{"funding_txid":"aa","dest_address":"tb1q","pin_sig":"30","sig_r1":"30","sig_r2":"30","contains_preimages":false}',
     );
     final auditBtn = find.byKey(const Key('btn-audit-qsb'));
-    await tester.ensureVisible(auditBtn);
+    await tester.scrollUntilVisible(
+      auditBtn,
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(auditBtn);
     await tester.pumpAndSettle();
