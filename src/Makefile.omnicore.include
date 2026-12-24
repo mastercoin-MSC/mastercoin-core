@@ -146,32 +146,39 @@ libbitcoin_node_a_SOURCES += \
 # libbitcoin_node the archive in its own LDADD (after libbitcoin_node,
 # so the references resolve) and make libbitcoin_node itself depend on
 # the archive, which orders the cargo build before any such link.
+if TARGET_WINDOWS
+MASTERCOIN_FFI_CARGO_TARGET = x86_64-pc-windows-gnu
+MASTERCOIN_FFI_CARGO_FLAGS = --target $(MASTERCOIN_FFI_CARGO_TARGET)
+MASTERCOIN_FFI_A = $(top_builddir)/rust-ffi-target/$(MASTERCOIN_FFI_CARGO_TARGET)/release/libmastercoin_consensus_ffi.a
+MASTERCOIN_FFI_LIBS = $(MASTERCOIN_FFI_A) -lntdll -luserenv -lws2_32 -lbcrypt
+else
+MASTERCOIN_FFI_CARGO_FLAGS =
 MASTERCOIN_FFI_A = $(top_builddir)/rust-ffi-target/release/libmastercoin_consensus_ffi.a
+MASTERCOIN_FFI_LIBS = $(MASTERCOIN_FFI_A) -ldl
+endif
 libbitcoin_node_a_CPPFLAGS += -I$(top_srcdir)/rust/crates/mastercoin-consensus-ffi/include
 
-omnicore_bin_ldadd += $(MASTERCOIN_FFI_A) -ldl
-test_test_omnicore_LDADD += $(MASTERCOIN_FFI_A) -ldl
-FUZZ_SUITE_LD_COMMON += $(MASTERCOIN_FFI_A) -ldl
+omnicore_bin_ldadd += $(MASTERCOIN_FFI_LIBS)
+test_test_omnicore_LDADD += $(MASTERCOIN_FFI_LIBS)
+FUZZ_SUITE_LD_COMMON += $(MASTERCOIN_FFI_LIBS)
 if ENABLE_BENCH
-bench_bench_bitcoin_LDADD += $(MASTERCOIN_FFI_A) -ldl
+bench_bench_bitcoin_LDADD += $(MASTERCOIN_FFI_LIBS)
 endif
 if ENABLE_QT
-omnicore_qt_ldadd += $(MASTERCOIN_FFI_A) -ldl
-bitcoin_gui_LDADD += $(MASTERCOIN_FFI_A) -ldl
+omnicore_qt_ldadd += $(MASTERCOIN_FFI_LIBS)
+bitcoin_gui_LDADD += $(MASTERCOIN_FFI_LIBS)
 endif
 if ENABLE_QT_TESTS
-qt_test_test_omnicore_qt_LDADD += $(MASTERCOIN_FFI_A) -ldl
+qt_test_test_omnicore_qt_LDADD += $(MASTERCOIN_FFI_LIBS)
 endif
-
-$(LIBBITCOIN_NODE): $(MASTERCOIN_FFI_A)
-
-$(MASTERCOIN_FFI_A): $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/lib.rs $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/wire.rs $(top_srcdir)/rust/Cargo.lock
-	CARGO_TARGET_DIR=$(top_builddir)/rust-ffi-target $(CARGO) build --release --locked --manifest-path $(top_srcdir)/rust/Cargo.toml -p mastercoin-consensus-ffi
 
 # BUILT_SOURCES only runs through the all/check targets; a direct
 # target build such as `make -C src qt/omnicore-qt` (the Qt CI job)
 # would otherwise link/archive against a missing FFI staticlib.
 $(LIBBITCOIN_NODE): $(MASTERCOIN_FFI_A)
+
+$(MASTERCOIN_FFI_A): $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/lib.rs $(top_srcdir)/rust/crates/mastercoin-consensus-ffi/src/wire.rs $(top_srcdir)/rust/Cargo.lock
+	CARGO_TARGET_DIR=$(top_builddir)/rust-ffi-target $(CARGO) build --release --locked $(MASTERCOIN_FFI_CARGO_FLAGS) --manifest-path $(top_srcdir)/rust/Cargo.toml -p mastercoin-consensus-ffi
 
 omnicore/libbitcoin_node_a-version.$(OBJEXT): obj/build.h # build info
 
