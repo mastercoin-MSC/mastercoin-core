@@ -56,28 +56,54 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _passCtrl.clear();
     _confirmPassCtrl.clear();
     if (created != null && mounted) {
+      final phrase = created.recoveryPhrase.isNotEmpty
+          ? created.recoveryPhrase
+          : created.recoveryCode;
+      final words = created.recoveryPhrase
+          .trim()
+          .split(RegExp(r'\s+'))
+          .where((w) => w.isNotEmpty)
+          .toList();
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
-          title: const Text('Back Up Your Shielded Recovery Code'),
+          title: const Text('Back Up Your 24-Word Recovery Phrase'),
           content: SingleChildScrollView(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
                 const Text(
-                  'Write down this checksummed mscseed1... recovery code and store it offline. '
+                  'Write down these 24 words offline in order. They restore your wallet across macOS, Windows, Linux, iOS, and Android. '
                   'Your encrypted MCW1 vault is also sealed on this device.',
                 ),
                 const SizedBox(height: 12),
-                SelectableText(
-                  created.recoveryCode,
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontWeight: FontWeight.bold,
+                if (words.isNotEmpty)
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (var i = 0; i < words.length; i++)
+                        Chip(
+                          label: Text(
+                            '${i + 1}. ${words[i]}',
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                    ],
+                  )
+                else
+                  SelectableText(
+                    created.recoveryCode,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
-                ),
                 const SizedBox(height: 8),
                 Text(
                   'Seed Fingerprint: ${created.session.seedFingerprint}',
@@ -89,9 +115,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           actions: [
             TextButton(
               onPressed: () {
-                Clipboard.setData(ClipboardData(text: created.recoveryCode));
+                Clipboard.setData(ClipboardData(text: phrase));
               },
-              child: const Text('Copy Code'),
+              child: const Text('Copy 24-Word Phrase'),
             ),
             FilledButton(
               onPressed: () => Navigator.of(ctx).pop(),
@@ -117,7 +143,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     final input = _restoreInputCtrl.text.trim();
     final pass = _passCtrl.text;
     if (input.isEmpty) {
-      _showMsg('Paste a mscseed1... recovery code or MCW1 base64 backup.',
+      _showMsg(
+          'Enter a 24-word (or 12-word) recovery phrase, mscseed1... code, or MCW1 base64 backup.',
           isError: true);
       return;
     }
@@ -129,6 +156,13 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     if (input.toLowerCase().startsWith('mscseed1')) {
       await widget.controller.restoreFromRecoveryCode(
         recoveryCode: input,
+        newVaultPassphrase: pass,
+        poolAddr: _poolCtrl.text.trim(),
+        socks5Proxy: _socksCtrl.text.trim(),
+      );
+    } else if (input.contains(RegExp(r'\s+'))) {
+      await widget.controller.restoreFromRecoveryPhrase(
+        recoveryPhrase: input,
         newVaultPassphrase: pass,
         poolAddr: _poolCtrl.text.trim(),
         socks5Proxy: _socksCtrl.text.trim(),
@@ -239,8 +273,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   controller: _restoreInputCtrl,
                   maxLines: 3,
                   decoration: const InputDecoration(
-                    labelText: 'Recovery Code (mscseed1...) or MCW1 Base64',
-                    hintText: 'mscseed1... or MCW1 backup payload',
+                    labelText:
+                        '24-Word (or 12-Word) Recovery Phrase, mscseed1… or MCW1',
+                    hintText:
+                        'Enter 24 or 12 recovery words separated by spaces, mscseed1..., or MCW1 base64',
                   ),
                 ),
                 const SizedBox(height: 12),

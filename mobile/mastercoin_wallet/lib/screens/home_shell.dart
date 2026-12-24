@@ -802,14 +802,15 @@ class _HomeShellState extends State<HomeShell> {
                       onPressed: () {
                         final res = ctrl.revealRecoveryCode();
                         if (res != null) {
+                          final phrase = (res['recovery_phrase'] as String?) ?? '';
                           setState(() {
                             _backupOutput =
-                                'KEEP OFFLINE — Checksummed Recovery Code:\n${res['recovery_code']}\nFingerprint: ${res['seed_fingerprint']}';
+                                'KEEP OFFLINE — 24-Word Recovery Phrase:\n$phrase\n\nCompact mscseed1… Code:\n${res['recovery_code']}\nFingerprint: ${res['seed_fingerprint']}';
                           });
                         }
                       },
                       icon: const Icon(Icons.key),
-                      label: const Text('Reveal mscseed1…'),
+                      label: const Text('Reveal 24-Word Phrase'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () {

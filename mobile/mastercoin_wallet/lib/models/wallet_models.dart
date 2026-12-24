@@ -46,6 +46,7 @@ class MobileWalletSessionInfo {
 
 class CreatedWalletBundle {
   final MobileWalletSessionInfo session;
+  final String recoveryPhrase;
   final String recoveryCode;
   final String mcwBase64;
   final String mcwSha256;
@@ -53,6 +54,7 @@ class CreatedWalletBundle {
 
   const CreatedWalletBundle({
     required this.session,
+    this.recoveryPhrase = '',
     required this.recoveryCode,
     required this.mcwBase64,
     required this.mcwSha256,

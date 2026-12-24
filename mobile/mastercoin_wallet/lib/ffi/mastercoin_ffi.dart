@@ -216,6 +216,7 @@ class MastercoinFfi {
     );
     return CreatedWalletBundle(
       session: MobileWalletSessionInfo.fromJson(res),
+      recoveryPhrase: (res['recovery_phrase'] as String?) ?? '',
       recoveryCode: (res['recovery_code'] as String?) ?? '',
       mcwBase64: (res['mcw_base64'] as String?) ?? '',
       mcwSha256: (res['mcw_sha256'] as String?) ?? '',
@@ -249,6 +250,22 @@ class MastercoinFfi {
     final res = _callWithStr(
       jsonEncode({
         'recovery_code': recoveryCode.trim(),
+        'pool_addr': poolAddr,
+        'socks5_proxy': socks5Proxy,
+      }),
+      _walletUnlock,
+    );
+    return MobileWalletSessionInfo.fromJson(res);
+  }
+
+  MobileWalletSessionInfo unlockFromRecoveryPhrase({
+    required String recoveryPhrase,
+    String poolAddr = '127.0.0.1:18700',
+    String socks5Proxy = '',
+  }) {
+    final res = _callWithStr(
+      jsonEncode({
+        'recovery_phrase': recoveryPhrase.trim(),
         'pool_addr': poolAddr,
         'socks5_proxy': socks5Proxy,
       }),

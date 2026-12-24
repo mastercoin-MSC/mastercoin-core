@@ -83,6 +83,14 @@ void main() {
           ffi.unlockFromRecoveryCode(recoveryCode: created.recoveryCode);
       expect(restored.address, created.session.address);
       ffi.lockWallet(restored.handle);
+
+      // Unlock from 24-word BIP-39 recovery phrase restores exact primary address
+      expect(created.recoveryPhrase.trim().split(RegExp(r'\s+')).length, 24);
+      final restoredPhrase = ffi.unlockFromRecoveryPhrase(
+          recoveryPhrase: created.recoveryPhrase);
+      expect(restoredPhrase.address, created.session.address);
+      expect(restoredPhrase.seedFingerprint, created.session.seedFingerprint);
+      ffi.lockWallet(restoredPhrase.handle);
     });
 
     test('Send Studio estimator & QSB zero-secret auditor enforce guardrails', () {

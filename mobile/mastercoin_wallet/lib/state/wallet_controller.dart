@@ -62,7 +62,7 @@ class WalletController extends ChangeNotifier {
       session = created.session;
       subaddresses.clear();
       lastNotice =
-          'Created encrypted MCW1 vault (fingerprint ${created.session.seedFingerprint}). Back up your mscseed1... recovery code now!';
+          'Created encrypted MCW1 vault (fingerprint ${created.session.seedFingerprint}). Back up your 24-word recovery phrase now!';
       notifyListeners();
       return created;
     } catch (e) {
@@ -101,6 +101,46 @@ class WalletController extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> restoreFromRecoveryPhrase({
+    required String recoveryPhrase,
+    required String newVaultPassphrase,
+    String poolAddr = '127.0.0.1:18700',
+    String socks5Proxy = '',
+  }) async {
+    lastError = null;
+    int? openedHandle;
+    try {
+      final unlocked = ffi.unlockFromRecoveryPhrase(
+        recoveryPhrase: recoveryPhrase,
+        poolAddr: poolAddr,
+        socks5Proxy: socks5Proxy,
+      );
+      openedHandle = unlocked.handle;
+      final bak = ffi.backupMcw(unlocked.handle, newVaultPassphrase);
+      final mcwB64 = (bak['mcw_base64'] as String?) ?? '';
+      if (mcwB64.isEmpty) {
+        throw const MastercoinFfiException('Failed to seal restored vault');
+      }
+      await storage.saveEncryptedMcwBase64(mcwB64);
+      hasSavedVault = true;
+      session = unlocked;
+      subaddresses.clear();
+      lastNotice =
+          'Restored wallet from recovery phrase & sealed locally (fingerprint ${unlocked.seedFingerprint}).';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      if (openedHandle != null) {
+        try {
+          ffi.lockWallet(openedHandle);
+        } catch (_) {}
+      }
       lastError = e.toString();
       notifyListeners();
       return false;
