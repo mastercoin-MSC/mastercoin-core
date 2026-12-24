@@ -67,6 +67,17 @@ int64_t mcpt_snapshot(uint8_t *out, size_t out_cap);
  * error the previous state is kept. */
 int32_t mcpt_restore(const uint8_t *snapshot, size_t snapshot_len);
 
+/* O(1) rollback checkpoint: the current pool WAL length, or -1
+ * if uninitialized. Taking one copies nothing, unlike
+ * mcpt_snapshot, so it can mark the pool before every apply. */
+int64_t mcpt_checkpoint(void);
+
+/* Roll the pool back to a checkpoint from mcpt_checkpoint by
+ * truncating the WAL and replaying what survives. Returns MCPT_OK
+ * or a typed error; on error the pool is kept as-is. The replay
+ * runs only when a rollback actually happens, never per apply. */
+int32_t mcpt_rollback(uint64_t checkpoint);
+
 /* Shielded pool supply (reserve) for `asset`; 0 if uninitialized. */
 uint64_t mcpt_pool_supply(uint32_t asset);
 

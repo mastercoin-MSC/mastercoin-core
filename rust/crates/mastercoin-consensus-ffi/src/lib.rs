@@ -141,6 +141,31 @@ impl Pool {
         self.wal.bytes.clone()
     }
 
+    /// O(1) rollback checkpoint: the current WAL length. Taking
+    /// one copies nothing, so the C++ caller can mark the pool
+    /// before every Shield/Unshield apply without paying a
+    /// whole-WAL copy (and hex encode) per carrier — rejected
+    /// spam included.
+    pub fn checkpoint(&self) -> u64 {
+        self.wal.bytes.len() as u64
+    }
+
+    /// Roll the pool back to a `checkpoint` taken earlier, by
+    /// truncating the WAL and replaying what survives. That
+    /// replay is the only O(WAL) step and runs solely on the
+    /// rare path that actually rolls back (a post-apply tally
+    /// settlement failure in C++), never per carrier. A
+    /// checkpoint past the current WAL is refused and the pool
+    /// is kept as-is.
+    pub fn rollback(&mut self, checkpoint: u64) -> Result<(), LedgerError> {
+        let len = usize::try_from(checkpoint).map_err(|_| LedgerError::InvalidPrivateStatement)?;
+        if len > self.wal.bytes.len() {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        let truncated = self.wal.bytes[..len].to_vec();
+        self.restore(&truncated)
+    }
+
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), LedgerError> {
         let state = LedgerState::replay_for_network_with_private(
             snapshot,
@@ -497,6 +522,34 @@ pub extern "C" fn mcpt_restore(snapshot: *const u8, snapshot_len: usize) -> i32 
 }
 
 #[no_mangle]
+pub extern "C" fn mcpt_checkpoint() -> i64 {
+    // -1 (not 0) on failure: 0 is the genuine genesis checkpoint,
+    // and rolling back to genesis on an error would silently
+    // empty a live pool.
+    ffi_or(-1, || {
+        let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(p) => i64::try_from(p.checkpoint()).unwrap_or(-1),
+            None => -1,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mcpt_rollback(checkpoint: u64) -> i32 {
+    ffi_or(ERR_INTERNAL, || {
+        let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_mut() {
+            Some(p) => match p.rollback(checkpoint) {
+                Ok(()) => MCPT_OK,
+                Err(e) => map_error(&e),
+            },
+            None => ERR_NOT_INITIALIZED,
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn mcpt_pool_supply(asset: u32) -> u64 {
     // Fail closed as an empty pool: callers refuse Unshields above
     // the reported supply, so 0 can only refuse, never release.
@@ -596,5 +649,55 @@ mod tests {
         assert!(pool.snapshot().is_empty(), "a refused apply must not append to the WAL");
         assert_eq!(pool.shielded_supply(1), 0);
         assert_eq!(pool.reserve(1), 0);
+    }
+
+    #[test]
+    fn checkpoint_rollback_restores_snapshot_and_refusals_do_not_move_it() {
+        let mut pool = Pool::new(LedgerNetwork::Regtest);
+        let genesis = pool.checkpoint();
+        assert_eq!(genesis, 0);
+
+        // Rejected Shield/Unshield-shaped carriers (with and
+        // without a funding id) leave the checkpoint and the WAL
+        // exactly where they were, so the C++ B-3 path needs no
+        // pre-verification snapshot to stay atomic.
+        assert_ne!(pool.apply_wire(b"MCPT forged shield wire", Some([7u8; 36])), MCPT_OK);
+        assert_ne!(pool.apply_wire(b"MCPT forged unshield wire", None), MCPT_OK);
+        assert_eq!(pool.checkpoint(), genesis);
+        assert!(pool.snapshot().is_empty());
+
+        // Rolling back to the current checkpoint is a no-op that
+        // succeeds; a checkpoint past the WAL end is refused and
+        // keeps the pool untouched instead of truncating it.
+        assert!(pool.rollback(genesis).is_ok());
+        assert!(pool.rollback(genesis + 1).is_err());
+        assert_eq!(pool.checkpoint(), genesis);
+        assert!(pool.snapshot().is_empty());
+
+        // A known-good WAL (one PegInCredited record) restores,
+        // the checkpoint moves to its exact end, and rolling back
+        // to genesis empties the pool byte-for-byte.
+        let mut account = [0u8; 33];
+        account[0] = 0x02;
+        account[1..].copy_from_slice(&[
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ]);
+        let record = WalRecord::PegInCredited {
+            deposit_id: [0xaa; 36],
+            account,
+            asset: 1,
+            amount: 500,
+            exit_precommitment: None,
+        };
+        let wal = record.encode().expect("encode WAL record");
+        assert!(pool.restore(&wal).is_ok());
+        assert_eq!(pool.checkpoint(), wal.len() as u64);
+        assert_eq!(pool.balance_of(&account, 1), 500);
+        assert!(pool.rollback(genesis).is_ok());
+        assert_eq!(pool.checkpoint(), genesis);
+        assert!(pool.snapshot().is_empty());
+        assert_eq!(pool.balance_of(&account, 1), 0);
     }
 }

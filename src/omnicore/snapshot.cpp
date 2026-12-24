@@ -328,8 +328,14 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
         error = "no block index to export at";
         return false;
     }
-    // Reuse the existing MP_persist writers (spec section 4.1).
-    PersistInMemoryState(pBlockIndex);
+    // Reuse the existing MP_persist writers (spec section 4.1). A
+    // failed dump (e.g. a private-pool snapshot error) must fail
+    // the export closed instead of copying a stale or partial
+    // payload set under this block's hash.
+    if (PersistInMemoryState(pBlockIndex) < 0) {
+        error = "failed to persist state for snapshot export";
+        return false;
+    }
     const uint256 blockHash = pBlockIndex->GetBlockHash();
 
     std::error_code ec;

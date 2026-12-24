@@ -34,6 +34,8 @@
 
 using namespace mastercore;
 
+extern fs::path pathStateFiles;
+
 namespace {
 
 class SnapshotTestingSetup : public TestChain100Setup
@@ -418,12 +420,14 @@ BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_privatepool_payload)
     BOOST_CHECK(poolAfter.empty());
 }
 
-// Restoring an empty privatepool state file clears the pool: every
-// other file type clears its in-memory state before loading lines,
-// and a privatepool file with no data line must not leave a stale
-// pool live (it would survive a reorg rewind that should have
-// emptied it). Removing the ResetPrivatePool() in
-// RestoreInMemoryState's FILETYPE_PRIVATEPOOL case fails this.
+// Restoring an empty privatepool state file fails closed and
+// clears the pool: the pool state is exactly one line ("-" alone
+// encodes a genuinely empty pool), so a file with no data line is
+// corrupt/truncated. It must be refused (-1, so the caller forces
+// a reparse) instead of silently restoring an empty pool, and it
+// must not leave a stale pool live either. Removing the
+// lines != 1 check in RestoreInMemoryState (or the
+// ResetPrivatePool() in its FILETYPE_PRIVATEPOOL case) fails this.
 BOOST_AUTO_TEST_CASE(restore_empty_privatepool_file_clears_pool)
 {
     BOOST_REQUIRE(RestorePrivatePoolHex(HexStr(ForgedPoolWal())));
@@ -434,11 +438,69 @@ BOOST_AUTO_TEST_CASE(restore_empty_privatepool_file_clears_pool)
     const fs::path emptyPath = dir / "privatepool-empty.dat";
     fs::create_directories(dir);
     WriteLines(emptyPath, {});
-    BOOST_REQUIRE_EQUAL(RestoreInMemoryState(emptyPath.string(), FILETYPE_PRIVATEPOOL, false), 0);
+    BOOST_REQUIRE_EQUAL(RestoreInMemoryState(emptyPath.string(), FILETYPE_PRIVATEPOOL, false), -1);
 
     std::string after;
     BOOST_REQUIRE(PrivatePoolSnapshotHex(after));
     BOOST_CHECK(after.empty());
+}
+
+// Missing and multi-line privatepool files are likewise refused:
+// the state is exactly one line, so zero-line and two-line files
+// can never be a checkpoint write_state_file produced.
+BOOST_AUTO_TEST_CASE(restore_missing_and_multiline_privatepool_refused)
+{
+    BOOST_REQUIRE(RestorePrivatePoolHex(HexStr(ForgedPoolWal())));
+    fs::create_directories(dir);
+
+    const fs::path missingPath = dir / "privatepool-missing.dat";
+    BOOST_CHECK_EQUAL(RestoreInMemoryState(missingPath.string(), FILETYPE_PRIVATEPOOL, false), -1);
+    std::string after;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(after));
+    BOOST_CHECK(after.empty());
+
+    const fs::path multiPath = dir / "privatepool-multi.dat";
+    WriteLines(multiPath, {"-", "-"});
+    BOOST_CHECK_EQUAL(RestoreInMemoryState(multiPath.string(), FILETYPE_PRIVATEPOOL, false), -1);
+}
+
+// A failed private-pool write fails the whole checkpoint closed:
+// PersistInMemoryState returns -1, the prior checkpoint's files
+// are not pruned, and the SP watermark does not advance onto the
+// incomplete state set. The pool write is forced to fail by
+// pre-creating a directory at the pool payload's path, so only
+// that one of the eight dumps cannot be written. Ignoring
+// write_state_file's result in PersistInMemoryState (pruning and
+// advancing anyway) makes this case fail.
+BOOST_AUTO_TEST_CASE(persist_privatepool_write_failure_keeps_prior_checkpoint)
+{
+    PopulateState(*this);
+    const CBlockIndex* prev = GetActiveChain()[99];
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    BOOST_REQUIRE(prev != nullptr && tip != nullptr && prev != tip);
+
+    BOOST_REQUIRE_EQUAL(PersistInMemoryState(prev), 0);
+    uint256 watermark;
+    int watermarkBlock = -1;
+    BOOST_REQUIRE(pDbSpInfo->getWatermark(watermark, watermarkBlock));
+    BOOST_CHECK(watermark == prev->GetBlockHash());
+    BOOST_CHECK_EQUAL(watermarkBlock, prev->nHeight);
+    const fs::path prevBalances = pathStateFiles /
+            fs::u8path(strprintf("balances-%s.dat", prev->GetBlockHash().ToString()));
+    BOOST_REQUIRE(fs::exists(prevBalances));
+
+    const fs::path blocker = pathStateFiles /
+            fs::u8path(strprintf("privatepool-%s.dat", tip->GetBlockHash().ToString()));
+    fs::remove_all(blocker);
+    fs::create_directories(blocker);
+    BOOST_CHECK_EQUAL(PersistInMemoryState(tip), -1);
+    fs::remove_all(blocker);
+
+    // Prior checkpoint survives and the watermark stayed behind.
+    BOOST_CHECK(fs::exists(prevBalances));
+    BOOST_REQUIRE(pDbSpInfo->getWatermark(watermark, watermarkBlock));
+    BOOST_CHECK(watermark == prev->GetBlockHash());
+    BOOST_CHECK_EQUAL(watermarkBlock, prev->nHeight);
 }
 
 // Forged manifest state_hash label refused at the anchor: the oracle

@@ -28,22 +28,34 @@ fn run(args: Vec<String>) -> SResult<()> {
         "scenario" => {
             let name = get(rest, "--name").ok_or("missing --name")?;
             let amount: u64 = get(rest, "--amount").ok_or("missing --amount")?.parse().map_err(|_| "bad amount")?;
+            let asset: u32 = match get(rest, "--asset") {
+                Some(v) => v.parse().map_err(|_| "bad asset")?,
+                None => ASSET_MSC,
+            };
+            // --no-apply builds a carrier the node is expected to
+            // refuse (frozen address, invalid/non-fungible
+            // property): the wallet must not advance its notes,
+            // leaves or shield nonce for a transfer the pool never
+            // took, or every later scenario desyncs from the node.
+            let no_apply = rest.iter().any(|a| a == "--no-apply");
             let utxos_path = get(rest, "--utxos").ok_or("missing --utxos")?;
             let mut w = Wallet::load(&state)?;
             let lastwire = state.with_extension("lastwire");
             let (wire, apply) = match name.as_str() {
-                "shield" => { let p = w.prepare_shield(ASSET_MSC, amount, None)?; let b = wire_of(w.network, &p.pt); w.apply_prepared(&p); (b, true) }
-                "transfer" => { let p = w.prepare_transfer(ASSET_MSC, amount / 2, w.stark_keypair().1)?;
-                    let b = wire_of(w.network, &p.pt); w.apply_prepared(&p); (b, true) }
+                "shield" => { let p = w.prepare_shield(asset, amount, None)?; let b = wire_of(w.network, &p.pt);
+                    if !no_apply { w.apply_prepared(&p); } (b, !no_apply) }
+                "transfer" => { let p = w.prepare_transfer(asset, amount / 2, w.stark_keypair().1)?;
+                    let b = wire_of(w.network, &p.pt);
+                    if !no_apply { w.apply_prepared(&p); } (b, !no_apply) }
                 // The refusal scenarios below are Unshields on
                 // purpose: an accepted Unshield credits MSC on L1,
                 // so the functional test's balance-unchanged
                 // assertion actually binds (an accepted Transfer
                 // would move no MSC and pass it vacuously).
-                "unshield" => { let p = w.prepare_unshield(ASSET_MSC, amount / 4, w.btc_key()?.compressed_pubkey())?;
+                "unshield" => { let p = w.prepare_unshield(asset, amount / 4, w.btc_key()?.compressed_pubkey())?;
                     let b = wire_of(w.network, &p.pt); std::fs::write(&lastwire, hex::encode(&b)).map_err(|e| e.to_string())?;
-                    w.apply_prepared(&p); (b, true) }
-                "bad-proof" => { let p = w.prepare_unshield(ASSET_MSC, amount / 4, w.btc_key()?.compressed_pubkey())?;
+                    if !no_apply { w.apply_prepared(&p); } (b, !no_apply) }
+                "bad-proof" => { let p = w.prepare_unshield(asset, amount / 4, w.btc_key()?.compressed_pubkey())?;
                     let mut b = wire_of(w.network, &p.pt); let n = b.len(); b[n - 1] ^= 1; (b, false) }
                 "reused-nullifier" => { let h = std::fs::read_to_string(&lastwire).map_err(|_| "run unshield first")?;
                     (hex::decode(h.trim()).map_err(|_| "bad lastwire")?, false) }
@@ -52,7 +64,7 @@ fn run(args: Vec<String>) -> SResult<()> {
                 // are already in the pool), so this scenario edits
                 // the wire delta past the pool supply; the node must
                 // refuse it on its turnstile check before the FFI.
-                "over-reserve-unshield" => { let p = w.prepare_unshield(ASSET_MSC, amount / 4, w.btc_key()?.compressed_pubkey())?;
+                "over-reserve-unshield" => { let p = w.prepare_unshield(asset, amount / 4, w.btc_key()?.compressed_pubkey())?;
                     let mut b = wire_of(w.network, &p.pt);
                     b[11..19].copy_from_slice(&(amount * 2).to_be_bytes()); (b, false) }
                 other => return Err(format!("unknown scenario {other}")),
@@ -66,7 +78,7 @@ fn run(args: Vec<String>) -> SResult<()> {
             println!("commit={}", hex::encode(&commit.serialize()));
             println!("reveal={}", hex::encode(&reveal.serialize()));
         }
-        _ => { eprintln!("usage: mcpt-gen init --state <file>\n       mcpt-gen scenario --state <file> --name <scenario> --amount <units> --utxos <file>"); std::process::exit(2); }
+        _ => { eprintln!("usage: mcpt-gen init --state <file>\n       mcpt-gen scenario --state <file> --name <scenario> --amount <units> [--asset <property-id>] [--no-apply] --utxos <file>"); std::process::exit(2); }
     }
     Ok(())
 }

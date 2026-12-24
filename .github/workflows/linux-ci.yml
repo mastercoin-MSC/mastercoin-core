@@ -73,6 +73,17 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      # Issue #751/#767: omni_privatetransfer.py drives its taproot
+      # carrier scenarios through the mcpt-gen helper. Build it and
+      # export MCPT_GEN for the functional-test step below; without
+      # this the test is skipped (and now fails outright in CI) and
+      # ProcessPrivateTransfer has no executed end-to-end coverage.
+      - name: Build mcpt-gen helper for omni_privatetransfer.py
+        working-directory: rust
+        run: |
+          cargo build --release --locked -p mastercoin-private-sender --bin mcpt-gen
+          echo "MCPT_GEN=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/rust/target}/release/mcpt-gen" >> "$GITHUB_ENV"
+
       - name: Restore ccache
         uses: actions/cache@v6
         with:

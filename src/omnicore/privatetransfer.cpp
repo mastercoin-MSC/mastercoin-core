@@ -377,18 +377,26 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
     }
     if (mode == MODE_TRANSFER && delta != 0) return -1;
 
-    // For Shield/Unshield, snapshot the pool before it moves so a
-    // post-pool tally failure can be rolled back. A Transfer has
-    // no transparent settlement to roll back, so don't pay the
-    // whole-WAL copy (nor a spurious refusal) for one. On an FFI
-    // refusal nothing here is restored (the FFI restores its own
-    // pre-call state, B-12). A snapshot error refuses the carrier:
-    // proceeding without a rollback point, or with one that aliases
-    // to an empty pool, could diverge pool and tallies.
-    std::string poolBefore;
-    if (mode != MODE_TRANSFER && !PrivatePoolSnapshotHex(poolBefore)) {
-        PrintToLog("MCPT: pool snapshot failed before apply in tx %s\n", tx.GetHash().ToString());
-        return -1;
+    // For Shield/Unshield, mark an O(1) pool checkpoint (the WAL
+    // length) before the pool moves so a post-pool tally failure
+    // can be rolled back. This runs only after every cheap C++
+    // pre-check above, and it copies and hex-encodes nothing:
+    // cheap rejected carriers must not trigger a whole-WAL copy
+    // before the FFI has verified anything (B-3). The FFI itself
+    // pre-validates (proof included) before mutating and restores
+    // its own pre-call state on refusal (B-12), so the checkpoint
+    // is spent only on the rare tally-settlement failure below,
+    // where mcpt_rollback replays the truncated WAL. A Transfer
+    // has no transparent settlement to roll back. A checkpoint
+    // error refuses the carrier: proceeding without a rollback
+    // point could diverge pool and tallies.
+    int64_t poolCheckpoint = -1;
+    if (mode != MODE_TRANSFER) {
+        poolCheckpoint = mcpt_checkpoint();
+        if (poolCheckpoint < 0) {
+            PrintToLog("MCPT: pool checkpoint failed before apply in tx %s\n", tx.GetHash().ToString());
+            return -1;
+        }
     }
 
     const int32_t rc = mcpt_apply_private_transfer(wire.data(), wire.size(), fundingPtr);
@@ -411,7 +419,7 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
         settleCode = -3;
     }
     if (!settled) {
-        if (!RestorePrivatePoolHex(poolBefore)) {
+        if (mcpt_rollback(static_cast<uint64_t>(poolCheckpoint)) != MCPT_OK) {
             // Pool and tallies have diverged and cannot be repaired
             // in place: processing further blocks would extend a
             // corrupt consensus state, so abort for a reparse.

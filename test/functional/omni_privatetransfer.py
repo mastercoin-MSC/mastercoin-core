@@ -14,11 +14,22 @@ output and must confirm before the reveal spends it script-path.
 Acceptance is asserted on the transparent side the node settles:
 Shield debits the shield address, Unshield credits it back, and the
 chained Unshield can only succeed if the Transfer's notes really
-entered the pool. The three refusal scenarios are Unshields, so an
-acceptance would credit MSC and the balance-unchanged assertion
-actually binds. (omni_gettransaction's `valid` flag cannot be used
+entered the pool. The first three refusal scenarios are Unshields,
+so an acceptance would credit MSC and the balance-unchanged
+assertion actually binds. Further refusals cover a frozen Shield
+sender and a frozen Unshield recipient on a managed property,
+plus Shield carriers naming an invalid and a non-fungible
+property; each asserts balances before/after and is followed by
+an accepted Unshield proving the pool was left unchanged (the
+last one after a node restart, proving the persisted pool WAL
+restores). (omni_gettransaction's `valid` flag cannot be used
 yet: populateRPCTransactionObject does not describe MCPT carrier
 transactions.)
+
+In CI a missing mcpt-gen FAILS this test instead of skipping it,
+so the end-to-end coverage cannot silently vanish; skipping is
+only for local runs. The node runs with -txindex=1 because the
+test reads mined transactions back by txid.
 """
 import os
 import shutil
@@ -30,7 +41,7 @@ from test_framework.util import assert_equal
 
 AMOUNT = 100_000_000  # 1.00000000 MSC in base units
 EXODUS_CROWDSALE = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
-FUNDING_UTXOS = 40    # each scenario consumes only a few, change recycles
+FUNDING_UTXOS = 60    # each scenario consumes only a few, change recycles
 FUNDING_VALUE = Decimal("0.005")
 
 
@@ -44,22 +55,42 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
+        # getrawtransaction is called on mined fund/commit/reveal
+        # transactions below; without a txindex the node cannot
+        # find them by txid alone (RPC error -5).
+        self.extra_args = [["-txindex=1"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
         if shutil.which(os.environ.get("MCPT_GEN", "mcpt-gen")) is None:
-            raise SkipTest("mcpt-gen helper not found (set MCPT_GEN); build it with "
-                           "cargo build --release -p mastercoin-private-sender --bin mcpt-gen")
+            build = ("cargo build --release -p mastercoin-private-sender --bin mcpt-gen")
+            # In CI the helper is built by the workflow, so a
+            # missing mcpt-gen means this end-to-end coverage would
+            # silently vanish: fail the job instead of skipping.
+            # A skip is only for local runs outside CI.
+            if os.environ.get("CI"):
+                raise AssertionError("mcpt-gen helper not found in CI (set MCPT_GEN); "
+                                     "build it with " + build)
+            raise SkipTest("mcpt-gen helper not found (set MCPT_GEN); build it with " + build)
+
+    def bal(self, addr, prop):
+        return Decimal(self.nodes[0].omni_getbalance(addr, prop)["balance"])
 
     def msc(self, addr):
-        return Decimal(self.nodes[0].omni_getbalance(addr, 1)["balance"])
+        return self.bal(addr, 1)
 
-    def run_scenario(self, name, shield):
+    def run_scenario(self, name, shield, asset=1, amount=AMOUNT, no_apply=False, track=None):
         node = self.nodes[0]
-        before = self.msc(shield)
-        pair = dict(line.split("=", 1) for line in mcpt_gen(
-            "scenario", "--state", self.state, "--name", name,
-            "--amount", str(AMOUNT), "--utxos", self.utxos).splitlines())
+        # track lets a scenario naming an invalid or non-fungible
+        # property (whose own balance cannot be queried) assert on
+        # a real balance that an acceptance would have moved.
+        track_asset = asset if track is None else track
+        before = self.bal(shield, track_asset)
+        args = ["scenario", "--state", self.state, "--name", name,
+                "--amount", str(amount), "--asset", str(asset), "--utxos", self.utxos]
+        if no_apply:
+            args.append("--no-apply")
+        pair = dict(line.split("=", 1) for line in mcpt_gen(*args).splitlines())
         commit_txid = node.sendrawtransaction(pair["commit"])
         self.generate(node, 1)  # commit must confirm: reveal spends its P2TR output
         reveal_txid = node.sendrawtransaction(pair["reveal"])
@@ -71,8 +102,9 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
                 change = node.getrawtransaction(txid, True)["vout"][change_n]
                 sats = int(Decimal(str(change["value"])) * 10**8)
                 f.write(f"{txid}:{change['n']}:{sats}\n")
-        self.log.info(f"scenario {name}: reveal={reveal_txid} shield MSC {before} -> {self.msc(shield)}")
-        return before, self.msc(shield)
+        self.log.info(f"scenario {name} (asset {asset}): reveal={reveal_txid} "
+                      f"shield property-{track_asset} balance {before} -> {self.bal(shield, track_asset)}")
+        return before, self.bal(shield, track_asset)
 
     def run_test(self):
         node = self.nodes[0]
@@ -122,6 +154,84 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
         for name in ("bad-proof", "reused-nullifier", "over-reserve-unshield"):
             before, after = self.run_scenario(name, shield)
             assert_equal(after, before)
+
+        # Frozen-address refusals on a managed property. The
+        # shield address is first granted 1000 tokens and shields
+        # 100 of them for real, so both refusal carriers below
+        # carry valid proofs against live pool/balance state: only
+        # the node's freeze check can refuse them, and the
+        # balances (and, via the closing accepted Unshield, the
+        # pool) must be exactly unchanged. An accepted frozen
+        # Shield would debit 100, an accepted frozen Unshield
+        # would credit 25, so both assertions bind.
+        txid = node.omni_sendissuancemanaged(buyer, 1, 1, 0, "TestCat", "TestSubCat",
+                                             "FreezeProp", "", "")
+        self.generate(node, 1)
+        issuance = node.omni_gettransaction(txid)
+        assert_equal(issuance["valid"], True)
+        fpid = issuance["propertyid"]
+        node.omni_sendgrant(buyer, shield, fpid, "1000")
+        self.generate(node, 1)
+        assert_equal(self.bal(shield, fpid), Decimal("1000"))
+        before, after = self.run_scenario("shield", shield, asset=fpid, amount=100)
+        assert_equal(after, before - Decimal("100"))
+
+        txid = node.omni_sendenablefreezing(buyer, fpid)
+        self.generate(node, 1)
+        assert_equal(node.omni_gettransaction(txid)["valid"], True)
+        assert_equal(node.omni_getproperty(fpid)["freezingenabled"], True)
+        txid = node.omni_sendfreeze(buyer, shield, fpid, "100")
+        self.generate(node, 1)
+        assert_equal(node.omni_gettransaction(txid)["valid"], True)
+
+        msc_before = self.msc(shield)
+        before, after = self.run_scenario("shield", shield, asset=fpid, amount=100, no_apply=True)
+        assert_equal(after, before)
+        before, after = self.run_scenario("unshield", shield, asset=fpid, amount=100, no_apply=True)
+        assert_equal(after, before)
+        assert_equal(self.msc(shield), msc_before)
+
+        txid = node.omni_sendunfreeze(buyer, shield, fpid, "100")
+        self.generate(node, 1)
+        assert_equal(node.omni_gettransaction(txid)["valid"], True)
+        # The pool still holds the notes shielded above: neither
+        # frozen refusal consumed a nullifier or a note.
+        before, after = self.run_scenario("unshield", shield, asset=fpid, amount=100)
+        assert_equal(after, before + Decimal("25"))
+
+        # Invalid and non-fungible property refusals: the carriers
+        # carry proofs honestly proved for those asset ids, so
+        # only the node's property-validity check refuses them.
+        # Their own balances cannot be queried, so assert on the
+        # MSC and managed-property balances an acceptance path
+        # would have had to leave untouched, and on the pool via
+        # the closing accepted Unshield after the restart below.
+        txid = node.omni_sendissuancemanaged(buyer, 1, 5, 0, "", "", "NFTProp", "", "")
+        self.generate(node, 1)
+        issuance = node.omni_gettransaction(txid)
+        assert_equal(issuance["valid"], True)
+        nft_pid = issuance["propertyid"]
+
+        msc_before = self.msc(shield)
+        fp_before = self.bal(shield, fpid)
+        before, after = self.run_scenario("shield", shield, asset=999999, amount=100,
+                                          no_apply=True, track=1)
+        assert_equal(after, before)
+        before, after = self.run_scenario("shield", shield, asset=nft_pid, amount=100,
+                                          no_apply=True, track=1)
+        assert_equal(after, before)
+        assert_equal(self.msc(shield), msc_before)
+        assert_equal(self.bal(shield, fpid), fp_before)
+
+        # Restart: the persisted private pool (per-height WAL state
+        # files) must restore so the remaining shielded MSC notes
+        # are still spendable. An empty or lost pool would refuse
+        # this Unshield at the turnstile and fail the assertion.
+        self.restart_node(0)
+        node = self.nodes[0]
+        assert_equal(self.msc(shield), msc_before)
+        before, after = self.run_scenario("unshield", shield)
+        assert_equal(after, before + Decimal("0.25"))
 
 
 if __name__ == "__main__":
