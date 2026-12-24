@@ -480,6 +480,7 @@
               <button class="btn secondary" id="btn-hw-psbt-copy" type="button" style="display:none;">Copy Base64 PSBT</button>
               <button class="btn secondary" id="btn-hw-psbt-download" type="button" style="display:none;">Download .psbt</button>
             </div>
+            <div id="hw-psbt-qr" style="display:flex; justify-content:center; margin:8px 0;"></div>
             <pre class="out" id="out-hw-psbt-build">Build an unsigned PSBT to sign on Trezor, Ledger, Coldcard, SeedSigner, Keystone, or Passport…</pre>
           </article>
 
@@ -1099,6 +1100,11 @@
             </div>
           </div>
           <div id="receive-qr"></div>
+          <div class="row" id="receive-qr-mode-row" style="justify-content:center; margin-bottom:8px; display:none;">
+            <button class="btn secondary btn-compact" id="btn-qr-mode-static" type="button">Full QR</button>
+            <button class="btn secondary btn-compact" id="btn-qr-mode-anim" type="button">Animated Scannable QR</button>
+            <span class="muted" id="receive-qr-meta" style="font-size:11px; align-self:center;"></span>
+          </div>
           <div class="receive-addr-box"><code id="receive-address"></code></div>
           <div class="row">
             <button class="btn" id="btn-receive-copy" type="button">Copy Address</button>
