@@ -190,6 +190,76 @@ impl Wallet {
     }
 }
 
+/// Validate that an output file path (e.g. `--out` or `--out-tx`) is
+/// a valid, writable file location before running STARK proving.
+/// Never truncates an existing file and removes any probe file it creates.
+pub fn validate_writable_output_path(flag: &str, path: &Path) -> SResult<()> {
+    let raw = path.as_os_str();
+    if raw.is_empty()
+        || path.file_name().is_none()
+        || raw.to_string_lossy().ends_with(['/', '\\'])
+    {
+        return Err(format!(
+            "invalid {flag} path '{}': must be a file path",
+            path.display()
+        ));
+    }
+    if fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(format!(
+            "invalid {flag} path '{}': path is a directory",
+            path.display()
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = fs::metadata(parent).map_err(|e| {
+        format!(
+            "invalid {flag} path '{}': parent directory '{}': {e}",
+            path.display(),
+            parent.display()
+        )
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(format!(
+            "invalid {flag} path '{}': parent '{}' is not a directory",
+            path.display(),
+            parent.display()
+        ));
+    }
+    if path.exists() {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("invalid {flag} path '{}': not writable: {e}", path.display()))?;
+    } else {
+        let probe = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("invalid {flag} path '{}': not writable: {e}", path.display()))?;
+        drop(probe);
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+/// Validate `--out <packet>` before running STARK proving: requires a
+/// distinct recipient note and a writable output file path.
+pub fn validate_packet_out(has_recipient_note: bool, out_path: Option<&Path>) -> SResult<()> {
+    if let Some(path) = out_path {
+        if !has_recipient_note {
+            return Err(
+                "no recipient note to export: --out is only valid when sending to another private address"
+                    .into(),
+            );
+        }
+        validate_writable_output_path("--out", path)?;
+    }
+    Ok(())
+}
+
 fn write_secret_file(path: &Path, bytes: &[u8]) -> SResult<()> {
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt;
         let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
@@ -407,29 +477,80 @@ impl Wallet {
         Ok(s)
     }
     pub fn import_packet(&mut self, text: &str) -> SResult<()> {
-        let (mut asset, mut amount, mut salt_cm) = (None, None, None);
-        let mut leaves: Vec<[u8; 32]> = Vec::new(); let mut salt = None;
+        let (mut network, mut asset, mut amount, mut salt_cm) = (None, None, None, None);
+        let mut leaves: Vec<[u8; 32]> = Vec::new();
+        let mut salt = None;
         for line in text.lines() {
             let (k, v) = line.split_once('=').ok_or("corrupt packet")?;
             match k {
-                "network" => if v.parse::<u8>().map_err(|_| "bad packet")? != self.network.tag_byte() { return Err("packet is for another network".into()); },
-                "asset" => asset = Some(v.parse().map_err(|_| "bad packet")?),
-                "amount" => amount = Some(v.parse().map_err(|_| "bad packet")?),
-                "salt" => { let b = hex::decode(v).map_err(|_| "bad packet")?;
-                    salt = Some(StarkDigest::from_bytes(&<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad packet")?).map_err(|_| "non-canonical salt")?); }
-                "commitment" => { let b = hex::decode(v).map_err(|_| "bad packet")?; salt_cm = Some(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad packet")?); }
-                "leaf" => { let b = hex::decode(v).map_err(|_| "bad packet")?; leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad packet")?); }
+                "network" => {
+                    let net = v.parse::<u8>().map_err(|_| "packet has invalid network")?;
+                    if net != self.network.tag_byte() {
+                        return Err("packet is for another network".into());
+                    }
+                    network = Some(net);
+                }
+                "asset" => asset = Some(v.parse().map_err(|_| "packet has invalid asset")?),
+                "amount" => amount = Some(v.parse().map_err(|_| "packet has invalid amount")?),
+                "salt" => {
+                    let b = hex::decode(v).map_err(|_| "packet has invalid salt")?;
+                    let arr = <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid salt")?;
+                    salt = Some(StarkDigest::from_bytes(&arr).map_err(|_| "non-canonical salt")?);
+                }
+                "commitment" => {
+                    let b = hex::decode(v).map_err(|_| "packet has invalid commitment")?;
+                    salt_cm = Some(
+                        <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid commitment")?,
+                    );
+                }
+                "leaf" => {
+                    let b = hex::decode(v).map_err(|_| "packet has invalid leaf")?;
+                    leaves.push(
+                        <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid leaf")?,
+                    );
+                }
                 "version" => {}
-                _ => return Err("unknown packet key".into()),
+                _ => return Err(format!("unknown packet key: {k}")),
             }
         }
-        let (asset, amount, salt, cm) = (asset.ok_or("packet")?, amount.ok_or("packet")?, salt.ok_or("packet")?, salt_cm.ok_or("packet")?);
-        let check = OutputNoteWitness { amount, pk_hash: self.stark_keypair().1, salt }.commitment(self.network, asset).to_bytes();
-        if check != cm { return Err("packet does not open to this wallet's key".into()); }
+        let _network = network.ok_or("packet missing required field: network")?;
+        let asset = asset.ok_or("packet missing required field: asset")?;
+        let amount = amount.ok_or("packet missing required field: amount")?;
+        let salt = salt.ok_or("packet missing required field: salt")?;
+        let cm = salt_cm.ok_or("packet missing required field: commitment")?;
+        if leaves.is_empty() {
+            return Err("packet missing required field: leaf".into());
+        }
+        let check = OutputNoteWitness { amount, pk_hash: self.stark_keypair().1, salt }
+            .commitment(self.network, asset)
+            .to_bytes();
+        if check != cm {
+            return Err("packet does not open to this wallet's key".into());
+        }
+        let leaf = leaves
+            .iter()
+            .position(|l| l == &cm)
+            .ok_or("commitment not in packet tree")?;
+        let already_imported = self.notes.iter().any(|n| {
+            n.leaf == leaf && n.salt == salt && n.asset == asset && n.amount == amount
+        });
+        if already_imported {
+            let trees_consistent = if leaves.len() >= self.leaves.len() {
+                leaves[..self.leaves.len()] == self.leaves[..]
+            } else {
+                self.leaves[..leaves.len()] == leaves[..]
+            };
+            if !trees_consistent {
+                return Err("packet note tree does not extend this wallet's tree".into());
+            }
+            if leaves.len() > self.leaves.len() {
+                self.leaves = leaves;
+            }
+            return Ok(());
+        }
         if leaves.len() < self.leaves.len() || leaves[..self.leaves.len()] != self.leaves[..] {
             return Err("packet note tree does not extend this wallet's tree".into());
         }
-        let leaf = leaves.iter().position(|l| l == &cm).ok_or("commitment not in packet tree")?;
         self.leaves = leaves;
         self.notes.push(Note { asset, amount, salt, leaf, spent: false });
         Ok(())
@@ -628,5 +749,155 @@ mod tests {
         assert!(extract_carrier_wire(&bad4).is_err(), "trailing byte must refuse");
         // Truncated envelope (no OP_ENDIF).
         assert!(extract_carrier_wire(&good[..good.len() - 34]).is_err(), "truncated must refuse");
+    }
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let mut nonce = [0u8; 8];
+        fill_os_random(&mut nonce);
+        let dir = std::env::temp_dir().join(format!(
+            "mcpt-sender-{tag}-{}-{}",
+            std::process::id(),
+            hex::encode(&nonce)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn sample_packet_for(recipient: &Wallet, asset: u32, amount: u64) -> String {
+        let salt = random_digest(recipient.network);
+        let cm = OutputNoteWitness {
+            amount,
+            pk_hash: recipient.stark_keypair().1,
+            salt,
+        }
+        .commitment(recipient.network, asset)
+        .to_bytes();
+        let dummy_leaf = [0x11u8; 32];
+        format!(
+            "version=1\nnetwork={}\nasset={asset}\namount={amount}\nsalt={}\ncommitment={}\nleaf={}\nleaf={}\n",
+            recipient.network.tag_byte(),
+            hex::encode(&salt.to_bytes()),
+            hex::encode(&cm),
+            hex::encode(&dummy_leaf),
+            hex::encode(&cm),
+        )
+    }
+
+    #[test]
+    fn validate_out_path_and_flag_rejects_bad_and_unwritable_paths() {
+        let dir = make_temp_dir("out-check");
+
+        // No recipient note (self-shield, self-transfer, unshield) rejects --out immediately.
+        let valid_new = dir.join("note.packet");
+        let err = validate_packet_out(false, Some(&valid_new)).unwrap_err();
+        assert!(err.contains("no recipient note to export"), "unexpected err: {err}");
+        assert!(!valid_new.exists(), "failed check must not leave a file behind");
+
+        // Omitting --out is always allowed.
+        assert!(validate_packet_out(false, None).is_ok());
+        assert!(validate_packet_out(true, None).is_ok());
+
+        // Valid new file path succeeds and leaves no stray probe file behind.
+        assert!(validate_packet_out(true, Some(&valid_new)).is_ok());
+        assert!(!valid_new.exists(), "probe file must be cleaned up");
+
+        // Existing writable file succeeds without modifying contents.
+        let existing = dir.join("existing.packet");
+        fs::write(&existing, b"keep-me").unwrap();
+        assert!(validate_packet_out(true, Some(&existing)).is_ok());
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        // Empty path rejected.
+        let err = validate_writable_output_path("--out", Path::new("")).unwrap_err();
+        assert!(err.contains("must be a file path"), "unexpected err: {err}");
+
+        // Directory path rejected.
+        let err = validate_writable_output_path("--out", &dir).unwrap_err();
+        assert!(err.contains("is a directory"), "unexpected err: {err}");
+
+        // Non-existent parent directory rejected.
+        let missing_parent = dir.join("does-not-exist").join("note.packet");
+        let err = validate_writable_output_path("--out", &missing_parent).unwrap_err();
+        assert!(err.contains("parent directory"), "unexpected err: {err}");
+
+        // Parent that is a regular file rejected.
+        let file_as_parent = existing.join("child.packet");
+        let err = validate_writable_output_path("--out", &file_as_parent).unwrap_err();
+        assert!(
+            err.contains("is not a directory") || err.contains("parent directory"),
+            "unexpected err: {err}"
+        );
+
+        // Read-only existing file rejected.
+        let ro_file = dir.join("readonly.packet");
+        fs::write(&ro_file, b"locked").unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+        let err = validate_writable_output_path("--out", &ro_file).unwrap_err();
+        assert!(err.contains("not writable"), "unexpected err: {err}");
+        assert_eq!(fs::read(&ro_file).unwrap(), b"locked");
+
+        // Restore writable bit so cleanup succeeds on Windows.
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&ro_file, perms).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_packet_is_idempotent_on_duplicate_and_after_spend() {
+        let mut bob = Wallet::generate(LedgerNetwork::Signet);
+        let pkt = sample_packet_for(&bob, ASSET_MSC, 30_000_000);
+
+        // First import adds the note and tree leaves.
+        bob.import_packet(&pkt).expect("first import");
+        assert_eq!(bob.notes.len(), 1);
+        assert_eq!(bob.leaves.len(), 2);
+        assert_eq!(bob.notes[0].amount, 30_000_000);
+        assert_eq!(bob.notes[0].leaf, 1);
+        assert!(!bob.notes[0].spent);
+
+        // Second import of the exact same packet is idempotent (no duplicate note).
+        bob.import_packet(&pkt).expect("duplicate import must be idempotent");
+        assert_eq!(bob.notes.len(), 1, "must not push duplicate note");
+        assert_eq!(bob.leaves.len(), 2);
+
+        // Re-importing the packet after spending the note and extending the tree
+        // must remain idempotent, preserve spent=true, and not shrink leaves.
+        bob.notes[0].spent = true;
+        bob.leaves.push([0x22u8; 32]);
+        bob.leaves.push([0x33u8; 32]);
+        bob.import_packet(&pkt).expect("re-import after spend must be idempotent");
+        assert_eq!(bob.notes.len(), 1, "must not resurrect or duplicate spent note");
+        assert!(bob.notes[0].spent, "spent flag must be preserved");
+        assert_eq!(bob.leaves.len(), 4, "must not shrink wallet leaves");
+
+        // Tampered packet with same note commitment at index 1 but a diverged leaf 0 must still fail.
+        let tampered = pkt.replace(&hex::encode(&[0x11u8; 32]), &hex::encode(&[0x99u8; 32]));
+        let err = bob.import_packet(&tampered).unwrap_err();
+        assert!(err.contains("does not extend"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn import_packet_names_each_missing_required_field() {
+        let bob = Wallet::generate(LedgerNetwork::Signet);
+        let valid = sample_packet_for(&bob, ASSET_MSC, 10_000_000);
+
+        for field in ["network", "asset", "amount", "salt", "commitment", "leaf"] {
+            let prefix = format!("{field}=");
+            let stripped: String = valid
+                .lines()
+                .filter(|line| !line.starts_with(&prefix))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let mut w = bob.clone();
+            let err = w.import_packet(&stripped).unwrap_err();
+            assert_ne!(err, "packet", "error must not be bare 'packet' for missing {field}");
+            assert!(
+                err.contains(field),
+                "error for missing '{field}' should name the field, got: {err}"
+            );
+        }
     }
 }
