@@ -11,10 +11,18 @@ fn fail(msg: String) -> ! { eprintln!("error: {msg}"); exit(1) }
 fn main() {
     if let Err(e) = run(std::env::args().skip(1).collect()) { fail(e); }
 }
-fn get(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+fn opt(args: &[String], flag: &str) -> SResult<Option<String>> {
+    match args.iter().position(|a| a == flag) {
+        None => Ok(None),
+        Some(i) => match args.get(i + 1) {
+            Some(v) if !v.starts_with("--") => Ok(Some(v.clone())),
+            _ => Err(format!("missing value for {flag}")),
+        },
+    }
 }
-fn req(args: &[String], flag: &str) -> SResult<String> { get(args, flag).ok_or(format!("missing {flag}")) }
+fn req(args: &[String], flag: &str) -> SResult<String> {
+    opt(args, flag)?.ok_or_else(|| format!("missing {flag}"))
+}
 fn run(args: Vec<String>) -> SResult<()> {
     let cmd = args.first().cloned().unwrap_or_default();
     let rest = &args[1.min(args.len())..];
@@ -30,7 +38,7 @@ fn run(args: Vec<String>) -> SResult<()> {
         }
         "pq-shielded-receive" => {
             let w = Wallet::load(&PathBuf::from(req(rest, "--wallet")?))?;
-            if let Some(n) = get(rest, "--network") { if parse_network(&n)? != w.network { return Err("network does not match wallet".into()); } }
+            if let Some(n) = opt(rest, "--network")? { if parse_network(&n)? != w.network { return Err("network does not match wallet".into()); } }
             println!("private_address={}", w.private_address());
         }
         "pq-shielded-send" | "send" => return send(args, cmd == "send"),
@@ -38,15 +46,24 @@ fn run(args: Vec<String>) -> SResult<()> {
             let path = PathBuf::from(req(rest, "--wallet")?);
             let mut w = Wallet::load(&path)?;
             let text = std::fs::read_to_string(req(rest, "--packet")?).map_err(|e| e.to_string())?;
-            w.import_packet(&text)?; w.save(&path)?;
-            println!("imported");
+            let before_notes = w.notes.len();
+            let before_leaves = w.leaves.len();
+            w.import_packet(&text)?;
+            if w.notes.len() != before_notes || w.leaves.len() != before_leaves {
+                w.save(&path)?;
+            }
+            if w.notes.len() > before_notes {
+                println!("imported");
+            } else {
+                println!("already imported");
+            }
         }
         "pq-shielded-notes" => {
             let w = Wallet::load(&PathBuf::from(req(rest, "--wallet")?))?;
             for n in &w.notes { println!("asset={} amount={} leaf={} spent={}", n.asset, n.amount, n.leaf, n.spent); }
         }
         _ => {
-            eprintln!("usage:\n  pq-shielded-keygen --network <signet|regtest|testnet> --wallet <path>\n  pq-shielded-receive --wallet <path>\n  pq-shielded-send (alias: send --private) --wallet <path> --asset 1 --amount <base units> \\\n    (--shield [--to <private address>] | --to <private address> | --unshield-to <pubkey33 hex>) \\\n    --utxos <file of txid:vout:satoshis lines> [--change <btc address>] [--fee-rate <sat/vb>] [--out <packet> ] [--out-tx <file>]\n  pq-shielded-import-note --wallet <path> --packet <file>\n  pq-shielded-notes --wallet <path>\nMainnet is refused. The raw transaction is printed, never broadcast.");
+            eprintln!("usage:\n  pq-shielded-keygen --network <signet|regtest|testnet> --wallet <path>\n  pq-shielded-receive --wallet <path> [--network <signet|regtest|testnet>]\n  pq-shielded-send (alias: send --private) --wallet <path> [--network <signet|regtest|testnet>] --asset 1 --amount <base units> \\\n    (--shield [--to <private address>] | --to <private address> | --unshield-to <pubkey33 hex>) \\\n    --utxos <file of txid:vout:satoshis lines> [--fee-rate <sat/vb>] [--out <packet>] [--out-tx <file>]\n  pq-shielded-import-note --wallet <path> --packet <file>\n  pq-shielded-notes --wallet <path>\nMainnet is refused. The raw transaction is printed, never broadcast.");
             exit(2);
         }
     }
@@ -55,35 +72,207 @@ fn run(args: Vec<String>) -> SResult<()> {
 fn send(args: Vec<String>, via_alias: bool) -> SResult<()> {
     let rest = &args[1..];
     if via_alias && !rest.iter().any(|a| a == "--private") { return Err("alias form is: send --private ...".into()); }
-    let path = PathBuf::from(req(rest, "--wallet")?);
-    let mut w = Wallet::load(&path)?;
-    if let Some(n) = get(rest, "--network") { if parse_network(&n)? != w.network { return Err("network does not match wallet".into()); } }
-    let asset: u32 = get(rest, "--asset").unwrap_or_else(|| "1".into()).parse().map_err(|_| "bad --asset")?;
-    let amount: u64 = req(rest, "--amount")?.parse().map_err(|_| "bad --amount (base units)")?;
-    let shield = rest.iter().any(|a| a == "--shield");
-    let p = if shield {
-        let to = get(rest, "--to").map(|a| decode_recipient(w.network, &a)).transpose()?;
-        w.prepare_shield(asset, amount, to)?
-    } else if let Some(pk) = get(rest, "--unshield-to") {
-        w.prepare_unshield(asset, amount, parse_pubkey33(&pk)?)?
-    } else {
-        w.prepare_transfer(asset, amount, decode_recipient(w.network, &req(rest, "--to")?)?)?
-    };
-    let wire = wire_of(w.network, &p.pt);
-    let utxo_text = std::fs::read_to_string(req(rest, "--utxos")?).map_err(|e| e.to_string())?;
-    let utxos: Vec<CarrierUtxo> = utxo_text.lines().filter(|l| !l.trim().is_empty()).map(parse_utxo).collect::<SResult<Vec<_>>>()?;
-    if get(rest, "--change").is_some() {
+    if rest.iter().any(|a| a == "--change") {
         return Err("--change is no longer supported: carrier change returns to the wallet funding script".into());
     }
-    let rate: u64 = get(rest, "--fee-rate").unwrap_or_else(|| "2".into()).parse().map_err(|_| "bad --fee-rate")?;
+    let path = PathBuf::from(req(rest, "--wallet")?);
+    let mut w = Wallet::load(&path)?;
+    if let Some(n) = opt(rest, "--network")? { if parse_network(&n)? != w.network { return Err("network does not match wallet".into()); } }
+    let asset: u32 = opt(rest, "--asset")?.unwrap_or_else(|| "1".into()).parse().map_err(|_| "bad --asset")?;
+    let amount: u64 = req(rest, "--amount")?.parse().map_err(|_| "bad --amount (base units)")?;
+    let rate: u64 = opt(rest, "--fee-rate")?.unwrap_or_else(|| "2".into()).parse().map_err(|_| "bad --fee-rate")?;
+    let shield = rest.iter().any(|a| a == "--shield");
+    let unshield_arg = opt(rest, "--unshield-to")?;
+    if shield && unshield_arg.is_some() {
+        return Err("--shield and --unshield-to cannot be combined".into());
+    }
+    let to_arg = opt(rest, "--to")?;
+    let out_packet = opt(rest, "--out")?.map(PathBuf::from);
+    let out_tx = opt(rest, "--out-tx")?.map(PathBuf::from);
+
+    let my_pk = w.stark_keypair().1;
+    enum SendKind {
+        Shield(Option<mastercoin_stark::digest::StarkDigest>),
+        Unshield([u8; 33]),
+        Transfer(mastercoin_stark::digest::StarkDigest),
+    }
+    let (kind, has_recipient_note) = if shield {
+        let to = to_arg.map(|a| decode_recipient(w.network, &a)).transpose()?;
+        let has_recipient = to.map(|pk| pk != my_pk).unwrap_or(false);
+        (SendKind::Shield(to), has_recipient)
+    } else if let Some(pk) = unshield_arg {
+        (SendKind::Unshield(parse_pubkey33(&pk)?), false)
+    } else {
+        let to_str = to_arg.ok_or_else(|| "missing --to".to_string())?;
+        let to = decode_recipient(w.network, &to_str)?;
+        (SendKind::Transfer(to), to != my_pk)
+    };
+
+    // Validate output flags and paths BEFORE running STARK proving.
+    validate_packet_out(has_recipient_note, out_packet.as_deref())?;
+    if let Some(p) = out_tx.as_deref() {
+        validate_writable_output_path("--out-tx", p)?;
+    }
+
+    let utxo_text = std::fs::read_to_string(req(rest, "--utxos")?).map_err(|e| e.to_string())?;
+    let utxos: Vec<CarrierUtxo> = utxo_text.lines().filter(|l| !l.trim().is_empty()).map(parse_utxo).collect::<SResult<Vec<_>>>()?;
+
+    let p = match kind {
+        SendKind::Shield(to) => w.prepare_shield(asset, amount, to)?,
+        SendKind::Unshield(pk) => w.prepare_unshield(asset, amount, pk)?,
+        SendKind::Transfer(to) => w.prepare_transfer(asset, amount, to)?,
+    };
+    let wire = wire_of(w.network, &p.pt);
     let (commit, reveal, used) = build_carrier_txs(&wire, &utxos, &w.btc_key()?, rate)?;
     let tx_hex = format!("commit_tx={}\nreveal_tx={}\n",
                          hex::encode(&commit.serialize()), hex::encode(&reveal.serialize()));
-    if let Some(f) = get(rest, "--out-tx") { std::fs::write(f, &tx_hex).map_err(|e| e.to_string())?; }
-    if let Some(f) = get(rest, "--out") { std::fs::write(f, w.packet(&p)?).map_err(|e| e.to_string())?; }
+    if let Some(f) = out_tx { std::fs::write(f, &tx_hex).map_err(|e| e.to_string())?; }
+    if let Some(f) = out_packet { std::fs::write(f, w.packet(&p)?).map_err(|e| e.to_string())?; }
     w.apply_prepared(&p); w.save(&path)?;
     eprintln!("consumed_utxos={used} wire_bytes={} commit_txid={} reveal_txid={} (not broadcast; send commit first, wait for confirmation, then reveal)",
               wire.len(), commit.txid_hex(), reveal.txid_hex());
     print!("{tx_hex}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_ledger_core::LedgerNetwork;
+    use mastercoin_stark::OutputNoteWitness;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let mut nonce = [0u8; 8];
+        fill_os_random(&mut nonce);
+        let dir = std::env::temp_dir().join(format!(
+            "mcpt-cli-{tag}-{}-{}",
+            std::process::id(),
+            hex::encode(&nonce)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn send_validates_out_flags_before_proving() {
+        let dir = make_temp_dir("send-out");
+        let alice_path = dir.join("alice.wallet");
+        let alice = Wallet::generate(LedgerNetwork::Signet);
+        alice.save(&alice_path).unwrap();
+        let alice_before = std::fs::read(&alice_path).unwrap();
+
+        let bob = Wallet::generate(LedgerNetwork::Signet);
+        let utxos_path = dir.join("utxos.txt");
+        std::fs::write(&utxos_path, format!("{:064x}:0:600000\n", 1)).unwrap();
+
+        let a_path = alice_path.to_str().unwrap();
+        let u_path = utxos_path.to_str().unwrap();
+        let valid_out = dir.join("out.packet");
+        let valid_out_s = valid_out.to_str().unwrap();
+
+        // 1. Self-shield with --out fails fast before proving.
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--shield",
+            "--utxos", u_path, "--out", valid_out_s,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("no recipient note to export"), "unexpected err: {err}");
+
+        // 2. Self-transfer with --out fails fast before proving (even with 0 notes).
+        let alice_priv = alice.private_address();
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--to", &alice_priv,
+            "--utxos", u_path, "--out", valid_out_s,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("no recipient note to export"), "unexpected err: {err}");
+
+        // 3. Unshield with --out fails fast before proving.
+        let pk33 = hex::encode(&alice.btc_key().unwrap().compressed_pubkey());
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--unshield-to", &pk33,
+            "--utxos", u_path, "--out", valid_out_s,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("no recipient note to export"), "unexpected err: {err}");
+
+        // 4. Shield to another recipient with missing parent dir on --out fails fast before proving.
+        let bob_priv = bob.private_address();
+        let bad_out = dir.join("no-such-dir").join("out.packet");
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--shield",
+            "--to", &bob_priv, "--utxos", u_path, "--out", bad_out.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("invalid --out path"), "unexpected err: {err}");
+
+        // 5. Shield to another recipient with directory as --out fails fast before proving.
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--shield",
+            "--to", &bob_priv, "--utxos", u_path, "--out", dir.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("is a directory"), "unexpected err: {err}");
+
+        // 6. Trailing --out without a value fails fast before proving.
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--shield",
+            "--to", &bob_priv, "--utxos", u_path, "--out",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("missing value for --out"), "unexpected err: {err}");
+
+        // None of the fast-failing calls mutated the wallet or created the packet file.
+        assert_eq!(std::fs::read(&alice_path).unwrap(), alice_before);
+        assert!(!valid_out.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_import_note_is_idempotent() {
+        let dir = make_temp_dir("cli-import");
+        let bob_path = dir.join("bob.wallet");
+        let bob = Wallet::generate(LedgerNetwork::Signet);
+        bob.save(&bob_path).unwrap();
+
+        let mut seed = [0u8; 32];
+        fill_os_random(&mut seed);
+        let salt = mastercoin_stark::poseidon2::derive_secret_key(LedgerNetwork::Signet, &seed);
+        let cm = OutputNoteWitness {
+            amount: 50_000_000,
+            pk_hash: bob.stark_keypair().1,
+            salt,
+        }
+        .commitment(LedgerNetwork::Signet, ASSET_MSC)
+        .to_bytes();
+        let pkt = format!(
+            "version=1\nnetwork={}\nasset={ASSET_MSC}\namount=50000000\nsalt={}\ncommitment={}\nleaf={}\n",
+            LedgerNetwork::Signet.tag_byte(),
+            hex::encode(&salt.to_bytes()),
+            hex::encode(&cm),
+            hex::encode(&cm),
+        );
+        let pkt_path = dir.join("note.packet");
+        std::fs::write(&pkt_path, &pkt).unwrap();
+
+        let args = s(&[
+            "pq-shielded-import-note",
+            "--wallet", bob_path.to_str().unwrap(),
+            "--packet", pkt_path.to_str().unwrap(),
+        ]);
+        run(args.clone()).expect("first cli import");
+        run(args).expect("second cli import must be idempotent");
+
+        let reloaded = Wallet::load(&bob_path).unwrap();
+        assert_eq!(reloaded.notes.len(), 1, "duplicate CLI import must not add a second note");
+        assert_eq!(reloaded.notes[0].amount, 50_000_000);
+        assert_eq!(reloaded.leaves.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
