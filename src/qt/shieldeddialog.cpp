@@ -437,7 +437,7 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
 
     m_backupBanner = new QFrame(content);
     m_backupBanner->setObjectName(QStringLiteral("shieldedBackupBanner"));
-    m_backupBanner->setStyleSheet(QStringLiteral("QFrame { background:#fff8e1; border:1px solid #ffe082; border-radius:6px; }"));
+    m_backupBanner->setStyleSheet(QStringLiteral("QFrame { background:#fff8e1; border:1px solid #f0b429; border-radius:6px; } QLabel { background: transparent; color: #3b2600; }"));
     auto* bannerLayout = new QHBoxLayout(m_backupBanner);
     auto* bannerText = new QLabel(tr("<b>Back up your Shielded wallet.</b> Save an encrypted MCW1 backup (.mcw) or write down your <b>mscseed1...</b> recovery code before receiving funds — L1 wallet.dat backup does not cover Shielded keys."), m_backupBanner);
     bannerText->setWordWrap(true);

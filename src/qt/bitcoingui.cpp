@@ -350,7 +350,7 @@ void BitcoinGUI::createActions()
     commerceAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_9));
     tabGroup->addAction(commerceAction);
 
-    qsbAction = new QAction(platformStyle->SingleColorIcon(":/icons/key"), tr("&Quantum"), this);
+    qsbAction = new QAction(platformStyle->SingleColorIcon(":/icons/hd_enabled"), tr("&Quantum"), this);
     qsbAction->setStatusTip(tr("Quantum-Safe Bitcoin (QSB) addresses, funding, and quantum-safe spending"));
     qsbAction->setToolTip(qsbAction->statusTip());
     qsbAction->setCheckable(true);
@@ -717,9 +717,13 @@ void BitcoinGUI::createToolBars()
         titleLayout->setSpacing(1);
         QLabel* nameLabel = new QLabel(QStringLiteral("MASTERCOIN"), titleCol);
         nameLabel->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 700; letter-spacing: 1.2px; color: #ffffff;"));
-        const QString netTag = m_network_style->getTitleAddText().trimmed().isEmpty()
-            ? QStringLiteral("MAINNET")
-            : m_network_style->getTitleAddText().trimmed().remove(QLatin1Char('[')).remove(QLatin1Char(']')).toUpper();
+        QString rawNet = m_network_style->getTitleAddText().trimmed().remove(QLatin1Char('[')).remove(QLatin1Char(']'));
+        if (rawNet.startsWith(QStringLiteral("Bitcoin-Qt-"), Qt::CaseInsensitive)) {
+            rawNet = rawNet.mid(11);
+        } else if (rawNet.compare(QStringLiteral("Bitcoin-Qt"), Qt::CaseInsensitive) == 0) {
+            rawNet.clear();
+        }
+        const QString netTag = rawNet.isEmpty() ? QStringLiteral("MAINNET") : rawNet.toUpper();
         QLabel* netLabel = new QLabel(netTag, titleCol);
         netLabel->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; letter-spacing: 1px; color: #67d4ff;"));
         titleLayout->addWidget(nameLabel);

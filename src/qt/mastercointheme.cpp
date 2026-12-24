@@ -96,6 +96,25 @@ QMainWindow, QDialog, QWidget {
     color: #0f1c2e;
     font-size: 13px;
 }
+QLabel, QCheckBox, QRadioButton {
+    background-color: transparent;
+}
+QWidget#bgWidget {
+    background-color: rgba(15, 28, 46, 170);
+}
+QWidget#contentWidget {
+    background-color: #ffffff;
+    border: 1px solid #c9d9eb;
+    border-radius: 10px;
+}
+QWidget#contentWidget QLabel {
+    background-color: transparent;
+    color: #0f1c2e;
+}
+QWidget#contentWidget QPushButton#warningIcon {
+    background: transparent;
+    border: none;
+}
 
 QMenuBar {
     background-color: #ffffff;
@@ -315,6 +334,25 @@ QMainWindow, QDialog, QWidget {
     background-color: #0a101b;
     color: #e6f0ff;
     font-size: 13px;
+}
+QLabel, QCheckBox, QRadioButton {
+    background-color: transparent;
+}
+QWidget#bgWidget {
+    background-color: rgba(4, 8, 15, 225);
+}
+QWidget#contentWidget {
+    background-color: #10192b;
+    border: 1px solid #1e3557;
+    border-radius: 10px;
+}
+QWidget#contentWidget QLabel {
+    background-color: transparent;
+    color: #e6f0ff;
+}
+QWidget#contentWidget QPushButton#warningIcon {
+    background: transparent;
+    border: none;
 }
 
 QMenuBar {

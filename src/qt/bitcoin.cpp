@@ -593,8 +593,9 @@ int GuiMain(int argc, char* argv[])
             : savedTheme;
         MastercoinTheme::apply(app, MastercoinTheme::parseMode(effectiveTheme));
 
-        const bool savedLight = !resetSettings &&
-                                settings.value(LightModeDialog::SETTINGS_KEY_ENABLED, false).toBool();
+        const bool savedLight = resetSettings
+            ? true
+            : settings.value(LightModeDialog::SETTINGS_KEY_ENABLED, true).toBool();
         LightModeDialog::applyLightModeArgs(gArgs, savedLight);
     }
 
