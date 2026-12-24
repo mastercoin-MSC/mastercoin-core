@@ -843,4 +843,43 @@ mod tests {
         assert!(parse_and_validate_hors_indices("[0,1,2,3,4,5,6,7,150]", "r1").is_err());
         assert!(parse_and_validate_hors_indices("[0,1,2]", "r1").is_err());
     }
+
+    #[test]
+    fn decimal_to_atomic_boundary_and_leading_zero_cases() {
+        // Exact u64 ceiling: 184467440737 * 10^8 + 09551615 == u64::MAX.
+        assert_eq!(
+            parse_decimal_to_atomic("184467440737.09551615").unwrap(),
+            u64::MAX
+        );
+        assert_eq!(format_atomic_human(u64::MAX), "184467440737.09551615");
+        assert_eq!(
+            parse_decimal_to_atomic(&format_atomic_human(u64::MAX)).unwrap(),
+            u64::MAX
+        );
+        // One atomic unit (and one whole unit) past the ceiling must fail.
+        assert!(parse_decimal_to_atomic("184467440737.09551616").is_err());
+        assert!(parse_decimal_to_atomic("184467440738").is_err());
+        assert_eq!(parse_decimal_to_atomic("007.5").unwrap(), 750_000_000);
+        assert_eq!(parse_decimal_to_atomic("000.00100").unwrap(), 100_000);
+        assert_eq!(parse_decimal_to_atomic("0.00000000").unwrap(), 0);
+        assert_eq!(parse_decimal_to_atomic(".00000001").unwrap(), 1);
+        assert_eq!(
+            parse_decimal_to_atomic("10.00000001").unwrap(),
+            1_000_000_001
+        );
+        // Trailing decimal point with an empty fraction is whole units in
+        // both this parser and the app.js decimalToAtomic mirror.
+        assert_eq!(parse_decimal_to_atomic("5.").unwrap(), 500_000_000);
+        assert_eq!(format_atomic_human(10), "0.0000001");
+        assert_eq!(format_atomic_human(1_000_000_001), "10.00000001");
+    }
+
+    #[test]
+    fn decimal_to_atomic_rejects_non_decimal_notations() {
+        for bad in [
+            "1,000.5", "1e3", "1E-3", "0x10", "1_000", " ", "..5", "5..", "NaN", "inf", "1 .5",
+        ] {
+            assert!(parse_decimal_to_atomic(bad).is_err(), "must reject {bad:?}");
+        }
+    }
 }

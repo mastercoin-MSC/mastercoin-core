@@ -1,14 +1,35 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Mastercoin Desktop</title>
+  <script>
+    /* Apply the persisted theme before first paint (no flash). Mirrors
+       uiTheme()/applyTheme() in app.js: stored value wins, else the OS
+       preference, else Mastercoin Dark (the Mastercoin-Qt default). */
+    (function () {
+      try {
+        var t = window.localStorage.getItem("mastercoin-desktop-theme");
+        if (t !== "light" && t !== "dark") {
+          t = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        }
+        document.documentElement.setAttribute("data-theme", t);
+      } catch (_) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <div class="mobile-topbar">
+    <button class="btn secondary" id="btn-nav-toggle" type="button" aria-expanded="false" aria-controls="app-sidebar" aria-label="Toggle navigation menu">&#9776; Menu</button>
+    <span class="mobile-topbar-title">Mastercoin Desktop</span>
+  </div>
+  <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
   <div class="shell">
-    <aside class="sidebar">
+    <aside class="sidebar" id="app-sidebar">
       <div class="brand">
         <svg class="brand-svg" viewBox="0 0 600 600" width="38" height="38" aria-label="Mastercoin">
           <defs>
@@ -47,6 +68,7 @@
       <div class="sidebar-footer">
         <div class="pill" id="global-status">Checking daemons…</div>
         <button class="btn secondary full" id="btn-refresh-all" type="button">Refresh Health</button>
+        <button class="btn secondary full" id="btn-theme-toggle" type="button" aria-pressed="false">Theme: Dark</button>
         <button class="btn secondary full" id="btn-mode-toggle" type="button">Mode: Simple</button>
       </div>
     </aside>
@@ -839,9 +861,9 @@
         </details>
       </section>
     
-      <div class="modal-overlay" id="receive-modal" style="display:none;">
+      <div class="modal-overlay" id="receive-modal" role="dialog" aria-modal="true" aria-labelledby="receive-modal-title" style="display:none;">
         <div class="modal-card">
-          <h2>Receive</h2>
+          <h2 id="receive-modal-title">Receive</h2>
           <p class="muted">Your private Mastercoin address &mdash; share it to get paid.</p>
           <div id="receive-qr"></div>
           <p><code id="receive-address"></code></p>
@@ -853,7 +875,18 @@
           <p class="muted" id="receive-status"></p>
         </div>
       </div>
-      <div id="toast-root"></div>
+      <div class="modal-overlay" id="backup-modal" role="dialog" aria-modal="true" aria-labelledby="backup-modal-title" style="display:none;">
+        <div class="modal-card">
+          <h2 id="backup-modal-title">Back Up Your Wallet</h2>
+          <p class="muted" id="backup-modal-status">Checking wallet persistence&hellip;</p>
+          <p class="muted">Save your checksummed <code>mscseed1...</code> recovery code offline and/or download an encrypted <code>.mcw</code> backup before restarting, or your keys are lost.</p>
+          <div class="row" style="justify-content:center;">
+            <button class="btn" id="btn-backup-open-tools" type="button">Open Backup Tools</button>
+            <button class="btn secondary" id="btn-backup-close" type="button">Close</button>
+          </div>
+        </div>
+      </div>
+      <div id="toast-root" aria-live="polite" aria-atomic="false"></div>
     </main>
   </div>
   <script src="/app.js"></script>
