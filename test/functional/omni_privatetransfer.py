@@ -124,18 +124,26 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
         self.generate(node, 1)
         assert_equal(self.msc(shield), Decimal("2"))
 
-        # Fund the carrier P2WPKH address with small UTXOs in one tx.
-        raw = node.createrawtransaction([], [{carrier: FUNDING_VALUE}] * FUNDING_UTXOS)
-        funded = node.fundrawtransaction(raw)
-        signed = node.signrawtransactionwithwallet(funded["hex"])
-        fund_txid = node.sendrawtransaction(signed["hex"])
-        self.generate(node, 1)
-        fund_tx = node.getrawtransaction(fund_txid, True)
-        with open(self.utxos, "w") as f:
-            for vout in fund_tx["vout"]:
+        # Fund the carrier P2WPKH address with small UTXOs. One tx
+        # with repeated outputs to the same address is rejected
+        # (duplicate address), so send one output per transaction.
+        fund_txids = []
+        for _ in range(FUNDING_UTXOS):
+            fund_txid = node.sendtoaddress(carrier, FUNDING_VALUE)
+            fund_txids.append(fund_txid)
+            # Lock each new carrier output so the wallet's coin
+            # selection cannot re-spend it to fund the next send.
+            for vout in node.getrawtransaction(fund_txid, True)["vout"]:
                 if vout["scriptPubKey"].get("address") == carrier:
-                    sats = int(Decimal(str(vout["value"])) * 10**8)
-                    f.write(f"{fund_txid}:{vout['n']}:{sats}\n")
+                    node.lockunspent(False, [{"txid": fund_txid, "vout": vout["n"]}])
+        self.generate(node, 1)
+        with open(self.utxos, "w") as f:
+            for fund_txid in fund_txids:
+                fund_tx = node.getrawtransaction(fund_txid, True)
+                for vout in fund_tx["vout"]:
+                    if vout["scriptPubKey"].get("address") == carrier:
+                        sats = int(Decimal(str(vout["value"])) * 10**8)
+                        f.write(f"{fund_txid}:{vout['n']}:{sats}\n")
 
         # Valid chain: shield 1 MSC, transfer half, unshield a quarter.
         before, after = self.run_scenario("shield", shield)
