@@ -21,7 +21,7 @@ use mastercoin_ledger_core::{
     PrivateTransferStatement, EMPTY_LEAF, NOTE_TREE_DEPTH,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InputNoteWitness {
     pub is_dummy: bool,
     pub amount: Amount,
@@ -31,11 +31,51 @@ pub struct InputNoteWitness {
     pub siblings: [StarkDigest; NOTE_TREE_DEPTH],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for InputNoteWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputNoteWitness")
+            .field("is_dummy", &self.is_dummy)
+            .field("amount", &self.amount)
+            .field("secret_key", &"[redacted]")
+            .field("salt", &"[redacted]")
+            .field("path_bits", &self.path_bits)
+            .field("siblings_len", &self.siblings.len())
+            .finish()
+    }
+}
+
+impl Drop for InputNoteWitness {
+    fn drop(&mut self) {
+        self.secret_key.0.fill(0);
+        self.salt.0.fill(0);
+        std::hint::black_box((&self.secret_key.0, &self.salt.0));
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutputNoteWitness {
     pub amount: Amount,
     pub pk_hash: StarkDigest,
     pub salt: StarkDigest,
+}
+
+impl std::fmt::Debug for OutputNoteWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputNoteWitness")
+            .field("amount", &self.amount)
+            .field("pk_hash", &self.pk_hash)
+            .field("salt", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for OutputNoteWitness {
+    fn drop(&mut self) {
+        self.salt.0.fill(0);
+        std::hint::black_box(&self.salt.0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

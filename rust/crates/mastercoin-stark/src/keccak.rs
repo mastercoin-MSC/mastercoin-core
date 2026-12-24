@@ -81,6 +81,9 @@ impl Shake256 {
         block[rem.len()] ^= 0x1F; // SHAKE suffix
         block[RATE - 1] ^= 0x80; // pad10*1 final bit
         absorb_block(&mut state, &block);
+        block.fill(0);
+        std::hint::black_box(&block);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         keccak_f1600(&mut state);
         let mut s = Shake256 { state, buf: [0u8; RATE], pos: RATE };
         s.refill();
@@ -110,6 +113,16 @@ impl Shake256 {
         let mut b = [0u8; 4];
         self.squeeze(&mut b);
         u32::from_be_bytes(b)
+    }
+}
+
+impl Drop for Shake256 {
+    fn drop(&mut self) {
+        self.state.fill(0);
+        self.buf.fill(0);
+        self.pos = 0;
+        std::hint::black_box((&self.state, &self.buf));
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 

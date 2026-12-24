@@ -1299,3 +1299,110 @@ fn attack_carry_range_polynomial_raw_trace_refused() {
         .expect("raw carry-range trace builds");
     assert_raw_trace_refused(&stmt, &raw);
 }
+
+#[test]
+fn attack_witness_debug_redacts_secrets() {
+    let sentinel_sk = StarkDigest([
+        111_222_333, 444_555_666, 777_888_999, 123_456_789,
+        987_654_321, 135_792_468, 246_813_579, 314_159_265,
+    ]);
+    let sentinel_salt_in = StarkDigest([
+        271_828_182, 818_284_590, 452_353_602, 874_713_526,
+        624_977_572, 470_936_999, 595_749_669, 676_277_240,
+    ]);
+    let sentinel_salt_out = StarkDigest([
+        161_803_398, 874_989_484, 820_458_683, 436_563_811,
+        772_030_917, 980_576_286, 213_544_862, 270_526_046,
+    ]);
+    let witness = TransferWitness {
+        inputs: [
+            InputNoteWitness::dummy(sentinel_sk, sentinel_salt_in),
+            InputNoteWitness::dummy(dg(10), dg(11)),
+        ],
+        outputs: [
+            OutputNoteWitness {
+                amount: 42,
+                pk_hash: dg(20),
+                salt: sentinel_salt_out,
+            },
+            OutputNoteWitness {
+                amount: 0,
+                pk_hash: dg(21),
+                salt: dg(22),
+            },
+        ],
+    };
+    let rendered = format!("{witness:?}");
+    assert!(rendered.contains("[redacted]"), "Debug must redact secrets: {rendered}");
+    for word in sentinel_sk
+        .0
+        .iter()
+        .chain(sentinel_salt_in.0.iter())
+        .chain(sentinel_salt_out.0.iter())
+    {
+        assert!(
+            !rendered.contains(&word.to_string()),
+            "secret word {word} leaked into Debug output: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn attack_malformed_proof_bytes_never_panic_verifier() {
+    let (stmt, valid_proof, _) = shield_proof();
+    // 1. Empty & oversized proofs fail closed without panicking.
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &[]),
+        Err(LedgerError::InvalidStarkProof)
+    );
+    let oversized = vec![0u8; MAX_STARK_PROOF_BYTES + 1];
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &oversized),
+        Err(LedgerError::ProofTooLarge)
+    );
+
+    // 2. Trailing byte appended to a valid proof must refuse.
+    let mut with_trailing = valid_proof.clone();
+    with_trailing.push(0x00);
+    assert_eq!(
+        verify_stark_proof(NET, &stmt, &with_trailing),
+        Err(LedgerError::InvalidStarkProof)
+    );
+
+    // 3. Truncations at structural boundaries must never panic.
+    for cut in [1usize, 4, 8, 16, 32, 64, 128, 512, valid_proof.len() / 2, valid_proof.len() - 1] {
+        assert_eq!(
+            verify_stark_proof(NET, &stmt, &valid_proof[..cut]),
+            Err(LedgerError::InvalidStarkProof),
+            "truncated proof at {cut} must fail closed"
+        );
+    }
+
+    // 4. Strided byte mutations across the entire serialized proof must fail closed without panic.
+    let step = (valid_proof.len() / 32).max(1);
+    for idx in (0..valid_proof.len()).step_by(step) {
+        let mut mutated = valid_proof.clone();
+        mutated[idx] ^= 0xFF;
+        assert_eq!(
+            verify_stark_proof(NET, &stmt, &mutated),
+            Err(LedgerError::InvalidStarkProof),
+            "mutated proof at byte {idx} must fail closed"
+        );
+    }
+
+    // 5. Deterministic pseudo-random garbage blobs must fail closed without panic.
+    let mut state: u64 = 0x5EED_CAFE_BABE_1234;
+    for len in [8usize, 64, 256, 2048] {
+        let mut blob = vec![0u8; len];
+        for b in blob.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 56) as u8;
+        }
+        assert_eq!(
+            verify_stark_proof(NET, &stmt, &blob),
+            Err(LedgerError::InvalidStarkProof),
+            "random blob of len {len} must fail closed"
+        );
+    }
+}
+

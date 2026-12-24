@@ -201,6 +201,9 @@ pub fn derive_secret_key(network: LedgerNetwork, seed: &[u8; 32]) -> StarkDigest
     input.extend_from_slice(&network.chain_id().to_be_bytes());
     input.extend_from_slice(seed);
     let mut reader = Shake256::new(&input);
+    input.fill(0);
+    std::hint::black_box(&input);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     let mut words = [0u32; 8];
     for w in words.iter_mut() {
         loop {
