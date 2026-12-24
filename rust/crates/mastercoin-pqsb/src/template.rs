@@ -134,6 +134,138 @@ pub fn validate_recipient_address(
     Ok(script)
 }
 
+/// Validate a standard Bitcoin recipient *scriptPubKey* for a pure
+/// BTC-only PQSB spend (no Omni Class C reference-output rules):
+/// accepts P2PKH (25 B), P2SH (23 B), P2WPKH (22 B), P2WSH (34 B),
+/// and P2TR (34 B), always refusing empty scripts and all-zero hashes.
+pub fn validate_btc_recipient_script(script_pubkey: &[u8]) -> Result<(), PqsbError> {
+    let p2pkh = script_pubkey.len() == 25
+        && script_pubkey[0] == 0x76
+        && script_pubkey[1] == 0xa9
+        && script_pubkey[2] == 20
+        && script_pubkey[23] == 0x88
+        && script_pubkey[24] == 0xac;
+    let p2sh = script_pubkey.len() == 23
+        && script_pubkey[0] == 0xa9
+        && script_pubkey[1] == 20
+        && script_pubkey[22] == 0x87;
+    let p2wpkh = script_pubkey.len() == 22 && script_pubkey[0] == 0x00 && script_pubkey[1] == 20;
+    let p2wsh = script_pubkey.len() == 34 && script_pubkey[0] == 0x00 && script_pubkey[1] == 32;
+    let p2tr = script_pubkey.len() == 34 && script_pubkey[0] == 0x51 && script_pubkey[1] == 32;
+    let hash: &[u8] = if p2pkh {
+        &script_pubkey[3..23]
+    } else if p2sh || p2wpkh {
+        &script_pubkey[2..22]
+    } else if p2wsh || p2tr {
+        &script_pubkey[2..34]
+    } else {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient scriptPubKey is not a standard Bitcoin output (P2PKH/P2SH/P2WPKH/P2WSH/P2TR)"
+                .into(),
+        ));
+    };
+    if hash.iter().all(|&b| b == 0) {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient script hash/program is all zeros".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a standard Bitcoin recipient address string for a pure
+/// BTC-only PQSB spend on the active chain `network`.
+pub fn validate_btc_recipient_address(
+    addr: &str,
+    network: Network,
+) -> Result<Vec<u8>, PqsbError> {
+    let parsed = Address::parse(addr)
+        .map_err(|e| PqsbError::InvalidRecipient(format!("unparsable address: {e}")))?;
+    let expected_main = network == Network::Mainnet;
+    let parsed_main = parsed.network == Network::Mainnet;
+    if parsed_main != expected_main {
+        return Err(PqsbError::InvalidRecipient(format!(
+            "network mismatch: active chain is {network:?} but recipient address parses as {:?}",
+            parsed.network
+        )));
+    }
+    let script = parsed.script_pubkey();
+    validate_btc_recipient_script(&script)?;
+    Ok(script)
+}
+
+/// Inputs to the pure BTC-only PQSB spend template builder (zero OP_RETURN).
+#[derive(Debug, Clone)]
+pub struct BtcTemplateArgs {
+    /// The funded PQSB lock prevout (`vin[0]`).
+    pub lock_prevout: OutPoint,
+    /// Wrapper derived from the built witness script.
+    pub wrapper: P2shP2wshWrapper,
+    /// Recipient scriptPubKey (standard P2PKH/P2SH/P2WPKH/P2WSH/P2TR).
+    pub recipient_script_pubkey: Vec<u8>,
+    /// Recipient amount in satoshis (must be > 0).
+    pub recipient_value_sats: u64,
+    /// Optional (scriptPubKey, value) change output.
+    pub change: Option<(Vec<u8>, u64)>,
+}
+
+/// Build a pure BTC-only PQSB grind template: single PQSB lock input,
+/// zero `OP_RETURN` outputs, and outputs `[(change)?, recipient]`.
+pub fn build_btc_template(
+    args: &BtcTemplateArgs,
+    median_time_past: u32,
+) -> Result<Transaction, PqsbError> {
+    validate_btc_recipient_script(&args.recipient_script_pubkey)?;
+    if args.recipient_script_pubkey == args.wrapper.script_pubkey {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient cannot be the retiring one-time PQSB lock itself (HORS single-use retirement rule)".into(),
+        ));
+    }
+    if args.recipient_value_sats == 0 {
+        return Err(PqsbError::InvalidRecipient(
+            "recipient value is zero; omit or supply a positive satoshi amount".into(),
+        ));
+    }
+    if let Some((change_script, change_value)) = &args.change {
+        validate_btc_recipient_script(change_script)
+            .map_err(|e| PqsbError::InvalidTemplate(format!("invalid change output: {e}")))?;
+        if change_script == &args.wrapper.script_pubkey {
+            return Err(PqsbError::InvalidTemplate(
+                "change output cannot pay back into the retiring one-time PQSB lock".into(),
+            ));
+        }
+        if *change_value == 0 {
+            return Err(PqsbError::InvalidTemplate(
+                "change value is zero; omit the output instead".into(),
+            ));
+        }
+    }
+    let first_nonce = crate::grinder::nonce_at(median_time_past, 0)?;
+
+    let mut outputs = Vec::with_capacity(2);
+    if let Some((change_script, change_value)) = &args.change {
+        outputs.push(TxOut {
+            value: *change_value,
+            script_pubkey: change_script.clone(),
+        });
+    }
+    outputs.push(TxOut {
+        value: args.recipient_value_sats,
+        script_pubkey: args.recipient_script_pubkey.clone(),
+    });
+
+    Ok(Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: args.lock_prevout.clone(),
+            script_sig: args.wrapper.script_sig(),
+            sequence: first_nonce.sequence_vin0,
+            witness: vec![],
+        }],
+        outputs,
+        lock_time: first_nonce.locktime,
+    })
+}
+
 /// Inputs to the Class C template builder. Amounts are explicit —
 /// this crate does no coin selection and no fee estimation; it only
 /// assembles the template the grinder stamps nonces onto.

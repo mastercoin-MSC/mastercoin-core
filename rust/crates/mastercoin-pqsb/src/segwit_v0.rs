@@ -1431,6 +1431,64 @@ pub fn finalize_segwit_spend(
     Ok(tx)
 }
 
+/// Finalize a pure BTC-only PQSB-SegWit spend (zero `OP_RETURN` outputs)
+/// with the exact same 2,526-byte / 201-op / 44-witness-item policy checks.
+pub fn finalize_segwit_btc_spend(
+    hit: &SegwitGrindHit,
+    witness: &SpendWitness,
+    witness_script: &[u8],
+) -> Result<Transaction, PqsbError> {
+    let mut tx = hit.candidate.clone();
+    if tx.inputs.len() != 1 {
+        return Err(PqsbError::InvalidTemplate(format!(
+            "PQSB-SegWit BTC spend must be single-input, got {}",
+            tx.inputs.len()
+        )));
+    }
+    if witness.items.len() != WITNESS_ITEMS {
+        return Err(PqsbError::ScriptPolicy(format!(
+            "expected {WITNESS_ITEMS} witness items before witnessScript, got {}",
+            witness.items.len()
+        )));
+    }
+    if witness
+        .items
+        .iter()
+        .any(|i| i.len() > MAX_STANDARD_WITNESS_ITEM_SIZE)
+    {
+        return Err(PqsbError::ScriptPolicy(format!(
+            "a witness item exceeds {MAX_STANDARD_WITNESS_ITEM_SIZE}-byte standard policy"
+        )));
+    }
+    if witness_script.len() != WITNESS_SCRIPT_LEN
+        || count_ops(witness_script) != Some(WITNESS_SCRIPT_OPS)
+    {
+        return Err(PqsbError::ScriptPolicy(
+            "witnessScript does not match published 2,526-byte / 201-op policy".into(),
+        ));
+    }
+
+    tx.lock_time = hit.nonce.locktime;
+    tx.inputs[0].sequence = hit.nonce.sequence_vin0;
+    tx.inputs[0].witness = witness_stack(witness, witness_script);
+
+    if count_op_return_outputs(&tx) != 0 {
+        return Err(PqsbError::InvalidTemplate(format!(
+            "pure BTC PQSB spend must have 0 OP_RETURN outputs, got {}",
+            count_op_return_outputs(&tx)
+        )));
+    }
+    if tx.outputs.is_empty() {
+        return Err(PqsbError::InvalidTemplate(
+            "final transaction has no outputs".into(),
+        ));
+    }
+    for out in &tx.outputs {
+        crate::template::validate_btc_recipient_script(&out.script_pubkey)?;
+    }
+    Ok(tx)
+}
+
 /// Independent off-chain verifier mirror for the full 2,526-byte, 201-op `PQSB-SegWit`
 /// spend (uses only public lock commitments, schedule, co-signer pubkey, digests, and witness):
 ///
