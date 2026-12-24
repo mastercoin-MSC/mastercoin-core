@@ -165,9 +165,11 @@ impl Pool {
     }
 
     /// Decode + apply one transfer. Pure Rust twin of the C entry
-    /// point so tests need no FFI. Refusals change nothing: the
-    /// transfer is fully pre-validated read-only (B-12) and any
-    /// later refusal restores the cloned pre-call state — an
+    /// point so tests need no FFI. Refusals change nothing: decode
+    /// and full read-only pre-validation (proof included, B-12) run
+    /// before any state clone, so a rejected carrier costs no
+    /// whole-state/WAL copy; only a pre-validated transfer pays for
+    /// the rollback clone, and any later refusal restores it — an
     /// infallible assignment, never a whole-WAL replay, and its
     /// (non-)error is never ignored because there is none.
     pub fn apply_wire(
@@ -175,9 +177,20 @@ impl Pool {
         wire_bytes: &[u8],
         funding_deposit_id: Option<[u8; 36]>,
     ) -> i32 {
+        let (network, pt) = match wire::decode(wire_bytes) {
+            Ok(v) => v,
+            Err(_) => return ERR_DECODE,
+        };
+        if network != self.state.network() {
+            return ERR_NETWORK_MISMATCH;
+        }
+        let pre = self.pre_validate(&pt, funding_deposit_id.as_ref());
+        if pre != MCPT_OK {
+            return pre;
+        }
         let pre_state = self.state.clone();
         let pre_wal = self.wal.bytes.clone();
-        let code = self.apply_wire_inner(wire_bytes, funding_deposit_id);
+        let code = self.apply_validated(pt, funding_deposit_id);
         if code != MCPT_OK {
             self.state = pre_state;
             self.wal.bytes = pre_wal;
@@ -215,6 +228,9 @@ impl Pool {
                 let Some(auth) = &pt.shield_auth else {
                     return map_error(&LedgerError::InvalidPrivateStatement);
                 };
+                if mastercoin_tx::validate_compressed_pubkey(&auth.from).is_err() {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                }
                 if st.bound_account != Some(auth.from) {
                     return map_error(&LedgerError::InvalidPrivateStatement);
                 }
@@ -255,6 +271,12 @@ impl Pool {
                 let Some(to) = &st.bound_account else {
                     return map_error(&LedgerError::InvalidPrivateStatement);
                 };
+                // An off-curve bound_account has no private key: the
+                // L1 credit it names could never be spent, so the
+                // release would burn. Refuse before anything moves.
+                if mastercoin_tx::validate_compressed_pubkey(to).is_err() {
+                    return map_error(&LedgerError::InvalidPrivateStatement);
+                }
                 if pt.shield_auth.is_some() {
                     return map_error(&LedgerError::InvalidPrivateStatement);
                 }
@@ -301,27 +323,16 @@ impl Pool {
         MCPT_OK
     }
 
-    fn apply_wire_inner(
+    /// Apply a transfer that `pre_validate` already accepted. The
+    /// ledger re-validates inside `apply_transition_with_private`;
+    /// any residual refusal is rolled back by `apply_wire`.
+    fn apply_validated(
         &mut self,
-        wire_bytes: &[u8],
+        pt: PrivateTransfer,
         funding_deposit_id: Option<[u8; 36]>,
     ) -> i32 {
-        let (network, pt) = match wire::decode(wire_bytes) {
-            Ok(v) => v,
-            Err(_) => return ERR_DECODE,
-        };
-        if network != self.state.network() {
-            return ERR_NETWORK_MISMATCH;
-        }
-        // Validate everything (proof included) before any mutation.
-        let pre = self.pre_validate(&pt, funding_deposit_id.as_ref());
-        if pre != MCPT_OK {
-            return pre;
-        }
         let settle = match pt.statement.mode {
-            PrivateDeltaMode::Unshield => pt.statement.bound_account.map(|to| {
-                (to, pt.statement.asset, pt.statement.delta_amount)
-            }),
+            PrivateDeltaMode::Unshield => Some(pt.statement.clone()),
             _ => None,
         };
         let deposits = ShieldFundingDeposits {
@@ -379,8 +390,8 @@ impl Pool {
         // apply: the transparent credit happens on L1 tallies (C++),
         // so the ledger balance/reserve the Unshield just created
         // is burned here instead of accumulating across cycles.
-        if let Some((to, asset, amount)) = settle {
-            if let Err(e) = self.state.settle_private_unshield(&to, asset, amount, &mut self.wal) {
+        if let Some(statement) = &settle {
+            if let Err(e) = self.state.settle_private_unshield(statement, &mut self.wal) {
                 return map_error(&e);
             }
         }
@@ -445,7 +456,9 @@ pub extern "C" fn mcpt_snapshot(out: *mut u8, out_cap: usize) -> i64 {
     ffi_or(-1, || {
         let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = guard.as_ref() else { return -1 };
-        let snap = p.snapshot();
+        // Copy straight out of the WAL buffer: no intermediate clone
+        // of the whole WAL per snapshot call.
+        let snap = &p.wal.bytes;
         if snap.len() > out_cap {
             return snap.len() as i64;
         }
@@ -528,6 +541,52 @@ mod tests {
         assert_ne!(apply_code, MCPT_OK, "a panic must never read as acceptance");
         assert_eq!(snap_code, -1, "a panic must never read as a 0-byte snapshot");
         assert_eq!(spent_code, 1, "a panic must read as spent (refuse), not unspent");
+    }
+
+    #[test]
+    fn pre_validate_refuses_off_curve_unshield_recipient() {
+        use mastercoin_ledger_core::PrivateTransferStatement;
+        // x = 0: y^2 = 7 has no root mod secp256k1 P, so this
+        // compressed pubkey is off-curve and has no private key.
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        // The generator point, a valid compressed pubkey.
+        let mut on_curve = [0u8; 33];
+        on_curve[0] = 0x02;
+        on_curve[1..].copy_from_slice(&[
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ]);
+        let unshield = |bound: [u8; 33]| PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset: 1,
+                mode: PrivateDeltaMode::Unshield,
+                delta_amount: 1,
+                bound_account: Some(bound),
+                merkle_root: [0u8; 32],
+                nullifiers: [[1u8; 32], [2u8; 32]],
+                new_commitments: [[3u8; 32], [4u8; 32]],
+            },
+            shield_auth: None,
+            stark_proof: Vec::new(),
+            encrypted_memos: Vec::new(),
+        };
+        let pool = Pool::new(LedgerNetwork::Regtest);
+        // Off-curve: refused as an invalid statement in pre-validation,
+        // before turnstile/proof checks — accepting it would credit an
+        // L1 address nobody can ever spend from.
+        assert_eq!(
+            pool.pre_validate(&unshield(off_curve), None),
+            map_error(&LedgerError::InvalidPrivateStatement),
+        );
+        // Control: the same statement with a real pubkey passes the
+        // curve check and is refused later (empty pool turnstile),
+        // proving the assertion above binds to the curve check.
+        assert_eq!(
+            pool.pre_validate(&unshield(on_curve), None),
+            map_error(&LedgerError::ShieldedTurnstileExceeded),
+        );
     }
 
     #[test]

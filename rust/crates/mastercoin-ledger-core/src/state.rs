@@ -1,6 +1,11 @@
 //! The ONE ledger state and its ONE transition boundary
 //! (LEDGER-CORE-SPEC §2 I1, §4). Fields are private; `apply_transition`
-//! is the only mutation path reachable from the public API.
+//! is the mutation path reachable from the public API, with one
+//! fenced exception: `settle_private_unshield` burns exactly the
+//! credit a named, already-applied Unshield statement created (it
+//! verifies that statement's effects are present and refuses any
+//! other burn), because the L1 consensus host settles that release
+//! on transparent tallies instead of in this ledger (issue #751).
 //!
 //! Atomicity discipline (I4): every transition is fully validated and its
 //! post-values computed *before* the single WAL append; state is mutated
@@ -14,7 +19,8 @@ use crate::error::LedgerError;
 use crate::types::{
     shield_signing_bytes, validate_canonical_digest, AccountId, Amount, AssetId, DepositVerifier,
     EpochId, ExitId, ExitPrecommitment, L1ExitVerifier, LedgerNetwork, Nonce, PayloadAvailability,
-    PayloadStatus, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, RejectPrivateProofs,
+    PayloadStatus, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
+    PrivateTransferStatement, RejectPrivateProofs,
     SignatureVerifier, SignedExit, Transition, TransitionKind, TransitionReceipt, WalSink,
     EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_PROOF_BYTES,
     MIN_L1_CONFIRMATIONS, NOTE_TREE_DEPTH,
@@ -63,6 +69,12 @@ pub struct LedgerState {
     /// Every root that was ever current, oldest first, capped at
     /// `MAX_HISTORICAL_MERKLE_ROOTS` (spec §2.1).
     valid_merkle_roots: VecDeque<[u8; 32]>,
+    /// Applied Unshields whose release credit has not yet been
+    /// settled out of the ledger by `settle_private_unshield`:
+    /// (bound account, asset, amount, nullifier pair), in apply
+    /// order. This is what makes a settle one-shot and bound to a
+    /// real, proof-verified Unshield instead of a general burn.
+    unsettled_unshields: VecDeque<(AccountId, AssetId, Amount, [u8; 32], [u8; 32])>,
 }
 
 impl Default for LedgerState {
@@ -105,6 +117,7 @@ impl LedgerState {
             empty_subtree_hashes: None,
             current_note_root: None,
             valid_merkle_roots: VecDeque::new(),
+            unsettled_unshields: VecDeque::new(),
         }
     }
 
@@ -655,6 +668,15 @@ impl LedgerState {
         if let Some((to, balance)) = credit {
             self.balances.insert((to, st.asset), balance);
         }
+        if st.mode == PrivateDeltaMode::Unshield {
+            self.unsettled_unshields.push_back((
+                st.bound_account.expect("checked above"),
+                st.asset,
+                st.delta_amount,
+                st.nullifiers[0],
+                st.nullifiers[1],
+            ));
+        }
         if let (Some(auth), Some(next)) = (&pt.shield_auth, shield_next_nonce) {
             self.next_nonce.insert(auth.from, next);
         }
@@ -1036,11 +1058,29 @@ impl LedgerState {
                 if let Some((from, next)) = shield_next {
                     self.next_nonce.insert(from, next);
                 }
+                if *mode == PrivateDeltaMode::Unshield {
+                    self.unsettled_unshields.push_back((
+                        bound_account.expect("checked above"),
+                        *asset,
+                        *delta_amount,
+                        nullifiers[0],
+                        nullifiers[1],
+                    ));
+                }
                 self.transitions_in_current_epoch =
                     self.transitions_in_current_epoch.saturating_add(1);
                 Ok(())
             }
             WalRecord::PrivateUnshieldSettled { account, asset, amount } => {
+                // Live settle only writes this record against an
+                // applied, unsettled Unshield with exactly these
+                // fields; a WAL without one could not have been
+                // produced by the live path.
+                let pos = self
+                    .unsettled_unshields
+                    .iter()
+                    .position(|u| u.0 == *account && u.1 == *asset && u.2 == *amount)
+                    .ok_or(LedgerError::InvalidPrivateStatement)?;
                 if *amount == 0 {
                     return Err(LedgerError::ZeroAmount);
                 }
@@ -1049,40 +1089,75 @@ impl LedgerState {
                     return Err(LedgerError::InsufficientBalance);
                 }
                 let new_reserve = self.burn_reserve(*asset, *amount)?;
+                self.unsettled_unshields.remove(pos);
                 self.balances.insert((*account, *asset), balance - amount);
                 self.reserve.insert(*asset, new_reserve);
+                // Counted like the live path: replayed state must keep
+                // the same UnwindEpoch guard ([743-F5]).
+                self.transitions_in_current_epoch =
+                    self.transitions_in_current_epoch.saturating_add(1);
                 Ok(())
             }
         }
     }
 
-    /// Burn an Unshield release out of the ledger: debit `amount`
-    /// from `account`'s balance and from the asset reserve, WAL-first
-    /// like every other mutation. The consensus FFI calls this in the
-    /// same apply as an accepted Unshield (whose credit it reverses)
+    /// Burn the release of one already-applied Unshield out of the
+    /// ledger: debit its `delta_amount` from its bound account's
+    /// balance and from the asset reserve, WAL-first like every
+    /// other mutation. The consensus FFI calls this in the same
+    /// apply as an accepted Unshield (whose credit it reverses)
     /// because the transparent side settles on L1 tallies instead —
     /// without it, repeated shield/unshield cycles would leave
     /// ever-growing ledger balances and reserve behind (issue #751
     /// B-7). Preserves `total_balances + shielded_supply == reserve`.
+    ///
+    /// This is not a general burn: `statement` must name an
+    /// Unshield this state applied and has not settled yet (tracked
+    /// in `unsettled_unshields`, populated only by a proof-verified
+    /// `apply_transition` or its WAL replay), so the only balance
+    /// it can debit is the credit that Unshield itself made, for
+    /// exactly its amount, exactly once. A forged, mismatched or
+    /// repeated settle refuses with `InvalidPrivateStatement` and
+    /// changes nothing.
     pub fn settle_private_unshield(
         &mut self,
-        account: &AccountId,
-        asset: AssetId,
-        amount: Amount,
+        statement: &PrivateTransferStatement,
         wal: &mut dyn WalSink,
     ) -> Result<(), LedgerError> {
+        if statement.mode != PrivateDeltaMode::Unshield {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        let Some(account) = statement.bound_account else {
+            return Err(LedgerError::InvalidPrivateStatement);
+        };
+        let pos = self.unsettled_unshields.iter().position(|u| {
+            u.0 == account
+                && u.1 == statement.asset
+                && u.2 == statement.delta_amount
+                && u.3 == statement.nullifiers[0]
+                && u.4 == statement.nullifiers[1]
+        });
+        let Some(pos) = pos else {
+            return Err(LedgerError::InvalidPrivateStatement);
+        };
+        let (asset, amount) = (statement.asset, statement.delta_amount);
         if amount == 0 {
             return Err(LedgerError::ZeroAmount);
         }
-        let balance = self.balance_of(account, asset);
+        let balance = self.balance_of(&account, asset);
         if balance < amount {
             return Err(LedgerError::InsufficientBalance);
         }
         let new_reserve = self.burn_reserve(asset, amount)?;
-        let record = WalRecord::PrivateUnshieldSettled { account: *account, asset, amount };
+        let record = WalRecord::PrivateUnshieldSettled { account, asset, amount };
         append_wal(wal, &record)?;
-        self.balances.insert((*account, asset), balance - amount);
+        self.unsettled_unshields.remove(pos);
+        self.balances.insert((account, asset), balance - amount);
         self.reserve.insert(asset, new_reserve);
+        // A settle is a transition in the epoch: omitting it would
+        // leave the [743-F5] UnwindEpoch guard seeing an untouched
+        // epoch after state moved in it.
+        self.transitions_in_current_epoch = self.transitions_in_current_epoch.saturating_add(1);
         Ok(())
     }
 

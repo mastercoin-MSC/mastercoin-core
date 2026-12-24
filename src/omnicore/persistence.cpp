@@ -237,7 +237,10 @@ static int write_peg_state(std::ofstream& file, CHash256& hasher)
 // the surviving transfers in order.
 static int write_private_pool_state(std::ofstream& file, CHash256& hasher)
 {
-    std::string lineOut = PrivatePoolSnapshotHex();
+    std::string lineOut;
+    // A snapshot error fails the state dump: writing "-" instead
+    // would checkpoint a non-empty pool as empty.
+    if (!PrivatePoolSnapshotHex(lineOut)) return -1;
     if (lineOut.empty()) lineOut = "-";
     hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
     file << lineOut << std::endl;
@@ -723,6 +726,9 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
             break;
 
         case FILETYPE_PRIVATEPOOL:
+            // Clear first like every other file type: an empty or
+            // missing-line file must not leave a stale pool live.
+            ResetPrivatePool();
             inputLineFunc = input_private_pool_string;
             break;
 

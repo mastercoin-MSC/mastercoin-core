@@ -19,8 +19,12 @@ namespace mastercore
 void InitPrivatePool();
 /** Reset the pool to genesis (clear_all_state / startclean). */
 void ResetPrivatePool();
-/** Hex of the pool WAL snapshot for persistence (empty pre-genesis). */
-std::string PrivatePoolSnapshotHex();
+/** Hex of the pool WAL snapshot for persistence, into `out` (empty
+ *  for a genuinely empty pool). Returns false on an FFI snapshot
+ *  error and leaves `out` empty: an error must never alias to the
+ *  empty-pool snapshot, so callers have to fail closed instead of
+ *  persisting, hashing or rolling back to an empty pool. */
+bool PrivatePoolSnapshotHex(std::string& out);
 /** Restore the pool from a hex WAL snapshot; false keeps old state. */
 bool RestorePrivatePoolHex(const std::string& hex);
 /** Shielded-pool supply for a property (0 when uninitialized). */

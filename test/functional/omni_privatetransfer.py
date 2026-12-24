@@ -6,28 +6,32 @@ default `mcpt-gen` on PATH; build it with
 `cargo build --release -p mastercoin-private-sender --bin mcpt-gen`).
 The helper owns a throwaway wallet file in the test tmpdir: its
 shield (P2PKH) address is funded with MSC (Property ID 1) and its
-carrier (P2WSH) address is funded with many small BTC UTXOs, one per
-520-byte witness chunk of the wire-encoded PrivateTransfer.
+carrier funding (P2WPKH) address is funded with small BTC UTXOs.
+Each scenario prints a two-transaction taproot carrier pair
+(`commit=` / `reveal=`): the commit funds the single-leaf P2TR
+output and must confirm before the reveal spends it script-path.
 
 Acceptance is asserted on the transparent side the node settles:
 Shield debits the shield address, Unshield credits it back, and the
 chained Unshield can only succeed if the Transfer's notes really
-entered the pool. The three refusal scenarios must leave every
-balance unchanged. (omni_gettransaction's `valid` flag cannot be
-used yet: populateRPCTransactionObject does not describe MCPT
-carrier transactions.)
+entered the pool. The three refusal scenarios are Unshields, so an
+acceptance would credit MSC and the balance-unchanged assertion
+actually binds. (omni_gettransaction's `valid` flag cannot be used
+yet: populateRPCTransactionObject does not describe MCPT carrier
+transactions.)
 """
 import os
+import shutil
 import subprocess
 from decimal import Decimal
 
-from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_framework import BitcoinTestFramework, SkipTest
 from test_framework.util import assert_equal
 
 AMOUNT = 100_000_000  # 1.00000000 MSC in base units
 EXODUS_CROWDSALE = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
-CARRIER_UTXOS = 650   # > max wire chunks: 262144 proof bytes / 520
-CARRIER_VALUE = Decimal("0.005")
+FUNDING_UTXOS = 40    # each scenario consumes only a few, change recycles
+FUNDING_VALUE = Decimal("0.005")
 
 
 def mcpt_gen(*args):
@@ -43,6 +47,9 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
+        if shutil.which(os.environ.get("MCPT_GEN", "mcpt-gen")) is None:
+            raise SkipTest("mcpt-gen helper not found (set MCPT_GEN); build it with "
+                           "cargo build --release -p mastercoin-private-sender --bin mcpt-gen")
 
     def msc(self, addr):
         return Decimal(self.nodes[0].omni_getbalance(addr, 1)["balance"])
@@ -50,17 +57,21 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
     def run_scenario(self, name, shield):
         node = self.nodes[0]
         before = self.msc(shield)
-        raw = mcpt_gen("scenario", "--state", self.state, "--name", name,
-                       "--amount", str(AMOUNT), "--utxos", self.utxos)
-        txid = node.sendrawtransaction(raw)
+        pair = dict(line.split("=", 1) for line in mcpt_gen(
+            "scenario", "--state", self.state, "--name", name,
+            "--amount", str(AMOUNT), "--utxos", self.utxos).splitlines())
+        commit_txid = node.sendrawtransaction(pair["commit"])
+        self.generate(node, 1)  # commit must confirm: reveal spends its P2TR output
+        reveal_txid = node.sendrawtransaction(pair["reveal"])
         self.generate(node, 1)
-        # The BTC change output is a fresh carrier UTXO for later runs.
-        tx = node.getrawtransaction(txid, True)
-        change = tx["vout"][0]
-        sats = int(Decimal(str(change["value"])) * 10**8)
+        # Recycle BTC change (commit vout 1, reveal vout 0) as carrier
+        # funding UTXOs for later scenarios.
         with open(self.utxos, "a") as f:
-            f.write(f"{txid}:{change['n']}:{sats}\n")
-        self.log.info(f"scenario {name}: txid={txid} shield MSC {before} -> {self.msc(shield)}")
+            for txid, change_n in ((commit_txid, 1), (reveal_txid, 0)):
+                change = node.getrawtransaction(txid, True)["vout"][change_n]
+                sats = int(Decimal(str(change["value"])) * 10**8)
+                f.write(f"{txid}:{change['n']}:{sats}\n")
+        self.log.info(f"scenario {name}: reveal={reveal_txid} shield MSC {before} -> {self.msc(shield)}")
         return before, self.msc(shield)
 
     def run_test(self):
@@ -81,8 +92,8 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
         self.generate(node, 1)
         assert_equal(self.msc(shield), Decimal("2"))
 
-        # Fund the carrier P2WSH address with many small UTXOs in one tx.
-        raw = node.createrawtransaction([], [{carrier: CARRIER_VALUE}] * CARRIER_UTXOS)
+        # Fund the carrier P2WPKH address with small UTXOs in one tx.
+        raw = node.createrawtransaction([], [{carrier: FUNDING_VALUE}] * FUNDING_UTXOS)
         funded = node.fundrawtransaction(raw)
         signed = node.signrawtransactionwithwallet(funded["hex"])
         fund_txid = node.sendrawtransaction(signed["hex"])
@@ -102,7 +113,12 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
         before, after = self.run_scenario("unshield", shield)
         assert_equal(after, before + Decimal("0.25"))
 
-        # Refusals must not move any MSC balance.
+        # Refusals must not move any MSC balance. Each scenario is an
+        # Unshield, so accepting one would credit 0.25 MSC (0.5 for
+        # over-reserve, whose wire delta is edited past pool supply):
+        # these assertions fail if the node lets any of them through.
+        # Order matters: reused-nullifier replays the accepted
+        # Unshield's wire saved by mcpt-gen.
         for name in ("bad-proof", "reused-nullifier", "over-reserve-unshield"):
             before, after = self.run_scenario(name, shield)
             assert_equal(after, before)

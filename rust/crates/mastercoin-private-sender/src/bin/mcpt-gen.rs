@@ -34,13 +34,18 @@ fn run(args: Vec<String>) -> SResult<()> {
             let (wire, apply) = match name.as_str() {
                 "shield" => { let p = w.prepare_shield(ASSET_MSC, amount, None)?; let b = wire_of(w.network, &p.pt); w.apply_prepared(&p); (b, true) }
                 "transfer" => { let p = w.prepare_transfer(ASSET_MSC, amount / 2, w.stark_keypair().1)?;
+                    let b = wire_of(w.network, &p.pt); w.apply_prepared(&p); (b, true) }
+                // The refusal scenarios below are Unshields on
+                // purpose: an accepted Unshield credits MSC on L1,
+                // so the functional test's balance-unchanged
+                // assertion actually binds (an accepted Transfer
+                // would move no MSC and pass it vacuously).
+                "unshield" => { let p = w.prepare_unshield(ASSET_MSC, amount / 4, w.btc_key()?.compressed_pubkey())?;
                     let b = wire_of(w.network, &p.pt); std::fs::write(&lastwire, hex::encode(&b)).map_err(|e| e.to_string())?;
                     w.apply_prepared(&p); (b, true) }
-                "unshield" => { let p = w.prepare_unshield(ASSET_MSC, amount / 4, w.btc_key()?.compressed_pubkey())?;
-                    let b = wire_of(w.network, &p.pt); w.apply_prepared(&p); (b, true) }
-                "bad-proof" => { let p = w.prepare_transfer(ASSET_MSC, amount / 4, w.stark_keypair().1)?;
+                "bad-proof" => { let p = w.prepare_unshield(ASSET_MSC, amount / 4, w.btc_key()?.compressed_pubkey())?;
                     let mut b = wire_of(w.network, &p.pt); let n = b.len(); b[n - 1] ^= 1; (b, false) }
-                "reused-nullifier" => { let h = std::fs::read_to_string(&lastwire).map_err(|_| "run transfer first")?;
+                "reused-nullifier" => { let h = std::fs::read_to_string(&lastwire).map_err(|_| "run unshield first")?;
                     (hex::decode(h.trim()).map_err(|_| "bad lastwire")?, false) }
                 // An honest over-reserve Unshield cannot be proved
                 // (conservation caps delta at the spent notes, which

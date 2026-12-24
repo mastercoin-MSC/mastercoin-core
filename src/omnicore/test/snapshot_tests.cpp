@@ -4,6 +4,7 @@
 
 #include <omnicore/consensushash.h>
 #include <omnicore/dbbase.h>
+#include <omnicore/persistence.h>
 #include <omnicore/dbspinfo.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/privatetransfer.h>
@@ -330,18 +331,58 @@ BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_spinfo_fields_outside_legacy
     BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_BOB, g_property, BALANCE), 0);
 }
 
-// Forged privatepool payload refused: the shielded-pool WAL line is
-// replaced with attacker bytes and both self-consistency hash layers
-// are repaired, so file verification passes with the genuine oracle.
-// The forged WAL either fails to replay at restore or, if it replayed,
-// changes the pool line the snapshot state hash commits to (Stage 9);
-// either way the import must be refused and the partially restored
-// state (balances and pool alike) discarded in full. Dropping
-// "privatepool" from the snapshot payload set, or accepting a pool
-// the state hash does not bind, breaks this case.
+// One framed PegInCredited WAL record (ledger-core wal.rs: length ||
+// tag || payload || FNV-1a-32, payload's first byte repeats the tag).
+// Replays cleanly against an empty pool, crediting a ledger balance
+// no L1 tally backs — exactly the forged pool an attacker wants a
+// snapshot import to adopt.
+std::vector<unsigned char> ForgedPoolWal()
+{
+    std::vector<unsigned char> tagPayload;
+    tagPayload.push_back(0x01); // tag: PegInCredited
+    tagPayload.push_back(0x01); // payload domain byte
+    tagPayload.insert(tagPayload.end(), 36, 0xaa); // deposit id
+    tagPayload.push_back(0x02); // account: compressed-pubkey-shaped
+    tagPayload.insert(tagPayload.end(), 32, 0x11);
+    const uint32_t asset = 1;
+    for (int i = 3; i >= 0; --i) tagPayload.push_back(static_cast<unsigned char>(asset >> (8 * i)));
+    const uint64_t amount = 500000000;
+    for (int i = 7; i >= 0; --i) tagPayload.push_back(static_cast<unsigned char>(amount >> (8 * i)));
+    tagPayload.push_back(0x00); // no exit pre-commitment
+    uint32_t checksum = 0x811c9dc5;
+    for (unsigned char b : tagPayload) checksum = (checksum ^ b) * 0x01000193;
+    std::vector<unsigned char> record;
+    const uint32_t len = static_cast<uint32_t>(tagPayload.size());
+    for (int i = 3; i >= 0; --i) record.push_back(static_cast<unsigned char>(len >> (8 * i)));
+    record.insert(record.end(), tagPayload.begin(), tagPayload.end());
+    for (int i = 3; i >= 0; --i) record.push_back(static_cast<unsigned char>(checksum >> (8 * i)));
+    return record;
+}
+
+// Forged privatepool payload refused by the Stage 9 pool binding:
+// the shielded-pool WAL line is replaced with an attacker WAL that
+// replays cleanly (asserted below, so this case cannot silently
+// degrade into a decode refusal) and both self-consistency hash
+// layers are repaired, so file verification passes with the genuine
+// oracle and restore adopts the forged pool. Only the snapshot state
+// hash committing to the pool line (Stage 9 in consensushash.cpp)
+// can still refuse: deleting Stage 9, dropping "privatepool" from
+// the snapshot payload set, or aliasing the pool line to the empty
+// pool makes this import succeed and fails this case. The partially
+// restored state (balances and pool alike) must be discarded in full.
 BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_privatepool_payload)
 {
     PopulateState(*this);
+
+    const std::string forgedHex = HexStr(ForgedPoolWal());
+    // The forged WAL must restore and round-trip verbatim; if the WAL
+    // format moves, fail here rather than passing on a decode error.
+    BOOST_REQUIRE_MESSAGE(RestorePrivatePoolHex(forgedHex), "forged WAL must replay cleanly");
+    std::string roundTrip;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(roundTrip));
+    BOOST_REQUIRE_EQUAL(roundTrip, forgedHex);
+    ResetPrivatePool();
+
     const uint256 oracleHash = GetSnapshotStateHash();
     const CBlockIndex* tip = GetActiveChain().Tip();
     std::string error;
@@ -353,7 +394,10 @@ BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_privatepool_payload)
     bool edited = false;
     for (std::string& line : lines) {
         if (line.empty() || line[0] == '!' || line[0] == '#') continue;
-        line = "deadbeefdeadbeef";
+        // The genuine line is "-" (empty pool in this fixture): any
+        // other original would mean the fixture changed under us.
+        BOOST_REQUIRE_EQUAL(line, "-");
+        line = forgedHex;
         edited = true;
     }
     BOOST_REQUIRE(edited);
@@ -369,7 +413,32 @@ BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_privatepool_payload)
     BOOST_CHECK_EQUAL(importedHeight, -1);
     BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 0);
     BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_BOB, g_property, BALANCE), 0);
-    BOOST_CHECK(PrivatePoolSnapshotHex().empty());
+    std::string poolAfter;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(poolAfter));
+    BOOST_CHECK(poolAfter.empty());
+}
+
+// Restoring an empty privatepool state file clears the pool: every
+// other file type clears its in-memory state before loading lines,
+// and a privatepool file with no data line must not leave a stale
+// pool live (it would survive a reorg rewind that should have
+// emptied it). Removing the ResetPrivatePool() in
+// RestoreInMemoryState's FILETYPE_PRIVATEPOOL case fails this.
+BOOST_AUTO_TEST_CASE(restore_empty_privatepool_file_clears_pool)
+{
+    BOOST_REQUIRE(RestorePrivatePoolHex(HexStr(ForgedPoolWal())));
+    std::string before;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(before));
+    BOOST_REQUIRE(!before.empty());
+
+    const fs::path emptyPath = dir / "privatepool-empty.dat";
+    fs::create_directories(dir);
+    WriteLines(emptyPath, {});
+    BOOST_REQUIRE_EQUAL(RestoreInMemoryState(emptyPath.string(), FILETYPE_PRIVATEPOOL, false), 0);
+
+    std::string after;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(after));
+    BOOST_CHECK(after.empty());
 }
 
 // Forged manifest state_hash label refused at the anchor: the oracle

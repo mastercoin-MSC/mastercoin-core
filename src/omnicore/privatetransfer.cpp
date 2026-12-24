@@ -28,6 +28,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
+#include <omnicore/utilsbitcoin.h>
 
 #include <chainparams.h>
 #include <coins.h>
@@ -186,7 +187,10 @@ const std::vector<unsigned char>* CandidateLeaf(const CTransaction& tx)
 std::string PubkeyAddress(const unsigned char* pk33)
 {
     CPubKey pk(pk33, pk33 + 33);
-    if (!pk.IsValid() || !pk.IsCompressed()) return "";
+    // IsFullyValid (on-curve), not IsValid (length only): an
+    // off-curve Unshield bound_account has no private key, so
+    // crediting its address would burn the released funds.
+    if (!pk.IsFullyValid() || !pk.IsCompressed()) return "";
     return EncodeDestination(PKHash(pk));
 }
 
@@ -203,14 +207,17 @@ void ResetPrivatePool()
     InitPrivatePool();
 }
 
-std::string PrivatePoolSnapshotHex()
+bool PrivatePoolSnapshotHex(std::string& out)
 {
+    out.clear();
     EnsurePool();
     const int64_t need = mcpt_snapshot(nullptr, 0);
-    if (need <= 0) return "";
+    if (need < 0) return false; // FFI error, never an empty pool
+    if (need == 0) return true;
     std::vector<unsigned char> buf(static_cast<size_t>(need));
-    if (mcpt_snapshot(buf.data(), buf.size()) != need) return "";
-    return HexStr(buf);
+    if (mcpt_snapshot(buf.data(), buf.size()) != need) return false;
+    out = HexStr(buf);
+    return true;
 }
 
 bool RestorePrivatePoolHex(const std::string& hex)
@@ -370,11 +377,19 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
     }
     if (mode == MODE_TRANSFER && delta != 0) return -1;
 
-    // Snapshot the pool before it moves so a post-pool tally
-    // failure can be rolled back. Taking the snapshot is a copy of
-    // the WAL bytes, not a replay; on an FFI refusal nothing here
-    // is restored (the FFI restores its own cloned state, B-12).
-    const std::string poolBefore = PrivatePoolSnapshotHex();
+    // For Shield/Unshield, snapshot the pool before it moves so a
+    // post-pool tally failure can be rolled back. A Transfer has
+    // no transparent settlement to roll back, so don't pay the
+    // whole-WAL copy (nor a spurious refusal) for one. On an FFI
+    // refusal nothing here is restored (the FFI restores its own
+    // pre-call state, B-12). A snapshot error refuses the carrier:
+    // proceeding without a rollback point, or with one that aliases
+    // to an empty pool, could diverge pool and tallies.
+    std::string poolBefore;
+    if (mode != MODE_TRANSFER && !PrivatePoolSnapshotHex(poolBefore)) {
+        PrintToLog("MCPT: pool snapshot failed before apply in tx %s\n", tx.GetHash().ToString());
+        return -1;
+    }
 
     const int32_t rc = mcpt_apply_private_transfer(wire.data(), wire.size(), fundingPtr);
     if (rc != MCPT_OK) {
@@ -397,8 +412,10 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
     }
     if (!settled) {
         if (!RestorePrivatePoolHex(poolBefore)) {
-            PrintToLog("MCPT: FATAL pool rollback failed after tally failure in tx %s\n",
-                       tx.GetHash().ToString());
+            // Pool and tallies have diverged and cannot be repaired
+            // in place: processing further blocks would extend a
+            // corrupt consensus state, so abort for a reparse.
+            MayAbortNode("MCPT: pool rollback failed after tally failure in tx " + tx.GetHash().ToString());
             return -4;
         }
         PrintToLog("MCPT: tally settlement failed, pool rolled back in tx %s\n",
