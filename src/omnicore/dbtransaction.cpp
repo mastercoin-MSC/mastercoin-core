@@ -44,8 +44,29 @@ struct COutPointCompression {
     }
 };
 
+// Witness stacks are stored under a separate 'w' key (see
+// RecordTransaction) so pre-#751 databases stay readable; the
+// compressed record below still skips scriptWitness.
+struct CTxWitnessKey {
+    static constexpr uint8_t prefix = 'w';
+    const uint256& txid;
+
+    SERIALIZE_METHODS(CTxWitnessKey, obj) {
+        READWRITE(obj.txid);
+    }
+};
+
+struct CTxWitnessValue {
+    //! One witness stack per input, in vin order.
+    std::vector<std::vector<std::vector<unsigned char>>> stacks;
+
+    SERIALIZE_METHODS(CTxWitnessValue, obj) {
+        READWRITE(obj.stacks);
+    }
+};
+
 struct TxInCompression {
-    // scriptWitness isn't serialized to save space
+    // scriptWitness isn't serialized to save space (stored separately, see above)
     FORMATTER_METHODS(CTxIn, obj) {
         READWRITE(Using<COutPointCompression>(obj.prevout));
         READWRITE(Using<ScriptCompression>(obj.scriptSig));
@@ -92,6 +113,16 @@ void COmniTransactionDB::RecordTransaction(const CTransaction& tx, int block, ui
     uint32_t processResult = processingResult < 0 ? -processingResult : 0;
     CTxInfoValue value{block, posInBlock, processResult, CMutableTransaction{tx}};
     Write(CTxInfoKey{tx.GetHash()}, value);
+    // Persist witness bytes (issue #751 private-transfer carriers
+    // live in P2WSH witnesses and must survive in this database).
+    bool hasWitness = false;
+    for (const CTxIn& in : tx.vin) hasWitness |= !in.scriptWitness.IsNull();
+    if (hasWitness) {
+        CTxWitnessValue wval;
+        wval.stacks.reserve(tx.vin.size());
+        for (const CTxIn& in : tx.vin) wval.stacks.push_back(in.scriptWitness.stack);
+        Write(CTxWitnessKey{tx.GetHash()}, wval);
+    }
     ++nWritten;
 }
 
@@ -104,6 +135,7 @@ void COmniTransactionDB::DeleteTransactions(const std::set<uint256>& txs)
     CDBaseIterator it{NewIterator()};
     for (auto& txid : txs) {
         batch.Delete(CTxInfoKey{txid});
+        batch.Delete(CTxWitnessKey{txid});
     }
     WriteBatch(batch);
 }
@@ -141,6 +173,12 @@ bool COmniTransactionDB::GetTransaction(const uint256& txid, CTransactionRef& tx
         return false;
     }
     blockHeight = value.blockHeight;
+    CTxWitnessValue wval;
+    if (Read(CTxWitnessKey{txid}, wval) && wval.stacks.size() == value.tx.vin.size()) {
+        for (size_t i = 0; i < value.tx.vin.size(); ++i) {
+            value.tx.vin[i].scriptWitness.stack = std::move(wval.stacks[i]);
+        }
+    }
     tx = MakeTransactionRef(std::move(value.tx));
     assert(txid == tx->GetHash());
     return true;
