@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/wallet_models.dart';
 import '../state/wallet_controller.dart';
 import '../theme/mastercoin_theme.dart';
+import '../utils/wallet_format.dart';
 
 class HomeShell extends StatefulWidget {
   final WalletController controller;
@@ -19,7 +20,7 @@ class _HomeShellState extends State<HomeShell> {
   // Send Studio controllers
   final _sendDestCtrl = TextEditingController();
   final _sendAssetCtrl = TextEditingController(text: '1');
-  final _sendAmountCtrl = TextEditingController(text: '100000000');
+  final _sendAmountCtrl = TextEditingController(text: '1.00');
   final _sendMemoCtrl = TextEditingController();
   String _selectedRail = 'shielded_pq';
   bool _requireQuantumSafe = true;
@@ -69,10 +70,19 @@ class _HomeShellState extends State<HomeShell> {
       setState(() => _destClassification = null);
       return;
     }
-    final cls = widget.controller.classifyAddress(trimmed);
+    // Instant local rail detection (no FFI round-trip) mirrors desktop.
+    final detected = detectAddressRail(trimmed);
+    AddressClassification? cls;
+    try {
+      cls = widget.controller.classifyAddress(trimmed);
+    } catch (_) {
+      cls = null;
+    }
     setState(() {
       _destClassification = cls;
-      if (cls.valid && cls.recommendedRail.isNotEmpty) {
+      if (detected.isKnown) {
+        _selectedRail = detected.railId;
+      } else if (cls != null && cls.valid && cls.recommendedRail.isNotEmpty) {
         _selectedRail = cls.recommendedRail;
       }
     });
@@ -147,7 +157,7 @@ class _HomeShellState extends State<HomeShell> {
         onDestinationSelected: (idx) => setState(() => _tab = idx),
         destinations: const [
           NavigationDestination(
-              icon: Icon(Icons.account_balance_wallet), label: 'Vault'),
+              icon: Icon(Icons.account_balance_wallet), label: 'Home'),
           NavigationDestination(icon: Icon(Icons.qr_code_2), label: 'Receive'),
           NavigationDestination(icon: Icon(Icons.send), label: 'Send'),
           NavigationDestination(icon: Icon(Icons.memory), label: 'QSB GPU'),
@@ -223,27 +233,35 @@ class _HomeShellState extends State<HomeShell> {
                 runSpacing: 8,
                 children: [
                   FilledButton.icon(
-                    onPressed: ctrl.syncPool,
-                    icon: const Icon(Icons.sync),
-                    label: const Text('Sync Pool'),
-                  ),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.white,
-                      side: const BorderSide(color: Colors.white54),
-                    ),
-                    onPressed: () => setState(() => _tab = 1),
-                    icon: const Icon(Icons.qr_code),
-                    label: const Text('Receive msc1…'),
-                  ),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.white,
-                      side: const BorderSide(color: Colors.white54),
-                    ),
+                    key: const Key('btn-home-send'),
                     onPressed: () => setState(() => _tab = 2),
                     icon: const Icon(Icons.send),
                     label: const Text('Send'),
+                  ),
+                  FilledButton.icon(
+                    key: const Key('btn-home-receive'),
+                    onPressed: () => setState(() => _tab = 1),
+                    icon: const Icon(Icons.qr_code),
+                    label: const Text('Receive'),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('btn-home-backup'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white54),
+                    ),
+                    onPressed: () => setState(() => _tab = 4),
+                    icon: const Icon(Icons.backup),
+                    label: const Text('Backup'),
+                  ),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white54),
+                    ),
+                    onPressed: ctrl.syncPool,
+                    icon: const Icon(Icons.sync),
+                    label: const Text('Sync Pool'),
                   ),
                 ],
               ),
@@ -258,28 +276,41 @@ class _HomeShellState extends State<HomeShell> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'Shielded Balances (0 vB L1)',
+                  'Balances',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 8),
+                for (final assetId in const ['1', '0', '31'])
+                  ListTile(
+                    key: Key('home-balance-$assetId'),
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(assetDisplay(assetId).label),
+                    trailing: Text(
+                      formatBalance(
+                          sess.balances[assetId] ?? 0,
+                          assetDisplay(assetId).symbol),
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ...sess.balances.entries
+                    .where((e) => !const {'0', '1', '31'}.contains(e.key))
+                    .map(
+                      (e) => ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(assetDisplay(e.key).label),
+                        trailing: Text(
+                          formatBalance(
+                              e.value, assetDisplay(e.key).symbol),
+                          style: const TextStyle(fontFamily: 'monospace'),
+                        ),
+                      ),
+                    ),
                 if (sess.balances.isEmpty)
                   const Text(
                     'No shielded notes yet. Tap Receive to share your universal msc1... address or Sync Pool.',
-                  )
-                else
-                  ...sess.balances.entries.map(
-                    (e) => ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(e.key == '0'
-                          ? 'Native BTC / sBTC (Asset #0)'
-                          : e.key == '1'
-                              ? 'Mastercoin MSC (Asset #1)'
-                              : 'Property #${e.key}'),
-                      trailing: Text(
-                        '${e.value} base units',
-                        style: const TextStyle(fontFamily: 'monospace'),
-                      ),
-                    ),
                   ),
                 const Divider(),
                 Align(
@@ -325,19 +356,18 @@ class _HomeShellState extends State<HomeShell> {
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: SelectableText(
-                    sess.address.length > 120
-                        ? '${sess.address.substring(0, 64)}…${sess.address.substring(sess.address.length - 32)} (${sess.address.length} chars)'
-                        : sess.address,
+                    sess.address,
                     key: const Key('primary-msc1-address'),
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
                 ),
                 const SizedBox(height: 10),
                 FilledButton.icon(
+                  key: const Key('btn-copy-primary-address'),
                   onPressed: () =>
                       _copy(sess.address, 'universal msc1... address'),
                   icon: const Icon(Icons.copy),
-                  label: const Text('Copy Universal msc1... Address'),
+                  label: const Text('Copy Address'),
                 ),
               ],
             ),
@@ -436,7 +466,7 @@ class _HomeShellState extends State<HomeShell> {
                   onChanged: _onDestChanged,
                   maxLines: 2,
                   decoration: const InputDecoration(
-                    labelText: 'Recipient (msc1…, qsbt1…, or tb1q…/bc1…)',
+                    labelText: 'Recipient (msc1…, qs1…, or bc1…)',
                     hintText: 'Auto-detects rail & quantum safety',
                   ),
                 ),
@@ -453,6 +483,16 @@ class _HomeShellState extends State<HomeShell> {
                       _destClassification!.valid
                           ? _destClassification!.label
                           : (_destClassification!.error ?? 'Invalid address'),
+                    ),
+                  ),
+                ],
+                if (detectAddressRail(_sendDestCtrl.text).isKnown) ...[
+                  const SizedBox(height: 8),
+                  Chip(
+                    key: const Key('detected-rail-badge'),
+                    avatar: const Icon(Icons.bolt, size: 18),
+                    label: Text(
+                      'Rail: ${detectAddressRail(_sendDestCtrl.text).label}',
                     ),
                   ),
                 ],
@@ -489,10 +529,14 @@ class _HomeShellState extends State<HomeShell> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: TextField(
+                        key: const Key('send-amount-input'),
                         controller: _sendAmountCtrl,
-                        keyboardType: TextInputType.number,
+                        keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true),
                         decoration: const InputDecoration(
-                            labelText: 'Amount (base units)'),
+                          labelText: 'Amount (e.g. 1.25)',
+                          hintText: 'Up to 8 decimal places',
+                        ),
                       ),
                     ),
                   ],
@@ -566,11 +610,23 @@ class _HomeShellState extends State<HomeShell> {
                   onPressed: est.blockedByQuantumGuard
                       ? null
                       : () {
+                          final atomic =
+                              tryParseDecimalToAtomic(_sendAmountCtrl.text);
+                          if (atomic == null || atomic <= 0) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  'Enter a valid amount with up to 8 decimal places.',
+                                ),
+                              ),
+                            );
+                            return;
+                          }
                           if (_selectedRail == 'shielded_pq') {
                             ctrl.sendShielded(
                               address: _sendDestCtrl.text.trim(),
                               assetId: int.tryParse(_sendAssetCtrl.text) ?? 1,
-                              amount: int.tryParse(_sendAmountCtrl.text) ?? 0,
+                              amount: atomic,
                               memo: _sendMemoCtrl.text,
                               batched: _batchedEpoch,
                             );
