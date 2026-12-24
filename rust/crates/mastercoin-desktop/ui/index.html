@@ -36,6 +36,7 @@
       <nav class="nav" role="tablist">
         <button class="nav-btn active" data-view="overview" type="button">Home</button>
         <button class="nav-btn" data-view="send" type="button">Send</button>
+        <button class="nav-btn" data-view="hardware" type="button">Hardware &amp; Signers</button>
         <button class="nav-btn nav-advanced" data-view="quantum-wizard" type="button">Quantum Wizard</button>
         <button class="nav-btn" data-view="contacts" type="button">Contacts</button>
         <div class="nav-section nav-advanced">Protocol Tools</div>
@@ -45,7 +46,8 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div class="pill" id="global-status">Checking daemons…</div>
+        <div class="pill" id="global-status">Checking wallet…</div>
+        <button class="btn secondary full" id="btn-wallet-lock" type="button" style="display:none;">Lock Wallet</button>
         <button class="btn secondary full" id="btn-refresh-all" type="button">Refresh Health</button>
         <button class="btn secondary full" id="btn-mode-toggle" type="button">Mode: Simple</button>
       </div>
@@ -58,6 +60,114 @@
           <h1>Home</h1>
           <p>Choose your exact privacy, fee, and quantum-safety rail on every send — all traffic stays strictly on loopback.</p>
         </header>
+
+        <!-- METAWALLET-STYLE 1-CLICK WALLET SETUP / UNLOCK -->
+        <article class="card onboarding-card" id="wallet-onboarding-card" style="display:none;">
+          <div class="hero-top">
+            <div>
+              <div class="card-kicker" id="onb-kicker">Mastercoin Shielded Wallet</div>
+              <h2 id="onb-title">Get Started in One Click</h2>
+              <p class="muted" id="onb-subtitle">Create an encrypted local wallet or import your recovery phrase — no terminal flags or manual tokens needed.</p>
+            </div>
+            <div class="onb-tabs" id="onb-tabs">
+              <button class="onb-tab active" id="tab-onb-create" type="button">Create New Wallet</button>
+              <button class="onb-tab" id="tab-onb-import" type="button">Import Wallet</button>
+            </div>
+          </div>
+
+          <!-- UNLOCK PANEL (returning user) -->
+          <div id="onb-panel-unlock" style="display:none;">
+            <p class="muted" style="margin:0 0 8px;">Saved encrypted wallet: <code id="onb-wallet-path"></code></p>
+            <div class="row">
+              <label class="field grow">
+                <span>Wallet Password</span>
+                <input id="onb-unlock-pass" type="password" autocomplete="current-password" placeholder="Enter your wallet password" />
+              </label>
+              <button class="btn" id="btn-onb-unlock" type="button">Unlock Wallet</button>
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <button class="btn secondary" id="btn-onb-switch-import" type="button">Import or Create Different Wallet</button>
+            </div>
+          </div>
+
+          <!-- CREATE PANEL (first run) -->
+          <div id="onb-panel-create" style="display:none;">
+            <div class="row">
+              <label class="field grow">
+                <span>Create Password (min 8 chars)</span>
+                <input id="onb-create-pass" type="password" autocomplete="new-password" placeholder="Choose a strong local password" />
+              </label>
+              <label class="field grow">
+                <span>Confirm Password</span>
+                <input id="onb-create-pass2" type="password" autocomplete="new-password" placeholder="Re-enter password" />
+              </label>
+            </div>
+            <div class="row" id="onb-create-overwrite-row" style="display:none; margin-top:6px;">
+              <label class="toggle">
+                <input id="onb-create-overwrite" type="checkbox" />
+                <span><strong>Replace existing saved wallet</strong> on this network</span>
+              </label>
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <button class="btn" id="btn-onb-create" type="button">Create Private Wallet</button>
+            </div>
+          </div>
+
+          <!-- IMPORT PANEL -->
+          <div id="onb-panel-import" style="display:none;">
+            <label class="field">
+              <span>24-Word (or 12-Word) Recovery Phrase — or <code>mscseed1...</code> Code</span>
+              <textarea id="onb-import-code" rows="3" autocomplete="off" placeholder="Enter your 24-word or 12-word BIP-39 recovery phrase separated by spaces (or paste a mscseed1... code)"></textarea>
+            </label>
+            <div class="row" style="margin-top:6px;">
+              <label class="field grow">
+                <span>Or Encrypted Backup File (<code>.mcw</code>)</span>
+                <input id="onb-import-file" type="file" accept=".mcw,application/octet-stream" />
+              </label>
+              <label class="field grow">
+                <span>Backup File Password (if different)</span>
+                <input id="onb-import-mcw-pass" type="password" autocomplete="current-password" placeholder="Leave blank if same as local password" />
+              </label>
+            </div>
+            <div class="row" style="margin-top:6px;">
+              <label class="field grow">
+                <span>Set Local Unlock Password (min 8 chars)</span>
+                <input id="onb-import-pass" type="password" autocomplete="new-password" placeholder="Password to unlock on this device" />
+              </label>
+            </div>
+            <div class="row" id="onb-import-overwrite-row" style="display:none; margin-top:6px;">
+              <label class="toggle">
+                <input id="onb-import-overwrite" type="checkbox" />
+                <span><strong>Replace existing saved wallet</strong> on this network</span>
+              </label>
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <button class="btn" id="btn-onb-import" type="button">Import &amp; Unlock Wallet</button>
+            </div>
+          </div>
+
+          <!-- RECOVERY PHRASE BACKUP CONFIRMATION (shown once right after create) -->
+          <div id="onb-panel-seed" style="display:none;">
+            <div class="compliance-box warn" style="margin-bottom:10px;">
+              <strong>Write down your 24-word Recovery Phrase offline now.</strong> Anyone with these 24 words can spend your funds, and it is the only way to recover your wallet on any Mac, Windows, Linux, or Mobile device.
+            </div>
+            <div class="word-grid" id="onb-seed-grid"></div>
+            <details class="crypto-details" style="margin-top:8px;">
+              <summary>Advanced: Show compact <code>mscseed1...</code> recovery code</summary>
+              <div class="seed-box" id="onb-seed-value" style="margin-top:6px;"></div>
+            </details>
+            <div class="row" style="margin-top:10px;">
+              <button class="btn secondary" id="btn-onb-copy-seed" type="button">Copy 24-Word Phrase</button>
+              <label class="toggle">
+                <input id="onb-seed-saved-ack" type="checkbox" />
+                <span>I wrote down my 24-word recovery phrase offline</span>
+              </label>
+              <button class="btn" id="btn-onb-seed-done" type="button" disabled>Continue to Wallet</button>
+            </div>
+          </div>
+
+          <p class="muted" id="onb-status" style="margin:4px 0 0;"></p>
+        </article>
 
         <article class="card portfolio-card">
           <div class="card-kicker">Your Balance</div>
@@ -95,7 +205,8 @@
             <span class="badge emerald">Shielded: ML-KEM-768 + Shuffled Epoch Batch</span>
             <span class="badge emerald">Commerce: Private Checkout + Ephemeral 2-of-3 Escrow</span>
             <span class="badge cyan">L1 Quantum: QSB Config A HORS (Signet)</span>
-            <span class="badge cyan" id="svc-tor-badge">Tor SOCKS5: Not Configured</span>
+            <span class="badge cyan" id="svc-tor-badge">Tor SOCKS5: Checking…</span>
+            <button class="btn secondary btn-compact" id="btn-enable-tor" type="button" style="display:none;">Enable Tor</button>
           </div>
         </article>
 
@@ -249,6 +360,146 @@
               <p class="mono muted" id="rcpt-crypto-stack">—</p>
             </details>
           </aside>
+        </div>
+      </section>
+
+      <!-- HARDWARE WALLETS & EXTERNAL SIGNERS -->
+      <section class="view" id="view-hardware">
+        <header class="view-header">
+          <h1>Hardware Wallets &amp; External Signers</h1>
+          <p>Sign Mastercoin L1 transfers with <strong>Trezor, Ledger, Coldcard, BitBox02, Blockstream Jade, Keystone, SeedSigner, or Passport</strong> — over USB (HWI) or 100% air-gapped BIP-174 PSBT.</p>
+          <div class="posture-badges">
+            <span class="badge emerald">USB Signers: Trezor · Ledger · Coldcard · BitBox02 · Jade</span>
+            <span class="badge cyan">Air-Gapped PSBT: Coldcard SD/QR · SeedSigner · Keystone · Passport · Sparrow</span>
+          </div>
+        </header>
+
+        <div class="grid-2">
+          <article class="card">
+            <div class="card-kicker">USB Hardware Wallet Bridge (macOS · Windows · Linux)</div>
+            <h3>1. Connect USB Hardware Wallet</h3>
+            <p class="muted">Auto-detects plugged-in Trezor, Ledger, Coldcard, BitBox02, and Jade devices via Bitcoin Core <code>hwi</code>. Private keys never leave your hardware device.</p>
+            <div class="row">
+              <button class="btn" id="btn-hw-scan" type="button">Scan USB Devices</button>
+              <span class="badge cyan" id="hw-hwi-badge">HWI: Checking…</span>
+            </div>
+            <div id="hw-devices-list" class="contacts-list"></div>
+            <p class="muted" id="hw-scan-status" style="margin:0;">Click “Scan USB Devices” to detect connected Trezor/Ledger/Coldcard/BitBox02/Jade hardware.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">Zero Hot Keys · Watch-Only &amp; Cold Signers</div>
+            <h3>2. Watch-Only Wallets (xpub / Output Descriptor)</h3>
+            <p class="muted">Track balances and build unsigned PSBTs from any hardware wallet's public descriptor or xpub. Private keys (<code>xprv</code> / <code>tprv</code> / seeds) are automatically blocked.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Wallet Label</span>
+                <input id="hw-wo-label" type="text" placeholder="e.g. Trezor Safe 5 Vault" />
+              </label>
+              <label class="field">
+                <span>Signer</span>
+                <select id="hw-wo-kind">
+                  <option value="trezor">Trezor</option>
+                  <option value="ledger">Ledger</option>
+                  <option value="coldcard">Coldcard</option>
+                  <option value="bitbox02">BitBox02</option>
+                  <option value="jade">Blockstream Jade</option>
+                  <option value="keystone">Keystone</option>
+                  <option value="seedsigner">SeedSigner</option>
+                  <option value="passport">Foundation Passport</option>
+                  <option value="sparrow">Sparrow</option>
+                  <option value="watch_only">Watch-Only</option>
+                </select>
+              </label>
+              <label class="field" style="max-width:130px;">
+                <span>Fingerprint (opt)</span>
+                <input id="hw-wo-fp" type="text" placeholder="d34db33f" maxlength="8" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Public Descriptor or Extended Public Key (<code>wpkh(...)</code> / <code>tr(...)</code> / <code>xpub</code> / <code>tpub</code>)</span>
+              <textarea id="hw-wo-desc" rows="2" placeholder="wpkh([d34db33f/84h/1h/0h]tpub.../0/*)"></textarea>
+            </label>
+            <div class="row">
+              <button class="btn" id="btn-hw-wo-save" type="button">Add Watch-Only Wallet</button>
+            </div>
+            <div id="hw-wo-list" class="contacts-list"></div>
+            <p class="muted" id="hw-wo-status" style="margin:0;"></p>
+          </article>
+        </div>
+
+        <div class="grid-2" style="margin-top:16px;">
+          <article class="card">
+            <div class="card-kicker">Universal BIP-174 PSBT Builder · Safe Class C Ordering</div>
+            <h3>3. Build Unsigned Mastercoin PSBT</h3>
+            <p class="muted">Builds an unsigned BIP-174 PSBT for any hardware wallet with <code>OP_RETURN</code> first, optional BTC change second, and recipient <strong>always highest vout</strong> (never misroutes tokens).</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Funding UTXO txid (64 hex)</span>
+                <input id="hw-psbt-txid" type="text" placeholder="64-hex confirmed UTXO txid" />
+              </label>
+              <label class="field" style="max-width:90px;">
+                <span>vout</span>
+                <input id="hw-psbt-vout" type="number" min="0" value="0" />
+              </label>
+              <label class="field" style="max-width:140px;">
+                <span>UTXO Value (sats)</span>
+                <input id="hw-psbt-inval" type="number" min="1000" value="100000" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Input Address (matches funding UTXO)</span>
+              <input id="hw-psbt-inaddr" type="text" placeholder="tb1q... / bc1q..." />
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Recipient Address</span>
+                <input id="hw-psbt-recip" type="text" placeholder="Recipient tb1q... / bc1q..." />
+              </label>
+              <label class="field grow">
+                <span>Change Address (blank = input addr)</span>
+                <input id="hw-psbt-change" type="text" placeholder="Optional change address" />
+              </label>
+            </div>
+            <div class="row">
+              <label class="field grow">
+                <span>Property ID (1 = MSC)</span>
+                <input id="hw-psbt-prop" type="number" min="1" value="1" />
+              </label>
+              <label class="field grow">
+                <span>Amount (base units)</span>
+                <input id="hw-psbt-amt" type="number" min="1" value="100000000" />
+              </label>
+              <label class="field grow">
+                <span>Miner Fee (sats)</span>
+                <input id="hw-psbt-fee" type="number" min="150" value="1000" />
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-hw-psbt-build" type="button">Build Unsigned PSBT</button>
+              <button class="btn secondary" id="btn-hw-psbt-copy" type="button" style="display:none;">Copy Base64 PSBT</button>
+              <button class="btn secondary" id="btn-hw-psbt-download" type="button" style="display:none;">Download .psbt</button>
+            </div>
+            <pre class="out" id="out-hw-psbt-build">Build an unsigned PSBT to sign on Trezor, Ledger, Coldcard, SeedSigner, Keystone, or Passport…</pre>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">Air-Gapped &amp; USB Verification</div>
+            <h3>4. Inspect or Sign PSBT</h3>
+            <p class="muted">Paste a base64 PSBT or load a <code>.psbt</code> file from SD card / QR to verify decoded Mastercoin Class C details and hardware signatures before broadcast.</p>
+            <label class="field">
+              <span>Load <code>.psbt</code> File (optional)</span>
+              <input id="hw-psbt-file" type="file" accept=".psbt,application/octet-stream" />
+            </label>
+            <label class="field">
+              <span>PSBT Base64 (<code>cHNidP8...</code>)</span>
+              <textarea id="hw-psbt-input" rows="5" placeholder="cHNidP8..."></textarea>
+            </label>
+            <div class="row">
+              <button class="btn" id="btn-hw-psbt-inspect" type="button">Inspect &amp; Audit PSBT</button>
+            </div>
+            <pre class="out" id="out-hw-psbt-inspect">Signature progress, decoded Mastercoin Class C transfer, and recipient vout appear here…</pre>
+          </article>
         </div>
       </section>
 
@@ -841,16 +1092,56 @@
     
       <div class="modal-overlay" id="receive-modal" style="display:none;">
         <div class="modal-card">
-          <h2>Receive</h2>
-          <p class="muted">Your private Mastercoin address &mdash; share it to get paid.</p>
+          <div class="modal-head">
+            <div>
+              <h2 style="margin:0;">Receive</h2>
+              <p class="muted" style="margin:4px 0 0;">Your private Mastercoin address &mdash; share it to get paid.</p>
+            </div>
+          </div>
           <div id="receive-qr"></div>
-          <p><code id="receive-address"></code></p>
+          <div class="receive-addr-box"><code id="receive-address"></code></div>
           <div class="row">
             <button class="btn" id="btn-receive-copy" type="button">Copy Address</button>
             <button class="btn secondary" id="btn-receive-new-subaddr" type="button">New Private Subaddress</button>
             <button class="btn secondary" id="btn-receive-close" type="button">Close</button>
           </div>
-          <p class="muted" id="receive-status"></p>
+          <p class="muted" id="receive-status" style="margin:8px 0 0;"></p>
+        </div>
+      </div>
+
+      <div class="modal-overlay" id="backup-modal" style="display:none;">
+        <div class="modal-card">
+          <h2 style="margin:0;">Back Up Your Wallet</h2>
+          <p class="muted" style="margin:4px 0 12px;">Write down your <strong>24-word Recovery Phrase</strong> (works on macOS, Windows, Linux &amp; Mobile) and/or download an encrypted <code>.mcw</code> backup file.</p>
+          <label class="toggle" style="margin-bottom:8px;">
+            <input id="bak-modal-reveal-ack" type="checkbox" />
+            <span><strong>I am alone</strong> and ready to view my 24-word recovery phrase</span>
+          </label>
+          <div class="row">
+            <button class="btn" id="btn-bak-modal-reveal" type="button">Reveal 24-Word Phrase</button>
+            <button class="btn secondary" id="btn-bak-modal-copy" type="button" style="display:none;">Copy 24-Word Phrase</button>
+          </div>
+          <div class="word-grid" id="bak-modal-grid" style="display:none; margin-top:10px;"></div>
+          <details class="crypto-details" id="bak-modal-code-details" style="display:none; margin-top:8px;">
+            <summary>Advanced: Show compact <code>mscseed1...</code> code</summary>
+            <div class="seed-box" id="bak-modal-seed" style="margin-top:6px;"></div>
+          </details>
+          <hr class="sep" style="margin:14px 0;" />
+          <div class="row">
+            <label class="field grow">
+              <span>Encrypted Backup File Password (min 8 chars)</span>
+              <input id="bak-modal-pass" type="password" autocomplete="new-password" placeholder="Password to encrypt .mcw file" />
+            </label>
+            <label class="field grow">
+              <span>Confirm Password</span>
+              <input id="bak-modal-pass2" type="password" autocomplete="new-password" placeholder="Re-enter password" />
+            </label>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <button class="btn secondary" id="btn-bak-modal-download" type="button">Download Encrypted Backup (.mcw)</button>
+            <button class="btn secondary" id="btn-bak-modal-close" type="button">Close</button>
+          </div>
+          <p class="muted" id="bak-modal-status" style="margin:8px 0 0;"></p>
         </div>
       </div>
       <div id="toast-root"></div>

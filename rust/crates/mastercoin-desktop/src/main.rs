@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::process::Command;
 
-use mastercoin_desktop::supervisor::ManagedDaemons;
+use mastercoin_desktop::supervisor::{ManagedDaemons, ManagedTor};
 use mastercoin_desktop::{spawn_desktop_server, DesktopConfig};
 
 fn usage() {
@@ -22,7 +22,8 @@ fn usage() {
            --shielded-token <64hex>          Bearer token for mastercoin-shielded-wallet (kept server-side)\n\
            --shielded-wallet-file <path>     Encrypted MCW1 wallet file for --managed (uses env MASTERCOIN_SHIELDED_PASSPHRASE)\n\
            --pool-addr <addr:port>           Shielded pool address (loopback or .onion:port with --socks5; default: 127.0.0.1:18700)\n\
-           --socks5 <127.0.0.1:port>         Optional local Tor SOCKS5 proxy for .onion pool & WOT mirror routing\n\
+           --socks5 <127.0.0.1:port>         Optional local Tor SOCKS5 proxy for .onion pool & WOT mirror routing (auto-enabled by default when Tor is installed/running)\n\
+           --no-auto-tor                     Disable automatic local Tor detection/startup\n\
            --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
            --wot-store <path>                Optional persistent Private Web-of-Trust JSON store file\n\
            --wot-cursors <path>              Optional persistent WOT mirror cursor book JSON file\n\
@@ -108,6 +109,7 @@ fn main() {
     let mut pool_addr = "127.0.0.1:18700".to_string();
     let mut managed = false;
     let mut should_open = false;
+    let mut auto_tor = true;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -118,6 +120,7 @@ fn main() {
             }
             "--managed" => managed = true,
             "--open" => should_open = true,
+            "--no-auto-tor" => auto_tor = false,
             "--listen" => {
                 let v = args.next().unwrap_or_else(|| {
                     eprintln!("missing value for --listen");
@@ -280,6 +283,27 @@ fn main() {
             }
         }
     }
+
+    cfg.pool_addr = pool_addr.clone();
+
+    let _tor_guard = if auto_tor {
+        match ManagedTor::start_or_detect(&mut cfg) {
+            Ok(Some(t)) => {
+                println!(
+                    "  [tor] enabled socks5h://{} ({})",
+                    t.socks_addr, t.source_label
+                );
+                Some(t)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("  [tor] auto-start skipped: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let _managed_guard = if managed {
         match ManagedDaemons::start(&mut cfg, &pool_addr) {

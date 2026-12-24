@@ -595,6 +595,10 @@ impl ShieldedWallet {
         crate::wallet_store::encode_recovery_code(self.root_seed.as_bytes())
     }
 
+    pub fn recovery_phrase(&self) -> String {
+        mastercoin_wire::bip39::seed32_to_mnemonic24(self.root_seed.as_bytes())
+    }
+
     pub fn export_seed_hex(&self) -> String {
         hex::encode(self.root_seed.as_bytes())
     }
@@ -2468,10 +2472,11 @@ fn dispatch_wallet_http_inner(
             return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
         };
         let code = w.recovery_code();
+        let phrase = w.recovery_phrase();
         let seed_hex = w.export_seed_hex();
         let fp = w.seed_fingerprint();
         let resp = format!(
-            r#"{{"ok":true,"recovery_code":"{code}","seed_hex":"{seed_hex}","seed_fingerprint":"{fp}","persistent":{},"warning":"KEEP OFFLINE — anyone with this recovery code or hex seed can spend all your shielded funds."}}"#,
+            r#"{{"ok":true,"recovery_phrase":"{phrase}","recovery_code":"{code}","seed_hex":"{seed_hex}","seed_fingerprint":"{fp}","persistent":{},"warning":"KEEP OFFLINE — anyone with this 24-word recovery phrase, recovery code, or hex seed can spend all your shielded funds."}}"#,
             w.is_persistent()
         );
         return ("200 OK", resp, true, 0);
@@ -2487,17 +2492,26 @@ fn dispatch_wallet_http_inner(
             );
         }
         let mcw_b64 = extract_json_str(body, "mcw_base64").filter(|s| !s.trim().is_empty());
+        let recovery_phrase =
+            extract_json_str(body, "recovery_phrase").filter(|s| !s.trim().is_empty());
         let recovery_code =
             extract_json_str(body, "recovery_code").filter(|s| !s.trim().is_empty());
         let seed_hex_opt = extract_json_str(body, "seed_hex").filter(|s| !s.trim().is_empty());
-        let supplied_count = [mcw_b64.is_some(), recovery_code.is_some(), seed_hex_opt.is_some()]
-            .iter()
-            .filter(|&&b| b)
-            .count();
+        let supplied_count = [
+            mcw_b64.is_some(),
+            recovery_phrase.is_some(),
+            recovery_code.is_some(),
+            seed_hex_opt.is_some(),
+        ]
+        .iter()
+        .filter(|&&b| b)
+        .count();
         if supplied_count != 1 {
             return (
                 "400 Bad Request",
-                wallet_error_json("provide exactly one of 'mcw_base64', 'recovery_code', or 'seed_hex'"),
+                wallet_error_json(
+                    "provide exactly one of 'mcw_base64', 'recovery_phrase', 'recovery_code', or 'seed_hex'",
+                ),
                 false,
                 0,
             );
@@ -2522,6 +2536,11 @@ fn dispatch_wallet_http_inner(
             };
             match crate::wallet_store::decrypt_wallet_bytes(&raw, pass) {
                 Ok(stored) => (stored.seed, Some(stored.pool_addr)),
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            }
+        } else if let Some(phrase) = recovery_phrase {
+            match mastercoin_wire::bip39::mnemonic_to_seed32(&phrase) {
+                Ok(arr) => (SecretBytes::new(arr), None),
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else if let Some(code) = recovery_code {

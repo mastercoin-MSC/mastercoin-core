@@ -14,10 +14,11 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_escrow::{
     export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_mirror_cursors,
@@ -29,8 +30,13 @@ use mastercoin_escrow::{
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hex;
 
+pub mod hw;
 pub mod supervisor;
 pub mod ux;
+use crate::hw::{
+    build_class_c_simple_send_psbt, enumerate_hwi_devices, hwi_get_descriptors, hwi_sign_psbt,
+    inspect_psbt_base64, ClassCPsbtBuildRequest, WatchOnlyStore, WatchOnlyWallet,
+};
 use crate::ux::{
     audit_qsb_wizard_bundle, compute_estimate, encode_b64_standard, extract_json_str,
     parse_and_validate_hors_indices, parse_contact_json, parse_estimate_json, ContactBook,
@@ -54,6 +60,7 @@ pub struct DesktopConfig {
     pub shielded_token_hex: Option<String>,
     pub shielded_wallet_file: Option<PathBuf>,
     pub shielded_wallet_passphrase: Option<String>,
+    pub pool_addr: String,
     pub sponsor_addr: SocketAddr,
     pub socks5_proxy: Option<SocketAddr>,
     pub wot_store_path: Option<PathBuf>,
@@ -76,6 +83,7 @@ impl Default for DesktopConfig {
             shielded_token_hex: None,
             shielded_wallet_file: None,
             shielded_wallet_passphrase: None,
+            pool_addr: "127.0.0.1:18700".to_string(),
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
             socks5_proxy: None,
             wot_store_path: None,
@@ -165,10 +173,67 @@ struct WotSharedState {
     sync_lock: Mutex<()>,
 }
 
+struct WalletRuntime {
+    child: Option<Child>,
+    token_hex: Option<String>,
+    wallet_file: Option<PathBuf>,
+    managed_tor: Option<crate::supervisor::ManagedTor>,
+    socks5_override: Option<SocketAddr>,
+}
+
+impl WalletRuntime {
+    fn new() -> Self {
+        Self {
+            child: None,
+            token_hex: None,
+            wallet_file: None,
+            managed_tor: None,
+            socks5_override: None,
+        }
+    }
+
+    fn stop_wallet(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.token_hex = None;
+    }
+
+    fn stop_all(&mut self) {
+        self.stop_wallet();
+        if let Some(mut tor) = self.managed_tor.take() {
+            tor.stop();
+        }
+    }
+
+    fn is_child_alive(&mut self) -> bool {
+        if let Some(ref mut child) = self.child {
+            match child.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    self.child = None;
+                    self.token_hex = None;
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for WalletRuntime {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 /// Handle to a running `mastercoin-desktop` HTTP server.
 pub struct RunningDesktopServer {
     pub listen_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    wallet_runtime: Arc<Mutex<WalletRuntime>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -178,6 +243,9 @@ impl RunningDesktopServer {
         let _ = TcpStream::connect(self.listen_addr);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        if let Ok(mut rt) = self.wallet_runtime.lock() {
+            rt.stop_all();
         }
     }
 }
@@ -219,6 +287,9 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
         cursors: Mutex::new(initial_cursors),
         sync_lock: Mutex::new(()),
     });
+    let shared_wallet = Arc::new(Mutex::new(WalletRuntime::new()));
+    let wallet_bg = Arc::clone(&shared_wallet);
+    let shared_watch_only = Arc::new(WatchOnlyStore::new());
 
     let handle = thread::spawn(move || {
         while !shutdown_bg.load(Ordering::SeqCst) {
@@ -233,8 +304,17 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                     let cfg_conn = Arc::clone(&shared_cfg);
                     let contacts_conn = Arc::clone(&shared_contacts);
                     let wot_conn = Arc::clone(&shared_wot);
+                    let wallet_conn = Arc::clone(&wallet_bg);
+                    let watch_conn = Arc::clone(&shared_watch_only);
                     thread::spawn(move || {
-                        let _ = handle_connection(stream, &cfg_conn, &contacts_conn, &wot_conn);
+                        let _ = handle_connection(
+                            stream,
+                            &cfg_conn,
+                            &contacts_conn,
+                            &wot_conn,
+                            &wallet_conn,
+                            &watch_conn,
+                        );
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -250,15 +330,18 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
     Ok(RunningDesktopServer {
         listen_addr: actual_addr,
         shutdown,
+        wallet_runtime: shared_wallet,
         handle: Some(handle),
     })
 }
 
 fn handle_connection(
     mut stream: TcpStream,
-    cfg: &DesktopConfig,
+    base_cfg: &DesktopConfig,
     contacts: &ContactBook,
     wot_state: &WotSharedState,
+    wallet_rt: &Mutex<WalletRuntime>,
+    watch_only: &WatchOnlyStore,
 ) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -382,6 +465,21 @@ fn handle_connection(
         }
     }
 
+    let mut eff_cfg = base_cfg.clone();
+    if let Ok(mut rt) = wallet_rt.lock() {
+        let _ = rt.is_child_alive();
+        if let Some(ref tok) = rt.token_hex {
+            eff_cfg.shielded_token_hex = Some(tok.clone());
+        }
+        if let Some(socks) = rt.socks5_override {
+            eff_cfg.socks5_proxy = Some(socks);
+        }
+        if let Some(ref wf) = rt.wallet_file {
+            eff_cfg.shielded_wallet_file = Some(wf.clone());
+        }
+    }
+    let cfg = &eff_cfg;
+
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_http(&mut stream, 200, "text/html; charset=utf-8", UI_INDEX_HTML.as_bytes())
@@ -396,6 +494,37 @@ fn handle_connection(
             UI_APP_JS.as_bytes(),
         ),
         ("GET", "/api/v1/health") => handle_health(&mut stream, cfg),
+
+        // MetaWallet-style 1-click Shielded Wallet lifecycle & Auto-Tor controls
+        ("GET", "/api/v1/wallet/setup") => handle_wallet_setup(&mut stream, cfg, wallet_rt),
+        ("POST", "/api/v1/wallet/create") => handle_wallet_create(&mut stream, cfg, wallet_rt, body),
+        ("POST", "/api/v1/wallet/unlock") => handle_wallet_unlock(&mut stream, cfg, wallet_rt, body),
+        ("POST", "/api/v1/wallet/import") => handle_wallet_import(&mut stream, cfg, wallet_rt, body),
+        ("POST", "/api/v1/wallet/lock") => handle_wallet_lock(&mut stream, cfg, wallet_rt),
+        ("POST", "/api/v1/tor/enable") => handle_tor_enable(&mut stream, cfg, wallet_rt),
+
+        // Hardware Wallets (Trezor, Ledger, Coldcard, BitBox02, Jade, Keystone, SeedSigner, Passport)
+        // + Universal Air-Gapped BIP-174 PSBT + Watch-Only Descriptors
+        ("GET", "/api/v1/hw/devices") => handle_hw_devices(&mut stream, cfg),
+        ("POST", "/api/v1/hw/descriptors") => handle_hw_descriptors(&mut stream, cfg, body),
+        ("POST", "/api/v1/hw/sign-psbt") => handle_hw_sign_psbt(&mut stream, cfg, body),
+        ("POST", "/api/v1/hw/psbt/build") => handle_hw_psbt_build(&mut stream, cfg, body),
+        ("POST", "/api/v1/hw/psbt/inspect") => handle_hw_psbt_inspect(&mut stream, body),
+        ("GET", "/api/v1/hw/watch-only") => {
+            let j = watch_only.to_json();
+            write_http(&mut stream, 200, "application/json", j.as_bytes())
+        }
+        ("POST", "/api/v1/hw/watch-only") => handle_hw_watch_only_upsert(&mut stream, cfg, watch_only, body),
+        ("POST", "/api/v1/hw/watch-only/delete") => {
+            let id = extract_json_str(body, "id").unwrap_or_default();
+            if id.is_empty() {
+                write_json_error(&mut stream, 400, "missing watch-only wallet id")
+            } else {
+                watch_only.delete(&id);
+                let j = watch_only.to_json();
+                write_http(&mut stream, 200, "application/json", j.as_bytes())
+            }
+        }
 
         // Unified Contact Book (L1 + Shielded PQ + QSB rails per contact)
         ("GET", "/api/v1/contacts") => {
@@ -597,6 +726,7 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
     let json = format!(
         concat!(
             "{{\"ok\":true,\"desktop_version\":\"0.1.0\",",
+            "\"network\":\"{}\",",
             "\"commerce_default_privacy\":\"shielded_pq_epoch_batched\",",
             "\"services\":{{",
             "\"proxy\":{{\"addr\":\"{}\",\"reachable\":{}}},",
@@ -607,6 +737,7 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
             "\"wot_mirrors\":{{\"configured\":{},\"tor_socks5_ready\":{}}}",
             "}}}}"
         ),
+        crate::ux::escape_json(&cfg.network),
         cfg.proxy_addr,
         proxy_up,
         cfg.shielded_addr,
@@ -624,6 +755,829 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
         socks_configured && socks_up,
     );
     write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn resolve_desktop_wallet_path(cfg: &DesktopConfig) -> Result<PathBuf, String> {
+    if let Some(ref p) = cfg.shielded_wallet_file {
+        Ok(p.clone())
+    } else {
+        crate::supervisor::default_wallet_file_path(&cfg.network)
+    }
+}
+
+fn wait_for_shielded_child(
+    child: &mut Child,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if probe_tcp(addr) {
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stderr_msg = String::new();
+                if let Some(mut err_pipe) = child.stderr.take() {
+                    let _ = err_pipe.read_to_string(&mut stderr_msg);
+                }
+                let lower = stderr_msg.to_ascii_lowercase();
+                if lower.contains("mac")
+                    || lower.contains("passphrase")
+                    || lower.contains("decrypt")
+                    || lower.contains("error loading encrypted wallet")
+                {
+                    return Err("WRONG_PASSWORD".to_string());
+                }
+                return Err(format!("wallet process exited early ({})", status));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("failed checking wallet process: {}", e)),
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("shielded wallet daemon did not start listening in time".to_string())
+}
+
+fn handle_wallet_setup(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wallet_rt: &Mutex<WalletRuntime>,
+) -> Result<(), String> {
+    let wallet_path = resolve_desktop_wallet_path(cfg).ok();
+    let wallet_file_str = wallet_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let wallet_file_exists = wallet_path.as_ref().map(|p| p.is_file()).unwrap_or(false);
+    let binary_available =
+        crate::supervisor::find_sibling_binary("mastercoin-shielded-wallet").is_some();
+    let shielded_reachable = probe_tcp(cfg.shielded_addr);
+    let token_ready = cfg.shielded_token_hex.is_some();
+    let managed_by_ui = wallet_rt
+        .lock()
+        .map(|mut rt| rt.is_child_alive())
+        .unwrap_or(false);
+
+    let state = if shielded_reachable && token_ready {
+        "ready"
+    } else if wallet_file_exists {
+        "locked"
+    } else {
+        "needs_setup"
+    };
+
+    let (tor_configured, tor_addr, tor_active) = match cfg.socks5_proxy {
+        Some(a) => (true, a.to_string(), probe_tcp(a)),
+        None => (false, String::new(), false),
+    };
+    let (tor_detected_addr, tor_detected_kind) = match crate::supervisor::detect_local_tor_socks5() {
+        Some((a, kind)) => (a.to_string(), kind.to_string()),
+        None => (String::new(), String::new()),
+    };
+    let tor_binary_found = crate::supervisor::find_tor_binary().is_some();
+
+    let json = format!(
+        concat!(
+            "{{\"ok\":true,",
+            "\"network\":\"{}\",",
+            "\"state\":\"{}\",",
+            "\"managed_by_ui\":{},",
+            "\"wallet_file\":\"{}\",",
+            "\"wallet_file_exists\":{},",
+            "\"binary_available\":{},",
+            "\"shielded_reachable\":{},",
+            "\"token_configured\":{},",
+            "\"tor\":{{",
+            "\"configured\":{},",
+            "\"addr\":\"{}\",",
+            "\"active\":{},",
+            "\"detected_addr\":\"{}\",",
+            "\"detected_kind\":\"{}\",",
+            "\"binary_available\":{}",
+            "}}}}"
+        ),
+        crate::ux::escape_json(&cfg.network),
+        state,
+        managed_by_ui,
+        crate::ux::escape_json(&wallet_file_str),
+        wallet_file_exists,
+        binary_available,
+        shielded_reachable,
+        token_ready,
+        tor_configured,
+        crate::ux::escape_json(&tor_addr),
+        tor_active,
+        crate::ux::escape_json(&tor_detected_addr),
+        crate::ux::escape_json(&tor_detected_kind),
+        tor_binary_found,
+    );
+    write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn handle_wallet_create(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wallet_rt: &Mutex<WalletRuntime>,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pass = match take_unique_str(&fields, "passphrase") {
+        Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => p.to_string(),
+        Ok(Some(_)) => {
+            return write_json_error(stream, 400, "Password must be at least 8 characters.");
+        }
+        _ => return write_json_error(stream, 400, "Missing required 'passphrase'."),
+    };
+    let confirm_overwrite = fields
+        .iter()
+        .find(|f| f.key == "confirm_overwrite")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+
+    let wallet_path = match resolve_desktop_wallet_path(cfg) {
+        Ok(p) => p,
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
+    if wallet_path.is_file() && !confirm_overwrite {
+        return write_json_error(
+            stream,
+            409,
+            "A saved wallet already exists for this network. Unlock it instead, or confirm overwrite.",
+        );
+    }
+
+    let mut rt = wallet_rt
+        .lock()
+        .map_err(|_| "wallet runtime lock poisoned".to_string())?;
+    let ui_alive = rt.is_child_alive();
+    if probe_tcp(cfg.shielded_addr) && !ui_alive {
+        return write_json_error(
+            stream,
+            409,
+            "Another shielded wallet daemon is already listening on this port.",
+        );
+    }
+    rt.stop_wallet();
+    if wallet_path.is_file() && confirm_overwrite {
+        let _ = std::fs::remove_file(&wallet_path);
+    }
+
+    let token_hex = crate::supervisor::generate_random_hex_32()?;
+    let mut child = match crate::supervisor::spawn_shielded_wallet_child(
+        cfg.shielded_addr,
+        &cfg.pool_addr,
+        &token_hex,
+        &cfg.network,
+        &wallet_path,
+        &pass,
+        cfg.socks5_proxy,
+    ) {
+        Ok(c) => c,
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
+    if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
+    {
+        return write_json_error(stream, 500, &e);
+    }
+
+    // Export 24-word BIP-39 recovery phrase + recovery code once for onboarding backup.
+    let auth_val = format!("Bearer {}", token_hex);
+    let headers = [("Authorization", auth_val.as_str())];
+    let mut recovery_phrase = String::new();
+    let mut recovery_code = String::new();
+    let mut seed_fingerprint = String::new();
+    if let Ok((200, seed_body)) = http_forward(
+        cfg.shielded_addr,
+        "POST",
+        "/wallet/export-seed",
+        &headers,
+        Some(r#"{"confirm_reveal_secret":true}"#),
+    ) {
+        recovery_phrase = extract_json_str(&seed_body, "recovery_phrase").unwrap_or_default();
+        recovery_code = extract_json_str(&seed_body, "recovery_code").unwrap_or_default();
+        seed_fingerprint = extract_json_str(&seed_body, "seed_fingerprint").unwrap_or_default();
+        if recovery_phrase.is_empty() {
+            if let Some(sh) = extract_json_str(&seed_body, "seed_hex") {
+                if let Ok(raw) = hex::decode(sh.trim()) {
+                    if raw.len() == 32 {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&raw);
+                        recovery_phrase = mastercoin_wire::bip39::seed32_to_mnemonic24(&arr);
+                    }
+                }
+            }
+        }
+    }
+
+    rt.child = Some(child);
+    rt.token_hex = Some(token_hex);
+    rt.wallet_file = Some(wallet_path.clone());
+    drop(rt);
+
+    let json = format!(
+        "{{\"ok\":true,\"state\":\"ready\",\"wallet_file\":\"{}\",\"recovery_phrase\":\"{}\",\"recovery_code\":\"{}\",\"seed_fingerprint\":\"{}\"}}",
+        crate::ux::escape_json(&wallet_path.to_string_lossy()),
+        crate::ux::escape_json(&recovery_phrase),
+        crate::ux::escape_json(&recovery_code),
+        crate::ux::escape_json(&seed_fingerprint),
+    );
+    write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn handle_wallet_unlock(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wallet_rt: &Mutex<WalletRuntime>,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pass = match take_unique_str(&fields, "passphrase") {
+        Ok(Some(p)) if !p.is_empty() && p.len() <= 512 => p.to_string(),
+        _ => return write_json_error(stream, 400, "Please enter your wallet password."),
+    };
+
+    let wallet_path = match resolve_desktop_wallet_path(cfg) {
+        Ok(p) => p,
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
+    if !wallet_path.is_file() {
+        return write_json_error(
+            stream,
+            404,
+            "No saved wallet found for this network — create or import one first.",
+        );
+    }
+
+    let mut rt = wallet_rt
+        .lock()
+        .map_err(|_| "wallet runtime lock poisoned".to_string())?;
+    let ui_alive = rt.is_child_alive();
+    if probe_tcp(cfg.shielded_addr) {
+        if ui_alive || cfg.shielded_token_hex.is_some() {
+            let json = format!(
+                "{{\"ok\":true,\"state\":\"ready\",\"wallet_file\":\"{}\"}}",
+                crate::ux::escape_json(&wallet_path.to_string_lossy())
+            );
+            return write_http(stream, 200, "application/json", json.as_bytes());
+        }
+        return write_json_error(
+            stream,
+            409,
+            "Another shielded wallet daemon is already listening on this port.",
+        );
+    }
+
+    let token_hex = crate::supervisor::generate_random_hex_32()?;
+    let mut child = match crate::supervisor::spawn_shielded_wallet_child(
+        cfg.shielded_addr,
+        &cfg.pool_addr,
+        &token_hex,
+        &cfg.network,
+        &wallet_path,
+        &pass,
+        cfg.socks5_proxy,
+    ) {
+        Ok(c) => c,
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
+    if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
+    {
+        if e == "WRONG_PASSWORD" {
+            return write_json_error(stream, 401, "Wrong password — could not unlock wallet.");
+        }
+        return write_json_error(stream, 500, &e);
+    }
+
+    rt.child = Some(child);
+    rt.token_hex = Some(token_hex);
+    rt.wallet_file = Some(wallet_path.clone());
+    drop(rt);
+
+    let json = format!(
+        "{{\"ok\":true,\"state\":\"ready\",\"wallet_file\":\"{}\"}}",
+        crate::ux::escape_json(&wallet_path.to_string_lossy())
+    );
+    write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn handle_wallet_import(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wallet_rt: &Mutex<WalletRuntime>,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let local_pass = match take_unique_str(&fields, "passphrase") {
+        Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => p.to_string(),
+        Ok(Some(_)) => {
+            return write_json_error(
+                stream,
+                400,
+                "Local wallet password must be at least 8 characters.",
+            );
+        }
+        _ => return write_json_error(stream, 400, "Missing required local 'passphrase'."),
+    };
+    let confirm_overwrite = fields
+        .iter()
+        .find(|f| f.key == "confirm_overwrite")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+    let rec_phrase = match take_unique_str(&fields, "recovery_phrase") {
+        Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let rec_code = match take_unique_str(&fields, "recovery_code") {
+        Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let mcw_b64 = match take_unique_str(&fields, "mcw_base64") {
+        Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let mcw_pass = match take_unique_str(&fields, "mcw_passphrase") {
+        Ok(Some(p)) if !p.is_empty() && p.len() <= 512 => p.to_string(),
+        _ => local_pass.clone(),
+    };
+    let sources = [rec_phrase.is_some(), rec_code.is_some(), mcw_b64.is_some()]
+        .iter()
+        .filter(|&&b| b)
+        .count();
+    if sources != 1 {
+        return write_json_error(
+            stream,
+            400,
+            "Provide a 24-word (or 12-word) recovery phrase, a mscseed1... recovery code, or an encrypted .mcw backup file.",
+        );
+    }
+    // Validate BIP-39 phrase checksum upfront before touching disk or spawning a child.
+    let phrase_seed_hex = if let Some(ref phrase) = rec_phrase {
+        match mastercoin_wire::bip39::mnemonic_to_seed32(phrase) {
+            Ok(seed) => Some(hex::encode(&seed)),
+            Err(e) => return write_json_error(stream, 400, &e),
+        }
+    } else {
+        None
+    };
+
+    let wallet_path = match resolve_desktop_wallet_path(cfg) {
+        Ok(p) => p,
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
+    let existed_before = wallet_path.is_file();
+    if existed_before && !confirm_overwrite {
+        return write_json_error(
+            stream,
+            409,
+            "A saved wallet already exists for this network. Check confirm overwrite to replace it.",
+        );
+    }
+
+    let mut rt = wallet_rt
+        .lock()
+        .map_err(|_| "wallet runtime lock poisoned".to_string())?;
+    let ui_alive = rt.is_child_alive();
+    if probe_tcp(cfg.shielded_addr) && !ui_alive {
+        return write_json_error(
+            stream,
+            409,
+            "Another shielded wallet daemon is already listening on this port.",
+        );
+    }
+    rt.stop_wallet();
+
+    let backup_existing = if existed_before {
+        std::fs::read(&wallet_path).ok()
+    } else {
+        None
+    };
+    if existed_before {
+        let _ = std::fs::remove_file(&wallet_path);
+    }
+
+    let token_hex = crate::supervisor::generate_random_hex_32()?;
+    let mut child = match crate::supervisor::spawn_shielded_wallet_child(
+        cfg.shielded_addr,
+        &cfg.pool_addr,
+        &token_hex,
+        &cfg.network,
+        &wallet_path,
+        &local_pass,
+        cfg.socks5_proxy,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(prev) = backup_existing {
+                let _ = std::fs::write(&wallet_path, prev);
+            }
+            return write_json_error(stream, 500, &e);
+        }
+    };
+    if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
+    {
+        let _ = std::fs::remove_file(&wallet_path);
+        if let Some(prev) = backup_existing {
+            let _ = std::fs::write(&wallet_path, prev);
+        }
+        return write_json_error(stream, 500, &e);
+    }
+
+    let restore_body = if let Some(sh) = phrase_seed_hex {
+        format!(
+            "{{\"confirm_overwrite\":true,\"seed_hex\":\"{}\",\"save_passphrase\":\"{}\"}}",
+            crate::ux::escape_json(&sh),
+            crate::ux::escape_json(&local_pass),
+        )
+    } else if let Some(rc) = rec_code {
+        format!(
+            "{{\"confirm_overwrite\":true,\"recovery_code\":\"{}\",\"save_passphrase\":\"{}\"}}",
+            crate::ux::escape_json(&rc),
+            crate::ux::escape_json(&local_pass),
+        )
+    } else {
+        let b64 = mcw_b64.unwrap();
+        format!(
+            "{{\"confirm_overwrite\":true,\"mcw_base64\":\"{}\",\"passphrase\":\"{}\",\"save_passphrase\":\"{}\"}}",
+            crate::ux::escape_json(&b64),
+            crate::ux::escape_json(&mcw_pass),
+            crate::ux::escape_json(&local_pass),
+        )
+    };
+    let auth_val = format!("Bearer {}", token_hex);
+    let headers = [("Authorization", auth_val.as_str())];
+    match http_forward(
+        cfg.shielded_addr,
+        "POST",
+        "/wallet/restore",
+        &headers,
+        Some(&restore_body),
+    ) {
+        Ok((200, _resp)) => {
+            rt.child = Some(child);
+            rt.token_hex = Some(token_hex);
+            rt.wallet_file = Some(wallet_path.clone());
+            drop(rt);
+            let json = format!(
+                "{{\"ok\":true,\"state\":\"ready\",\"wallet_file\":\"{}\"}}",
+                crate::ux::escape_json(&wallet_path.to_string_lossy())
+            );
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Ok((st, resp)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&wallet_path);
+            if let Some(prev) = backup_existing {
+                let _ = std::fs::write(&wallet_path, prev);
+            }
+            let err_msg = extract_json_str(&resp, "error").unwrap_or_else(|| {
+                "Import failed — check your recovery code or backup password.".to_string()
+            });
+            write_json_error(stream, if st >= 400 { st } else { 400 }, &err_msg)
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&wallet_path);
+            if let Some(prev) = backup_existing {
+                let _ = std::fs::write(&wallet_path, prev);
+            }
+            write_json_error(stream, 502, &format!("wallet import failed: {}", e))
+        }
+    }
+}
+
+fn handle_wallet_lock(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wallet_rt: &Mutex<WalletRuntime>,
+) -> Result<(), String> {
+    let mut rt = wallet_rt
+        .lock()
+        .map_err(|_| "wallet runtime lock poisoned".to_string())?;
+    if !rt.is_child_alive() {
+        if probe_tcp(cfg.shielded_addr) {
+            return write_json_error(
+                stream,
+                409,
+                "This wallet was started outside the desktop UI and cannot be locked from here.",
+            );
+        }
+        return write_http(
+            stream,
+            200,
+            "application/json",
+            br#"{"ok":true,"state":"locked"}"#,
+        );
+    }
+    rt.stop_wallet();
+    write_http(
+        stream,
+        200,
+        "application/json",
+        br#"{"ok":true,"state":"locked"}"#,
+    )
+}
+
+fn handle_tor_enable(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wallet_rt: &Mutex<WalletRuntime>,
+) -> Result<(), String> {
+    if let Some(existing) = cfg.socks5_proxy {
+        if probe_tcp(existing) {
+            let json = format!(
+                "{{\"ok\":true,\"socks5_addr\":\"{}\",\"source\":\"Active\"}}",
+                existing
+            );
+            return write_http(stream, 200, "application/json", json.as_bytes());
+        }
+    }
+    let mut tmp_cfg = cfg.clone();
+    tmp_cfg.socks5_proxy = None;
+    match crate::supervisor::ManagedTor::start_or_detect(&mut tmp_cfg) {
+        Ok(Some(managed)) => {
+            let addr = managed.socks_addr;
+            let source = managed.source_label.clone();
+            if let Ok(mut rt) = wallet_rt.lock() {
+                rt.socks5_override = Some(addr);
+                rt.managed_tor = Some(managed);
+            }
+            let json = format!(
+                "{{\"ok\":true,\"socks5_addr\":\"{}\",\"source\":\"{}\"}}",
+                addr,
+                crate::ux::escape_json(&source)
+            );
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Ok(None) => write_json_error(
+            stream,
+            404,
+            "No local Tor installation found — open Tor Browser or install Tor (brew install tor).",
+        ),
+        Err(e) => write_json_error(stream, 500, &e),
+    }
+}
+
+fn handle_hw_devices(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
+    match enumerate_hwi_devices(&cfg.network) {
+        Ok((hwi_available, devices_json)) => {
+            let json = format!(
+                "{{\"ok\":true,\"network\":\"{}\",\"hwi_available\":{},\"devices\":{},\"supported_usb\":[\"trezor\",\"ledger\",\"coldcard\",\"bitbox02\",\"jade\",\"keepkey\"],\"supported_airgapped\":[\"coldcard\",\"seedsigner\",\"keystone\",\"passport\",\"sparrow\"]}}",
+                crate::ux::escape_json(&cfg.network),
+                hwi_available,
+                devices_json,
+            );
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 500, &e),
+    }
+}
+
+fn handle_hw_descriptors(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let dev_type = match take_unique_str(&fields, "device_type") {
+        Ok(Some(v)) => v,
+        _ => return write_json_error(stream, 400, "missing device_type"),
+    };
+    let fp = match take_unique_str(&fields, "fingerprint") {
+        Ok(Some(v)) => v,
+        _ => return write_json_error(stream, 400, "missing fingerprint"),
+    };
+    match hwi_get_descriptors(&cfg.network, dev_type, fp) {
+        Ok(raw_json) => {
+            let json = format!("{{\"ok\":true,\"descriptors\":{}}}", raw_json);
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 400, &e),
+    }
+}
+
+fn handle_hw_sign_psbt(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let dev_type = match take_unique_str(&fields, "device_type") {
+        Ok(Some(v)) => v,
+        _ => return write_json_error(stream, 400, "missing device_type"),
+    };
+    let fp = match take_unique_str(&fields, "fingerprint") {
+        Ok(Some(v)) => v,
+        _ => return write_json_error(stream, 400, "missing fingerprint"),
+    };
+    let psbt = match take_unique_str(&fields, "psbt") {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        _ => return write_json_error(stream, 400, "missing psbt"),
+    };
+    match hwi_sign_psbt(&cfg.network, dev_type, fp, psbt) {
+        Ok(raw_json) => {
+            let json = format!("{{\"ok\":true,\"result\":{}}}", raw_json);
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 400, &e),
+    }
+}
+
+fn handle_hw_psbt_build(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let input_txid = match take_unique_str(&fields, "input_txid") {
+        Ok(Some(v)) => v.to_string(),
+        _ => return write_json_error(stream, 400, "missing input_txid"),
+    };
+    let input_vout = match take_unique_u64(&fields, "input_vout") {
+        Ok(Some(v)) if v <= u32::MAX as u64 => v as u32,
+        Ok(None) => 0,
+        _ => return write_json_error(stream, 400, "invalid input_vout"),
+    };
+    let input_value_sats = match take_unique_u64(&fields, "input_value_sats") {
+        Ok(Some(v)) => v,
+        _ => return write_json_error(stream, 400, "missing input_value_sats"),
+    };
+    let input_address = match take_unique_str(&fields, "input_address") {
+        Ok(Some(v)) => v.to_string(),
+        _ => return write_json_error(stream, 400, "missing input_address"),
+    };
+    let recipient_address = match take_unique_str(&fields, "recipient_address") {
+        Ok(Some(v)) => v.to_string(),
+        _ => return write_json_error(stream, 400, "missing recipient_address"),
+    };
+    let change_address = match take_unique_str(&fields, "change_address") {
+        Ok(Some(v)) if !v.trim().is_empty() => v.to_string(),
+        _ => input_address.clone(),
+    };
+    let property_id = match take_unique_u64(&fields, "property_id") {
+        Ok(Some(v)) if v >= 1 && v <= u32::MAX as u64 => v as u32,
+        Ok(None) => 1,
+        _ => return write_json_error(stream, 400, "invalid property_id"),
+    };
+    let amount_atomic = match take_unique_u64(&fields, "amount_atomic") {
+        Ok(Some(v)) => v,
+        _ => return write_json_error(stream, 400, "missing amount_atomic"),
+    };
+    let fee_sats = match take_unique_u64(&fields, "fee_sats") {
+        Ok(Some(v)) => v,
+        Ok(None) => 1_000,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let req = ClassCPsbtBuildRequest {
+        network: cfg.network.clone(),
+        input_txid,
+        input_vout,
+        input_value_sats,
+        input_address,
+        recipient_address,
+        change_address,
+        property_id,
+        amount_atomic,
+        fee_sats,
+    };
+    match build_class_c_simple_send_psbt(&req) {
+        Ok(built) => {
+            let json = format!(
+                "{{\"ok\":true,\"psbt_base64\":\"{}\",\"unsigned_tx_hex\":\"{}\",\"recipient_vout\":{},\"recipient_dust_sats\":{},\"change_sats\":{},\"fee_sats\":{},\"op_return_hex\":\"{}\"}}",
+                crate::ux::escape_json(&built.psbt_base64),
+                crate::ux::escape_json(&built.unsigned_tx_hex),
+                built.recipient_vout,
+                built.recipient_dust_sats,
+                built.change_sats,
+                built.fee_sats,
+                crate::ux::escape_json(&built.op_return_hex),
+            );
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 400, &e),
+    }
+}
+
+fn handle_hw_psbt_inspect(stream: &mut TcpStream, body: &str) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let psbt = match take_unique_str(&fields, "psbt") {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        _ => return write_json_error(stream, 400, "missing psbt"),
+    };
+    match inspect_psbt_base64(psbt) {
+        Ok(info) => {
+            let warns: Vec<String> = info
+                .warnings
+                .iter()
+                .map(|w| format!("\"{}\"", crate::ux::escape_json(w)))
+                .collect();
+            let prop_json = info
+                .omni_property_id
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let amt_json = info
+                .omni_amount_atomic
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let vout_json = info
+                .recipient_vout
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let json = format!(
+                "{{\"ok\":true,\"txid\":\"{}\",\"total_inputs\":{},\"signed_inputs\":{},\"finalized_inputs\":{},\"is_fully_signed\":{},\"output_count\":{},\"total_output_sats\":{},\"omni_summary\":\"{}\",\"omni_property_id\":{},\"omni_amount_atomic\":{},\"recipient_vout\":{},\"warnings\":[{}]}}",
+                crate::ux::escape_json(&info.txid),
+                info.total_inputs,
+                info.signed_inputs,
+                info.finalized_inputs,
+                info.is_fully_signed,
+                info.output_count,
+                info.total_output_sats,
+                crate::ux::escape_json(&info.omni_summary),
+                prop_json,
+                amt_json,
+                vout_json,
+                warns.join(","),
+            );
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 400, &e),
+    }
+}
+
+fn handle_hw_watch_only_upsert(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    store: &WatchOnlyStore,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let entry = WatchOnlyWallet {
+        id: take_unique_str(&fields, "id")
+            .ok()
+            .flatten()
+            .unwrap_or("")
+            .to_string(),
+        label: take_unique_str(&fields, "label")
+            .ok()
+            .flatten()
+            .unwrap_or("")
+            .to_string(),
+        signer_kind: take_unique_str(&fields, "signer_kind")
+            .ok()
+            .flatten()
+            .unwrap_or("watch_only")
+            .to_string(),
+        fingerprint: take_unique_str(&fields, "fingerprint")
+            .ok()
+            .flatten()
+            .unwrap_or("")
+            .to_string(),
+        descriptor: take_unique_str(&fields, "descriptor")
+            .ok()
+            .flatten()
+            .unwrap_or("")
+            .to_string(),
+        network: take_unique_str(&fields, "network")
+            .ok()
+            .flatten()
+            .unwrap_or(&cfg.network)
+            .to_string(),
+    };
+    match store.upsert(entry) {
+        Ok(_) => {
+            let j = store.to_json();
+            write_http(stream, 200, "application/json", j.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 400, &e),
+    }
 }
 
 fn parse_pubkey_hex(hex_str: &str, label: &str) -> Result<[u8; 33], String> {
@@ -2173,6 +3127,10 @@ fn handle_shielded_restore(
         Ok(v) => v.filter(|s| !s.trim().is_empty()),
         Err(e) => return write_json_error(stream, 400, &e),
     };
+    let rec_phrase = match take_unique_str(&fields, "recovery_phrase") {
+        Ok(v) => v.filter(|s| !s.trim().is_empty()),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
     let rec_code = match take_unique_str(&fields, "recovery_code") {
         Ok(v) => v.filter(|s| !s.trim().is_empty()),
         Err(e) => return write_json_error(stream, 400, &e),
@@ -2181,15 +3139,20 @@ fn handle_shielded_restore(
         Ok(v) => v.filter(|s| !s.trim().is_empty()),
         Err(e) => return write_json_error(stream, 400, &e),
     };
-    let supplied = [mcw_b64.is_some(), rec_code.is_some(), seed_hex.is_some()]
-        .iter()
-        .filter(|&&b| b)
-        .count();
+    let supplied = [
+        mcw_b64.is_some(),
+        rec_phrase.is_some(),
+        rec_code.is_some(),
+        seed_hex.is_some(),
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count();
     if supplied != 1 {
         return write_json_error(
             stream,
             400,
-            "provide exactly one of 'mcw_base64', 'recovery_code', or 'seed_hex'",
+            "provide exactly one of 'mcw_base64', 'recovery_phrase', 'recovery_code', or 'seed_hex'",
         );
     }
     let mut parts = vec!["\"confirm_overwrite\":true".to_string()];
@@ -2206,6 +3169,12 @@ fn handle_shielded_restore(
         };
         parts.push(format!("\"mcw_base64\":\"{}\"", crate::ux::escape_json(b64)));
         parts.push(format!("\"passphrase\":\"{}\"", crate::ux::escape_json(pass)));
+    } else if let Some(phrase) = rec_phrase {
+        let seed = match mastercoin_wire::bip39::mnemonic_to_seed32(phrase) {
+            Ok(s) => s,
+            Err(e) => return write_json_error(stream, 400, &e),
+        };
+        parts.push(format!("\"seed_hex\":\"{}\"", hex::encode(&seed)));
     } else if let Some(rc) = rec_code {
         parts.push(format!(
             "\"recovery_code\":\"{}\"",
@@ -4838,6 +5807,172 @@ mod tests {
         )
         .unwrap_err()
         .contains("network mismatch"));
+    }
+
+    #[test]
+    fn test_wallet_setup_and_validation_guards() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mc-desk-wallet-setup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let wallet_path = tmp_dir.join("signet-shielded.mcw");
+
+        let mut cfg = DesktopConfig::default();
+        cfg.listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.shielded_addr = "127.0.0.1:1".parse().unwrap();
+        cfg.network = "signet".to_string();
+        cfg.shielded_wallet_file = Some(wallet_path.clone());
+        let mut srv = spawn_desktop_server(cfg).unwrap();
+
+        // 1. Setup status reports needs_setup when no wallet file exists
+        let (st, setup) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/wallet/setup", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(setup.contains("\"state\":\"needs_setup\""), "{}", setup);
+        assert!(setup.contains("\"network\":\"signet\""), "{}", setup);
+        assert!(setup.contains("\"wallet_file_exists\":false"), "{}", setup);
+
+        // 2. Health includes active network for UI default syncing
+        let (st, health) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/health", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(health.contains("\"network\":\"signet\""), "{}", health);
+
+        // 3. Create rejects short passphrase (< 8 chars)
+        let (st, body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/wallet/create",
+            &[],
+            Some(r#"{"passphrase":"short"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+        assert!(body.contains("at least 8"), "{}", body);
+
+        // 4. Unlock fails with 404 when no saved wallet file exists
+        let (st, body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/wallet/unlock",
+            &[],
+            Some(r#"{"passphrase":"some-valid-passphrase"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 404);
+        assert!(body.contains("No saved wallet"), "{}", body);
+
+        // 5. Import rejects missing source and enforces overwrite protection
+        let (st, body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/wallet/import",
+            &[],
+            Some(r#"{"passphrase":"strong-local-pass"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+        assert!(body.contains("recovery code"), "{}", body);
+
+        // 6. Existing wallet file switches state to locked & blocks unconfirmed create overwrite
+        std::fs::write(&wallet_path, b"dummy-mcw").unwrap();
+        let (st, setup2) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/wallet/setup", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(setup2.contains("\"state\":\"locked\""), "{}", setup2);
+        assert!(setup2.contains("\"wallet_file_exists\":true"), "{}", setup2);
+
+        let (st, body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/wallet/create",
+            &[],
+            Some(r#"{"passphrase":"strong-local-pass"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 409);
+        assert!(body.contains("already exists"), "{}", body);
+
+        // 7. Lock is idempotent when already locked
+        let (st, body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/wallet/lock",
+            &[],
+            Some("{}"),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(body.contains("\"state\":\"locked\""), "{}", body);
+
+        // 8. UI HTML embeds onboarding + backup modal + sticky receive box + hardware view
+        let (st, html) = http_forward(srv.listen_addr, "GET", "/", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(html.contains("wallet-onboarding-card"));
+        assert!(html.contains("backup-modal"));
+        assert!(html.contains("receive-addr-box"));
+        assert!(html.contains("btn-enable-tor"));
+        assert!(html.contains("view-hardware"));
+
+        // 9. Hardware Wallet & PSBT API endpoints
+        let (st, hw_devs) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/hw/devices", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(hw_devs.contains("\"trezor\""), "{}", hw_devs);
+        assert!(hw_devs.contains("\"ledger\""), "{}", hw_devs);
+
+        let psbt_req = format!(
+            r#"{{"input_txid":"{}","input_vout":0,"input_value_sats":100000,"input_address":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","recipient_address":"tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7","change_address":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","property_id":1,"amount_atomic":100000000,"fee_sats":1000}}"#,
+            "11".repeat(32)
+        );
+        let (st, built) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/hw/psbt/build",
+            &[],
+            Some(&psbt_req),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{}", built);
+        assert!(built.contains("\"recipient_vout\":2"), "{}", built);
+        let psbt_b64 = extract_json_str(&built, "psbt_base64").unwrap();
+        let (st, insp) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/hw/psbt/inspect",
+            &[],
+            Some(&format!(r#"{{"psbt":"{}"}}"#, psbt_b64)),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{}", insp);
+        assert!(insp.contains("\"omni_property_id\":1"), "{}", insp);
+        assert!(insp.contains("\"is_fully_signed\":false"), "{}", insp);
+
+        // Watch-only rejects xprv and accepts public descriptor
+        let (st, bad_wo) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/hw/watch-only",
+            &[],
+            Some(r#"{"label":"Bad","signer_kind":"ledger","descriptor":"wpkh(xprv1234)"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 400, "{}", bad_wo);
+        let (st, ok_wo) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/hw/watch-only",
+            &[],
+            Some(r#"{"label":"Ledger Flex","signer_kind":"ledger","fingerprint":"a1b2c3d4","descriptor":"wpkh([a1b2c3d4/84h/1h/0h]tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*)"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{}", ok_wo);
+        assert!(ok_wo.contains("Ledger Flex"), "{}", ok_wo);
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

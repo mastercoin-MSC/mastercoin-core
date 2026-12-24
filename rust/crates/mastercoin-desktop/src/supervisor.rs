@@ -2,13 +2,316 @@
 //! for `mastercoin-desktop --managed`.
 
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_escrow::privacy::fill_os_random;
 
-use crate::{is_loopback_addr, DesktopConfig};
+use crate::{is_loopback_addr, normalize_desktop_network, DesktopConfig};
+
+/// Default loopback SOCKS5 port used when `mastercoin-desktop` auto-starts a managed Tor daemon.
+pub const MANAGED_TOR_SOCKS_ADDR: &str = "127.0.0.1:9055";
+
+/// Returns the user's home directory from `HOME` (Unix) or `USERPROFILE` (Windows).
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Returns the default per-network encrypted shielded wallet path:
+/// `~/.mastercoin/wallets/<network>-shielded.mcw`.
+pub fn default_wallet_file_path(network: &str) -> Result<PathBuf, String> {
+    let norm = normalize_desktop_network(network)?;
+    let home = user_home_dir()
+        .ok_or_else(|| "cannot determine home directory (HOME/USERPROFILE unset)".to_string())?;
+    Ok(home
+        .join(".mastercoin")
+        .join("wallets")
+        .join(format!("{}-shielded.mcw", norm)))
+}
+
+/// Returns the default local Tor data directory (`~/.mastercoin/tor-data`).
+pub fn default_tor_data_dir() -> Result<PathBuf, String> {
+    let home = user_home_dir()
+        .ok_or_else(|| "cannot determine home directory (HOME/USERPROFILE unset)".to_string())?;
+    Ok(home.join(".mastercoin").join("tor-data"))
+}
+
+/// Ensures a private directory exists (mode `0700` on Unix).
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create directory {}: {}", dir.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Probes common local loopback Tor SOCKS5 ports (`9050` Tor daemon, `9150` Tor Browser, `9055` managed Tor).
+pub fn detect_local_tor_socks5() -> Option<(SocketAddr, &'static str)> {
+    let candidates: &[(&str, &str)] = &[
+        ("127.0.0.1:9050", "Tor Daemon"),
+        ("127.0.0.1:9150", "Tor Browser"),
+        (MANAGED_TOR_SOCKS_ADDR, "Managed Tor"),
+    ];
+    for &(addr_str, label) in candidates {
+        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+            if tcp_reachable(addr) {
+                return Some((addr, label));
+            }
+        }
+    }
+    None
+}
+
+/// Locates a local `tor` binary (`PATH`, Homebrew on macOS, or bundled inside Tor Browser.app).
+pub fn find_tor_binary() -> Option<(PathBuf, &'static str)> {
+    #[cfg(windows)]
+    let bin_name = "tor.exe";
+    #[cfg(not(windows))]
+    let bin_name = "tor";
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some((candidate, "System Tor"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for &(p, label) in &[
+            ("/opt/homebrew/bin/tor", "Homebrew Tor"),
+            ("/usr/local/bin/tor", "Homebrew Tor"),
+            (
+                "/Applications/Tor Browser.app/Contents/MacOS/Tor/tor",
+                "Tor Browser",
+            ),
+        ] {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some((path, label));
+            }
+        }
+        if let Some(home) = user_home_dir() {
+            let user_tb = home
+                .join("Applications")
+                .join("Tor Browser.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("Tor")
+                .join("tor");
+            if user_tb.is_file() {
+                return Some((user_tb, "Tor Browser"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for &(p, label) in &[
+            ("/usr/bin/tor", "System Tor"),
+            ("/usr/local/bin/tor", "System Tor"),
+        ] {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some((path, label));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(home) = user_home_dir() {
+            for rel in [
+                "Desktop\\Tor Browser\\Browser\\TorBrowser\\Tor\\tor.exe",
+                "AppData\\Local\\Tor Browser\\Browser\\TorBrowser\\Tor\\tor.exe",
+            ] {
+                let p = home.join(rel);
+                if p.is_file() {
+                    return Some((p, "Tor Browser"));
+                }
+            }
+        }
+        for abs in [
+            "C:\\Program Files\\Tor Browser\\Browser\\TorBrowser\\Tor\\tor.exe",
+            "C:\\Program Files (x86)\\Tor Browser\\Browser\\TorBrowser\\Tor\\tor.exe",
+        ] {
+            let p = PathBuf::from(abs);
+            if p.is_file() {
+                return Some((p, "Tor Browser"));
+            }
+        }
+    }
+
+    None
+}
+
+/// Supervises a loopback-only Tor SOCKS5 process started automatically by `mastercoin-desktop`.
+pub struct ManagedTor {
+    pub socks_addr: SocketAddr,
+    pub source_label: String,
+    child: Option<Child>,
+}
+
+impl ManagedTor {
+    /// Detects an already-running local Tor SOCKS5 proxy or starts a managed loopback Tor daemon
+    /// bound to `127.0.0.1:9055`. Returns `Ok(Some(ManagedTor))` when Tor is ready, or `Ok(None)`
+    /// if no Tor binary is installed on this machine.
+    pub fn start_or_detect(cfg: &mut DesktopConfig) -> Result<Option<Self>, String> {
+        if let Some(explicit) = cfg.socks5_proxy {
+            return Ok(Some(Self {
+                socks_addr: explicit,
+                source_label: "Configured SOCKS5".to_string(),
+                child: None,
+            }));
+        }
+        if let Some((addr, label)) = detect_local_tor_socks5() {
+            cfg.socks5_proxy = Some(addr);
+            return Ok(Some(Self {
+                socks_addr: addr,
+                source_label: label.to_string(),
+                child: None,
+            }));
+        }
+        let Some((tor_bin, label)) = find_tor_binary() else {
+            return Ok(None);
+        };
+        let socks_addr: SocketAddr = MANAGED_TOR_SOCKS_ADDR
+            .parse()
+            .map_err(|e| format!("invalid managed tor addr: {}", e))?;
+        let data_dir = default_tor_data_dir()?;
+        ensure_private_dir(&data_dir)?;
+
+        let mut cmd = Command::new(&tor_bin);
+        cmd.args([
+            "--SocksPort",
+            MANAGED_TOR_SOCKS_ADDR,
+            "--DataDirectory",
+            &data_dir.to_string_lossy(),
+            "--ClientOnly",
+            "1",
+            "--Log",
+            "err stderr",
+        ]);
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = tor_bin.parent() {
+            cmd.env("DYLD_LIBRARY_PATH", parent);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to launch {}: {}", tor_bin.display(), e))?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if tcp_reachable(socks_addr) {
+                cfg.socks5_proxy = Some(socks_addr);
+                return Ok(Some(Self {
+                    socks_addr,
+                    source_label: format!("Auto-started ({})", label),
+                    child: Some(child),
+                }));
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!(
+                    "managed tor exited early with status {}",
+                    status
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Tor may still be binding; keep it running only if alive and reachable, else clean up.
+        if tcp_reachable(socks_addr) {
+            cfg.socks5_proxy = Some(socks_addr);
+            Ok(Some(Self {
+                socks_addr,
+                source_label: format!("Auto-started ({})", label),
+                child: Some(child),
+            }))
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("managed tor did not open loopback SOCKS5 port in time".to_string())
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ManagedTor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Spawns `mastercoin-shielded-wallet` with an encrypted `--wallet-file` (passing the passphrase
+/// strictly via `MASTERCOIN_SHIELDED_PASSPHRASE` env, never CLI argv) and optional Tor SOCKS5.
+pub fn spawn_shielded_wallet_child(
+    shielded_addr: SocketAddr,
+    pool_addr: &str,
+    token_hex: &str,
+    network: &str,
+    wallet_file: &Path,
+    passphrase: &str,
+    socks5_proxy: Option<SocketAddr>,
+) -> Result<Child, String> {
+    if !is_loopback_addr(&shielded_addr) {
+        return Err(format!("refusing non-loopback shielded_addr {}", shielded_addr));
+    }
+    let norm_net = normalize_desktop_network(network)?;
+    let use_socks5 = validate_pool_target(pool_addr, socks5_proxy)?;
+    if passphrase.is_empty() {
+        return Err("passphrase must not be empty".to_string());
+    }
+    let bin = find_sibling_binary("mastercoin-shielded-wallet").ok_or_else(|| {
+        "mastercoin-shielded-wallet binary not found next to mastercoin-desktop or in PATH"
+            .to_string()
+    })?;
+    if let Some(parent) = wallet_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir(parent)?;
+        }
+    }
+    let mut cmd = Command::new(&bin);
+    cmd.args([
+        "--bind",
+        &shielded_addr.to_string(),
+        "--pool",
+        pool_addr.trim(),
+        "--token-hex",
+        token_hex,
+        "--network",
+        norm_net,
+    ]);
+    cmd.arg("--wallet-file").arg(wallet_file);
+    cmd.env("MASTERCOIN_SHIELDED_PASSPHRASE", passphrase);
+    if use_socks5 {
+        if let Some(socks5) = socks5_proxy {
+            cmd.args(["--socks5", &socks5.to_string()]);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch {}: {}", bin.display(), e))
+}
 
 /// Generates a fresh 256-bit (64 lowercase hex chars) loopback Bearer token.
 pub fn generate_random_hex_32() -> Result<String, String> {

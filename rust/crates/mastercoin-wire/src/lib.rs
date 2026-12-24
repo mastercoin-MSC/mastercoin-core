@@ -5,6 +5,7 @@
 
 pub mod address;
 pub mod base58;
+pub mod bip39;
 pub mod dust;
 pub mod error;
 pub mod hash;

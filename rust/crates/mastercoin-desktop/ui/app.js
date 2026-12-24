@@ -436,12 +436,129 @@ function qrMatrix(text) {
     if (modal) modal.style.display = "none";
   }
 
+  function renderWordGrid(container, phrase) {
+    if (!container) return;
+    container.textContent = "";
+    const words = String(phrase || "").trim().split(/\s+/).filter(Boolean);
+    words.forEach((w, idx) => {
+      const chip = document.createElement("div");
+      chip.className = "word-chip";
+      const num = document.createElement("span");
+      num.className = "word-num";
+      num.textContent = String(idx + 1) + ".";
+      const txt = document.createElement("span");
+      txt.textContent = w;
+      chip.appendChild(num);
+      chip.appendChild(txt);
+      container.appendChild(chip);
+    });
+  }
+
+  function openBackupModal() {
+    const modal = $("backup-modal");
+    if (!modal) { switchView("shielded"); return; }
+    modal.style.display = "flex";
+    if ($("bak-modal-status")) $("bak-modal-status").textContent = "";
+    if ($("bak-modal-grid")) { $("bak-modal-grid").style.display = "none"; $("bak-modal-grid").textContent = ""; }
+    if ($("bak-modal-code-details")) $("bak-modal-code-details").style.display = "none";
+    if ($("bak-modal-seed")) $("bak-modal-seed").textContent = "";
+    if ($("btn-bak-modal-copy")) $("btn-bak-modal-copy").style.display = "none";
+    if ($("bak-modal-reveal-ack")) $("bak-modal-reveal-ack").checked = false;
+  }
+  function closeBackupModal() {
+    const modal = $("backup-modal");
+    if (!modal) return;
+    modal.style.display = "none";
+    if ($("bak-modal-pass")) $("bak-modal-pass").value = "";
+    if ($("bak-modal-pass2")) $("bak-modal-pass2").value = "";
+    if ($("bak-modal-grid")) { $("bak-modal-grid").style.display = "none"; $("bak-modal-grid").textContent = ""; }
+    if ($("bak-modal-code-details")) $("bak-modal-code-details").style.display = "none";
+    if ($("bak-modal-seed")) $("bak-modal-seed").textContent = "";
+    if ($("btn-bak-modal-copy")) $("btn-bak-modal-copy").style.display = "none";
+  }
+
   if ($("btn-hero-send")) $("btn-hero-send").addEventListener("click", () => switchView("send"));
   if ($("btn-hero-receive")) $("btn-hero-receive").addEventListener("click", openReceiveModal);
-  if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", () => switchView("shielded"));
+  if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", openBackupModal);
   if ($("btn-hero-refresh")) $("btn-hero-refresh").addEventListener("click", refreshPortfolio);
   if ($("btn-receive-close")) $("btn-receive-close").addEventListener("click", closeReceiveModal);
   if ($("receive-modal")) $("receive-modal").addEventListener("click", (ev) => { if (ev.target === $("receive-modal")) closeReceiveModal(); });
+  if ($("btn-bak-modal-close")) $("btn-bak-modal-close").addEventListener("click", closeBackupModal);
+  if ($("backup-modal")) $("backup-modal").addEventListener("click", (ev) => { if (ev.target === $("backup-modal")) closeBackupModal(); });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      const rModal = $("receive-modal");
+      if (rModal && rModal.style.display !== "none") closeReceiveModal();
+      const bModal = $("backup-modal");
+      if (bModal && bModal.style.display !== "none") closeBackupModal();
+    }
+  });
+  let modalSeedCache = "";
+  if ($("btn-bak-modal-download")) {
+    $("btn-bak-modal-download").addEventListener("click", async () => {
+      const p1 = $("bak-modal-pass").value;
+      const p2 = $("bak-modal-pass2").value;
+      if (!p1 || p1.length < 8) { $("bak-modal-status").textContent = "Password must be at least 8 characters."; return; }
+      if (p1 !== p2) { $("bak-modal-status").textContent = "Passwords do not match."; return; }
+      $("bak-modal-status").textContent = "Encrypting wallet backup…";
+      const res = await api("POST", "/api/v1/shielded/backup", { passphrase: p1, confirm: true });
+      $("bak-modal-pass").value = "";
+      $("bak-modal-pass2").value = "";
+      if (!res.ok || !res.data || !res.data.mcw_base64) {
+        $("bak-modal-status").textContent = (res.data && res.data.error) ? res.data.error : "Unlock or create a wallet first.";
+        return;
+      }
+      const raw = window.atob(res.data.mcw_base64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = res.data.filename || "mastercoin-shielded-backup.mcw";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(a.href);
+      $("bak-modal-status").textContent = "Downloaded encrypted backup (" + a.download + ").";
+      showToast("Encrypted backup downloaded");
+    });
+  }
+  if ($("btn-bak-modal-reveal")) {
+    $("btn-bak-modal-reveal").addEventListener("click", async () => {
+      if (!$("bak-modal-reveal-ack").checked) {
+        $("bak-modal-status").textContent = "Confirm you are alone before revealing your 24-word recovery phrase.";
+        return;
+      }
+      $("bak-modal-status").textContent = "Fetching 24-word recovery phrase…";
+      const res = await api("POST", "/api/v1/shielded/export-seed", { confirm_reveal_secret: true });
+      if (!res.ok || !res.data || (!res.data.recovery_phrase && !res.data.recovery_code)) {
+        $("bak-modal-status").textContent = (res.data && res.data.error) ? res.data.error : "Unlock or create a wallet first.";
+        return;
+      }
+      modalSeedCache = res.data.recovery_phrase || res.data.recovery_code || "";
+      if (res.data.recovery_phrase && $("bak-modal-grid")) {
+        renderWordGrid($("bak-modal-grid"), res.data.recovery_phrase);
+        $("bak-modal-grid").style.display = "";
+      }
+      if (res.data.recovery_code && $("bak-modal-seed")) {
+        $("bak-modal-seed").textContent = res.data.recovery_code;
+        if ($("bak-modal-code-details")) $("bak-modal-code-details").style.display = "";
+      }
+      $("btn-bak-modal-copy").style.display = "";
+      $("bak-modal-status").textContent = "Store these 24 words offline — anyone with them can spend your funds.";
+    });
+  }
+  if ($("btn-bak-modal-copy")) {
+    $("btn-bak-modal-copy").addEventListener("click", async () => {
+      if (!modalSeedCache) return;
+      try {
+        await navigator.clipboard.writeText(modalSeedCache);
+        showToast("24-word recovery phrase copied");
+      } catch (_) {
+        showToast("Select and copy the words manually");
+      }
+    });
+  }
   if ($("btn-receive-copy")) {
     $("btn-receive-copy").addEventListener("click", async () => {
       if (!receiveAddress) return;
@@ -500,7 +617,314 @@ function qrMatrix(text) {
     });
   }
   if ($("btn-home-backup-go")) {
-    $("btn-home-backup-go").addEventListener("click", () => switchView("shielded"));
+    $("btn-home-backup-go").addEventListener("click", openBackupModal);
+  }
+
+  // MetaWallet 1-click Wallet Onboarding & Auto-Tor state
+  let lastWalletSetup = null;
+  let onboardingTab = "create";
+  let showingSeedConfirmation = false;
+  let freshRecoveryCode = "";
+  let escrowNetSynced = false;
+
+  function renderOnboardingPanel() {
+    const card = $("wallet-onboarding-card");
+    if (!card || !lastWalletSetup) return;
+
+    const pUnlock = $("onb-panel-unlock");
+    const pCreate = $("onb-panel-create");
+    const pImport = $("onb-panel-import");
+    const pSeed = $("onb-panel-seed");
+    const tabs = $("onb-tabs");
+
+    if (showingSeedConfirmation) {
+      card.style.display = "";
+      if (tabs) tabs.style.display = "none";
+      if (pUnlock) pUnlock.style.display = "none";
+      if (pCreate) pCreate.style.display = "none";
+      if (pImport) pImport.style.display = "none";
+      if (pSeed) pSeed.style.display = "";
+      if ($("onb-title")) $("onb-title").textContent = "Back Up Your Recovery Code";
+      if ($("onb-subtitle")) $("onb-subtitle").textContent = "Your encrypted wallet is created and unlocked. Write this code down offline before continuing.";
+      return;
+    }
+
+    if (lastWalletSetup.state === "ready") {
+      card.style.display = "none";
+      return;
+    }
+
+    card.style.display = "";
+    if (pSeed) pSeed.style.display = "none";
+    const exists = !!lastWalletSetup.wallet_file_exists;
+    if ($("onb-create-overwrite-row")) $("onb-create-overwrite-row").style.display = exists ? "" : "none";
+    if ($("onb-import-overwrite-row")) $("onb-import-overwrite-row").style.display = exists ? "" : "none";
+
+    if (lastWalletSetup.state === "locked" && onboardingTab === "unlock") {
+      if (tabs) tabs.style.display = "none";
+      if (pUnlock) pUnlock.style.display = "";
+      if (pCreate) pCreate.style.display = "none";
+      if (pImport) pImport.style.display = "none";
+      if ($("onb-title")) $("onb-title").textContent = "Unlock Your Mastercoin Wallet";
+      if ($("onb-subtitle")) $("onb-subtitle").textContent = "Enter your local password to unlock your encrypted shielded wallet.";
+      if ($("onb-wallet-path")) $("onb-wallet-path").textContent = lastWalletSetup.wallet_file || "";
+    } else {
+      if (tabs) tabs.style.display = "";
+      if (pUnlock) pUnlock.style.display = "none";
+      const isCreate = onboardingTab !== "import";
+      if (pCreate) pCreate.style.display = isCreate ? "" : "none";
+      if (pImport) pImport.style.display = isCreate ? "none" : "";
+      if ($("tab-onb-create")) $("tab-onb-create").classList.toggle("active", isCreate);
+      if ($("tab-onb-import")) $("tab-onb-import").classList.toggle("active", !isCreate);
+      if ($("onb-title")) $("onb-title").textContent = isCreate ? "Create Your Private Wallet" : "Import Existing Wallet";
+      if ($("onb-subtitle")) {
+        $("onb-subtitle").textContent = isCreate
+          ? "Pick a password to encrypt your keys locally — no terminal flags or manual tokens needed."
+          : "Restore from a checksummed mscseed1... recovery code or an encrypted .mcw backup file.";
+      }
+    }
+  }
+
+  async function refreshWalletSetup() {
+    const res = await api("GET", "/api/v1/wallet/setup");
+    if (!res.ok || !res.data) return;
+    lastWalletSetup = res.data;
+
+    if (!showingSeedConfirmation) {
+      if (lastWalletSetup.state === "locked" && onboardingTab !== "create" && onboardingTab !== "import") {
+        onboardingTab = "unlock";
+      } else if (lastWalletSetup.state === "locked" && !lastWalletSetup._userSwitched) {
+        onboardingTab = "unlock";
+      } else if (lastWalletSetup.state === "needs_setup" && onboardingTab === "unlock") {
+        onboardingTab = "create";
+      }
+    }
+
+    const lockBtn = $("btn-wallet-lock");
+    if (lockBtn) {
+      lockBtn.style.display = lastWalletSetup.managed_by_ui && lastWalletSetup.state === "ready" ? "" : "none";
+    }
+
+    const torBtn = $("btn-enable-tor");
+    const torBadge = $("svc-tor-badge");
+    if (torBadge && lastWalletSetup.tor) {
+      const t = lastWalletSetup.tor;
+      if (t.configured && t.active) {
+        torBadge.textContent = "Tor: Active (" + t.addr + ")";
+        torBadge.className = "badge emerald";
+        if (torBtn) torBtn.style.display = "none";
+      } else if (t.detected_addr) {
+        torBadge.textContent = "Tor Ready (" + t.detected_kind + " " + t.detected_addr + ")";
+        torBadge.className = "badge cyan";
+        if (torBtn) { torBtn.textContent = "Enable Tor"; torBtn.style.display = ""; }
+      } else if (t.binary_available) {
+        torBadge.textContent = "Tor: Available (Off)";
+        torBadge.className = "badge amber";
+        if (torBtn) { torBtn.textContent = "Start Tor"; torBtn.style.display = ""; }
+      } else {
+        torBadge.textContent = "Privacy: Local-Only (Install Tor for .onion)";
+        torBadge.className = "badge cyan";
+        if (torBtn) torBtn.style.display = "none";
+      }
+    }
+
+    renderOnboardingPanel();
+  }
+
+  if ($("tab-onb-create")) {
+    $("tab-onb-create").addEventListener("click", () => {
+      onboardingTab = "create";
+      if (lastWalletSetup) lastWalletSetup._userSwitched = true;
+      renderOnboardingPanel();
+    });
+  }
+  if ($("tab-onb-import")) {
+    $("tab-onb-import").addEventListener("click", () => {
+      onboardingTab = "import";
+      if (lastWalletSetup) lastWalletSetup._userSwitched = true;
+      renderOnboardingPanel();
+    });
+  }
+  if ($("btn-onb-switch-import")) {
+    $("btn-onb-switch-import").addEventListener("click", () => {
+      onboardingTab = "import";
+      if (lastWalletSetup) lastWalletSetup._userSwitched = true;
+      renderOnboardingPanel();
+    });
+  }
+
+  async function doUnlockWallet() {
+    const passEl = $("onb-unlock-pass");
+    const pass = passEl ? passEl.value : "";
+    if (!pass) {
+      $("onb-status").textContent = "Enter your wallet password.";
+      return;
+    }
+    $("onb-status").textContent = "Unlocking encrypted wallet…";
+    const res = await api("POST", "/api/v1/wallet/unlock", { passphrase: pass });
+    if (passEl) passEl.value = "";
+    if (!res.ok) {
+      $("onb-status").textContent = (res.data && res.data.error) ? res.data.error : "Could not unlock wallet.";
+      return;
+    }
+    $("onb-status").textContent = "";
+    showToast("Wallet unlocked");
+    await Promise.all([refreshWalletSetup(), refreshHealth(), refreshShieldedStatus(), refreshPortfolio(), refreshHomeBackupBanner()]);
+  }
+  if ($("btn-onb-unlock")) $("btn-onb-unlock").addEventListener("click", doUnlockWallet);
+  if ($("onb-unlock-pass")) {
+    $("onb-unlock-pass").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); doUnlockWallet(); }
+    });
+  }
+
+  if ($("btn-onb-create")) {
+    $("btn-onb-create").addEventListener("click", async () => {
+      const p1 = $("onb-create-pass").value;
+      const p2 = $("onb-create-pass2").value;
+      if (!p1 || p1.length < 8) {
+        $("onb-status").textContent = "Choose a password with at least 8 characters.";
+        return;
+      }
+      if (p1 !== p2) {
+        $("onb-status").textContent = "Passwords do not match.";
+        return;
+      }
+      const confirmOverwrite = !!($("onb-create-overwrite") && $("onb-create-overwrite").checked);
+      $("onb-status").textContent = "Creating encrypted wallet & connecting…";
+      const res = await api("POST", "/api/v1/wallet/create", {
+        passphrase: p1,
+        confirm_overwrite: confirmOverwrite,
+      });
+      $("onb-create-pass").value = "";
+      $("onb-create-pass2").value = "";
+      if (!res.ok) {
+        $("onb-status").textContent = (res.data && res.data.error) ? res.data.error : "Could not create wallet.";
+        return;
+      }
+      $("onb-status").textContent = "";
+      freshRecoveryCode = (res.data && (res.data.recovery_phrase || res.data.recovery_code))
+        ? (res.data.recovery_phrase || res.data.recovery_code)
+        : "";
+      if (freshRecoveryCode) {
+        showingSeedConfirmation = true;
+        if (res.data.recovery_phrase && $("onb-seed-grid")) {
+          renderWordGrid($("onb-seed-grid"), res.data.recovery_phrase);
+        }
+        if ($("onb-seed-value")) {
+          $("onb-seed-value").textContent = res.data.recovery_code || "";
+        }
+        $("onb-seed-saved-ack").checked = false;
+        $("btn-onb-seed-done").disabled = true;
+      }
+      showToast("Private wallet created & connected");
+      await Promise.all([refreshWalletSetup(), refreshHealth(), refreshShieldedStatus(), refreshPortfolio(), refreshHomeBackupBanner()]);
+    });
+  }
+
+  if ($("onb-seed-saved-ack")) {
+    $("onb-seed-saved-ack").addEventListener("change", () => {
+      if ($("btn-onb-seed-done")) $("btn-onb-seed-done").disabled = !$("onb-seed-saved-ack").checked;
+    });
+  }
+  if ($("btn-onb-copy-seed")) {
+    $("btn-onb-copy-seed").addEventListener("click", async () => {
+      if (!freshRecoveryCode) return;
+      try {
+        await navigator.clipboard.writeText(freshRecoveryCode);
+        showToast("24-word recovery phrase copied");
+      } catch (_) {
+        showToast("Select and copy the phrase manually");
+      }
+    });
+  }
+  if ($("btn-onb-seed-done")) {
+    $("btn-onb-seed-done").addEventListener("click", () => {
+      showingSeedConfirmation = false;
+      freshRecoveryCode = "";
+      if ($("onb-seed-grid")) $("onb-seed-grid").textContent = "";
+      if ($("onb-seed-value")) $("onb-seed-value").textContent = "";
+      renderOnboardingPanel();
+    });
+  }
+
+  if ($("btn-onb-import")) {
+    $("btn-onb-import").addEventListener("click", async () => {
+      const code = $("onb-import-code").value.trim();
+      const fileInput = $("onb-import-file");
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      const localPass = $("onb-import-pass").value;
+      const mcwPass = $("onb-import-mcw-pass").value;
+      const confirmOverwrite = !!($("onb-import-overwrite") && $("onb-import-overwrite").checked);
+      if (!localPass || localPass.length < 8) {
+        $("onb-status").textContent = "Set a local unlock password of at least 8 characters.";
+        return;
+      }
+      const payload = { passphrase: localPass, confirm_overwrite: confirmOverwrite };
+      if (file) {
+        if (file.size > 65536) {
+          $("onb-status").textContent = "Backup file is too large (max 64 KB).";
+          return;
+        }
+        const buf = await file.arrayBuffer();
+        payload.mcw_base64 = arrayBufferToBase64(buf);
+        if (mcwPass) payload.mcw_passphrase = mcwPass;
+      } else if (code) {
+        if (code.toLowerCase().startsWith("mscseed1")) {
+          payload.recovery_code = code;
+        } else {
+          payload.recovery_phrase = code;
+        }
+      } else {
+        $("onb-status").textContent = "Enter a 24-word (or 12-word) recovery phrase, mscseed1... code, or choose a .mcw backup file.";
+        return;
+      }
+      $("onb-status").textContent = "Importing & unlocking wallet…";
+      const res = await api("POST", "/api/v1/wallet/import", payload);
+      $("onb-import-code").value = "";
+      $("onb-import-pass").value = "";
+      $("onb-import-mcw-pass").value = "";
+      if (fileInput) fileInput.value = "";
+      if (!res.ok) {
+        $("onb-status").textContent = (res.data && res.data.error) ? res.data.error : "Import failed.";
+        return;
+      }
+      $("onb-status").textContent = "";
+      showToast("Wallet imported & unlocked");
+      await Promise.all([refreshWalletSetup(), refreshHealth(), refreshShieldedStatus(), refreshPortfolio(), refreshHomeBackupBanner()]);
+    });
+  }
+
+  if ($("btn-wallet-lock")) {
+    $("btn-wallet-lock").addEventListener("click", async () => {
+      const res = await api("POST", "/api/v1/wallet/lock", {});
+      if (!res.ok) {
+        showToast((res.data && res.data.error) ? res.data.error : "Could not lock wallet");
+        return;
+      }
+      showingSeedConfirmation = false;
+      freshRecoveryCode = "";
+      onboardingTab = "unlock";
+      showToast("Wallet locked");
+      await Promise.all([refreshWalletSetup(), refreshHealth(), refreshPortfolio(), refreshHomeBackupBanner()]);
+    });
+  }
+
+  if ($("btn-enable-tor")) {
+    $("btn-enable-tor").addEventListener("click", async () => {
+      const btn = $("btn-enable-tor");
+      btn.disabled = true;
+      btn.textContent = "Starting Tor…";
+      const res = await api("POST", "/api/v1/tor/enable", {});
+      btn.disabled = false;
+      if (!res.ok) {
+        btn.textContent = "Enable Tor";
+        showToast((res.data && res.data.error) ? res.data.error : "Could not start Tor");
+        return;
+      }
+      showToast("Tor enabled on " + (res.data.socks5_addr || "localhost"));
+      await Promise.all([refreshWalletSetup(), refreshHealth()]);
+    });
   }
 
   // Health
@@ -511,6 +935,12 @@ function qrMatrix(text) {
       return;
     }
     const s = res.data.services;
+    const netName = res.data.network || "mainnet";
+    if (!escrowNetSynced && $("cm-esc-net")) {
+      const mapped = (netName === "signet" || netName === "testnet") ? "testnet" : (netName === "mainnet" ? "mainnet" : "regtest");
+      $("cm-esc-net").value = mapped;
+      escrowNetSynced = true;
+    }
     const setCard = (idPrefix, info) => {
       $(idPrefix + "-status").textContent = info.reachable ? "Online" : "Offline";
       $(idPrefix + "-addr").textContent = info.addr;
@@ -521,20 +951,29 @@ function qrMatrix(text) {
 
     const up = [s.proxy.reachable, s.shielded_wallet.reachable, s.sponsor.reachable].filter(Boolean).length;
     const pill = $("global-status");
-    pill.textContent = up + "/3 local daemons online";
-    pill.className = "pill " + (up === 3 ? "ok" : "warn");
+    const shieldedReady = !!(s.shielded_wallet && s.shielded_wallet.reachable && s.shielded_wallet.token_configured);
+    if (uiMode() === "simple") {
+      if (shieldedReady) {
+        pill.textContent = "Wallet Ready · " + netName.charAt(0).toUpperCase() + netName.slice(1);
+        pill.className = "pill ok";
+      } else {
+        pill.textContent = (lastWalletSetup && lastWalletSetup.wallet_file_exists) ? "Wallet Locked" : "Wallet Setup Needed";
+        pill.className = "pill warn";
+      }
+    } else {
+      pill.textContent = up + "/3 local daemons online";
+      pill.className = "pill " + (up === 3 ? "ok" : "warn");
+    }
 
     const torBadge = $("svc-tor-badge");
-    if (torBadge && s.tor_socks5) {
-      if (s.tor_socks5.configured && s.tor_socks5.reachable) {
-        torBadge.textContent = "Tor SOCKS5: Active (" + s.tor_socks5.addr + ")";
+    if (torBadge && s.tor_socks5 && s.tor_socks5.configured) {
+      if (s.tor_socks5.reachable) {
+        torBadge.textContent = "Tor: Active (" + s.tor_socks5.addr + ")";
         torBadge.className = "badge emerald";
-      } else if (s.tor_socks5.configured) {
+        if ($("btn-enable-tor")) $("btn-enable-tor").style.display = "none";
+      } else {
         torBadge.textContent = "Tor SOCKS5: Configured (" + s.tor_socks5.addr + " offline)";
         torBadge.className = "badge amber";
-      } else {
-        torBadge.textContent = "Tor SOCKS5: Not Configured (--socks5)";
-        torBadge.className = "badge cyan";
       }
     }
   }
@@ -1816,14 +2255,254 @@ function qrMatrix(text) {
     });
   }
 
+  // ---- Hardware Wallets (Trezor, Ledger, Coldcard, BitBox02, Jade, SeedSigner, Keystone, Passport)
+  let lastBuiltPsbt = "";
+
+  async function scanHardwareDevices() {
+    const statusEl = $("hw-scan-status");
+    const badge = $("hw-hwi-badge");
+    const list = $("hw-devices-list");
+    if (statusEl) statusEl.textContent = "Scanning USB ports for hardware wallets…";
+    const res = await api("GET", "/api/v1/hw/devices");
+    if (!res.ok || !res.data) {
+      if (statusEl) statusEl.textContent = "Could not query hardware wallet bridge.";
+      return;
+    }
+    const d = res.data;
+    if (badge) {
+      badge.textContent = d.hwi_available ? "HWI USB: Ready" : "HWI USB: Not Installed (Air-Gapped PSBT Ready)";
+      badge.className = "badge " + (d.hwi_available ? "emerald" : "amber");
+    }
+    if (list) list.textContent = "";
+    const devs = Array.isArray(d.devices) ? d.devices : [];
+    if (!d.hwi_available) {
+      if (statusEl) statusEl.textContent = "Install Bitcoin Core HWI (pipx install hwi) for 1-click USB Trezor/Ledger/Coldcard/BitBox02/Jade signing — or use Air-Gapped PSBT below right now.";
+      return;
+    }
+    if (devs.length === 0) {
+      if (statusEl) statusEl.textContent = "No USB hardware wallets detected. Plug in and unlock your Trezor, Ledger, Coldcard, BitBox02, or Jade, then click Scan again.";
+      return;
+    }
+    if (statusEl) statusEl.textContent = "Found " + devs.length + " connected hardware wallet(s).";
+    devs.forEach((dev) => {
+      const card = document.createElement("div");
+      card.className = "contact-item";
+      const head = document.createElement("div");
+      head.className = "contact-head";
+      const title = document.createElement("strong");
+      title.textContent = (dev.model || dev.type || "Hardware Wallet") + (dev.fingerprint ? " (" + dev.fingerprint + ")" : "");
+      const tag = document.createElement("span");
+      tag.className = "badge emerald";
+      tag.textContent = String(dev.type || "usb").toUpperCase();
+      head.appendChild(title);
+      head.appendChild(tag);
+      card.appendChild(head);
+
+      const row = document.createElement("div");
+      row.className = "row";
+      const btnDesc = document.createElement("button");
+      btnDesc.className = "btn secondary";
+      btnDesc.type = "button";
+      btnDesc.textContent = "Import Watch-Only";
+      btnDesc.addEventListener("click", async () => {
+        if (!dev.type || !dev.fingerprint) {
+          showToast("Unlock device on-screen first to read fingerprint");
+          return;
+        }
+        const r = await api("POST", "/api/v1/hw/descriptors", { device_type: dev.type, fingerprint: dev.fingerprint });
+        if (!r.ok || !r.data) { showToast("Could not read descriptors from device"); return; }
+        const descObj = r.data.descriptors || {};
+        const firstDesc = (Array.isArray(descObj.receive) && descObj.receive[0]) ? descObj.receive[0] : JSON.stringify(descObj);
+        if ($("hw-wo-label")) $("hw-wo-label").value = dev.model || dev.type;
+        if ($("hw-wo-kind")) $("hw-wo-kind").value = dev.type;
+        if ($("hw-wo-fp")) $("hw-wo-fp").value = dev.fingerprint;
+        if ($("hw-wo-desc")) $("hw-wo-desc").value = firstDesc;
+        showToast("Loaded descriptor from " + (dev.model || dev.type));
+      });
+      const btnSign = document.createElement("button");
+      btnSign.className = "btn";
+      btnSign.type = "button";
+      btnSign.textContent = "Sign Loaded PSBT";
+      btnSign.addEventListener("click", async () => {
+        const psbt = ($("hw-psbt-input") && $("hw-psbt-input").value.trim()) || lastBuiltPsbt;
+        if (!psbt) { showToast("Build or paste a PSBT first"); return; }
+        if (!dev.type || !dev.fingerprint) { showToast("Unlock device first"); return; }
+        const r = await api("POST", "/api/v1/hw/sign-psbt", { device_type: dev.type, fingerprint: dev.fingerprint, psbt });
+        if (!r.ok || !r.data) {
+          showToast((r.data && r.data.error) ? r.data.error : "Hardware signing failed");
+          return;
+        }
+        const signed = (r.data.result && r.data.result.psbt) ? r.data.result.psbt : "";
+        if (signed && $("hw-psbt-input")) $("hw-psbt-input").value = signed;
+        showToast("PSBT signed by " + (dev.model || dev.type));
+        await inspectLoadedPsbt();
+      });
+      row.appendChild(btnDesc);
+      row.appendChild(btnSign);
+      card.appendChild(row);
+      if (list) list.appendChild(card);
+    });
+  }
+
+  async function refreshWatchOnlyWallets() {
+    const res = await api("GET", "/api/v1/hw/watch-only");
+    const list = $("hw-wo-list");
+    if (!list || !res.ok || !res.data) return;
+    list.textContent = "";
+    const wallets = Array.isArray(res.data.wallets) ? res.data.wallets : [];
+    wallets.forEach((w) => {
+      const card = document.createElement("div");
+      card.className = "contact-item";
+      const head = document.createElement("div");
+      head.className = "contact-head";
+      const title = document.createElement("strong");
+      title.textContent = w.label + (w.fingerprint ? " [" + w.fingerprint + "]" : "");
+      const meta = document.createElement("span");
+      meta.className = "badge cyan";
+      meta.textContent = w.signer_kind.toUpperCase() + " · " + w.network;
+      head.appendChild(title);
+      head.appendChild(meta);
+      card.appendChild(head);
+
+      const desc = document.createElement("div");
+      desc.className = "mono muted";
+      desc.style.wordBreak = "break-all";
+      desc.textContent = w.descriptor;
+      card.appendChild(desc);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.className = "btn secondary btn-compact";
+      rmBtn.type = "button";
+      rmBtn.textContent = "Remove";
+      rmBtn.addEventListener("click", async () => {
+        await api("POST", "/api/v1/hw/watch-only/delete", { id: w.id });
+        refreshWatchOnlyWallets();
+      });
+      card.appendChild(rmBtn);
+      list.appendChild(card);
+    });
+  }
+
+  async function inspectLoadedPsbt() {
+    const psbt = $("hw-psbt-input") ? $("hw-psbt-input").value.trim() : "";
+    if (!psbt) {
+      if ($("out-hw-psbt-inspect")) $("out-hw-psbt-inspect").textContent = "Paste a base64 PSBT or choose a .psbt file first.";
+      return;
+    }
+    const res = await api("POST", "/api/v1/hw/psbt/inspect", { psbt });
+    if (!res.ok) {
+      if ($("out-hw-psbt-inspect")) $("out-hw-psbt-inspect").textContent = (res.data && res.data.error) ? res.data.error : pretty(res.data);
+      return;
+    }
+    const d = res.data;
+    const summary =
+      "PSBT Verified · txid " + d.txid + "\n" +
+      d.omni_summary + "\n" +
+      "Signatures: " + d.signed_inputs + "/" + d.total_inputs + (d.is_fully_signed ? " (FULLY SIGNED)" : " (UNSIGNED / PARTIAL)") +
+      " · Outputs: " + d.output_count + " (recipient vout #" + d.recipient_vout + ")";
+    showTechnical("out-hw-psbt-inspect", summary, d);
+  }
+
+  if ($("btn-hw-scan")) $("btn-hw-scan").addEventListener("click", scanHardwareDevices);
+  if ($("btn-hw-wo-save")) {
+    $("btn-hw-wo-save").addEventListener("click", async () => {
+      const payload = {
+        label: $("hw-wo-label").value.trim(),
+        signer_kind: $("hw-wo-kind").value,
+        fingerprint: $("hw-wo-fp").value.trim(),
+        descriptor: $("hw-wo-desc").value.trim(),
+      };
+      const res = await api("POST", "/api/v1/hw/watch-only", payload);
+      if (!res.ok) {
+        $("hw-wo-status").textContent = (res.data && res.data.error) ? res.data.error : "Could not save watch-only wallet.";
+        return;
+      }
+      $("hw-wo-label").value = "";
+      $("hw-wo-fp").value = "";
+      $("hw-wo-desc").value = "";
+      $("hw-wo-status").textContent = "Watch-only wallet saved (zero private keys stored).";
+      showToast("Watch-only wallet added");
+      refreshWatchOnlyWallets();
+    });
+  }
+  if ($("btn-hw-psbt-build")) {
+    $("btn-hw-psbt-build").addEventListener("click", async () => {
+      const payload = {
+        input_txid: $("hw-psbt-txid").value.trim(),
+        input_vout: parseInt($("hw-psbt-vout").value, 10) || 0,
+        input_value_sats: parseInt($("hw-psbt-inval").value, 10) || 0,
+        input_address: $("hw-psbt-inaddr").value.trim(),
+        recipient_address: $("hw-psbt-recip").value.trim(),
+        change_address: $("hw-psbt-change").value.trim(),
+        property_id: parseInt($("hw-psbt-prop").value, 10) || 1,
+        amount_atomic: parseInt($("hw-psbt-amt").value, 10) || 0,
+        fee_sats: parseInt($("hw-psbt-fee").value, 10) || 1000,
+      };
+      const res = await api("POST", "/api/v1/hw/psbt/build", payload);
+      if (!res.ok || !res.data || !res.data.psbt_base64) {
+        $("out-hw-psbt-build").textContent = (res.data && res.data.error) ? res.data.error : pretty(res.data);
+        return;
+      }
+      lastBuiltPsbt = res.data.psbt_base64;
+      if ($("hw-psbt-input")) $("hw-psbt-input").value = lastBuiltPsbt;
+      if ($("btn-hw-psbt-copy")) $("btn-hw-psbt-copy").style.display = "";
+      if ($("btn-hw-psbt-download")) $("btn-hw-psbt-download").style.display = "";
+      showTechnical(
+        "out-hw-psbt-build",
+        "Unsigned BIP-174 Mastercoin Class C PSBT ready (recipient at highest vout #" + res.data.recipient_vout + ", fee " + res.data.fee_sats + " sats).",
+        res.data
+      );
+      showToast("Unsigned PSBT built");
+    });
+  }
+  if ($("btn-hw-psbt-copy")) {
+    $("btn-hw-psbt-copy").addEventListener("click", async () => {
+      if (!lastBuiltPsbt) return;
+      try { await navigator.clipboard.writeText(lastBuiltPsbt); showToast("Base64 PSBT copied"); } catch (_) {}
+    });
+  }
+  if ($("btn-hw-psbt-download")) {
+    $("btn-hw-psbt-download").addEventListener("click", () => {
+      if (!lastBuiltPsbt) return;
+      const raw = window.atob(lastBuiltPsbt);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "mastercoin-unsigned.psbt";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(a.href);
+      showToast("Downloaded mastercoin-unsigned.psbt");
+    });
+  }
+  if ($("hw-psbt-file")) {
+    $("hw-psbt-file").addEventListener("change", async () => {
+      const f = $("hw-psbt-file").files && $("hw-psbt-file").files[0];
+      if (!f) return;
+      if (f.size > 65536) { $("out-hw-psbt-inspect").textContent = "PSBT file exceeds 64 KiB cap."; return; }
+      const buf = await f.arrayBuffer();
+      $("hw-psbt-input").value = arrayBufferToBase64(buf);
+      await inspectLoadedPsbt();
+    });
+  }
+  if ($("btn-hw-psbt-inspect")) $("btn-hw-psbt-inspect").addEventListener("click", inspectLoadedPsbt);
+
   $("btn-refresh-all").addEventListener("click", () => {
+    refreshWalletSetup();
     refreshHealth();
     refreshShieldedStatus();
   });
-  refreshHealth();
-  refreshShieldedStatus();
-  refreshPortfolio();
-  refreshHomeBackupBanner();
+  refreshWalletSetup().then(() => {
+    refreshHealth();
+    refreshShieldedStatus();
+    refreshPortfolio();
+    refreshHomeBackupBanner();
+  });
   refreshContacts();
+  refreshWatchOnlyWallets();
+  scanHardwareDevices();
   refreshEstimate();
 })();
