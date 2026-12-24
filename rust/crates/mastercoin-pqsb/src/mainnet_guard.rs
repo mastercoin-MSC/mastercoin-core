@@ -72,7 +72,7 @@ use crate::grinder::nonce_at;
 use crate::nonce::LOCKTIME_TIMESTAMP_MIN;
 use crate::params::{SecurityProfile, PINS_C, POSITIONS_H, WITNESS_ITEMS, WITNESS_SCRIPT_LEN};
 use crate::segwit_v0::ThresholdSchedule;
-use crate::template::validate_recipient_script;
+use crate::template::{validate_btc_recipient_script, validate_recipient_script};
 
 /// Exact typed confirmation required for a mainnet spend, in addition
 /// to the `--enable-mainnet` opt-in flag. Case-sensitive.
@@ -370,6 +370,230 @@ pub fn serialized_spend_vsize_upper_bound(
         lock_time: 0,
     };
     Ok(tx.vsize())
+}
+
+/// Virtual size (vB) upper bound of a pure BTC-only PQSB spend (zero OP_RETURN).
+pub fn serialized_btc_spend_vsize_upper_bound(
+    req: &MainnetSpendRequest<'_>,
+) -> Result<usize, PqsbError> {
+    if req.omni_payload.is_some() {
+        return Err(refused(
+            "pure BTC mainnet spend must not supply an Omni payload; use spend-class-c instead",
+        ));
+    }
+    let mut outputs = Vec::with_capacity(2);
+    if let Some(change_script) = req.change_script_pubkey {
+        outputs.push(TxOut {
+            value: req.change_sats,
+            script_pubkey: change_script.to_vec(),
+        });
+    }
+    outputs.push(TxOut {
+        value: req.recipient_sats,
+        script_pubkey: req.recipient_script_pubkey.to_vec(),
+    });
+
+    let mut witness: Vec<Vec<u8>> = worst_case_witness_item_lens(&req.schedule)
+        .into_iter()
+        .map(|len| vec![0u8; len])
+        .collect();
+    witness.push(vec![0u8; WITNESS_SCRIPT_LEN]);
+
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: OutPoint {
+                txid: [0u8; 32],
+                vout: 0,
+            },
+            script_sig: vec![0u8; 35],
+            sequence: 0xffff_ffff,
+            witness,
+        }],
+        outputs,
+        lock_time: 0,
+    };
+    Ok(tx.vsize())
+}
+
+/// Effective minimum relay-fee floor for a pure BTC-only mainnet PQSB spend.
+pub fn mainnet_btc_min_fee_floor_sats(req: &MainnetSpendRequest<'_>) -> Result<u64, PqsbError> {
+    let vsize = serialized_btc_spend_vsize_upper_bound(req)? as u64;
+    let relay_fee = vsize
+        .checked_mul(MAINNET_MIN_RELAY_FEE_RATE_SATS_PER_KVB)
+        .map(|fee_x1000| fee_x1000.div_ceil(1_000))
+        .ok_or_else(|| refused("minimum relay fee computation overflow"))?;
+    Ok(relay_fee.max(MAINNET_MIN_FEE_SATS))
+}
+
+/// Validate one pure BTC-only PQSB spend request against the mainnet guard.
+///
+/// Applies every mainnet safety invariant from [`validate_mainnet_spend`]
+/// (explicit opt-in, exact confirmation phrase, `bits80+` non-rehearsal
+/// profile, dust floor, lock-self refusal, nonce-space and max-trials bounds,
+/// serialized vsize relay-fee floor, and existing lock registry), while
+/// permitting standard Bitcoin recipient/change scripts (`P2PKH`, `P2SH`,
+/// `P2WPKH`, `P2WSH`, `P2TR`) and requiring zero Omni Class C payload.
+pub fn validate_mainnet_btc_spend(
+    req: &MainnetSpendRequest<'_>,
+    registry_exists: Option<bool>,
+) -> Result<(), PqsbError> {
+    if req.network != Network::Mainnet {
+        if req.enable_mainnet || req.confirmation.is_some() || req.accept_undersized_max_trials {
+            return Err(refused(
+                "--enable-mainnet/--mainnet-confirmation supplied for a non-mainnet spend; \
+                 refusing (check --network)",
+            ));
+        }
+        return Ok(());
+    }
+    if req.omni_payload.is_some() {
+        return Err(refused(
+            "pure BTC mainnet spend must not supply an Omni payload; use spend-class-c instead",
+        ));
+    }
+    if !req.enable_mainnet {
+        return Err(refused(
+            "mainnet spending is refused by default; pass --enable-mainnet to opt in \
+             (Config A QSB remains the treasury line)",
+        ));
+    }
+    match req.confirmation {
+        Some(phrase) if phrase == MAINNET_CONFIRMATION_PHRASE => {}
+        Some(_) => {
+            return Err(refused(format!(
+                "--mainnet-confirmation does not match the required phrase \
+                 '{MAINNET_CONFIRMATION_PHRASE}'"
+            )))
+        }
+        None => {
+            return Err(refused(format!(
+                "mainnet spend requires --mainnet-confirmation '{MAINNET_CONFIRMATION_PHRASE}'"
+            )))
+        }
+    }
+    match req.schedule.security_profile() {
+        Some(profile) if profile.in_flight_bits() >= MAINNET_MIN_IN_FLIGHT_BITS => {}
+        Some(profile) => {
+            return Err(refused(format!(
+                "profile {profile:?} claims {} in-flight bits, below the mainnet minimum of {MAINNET_MIN_IN_FLIGHT_BITS}",
+                profile.in_flight_bits()
+            )))
+        }
+        None => {
+            return Err(refused(
+                "rehearsal profile (rehearsal56, ~56-bit) is always refused on mainnet; \
+                 use bits80 or stronger",
+            ))
+        }
+    }
+    if req.schedule.is_rehearsal()
+        || req.schedule.nominal_in_flight_bits() < MAINNET_MIN_IN_FLIGHT_BITS
+    {
+        return Err(refused(format!(
+            "schedule claims {} nominal in-flight bits, below the mainnet minimum of {MAINNET_MIN_IN_FLIGHT_BITS}",
+            req.schedule.nominal_in_flight_bits()
+        )));
+    }
+    if req.change_script_pubkey.is_none() && req.change_sats != 0 {
+        return Err(refused(format!(
+            "change_sats {} supplied without a change output (phantom change refused)",
+            req.change_sats
+        )));
+    }
+    let total_out = req
+        .recipient_sats
+        .checked_add(req.change_sats)
+        .ok_or_else(|| refused("output value overflow"))?;
+    for (label, sats) in [
+        ("prev_sats", req.prev_sats),
+        ("recipient_sats", req.recipient_sats),
+        ("change_sats", req.change_sats),
+    ] {
+        if sats > MAX_MONEY_SATS {
+            return Err(refused(format!(
+                "{label} ({sats} sats) exceeds Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)"
+            )));
+        }
+    }
+    if total_out > MAX_MONEY_SATS {
+        return Err(refused(format!(
+            "total outputs ({total_out} sats) exceed Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)"
+        )));
+    }
+    validate_btc_recipient_script(req.recipient_script_pubkey)
+        .map_err(|e| refused(format!("mainnet recipient refused: {e}")))?;
+    if req.recipient_sats < MAINNET_DUST_SATS {
+        return Err(refused(format!(
+            "recipient_sats ({}) is below the mainnet dust bound ({MAINNET_DUST_SATS} sats)",
+            req.recipient_sats
+        )));
+    }
+    if let Some(lock_spk) = req.lock_script_pubkey {
+        if req.recipient_script_pubkey == lock_spk {
+            return Err(refused(
+                "recipient pays back into the retiring one-time PQSB lock itself",
+            ));
+        }
+    }
+    if let Some(change_spk) = req.change_script_pubkey {
+        validate_btc_recipient_script(change_spk)
+            .map_err(|e| refused(format!("mainnet change script refused: {e}")))?;
+        if req.change_sats < MAINNET_DUST_SATS {
+            return Err(refused(format!(
+                "change_sats ({}) is below the mainnet dust bound ({MAINNET_DUST_SATS} sats)",
+                req.change_sats
+            )));
+        }
+        if change_spk == req.recipient_script_pubkey {
+            return Err(refused(
+                "change script matches recipient script; fold into recipient or omit change",
+            ));
+        }
+        if let Some(lock_spk) = req.lock_script_pubkey {
+            if change_spk == lock_spk {
+                return Err(refused(
+                    "change output pays back into the retiring one-time PQSB lock itself",
+                ));
+            }
+        }
+    }
+    if total_out >= req.prev_sats {
+        return Err(refused(format!(
+            "outputs ({total_out} sats) must be strictly less than prev_sats ({} sats)",
+            req.prev_sats
+        )));
+    }
+    let fee = req.prev_sats - total_out;
+    let fee_floor = mainnet_btc_min_fee_floor_sats(req)?;
+    if fee < fee_floor {
+        return Err(refused(format!(
+            "fee ({fee} sats) is below the mainnet minimum relay-fee floor ({fee_floor} sats)"
+        )));
+    }
+    if fee > MAINNET_MAX_FEE_SATS {
+        return Err(refused(format!(
+            "fee ({fee} sats) exceeds the mainnet safety cap ({MAINNET_MAX_FEE_SATS} sats)"
+        )));
+    }
+    if let Some(max_trials) = req.max_trials {
+        if let Some(mtp) = req.mtp {
+            validate_mainnet_grind_nonce_space(mtp, max_trials)?;
+        }
+        let min_recommended = (req.schedule.expected_owner_trials()
+            * MAINNET_MAX_TRIALS_EXPECTED_MULTIPLE)
+            .ceil() as u64;
+        if max_trials < min_recommended && !req.accept_undersized_max_trials {
+            return Err(refused(format!(
+                "--max-trials {max_trials} is below 20x expected owner trials ({min_recommended}) for this profile; \
+                 raise --max-trials or pass --accept-undersized-max-trials"
+            )));
+        }
+    }
+    if let Some(exists) = registry_exists {
+        validate_existing_lock_registry(exists)?;
+    }
+    Ok(())
 }
 
 /// The effective minimum relay-fee floor for `req`, in satoshis:
