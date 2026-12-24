@@ -1751,6 +1751,13 @@ mod tests {
             (1150..=1280).contains(&vsize),
             "expected ~1.2 kvB P2SH-P2WSH Class C spend, got {vsize} vB"
         );
+        // The mainnet relay-fee floor is derived from this upper
+        // bound; a real finalized spend must never exceed it, or
+        // the floor could underpay and strand a burned lock.
+        assert!(
+            (vsize as u64) <= crate::mainnet_guard::mainnet_spend_vsize_upper_bound_vb(),
+            "finalized spend {vsize} vB exceeds the mainnet guard's vsize upper bound"
+        );
 
         // --- Adversarial negative cases ---
         // (1) Redirect recipient by 1 byte -> changes BIP 143 digests -> rejected!

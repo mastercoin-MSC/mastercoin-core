@@ -15,10 +15,13 @@
 
 use std::path::{Path, PathBuf};
 
+use mastercoin_wire::hash::Sha256;
 use mastercoin_wire::single_use::{NoncePoint33, SingleUseStore};
+use mastercoin_wire::Network;
 
 use crate::error::PqsbError;
 use crate::params::PqsbParams;
+use crate::segwit_v0::SegwitPublicLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockState {
@@ -109,9 +112,12 @@ pub fn lock_registry_path(cosigner_pubkey: &[u8; 33]) -> Result<PathBuf, PqsbErr
 }
 
 /// Explicitly create a lock's single-use registry (bound to its co-signer key)
-/// in `dir`, or open the existing one. This is the *only* creation path; the
-/// spend path uses [`open_lock_registry_in`] and never creates, so deleting a
-/// registry makes later spends fail closed instead of resurrecting the pool.
+/// in `dir`, or open the existing one. The spend path uses
+/// [`open_lock_registry_in`] and never creates, so deleting a registry makes
+/// later spends fail closed instead of resurrecting the pool. This legacy
+/// entry point records no `(network, profile, script)` binding, so CLI lock
+/// creation uses [`create_lock_registry_for_lock_in`] and the spend path
+/// refuses unbound registries via [`verify_lock_binding`].
 pub fn create_lock_registry_in(
     dir: &Path,
     cosigner_pubkey: [u8; 33],
@@ -145,6 +151,117 @@ pub fn open_lock_registry_in(
 /// Open a lock's *existing* registry at the canonical location.
 pub fn open_lock_registry(cosigner_pubkey: [u8; 33]) -> Result<SingleUseStore, PqsbError> {
     open_lock_registry_in(&lock_registry_dir()?, cosigner_pubkey)
+}
+
+/// Digest binding one lock registry to exactly one public lock:
+/// `(network, threshold schedule, witness program, funding
+/// scriptPubKey)` under its co-signer key. The co-signer key alone
+/// does not determine any of these (it is seed-derived only), so
+/// without this binding a wrong `--profile` or a registry created on
+/// another network would satisfy the spend path and burn the funded
+/// lock for an unspendable transaction.
+pub fn lock_binding_digest(lock: &SegwitPublicLock) -> [u8; 32] {
+    let network_tag: u8 = match lock.network {
+        Network::Mainnet => 0,
+        Network::Testnet => 1,
+        Network::Regtest => 2,
+    };
+    let mut h = Sha256::new();
+    h.update(b"mastercoin-pqsb/lock-binding/v1");
+    h.update(&[network_tag]);
+    h.update(lock.schedule.der_lengths());
+    h.update(&lock.schedule.max_mu().to_be_bytes());
+    h.update(&lock.schedule.nominal_in_flight_bits().to_be_bytes());
+    h.update(&lock.cosigner_pubkey);
+    h.update(&lock.wrapper.witness_program);
+    h.update(&(lock.wrapper.script_pubkey.len() as u32).to_be_bytes());
+    h.update(&lock.wrapper.script_pubkey);
+    h.finalize()
+}
+
+/// Create (or reopen) a lock registry in `dir` and bind it to `lock`'s
+/// `(network, profile, script)` identity. The binding is immutable:
+/// reopening with the same lock is idempotent, a different network,
+/// profile, or lock script refuses, and an already-burned lock
+/// refuses with [`PqsbError::LockAlreadyUsed`] — callers must not
+/// hand out a funding address after any of these refusals.
+pub fn create_lock_registry_for_lock_in(
+    dir: &Path,
+    lock: &SegwitPublicLock,
+) -> Result<SingleUseStore, PqsbError> {
+    let store = create_lock_registry_in(dir, lock.cosigner_pubkey)?;
+    if lock_is_burned(&store, &lock.cosigner_pubkey)? {
+        return Err(PqsbError::LockAlreadyUsed);
+    }
+    store
+        .claim_bind_context(&lock.cosigner_pubkey, lock_binding_digest(lock))
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("already burned") {
+                PqsbError::LockAlreadyUsed
+            } else if msg.contains("different context") {
+                PqsbError::InvalidParams(
+                    "one-time lock registry is bound to a different (network, profile, \
+                     lock script) than requested; refusing (check --network/--profile)"
+                        .into(),
+                )
+            } else {
+                store_err(e)
+            }
+        })?;
+    Ok(store)
+}
+
+/// [`create_lock_registry_for_lock_in`] at the canonical location.
+pub fn create_lock_registry_for_lock(
+    lock: &SegwitPublicLock,
+) -> Result<SingleUseStore, PqsbError> {
+    create_lock_registry_for_lock_in(&lock_registry_dir()?, lock)
+}
+
+/// Verify, before any burn, that `store` was created for exactly this
+/// public lock. An unbound registry (created before bindings were
+/// recorded, or by the legacy unbound creation path) and a registry
+/// bound to another network/profile/script both fail closed.
+pub fn verify_lock_binding(
+    store: &SingleUseStore,
+    lock: &SegwitPublicLock,
+) -> Result<(), PqsbError> {
+    if store.issuer() != Some(lock.cosigner_pubkey) {
+        return Err(PqsbError::InvalidParams(
+            "one-time lock registry is not bound to this lock's co-signer key; refusing".into(),
+        ));
+    }
+    match store
+        .bound_context_digest(&lock.cosigner_pubkey)
+        .map_err(store_err)?
+    {
+        Some(digest) if digest == lock_binding_digest(lock) => Ok(()),
+        Some(_) => Err(PqsbError::InvalidParams(
+            "one-time lock registry is bound to a different (network, profile, lock script) \
+             than this request; refusing before burn (check --network/--profile)"
+                .into(),
+        )),
+        None => Err(PqsbError::InvalidParams(
+            "one-time lock registry has no (network, profile, lock script) binding \
+             (created before binding was recorded or by an unbound path); refusing"
+                .into(),
+        )),
+    }
+}
+
+/// Whether this lock's burn record is already in `store`.
+pub fn lock_is_burned(
+    store: &SingleUseStore,
+    cosigner_pubkey: &[u8; 33],
+) -> Result<bool, PqsbError> {
+    if store.issuer() != Some(*cosigner_pubkey) {
+        return Err(PqsbError::InvalidParams(
+            "one-time lock registry is not bound to this lock's co-signer key; refusing".into(),
+        ));
+    }
+    let claim = NoncePoint33::from_array(*cosigner_pubkey).map_err(store_err)?;
+    store.is_burned(claim).map_err(store_err)
 }
 
 /// Burn a one-time lock in its OS-locked [`SingleUseStore`] registry *before*
@@ -245,6 +362,61 @@ mod tests {
         assert!(burn_lock_once(&other_store, &mine).is_err());
         assert!(open_lock_registry_in(&dir, mine).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_binding_refuses_wrong_profile_network_and_burned_recreate() {
+        // Attack set for the (network, profile, script) binding: the
+        // co-signer key is identical for every lock below (same
+        // seed), so only the recorded binding can tell them apart.
+        use crate::segwit_v0::{SegwitKeyMaterial, ThresholdSchedule};
+        let dir = uniq_dir("binding");
+        let keys = SegwitKeyMaterial::from_seed_105(&[0x61u8; 32], Network::Regtest).unwrap();
+        let lock_rehearsal = keys.public_lock(ThresholdSchedule::rehearsal_56()).unwrap();
+        let lock_bits88 = keys
+            .public_lock(ThresholdSchedule::from_profile(SecurityProfile::Bits88))
+            .unwrap();
+        assert_eq!(lock_rehearsal.cosigner_pubkey, lock_bits88.cosigner_pubkey);
+        assert_ne!(
+            lock_binding_digest(&lock_rehearsal),
+            lock_binding_digest(&lock_bits88)
+        );
+
+        let store = create_lock_registry_for_lock_in(&dir, &lock_rehearsal).unwrap();
+        // Reopening for the same lock is idempotent.
+        let _ = create_lock_registry_for_lock_in(&dir, &lock_rehearsal).unwrap();
+        assert!(verify_lock_binding(&store, &lock_rehearsal).is_ok());
+        // Wrong profile under the same seed: refused, before any burn.
+        let err = verify_lock_binding(&store, &lock_bits88).unwrap_err();
+        assert!(err.to_string().contains("different (network, profile"), "{err}");
+        assert!(create_lock_registry_for_lock_in(&dir, &lock_bits88).is_err());
+        assert!(!lock_is_burned(&store, &lock_rehearsal.cosigner_pubkey).unwrap());
+
+        // Wrong network under the same seed and profile: also refused.
+        let main_keys =
+            SegwitKeyMaterial::from_seed_105(&[0x61u8; 32], Network::Mainnet).unwrap();
+        let lock_main = main_keys
+            .public_lock(ThresholdSchedule::from_profile(SecurityProfile::Bits88))
+            .unwrap();
+        assert_eq!(lock_main.cosigner_pubkey, lock_rehearsal.cosigner_pubkey);
+        assert!(verify_lock_binding(&store, &lock_main).is_err());
+
+        // After the burn, recreating the registry for a funding
+        // address fails closed instead of silently reopening.
+        burn_lock_once(&store, &lock_rehearsal.cosigner_pubkey).unwrap();
+        assert!(lock_is_burned(&store, &lock_rehearsal.cosigner_pubkey).unwrap());
+        match create_lock_registry_for_lock_in(&dir, &lock_rehearsal) {
+            Err(e) => assert_eq!(e, PqsbError::LockAlreadyUsed),
+            Ok(_) => panic!("burned lock registry must not be recreated for funding"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A legacy unbound registry never satisfies binding verification.
+        let dir2 = uniq_dir("unbound");
+        let unbound = create_lock_registry_in(&dir2, lock_rehearsal.cosigner_pubkey).unwrap();
+        let err = verify_lock_binding(&unbound, &lock_rehearsal).unwrap_err();
+        assert!(err.to_string().contains("has no (network, profile"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]

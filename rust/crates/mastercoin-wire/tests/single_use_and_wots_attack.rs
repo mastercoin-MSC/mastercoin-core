@@ -381,6 +381,94 @@ fn alexis3_k_and_n_minus_k_are_one_burn_x_coordinate_only() {
     let _ = std::fs::remove_file(&path);
 }
 
+// --- BindContext / is_burned (PR #756 WAL extension) -------------------------
+
+#[test]
+fn bind_context_and_is_burned_fail_closed() {
+    let pk = issuer_pk(0x61);
+    let other = issuer_pk(0x62);
+    let digest = sha256(b"context-1");
+    let path = temp_store_path("bindctx");
+    let store = SingleUseStore::create_for_issuer(&path, pk).unwrap();
+    assert_eq!(store.bound_context_digest(&pk).unwrap(), None);
+    assert!(!store.is_burned(nonce(0x71)).unwrap());
+    // Zero digest and wrong key refuse; neither binds anything.
+    assert!(store.claim_bind_context(&pk, [0u8; 32]).is_err());
+    assert!(store.claim_bind_context(&other, digest).is_err());
+    assert_eq!(store.bound_context_digest(&pk).unwrap(), None);
+    // First bind wins; same (key,digest) is idempotent, a different
+    // digest (rebind attack) refuses, and a fresh handle sees it.
+    assert!(store.claim_bind_context(&pk, digest).is_ok());
+    assert!(store.claim_bind_context(&pk, digest).is_ok());
+    assert!(store.claim_bind_context(&pk, sha256(b"context-2")).is_err());
+    assert!(store.bound_context_digest(&other).is_err());
+    let fresh = SingleUseStore::open_for_issuer(&path, pk).unwrap();
+    assert_eq!(fresh.bound_context_digest(&pk).unwrap(), Some(digest));
+    // is_burned tracks claim_burn_once across handles, and binding
+    // after a burn refuses.
+    assert!(fresh.claim_burn_once(nonce(0x71)).is_ok());
+    assert!(store.is_burned(nonce(0x71)).unwrap());
+    assert!(!store.is_burned(nonce(0x72)).unwrap());
+    drop(store);
+    drop(fresh);
+    let path2 = temp_store_path("bindafterburn");
+    let s2 = SingleUseStore::create_for_issuer(&path2, pk).unwrap();
+    assert!(s2.claim_burn_once(nonce(0x73)).is_ok());
+    assert!(s2.claim_bind_context(&pk, digest).is_err());
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&path2);
+}
+
+#[test]
+fn corrupt_or_truncated_bind_context_frame_refuses_open() {
+    let pk = issuer_pk(0x63);
+    for tag in ["bindflip", "bindtrunc"] {
+        let path = temp_store_path(tag);
+        let store = SingleUseStore::create_for_issuer(&path, pk).unwrap();
+        assert!(store.claim_bind_context(&pk, sha256(b"ctx")).is_ok());
+        drop(store);
+        let mut bytes = std::fs::read(&path).unwrap();
+        if tag == "bindflip" {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0x01;
+        } else {
+            bytes.truncate(bytes.len() - 5);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(SingleUseStore::open(&path).is_err(), "{tag} must fail closed");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn racing_bind_context_claims_exactly_one_digest_wins() {
+    let pk = issuer_pk(0x64);
+    let path = temp_store_path("bindrace");
+    SingleUseStore::create_for_issuer(&path, pk).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for tag in [b"race-ctx-a".as_slice(), b"race-ctx-b".as_slice()] {
+        let p = path.clone();
+        let b = Arc::clone(&barrier);
+        let d = sha256(tag);
+        handles.push(std::thread::spawn(move || {
+            let s = SingleUseStore::open_for_issuer(&p, pk).unwrap();
+            b.wait();
+            s.claim_bind_context(&pk, d)
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{:?}", results);
+    assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+    let bound = SingleUseStore::open_for_issuer(&path, pk)
+        .unwrap()
+        .bound_context_digest(&pk)
+        .unwrap()
+        .unwrap();
+    assert!(bound == sha256(b"race-ctx-a") || bound == sha256(b"race-ctx-b"));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn alexis7_stale_lockfile_does_not_block_and_hardlinked_alias_shares_one_lock() {
     // Stale path-named lockfile (the old design's artifact) must be ignored.

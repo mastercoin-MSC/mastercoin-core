@@ -24,9 +24,10 @@ use mastercoin_pqsb::params::POSITIONS_H;
 use mastercoin_pqsb::script::count_ops;
 use mastercoin_pqsb::template::validate_recipient_address;
 use mastercoin_pqsb::{
-    build_class_c_template, burn_lock_once, chained_bip143_digests, create_lock_registry,
-    finalize_segwit_spend, grind_segwit_transaction, lock_registry_path, nonce_at,
-    open_lock_registry, persist_hit_record, validate_existing_lock_registry,
+    build_class_c_template, burn_lock_once, chained_bip143_digests, create_lock_registry_for_lock,
+    finalize_segwit_spend, grind_segwit_transaction, lock_is_burned, lock_registry_path, nonce_at,
+    open_lock_registry, persist_hit_record, persist_hit_record_atomic, probe_hit_out_atomic,
+    validate_existing_lock_registry, verify_lock_binding,
     validate_mainnet_grind_nonce_space, validate_mainnet_omni_payload, validate_mainnet_spend,
     verify_segwit_spend, ClassCTemplateArgs, MainnetSpendRequest,
     OneTimeLock, PqsbParams, SecurityProfile, SegwitKeyMaterial, SegwitProver, ThresholdSchedule,
@@ -532,19 +533,33 @@ fn cmd_lock_info(args: &mut [String]) {
     let cosigner_pubkey = *keys.cosigner_pubkey();
     let registry_path = lock_registry_path(&cosigner_pubkey)
         .unwrap_or_else(|e| die(&format!("lock registry path failed: {e}")));
-    let _registry = if create_registry {
-        create_lock_registry(cosigner_pubkey)
-    } else {
-        open_lock_registry(cosigner_pubkey)
-    }
-    .unwrap_or_else(|e| {
-        die(&format!(
-            "one-time lock registry refused: {e} (a new lock needs lock-info --create-lock-registry)"
-        ))
-    });
+    // Derive the public lock before touching the registry so creation
+    // can bind the registry to this exact (network, profile, script)
+    // and a burned or differently-bound registry refuses before any
+    // funding address is printed.
     let lock = keys
         .public_lock(schedule)
         .unwrap_or_else(|e| die(&format!("lock build failed: {e}")));
+    if create_registry {
+        create_lock_registry_for_lock(&lock).unwrap_or_else(|e| {
+            die(&format!(
+                "one-time lock registry refused: {e} (a new lock needs lock-info --create-lock-registry)"
+            ))
+        });
+    } else {
+        let registry = open_lock_registry(cosigner_pubkey).unwrap_or_else(|e| {
+            die(&format!(
+                "one-time lock registry refused: {e} (a new lock needs lock-info --create-lock-registry)"
+            ))
+        });
+        verify_lock_binding(&registry, &lock)
+            .unwrap_or_else(|e| die(&format!("one-time lock registry refused: {e}")));
+        if lock_is_burned(&registry, &cosigner_pubkey)
+            .unwrap_or_else(|e| die(&format!("one-time lock registry refused: {e}")))
+        {
+            die("one-time PQSB lock already used or burned; refusing to print a funding address for a burned lock");
+        }
+    }
     let ops = count_ops(&lock.witness_script).unwrap_or(0);
 
     println!("{{");
@@ -857,16 +872,29 @@ fn cmd_spend_class_c(args: &mut [String]) {
     }
     let registry = open_lock_registry(cosigner_pubkey)
         .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
+    verify_lock_binding(&registry, &preburn_pub_lock)
+        .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
+    if lock_is_burned(&registry, &cosigner_pubkey)
+        .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")))
+    {
+        die("one-time PQSB lock already used or burned; refusing reuse");
+    }
     // Last pre-burn validation: --hit-out must be a regular,
     // seekable file that aliases neither this lock's registry nor
     // the seed file. Only now is the file created/opened, so every
     // refusal above leaves no stray hit file, and every hit-out
     // refusal here leaves the lock unburned.
-    let mut hit_file = open_hit_out_pre_burn(
+    let hit_file = open_hit_out_pre_burn(
         &hit_out_path,
         &registry_path,
         seed_file_path.as_deref(),
     );
+    probe_hit_out_atomic(&hit_out_path).unwrap_or_else(|e| {
+        die(&format!(
+            "--hit-out path '{}' is not atomically writable (.tmp/rename probe failed): {e}",
+            hit_out_path.display()
+        ))
+    });
     burn_lock_once(&registry, &cosigner_pubkey)
         .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
     let prover = SegwitProver::new(keys, schedule)
@@ -937,7 +965,8 @@ fn cmd_spend_class_c(args: &mut [String]) {
         hit.selection.mu,
         tx.txid_hex()
     );
-    let hit_out_persisted = match try_persist_hit_record(&mut hit_file, hit_json.as_bytes()) {
+    drop(hit_file);
+    let hit_out_persisted = match persist_hit_record_atomic(&hit_out_path, hit_json.as_bytes()) {
         Ok(()) => true,
         Err(e) => {
             eprintln!(

@@ -84,12 +84,16 @@ pub mod u256;
 pub mod verifier;
 
 pub use error::PqsbError;
-pub use grinder::{grind_transaction, nonce_at, persist_hit_record, PrototypeGrindHit};
+pub use grinder::{
+    grind_transaction, nonce_at, persist_hit_record, persist_hit_record_atomic,
+    probe_hit_out_atomic, PrototypeGrindHit,
+};
 pub use keygen::{intervals_disjoint, SecretPool, SolverTable};
 pub use lock::{
-    burn_lock_once, create_lock_registry, create_lock_registry_in, lock_registry_dir,
-    lock_registry_path, lock_registry_path_in, open_lock_registry, open_lock_registry_in,
-    LockState, OneTimeLock,
+    burn_lock_once, create_lock_registry, create_lock_registry_for_lock,
+    create_lock_registry_for_lock_in, create_lock_registry_in, lock_binding_digest,
+    lock_is_burned, lock_registry_dir, lock_registry_path, lock_registry_path_in,
+    open_lock_registry, open_lock_registry_in, verify_lock_binding, LockState, OneTimeLock,
 };
 pub use mainnet_guard::{
     mainnet_min_fee_floor_sats, profile_is_mainnet_eligible, serialized_spend_vsize_upper_bound,

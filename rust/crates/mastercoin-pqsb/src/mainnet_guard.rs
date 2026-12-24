@@ -315,6 +315,15 @@ fn worst_case_witness_item_lens(schedule: &ThresholdSchedule) -> Vec<usize> {
 /// or above this vsize at 1 sat/vB always clears the standard
 /// minimum relay fee. Returns the framing error when the payload
 /// does not fit one standard OP_RETURN output.
+/// Conservative upper bound (vbytes) on this crate's fixed-shape
+/// mainnet spend: one P2SH-P2WSH input carrying the 44-item witness
+/// plus the 2,526-byte witness script, and at most three outputs
+/// (Omni Class C OP_RETURN, recipient, change).
+pub fn mainnet_spend_vsize_upper_bound_vb() -> u64 {
+    let base_bytes: u64 = 8 + 1 + 64 + 1 + 92 + 34 + 34;
+    let witness_bytes: u64 = 2 + 1 + 74 + 8 * (74 + 34 + 34 + 74) + 3 * 33 + 8 * 3 + (3 + 2_526);
+    base_bytes + (witness_bytes + 3) / 4
+}
 pub fn serialized_spend_vsize_upper_bound(
     req: &MainnetSpendRequest<'_>,
 ) -> Result<usize, PqsbError> {

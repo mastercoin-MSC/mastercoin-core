@@ -449,6 +449,142 @@ the correct action is *not to fund this lock design with that
 amount* — keep the value on the Config A QSB line and use PQSB-SegWit
 only for amounts whose loss the ceremony has accepted in advance.
 
+#### 4.5.1 Optional timelocked recovery branch — feasibility (2026-12-21): DOES NOT FIT
+
+Owner request (Antony, 21 Dec 2026): add an *optional* (testing-only)
+timelocked recovery branch, e.g. `OP_IF <PQSB path> OP_ELSE <locktime>
+OP_CHECKLOCKTIMEVERIFY OP_DROP <recovery pubkey> OP_CHECKSIG
+OP_ENDIF`, to the P2SH-P2WSH lock. **Verdict: DOES NOT FIT. The
+option was not implemented.** Every encoding exceeds the 201
+counted-op cap, which for witness-v0 scripts is a **consensus** rule,
+not just relay policy, so no fee, nonstandard-relay, or
+miner-submission workaround exists.
+
+How the numbers were obtained: the base figures are the builder
+constants (`WITNESS_SCRIPT_LEN = 2,526`, `WITNESS_SCRIPT_OPS = 201`,
+`WITNESS_ITEMS = 44` in `params.rs`; `build_published_witness_script`
+in `segwit_v0.rs` refuses to emit a script that is not exactly
+2,526 B / 201 ops). The candidate deltas were built as explicit bytes
+in a throwaway probe that mirrors the crate's `count_ops`
+(`script.rs`) exactly, and the limits below were read from this
+repo's Bitcoin Core 24.1 sources (`src/script/script.h`,
+`src/script/interpreter.cpp`, `src/policy/policy.h`,
+`src/policy/policy.cpp`). Weight deltas are computed from the
+recorded Gate 1 spend (§1/§2: 4,416 serialized bytes, 4,971 WU,
+1,243 vB, with change). Rows marked "est." were not measured on a
+node; no Rust was built for this check (no cargo on the host), and no
+code changed.
+
+**Opcode counting rule (the decisive point).** Bitcoin Core's
+interpreter increments `nOpCount` for every opcode `> OP_16` (0x60)
+in `BASE`/`WITNESS_V0` scripts *before* the execution (`fExec`)
+check (`interpreter.cpp` lines 449–454, execution later at line
+482), and rejects the script with `SCRIPT_ERR_OP_COUNT` past
+`MAX_OPS_PER_SCRIPT = 201` (`script.h`). **Opcodes in the unexecuted
+branch therefore count in full** — on the normal path the recovery
+ops count, and on the recovery path all 201 PQSB ops count. The
+crate's `count_ops` implements the same rule. `OP_IF` (0x63),
+`OP_ELSE` (0x67), `OP_ENDIF` (0x68), `OP_DROP` (0x75),
+`OP_CHECKLOCKTIMEVERIFY` (0xb1), `OP_CHECKSEQUENCEVERIFY` (0xb2) and
+`OP_CHECKSIG` (0xac) each count one; the locktime and pubkey *pushes*
+(push opcodes 0x01–0x4b) count zero.
+
+| Measure | Today | With recovery branch | Limit | Fits? |
+| --- | ---: | ---: | ---: | --- |
+| Witness script size | 2,526 B | 2,571 B (A) / 2,536 B (B) / 2,569 B (CSV variant) | 3,600 B standard (`MAX_STANDARD_P2WSH_SCRIPT_SIZE`); 10,000 B consensus (`MAX_SCRIPT_SIZE`) | Yes |
+| Counted (non-push) ops | 201 | **207 (A) / 206 (B) / 207 (CSV)** | **201** consensus + policy (`MAX_OPS_PER_SCRIPT`) | **No** |
+| Witness items before script | 44 | 45 normal path (adds one branch-selector item, 1 B `0x01` or empty under `MINIMALIF` policy); 2 on recovery path (sig + empty selector) | 100 standard (`MAX_STANDARD_P2WSH_STACK_ITEMS`, `IsWitnessStandard`) | Yes |
+| Largest witness item | 72 B | 72 B normal; ≤73 B recovery sig (est.) | 80 B standard (`MAX_STANDARD_P2WSH_STACK_ITEM_SIZE`); 520 B consensus element (`MAX_SCRIPT_ELEMENT_SIZE`) | Yes |
+| P2SH redeemScript / scriptSig | 34 B / 35 B | unchanged, 34 B / 35 B (the branch lives inside the SHA256-committed witness script) | redeemScript is one pushed element ≤520 B (consensus element size); scriptSig standardness is not binding at 35 B | Yes |
+| Spend weight / vsize (1-in, change + recipient + OP_RETURN) | 4,971 WU / 1,243 vB (recorded) | normal path 5,018 WU / 1,255 vB (computed: +45 script bytes, +2 selector bytes; script length varint stays 3 B); recovery path ≈3,391 WU / 848 vB (est., assumes a 72 B recovery sig and identical outputs) | block weight / standard tx weight — not binding at this size | Yes |
+| Sigops (`GetSigOpCount`, static, includes unexecuted branch) | 33 | 34 (A) / 33 (B) | standard tx sigop cost 16,000 (`MAX_BLOCK_SIGOPS_COST/5`); block 80,000; `MAX_P2SH_SIGOPS = 15` applies only to the 34 B redeemScript, which contains 0 sigops (`AreInputsStandard`) | Yes |
+
+Candidates measured: **(A)** the requested form — separate recovery
+pubkey, `OP_IF <2,526 B PQ path> OP_ELSE <locktime> CLTV DROP
+<33 B pubkey> CHECKSIG OP_ENDIF` = +45 B / +6 counted ops with a
+4-byte timestamp locktime (2,570 B / 207 ops with a 3-byte
+block-height locktime). **(B)** the cheapest encoding found — share
+the PQ path's existing final `<cosigner> OP_CHECKSIG` after
+`OP_ENDIF`, so the recovery key *is* the co-signer key: +10 B / +5
+ops = 2,536 B / **206 ops**, still over. **(CSV)** candidate A with
+`OP_CHECKSEQUENCEVERIFY` instead of CLTV: 2,569 B / 207 ops (a CSV
+value of 144 encodes in 2 pushed bytes). No encoding with a real
+branch can cost zero counted ops, and the published script already
+sits at exactly 201, so *any* `OP_IF … OP_ELSE … OP_ENDIF` recovery
+branch — in fact any single added counted opcode — makes the lock
+unspendable under consensus.
+
+**CLTV vs CSV, and the grind nonce (moot for fit, recorded for any
+future redesign).** If a future script ever has op headroom,
+absolute `OP_CHECKLOCKTIMEVERIFY` is the right primitive here:
+checklist item B1 (Omni balances belong to addresses, not coins, so a
+per-coin relative CSV lock does not govern the token balance the
+ceremony cares about), and an absolute deadline is settable at lock
+creation instead of being relative to whenever funding confirms.
+CLTV execution (`CheckLockTime` in `interpreter.cpp`) additionally
+requires the transaction's `nLockTime` to be the same type (height
+vs timestamp, threshold 500,000,000) as the script operand, the
+operand to be `<= tx.nLockTime`, and the spending input's sequence
+to not be `0xffffffff`; normal transaction finality (BIP 113) then
+governs the first block that can include it. Neither CLTV nor CSV
+conflicts with the PQ grind *on the PQ path*: the grind varies
+`nLockTime` in `[500,000,000, MTP)` and `vin[0].nSequence >=
+0x8000_0000` (`nonce.rs`, `grinder.rs`), but an unexecuted
+`OP_ELSE`-branch CLTV/CSV is never evaluated on that path (only
+_counted_, per above), and a recovery transaction is a separate,
+non-ground transaction free to choose its own `nLockTime`/sequence.
+The one interaction to keep in a future design: grind trial 0 uses
+sequence `0xffffffff`, which would defeat a CLTV check if a recovery
+spend ever reused grind-stamped fields. Two properties any future
+recovery branch would also carry, stated plainly as requested:
+**after the timelock expires the coins are protected only by a
+classical (not quantum-safe) key**, and a lock created with such a
+branch has a *different address*, so it could never rescue an
+already-funded lock (§4.5 headline); it was requested for testing
+only (regtest/signet/testnet), with mainnet refusing it — all of
+which is moot until the op budget below is solved.
+
+**Alternatives, with costs.**
+
+1. *Trim >=6 counted ops from the PQ path* (>=5 for the shared-key
+   variant B) and re-derive the construction. Every counted class in
+   the published script is load-bearing in the current accounting:
+   the 65 selection/pin ops, the 47x `OP_2DROP` pool cleanup (the
+   largest single class; it exists because 105 commitments are
+   pushed and only 8 + 3 are consumed), and the 88 ops of the 8
+   chained `OP_CHECKSIGVERIFY` distance blocks across 8
+   `OP_CODESEPARATOR`s. Freeing ops means changing N, h, the pin
+   schedule, or the cleanup layout, which changes the at-rest and
+   in-flight security figures (§2, Gate 2) — that is a new script, a
+   new address, a new Gate 2 derivation and a separately reviewed
+   design, not an optional flag on this one.
+2. *Native P2WSH without the P2SH wrapper.* Saves the 35 B
+   scriptSig (weight only) and **zero** counted ops — the witness
+   script, the 201 consensus cap and the 3,600 B / 100-item / 80 B
+   standardness caps are identical — while breaking the classical
+   `3…`/`2…` sender attribution the whole lock form exists for
+   (§4.1 gate 2; a `bc1q…` lock address runs into the mainnet-Omni
+   witness-output problem of checklist B2 for funding and
+   attribution). Rejected: pays the Omni cost and does not solve the
+   blocker.
+3. *A different script system (e.g. Tapscript, which has no 201-op
+   cap).* The PQSB-SegWit construction is inseparable from witness
+   v0: BIP 143 `OP_CODESEPARATOR` suffix digest chains and ECDSA
+   `OP_CHECKSIGVERIFY` introspection do not exist in BIP 341/342
+   (Schnorr, no CODESEPARATOR chain), and mainnet Omni ignores
+   Taproot (`bc1p…`) destinations/attribution. This is a different
+   scheme, not a wrapper change.
+4. *Separate pre-funded arrangements that need no script change.*
+   Split ceremony value across several independent locks (one burned
+   lock strands only its own slice), keep the bulk of the value on
+   the Config A QSB / classical line until the single PQSB attempt,
+   and rehearse the exact grind budget per §4.4. No pre-signed
+   recovery transaction can exist for a burned-but-unground lock,
+   because the only spend path requires the grind output itself.
+5. *Status quo (§4.5 as written):* fund only an amount the ceremony
+   can afford to lose. Until alternative 1 is taken on as its own
+   reviewed design, this remains the recovery plan.
+
 ## 5. Security-checklist notes (lane §B, PQSB scope)
 
 PASS by construction at this commit (source-read, tests not re-run here):
