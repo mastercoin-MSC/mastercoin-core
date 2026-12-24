@@ -4,8 +4,10 @@
 
 #include <omnicore/consensushash.h>
 #include <omnicore/dbbase.h>
+#include <omnicore/persistence.h>
 #include <omnicore/dbspinfo.h>
 #include <omnicore/omnicore.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/rules.h>
 #include <omnicore/snapshot.h>
 #include <omnicore/sp.h>
@@ -32,6 +34,8 @@
 
 using namespace mastercore;
 
+extern fs::path pathStateFiles;
+
 namespace {
 
 class SnapshotTestingSetup : public TestChain100Setup
@@ -51,6 +55,11 @@ public:
         // differ and the tamper cases fail for a timing reason instead
         // of the attack under test.
         SyncWithValidationInterfaceQueue();
+        // The shielded pool is process-global FFI state and the
+        // snapshot now carries its WAL (privatepool payload, bound
+        // into the snapshot state hash): start each case from the
+        // empty pool so cases cannot leak pool state into one another.
+        ResetPrivatePool();
         mp_tally_map.clear();
         if (pDbSpInfo) pDbSpInfo->Clear();
         dir = fs::temp_directory_path() / "omni_snapshot_tests";
@@ -180,6 +189,12 @@ BOOST_AUTO_TEST_CASE(snapshot_export_import_verify_accept_and_differential)
     BOOST_CHECK(manifest.block_hash == tip->GetBlockHash());
     BOOST_CHECK(manifest.consensus_hash == replayHash);
     BOOST_CHECK(manifest.state_hash == oracleHash);
+    // Every MP_persist payload must be exported and listed,
+    // including the privatepool WAL (issue #751): a snapshot that
+    // silently skipped it would restart the shielded pool empty
+    // while its notes/nullifiers were live at the cutover.
+    BOOST_CHECK(manifest.file_sha256.count(
+            strprintf("privatepool-%s.dat", tip->GetBlockHash().ToString())));
     BOOST_CHECK(manifest.balances_hashes.count(g_property));
     BOOST_CHECK(manifest.balances_hashes.at(g_property) == GetBalancesHash(g_property));
 
@@ -316,6 +331,176 @@ BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_spinfo_fields_outside_legacy
     }
     BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 0);
     BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_BOB, g_property, BALANCE), 0);
+}
+
+// One framed PegInCredited WAL record (ledger-core wal.rs: length ||
+// tag || payload || FNV-1a-32, payload's first byte repeats the tag).
+// Replays cleanly against an empty pool, crediting a ledger balance
+// no L1 tally backs — exactly the forged pool an attacker wants a
+// snapshot import to adopt.
+std::vector<unsigned char> ForgedPoolWal()
+{
+    std::vector<unsigned char> tagPayload;
+    tagPayload.push_back(0x01); // tag: PegInCredited
+    tagPayload.push_back(0x01); // payload domain byte
+    tagPayload.insert(tagPayload.end(), 36, 0xaa); // deposit id
+    tagPayload.push_back(0x02); // account: compressed-pubkey-shaped
+    tagPayload.insert(tagPayload.end(), 32, 0x11);
+    const uint32_t asset = 1;
+    for (int i = 3; i >= 0; --i) tagPayload.push_back(static_cast<unsigned char>(asset >> (8 * i)));
+    const uint64_t amount = 500000000;
+    for (int i = 7; i >= 0; --i) tagPayload.push_back(static_cast<unsigned char>(amount >> (8 * i)));
+    tagPayload.push_back(0x00); // no exit pre-commitment
+    uint32_t checksum = 0x811c9dc5;
+    for (unsigned char b : tagPayload) checksum = (checksum ^ b) * 0x01000193;
+    std::vector<unsigned char> record;
+    const uint32_t len = static_cast<uint32_t>(tagPayload.size());
+    for (int i = 3; i >= 0; --i) record.push_back(static_cast<unsigned char>(len >> (8 * i)));
+    record.insert(record.end(), tagPayload.begin(), tagPayload.end());
+    for (int i = 3; i >= 0; --i) record.push_back(static_cast<unsigned char>(checksum >> (8 * i)));
+    return record;
+}
+
+// Forged privatepool payload refused by the Stage 9 pool binding:
+// the shielded-pool WAL line is replaced with an attacker WAL that
+// replays cleanly (asserted below, so this case cannot silently
+// degrade into a decode refusal) and both self-consistency hash
+// layers are repaired, so file verification passes with the genuine
+// oracle and restore adopts the forged pool. Only the snapshot state
+// hash committing to the pool line (Stage 9 in consensushash.cpp)
+// can still refuse: deleting Stage 9, dropping "privatepool" from
+// the snapshot payload set, or aliasing the pool line to the empty
+// pool makes this import succeed and fails this case. The partially
+// restored state (balances and pool alike) must be discarded in full.
+BOOST_AUTO_TEST_CASE(snapshot_import_rejects_forged_privatepool_payload)
+{
+    PopulateState(*this);
+
+    const std::string forgedHex = HexStr(ForgedPoolWal());
+    // The forged WAL must restore and round-trip verbatim; if the WAL
+    // format moves, fail here rather than passing on a decode error.
+    BOOST_REQUIRE_MESSAGE(RestorePrivatePoolHex(forgedHex), "forged WAL must replay cleanly");
+    std::string roundTrip;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(roundTrip));
+    BOOST_REQUIRE_EQUAL(roundTrip, forgedHex);
+    ResetPrivatePool();
+
+    const uint256 oracleHash = GetSnapshotStateHash();
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    std::string error;
+    BOOST_REQUIRE(ExportSnapshot(dir, tip, error));
+
+    const std::string poolName = strprintf("privatepool-%s.dat", tip->GetBlockHash().ToString());
+    const fs::path poolPath = dir / fs::u8path(poolName);
+    std::vector<std::string> lines = ReadLines(poolPath);
+    bool edited = false;
+    for (std::string& line : lines) {
+        if (line.empty() || line[0] == '!' || line[0] == '#') continue;
+        // The genuine line is "-" (empty pool in this fixture): any
+        // other original would mean the fixture changed under us.
+        BOOST_REQUIRE_EQUAL(line, "-");
+        line = forgedHex;
+        edited = true;
+    }
+    BOOST_REQUIRE(edited);
+    WriteLines(poolPath, lines);
+    RehashEmbedded(poolPath);
+    RehashManifestFileEntry(dir, poolName);
+
+    SnapshotManifest verified;
+    BOOST_REQUIRE_MESSAGE(VerifySnapshotFiles(dir, oracleHash, true, tip->nHeight, verified, error), error);
+
+    int importedHeight = -1;
+    BOOST_CHECK(!ImportSnapshot(dir, oracleHash, true, tip->nHeight, importedHeight, error));
+    BOOST_CHECK_EQUAL(importedHeight, -1);
+    BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 0);
+    BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_BOB, g_property, BALANCE), 0);
+    std::string poolAfter;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(poolAfter));
+    BOOST_CHECK(poolAfter.empty());
+}
+
+// Restoring an empty privatepool state file fails closed and
+// clears the pool: the pool state is exactly one line ("-" alone
+// encodes a genuinely empty pool), so a file with no data line is
+// corrupt/truncated. It must be refused (-1, so the caller forces
+// a reparse) instead of silently restoring an empty pool, and it
+// must not leave a stale pool live either. Removing the
+// lines != 1 check in RestoreInMemoryState (or the
+// ResetPrivatePool() in its FILETYPE_PRIVATEPOOL case) fails this.
+BOOST_AUTO_TEST_CASE(restore_empty_privatepool_file_clears_pool)
+{
+    BOOST_REQUIRE(RestorePrivatePoolHex(HexStr(ForgedPoolWal())));
+    std::string before;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(before));
+    BOOST_REQUIRE(!before.empty());
+
+    const fs::path emptyPath = dir / "privatepool-empty.dat";
+    fs::create_directories(dir);
+    WriteLines(emptyPath, {});
+    BOOST_REQUIRE_EQUAL(RestoreInMemoryState(emptyPath.string(), FILETYPE_PRIVATEPOOL, false), -1);
+
+    std::string after;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(after));
+    BOOST_CHECK(after.empty());
+}
+
+// Missing and multi-line privatepool files are likewise refused:
+// the state is exactly one line, so zero-line and two-line files
+// can never be a checkpoint write_state_file produced.
+BOOST_AUTO_TEST_CASE(restore_missing_and_multiline_privatepool_refused)
+{
+    BOOST_REQUIRE(RestorePrivatePoolHex(HexStr(ForgedPoolWal())));
+    fs::create_directories(dir);
+
+    const fs::path missingPath = dir / "privatepool-missing.dat";
+    BOOST_CHECK_EQUAL(RestoreInMemoryState(missingPath.string(), FILETYPE_PRIVATEPOOL, false), -1);
+    std::string after;
+    BOOST_REQUIRE(PrivatePoolSnapshotHex(after));
+    BOOST_CHECK(after.empty());
+
+    const fs::path multiPath = dir / "privatepool-multi.dat";
+    WriteLines(multiPath, {"-", "-"});
+    BOOST_CHECK_EQUAL(RestoreInMemoryState(multiPath.string(), FILETYPE_PRIVATEPOOL, false), -1);
+}
+
+// A failed private-pool write fails the whole checkpoint closed:
+// PersistInMemoryState returns -1, the prior checkpoint's files
+// are not pruned, and the SP watermark does not advance onto the
+// incomplete state set. The pool write is forced to fail by
+// pre-creating a directory at the pool payload's path, so only
+// that one of the eight dumps cannot be written. Ignoring
+// write_state_file's result in PersistInMemoryState (pruning and
+// advancing anyway) makes this case fail.
+BOOST_AUTO_TEST_CASE(persist_privatepool_write_failure_keeps_prior_checkpoint)
+{
+    PopulateState(*this);
+    const CBlockIndex* prev = GetActiveChain()[99];
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    BOOST_REQUIRE(prev != nullptr && tip != nullptr && prev != tip);
+
+    BOOST_REQUIRE_EQUAL(PersistInMemoryState(prev), 0);
+    uint256 watermark;
+    int watermarkBlock = -1;
+    BOOST_REQUIRE(pDbSpInfo->getWatermark(watermark, watermarkBlock));
+    BOOST_CHECK(watermark == prev->GetBlockHash());
+    BOOST_CHECK_EQUAL(watermarkBlock, prev->nHeight);
+    const fs::path prevBalances = pathStateFiles /
+            fs::u8path(strprintf("balances-%s.dat", prev->GetBlockHash().ToString()));
+    BOOST_REQUIRE(fs::exists(prevBalances));
+
+    const fs::path blocker = pathStateFiles /
+            fs::u8path(strprintf("privatepool-%s.dat", tip->GetBlockHash().ToString()));
+    fs::remove_all(blocker);
+    fs::create_directories(blocker);
+    BOOST_CHECK_EQUAL(PersistInMemoryState(tip), -1);
+    fs::remove_all(blocker);
+
+    // Prior checkpoint survives and the watermark stayed behind.
+    BOOST_CHECK(fs::exists(prevBalances));
+    BOOST_REQUIRE(pDbSpInfo->getWatermark(watermark, watermarkBlock));
+    BOOST_CHECK(watermark == prev->GetBlockHash());
+    BOOST_CHECK_EQUAL(watermarkBlock, prev->nHeight);
 }
 
 // Forged manifest state_hash label refused at the anchor: the oracle

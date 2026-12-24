@@ -893,6 +893,92 @@ fn private_transfer_parked_without_verifier_refused() {
 }
 
 #[test]
+fn settle_private_unshield_only_burns_an_applied_unshield_once() {
+    let alice = acct(1);
+    let mut h = Harness::new();
+    h.fund(alice, 100, 1, None);
+    h.shield(alice, 40, 0, 100, 200);
+    assert_eq!(h.state.balance_of(&alice, ASSET), 60);
+    assert_eq!(h.state.reserve(ASSET), 100);
+
+    // Forged settle: this Unshield statement was never applied, so
+    // there is no credit of its to burn. It must refuse and append
+    // nothing — before the guard, settle burned any funded
+    // account on the caller's word alone.
+    let forged = h.statement(PrivateDeltaMode::Unshield, 40, Some(alice), 900, 1000);
+    let wal_len = h.wal.records.len();
+    let r = h.state.settle_private_unshield(&forged, &mut h.wal);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "settling a never-applied unshield must refuse, got {r:?}"
+    );
+    assert_eq!(h.wal.records.len(), wal_len);
+    assert_eq!(h.state.balance_of(&alice, ASSET), 60);
+    assert_eq!(h.state.reserve(ASSET), 100);
+
+    // The real Unshield credits 40 in-ledger; settling it burns
+    // exactly that credit and its reserve backing.
+    let un = h.unshield_tx(alice, 40, 300, 400);
+    let Transition::PrivateTransfer(pt) = &un else { unreachable!() };
+    let statement = pt.statement.clone();
+    let r = h.apply_private(&un);
+    must_ok(&r, "unshielding the shielded amount");
+    assert_eq!(h.state.balance_of(&alice, ASSET), 100);
+    h.state
+        .settle_private_unshield(&statement, &mut h.wal)
+        .expect("settling the just-applied unshield");
+    assert_eq!(h.state.balance_of(&alice, ASSET), 60);
+    assert_eq!(h.state.reserve(ASSET), 60);
+    h.assert_conservation();
+
+    // One-shot: the same statement cannot settle twice, even
+    // though the account still holds enough to burn.
+    let wal_len = h.wal.records.len();
+    let r = h.state.settle_private_unshield(&statement, &mut h.wal);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "double settle must refuse, got {r:?}"
+    );
+    assert_eq!(h.wal.records.len(), wal_len);
+    assert_eq!(h.state.balance_of(&alice, ASSET), 60);
+    assert_eq!(h.state.reserve(ASSET), 60);
+
+    // The settle counts in the epoch ([743-F5]): after anchoring, a
+    // settle alone is enough activity to block UnwindEpoch.
+    h.shield(alice, 10, 1, 500, 600);
+    let un2 = h.unshield_tx(alice, 10, 700, 800);
+    let Transition::PrivateTransfer(pt2) = &un2 else { unreachable!() };
+    let statement2 = pt2.statement.clone();
+    let r = h.apply_private(&un2);
+    must_ok(&r, "second unshield");
+    h.anchor();
+    let epoch = h.state.current_epoch() - 1;
+    h.state
+        .settle_private_unshield(&statement2, &mut h.wal)
+        .expect("settling after the anchor");
+    let r = h.apply(&Transition::UnwindEpoch { epoch });
+    assert!(
+        matches!(r, Err(LedgerError::UnwindPostAnchorActivity)),
+        "unwind after a post-anchor settle must refuse as activity, got {r:?}"
+    );
+    h.assert_conservation();
+
+    // Replay rebuilds the same balances/reserve (and refuses to
+    // re-settle either statement).
+    let mut restored =
+        LedgerState::replay_for_network_with_private(&h.wal.bytes(), NET, &MockPrivateVerifier)
+            .expect("replay across settles");
+    assert_eq!(restored.balance_of(&alice, ASSET), h.state.balance_of(&alice, ASSET));
+    assert_eq!(restored.reserve(ASSET), h.state.reserve(ASSET));
+    let mut sink = VecWal::default();
+    let r = restored.settle_private_unshield(&statement, &mut sink);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "replayed state must not re-settle, got {r:?}"
+    );
+}
+
+#[test]
 fn private_state_commitment_v2_anchors_after_first_note() {
     let alice = acct(1);
     let mut h = Harness::new();

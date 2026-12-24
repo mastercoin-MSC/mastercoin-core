@@ -16,6 +16,8 @@ members = [
     "crates/mastercoin-pqsb",
     "crates/mastercoin-ledger-core",
     "crates/mastercoin-stark",
+    "crates/mastercoin-consensus-ffi",
+    "crates/mastercoin-private-sender",
 ]
 
 [workspace.package]

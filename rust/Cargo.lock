@@ -135,6 +135,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-consensus-ffi"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-ledger-core",
+ "mastercoin-stark",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-desktop"
 version = "0.1.0"
 dependencies = [
@@ -193,6 +203,18 @@ dependencies = [
 name = "mastercoin-pqsb"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
+name = "mastercoin-private-sender"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-consensus-ffi",
+ "mastercoin-ledger-core",
+ "mastercoin-shielded",
+ "mastercoin-stark",
  "mastercoin-tx",
  "mastercoin-wire",
 ]

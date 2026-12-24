@@ -11,6 +11,7 @@
 #include <omnicore/log.h>
 #include <omnicore/mdex.h>
 #include <omnicore/peg.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
@@ -52,6 +53,7 @@ static char const * const statePrefix[NUM_FILETYPES] = {
     "crowdsales",
     "mdexorders",
     "pegstate",
+    "privatepool",
 };
 
 static bool is_state_prefix(std::string const &str)
@@ -227,6 +229,31 @@ static int write_peg_state(std::ofstream& file, CHash256& hasher)
     }
 
     return 0;
+}
+
+// Shielded pool WAL (issue #751): one line, hex snapshot from the
+// FFI, or "-" for an empty pool. Restoring a shorter WAL is how a
+// reorg rolls the private pool back; the reparse then re-applies
+// the surviving transfers in order.
+static int write_private_pool_state(std::ofstream& file, CHash256& hasher)
+{
+    std::string lineOut;
+    // A snapshot error fails the state dump: writing "-" instead
+    // would checkpoint a non-empty pool as empty.
+    if (!PrivatePoolSnapshotHex(lineOut)) return -1;
+    if (lineOut.empty()) lineOut = "-";
+    hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+    file << lineOut << std::endl;
+    return 0;
+}
+
+static int input_private_pool_string(const std::string& s)
+{
+    if (s == "-") {
+        ResetPrivatePool();
+        return 0;
+    }
+    return RestorePrivatePoolHex(s) ? 0 : -1;
 }
 
 static int input_msc_balances_string(const std::string& s)
@@ -512,6 +539,10 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
 
     std::ofstream file;
     file.open(strFile.c_str());
+    if (!file.is_open()) {
+        PrintToLog("Failed to open state file %s for writing\n", strFile);
+        return -1;
+    }
 
     CHash256 hasher;
 
@@ -545,6 +576,22 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
         case FILETYPE_PEGSTATE:
             result = write_peg_state(file, hasher);
             break;
+
+        case FILETYPE_PRIVATEPOOL:
+            result = write_private_pool_state(file, hasher);
+            break;
+    }
+
+    if (result < 0 || !file.good()) {
+        // Fail closed: never stamp a valid content hash over a
+        // failed or partial dump (a failed private-pool snapshot
+        // would otherwise checkpoint the empty hash and be restored
+        // as an empty pool). Remove the partial file so no later
+        // load can settle on it.
+        PrintToLog("Failed to write state file %s (result %d)\n", strFile, result);
+        file.close();
+        fs::remove(path);
+        return -1;
     }
 
     // generate and write the double hash of all the contents written
@@ -627,14 +674,18 @@ bool IsPersistenceEnabled(int blockHeight)
  */
 int PersistInMemoryState(const CBlockIndex* pBlockIndex)
 {
-    // write the new state as of the given block
-    write_state_file(pBlockIndex, FILETYPE_BALANCES);
-    write_state_file(pBlockIndex, FILETYPE_OFFERS);
-    write_state_file(pBlockIndex, FILETYPE_ACCEPTS);
-    write_state_file(pBlockIndex, FILETYPE_GLOBALS);
-    write_state_file(pBlockIndex, FILETYPE_CROWDSALES);
-    write_state_file(pBlockIndex, FILETYPE_MDEXORDERS);
-    write_state_file(pBlockIndex, FILETYPE_PEGSTATE);
+    // Write the new state as of the given block. Any failed dump
+    // (for example a private-pool snapshot error) fails the whole
+    // checkpoint closed: prior checkpoints must not be pruned and
+    // the persisted watermark must not advance onto a state set
+    // that is incomplete on disk.
+    for (int what = 0; what < NUM_FILETYPES; ++what) {
+        if (write_state_file(pBlockIndex, what) < 0) {
+            PrintToLog("PersistInMemoryState: failed to write %s state at block %s; keeping prior checkpoint and watermark\n",
+                    statePrefix[what], pBlockIndex->GetBlockHash().ToString());
+            return -1;
+        }
+    }
 
     // clean-up the directory
     prune_state_files(pBlockIndex);
@@ -693,6 +744,13 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
             inputLineFunc = input_peg_state_string;
             break;
 
+        case FILETYPE_PRIVATEPOOL:
+            // Clear first like every other file type: an empty or
+            // missing-line file must not leave a stale pool live.
+            ResetPrivatePool();
+            inputLineFunc = input_private_pool_string;
+            break;
+
         default:
             return -1;
     }
@@ -742,6 +800,16 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
     }
 
     file.close();
+
+    // The private pool state is exactly one line (the WAL hex, or
+    // "-" for an empty pool). A file with no data line or extra
+    // lines is corrupt or truncated: fail closed instead of
+    // silently restoring an empty pool (or whichever line loaded
+    // last) while its notes/nullifiers were live at the checkpoint.
+    if (res == 0 && what == FILETYPE_PRIVATEPOOL && lines != 1) {
+        PrintToLog("File %s has %d private pool lines, expected exactly 1\n", filename, lines);
+        res = -1;
+    }
 
     if (verifyHash && res == 0) {
         // generate and write the double hash of all the contents written

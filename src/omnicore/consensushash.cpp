@@ -12,6 +12,7 @@
 #include <omnicore/log.h>
 #include <omnicore/parse_string.h>
 #include <omnicore/peg.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/utilsbitcoin.h>
@@ -277,6 +278,15 @@ std::string GenerateSnapshotStateString(const uint32_t propertyId, const CMPSPIn
  *            record the globals payload restores; the next property
  *            IDs decide the IDs of properties created after the
  *            cutover, so they are consensus-relevant state
+ *   Stage 9: "P|<privatepool line>" - the shielded-pool WAL line
+ *            the privatepool payload restores (issue #751), in the
+ *            persistence layer's canonical form (hex snapshot, or
+ *            "-" for an empty pool), so a forged pool cannot ride
+ *            in under a genuine oracle hash. The snapshot definition
+ *            always includes it; the legacy definition includes it
+ *            only while FEATURE_PRIVATE_TRANSFER is active, so the
+ *            consensus hash is byte-identical to v0.12 while the
+ *            feature is inactive (including all of mainnet today).
  *
  */
 static uint256 ComputeConsensusHash(bool snapshotExtended)
@@ -458,6 +468,27 @@ static uint256 ComputeConsensusHash(bool snapshotExtended)
                 pDbSpInfo->peekNextSPID(1),
                 pDbSpInfo->peekNextSPID(2));
         if (msc_debug_consensus_hash) PrintToLog("Adding globals data to snapshot state hash: %s\n", dataStr);
+        hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+    }
+
+    // Stage 9 - shielded pool: the WAL snapshot line exactly as
+    // write_private_pool_state() persists it (hex, or "-" for an
+    // empty pool). Restore sets the WAL to the snapshot bytes
+    // verbatim, so this value round-trips through export/import.
+    // The snapshot definition always includes it; the legacy
+    // definition includes it only while FEATURE_PRIVATE_TRANSFER
+    // is active (B-9), so mainnet stays unchanged while inactive.
+    if (snapshotExtended || IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, GetHeight())) {
+        std::string poolLine;
+        if (!PrivatePoolSnapshotHex(poolLine)) {
+            // Never alias a snapshot error to the empty pool: hash a
+            // distinct error line so this node cannot agree with an
+            // honest hash (or an honest snapshot oracle) by accident.
+            PrintToLog("MCPT: pool snapshot failed during consensus hash\n");
+            poolLine = "!snapshot-error";
+        } else if (poolLine.empty()) poolLine = "-";
+        std::string dataStr = strprintf("P|%s", poolLine);
+        if (msc_debug_consensus_hash) PrintToLog("Adding private pool data to consensus hash: %s\n", dataStr);
         hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
     }
 

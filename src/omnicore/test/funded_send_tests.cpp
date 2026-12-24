@@ -34,8 +34,10 @@ public:
         // processing the block, so the Omni chain view (updated by
         // BlockConnected callbacks on the validation interface thread)
         // has caught up with the new tip instead of polling for it.
-        const int height = GetActiveChain().Height();
+        // Take the height snapshot after the pre-sync, from the real
+        // chainstate tip, so a lagging cached view cannot skew it.
         SyncWithValidationInterfaceQueue();
+        const int height = m_node.chainman->ActiveChain().Height();
         CreateAndProcessBlock(txns, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
         SyncWithValidationInterfaceQueue();
         BOOST_REQUIRE_EQUAL(GetActiveChain().Height(), height + 1);
