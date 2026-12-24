@@ -221,7 +221,7 @@ fn test_min_batch_size_gate_and_timed_auto_flush() {
     }
     assert_eq!(pool.state.lock().unwrap().epoch, 1);
     assert_eq!(pool.state.lock().unwrap().pending_epoch_txs.len(), 0);
-    assert_eq!(pool.state.lock().unwrap().nullifiers.len(), 2);
+    assert_eq!(pool.state.lock().unwrap().nullifiers().len(), 2);
 
     // Explicit {"force":true} overrides min_batch_size even with 0 pending txs
     let forced = http_request(

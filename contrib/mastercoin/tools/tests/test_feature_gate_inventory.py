@@ -320,10 +320,15 @@ class TestSpecRegistry(unittest.TestCase):
 
     def test_check_and_check_spec_are_mutually_exclusive(self):
         """--check must not be silently skipped when --check-spec is also passed."""
-        with self.assertRaises(SystemExit) as cm:
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
             inv.main(["--repo-root", ".", "--check", "doc/mastercoin/FEATURE-GATES.md",
                       "--check-spec", "doc/mastercoin/MASTERCOIN-SPEC.md"])
         self.assertEqual(cm.exception.code, 2)
+        self.assertIn("not allowed with argument --check", err.getvalue())
 
     def test_unlisted_gates_are_a_note_not_drift(self):
         notes = [f for f in self._findings(SPEC) if f["severity"] == "note"]
