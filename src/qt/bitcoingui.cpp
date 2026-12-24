@@ -57,6 +57,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QProgressDialog>
+#include <QPushButton>
 #include <QScreen>
 #include <QSettings>
 #include <QShortcut>
@@ -282,7 +283,7 @@ void BitcoinGUI::createActions()
     QActionGroup *tabGroup = new QActionGroup(this);
     connect(modalOverlay, &ModalOverlay::triggered, tabGroup, &QActionGroup::setEnabled);
 
-    overviewAction = new QAction(platformStyle->SingleColorIcon(":/icons/overview"), tr("&Overview"), this);
+    overviewAction = new QAction(platformStyle->SingleColorIcon(":/icons/overview"), tr("&Home"), this);
     overviewAction->setStatusTip(tr("Show general overview of wallet"));
     overviewAction->setToolTip(overviewAction->statusTip());
     overviewAction->setCheckable(true);
@@ -310,7 +311,7 @@ void BitcoinGUI::createActions()
     receiveCoinsAction->setShortcut(QKeySequence(QStringLiteral("Alt+3")));
     tabGroup->addAction(receiveCoinsAction);
 
-    historyAction = new QAction(platformStyle->SingleColorIcon(":/icons/history"), tr("&Transactions"), this);
+    historyAction = new QAction(platformStyle->SingleColorIcon(":/icons/history"), tr("&Activity"), this);
     historyAction->setStatusTip(tr("Browse transaction history"));
     historyAction->setToolTip(historyAction->statusTip());
     historyAction->setCheckable(true);
@@ -336,7 +337,7 @@ void BitcoinGUI::createActions()
     toolboxAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_7));
     tabGroup->addAction(toolboxAction);
 
-    shieldedAction = new QAction(platformStyle->SingleColorIcon(":/icons/lock_closed"), tr("S&hielded"), this);
+    shieldedAction = new QAction(platformStyle->SingleColorIcon(":/icons/lock_closed"), tr("&Private"), this);
     shieldedAction->setStatusTip(tr("Private Mastercoin Shielded Layer wallet (local mastercoin-shielded-wallet daemon)"));
     shieldedAction->setToolTip(shieldedAction->statusTip());
     shieldedAction->setCheckable(true);
@@ -357,7 +358,7 @@ void BitcoinGUI::createActions()
     qsbAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_0));
     tabGroup->addAction(qsbAction);
 
-    lightAction = new QAction(platformStyle->SingleColorIcon(":/icons/synced"), tr("&Light"), this);
+    lightAction = new QAction(platformStyle->SingleColorIcon(":/icons/synced"), tr("&Light / Node"), this);
     lightAction->setStatusTip(tr("0-Download Light Mode — skip full blockchain sync and query mastercoin-proxy"));
     lightAction->setToolTip(lightAction->statusTip());
     lightAction->setCheckable(true);
@@ -734,15 +735,18 @@ void BitcoinGUI::createToolBars()
         toolbar->addWidget(brandHeader);
         toolbar->addSeparator();
 
+        // Simple Mode (Default): 5 clean everyday wallet actions
         toolbar->addAction(overviewAction);
-        toolbar->addAction(balancesAction);
         toolbar->addAction(sendCoinsAction);
         toolbar->addAction(receiveCoinsAction);
-        toolbar->addAction(exchangeAction);
         toolbar->addAction(historyAction);
-        toolbar->addAction(toolboxAction);
-        toolbar->addSeparator();
         toolbar->addAction(shieldedAction);
+
+        // Advanced / Protocol Tools (collapsed by default behind More Tools toggle)
+        m_advanced_separator = toolbar->addSeparator();
+        toolbar->addAction(balancesAction);
+        toolbar->addAction(exchangeAction);
+        toolbar->addAction(toolboxAction);
         toolbar->addAction(commerceAction);
         toolbar->addAction(qsbAction);
         toolbar->addAction(lightAction);
@@ -752,6 +756,15 @@ void BitcoinGUI::createToolBars()
         QWidget *spacer = new QWidget();
         spacer->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
         toolbar->addWidget(spacer);
+
+        m_sidebar_mode_btn = new QPushButton(tr("More Tools ▸"), toolbar);
+        m_sidebar_mode_btn->setObjectName(QStringLiteral("sidebarModeBtn"));
+        m_sidebar_mode_btn->setCursor(Qt::PointingHandCursor);
+        m_sidebar_mode_btn->setToolTip(tr("Show or hide advanced protocol tools (Balances, Toolbox, Commerce, Quantum, Light / Node)"));
+        connect(m_sidebar_mode_btn, &QPushButton::clicked, this, [this]() {
+            applySidebarMode(!m_advanced_sidebar_visible);
+        });
+        toolbar->addWidget(m_sidebar_mode_btn);
 
         m_wallet_selector = new QComboBox();
         m_wallet_selector->setSizeAdjustPolicy(QComboBox::AdjustToContents);
@@ -768,6 +781,33 @@ void BitcoinGUI::createToolBars()
         m_wallet_selector_label_action->setVisible(false);
         m_wallet_selector_action->setVisible(false);
 #endif
+        const bool savedAdv = QSettings().value(QStringLiteral("fAdvancedSidebar"), false).toBool();
+        applySidebarMode(savedAdv);
+    }
+}
+
+void BitcoinGUI::applySidebarMode(bool show_advanced)
+{
+    m_advanced_sidebar_visible = show_advanced;
+    QSettings().setValue(QStringLiteral("fAdvancedSidebar"), show_advanced);
+    if (m_advanced_separator) m_advanced_separator->setVisible(show_advanced);
+    if (balancesAction) balancesAction->setVisible(show_advanced);
+    if (exchangeAction) exchangeAction->setVisible(show_advanced && gArgs.GetBoolArg("-showdex", false));
+    if (toolboxAction) toolboxAction->setVisible(show_advanced);
+    if (commerceAction) commerceAction->setVisible(show_advanced);
+    if (qsbAction) qsbAction->setVisible(show_advanced);
+    if (lightAction) lightAction->setVisible(show_advanced);
+    if (m_sidebar_mode_btn) {
+        m_sidebar_mode_btn->setText(show_advanced ? tr("Simple Mode ▾") : tr("More Tools ▸"));
+    }
+    if (!show_advanced && overviewAction && (
+            (balancesAction && balancesAction->isChecked()) ||
+            (exchangeAction && exchangeAction->isChecked()) ||
+            (toolboxAction && toolboxAction->isChecked()) ||
+            (commerceAction && commerceAction->isChecked()) ||
+            (qsbAction && qsbAction->isChecked()) ||
+            (lightAction && lightAction->isChecked()))) {
+        gotoOverviewPage();
     }
 }
 
@@ -1152,6 +1192,9 @@ void BitcoinGUI::gotoQsbPage()
 
 void BitcoinGUI::gotoLightPage()
 {
+    if (!m_advanced_sidebar_visible) {
+        applySidebarMode(true);
+    }
     lightAction->setChecked(true);
     if (walletFrame) walletFrame->gotoLightPage();
 }
