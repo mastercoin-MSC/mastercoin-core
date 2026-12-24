@@ -119,6 +119,12 @@ and no Guix, replay, or packaging run was performed for it.
 - Defined in: [release.yml](../../.github/workflows/release.yml)
   (`publish` job / "Create Draft GitHub Release (on v* tags)").
 - Evidence: defined exactly as above. No release was created by this job.
+  A stdlib dry-run verifier
+  ([verify_release_artifacts.py](../../contrib/mastercoin/tools/verify_release_artifacts.py))
+  checks a downloaded artifact directory (expected bundles and binaries,
+  `SHA256SUMS` integrity, version consistency, signature presence); it
+  does not close §1.3 — the signature itself still requires the release
+  ceremony above.
 
 ## 3. Inherited release process — [doc/release-process.md](../../doc/release-process.md)
 
