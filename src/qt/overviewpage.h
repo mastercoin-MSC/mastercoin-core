@@ -11,6 +11,7 @@
 #include <memory>
 
 class ClientModel;
+class QFrame;
 class TransactionFilterProxy;
 class TxViewDelegate;
 class PlatformStyle;
@@ -37,6 +38,7 @@ public:
     void setClientModel(ClientModel *clientModel);
     void setWalletModel(WalletModel *walletModel);
     void showOutOfSyncWarning(bool fShow);
+    void refreshBackupReminder();
     void UpdatePropertyBalance(unsigned int propertyId, uint64_t available, uint64_t reserved);
 
 public Q_SLOTS:
@@ -49,9 +51,11 @@ Q_SIGNALS:
     void transactionClicked(const QModelIndex &index);
     // void omniTransactionClicked(const uint256& txid);
     void outOfSyncWarningClicked();
+    void backupReminderShieldedRequested();
 
 protected:
     void changeEvent(QEvent* e) override;
+    void showEvent(QShowEvent* e) override;
 
 private:
     Ui::OverviewPage *ui;
@@ -60,6 +64,7 @@ private:
     bool m_privacy{false};
 
     const PlatformStyle* m_platform_style;
+    QFrame* m_backupBanner{nullptr};
 
     TxViewDelegate *txdelegate;
     std::unique_ptr<TransactionFilterProxy> filter;
@@ -71,6 +76,7 @@ private Q_SLOTS:
     void updateOmniAlerts();
     void updateAlerts(const QString &warnings);
     void updateWatchOnlyLabels(bool showWatchOnly);
+    void onDismissBackupReminderClicked();
 };
 
 #endif // BITCOIN_QT_OVERVIEWPAGE_H

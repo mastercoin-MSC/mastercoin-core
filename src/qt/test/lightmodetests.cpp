@@ -5,7 +5,14 @@
 #include <qt/test/lightmodetests.h>
 
 #include <qt/lightmodedialog.h>
+#include <qt/shieldeddialog.h>
 #include <util/system.h>
+
+#include <QApplication>
+#include <QClipboard>
+#include <QFrame>
+#include <QPushButton>
+#include <QSettings>
 
 #include <QEventLoop>
 #include <QJsonArray>
@@ -107,6 +114,80 @@ void LightModeTests::lightModeArgsDisableP2PAndRespectOverride()
     QVERIFY(!LightModeDialog::applyLightModeArgs(argsOverride, true));
     QVERIFY(!argsOverride.GetBoolArg("-light", false));
     QVERIFY(argsOverride.GetBoolArg("-networkactive", true));
+}
+
+void LightModeTests::shieldedDecimalToAtomicExact()
+{
+    quint64 v = 0;
+    QString err;
+    QVERIFY(ShieldedDialog::parseDecimalToAtomic(QStringLiteral("1.25"), v, err));
+    QCOMPARE(v, quint64(125000000));
+    QVERIFY(ShieldedDialog::parseDecimalToAtomic(QStringLiteral("1"), v, err));
+    QCOMPARE(v, quint64(100000000));
+    QVERIFY(ShieldedDialog::parseDecimalToAtomic(QStringLiteral("0.00000001"), v, err));
+    QCOMPARE(v, quint64(1));
+    QVERIFY(ShieldedDialog::parseDecimalToAtomic(QStringLiteral(".5"), v, err));
+    QCOMPARE(v, quint64(50000000));
+    QVERIFY(ShieldedDialog::parseDecimalToAtomic(QStringLiteral(" 2.00000000 "), v, err));
+    QCOMPARE(v, quint64(200000000));
+    QCOMPARE(ShieldedDialog::formatAtomicHuman(125000000), QStringLiteral("1.25"));
+    QCOMPARE(ShieldedDialog::formatAtomicHuman(1), QStringLiteral("0.00000001"));
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QString(), v, err));
+    QVERIFY(!err.isEmpty());
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QStringLiteral("-1"), v, err));
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QStringLiteral("+1"), v, err));
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QStringLiteral("abc"), v, err));
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QStringLiteral("1.2.3"), v, err));
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QStringLiteral("0.000000001"), v, err));
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QStringLiteral("18446744073709551615"), v, err));
+    QVERIFY(!ShieldedDialog::parseDecimalToAtomic(QStringLiteral("."), v, err));
+}
+
+void LightModeTests::shieldedBackupReminderAndCopyBadge()
+{
+    QSettings s;
+    const QVariant oldConfirmed = s.value(QStringLiteral("mastercoin/shieldedBackupConfirmed"));
+    const QVariant oldDismissed = s.value(QStringLiteral("mastercoin/shieldedBackupReminderDismissed"));
+    ShieldedDialog::setBackupConfirmed(false);
+    ShieldedDialog::setBackupReminderDismissed(false);
+    QVERIFY(ShieldedDialog::shouldShowBackupReminder());
+
+    ShieldedDialog dlg;
+    auto* banner = dlg.findChild<QFrame*>(QStringLiteral("shieldedBackupBanner"));
+    QVERIFY(banner != nullptr);
+    QVERIFY(banner->isVisibleTo(&dlg) || !banner->isHidden());
+    auto* dismiss = dlg.findChild<QPushButton*>(QStringLiteral("shieldedBackupDismissButton"));
+    QVERIFY(dismiss != nullptr);
+    dismiss->click();
+    QVERIFY(ShieldedDialog::backupReminderDismissed());
+    QVERIFY(!ShieldedDialog::shouldShowBackupReminder());
+    QVERIFY(banner->isHidden());
+
+    const QString addr = QStringLiteral("tmsc1") + QString(300, QLatin1Char('q'));
+    dlg.setUnifiedAddressForDisplay(addr);
+    auto* fallback = dlg.findChild<QLabel*>(QStringLiteral("shieldedQrFallbackLabel"));
+    QVERIFY(fallback != nullptr);
+    QVERIFY(!fallback->isHidden());
+    auto* copyBtn = dlg.findChild<QPushButton*>(QStringLiteral("shieldedCopyAddressButton"));
+    QVERIFY(copyBtn != nullptr);
+    QVERIFY(copyBtn->isEnabled());
+    copyBtn->click();
+    QCOMPARE(QApplication::clipboard()->text(), addr);
+    auto* badge = dlg.findChild<QLabel*>(QStringLiteral("shieldedCopyBadge"));
+    QVERIFY(badge != nullptr);
+    QVERIFY(!badge->isHidden());
+
+    auto* amountEdit = dlg.findChild<QLineEdit*>(QStringLiteral("shieldedAmountEdit"));
+    auto* amountHint = dlg.findChild<QLabel*>(QStringLiteral("shieldedAmountHint"));
+    QVERIFY(amountEdit != nullptr && amountHint != nullptr);
+    amountEdit->setText(QStringLiteral("1.25"));
+    QVERIFY(amountHint->text().contains(QStringLiteral("125000000")));
+    amountEdit->setText(QStringLiteral("0.000000001"));
+    QVERIFY(amountHint->text().contains(QStringLiteral("8 decimal")));
+
+    if (oldConfirmed.isValid()) s.setValue(QStringLiteral("mastercoin/shieldedBackupConfirmed"), oldConfirmed); else s.remove(QStringLiteral("mastercoin/shieldedBackupConfirmed"));
+    if (oldDismissed.isValid()) s.setValue(QStringLiteral("mastercoin/shieldedBackupReminderDismissed"), oldDismissed); else s.remove(QStringLiteral("mastercoin/shieldedBackupReminderDismissed"));
+    s.sync();
 }
 
 void LightModeTests::lightModeDialogLiveMockProxyCheck()

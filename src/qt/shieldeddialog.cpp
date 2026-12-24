@@ -7,6 +7,7 @@
 #include <chainparams.h>
 #include <hash.h>
 #include <qt/guiutil.h>
+#include <qt/qrimagewidget.h>
 #include <util/strencodings.h>
 
 #include <QApplication>
@@ -17,6 +18,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -36,6 +38,7 @@
 #include <QRandomGenerator>
 #include <QSaveFile>
 #include <QScrollArea>
+#include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QTableWidget>
@@ -325,6 +328,80 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
     return true;
 }
 
+bool ShieldedDialog::parseDecimalToAtomic(const QString& raw, quint64& atomicOut, QString& errOut)
+{
+    const QString t = raw.trimmed();
+    if (t.isEmpty()) { errOut = QObject::tr("Enter an amount (e.g. 1.25)."); return false; }
+    if (t.startsWith(QLatin1Char('-')) || t.startsWith(QLatin1Char('+'))) {
+        errOut = QObject::tr("Amount must not be signed — enter a positive amount such as 1.25."); return false;
+    }
+    if (t.count(QLatin1Char('.')) > 1) {
+        errOut = QObject::tr("Amount must contain at most one decimal point (e.g. 1.25)."); return false;
+    }
+    const int dot = t.indexOf(QLatin1Char('.'));
+    const QString whole = dot < 0 ? t : t.left(dot);
+    const QString frac = dot < 0 ? QString() : t.mid(dot + 1);
+    if (whole.isEmpty() && frac.isEmpty()) { errOut = QObject::tr("Amount has no digits — enter an amount such as 1.25."); return false; }
+    for (QChar c : whole) if (c < QLatin1Char('0') || c > QLatin1Char('9')) { errOut = QObject::tr("Amount must contain digits only (e.g. 1.25)."); return false; }
+    for (QChar c : frac) if (c < QLatin1Char('0') || c > QLatin1Char('9')) { errOut = QObject::tr("Amount must contain digits only (e.g. 1.25)."); return false; }
+    if (frac.size() > 8) { errOut = QObject::tr("Amount has more than 8 decimal places — the smallest unit is 0.00000001."); return false; }
+    quint64 wholeVal = 0;
+    for (QChar c : whole) {
+        const quint64 d = static_cast<quint64>(c.unicode() - '0');
+        if (wholeVal > (std::numeric_limits<quint64>::max() - d) / 10) { errOut = QObject::tr("Amount is too large."); return false; }
+        wholeVal = wholeVal * 10 + d;
+    }
+    quint64 fracVal = 0;
+    for (QChar c : frac) fracVal = fracVal * 10 + static_cast<quint64>(c.unicode() - '0');
+    for (int i = frac.size(); i < 8; ++i) fracVal *= 10;
+    if (wholeVal > (std::numeric_limits<quint64>::max() - fracVal) / 100000000ULL) {
+        errOut = QObject::tr("Amount is too large (overflows base units)."); return false;
+    }
+    atomicOut = wholeVal * 100000000ULL + fracVal;
+    return true;
+}
+
+QString ShieldedDialog::formatAtomicHuman(quint64 atomic)
+{
+    const quint64 whole = atomic / 100000000ULL;
+    const quint64 frac = atomic % 100000000ULL;
+    if (frac == 0) return QString::number(whole);
+    QString fracStr = QStringLiteral("%1").arg(frac, 8, 10, QLatin1Char('0'));
+    while (fracStr.endsWith(QLatin1Char('0'))) fracStr.chop(1);
+    return QStringLiteral("%1.%2").arg(whole).arg(fracStr);
+}
+
+bool ShieldedDialog::backupConfirmed() { return QSettings().value(QStringLiteral("mastercoin/shieldedBackupConfirmed"), false).toBool(); }
+void ShieldedDialog::setBackupConfirmed(bool v) { QSettings s; s.setValue(QStringLiteral("mastercoin/shieldedBackupConfirmed"), v); s.sync(); }
+bool ShieldedDialog::backupReminderDismissed() { return QSettings().value(QStringLiteral("mastercoin/shieldedBackupReminderDismissed"), false).toBool(); }
+void ShieldedDialog::setBackupReminderDismissed(bool v) { QSettings s; s.setValue(QStringLiteral("mastercoin/shieldedBackupReminderDismissed"), v); s.sync(); }
+bool ShieldedDialog::shouldShowBackupReminder() { return !backupConfirmed() && !backupReminderDismissed(); }
+
+void ShieldedDialog::refreshBackupReminder()
+{
+    if (m_backupBanner) m_backupBanner->setVisible(shouldShowBackupReminder());
+}
+
+void ShieldedDialog::setUnifiedAddressForDisplay(const QString& unifiedAddr)
+{
+    m_lastUnifiedAddress = unifiedAddr.trimmed();
+    if (m_addressDisplay) m_addressDisplay->setPlainText(m_lastUnifiedAddress);
+    if (m_copyAddrBtn) m_copyAddrBtn->setEnabled(!m_lastUnifiedAddress.isEmpty());
+    if (m_copyBadge) m_copyBadge->setVisible(false);
+    if (!m_qrWidget) return;
+    if (m_lastUnifiedAddress.isEmpty()) {
+        m_qrWidget->setText(tr("Shielded address QR will appear after Refresh."));
+        if (m_qrFallbackLabel) m_qrFallbackLabel->setVisible(false);
+        return;
+    }
+    const bool ok = m_qrWidget->setQR(m_lastUnifiedAddress);
+    if (m_qrFallbackLabel) {
+        // QRImageWidget caps URIs at MAX_URI_LENGTH; long Hybrid PQ addresses use the copyable card instead.
+        m_qrFallbackLabel->setVisible(!ok);
+        if (!ok) m_qrWidget->setText(tr("QR unavailable for this long shielded address — use Copy below."));
+    }
+}
+
 ShieldedDialog::~ShieldedDialog()
 {
     if (m_daemonProc && m_daemonProc->state() != QProcess::NotRunning) {
@@ -357,6 +434,24 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     auto* titleLabel = new QLabel(tr("<b>Mastercoin Shielded Layer</b> — Hybrid PQ (ML-KEM-768 + X25519) Private Wallet"), content);
     titleLabel->setWordWrap(true);
     mainLayout->addWidget(titleLabel);
+
+    m_backupBanner = new QFrame(content);
+    m_backupBanner->setObjectName(QStringLiteral("shieldedBackupBanner"));
+    m_backupBanner->setStyleSheet(QStringLiteral("QFrame { background:#fff8e1; border:1px solid #ffe082; border-radius:6px; }"));
+    auto* bannerLayout = new QHBoxLayout(m_backupBanner);
+    auto* bannerText = new QLabel(tr("<b>Back up your Shielded wallet.</b> Save an encrypted MCW1 backup (.mcw) or write down your <b>mscseed1...</b> recovery code before receiving funds — L1 wallet.dat backup does not cover Shielded keys."), m_backupBanner);
+    bannerText->setWordWrap(true);
+    bannerLayout->addWidget(bannerText, 1);
+    auto* bannerBackupBtn = new QPushButton(tr("Back up now"), m_backupBanner);
+    bannerBackupBtn->setObjectName(QStringLiteral("shieldedBackupNowButton"));
+    auto* bannerDismissBtn = new QPushButton(tr("Dismiss"), m_backupBanner);
+    bannerDismissBtn->setObjectName(QStringLiteral("shieldedBackupDismissButton"));
+    bannerLayout->addWidget(bannerBackupBtn);
+    bannerLayout->addWidget(bannerDismissBtn);
+    connect(bannerBackupBtn, &QPushButton::clicked, this, &ShieldedDialog::onBackupReminderClicked);
+    connect(bannerDismissBtn, &QPushButton::clicked, this, &ShieldedDialog::onDismissBackupReminderClicked);
+    m_backupBanner->setVisible(shouldShowBackupReminder());
+    mainLayout->addWidget(m_backupBanner);
 
     // 1. Daemon Connection Group
     auto* connGroup = new QGroupBox(tr("Local Shielded Wallet Daemon (Loopback Only)"), content);
@@ -407,12 +502,33 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     m_addressDisplay->setPlaceholderText(tr("Click Refresh to load your unified msc1... Hybrid PQ shielded address..."));
     addrLayout->addWidget(m_addressDisplay);
 
+    m_qrWidget = new QRImageWidget(addrGroup);
+    m_qrWidget->setObjectName(QStringLiteral("shieldedQrWidget"));
+    m_qrWidget->setAlignment(Qt::AlignCenter);
+    m_qrWidget->setMinimumSize(120, 120);
+    m_qrWidget->setText(tr("Shielded address QR will appear after Refresh."));
+    addrLayout->addWidget(m_qrWidget, 0, Qt::AlignHCenter);
+    m_qrFallbackLabel = new QLabel(tr("QR unavailable for this long Hybrid PQ address — use the copyable address above and Copy below."), addrGroup);
+    m_qrFallbackLabel->setObjectName(QStringLiteral("shieldedQrFallbackLabel"));
+    m_qrFallbackLabel->setWordWrap(true);
+    m_qrFallbackLabel->setVisible(false);
+    addrLayout->addWidget(m_qrFallbackLabel);
+
     auto* addrBtnRow = new QHBoxLayout();
-    m_copyAddrBtn = new QPushButton(tr("Copy Shielded Address (msc1...)"), addrGroup);
+    m_copyAddrBtn = new QPushButton(tr("Copy Shielded Address"), addrGroup);
+    m_copyAddrBtn->setObjectName(QStringLiteral("shieldedCopyAddressButton"));
     m_copyAddrBtn->setEnabled(false);
     addrBtnRow->addWidget(m_copyAddrBtn);
+    m_copyBadge = new QLabel(tr("✓ Copied to clipboard"), addrGroup);
+    m_copyBadge->setObjectName(QStringLiteral("shieldedCopyBadge"));
+    m_copyBadge->setStyleSheet(QStringLiteral("QLabel { background:#e8f5e9; color:#2e7d32; border:1px solid #a5d6a7; border-radius:10px; padding:2px 8px; font-weight:bold; }"));
+    m_copyBadge->setVisible(false);
+    addrBtnRow->addWidget(m_copyBadge);
     addrBtnRow->addStretch();
     addrLayout->addLayout(addrBtnRow);
+    m_copyBadgeTimer = new QTimer(this);
+    m_copyBadgeTimer->setSingleShot(true);
+    connect(m_copyBadgeTimer, &QTimer::timeout, this, [this]() { if (m_copyBadge) m_copyBadge->setVisible(false); });
     mainLayout->addWidget(addrGroup);
 
     // 3. Shielded Balances Group
@@ -445,8 +561,14 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     sendLayout->addRow(tr("Asset / Property ID:"), m_assetIdSpin);
 
     m_amountEdit = new QLineEdit(sendGroup);
-    m_amountEdit->setPlaceholderText(tr("Amount in base units (u64, e.g. 100000000 = 1.0 divisible)"));
-    sendLayout->addRow(tr("Amount (base units):"), m_amountEdit);
+    m_amountEdit->setObjectName(QStringLiteral("shieldedAmountEdit"));
+    m_amountEdit->setPlaceholderText(tr("e.g. 1.25"));
+    sendLayout->addRow(tr("Amount:"), m_amountEdit);
+    m_amountHintLabel = new QLabel(tr("Enter an amount with up to 8 decimal places (e.g. 1.25 = 125000000 base units)."), sendGroup);
+    m_amountHintLabel->setObjectName(QStringLiteral("shieldedAmountHint"));
+    m_amountHintLabel->setWordWrap(true);
+    sendLayout->addRow(QString(), m_amountHintLabel);
+    connect(m_amountEdit, &QLineEdit::textChanged, this, &ShieldedDialog::onAmountTextChanged);
 
     m_memoEdit = new QLineEdit(sendGroup);
     m_memoEdit->setPlaceholderText(tr("Optional encrypted memo (hidden from pool & L1)"));
@@ -707,9 +829,7 @@ void ShieldedDialog::fetchAddress(const QUrl& base, const QString& token)
                 encErr,
                 activeShieldedHrp());
         }
-        m_lastUnifiedAddress = unified;
-        m_addressDisplay->setPlainText(m_lastUnifiedAddress);
-        m_copyAddrBtn->setEnabled(!m_lastUnifiedAddress.isEmpty());
+        setUnifiedAddressForDisplay(unified);
     });
 }
 
@@ -752,11 +872,42 @@ void ShieldedDialog::populateBalancesTable(const QJsonObject& balancesObj, int n
     }
 }
 
+void ShieldedDialog::onDismissBackupReminderClicked()
+{
+    setBackupReminderDismissed(true);
+    refreshBackupReminder();
+}
+
+void ShieldedDialog::onBackupReminderClicked()
+{
+    onBackupWalletClicked();
+}
+
+void ShieldedDialog::onAmountTextChanged(const QString& text)
+{
+    if (!m_amountHintLabel) return;
+    if (text.trimmed().isEmpty()) {
+        m_amountHintLabel->setText(tr("Enter an amount with up to 8 decimal places (e.g. 1.25 = 125000000 base units)."));
+        m_amountHintLabel->setStyleSheet(QString());
+        return;
+    }
+    quint64 atomic = 0;
+    QString err;
+    if (parseDecimalToAtomic(text, atomic, err)) {
+        m_amountHintLabel->setText(tr("= %1 base units").arg(atomic));
+        m_amountHintLabel->setStyleSheet(QStringLiteral("color: #2e7d32;"));
+    } else {
+        m_amountHintLabel->setText(err);
+        m_amountHintLabel->setStyleSheet(QStringLiteral("color: #c62828;"));
+    }
+}
+
 void ShieldedDialog::onCopyAddressClicked()
 {
     if (!m_lastUnifiedAddress.isEmpty()) {
         GUIUtil::setClipboard(m_lastUnifiedAddress);
-        setStatus(tr("Unified shielded address (msc1...) copied to clipboard."));
+        if (m_copyBadge) { m_copyBadge->setVisible(true); m_copyBadgeTimer->start(3000); }
+        setStatus(tr("Shielded address copied to clipboard."));
     }
 }
 
@@ -777,10 +928,23 @@ void ShieldedDialog::onSendClicked()
         setStatus(addrErr, true);
         return;
     }
-    bool okAmt = false;
-    const qulonglong amount = m_amountEdit->text().trimmed().toULongLong(&okAmt);
-    if (!okAmt || amount == 0 || amount > static_cast<qulonglong>(std::numeric_limits<qint64>::max())) {
-        setStatus(tr("Enter a positive integer amount in base units."), true);
+    quint64 amount = 0;
+    QString amtErr;
+    if (!parseDecimalToAtomic(m_amountEdit->text(), amount, amtErr)) {
+        if (m_amountHintLabel) { m_amountHintLabel->setText(amtErr); m_amountHintLabel->setStyleSheet(QStringLiteral("color: #c62828;")); }
+        setStatus(amtErr, true);
+        return;
+    }
+    if (amount == 0) {
+        const QString msg = tr("Amount must be greater than zero (e.g. 1.25).");
+        if (m_amountHintLabel) { m_amountHintLabel->setText(msg); m_amountHintLabel->setStyleSheet(QStringLiteral("color: #c62828;")); }
+        setStatus(msg, true);
+        return;
+    }
+    if (amount > static_cast<quint64>(std::numeric_limits<qint64>::max())) {
+        const QString msg = tr("Amount is too large.");
+        if (m_amountHintLabel) { m_amountHintLabel->setText(msg); m_amountHintLabel->setStyleSheet(QStringLiteral("color: #c62828;")); }
+        setStatus(msg, true);
         return;
     }
 
@@ -971,6 +1135,8 @@ void ShieldedDialog::onBackupWalletClicked()
             return;
         }
         QFile::setPermissions(savePath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        setBackupConfirmed(true);
+        refreshBackupReminder();
         const QString fp = obj.value(QStringLiteral("seed_fingerprint")).toString();
         const QString sha = obj.value(QStringLiteral("sha256")).toString();
         setStatus(tr("Saved encrypted MCW1 backup (%1 bytes, fingerprint %2) to %3.")

@@ -12,6 +12,7 @@
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
+#include <qt/shieldeddialog.h>
 #include <qt/transactionfilterproxy.h>
 #include <qt/transactionoverviewwidget.h>
 #include <qt/transactiontablemodel.h>
@@ -41,9 +42,13 @@
 #include <QDateTime>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QFrame>
 #include <QLabel>
 #include <QListWidgetItem>
 #include <QPainter>
+#include <QPushButton>
+#include <QShowEvent>
+#include <QVBoxLayout>
 #include <QStatusTipEvent>
 
 #include <algorithm>
@@ -314,6 +319,24 @@ OverviewPage::OverviewPage(const PlatformStyle *platformStyle, QWidget *parent) 
     txdelegate(new TxViewDelegate(platformStyle, this))
 {
     ui->setupUi(this);
+
+    m_backupBanner = new QFrame(this);
+    m_backupBanner->setObjectName(QStringLiteral("overviewBackupBanner"));
+    m_backupBanner->setStyleSheet(QStringLiteral("QFrame { background:#fff8e1; border:1px solid #ffe082; border-radius:6px; }"));
+    auto* bannerLayout = new QHBoxLayout(m_backupBanner);
+    auto* bannerText = new QLabel(tr("<b>Back up your Shielded wallet.</b> Save an encrypted MCW1 backup (.mcw) or write down your <b>mscseed1...</b> recovery code on the Shielded tab (Alt+8) — L1 wallet.dat backup does not cover Shielded keys."), m_backupBanner);
+    bannerText->setWordWrap(true);
+    bannerLayout->addWidget(bannerText, 1);
+    auto* openBtn = new QPushButton(tr("Open Shielded (Alt+8)"), m_backupBanner);
+    openBtn->setObjectName(QStringLiteral("overviewBackupOpenButton"));
+    auto* dismissBtn = new QPushButton(tr("Dismiss"), m_backupBanner);
+    dismissBtn->setObjectName(QStringLiteral("overviewBackupDismissButton"));
+    bannerLayout->addWidget(openBtn);
+    bannerLayout->addWidget(dismissBtn);
+    connect(openBtn, &QPushButton::clicked, this, &OverviewPage::backupReminderShieldedRequested);
+    connect(dismissBtn, &QPushButton::clicked, this, &OverviewPage::onDismissBackupReminderClicked);
+    m_backupBanner->setVisible(ShieldedDialog::shouldShowBackupReminder());
+    if (auto* top = qobject_cast<QVBoxLayout*>(layout())) top->insertWidget(0, m_backupBanner);
 
     // use a SingleColorIcon for the "out of sync warning" icon
     QIcon icon = m_platform_style->SingleColorIcon(QStringLiteral(":/icons/warning"));
@@ -682,6 +705,23 @@ void OverviewPage::updateAlerts(const QString &warnings)
         this->ui->labelAlerts->setVisible(false);
         this->ui->labelAlerts->setText("");
     }
+}
+
+void OverviewPage::refreshBackupReminder()
+{
+    if (m_backupBanner) m_backupBanner->setVisible(ShieldedDialog::shouldShowBackupReminder());
+}
+
+void OverviewPage::onDismissBackupReminderClicked()
+{
+    ShieldedDialog::setBackupReminderDismissed(true);
+    refreshBackupReminder();
+}
+
+void OverviewPage::showEvent(QShowEvent* e)
+{
+    QWidget::showEvent(e);
+    refreshBackupReminder();
 }
 
 void OverviewPage::showOutOfSyncWarning(bool fShow)
