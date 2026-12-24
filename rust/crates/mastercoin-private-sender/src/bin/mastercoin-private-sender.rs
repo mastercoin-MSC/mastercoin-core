@@ -298,6 +298,26 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("missing value for --out"), "unexpected err: {err}");
 
+        // 7. Shield to another recipient WITHOUT --out fails closed
+        // before proving: the recipient salt would be dropped and
+        // the sent funds permanently burned.
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--shield",
+            "--to", &bob_priv, "--utxos", u_path,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("requires --out"), "unexpected err: {err}");
+
+        // 8. Private transfer to another recipient WITHOUT --out
+        // fails closed the same way (checked before note selection,
+        // so it fires even with an empty wallet).
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--to", &bob_priv,
+            "--utxos", u_path,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("requires --out"), "unexpected err: {err}");
+
         // None of the fast-failing calls mutated the wallet or created the packet file.
         assert_eq!(std::fs::read(&alice_path).unwrap(), alice_before);
         assert!(!valid_out.exists());

@@ -399,8 +399,17 @@ pub fn validate_writable_output_path(flag: &str, path: &Path) -> SResult<()> {
 }
 
 /// Validate `--out <packet>` before running STARK proving: requires a
-/// distinct recipient note and a writable output file path.
+/// distinct recipient note and a writable output file path. A send
+/// that creates a recipient note without `--out` fails closed:
+/// encrypted memos are not populated, so the recipient salt exists
+/// only in the exported packet and dropping it would burn the funds.
 pub fn validate_packet_out(has_recipient_note: bool, out_path: Option<&Path>) -> SResult<()> {
+    if has_recipient_note && out_path.is_none() {
+        return Err(
+            "sending to another private address requires --out <packet>: without it the recipient note salt is lost and the funds are burned"
+                .into(),
+        );
+    }
     if let Some(path) = out_path {
         if !has_recipient_note {
             return Err(
@@ -1421,9 +1430,13 @@ mod tests {
         assert!(err.contains("no recipient note to export"), "unexpected err: {err}");
         assert!(!valid_new.exists(), "failed check must not leave a file behind");
 
-        // Omitting --out is always allowed.
+        // Omitting --out is allowed only when there is no recipient
+        // note. A recipient note without --out would drop the
+        // recipient salt (encrypted memos are empty) and burn the
+        // funds, so it must fail closed.
         assert!(validate_packet_out(false, None).is_ok());
-        assert!(validate_packet_out(true, None).is_ok());
+        let err = validate_packet_out(true, None).unwrap_err();
+        assert!(err.contains("--out"), "unexpected err: {err}");
 
         // Valid new file path succeeds and leaves no stray probe file behind.
         assert!(validate_packet_out(true, Some(&valid_new)).is_ok());
