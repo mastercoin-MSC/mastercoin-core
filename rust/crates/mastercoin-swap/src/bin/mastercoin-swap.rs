@@ -4,6 +4,7 @@
 //! Zero external dependencies; ready for Issue #30 Stage D live Signet <-> Stagenet execution.
 
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,8 @@ use mastercoin_shielded::wallet_daemon::{ShieldedRecipient, ShieldedWallet};
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
     MakerConfig, MakerLiveBackend, MakerSwapServer, SwapAssetMode, TakerSwapClient,
-};use mastercoin_swap::dleq::{
+};
+use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, fill_os_random, generate_adaptor_secret,
     prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
@@ -22,6 +24,10 @@ use mastercoin_swap::journal::SwapJournal;
 use mastercoin_swap::live::{resume_swap_from_journal, DEFAULT_BTC_SWEEP_MIN_CONFS};
 use mastercoin_swap::monero_leg::{
     encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
+};
+use mastercoin_swap::private_link::{
+    load_or_create_identity_key, xonly_pubkey_from_scalar, MastercoinConnectLink,
+    PrivacyTransportPolicy, PrivateLinkClient, PrivateLinkServer,
 };
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::shielded_leg::{execute_2party_shielded_dex_swap, shielded_asset_symbol};
@@ -35,6 +41,21 @@ USAGE:\n\
   mastercoin-swap privacy-check --socks5 <host:port>\n\
       Probe a SOCKS5 proxy for NO-AUTH + RFC 1929 (Tor stream isolation) support and verify\n\
       .onion targets are refused fail-closed without a proxy. Prints a JSON summary.\n\n\
+  mastercoin-swap private-link-gen --endpoint <56char.onion:port|127.0.0.1:port>\n\
+                                   [--network mainnet|signet|regtest] [--caps clearinghouse,swap,private-transfer]\n\
+                                   [--mode tor-strict|loopback-only] [--key-file <path>]\n\
+      Generate/load a secp256k1 peer identity key (0600) and print a self-authenticating mastercoin://link URI.\n\n\
+  mastercoin-swap private-link-verify --uri <mastercoin://link?...> [--socks5 127.0.0.1:9050]\n\
+      Checksum-verify a mastercoin://link URI and validate its fail-closed PrivacyTransportPolicy route.\n\n\
+  mastercoin-swap private-link-serve --bind <127.0.0.1:18900> --upstream-http <127.0.0.1:18800>\n\
+                                     [--key-file <path>] [--advertised-endpoint <56char.onion:18900>]\n\
+                                     [--network mainnet|signet|regtest] [--caps clearinghouse,swap,private-transfer]\n\
+                                     [--mode tor-strict|loopback-only]\n\
+      Run an E2EE ChaCha20-Poly1305 + fixed-bucket padded PrivateLinkServer reverse-tunneling\n\
+      strictly to a local loopback Mastercoin daemon (Clearinghouse, Maker, or Shielded Pool).\n\n\
+  mastercoin-swap private-link-call --uri <mastercoin://link?...> --path </swap/quote|/v1/route|...>\n\
+                                    [--method GET|POST] [--body <json>] [--socks5 127.0.0.1:9050]\n\
+      Send an E2EE, peer-pinned, fixed-bucket padded HTTP request over a fail-closed privacy transport.\n\n\
   mastercoin-swap keygen [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet] [--context <str>]\n\
       Generate a fresh 192-bit cross-curve adaptor secret (T_secp, T_ed), run and verify a\n\
       128-round Mastercoin:CrossCurveDLEQ:v2 proof, and print deterministic P2TR + Monero lock info.\n\n\
@@ -769,6 +790,154 @@ fn run(args: &[String]) -> Result<(), String> {
                     probe.error.unwrap_or_else(|| "unknown error".to_string())
                 ))
             }
+        }
+        "private-link-gen" => {
+            let endpoint = flag_value(rest, "--endpoint")
+                .ok_or("missing --endpoint <56char.onion:port|127.0.0.1:port>")?;
+            let network = flag_value(rest, "--network").unwrap_or_else(|| "mainnet".to_string());
+            let mode = flag_value(rest, "--mode").unwrap_or_else(|| "tor-strict".to_string());
+            let caps_csv = flag_value(rest, "--caps")
+                .unwrap_or_else(|| "clearinghouse,swap,private-transfer".to_string());
+            let capabilities: Vec<String> = if caps_csv.is_empty() {
+                Vec::new()
+            } else {
+                caps_csv.split(',').map(|s| s.trim().to_string()).collect()
+            };
+
+            let sk = if let Some(key_file) = flag_value(rest, "--key-file") {
+                load_or_create_identity_key(Path::new(&key_file)).map_err(|e| e.to_string())?
+            } else {
+                let mut seed = [0u8; 32];
+                fill_os_random(&mut seed);
+                let s = Scalar::from_be_bytes_mod_n(&seed);
+                scrub_bytes(&mut seed);
+                if s.is_zero() {
+                    Scalar::ONE
+                } else {
+                    s
+                }
+            };
+            let peer_xonly_pk = xonly_pubkey_from_scalar(sk).map_err(|e| e.to_string())?;
+            let link = MastercoinConnectLink {
+                endpoint,
+                peer_xonly_pk,
+                network,
+                capabilities,
+                mode,
+            };
+            let uri = link.to_uri().map_err(|e| e.to_string())?;
+            println!(
+                "{{\n  \"uri\": \"{}\",\n  \"endpoint\": \"{}\",\n  \"peer_xonly_pk\": \"{}\",\n  \"network\": \"{}\",\n  \"mode\": \"{}\"\n}}",
+                cli_json_escape(&uri),
+                cli_json_escape(&link.endpoint),
+                hex::encode(&link.peer_xonly_pk),
+                cli_json_escape(&link.network),
+                cli_json_escape(&link.mode),
+            );
+            Ok(())
+        }
+        "private-link-verify" => {
+            let uri = flag_value(rest, "--uri").ok_or("missing --uri <mastercoin://link?...>")?;
+            let socks5 = flag_value(rest, "--socks5").unwrap_or_else(|| "127.0.0.1:9050".to_string());
+            let link = MastercoinConnectLink::parse_uri(&uri).map_err(|e| e.to_string())?;
+            let policy = if link.mode == "tor-strict" {
+                PrivacyTransportPolicy::tor_strict(socks5)
+            } else {
+                PrivacyTransportPolicy::LoopbackOnly
+            };
+            let route = policy.resolve_route(&link.endpoint).map_err(|e| e.to_string())?;
+            println!(
+                "{{\n  \"valid\": true,\n  \"endpoint\": \"{}\",\n  \"peer_xonly_pk\": \"{}\",\n  \"network\": \"{}\",\n  \"mode\": \"{}\",\n  \"socks5_route\": {}\n}}",
+                cli_json_escape(&link.endpoint),
+                hex::encode(&link.peer_xonly_pk),
+                cli_json_escape(&link.network),
+                cli_json_escape(&link.mode),
+                route
+                    .map(|p| format!("\"{}\"", cli_json_escape(p)))
+                    .unwrap_or_else(|| "null".to_string()),
+            );
+            Ok(())
+        }
+        "private-link-serve" => {
+            let bind = flag_value(rest, "--bind").unwrap_or_else(|| "127.0.0.1:18900".to_string());
+            let upstream = flag_value(rest, "--upstream-http")
+                .ok_or("missing --upstream-http <127.0.0.1:port>")?;
+            let advertised = flag_value(rest, "--advertised-endpoint");
+            let network = flag_value(rest, "--network").unwrap_or_else(|| "mainnet".to_string());
+            let mode = flag_value(rest, "--mode").unwrap_or_else(|| {
+                if advertised.is_some() {
+                    "tor-strict".to_string()
+                } else {
+                    "loopback-only".to_string()
+                }
+            });
+            let caps_csv = flag_value(rest, "--caps")
+                .unwrap_or_else(|| "clearinghouse,swap,private-transfer".to_string());
+            let capabilities: Vec<String> = if caps_csv.is_empty() {
+                Vec::new()
+            } else {
+                caps_csv.split(',').map(|s| s.trim().to_string()).collect()
+            };
+
+            let sk = if let Some(key_file) = flag_value(rest, "--key-file") {
+                load_or_create_identity_key(Path::new(&key_file)).map_err(|e| e.to_string())?
+            } else {
+                let mut seed = [0u8; 32];
+                fill_os_random(&mut seed);
+                let s = Scalar::from_be_bytes_mod_n(&seed);
+                scrub_bytes(&mut seed);
+                if s.is_zero() {
+                    Scalar::ONE
+                } else {
+                    s
+                }
+            };
+
+            let server = PrivateLinkServer::start_loopback_http_tunnel(
+                &bind,
+                sk,
+                upstream.clone(),
+                network,
+                capabilities,
+                mode,
+                advertised,
+            )
+            .map_err(|e| e.to_string())?;
+            let uri = server.connect_link.to_uri().map_err(|e| e.to_string())?;
+            println!(
+                "{{\"status\":\"listening\",\"bind\":\"{}\",\"upstream_http\":\"{}\",\"uri\":\"{}\"}}",
+                cli_json_escape(&server.bind_addr),
+                cli_json_escape(&upstream),
+                cli_json_escape(&uri),
+            );
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+        "private-link-call" => {
+            let uri = flag_value(rest, "--uri").ok_or("missing --uri <mastercoin://link?...>")?;
+            let method = flag_value(rest, "--method").unwrap_or_else(|| "GET".to_string());
+            let path = flag_value(rest, "--path").ok_or("missing --path </quote|/v1/route|...>")?;
+            let body = flag_value(rest, "--body").unwrap_or_default();
+            let socks5 = flag_value(rest, "--socks5").unwrap_or_else(|| "127.0.0.1:9050".to_string());
+
+            let parsed = MastercoinConnectLink::parse_uri(&uri).map_err(|e| e.to_string())?;
+            let policy = if parsed.mode == "tor-strict" {
+                PrivacyTransportPolicy::tor_strict(socks5)
+            } else {
+                PrivacyTransportPolicy::LoopbackOnly
+            };
+            let client = PrivateLinkClient::from_uri(&uri, policy).map_err(|e| e.to_string())?;
+            let resp = client
+                .call_http(&method, &path, body.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let body_text = String::from_utf8_lossy(&resp.body);
+            println!(
+                "{{\"status\":{},\"body\":\"{}\"}}",
+                resp.status,
+                cli_json_escape(&body_text),
+            );
+            Ok(())
         }
         other => Err(format!("unknown subcommand '{other}'. Run with --help.")),
     }
