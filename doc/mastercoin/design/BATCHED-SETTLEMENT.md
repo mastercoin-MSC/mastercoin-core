@@ -23,12 +23,23 @@ Mastercoin cannot be Arbitrum for Bitcoin in the literal sense, and this
 document does not claim otherwise. Arbitrum settles general-purpose
 execution to an L1 that can verify fraud proofs and force inclusion.
 Bitcoin has no general computation, no native bridge contract, and no
-in-protocol way to adjudicate an arbitrary state transition. Anything
-Mastercoin builds in this direction is narrower: batched settlement of a
+in-protocol way to adjudicate an arbitrary state transition. Ethereum
+genuinely beats Bitcoin today on slot speed (~12 s vs. ~10 min), cheap
+blob data availability, and native L1 proof verification — which is why
+Ethereum rollups already ship trustless forced exits while Bitcoin does
+not. Mastercoin still chooses **Bitcoin as the global settlement clock**
+because a long-lived settlement anchor and an application computer
+optimize for opposite things: ossification (a clock should not have an
+active governance roadmap), objective PoW ordering without PoS staking-pool
+or block-builder capture, and a minimal L1 attack surface decoupled from
+VM state bloat and DeFi MEV. The goal is therefore narrower and more
+deliberate: batched settlement of a
 *fixed* transition set (shielded note transfers of Mastercoin-native
 assets) whose correctness is carried by a composition of zero-knowledge
 solvency, a per-property turnstile, and — for the BTC leg only — a
-BitVM-style challenge game. Within that narrower scope, a credible
+BitVM-style challenge game, while fast chains (Ethereum, Arbitrum,
+Monero) plug in via non-custodial atomic swaps rather than replacing
+Bitcoin as the canonical anchor. Within that narrower scope, a credible
 batched-settlement design exists for native assets. For BTC itself, the
 triad below cannot be met today.
 
