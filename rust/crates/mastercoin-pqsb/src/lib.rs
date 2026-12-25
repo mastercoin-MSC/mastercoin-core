@@ -111,16 +111,18 @@ pub use script_eval::{
     decode_minimal_scriptnum, encode_minimal_scriptnum, eval_segwit_witness_script,
 };
 pub use segwit_v0::{
-    build_published_witness_script, count_pin_permutation_mu, derive_ephemeral_block_pubkeys,
-    exact_der_len_scalar_band, finalize_segwit_btc_spend, finalize_segwit_spend,
-    grind_segwit_transaction, resolve_live_depths_and_pins, verify_segwit_spend, PinResolution,
-    SegwitGrindHit, SegwitKeyMaterial, SegwitPositionCatch, SegwitProver, SegwitPublicLock,
+    build_published_witness_script, count_pin_permutation_mu, default_grind_threads,
+    derive_ephemeral_block_pubkeys, exact_der_len_scalar_band, finalize_segwit_btc_spend,
+    finalize_segwit_spend, grind_segwit_transaction, grind_segwit_transaction_with_options,
+    resolve_live_depths_and_pins, verify_segwit_spend, PinResolution, SegwitGrindHit,
+    SegwitGrindOptions, SegwitKeyMaterial, SegwitPositionCatch, SegwitProver, SegwitPublicLock,
     SegwitSelection, ThresholdSchedule, FIXED_R_BE32,
 };
-pub use sighash::chained_bip143_digests;
+pub use sighash::{chained_bip143_digests, PreparedBip143Chain, TrialDigestContext};
 pub use template::{
     build_btc_template, build_class_c_template, finalize_spend, validate_btc_recipient_address,
-    validate_btc_recipient_script, BtcTemplateArgs, ClassCTemplateArgs,
+    validate_btc_recipient_script, validate_prevout_against_raw_tx, BtcTemplateArgs,
+    ClassCTemplateArgs,
 };
 pub use u256::U256;
 pub use verifier::{verify_prototype_spend, verify_with_script, DistanceVerifier, Verifier};

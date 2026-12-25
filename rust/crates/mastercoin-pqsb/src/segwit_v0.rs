@@ -62,7 +62,7 @@ use crate::script::{
 use crate::script_eval::{
     decode_minimal_scriptnum, encode_minimal_scriptnum, eval_segwit_witness_script,
 };
-use crate::sighash::chained_bip143_digests;
+use crate::sighash::{chained_bip143_digests, PreparedBip143Chain};
 use crate::template::{count_op_return_outputs, validate_recipient_script, witness_stack};
 use crate::u256::U256;
 
@@ -1327,6 +1327,57 @@ impl SegwitProver {
 
         Ok(SpendWitness { items })
     }
+    /// Precompute the exact `(l_min, l_max)` scalar bands for all 8 positions
+    /// once before entering a grind loop.
+    pub fn precompute_bands(&self) -> Result<[(U256, U256); POSITIONS_H], PqsbError> {
+        let der_lens = self.schedule.der_lengths();
+        let mut bands = [(U256::ZERO, U256::ZERO); POSITIONS_H];
+        for pos in 0..POSITIONS_H {
+            bands[pos] = exact_der_len_scalar_band(der_lens[pos])?;
+        }
+        Ok(bands)
+    }
+
+    /// Zero-allocation tail-first fast candidate probe for one `GrindNonce`:
+    ///
+    /// 1. Evaluates `z_8` (`38 B` suffix) and `z_7` (`81 B` suffix) first from
+    ///    the shared block-0 SHA-256 midstate and checks position 7 (`D = 58` on
+    ///    all production profiles, rejecting 99.68% of candidates after 11
+    ///    SHA-256 block compressions and 0 heap allocations).
+    /// 2. Walks leftward `pos = 6..=0`, computing only one new digest `z_pos`
+    ///    per surviving position (`z_0`'s 2,526-byte preimage is touched on
+    ///    fewer than 1 in `10^7` production trials).
+    /// 3. Invokes full [`Self::select_for_digests`] (distinct assignment + 3-pin
+    ///    validity + `mu <= max_mu` audit) iff all 8 positions catch.
+    #[inline]
+    pub fn probe_trial_fast(
+        &self,
+        prepared_chain: &PreparedBip143Chain,
+        bands: &[(U256, U256); POSITIONS_H],
+        nonce: GrindNonce,
+    ) -> Result<Option<([[u8; 32]; POSITIONS_H + 1], SegwitSelection)>, PqsbError> {
+        let ctx = prepared_chain.begin_trial(nonce);
+        let mut digests = [[0u8; 32]; POSITIONS_H + 1];
+        digests[POSITIONS_H] = ctx.digest(POSITIONS_H);
+        for pos in (0..POSITIONS_H).rev() {
+            digests[pos] = ctx.digest(pos);
+            let pair = DigestPair {
+                z0: digests[pos],
+                z1: digests[pos + 1],
+            };
+            let d = challenge_d(&pair);
+            let (l_min, l_max) = bands[pos];
+            if !self
+                .solver_table
+                .has_catch_in_band(&self.secret_pool, d, l_min, l_max)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(self
+            .select_for_digests(&digests)?
+            .map(|sel| (digests, sel)))
+    }
 }
 
 /// Grind outcome for the full 2,526-byte on-chain `PQSB-SegWit` construction.
@@ -1339,10 +1390,43 @@ pub struct SegwitGrindHit {
     pub candidate: Transaction,
 }
 
-/// CPU reference grinder over `(nLockTime, vin[0].nSequence)` for the full
-/// 2,526-byte `PQSB-SegWit` witness script, leaving the single Omni Class C
-/// `OP_RETURN` untouched.
-pub fn grind_segwit_transaction(
+/// Default worker thread count (`std::thread::available_parallelism`, fallback `1`).
+pub fn default_grind_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Execution controls for [`grind_segwit_transaction_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct SegwitGrindOptions {
+    /// Worker thread count (`0` selects [`default_grind_threads`]).
+    /// Result is 100% deterministic (lowest winning `trial` index) across all thread counts.
+    pub threads: usize,
+    /// Optional interval for `stderr` `[pqsb-grind]` progress lines on multi-second grinds.
+    pub stderr_progress_interval: Option<std::time::Duration>,
+}
+
+impl Default for SegwitGrindOptions {
+    fn default() -> Self {
+        Self {
+            threads: 0,
+            stderr_progress_interval: None,
+        }
+    }
+}
+
+/// Deterministic multi-core CPU grinder over `(nLockTime, vin[0].nSequence)` for
+/// the full 2,526-byte `PQSB-SegWit` witness script.
+///
+/// Combines precomputed BIP 143 block-0 SHA-256 midstates, tail-first `D=58`
+/// early-exit (`z_8, z_7` probed first, zero heap allocations per trial), and
+/// lock-free `std::thread::scope` chunk scheduling that always selects the
+/// **minimum** winning `trial` index in `0..max_trials` (bit-for-bit identical
+/// output regardless of thread count), then cross-verifies the winning nonce
+/// through the reference [`chained_bip143_digests`] path before returning.
+pub fn grind_segwit_transaction_with_options(
     template: &Transaction,
     input_index: usize,
     witness_script: &[u8],
@@ -1350,7 +1434,10 @@ pub fn grind_segwit_transaction(
     prover: &SegwitProver,
     median_time_past: u32,
     max_trials: u64,
+    options: SegwitGrindOptions,
 ) -> Result<SegwitGrindHit, PqsbError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     if input_index >= template.inputs.len() {
         return Err(PqsbError::InvalidTemplate(format!(
             "input_index {input_index} out of bounds ({} inputs)",
@@ -1363,8 +1450,130 @@ pub fn grind_segwit_transaction(
             witness_script.len()
         )));
     }
-    for trial in 0..max_trials {
-        let nonce = nonce_at(median_time_past, trial)?;
+    let prepared_chain = PreparedBip143Chain::new(
+        template,
+        input_index,
+        witness_script,
+        amount_sats,
+        POSITIONS_H,
+    )?;
+    let bands = prover.precompute_bands()?;
+    if max_trials == 0 {
+        return Err(PqsbError::GrindExhausted { trials: 0 });
+    }
+
+    const CHUNK_SIZE: u64 = 4_096;
+    let requested_threads = if options.threads == 0 {
+        default_grind_threads()
+    } else {
+        options.threads
+    };
+    let max_useful_threads = ((max_trials.saturating_add(CHUNK_SIZE - 1)) / CHUNK_SIZE)
+        .max(1)
+        .min(256) as usize;
+    let num_threads = requested_threads.min(max_useful_threads).max(1);
+
+    let next_trial = AtomicU64::new(0);
+    let best_hit_trial = AtomicU64::new(u64::MAX);
+    let first_err_trial = AtomicU64::new(u64::MAX);
+    let completed_trials = AtomicU64::new(0);
+    let progress_step_ns: u64 = options
+        .stderr_progress_interval
+        .map(|d| (d.as_nanos().min(u128::from(u64::MAX / 2)) as u64).max(1_000_000))
+        .unwrap_or(0);
+    let next_report_ns = AtomicU64::new(progress_step_ns);
+    let started = std::time::Instant::now();
+    let expected_trials = prover.schedule().expected_owner_trials();
+
+    let worker_fn = || {
+        loop {
+            let stop_at = best_hit_trial
+                .load(Ordering::Acquire)
+                .min(first_err_trial.load(Ordering::Acquire))
+                .min(max_trials);
+            let start = next_trial.fetch_add(CHUNK_SIZE, Ordering::Relaxed);
+            if start >= stop_at {
+                break;
+            }
+            let end = start.saturating_add(CHUNK_SIZE).min(max_trials);
+            let mut processed_in_chunk: u64 = 0;
+
+            for trial in start..end {
+                let cur_stop = best_hit_trial
+                    .load(Ordering::Relaxed)
+                    .min(first_err_trial.load(Ordering::Relaxed));
+                if trial >= cur_stop {
+                    break;
+                }
+                processed_in_chunk += 1;
+                let nonce = match nonce_at(median_time_past, trial) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        first_err_trial.fetch_min(trial, Ordering::AcqRel);
+                        break;
+                    }
+                };
+                match prover.probe_trial_fast(&prepared_chain, &bands, nonce) {
+                    Ok(Some(_)) => {
+                        best_hit_trial.fetch_min(trial, Ordering::AcqRel);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        first_err_trial.fetch_min(trial, Ordering::AcqRel);
+                        break;
+                    }
+                }
+            }
+
+            let done = completed_trials
+                .fetch_add(processed_in_chunk, Ordering::Relaxed)
+                .saturating_add(processed_in_chunk);
+            if progress_step_ns > 0 {
+                let elapsed = started.elapsed();
+                let elapsed_ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+                let target_ns = next_report_ns.load(Ordering::Relaxed);
+                if elapsed_ns >= target_ns
+                    && next_report_ns
+                        .compare_exchange(
+                            target_ns,
+                            elapsed_ns.saturating_add(progress_step_ns),
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    let secs = elapsed.as_secs_f64().max(1e-9);
+                    let rate = done as f64 / secs;
+                    let pct_expected = if expected_trials > 0.0 {
+                        100.0 * (done as f64) / expected_trials
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "[pqsb-grind] trials={done}/{max_trials} ({pct_expected:.2}% of expected {expected_trials:.2e}) rate={rate:.0} trials/s threads={num_threads} elapsed={secs:.1}s"
+                    );
+                }
+            }
+        }
+    };
+
+    if num_threads == 1 {
+        worker_fn();
+    } else {
+        std::thread::scope(|s| {
+            for _ in 0..num_threads {
+                s.spawn(worker_fn);
+            }
+        });
+    }
+
+    let best_t = best_hit_trial.load(Ordering::Acquire);
+    let err_t = first_err_trial.load(Ordering::Acquire);
+    if best_t < err_t && best_t < max_trials {
+        // Re-derive and cross-verify the winning candidate through the reference
+        // BIP 143 chain so no fast-path midstate bug can ever emit a bad hit.
+        let nonce = nonce_at(median_time_past, best_t)?;
         let candidate = stamp_nonce(template, nonce)?;
         let digest_vec = chained_bip143_digests(
             &candidate,
@@ -1375,17 +1584,48 @@ pub fn grind_segwit_transaction(
         )?;
         let mut digests = [[0u8; 32]; POSITIONS_H + 1];
         digests.copy_from_slice(&digest_vec);
-        if let Some(selection) = prover.select_for_digests(&digests)? {
-            return Ok(SegwitGrindHit {
-                nonce,
-                digests,
-                selection,
-                trials: trial + 1,
-                candidate,
-            });
-        }
+        let selection = prover.select_for_digests(&digests)?.ok_or_else(|| {
+            PqsbError::InvalidWitness(
+                "internal error: fast-path grind hit rejected by reference BIP 143 verifier".into(),
+            )
+        })?;
+        return Ok(SegwitGrindHit {
+            nonce,
+            digests,
+            selection,
+            trials: best_t + 1,
+            candidate,
+        });
+    }
+    if err_t < max_trials {
+        let nonce = nonce_at(median_time_past, err_t)?;
+        let _ = prover.probe_trial_fast(&prepared_chain, &bands, nonce)?;
     }
     Err(PqsbError::GrindExhausted { trials: max_trials })
+}
+
+/// CPU grinder over `(nLockTime, vin[0].nSequence)` for the full 2,526-byte
+/// `PQSB-SegWit` witness script using [`SegwitGrindOptions::default`] (all
+/// available CPU cores, deterministic lowest-trial selection).
+pub fn grind_segwit_transaction(
+    template: &Transaction,
+    input_index: usize,
+    witness_script: &[u8],
+    amount_sats: u64,
+    prover: &SegwitProver,
+    median_time_past: u32,
+    max_trials: u64,
+) -> Result<SegwitGrindHit, PqsbError> {
+    grind_segwit_transaction_with_options(
+        template,
+        input_index,
+        witness_script,
+        amount_sats,
+        prover,
+        median_time_past,
+        max_trials,
+        SegwitGrindOptions::default(),
+    )
 }
 
 /// Finalize a [`SegwitGrindHit`] and 44-item [`SpendWitness`] into a complete
@@ -2012,4 +2252,113 @@ mod tests {
         assert_eq!(count_pin_permutation_mu(&[0, 1, 2, 3, 4, 5, 6, 105], &[8, 9, 10]), 0);
         assert_eq!(count_pin_permutation_mu(&[0, 1, 2, 3, 4, 5, 6, 7], &[7, 9, 10]), 0);
     }
+
+    #[test]
+    fn multithreaded_grinder_is_bit_for_bit_deterministic_and_matches_sequential() {
+        use crate::template::{build_btc_template, BtcTemplateArgs};
+        use mastercoin_wire::script::p2pkh_script_pubkey;
+        use mastercoin_wire::tx::OutPoint;
+
+        let seed = [0x6Bu8; 32];
+        let keys = SegwitKeyMaterial::from_seed_105(&seed, Network::Regtest).unwrap();
+        let prover = SegwitProver::new(keys, ThresholdSchedule::rehearsal_56()).unwrap();
+        let pub_lock = prover.public_lock().unwrap();
+        let mtp = 1_796_000_000u32;
+
+        let template = build_btc_template(
+            &BtcTemplateArgs {
+                lock_prevout: OutPoint {
+                    txid: [0x5A; 32],
+                    vout: 0,
+                },
+                wrapper: pub_lock.wrapper.clone(),
+                recipient_script_pubkey: p2pkh_script_pubkey(&[0x33; 20]),
+                recipient_value_sats: 40_000,
+                change: None,
+            },
+            mtp,
+        )
+        .unwrap();
+
+        let hit_1 = grind_segwit_transaction_with_options(
+            &template,
+            0,
+            &pub_lock.witness_script,
+            50_000,
+            &prover,
+            mtp,
+            100_000,
+            SegwitGrindOptions {
+                threads: 1,
+                stderr_progress_interval: None,
+            },
+        )
+        .unwrap();
+
+        for threads in [2usize, 4, 8] {
+            let hit_n = grind_segwit_transaction_with_options(
+                &template,
+                0,
+                &pub_lock.witness_script,
+                50_000,
+                &prover,
+                mtp,
+                100_000,
+                SegwitGrindOptions {
+                    threads,
+                    stderr_progress_interval: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(hit_n.trials, hit_1.trials, "threads={threads} drifted trial index");
+            assert_eq!(hit_n.nonce, hit_1.nonce, "threads={threads} drifted winning nonce");
+            assert_eq!(hit_n.digests, hit_1.digests, "threads={threads} drifted digests");
+            assert_eq!(hit_n.selection, hit_1.selection, "threads={threads} drifted selection");
+        }
+
+        // Prove hit_1.trials is strictly the FIRST winning trial under reference BIP 143 digests.
+        for t in 0..(hit_1.trials - 1) {
+            let nonce = nonce_at(mtp, t).unwrap();
+            let mut cand = template.clone();
+            cand.lock_time = nonce.locktime;
+            cand.inputs[0].sequence = nonce.sequence_vin0;
+            let list =
+                chained_bip143_digests(&cand, 0, &pub_lock.witness_script, 50_000, POSITIONS_H)
+                    .unwrap();
+            let mut arr = [[0u8; 32]; POSITIONS_H + 1];
+            arr.copy_from_slice(&list);
+            assert!(
+                prover.select_for_digests(&arr).unwrap().is_none(),
+                "earlier trial {t} unexpectedly satisfied reference selection before hit at {}",
+                hit_1.trials - 1
+            );
+        }
+
+        // Budget one short of the first hit MUST return GrindExhausted across all thread counts.
+        if hit_1.trials > 1 {
+            for threads in [1usize, 4] {
+                let exhausted = grind_segwit_transaction_with_options(
+                    &template,
+                    0,
+                    &pub_lock.witness_script,
+                    50_000,
+                    &prover,
+                    mtp,
+                    hit_1.trials - 1,
+                    SegwitGrindOptions {
+                        threads,
+                        stderr_progress_interval: None,
+                    },
+                );
+                assert_eq!(
+                    exhausted,
+                    Err(PqsbError::GrindExhausted {
+                        trials: hit_1.trials - 1
+                    })
+                );
+            }
+        }
+    }
 }
+
+

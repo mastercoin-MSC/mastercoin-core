@@ -318,6 +318,68 @@ pub fn build_btc_template(
     })
 }
 
+/// Offline cryptographic verification of a claimed funding UTXO (`expected_prevout`,
+/// `expected_value_sats`, and optionally the derived PQSB lock `scriptPubKey`)
+/// against the raw serialized funding transaction (`--prev-tx-hex` / `--prev-tx-file`).
+///
+/// Prevents burning a one-time, no-recovery-path PQSB lock on a mis-typed
+/// `--prev-sats`, `--prev-vout`, RBF-replaced `--prev-txid`, or mismatched
+/// `--seed-file`/`--profile`/`--network`.
+pub fn validate_prevout_against_raw_tx(
+    raw_prev_tx: &[u8],
+    expected_prevout: &OutPoint,
+    expected_value_sats: u64,
+    expected_lock_script_pubkey: Option<&[u8]>,
+) -> Result<(), PqsbError> {
+    let tx = Transaction::deserialize(raw_prev_tx).map_err(|e| {
+        PqsbError::InvalidTemplate(format!("cannot deserialize funding transaction: {e}"))
+    })?;
+    if tx.txid_bytes() != expected_prevout.txid {
+        return Err(PqsbError::InvalidTemplate(format!(
+            "funding transaction txid mismatch: raw tx hashes to {} but --prev-txid is {} \
+             (verify confirmed txid and ensure funding was not RBF-replaced)",
+            tx.txid_hex(),
+            expected_prevout.display_txid()
+        )));
+    }
+    let vout_idx = usize::try_from(expected_prevout.vout).map_err(|_| {
+        PqsbError::InvalidTemplate(format!(
+            "--prev-vout {} overflows platform index",
+            expected_prevout.vout
+        ))
+    })?;
+    let out = tx.outputs.get(vout_idx).ok_or_else(|| {
+        PqsbError::InvalidTemplate(format!(
+            "funding transaction {} has {} output(s); --prev-vout {} is out of range",
+            tx.txid_hex(),
+            tx.outputs.len(),
+            expected_prevout.vout
+        ))
+    })?;
+    if out.value != expected_value_sats {
+        return Err(PqsbError::InvalidTemplate(format!(
+            "funding output {}:{} holds {} sats, but --prev-sats is {} sats",
+            tx.txid_hex(),
+            expected_prevout.vout,
+            out.value,
+            expected_value_sats
+        )));
+    }
+    if let Some(lock_spk) = expected_lock_script_pubkey {
+        if out.script_pubkey != lock_spk {
+            return Err(PqsbError::InvalidTemplate(format!(
+                "funding output {}:{} scriptPubKey ({}) does not match this lock's derived \
+                 P2SH-P2WSH scriptPubKey ({}); check --seed-file, --profile, and --network",
+                tx.txid_hex(),
+                expected_prevout.vout,
+                mastercoin_wire::hex::encode(&out.script_pubkey),
+                mastercoin_wire::hex::encode(lock_spk)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Inputs to the Class C template builder. Amounts are explicit —
 /// this crate does no coin selection and no fee estimation; it only
 /// assembles the template the grinder stamps nonces onto.
@@ -624,4 +686,117 @@ mod tests {
         a.omni_payload = vec![0u8; 200];
         assert!(build_class_c_template(&a, MTP).is_err());
     }
+
+    #[test]
+    fn validate_prevout_against_raw_tx_catches_txid_vout_sats_and_lock_script_mismatches() {
+        let (_p, _s, wrapper) = setup();
+        // Witness-bearing funding tx (so wtxid != txid; validator MUST match stripped BIP 144 txid).
+        let funding_tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: [0xAB; 32],
+                    vout: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xFFFF_FFFD,
+                witness: vec![vec![0x30, 0x44, 0x01], vec![0x02; 33]],
+            }],
+            outputs: vec![
+                TxOut {
+                    value: 12_345,
+                    script_pubkey: p2pkh_script_pubkey(&[0x44; 20]),
+                },
+                TxOut {
+                    value: 50_000,
+                    script_pubkey: wrapper.script_pubkey.clone(),
+                },
+            ],
+            lock_time: 0,
+        };
+        let raw_segwit = funding_tx.serialize();
+        let expected_outpoint = OutPoint {
+            txid: funding_tx.txid_bytes(),
+            vout: 1,
+        };
+
+        // 1. Valid SegWit and legacy serializations both pass.
+        validate_prevout_against_raw_tx(
+            &raw_segwit,
+            &expected_outpoint,
+            50_000,
+            Some(&wrapper.script_pubkey),
+        )
+        .expect("matching SegWit funding tx must pass");
+        let mut legacy_tx = funding_tx.clone();
+        legacy_tx.inputs[0].witness.clear();
+        validate_prevout_against_raw_tx(
+            &legacy_tx.serialize(),
+            &expected_outpoint,
+            50_000,
+            Some(&wrapper.script_pubkey),
+        )
+        .expect("matching non-witness funding tx must pass");
+
+        // 2. Corrupt bytes refused.
+        assert!(validate_prevout_against_raw_tx(
+            &[0x00, 0x01, 0x02],
+            &expected_outpoint,
+            50_000,
+            Some(&wrapper.script_pubkey),
+        )
+        .is_err());
+
+        // 3. Wrong txid (e.g. RBF-replaced funding tx or wtxid passed by mistake) refused.
+        let mut wrong_txid = expected_outpoint.clone();
+        wrong_txid.txid[0] ^= 0x01;
+        let err = validate_prevout_against_raw_tx(
+            &raw_segwit,
+            &wrong_txid,
+            50_000,
+            Some(&wrapper.script_pubkey),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("txid"), "{err}");
+
+        // 4. Out-of-range vout refused.
+        let mut bad_vout = expected_outpoint.clone();
+        bad_vout.vout = 2;
+        let err = validate_prevout_against_raw_tx(
+            &raw_segwit,
+            &bad_vout,
+            50_000,
+            Some(&wrapper.script_pubkey),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("has 2 output(s)"), "{err}");
+
+        // 5. Wrong vout (pointing at P2PKH change output 0 instead of lock output 1) refused.
+        let mut change_vout = expected_outpoint.clone();
+        change_vout.vout = 0;
+        let err = validate_prevout_against_raw_tx(
+            &raw_segwit,
+            &change_vout,
+            12_345,
+            Some(&wrapper.script_pubkey),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("scriptPubKey"), "{err}");
+
+        // 6. 1-satoshi --prev-sats typo refused (would corrupt BIP 143 sighash post-burn!).
+        let err = validate_prevout_against_raw_tx(
+            &raw_segwit,
+            &expected_outpoint,
+            50_001,
+            Some(&wrapper.script_pubkey),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("50000 sats") && err.contains("50001 sats"), "{err}");
+    }
 }
+
+

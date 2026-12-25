@@ -623,3 +623,216 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn cli_prev_tx_utxo_guard_and_multithread_spend_pre_burn_refusals_and_e2e() {
+    use mastercoin_wire::tx::{TxIn, TxOut};
+
+    let home = uniq_home("prevtx-guard");
+    let seed_bytes = [0x84u8; 32];
+    let seed_hex = hex::encode(&seed_bytes);
+
+    // Derive the exact Signet rehearsal56 lock scriptPubKey and create its single-use registry.
+    let keys = SegwitKeyMaterial::from_seed_105(&seed_bytes, Network::Testnet).unwrap();
+    let pub_lock = keys.public_lock(ThresholdSchedule::rehearsal_56()).unwrap();
+
+    let lock_out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-hex".into(),
+            seed_hex.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+        ],
+    );
+    assert!(lock_out.status.success(), "{}", stderr(&lock_out));
+
+    // Build a realistic SegWit funding transaction where vout=0 is change and vout=1 pays the PQSB lock.
+    let funding_tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: OutPoint {
+                txid: [0xCD; 32],
+                vout: 0,
+            },
+            script_sig: vec![],
+            sequence: 0xFFFF_FFFD,
+            witness: vec![vec![0x30, 0x44, 0x01], vec![0x03; 33]],
+        }],
+        outputs: vec![
+            TxOut {
+                value: 25_000,
+                script_pubkey: p2pkh_script_pubkey(&[0x55; 20]),
+            },
+            TxOut {
+                value: 50_000,
+                script_pubkey: pub_lock.wrapper.script_pubkey.clone(),
+            },
+        ],
+        lock_time: 0,
+    };
+    let funding_raw_hex = hex::encode(&funding_tx.serialize());
+    let mut funding_txid_le = funding_tx.txid_bytes();
+    funding_txid_le.reverse(); // RPC / CLI big-endian display order
+    let funding_txid_hex = hex::encode(&funding_txid_le);
+
+    let prev_tx_file = home.join("funding-tx.hex");
+    std::fs::write(&prev_tx_file, format!("  {funding_raw_hex}\n")).unwrap();
+    let hit_path = home.join("guarded-hit.json");
+
+    let base_args = || -> Vec<String> {
+        vec![
+            "spend-btc".into(),
+            "--seed-hex".into(),
+            seed_hex.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+            "--prev-txid".into(),
+            funding_txid_hex.clone(),
+            "--prev-vout".into(),
+            "1".into(),
+            "--prev-sats".into(),
+            "50000".into(),
+            "--prev-tx-file".into(),
+            prev_tx_file.display().to_string(),
+            "--recipient".into(),
+            SIGNET_P2TR.into(),
+            "--recipient-sats".into(),
+            "46000".into(),
+            "--mtp".into(),
+            "1796000000".into(),
+            "--max-trials".into(),
+            "100000".into(),
+            "--threads".into(),
+            "2".into(),
+            "--hit-out".into(),
+            hit_path.display().to_string(),
+        ]
+    };
+
+    // (1) Both --prev-tx-hex and --prev-tx-file refused pre-burn.
+    let mut a = base_args();
+    a.push("--prev-tx-hex".into());
+    a.push(funding_raw_hex.clone());
+    assert_refused(&run(&home, &a), "pass only one of --prev-tx-hex or --prev-tx-file");
+
+    // (2) Corrupt --prev-tx-hex refused pre-burn.
+    let mut a = base_args();
+    remove_flag_with_value(&mut a, "--prev-tx-file");
+    a.push("--prev-tx-hex".into());
+    a.push("deadbeef".into());
+    assert_refused(&run(&home, &a), "cannot deserialize funding transaction");
+
+    // (3) RBF / wrong --prev-txid mismatch refused pre-burn.
+    let mut a = base_args();
+    set_flag(&mut a, "--prev-txid", &"99".repeat(32));
+    assert_refused(&run(&home, &a), "txid");
+
+    // (4) Out-of-range --prev-vout refused pre-burn.
+    let mut a = base_args();
+    set_flag(&mut a, "--prev-vout", "2");
+    assert_refused(&run(&home, &a), "has 2 output(s)");
+
+    // (5) Wrong --prev-vout (pointing at vout=0 P2PKH change instead of vout=1 PQSB lock) refused pre-burn.
+    let mut a = base_args();
+    set_flag(&mut a, "--prev-vout", "0");
+    set_flag(&mut a, "--prev-sats", "25000");
+    set_flag(&mut a, "--recipient-sats", "21000");
+    assert_refused(&run(&home, &a), "scriptPubKey");
+
+    // (6) 1-satoshi --prev-sats typo refused pre-burn!
+    let mut a = base_args();
+    set_flag(&mut a, "--prev-sats", "50001");
+    assert_refused(&run(&home, &a), "50000 sats");
+
+    // (7) --hit-out aliasing --prev-tx-file refused pre-burn.
+    let mut a = base_args();
+    set_flag(&mut a, "--hit-out", &prev_tx_file.display().to_string());
+    assert_refused(&run(&home, &a), "--prev-tx-file");
+
+    // (8) Out-of-bounds --threads refused pre-burn.
+    let mut a = base_args();
+    set_flag(&mut a, "--threads", "257");
+    assert_refused(&run(&home, &a), "--threads must be in 0..=256");
+
+    // (9) spend-class-c also enforces --prev-tx-file pre-burn!
+    let class_c_mismatch = run(
+        &home,
+        &[
+            "spend-class-c".into(),
+            "--seed-hex".into(),
+            seed_hex.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+            "--prev-txid".into(),
+            funding_txid_hex.clone(),
+            "--prev-vout".into(),
+            "1".into(),
+            "--prev-sats".into(),
+            "49999".into(),
+            "--prev-tx-file".into(),
+            prev_tx_file.display().to_string(),
+            "--recipient".into(),
+            REGTEST_CHANGE_P2PKH.into(),
+            "--recipient-sats".into(),
+            "546".into(),
+            "--omni-payload-hex".into(),
+            "00000000000000020000000005f5e100".into(),
+            "--mtp".into(),
+            "1796000000".into(),
+            "--max-trials".into(),
+            "100000".into(),
+            "--hit-out".into(),
+            hit_path.display().to_string(),
+        ],
+    );
+    assert_refused(&class_c_mismatch, "50000 sats");
+
+    // Lock is STILL unburned after all 9 pre-burn refusals! Now run the valid multi-thread spend:
+    let ok_out = run(&home, &base_args());
+    assert!(
+        ok_out.status.success(),
+        "valid guarded spend-btc failed: {}",
+        stderr(&ok_out)
+    );
+    let out_json = stdout(&ok_out);
+    assert!(
+        out_json.contains("\"prevout_verified_against_raw_tx\": true"),
+        "{out_json}"
+    );
+    assert!(out_json.contains("\"threads\": 2"), "{out_json}");
+    assert!(out_json.contains("\"hit_out_persisted\": true"), "{out_json}");
+    assert!(hit_path.exists());
+
+    // Ensure atomic --hit-out left zero .tmp files behind.
+    let leftovers: Vec<_> = std::fs::read_dir(&home)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+    // Verify spent outpoint in emitted transaction matches (funding_tx.txid_bytes(), 1).
+    let tx_marker = "\"tx_hex\": \"";
+    let tx_start = out_json.find(tx_marker).unwrap() + tx_marker.len();
+    let tx_end = out_json[tx_start..].find('"').unwrap() + tx_start;
+    let decoded =
+        Transaction::deserialize(&hex::decode(&out_json[tx_start..tx_end]).unwrap()).unwrap();
+    assert_eq!(decoded.inputs[0].previous_output.txid, funding_tx.txid_bytes());
+    assert_eq!(decoded.inputs[0].previous_output.vout, 1);
+    assert_eq!(decoded.inputs[0].witness.len(), 45);
+
+    // Subsequent replay MUST fail as already used or burned.
+    assert_refused(&run(&home, &base_args()), "already used or burned");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
