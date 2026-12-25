@@ -36,6 +36,10 @@ use mastercoin_wire::script::p2sh_p2wpkh_script_sig;
 use mastercoin_wire::tx::MAX_MONEY_SATS;
 use mastercoin_wire::{hex, Address, AddressKind, Network, OmniPayload, OutPoint, Transaction};
 
+use crate::batch_pot::{
+    BatchEnqueueOutcome, BatchEnqueueRequest, BatchExpressRequest, BatchFeePot, BatchFlushPlan,
+    BatchPotError, BatchPotPolicy, BatchPotSnapshot, QueuedTransfer,
+};
 use crate::dex::{is_test_ecosystem, parse_omni_amount_str, MAX_OMNI_AMOUNT};
 use crate::policy::{
     checked_fee_sats_ceil, fee_rate_sat_vb_from_sat_kvb_ceil, EpochBudgetSnapshot,
@@ -503,6 +507,7 @@ pub struct GaslessRelay {
     pub sponsor_change_address: Address,
     pub policy: SponsorPolicy,
     pub proxy_client: Option<ProxyRpcClient>,
+    pub batch_pot: Mutex<BatchFeePot>,
     inner: Mutex<RelayInner>,
 }
 
@@ -548,6 +553,7 @@ impl GaslessRelay {
         }
         let sponsor_change_address =
             sponsor_address_for_kind(&sponsor_key, sponsor_kind, network);
+        let batch_pot = BatchFeePot::new(BatchPotPolicy::from_sponsor_policy(&policy))?;
         Ok(Self {
             network,
             sponsor_key,
@@ -555,6 +561,7 @@ impl GaslessRelay {
             sponsor_change_address,
             policy,
             proxy_client,
+            batch_pot: Mutex::new(batch_pot),
             inner: Mutex::new(RelayInner {
                 pool: SponsorPool::new(initial_utxos),
                 quotas: SenderQuotaTracker::default(),
@@ -617,6 +624,79 @@ impl GaslessRelay {
 
     pub fn current_ratchet_step(&self) -> u64 {
         self.inner.lock().map(|g| g.next_ratchet_step).unwrap_or(0)
+    }
+
+    /// Replace the crowdfunded batch fee pot configuration (resets in-memory queue).
+    pub fn configure_batch_pot(&self, policy: BatchPotPolicy) -> Result<(), String> {
+        let fresh = BatchFeePot::new(policy)?;
+        let mut guard = self
+            .batch_pot
+            .lock()
+            .map_err(|_| "batch_pot mutex poisoned".to_string())?;
+        *guard = fresh;
+        Ok(())
+    }
+
+    /// Read a live snapshot of the crowdfunded batch fee pot.
+    pub fn batch_pot_snapshot(&self, now_unix: u64) -> Result<BatchPotSnapshot, String> {
+        let mut guard = self
+            .batch_pot
+            .lock()
+            .map_err(|_| "batch_pot mutex poisoned".to_string())?;
+        Ok(guard.snapshot(now_unix))
+    }
+
+    /// Enqueue a patient transfer into the crowdfunded batch fee pot.
+    pub fn batch_pot_enqueue(
+        &self,
+        req: &BatchEnqueueRequest,
+        now_unix: u64,
+    ) -> Result<BatchEnqueueOutcome, BatchPotError> {
+        let mut guard = self
+            .batch_pot
+            .lock()
+            .map_err(|_| BatchPotError::InvalidInput("batch_pot mutex poisoned".to_string()))?;
+        guard.enqueue(req, now_unix)
+    }
+
+    /// Enqueue an express transfer that pays only the exact shortfall to flush immediately.
+    pub fn batch_pot_enqueue_express(
+        &self,
+        req: &BatchExpressRequest,
+        now_unix: u64,
+    ) -> Result<BatchEnqueueOutcome, BatchPotError> {
+        let mut guard = self
+            .batch_pot
+            .lock()
+            .map_err(|_| BatchPotError::InvalidInput("batch_pot mutex poisoned".to_string()))?;
+        guard.enqueue_express(req, now_unix)
+    }
+
+    /// Cancel a queued transfer owned by `sender_id`.
+    pub fn batch_pot_cancel(
+        &self,
+        intent_id: &str,
+        sender_id: &str,
+        now_unix: u64,
+    ) -> Result<(QueuedTransfer, BatchPotSnapshot), BatchPotError> {
+        let mut guard = self
+            .batch_pot
+            .lock()
+            .map_err(|_| BatchPotError::InvalidInput("batch_pot mutex poisoned".to_string()))?;
+        guard.cancel(intent_id, sender_id, now_unix)
+    }
+
+    /// Dynamically adjust the L1 batch fee target; returns a flush plan if immediately ready.
+    pub fn batch_pot_update_target_fee(
+        &self,
+        new_target_l1_fee_sats: u64,
+        now_unix: u64,
+    ) -> Result<Option<BatchFlushPlan>, BatchPotError> {
+        let mut guard = self
+            .batch_pot
+            .lock()
+            .map_err(|_| BatchPotError::InvalidInput("batch_pot mutex poisoned".to_string()))?;
+        guard.update_target_l1_fee(new_target_l1_fee_sats, now_unix)
     }
 
     /// Return the 33-byte compressed `secp256k1` public key currently used to sign off-chain

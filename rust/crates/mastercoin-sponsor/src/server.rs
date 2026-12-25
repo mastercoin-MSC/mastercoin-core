@@ -22,6 +22,10 @@ use mastercoin_issuer::fetch_compliance_report;
 use mastercoin_tx::SpendingKind;
 use mastercoin_wire::{hex, Address, OutPoint};
 
+use crate::batch_pot::{
+    BatchEnqueueOutcome, BatchEnqueueRequest, BatchExpressRequest, BatchFlushPlan,
+    BatchPotSnapshot, QueuedTransfer,
+};
 use crate::dex::{parse_orderbook_json, simulate_metadex_swap};
 use crate::relay::{
     BatchRecipientSpec, FinalizeRequest, GaslessRelay, PrepareBatchRequest, PrepareError,
@@ -343,6 +347,10 @@ fn is_known_route(path: &str) -> bool {
             | "/api/v1/treasury/report"
             | "/api/v1/balance"
             | "/api/v1/operator/bond"
+            | "/api/v1/batch/status"
+            | "/api/v1/batch/enqueue"
+            | "/api/v1/batch/express"
+            | "/api/v1/batch/cancel"
     )
 }
 
@@ -778,6 +786,65 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                     &format!("upstream omni_getbalance(MSC #1) failed (HTTP {})", resp.status_code),
                 ),
                 Err(e) => write_json_error(&mut stream, 502, &e),
+            }
+        }
+        ("GET", "/api/v1/batch/status") => {
+            if !query.is_empty() {
+                return write_json_error(
+                    &mut stream,
+                    400,
+                    "unexpected query parameters on /api/v1/batch/status",
+                );
+            }
+            match relay.batch_pot_snapshot(GaslessRelay::now_unix()) {
+                Ok(snap) => {
+                    let j = format!("{{\"ok\":true,\"batch\":{}}}", batch_snapshot_to_json(&snap));
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, 500, &e),
+            }
+        }
+        ("POST", "/api/v1/batch/enqueue") => {
+            let req = match parse_batch_enqueue_json(body) {
+                Ok(r) => r,
+                Err(e) => return write_json_error(&mut stream, 400, &e),
+            };
+            match relay.batch_pot_enqueue(&req, GaslessRelay::now_unix()) {
+                Ok(outcome) => {
+                    let j = batch_outcome_to_json(&outcome);
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, e.http_status(), &e.to_string()),
+            }
+        }
+        ("POST", "/api/v1/batch/express") => {
+            let req = match parse_batch_express_json(body) {
+                Ok(r) => r,
+                Err(e) => return write_json_error(&mut stream, 400, &e),
+            };
+            match relay.batch_pot_enqueue_express(&req, GaslessRelay::now_unix()) {
+                Ok(outcome) => {
+                    let j = batch_outcome_to_json(&outcome);
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, e.http_status(), &e.to_string()),
+            }
+        }
+        ("POST", "/api/v1/batch/cancel") => {
+            let (intent_id, sender_id) = match parse_batch_cancel_json(body) {
+                Ok(pair) => pair,
+                Err(e) => return write_json_error(&mut stream, 400, &e),
+            };
+            match relay.batch_pot_cancel(&intent_id, &sender_id, GaslessRelay::now_unix()) {
+                Ok((removed, snap)) => {
+                    let j = format!(
+                        "{{\"ok\":true,\"status\":\"cancelled\",\"entry\":{},\"batch\":{}}}",
+                        queued_transfer_to_json(&removed),
+                        batch_snapshot_to_json(&snap)
+                    );
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, e.http_status(), &e.to_string()),
             }
         }
         _ if is_known_route(path) => write_json_error(&mut stream, 405, "method not allowed"),
@@ -1657,6 +1724,128 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+fn parse_batch_enqueue_json(body: &str) -> Result<BatchEnqueueRequest, String> {
+    let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(
+            k.as_str(),
+            "intent_id" | "sender_id" | "payload_commitment" | "committed_tip_sats"
+        ) {
+            return Err(format!("unknown field '{}'", k));
+        }
+    }
+    Ok(BatchEnqueueRequest {
+        intent_id: req_str(&fields, "intent_id")?,
+        sender_id: req_str(&fields, "sender_id")?,
+        payload_commitment: req_str(&fields, "payload_commitment")?,
+        committed_tip_sats: req_u64(&fields, "committed_tip_sats")?,
+    })
+}
+
+fn parse_batch_express_json(body: &str) -> Result<BatchExpressRequest, String> {
+    let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(
+            k.as_str(),
+            "intent_id" | "sender_id" | "payload_commitment" | "max_tip_sats"
+        ) {
+            return Err(format!("unknown field '{}'", k));
+        }
+    }
+    Ok(BatchExpressRequest {
+        intent_id: req_str(&fields, "intent_id")?,
+        sender_id: req_str(&fields, "sender_id")?,
+        payload_commitment: req_str(&fields, "payload_commitment")?,
+        max_tip_sats: req_u64(&fields, "max_tip_sats")?,
+    })
+}
+
+fn parse_batch_cancel_json(body: &str) -> Result<(String, String), String> {
+    let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(k.as_str(), "intent_id" | "sender_id") {
+            return Err(format!("unknown field '{}'", k));
+        }
+    }
+    Ok((
+        req_str(&fields, "intent_id")?,
+        req_str(&fields, "sender_id")?,
+    ))
+}
+
+fn queued_transfer_to_json(e: &QueuedTransfer) -> String {
+    format!(
+        "{{\"intent_id\":\"{}\",\"sender_id\":\"{}\",\"payload_commitment\":\"{}\",\"committed_tip_sats\":{},\"enqueued_at_unix\":{},\"expires_at_unix\":{},\"is_express\":{}}}",
+        escape_json(&e.intent_id),
+        escape_json(&e.sender_id),
+        escape_json(&e.payload_commitment),
+        e.committed_tip_sats,
+        e.enqueued_at_unix,
+        e.expires_at_unix,
+        e.is_express
+    )
+}
+
+fn batch_snapshot_to_json(s: &BatchPotSnapshot) -> String {
+    format!(
+        "{{\"next_batch_seq\":{},\"target_l1_fee_sats\":{},\"effective_floor_sats\":{},\"max_batch_size\":{},\"queued_count\":{},\"candidate_count\":{},\"accumulated_tip_sats\":{},\"shortfall_sats\":{},\"express_required_tip_sats\":{},\"ready_to_flush\":{},\"total_batches_flushed\":{},\"total_transfers_flushed\":{},\"total_tips_collected_sats\":{}}}",
+        s.next_batch_seq,
+        s.target_l1_fee_sats,
+        s.effective_floor_sats,
+        s.max_batch_size,
+        s.queued_count,
+        s.candidate_count,
+        s.accumulated_tip_sats,
+        s.shortfall_sats,
+        s.express_required_tip_sats,
+        s.ready_to_flush,
+        s.total_batches_flushed,
+        s.total_transfers_flushed,
+        s.total_tips_collected_sats
+    )
+}
+
+fn batch_plan_to_json(p: &BatchFlushPlan) -> String {
+    let entries_json = p
+        .entries
+        .iter()
+        .map(queued_transfer_to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"batch_seq\":{},\"batch_root\":\"{}\",\"flushed_at_unix\":{},\"target_l1_fee_sats\":{},\"total_tip_sats\":{},\"surplus_sats\":{},\"triggered_by_express\":{},\"entry_count\":{},\"entries\":[{}]}}",
+        p.batch_seq,
+        escape_json(&p.batch_root),
+        p.flushed_at_unix,
+        p.target_l1_fee_sats,
+        p.total_tip_sats,
+        p.surplus_sats,
+        p.triggered_by_express,
+        p.entries.len(),
+        entries_json
+    )
+}
+
+fn batch_outcome_to_json(o: &BatchEnqueueOutcome) -> String {
+    match o {
+        BatchEnqueueOutcome::Queued { entry, snapshot } => format!(
+            "{{\"ok\":true,\"status\":\"queued\",\"entry\":{},\"batch\":{}}}",
+            queued_transfer_to_json(entry),
+            batch_snapshot_to_json(snapshot)
+        ),
+        BatchEnqueueOutcome::Flushed {
+            entry,
+            plan,
+            snapshot,
+        } => format!(
+            "{{\"ok\":true,\"status\":\"flushed\",\"entry\":{},\"flush_plan\":{},\"batch\":{}}}",
+            queued_transfer_to_json(entry),
+            batch_plan_to_json(plan),
+            batch_snapshot_to_json(snapshot)
+        ),
+    }
+}
+
 fn write_http(
     stream: &mut TcpStream,
     status: u16,
@@ -1666,9 +1855,11 @@ fn write_http(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         431 => "Request Header Fields Too Large",
