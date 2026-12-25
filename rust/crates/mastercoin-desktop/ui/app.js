@@ -177,22 +177,24 @@
   // ---- Zero-dependency QR encoder (job 1845 item 2): byte mode, ECC M,
   // versions 1-10, mask 0. Verified byte-for-byte against a reference encoder
   // and by decoding rendered matrices with an independent QR decoder.
-// Zero-dependency QR encoder: byte mode, ECC level M, versions 1-10, mask 0.
-// Returns a 2D array of 0/1 (no quiet zone), or null if text is too long.
-const QR_M_TABLE = [
+// ---- Zero-dependency ISO/IEC 18004 QR encoder (Versions 1..40, ECC L & M,
+// Alphanumeric + Byte modes) supporting full 2,050-char Hybrid-PQ msc1/tmsc1
+// addresses + optional Animated Multi-Frame QR mode for fast phone scanning.
+const QR_ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+const QR_ECC_L = [
   null,
-  { blocks: [[1, 26, 16]], align: [] },
-  { blocks: [[1, 44, 28]], align: [6, 18] },
-  { blocks: [[1, 70, 44]], align: [6, 22] },
-  { blocks: [[2, 50, 32]], align: [6, 26] },
-  { blocks: [[2, 67, 43]], align: [6, 30] },
-  { blocks: [[4, 43, 27]], align: [6, 34] },
-  { blocks: [[4, 49, 31]], align: [6, 22, 38] },
-  { blocks: [[2, 60, 38], [2, 61, 39]], align: [6, 24, 42] },
-  { blocks: [[3, 58, 36], [2, 59, 37]], align: [6, 26, 46] },
-  { blocks: [[4, 69, 43], [1, 70, 44]], align: [6, 28, 50] },
+  [7,1],[10,1],[15,1],[20,1],[26,1],[18,2],[20,2],[24,2],[30,2],[18,4],
+  [20,4],[24,4],[26,4],[30,4],[22,6],[24,6],[28,6],[30,6],[28,7],[28,8],
+  [28,8],[28,9],[30,9],[30,10],[26,12],[28,12],[30,12],[30,13],[30,14],[30,15],
+  [30,16],[30,17],[30,18],[30,19],[30,19],[30,20],[30,21],[30,22],[30,24],[30,25],
 ];
-const QR_REMAINDER = [0, 0, 7, 7, 7, 7, 7, 0, 0, 0, 0];
+const QR_ECC_M = [
+  null,
+  [10,1],[16,1],[26,1],[18,2],[24,2],[16,4],[18,4],[22,4],[22,5],[26,5],
+  [30,5],[22,8],[22,9],[24,9],[24,10],[28,10],[28,11],[26,13],[26,14],[26,16],
+  [26,17],[28,17],[28,18],[28,20],[28,21],[28,23],[28,25],[28,26],[28,28],[28,29],
+  [28,31],[28,33],[28,35],[28,37],[28,38],[28,40],[28,43],[28,45],[28,47],[28,49],
+];
 
 // GF(256) with primitive polynomial 0x11d, generator 2.
 const GF_EXP = new Array(512), GF_LOG = new Array(256);
@@ -207,18 +209,16 @@ const GF_EXP = new Array(512), GF_LOG = new Array(256);
 function gfMul(a, b) { return a === 0 || b === 0 ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]]; }
 
 function rsGenerator(deg) {
-  // coefficients, highest degree first, leading 1 omitted handling per nayuki style:
-  // returns array of coefficients of x^(deg-1)..x^0 terms
   let poly = [1];
   for (let i = 0; i < deg; i++) {
     const nxt = new Array(poly.length + 1).fill(0);
     for (let j = 0; j < poly.length; j++) {
-      nxt[j] ^= poly[j];                         // multiply by x
-      nxt[j + 1] ^= gfMul(poly[j], GF_EXP[i]);   // multiply by alpha^i
+      nxt[j] ^= poly[j];
+      nxt[j + 1] ^= gfMul(poly[j], GF_EXP[i]);
     }
     poly = nxt;
   }
-  return poly.slice(1); // drop leading coefficient (1), keep deg coefficients
+  return poly.slice(1);
 }
 function rsRemainder(data, gen) {
   const res = new Array(gen.length).fill(0);
@@ -230,27 +230,73 @@ function rsRemainder(data, gen) {
   return res;
 }
 
-function qrDataCodewords(text, version) {
-  const spec = QR_M_TABLE[version];
-  const totalData = spec.blocks.reduce((s, [n, , d]) => s + n * d, 0);
-  const bytes = [];
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c > 0x7f) return null; // byte mode here is single-byte; addresses are ASCII
-    bytes.push(c);
+function qrRawCapacity(ver) {
+  const e = Math.floor(ver / 7) + 2;
+  const size = ver * 4 + 17;
+  let modules = size * size - 3 * 64 - 2 * (size - 16) - 31;
+  if (ver >= 2) modules -= (e * e - 3) * 25 - (e - 2) * 10;
+  if (ver >= 7) modules -= 36;
+  return [Math.floor(modules / 8), modules % 8];
+}
+
+function qrAlignPositions(ver) {
+  if (ver === 1) return [];
+  const numAlign = Math.floor(ver / 7) + 2;
+  const step = ver === 32 ? 26 : Math.floor((ver * 4 + numAlign * 2 + 1) / (numAlign * 2 - 2)) * 2;
+  const tail = [];
+  let pos = ver * 4 + 10;
+  for (let i = 0; i < numAlign - 1; i++) { tail.push(pos); pos -= step; }
+  return [6].concat(tail.reverse());
+}
+
+function normalizeQrPayload(text) {
+  const t = String(text || "").trim();
+  const low = t.toLowerCase();
+  const prefixes = ["msc1","tmsc1","rmsc1","bc1","tb1","bcrt1","qs1","qst1","qsb1","qsbt1","mscqr:"];
+  for (const p of prefixes) {
+    if (low.startsWith(p)) return t.toUpperCase();
   }
-  const countBits = version <= 9 ? 8 : 16;
+  return t;
+}
+
+function isQrAlnum(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (QR_ALNUM.indexOf(s[i]) === -1) return false;
+  }
+  return true;
+}
+
+function qrDataCodewords(payload, version, totalDataCw, useAlnum) {
   const bits = [];
   const push = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
-  push(0x4, 4); // byte mode indicator 0100
-  push(bytes.length, countBits);
-  for (const b of bytes) push(b, 8);
-  const capacityBits = totalData * 8;
-  if (bits.length > capacityBits) return null;
-  push(0, Math.min(4, capacityBits - bits.length)); // terminator
+  if (useAlnum) {
+    const countBits = version <= 9 ? 9 : (version <= 26 ? 11 : 13);
+    push(0x2, 4);
+    push(payload.length, countBits);
+    let i = 0;
+    while (i + 1 < payload.length) {
+      push(QR_ALNUM.indexOf(payload[i]) * 45 + QR_ALNUM.indexOf(payload[i + 1]), 11);
+      i += 2;
+    }
+    if (i < payload.length) push(QR_ALNUM.indexOf(payload[i]), 6);
+  } else {
+    const bytes = [];
+    for (let i = 0; i < payload.length; i++) {
+      const c = payload.charCodeAt(i);
+      if (c > 0xff) return null;
+      bytes.push(c);
+    }
+    const countBits = version <= 9 ? 8 : 16;
+    push(0x4, 4);
+    push(bytes.length, countBits);
+    for (const b of bytes) push(b, 8);
+  }
+  const capBits = totalDataCw * 8;
+  if (bits.length > capBits) return null;
+  push(0, Math.min(4, capBits - bits.length));
   while (bits.length % 8 !== 0) bits.push(0);
   const pads = [0xec, 0x11];
-  for (let p = 0; bits.length < capacityBits; p++) push(pads[p % 2], 8);
+  for (let p = 0; bits.length < capBits; p++) push(pads[p % 2], 8);
   const out = [];
   for (let i = 0; i < bits.length; i += 8) {
     let v = 0; for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
@@ -259,51 +305,50 @@ function qrDataCodewords(text, version) {
   return out;
 }
 
-function qrInterleaved(text, version) {
-  const spec = QR_M_TABLE[version];
-  const data = qrDataCodewords(text, version);
-  if (data === null) return null;
-  const blocks = [];
-  let off = 0;
-  for (const [count, total, dlen] of spec.blocks) {
-    const eccLen = total - dlen;
-    const gen = rsGenerator(eccLen);
-    for (let k = 0; k < count; k++) {
-      const d = data.slice(off, off + dlen); off += dlen;
-      blocks.push({ data: d, ecc: rsRemainder(d, gen), total });
-    }
+function qrMatrixInfo(rawText) {
+  const payload = normalizeQrPayload(rawText);
+  if (!payload) return null;
+  const useAlnum = isQrAlnum(payload);
+  let version = 0, useLevelM = true, dataCw = null;
+  for (let v = 1; v <= 40; v++) {
+    const [totalCw] = qrRawCapacity(v);
+    const [ecPerBlock, numBlocks] = v <= 14 ? QR_ECC_M[v] : QR_ECC_L[v];
+    const dlen = totalCw - ecPerBlock * numBlocks;
+    const enc = qrDataCodewords(payload, v, dlen, useAlnum);
+    if (enc !== null) { version = v; useLevelM = v <= 14; dataCw = enc; break; }
   }
-  const result = [];
-  const maxData = Math.max(...blocks.map((b) => b.data.length));
-  for (let i = 0; i < maxData; i++)
-    for (const b of blocks) if (i < b.data.length) result.push(b.data[i]);
-  const maxEcc = Math.max(...blocks.map((b) => b.ecc.length));
-  for (let i = 0; i < maxEcc; i++)
-    for (const b of blocks) if (i < b.ecc.length) result.push(b.ecc[i]);
-  // to bits + remainder bits
-  const bits = [];
-  for (const b of result) for (let i = 7; i >= 0; i--) bits.push((b >>> i) & 1);
-  for (let i = 0; i < QR_REMAINDER[version]; i++) bits.push(0);
-  return bits;
-}
+  if (version === 0 || !dataCw) return null;
 
-function qrMatrix(text) {
-  let version = 0, bits = null;
-  for (let v = 1; v <= 10; v++) {
-    bits = qrInterleaved(text, v);
-    if (bits !== null) { version = v; break; }
+  const [totalCw, remBits] = qrRawCapacity(version);
+  const [ecPerBlock, numBlocks] = useLevelM ? QR_ECC_M[version] : QR_ECC_L[version];
+  const totalDataCw = totalCw - ecPerBlock * numBlocks;
+  const shortLen = Math.floor(totalDataCw / numBlocks);
+  const numLong = totalDataCw % numBlocks;
+  const numShort = numBlocks - numLong;
+  const gen = rsGenerator(ecPerBlock);
+  const dataBlocks = [], eccBlocks = [];
+  let off = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const len = b < numShort ? shortLen : shortLen + 1;
+    const d = dataCw.slice(off, off + len); off += len;
+    dataBlocks.push(d);
+    eccBlocks.push(rsRemainder(d, gen));
   }
-  if (version === 0) return null;
+  const interleaved = [];
+  const maxD = shortLen + (numLong > 0 ? 1 : 0);
+  for (let i = 0; i < maxD; i++)
+    for (const d of dataBlocks) if (i < d.length) interleaved.push(d[i]);
+  for (let i = 0; i < ecPerBlock; i++)
+    for (const e of eccBlocks) interleaved.push(e[i]);
+  const bits = [];
+  for (const byte of interleaved) for (let i = 7; i >= 0; i--) bits.push((byte >>> i) & 1);
+  for (let i = 0; i < remBits; i++) bits.push(0);
+
   const size = version * 4 + 17;
   const m = Array.from({ length: size }, () => new Array(size).fill(0));
   const fn = Array.from({ length: size }, () => new Array(size).fill(false));
   const setFn = (x, y, val) => { if (0 <= x && x < size && 0 <= y && y < size) { m[y][x] = val; fn[y][x] = true; } };
-  // timing
-  for (let i = 0; i < size; i++) {
-    setFn(i, 6, i % 2 === 0 ? 1 : 0);
-    setFn(6, i, i % 2 === 0 ? 1 : 0);
-  }
-  // finder patterns
+  for (let i = 0; i < size; i++) { setFn(i, 6, i % 2 === 0 ? 1 : 0); setFn(6, i, i % 2 === 0 ? 1 : 0); }
   const finder = (cx, cy) => {
     for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
       const d = Math.max(Math.abs(dx), Math.abs(dy));
@@ -311,27 +356,20 @@ function qrMatrix(text) {
     }
   };
   finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
-  // alignment patterns
-  const align = QR_M_TABLE[version].align;
+  const align = qrAlignPositions(version);
   for (const a of align) for (const b of align) {
-    // skip overlaps with finder patterns
     if ((a === 6 && b === 6) || (a === 6 && b === size - 7) || (a === size - 7 && b === 6)) continue;
     for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
       const d = Math.max(Math.abs(dx), Math.abs(dy));
       setFn(a + dx, b + dy, d !== 1 ? 1 : 0);
     }
   }
-  // reserve format info areas (values filled later)
-  const reserveFormat = () => {
-    for (let i = 0; i < 6; i++) setFn(8, i, 0);
-    setFn(8, 7, 0); setFn(8, 8, 0); setFn(7, 8, 0);
-    for (let i = 9; i < 15; i++) setFn(14 - i, 8, 0);
-    for (let i = 0; i < 8; i++) setFn(size - 1 - i, 8, 0);
-    for (let i = 8; i < 15; i++) setFn(8, size - 15 + i, 0);
-    setFn(8, size - 8, 1); // dark module
-  };
-  reserveFormat();
-  // version info for v >= 7
+  for (let i = 0; i < 6; i++) setFn(8, i, 0);
+  setFn(8, 7, 0); setFn(8, 8, 0); setFn(7, 8, 0);
+  for (let i = 9; i < 15; i++) setFn(14 - i, 8, 0);
+  for (let i = 0; i < 8; i++) setFn(size - 1 - i, 8, 0);
+  for (let i = 8; i < 15; i++) setFn(8, size - 15 + i, 0);
+  setFn(8, size - 8, 1);
   if (version >= 7) {
     let rem = version;
     for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >> 11) * 0x1f25);
@@ -342,7 +380,6 @@ function qrMatrix(text) {
       setFn(size - 11 + (i % 3), Math.floor(i / 3), bit);
     }
   }
-  // data placement, mask 0: flip data modules where (x+y) % 2 == 0
   let idx = 0, dir = -1;
   for (let right = size - 1; right >= 1; right -= 2) {
     if (right === 6) right = 5;
@@ -352,64 +389,111 @@ function qrMatrix(text) {
         const y = dir < 0 ? size - 1 - vert : vert;
         if (fn[y][x]) continue;
         let bit = idx < bits.length ? bits[idx++] : 0;
-        if ((x + y) % 2 === 0) bit ^= 1; // mask 0
+        if ((x + y) % 2 === 0) bit ^= 1;
         m[y][x] = bit;
       }
     }
     dir = -dir;
   }
-  // format info for ECC M (format bits 00) + mask 0 -> data = 0
-  (function format() {
-    const data = 0; // M = 00, mask = 000
-    let rem = data;
-    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
-    const fb = ((data << 10) | rem) ^ 0x5412;
-    const get = (i) => (fb >>> i) & 1;
-    for (let i = 0; i <= 5; i++) m[i][8] = get(i);
-    m[7][8] = get(6); m[8][8] = get(7); m[8][7] = get(8);
-    for (let i = 9; i < 15; i++) m[8][14 - i] = get(i);
-    for (let i = 0; i < 8; i++) m[8][size - 1 - i] = get(i);
-    for (let i = 8; i < 15; i++) m[size - 15 + i][8] = get(i);
-    m[size - 8][8] = 1;
-  })();
-  return m;
+  const fmtData = (useLevelM ? 0 : 1) << 3;
+  let rem = fmtData;
+  for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+  const fb = ((fmtData << 10) | rem) ^ 0x5412;
+  const get = (i) => (fb >>> i) & 1;
+  for (let i = 0; i <= 5; i++) m[i][8] = get(i);
+  m[7][8] = get(6); m[8][8] = get(7); m[8][7] = get(8);
+  for (let i = 9; i < 15; i++) m[8][14 - i] = get(i);
+  for (let i = 0; i < 8; i++) m[8][size - 1 - i] = get(i);
+  for (let i = 8; i < 15; i++) m[size - 15 + i][8] = get(i);
+  m[size - 8][8] = 1;
+  return { matrix: m, version, ecc: useLevelM ? "M" : "L", mode: useAlnum ? "Alphanumeric" : "Byte" };
 }
 
+function qrMatrix(text) {
+  const info = qrMatrixInfo(text);
+  return info ? info.matrix : null;
+}
 
-  function renderQrSvg(container, text) {
-    while (container.firstChild) container.removeChild(container.firstChild);
-    const matrix = qrMatrix(text);
-    const NS = "http://www.w3.org/2000/svg";
-    if (!matrix) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "Address is too long for a local QR code; copy it instead.";
-      container.appendChild(p);
-      return;
-    }
-    const size = matrix.length, quiet = 4, dim = size + quiet * 2;
-    const svg = document.createElementNS(NS, "svg");
-    svg.setAttribute("viewBox", "0 0 " + dim + " " + dim);
-    svg.setAttribute("width", "220");
-    svg.setAttribute("height", "220");
-    svg.setAttribute("role", "img");
-    const bg = document.createElementNS(NS, "rect");
-    bg.setAttribute("x", "0"); bg.setAttribute("y", "0");
-    bg.setAttribute("width", String(dim)); bg.setAttribute("height", String(dim));
-    bg.setAttribute("fill", "#ffffff");
-    svg.appendChild(bg);
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        if (!matrix[y][x]) continue;
-        const r = document.createElementNS(NS, "rect");
-        r.setAttribute("x", String(x + quiet)); r.setAttribute("y", String(y + quiet));
-        r.setAttribute("width", "1"); r.setAttribute("height", "1");
-        r.setAttribute("fill", "#000000");
-        svg.appendChild(r);
-      }
-    }
-    container.appendChild(svg);
+function renderQrSvg(container, text, pxSize) {
+  while (container.firstChild) container.removeChild(container.firstChild);
+  const info = qrMatrixInfo(text);
+  const NS = "http://www.w3.org/2000/svg";
+  if (!info) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Payload exceeds QR V40 capacity; copy it instead.";
+    container.appendChild(p);
+    return null;
   }
+  const matrix = info.matrix;
+  const size = matrix.length, quiet = 4, dim = size + quiet * 2;
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 " + dim + " " + dim);
+  svg.setAttribute("width", String(pxSize || 240));
+  svg.setAttribute("height", String(pxSize || 240));
+  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("role", "img");
+  svg.style.borderRadius = "10px";
+  const bg = document.createElementNS(NS, "rect");
+  bg.setAttribute("x", "0"); bg.setAttribute("y", "0");
+  bg.setAttribute("width", String(dim)); bg.setAttribute("height", String(dim));
+  bg.setAttribute("fill", "#ffffff");
+  svg.appendChild(bg);
+  // Single compact SVG path for fast V1..V40 rendering
+  const parts = [];
+  for (let y = 0; y < size; y++) {
+    const row = matrix[y];
+    for (let x = 0; x < size; x++) {
+      if (row[x]) parts.push("M" + (x + quiet) + "," + (y + quiet) + "h1v1h-1z");
+    }
+  }
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", parts.join(""));
+  path.setAttribute("fill", "#000000");
+  svg.appendChild(path);
+  container.appendChild(svg);
+  return info;
+}
+
+let receiveQrAnimTimer = null;
+let receiveQrAnimated = false;
+function stopReceiveQrAnim() {
+  if (receiveQrAnimTimer) { window.clearInterval(receiveQrAnimTimer); receiveQrAnimTimer = null; }
+}
+function buildAnimatedQrFrames(text, chunkSize) {
+  const norm = normalizeQrPayload(text);
+  const cs = chunkSize || 340;
+  if (norm.length <= cs) return [norm];
+  const total = Math.ceil(norm.length / cs);
+  const out = [];
+  for (let i = 0; i < total; i++) {
+    out.push("MSCQR:" + (i + 1) + "/" + total + ":" + norm.slice(i * cs, (i + 1) * cs));
+  }
+  return out;
+}
+function renderReceiveQr(text) {
+  stopReceiveQrAnim();
+  const box = $("receive-qr");
+  const modeRow = $("receive-qr-mode-row");
+  const meta = $("receive-qr-meta");
+  if (!box) return;
+  const frames = buildAnimatedQrFrames(text, 340);
+  const canAnim = frames.length > 1;
+  if (modeRow) modeRow.style.display = canAnim ? "flex" : "none";
+  if (receiveQrAnimated && canAnim) {
+    let idx = 0;
+    const drawFrame = () => {
+      const info = renderQrSvg(box, frames[idx], 240);
+      if (meta && info) meta.textContent = "Frame " + (idx + 1) + "/" + frames.length + " (V" + info.version + "-" + info.ecc + ")";
+      idx = (idx + 1) % frames.length;
+    };
+    drawFrame();
+    receiveQrAnimTimer = window.setInterval(drawFrame, 420);
+  } else {
+    const info = renderQrSvg(box, text, 240);
+    if (meta && info) meta.textContent = "QR V" + info.version + "-" + info.ecc + " (" + info.mode + ")";
+  }
+}
 
   // ---- Receive modal (job 1845 item 2).
   let receiveAddress = "";
@@ -429,19 +513,149 @@ function qrMatrix(text) {
     lastMsc1Address = picked;
     $("receive-address").textContent = picked;
     $("receive-status").textContent = "";
-    renderQrSvg($("receive-qr"), picked);
+    renderReceiveQr(picked);
   }
   function closeReceiveModal() {
+    stopReceiveQrAnim();
     const modal = $("receive-modal");
     if (modal) modal.style.display = "none";
+  }
+  if ($("btn-qr-mode-static")) {
+    $("btn-qr-mode-static").addEventListener("click", () => {
+      receiveQrAnimated = false;
+      if (receiveAddress) renderReceiveQr(receiveAddress);
+    });
+  }
+  if ($("btn-qr-mode-anim")) {
+    $("btn-qr-mode-anim").addEventListener("click", () => {
+      receiveQrAnimated = true;
+      if (receiveAddress) renderReceiveQr(receiveAddress);
+    });
+  }
+
+  function renderWordGrid(container, phrase) {
+    if (!container) return;
+    container.textContent = "";
+    const words = String(phrase || "").trim().split(/\s+/).filter(Boolean);
+    words.forEach((w, idx) => {
+      const chip = document.createElement("div");
+      chip.className = "word-chip";
+      const num = document.createElement("span");
+      num.className = "word-num";
+      num.textContent = String(idx + 1) + ".";
+      const txt = document.createElement("span");
+      txt.textContent = w;
+      chip.appendChild(num);
+      chip.appendChild(txt);
+      container.appendChild(chip);
+    });
+  }
+
+  function openBackupModal() {
+    const modal = $("backup-modal");
+    if (!modal) { switchView("shielded"); return; }
+    modal.style.display = "flex";
+    if ($("bak-modal-status")) $("bak-modal-status").textContent = "";
+    if ($("bak-modal-grid")) { $("bak-modal-grid").style.display = "none"; $("bak-modal-grid").textContent = ""; }
+    if ($("bak-modal-code-details")) $("bak-modal-code-details").style.display = "none";
+    if ($("bak-modal-seed")) $("bak-modal-seed").textContent = "";
+    if ($("btn-bak-modal-copy")) $("btn-bak-modal-copy").style.display = "none";
+    if ($("bak-modal-reveal-ack")) $("bak-modal-reveal-ack").checked = false;
+  }
+  function closeBackupModal() {
+    const modal = $("backup-modal");
+    if (!modal) return;
+    modal.style.display = "none";
+    if ($("bak-modal-pass")) $("bak-modal-pass").value = "";
+    if ($("bak-modal-pass2")) $("bak-modal-pass2").value = "";
+    if ($("bak-modal-grid")) { $("bak-modal-grid").style.display = "none"; $("bak-modal-grid").textContent = ""; }
+    if ($("bak-modal-code-details")) $("bak-modal-code-details").style.display = "none";
+    if ($("bak-modal-seed")) $("bak-modal-seed").textContent = "";
+    if ($("btn-bak-modal-copy")) $("btn-bak-modal-copy").style.display = "none";
   }
 
   if ($("btn-hero-send")) $("btn-hero-send").addEventListener("click", () => switchView("send"));
   if ($("btn-hero-receive")) $("btn-hero-receive").addEventListener("click", openReceiveModal);
-  if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", () => switchView("shielded"));
+  if ($("btn-hero-backup")) $("btn-hero-backup").addEventListener("click", openBackupModal);
   if ($("btn-hero-refresh")) $("btn-hero-refresh").addEventListener("click", refreshPortfolio);
   if ($("btn-receive-close")) $("btn-receive-close").addEventListener("click", closeReceiveModal);
   if ($("receive-modal")) $("receive-modal").addEventListener("click", (ev) => { if (ev.target === $("receive-modal")) closeReceiveModal(); });
+  if ($("btn-bak-modal-close")) $("btn-bak-modal-close").addEventListener("click", closeBackupModal);
+  if ($("backup-modal")) $("backup-modal").addEventListener("click", (ev) => { if (ev.target === $("backup-modal")) closeBackupModal(); });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      const rModal = $("receive-modal");
+      if (rModal && rModal.style.display !== "none") closeReceiveModal();
+      const bModal = $("backup-modal");
+      if (bModal && bModal.style.display !== "none") closeBackupModal();
+    }
+  });
+  let modalSeedCache = "";
+  if ($("btn-bak-modal-download")) {
+    $("btn-bak-modal-download").addEventListener("click", async () => {
+      const p1 = $("bak-modal-pass").value;
+      const p2 = $("bak-modal-pass2").value;
+      if (!p1 || p1.length < 8) { $("bak-modal-status").textContent = "Password must be at least 8 characters."; return; }
+      if (p1 !== p2) { $("bak-modal-status").textContent = "Passwords do not match."; return; }
+      $("bak-modal-status").textContent = "Encrypting wallet backup…";
+      const res = await api("POST", "/api/v1/shielded/backup", { passphrase: p1, confirm: true });
+      $("bak-modal-pass").value = "";
+      $("bak-modal-pass2").value = "";
+      if (!res.ok || !res.data || !res.data.mcw_base64) {
+        $("bak-modal-status").textContent = (res.data && res.data.error) ? res.data.error : "Unlock or create a wallet first.";
+        return;
+      }
+      const raw = window.atob(res.data.mcw_base64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = res.data.filename || "mastercoin-shielded-backup.mcw";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(a.href);
+      $("bak-modal-status").textContent = "Downloaded encrypted backup (" + a.download + ").";
+      showToast("Encrypted backup downloaded");
+    });
+  }
+  if ($("btn-bak-modal-reveal")) {
+    $("btn-bak-modal-reveal").addEventListener("click", async () => {
+      if (!$("bak-modal-reveal-ack").checked) {
+        $("bak-modal-status").textContent = "Confirm you are alone before revealing your 24-word recovery phrase.";
+        return;
+      }
+      $("bak-modal-status").textContent = "Fetching 24-word recovery phrase…";
+      const res = await api("POST", "/api/v1/shielded/export-seed", { confirm_reveal_secret: true });
+      if (!res.ok || !res.data || (!res.data.recovery_phrase && !res.data.recovery_code)) {
+        $("bak-modal-status").textContent = (res.data && res.data.error) ? res.data.error : "Unlock or create a wallet first.";
+        return;
+      }
+      modalSeedCache = res.data.recovery_phrase || res.data.recovery_code || "";
+      if (res.data.recovery_phrase && $("bak-modal-grid")) {
+        renderWordGrid($("bak-modal-grid"), res.data.recovery_phrase);
+        $("bak-modal-grid").style.display = "";
+      }
+      if (res.data.recovery_code && $("bak-modal-seed")) {
+        $("bak-modal-seed").textContent = res.data.recovery_code;
+        if ($("bak-modal-code-details")) $("bak-modal-code-details").style.display = "";
+      }
+      $("btn-bak-modal-copy").style.display = "";
+      $("bak-modal-status").textContent = "Store these 24 words offline — anyone with them can spend your funds.";
+    });
+  }
+  if ($("btn-bak-modal-copy")) {
+    $("btn-bak-modal-copy").addEventListener("click", async () => {
+      if (!modalSeedCache) return;
+      try {
+        await navigator.clipboard.writeText(modalSeedCache);
+        showToast("24-word recovery phrase copied");
+      } catch (_) {
+        showToast("Select and copy the words manually");
+      }
+    });
+  }
   if ($("btn-receive-copy")) {
     $("btn-receive-copy").addEventListener("click", async () => {
       if (!receiveAddress) return;
@@ -465,7 +679,7 @@ function qrMatrix(text) {
         receiveAddress = picked;
         $("receive-address").textContent = picked;
         $("receive-status").textContent = "";
-        renderQrSvg($("receive-qr"), picked);
+        renderReceiveQr(picked);
         showToast("New private subaddress ready");
       } else {
         $("receive-status").textContent = "Could not derive a subaddress. Technical details: " + pretty(res.data);
@@ -500,7 +714,322 @@ function qrMatrix(text) {
     });
   }
   if ($("btn-home-backup-go")) {
-    $("btn-home-backup-go").addEventListener("click", () => switchView("shielded"));
+    $("btn-home-backup-go").addEventListener("click", openBackupModal);
+  }
+
+  // MetaWallet 1-click Wallet Onboarding & Auto-Tor state
+  let lastWalletSetup = null;
+  let onboardingTab = "create";
+  let showingSeedConfirmation = false;
+  let freshRecoveryCode = "";
+  let escrowNetSynced = false;
+
+  function renderOnboardingPanel() {
+    const card = $("wallet-onboarding-card");
+    if (!card || !lastWalletSetup) return;
+
+    const pUnlock = $("onb-panel-unlock");
+    const pCreate = $("onb-panel-create");
+    const pImport = $("onb-panel-import");
+    const pSeed = $("onb-panel-seed");
+    const tabs = $("onb-tabs");
+
+    if (showingSeedConfirmation) {
+      card.style.display = "";
+      if (tabs) tabs.style.display = "none";
+      if (pUnlock) pUnlock.style.display = "none";
+      if (pCreate) pCreate.style.display = "none";
+      if (pImport) pImport.style.display = "none";
+      if (pSeed) pSeed.style.display = "";
+      if ($("onb-title")) $("onb-title").textContent = "Back Up Your Recovery Code";
+      if ($("onb-subtitle")) $("onb-subtitle").textContent = "Your encrypted wallet is created and unlocked. Write this code down offline before continuing.";
+      return;
+    }
+
+    if (lastWalletSetup.state === "ready") {
+      card.style.display = "none";
+      return;
+    }
+
+    card.style.display = "";
+    if (pSeed) pSeed.style.display = "none";
+    const exists = !!lastWalletSetup.wallet_file_exists;
+    if ($("onb-create-overwrite-row")) $("onb-create-overwrite-row").style.display = exists ? "" : "none";
+    if ($("onb-import-overwrite-row")) $("onb-import-overwrite-row").style.display = exists ? "" : "none";
+
+    if (lastWalletSetup.state === "locked" && onboardingTab === "unlock") {
+      if (tabs) tabs.style.display = "none";
+      if (pUnlock) pUnlock.style.display = "";
+      if (pCreate) pCreate.style.display = "none";
+      if (pImport) pImport.style.display = "none";
+      if ($("onb-title")) $("onb-title").textContent = "Unlock Your Mastercoin Wallet";
+      if ($("onb-subtitle")) $("onb-subtitle").textContent = "Enter your local password to unlock your encrypted shielded wallet.";
+      if ($("onb-wallet-path")) $("onb-wallet-path").textContent = lastWalletSetup.wallet_file || "";
+    } else {
+      if (tabs) tabs.style.display = "";
+      if (pUnlock) pUnlock.style.display = "none";
+      const isCreate = onboardingTab !== "import";
+      if (pCreate) pCreate.style.display = isCreate ? "" : "none";
+      if (pImport) pImport.style.display = isCreate ? "none" : "";
+      if ($("tab-onb-create")) $("tab-onb-create").classList.toggle("active", isCreate);
+      if ($("tab-onb-import")) $("tab-onb-import").classList.toggle("active", !isCreate);
+      if ($("onb-title")) $("onb-title").textContent = isCreate ? "Create Your Private Wallet" : "Import Existing Wallet";
+      if ($("onb-subtitle")) {
+        $("onb-subtitle").textContent = isCreate
+          ? "Pick a password to encrypt your keys locally — no terminal flags or manual tokens needed."
+          : "Restore from a checksummed mscseed1... recovery code or an encrypted .mcw backup file.";
+      }
+    }
+  }
+
+  async function refreshWalletSetup() {
+    const res = await api("GET", "/api/v1/wallet/setup");
+    if (!res.ok || !res.data) return;
+    lastWalletSetup = res.data;
+
+    if (!showingSeedConfirmation) {
+      if (lastWalletSetup.state === "locked" && onboardingTab !== "create" && onboardingTab !== "import") {
+        onboardingTab = "unlock";
+      } else if (lastWalletSetup.state === "locked" && !lastWalletSetup._userSwitched) {
+        onboardingTab = "unlock";
+      } else if (lastWalletSetup.state === "needs_setup" && onboardingTab === "unlock") {
+        onboardingTab = "create";
+      }
+    }
+
+    const lockBtn = $("btn-wallet-lock");
+    if (lockBtn) {
+      lockBtn.style.display = lastWalletSetup.managed_by_ui && lastWalletSetup.state === "ready" ? "" : "none";
+    }
+
+    const torBtn = $("btn-enable-tor");
+    const torBadge = $("svc-tor-badge");
+    if (torBadge && lastWalletSetup.tor) {
+      const t = lastWalletSetup.tor;
+      if (t.configured && t.active) {
+        torBadge.textContent = "Tor: Active (" + t.addr + ")";
+        torBadge.className = "badge emerald";
+        if (torBtn) torBtn.style.display = "none";
+      } else if (t.detected_addr) {
+        torBadge.textContent = "Tor Ready (" + t.detected_kind + " " + t.detected_addr + ")";
+        torBadge.className = "badge cyan";
+        if (torBtn) { torBtn.textContent = "Enable Tor"; torBtn.style.display = ""; }
+      } else if (t.binary_available) {
+        torBadge.textContent = "Tor: Available (Off)";
+        torBadge.className = "badge amber";
+        if (torBtn) { torBtn.textContent = "Start Tor"; torBtn.style.display = ""; }
+      } else {
+        torBadge.textContent = "Privacy: Local-Only (Install Tor for .onion)";
+        torBadge.className = "badge cyan";
+        if (torBtn) torBtn.style.display = "none";
+      }
+    }
+
+    renderOnboardingPanel();
+  }
+
+  if ($("tab-onb-create")) {
+    $("tab-onb-create").addEventListener("click", () => {
+      onboardingTab = "create";
+      if (lastWalletSetup) lastWalletSetup._userSwitched = true;
+      renderOnboardingPanel();
+    });
+  }
+  if ($("tab-onb-import")) {
+    $("tab-onb-import").addEventListener("click", () => {
+      onboardingTab = "import";
+      if (lastWalletSetup) lastWalletSetup._userSwitched = true;
+      renderOnboardingPanel();
+    });
+  }
+  if ($("btn-onb-switch-import")) {
+    $("btn-onb-switch-import").addEventListener("click", () => {
+      onboardingTab = "import";
+      if (lastWalletSetup) lastWalletSetup._userSwitched = true;
+      renderOnboardingPanel();
+    });
+  }
+
+  async function doUnlockWallet() {
+    const passEl = $("onb-unlock-pass");
+    const pass = passEl ? passEl.value : "";
+    if (!pass) {
+      $("onb-status").textContent = "Enter your wallet password.";
+      return;
+    }
+    $("onb-status").textContent = "Unlocking encrypted wallet…";
+    const res = await api("POST", "/api/v1/wallet/unlock", { passphrase: pass });
+    if (passEl) passEl.value = "";
+    if (!res.ok) {
+      $("onb-status").textContent = (res.data && res.data.error) ? res.data.error : "Could not unlock wallet.";
+      return;
+    }
+    $("onb-status").textContent = "";
+    showToast("Wallet unlocked");
+    await Promise.all([refreshWalletSetup(), refreshHealth(), refreshShieldedStatus(), refreshPortfolio(), refreshHomeBackupBanner()]);
+  }
+  if ($("btn-onb-unlock")) $("btn-onb-unlock").addEventListener("click", doUnlockWallet);
+  if ($("onb-unlock-pass")) {
+    $("onb-unlock-pass").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); doUnlockWallet(); }
+    });
+  }
+
+  if ($("btn-onb-create")) {
+    $("btn-onb-create").addEventListener("click", async () => {
+      const p1 = $("onb-create-pass").value;
+      const p2 = $("onb-create-pass2").value;
+      if (!p1 || p1.length < 8) {
+        $("onb-status").textContent = "Choose a password with at least 8 characters.";
+        return;
+      }
+      if (p1 !== p2) {
+        $("onb-status").textContent = "Passwords do not match.";
+        return;
+      }
+      const confirmOverwrite = !!($("onb-create-overwrite") && $("onb-create-overwrite").checked);
+      $("onb-status").textContent = "Creating encrypted wallet & connecting…";
+      const res = await api("POST", "/api/v1/wallet/create", {
+        passphrase: p1,
+        confirm_overwrite: confirmOverwrite,
+      });
+      $("onb-create-pass").value = "";
+      $("onb-create-pass2").value = "";
+      if (!res.ok) {
+        $("onb-status").textContent = (res.data && res.data.error) ? res.data.error : "Could not create wallet.";
+        return;
+      }
+      $("onb-status").textContent = "";
+      freshRecoveryCode = (res.data && (res.data.recovery_phrase || res.data.recovery_code))
+        ? (res.data.recovery_phrase || res.data.recovery_code)
+        : "";
+      if (freshRecoveryCode) {
+        showingSeedConfirmation = true;
+        if (res.data.recovery_phrase && $("onb-seed-grid")) {
+          renderWordGrid($("onb-seed-grid"), res.data.recovery_phrase);
+        }
+        if ($("onb-seed-value")) {
+          $("onb-seed-value").textContent = res.data.recovery_code || "";
+        }
+        $("onb-seed-saved-ack").checked = false;
+        $("btn-onb-seed-done").disabled = true;
+      }
+      showToast("Private wallet created & connected");
+      await Promise.all([refreshWalletSetup(), refreshHealth(), refreshShieldedStatus(), refreshPortfolio(), refreshHomeBackupBanner()]);
+    });
+  }
+
+  if ($("onb-seed-saved-ack")) {
+    $("onb-seed-saved-ack").addEventListener("change", () => {
+      if ($("btn-onb-seed-done")) $("btn-onb-seed-done").disabled = !$("onb-seed-saved-ack").checked;
+    });
+  }
+  if ($("btn-onb-copy-seed")) {
+    $("btn-onb-copy-seed").addEventListener("click", async () => {
+      if (!freshRecoveryCode) return;
+      try {
+        await navigator.clipboard.writeText(freshRecoveryCode);
+        showToast("24-word recovery phrase copied");
+      } catch (_) {
+        showToast("Select and copy the phrase manually");
+      }
+    });
+  }
+  if ($("btn-onb-seed-done")) {
+    $("btn-onb-seed-done").addEventListener("click", () => {
+      showingSeedConfirmation = false;
+      freshRecoveryCode = "";
+      if ($("onb-seed-grid")) $("onb-seed-grid").textContent = "";
+      if ($("onb-seed-value")) $("onb-seed-value").textContent = "";
+      renderOnboardingPanel();
+    });
+  }
+
+  if ($("btn-onb-import")) {
+    $("btn-onb-import").addEventListener("click", async () => {
+      const code = $("onb-import-code").value.trim();
+      const fileInput = $("onb-import-file");
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      const localPass = $("onb-import-pass").value;
+      const mcwPass = $("onb-import-mcw-pass").value;
+      const confirmOverwrite = !!($("onb-import-overwrite") && $("onb-import-overwrite").checked);
+      if (!localPass || localPass.length < 8) {
+        $("onb-status").textContent = "Set a local unlock password of at least 8 characters.";
+        return;
+      }
+      const payload = { passphrase: localPass, confirm_overwrite: confirmOverwrite };
+      if (file) {
+        if (file.size > 65536) {
+          $("onb-status").textContent = "Backup file is too large (max 64 KB).";
+          return;
+        }
+        const buf = await file.arrayBuffer();
+        payload.mcw_base64 = arrayBufferToBase64(buf);
+        if (mcwPass) payload.mcw_passphrase = mcwPass;
+      } else if (code) {
+        if (code.toLowerCase().startsWith("mscseed1")) {
+          payload.recovery_code = code;
+        } else {
+          payload.recovery_phrase = code;
+        }
+      } else {
+        $("onb-status").textContent = "Enter a 24-word (or 12-word) recovery phrase, mscseed1... code, or choose a .mcw backup file.";
+        return;
+      }
+      $("onb-status").textContent = "Importing & unlocking wallet…";
+      const res = await api("POST", "/api/v1/wallet/import", payload);
+      $("onb-import-code").value = "";
+      $("onb-import-pass").value = "";
+      $("onb-import-mcw-pass").value = "";
+      if (fileInput) fileInput.value = "";
+      if (!res.ok) {
+        $("onb-status").textContent = (res.data && res.data.error) ? res.data.error : "Import failed.";
+        return;
+      }
+      $("onb-status").textContent = "";
+      showToast("Wallet imported & unlocked");
+      await Promise.all([refreshWalletSetup(), refreshHealth(), refreshShieldedStatus(), refreshPortfolio(), refreshHomeBackupBanner()]);
+    });
+  }
+
+  if ($("btn-wallet-lock")) {
+    $("btn-wallet-lock").addEventListener("click", async () => {
+      const res = await api("POST", "/api/v1/wallet/lock", {});
+      if (!res.ok) {
+        showToast((res.data && res.data.error) ? res.data.error : "Could not lock wallet");
+        return;
+      }
+      showingSeedConfirmation = false;
+      freshRecoveryCode = "";
+      onboardingTab = "unlock";
+      showToast("Wallet locked");
+      await Promise.all([refreshWalletSetup(), refreshHealth(), refreshPortfolio(), refreshHomeBackupBanner()]);
+    });
+  }
+
+  if ($("btn-enable-tor")) {
+    $("btn-enable-tor").addEventListener("click", async () => {
+      const btn = $("btn-enable-tor");
+      btn.disabled = true;
+      btn.textContent = "Starting Tor…";
+      const res = await api("POST", "/api/v1/tor/enable", {});
+      btn.disabled = false;
+      if (!res.ok) {
+        btn.textContent = "Enable Tor";
+        showToast((res.data && res.data.error) ? res.data.error : "Could not start Tor");
+        return;
+      }
+      if (res.data && res.data.wallet_locked_for_tor) {
+        showToast("Tor enabled on " + (res.data.socks5_addr || "localhost") + " — wallet locked; unlock again to route over Tor.");
+        await Promise.all([refreshWalletSetup(), refreshHealth(), refreshPortfolio(), refreshHomeBackupBanner()]);
+      } else if (res.data && res.data.restart_required) {
+        showToast("Tor enabled on " + (res.data.socks5_addr || "localhost") + " — restart your external wallet daemon with --socks5.");
+        await Promise.all([refreshWalletSetup(), refreshHealth()]);
+      } else {
+        showToast("Tor enabled on " + (res.data.socks5_addr || "localhost"));
+        await Promise.all([refreshWalletSetup(), refreshHealth()]);
+      }
+    });
   }
 
   // Health
@@ -511,6 +1040,12 @@ function qrMatrix(text) {
       return;
     }
     const s = res.data.services;
+    const netName = res.data.network || "mainnet";
+    if (!escrowNetSynced && $("cm-esc-net")) {
+      const mapped = (netName === "signet" || netName === "testnet") ? "testnet" : (netName === "mainnet" ? "mainnet" : "regtest");
+      $("cm-esc-net").value = mapped;
+      escrowNetSynced = true;
+    }
     const setCard = (idPrefix, info) => {
       $(idPrefix + "-status").textContent = info.reachable ? "Online" : "Offline";
       $(idPrefix + "-addr").textContent = info.addr;
@@ -521,20 +1056,29 @@ function qrMatrix(text) {
 
     const up = [s.proxy.reachable, s.shielded_wallet.reachable, s.sponsor.reachable].filter(Boolean).length;
     const pill = $("global-status");
-    pill.textContent = up + "/3 local daemons online";
-    pill.className = "pill " + (up === 3 ? "ok" : "warn");
+    const shieldedReady = !!(s.shielded_wallet && s.shielded_wallet.reachable && s.shielded_wallet.token_configured);
+    if (uiMode() === "simple") {
+      if (shieldedReady) {
+        pill.textContent = "Wallet Ready · " + netName.charAt(0).toUpperCase() + netName.slice(1);
+        pill.className = "pill ok";
+      } else {
+        pill.textContent = (lastWalletSetup && lastWalletSetup.wallet_file_exists) ? "Wallet Locked" : "Wallet Setup Needed";
+        pill.className = "pill warn";
+      }
+    } else {
+      pill.textContent = up + "/3 local daemons online";
+      pill.className = "pill " + (up === 3 ? "ok" : "warn");
+    }
 
     const torBadge = $("svc-tor-badge");
-    if (torBadge && s.tor_socks5) {
-      if (s.tor_socks5.configured && s.tor_socks5.reachable) {
-        torBadge.textContent = "Tor SOCKS5: Active (" + s.tor_socks5.addr + ")";
+    if (torBadge && s.tor_socks5 && s.tor_socks5.configured) {
+      if (s.tor_socks5.reachable) {
+        torBadge.textContent = "Tor: Active (" + s.tor_socks5.addr + ")";
         torBadge.className = "badge emerald";
-      } else if (s.tor_socks5.configured) {
+        if ($("btn-enable-tor")) $("btn-enable-tor").style.display = "none";
+      } else {
         torBadge.textContent = "Tor SOCKS5: Configured (" + s.tor_socks5.addr + " offline)";
         torBadge.className = "badge amber";
-      } else {
-        torBadge.textContent = "Tor SOCKS5: Not Configured (--socks5)";
-        torBadge.className = "badge cyan";
       }
     }
   }
@@ -1816,14 +2360,255 @@ function qrMatrix(text) {
     });
   }
 
+  // ---- Hardware Wallets (Trezor, Ledger, Coldcard, BitBox02, Jade, SeedSigner, Keystone, Passport)
+  let lastBuiltPsbt = "";
+
+  async function scanHardwareDevices() {
+    const statusEl = $("hw-scan-status");
+    const badge = $("hw-hwi-badge");
+    const list = $("hw-devices-list");
+    if (statusEl) statusEl.textContent = "Scanning USB ports for hardware wallets…";
+    const res = await api("GET", "/api/v1/hw/devices");
+    if (!res.ok || !res.data) {
+      if (statusEl) statusEl.textContent = "Could not query hardware wallet bridge.";
+      return;
+    }
+    const d = res.data;
+    if (badge) {
+      badge.textContent = d.hwi_available ? "HWI USB: Ready" : "HWI USB: Not Installed (Air-Gapped PSBT Ready)";
+      badge.className = "badge " + (d.hwi_available ? "emerald" : "amber");
+    }
+    if (list) list.textContent = "";
+    const devs = Array.isArray(d.devices) ? d.devices : [];
+    if (!d.hwi_available) {
+      if (statusEl) statusEl.textContent = "Install Bitcoin Core HWI (pipx install hwi) for 1-click USB Trezor/Ledger/Coldcard/BitBox02/Jade signing — or use Air-Gapped PSBT below right now.";
+      return;
+    }
+    if (devs.length === 0) {
+      if (statusEl) statusEl.textContent = "No USB hardware wallets detected. Plug in and unlock your Trezor, Ledger, Coldcard, BitBox02, or Jade, then click Scan again.";
+      return;
+    }
+    if (statusEl) statusEl.textContent = "Found " + devs.length + " connected hardware wallet(s).";
+    devs.forEach((dev) => {
+      const card = document.createElement("div");
+      card.className = "contact-item";
+      const head = document.createElement("div");
+      head.className = "contact-head";
+      const title = document.createElement("strong");
+      title.textContent = (dev.model || dev.type || "Hardware Wallet") + (dev.fingerprint ? " (" + dev.fingerprint + ")" : "");
+      const tag = document.createElement("span");
+      tag.className = "badge emerald";
+      tag.textContent = String(dev.type || "usb").toUpperCase();
+      head.appendChild(title);
+      head.appendChild(tag);
+      card.appendChild(head);
+
+      const row = document.createElement("div");
+      row.className = "row";
+      const btnDesc = document.createElement("button");
+      btnDesc.className = "btn secondary";
+      btnDesc.type = "button";
+      btnDesc.textContent = "Import Watch-Only";
+      btnDesc.addEventListener("click", async () => {
+        if (!dev.type || !dev.fingerprint) {
+          showToast("Unlock device on-screen first to read fingerprint");
+          return;
+        }
+        const r = await api("POST", "/api/v1/hw/descriptors", { device_type: dev.type, fingerprint: dev.fingerprint });
+        if (!r.ok || !r.data) { showToast("Could not read descriptors from device"); return; }
+        const descObj = r.data.descriptors || {};
+        const firstDesc = (Array.isArray(descObj.receive) && descObj.receive[0]) ? descObj.receive[0] : JSON.stringify(descObj);
+        if ($("hw-wo-label")) $("hw-wo-label").value = dev.model || dev.type;
+        if ($("hw-wo-kind")) $("hw-wo-kind").value = dev.type;
+        if ($("hw-wo-fp")) $("hw-wo-fp").value = dev.fingerprint;
+        if ($("hw-wo-desc")) $("hw-wo-desc").value = firstDesc;
+        showToast("Loaded descriptor from " + (dev.model || dev.type));
+      });
+      const btnSign = document.createElement("button");
+      btnSign.className = "btn";
+      btnSign.type = "button";
+      btnSign.textContent = "Sign Loaded PSBT";
+      btnSign.addEventListener("click", async () => {
+        const psbt = ($("hw-psbt-input") && $("hw-psbt-input").value.trim()) || lastBuiltPsbt;
+        if (!psbt) { showToast("Build or paste a PSBT first"); return; }
+        if (!dev.type || !dev.fingerprint) { showToast("Unlock device first"); return; }
+        const r = await api("POST", "/api/v1/hw/sign-psbt", { device_type: dev.type, fingerprint: dev.fingerprint, psbt });
+        if (!r.ok || !r.data) {
+          showToast((r.data && r.data.error) ? r.data.error : "Hardware signing failed");
+          return;
+        }
+        const signed = (r.data.result && r.data.result.psbt) ? r.data.result.psbt : "";
+        if (signed && $("hw-psbt-input")) $("hw-psbt-input").value = signed;
+        showToast("PSBT signed by " + (dev.model || dev.type));
+        await inspectLoadedPsbt();
+      });
+      row.appendChild(btnDesc);
+      row.appendChild(btnSign);
+      card.appendChild(row);
+      if (list) list.appendChild(card);
+    });
+  }
+
+  async function refreshWatchOnlyWallets() {
+    const res = await api("GET", "/api/v1/hw/watch-only");
+    const list = $("hw-wo-list");
+    if (!list || !res.ok || !res.data) return;
+    list.textContent = "";
+    const wallets = Array.isArray(res.data.wallets) ? res.data.wallets : [];
+    wallets.forEach((w) => {
+      const card = document.createElement("div");
+      card.className = "contact-item";
+      const head = document.createElement("div");
+      head.className = "contact-head";
+      const title = document.createElement("strong");
+      title.textContent = w.label + (w.fingerprint ? " [" + w.fingerprint + "]" : "");
+      const meta = document.createElement("span");
+      meta.className = "badge cyan";
+      meta.textContent = w.signer_kind.toUpperCase() + " · " + w.network;
+      head.appendChild(title);
+      head.appendChild(meta);
+      card.appendChild(head);
+
+      const desc = document.createElement("div");
+      desc.className = "mono muted";
+      desc.style.wordBreak = "break-all";
+      desc.textContent = w.descriptor;
+      card.appendChild(desc);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.className = "btn secondary btn-compact";
+      rmBtn.type = "button";
+      rmBtn.textContent = "Remove";
+      rmBtn.addEventListener("click", async () => {
+        await api("POST", "/api/v1/hw/watch-only/delete", { id: w.id });
+        refreshWatchOnlyWallets();
+      });
+      card.appendChild(rmBtn);
+      list.appendChild(card);
+    });
+  }
+
+  async function inspectLoadedPsbt() {
+    const psbt = $("hw-psbt-input") ? $("hw-psbt-input").value.trim() : "";
+    if (!psbt) {
+      if ($("out-hw-psbt-inspect")) $("out-hw-psbt-inspect").textContent = "Paste a base64 PSBT or choose a .psbt file first.";
+      return;
+    }
+    const res = await api("POST", "/api/v1/hw/psbt/inspect", { psbt });
+    if (!res.ok) {
+      if ($("out-hw-psbt-inspect")) $("out-hw-psbt-inspect").textContent = (res.data && res.data.error) ? res.data.error : pretty(res.data);
+      return;
+    }
+    const d = res.data;
+    const summary =
+      "PSBT Verified · txid " + d.txid + "\n" +
+      d.omni_summary + "\n" +
+      "Signatures: " + d.signed_inputs + "/" + d.total_inputs + (d.is_fully_signed ? " (FULLY SIGNED)" : " (UNSIGNED / PARTIAL)") +
+      " · Outputs: " + d.output_count + " (recipient vout #" + d.recipient_vout + ")";
+    showTechnical("out-hw-psbt-inspect", summary, d);
+  }
+
+  if ($("btn-hw-scan")) $("btn-hw-scan").addEventListener("click", scanHardwareDevices);
+  if ($("btn-hw-wo-save")) {
+    $("btn-hw-wo-save").addEventListener("click", async () => {
+      const payload = {
+        label: $("hw-wo-label").value.trim(),
+        signer_kind: $("hw-wo-kind").value,
+        fingerprint: $("hw-wo-fp").value.trim(),
+        descriptor: $("hw-wo-desc").value.trim(),
+      };
+      const res = await api("POST", "/api/v1/hw/watch-only", payload);
+      if (!res.ok) {
+        $("hw-wo-status").textContent = (res.data && res.data.error) ? res.data.error : "Could not save watch-only wallet.";
+        return;
+      }
+      $("hw-wo-label").value = "";
+      $("hw-wo-fp").value = "";
+      $("hw-wo-desc").value = "";
+      $("hw-wo-status").textContent = "Watch-only wallet saved (zero private keys stored).";
+      showToast("Watch-only wallet added");
+      refreshWatchOnlyWallets();
+    });
+  }
+  if ($("btn-hw-psbt-build")) {
+    $("btn-hw-psbt-build").addEventListener("click", async () => {
+      const payload = {
+        input_txid: $("hw-psbt-txid").value.trim(),
+        input_vout: parseInt($("hw-psbt-vout").value, 10) || 0,
+        input_value_sats: parseInt($("hw-psbt-inval").value, 10) || 0,
+        input_address: $("hw-psbt-inaddr").value.trim(),
+        recipient_address: $("hw-psbt-recip").value.trim(),
+        change_address: $("hw-psbt-change").value.trim(),
+        property_id: parseInt($("hw-psbt-prop").value, 10) || 1,
+        amount_atomic: parseInt($("hw-psbt-amt").value, 10) || 0,
+        fee_sats: parseInt($("hw-psbt-fee").value, 10) || 1000,
+      };
+      const res = await api("POST", "/api/v1/hw/psbt/build", payload);
+      if (!res.ok || !res.data || !res.data.psbt_base64) {
+        $("out-hw-psbt-build").textContent = (res.data && res.data.error) ? res.data.error : pretty(res.data);
+        return;
+      }
+      lastBuiltPsbt = res.data.psbt_base64;
+      if ($("hw-psbt-input")) $("hw-psbt-input").value = lastBuiltPsbt;
+      if ($("btn-hw-psbt-copy")) $("btn-hw-psbt-copy").style.display = "";
+      if ($("btn-hw-psbt-download")) $("btn-hw-psbt-download").style.display = "";
+      if ($("hw-psbt-qr")) renderQrSvg($("hw-psbt-qr"), lastBuiltPsbt, 210);
+      showTechnical(
+        "out-hw-psbt-build",
+        "Unsigned BIP-174 Mastercoin Class C PSBT ready (recipient at highest vout #" + res.data.recipient_vout + ", fee " + res.data.fee_sats + " sats).",
+        res.data
+      );
+      showToast("Unsigned PSBT built");
+    });
+  }
+  if ($("btn-hw-psbt-copy")) {
+    $("btn-hw-psbt-copy").addEventListener("click", async () => {
+      if (!lastBuiltPsbt) return;
+      try { await navigator.clipboard.writeText(lastBuiltPsbt); showToast("Base64 PSBT copied"); } catch (_) {}
+    });
+  }
+  if ($("btn-hw-psbt-download")) {
+    $("btn-hw-psbt-download").addEventListener("click", () => {
+      if (!lastBuiltPsbt) return;
+      const raw = window.atob(lastBuiltPsbt);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "mastercoin-unsigned.psbt";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(a.href);
+      showToast("Downloaded mastercoin-unsigned.psbt");
+    });
+  }
+  if ($("hw-psbt-file")) {
+    $("hw-psbt-file").addEventListener("change", async () => {
+      const f = $("hw-psbt-file").files && $("hw-psbt-file").files[0];
+      if (!f) return;
+      if (f.size > 65536) { $("out-hw-psbt-inspect").textContent = "PSBT file exceeds 64 KiB cap."; return; }
+      const buf = await f.arrayBuffer();
+      $("hw-psbt-input").value = arrayBufferToBase64(buf);
+      await inspectLoadedPsbt();
+    });
+  }
+  if ($("btn-hw-psbt-inspect")) $("btn-hw-psbt-inspect").addEventListener("click", inspectLoadedPsbt);
+
   $("btn-refresh-all").addEventListener("click", () => {
+    refreshWalletSetup();
     refreshHealth();
     refreshShieldedStatus();
   });
-  refreshHealth();
-  refreshShieldedStatus();
-  refreshPortfolio();
-  refreshHomeBackupBanner();
+  refreshWalletSetup().then(() => {
+    refreshHealth();
+    refreshShieldedStatus();
+    refreshPortfolio();
+    refreshHomeBackupBanner();
+  });
   refreshContacts();
+  refreshWatchOnlyWallets();
+  scanHardwareDevices();
   refreshEstimate();
 })();

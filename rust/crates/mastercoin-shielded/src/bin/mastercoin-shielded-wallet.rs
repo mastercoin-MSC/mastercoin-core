@@ -313,17 +313,27 @@ fn main() -> ExitCode {
 
     let bind = flag_val(&args, "--bind").unwrap_or_else(|| "127.0.0.1:18710".to_string());
     let pool = flag_val(&args, "--pool").unwrap_or_else(|| "127.0.0.1:18700".to_string());
-    let Some(tok_hex) = flag_val(&args, "--token-hex") else {
-        eprintln!("error: missing --token-hex <64hex>");
+    let tok_raw = flag_val(&args, "--token-hex")
+        .or_else(|| env::var("MASTERCOIN_SHIELDED_TOKEN_HEX").ok())
+        .filter(|s| !s.trim().is_empty());
+    let Some(tok_hex_str) = tok_raw else {
+        eprintln!(
+            "error: missing --token-hex <64hex> (or MASTERCOIN_SHIELDED_TOKEN_HEX env var)"
+        );
         return ExitCode::FAILURE;
     };
-    let auth_token = match parse_strict_hex32(&tok_hex, "--token-hex") {
+    let tok_buf = ZeroizingBuf::from_str(&tok_hex_str);
+    let auth_token = match tok_buf
+        .as_str()
+        .and_then(|s| parse_strict_hex32(s, "--token-hex / MASTERCOIN_SHIELDED_TOKEN_HEX"))
+    {
         Ok(tok) => tok,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
+    drop(tok_buf);
 
     let mut wallet = if let Some(wf) = flag_val(&args, "--wallet-file") {
         let pass_opt = flag_val(&args, "--passphrase")

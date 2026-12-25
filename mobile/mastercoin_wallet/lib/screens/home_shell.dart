@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/wallet_models.dart';
 import '../state/wallet_controller.dart';
 import '../theme/mastercoin_theme.dart';
+import '../utils/qr_code.dart';
 import '../utils/wallet_format.dart';
 
 class HomeShell extends StatefulWidget {
@@ -348,17 +349,27 @@ class _HomeShellState extends State<HomeShell> {
                   '100% interoperable with Mastercoin Desktop, Mastercoin-Qt, and CLI. '
                   'Hybrid ML-KEM-768 + X25519 post-quantum encrypted (zero JSON).',
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 12),
+                Center(
+                  child: MastercoinQrView(
+                    data: sess.address,
+                    size: 240,
+                  ),
+                ),
+                const SizedBox(height: 12),
                 Container(
+                  constraints: const BoxConstraints(maxHeight: 110),
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
                     color: Colors.black26,
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: SelectableText(
-                    sess.address,
-                    key: const Key('primary-msc1-address'),
-                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      sess.address,
+                      key: const Key('primary-msc1-address'),
+                      style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -404,12 +415,50 @@ class _HomeShellState extends State<HomeShell> {
                       '${sub.address.substring(0, 28)}…${sub.address.substring(sub.address.length - 16)}',
                       style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                     ),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.copy),
-                      onPressed: () => _copy(
-                        sub.address,
-                        'subaddress #${sub.account}/${sub.index}',
-                      ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Show QR Code',
+                          icon: const Icon(Icons.qr_code_2),
+                          onPressed: () {
+                            showDialog<void>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: Text(
+                                  'Subaddress #${sub.account}/${sub.index}',
+                                ),
+                                content: SingleChildScrollView(
+                                  child: MastercoinQrView(
+                                    data: sub.address,
+                                    size: 240,
+                                  ),
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => _copy(
+                                      sub.address,
+                                      'subaddress #${sub.account}/${sub.index}',
+                                    ),
+                                    child: const Text('Copy'),
+                                  ),
+                                  FilledButton(
+                                    onPressed: () => Navigator.of(ctx).pop(),
+                                    child: const Text('Close'),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.copy),
+                          onPressed: () => _copy(
+                            sub.address,
+                            'subaddress #${sub.account}/${sub.index}',
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -802,14 +851,15 @@ class _HomeShellState extends State<HomeShell> {
                       onPressed: () {
                         final res = ctrl.revealRecoveryCode();
                         if (res != null) {
+                          final phrase = (res['recovery_phrase'] as String?) ?? '';
                           setState(() {
                             _backupOutput =
-                                'KEEP OFFLINE — Checksummed Recovery Code:\n${res['recovery_code']}\nFingerprint: ${res['seed_fingerprint']}';
+                                'KEEP OFFLINE — 24-Word Recovery Phrase:\n$phrase\n\nCompact mscseed1… Code:\n${res['recovery_code']}\nFingerprint: ${res['seed_fingerprint']}';
                           });
                         }
                       },
                       icon: const Icon(Icons.key),
-                      label: const Text('Reveal mscseed1…'),
+                      label: const Text('Reveal 24-Word Phrase'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () {

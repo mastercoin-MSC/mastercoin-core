@@ -282,7 +282,7 @@ fn balances_json(w: &ShieldedWallet) -> String {
 
 pub fn version_json() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","mscseed1_recovery","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","bip39_recovery_phrase","mscseed1_recovery","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -314,6 +314,7 @@ pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
     let mcw_bytes = encrypt_wallet_bytes(&seed, &pool_addr, &passphrase, DEFAULT_KDF_ROUNDS)?;
     let mcw_b64 = encode_base64(&mcw_bytes);
     let mcw_sha = hex::encode(&sha256(&mcw_bytes));
+    let recovery_phrase = mastercoin_wire::bip39::seed32_to_mnemonic24(&seed);
     let recovery_code = encode_recovery_code(&seed);
     let fp = seed_fingerprint_hex(&seed);
 
@@ -338,7 +339,7 @@ pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
     guard.insert(handle, MobileWalletSession { root_seed, wallet });
 
     Ok(format!(
-        r#"{{"ok":true,"handle":{handle},"address":"{}","recovery_code":"{recovery_code}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
+        r#"{{"ok":true,"handle":{handle},"address":"{}","recovery_phrase":"{recovery_phrase}","recovery_code":"{recovery_code}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
         json_escape(&unified),
         mcw_bytes.len(),
         json_escape(&pool_addr)
@@ -347,14 +348,23 @@ pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
 
 pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
     let mcw_b64 = json_str(params_json, "mcw_base64").filter(|s| !s.trim().is_empty());
+    let rec_phrase = json_str(params_json, "recovery_phrase").filter(|s| !s.trim().is_empty());
     let rec_code = json_str(params_json, "recovery_code").filter(|s| !s.trim().is_empty());
     let seed_hex = json_str(params_json, "seed_hex").filter(|s| !s.trim().is_empty());
-    let supplied = [mcw_b64.is_some(), rec_code.is_some(), seed_hex.is_some()]
-        .iter()
-        .filter(|&&b| b)
-        .count();
+    let supplied = [
+        mcw_b64.is_some(),
+        rec_phrase.is_some(),
+        rec_code.is_some(),
+        seed_hex.is_some(),
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count();
     if supplied != 1 {
-        return Err("provide exactly one of 'mcw_base64', 'recovery_code', or 'seed_hex'".into());
+        return Err(
+            "provide exactly one of 'mcw_base64', 'recovery_phrase', 'recovery_code', or 'seed_hex'"
+                .into(),
+        );
     }
 
     let (root_seed, stored_pool) = if let Some(b64) = mcw_b64 {
@@ -364,6 +374,11 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
         let raw = decode_base64(&b64, MAX_WALLET_FILE_BYTES)?;
         let stored = decrypt_wallet_bytes(&raw, &pass)?;
         (stored.seed, Some(stored.pool_addr))
+    } else if let Some(phrase) = rec_phrase {
+        let mut arr = mastercoin_wire::bip39::mnemonic_to_seed32(&phrase)?;
+        let secret = SecretBytes::new(arr);
+        zeroize_bytes(&mut arr);
+        (secret, None)
     } else if let Some(code) = rec_code {
         (decode_recovery_code(&code)?, None)
     } else {
@@ -496,9 +511,10 @@ pub fn wallet_export_recovery_impl(handle: u64, params_json: &str) -> Result<Str
         .get(&handle)
         .ok_or_else(|| "invalid or locked wallet handle".to_string())?;
     let code = sess.wallet.recovery_code();
+    let phrase = sess.wallet.recovery_phrase();
     let fp = sess.wallet.seed_fingerprint();
     Ok(format!(
-        r#"{{"ok":true,"recovery_code":"{code}","seed_fingerprint":"{fp}","warning":"KEEP OFFLINE — anyone with this recovery code can spend all your shielded funds."}}"#
+        r#"{{"ok":true,"recovery_phrase":"{phrase}","recovery_code":"{code}","seed_fingerprint":"{fp}","warning":"KEEP OFFLINE — anyone with this 24-word recovery phrase or recovery code can spend all your shielded funds."}}"#
     ))
 }
 
@@ -1207,6 +1223,34 @@ mod tests {
         assert_eq!(json_str(&rc_resp, "address").unwrap(), addr);
         let h3 = json_u64(&rc_resp, "handle").unwrap();
         let _ = take_c_str(mastercoin_mobile_wallet_lock(h3));
+
+        // Unlock from 24-word BIP-39 recovery phrase restores identical wallet
+        let rec_phrase = json_str(&exp_resp, "recovery_phrase").unwrap();
+        assert_eq!(rec_phrase.split_whitespace().count(), 24);
+        let rp_u = CString::new(format!(r#"{{"recovery_phrase":"{rec_phrase}"}}"#)).unwrap();
+        let rp_resp = take_c_str(mastercoin_mobile_wallet_unlock(rp_u.as_ptr()));
+        assert!(rp_resp.contains("\"ok\":true"), "rp_resp: {rp_resp}");
+        assert_eq!(json_str(&rp_resp, "address").unwrap(), addr);
+        assert_eq!(json_str(&rp_resp, "seed_fingerprint").unwrap(), fp);
+        let h4 = json_u64(&rp_resp, "handle").unwrap();
+        let _ = take_c_str(mastercoin_mobile_wallet_lock(h4));
+
+        // Unlock from valid 12-word BIP-39 phrase works; invalid checksum fails
+        let m12_u = CString::new(
+            r#"{"recovery_phrase":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"}"#,
+        )
+        .unwrap();
+        let m12_resp = take_c_str(mastercoin_mobile_wallet_unlock(m12_u.as_ptr()));
+        assert!(m12_resp.contains("\"ok\":true"), "m12_resp: {m12_resp}");
+        let h5 = json_u64(&m12_resp, "handle").unwrap();
+        let _ = take_c_str(mastercoin_mobile_wallet_lock(h5));
+
+        let bad_u = CString::new(
+            r#"{"recovery_phrase":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon zoo"}"#,
+        )
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_wallet_unlock(bad_u.as_ptr()))
+            .contains("\"ok\":false"));
     }
 
     #[test]
