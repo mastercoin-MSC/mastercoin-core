@@ -13,6 +13,7 @@
 
 pub mod adapter;
 pub mod btc_rpc;
+pub mod clearinghouse;
 pub mod daemon;
 pub mod dest_rule;
 pub mod dleq;
