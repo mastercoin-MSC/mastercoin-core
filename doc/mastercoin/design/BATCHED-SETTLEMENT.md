@@ -446,6 +446,33 @@ must be described exactly that way:
   will not slash it and a mandatory fee would be a consensus change
   ([LAYER-NOTE.md](../LAYER-NOTE.md), "In, out, and MSC").
 
+#### 4.2.1 Crowdfunded batch fee threshold + express top-up (`mastercoin-sponsor`)
+
+To bridge the gap between fully subsidized sponsorship and per-transfer
+L1 fees, `mastercoin-sponsor` (`rust/crates/mastercoin-sponsor/src/batch_pot.rs`)
+implements an off-chain **Crowdfunded Batch Fee Threshold + Express Top-Up**
+coordinator (no consensus changes; L1 settlement still gates on #381/#306):
+
+- **Patient crowd pooling (`POST /api/v1/batch/enqueue`):** Every queued
+  transfer commits an exact tip `committed_tip_sats >= effective_floor_sats`,
+  where `effective_floor_sats = max(min_marginal_floor_sats, ceil(target_l1_fee_sats / max_batch_size))`
+  so spam cannot fill a batch for free. Transfers are selected highest-tip-first
+  (FIFO tie-break); low-tippers ride along in empty seats when under capacity
+  (expanding the anonymity set) and get bumped when busy. Once the top
+  `max_batch_size` committed tips reach `target_l1_fee_sats`, the batch
+  auto-flushes with an order-independent SHA-256 `batch_root`.
+- **Express top-up (`POST /api/v1/batch/express`):** An urgent sender supplies
+  a ceiling `max_tip_sats`. The relay computes the exact remaining shortfall
+  (accounting for `N`-slot displacement if the queue already holds
+  `>= max_batch_size` entries), charges **only** the required top-up, and
+  flushes the whole batch immediately — so the urgent user subsidizes only the
+  gap and still pays less than going solo whenever patient tips are already in
+  the pot.
+- **Live telemetry & cancellation (`GET /api/v1/batch/status`, `POST /api/v1/batch/cancel`):**
+  Exposes live `accumulated_tip_sats`, `shortfall_sats`, `effective_floor_sats`,
+  and `express_required_tip_sats`, with sender-checked cancellation, per-sender
+  queue caps, TTL expiration, and a bounded flushed-intent replay guard.
+
 ### 4.3 The BTC leg and the #306 gap (honest statement)
 
 **Unilateral BTC exit does not exist in this system today, and this

@@ -9,6 +9,7 @@
 //! - Built-in HTTP server hosting the Vanilla HTML/CSS/JS Commerce & Community Dollar Desk
 //!   (Gasless Pay, 2-of-3 / 3-of-5 Protected Escrow Checkout, and Live Reserve & Fee Pool).
 
+pub mod batch_pot;
 pub mod dex;
 pub mod policy;
 pub mod pool;
@@ -16,6 +17,15 @@ pub mod ratchet;
 pub mod receipt;
 pub mod relay;
 pub mod server;
+
+pub use batch_pot::{
+    compute_batch_root, BatchEnqueueOutcome, BatchEnqueueRequest, BatchExpressRequest,
+    BatchFeePot, BatchFlushPlan, BatchPotError, BatchPotPolicy, BatchPotSnapshot, QueuedTransfer,
+    BATCH_ROOT_DOMAIN, DEFAULT_ENTRY_TTL_SECS, DEFAULT_MAX_BATCH_SIZE,
+    DEFAULT_MAX_PER_SENDER_QUEUED, DEFAULT_MAX_QUEUE_SIZE, DEFAULT_MIN_MARGINAL_FLOOR_SATS,
+    DEFAULT_TARGET_L1_FEE_SATS, MAX_ALLOWED_BATCH_SIZE, MAX_ALLOWED_QUEUE_SIZE,
+    MAX_BATCH_TIP_SATS, MAX_FLUSHED_HISTORY, MAX_SENDER_ID_LEN,
+};
 
 pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
 pub use policy::{
@@ -2801,5 +2811,171 @@ mod tests {
                 "sponsor change scriptPubKey reused on hop {hop}"
             );
         }
+    }
+
+    #[test]
+    fn http_crowdfunded_batch_fee_pot_and_express_top_up_e2e() {
+        let (relay, _sk) = make_relay(vec![1, 3], 10);
+        // Policy: 1,000 sat L1 fee target, max 10 transfers/batch -> effective floor = 100 sats
+        relay
+            .configure_batch_pot(BatchPotPolicy {
+                target_l1_fee_sats: 1_000,
+                max_batch_size: 10,
+                min_marginal_floor_sats: 10,
+                max_queue_size: 64,
+                max_per_sender_queued: 8,
+                entry_ttl_secs: 600,
+            })
+            .unwrap();
+
+        let mut srv =
+            spawn_sponsor_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&relay)).unwrap();
+
+        fn http_raw(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        }
+
+        fn post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+            let req = format!(
+                "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                path,
+                body.len(),
+                body
+            );
+            http_raw(addr, &req)
+        }
+
+        // 1. Initial GET /api/v1/batch/status
+        let st0 = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/batch/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(st0.starts_with("HTTP/1.1 200 OK"), "{}", st0);
+        assert!(st0.contains("\"target_l1_fee_sats\":1000"), "{}", st0);
+        assert!(st0.contains("\"effective_floor_sats\":100"), "{}", st0);
+        assert!(st0.contains("\"shortfall_sats\":1000"), "{}", st0);
+        assert!(st0.contains("\"express_required_tip_sats\":1000"), "{}", st0);
+
+        // Wrong HTTP method on known route returns 405
+        let m405 = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/batch/enqueue HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(m405.starts_with("HTTP/1.1 405"), "{}", m405);
+
+        // 2. Below-floor patient tip rejected with 422
+        let low = post_json(
+            srv.listen_addr,
+            "/api/v1/batch/enqueue",
+            &format!(
+                "{{\"intent_id\":\"{}\",\"sender_id\":\"alice\",\"payload_commitment\":\"{}\",\"committed_tip_sats\":99}}",
+                "11".repeat(32),
+                "aa".repeat(32)
+            ),
+        );
+        assert!(low.starts_with("HTTP/1.1 422"), "{}", low);
+
+        // Unknown JSON field rejected with 400
+        let unk = post_json(
+            srv.listen_addr,
+            "/api/v1/batch/enqueue",
+            &format!(
+                "{{\"intent_id\":\"{}\",\"sender_id\":\"alice\",\"payload_commitment\":\"{}\",\"committed_tip_sats\":200,\"extra\":1}}",
+                "11".repeat(32),
+                "aa".repeat(32)
+            ),
+        );
+        assert!(unk.starts_with("HTTP/1.1 400"), "{}", unk);
+
+        // 3. Three patient users enqueue 200 sats each (alice, bob, carol)
+        for (i_hex, p_hex, sender) in [
+            ("11", "a1", "alice"),
+            ("22", "a2", "bob"),
+            ("33", "a3", "carol"),
+        ] {
+            let r = post_json(
+                srv.listen_addr,
+                "/api/v1/batch/enqueue",
+                &format!(
+                    "{{\"intent_id\":\"{}\",\"sender_id\":\"{}\",\"payload_commitment\":\"{}\",\"committed_tip_sats\":200}}",
+                    i_hex.repeat(32),
+                    sender,
+                    p_hex.repeat(32)
+                ),
+            );
+            assert!(r.starts_with("HTTP/1.1 200 OK"), "{}", r);
+            assert!(r.contains("\"status\":\"queued\""), "{}", r);
+        }
+
+        // 4. Unauthorized cancel by wrong sender returns 403; valid cancel by carol returns 200
+        let bad_cancel = post_json(
+            srv.listen_addr,
+            "/api/v1/batch/cancel",
+            &format!(
+                "{{\"intent_id\":\"{}\",\"sender_id\":\"mallory\"}}",
+                "33".repeat(32)
+            ),
+        );
+        assert!(bad_cancel.starts_with("HTTP/1.1 403"), "{}", bad_cancel);
+
+        let ok_cancel = post_json(
+            srv.listen_addr,
+            "/api/v1/batch/cancel",
+            &format!(
+                "{{\"intent_id\":\"{}\",\"sender_id\":\"carol\"}}",
+                "33".repeat(32)
+            ),
+        );
+        assert!(ok_cancel.starts_with("HTTP/1.1 200 OK"), "{}", ok_cancel);
+        assert!(ok_cancel.contains("\"status\":\"cancelled\""), "{}", ok_cancel);
+        assert!(ok_cancel.contains("\"accumulated_tip_sats\":400"), "{}", ok_cancel);
+        assert!(ok_cancel.contains("\"express_required_tip_sats\":600"), "{}", ok_cancel);
+
+        // 5. Express sender with max_tip_sats=599 rejected (422); with max_tip_sats=2000 pays ONLY 600 and flushes!
+        let exp_low = post_json(
+            srv.listen_addr,
+            "/api/v1/batch/express",
+            &format!(
+                "{{\"intent_id\":\"{}\",\"sender_id\":\"dave\",\"payload_commitment\":\"{}\",\"max_tip_sats\":599}}",
+                "44".repeat(32),
+                "a4".repeat(32)
+            ),
+        );
+        assert!(exp_low.starts_with("HTTP/1.1 422"), "{}", exp_low);
+
+        let exp_ok = post_json(
+            srv.listen_addr,
+            "/api/v1/batch/express",
+            &format!(
+                "{{\"intent_id\":\"{}\",\"sender_id\":\"dave\",\"payload_commitment\":\"{}\",\"max_tip_sats\":2000}}",
+                "44".repeat(32),
+                "a4".repeat(32)
+            ),
+        );
+        assert!(exp_ok.starts_with("HTTP/1.1 200 OK"), "{}", exp_ok);
+        assert!(exp_ok.contains("\"status\":\"flushed\""), "{}", exp_ok);
+        assert!(exp_ok.contains("\"committed_tip_sats\":600"), "{}", exp_ok);
+        assert!(exp_ok.contains("\"total_tip_sats\":1000"), "{}", exp_ok);
+        assert!(exp_ok.contains("\"triggered_by_express\":true"), "{}", exp_ok);
+        assert!(exp_ok.contains("\"entry_count\":3"), "{}", exp_ok);
+        assert!(exp_ok.contains("\"queued_count\":0"), "{}", exp_ok);
+
+        // 6. Replaying flushed intent_id returns 409 Conflict
+        let replay = post_json(
+            srv.listen_addr,
+            "/api/v1/batch/enqueue",
+            &format!(
+                "{{\"intent_id\":\"{}\",\"sender_id\":\"alice\",\"payload_commitment\":\"{}\",\"committed_tip_sats\":200}}",
+                "11".repeat(32),
+                "a1".repeat(32)
+            ),
+        );
+        assert!(replay.starts_with("HTTP/1.1 409"), "{}", replay);
+
+        srv.stop();
     }
 }
