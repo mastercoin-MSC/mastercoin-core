@@ -20,6 +20,7 @@ pub mod journal;
 pub mod live;
 pub mod monero_leg;
 pub mod omni_leg;
+pub mod private_link;
 pub mod omni_p2sh_leg;
 pub mod omni_p2sh_spend;
 pub mod pay_intent;
