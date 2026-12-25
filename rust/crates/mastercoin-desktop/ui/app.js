@@ -1019,8 +1019,16 @@ function renderReceiveQr(text) {
         showToast((res.data && res.data.error) ? res.data.error : "Could not start Tor");
         return;
       }
-      showToast("Tor enabled on " + (res.data.socks5_addr || "localhost"));
-      await Promise.all([refreshWalletSetup(), refreshHealth()]);
+      if (res.data && res.data.wallet_locked_for_tor) {
+        showToast("Tor enabled on " + (res.data.socks5_addr || "localhost") + " — wallet locked; unlock again to route over Tor.");
+        await Promise.all([refreshWalletSetup(), refreshHealth(), refreshPortfolio(), refreshHomeBackupBanner()]);
+      } else if (res.data && res.data.restart_required) {
+        showToast("Tor enabled on " + (res.data.socks5_addr || "localhost") + " — restart your external wallet daemon with --socks5.");
+        await Promise.all([refreshWalletSetup(), refreshHealth()]);
+      } else {
+        showToast("Tor enabled on " + (res.data.socks5_addr || "localhost"));
+        await Promise.all([refreshWalletSetup(), refreshHealth()]);
+      }
     });
   }
 

@@ -9,6 +9,7 @@
 //! - All `hwi` invocations use strict `Command` argv arrays (never a shell) with validated
 //!   device types, 8-hex fingerprints, and pre-parsed BIP-174 PSBTs.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -165,8 +166,8 @@ impl WatchOnlyStore {
     }
 }
 
-/// Refuses strings that look like private keys or recovery seeds so watch-only inputs never
-/// accidentally ingest secrets.
+/// Refuses strings that look like private keys, WIF keys, or recovery seeds so watch-only inputs
+/// never accidentally ingest secrets.
 pub fn reject_private_key_material(input: &str) -> Result<(), String> {
     let lower = input.to_ascii_lowercase();
     for forbidden in [
@@ -177,6 +178,232 @@ pub fn reject_private_key_material(input: &str) -> Result<(), String> {
                 "refusing private key material ('{}') in watch-only descriptor — export your public xpub/descriptor instead",
                 forbidden
             ));
+        }
+    }
+    // Reject raw Base58 WIF private keys (uncompressed 51-char 5.../9... or compressed 52-char K.../L.../c...).
+    for token in input.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | ',' | '[' | ']' | ':' | '"' | '\'' | '/')
+    }) {
+        if looks_like_wif_key(token) {
+            return Err(
+                "refusing raw WIF private key in watch-only descriptor — export your public xpub/descriptor instead"
+                    .to_string(),
+            );
+        }
+    }
+    // Reject valid 12/15/18/21/24-word BIP-39 recovery phrases.
+    if mastercoin_wire::bip39::mnemonic_to_entropy(input).is_ok() {
+        return Err(
+            "refusing BIP-39 recovery phrase in watch-only descriptor — never paste seed words here"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn looks_like_wif_key(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let wif_shape = match bytes.len() {
+        51 => matches!(bytes[0], b'5' | b'9'),
+        52 => matches!(bytes[0], b'K' | b'L' | b'c'),
+        _ => false,
+    };
+    if !wif_shape {
+        return false;
+    }
+    bytes.iter().all(|b| {
+        matches!(
+            b,
+            b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
+        )
+    })
+}
+
+/// Validates that raw HWI stdout is a strictly well-formed JSON object (or array when
+/// `expect_array` is true) with bounded nesting depth before splicing it into our JSON response.
+pub fn validate_hwi_json_output(raw: &str, expect_array: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 262_144 {
+        return Err("HWI returned empty or oversized JSON output".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let expected_first = if expect_array { b'[' } else { b'{' };
+    if bytes[0] != expected_first {
+        return Err(format!(
+            "HWI returned unexpected JSON root (expected '{}')",
+            expected_first as char
+        ));
+    }
+    let mut pos = 0usize;
+    parse_json_value(bytes, &mut pos, 0)?;
+    skip_json_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err("HWI returned trailing non-JSON data".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn skip_json_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), String> {
+    if depth > 32 {
+        return Err("HWI JSON nesting too deep".to_string());
+    }
+    skip_json_ws(b, pos);
+    if *pos >= b.len() {
+        return Err("unexpected end of HWI JSON".to_string());
+    }
+    match b[*pos] {
+        b'{' => {
+            *pos += 1;
+            skip_json_ws(b, pos);
+            if *pos < b.len() && b[*pos] == b'}' {
+                *pos += 1;
+                return Ok(());
+            }
+            loop {
+                skip_json_ws(b, pos);
+                parse_json_string(b, pos)?;
+                skip_json_ws(b, pos);
+                if *pos >= b.len() || b[*pos] != b':' {
+                    return Err("expected ':' in HWI JSON object".to_string());
+                }
+                *pos += 1;
+                parse_json_value(b, pos, depth + 1)?;
+                skip_json_ws(b, pos);
+                if *pos < b.len() && b[*pos] == b',' {
+                    *pos += 1;
+                } else if *pos < b.len() && b[*pos] == b'}' {
+                    *pos += 1;
+                    return Ok(());
+                } else {
+                    return Err("expected ',' or '}' in HWI JSON object".to_string());
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            skip_json_ws(b, pos);
+            if *pos < b.len() && b[*pos] == b']' {
+                *pos += 1;
+                return Ok(());
+            }
+            loop {
+                parse_json_value(b, pos, depth + 1)?;
+                skip_json_ws(b, pos);
+                if *pos < b.len() && b[*pos] == b',' {
+                    *pos += 1;
+                } else if *pos < b.len() && b[*pos] == b']' {
+                    *pos += 1;
+                    return Ok(());
+                } else {
+                    return Err("expected ',' or ']' in HWI JSON array".to_string());
+                }
+            }
+        }
+        b'"' => parse_json_string(b, pos),
+        b't' => {
+            if b[*pos..].starts_with(b"true") {
+                *pos += 4;
+                Ok(())
+            } else {
+                Err("invalid literal in HWI JSON".to_string())
+            }
+        }
+        b'f' => {
+            if b[*pos..].starts_with(b"false") {
+                *pos += 5;
+                Ok(())
+            } else {
+                Err("invalid literal in HWI JSON".to_string())
+            }
+        }
+        b'n' => {
+            if b[*pos..].starts_with(b"null") {
+                *pos += 4;
+                Ok(())
+            } else {
+                Err("invalid literal in HWI JSON".to_string())
+            }
+        }
+        b'-' | b'0'..=b'9' => parse_json_number(b, pos),
+        _ => Err("unexpected token in HWI JSON".to_string()),
+    }
+}
+
+fn parse_json_string(b: &[u8], pos: &mut usize) -> Result<(), String> {
+    if *pos >= b.len() || b[*pos] != b'"' {
+        return Err("expected '\"' in HWI JSON".to_string());
+    }
+    *pos += 1;
+    while *pos < b.len() {
+        match b[*pos] {
+            b'"' => {
+                *pos += 1;
+                return Ok(());
+            }
+            b'\\' => {
+                *pos += 1;
+                if *pos >= b.len() {
+                    return Err("unterminated escape in HWI JSON string".to_string());
+                }
+                match b[*pos] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *pos += 1,
+                    b'u' => {
+                        if *pos + 5 > b.len()
+                            || !b[*pos + 1..*pos + 5].iter().all(|c| c.is_ascii_hexdigit())
+                        {
+                            return Err("invalid \\u escape in HWI JSON string".to_string());
+                        }
+                        *pos += 5;
+                    }
+                    _ => return Err("invalid escape in HWI JSON string".to_string()),
+                }
+            }
+            0x00..=0x1f => return Err("unescaped control byte in HWI JSON string".to_string()),
+            _ => *pos += 1,
+        }
+    }
+    Err("unterminated HWI JSON string".to_string())
+}
+
+fn parse_json_number(b: &[u8], pos: &mut usize) -> Result<(), String> {
+    if *pos < b.len() && b[*pos] == b'-' {
+        *pos += 1;
+    }
+    if *pos >= b.len() || !b[*pos].is_ascii_digit() {
+        return Err("invalid number in HWI JSON".to_string());
+    }
+    if b[*pos] == b'0' {
+        *pos += 1;
+    } else {
+        while *pos < b.len() && b[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+    }
+    if *pos < b.len() && b[*pos] == b'.' {
+        *pos += 1;
+        if *pos >= b.len() || !b[*pos].is_ascii_digit() {
+            return Err("invalid fraction in HWI JSON number".to_string());
+        }
+        while *pos < b.len() && b[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+    }
+    if *pos < b.len() && matches!(b[*pos], b'e' | b'E') {
+        *pos += 1;
+        if *pos < b.len() && matches!(b[*pos], b'+' | b'-') {
+            *pos += 1;
+        }
+        if *pos >= b.len() || !b[*pos].is_ascii_digit() {
+            return Err("invalid exponent in HWI JSON number".to_string());
+        }
+        while *pos < b.len() && b[*pos].is_ascii_digit() {
+            *pos += 1;
         }
     }
     Ok(())
@@ -291,12 +518,9 @@ pub fn enumerate_hwi_devices(network: &str) -> Result<(bool, String), String> {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("hwi enumerate failed: {}", stderr.trim()));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if stdout.starts_with('[') && stdout.ends_with(']') {
-        Ok((true, stdout))
-    } else {
-        Ok((true, "[]".to_string()))
-    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let validated = validate_hwi_json_output(&stdout, true)?;
+    Ok((true, validated))
 }
 
 /// Requests watch-only descriptors from a plugged-in USB hardware wallet via `hwi getdescriptors`.
@@ -320,10 +544,12 @@ pub fn hwi_get_descriptors(
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("hwi getdescriptors failed: {}", stderr.trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    validate_hwi_json_output(&stdout, false)
 }
 
-/// Signs a validated BIP-174 PSBT using a plugged-in USB hardware wallet via `hwi signtx`.
+/// Signs a validated BIP-174 PSBT using a plugged-in USB hardware wallet via `hwi --stdin`
+/// (passes `signtx <psbt>` over stdin instead of CLI argv to keep PSBTs out of `ps` and OS ARG_MAX).
 pub fn hwi_sign_psbt(
     network: &str,
     device_type: &str,
@@ -338,28 +564,35 @@ pub fn hwi_sign_psbt(
     };
     let dev = validate_hwi_device_type(device_type)?;
     let fp = validate_fingerprint_hex(fingerprint)?;
+    let psbt_clean = psbt_base64.trim();
+    if psbt_clean.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return Err("PSBT must not contain whitespace or control characters".to_string());
+    }
     // Always validate PSBT structure before passing to hardware signer.
-    let _ = inspect_psbt_base64(psbt_base64)?;
+    let _ = inspect_psbt_base64(psbt_clean)?;
     let chain = hwi_chain_arg(network);
-    let out = Command::new(&hwi_bin)
-        .args([
-            "--chain",
-            chain,
-            "-t",
-            &dev,
-            "-f",
-            &fp,
-            "signtx",
-            psbt_base64.trim(),
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to run hwi signtx: {}", e))?;
+    let mut child = Command::new(&hwi_bin)
+        .args(["--chain", chain, "-t", &dev, "-f", &fp, "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch hwi signtx: {}", e))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let line = format!("signtx {}\n", psbt_clean);
+        stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("failed to write PSBT to hwi stdin: {}", e))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait on hwi signtx: {}", e))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("hwi signtx failed: {}", stderr.trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    validate_hwi_json_output(&stdout, false)
 }
 
 /// Parameters for building an unsigned Mastercoin Class C BIP-174 PSBT.
@@ -865,5 +1098,44 @@ mod tests {
     fn psbt_inspector_rejects_bad_magic_and_garbage() {
         assert!(inspect_psbt_base64("not-valid-base64!!!").is_err());
         assert!(inspect_psbt_base64(&encode_b64_standard(b"hello world")).is_err());
+    }
+
+    #[test]
+    fn watch_only_rejects_wif_keys_and_bip39_phrases() {
+        // Mainnet compressed WIF (K...) and uncompressed WIF (5...)
+        assert!(reject_private_key_material(
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+        )
+        .unwrap_err()
+        .contains("WIF"));
+        assert!(reject_private_key_material(
+            "wpkh(5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ)"
+        )
+        .unwrap_err()
+        .contains("WIF"));
+        // Valid 12-word BIP-39 phrase
+        assert!(reject_private_key_material(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        )
+        .unwrap_err()
+        .contains("BIP-39"));
+        // Normal xpub/tpub descriptors still pass
+        assert!(reject_private_key_material(
+            "wpkh([d34db33f/84h/0h/0h]xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8/0/*)"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn hwi_json_validator_accepts_valid_and_rejects_injection() {
+        assert!(validate_hwi_json_output(r#"{"psbt":"cHNidP8=","signed":true}"#, false).is_ok());
+        assert!(validate_hwi_json_output(r#"[{"type":"trezor","fingerprint":"d34db33f"}]"#, true).is_ok());
+        // Wrong root type
+        assert!(validate_hwi_json_output(r#"[{"type":"trezor"}]"#, false).is_err());
+        assert!(validate_hwi_json_output(r#"{"type":"trezor"}"#, true).is_err());
+        // Trailing JSON injection attempt
+        assert!(validate_hwi_json_output(r#"{"a":1},"injected":true"#, false).is_err());
+        // Malformed / non-JSON stdout
+        assert!(validate_hwi_json_output("Error: device disconnected", false).is_err());
     }
 }

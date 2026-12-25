@@ -294,12 +294,12 @@ pub fn spawn_shielded_wallet_child(
         &shielded_addr.to_string(),
         "--pool",
         pool_addr.trim(),
-        "--token-hex",
-        token_hex,
         "--network",
         norm_net,
     ]);
     cmd.arg("--wallet-file").arg(wallet_file);
+    // Pass both the Bearer token and passphrase strictly via environment (never CLI argv / ps).
+    cmd.env("MASTERCOIN_SHIELDED_TOKEN_HEX", token_hex);
     cmd.env("MASTERCOIN_SHIELDED_PASSPHRASE", passphrase);
     if use_socks5 {
         if let Some(socks5) = socks5_proxy {
@@ -444,11 +444,11 @@ impl ManagedDaemons {
                     &cfg.shielded_addr.to_string(),
                     "--pool",
                     pool_addr.trim(),
-                    "--token-hex",
-                    tok,
                     "--network",
                     &cfg.network,
                 ]);
+                // Pass Bearer token strictly via environment (never CLI argv / ps).
+                cmd.env("MASTERCOIN_SHIELDED_TOKEN_HEX", tok);
                 if let Some(ref wf) = cfg.shielded_wallet_file {
                     let pass = cfg
                         .shielded_wallet_passphrase

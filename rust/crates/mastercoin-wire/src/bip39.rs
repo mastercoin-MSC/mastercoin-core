@@ -366,6 +366,14 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
     Ok(entropy)
 }
 
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Lossless bijective encoding of a 32-byte Mastercoin shielded seed as a 24-word BIP-39 phrase.
 pub fn seed32_to_mnemonic24(seed: &[u8; 32]) -> String {
     entropy_to_mnemonic(seed).expect("32-byte seed always encodes to 24 BIP-39 words")
@@ -373,31 +381,38 @@ pub fn seed32_to_mnemonic24(seed: &[u8; 32]) -> String {
 
 /// Lossless decoding of a 24-word BIP-39 phrase back to a 32-byte Mastercoin shielded seed.
 pub fn mnemonic24_to_seed32(phrase: &str) -> Result<[u8; 32], String> {
-    let ent = mnemonic_to_entropy(phrase)?;
+    let mut ent = mnemonic_to_entropy(phrase)?;
     if ent.len() != 32 {
+        let count = (ent.len() * 8 + ent.len() / 4) / 11;
+        zeroize_slice(&mut ent);
         return Err(format!(
             "expected a 24-word recovery phrase (got {} words)",
-            (ent.len() * 8 + ent.len() / 4) / 11
+            count
         ));
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&ent);
+    zeroize_slice(&mut ent);
     Ok(out)
 }
 
 /// Converts a 24-word (exact bijective) OR 12-word (domain-separated SHA-256 expansion)
 /// BIP-39 recovery phrase into a 32-byte Mastercoin shielded seed.
 pub fn mnemonic_to_seed32(phrase: &str) -> Result<[u8; 32], String> {
-    let ent = mnemonic_to_entropy(phrase)?;
+    let mut ent = mnemonic_to_entropy(phrase)?;
     if ent.len() == 32 {
         let mut out = [0u8; 32];
         out.copy_from_slice(&ent);
+        zeroize_slice(&mut ent);
         return Ok(out);
     }
-    let mut preimage = Vec::with_capacity(32 + ent.len());
+    let mut preimage = Vec::with_capacity(40 + ent.len());
     preimage.extend_from_slice(b"MASTERCOIN_BIP39_ENTROPY_TO_SEED32_V1");
     preimage.extend_from_slice(&ent);
-    Ok(sha256(&preimage))
+    zeroize_slice(&mut ent);
+    let out = sha256(&preimage);
+    zeroize_slice(&mut preimage);
+    Ok(out)
 }
 
 #[cfg(test)]

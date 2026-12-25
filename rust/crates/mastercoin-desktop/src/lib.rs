@@ -173,8 +173,20 @@ struct WotSharedState {
     sync_lock: Mutex<()>,
 }
 
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing ASCII zeroes preserves valid UTF-8 and scrubs backing bytes in place.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
 struct WalletRuntime {
     child: Option<Child>,
+    child_using_tor: bool,
     token_hex: Option<String>,
     wallet_file: Option<PathBuf>,
     managed_tor: Option<crate::supervisor::ManagedTor>,
@@ -185,6 +197,7 @@ impl WalletRuntime {
     fn new() -> Self {
         Self {
             child: None,
+            child_using_tor: false,
             token_hex: None,
             wallet_file: None,
             managed_tor: None,
@@ -197,7 +210,10 @@ impl WalletRuntime {
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.token_hex = None;
+        self.child_using_tor = false;
+        if let Some(mut tok) = self.token_hex.take() {
+            zeroize_string(&mut tok);
+        }
     }
 
     fn stop_all(&mut self) {
@@ -887,7 +903,7 @@ fn handle_wallet_create(
         Ok(f) => f,
         Err(e) => return write_json_error(stream, 400, &e),
     };
-    let pass = match take_unique_str(&fields, "passphrase") {
+    let mut pass = match take_unique_str(&fields, "passphrase") {
         Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => p.to_string(),
         Ok(Some(_)) => {
             return write_json_error(stream, 400, "Password must be at least 8 characters.");
@@ -928,6 +944,7 @@ fn handle_wallet_create(
         let _ = std::fs::remove_file(&wallet_path);
     }
 
+    let effective_socks = rt.socks5_override.or(cfg.socks5_proxy);
     let token_hex = crate::supervisor::generate_random_hex_32()?;
     let mut child = match crate::supervisor::spawn_shielded_wallet_child(
         cfg.shielded_addr,
@@ -936,10 +953,16 @@ fn handle_wallet_create(
         &cfg.network,
         &wallet_path,
         &pass,
-        cfg.socks5_proxy,
+        effective_socks,
     ) {
-        Ok(c) => c,
-        Err(e) => return write_json_error(stream, 500, &e),
+        Ok(c) => {
+            zeroize_string(&mut pass);
+            c
+        }
+        Err(e) => {
+            zeroize_string(&mut pass);
+            return write_json_error(stream, 500, &e);
+        }
     };
     if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
     {
@@ -976,6 +999,7 @@ fn handle_wallet_create(
     }
 
     rt.child = Some(child);
+    rt.child_using_tor = effective_socks.is_some();
     rt.token_hex = Some(token_hex);
     rt.wallet_file = Some(wallet_path.clone());
     drop(rt);
@@ -987,6 +1011,8 @@ fn handle_wallet_create(
         crate::ux::escape_json(&recovery_code),
         crate::ux::escape_json(&seed_fingerprint),
     );
+    zeroize_string(&mut recovery_phrase);
+    zeroize_string(&mut recovery_code);
     write_http(stream, 200, "application/json", json.as_bytes())
 }
 
@@ -1000,16 +1026,20 @@ fn handle_wallet_unlock(
         Ok(f) => f,
         Err(e) => return write_json_error(stream, 400, &e),
     };
-    let pass = match take_unique_str(&fields, "passphrase") {
+    let mut pass = match take_unique_str(&fields, "passphrase") {
         Ok(Some(p)) if !p.is_empty() && p.len() <= 512 => p.to_string(),
         _ => return write_json_error(stream, 400, "Please enter your wallet password."),
     };
 
     let wallet_path = match resolve_desktop_wallet_path(cfg) {
         Ok(p) => p,
-        Err(e) => return write_json_error(stream, 500, &e),
+        Err(e) => {
+            zeroize_string(&mut pass);
+            return write_json_error(stream, 500, &e);
+        }
     };
     if !wallet_path.is_file() {
+        zeroize_string(&mut pass);
         return write_json_error(
             stream,
             404,
@@ -1022,12 +1052,13 @@ fn handle_wallet_unlock(
         .map_err(|_| "wallet runtime lock poisoned".to_string())?;
     let ui_alive = rt.is_child_alive();
     if probe_tcp(cfg.shielded_addr) {
+        zeroize_string(&mut pass);
         if ui_alive || cfg.shielded_token_hex.is_some() {
-            let json = format!(
-                "{{\"ok\":true,\"state\":\"ready\",\"wallet_file\":\"{}\"}}",
-                crate::ux::escape_json(&wallet_path.to_string_lossy())
+            return write_json_error(
+                stream,
+                409,
+                "Wallet is already unlocked — lock it first before unlocking again.",
             );
-            return write_http(stream, 200, "application/json", json.as_bytes());
         }
         return write_json_error(
             stream,
@@ -1036,6 +1067,7 @@ fn handle_wallet_unlock(
         );
     }
 
+    let effective_socks = rt.socks5_override.or(cfg.socks5_proxy);
     let token_hex = crate::supervisor::generate_random_hex_32()?;
     let mut child = match crate::supervisor::spawn_shielded_wallet_child(
         cfg.shielded_addr,
@@ -1044,10 +1076,16 @@ fn handle_wallet_unlock(
         &cfg.network,
         &wallet_path,
         &pass,
-        cfg.socks5_proxy,
+        effective_socks,
     ) {
-        Ok(c) => c,
-        Err(e) => return write_json_error(stream, 500, &e),
+        Ok(c) => {
+            zeroize_string(&mut pass);
+            c
+        }
+        Err(e) => {
+            zeroize_string(&mut pass);
+            return write_json_error(stream, 500, &e);
+        }
     };
     if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
     {
@@ -1058,6 +1096,7 @@ fn handle_wallet_unlock(
     }
 
     rt.child = Some(child);
+    rt.child_using_tor = effective_socks.is_some();
     rt.token_hex = Some(token_hex);
     rt.wallet_file = Some(wallet_path.clone());
     drop(rt);
@@ -1079,7 +1118,7 @@ fn handle_wallet_import(
         Ok(f) => f,
         Err(e) => return write_json_error(stream, 400, &e),
     };
-    let local_pass = match take_unique_str(&fields, "passphrase") {
+    let mut local_pass = match take_unique_str(&fields, "passphrase") {
         Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => p.to_string(),
         Ok(Some(_)) => {
             return write_json_error(
@@ -1095,19 +1134,31 @@ fn handle_wallet_import(
         .find(|f| f.key == "confirm_overwrite")
         .map(|f| matches!(f.value, JsonValue::Bool(true)))
         .unwrap_or(false);
-    let rec_phrase = match take_unique_str(&fields, "recovery_phrase") {
+    let mut rec_phrase = match take_unique_str(&fields, "recovery_phrase") {
         Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) => return write_json_error(stream, 400, &e),
+        Err(e) => {
+            zeroize_string(&mut local_pass);
+            return write_json_error(stream, 400, &e);
+        }
     };
-    let rec_code = match take_unique_str(&fields, "recovery_code") {
+    let mut rec_code = match take_unique_str(&fields, "recovery_code") {
         Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) => return write_json_error(stream, 400, &e),
+        Err(e) => {
+            zeroize_string(&mut local_pass);
+            if let Some(ref mut p) = rec_phrase { zeroize_string(p); }
+            return write_json_error(stream, 400, &e);
+        }
     };
     let mcw_b64 = match take_unique_str(&fields, "mcw_base64") {
         Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) => return write_json_error(stream, 400, &e),
+        Err(e) => {
+            zeroize_string(&mut local_pass);
+            if let Some(ref mut p) = rec_phrase { zeroize_string(p); }
+            if let Some(ref mut c) = rec_code { zeroize_string(c); }
+            return write_json_error(stream, 400, &e);
+        }
     };
-    let mcw_pass = match take_unique_str(&fields, "mcw_passphrase") {
+    let mut mcw_pass = match take_unique_str(&fields, "mcw_passphrase") {
         Ok(Some(p)) if !p.is_empty() && p.len() <= 512 => p.to_string(),
         _ => local_pass.clone(),
     };
@@ -1116,6 +1167,10 @@ fn handle_wallet_import(
         .filter(|&&b| b)
         .count();
     if sources != 1 {
+        zeroize_string(&mut local_pass);
+        zeroize_string(&mut mcw_pass);
+        if let Some(ref mut p) = rec_phrase { zeroize_string(p); }
+        if let Some(ref mut c) = rec_code { zeroize_string(c); }
         return write_json_error(
             stream,
             400,
@@ -1123,10 +1178,23 @@ fn handle_wallet_import(
         );
     }
     // Validate BIP-39 phrase checksum upfront before touching disk or spawning a child.
-    let phrase_seed_hex = if let Some(ref phrase) = rec_phrase {
-        match mastercoin_wire::bip39::mnemonic_to_seed32(phrase) {
-            Ok(seed) => Some(hex::encode(&seed)),
-            Err(e) => return write_json_error(stream, 400, &e),
+    let mut phrase_seed_hex = if let Some(ref mut phrase) = rec_phrase {
+        let res = mastercoin_wire::bip39::mnemonic_to_seed32(phrase);
+        zeroize_string(phrase);
+        match res {
+            Ok(mut seed) => {
+                let encoded = hex::encode(&seed);
+                for b in seed.iter_mut() {
+                    unsafe { std::ptr::write_volatile(b, 0) };
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                Some(encoded)
+            }
+            Err(e) => {
+                zeroize_string(&mut local_pass);
+                zeroize_string(&mut mcw_pass);
+                return write_json_error(stream, 400, &e);
+            }
         }
     } else {
         None
@@ -1134,10 +1202,20 @@ fn handle_wallet_import(
 
     let wallet_path = match resolve_desktop_wallet_path(cfg) {
         Ok(p) => p,
-        Err(e) => return write_json_error(stream, 500, &e),
+        Err(e) => {
+            zeroize_string(&mut local_pass);
+            zeroize_string(&mut mcw_pass);
+            if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
+            if let Some(ref mut c) = rec_code { zeroize_string(c); }
+            return write_json_error(stream, 500, &e);
+        }
     };
     let existed_before = wallet_path.is_file();
     if existed_before && !confirm_overwrite {
+        zeroize_string(&mut local_pass);
+        zeroize_string(&mut mcw_pass);
+        if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
+        if let Some(ref mut c) = rec_code { zeroize_string(c); }
         return write_json_error(
             stream,
             409,
@@ -1150,6 +1228,10 @@ fn handle_wallet_import(
         .map_err(|_| "wallet runtime lock poisoned".to_string())?;
     let ui_alive = rt.is_child_alive();
     if probe_tcp(cfg.shielded_addr) && !ui_alive {
+        zeroize_string(&mut local_pass);
+        zeroize_string(&mut mcw_pass);
+        if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
+        if let Some(ref mut c) = rec_code { zeroize_string(c); }
         return write_json_error(
             stream,
             409,
@@ -1167,6 +1249,7 @@ fn handle_wallet_import(
         let _ = std::fs::remove_file(&wallet_path);
     }
 
+    let effective_socks = rt.socks5_override.or(cfg.socks5_proxy);
     let token_hex = crate::supervisor::generate_random_hex_32()?;
     let mut child = match crate::supervisor::spawn_shielded_wallet_child(
         cfg.shielded_addr,
@@ -1175,10 +1258,14 @@ fn handle_wallet_import(
         &cfg.network,
         &wallet_path,
         &local_pass,
-        cfg.socks5_proxy,
+        effective_socks,
     ) {
         Ok(c) => c,
         Err(e) => {
+            zeroize_string(&mut local_pass);
+            zeroize_string(&mut mcw_pass);
+            if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
+            if let Some(ref mut c) = rec_code { zeroize_string(c); }
             if let Some(prev) = backup_existing {
                 let _ = std::fs::write(&wallet_path, prev);
             }
@@ -1187,6 +1274,10 @@ fn handle_wallet_import(
     };
     if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
     {
+        zeroize_string(&mut local_pass);
+        zeroize_string(&mut mcw_pass);
+        if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
+        if let Some(ref mut c) = rec_code { zeroize_string(c); }
         let _ = std::fs::remove_file(&wallet_path);
         if let Some(prev) = backup_existing {
             let _ = std::fs::write(&wallet_path, prev);
@@ -1194,18 +1285,22 @@ fn handle_wallet_import(
         return write_json_error(stream, 500, &e);
     }
 
-    let restore_body = if let Some(sh) = phrase_seed_hex {
-        format!(
+    let mut restore_body = if let Some(ref mut sh) = phrase_seed_hex {
+        let body = format!(
             "{{\"confirm_overwrite\":true,\"seed_hex\":\"{}\",\"save_passphrase\":\"{}\"}}",
-            crate::ux::escape_json(&sh),
+            crate::ux::escape_json(sh),
             crate::ux::escape_json(&local_pass),
-        )
-    } else if let Some(rc) = rec_code {
-        format!(
+        );
+        zeroize_string(sh);
+        body
+    } else if let Some(ref mut rc) = rec_code {
+        let body = format!(
             "{{\"confirm_overwrite\":true,\"recovery_code\":\"{}\",\"save_passphrase\":\"{}\"}}",
-            crate::ux::escape_json(&rc),
+            crate::ux::escape_json(rc),
             crate::ux::escape_json(&local_pass),
-        )
+        );
+        zeroize_string(rc);
+        body
     } else {
         let b64 = mcw_b64.unwrap();
         format!(
@@ -1215,17 +1310,22 @@ fn handle_wallet_import(
             crate::ux::escape_json(&local_pass),
         )
     };
+    zeroize_string(&mut local_pass);
+    zeroize_string(&mut mcw_pass);
     let auth_val = format!("Bearer {}", token_hex);
     let headers = [("Authorization", auth_val.as_str())];
-    match http_forward(
+    let forward_res = http_forward(
         cfg.shielded_addr,
         "POST",
         "/wallet/restore",
         &headers,
         Some(&restore_body),
-    ) {
+    );
+    zeroize_string(&mut restore_body);
+    match forward_res {
         Ok((200, _resp)) => {
             rt.child = Some(child);
+            rt.child_using_tor = effective_socks.is_some();
             rt.token_hex = Some(token_hex);
             rt.wallet_file = Some(wallet_path.clone());
             drop(rt);
@@ -1298,9 +1398,19 @@ fn handle_tor_enable(
 ) -> Result<(), String> {
     if let Some(existing) = cfg.socks5_proxy {
         if probe_tcp(existing) {
+            let mut wallet_locked_for_tor = false;
+            let mut restart_required = false;
+            if let Ok(mut rt) = wallet_rt.lock() {
+                if rt.is_child_alive() && !rt.child_using_tor {
+                    rt.stop_wallet();
+                    wallet_locked_for_tor = true;
+                } else if !rt.is_child_alive() && probe_tcp(cfg.shielded_addr) {
+                    restart_required = true;
+                }
+            }
             let json = format!(
-                "{{\"ok\":true,\"socks5_addr\":\"{}\",\"source\":\"Active\"}}",
-                existing
+                "{{\"ok\":true,\"socks5_addr\":\"{}\",\"source\":\"Active\",\"wallet_locked_for_tor\":{},\"restart_required\":{}}}",
+                existing, wallet_locked_for_tor, restart_required
             );
             return write_http(stream, 200, "application/json", json.as_bytes());
         }
@@ -1311,14 +1421,26 @@ fn handle_tor_enable(
         Ok(Some(managed)) => {
             let addr = managed.socks_addr;
             let source = managed.source_label.clone();
+            let mut wallet_locked_for_tor = false;
+            let mut restart_required = false;
             if let Ok(mut rt) = wallet_rt.lock() {
                 rt.socks5_override = Some(addr);
                 rt.managed_tor = Some(managed);
+                // Privacy invariant: never leave an already-unlocked wallet child on clearnet
+                // while reporting Tor active — stop/lock it so the next unlock routes via --socks5.
+                if rt.is_child_alive() && !rt.child_using_tor {
+                    rt.stop_wallet();
+                    wallet_locked_for_tor = true;
+                } else if !rt.is_child_alive() && probe_tcp(cfg.shielded_addr) {
+                    restart_required = true;
+                }
             }
             let json = format!(
-                "{{\"ok\":true,\"socks5_addr\":\"{}\",\"source\":\"{}\"}}",
+                "{{\"ok\":true,\"socks5_addr\":\"{}\",\"source\":\"{}\",\"wallet_locked_for_tor\":{},\"restart_required\":{}}}",
                 addr,
-                crate::ux::escape_json(&source)
+                crate::ux::escape_json(&source),
+                wallet_locked_for_tor,
+                restart_required,
             );
             write_http(stream, 200, "application/json", json.as_bytes())
         }

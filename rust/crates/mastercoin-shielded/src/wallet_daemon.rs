@@ -2540,7 +2540,11 @@ fn dispatch_wallet_http_inner(
             }
         } else if let Some(phrase) = recovery_phrase {
             match mastercoin_wire::bip39::mnemonic_to_seed32(&phrase) {
-                Ok(arr) => (SecretBytes::new(arr), None),
+                Ok(mut arr) => {
+                    let s = SecretBytes::new(arr);
+                    zeroize_bytes(&mut arr);
+                    (s, None)
+                }
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else if let Some(code) = recovery_code {
@@ -2559,12 +2563,15 @@ fn dispatch_wallet_http_inner(
                     0,
                 );
             }
-            let Ok(v) = hex::decode(trimmed) else {
+            let Ok(mut v) = hex::decode(trimmed) else {
                 return ("400 Bad Request", wallet_error_json("invalid seed_hex"), false, 0);
             };
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&v);
-            (SecretBytes::new(arr), None)
+            zeroize_bytes(&mut v);
+            let s = SecretBytes::new(arr);
+            zeroize_bytes(&mut arr);
+            (s, None)
         };
 
         let Ok(mut w) = wallet.lock() else {
