@@ -28,6 +28,7 @@ pub mod shielded_leg;
 pub mod stealth_route;
 pub mod swap_leg;
 pub mod taproot_leg;
+pub mod utxo_htlc_leg;
 pub mod utxo_leg;
 pub mod watchtower;
 
