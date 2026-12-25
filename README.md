@@ -19,8 +19,11 @@ L2 and commerce stack.
 > — J.R. Willett, inventor of Mastercoin
 
 That was the HTTP era — every transfer on L1 in the clear. Mastercoin v2 is the
-HTTPS progression: touch Bitcoin L1 for sovereign issuance and settlement, and
-move everyday private circulation, atomic swaps, and bilateral commerce to L2.
+HTTPS progression: **one sovereign anchor, one protocol layer, every chain plugged in**:
+
+- **One anchor (Bitcoin L1):** Mastercoin is a protocol layer, not a competing L1 chain. Canonical issuance and settlement stay anchored to Bitcoin's finality and security.
+- **One protocol layer:** A quantum-safe Bitcoin L1 vault door ([QSB / PQSB, #65](doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md) — works on Bitcoin today without a soft fork; grinding applies only at the L1 vault boundary), everyday pool-less private hash-only STARK transfers ([Plonky3 `mscp1...` / `smscp1...`, #751](doc/mastercoin/ADDRESS-FORMATS.md) — zero grinding, zero central pool server, Signet rehearsal active and Mainnet parked behind [#306](https://github.com/mastercoin-MSC/mastercoin-core/issues/306)), and permissionless protocol-enforced bonded pegged currencies ([`PEG-DESIGN.md`, #38](doc/mastercoin/PEG-DESIGN.md) — no issuer whitelist, no unbacked printing, parked behind `PEGGED_FEATURE_BLOCK`).
+- **Every chain plugged in:** Pair-agnostic non-custodial atomic swaps (`mastercoin-swap`, BIP-340 Schnorr adaptors + cross-curve `secp256k1 ↔ ed25519` DLEQ proofs) and portable hash-only Plonky3 proofs let value move between Mastercoin and other blockchains without custodial bridges — keeping one canonical ledger anchored to Bitcoin.
 
 > **Experimental software:** `main` is an active integration branch (Bitcoin
 > Core 24.1 base; the Stage 0 full mainnet replay against `v0.12.0.1`

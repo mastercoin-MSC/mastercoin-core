@@ -1,6 +1,8 @@
 # Mastercoin Address Formats & When to Use Each One
 
-Mastercoin Core spans **Bitcoin L1**, **Quantum-Safe Bitcoin vaults (QSB / PQSB)**, and **two distinct private/shielded transfer layers**. This guide maps every address prefix in the codebase so users, operators, and agents never send the wrong address type for the wrong milestone or tool.
+Mastercoin Core is **one protocol layer anchored to Bitcoin L1** with trustless atomic-swap and STARK bridges outward to other chains. It spans **Bitcoin L1**, **Quantum-Safe Bitcoin vaults (QSB / PQSB)**, and **two distinct private/shielded transfer layers**. This guide maps every address prefix in the codebase so users, operators, and agents never send the wrong address type for the wrong milestone or tool.
+
+> **Architecture summary:** **Bitcoin L1 (`1...`/`3...`)** is the sovereign settlement anchor; **PQSB (`3...`/`2...`, #65)** is the L1 quantum-safe vault door (grinding applies only at this L1 boundary); and **pool-less Plonky3 (`mscp1...`/`smscp1...`, #751)** is the target everyday private, zero-grind, quantum-safe transfer address. The older ~2,050-char **`msc1...`/`tmsc1...`** format is the signet/prototype pool-based wallet.
 
 ---
 
