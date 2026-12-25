@@ -54,6 +54,9 @@ impl MockLndServer {
                             } else {
                                 format!(r#"{{"state":"{}","amt_paid_sat":"{}"}}"#, st.state, st.amt_sat)
                             }
+                        } else if req_line.starts_with("POST /v1/listinvoices") {
+                            // CLN lookup path; tests drive it via raw_override.
+                            st.raw_override.clone().unwrap_or_else(|| "{}".to_string())
                         } else if req_line.starts_with("POST /v2/invoices/settle") {
                             st.state = "SETTLED".to_string();
                             st.settled_preimage = Some(body.to_string());
@@ -222,4 +225,89 @@ fn test_lookup_invoice_memo_cannot_spoof_settled_state() {
     let (state, _paid) = leg.rpc.lookup_invoice(&payment_hash).expect("lookup");
     assert_eq!(format!("{state:?}"), "Open");
     assert!(matches!(leg.verify_lock(100_000), Err(SwapError::InvalidState(_))));
+}
+
+fn cln_leg_with_raw(raw: String, secret: &[u8]) -> (LightningSwapLeg, MockLndServer) {
+    let preimage = sha256(secret);
+    let payment_hash = sha256(&preimage);
+    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, 1_750_000_400, &payment_hash, 3600);
+    let st = Arc::new(Mutex::new(MockLndState {
+        state: "ACCEPTED".to_string(),
+        amt_sat: 0,
+        settled_preimage: None,
+        canceled: false,
+        raw_override: Some(raw),
+    }));
+    let srv = MockLndServer::start(st);
+    let leg = LightningSwapLeg {
+        network: LightningNetwork::Mainnet,
+        bolt11_invoice: inv,
+        expected_payment_hash: payment_hash,
+        rpc: LightningRpcClient::cln(srv.addr.clone()),
+    };
+    (leg, srv)
+}
+
+#[test]
+fn test_cln_verify_lock_rejects_underpayment_despite_face_amount() {
+    // Attack: CLN invoice face is 100_000 sats (amount_msat 100000000) but
+    // only 50_000 sats were received. Old code read the face as sats and
+    // verified; verify_lock must fail closed on the received amount.
+    let (leg, _srv) = cln_leg_with_raw(
+        r#"{"invoices":[{"amount_msat":100000000,"amount_received_msat":50000000,"status":"accepted"}]}"#.to_string(),
+        b"cln-underpayment-secret",
+    );
+    assert!(
+        matches!(leg.verify_lock(100_000), Err(SwapError::InvalidProof(_))),
+        "CLN underpaid hold invoice must not verify as locked"
+    );
+}
+
+#[test]
+fn test_cln_verify_lock_full_payment_receipt_is_received_sats() {
+    let (leg, _srv) = cln_leg_with_raw(
+        r#"{"invoices":[{"amount_msat":100000000,"amount_received_msat":100000000,"status":"accepted"}]}"#.to_string(),
+        b"cln-full-payment-secret",
+    );
+    let receipt = leg.verify_lock(100_000).expect("verify CLN accepted hold invoice");
+    assert_eq!(receipt.amount_atomic, 100_000, "receipt must be received sats, not msat face");
+}
+
+#[test]
+fn test_cln_verify_lock_missing_amount_received_fails_closed() {
+    let (leg, _srv) = cln_leg_with_raw(
+        r#"{"invoices":[{"amount_msat":100000000,"status":"accepted"}]}"#.to_string(),
+        b"cln-missing-received-secret",
+    );
+    assert!(
+        leg.verify_lock(100_000).is_err(),
+        "CLN response without amount_received_msat must fail closed"
+    );
+}
+
+#[test]
+fn test_lnd_verify_lock_missing_amt_paid_fails_closed_despite_value() {
+    // Attack: LND omits amt_paid_sat (zero-omission) but carries the face
+    // `value`. The face amount must not substitute for payment.
+    let preimage = sha256(b"lnd-missing-amt-paid-secret");
+    let payment_hash = sha256(&preimage);
+    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, 1_750_000_500, &payment_hash, 3600);
+    let st = Arc::new(Mutex::new(MockLndState {
+        state: "ACCEPTED".to_string(),
+        amt_sat: 100_000,
+        settled_preimage: None,
+        canceled: false,
+        raw_override: Some(r#"{"state":"ACCEPTED","value":"100000"}"#.to_string()),
+    }));
+    let srv = MockLndServer::start(st);
+    let leg = LightningSwapLeg {
+        network: LightningNetwork::Mainnet,
+        bolt11_invoice: inv,
+        expected_payment_hash: payment_hash,
+        rpc: LightningRpcClient::lnd(srv.addr.clone()),
+    };
+    assert!(
+        leg.verify_lock(100_000).is_err(),
+        "LND response without amt_paid_sat must fail closed"
+    );
 }

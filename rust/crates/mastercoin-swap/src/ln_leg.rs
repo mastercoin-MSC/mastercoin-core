@@ -385,6 +385,49 @@ fn parse_lnd_invoice_state(resp: &str) -> Result<LightningInvoiceState, SwapErro
     }
 }
 
+/// Extract a single exact JSON u64 field (`"key":123`, `"key":"123"`, or a
+/// CLN quoted millisatoshi string `"key":"123msat"`). Digits stop at the
+/// first non-digit, so an `msat` suffix is dropped. Returns `None` when the
+/// field is absent or carries no leading digits.
+fn extract_u64_field(json: &str, key: &str) -> Option<u64> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start().trim_start_matches('"');
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+/// Amount actually paid on an LND invoice, in sats. Only `amt_paid_sat`
+/// counts; the face field `value` must never substitute for payment (it is
+/// present even on unpaid invoices, and `amt_paid_sat` may be omitted by
+/// protobuf-JSON zero-omission). Absent `amt_paid_sat` fails closed.
+fn parse_lnd_paid_sats(resp: &str) -> Result<u64, SwapError> {
+    extract_u64_field(resp, "amt_paid_sat").ok_or_else(|| {
+        SwapError::Rpc(format!(
+            "missing LND amt_paid_sat field in response (face amount does not substitute for payment): {resp}"
+        ))
+    })
+}
+
+/// Amount actually received on a CLN invoice, in sats. Only
+/// `amount_received_msat` counts; `amount_msat` is the invoice face amount
+/// in millisatoshis and must never substitute for the received amount.
+/// Millisatoshis are converted with a checked divide by 1000, rounding
+/// down: a sub-sat remainder (<1000 msat) is not credited. Absent
+/// `amount_received_msat` fails closed.
+fn parse_cln_paid_sats(resp: &str) -> Result<u64, SwapError> {
+    let received_msat = extract_u64_field(resp, "amount_received_msat").ok_or_else(|| {
+        SwapError::Rpc(format!(
+            "missing CLN amount_received_msat field in response (face amount does not substitute for payment): {resp}"
+        ))
+    })?;
+    received_msat
+        .checked_div(1000)
+        .ok_or_else(|| SwapError::Rpc("CLN amount_received_msat conversion failed".into()))
+}
+
 /// Parse the invoice state from the exact CLN `status` field ONLY.
 fn parse_cln_invoice_state(resp: &str) -> Result<LightningInvoiceState, SwapError> {
     match extract_json_str_field(resp, "status").as_deref() {
@@ -605,9 +648,14 @@ impl LightningRpcClient {
             LightningBackend::LndRest => parse_lnd_invoice_state(&resp)?,
             LightningBackend::ClnRest => parse_cln_invoice_state(&resp)?,
         };
-        let value_sats = extract_u64_any(&resp, &["amt_paid_sat", "value", "amount_msat"])
-            .unwrap_or(0);
-        Ok((state, value_sats))
+        // Paid amount is per-backend and received-only: LND `amt_paid_sat`,
+        // CLN `amount_received_msat`/1000. Face fields (`value`,
+        // `amount_msat`) never substitute; a missing paid field fails closed.
+        let paid_sats = match self.backend {
+            LightningBackend::LndRest => parse_lnd_paid_sats(&resp)?,
+            LightningBackend::ClnRest => parse_cln_paid_sats(&resp)?,
+        };
+        Ok((state, paid_sats))
     }
 
     pub fn settle_hold_invoice(&self, preimage: &[u8; 32]) -> Result<(), SwapError> {
@@ -743,25 +791,6 @@ impl SwapLeg for LightningSwapLeg {
     }
 }
 
-fn extract_u64_any(json: &str, keys: &[&str]) -> Option<u64> {
-    for key in keys {
-        let needle = format!(r#""{key}""#);
-        let Some(idx) = json.find(&needle) else {
-            continue;
-        };
-        let rest = &json[idx + needle.len()..];
-        let Some(colon) = rest.find(':') else {
-            continue;
-        };
-        let after = rest[colon + 1..].trim_start().trim_start_matches('"');
-        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(v) = digits.parse::<u64>() {
-            return Some(v);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +846,45 @@ mod tests {
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("c0ffee-secret-hex"), "macaroon leaked in Debug: {dbg}");
         assert!(dbg.contains("[redacted]"));
+    }
+
+    #[test]
+    fn cln_paid_sats_uses_amount_received_not_face() {
+        // QA probe: face 100_000 sats, received 50_000 sats. Old code read
+        // `amount_msat` as sats (100_000_000) and passed any expectation.
+        let resp = r#"{"invoices":[{"amount_msat":100000000,"amount_received_msat":50000000,"status":"accepted"}]}"#;
+        assert_eq!(parse_cln_paid_sats(resp).unwrap(), 50_000);
+        assert!(parse_cln_paid_sats(resp).unwrap() < 100_000);
+    }
+
+    #[test]
+    fn cln_paid_sats_full_payment_converts_msat_to_sats() {
+        let resp = r#"{"invoices":[{"amount_msat":100000000,"amount_received_msat":100000000,"status":"accepted"}]}"#;
+        assert_eq!(parse_cln_paid_sats(resp).unwrap(), 100_000);
+        // CLN may quote msat values with an `msat` suffix.
+        let quoted = r#"{"invoices":[{"amount_msat":"100000000msat","amount_received_msat":"100000000msat","status":"paid"}]}"#;
+        assert_eq!(parse_cln_paid_sats(quoted).unwrap(), 100_000);
+        // Sub-sat remainder rounds down, never up.
+        let remainder = r#"{"invoices":[{"amount_received_msat":100000999,"status":"paid"}]}"#;
+        assert_eq!(parse_cln_paid_sats(remainder).unwrap(), 100_000);
+    }
+
+    #[test]
+    fn cln_paid_sats_missing_received_fails_closed() {
+        let resp = r#"{"invoices":[{"amount_msat":100000000,"status":"accepted"}]}"#;
+        assert!(matches!(parse_cln_paid_sats(resp), Err(SwapError::Rpc(_))));
+    }
+
+    #[test]
+    fn lnd_paid_sats_missing_amt_paid_fails_closed_despite_value() {
+        // `value` is the invoice face amount; it must not substitute when
+        // `amt_paid_sat` is absent (e.g. protobuf-JSON zero omission).
+        let resp = r#"{"state":"ACCEPTED","value":"100000"}"#;
+        assert!(matches!(parse_lnd_paid_sats(resp), Err(SwapError::Rpc(_))));
+        let paid = r#"{"state":"ACCEPTED","value":"100000","amt_paid_sat":"50000"}"#;
+        assert_eq!(parse_lnd_paid_sats(paid).unwrap(), 50_000);
+        let paid_num = r#"{"state":"SETTLED","amt_paid_sat":100000}"#;
+        assert_eq!(parse_lnd_paid_sats(paid_num).unwrap(), 100_000);
     }
 
     #[test]
