@@ -17,10 +17,15 @@ pub mod qsb;
 pub mod script;
 pub mod single_use;
 pub mod tx;
+pub mod uri;
 pub mod vote;
 pub mod vsize;
 
 pub use address::{Address, AddressKind, Network};
+pub use uri::{
+    MastercoinPaymentUri, PaymentRail, PaymentUriError, RecipientKind, UriNetwork,
+    MAX_PAYMENT_URI_LEN, MAX_URI_LABEL_BYTES, MAX_URI_MEMO_BYTES, MAX_URI_RAILS,
+};
 pub use dust::{
     get_dust_threshold, omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
     DEFAULT_MIN_RELAY_TX_FEE_SAT_PER_KVB,
