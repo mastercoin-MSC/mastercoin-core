@@ -1,11 +1,18 @@
-//! Encrypted P2P Commerce Links (`mastercoin://pay` & `mastercoin://escrow`),
+//! Signed P2P Commerce Links (`mastercoin://pay` & `mastercoin://escrow`),
 //! Zero-Dependency ISO/IEC 18004 QR Code Generator (Terminal UTF-8 + SVG),
 //! and Zero-Config Sovereign Node Bootstrap (`commerce_link`).
 //!
-//! Enables frictionless, non-custodial P2P payments and 2-of-3 escrow checkout links
-//! where buyers can pay from any supported rail (`btc-ln`, `arb-usdc`, `xmr`, `msc-shielded`)
-//! and sellers settle privately without middlemen or external crates.
+//! A `mastercoin://pay` link is a seller-signed direct-payment invoice. A
+//! `mastercoin://escrow` link is only a seller-signed *advertisement of proposed
+//! escrow terms* (arbiter, timeout, fee): it does not create an escrow, does not
+//! lock any funds, and carries no buyer key, funding transaction, release path,
+//! or pre-signed refund. Nothing in this module encrypts the link or any memo.
+//! Before paying, the buyer must separately construct and verify an enforceable
+//! escrow (for example via `crate::flow` funding plus a pre-signed `nLockTime`
+//! refund) using their own keys and inputs. A buyer who pays on the strength of
+//! the advertisement alone has no on-chain refund or release guarantee.
 
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
@@ -16,42 +23,56 @@ use mastercoin_wire::hex;
 const COMMERCE_LINK_DOMAIN: &[u8] = b"Mastercoin:CommerceLink:v1\0";
 const COMMERCE_URI_CS_DOMAIN: &[u8] = b"Mastercoin:CommerceLinkCS:v1\0";
 
+/// Minimum advertised escrow timeout, in Bitcoin blocks (about one hour).
+/// Anything shorter leaves no realistic window to fund, deliver, or dispute.
+pub const ESCROW_TIMEOUT_MIN_BLOCKS: u32 = 6;
+/// Maximum advertised escrow timeout, in Bitcoin blocks (about 700 days).
+/// Anything longer would lock a future escrow beyond a sane commerce horizon.
+pub const ESCROW_TIMEOUT_MAX_BLOCKS: u32 = 100_800;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommerceLinkKind {
-    /// Direct non-custodial P2P payment invoice (`mastercoin://pay?...`).
+    /// Direct P2P payment invoice (`mastercoin://pay?...`).
     DirectPay,
-    /// 1-click non-custodial 2-of-3 / 3-of-5 escrow checkout (`mastercoin://escrow?...`).
-    EscrowCheckout,
+    /// Seller-signed advertisement of proposed escrow terms (`mastercoin://escrow?...`).
+    /// This is not an escrow and creates no refund or release path by itself.
+    EscrowTermsAdvertisement,
 }
 
 impl CommerceLinkKind {
     pub fn scheme_prefix(&self) -> &'static str {
         match self {
             Self::DirectPay => "mastercoin://pay?",
-            Self::EscrowCheckout => "mastercoin://escrow?",
+            Self::EscrowTermsAdvertisement => "mastercoin://escrow?",
         }
     }
 
     pub fn tag_byte(&self) -> u8 {
         match self {
             Self::DirectPay => 1,
-            Self::EscrowCheckout => 2,
+            Self::EscrowTermsAdvertisement => 2,
         }
     }
 }
 
-/// Optional 2-of-3 escrow terms embedded inside a `mastercoin://escrow?...` link.
+/// Proposed escrow terms advertised inside a `mastercoin://escrow?...` link.
+///
+/// These fields are a seller's signed statement of terms they propose. They are
+/// not binding on-chain: there is no buyer key, funding output, release script,
+/// or pre-signed refund attached to them, and the arbiter named here has not
+/// agreed to anything by virtue of being named.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EscrowCheckoutTerms {
-    /// Compressed 33-byte `secp256k1` public key of the chosen escrow arbiter.
+pub struct AdvertisedEscrowTerms {
+    /// Compressed 33-byte `secp256k1` public key of the proposed escrow arbiter.
     pub arbiter_pubkey: [u8; 33],
-    /// Relative refund/dispute timeout in Bitcoin blocks.
+    /// Proposed refund/dispute timeout in Bitcoin blocks, bounded to
+    /// `ESCROW_TIMEOUT_MIN_BLOCKS..=ESCROW_TIMEOUT_MAX_BLOCKS`.
     pub timeout_blocks: u32,
     /// Advertised arbiter fee in basis points (100 = 1%).
     pub arbiter_fee_bps: u16,
 }
 
-/// Self-authenticating, seller-signed P2P invoice or 1-click escrow checkout link.
+/// Self-authenticating, seller-signed P2P invoice or escrow-terms advertisement link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommercePaymentLink {
     pub kind: CommerceLinkKind,
@@ -65,14 +86,17 @@ pub struct CommercePaymentLink {
     pub network: String,
     /// Rails accepted from the buyer (e.g. `["btc-ln", "arb-usdc", "xmr", "msc-shielded"]`).
     pub accepted_rails: Vec<String>,
-    /// Optional Tor v3 `.onion:port` private-link endpoint for encrypted negotiation.
+    /// Optional Tor v3 `.onion:port` private-link endpoint for follow-up negotiation.
     pub private_onion: Option<String>,
-    /// Optional 32-byte commitment to an encrypted memo/order specification.
+    /// Optional 32-byte hash commitment to a memo/order specification (hash only;
+    /// this module performs no encryption).
     pub memo_hash: Option<[u8; 32]>,
     /// Unix timestamp after which this invoice expires.
     pub expires_at_unix: u64,
-    /// Present iff `kind == CommerceLinkKind::EscrowCheckout`.
-    pub escrow: Option<EscrowCheckoutTerms>,
+    /// Proposed escrow terms, present iff
+    /// `kind == CommerceLinkKind::EscrowTermsAdvertisement`. Advertised terms
+    /// only; they do not by themselves create an enforceable escrow.
+    pub escrow_terms: Option<AdvertisedEscrowTerms>,
     /// DER-encoded ECDSA signature by `seller_pubkey` over [`Self::signing_digest`].
     pub signature: Vec<u8>,
 }
@@ -135,13 +159,18 @@ impl CommercePaymentLink {
         if self.expires_at_unix == 0 {
             return Err("expires_at_unix must be > 0".into());
         }
-        match (self.kind, &self.escrow) {
+        match (self.kind, &self.escrow_terms) {
             (CommerceLinkKind::DirectPay, None) => {}
-            (CommerceLinkKind::EscrowCheckout, Some(e)) => {
+            (CommerceLinkKind::EscrowTermsAdvertisement, Some(e)) => {
                 validate_compressed_pubkey(&e.arbiter_pubkey)
                     .map_err(|err| format!("invalid arbiter_pubkey: {err}"))?;
-                if e.timeout_blocks == 0 {
-                    return Err("escrow timeout_blocks must be > 0".into());
+                if !(ESCROW_TIMEOUT_MIN_BLOCKS..=ESCROW_TIMEOUT_MAX_BLOCKS)
+                    .contains(&e.timeout_blocks)
+                {
+                    return Err(format!(
+                        "advertised escrow timeout_blocks {} outside {ESCROW_TIMEOUT_MIN_BLOCKS}..={ESCROW_TIMEOUT_MAX_BLOCKS}",
+                        e.timeout_blocks
+                    ));
                 }
                 if e.arbiter_fee_bps > 1_000 {
                     return Err("escrow arbiter_fee_bps exceeds 10% cap (1000 bps)".into());
@@ -186,7 +215,7 @@ impl CommercePaymentLink {
             None => pre.push(0),
         }
         pre.extend_from_slice(&self.expires_at_unix.to_be_bytes());
-        match &self.escrow {
+        match &self.escrow_terms {
             Some(e) => {
                 pre.push(1);
                 pre.extend_from_slice(&e.arbiter_pubkey);
@@ -255,7 +284,7 @@ impl CommercePaymentLink {
         if let Some(ref mh) = self.memo_hash {
             body.push_str(&format!("&memo={}", hex::encode(mh)));
         }
-        if let Some(ref e) = self.escrow {
+        if let Some(ref e) = self.escrow_terms {
             body.push_str(&format!(
                 "&arb={}&to={}&fee={}",
                 hex::encode(&e.arbiter_pubkey),
@@ -275,7 +304,7 @@ impl CommercePaymentLink {
         let (kind, query) = if let Some(q) = trimmed.strip_prefix("mastercoin://pay?") {
             (CommerceLinkKind::DirectPay, q)
         } else if let Some(q) = trimmed.strip_prefix("mastercoin://escrow?") {
-            (CommerceLinkKind::EscrowCheckout, q)
+            (CommerceLinkKind::EscrowTermsAdvertisement, q)
         } else {
             return Err("URI must start with mastercoin://pay? or mastercoin://escrow?".into());
         };
@@ -301,10 +330,15 @@ impl CommercePaymentLink {
         let mut fee = None;
         let mut sig_hex = None;
 
+        let mut seen_keys: Vec<&str> = Vec::new();
         for pair in query.split('&') {
             let (k, v) = pair
                 .split_once('=')
                 .ok_or_else(|| "malformed query parameter".to_string())?;
+            if seen_keys.contains(&k) {
+                return Err(format!("duplicate commerce URI param '{k}'"));
+            }
+            seen_keys.push(k);
             match k {
                 "pk" => pk_hex = Some(v),
                 "asset" => asset = Some(v.to_string()),
@@ -340,30 +374,41 @@ impl CommercePaymentLink {
             None => None,
         };
 
-        let escrow = if kind == CommerceLinkKind::EscrowCheckout {
+        // Fail closed on cross-kind params: escrow-terms params have no meaning on a
+        // direct-pay link and must never be silently discarded there (two distinct
+        // URI strings would otherwise verify as the same signed link).
+        let escrow_terms = if kind == CommerceLinkKind::EscrowTermsAdvertisement {
             let arb_v =
                 hex::decode(arb_hex.ok_or("missing arb")?).map_err(|e| format!("bad arb: {e}"))?;
             if arb_v.len() != 33 {
                 return Err("arb must be 33 bytes".into());
             }
-            Some(EscrowCheckoutTerms {
+            Some(AdvertisedEscrowTerms {
                 arbiter_pubkey: arb_v.try_into().unwrap(),
                 timeout_blocks: timeout.ok_or("missing to")?,
                 arbiter_fee_bps: fee.ok_or("missing fee")?,
             })
         } else {
+            if arb_hex.is_some() || timeout.is_some() || fee.is_some() {
+                return Err(
+                    "escrow-terms params (arb/to/fee) are not allowed on a mastercoin://pay link"
+                        .into(),
+                );
+            }
             None
         };
 
         let signature =
             hex::decode(sig_hex.ok_or("missing sig")?).map_err(|e| format!("bad sig: {e}"))?;
 
-        let accepted_rails: Vec<String> = rails_csv
-            .ok_or("missing rails")?
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect();
+        let rails_raw = rails_csv.ok_or("missing rails")?;
+        let mut accepted_rails: Vec<String> = Vec::new();
+        for segment in rails_raw.split(',') {
+            if segment.is_empty() {
+                return Err("empty segment in rails list".into());
+            }
+            accepted_rails.push(segment.to_string());
+        }
 
         let link = Self {
             kind,
@@ -375,7 +420,7 @@ impl CommercePaymentLink {
             private_onion: onion,
             memo_hash,
             expires_at_unix: exp.ok_or("missing exp")?,
-            escrow,
+            escrow_terms,
             signature,
         };
         link.verify_at(now_unix)?;
@@ -881,18 +926,80 @@ pub struct SovereignBootstrapPlan {
     pub upstream_loopback_port: u16,
 }
 
+/// Return true only if `addr` answers a SOCKS5 greeting.
+///
+/// Connects within `timeout_ms`, sends `0x05 0x01 0x00` (version 5, one method,
+/// no-authentication) and requires the two-byte reply `0x05 0x00`. A bare TCP
+/// listener that is not a SOCKS5 proxy never satisfies this check.
+pub fn is_socks5_endpoint(addr: SocketAddr, timeout_ms: u64) -> bool {
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    socks5_no_auth_handshake(&mut stream)
+}
+
+/// Send the SOCKS5 greeting on an already-connected stream and require the
+/// `0x05 0x00` (version 5, no-authentication accepted) reply.
+fn socks5_no_auth_handshake<S: Read + Write>(stream: &mut S) -> bool {
+    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+        return false;
+    }
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).is_ok() && reply == [0x05, 0x00]
+}
+
+/// Reject a `data_dir` that could inject or corrupt `torrc` directives.
+///
+/// The value is interpolated unquoted into a `HiddenServiceDir` line, so any
+/// control character (CR, LF, tab, ...), whitespace, quote, or comment marker
+/// would let the caller smuggle in arbitrary further directives.
+fn validate_torrc_data_dir(data_dir: &str) -> Result<(), String> {
+    if data_dir.is_empty() {
+        return Err("data_dir must not be empty".into());
+    }
+    if data_dir
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '#' | '\\'))
+    {
+        return Err(
+            "data_dir contains characters that are unsafe in a torrc line (control, \
+             whitespace, quote, '#', or backslash)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Non-destructively probe standard local Tor SOCKS5 ports (`9050` daemon, `9150` Tor Browser)
 /// and generate a ready-to-paste `torrc` HiddenService configuration for `private-link-serve`.
+///
+/// The hidden service listens on `private_link_port` and forwards to the local
+/// service at `127.0.0.1:upstream_loopback_port`. Fails closed if `data_dir`
+/// could inject `torrc` directives or if either port is zero. A port is only
+/// reported in `detected_tor_socks5` after it answers a SOCKS5 greeting.
 pub fn generate_sovereign_bootstrap_plan(
     data_dir: &str,
     private_link_port: u16,
     upstream_loopback_port: u16,
     probe_timeout_ms: u64,
-) -> SovereignBootstrapPlan {
+) -> Result<SovereignBootstrapPlan, String> {
+    validate_torrc_data_dir(data_dir)?;
+    if private_link_port == 0 {
+        return Err("private_link_port must not be 0".into());
+    }
+    if upstream_loopback_port == 0 {
+        return Err("upstream_loopback_port must not be 0".into());
+    }
     let mut detected = None;
     for port in [9050u16, 9150u16] {
         let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(probe_timeout_ms)).is_ok() {
+        if is_socks5_endpoint(addr, probe_timeout_ms) {
             detected = Some(format!("127.0.0.1:{port}"));
             break;
         }
@@ -900,12 +1007,88 @@ pub fn generate_sovereign_bootstrap_plan(
     let torrc_hidden_service_snippet = format!(
         "HiddenServiceDir {data_dir}/tor_mastercoin_private_link\n\
 HiddenServiceVersion 3\n\
-HiddenServicePort {private_link_port} 127.0.0.1:{private_link_port}\n"
+HiddenServicePort {private_link_port} 127.0.0.1:{upstream_loopback_port}\n"
     );
-    SovereignBootstrapPlan {
+    Ok(SovereignBootstrapPlan {
         detected_tor_socks5: detected,
         torrc_hidden_service_snippet,
         private_link_port,
         upstream_loopback_port,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    /// In-memory stream that replays a fixed reply and records what was written,
+    /// so the SOCKS5 greeting check can be exercised without binding a socket.
+    struct MockStream {
+        reply: Vec<u8>,
+        pos: usize,
+        written: Vec<u8>,
+    }
+
+    impl MockStream {
+        fn new(reply: &[u8]) -> Self {
+            Self { reply: reply.to_vec(), pos: 0, written: Vec::new() }
+        }
+    }
+
+    impl Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (self.reply.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.reply[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn socks5_handshake_requires_a_real_socks5_reply() {
+        // A genuine SOCKS5 no-auth acceptance passes, and the exact greeting
+        // 0x05 0x01 0x00 must have been sent.
+        let mut socks = MockStream::new(&[0x05, 0x00]);
+        assert!(socks5_no_auth_handshake(&mut socks));
+        assert_eq!(socks.written, vec![0x05, 0x01, 0x00]);
+
+        // A non-SOCKS listener (here: an HTTP banner) must not be reported as
+        // Tor SOCKS5 even though the TCP connection itself succeeded.
+        let mut http = MockStream::new(b"HTTP/1.1 200 OK\r\n\r\n");
+        assert!(!socks5_no_auth_handshake(&mut http));
+        assert_eq!(http.written, vec![0x05, 0x01, 0x00]);
+
+        // "No acceptable methods", truncated, and empty replies also fail.
+        assert!(!socks5_no_auth_handshake(&mut MockStream::new(&[0x05, 0xff])));
+        assert!(!socks5_no_auth_handshake(&mut MockStream::new(&[0x05])));
+        assert!(!socks5_no_auth_handshake(&mut MockStream::new(&[])));
+    }
+
+    #[test]
+    fn torrc_data_dir_rejects_injection_characters() {
+        assert!(validate_torrc_data_dir("/var/lib/mastercoin").is_ok());
+        for bad in [
+            "/var/lib/x\nHiddenServicePort 1 127.0.0.1:1",
+            "/var/lib/x\rHiddenServiceDir /tmp/evil",
+            "/var/lib/x\ty",
+            "/var/lib/master coin",
+            "/var/lib/\"x",
+            "/var/lib/x#y",
+            "C:\\mastercoin",
+            "",
+        ] {
+            assert!(validate_torrc_data_dir(bad).is_err(), "data_dir {bad:?} must be rejected");
+        }
     }
 }
