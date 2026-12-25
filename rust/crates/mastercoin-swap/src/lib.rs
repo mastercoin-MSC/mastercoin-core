@@ -18,6 +18,7 @@ pub mod dest_rule;
 pub mod dleq;
 pub mod journal;
 pub mod live;
+pub mod ln_leg;
 pub mod monero_leg;
 pub mod omni_leg;
 pub mod omni_p2sh_leg;
