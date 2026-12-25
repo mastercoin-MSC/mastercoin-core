@@ -322,3 +322,153 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
         CounterpartySettlementStatus::Refunded { revealed_s_a_be, .. } if revealed_s_a_be == sa_be
     ));
 }
+
+/// Live end-to-end proof running our zero-dependency Rust `EvmAdapter` (RLP + EIP-1559 ECDSA +
+/// Solidity ABI + HTTP/1.1 JSON-RPC) against the REAL compiled `contracts/evm/MastercoinXmrEvmSwap.sol`
+/// deployed on a real EVM (`anvil --chain-id 421614 --port 18545` or Arbitrum Sepolia RPC).
+///
+/// Run with:
+/// `ANVIL_RPC=http://127.0.0.1:18545 ANVIL_ESCROW=0x... cargo test --release -p mastercoin-swap --test evm_adapter_slice3_e2e -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn test_evm_adapter_live_anvil_real_solidity_escrow() {
+    use mastercoin_swap::adapter::evm_rpc::{parse_eth_address, EvmRpcClient};
+    use mastercoin_swap::dleq::{
+        ed_reduce_mod_l, prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
+    };
+
+    let rpc_url = std::env::var("ANVIL_RPC").unwrap_or_else(|_| "http://127.0.0.1:18545".into());
+    let escrow_hex = std::env::var("ANVIL_ESCROW").expect("ANVIL_ESCROW=0x... required");
+    let escrow = parse_eth_address(&escrow_hex).expect("parse ANVIL_ESCROW");
+
+    // Standard Anvil test accounts #0 (Alice) and #1 (Bob)
+    let alice_sk_bytes: [u8; 32] =
+        hex::decode("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let bob_sk_bytes: [u8; 32] =
+        hex::decode("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let alice_sk = Scalar::from_be_bytes_exact(&alice_sk_bytes).unwrap();
+    let bob_sk = Scalar::from_be_bytes_exact(&bob_sk_bytes).unwrap();
+    let alice_addr = commitment_from_secp_point(mul_g_ct(alice_sk)).unwrap();
+    let bob_addr = commitment_from_secp_point(mul_g_ct(bob_sk)).unwrap();
+
+    let rpc = EvmRpcClient::new(rpc_url.clone());
+    let latest_blk = rpc.eth_get_block_by_tag("latest").expect("latest block");
+    let arb_sep = chain_by_id(421614).unwrap();
+    let (t0, t1) = timelocks_for(arb_sep, latest_blk.timestamp);
+
+    let alice = EvmAdapter::new(421614, rpc_url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(alice_sk);
+    let bob = EvmAdapter::new(421614, rpc_url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(bob_sk);
+
+    // -----------------------------------------------------------------------
+    // SWAP 1: HAPPY PATH (Native ETH lock -> verify -> setReady -> claim s_b -> O(1) extract)
+    // -----------------------------------------------------------------------
+    let (secret_a, sa_secp, sa_ed) = generate_adaptor_secret();
+    let (secret_b, sb_secp, sb_ed) = generate_adaptor_secret();
+    let sa_be = secret_a.to_secp_scalar().to_be_bytes();
+    let sb_be = secret_b.to_secp_scalar().to_be_bytes();
+
+    let refund_commitment = commitment_from_secp_point(mul_g_ct(secret_a.to_secp_scalar())).unwrap();
+    let claim_commitment = commitment_from_secp_point(mul_g_ct(secret_b.to_secp_scalar())).unwrap();
+
+    let params = EvmLockParams {
+        chain_id: 421614,
+        escrow,
+        asset: [0u8; 20], // Native ETH
+        amount_atomic: 100_000_000_000_000_000, // 0.1 ETH
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 50_000_000_000,
+        depositor: alice_addr,
+        recipient: bob_addr,
+        claim_commitment,
+        refund_commitment,
+        t0,
+        t1,
+        quote_nonce: sha256(b"live-anvil-happy-swap-v1"),
+    };
+
+    // Prove & verify 128-round cross-curve DLEQ bound to EvmAdapter domain context
+    let ctx_b = bob.dleq_domain_context(&params, b"recipient");
+    let (p_secp, p_ed, dleq_b) =
+        prove_cross_curve_dleq(&secret_b, &ctx_b, DEFAULT_DLEQ_ROUNDS).expect("prove DLEQ");
+    assert_eq!(p_secp, sb_secp);
+    assert_eq!(p_ed, sb_ed);
+    assert!(verify_cross_curve_dleq(&sb_secp, &sb_ed, &dleq_b, &ctx_b));
+
+    let (handle, _env) = alice.fund_counterparty_lock(&params).expect("live anvil lock()");
+    println!(
+        "[LIVE-ANVIL-EVM] Swap 1 locked: tx={} swap_id=0x{} nonce={}",
+        handle.lock_tx_hash,
+        hex::encode(&handle.swap_id),
+        handle.nonce
+    );
+
+    // Advance Anvil blocks so the "safe" finality head includes lock_block
+    let _ = rpc.call_raw("anvil_mine", "[32]");
+
+    let verified = bob
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect("live anvil verify_lock_finalized");
+    println!(
+        "[LIVE-ANVIL-EVM] Swap 1 verified finalized at block={}",
+        verified.finalized_at_height_or_slot
+    );
+
+    let ready_tx = alice
+        .signal_xmr_locked_ready(&params, &handle)
+        .expect("live anvil setReady()")
+        .unwrap();
+    println!("[LIVE-ANVIL-EVM] Swap 1 setReady tx={ready_tx}");
+
+    let claim_tx = bob
+        .claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .expect("live anvil claim() with real EVM ecrecover!");
+    println!("[LIVE-ANVIL-EVM] Swap 1 claim tx={claim_tx}");
+    let _ = rpc.call_raw("anvil_mine", "[32]");
+
+    let status = alice
+        .inspect_settlement(&params, &handle)
+        .expect("live anvil inspect_settlement");
+    let CounterpartySettlementStatus::Claimed { revealed_s_b_be, .. } = status else {
+        panic!("expected Claimed on real anvil, got {status:?}");
+    };
+    assert_eq!(revealed_s_b_be, sb_be);
+    let sa_ed_le = ed_reduce_mod_l(U256::from_be_bytes(&sa_be)).to_le_bytes();
+    let combined_xmr = combine_monero_spend_keys(Some(&sa_ed_le), &revealed_s_b_be).unwrap();
+    println!(
+        "[LIVE-ANVIL-EVM] Swap 1 O(1) revealedSecret verified -> 2-of-2 Monero spend pk={}",
+        hex::encode(&monero_public_from_secret_le(&combined_xmr))
+    );
+
+    // -----------------------------------------------------------------------
+    // SWAP 2: EARLY-ABORT REFUND PATH (lock -> refund with s_a -> Bob recovers s_a)
+    // -----------------------------------------------------------------------
+    let mut params2 = params.clone();
+    params2.quote_nonce = sha256(b"live-anvil-refund-swap-v1");
+    let (handle2, _) = alice
+        .fund_counterparty_lock(&params2)
+        .expect("live anvil lock() swap 2");
+    let refund_tx = alice
+        .refund_with_secret_s_a(&params2, &handle2, &sa_be, None)
+        .expect("live anvil refund() with real EVM ecrecover!");
+    println!("[LIVE-ANVIL-EVM] Swap 2 early-abort refund tx={refund_tx}");
+    let _ = rpc.call_raw("anvil_mine", "[32]");
+
+    let refund_status = bob
+        .inspect_settlement(&params2, &handle2)
+        .expect("live anvil inspect refund");
+    assert!(matches!(
+        refund_status,
+        CounterpartySettlementStatus::Refunded { revealed_s_a_be, .. } if revealed_s_a_be == sa_be
+    ));
+    println!("[LIVE-ANVIL-EVM] Swap 2 O(1) revealedSecret s_a recovered by Bob! ALL PASS!");
+}
