@@ -1330,11 +1330,15 @@ pub fn ecdsa_sign_recoverable(
     let z = Scalar::from_be_bytes_mod_n(msg_hash);
     let mut sk_bytes = sk.to_be_bytes();
     for counter in 0u32..64 {
-        let k_hash = tagged_hash(
+        let mut k_hash = tagged_hash(
             b"Mastercoin:ECDSA:Nonce:v1",
             &[&sk_bytes, msg_hash, &counter.to_be_bytes()],
         );
         let mut k = Scalar::from_be_bytes_mod_n(&k_hash);
+        for b in k_hash.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         if k.is_zero() {
             continue;
         }
@@ -1345,16 +1349,18 @@ pub fn ecdsa_sign_recoverable(
         }
         let rx_bytes = r_pt.x_only_bytes();
         let r = Scalar::from_be_bytes_mod_n(&rx_bytes);
-        if r.is_zero() {
+        // Defensive hygiene: retry if r == 0 or if r_pt.x >= N (wrapped mod N).
+        if r.is_zero() || r.to_be_bytes() != rx_bytes {
             k.zeroize();
             continue;
         }
-        let Some(k_inv) = k.invert() else {
+        let Some(mut k_inv) = k.invert() else {
             k.zeroize();
             continue;
         };
         k.zeroize();
         let mut s = k_inv.mul(z.add(r.mul(sk)));
+        k_inv.zeroize();
         if s.is_zero() {
             continue;
         }

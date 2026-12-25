@@ -6,10 +6,32 @@ use std::io::{Read, Write};
 
 use mastercoin_wire::hex;
 
-use crate::btc_rpc::connect_tcp_or_socks5;
+use crate::btc_rpc::connect_tcp_or_socks5_isolated;
+use crate::dleq::fill_os_random;
 use crate::monero_leg::keccak256;
 use crate::secp340::{ecdsa_sign_recoverable, Scalar};
 use crate::swap_leg::SwapError;
+
+/// Maximum EVM JSON-RPC HTTP response size (4 MiB) to prevent OOM DoS from untrusted endpoints.
+pub const MAX_EVM_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read an EVM RPC HTTP response with a strict upper bound, failing closed if exceeded.
+pub fn read_bounded_evm_response<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, SwapError> {
+    let mut resp = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut resp)
+        .map_err(|e| SwapError::Rpc(format!("evm rpc read: {e}")))?;
+    if resp.len() > max_bytes {
+        return Err(SwapError::Rpc(format!(
+            "evm rpc response exceeded {max_bytes}-byte cap"
+        )));
+    }
+    Ok(resp)
+}
 
 // ---------------------------------------------------------------------------
 // Minimal RLP Encoder (EIP-1559 Type-2 Transactions)
@@ -288,8 +310,11 @@ pub enum EvmSwapStage {
 
 impl EvmSwapStage {
     pub fn from_abi_word(bytes: &[u8]) -> Result<Self, SwapError> {
-        if bytes.len() < 32 {
-            return Err(SwapError::Rpc("short ABI response for Stage".into()));
+        if bytes.len() != 32 || !bytes[..31].iter().all(|&b| b == 0) {
+            return Err(SwapError::Rpc(
+                "invalid ABI uint8 word for Stage (expected 32 bytes with zero upper 31 bytes)"
+                    .into(),
+            ));
         }
         match bytes[31] {
             0 => Ok(EvmSwapStage::Invalid),
@@ -316,20 +341,29 @@ pub struct EvmBlockHeader {
 pub struct EvmRpcClient {
     pub url: String,
     pub socks5_proxy: Option<String>,
+    pub isolation_token: String,
     pub timeout_ms: u64,
 }
 
 impl EvmRpcClient {
     pub fn new(url: impl Into<String>) -> Self {
+        let mut tok = [0u8; 16];
+        fill_os_random(&mut tok);
         Self {
             url: url.into(),
             socks5_proxy: None,
+            isolation_token: format!("mc-evm-{}", hex::encode(&tok)),
             timeout_ms: 30_000,
         }
     }
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.socks5_proxy = Some(proxy.into());
+        self
+    }
+
+    pub fn with_isolation_token(mut self, token: impl Into<String>) -> Self {
+        self.isolation_token = token.into();
         self
     }
 
@@ -363,15 +397,16 @@ impl EvmRpcClient {
             "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let mut stream =
-            connect_tcp_or_socks5(&host_port, self.socks5_proxy.as_deref(), self.timeout_ms)?;
+        let mut stream = connect_tcp_or_socks5_isolated(
+            &host_port,
+            self.socks5_proxy.as_deref(),
+            self.timeout_ms,
+            Some(&self.isolation_token),
+        )?;
         stream
             .write_all(req.as_bytes())
             .map_err(|e| SwapError::Rpc(format!("evm rpc write: {e}")))?;
-        let mut resp = Vec::new();
-        stream
-            .read_to_end(&mut resp)
-            .map_err(|e| SwapError::Rpc(format!("evm rpc read: {e}")))?;
+        let resp = read_bounded_evm_response(&mut stream, MAX_EVM_RPC_RESPONSE_BYTES)?;
         let text = String::from_utf8(resp)
             .map_err(|e| SwapError::Rpc(format!("evm rpc non-utf8: {e}")))?;
         let (headers, resp_body) = text
@@ -380,6 +415,14 @@ impl EvmRpcClient {
         let status = headers.lines().next().unwrap_or("");
         if !status.contains(" 200 ") {
             return Err(SwapError::Rpc(format!("evm HTTP error: {status}")));
+        }
+        if headers.lines().skip(1).any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+        }) {
+            return Err(SwapError::Rpc(
+                "EvmRpcClient refuses HTTP Transfer-Encoding: chunked responses".into(),
+            ));
         }
         if resp_body.contains(r#""error""#) && !resp_body.contains(r#""error":null"#) {
             return Err(SwapError::Rpc(format!("evm JSON-RPC error: {resp_body}")));

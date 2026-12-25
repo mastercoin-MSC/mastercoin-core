@@ -11,7 +11,8 @@ use mastercoin_swap::adapter::evm::{
     commitment_from_secp_point, timelocks_for, chain_by_id, EvmAdapter, EvmLockParams,
 };
 use mastercoin_swap::adapter::evm_rpc::{
-    abi_selector, compute_evm_swap_id, Eip1559Tx, EvmSwapTuple,
+    abi_selector, compute_evm_swap_id, read_bounded_evm_response, Eip1559Tx, EvmRpcClient,
+    EvmSwapStage, EvmSwapTuple,
 };
 use mastercoin_swap::adapter::{CounterpartySettlementAdapter, CounterpartySettlementStatus};
 use mastercoin_swap::dleq::generate_adaptor_secret;
@@ -471,4 +472,57 @@ fn test_evm_adapter_live_anvil_real_solidity_escrow() {
         CounterpartySettlementStatus::Refunded { revealed_s_a_be, .. } if revealed_s_a_be == sa_be
     ));
     println!("[LIVE-ANVIL-EVM] Swap 2 O(1) revealedSecret s_a recovered by Bob! ALL PASS!");
+}
+
+#[test]
+fn test_evm_rpc_security_bounds_abi_strictness_chunked_reject_and_tor_isolation() {
+    // 1. B-1 regression: bounded response reader accepts <= cap and fails closed above cap
+    let ok_data = vec![b'x'; 256];
+    assert_eq!(
+        read_bounded_evm_response(&ok_data[..], 256).unwrap().len(),
+        256
+    );
+    let oversized = vec![b'x'; 257];
+    assert!(
+        read_bounded_evm_response(&oversized[..], 256).is_err(),
+        "oversized EVM RPC response must fail closed"
+    );
+
+    // 2. Strict ABI uint8 Stage word decoding (must be exactly 32 bytes with zero upper 31 bytes)
+    let mut valid_word = [0u8; 32];
+    valid_word[31] = 2;
+    assert_eq!(
+        EvmSwapStage::from_abi_word(&valid_word).unwrap(),
+        EvmSwapStage::Ready
+    );
+    let mut dirty_upper = [0u8; 32];
+    dirty_upper[0] = 1;
+    dirty_upper[31] = 2;
+    assert!(EvmSwapStage::from_abi_word(&dirty_upper).is_err());
+    let mut trailing = vec![0u8; 33];
+    trailing[31] = 2;
+    assert!(EvmSwapStage::from_abi_word(&trailing).is_err());
+
+    // 3. Reject HTTP Transfer-Encoding: chunked responses fail-closed
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut req = [0u8; 4096];
+            let _ = s.read(&mut req);
+            let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let rpc = EvmRpcClient::new(format!("http://{addr}"));
+    let err = rpc.eth_chain_id().expect_err("chunked response must fail closed");
+    assert!(err.to_string().contains("chunked"));
+    let _ = srv.join();
+
+    // 4. Unique per-session Tor stream isolation tokens + explicit override
+    let c1 = EvmRpcClient::new("http://127.0.0.1:8545");
+    let c2 = EvmRpcClient::new("http://127.0.0.1:8545");
+    assert_ne!(c1.isolation_token, c2.isolation_token);
+    let c3 = c1.with_isolation_token("custom-swap-42");
+    assert_eq!(c3.isolation_token, "custom-swap-42");
 }
