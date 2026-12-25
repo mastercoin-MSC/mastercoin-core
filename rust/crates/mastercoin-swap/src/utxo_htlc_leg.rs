@@ -9,7 +9,7 @@
 use mastercoin_wire::base58;
 use mastercoin_wire::hash::{hash160, sha256, sha256d};
 use mastercoin_wire::hex;
-use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
+use mastercoin_wire::tx::{write_compact_size, OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
 
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 use crate::taproot_leg::push_script_num;
@@ -192,12 +192,32 @@ pub struct LegacyUtxoHtlcLeg {
 }
 
 impl LegacyUtxoHtlcLeg {
-    /// Compute the legacy P2SH sighash (`SHA256d(tx_with_redeem_script || sighash_type_le32)`).
+    /// Compute the P2SH sighash for this leg's single-input / single-output spend.
+    ///
+    /// - BCH: exact BIP-143 `SIGHASH_FORKID` (`0x41`) digest (QA finding B-1).
+    /// - Zcash transparent: fail closed with `InvalidState` — ZIP-244 uses a
+    ///   BLAKE2b sighash, so silently emitting a SHA-256d digest would be
+    ///   consensus-invalid (QA finding B-1).
+    /// - DOGE / DASH: legacy `SHA256d(tx_with_redeem_script || sighash_type_le32)`.
     pub fn legacy_sighash(&self, lock_time: u32, sequence: u32, dest_spk: &[u8]) -> Result<[u8; 32], SwapError> {
+        if matches!(
+            self.descriptor.chain,
+            LegacyUtxoChain::ZcashTransparentMainnet | LegacyUtxoChain::ZcashTransparentTestnet
+        ) {
+            return Err(SwapError::InvalidState(
+                "Zcash transparent sighash not implemented: ZIP-244 BLAKE2b sighash required; refusing to emit a consensus-invalid SHA-256d digest".into(),
+            ));
+        }
         if self.funding_amount_atomic <= self.fee_atomic {
             return Err(SwapError::InvalidProof(
                 "funding_amount_atomic must exceed fee_atomic".into(),
             ));
+        }
+        if matches!(
+            self.descriptor.chain,
+            LegacyUtxoChain::BitcoinCashMainnet | LegacyUtxoChain::BitcoinCashTestnet
+        ) {
+            return Ok(self.bip143_forkid_sighash(lock_time, sequence, dest_spk));
         }
         let tx = Transaction {
             version: 1,
@@ -216,6 +236,39 @@ impl LegacyUtxoHtlcLeg {
         let mut pre = tx.serialize();
         pre.extend_from_slice(&(self.descriptor.chain.sighash_type() as u32).to_le_bytes());
         Ok(sha256d(&pre))
+    }
+
+    /// BIP-143 digest with `SIGHASH_ALL | SIGHASH_FORKID` (`0x41`), as BCH requires:
+    /// `SHA256d(nVersion || hashPrevouts || hashSequence || outpoint || scriptCode
+    /// || value_le64 || nSequence || hashOutputs || nLocktime || sighash_type_le32)`.
+    /// This leg has exactly one input and one output, so the BIP-143
+    /// `hashPrevouts` / `hashSequence` / `hashOutputs` are over that single pair.
+    fn bip143_forkid_sighash(&self, lock_time: u32, sequence: u32, dest_spk: &[u8]) -> [u8; 32] {
+        let mut outpoint = Vec::with_capacity(36);
+        outpoint.extend_from_slice(&self.funding_outpoint.txid);
+        outpoint.extend_from_slice(&self.funding_outpoint.vout.to_le_bytes());
+        let hash_prevouts = sha256d(&outpoint);
+        let hash_sequence = sha256d(&sequence.to_le_bytes());
+        let mut output = Vec::new();
+        output.extend_from_slice(&(self.funding_amount_atomic - self.fee_atomic).to_le_bytes());
+        write_compact_size(&mut output, dest_spk.len());
+        output.extend_from_slice(dest_spk);
+        let hash_outputs = sha256d(&output);
+
+        let mut pre = Vec::new();
+        pre.extend_from_slice(&1i32.to_le_bytes()); // nVersion
+        pre.extend_from_slice(&hash_prevouts);
+        pre.extend_from_slice(&hash_sequence);
+        pre.extend_from_slice(&outpoint);
+        // scriptCode: CompactSize-prefixed redeemScript (the P2SH script being spent).
+        write_compact_size(&mut pre, self.descriptor.redeem_script.len());
+        pre.extend_from_slice(&self.descriptor.redeem_script);
+        pre.extend_from_slice(&self.funding_amount_atomic.to_le_bytes()); // value of the UTXO spent
+        pre.extend_from_slice(&sequence.to_le_bytes()); // nSequence
+        pre.extend_from_slice(&hash_outputs);
+        pre.extend_from_slice(&lock_time.to_le_bytes()); // nLocktime
+        pre.extend_from_slice(&(self.descriptor.chain.sighash_type() as u32).to_le_bytes());
+        sha256d(&pre)
     }
 }
 
@@ -237,6 +290,15 @@ impl SwapLeg for LegacyUtxoHtlcLeg {
     }
 
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+        // N-1: a lock is not verified until it reaches min_confs confirmations.
+        if self.funding_confirmations < self.min_confs {
+            return Err(SwapError::InvalidProof(format!(
+                "{} HTLC under-confirmed: have {} confirmations, need {}",
+                self.asset_symbol(),
+                self.funding_confirmations,
+                self.min_confs
+            )));
+        }
         if self.funding_amount_atomic < expected_amount {
             return Err(SwapError::InvalidProof(format!(
                 "{} HTLC underfunded: have {}, expected {}",
