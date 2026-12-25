@@ -15,6 +15,20 @@ proposes a default, gives its rationale, and marks it **OPEN** for
 maintainer ratification instead of presenting it as settled. §11 lists
 every such open question by name.
 
+**Revision (Antony's dedication ruling, 22 Dec 2026; applied
+20261225-0233):** the dedication **hash goes on-ledger ONLY**. The
+readable dedication text lives **off-ledger**, signed by the sponsor's
+brand key, and is rendered by display layers after they verify it
+against the on-ledger hash. No dedication text — and no user-readable
+string payload of any kind — goes on-chain or into the anchored
+record. Earlier drafts of this spec carried the signed attribution
+block (display string included) inside the epoch record committed to
+by the anchor; §2 is rewritten to the hash-only construction, and
+every section that relied on the in-record block (§0, §1.1, §2.1–§2.6,
+§3.4, §4, §6.1, §6.3, §6.4, §7.2, §8, §9) is updated to match. The rest
+of the design (anyone-can-pay, custody-free, banking/pacing) is
+unchanged in substance.
+
 **Purpose and timing.** The sponsor role is designed into the ledger
 *before* the ledger's daemon-wiring slice is written, so that slice
 implements sponsorship instead of retrofitting it. §9 is the wiring
@@ -36,10 +50,11 @@ party may be both sponsor and relayer (run your own relayer with your
 own coins), or a sponsor may fund a relayer someone else operates.
 
 In return the sponsor gets exactly one thing: **permanent,
-tamper-proof, forge-proof attribution inside the epoch record the
-anchor commits to** — name or URL plus the sponsor's signature over the
-epoch identifier. No tokens, no returns, no governance weight. The
-honour is the record (§2, §4).
+tamper-proof, forge-proof attribution** — a dedication *hash* inside
+the epoch record the anchor commits to, and the readable dedication
+text (name or URL) held **off-ledger**, signed by the sponsor's brand
+key, verifiable by anyone against that hash (§2). No tokens, no
+returns, no governance weight. The honour is the record (§2, §4).
 
 The load-bearing invariant, stated once here and enforced in every
 section below:
@@ -58,8 +73,11 @@ section below:
   identified by an *epoch identifier* (§2.1) and summarised by a state
   commitment (state root). The epoch is the unit that gets anchored.
 - **Epoch record:** the off-chain record describing one epoch — its
-  identifier, state commitment, and attribution block (§2.2). The
-  anchor commits to this record; the record is not itself on L1.
+  identifier, state commitment, and dedication commitment (§2.2): a
+  32-byte hash of the off-ledger dedication payload. The anchor
+  commits to this record; the record is not itself on L1, and it
+  carries no readable dedication text — the text lives only in the
+  off-ledger payload (§2.2).
 - **Anchor:** the L1 Bitcoin transaction that commits to an epoch
   record. On `main` today the anchor format is the 48-byte pool-bound
   `MSC1` payload (`"MSC1" || pool_tag_8 || epoch_u32 || state_root_32`
@@ -106,7 +124,7 @@ hold. Wording is normative (MUST / MUST NOT).
    published addresses for the purpose of paying anchor fees; it
    holds no ledger assets, no holder keys, and no sponsor keys.
 5. **Attribution never gates validity.** A missing, malformed,
-   unsigned, or forged-looking attribution block MUST NOT change
+   unsigned, or forged-looking dedication payload MUST NOT change
    whether an epoch, a state transition, or an exit is valid.
    Attribution affects only what a display layer may show (§2.4,
    §6.3).
@@ -124,7 +142,7 @@ also operates ledger infrastructure holds those roles separately; this
 spec governs only the paying role, and no section below may be read as
 granting the paying role any other power.
 
-## 2. In-record attribution (Antony's mechanism)
+## 2. Dedication: hash on-ledger, text off-ledger (Antony's mechanism)
 
 ### 2.1 Epoch identifier
 
@@ -141,12 +159,13 @@ shape now in flight:
 - It MUST be computable by any verifier from public epoch data, so a
   sponsor signature over it (§2.2) can be checked by anyone, forever,
   without trusting the relayer that published it.
-- It MUST NOT bind the attribution block. Attribution is *about* the
-  epoch; including attribution in the identifier would let two records
-  for the same epoch differ only in who claims credit, and would make
-  the sponsor's signature self-referential. The anchor commits to
-  identifier + attribution together (§2.3) precisely so the pairing is
-  fixed without contaminating the identifier.
+- It MUST NOT bind the dedication payload or its commitment.
+  Dedication is *about* the epoch; including it in the identifier
+  would let two records for the same epoch differ only in who claims
+  credit, and would make the sponsor's signature self-referential.
+  The anchor commits to identifier + dedication commitment together
+  (§2.3) precisely so the pairing is fixed without contaminating the
+  identifier.
 
 **OPEN (ledger dependency).** The byte layout of the epoch identifier
 belongs to the ledger-core spec (`LEDGER-CORE-SPEC.md`, Slice A,
@@ -162,36 +181,57 @@ identifier commits to `(pool_tag, epoch_u32, state_root)` exactly as
 the network and previous-identifier binding above if the ledger's
 definition does not already provide them.
 
-### 2.2 The attribution block
+### 2.2 The dedication commitment and the off-ledger payload
 
-The epoch record carries one **attribution block**: a sponsor set
-(§2.4) in which each entry is:
+The epoch record carries exactly one dedication artefact: a 32-byte
+**dedication commitment**,
+
+```
+dedication_commitment = H(DEDICATION_DOMAIN || canonical(dedication_payload))
+```
+
+where `DEDICATION_DOMAIN` is a fixed, versioned, Mastercoin-specific
+tag (proposed: `"Mastercoin:SponsorDedication:v1"`). That hash is the
+**only** dedication content on-ledger or in the anchored record. The
+readable dedication text is **never** in the epoch record, never in
+the anchor, and never in any anchored commitment preimage beyond its
+hash.
+
+The **dedication payload** itself lives **off-ledger**: a sponsor set
+(§2.4) published by the relayer alongside the epoch record (and
+archivable by anyone), in which each entry is:
 
 | Field | Meaning | Rules |
 |---|---|---|
-| `display` | Sponsor's chosen name and/or URL, UTF-8 | MAY be empty (anonymous, §2.4). Length-capped (§2.6). Factual record content; rendering policy is a display-layer matter (§6.4) |
-| `pubkey` | Sponsor's attribution public key | The key whose signature proves the claim. May be a dedicated attribution key; MUST NOT be required to be a fee-paying or asset-holding key |
-| `sig` | Signature over the epoch identifier | Domain-separated (§2.2.1). An entry without a valid `sig` is not an attribution; it is unverified text and display layers MUST NOT present it as one |
+| `display` | Sponsor's chosen name and/or URL, UTF-8 | MAY be empty (anonymous, §2.4). Length-capped (§2.6). Off-ledger content only; rendering policy is a display-layer matter (§6.4) |
+| `pubkey` | Sponsor's brand (attribution) public key | The key whose signature proves the claim. May be a dedicated brand key; MUST NOT be required to be a fee-paying or asset-holding key |
+| `sig` | Brand-key signature over the epoch identifier **and this entry** | Domain-separated (§2.2.1). An entry without a valid `sig` is not an attribution; it is unverified text and display layers MUST NOT present it as one |
 | `weight` | Share of the epoch's sponsorship (sponsor sets only) | Non-negative integer; set weights sum to the epoch's total. Used for proportional attribution (§2.4). Omitted or `1` for a sole sponsor |
 | `span` | Banked span `(first_epoch, last_epoch)` this entry belongs to, if any | Present when the entry is one epoch of a banked run (§2.5). The span is cited as a span, not re-listed per epoch |
 
-The block lives **inside the epoch record that the anchor commits to**
-— never as raw bytes in the L1 transaction. The L1 anchor stays one
-commitment output: attribution adds zero vB to the anchor (§2.3).
+The L1 anchor stays one commitment output: the dedication commitment
+is a fixed 32 bytes inside the record digest (§2.3), so dedication
+adds zero vB to the anchor. A display layer renders a dedication only
+after fetching the payload, recomputing its hash against the
+on-ledger commitment, and verifying each entry's brand-key signature
+(§2.3, §6.3).
 
 #### 2.2.1 Signature requirement (forge-proofing)
 
-`sponsig = Sign(sponsor_key, DOMAIN || epoch_id)` where `DOMAIN` is a
-fixed, versioned, Mastercoin-specific tag (proposed:
-`"Mastercoin:SponsorAttribution:v1"`), so an attribution signature can
-never be replayed as a signature for any other purpose, and a
-signature made for any other purpose can never be presented as an
-attribution. The signed message is the epoch identifier only. It
-deliberately does not include the display string: the sponsor asserts
-"I sponsored epoch X", and the anchor's commitment binds *which*
-display string travelled with that assertion (§2.3). A relayer that
-swaps the display string after the fact breaks the commitment and is
-detected.
+`sponsig = Sign(brand_key, DOMAIN || epoch_id || canonical(entry))`
+where `DOMAIN` is a fixed, versioned, Mastercoin-specific tag
+(proposed: `"Mastercoin:SponsorAttribution:v1"`) and `canonical(entry)`
+is the canonical encoding (§2.3) of the payload entry with the `sig`
+field omitted. An attribution signature can therefore never be
+replayed as a signature for any other purpose, and a signature made
+for any other purpose can never be presented as an attribution. The
+signed message deliberately **includes the entry itself** — display
+string included — because the text no longer travels inside the
+anchored record: the sponsor's brand key asserts "I sponsored epoch
+X, and this is my dedication text", and the on-ledger dedication
+commitment (§2.2) binds *which payload* that assertion belongs to. A
+relayer that swaps the display string after the fact breaks both the
+signature and the commitment hash, and is detected on either check.
 
 **OPEN (scheme).** The signature scheme and key encoding are not
 chosen by the brief. This spec recommends BIP-340 Schnorr over
@@ -209,44 +249,55 @@ Q2.
 ### 2.3 How the anchor commits (tamper-proofing, anchor stays ~170 vB)
 
 The anchor commits to the epoch record, and the epoch record contains
-the attribution block, in this order:
+the dedication commitment — the payload's hash, never the payload —
+in this order:
 
 ```
-epoch_id        = H(network || pool || seq || prev_id || state_root)   (§2.1)
-record_digest   = H(RECORD_DOMAIN || epoch_id || canonical(attribution_block))
-anchor_payload  = commitment to record_digest (and, on the MSC1 line,
-                  the existing pool_tag || epoch || state_root fields)
+epoch_id              = H(network || pool || seq || prev_id || state_root)   (§2.1)
+dedication_commitment = H(DEDICATION_DOMAIN || canonical(dedication_payload))  (§2.2)
+record_digest         = H(RECORD_DOMAIN || epoch_id || dedication_commitment)
+anchor_payload        = commitment to record_digest (and, on the MSC1 line,
+                        the existing pool_tag || epoch || state_root fields)
 ```
 
 `canonical(...)` is a single fixed canonical encoding (field order,
-length prefixes, UTF-8 validation) that the wiring slice MUST pin
-with test vectors before any mainnet epoch is attributed; two
-encodings of the "same" block must never both verify. On the `MSC1`
-line the wiring slice has two honest options, and must pick one
-explicitly (§11, Q3):
+length prefixes, UTF-8 validation) of the off-ledger payload that the
+wiring slice MUST pin with test vectors before any mainnet epoch is
+attributed; two encodings of the "same" payload must never both hash
+to a commitment a verifier accepts. On the `MSC1` line the wiring
+slice has two honest options, and must pick one explicitly (§11, Q3):
 
 - **(a) Fold into the state root's domain:** `state_root` stays the
   ledger state commitment, and `record_digest` replaces nothing on L1
   — instead the *checkpoint signing context* that operators already
   sign is extended to cover `record_digest`, so the quorum-signed
-  checkpoint the anchor carries commits to the record, attribution
-  included. The 48-byte payload and the 154 vB anchor are unchanged.
+  checkpoint the anchor carries commits to the record, dedication
+  commitment included. The 48-byte payload and the 154 vB anchor are
+  unchanged.
 - **(b) Commit beside the root:** if the ledger's anchor format has
   room (a tapret commitment, or a future wider payload), carry
   `record_digest` as a second 32-byte commitment. The anchor stays
   one transaction; its vB cost changes only if the carrier grows,
   which the fee model must then restate.
 
-Either way: **attribution is permanent because the block it sits in is
-under the commitment; it is tamper-proof because changing one byte
-changes `record_digest`; it is forge-proof because an entry without a
-valid signature over `epoch_id` is not an attribution at all.**
+Either way: **the dedication is permanent because its hash sits under
+the on-ledger commitment; it is tamper-proof because changing one
+byte of the payload changes `dedication_commitment` and therefore
+`record_digest`; it is forge-proof because an entry without a valid
+brand-key signature over the entry itself (§2.2.1) is not an
+attribution at all.** The readable text's permanence is an off-ledger
+archiving property: anyone may archive payloads, and the on-ledger
+hash proves forever which text was the dedication, even if a given
+archive later loses its copy.
 
 Verification, statable without trusting anyone: given the epoch
 record and the confirming anchor transaction, recompute `epoch_id`
-and `record_digest`, check the anchor commits to them, then verify
-each entry's `sig` over `epoch_id`. A verifier needs no sponsor
-registry and no relayer's word.
+and `record_digest`, check the anchor commits to them; then fetch
+the dedication payload from any source, recompute
+`dedication_commitment` from it, and verify each entry's `sig` over
+its entry (§2.2.1). A verifier needs no sponsor registry and no
+relayer's word — and a payload that does not hash to the commitment
+is simply not the dedication, whatever its source claims.
 
 ### 2.4 Sponsor sets, and the three identity modes
 
@@ -284,8 +335,9 @@ Every sponsor chooses one of three identity modes, per entry:
    spec neither requires nor forbids key reuse.
 
 A sponsor set may also be **empty**: a self-relayed epoch, or an epoch
-whose funder wants no record, carries an empty block (or no block).
-Emptiness is a first-class state, never an error.
+whose funder wants no record, carries the dedication commitment of
+the canonical empty payload. Emptiness is a first-class state, never
+an error.
 
 ### 2.5 Banking: prepaid runs cited as spans
 
@@ -310,27 +362,30 @@ or accepts standing instructions is Q5 in §11; the record MUST say
 which form each entry used, so the two are never confused.
 
 **The first sponsor of the first epoch is a historical fact of the
-record.** Epoch 0's (or the first anchored epoch's) attribution block,
-once anchored, is part of the ledger's permanent history like any
-other. The spec needs no special genesis machinery beyond saying so:
-nothing may rewrite, backfill, or "correct" an anchored epoch's
-block; a later epoch's record may *comment* (its own sponsor's display
-string may say anything), but the earlier record stands as anchored.
+record.** Epoch 0's (or the first anchored epoch's) dedication
+commitment, once anchored, is part of the ledger's permanent history
+like any other. The spec needs no special genesis machinery beyond
+saying so: nothing may rewrite, backfill, or "correct" an anchored
+epoch's commitment; a later epoch may *comment* only through its own
+off-ledger dedication payload (its sponsor's display string may say
+anything), but the earlier commitment stands as anchored.
 
 ### 2.6 Size and encoding bounds
 
-Attribution is off-chain, but unbounded off-chain data under an
-on-chain commitment is still a denial-of-service surface for everyone
-who archives epoch records. Proposed bounds (**OPEN**, §11 Q6;
-rationale in brackets): `display` ≤ 256 bytes UTF-8 [a name + URL fits
-comfortably; an essay does not belong in a ledger record]; entries
-per epoch ≤ 64 [crowdfunding headroom without letting one epoch's
-record dwarf the state data it describes]; whole block ≤ 16 KiB
-canonical-encoded. A record whose block exceeds the bounds is not
-*invalid as an epoch* (invariant 5) — verifiers treat the
-oversize block as unattributed and say so. The wiring slice MUST
-enforce bounds at record-ingest time, fail-closed, before the record
-is stored or relayed.
+The dedication payload is off-ledger, and the epoch record carries
+only its fixed 32-byte hash, so payload size can never bloat the
+record or the anchor. Unbounded payloads are still a denial-of-service
+surface for everyone who archives or indexes payloads. Proposed
+bounds (**OPEN**, §11 Q6; rationale in brackets): `display` ≤ 256
+bytes UTF-8 [a name + URL fits comfortably; an essay does not belong
+in a dedication]; entries per epoch ≤ 64 [crowdfunding headroom
+without letting one epoch's payload dwarf the state data it
+describes]; whole payload ≤ 16 KiB canonical-encoded. A payload that
+exceeds the bounds does not make the epoch *invalid* (invariant 5) —
+verifiers and display layers treat the oversize payload as
+unattributed and say so. The wiring slice MUST enforce bounds at
+payload-ingest time, fail-closed, before a payload is stored,
+relayed, or rendered.
 
 ## 3. Pacing policy
 
@@ -445,7 +500,8 @@ The relayer MUST expose, through its status interface, at minimum:
 
 Every number here is publicly verifiable against the chain (§4): the
 relayer's funding addresses are published, each anchor is a public
-transaction, and each epoch record names its sponsor. Runway is
+transaction, and each epoch record's dedication commitment resolves —
+via the signed off-ledger payload (§2.2) — to its sponsor. Runway is
 therefore not a promise the relayer makes; it is a computation anyone
 can redo. A relayer whose reported runway disagrees with the chain is
 simply wrong in public.
@@ -481,8 +537,9 @@ primitive here in any case); IOUs, credits, or ledger-internal
 "sponsor balances" redeemable against anyone; and any arrangement in
 which party A collects funds *in order to pass them to* relayer B.
 The chain itself is the accounting: every funding transaction, every
-anchor, and every fee is publicly verifiable, and the epoch record's
-attribution block is where credit is assigned.
+anchor, and every fee is publicly verifiable, and credit is assigned
+by the epoch record's dedication commitment together with the signed
+off-ledger payload it commits to (§2.2).
 
 **Nothing is promised to sponsors: no tokens, no returns, no
 governance weight. The honour is the record.** Wallet and relayer UI
@@ -491,9 +548,11 @@ voting framing, no leaderboards that imply rank confers power. A
 display layer may show "epochs N..M sponsored by X"; it may not show
 "top sponsors govern…" anything, because they do not (§1.3).
 
-*Attribution vs funding honesty.* The attribution block records who
-the relayer credits for an anchor, proven by the sponsor's signature
-(§2.2.1) — it does not, and cannot, prove on-chain that *this*
+*Attribution vs funding honesty.* The off-ledger dedication payload
+records who the relayer credits for an anchor, proven by the
+sponsor's brand-key signature (§2.2.1) and bound to the epoch by the
+on-ledger commitment (§2.2) — it does not, and cannot, prove on-chain
+that *this*
 satoshi paid for *that* anchor once funds share a wallet. What a
 verifier can check is aggregate honesty: total funded to the
 published addresses ≥ total spent on anchors attributed to those
@@ -587,8 +646,8 @@ the wiring slice MUST ship:
 
 Duelling anchors (the funded relayer and a self-relayer both anchor
 the same epoch) are benign: both commit to the same `record_digest`
-only if they use the same record; if records differ in attribution,
-both anchors are *valid commitments to the same epoch state*
+only if they use the same record; if records differ in dedication
+commitment, both anchors are *valid commitments to the same epoch state*
 (`epoch_id` excludes attribution, §2.1), verifiers accept the epoch
 from either, and display layers show the attribution of the
 first-confirmed anchor (deterministic tiebreak: lowest height, then
@@ -632,15 +691,19 @@ signed records as an equivocation alarm, never silently pick one.
 a sponsor who never paid — to flatter, to frame, or to sell the same
 epoch twice.
 
-**Mitigation.** The signature requirement (§2.2.1): no valid
-signature over the epoch identifier under the named pubkey, no
-attribution. Forging requires the sponsor's private key. Display
-layers MUST verify before displaying and MUST label unverifiable
+**Mitigation.** The signature requirement (§2.2.1) plus the on-ledger
+commitment (§2.2): no valid brand-key signature over the entry itself,
+no attribution; and no payload whose hash matches the epoch's
+on-ledger dedication commitment, no attribution either. Forging
+requires the sponsor's private key *and* a hash collision. Display
+layers MUST fetch the payload, check its hash against the commitment,
+and verify signatures before displaying, and MUST label unverifiable
 entries as unverified text or drop them; the ledger itself ignores
 attribution entirely (invariant 5), so a forged entry can mislead
 only a display layer that skips verification — which is why "verify
 before display" is normative, and why §9 requires test vectors for
-wrong-key, wrong-epoch, and cross-domain signature rejection. The
+wrong-key, wrong-epoch, cross-domain, and wrong-payload-hash
+rejection. The
 tree's cautionary tale is inventory G11 (checkpoints accepted on
 listed pubkeys without signature verification); this spec's verifier
 MUST do real signature verification, fail-closed, with no
@@ -656,33 +719,39 @@ why nothing of consequence rides on it (invariants 2, 3, 5).
 
 ### 6.4 Junk or offensive names in a permanent record
 
-**Tension.** Attribution is permanent (§2.3). A sponsor may choose a
-display string that is spam, impersonation-bait, illegal in some
-jurisdiction to redistribute, or simply offensive. The record cannot
-be edited after anchoring — that permanence is the feature sponsors
-are offered.
+**Tension.** The dedication commitment is permanent (§2.3). A sponsor
+may choose a display string that is spam, impersonation-bait, illegal
+in some jurisdiction to redistribute, or simply offensive. Under the
+hash-only construction the permanent on-ledger artefact is a 32-byte
+hash — it redistributes no text at all — but any archive that keeps
+the payload keeps the string, and the commitment cannot be edited
+after anchoring; that permanence is the feature sponsors are offered.
 
-**Resolution — record neutrality, display-layer policy.** The epoch
-record stays factual and neutral: it stores the bytes the sponsor
-signed under, subject only to the §2.6 size/encoding bounds (UTF-8
-validity is an encoding rule, not a content rule). This spec
-specifies **no content allowlist, blocklist, or approval step** at
-the record, relayer-protocol, or ledger layers, for three reasons:
-(a) any gatekeeper at record time is a permissioned-sponsorship
-backdoor that violates invariant 1's spirit; (b) content judgement
-varies by jurisdiction and community in ways a ledger record cannot
-encode; (c) the signature already binds the string to a key, so
+**Resolution — hash on-ledger, display-layer policy for the text.**
+The epoch record stays factual and neutral: it stores only the
+payload's hash, subject to no content judgement of any kind. The
+off-ledger payload stores the bytes the sponsor signed under, subject
+only to the §2.6 size/encoding bounds (UTF-8 validity is an encoding
+rule, not a content rule). This spec specifies **no content
+allowlist, blocklist, or approval step** at the record,
+relayer-protocol, or ledger layers, for three reasons: (a) any
+gatekeeper at record time is a permissioned-sponsorship backdoor
+that violates invariant 1's spirit; (b) content judgement varies by
+jurisdiction and community in ways a ledger record cannot encode;
+(c) the signature already binds the string to a key, so
 accountability attaches to the signer without the protocol judging
 them. **Rendering policy belongs to display layers:** wallets,
-explorers, and indexers MAY filter, collapse, warn on, or refuse to
-render display strings under their own policies, and SHOULD make
-their policy visible to their users; a display layer that filters
-MUST still be able to show that an attribution exists and verifies
-(e.g. "sponsored by [hidden by your display policy] — signature
-valid"), so filtering never silently rewrites history into
-"unsponsored". Sponsors are told, in relayer/wallet UI copy at
-signing time, that the string is permanent and public — informed
-permanence is part of the offer.
+explorers, and indexers MAY filter, collapse, warn on, refuse to
+render, or decline to archive display strings under their own
+policies, and SHOULD make their policy visible to their users; a
+display layer that filters MUST still be able to show that an
+attribution exists and verifies (e.g. "sponsored by [hidden by your
+display policy] — signature valid"), so filtering never silently
+rewrites history into "unsponsored". A payload no archive keeps
+simply does not render anywhere; the hash on-ledger still proves a
+dedication was made. Sponsors are told, in relayer/wallet UI copy at
+signing time, that the commitment is permanent and the text public
+wherever archived — informed permanence is part of the offer.
 
 Impersonation note: a display string is not an identity proof beyond
 key continuity (§2.4). "Satoshi (real)" signed by a fresh key proves
@@ -736,7 +805,7 @@ rest honestly:
   without an exit story "quietly breaks" settle-on-demand — here
   hardened into invariant 3 and the §3.2 exit override.
 - **Extended:** everything in this spec that the gasless-send framing
-  does not contain — in-record signed attribution (§2), sponsor sets
+  does not contain — hash-committed signed dedication (§2), sponsor sets
   and banked spans (§2.4–§2.5), the pacing policy with named
   constants (§3), the no-custody crowdfunding form (§4), and the
   abuse-case requirements (§6). To the best of what can be verified
@@ -770,7 +839,7 @@ wiring slice MUST NOT conflate them:
 | Sponsor sees | The user's transaction skeleton (it must verify it before co-signing) | An epoch identifier and state root only (§5) |
 | Cost per beneficiary | One transaction fee | Anchor fee ÷ batch size (*estimate*, §3.3) |
 | Failure if sponsor vanishes | That user's sends need BTC again | Anchors pause until someone self-relays (§6.1); holdings and exits unaffected |
-| Attribution | None (operational service) | Signed, permanent, in-record (§2) |
+| Attribution | None (operational service) | Hash committed on-ledger; signed text off-ledger (§2) |
 
 The two compose: anchor sponsorship makes batch settlement cheap;
 the gasless relay can front the individual shield/unshield/exit fees
@@ -834,11 +903,12 @@ sponsor API shape, reconciliation is the same Q9-class exercise as
 ## 8. Worked flows
 
 1. **Solo sponsor, own relayer.** Ada runs the relayer with her own
-   wallet, funds its address, sets display "Ada — ada.example". Each
-   due epoch, the relayer builds the record with her entry, she
-   signs (or her standing instruction covers it, Q5), the anchor
-   confirms. Record: consecutive epochs attributed to Ada, cited as
-   spans where banked.
+   wallet, funds its address, sets display "Ada — ada.example" in her
+   off-ledger dedication payload. Each due epoch, the relayer builds
+   the record with the payload's hash as the dedication commitment,
+   she signs the payload entry with her brand key (or her standing
+   instruction covers it, Q5), the anchor confirms. Record:
+   consecutive epochs attributed to Ada, cited as spans where banked.
 2. **Crowdfunded relayer.** A community relayer publishes addresses;
    forty small funders send BTC; the relayer accounts per funder,
    attributes proportionally (weights = funded share consumed per
@@ -866,11 +936,12 @@ wiring job's to estimate.
 **Ledger side (types and transitions):**
 
 1. `EpochId` imported from the ledger spec (Q1) — never redefined.
-2. `EpochRecord { epoch_id, state_root, attribution: AttributionBlock }`
-   with `AttributionBlock = Vec<SponsorEntry>` and `SponsorEntry`
-   carrying the §2.2 fields. The record is WAL/transcript content;
-   its canonical encoding (§2.3) is pinned with byte-exact test
-   vectors, including empty-block and 64-entry boundary cases.
+2. `EpochRecord { epoch_id, state_root, dedication_commitment: [u8; 32] }`
+   — the record carries the payload hash only, never the payload.
+   The off-ledger `DedicationPayload = Vec<SponsorEntry>` carries the
+   §2.2 fields and is published/archived separately. The payload's
+   canonical encoding (§2.3) is pinned with byte-exact test vectors,
+   including empty-payload and 64-entry boundary cases.
 3. Epoch-close exposes to relayers: closed unanchored epochs,
    volume counter since last confirmed anchor, exit-pending flag per
    epoch. Nothing else (§5).
@@ -887,10 +958,11 @@ wiring job's to estimate.
 6. Sponsor accounting: published addresses (signed by the relayer
    key), per-sponsor banked balances and spans, standing-instruction
    handling per Q5, runway computation (§3.4).
-7. Attribution signing/verification: sponsor-side signing helper
-   (epoch identifier in, signature out — usable offline) and the
-   §2.3 verifier (wrong-key / wrong-epoch / cross-domain /
-   oversize-block rejection vectors required).
+7. Dedication signing/verification: sponsor-side signing helper
+   (payload entry in, brand-key signature out — usable offline) and
+   the §2.3 verifier (payload-hash-vs-commitment check, then
+   wrong-key / wrong-epoch / cross-domain / oversize-payload
+   rejection vectors required).
 8. Self-relay command + operator documentation (§6.1 items 1–2).
    The funded relayer and the self-relay MUST share the anchor
    builder (item 5) so the fallback cannot drift from the primary
