@@ -39,7 +39,7 @@ use mastercoin_wire::hex;
 
 use crate::btc_rpc::connect_tcp_or_socks5;
 use crate::dleq::fill_os_random;
-use crate::secp340::{mul_g_ct, scalar_mul_public, AffinePoint, Scalar};
+use crate::secp340::{mul_g_ct, scalar_mul_ct, AffinePoint, Scalar};
 use crate::swap_leg::SwapError;
 
 pub const MAX_PRIVATE_PLAINTEXT_BYTES: usize = 131_068; // 128 KiB - 4-byte length prefix
@@ -845,8 +845,12 @@ pub fn seal_private_request(
         eph_sk = Scalar::ONE;
     }
     let eph_pub_33 = point_to_compressed(mul_g_ct(eph_sk));
-    let mut shared_x = scalar_mul_public(eph_sk, server_pt).x_only_bytes();
+    let shared_pt = scalar_mul_ct(eph_sk, server_pt);
     eph_sk.zeroize();
+    if shared_pt.infinity {
+        return Err(SwapError::Crypto("degenerate ECDH shared point".into()));
+    }
+    let mut shared_x = shared_pt.x_only_bytes();
     if shared_x == [0u8; 32] {
         return Err(SwapError::Crypto("degenerate ECDH shared secret".into()));
     }
@@ -1154,7 +1158,12 @@ fn handle_private_conn<F: Fn(&[u8]) -> Vec<u8>>(
         write_raw(stream, "400 Bad Request", b"invalid ephemeral key");
         return;
     };
-    let mut shared_x = scalar_mul_public(id.sk, eph_pt).x_only_bytes();
+    let shared_pt = scalar_mul_ct(id.sk, eph_pt);
+    if shared_pt.infinity {
+        write_raw(stream, "400 Bad Request", b"invalid shared point");
+        return;
+    }
+    let mut shared_x = shared_pt.x_only_bytes();
     if shared_x == [0u8; 32] {
         write_raw(stream, "400 Bad Request", b"invalid shared secret");
         return;
