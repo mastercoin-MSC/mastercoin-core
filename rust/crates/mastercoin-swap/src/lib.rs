@@ -28,6 +28,7 @@ pub mod shielded_leg;
 pub mod swap_leg;
 pub mod taproot_leg;
 pub mod utxo_leg;
+pub mod watchtower;
 
 #[cfg(test)]
 mod tests {
