@@ -39,7 +39,7 @@
 use mastercoin_tx::crypto::{encode_der_sig, SecretKey};
 use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::hash::{hash160, sha256};
-use mastercoin_wire::tx::Transaction;
+use mastercoin_wire::tx::{Transaction, MAX_MONEY_SATS};
 use mastercoin_wire::Network;
 
 use crate::distance::{challenge_d, short_difference, DigestPair, Scalar};
@@ -842,6 +842,14 @@ impl SegwitKeyMaterial {
 
         let mut scalars: Vec<Scalar> = Vec::with_capacity(POOL_SIZE_N);
         let mut bucket_base = U256::ZERO;
+        let zero_buf = |buf: &mut [u8]| {
+            for b in buf.iter_mut() {
+                // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        };
+
         for bucket in 0..(POOL_SIZE_N as u32) {
             let mut counter = 0u32;
             let offset = loop {
@@ -852,10 +860,12 @@ impl SegwitKeyMaterial {
                 msg[dlen + 32..dlen + 36].copy_from_slice(&bucket.to_be_bytes());
                 msg[dlen + 36..dlen + 40].copy_from_slice(&counter.to_be_bytes());
                 let mut digest = sha256(&msg[..dlen + 40]);
+                zero_buf(&mut msg);
                 // Mask to 246 bits (interior_w is ~0x0038.. * 2^240 < 2^246 -> ~87.6% acceptance).
                 digest[0] = 0x00;
                 digest[1] &= 0x3f;
                 let cand = U256::from_be_bytes(&digest);
+                zero_buf(&mut digest);
                 if cand < interior_w {
                     break cand;
                 }
@@ -883,8 +893,10 @@ impl SegwitKeyMaterial {
                 pre.extend_from_slice(seed);
                 pre.extend_from_slice(&(i as u32).to_be_bytes());
                 pre.extend_from_slice(&counter.to_be_bytes());
-                let h = sha256(&pre);
+                let mut h = sha256(&pre);
+                zero_buf(&mut pre);
                 let r = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+                zero_buf(&mut h);
                 if r < limit {
                     break (r % bound) as usize;
                 }
@@ -907,8 +919,11 @@ impl SegwitKeyMaterial {
                 pre.extend_from_slice(SEGWIT_COSIGNER_DOMAIN);
                 pre.extend_from_slice(seed);
                 pre.extend_from_slice(&counter.to_be_bytes());
-                let sk_bytes = sha256(&pre);
-                if let Ok(sk) = SecretKey::from_bytes(sk_bytes, network) {
+                let mut sk_bytes = sha256(&pre);
+                zero_buf(&mut pre);
+                let res = SecretKey::from_bytes(sk_bytes, network);
+                zero_buf(&mut sk_bytes);
+                if let Ok(sk) = res {
                     break sk;
                 }
                 counter += 1;
@@ -1478,13 +1493,35 @@ pub fn finalize_segwit_btc_spend(
             count_op_return_outputs(&tx)
         )));
     }
-    if tx.outputs.is_empty() {
-        return Err(PqsbError::InvalidTemplate(
-            "final transaction has no outputs".into(),
-        ));
+    if tx.outputs.is_empty() || tx.outputs.len() > 2 {
+        return Err(PqsbError::InvalidTemplate(format!(
+            "pure BTC PQSB spend must have 1 or 2 outputs ([change?, recipient]), got {}",
+            tx.outputs.len()
+        )));
     }
+    let lock_spk = wrap_p2sh_p2wsh(witness_script)?.script_pubkey;
+    let mut total_out: u64 = 0;
     for out in &tx.outputs {
         crate::template::validate_btc_recipient_script(&out.script_pubkey)?;
+        if out.script_pubkey == lock_spk {
+            return Err(PqsbError::InvalidTemplate(
+                "output cannot pay back into the retiring one-time PQSB lock".into(),
+            ));
+        }
+        if out.value == 0 || out.value > MAX_MONEY_SATS {
+            return Err(PqsbError::InvalidTemplate(format!(
+                "output value ({}) outside valid 1..={MAX_MONEY_SATS} satoshi range",
+                out.value
+            )));
+        }
+        total_out = total_out
+            .checked_add(out.value)
+            .ok_or_else(|| PqsbError::InvalidTemplate("output value overflow".into()))?;
+        if total_out > MAX_MONEY_SATS {
+            return Err(PqsbError::InvalidTemplate(format!(
+                "total outputs ({total_out}) exceed Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)"
+            )));
+        }
     }
     Ok(tx)
 }

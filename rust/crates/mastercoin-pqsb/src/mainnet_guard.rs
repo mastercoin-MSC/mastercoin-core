@@ -1,9 +1,10 @@
-//! Guarded mainnet enable for the `spend-class-c` CLI path (issue #65,
-//! owner-approved 2026-12-21; see
+//! Guarded mainnet enable for the `spend-class-c` and `spend-btc` CLI paths
+//! (issue #65, owner-approved 2026-12-21; see
 //! `doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md` section 4).
 //!
 //! Mainnet stays refused by default. A mainnet spend may proceed only
-//! when *every* check in [`validate_mainnet_spend`] passes:
+//! when *every* check in [`validate_mainnet_spend`] (Omni Class C) or
+//! [`validate_mainnet_btc_spend`] (pure BTC, zero `OP_RETURN`) passes:
 //!
 //! * an explicit `--enable-mainnet` opt-in flag (CLI side), mapped to
 //!   `MainnetSpendRequest::enable_mainnet`;
@@ -17,10 +18,12 @@
 //!   call site via [`validate_existing_lock_registry`] just before
 //!   `open_lock_registry`/`burn_lock_once`, because the registry is
 //!   keyed by the co-signer pubkey derived from the seed);
-//! * classical P2PKH/P2SH recipient and change scripts only —
-//!   witness programs (bech32 `bc1q...`, Taproot `bc1p...`), empty
-//!   scripts, zero hashes, and the Exodus script are refused by
-//!   deferring to `template::validate_recipient_script`;
+//! * for `spend-class-c`, classical P2PKH/P2SH recipient and change
+//!   scripts only (`template::validate_recipient_script`); for
+//!   `spend-btc`, standard Bitcoin outputs (`P2PKH`/`P2SH`/`P2WPKH`/
+//!   `P2WSH`/`P2TR`) with empty scripts, zero hashes, and the
+//!   unspendable Exodus burn script refused
+//!   (`template::validate_btc_recipient_script`);
 //! * neither recipient nor change pays the lock's own retiring
 //!   P2SH script (`lock_script_pubkey`), which would strand value
 //!   in the one-time lock being retired;
