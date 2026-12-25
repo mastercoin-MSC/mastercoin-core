@@ -25,14 +25,17 @@ pub const NEVER_ACTIVATED_BLOCK: i32 = i32::MAX;
 pub use error::LedgerError;
 pub use state::LedgerState;
 pub use types::{
-    shield_signing_bytes, validate_canonical_digest, AccountId, Amount, AssetId, DepositId,
-    DepositProof, DepositVerifier, EpochId, ExitId, ExitPrecommitment, ExitRequest,
-    L1Destination, L1ExitProof, L1ExitVerifier, LedgerNetwork, Nonce, PayloadAvailability,
-    PayloadStatus, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
+    batch_funding_id, shield_signing_bytes, validate_canonical_digest, AccountId, Amount,
+    AssetId, DepositId, DepositProof, DepositVerifier, EpochId, ExitId, ExitPrecommitment,
+    ExitRequest, L1Destination, L1ExitProof, L1ExitVerifier, LedgerNetwork, Nonce,
+    PayloadAvailability, PayloadStatus, PrivateBatchEntry, PrivateBatchVerifier,
+    PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, PrivateTransferBatch,
     PrivateTransferStatement, RejectPrivateProofs, ShieldAuth, Signature, SignatureVerifier,
     SignedExit, SignedTransfer, Transfer, Transition, TransitionKind, TransitionReceipt, WalSink,
-    BABY_BEAR_P, EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS,
-    MAX_STARK_PROOF_BYTES, MESSAGE_DOMAIN, MESSAGE_TAG_EXIT, MESSAGE_TAG_PEGOUT,
-    MESSAGE_TAG_SHIELD, MESSAGE_TAG_TRANSFER, MIN_L1_CONFIRMATIONS, NOTE_TREE_DEPTH,
+    BABY_BEAR_P, BATCH_FUND_DOMAIN, EMPTY_LEAF, FEATURE_PRIVATE_BATCH, MAX_BATCH_ROOTS,
+    MAX_BATCH_TRANSFERS, MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS,
+    MAX_STARK_BATCH_PROOF_BYTES, MAX_STARK_PROOF_BYTES, MESSAGE_DOMAIN, MESSAGE_TAG_EXIT,
+    MESSAGE_TAG_PEGOUT, MESSAGE_TAG_SHIELD, MESSAGE_TAG_TRANSFER, MIN_L1_CONFIRMATIONS,
+    NOTE_TREE_DEPTH,
 };
-pub use wal::WalRecord;
+pub use wal::{WalBatchEntry, WalRecord};

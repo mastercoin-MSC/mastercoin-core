@@ -6,6 +6,7 @@
 //! through `Transition::ImportL1Exit` + `L1ExitVerifier`, never through a
 //! holder `"MCL1"` signature.
 
+use crate::commitment::Sha256;
 use crate::error::LedgerError;
 use crate::wal::WalRecord;
 
@@ -52,6 +53,18 @@ pub const MAX_HISTORICAL_MERKLE_ROOTS: usize = 128;
 pub const MAX_STARK_PROOF_BYTES: usize = 262_144;
 /// Intake cap for the encrypted memo blob (spec §3.1).
 pub const MAX_ENCRYPTED_MEMO_BYTES: usize = 512;
+/// STARK self-batching caps (STARK-BATCHING-DESIGN §3.1, slice 2A-1):
+/// at most 100 transfers and 8 snapshot roots in one batch. Checked
+/// before any allocation driven by the batch contents.
+pub const MAX_BATCH_TRANSFERS: usize = 100;
+pub const MAX_BATCH_ROOTS: usize = 8;
+/// Intake cap for one batch STARK proof blob (slice 2A-1 keeps the
+/// v1 ceiling; spec §3.1 `MAX_STARK_BATCH_PROOF_BYTES`).
+pub const MAX_STARK_BATCH_PROOF_BYTES: usize = 262_144;
+/// Consensus feature id for STARK self-batching (`MCPT` v2). Parked
+/// at `NEVER_ACTIVATED_BLOCK` on mainnet and testnet; slice 2A-1
+/// adds no consensus dispatch for it.
+pub const FEATURE_PRIVATE_BATCH: u16 = 27;
 /// The empty note leaf; never a valid output commitment (spec §1.2).
 pub const EMPTY_LEAF: [u8; 32] = [0u8; 32];
 
@@ -316,6 +329,98 @@ pub struct PrivateTransfer {
     pub encrypted_memos: Vec<u8>,
 }
 
+// --- STARK self-batching (STARK-BATCHING-DESIGN §3, slice 2A-1) ---
+
+/// One entry of a self-batch: a 2-in/2-out private transition whose
+/// Merkle root is `roots[root_idx]` in the enclosing batch's snapshot
+/// root table. The entry otherwise mirrors
+/// `PrivateTransferStatement` field-for-field, so `statement()` is a
+/// lossless projection once the root is chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateBatchEntry {
+    pub asset: AssetId,
+    pub mode: PrivateDeltaMode,
+    pub delta_amount: Amount,
+    /// `from` for `Shield`, `unshield_to` for `Unshield`, `None` for
+    /// `Transfer` (same binding rule as the v1 statement).
+    pub bound_account: Option<AccountId>,
+    /// Index into `PrivateTransferBatch::roots`; must be
+    /// `< roots.len()`.
+    pub root_idx: u8,
+    pub nullifiers: [[u8; 32]; 2],
+    pub new_commitments: [[u8; 32]; 2],
+    /// Present iff `mode == Shield`.
+    pub shield_auth: Option<ShieldAuth>,
+    /// At most `MAX_ENCRYPTED_MEMO_BYTES`; carried by the DA layer.
+    pub encrypted_memos: Vec<u8>,
+}
+
+impl PrivateBatchEntry {
+    /// The v1-shaped statement this entry attests under `roots`, or
+    /// `None` when `root_idx` is out of range.
+    pub fn statement(&self, roots: &[[u8; 32]]) -> Option<PrivateTransferStatement> {
+        let merkle_root = *roots.get(usize::from(self.root_idx))?;
+        Some(PrivateTransferStatement {
+            asset: self.asset,
+            mode: self.mode,
+            delta_amount: self.delta_amount,
+            bound_account: self.bound_account,
+            merkle_root,
+            nullifiers: self.nullifiers,
+            new_commitments: self.new_commitments,
+        })
+    }
+}
+
+/// One atomic self-batch of `1..=MAX_BATCH_TRANSFERS` private
+/// transitions proved by a single STARK proof. Every root in `roots`
+/// must already be valid before the batch (snapshot-root rule:
+/// intra-batch chained spends are refused because the intermediate
+/// root they would need is not yet valid), and a successful apply
+/// pushes exactly one new post-batch root. The proof is verified
+/// live and never stored in the WAL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateTransferBatch {
+    /// `1..=MAX_BATCH_ROOTS` pairwise-distinct canonical roots, all
+    /// valid before the batch starts.
+    pub roots: Vec<[u8; 32]>,
+    /// Entries in strict wire order `0..N-1`; output commitments are
+    /// inserted in that order.
+    pub entries: Vec<PrivateBatchEntry>,
+    pub stark_proof: Vec<u8>,
+}
+
+impl PrivateTransferBatch {
+    /// Per-entry statements in wire order, or `None` when any
+    /// `root_idx` is out of range.
+    pub fn statements(&self) -> Option<Vec<PrivateTransferStatement>> {
+        self.entries.iter().map(|e| e.statement(&self.roots)).collect()
+    }
+}
+
+/// Domain separator for per-entry Shield funding ids in a batch
+/// (STARK-BATCHING-DESIGN §3.2). A batch carrier has one
+/// `vin[0].prevout`, so reusing it verbatim as the v1 `DepositId`
+/// would collide across Shield entries.
+pub const BATCH_FUND_DOMAIN: &[u8] = b"MCPT-BATCH-FUND-v2";
+
+/// Separate funding id per Shield entry in a batch (spec §3.2,
+/// frozen vector V2):
+/// `SHA256("MCPT-BATCH-FUND-v2" || txid || vout_le || (i as u32 BE))
+/// || (i as u32 LE)` (36 bytes, the `DepositId` shape).
+pub fn batch_funding_id(txid: &[u8; 32], vout: u32, entry_idx: u32) -> DepositId {
+    let mut h = Sha256::new();
+    h.update(BATCH_FUND_DOMAIN);
+    h.update(txid);
+    h.update(&vout.to_le_bytes());
+    h.update(&entry_idx.to_be_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; 36];
+    out[..32].copy_from_slice(&digest);
+    out[32..].copy_from_slice(&entry_idx.to_le_bytes());
+    out
+}
+
 /// The applied variant, carried in `TransitionReceipt` (spec §4, [743-F5]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransitionKind {
@@ -327,6 +432,8 @@ pub enum TransitionKind {
     EpochAnchor,
     UnwindEpoch,
     PrivateTransfer,
+    /// One atomic STARK self-batch (`apply_private_batch`, slice 2A-1).
+    PrivateBatch,
 }
 
 /// The frozen operation set (spec §4). Adding a variant is a spec amendment.
@@ -434,6 +541,25 @@ pub trait PrivateProofVerifier {
     ) -> Result<(), LedgerError>;
 }
 
+/// Batch STARK evidence (slice 2A-1): one proof attesting every
+/// statement of a `PrivateTransferBatch` against its snapshot root
+/// table. A supertrait of `PrivateProofVerifier` because batch
+/// apply also needs the note-tree hash and empty root. The
+/// `BatchTransferAir` implementation is slice 2A-2; this slice
+/// freezes only the ledger-side contract.
+pub trait PrivateBatchVerifier: PrivateProofVerifier {
+    /// `Ok` only for a valid batch STARK proof of exactly
+    /// `statements` (in wire order) under the snapshot `roots` on
+    /// `network`.
+    fn verify_private_batch(
+        &self,
+        network: LedgerNetwork,
+        roots: &[[u8; 32]],
+        statements: &[PrivateTransferStatement],
+        stark_proof: &[u8],
+    ) -> Result<(), LedgerError>;
+}
+
 /// Fail-closed default used by `LedgerState::apply_transition`: every
 /// private transfer is refused with `InvalidStarkProof`. This is also
 /// the parked behaviour while activation sits at
@@ -459,6 +585,18 @@ impl PrivateProofVerifier for RejectPrivateProofs {
         &self,
         _network: LedgerNetwork,
         _statement: &PrivateTransferStatement,
+        _stark_proof: &[u8],
+    ) -> Result<(), LedgerError> {
+        Err(LedgerError::InvalidStarkProof)
+    }
+}
+
+impl PrivateBatchVerifier for RejectPrivateProofs {
+    fn verify_private_batch(
+        &self,
+        _network: LedgerNetwork,
+        _roots: &[[u8; 32]],
+        _statements: &[PrivateTransferStatement],
         _stark_proof: &[u8],
     ) -> Result<(), LedgerError> {
         Err(LedgerError::InvalidStarkProof)
