@@ -1,6 +1,6 @@
 # Mastercoin Privacy Foundation & Whitepaper Feature Architecture
 
-> **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is a consensus-enforced pool that every Mastercoin node verifies, held by protocol rules rather than keys (design only, not built, off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md).
+> **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here (`msc1...` / `tmsc1...`, ~2,050 chars) is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is the consensus-enforced pool-less Plonky3 private transfer layer (`mscp1...` / `smscp1...`, 64–65 chars, verified by `omnicored` via #767; mainnet off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md). For a side-by-side comparison of every address prefix across L1, QSB, and both shielded layers, see [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md).
 
 This document reviews PR #12 (`cursor/mastercoin-layer-design-e10b`) and PR #15
 (`prototype/mastercoin-shielded-poc`), specifies the hardened **Privacy Foundation v2**

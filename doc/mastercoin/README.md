@@ -7,6 +7,7 @@ Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-t
 ## 1. Overview, Roadmap & Registries
 
 - **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — Canonical Mastercoin v2 Protocol Specification, including the §1.3 terminology block (`MSC` = property `#1`; "Mastercoin-layer asset" = any property issued on the layer).
+- **[ADDRESS-FORMATS.md](ADDRESS-FORMATS.md)** — Quick-reference guide to every Mastercoin address prefix (`1...`/`3...` L1 & PQSB vaults, `qs1...` Config A QSB, `mscp1...`/`smscp1...` pool-less Plonky3 private transfers, and `msc1...`/`tmsc1...` pool-based hybrid-PQ shielded wallets).
 - **[DISCUSSIONS-RFC-V2-SPEC.md](DISCUSSIONS-RFC-V2-SPEC.md)** — Pinned GitHub Discussions "Start Here / RFC on the v2 Spec" overview and review prompts.
 - **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 execution plan, `MSC` value-proposition thesis, and standing merge/activation gates.
 - **[WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md)** — Source audit of all 10 capabilities promised in *The Second Bitcoin Whitepaper* against `src/omnicore/`, with links to every shipped or specified completion.
