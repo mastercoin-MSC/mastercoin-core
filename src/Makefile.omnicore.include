@@ -150,7 +150,7 @@ if TARGET_WINDOWS
 MASTERCOIN_FFI_CARGO_TARGET = x86_64-pc-windows-gnu
 MASTERCOIN_FFI_CARGO_FLAGS = --target $(MASTERCOIN_FFI_CARGO_TARGET)
 MASTERCOIN_FFI_A = $(top_builddir)/rust-ffi-target/$(MASTERCOIN_FFI_CARGO_TARGET)/release/libmastercoin_consensus_ffi.a
-MASTERCOIN_FFI_LIBS = $(MASTERCOIN_FFI_A) -lntdll -luserenv -lws2_32 -lbcrypt
+MASTERCOIN_FFI_LIBS = $(MASTERCOIN_FFI_A) -lntdll -luserenv -lws2_32 -lbcrypt -lsynchronization
 else
 MASTERCOIN_FFI_CARGO_FLAGS =
 MASTERCOIN_FFI_A = $(top_builddir)/rust-ffi-target/release/libmastercoin_consensus_ffi.a
