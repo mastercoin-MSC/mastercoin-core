@@ -25,8 +25,10 @@
 //!      and power-of-two fixed-size padding (`512 B` .. `128 KiB`).
 
 use std::collections::{HashSet, VecDeque};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1302,5 +1304,360 @@ impl PrivateLinkClient {
             return Err(SwapError::Rpc(format!("private_link HTTP error: {first_line}")));
         }
         session.open_response(&resp[sep + 4..])
+    }
+
+    /// Execute an encrypted, fixed-bucket padded HTTP request through a
+    /// [`PrivateLinkServer::start_loopback_http_tunnel`] peer.
+    pub fn call_http(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<PrivateHttpResponse, SwapError> {
+        let req = PrivateHttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            body: body.to_vec(),
+        };
+        let encoded = req.encode()?;
+        let resp_bytes = self.send_private(&encoded)?;
+        PrivateHttpResponse::decode(&resp_bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Encrypted Loopback HTTP Tunnel (Wraps Clearinghouse, Maker, Shielded Pool)
+//    + `0600` Identity Key Persistence
+// ---------------------------------------------------------------------------
+
+/// Derive the canonical BIP-340 x-only public key for a `secp256k1` scalar
+/// (matching [`PrivateLinkServer::start`]).
+pub fn xonly_pubkey_from_scalar(mut sk: Scalar) -> Result<[u8; 32], SwapError> {
+    if sk.is_zero() {
+        return Err(SwapError::InvalidProof(
+            "identity scalar must be non-zero".into(),
+        ));
+    }
+    let pt = mul_g_ct(sk);
+    if pt.is_odd_y() {
+        sk = sk.neg();
+    }
+    let xonly = mul_g_ct(sk).x_only_bytes();
+    sk.zeroize();
+    Ok(xonly)
+}
+
+/// Load a 32-byte hex `secp256k1` identity key from `path`, or generate and save
+/// one atomically with `0600` owner-only permissions on Unix.
+pub fn load_or_create_identity_key(path: &Path) -> Result<Scalar, SwapError> {
+    if path.exists() {
+        let mut raw = fs::read_to_string(path)
+            .map_err(|e| SwapError::Rpc(format!("read identity key '{}': {e}", path.display())))?;
+        let trimmed = raw.trim();
+        let bytes_res = hex::decode(trimmed);
+        let mut bytes = match bytes_res {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe { zeroize_bytes(raw.as_bytes_mut()) };
+                return Err(SwapError::InvalidProof(format!(
+                    "invalid hex in identity key '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        unsafe { zeroize_bytes(raw.as_bytes_mut()) };
+        if bytes.len() != 32 {
+            zeroize_bytes(&mut bytes);
+            return Err(SwapError::InvalidProof(
+                "identity key file must contain 32 hex-encoded bytes".into(),
+            ));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        zeroize_bytes(&mut bytes);
+        let sk = Scalar::from_be_bytes_mod_n(&arr);
+        zeroize_bytes(&mut arr);
+        if sk.is_zero() {
+            return Err(SwapError::InvalidProof("identity key scalar is zero".into()));
+        }
+        return Ok(sk);
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                SwapError::Rpc(format!("create dir '{}': {e}", parent.display()))
+            })?;
+        }
+    }
+
+    let mut seed = [0u8; 32];
+    fill_os_random(&mut seed);
+    let mut sk = Scalar::from_be_bytes_mod_n(&seed);
+    if sk.is_zero() {
+        sk = Scalar::ONE;
+        seed[31] = 1;
+    }
+    let mut hex_str = hex::encode(&seed);
+    zeroize_bytes(&mut seed);
+    hex_str.push('\n');
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp_path = path.with_extension("tmp");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| SwapError::Rpc(format!("create '{}': {e}", tmp_path.display())))?;
+        let write_res = file
+            .write_all(hex_str.as_bytes())
+            .and_then(|()| file.sync_all());
+        unsafe { zeroize_bytes(hex_str.as_bytes_mut()) };
+        write_res.map_err(|e| SwapError::Rpc(format!("write '{}': {e}", tmp_path.display())))?;
+        fs::rename(&tmp_path, path)
+            .map_err(|e| SwapError::Rpc(format!("rename '{}': {e}", path.display())))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let write_res = fs::write(path, hex_str.as_bytes());
+        unsafe { zeroize_bytes(hex_str.as_bytes_mut()) };
+        write_res.map_err(|e| SwapError::Rpc(format!("write '{}': {e}", path.display())))?;
+    }
+
+    Ok(sk)
+}
+
+const MAX_TUNNEL_PATH_BYTES: usize = 1024;
+const MAX_TUNNEL_BODY_BYTES: usize = MAX_PRIVATE_PLAINTEXT_BYTES - 1200;
+
+/// Inner HTTP request tunneled inside a padded ChaCha20-Poly1305 [`PrivateRequestEnvelope`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+}
+
+impl PrivateHttpRequest {
+    pub fn validate(&self) -> Result<(), SwapError> {
+        if !matches!(self.method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
+            return Err(SwapError::InvalidProof(format!(
+                "unsupported private tunnel HTTP method '{}'",
+                self.method
+            )));
+        }
+        if self.path.is_empty()
+            || self.path.len() > MAX_TUNNEL_PATH_BYTES
+            || !self.path.starts_with('/')
+            || self
+                .path
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7f)
+        {
+            return Err(SwapError::InvalidProof(
+                "invalid private tunnel HTTP path (must start with '/' and contain no whitespace/control chars)".into(),
+            ));
+        }
+        if self.body.len() > MAX_TUNNEL_BODY_BYTES {
+            return Err(SwapError::InvalidProof(
+                "private tunnel HTTP body exceeds limit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode as `[u8 method_len][method][u16_be path_len][path][u32_be body_len][body]`.
+    pub fn encode(&self) -> Result<Vec<u8>, SwapError> {
+        self.validate()?;
+        let mb = self.method.as_bytes();
+        let pb = self.path.as_bytes();
+        let mut out = Vec::with_capacity(1 + mb.len() + 2 + pb.len() + 4 + self.body.len());
+        out.push(mb.len() as u8);
+        out.extend_from_slice(mb);
+        out.extend_from_slice(&(pb.len() as u16).to_be_bytes());
+        out.extend_from_slice(pb);
+        out.extend_from_slice(&(self.body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&self.body);
+        Ok(out)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, SwapError> {
+        if raw.len() < 7 {
+            return Err(SwapError::InvalidProof("truncated private HTTP request".into()));
+        }
+        let mlen = raw[0] as usize;
+        if 1 + mlen + 2 > raw.len() {
+            return Err(SwapError::InvalidProof("truncated method in private HTTP request".into()));
+        }
+        let method = std::str::from_utf8(&raw[1..1 + mlen])
+            .map_err(|_| SwapError::InvalidProof("non-UTF8 method".into()))?
+            .to_string();
+        let p_off = 1 + mlen;
+        let plen = u16::from_be_bytes([raw[p_off], raw[p_off + 1]]) as usize;
+        let b_off = p_off + 2 + plen;
+        if b_off + 4 > raw.len() {
+            return Err(SwapError::InvalidProof("truncated path in private HTTP request".into()));
+        }
+        let path = std::str::from_utf8(&raw[p_off + 2..b_off])
+            .map_err(|_| SwapError::InvalidProof("non-UTF8 path".into()))?
+            .to_string();
+        let blen = u32::from_be_bytes(raw[b_off..b_off + 4].try_into().unwrap()) as usize;
+        if b_off + 4 + blen != raw.len() {
+            return Err(SwapError::InvalidProof("body length mismatch in private HTTP request".into()));
+        }
+        let req = Self {
+            method,
+            path,
+            body: raw[b_off + 4..].to_vec(),
+        };
+        req.validate()?;
+        Ok(req)
+    }
+}
+
+/// Inner HTTP response returned inside a padded ChaCha20-Poly1305 response envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateHttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl PrivateHttpResponse {
+    /// Encode as `[u16_be status][u32_be body_len][body]`.
+    pub fn encode(&self) -> Result<Vec<u8>, SwapError> {
+        if self.body.len() > MAX_PRIVATE_PLAINTEXT_BYTES - 6 {
+            return Err(SwapError::InvalidProof(
+                "private tunnel HTTP response body exceeds limit".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(6 + self.body.len());
+        out.extend_from_slice(&self.status.to_be_bytes());
+        out.extend_from_slice(&(self.body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&self.body);
+        Ok(out)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, SwapError> {
+        if raw.len() < 6 {
+            return Err(SwapError::InvalidProof("truncated private HTTP response".into()));
+        }
+        let status = u16::from_be_bytes([raw[0], raw[1]]);
+        let blen = u32::from_be_bytes(raw[2..6].try_into().unwrap()) as usize;
+        if 6 + blen != raw.len() {
+            return Err(SwapError::InvalidProof(
+                "body length mismatch in private HTTP response".into(),
+            ));
+        }
+        Ok(Self {
+            status,
+            body: raw[6..].to_vec(),
+        })
+    }
+}
+
+fn forward_loopback_http(
+    upstream_addr: &str,
+    req: &PrivateHttpRequest,
+    timeout_ms: u64,
+) -> Result<PrivateHttpResponse, SwapError> {
+    req.validate()?;
+    // Fail-closed SSRF guard: upstream MUST be loopback (`127.0.0.1` / `[::1]` / `localhost`).
+    let mut stream = PrivacyTransportPolicy::LoopbackOnly.connect(upstream_addr, timeout_ms)?;
+    let mut hdr = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        req.method,
+        req.path,
+        upstream_addr,
+        req.body.len()
+    );
+    if !req.body.is_empty() {
+        hdr.push_str("Content-Type: application/json\r\n");
+    }
+    hdr.push_str("\r\n");
+
+    stream
+        .write_all(hdr.as_bytes())
+        .and_then(|()| stream.write_all(&req.body))
+        .map_err(|e| SwapError::Rpc(format!("upstream write '{upstream_addr}': {e}")))?;
+
+    let mut resp = Vec::new();
+    let max_read = (MAX_PRIVATE_PLAINTEXT_BYTES + 4096) as u64;
+    stream
+        .take(max_read)
+        .read_to_end(&mut resp)
+        .map_err(|e| SwapError::Rpc(format!("upstream read '{upstream_addr}': {e}")))?;
+
+    let sep = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| SwapError::Rpc("malformed upstream HTTP response".into()))?;
+    let head = String::from_utf8_lossy(&resp[..sep]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| SwapError::Rpc("missing status code in upstream HTTP response".into()))?;
+    let body = resp[sep + 4..].to_vec();
+    if body.len() > MAX_PRIVATE_PLAINTEXT_BYTES - 6 {
+        return Err(SwapError::Rpc("upstream response exceeds private envelope limit".into()));
+    }
+    Ok(PrivateHttpResponse { status, body })
+}
+
+impl PrivateLinkServer {
+    /// Start an encrypted E2EE [`PrivateLinkServer`] that reverse-tunnels authenticated
+    /// requests strictly to a local loopback Mastercoin HTTP daemon (`127.0.0.1:<port>`
+    /// — e.g. `ClearinghouseServer`, `MakerSwapServer`, or Shielded Pool server).
+    ///
+    /// Refuses non-loopback `upstream_addr` fail-closed to prevent SSRF/open-proxy abuse.
+    pub fn start_loopback_http_tunnel(
+        bind_addr: &str,
+        server_sk: Scalar,
+        upstream_addr: impl Into<String>,
+        network: impl Into<String>,
+        capabilities: Vec<String>,
+        mode: impl Into<String>,
+        advertised_endpoint: Option<String>,
+    ) -> Result<Self, SwapError> {
+        let upstream = upstream_addr.into();
+        // Fail-closed SSRF validation before binding!
+        let _ = PrivacyTransportPolicy::LoopbackOnly.resolve_route(&upstream)?;
+
+        Self::start(
+            bind_addr,
+            server_sk,
+            network,
+            capabilities,
+            mode,
+            advertised_endpoint,
+            move |req_bytes| {
+                let resp = match PrivateHttpRequest::decode(req_bytes) {
+                    Ok(req) => match forward_loopback_http(&upstream, &req, 15_000) {
+                        Ok(r) => r,
+                        Err(e) => PrivateHttpResponse {
+                            status: 502,
+                            body: format!("{{\"error\":\"{}\"}}", e).into_bytes(),
+                        },
+                    },
+                    Err(e) => PrivateHttpResponse {
+                        status: 400,
+                        body: format!("{{\"error\":\"{}\"}}", e).into_bytes(),
+                    },
+                };
+                resp.encode().unwrap_or_else(|_| {
+                    PrivateHttpResponse {
+                        status: 500,
+                        body: b"{\"error\":\"response encoding limit\"}".to_vec(),
+                    }
+                    .encode()
+                    .unwrap()
+                })
+            },
+        )
     }
 }

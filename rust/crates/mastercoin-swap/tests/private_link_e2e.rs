@@ -1,12 +1,19 @@
 //! RFC 8439 ChaCha20-Poly1305 KAT, fail-closed Tor transport policy,
 //! self-authenticating `mastercoin://link` URI, and E2EE PrivateLinkServer/Client tests.
 
+use std::process::Command;
+
+use mastercoin_swap::daemon::{MakerConfig, MakerSwapServer};
+use mastercoin_swap::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
+use mastercoin_swap::monero_leg::MoneroNetwork;
 use mastercoin_swap::private_link::{
     aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, is_valid_tor_v3_onion,
-    pad_to_fixed_bucket, seal_private_request, unpad_from_fixed_bucket, MastercoinConnectLink,
+    load_or_create_identity_key, pad_to_fixed_bucket, seal_private_request,
+    unpad_from_fixed_bucket, xonly_pubkey_from_scalar, MastercoinConnectLink,
     PrivacyTransportPolicy, PrivateLinkClient, PrivateLinkServer,
 };
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
+use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
@@ -184,5 +191,152 @@ fn test_fixed_bucket_padding_and_e2ee_private_link_server_client_and_adversarial
     assert!(
         wrong_client.send_private(b"secret trade").is_err(),
         "mismatched peer identity key must fail authentication"
+    );
+}
+
+#[test]
+fn test_private_link_loopback_http_tunnel_wrapping_live_maker_and_cli_e2e() {
+    // 1. Start a REAL MakerSwapServer on loopback (simulating Maker/Clearinghouse daemon).
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pl-maker-internal"));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pl-maker-refund"));
+    let view_sk = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"pl-maker-view")));
+    let maker = MakerSwapServer::start(
+        "127.0.0.1:0",
+        MakerConfig {
+            internal_sk,
+            refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+            xmr_view_pk: ed_point_to_bytes(ed_mul_g_ct(view_sk)),
+            xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
+            btc_network: TaprootNetwork::Signet,
+            xmr_network: MoneroNetwork::Stagenet,
+            btc_amount_sats: 123_456,
+            xmr_amount_piconero: 500_000_000_000,
+            csv_refund_blocks: 144,
+            context: "mastercoin:private-link:e2e".to_string(),
+        },
+    )
+    .expect("start live MakerSwapServer");
+
+    // 2. Adversarial SSRF check: tunnel MUST refuse non-loopback upstream hosts!
+    let srv_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pl-tunnel-server-sk"));
+    assert!(
+        PrivateLinkServer::start_loopback_http_tunnel(
+            "127.0.0.1:0",
+            srv_sk,
+            "93.184.216.34:80",
+            "signet",
+            vec!["swap".into()],
+            "loopback-only",
+            None,
+        )
+        .is_err(),
+        "tunnel must block non-loopback SSRF upstream"
+    );
+
+    // 3. Wrap live MakerSwapServer behind encrypted PrivateLinkServer tunnel.
+    let tunnel = PrivateLinkServer::start_loopback_http_tunnel(
+        "127.0.0.1:0",
+        srv_sk,
+        maker.bind_addr.clone(),
+        "signet",
+        vec!["clearinghouse".into(), "swap".into()],
+        "loopback-only",
+        None,
+    )
+    .expect("start PrivateLinkServer loopback HTTP tunnel");
+
+    let uri = tunnel.connect_link.to_uri().expect("tunnel uri");
+    let client =
+        PrivateLinkClient::from_uri(&uri, PrivacyTransportPolicy::LoopbackOnly).unwrap();
+
+    // 4. Encrypted padded GET /swap/quote through PrivateLink -> live MakerSwapServer!
+    let resp = client
+        .call_http("GET", "/swap/quote", b"")
+        .expect("GET /swap/quote via private_link");
+    assert_eq!(resp.status, 200);
+    let body_str = String::from_utf8(resp.body).unwrap();
+    assert!(
+        body_str.contains("123456") && body_str.contains("500000000000"),
+        "expected Maker quote JSON, got: {body_str}"
+    );
+
+    // 5. Adversarial: CRLF injection in path & unsupported method MUST be blocked client-side!
+    assert!(client
+        .call_http("GET", "/swap/quote\r\nX-Injected: evil", b"")
+        .is_err());
+    assert!(client.call_http("TRACE", "/swap/quote", b"").is_err());
+
+    // 6. Verify identity key file persistence (`load_or_create_identity_key`) is deterministic.
+    let key_path = std::env::temp_dir().join(format!(
+        "mc_pl_key_{}.hex",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&key_path);
+    let k1 = load_or_create_identity_key(&key_path).unwrap();
+    let k2 = load_or_create_identity_key(&key_path).unwrap();
+    assert_eq!(
+        xonly_pubkey_from_scalar(k1).unwrap(),
+        xonly_pubkey_from_scalar(k2).unwrap()
+    );
+    let _ = std::fs::remove_file(&key_path);
+
+    // 7. Live CLI binary smoke test: private-link-gen -> private-link-verify -> private-link-call!
+    let bin = env!("CARGO_BIN_EXE_mastercoin-swap");
+
+    let v3_onion = format!("{}.onion:18900", "b".repeat(56));
+    let gen_out = Command::new(bin)
+        .args([
+            "private-link-gen",
+            "--endpoint",
+            &v3_onion,
+            "--network",
+            "mainnet",
+            "--mode",
+            "tor-strict",
+        ])
+        .output()
+        .expect("run private-link-gen");
+    assert!(
+        gen_out.status.success(),
+        "private-link-gen failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let gen_stdout = String::from_utf8(gen_out.stdout).unwrap();
+    assert!(gen_stdout.contains("mastercoin://link?ep="));
+
+    let verify_out = Command::new(bin)
+        .args(["private-link-verify", "--uri", &uri])
+        .output()
+        .expect("run private-link-verify");
+    assert!(
+        verify_out.status.success(),
+        "private-link-verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert!(String::from_utf8(verify_out.stdout)
+        .unwrap()
+        .contains("\"valid\": true"));
+
+    let call_out = Command::new(bin)
+        .args([
+            "private-link-call",
+            "--uri",
+            &uri,
+            "--method",
+            "GET",
+            "--path",
+            "/swap/quote",
+        ])
+        .output()
+        .expect("run private-link-call");
+    assert!(
+        call_out.status.success(),
+        "private-link-call failed: {}",
+        String::from_utf8_lossy(&call_out.stderr)
+    );
+    let call_stdout = String::from_utf8(call_out.stdout).unwrap();
+    assert!(
+        call_stdout.contains("\"status\":200") && call_stdout.contains("123456"),
+        "unexpected private-link-call output: {call_stdout}"
     );
 }
