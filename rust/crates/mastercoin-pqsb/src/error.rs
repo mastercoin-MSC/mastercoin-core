@@ -17,8 +17,8 @@ pub enum PqsbError {
     NetworkMismatch,
     /// Grind nonce outside the safe locktime/sequence space (§2.1).
     InvalidNonce(String),
-    /// Recipient is not a classical P2PKH/P2SH destination, or is Exodus
-    /// or an empty script (security checklist item 2).
+    /// Recipient or change script/address is invalid for the active spend mode
+    /// or network, or is an unspendable Exodus/empty destination.
     InvalidRecipient(String),
     /// Witness material failed the off-chain verifier mirror.
     InvalidWitness(String),
@@ -26,11 +26,11 @@ pub enum PqsbError {
     ScriptPolicy(String),
     /// Grind exhausted its candidate budget or nonce space.
     GrindExhausted { trials: u64 },
-    /// Template transaction shape is not a grindable Class C spend.
+    /// Template transaction shape is not a grindable spend.
     InvalidTemplate(String),
     /// A mainnet spend was refused by the mainnet guard (issue #65):
     /// missing opt-in/confirmation, rehearsal or sub-80-bit profile,
-    /// missing lock registry, non-classical destination/change, or an
+    /// missing lock registry, invalid destination/change, or an
     /// out-of-bound fee. Always raised before the lock is burned.
     MainnetRefused(String),
 }
@@ -49,7 +49,7 @@ impl fmt::Display for PqsbError {
                 write!(f, "PQSB lock network does not match spend network; refusing")
             }
             PqsbError::InvalidNonce(m) => write!(f, "grind nonce out of bounds: {m}"),
-            PqsbError::InvalidRecipient(m) => write!(f, "invalid Omni recipient: {m}"),
+            PqsbError::InvalidRecipient(m) => write!(f, "invalid recipient: {m}"),
             PqsbError::InvalidWitness(m) => write!(f, "invalid PQSB witness: {m}"),
             PqsbError::ScriptPolicy(m) => write!(f, "witness script exceeds relay policy: {m}"),
             PqsbError::GrindExhausted { trials } => {

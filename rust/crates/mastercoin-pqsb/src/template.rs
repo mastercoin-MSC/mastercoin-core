@@ -24,7 +24,7 @@
 use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::Network;
 use mastercoin_wire::script::{omni_class_c_script, OP_RETURN};
-use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, MAX_MONEY_SATS};
 
 use crate::error::PqsbError;
 use crate::grinder::PrototypeGrindHit;
@@ -137,7 +137,8 @@ pub fn validate_recipient_address(
 /// Validate a standard Bitcoin recipient *scriptPubKey* for a pure
 /// BTC-only PQSB spend (no Omni Class C reference-output rules):
 /// accepts P2PKH (25 B), P2SH (23 B), P2WPKH (22 B), P2WSH (34 B),
-/// and P2TR (34 B), always refusing empty scripts and all-zero hashes.
+/// and P2TR (34 B), always refusing empty scripts, all-zero hashes,
+/// and the unspendable Mastercoin Exodus burn scriptPubKeys.
 pub fn validate_btc_recipient_script(script_pubkey: &[u8]) -> Result<(), PqsbError> {
     let p2pkh = script_pubkey.len() == 25
         && script_pubkey[0] == 0x76
@@ -169,24 +170,55 @@ pub fn validate_btc_recipient_script(script_pubkey: &[u8]) -> Result<(), PqsbErr
             "recipient script hash/program is all zeros".into(),
         ));
     }
+    if p2pkh && (hash == EXODUS_MAINNET_HASH160 || hash == EXODUS_TESTNET_HASH160) {
+        return Err(PqsbError::InvalidRecipient(
+            "Exodus scriptPubKey is an unspendable burn address; refusing pure BTC spend".into(),
+        ));
+    }
     Ok(())
 }
 
 /// Validate a standard Bitcoin recipient address string for a pure
 /// BTC-only PQSB spend on the active chain `network`.
+///
+/// Witness addresses (`P2WPKH`, `P2WSH`, `P2TR`) carry distinct Bech32/Bech32m
+/// HRPs across all three network families (`bc` = Mainnet, `tb` = Testnet/Signet,
+/// `bcrt` = Regtest) and must match `network` strictly. Classical Base58
+/// addresses (`P2PKH`, `P2SH`) share version bytes `0x6f`/`0xc4` between
+/// Testnet/Signet and Regtest while strictly isolating Mainnet (`0x00`/`0x05`).
+/// The unspendable Mastercoin Exodus burn addresses are always refused.
 pub fn validate_btc_recipient_address(
     addr: &str,
     network: Network,
 ) -> Result<Vec<u8>, PqsbError> {
+    if is_exodus_address(addr) {
+        return Err(PqsbError::InvalidRecipient(
+            "Exodus address is an unspendable burn address; refusing pure BTC spend".into(),
+        ));
+    }
     let parsed = Address::parse(addr)
         .map_err(|e| PqsbError::InvalidRecipient(format!("unparsable address: {e}")))?;
-    let expected_main = network == Network::Mainnet;
-    let parsed_main = parsed.network == Network::Mainnet;
-    if parsed_main != expected_main {
-        return Err(PqsbError::InvalidRecipient(format!(
-            "network mismatch: active chain is {network:?} but recipient address parses as {:?}",
-            parsed.network
-        )));
+    match parsed.kind {
+        AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_) => {
+            if parsed.network != network {
+                return Err(PqsbError::InvalidRecipient(format!(
+                    "network mismatch: active chain is {network:?} (HRP '{}') but witness address parses as {:?} (HRP '{}')",
+                    network.bech32_hrp(),
+                    parsed.network,
+                    parsed.network.bech32_hrp()
+                )));
+            }
+        }
+        AddressKind::P2pkh(_) | AddressKind::P2sh(_) => {
+            let expected_main = network == Network::Mainnet;
+            let parsed_main = parsed.network == Network::Mainnet;
+            if parsed_main != expected_main {
+                return Err(PqsbError::InvalidRecipient(format!(
+                    "network mismatch: active chain is {network:?} but recipient address parses as {:?}",
+                    parsed.network
+                )));
+            }
+        }
     }
     let script = parsed.script_pubkey();
     validate_btc_recipient_script(&script)?;
@@ -202,7 +234,7 @@ pub struct BtcTemplateArgs {
     pub wrapper: P2shP2wshWrapper,
     /// Recipient scriptPubKey (standard P2PKH/P2SH/P2WPKH/P2WSH/P2TR).
     pub recipient_script_pubkey: Vec<u8>,
-    /// Recipient amount in satoshis (must be > 0).
+    /// Recipient amount in satoshis (`1..=MAX_MONEY_SATS`).
     pub recipient_value_sats: u64,
     /// Optional (scriptPubKey, value) change output.
     pub change: Option<(Vec<u8>, u64)>,
@@ -225,6 +257,13 @@ pub fn build_btc_template(
             "recipient value is zero; omit or supply a positive satoshi amount".into(),
         ));
     }
+    if args.recipient_value_sats > MAX_MONEY_SATS {
+        return Err(PqsbError::InvalidRecipient(format!(
+            "recipient value ({}) exceeds Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)",
+            args.recipient_value_sats
+        )));
+    }
+    let mut total_out = args.recipient_value_sats;
     if let Some((change_script, change_value)) = &args.change {
         validate_btc_recipient_script(change_script)
             .map_err(|e| PqsbError::InvalidTemplate(format!("invalid change output: {e}")))?;
@@ -237,6 +276,19 @@ pub fn build_btc_template(
             return Err(PqsbError::InvalidTemplate(
                 "change value is zero; omit the output instead".into(),
             ));
+        }
+        if *change_value > MAX_MONEY_SATS {
+            return Err(PqsbError::InvalidTemplate(format!(
+                "change value ({change_value}) exceeds Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)"
+            )));
+        }
+        total_out = total_out
+            .checked_add(*change_value)
+            .ok_or_else(|| PqsbError::InvalidTemplate("output value overflow".into()))?;
+        if total_out > MAX_MONEY_SATS {
+            return Err(PqsbError::InvalidTemplate(format!(
+                "total outputs ({total_out}) exceed Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)"
+            )));
         }
     }
     let first_nonce = crate::grinder::nonce_at(median_time_past, 0)?;

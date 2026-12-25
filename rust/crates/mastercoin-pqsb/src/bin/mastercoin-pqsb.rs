@@ -8,9 +8,11 @@
 //! Mainnet spending is refused by default: it may proceed only through the
 //! guarded opt-in in `mastercoin_pqsb::mainnet_guard` (explicit
 //! `--enable-mainnet` flag plus typed `--mainnet-confirmation`, `bits80`+
-//! profile, existing lock registry, classical P2PKH/P2SH destination and
-//! change, bounded fee) — see `doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md`
-//! section 4. This CLI never broadcasts; it only builds transaction hex.
+//! profile, existing lock registry, classical P2PKH/P2SH outputs for
+//! `spend-class-c` or standard P2PKH/P2SH/P2WPKH/P2WSH/P2TR non-Exodus outputs
+//! for `spend-btc`, bounded fee) — see
+//! `doc/mastercoin/PQSB-SIGNET-REHEARSAL-65.md` section 4. This CLI never
+//! broadcasts; it only builds transaction hex.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -33,9 +35,10 @@ use mastercoin_pqsb::{
     OneTimeLock, PqsbParams, SecurityProfile, SegwitKeyMaterial, SegwitProver, ThresholdSchedule,
     MAINNET_CONFIRMATION_PHRASE,
 };
+use mastercoin_wire::dust::{get_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hex;
 use mastercoin_wire::script::{omni_class_c_script, p2pkh_script_pubkey};
-use mastercoin_wire::tx::OutPoint;
+use mastercoin_wire::tx::{OutPoint, MAX_MONEY_SATS};
 use mastercoin_wire::Network;
 
 const SECURITY_BANNER: &str =
@@ -352,33 +355,33 @@ fn is_windows_device_path(path: &Path) -> bool {
 /// post-grind truncate+write would destroy. Opening with
 /// create+write but *without* truncate keeps an earlier saved hit
 /// record intact if a later pre-burn check refuses the spend.
-fn open_hit_out_pre_burn(
+fn try_open_hit_out_pre_burn(
     hit_out_path: &Path,
     registry_path: &Path,
     seed_file_path: Option<&Path>,
-) -> File {
+) -> Result<File, String> {
     let shown = hit_out_path.display();
     if is_windows_device_path(hit_out_path) {
-        die(&format!(
+        return Err(format!(
             "--hit-out path '{shown}' is not a regular file (devices, pipes and directories are refused before the lock is burned)"
         ));
     }
     if let Ok(md) = std::fs::metadata(hit_out_path) {
         if !md.is_file() {
-            die(&format!(
+            return Err(format!(
                 "--hit-out path '{shown}' is not a regular file (devices, pipes and directories are refused before the lock is burned)"
             ));
         }
     }
     if paths_alias(hit_out_path, registry_path) {
-        die(&format!(
+        return Err(format!(
             "--hit-out must not be the one-time lock registry file '{}' (the post-grind hit record would overwrite the single-use state)",
             registry_path.display()
         ));
     }
     if let Some(seed_path) = seed_file_path {
         if paths_alias(hit_out_path, seed_path) {
-            die(&format!(
+            return Err(format!(
                 "--hit-out must not overwrite the --seed-file '{}' (the post-grind hit record would destroy the seed)",
                 seed_path.display()
             ));
@@ -388,13 +391,13 @@ fn open_hit_out_pre_burn(
         .create(true)
         .write(true)
         .open(hit_out_path)
-        .unwrap_or_else(|e| die(&format!("--hit-out path '{shown}' is not writable: {e}")));
+        .map_err(|e| format!("--hit-out path '{shown}' is not writable: {e}"))?;
     match hit_file.metadata() {
         Ok(md) if md.is_file() => {}
-        Ok(_) => die(&format!(
+        Ok(_) => return Err(format!(
             "--hit-out path '{shown}' is not a regular file (devices, pipes and directories are refused before the lock is burned)"
         )),
-        Err(e) => die(&format!(
+        Err(e) => return Err(format!(
             "--hit-out path '{shown}' is not a regular file (cannot stat the opened file: {e})"
         )),
     }
@@ -403,24 +406,33 @@ fn open_hit_out_pre_burn(
     // cannot seek must be refused now, while the lock is unburned.
     hit_file
         .seek(SeekFrom::Start(0))
-        .unwrap_or_else(|e| die(&format!("--hit-out path '{shown}' is not a regular file (not seekable: {e})")));
+        .map_err(|e| format!("--hit-out path '{shown}' is not a regular file (not seekable: {e})"))?;
     // The create above may have materialized the file (or followed a
     // symlink); re-check collisions now that it certainly exists.
     if paths_alias(hit_out_path, registry_path) {
-        die(&format!(
+        return Err(format!(
             "--hit-out must not be the one-time lock registry file '{}' (the post-grind hit record would overwrite the single-use state)",
             registry_path.display()
         ));
     }
     if let Some(seed_path) = seed_file_path {
         if paths_alias(hit_out_path, seed_path) {
-            die(&format!(
+            return Err(format!(
                 "--hit-out must not overwrite the --seed-file '{}' (the post-grind hit record would destroy the seed)",
                 seed_path.display()
             ));
         }
     }
-    hit_file
+    Ok(hit_file)
+}
+
+fn open_hit_out_pre_burn(
+    hit_out_path: &Path,
+    registry_path: &Path,
+    seed_file_path: Option<&Path>,
+) -> File {
+    try_open_hit_out_pre_burn(hit_out_path, registry_path, seed_file_path)
+        .unwrap_or_else(|e| die(&e))
 }
 
 /// Truncate, rewind, write and fsync the hit record, returning any
@@ -435,48 +447,58 @@ fn try_persist_hit_record(hit_file: &mut File, record: &[u8]) -> std::io::Result
     hit_file.sync_all()
 }
 
-fn parse_network(s: &str) -> Network {
+fn try_parse_network(s: &str) -> Result<Network, String> {
     match s {
-        "regtest" => Network::Regtest,
-        "testnet" | "signet" => Network::Testnet,
-        "mainnet" => Network::Mainnet,
-        other => die(&format!(
+        "regtest" => Ok(Network::Regtest),
+        "testnet" | "signet" => Ok(Network::Testnet),
+        "mainnet" => Ok(Network::Mainnet),
+        other => Err(format!(
             "unsupported --network '{other}' (expected regtest|testnet|signet|mainnet)"
         )),
     }
 }
 
-fn parse_schedule(s: &str) -> (&'static str, ThresholdSchedule, SecurityProfile) {
+fn parse_network(s: &str) -> Network {
+    try_parse_network(s).unwrap_or_else(|e| die(&e))
+}
+
+fn try_parse_schedule(
+    s: &str,
+) -> Result<(&'static str, ThresholdSchedule, SecurityProfile), String> {
     match s {
-        "rehearsal56" => (
+        "rehearsal56" => Ok((
             "rehearsal56",
             ThresholdSchedule::rehearsal_56(),
             SecurityProfile::Bits80,
-        ),
-        "bits80" => (
+        )),
+        "bits80" => Ok((
             "bits80",
             ThresholdSchedule::from_profile(SecurityProfile::Bits80),
             SecurityProfile::Bits80,
-        ),
-        "bits88" => (
+        )),
+        "bits88" => Ok((
             "bits88",
             ThresholdSchedule::from_profile(SecurityProfile::Bits88),
             SecurityProfile::Bits88,
-        ),
-        "bits95" => (
+        )),
+        "bits95" => Ok((
             "bits95",
             ThresholdSchedule::from_profile(SecurityProfile::Bits95),
             SecurityProfile::Bits95,
-        ),
-        "bits96" => (
+        )),
+        "bits96" => Ok((
             "bits96",
             ThresholdSchedule::from_profile(SecurityProfile::Bits96),
             SecurityProfile::Bits96,
-        ),
-        other => die(&format!(
+        )),
+        other => Err(format!(
             "unsupported --profile '{other}' (expected rehearsal56|bits80|bits88|bits95|bits96)"
         )),
     }
+}
+
+fn parse_schedule(s: &str) -> (&'static str, ThresholdSchedule, SecurityProfile) {
+    try_parse_schedule(s).unwrap_or_else(|e| die(&e))
 }
 
 fn validate_addr_for_network(
@@ -1095,22 +1117,27 @@ fn cmd_grind_bench(args: &mut [String]) {
     println!("}}");
 }
 
-fn validate_btc_addr_for_network(
-    addr: &str,
-    network: Network,
-    seed: Option<&mut [u8; 32]>,
-) -> Vec<u8> {
-    validate_btc_recipient_address(addr, network).unwrap_or_else(|e| {
-        if let Some(s) = seed {
-            zeroize_seed(s);
-        }
-        die(&format!("invalid BTC recipient/change address '{addr}': {e}"));
-    })
+struct SeedGuard([u8; 32]);
+
+impl Drop for SeedGuard {
+    fn drop(&mut self) {
+        zeroize_seed(&mut self.0);
+    }
 }
 
-/// Pure BTC-only PQSB-SegWit spend (zero OP_RETURN, standard Bitcoin recipient
-/// P2PKH/P2SH/P2WPKH/P2WSH/P2TR, same one-time burn & mainnet safety guardrails).
-fn cmd_spend_btc(args: &mut [String]) {
+fn try_req_flag<'a>(flags: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, String> {
+    flags
+        .get(key)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing required flag {key}"))
+}
+
+fn try_validate_btc_addr_for_network(addr: &str, network: Network) -> Result<Vec<u8>, String> {
+    validate_btc_recipient_address(addr, network)
+        .map_err(|e| format!("invalid BTC recipient/change address '{addr}': {e}"))
+}
+
+fn try_cmd_spend_btc(args: &mut [String]) -> Result<(), String> {
     let parsed = parse_cli_args(
         args,
         &[
@@ -1134,105 +1161,111 @@ fn cmd_spend_btc(args: &mut [String]) {
     );
     let enable_mainnet = parsed.switches.contains("--enable-mainnet");
     let accept_undersized_max_trials = parsed.switches.contains("--accept-undersized-max-trials");
-    let mut seed = extract_seed(args, &parsed)
-        .unwrap_or_else(|| die("missing required flag --seed-file (or --seed-hex off mainnet)"));
+    let mut seed_guard = SeedGuard(
+        extract_seed(args, &parsed)
+            .ok_or_else(|| "missing required flag --seed-file (or --seed-hex off mainnet)".to_string())?,
+    );
     let flags = &parsed.flags;
 
     // --- Phase 1: Complete ALL stateless input validation BEFORE burning the lock ---
-    let net_str = req_flag(flags, "--network");
-    let net = parse_network(net_str);
+    let net_str = try_req_flag(flags, "--network")?;
+    let net = try_parse_network(net_str)?;
 
-    let (prof_name, schedule, lock_profile) = parse_schedule(req_flag(flags, "--profile"));
-    let hit_out_path = PathBuf::from(req_flag(flags, "--hit-out"));
+    let (prof_name, schedule, lock_profile) =
+        try_parse_schedule(try_req_flag(flags, "--profile")?)?;
+    let hit_out_path = PathBuf::from(try_req_flag(flags, "--hit-out")?);
     let seed_file_path = opt_flag(flags, "--seed-file").map(PathBuf::from);
 
-    let prev_txid = req_flag(flags, "--prev-txid");
-    let prev_vout: u32 = req_flag(flags, "--prev-vout")
+    let prev_txid = try_req_flag(flags, "--prev-txid")?;
+    let prev_vout: u32 = try_req_flag(flags, "--prev-vout")?
         .parse()
-        .unwrap_or_else(|e| {
-            zeroize_seed(&mut seed);
-            die(&format!("invalid --prev-vout: {e}"));
-        });
-    let prev_sats: u64 = req_flag(flags, "--prev-sats")
+        .map_err(|e| format!("invalid --prev-vout: {e}"))?;
+    let prev_sats: u64 = try_req_flag(flags, "--prev-sats")?
         .parse()
-        .unwrap_or_else(|e| {
-            zeroize_seed(&mut seed);
-            die(&format!("invalid --prev-sats: {e}"));
-        });
-    let prevout = OutPoint::from_display_hex(prev_txid, prev_vout).unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid --prev-txid: {e}"));
-    });
+        .map_err(|e| format!("invalid --prev-sats: {e}"))?;
+    let prevout = OutPoint::from_display_hex(prev_txid, prev_vout)
+        .map_err(|e| format!("invalid --prev-txid: {e}"))?;
 
-    let recipient_addr = req_flag(flags, "--recipient");
-    let recipient_spk = validate_btc_addr_for_network(recipient_addr, net, Some(&mut seed));
-    let recipient_sats: u64 = req_flag(flags, "--recipient-sats")
+    let recipient_addr = try_req_flag(flags, "--recipient")?;
+    let recipient_spk = try_validate_btc_addr_for_network(recipient_addr, net)?;
+    let recipient_sats: u64 = try_req_flag(flags, "--recipient-sats")?
         .parse()
-        .unwrap_or_else(|e| {
-            zeroize_seed(&mut seed);
-            die(&format!("invalid --recipient-sats: {e}"));
-        });
+        .map_err(|e| format!("invalid --recipient-sats: {e}"))?;
     if recipient_sats == 0 {
-        zeroize_seed(&mut seed);
-        die("--recipient-sats must be greater than zero");
+        return Err("--recipient-sats must be greater than zero".into());
     }
 
     let change = match (opt_flag(flags, "--change"), opt_flag(flags, "--change-sats")) {
         (Some(c_addr), Some(c_sats_str)) => {
-            let c_spk = validate_btc_addr_for_network(c_addr, net, Some(&mut seed));
-            let c_sats: u64 = c_sats_str.parse().unwrap_or_else(|e| {
-                zeroize_seed(&mut seed);
-                die(&format!("invalid --change-sats: {e}"));
-            });
+            let c_spk = try_validate_btc_addr_for_network(c_addr, net)?;
+            let c_sats: u64 = c_sats_str
+                .parse()
+                .map_err(|e| format!("invalid --change-sats: {e}"))?;
             if c_sats == 0 {
-                zeroize_seed(&mut seed);
-                die("--change-sats must be greater than zero; omit --change instead");
+                return Err("--change-sats must be greater than zero; omit --change instead".into());
             }
             Some((c_spk, c_sats))
         }
         (None, None) => None,
-        _ => {
-            zeroize_seed(&mut seed);
-            die("--change and --change-sats must be provided together");
-        }
+        _ => return Err("--change and --change-sats must be provided together".into()),
     };
 
+    let change_sats_val = change.as_ref().map(|c| c.1).unwrap_or(0);
     let total_out = recipient_sats
-        .checked_add(change.as_ref().map(|c| c.1).unwrap_or(0))
-        .unwrap_or_else(|| {
-            zeroize_seed(&mut seed);
-            die("output value overflow");
-        });
+        .checked_add(change_sats_val)
+        .ok_or_else(|| "output value overflow".to_string())?;
+    for (label, sats) in [
+        ("prev_sats", prev_sats),
+        ("recipient_sats", recipient_sats),
+        ("change_sats", change_sats_val),
+    ] {
+        if sats > MAX_MONEY_SATS {
+            return Err(format!(
+                "{label} ({sats} sats) exceeds Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)"
+            ));
+        }
+    }
+    if total_out > MAX_MONEY_SATS {
+        return Err(format!(
+            "total outputs ({total_out} sats) exceed Bitcoin MAX_MONEY ({MAX_MONEY_SATS} sats)"
+        ));
+    }
     if total_out >= prev_sats {
-        zeroize_seed(&mut seed);
-        die(&format!(
+        return Err(format!(
             "outputs ({total_out} sats) must be strictly less than prevout ({prev_sats} sats) to pay miner fee"
         ));
     }
     let fee_sats = prev_sats - total_out;
 
+    // Enforce Bitcoin Core standard relay dust threshold across all networks pre-burn
+    // (mainnet_guard enforces the stricter uniform 546-sat floor on mainnet below).
+    let rec_dust = get_dust_threshold(&recipient_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+    if recipient_sats < rec_dust {
+        return Err(format!(
+            "recipient_sats ({recipient_sats}) is below standard Bitcoin dust threshold ({rec_dust} sats)"
+        ));
+    }
+    if let Some((c_spk, c_sats)) = &change {
+        let chg_dust = get_dust_threshold(c_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+        if *c_sats < chg_dust {
+            return Err(format!(
+                "change_sats ({c_sats}) is below standard Bitcoin dust threshold ({chg_dust} sats)"
+            ));
+        }
+    }
+
     let max_trials: u64 = opt_flag(flags, "--max-trials")
         .unwrap_or("100000")
         .parse()
-        .unwrap_or_else(|e| {
-            zeroize_seed(&mut seed);
-            die(&format!("invalid --max-trials: {e}"));
-        });
+        .map_err(|e| format!("invalid --max-trials: {e}"))?;
 
-    let mtp: u32 = req_flag(flags, "--mtp").parse().unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid --mtp: {e}"));
-    });
-    let _ = nonce_at(mtp, 0).unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid --mtp {mtp}: {e}"));
-    });
-    if net == Network::Mainnet {
-        validate_mainnet_grind_nonce_space(mtp, max_trials).unwrap_or_else(|e| {
-            zeroize_seed(&mut seed);
-            die(&format!("{e}"));
-        });
-    }
+    let mtp: u32 = try_req_flag(flags, "--mtp")?
+        .parse()
+        .map_err(|e| format!("invalid --mtp: {e}"))?;
+    let _ = nonce_at(mtp, 0).map_err(|e| format!("invalid --mtp {mtp}: {e}"))?;
+    // Pre-burn nonce-space bound across all networks: never burn a lock if --mtp
+    // cannot cover the requested --max-trials enumeration.
+    validate_mainnet_grind_nonce_space(mtp, max_trials).map_err(|e| format!("{e}"))?;
 
     validate_mainnet_btc_spend(
         &MainnetSpendRequest {
@@ -1246,31 +1279,25 @@ fn cmd_spend_btc(args: &mut [String]) {
             omni_payload: None,
             prev_sats,
             recipient_sats,
-            change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
+            change_sats: change_sats_val,
             max_trials: Some(max_trials),
             accept_undersized_max_trials,
             mtp: Some(mtp),
         },
         None,
     )
-    .unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("{e}"));
-    });
+    .map_err(|e| format!("{e}"))?;
 
-    let mem_params = PqsbParams::new(lock_profile, net).unwrap_or_else(|e| {
-        zeroize_seed(&mut seed);
-        die(&format!("invalid params: {e}"));
-    });
+    let mem_params = PqsbParams::new(lock_profile, net).map_err(|e| format!("invalid params: {e}"))?;
 
     // --- Phase 2: Derive lock identity, verify pre-burn invariants, burn-first ---
-    let keys_res = SegwitKeyMaterial::from_seed_105(&seed, net);
-    zeroize_seed(&mut seed);
-    let keys = keys_res.unwrap_or_else(|e| die(&format!("keygen failed: {e}")));
+    let keys_res = SegwitKeyMaterial::from_seed_105(&seed_guard.0, net);
+    zeroize_seed(&mut seed_guard.0);
+    let keys = keys_res.map_err(|e| format!("keygen failed: {e}"))?;
     let cosigner_pubkey = *keys.cosigner_pubkey();
     let preburn_pub_lock = keys
         .public_lock(schedule)
-        .unwrap_or_else(|e| die(&format!("public lock failed: {e}")));
+        .map_err(|e| format!("public lock failed: {e}"))?;
     if net == Network::Mainnet {
         validate_mainnet_btc_spend(
             &MainnetSpendRequest {
@@ -1284,41 +1311,40 @@ fn cmd_spend_btc(args: &mut [String]) {
                 omni_payload: None,
                 prev_sats,
                 recipient_sats,
-                change_sats: change.as_ref().map(|c| c.1).unwrap_or(0),
+                change_sats: change_sats_val,
                 max_trials: Some(max_trials),
                 accept_undersized_max_trials,
                 mtp: Some(mtp),
             },
             None,
         )
-        .unwrap_or_else(|e| die(&format!("{e}")));
+        .map_err(|e| format!("{e}"))?;
     } else {
         if recipient_spk == preburn_pub_lock.wrapper.script_pubkey {
-            die("recipient cannot be the retiring one-time PQSB lock itself (HORS single-use retirement rule)");
+            return Err("recipient cannot be the retiring one-time PQSB lock itself (HORS single-use retirement rule)".into());
         }
         if let Some((c_spk, _)) = &change {
             if *c_spk == preburn_pub_lock.wrapper.script_pubkey {
-                die("change output cannot pay back into the retiring one-time PQSB lock");
+                return Err("change output cannot pay back into the retiring one-time PQSB lock".into());
             }
         }
     }
     let registry_path = lock_registry_path(&cosigner_pubkey)
-        .unwrap_or_else(|e| die(&format!("lock registry path failed: {e}")));
+        .map_err(|e| format!("lock registry path failed: {e}"))?;
     if net == Network::Mainnet {
-        validate_existing_lock_registry(registry_path.exists())
-            .unwrap_or_else(|e| die(&format!("{e}")));
+        validate_existing_lock_registry(registry_path.exists()).map_err(|e| format!("{e}"))?;
     }
     let registry = open_lock_registry(cosigner_pubkey)
-        .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
+        .map_err(|e| format!("one-time lock guard refused spend: {e}"))?;
     let mut hit_file =
-        open_hit_out_pre_burn(&hit_out_path, &registry_path, seed_file_path.as_deref());
+        try_open_hit_out_pre_burn(&hit_out_path, &registry_path, seed_file_path.as_deref())?;
     burn_lock_once(&registry, &cosigner_pubkey)
-        .unwrap_or_else(|e| die(&format!("one-time lock guard refused spend: {e}")));
+        .map_err(|e| format!("one-time lock guard refused spend: {e}"))?;
     let prover = SegwitProver::new(keys, schedule)
-        .unwrap_or_else(|e| die(&format!("prover init failed (lock remains burned): {e}")));
+        .map_err(|e| format!("prover init failed (lock remains burned): {e}"))?;
     let pub_lock = prover
         .public_lock()
-        .unwrap_or_else(|e| die(&format!("public lock failed (lock remains burned): {e}")));
+        .map_err(|e| format!("public lock failed (lock remains burned): {e}"))?;
 
     let mut mem_lock = OneTimeLock::new(mem_params);
 
@@ -1332,7 +1358,7 @@ fn cmd_spend_btc(args: &mut [String]) {
         },
         mtp,
     )
-    .unwrap_or_else(|e| die(&format!("template failed (lock remains burned): {e}")));
+    .map_err(|e| format!("template failed (lock remains burned): {e}"))?;
 
     let hit = grind_segwit_transaction(
         &template,
@@ -1343,20 +1369,20 @@ fn cmd_spend_btc(args: &mut [String]) {
         mtp,
         max_trials,
     )
-    .unwrap_or_else(|e| die(&format!("grind failed (lock remains burned): {e}")));
+    .map_err(|e| format!("grind failed (lock remains burned): {e}"))?;
 
     let witness = prover
         .prove_and_assemble_with_lock(&mut mem_lock, &hit.digests)
-        .unwrap_or_else(|e| die(&format!("witness assembly failed (lock remains burned): {e}")));
+        .map_err(|e| format!("witness assembly failed (lock remains burned): {e}"))?;
 
     let ok = verify_segwit_spend(&pub_lock, &hit.digests, &witness)
-        .unwrap_or_else(|e| die(&format!("off-chain mirror error: {e}")));
+        .map_err(|e| format!("off-chain mirror error: {e}"))?;
     if !ok {
-        die("off-chain verifier mirror rejected assembled witness");
+        return Err("off-chain verifier mirror rejected assembled witness".into());
     }
 
     let tx = finalize_segwit_btc_spend(&hit, &witness, &pub_lock.witness_script)
-        .unwrap_or_else(|e| die(&format!("finalize failed: {e}")));
+        .map_err(|e| format!("finalize failed: {e}"))?;
     let raw_bytes = tx.serialize();
     let mut wtxid = mastercoin_wire::hash::sha256d(&raw_bytes);
     wtxid.reverse();
@@ -1416,6 +1442,15 @@ fn cmd_spend_btc(args: &mut [String]) {
     println!("  \"hit_out_persisted\": {hit_out_persisted},");
     println!("  \"tx_hex\": \"{tx_hex}\"");
     println!("}}");
+    Ok(())
+}
+
+/// Pure BTC-only PQSB-SegWit spend (zero OP_RETURN, standard Bitcoin recipient
+/// P2PKH/P2SH/P2WPKH/P2WSH/P2TR, same one-time burn & mainnet safety guardrails).
+fn cmd_spend_btc(args: &mut [String]) {
+    if let Err(msg) = try_cmd_spend_btc(args) {
+        die(&msg);
+    }
 }
 
 fn main() {

@@ -45,8 +45,9 @@
 //!   The CLI (`mastercoin-pqsb`) refuses `Network::Mainnet` spends by default;
 //!   a mainnet spend may proceed only through the guarded opt-in in
 //!   [`mainnet_guard`] (explicit `--enable-mainnet` flag + typed confirmation,
-//!   `bits80`+ profile, existing lock registry, classical P2PKH/P2SH
-//!   destination/change, bounded fee) and still only ever builds hex.
+//!   `bits80`+ profile, existing lock registry, classical P2PKH/P2SH outputs
+//!   for `spend-class-c` or standard P2PKH/P2SH/P2WPKH/P2WSH/P2TR non-Exodus
+//!   outputs for `spend-btc`, bounded fee) and still only ever builds hex.
 //!
 //! ## Clean-room provenance (Gate 3 hard rule)
 //!
