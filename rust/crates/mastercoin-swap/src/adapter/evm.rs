@@ -6,13 +6,19 @@
 //! JSON-RPC / EIP-1559 transaction plumbing lands in Slice 3; chain I/O
 //! methods return an explicit not-yet-implemented error until then.
 
+use super::evm_rpc::{
+    abi_encode_claim, abi_encode_lock, abi_encode_next_nonce_query, abi_encode_refund,
+    abi_encode_revealed_secret_query, abi_encode_set_ready, abi_encode_swaps_query,
+    compute_evm_swap_id, parse_eth_address, Eip1559Tx, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
+};
 use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
     CounterpartySettlementStatus, VerifiedCounterpartyLock,
 };
 use crate::monero_leg::MoneroNetwork;
-use crate::secp340::AffinePoint;
+use crate::secp340::{mul_g_ct, AffinePoint, Scalar};
 use crate::swap_leg::SwapError;
+use mastercoin_wire::hex;
 
 pub const EVM_ADAPTER_ID: &str = "evm-escrow-v1";
 /// 35 min: 10 Monero confirmations (~20 min) + safety margin (spec §2.3).
@@ -107,18 +113,130 @@ pub struct EvmJournalState {
     pub handle: Option<EvmLockHandle>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EvmAdapter {
     pub chain: EvmChain,
     pub rpc_url: String,
     pub escrow: [u8; 20],
+    /// Optional secp256k1 signing key for broadcasting EIP-1559 escrow txs. Zeroized on Drop.
+    signer_sk: Option<Scalar>,
+    pub socks5_proxy: Option<String>,
+    pub gas_limit: u64,
+}
+
+impl std::fmt::Debug for EvmAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvmAdapter")
+            .field("chain", &self.chain)
+            .field("rpc_url", &self.rpc_url)
+            .field("escrow", &hex::encode(&self.escrow))
+            .field("signer_sk", &self.signer_sk.as_ref().map(|_| "[redacted]"))
+            .field("socks5_proxy", &self.socks5_proxy)
+            .field("gas_limit", &self.gas_limit)
+            .finish()
+    }
+}
+
+impl Drop for EvmAdapter {
+    fn drop(&mut self) {
+        if let Some(sk) = self.signer_sk.as_mut() {
+            sk.zeroize();
+        }
+    }
 }
 
 impl EvmAdapter {
     pub fn new(chain_id: u64, rpc_url: String, escrow: [u8; 20]) -> Result<Self, SwapError> {
         let chain = chain_by_id(chain_id)
             .ok_or_else(|| SwapError::InvalidState(format!("unsupported EVM chain_id {chain_id}")))?;
-        Ok(Self { chain, rpc_url, escrow })
+        Ok(Self {
+            chain,
+            rpc_url,
+            escrow,
+            signer_sk: None,
+            socks5_proxy: None,
+            gas_limit: 250_000,
+        })
+    }
+
+    pub fn with_signer_sk(mut self, sk: Scalar) -> Self {
+        self.signer_sk = Some(sk);
+        self
+    }
+
+    pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.socks5_proxy = Some(proxy.into());
+        self
+    }
+
+    pub fn with_gas_limit(mut self, gas_limit: u64) -> Self {
+        self.gas_limit = gas_limit;
+        self
+    }
+
+    fn rpc_client(&self) -> EvmRpcClient {
+        let mut c = EvmRpcClient::new(self.rpc_url.clone());
+        if let Some(ref px) = self.socks5_proxy {
+            c = c.with_socks5_proxy(px.clone());
+        }
+        c
+    }
+
+    fn finality_tag(&self) -> &'static str {
+        match self.chain.finality {
+            EvmFinalityTag::Safe => "safe",
+            EvmFinalityTag::Finalized => "finalized",
+        }
+    }
+
+    fn require_signer(&self) -> Result<(Scalar, [u8; 20]), SwapError> {
+        let sk = self.signer_sk.ok_or_else(|| {
+            SwapError::InvalidState("EvmAdapter signer_sk not configured for transaction broadcast".into())
+        })?;
+        let addr = commitment_from_secp_point(mul_g_ct(sk))?;
+        Ok((sk, addr))
+    }
+
+    fn swap_tuple(p: &EvmLockParams, nonce: u64) -> EvmSwapTuple {
+        EvmSwapTuple {
+            depositor: p.depositor,
+            recipient: p.recipient,
+            asset: p.asset,
+            amount: p.amount_atomic,
+            claim_commitment: p.claim_commitment,
+            refund_commitment: p.refund_commitment,
+            t0: p.t0,
+            t1: p.t1,
+            nonce,
+        }
+    }
+
+    fn sign_and_send(&self, calldata: Vec<u8>, value_wei: u128) -> Result<String, SwapError> {
+        let (sk, sender) = self.require_signer()?;
+        let rpc = self.rpc_client();
+        let chain_id = rpc.eth_chain_id()?;
+        if chain_id != self.chain.chain_id {
+            return Err(SwapError::InvalidState(format!(
+                "RPC eth_chainId {} != adapter chain_id {}",
+                chain_id, self.chain.chain_id
+            )));
+        }
+        let nonce = rpc.eth_get_transaction_count(&sender)?;
+        let gas_price = rpc.eth_gas_price()?;
+        let max_priority = (gas_price / 10).max(1_000_000_000);
+        let max_fee = gas_price.saturating_mul(2).max(max_priority);
+        let tx = Eip1559Tx {
+            chain_id: self.chain.chain_id,
+            nonce,
+            max_priority_fee_per_gas: max_priority,
+            max_fee_per_gas: max_fee,
+            gas_limit: self.gas_limit,
+            to: self.escrow,
+            value: value_wei,
+            data: calldata,
+        };
+        let raw = tx.sign(sk)?;
+        rpc.eth_send_raw_transaction(&raw)
     }
 
     /// Reject lock params that do not match this adapter or carry zero /
@@ -162,10 +280,33 @@ impl EvmAdapter {
     }
 }
 
-fn slice3<T>(what: &str) -> Result<T, SwapError> {
-    Err(SwapError::InvalidState(format!(
-        "EvmAdapter::{what}: chain I/O lands in Slice 3 (JSON-RPC/EIP-1559); Slice 1 is the trait boundary + escrow contract"
-    )))
+fn parse_secp_compressed(bytes: &[u8; 33]) -> Result<AffinePoint, SwapError> {
+    let rx: [u8; 32] = bytes[1..33].try_into().unwrap();
+    let pt = AffinePoint::lift_x(&rx)
+        .ok_or_else(|| SwapError::InvalidProof("invalid secp256k1 compressed point".into()))?;
+    match bytes[0] {
+        0x02 => Ok(pt),
+        0x03 => Ok(pt.neg()),
+        _ => Err(SwapError::InvalidProof("invalid secp256k1 prefix byte".into())),
+    }
+}
+
+fn verify_secret_matches_commitment(
+    secret_be: &[u8; 32],
+    expected_commitment: &[u8; 20],
+) -> Result<(), SwapError> {
+    let sk = Scalar::from_be_bytes_exact(secret_be)
+        .ok_or_else(|| SwapError::Crypto("EVM reveal secret out of secp256k1 range".into()))?;
+    if sk.is_zero() {
+        return Err(SwapError::Crypto("EVM reveal secret must be non-zero".into()));
+    }
+    let derived = commitment_from_secp_point(mul_g_ct(sk))?;
+    if derived != *expected_commitment {
+        return Err(SwapError::InvalidProof(
+            "secret does not match EVM ecrecover commitment".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl CounterpartySettlementAdapter for EvmAdapter {
@@ -208,52 +349,233 @@ impl CounterpartySettlementAdapter for EvmAdapter {
     }
     fn verify_lock_finalized(
         &self,
-        _p: &EvmLockParams,
-        _h: &EvmLockHandle,
-        _sa_secp: Option<&[u8; 33]>,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        sa_secp: Option<&[u8; 33]>,
         _sa_ed: &[u8; 32],
-        _sb_secp: Option<&[u8; 33]>,
+        sb_secp: Option<&[u8; 33]>,
         _sb_ed: &[u8; 32],
     ) -> Result<VerifiedCounterpartyLock, SwapError> {
-        slice3("verify_lock_finalized")
+        self.validate_params(p)?;
+        let sa_bytes = sa_secp.ok_or_else(|| {
+            SwapError::InvalidProof("EvmAdapter requires expected_s_a_secp".into())
+        })?;
+        let sb_bytes = sb_secp.ok_or_else(|| {
+            SwapError::InvalidProof("EvmAdapter requires expected_s_b_secp".into())
+        })?;
+        let expected_refund = commitment_from_secp_point(parse_secp_compressed(sa_bytes)?)?;
+        let expected_claim = commitment_from_secp_point(parse_secp_compressed(sb_bytes)?)?;
+        if expected_refund != p.refund_commitment || expected_claim != p.claim_commitment {
+            return Err(SwapError::InvalidProof(
+                "EVM lock commitments do not match DLEQ secp256k1 points".into(),
+            ));
+        }
+
+        let tuple = Self::swap_tuple(p, h.nonce);
+        let expected_swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+        if h.swap_id != expected_swap_id {
+            return Err(SwapError::InvalidProof(
+                "EVM handle swap_id does not match canonical computeSwapId".into(),
+            ));
+        }
+
+        let rpc = self.rpc_client();
+        let chain_id = rpc.eth_chain_id()?;
+        if chain_id != self.chain.chain_id {
+            return Err(SwapError::InvalidState(format!(
+                "RPC chain_id {chain_id} != adapter chain_id {}",
+                self.chain.chain_id
+            )));
+        }
+
+        let tag = self.finality_tag();
+        let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
+        if finalized_blk.number < h.lock_block {
+            return Err(SwapError::InsufficientConfirmations {
+                have: finalized_blk.number,
+                need: h.lock_block,
+            });
+        }
+        let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
+        let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+        if !matches!(stage, EvmSwapStage::Pending | EvmSwapStage::Ready) {
+            return Err(SwapError::InvalidState(format!(
+                "EVM swap is not active at '{tag}' block (stage={stage:?})"
+            )));
+        }
+        if finalized_blk.timestamp.saturating_add(MIN_XMR_LOCK_LEAD_SECS) > p.t0 {
+            return Err(SwapError::InvalidState(format!(
+                "insufficient lead time before t0={} at finalized timestamp {}",
+                p.t0, finalized_blk.timestamp
+            )));
+        }
+
+        Ok(VerifiedCounterpartyLock {
+            adapter_id: EVM_ADAPTER_ID,
+            chain_domain_id: format!("eip155:{}", self.chain.chain_id),
+            lock_tx_id: h.lock_tx_hash.clone(),
+            asset_id: format!("0x{}", hex::encode(&p.asset)),
+            amount_atomic: p.amount_atomic,
+            finalized_at_height_or_slot: finalized_blk.number,
+            t0_unix_or_height: p.t0,
+            t1_unix_or_height: p.t1,
+        })
     }
+
     fn fund_counterparty_lock(
         &self,
-        _p: &EvmLockParams,
+        p: &EvmLockParams,
     ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
-        slice3("fund_counterparty_lock")
+        self.validate_params(p)?;
+        let (_sk, sender) = self.require_signer()?;
+        if sender != p.depositor {
+            return Err(SwapError::InvalidState(
+                "EvmAdapter signer address does not match params.depositor".into(),
+            ));
+        }
+        let rpc = self.rpc_client();
+        let nonce_raw = rpc.eth_call(&self.escrow, &abi_encode_next_nonce_query(), "latest")?;
+        if nonce_raw.len() < 32 {
+            return Err(SwapError::Rpc("short ABI response for nextNonce()".into()));
+        }
+        let escrow_nonce = u64::from_be_bytes(nonce_raw[24..32].try_into().unwrap());
+        let tuple = Self::swap_tuple(p, escrow_nonce);
+        let swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+
+        let calldata = abi_encode_lock(
+            &p.recipient,
+            &p.asset,
+            p.amount_atomic,
+            &p.claim_commitment,
+            &p.refund_commitment,
+            p.t0,
+            p.t1,
+        );
+        let value_wei = if p.asset == [0u8; 20] {
+            p.amount_atomic
+        } else {
+            0
+        };
+        let tx_hash = self.sign_and_send(calldata, value_wei)?;
+        let latest = rpc.eth_get_block_by_tag("latest")?;
+        let handle = EvmLockHandle {
+            swap_id,
+            nonce: escrow_nonce,
+            lock_tx_hash: tx_hash,
+            lock_block: latest.number,
+        };
+        let env = CounterpartyJournalEnvelope::Evm(EvmJournalState {
+            params: p.clone(),
+            handle: Some(handle.clone()),
+        });
+        Ok((handle, env))
     }
+
     fn signal_xmr_locked_ready(
         &self,
-        _p: &EvmLockParams,
-        _h: &EvmLockHandle,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
     ) -> Result<Option<String>, SwapError> {
-        slice3("signal_xmr_locked_ready")
+        self.validate_params(p)?;
+        let tuple = Self::swap_tuple(p, h.nonce);
+        let tx_hash = self.sign_and_send(abi_encode_set_ready(&tuple), 0)?;
+        Ok(Some(tx_hash))
     }
+
     fn claim_with_secret_s_b(
         &self,
-        _p: &EvmLockParams,
-        _h: &EvmLockHandle,
-        _s_b: &[u8; 32],
-        _to: Option<&str>,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        s_b: &[u8; 32],
+        to: Option<&str>,
     ) -> Result<String, SwapError> {
-        slice3("claim_with_secret_s_b")
+        self.validate_params(p)?;
+        verify_secret_matches_commitment(s_b, &p.claim_commitment)?;
+        let payout_to = match to {
+            Some(addr_str) => parse_eth_address(addr_str)?,
+            None => [0u8; 20],
+        };
+        let tuple = Self::swap_tuple(p, h.nonce);
+        self.sign_and_send(abi_encode_claim(&tuple, s_b, &payout_to), 0)
     }
+
     fn refund_with_secret_s_a(
         &self,
-        _p: &EvmLockParams,
-        _h: &EvmLockHandle,
-        _s_a: &[u8; 32],
-        _to: Option<&str>,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        s_a: &[u8; 32],
+        to: Option<&str>,
     ) -> Result<String, SwapError> {
-        slice3("refund_with_secret_s_a")
+        self.validate_params(p)?;
+        verify_secret_matches_commitment(s_a, &p.refund_commitment)?;
+        let payout_to = match to {
+            Some(addr_str) => parse_eth_address(addr_str)?,
+            None => [0u8; 20],
+        };
+        let tuple = Self::swap_tuple(p, h.nonce);
+        self.sign_and_send(abi_encode_refund(&tuple, s_a, &payout_to), 0)
     }
+
     fn inspect_settlement(
         &self,
-        _p: &EvmLockParams,
-        _h: &EvmLockHandle,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
     ) -> Result<CounterpartySettlementStatus, SwapError> {
-        slice3("inspect_settlement")
+        self.validate_params(p)?;
+        let rpc = self.rpc_client();
+        let tag = self.finality_tag();
+        let blk = rpc.eth_get_block_by_tag(tag)?;
+        let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
+        let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+        let confs = blk.number.saturating_sub(h.lock_block).saturating_add(1);
+
+        match stage {
+            EvmSwapStage::Invalid => Err(SwapError::InvalidState(
+                "EVM swap not found at finalized block".into(),
+            )),
+            EvmSwapStage::Pending => {
+                if blk.timestamp >= p.t0 {
+                    Ok(CounterpartySettlementStatus::ClaimWindowOpen { confirmations: confs })
+                } else {
+                    Ok(CounterpartySettlementStatus::LockedPending { confirmations: confs })
+                }
+            }
+            EvmSwapStage::Ready => {
+                Ok(CounterpartySettlementStatus::ClaimWindowOpen { confirmations: confs })
+            }
+            EvmSwapStage::Claimed => {
+                let sec_raw = rpc.eth_call(
+                    &self.escrow,
+                    &abi_encode_revealed_secret_query(&h.swap_id),
+                    tag,
+                )?;
+                if sec_raw.len() < 32 {
+                    return Err(SwapError::Rpc("short ABI response for revealedSecret".into()));
+                }
+                let secret: [u8; 32] = sec_raw[0..32].try_into().unwrap();
+                verify_secret_matches_commitment(&secret, &p.claim_commitment)?;
+                Ok(CounterpartySettlementStatus::Claimed {
+                    claim_tx_id: format!("0x{}", hex::encode(&h.swap_id)),
+                    revealed_s_b_be: secret,
+                })
+            }
+            EvmSwapStage::Refunded => {
+                let sec_raw = rpc.eth_call(
+                    &self.escrow,
+                    &abi_encode_revealed_secret_query(&h.swap_id),
+                    tag,
+                )?;
+                if sec_raw.len() < 32 {
+                    return Err(SwapError::Rpc("short ABI response for revealedSecret".into()));
+                }
+                let secret: [u8; 32] = sec_raw[0..32].try_into().unwrap();
+                verify_secret_matches_commitment(&secret, &p.refund_commitment)?;
+                Ok(CounterpartySettlementStatus::Refunded {
+                    refund_tx_id: format!("0x{}", hex::encode(&h.swap_id)),
+                    revealed_s_a_be: secret,
+                })
+            }
+        }
     }
     fn rebuild_from_journal(
         &self,
