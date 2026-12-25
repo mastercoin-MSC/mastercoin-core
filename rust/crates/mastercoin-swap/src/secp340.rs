@@ -703,10 +703,10 @@ pub fn point_add(a: AffinePoint, b: AffinePoint) -> AffinePoint {
     a.to_jac().add(b.to_jac()).to_affine()
 }
 
-/// Branchless constant-time basepoint multiplication for secret keys/nonces.
-pub fn mul_g_ct(k: Scalar) -> AffinePoint {
+/// Branchless constant-time arbitrary-point scalar multiplication (for secret ECDH keys).
+pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
     let mut acc = JacPoint::INFINITY;
-    let mut cur = AffinePoint::G.to_jac();
+    let mut cur = p.to_jac();
     for &limb in k.0.iter() {
         for bit in 0..64 {
             let b = (limb >> bit) & 1;
@@ -716,6 +716,11 @@ pub fn mul_g_ct(k: Scalar) -> AffinePoint {
         }
     }
     acc.to_affine()
+}
+
+/// Branchless constant-time basepoint multiplication for secret keys/nonces.
+pub fn mul_g_ct(k: Scalar) -> AffinePoint {
+    scalar_mul_ct(k, AffinePoint::G)
 }
 
 /// Variable-time scalar multiplication (public points only, e.g. verification).

@@ -12,7 +12,7 @@ use mastercoin_swap::private_link::{
     unpad_from_fixed_bucket, xonly_pubkey_from_scalar, MastercoinConnectLink,
     PrivacyTransportPolicy, PrivateLinkClient, PrivateLinkServer,
 };
-use mastercoin_swap::secp340::{mul_g_ct, Scalar};
+use mastercoin_swap::secp340::{mul_g_ct, scalar_mul_ct, scalar_mul_public, AffinePoint, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
@@ -339,4 +339,14 @@ fn test_private_link_loopback_http_tunnel_wrapping_live_maker_and_cli_e2e() {
         call_stdout.contains("\"status\":200") && call_stdout.contains("123456"),
         "unexpected private-link-call output: {call_stdout}"
     );
+
+    // 8. B-1 regression: constant-time scalar_mul_ct agrees with scalar_mul_public across points
+    let a = Scalar::from_be_bytes_mod_n(&sha256(b"ct-ecdh-a"));
+    let b = Scalar::from_be_bytes_mod_n(&sha256(b"ct-ecdh-b"));
+    let pa = mul_g_ct(a);
+    let pb = mul_g_ct(b);
+    assert_eq!(scalar_mul_ct(a, pb), scalar_mul_ct(b, pa));
+    assert_eq!(scalar_mul_ct(a, pb), scalar_mul_public(a, pb));
+    assert!(scalar_mul_ct(Scalar::ZERO, pb).infinity);
+    assert!(scalar_mul_ct(a, AffinePoint::INFINITY).infinity);
 }
