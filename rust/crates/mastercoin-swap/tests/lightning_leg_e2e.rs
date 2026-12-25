@@ -19,6 +19,7 @@ struct MockLndState {
     amt_sat: u64,
     settled_preimage: Option<String>,
     canceled: bool,
+    raw_override: Option<String>,
 }
 
 struct MockLndServer {
@@ -48,7 +49,11 @@ impl MockLndServer {
                         let req_line = hdrs.lines().next().unwrap_or("");
                         let mut st = state.lock().unwrap();
                         let resp_body = if req_line.starts_with("GET /v1/invoice/") {
-                            format!(r#"{{"state":"{}","amt_paid_sat":"{}"}}"#, st.state, st.amt_sat)
+                            if let Some(raw) = &st.raw_override {
+                                raw.clone()
+                            } else {
+                                format!(r#"{{"state":"{}","amt_paid_sat":"{}"}}"#, st.state, st.amt_sat)
+                            }
                         } else if req_line.starts_with("POST /v2/invoices/settle") {
                             st.state = "SETTLED".to_string();
                             st.settled_preimage = Some(body.to_string());
@@ -123,6 +128,7 @@ fn test_lightning_swap_leg_submarine_claim_and_cancel_refund() {
         amt_sat: 0,
         settled_preimage: None,
         canceled: false,
+        raw_override: None,
     }));
     let srv = MockLndServer::start(st.clone());
 
@@ -160,4 +166,60 @@ fn test_lightning_swap_leg_submarine_claim_and_cancel_refund() {
     // Refund cancels hold invoice cleanly
     let _refund = leg.build_refund().expect("cancel hold invoice");
     assert!(st.lock().unwrap().canceled);
+}
+
+#[test]
+fn test_verify_lock_rejects_underpayment_despite_full_invoice_amount() {
+    // B-1 regression: invoice face amount (100_000) >= expected, but the
+    // amount actually paid (50_000) is below expected. The old
+    // paid.max(invoice) logic verified this as locked; it must fail closed.
+    let preimage = sha256(b"ln-underpayment-secret");
+    let payment_hash = sha256(&preimage);
+    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, 1_750_000_200, &payment_hash, 3600);
+    let st = Arc::new(Mutex::new(MockLndState {
+        state: "ACCEPTED".to_string(),
+        amt_sat: 50_000,
+        settled_preimage: None,
+        canceled: false,
+        raw_override: None,
+    }));
+    let srv = MockLndServer::start(st.clone());
+    let leg = LightningSwapLeg {
+        network: LightningNetwork::Mainnet,
+        bolt11_invoice: inv,
+        expected_payment_hash: payment_hash,
+        rpc: LightningRpcClient::lnd(srv.addr.clone()),
+    };
+    assert!(
+        matches!(leg.verify_lock(100_000), Err(SwapError::InvalidProof(_))),
+        "underpaid hold invoice must not verify as locked"
+    );
+}
+
+#[test]
+fn test_lookup_invoice_memo_cannot_spoof_settled_state() {
+    // B-2 regression: an OPEN invoice whose memo says "SETTLED" must parse
+    // as Open (exact `state` field only), and verify_lock must refuse it.
+    let preimage = sha256(b"ln-memo-spoof-secret");
+    let payment_hash = sha256(&preimage);
+    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, 1_750_000_300, &payment_hash, 3600);
+    let st = Arc::new(Mutex::new(MockLndState {
+        state: "OPEN".to_string(),
+        amt_sat: 100_000,
+        settled_preimage: None,
+        canceled: false,
+        raw_override: Some(
+            r#"{"memo":"SETTLED","state":"OPEN","amt_paid_sat":"100000"}"#.to_string(),
+        ),
+    }));
+    let srv = MockLndServer::start(st.clone());
+    let leg = LightningSwapLeg {
+        network: LightningNetwork::Mainnet,
+        bolt11_invoice: inv,
+        expected_payment_hash: payment_hash,
+        rpc: LightningRpcClient::lnd(srv.addr.clone()),
+    };
+    let (state, _paid) = leg.rpc.lookup_invoice(&payment_hash).expect("lookup");
+    assert_eq!(format!("{state:?}"), "Open");
+    assert!(matches!(leg.verify_lock(100_000), Err(SwapError::InvalidState(_))));
 }

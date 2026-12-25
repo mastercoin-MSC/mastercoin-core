@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
-use crate::btc_rpc::connect_tcp_or_socks5;
+use crate::btc_rpc::connect_tcp_or_socks5_isolated;
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -308,6 +308,110 @@ fn parse_bolt11_amount_msat(s: &str) -> Result<u64, SwapError> {
     u64::try_from(msat).map_err(|_| SwapError::InvalidProof("BOLT-11 msat exceeds u64".into()))
 }
 
+/// Hard cap on an LND/CLN HTTP response body (4 MiB). A hostile or
+/// compromised LN endpoint must not exhaust memory via an unbounded
+/// `read_to_end`; reads beyond this bound fail closed.
+pub const MAX_LN_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Process-local counter mixed into per-session Tor isolation tokens.
+static LN_SESSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Derive a fresh per-session Tor stream-isolation token (RFC 1929 password)
+/// for one `LightningRpcClient` session. Std-only SHA-256 over the endpoint,
+/// process id, wall-clock nanos and a process-local counter.
+fn fresh_ln_session_token(endpoint: &str) -> String {
+    let seq = LN_SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"mastercoin-lightning-tor-isolation-v1");
+    pre.extend_from_slice(endpoint.as_bytes());
+    pre.extend_from_slice(&std::process::id().to_le_bytes());
+    pre.extend_from_slice(&nanos.to_le_bytes());
+    pre.extend_from_slice(&seq.to_le_bytes());
+    hex::encode(&sha256(&pre)[..16])
+}
+
+/// Read an HTTP response with a hard size bound: at most
+/// `MAX_LN_RPC_RESPONSE_BYTES` accepted; one extra byte is read so an
+/// oversized response fails closed instead of being silently truncated.
+fn read_bounded_ln_response(stream: &mut impl Read) -> Result<Vec<u8>, SwapError> {
+    let mut resp = Vec::new();
+    stream
+        .take(MAX_LN_RPC_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut resp)
+        .map_err(|e| SwapError::Rpc(format!("ln rpc read: {e}")))?;
+    if resp.len() > MAX_LN_RPC_RESPONSE_BYTES {
+        return Err(SwapError::Rpc(format!(
+            "ln rpc response exceeds {MAX_LN_RPC_RESPONSE_BYTES} byte limit"
+        )));
+    }
+    Ok(resp)
+}
+
+/// Extract the string value of an exact top-level JSON string field
+/// (`"key":"value"`), ignoring the same words anywhere else in the payload
+/// (e.g. inside a memo). Returns `None` when the field is absent or not a
+/// JSON string.
+fn extract_json_str_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
+
+/// Parse the invoice state from the exact LND `state` field ONLY. Free-text
+/// fields (memo, etc.) are never consulted, so a memo containing "SETTLED"
+/// cannot spoof a settled invoice.
+fn parse_lnd_invoice_state(resp: &str) -> Result<LightningInvoiceState, SwapError> {
+    match extract_json_str_field(resp, "state").as_deref() {
+        Some("OPEN") => Ok(LightningInvoiceState::Open),
+        Some("ACCEPTED") => Ok(LightningInvoiceState::Accepted),
+        Some("SETTLED") => Ok(LightningInvoiceState::Settled),
+        Some("CANCELED") => Ok(LightningInvoiceState::Canceled),
+        Some(other) => Err(SwapError::Rpc(format!("unknown LND invoice state '{other}'"))),
+        None => Err(SwapError::Rpc(format!(
+            "missing LND invoice state field in response: {resp}"
+        ))),
+    }
+}
+
+/// Parse the invoice state from the exact CLN `status` field ONLY.
+fn parse_cln_invoice_state(resp: &str) -> Result<LightningInvoiceState, SwapError> {
+    match extract_json_str_field(resp, "status").as_deref() {
+        Some("paid") => Ok(LightningInvoiceState::Settled),
+        Some("accepted") => Ok(LightningInvoiceState::Accepted),
+        Some("expired") => Ok(LightningInvoiceState::Canceled),
+        Some("unpaid") => Ok(LightningInvoiceState::Open),
+        Some(other) => Err(SwapError::Rpc(format!("unknown CLN invoice status '{other}'"))),
+        None => Err(SwapError::Rpc(format!(
+            "missing CLN invoice status field in response: {resp}"
+        ))),
+    }
+}
+
+/// Overwrite a secret string's bytes in place, then clear it.
+fn zeroize_secret_string(s: &mut String) {
+    // SAFETY: as_bytes_mut only hands out the string's own buffer; every
+    // byte is overwritten with 0 before the length is reset, and no
+    // reference to the buffer escapes this function.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            *b = 0;
+        }
+    }
+    s.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Zero-Dependency LND / CLN HTTP/1.1 (+ SOCKS5/Tor) Client
 // ---------------------------------------------------------------------------
@@ -326,33 +430,82 @@ pub enum LightningInvoiceState {
     Canceled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LightningRpcClient {
     pub endpoint: String,
     pub backend: LightningBackend,
     pub macaroon_hex: Option<String>,
     pub socks5_proxy: Option<String>,
     pub timeout_ms: u64,
+    /// Explicit Tor stream-isolation token; when `None`, the per-session
+    /// token generated at construction is used for proxied calls.
+    pub isolation_token: Option<String>,
+    /// Per-session isolation token generated at construction.
+    pub session_token: String,
+}
+
+/// Redacted `Debug`: the macaroon is a bearer credential and must never
+/// reach logs. It is always rendered as `"[redacted]"`.
+impl std::fmt::Debug for LightningRpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LightningRpcClient")
+            .field("endpoint", &self.endpoint)
+            .field("backend", &self.backend)
+            .field(
+                "macaroon_hex",
+                &self.macaroon_hex.as_ref().map(|_| "[redacted]"),
+            )
+            .field("socks5_proxy", &self.socks5_proxy)
+            .field("timeout_ms", &self.timeout_ms)
+            .field(
+                "isolation_token",
+                &self.isolation_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("session_token", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Zeroize the macaroon on drop so the credential does not linger in
+/// freed heap memory.
+impl Drop for LightningRpcClient {
+    fn drop(&mut self) {
+        if let Some(mac) = &mut self.macaroon_hex {
+            zeroize_secret_string(mac);
+        }
+        if let Some(tok) = &mut self.isolation_token {
+            zeroize_secret_string(tok);
+        }
+        zeroize_secret_string(&mut self.session_token);
+    }
 }
 
 impl LightningRpcClient {
     pub fn lnd(endpoint: impl Into<String>) -> Self {
+        let endpoint = endpoint.into();
+        let session_token = fresh_ln_session_token(&endpoint);
         Self {
-            endpoint: endpoint.into(),
+            endpoint,
             backend: LightningBackend::LndRest,
             macaroon_hex: None,
             socks5_proxy: None,
             timeout_ms: 30_000,
+            isolation_token: None,
+            session_token,
         }
     }
 
     pub fn cln(endpoint: impl Into<String>) -> Self {
+        let endpoint = endpoint.into();
+        let session_token = fresh_ln_session_token(&endpoint);
         Self {
-            endpoint: endpoint.into(),
+            endpoint,
             backend: LightningBackend::ClnRest,
             macaroon_hex: None,
             socks5_proxy: None,
             timeout_ms: 30_000,
+            isolation_token: None,
+            session_token,
         }
     }
 
@@ -366,6 +519,17 @@ impl LightningRpcClient {
         self
     }
 
+    pub fn with_isolation_token(mut self, token: impl Into<String>) -> Self {
+        self.isolation_token = Some(token.into());
+        self
+    }
+
+    /// The isolation token in effect for proxied calls: the explicit token
+    /// when set, otherwise this session's generated token.
+    fn effective_isolation_token(&self) -> &str {
+        self.isolation_token.as_deref().unwrap_or(&self.session_token)
+    }
+
     fn http_call(&self, method: &str, path: &str, body: Option<&str>) -> Result<String, SwapError> {
         let host = self.endpoint.strip_prefix("http://").unwrap_or(&self.endpoint);
         let payload = body.unwrap_or("");
@@ -374,6 +538,14 @@ impl LightningRpcClient {
             payload.len()
         );
         if let Some(ref mac) = self.macaroon_hex {
+            // Header-injection guard: a macaroon/rune containing CR or LF
+            // could smuggle arbitrary headers into the request. Refuse
+            // before anything is formatted or sent.
+            if mac.contains('\r') || mac.contains('\n') {
+                return Err(SwapError::Rpc(
+                    "ln macaroon/rune contains CR/LF (header injection refused)".into(),
+                ));
+            }
             match self.backend {
                 LightningBackend::LndRest => {
                     req.push_str(&format!("Grpc-Metadata-macaroon: {mac}\r\n"));
@@ -386,15 +558,23 @@ impl LightningRpcClient {
         req.push_str("\r\n");
         req.push_str(payload);
 
-        let mut stream =
-            connect_tcp_or_socks5(host, self.socks5_proxy.as_deref(), self.timeout_ms)?;
+        // Privacy: when a SOCKS5/Tor proxy is set, connect with a
+        // per-session (or caller-supplied) isolation token so Tor never
+        // pools this client's circuits with another session's.
+        let isolation = self
+            .socks5_proxy
+            .is_some()
+            .then(|| self.effective_isolation_token());
+        let mut stream = connect_tcp_or_socks5_isolated(
+            host,
+            self.socks5_proxy.as_deref(),
+            self.timeout_ms,
+            isolation,
+        )?;
         stream
             .write_all(req.as_bytes())
             .map_err(|e| SwapError::Rpc(format!("ln rpc write: {e}")))?;
-        let mut resp = Vec::new();
-        stream
-            .read_to_end(&mut resp)
-            .map_err(|e| SwapError::Rpc(format!("ln rpc read: {e}")))?;
+        let resp = read_bounded_ln_response(&mut stream)?;
         let text = String::from_utf8(resp)
             .map_err(|e| SwapError::Rpc(format!("ln rpc non-utf8: {e}")))?;
         let (headers, resp_body) = text
@@ -418,14 +598,12 @@ impl LightningRpcClient {
                 self.http_call("POST", "/v1/listinvoices", Some(&format!(r#"{{"payment_hash":"{h}"}}"#)))?
             }
         };
-        let state = if resp.contains("SETTLED") || resp.contains(r#""status":"paid""#) {
-            LightningInvoiceState::Settled
-        } else if resp.contains("ACCEPTED") || resp.contains(r#""status":"accepted""#) {
-            LightningInvoiceState::Accepted
-        } else if resp.contains("CANCELED") || resp.contains(r#""status":"expired""#) {
-            LightningInvoiceState::Canceled
-        } else {
-            LightningInvoiceState::Open
+        // State comes ONLY from the exact `state` (LND) / `status` (CLN)
+        // JSON field — never from substring matches over the whole body,
+        // which a memo or other free-text field could spoof.
+        let state = match self.backend {
+            LightningBackend::LndRest => parse_lnd_invoice_state(&resp)?,
+            LightningBackend::ClnRest => parse_cln_invoice_state(&resp)?,
         };
         let value_sats = extract_u64_any(&resp, &["amt_paid_sat", "value", "amount_msat"])
             .unwrap_or(0);
@@ -507,16 +685,19 @@ impl SwapLeg for LightningSwapLeg {
                 "LN hold invoice not yet accepted/locked (state={state:?})"
             )));
         }
-        let locked_sats = paid_sats.max(inv_sats);
-        if locked_sats < expected_amount_sats {
+        // B-1: the ACTUAL paid amount must meet the expectation on its
+        // own. The invoice's face amount must never substitute for payment
+        // (the previous `paid_sats.max(inv_sats)` let an underpaid invoice
+        // verify as fully locked).
+        if paid_sats < expected_amount_sats {
             return Err(SwapError::InvalidProof(format!(
-                "LN locked amount {locked_sats} sats < expected {expected_amount_sats} sats"
+                "LN paid amount {paid_sats} sats < expected {expected_amount_sats} sats (invoice amount {inv_sats} sats does not substitute for actual payment)"
             )));
         }
 
         Ok(LockReceipt {
             txid: hex::encode(&self.expected_payment_hash),
-            amount_atomic: locked_sats,
+            amount_atomic: paid_sats,
             confirmations: 1,
             lock_address: parsed.raw,
         })
@@ -579,4 +760,71 @@ fn extract_u64_any(json: &str, keys: &[&str]) -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn lnd_state_comes_from_exact_state_field_not_memo() {
+        // Memo spoof: "SETTLED" appears in free text, real state is OPEN.
+        let spoof = r#"{"memo":"SETTLED","state":"OPEN","amt_paid_sat":"100000"}"#;
+        assert_eq!(parse_lnd_invoice_state(spoof).unwrap(), LightningInvoiceState::Open);
+        let settled = r#"{"memo":"pay up","state":"SETTLED","amt_paid_sat":"100000"}"#;
+        assert_eq!(parse_lnd_invoice_state(settled).unwrap(), LightningInvoiceState::Settled);
+        let accepted = r#"{"state":"ACCEPTED"}"#;
+        assert_eq!(parse_lnd_invoice_state(accepted).unwrap(), LightningInvoiceState::Accepted);
+        assert!(parse_lnd_invoice_state(r#"{"memo":"SETTLED"}"#).is_err());
+    }
+
+    #[test]
+    fn cln_state_comes_from_exact_status_field_not_memo() {
+        let spoof = r#"{"invoices":[{"memo":"paid","status":"unpaid"}]}"#;
+        assert_eq!(parse_cln_invoice_state(spoof).unwrap(), LightningInvoiceState::Open);
+        let paid = r#"{"invoices":[{"status":"paid"}]}"#;
+        assert_eq!(parse_cln_invoice_state(paid).unwrap(), LightningInvoiceState::Settled);
+    }
+
+    #[test]
+    fn oversized_ln_response_fails_closed() {
+        let big = vec![b'x'; MAX_LN_RPC_RESPONSE_BYTES + 1];
+        let mut cur = Cursor::new(big);
+        let err = read_bounded_ln_response(&mut cur).expect_err("oversized must fail closed");
+        assert!(matches!(err, SwapError::Rpc(_)));
+        let mut small = Cursor::new(b"{}".to_vec());
+        assert_eq!(read_bounded_ln_response(&mut small).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn macaroon_with_crlf_is_refused_before_connect() {
+        let client = LightningRpcClient::lnd("127.0.0.1:1")
+            .with_macaroon_hex("abcd\r\nGrpc-Metadata-macaroon: forged");
+        let err = client
+            .http_call("GET", "/v1/invoice/00", None)
+            .expect_err("CRLF macaroon must be refused");
+        match err {
+            SwapError::Rpc(msg) => assert!(msg.contains("CR/LF"), "unexpected: {msg}"),
+            other => panic!("expected Rpc error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_macaroon() {
+        let client =
+            LightningRpcClient::lnd("127.0.0.1:8080").with_macaroon_hex("c0ffee-secret-hex");
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains("c0ffee-secret-hex"), "macaroon leaked in Debug: {dbg}");
+        assert!(dbg.contains("[redacted]"));
+    }
+
+    #[test]
+    fn ln_session_isolation_tokens_are_unique_and_overridable() {
+        let a = LightningRpcClient::lnd("127.0.0.1:8080");
+        let b = LightningRpcClient::lnd("127.0.0.1:8080");
+        assert_ne!(a.effective_isolation_token(), b.effective_isolation_token());
+        let c = LightningRpcClient::lnd("127.0.0.1:8080").with_isolation_token("tok-1");
+        assert_eq!(c.effective_isolation_token(), "tok-1");
+    }
 }
