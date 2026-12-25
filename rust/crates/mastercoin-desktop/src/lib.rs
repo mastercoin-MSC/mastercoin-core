@@ -580,6 +580,10 @@ fn handle_connection(
             }
         }
 
+        // Universal Mastercoin Payment URI (mastercoin:) multi-rail parse & build
+        ("POST", "/api/v1/uri/parse") => handle_uri_parse(&mut stream, cfg, body),
+        ("POST", "/api/v1/uri/build") => handle_uri_build(&mut stream, cfg, body),
+
         // Guided 4-Step Quantum-Safe (QSB) Spend Wizard bundle safety auditor
         ("POST", "/api/v1/qsb/wizard-audit") => {
             let provider = extract_json_str(body, "provider").unwrap_or_else(|| "colab".to_string());
@@ -1699,6 +1703,253 @@ fn handle_hw_watch_only_upsert(
             write_http(stream, 200, "application/json", j.as_bytes())
         }
         Err(e) => write_json_error(stream, 400, &e),
+    }
+}
+
+fn desktop_uri_network(net: &str) -> Result<mastercoin_wire::UriNetwork, String> {
+    match net.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => Ok(mastercoin_wire::UriNetwork::Mainnet),
+        "testnet" | "test" => Ok(mastercoin_wire::UriNetwork::Testnet),
+        "signet" => Ok(mastercoin_wire::UriNetwork::Signet),
+        "regtest" => Ok(mastercoin_wire::UriNetwork::Regtest),
+        other => Err(format!("unsupported network '{other}'")),
+    }
+}
+
+fn uri_network_str(net: mastercoin_wire::UriNetwork) -> &'static str {
+    match net {
+        mastercoin_wire::UriNetwork::Mainnet => "mainnet",
+        mastercoin_wire::UriNetwork::Testnet => "testnet",
+        mastercoin_wire::UriNetwork::Signet => "signet",
+        mastercoin_wire::UriNetwork::Regtest => "regtest",
+    }
+}
+
+fn uri_recipient_kind_str(kind: mastercoin_wire::RecipientKind) -> &'static str {
+    match kind {
+        mastercoin_wire::RecipientKind::StarkPrivate => "stark_private",
+        mastercoin_wire::RecipientKind::ShieldedHybridPq => "shielded_hybrid_pq",
+        mastercoin_wire::RecipientKind::QsbL1 => "qsb_l1",
+        mastercoin_wire::RecipientKind::BitcoinL1 => "bitcoin_l1",
+    }
+}
+
+fn handle_uri_parse(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let raw = match take_unique_str(&fields, "uri") {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        _ => return write_json_error(stream, 400, "missing uri"),
+    };
+    let allow_any_net = fields
+        .iter()
+        .find(|f| f.key == "allow_any_network")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+    let require_tor = fields
+        .iter()
+        .find(|f| f.key == "require_tor_clearing")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+
+    let parsed = match mastercoin_wire::MastercoinPaymentUri::parse(raw) {
+        Ok(u) => u,
+        Err(e) => return write_json_error(stream, 400, &e.to_string()),
+    };
+    if !allow_any_net {
+        let expected = match desktop_uri_network(&cfg.network) {
+            Ok(n) => n,
+            Err(e) => return write_json_error(stream, 400, &e),
+        };
+        let compatible = parsed.network == expected
+            || (expected == mastercoin_wire::UriNetwork::Signet
+                && parsed.network == mastercoin_wire::UriNetwork::Testnet
+                && matches!(
+                    parsed.recipient_kind,
+                    mastercoin_wire::RecipientKind::BitcoinL1
+                        | mastercoin_wire::RecipientKind::ShieldedHybridPq
+                        | mastercoin_wire::RecipientKind::QsbL1
+                ));
+        if !compatible {
+            return write_json_error(
+                stream,
+                400,
+                &format!(
+                    "URI network mismatch: desktop is '{}' but URI recipient is '{}'",
+                    cfg.network,
+                    uri_network_str(parsed.network)
+                ),
+            );
+        }
+    }
+    if require_tor {
+        if let Err(e) = parsed.require_tor_clearing() {
+            return write_json_error(stream, 400, &e.to_string());
+        }
+    }
+
+    let rails_json: Vec<String> = parsed
+        .rails
+        .iter()
+        .map(|r| format!("\"{}\"", r.as_str()))
+        .collect();
+    let asset_json = parsed
+        .asset_id
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let amt_json = parsed
+        .amount_atomic
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let exp_json = parsed
+        .expires_at_unix
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let clearing_json = parsed
+        .clearinghouse
+        .as_deref()
+        .map(|c| format!("\"{}\"", crate::ux::escape_json(c)))
+        .unwrap_or_else(|| "null".to_string());
+    let label_json = parsed
+        .label
+        .as_deref()
+        .map(|l| format!("\"{}\"", crate::ux::escape_json(l)))
+        .unwrap_or_else(|| "null".to_string());
+    let memo_json = parsed
+        .memo
+        .as_deref()
+        .map(|m| format!("\"{}\"", crate::ux::escape_json(m)))
+        .unwrap_or_else(|| "null".to_string());
+    let json = format!(
+        "{{\"ok\":true,\"recipient\":\"{}\",\"recipient_kind\":\"{}\",\"network\":\"{}\",\"asset_id\":{},\"amount_atomic\":{},\"rails\":[{}],\"clearinghouse\":{},\"clearing_is_onion\":{},\"expires_at_unix\":{},\"label\":{},\"memo\":{}}}",
+        crate::ux::escape_json(&parsed.recipient),
+        uri_recipient_kind_str(parsed.recipient_kind),
+        uri_network_str(parsed.network),
+        asset_json,
+        amt_json,
+        rails_json.join(","),
+        clearing_json,
+        parsed.clearing_is_onion(),
+        exp_json,
+        label_json,
+        memo_json,
+    );
+    write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn handle_uri_build(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let recipient = match take_unique_str(&fields, "recipient") {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        _ => return write_json_error(stream, 400, "missing recipient"),
+    };
+    let base = match mastercoin_wire::MastercoinPaymentUri::parse(&format!("mastercoin:{recipient}"))
+    {
+        Ok(u) => u,
+        Err(e) => return write_json_error(stream, 400, &e.to_string()),
+    };
+    let expected = match desktop_uri_network(&cfg.network) {
+        Ok(n) => n,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let compatible = base.network == expected
+        || (expected == mastercoin_wire::UriNetwork::Signet
+            && base.network == mastercoin_wire::UriNetwork::Testnet
+            && matches!(
+                base.recipient_kind,
+                mastercoin_wire::RecipientKind::BitcoinL1
+                    | mastercoin_wire::RecipientKind::ShieldedHybridPq
+                    | mastercoin_wire::RecipientKind::QsbL1
+            ));
+    if !compatible {
+        return write_json_error(
+            stream,
+            400,
+            &format!(
+                "recipient network '{}' does not match desktop network '{}'",
+                uri_network_str(base.network),
+                cfg.network
+            ),
+        );
+    }
+    let asset_id = match take_unique_u64(&fields, "asset_id") {
+        Ok(Some(v)) => match u32::try_from(v) {
+            Ok(id) => Some(id),
+            Err(_) => return write_json_error(stream, 400, "asset_id exceeds u32"),
+        },
+        Ok(None) => None,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let amount_atomic = match take_unique_u64(&fields, "amount_atomic") {
+        Ok(v) => v,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let expires_at_unix = match take_unique_u64(&fields, "expires_at_unix") {
+        Ok(v) => v,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let clearinghouse = take_unique_str(&fields, "clearinghouse")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let label = take_unique_str(&fields, "label")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let memo = take_unique_str(&fields, "memo")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let mut rails = Vec::new();
+    if let Ok(Some(csv)) = take_unique_str(&fields, "rails") {
+        for tok in csv.split(',').filter(|s| !s.trim().is_empty()) {
+            match mastercoin_wire::PaymentRail::from_str_strict(tok.trim()) {
+                Some(r) => {
+                    if !rails.contains(&r) {
+                        rails.push(r);
+                    }
+                }
+                None => {
+                    return write_json_error(
+                        stream,
+                        400,
+                        &format!("unsupported rail '{}'", tok.trim()),
+                    );
+                }
+            }
+        }
+    }
+    let uri = mastercoin_wire::MastercoinPaymentUri {
+        recipient: base.recipient,
+        recipient_kind: base.recipient_kind,
+        network: base.network,
+        asset_id,
+        amount_atomic,
+        rails,
+        clearinghouse,
+        expires_at_unix,
+        label,
+        memo,
+    };
+    match uri.to_uri_string() {
+        Ok(encoded) => {
+            let json = format!(
+                "{{\"ok\":true,\"uri\":\"{}\",\"recipient_kind\":\"{}\",\"network\":\"{}\"}}",
+                crate::ux::escape_json(&encoded),
+                uri_recipient_kind_str(uri.recipient_kind),
+                uri_network_str(uri.network),
+            );
+            write_http(stream, 200, "application/json", json.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 400, &e.to_string()),
     }
 }
 
@@ -6092,6 +6343,42 @@ mod tests {
         .unwrap();
         assert_eq!(st, 200, "{}", ok_wo);
         assert!(ok_wo.contains("Ledger Flex"), "{}", ok_wo);
+
+        // Universal Payment URI build & parse roundtrip + security guards
+        let (st, built_uri) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/uri/build",
+            &[],
+            Some(r#"{"recipient":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","asset_id":31,"amount_atomic":100000000,"rails":"btc,xmr,arb-usdt","clearinghouse":"mastercoin7777777.onion:18800","label":"Signet Shop"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{}", built_uri);
+        let uri_val = extract_json_str(&built_uri, "uri").unwrap();
+        let (st, parsed_uri) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/uri/parse",
+            &[],
+            Some(&format!(
+                r#"{{"uri":"{}","require_tor_clearing":true}}"#,
+                crate::ux::escape_json(&uri_val)
+            )),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "{}", parsed_uri);
+        assert!(parsed_uri.contains("\"clearing_is_onion\":true"), "{}", parsed_uri);
+
+        // Cross-network mainnet URI rejected on signet desktop
+        let (st, bad_net) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/uri/parse",
+            &[],
+            Some(r#"{"uri":"mastercoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?asset=1&amount=100"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 400, "{}", bad_net);
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -282,7 +282,7 @@ fn balances_json(w: &ShieldedWallet) -> String {
 
 pub fn version_json() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","bip39_recovery_phrase","mscseed1_recovery","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","bip39_recovery_phrase","mscseed1_recovery","universal_payment_uri","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -1089,6 +1089,160 @@ pub extern "C" fn mastercoin_mobile_audit_qsb_bundle(params_json: *const c_char)
     })
 }
 
+fn parse_uri_network_name(s: &str) -> Result<mastercoin_wire::UriNetwork, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => Ok(mastercoin_wire::UriNetwork::Mainnet),
+        "testnet" | "test" => Ok(mastercoin_wire::UriNetwork::Testnet),
+        "signet" => Ok(mastercoin_wire::UriNetwork::Signet),
+        "regtest" => Ok(mastercoin_wire::UriNetwork::Regtest),
+        other => Err(format!("unsupported network '{other}'")),
+    }
+}
+
+fn uri_network_name(n: mastercoin_wire::UriNetwork) -> &'static str {
+    match n {
+        mastercoin_wire::UriNetwork::Mainnet => "mainnet",
+        mastercoin_wire::UriNetwork::Testnet => "testnet",
+        mastercoin_wire::UriNetwork::Signet => "signet",
+        mastercoin_wire::UriNetwork::Regtest => "regtest",
+    }
+}
+
+fn recipient_kind_name(k: mastercoin_wire::RecipientKind) -> &'static str {
+    match k {
+        mastercoin_wire::RecipientKind::StarkPrivate => "stark_private",
+        mastercoin_wire::RecipientKind::ShieldedHybridPq => "shielded_hybrid_pq",
+        mastercoin_wire::RecipientKind::QsbL1 => "qsb_l1",
+        mastercoin_wire::RecipientKind::BitcoinL1 => "bitcoin_l1",
+    }
+}
+
+pub fn parse_payment_uri_impl(params_json: &str) -> Result<String, String> {
+    let raw = json_str(params_json, "uri")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing required 'uri'".to_string())?;
+    let expected_net = match json_str(params_json, "expected_network")
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(n) => Some(parse_uri_network_name(&n)?),
+        None => None,
+    };
+    let require_tor = params_json.contains("\"require_tor_clearing\":true")
+        || params_json.contains("\"require_tor_clearing\": true");
+
+    let parsed = match expected_net {
+        Some(net) => mastercoin_wire::MastercoinPaymentUri::parse_for_network(&raw, net),
+        None => mastercoin_wire::MastercoinPaymentUri::parse(&raw),
+    }
+    .map_err(|e| e.to_string())?;
+    if require_tor {
+        parsed.require_tor_clearing().map_err(|e| e.to_string())?;
+    }
+
+    let rails_json: Vec<String> = parsed
+        .rails
+        .iter()
+        .map(|r| format!("\"{}\"", r.as_str()))
+        .collect();
+    let asset_json = parsed
+        .asset_id
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let amt_json = parsed
+        .amount_atomic
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let exp_json = parsed
+        .expires_at_unix
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let clearing_json = parsed
+        .clearinghouse
+        .as_deref()
+        .map(|c| format!("\"{}\"", json_escape(c)))
+        .unwrap_or_else(|| "null".to_string());
+    let label_json = parsed
+        .label
+        .as_deref()
+        .map(|l| format!("\"{}\"", json_escape(l)))
+        .unwrap_or_else(|| "null".to_string());
+    let memo_json = parsed
+        .memo
+        .as_deref()
+        .map(|m| format!("\"{}\"", json_escape(m)))
+        .unwrap_or_else(|| "null".to_string());
+
+    Ok(format!(
+        r#"{{"ok":true,"recipient":"{}","recipient_kind":"{}","network":"{}","asset_id":{asset_json},"amount_atomic":{amt_json},"rails":[{}],"clearinghouse":{clearing_json},"clearing_is_onion":{},"expires_at_unix":{exp_json},"label":{label_json},"memo":{memo_json}}}"#,
+        json_escape(&parsed.recipient),
+        recipient_kind_name(parsed.recipient_kind),
+        uri_network_name(parsed.network),
+        rails_json.join(","),
+        parsed.clearing_is_onion(),
+    ))
+}
+
+pub fn build_payment_uri_impl(params_json: &str) -> Result<String, String> {
+    let recipient = json_str(params_json, "recipient")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing required 'recipient'".to_string())?;
+    let base = mastercoin_wire::MastercoinPaymentUri::parse(&format!("mastercoin:{recipient}"))
+        .map_err(|e| e.to_string())?;
+    let asset_id = json_u64(params_json, "asset_id")
+        .map(|v| u32::try_from(v).map_err(|_| "asset_id exceeds u32".to_string()))
+        .transpose()?;
+    let amount_atomic = json_u64(params_json, "amount_atomic");
+    let expires_at_unix = json_u64(params_json, "expires_at_unix");
+    let clearinghouse = json_str(params_json, "clearinghouse").filter(|s| !s.trim().is_empty());
+    let label = json_str(params_json, "label").filter(|s| !s.trim().is_empty());
+    let memo = json_str(params_json, "memo").filter(|s| !s.trim().is_empty());
+    let mut rails = Vec::new();
+    if let Some(rails_csv) = json_str(params_json, "rails").filter(|s| !s.trim().is_empty()) {
+        for tok in rails_csv.split(',') {
+            let r = mastercoin_wire::PaymentRail::from_str_strict(tok.trim())
+                .ok_or_else(|| format!("unsupported rail '{}'", tok.trim()))?;
+            if !rails.contains(&r) {
+                rails.push(r);
+            }
+        }
+    }
+    let uri = mastercoin_wire::MastercoinPaymentUri {
+        recipient: base.recipient,
+        recipient_kind: base.recipient_kind,
+        network: base.network,
+        asset_id,
+        amount_atomic,
+        rails,
+        clearinghouse,
+        expires_at_unix,
+        label,
+        memo,
+    };
+    let encoded = uri.to_uri_string().map_err(|e| e.to_string())?;
+    Ok(format!(
+        r#"{{"ok":true,"uri":"{}","recipient_kind":"{}","network":"{}"}}"#,
+        json_escape(&encoded),
+        recipient_kind_name(uri.recipient_kind),
+        uri_network_name(uri.network),
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_parse_payment_uri(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        parse_payment_uri_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_build_payment_uri(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        build_payment_uri_impl(s)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,5 +1480,29 @@ mod tests {
             r#"{"passphrase":"strong-mobile-pass","pool_addr":"mastercointest123456.onion.:18700"}"#,
         )
         .is_err());
+
+        // Universal Payment URI build + parse roundtrip via C ABI
+        let build_req = CString::new(
+            r#"{"recipient":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","asset_id":31,"amount_atomic":100000000,"rails":"btc,xmr,arb-usdt","clearinghouse":"mastercoin7777777.onion:18800","label":"Alice"}"#,
+        )
+        .unwrap();
+        let built_uri_resp = take_c_str(mastercoin_mobile_build_payment_uri(build_req.as_ptr()));
+        assert!(built_uri_resp.contains("\"ok\":true"), "built_uri: {built_uri_resp}");
+        let uri_str = json_str(&built_uri_resp, "uri").unwrap();
+        let parse_req = CString::new(format!(
+            r#"{{"uri":"{uri_str}","expected_network":"mainnet","require_tor_clearing":true}}"#
+        ))
+        .unwrap();
+        let parsed_uri_resp = take_c_str(mastercoin_mobile_parse_payment_uri(parse_req.as_ptr()));
+        assert!(parsed_uri_resp.contains("\"ok\":true"), "parsed_uri: {parsed_uri_resp}");
+        assert!(parsed_uri_resp.contains("\"clearing_is_onion\":true"));
+
+        // Exodus recipient in URI must fail closed
+        let bad_exodus = CString::new(
+            r#"{"uri":"mastercoin:1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P?asset=1&amount=100"}"#,
+        )
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_parse_payment_uri(bad_exodus.as_ptr()))
+            .contains("\"ok\":false"));
     }
 }
