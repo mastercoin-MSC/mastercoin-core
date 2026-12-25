@@ -59,8 +59,6 @@ const uint16_t FEATURE_AMOUNTBOUNDS = 21;
 const uint16_t FEATURE_PEGGED = 22;
 //! Feature identifier to enable Plonky3 private transfers verified on-chain and carried in one taproot script envelope on input 0 (issue #751)
 const uint16_t FEATURE_PRIVATE_TRANSFER = 26;
-//! Feature identifier to enable STARK self-batched private transfers (MCPT v2, STARK-BATCHING-DESIGN slice 2A). Parked: no v2 dispatch ships in slice 2A-1.
-const uint16_t FEATURE_PRIVATE_BATCH = 27;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
@@ -202,10 +200,6 @@ public:
     //! NEVER_ACTIVATED_BLOCK so every network stays inert unless its
     //! consensus params explicitly activate it (regtest/signet: genesis).
     int PRIVATE_TRANSFER_FEATURE_BLOCK{std::numeric_limits<int>::max()};
-    //! Block to enable STARK self-batched private transfers (MCPT v2).
-    //! Default NEVER_ACTIVATED_BLOCK on every network; slice 2A-1
-    //! adds the parked gate only and dispatches no v2 consensus path.
-    int PRIVATE_BATCH_FEATURE_BLOCK{std::numeric_limits<int>::max()};
 
     //! Block at which the authorized sender sets for feature activation,
     //! deactivation and alerts rotate from the legacy (Omni Foundation) sets

@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Binary canonical key for a balance entry: account(33) || asset(u32 BE).
 type BalanceKey = ([u8; 33], u32);
 
-/// Normalized batch entry for `plan_private_batch`: the statement
+/// Normalized batch entry for `validate_private_batch`: the statement
 /// (root already resolved) plus the consumed Shield nonce, so the
 /// live path (from `ShieldAuth`) and WAL replay (from the stored
 /// summary) share one validation core.
@@ -43,6 +43,18 @@ struct BatchEntryInput {
     statement: PrivateTransferStatement,
     root_idx: u8,
     shield_nonce: Option<Nonce>,
+}
+
+/// Post-values of a batch that passed `validate_private_batch`:
+/// everything except the Merkle frontier update, which is deferred
+/// until after signature and STARK proof verification so an
+/// unauthenticated batch never pays (or forces) `2*N` note
+/// insertions.
+struct BatchValidation {
+    final_balances: BTreeMap<BalanceKey, Amount>,
+    final_supply: BTreeMap<AssetId, Amount>,
+    final_nonces: BTreeMap<AccountId, Nonce>,
+    statements: Vec<PrivateTransferStatement>,
 }
 
 /// Every post-value of a validated batch, computed before the WAL
@@ -715,20 +727,24 @@ impl LedgerState {
         })
     }
 
-    /// Pure batch planning shared by the live apply and WAL replay:
-    /// validates a normalized batch (statements + consumed Shield
-    /// nonces) against committed state and precomputes every
-    /// post-value, including the single post-batch root. Mutates
-    /// nothing, so any refusal leaves zero pool state changed.
-    /// Check order follows STARK-BATCHING-DESIGN §3.3: caps,
-    /// canonicality, snapshot roots, nullifier/commitment
-    /// uniqueness, then sequential nonce/turnstile accounting.
-    fn plan_private_batch(
+    /// Pure batch validation shared by the live apply and WAL
+    /// replay: validates a normalized batch (statements + consumed
+    /// Shield nonces) against committed state and precomputes the
+    /// balance/supply/nonce post-values. Performs ZERO
+    /// `hash_merkle_node` calls (the snapshot-root check reads the
+    /// stored current root, or the verifier's empty root before the
+    /// tree exists), so it is safe to run before signature and
+    /// STARK proof verification. Mutates nothing, so any refusal
+    /// leaves zero pool state changed. Check order follows
+    /// STARK-BATCHING-DESIGN §3.3: caps, canonicality, snapshot
+    /// roots, nullifier/commitment uniqueness, then sequential
+    /// nonce/turnstile accounting.
+    fn validate_private_batch(
         &self,
         private: &dyn PrivateProofVerifier,
         roots: &[[u8; 32]],
         inputs: &[BatchEntryInput],
-    ) -> Result<BatchPlan, LedgerError> {
+    ) -> Result<BatchValidation, LedgerError> {
         if roots.is_empty()
             || roots.len() > MAX_BATCH_ROOTS
             || inputs.is_empty()
@@ -751,8 +767,16 @@ impl LedgerState {
             validate_canonical_digest(&st.new_commitments[0])?;
             validate_canonical_digest(&st.new_commitments[1])?;
         }
-        let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
-        let tree_was_uninitialized = self.note_frontier.is_none();
+        // No tree_snapshot here: computing the empty-subtree hashes
+        // for an uninitialized tree would spend hash_merkle_node
+        // calls before authentication. The stored root (or the
+        // verifier's empty root, cross-checked against its own
+        // hashes later in finish_batch_plan) is all the
+        // snapshot-root rule needs.
+        let current_root = match self.current_note_root {
+            Some(root) => root,
+            None => private.empty_merkle_root(self.network),
+        };
         let mut distinct_roots = BTreeSet::new();
         for root in roots {
             if !distinct_roots.insert(*root) {
@@ -862,6 +886,27 @@ impl LedgerState {
                 }
             }
         }
+        Ok(BatchValidation {
+            final_balances,
+            final_supply,
+            final_nonces,
+            statements: inputs.iter().map(|i| i.statement.clone()).collect(),
+        })
+    }
+
+    /// Merkle frontier update for an already-validated batch: the
+    /// `2 * N * NOTE_TREE_DEPTH` `hash_merkle_node` calls. Runs
+    /// ONLY after Shield signatures and the batch STARK proof have
+    /// verified (live path), or as part of WAL replay of a record
+    /// the live path already authenticated. Mutates nothing.
+    fn finish_batch_plan(
+        &self,
+        private: &dyn PrivateProofVerifier,
+        validation: BatchValidation,
+        inputs: &[BatchEntryInput],
+    ) -> Result<BatchPlan, LedgerError> {
+        let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
+        let tree_was_uninitialized = self.note_frontier.is_none();
         let mut new_root = current_root;
         for (i, input) in inputs.iter().enumerate() {
             let base = self.note_count + 2 * i as u64;
@@ -880,10 +925,10 @@ impl LedgerState {
             current_root,
             tree_was_uninitialized,
             new_root,
-            final_balances,
-            final_supply,
-            final_nonces,
-            statements: inputs.iter().map(|i| i.statement.clone()).collect(),
+            final_balances: validation.final_balances,
+            final_supply: validation.final_supply,
+            final_nonces: validation.final_nonces,
+            statements: validation.statements,
         })
     }
 
@@ -937,9 +982,9 @@ impl LedgerState {
     /// and exactly one post-batch root is pushed; if ANY entry fails
     /// any check, zero WAL records are appended and zero pool state
     /// mutates. Reached only through this explicit entry point —
-    /// `Transition` and v1 Shield acceptance are unchanged, and the
-    /// consensus gate `FEATURE_PRIVATE_BATCH` stays parked, so no
-    /// consensus path calls this yet.
+    /// `Transition` and v1 Shield acceptance are unchanged, and no
+    /// C++ consensus gate for `FEATURE_PRIVATE_BATCH` exists until
+    /// slice 2A-3, so no consensus path calls this yet.
     pub fn apply_private_batch(
         &mut self,
         batch: &PrivateTransferBatch,
@@ -979,8 +1024,12 @@ impl LedgerState {
                 shield_nonce: entry.shield_auth.as_ref().map(|a| a.nonce),
             })
             .collect();
-        let private: &dyn PrivateProofVerifier = batch_verifier;
-        let plan = self.plan_private_batch(private, &batch.roots, &inputs)?;
+        // Authentication before any expensive work (§3.3, matching
+        // the v1 order and error precedence): Shield signatures
+        // first, then the zero-hash state validation, then the
+        // STARK proof; the 2*N Merkle insertions run only after
+        // all three succeed, so a forged signature or garbage
+        // proof forces zero hash_merkle_node calls.
         for entry in &batch.entries {
             if entry.mode == PrivateDeltaMode::Shield {
                 let auth = entry.shield_auth.as_ref().expect("checked above");
@@ -997,7 +1046,10 @@ impl LedgerState {
                 }
             }
         }
+        let private: &dyn PrivateProofVerifier = batch_verifier;
+        let validation = self.validate_private_batch(private, &batch.roots, &inputs)?;
         batch_verifier.verify_private_batch(self.network, &batch.roots, &statements, &batch.stark_proof)?;
+        let plan = self.finish_batch_plan(private, validation, &inputs)?;
         let record = WalRecord::PrivateBatchApplied {
             roots: batch.roots.clone(),
             entries: batch
@@ -1431,7 +1483,8 @@ impl LedgerState {
                 // Same validation core as the live path: a batch WAL
                 // record that could not have been produced by
                 // `apply_private_batch` refuses replay.
-                let plan = self.plan_private_batch(private, roots, &inputs)?;
+                let validation = self.validate_private_batch(private, roots, &inputs)?;
+                let plan = self.finish_batch_plan(private, validation, &inputs)?;
                 if plan.new_root != *new_merkle_root {
                     return Err(LedgerError::InvalidStarkProof);
                 }

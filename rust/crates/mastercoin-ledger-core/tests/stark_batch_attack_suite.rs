@@ -22,6 +22,8 @@ use mastercoin_ledger_core::{
     MAX_BATCH_TRANSFERS, MIN_L1_CONFIRMATIONS,
 };
 
+use std::cell::Cell;
+
 const ASSET: u32 = 31;
 const NET: LedgerNetwork = LedgerNetwork::Mainnet;
 
@@ -512,6 +514,19 @@ fn batch_funding_id_frozen_vector_v2() {
         id0,
         batch_funding_id(&[0x22u8; 32], 0, 0),
         "a different funding txid must derive a different id"
+    );
+    // Exact frozen bytes (independently computed SHA-256 over
+    // "MCPT-BATCH-FUND-v2" || txid || vout_le || entry_idx_be, plus
+    // the entry_idx_le suffix): mutating the domain separator or
+    // either endianness in the derivation fails here.
+    let hex = |id: &[u8; 36]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        hex(&id0),
+        "d8cafa09861d1acbc384c77d10a7d3a750352a7dd951ed473df9cdb986926ae100000000"
+    );
+    assert_eq!(
+        hex(&id1),
+        "e355c8560eeb61d7c60b541ee325bb4b7bebc5a4c53e99118f11646d7823c12401000000"
     );
 }
 
@@ -1119,6 +1134,264 @@ fn batch_128_root_window_non_eviction_under_n100() {
     assert!(
         before.root.is_some_and(|r| h.state.is_known_merkle_root(&r)),
         "the pre-batch root is still valid for in-flight proofs"
+    );
+    h.assert_conservation();
+}
+
+// ---------- validation ordering: no Merkle hashes before auth ----------
+
+/// Mock batch verifier that counts `hash_merkle_node` calls (each
+/// `insert_note` makes NOTE_TREE_DEPTH of them) and
+/// `verify_private_batch` calls, so tests can prove unauthenticated
+/// batches cost ZERO Merkle hashes.
+struct CountingBatchVerifier {
+    hashes: Cell<usize>,
+    batch_checks: Cell<usize>,
+    reject_batch: bool,
+}
+impl CountingBatchVerifier {
+    fn new(reject_batch: bool) -> Self {
+        Self { hashes: Cell::new(0), batch_checks: Cell::new(0), reject_batch }
+    }
+}
+impl PrivateProofVerifier for CountingBatchVerifier {
+    fn empty_merkle_root(&self, network: LedgerNetwork) -> [u8; 32] {
+        MockBatchVerifier.empty_merkle_root(network)
+    }
+    fn hash_merkle_node(
+        &self,
+        network: LedgerNetwork,
+        level: u8,
+        left: &[u8; 32],
+        right: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        self.hashes.set(self.hashes.get() + 1);
+        Ok(mock_hash(network, level, left, right))
+    }
+    fn verify_private_transfer(
+        &self,
+        network: LedgerNetwork,
+        statement: &PrivateTransferStatement,
+        stark_proof: &[u8],
+    ) -> Result<(), LedgerError> {
+        MockBatchVerifier.verify_private_transfer(network, statement, stark_proof)
+    }
+}
+impl PrivateBatchVerifier for CountingBatchVerifier {
+    fn verify_private_batch(
+        &self,
+        network: LedgerNetwork,
+        roots: &[[u8; 32]],
+        statements: &[PrivateTransferStatement],
+        stark_proof: &[u8],
+    ) -> Result<(), LedgerError> {
+        self.batch_checks.set(self.batch_checks.get() + 1);
+        if self.reject_batch {
+            return Err(LedgerError::InvalidStarkProof);
+        }
+        MockBatchVerifier.verify_private_batch(network, roots, statements, stark_proof)
+    }
+}
+
+#[test]
+fn attack_batch_no_merkle_hashes_before_sig_and_proof_checks() {
+    let alice = acct(1);
+    let mut h = Harness::seeded(1_000, 100);
+    let before = h.snap();
+
+    // Forged Shield signature, otherwise fully valid: refused as
+    // BadSignature with ZERO Merkle hashes and zero proof checks.
+    let mut e = h.shield_entry(alice, 10, 1, 1_000, 20_000);
+    if let Some(auth) = e.shield_auth.as_mut() {
+        auth.signature[0] ^= 0xFF;
+    }
+    let batch = h.batch(vec![e, h.transfer_entry(1_010, 20_010)]);
+    let v = CountingBatchVerifier::new(false);
+    let r = h.state.apply_private_batch(&batch, &FakeVerifier, &v, &mut h.wal);
+    assert!(
+        matches!(r, Err(LedgerError::BadSignature)),
+        "a forged Shield signature must refuse as BadSignature, got {r:?}"
+    );
+    assert_eq!(v.hashes.get(), 0, "no Merkle hashes may run before the signature check");
+    assert_eq!(v.batch_checks.get(), 0, "the proof check must not run after a bad signature");
+    assert_eq!(h.snap(), before);
+
+    // Garbage STARK proof, otherwise fully valid: the proof check
+    // runs exactly once and still ZERO Merkle hashes precede it.
+    let mut batch = h.batch(vec![
+        h.shield_entry(alice, 10, 1, 1_100, 20_100),
+        h.transfer_entry(1_110, 20_110),
+    ]);
+    batch.stark_proof = vec![0xEE; 8];
+    let v = CountingBatchVerifier::new(false);
+    let r = h.state.apply_private_batch(&batch, &FakeVerifier, &v, &mut h.wal);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidStarkProof)),
+        "a garbage batch proof must refuse, got {r:?}"
+    );
+    assert_eq!(v.hashes.get(), 0, "no Merkle hashes may run before the proof check");
+    assert_eq!(v.batch_checks.get(), 1, "verify_private_batch must be reached exactly once");
+    assert_eq!(h.snap(), before);
+
+    // A verifier that rejects every batch proof is REACHED (its
+    // verify_private_batch, not just its Merkle hash, refuses).
+    let batch = h.batch(vec![h.transfer_entry(1_200, 20_200)]);
+    let v = CountingBatchVerifier::new(true);
+    let r = h.state.apply_private_batch(&batch, &FakeVerifier, &v, &mut h.wal);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidStarkProof)),
+        "a rejecting batch verifier must refuse, got {r:?}"
+    );
+    assert_eq!(v.hashes.get(), 0, "rejection must happen before any Merkle hash");
+    assert_eq!(v.batch_checks.get(), 1, "verify_private_batch itself must be the refuser");
+    assert_eq!(h.snap(), before);
+
+    // Liveness through the counting verifier: a valid 2-entry batch
+    // applies and pays exactly 2 entries * 2 notes * 20 levels.
+    let batch = h.batch(vec![
+        h.shield_entry(alice, 10, 1, 1_300, 20_300),
+        h.transfer_entry(1_310, 20_310),
+    ]);
+    let v = CountingBatchVerifier::new(false);
+    let r = h.state.apply_private_batch(&batch, &FakeVerifier, &v, &mut h.wal);
+    must_ok_batch(&r, "valid batch through the counting verifier");
+    assert_eq!(v.batch_checks.get(), 1);
+    assert_eq!(v.hashes.get(), 80, "2 entries * 2 notes * NOTE_TREE_DEPTH(20) hashes");
+    h.assert_conservation();
+}
+
+#[test]
+fn attack_batch_forged_sig_error_precedence_over_nonce_and_balance() {
+    let alice = acct(1);
+    let mut h = Harness::seeded(1_000, 100);
+    let before = h.snap();
+
+    // Forged signature AND a nonce gap (expected 1, got 7): v1
+    // precedence refuses as BadSignature, never NonceGap.
+    let mut e = h.shield_entry(alice, 10, 7, 1_000, 20_000);
+    if let Some(auth) = e.shield_auth.as_mut() {
+        auth.signature[0] ^= 0xFF;
+    }
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::BadSignature)),
+        "forged sig + nonce gap must refuse as BadSignature (v1 precedence), got {r:?}"
+    );
+    assert_eq!(h.snap(), before);
+
+    // Forged signature AND an amount beyond the balance (900 left):
+    // still BadSignature, never InsufficientBalance.
+    let mut e = h.shield_entry(alice, 10_000, 1, 1_100, 20_100);
+    if let Some(auth) = e.shield_auth.as_mut() {
+        auth.signature[0] ^= 0xFF;
+    }
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::BadSignature)),
+        "forged sig + insufficient balance must refuse as BadSignature, got {r:?}"
+    );
+    assert_eq!(h.snap(), before);
+    h.assert_conservation();
+}
+
+#[test]
+fn reject_private_proofs_verify_private_batch_refuses_directly() {
+    // Direct trait call: mutating
+    // RejectPrivateProofs::verify_private_batch to Ok(()) fails
+    // here even though no Merkle hash is involved.
+    let st = PrivateTransferStatement {
+        asset: ASSET,
+        mode: PrivateDeltaMode::Transfer,
+        delta_amount: 0,
+        bound_account: None,
+        merkle_root: digest(7),
+        nullifiers: [digest(8), digest(9)],
+        new_commitments: [digest(10), digest(11)],
+    };
+    let r = RejectPrivateProofs.verify_private_batch(NET, &[digest(7)], &[st], b"proof");
+    assert!(
+        matches!(r, Err(LedgerError::InvalidStarkProof)),
+        "the parked verifier must refuse every batch proof, got {r:?}"
+    );
+}
+
+#[test]
+fn batch_on_uninitialized_tree_uses_empty_root_and_applies() {
+    // No v1 seeding: the note tree does not exist yet, so
+    // validation must read the verifier's empty root (zero
+    // hash_merkle_node calls) and the frontier update must build
+    // the empty-subtree hashes only after the proof verifies.
+    let mut h = Harness::new();
+    h.fund(acct(1), 1_000, 1);
+    assert_eq!(h.state.note_count(), 0);
+    assert_eq!(h.state.current_note_root(), None);
+
+    let batch = h.batch(vec![h.transfer_entry(1_000, 20_000)]);
+    assert_eq!(batch.roots, vec![MockBatchVerifier.empty_merkle_root(NET)]);
+    let v = CountingBatchVerifier::new(false);
+    let r = h.state.apply_private_batch(&batch, &FakeVerifier, &v, &mut h.wal);
+    must_ok_batch(&r, "first-ever private op is a batch under the empty root");
+    assert_eq!(v.batch_checks.get(), 1);
+    assert_eq!(
+        v.hashes.get(),
+        60,
+        "20 empty-subtree hashes (post-proof) + 1 entry * 2 notes * 20 levels"
+    );
+    assert_eq!(h.state.note_count(), 2);
+    let restored =
+        LedgerState::replay_for_network_with_private(&h.wal.bytes(), NET, &MockBatchVerifier)
+            .expect("uninitialized-tree batch replay");
+    assert_eq!(
+        restored.state_commitment().expect("restored commitment"),
+        h.state.state_commitment().expect("live commitment")
+    );
+    h.assert_conservation();
+}
+
+#[test]
+fn batch_valid_multi_root_entries_reference_distinct_roots() {
+    let mut h = Harness::seeded(1_000, 100);
+    let empty_root = MockBatchVerifier.empty_merkle_root(NET);
+    let current = h.root();
+    assert_ne!(empty_root, current);
+    assert!(h.state.is_known_merkle_root(&empty_root), "older root stays valid");
+
+    let mut e_old = h.transfer_entry(1_000, 20_000);
+    e_old.root_idx = 0;
+    let mut e_cur = h.transfer_entry(1_010, 20_010);
+    e_cur.root_idx = 1;
+    let batch = h.batch_with_roots(vec![empty_root, current], vec![e_old, e_cur]);
+
+    // The statement projection must resolve each root_idx to ITS
+    // root (ignoring root_idx and using roots[0] fails here).
+    let statements = batch.statements().expect("in-range root indices");
+    assert_eq!(statements[0].merkle_root, empty_root);
+    assert_eq!(statements[1].merkle_root, current);
+
+    let before = h.snap();
+    let r = h.apply_batch(&batch);
+    must_ok_batch(&r, "valid multi-root batch with root_idx 0 and 1");
+    let after = h.snap();
+    assert_eq!(after.wal_len, before.wal_len + 1);
+    assert_eq!(after.root_count, before.root_count + 1, "still exactly one post-batch root");
+    assert_eq!(after.note_count, before.note_count + 4);
+    match h.wal.records.last().expect("batch record") {
+        WalRecord::PrivateBatchApplied { roots, entries, .. } => {
+            assert_eq!(roots.len(), 2, "WAL 0x0b stores both snapshot roots");
+            assert_eq!(entries[0].root_idx, 0);
+            assert_eq!(entries[1].root_idx, 1);
+        }
+        other => panic!("expected PrivateBatchApplied, got {other:?}"),
+    }
+    // Replay of the multi-root WAL reproduces the live state.
+    let restored =
+        LedgerState::replay_for_network_with_private(&h.wal.bytes(), NET, &MockBatchVerifier)
+            .expect("multi-root batch replay");
+    assert_eq!(
+        restored.state_commitment().expect("restored commitment"),
+        h.state.state_commitment().expect("live commitment")
     );
     h.assert_conservation();
 }
