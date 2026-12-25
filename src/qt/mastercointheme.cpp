@@ -96,6 +96,25 @@ QMainWindow, QDialog, QWidget {
     color: #0f1c2e;
     font-size: 13px;
 }
+QLabel, QCheckBox, QRadioButton {
+    background-color: transparent;
+}
+QWidget#bgWidget {
+    background-color: rgba(15, 28, 46, 170);
+}
+QWidget#contentWidget {
+    background-color: #ffffff;
+    border: 1px solid #c9d9eb;
+    border-radius: 10px;
+}
+QWidget#contentWidget QLabel {
+    background-color: transparent;
+    color: #0f1c2e;
+}
+QWidget#contentWidget QPushButton#warningIcon {
+    background: transparent;
+    border: none;
+}
 
 QMenuBar {
     background-color: #ffffff;
@@ -165,7 +184,21 @@ QToolBar#mastercoinSidebar QToolButton:checked {
     font-weight: 600;
 }
 QToolBar#mastercoinSidebar QToolButton:disabled {
-    color: rgba(215, 236, 255, 0.35);
+    color: rgba(215, 236, 255, 0.55);
+}
+QToolBar#mastercoinSidebar QPushButton#sidebarModeBtn {
+    background: rgba(255, 255, 255, 0.08);
+    color: #d7ecff;
+    border: 1px solid rgba(103, 212, 255, 0.28);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    margin: 4px 4px 6px 4px;
+}
+QToolBar#mastercoinSidebar QPushButton#sidebarModeBtn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
 }
 QToolBar#mastercoinSidebar QLabel {
     background: transparent;
@@ -316,6 +349,25 @@ QMainWindow, QDialog, QWidget {
     color: #e6f0ff;
     font-size: 13px;
 }
+QLabel, QCheckBox, QRadioButton {
+    background-color: transparent;
+}
+QWidget#bgWidget {
+    background-color: rgba(4, 8, 15, 225);
+}
+QWidget#contentWidget {
+    background-color: #10192b;
+    border: 1px solid #1e3557;
+    border-radius: 10px;
+}
+QWidget#contentWidget QLabel {
+    background-color: transparent;
+    color: #e6f0ff;
+}
+QWidget#contentWidget QPushButton#warningIcon {
+    background: transparent;
+    border: none;
+}
 
 QMenuBar {
     background-color: #070c15;
@@ -364,7 +416,7 @@ QToolBar#mastercoinSidebar {
 }
 QToolBar#mastercoinSidebar QToolButton {
     background: transparent;
-    color: #9fb8d9;
+    color: #d4e6fb;
     border: none;
     border-left: 3px solid transparent;
     border-radius: 8px;
@@ -376,7 +428,7 @@ QToolBar#mastercoinSidebar QToolButton {
 }
 QToolBar#mastercoinSidebar QToolButton:hover {
     background-color: #111e33;
-    color: #f0f7ff;
+    color: #ffffff;
 }
 QToolBar#mastercoinSidebar QToolButton:checked {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(1, 111, 162, 0.36), stop:1 rgba(8, 73, 135, 0.22));
@@ -385,7 +437,25 @@ QToolBar#mastercoinSidebar QToolButton:checked {
     font-weight: 600;
 }
 QToolBar#mastercoinSidebar QToolButton:disabled {
-    color: #3f526e;
+    color: #809cc0;
+}
+QToolBar#mastercoinSidebar QToolButton:checked:disabled {
+    color: #d4e6fb;
+}
+QToolBar#mastercoinSidebar QPushButton#sidebarModeBtn {
+    background: #101d32;
+    color: #b5d3f5;
+    border: 1px solid #1f375c;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    margin: 4px 4px 6px 4px;
+}
+QToolBar#mastercoinSidebar QPushButton#sidebarModeBtn:hover {
+    background: #162947;
+    color: #ffffff;
+    border-color: #1ea3de;
 }
 QToolBar#mastercoinSidebar QLabel {
     background: transparent;

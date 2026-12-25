@@ -165,11 +165,11 @@ LightModeDialog::LightModeDialog(QWidget* parent)
     const bool active = isLightModeActive();
     m_modeBanner = new QLabel(
         active
-            ? tr("<b>LIGHT MODE ACTIVE (0 GB local blockchain)</b> — Full P2P block download is skipped. "
+            ? tr("<b>LIGHT MODE ACTIVE (0 GB local blockchain — Default)</b> — Full P2P block download is skipped. "
                  "Query live chain state, Omni/Mastercoin balances, and broadcast signed transactions via "
-                 "<code>mastercoin-proxy</code>. Shielded (Alt+8) and Commerce (Alt+9) tabs work with 0 GB L1 sync.")
-            : tr("<b>Full Node Mode</b> — Check the box below and restart Mastercoin-Qt (or launch with "
-                 "<code>-light</code>) to run with <b>0 GB blockchain download</b> via <code>mastercoin-proxy</code>."),
+                 "<code>mastercoin-proxy</code>. Uncheck below (or launch with <code>-nolight</code>) whenever you want to run a full node.")
+            : tr("<b>Full Node Mode</b> — Check the box below and restart Mastercoin-Qt (or launch without "
+                 "<code>-nolight</code>) to return to <b>0 GB Light Mode</b> via <code>mastercoin-proxy</code>."),
         content);
     m_modeBanner->setWordWrap(true);
     m_modeBanner->setStyleSheet(
@@ -183,11 +183,11 @@ LightModeDialog::LightModeDialog(QWidget* parent)
     auto* connForm = new QFormLayout(connGroup);
 
     m_lightModeCheck = new QCheckBox(
-        tr("Start Mastercoin-Qt in 0-Download Light Mode (skip full blockchain sync on next launch)"),
+        tr("Start Mastercoin-Qt in 0-Download Light Mode (default — uncheck to run a full verifying node)"),
         connGroup);
     {
         QSettings settings;
-        m_lightModeCheck->setChecked(settings.value(SETTINGS_KEY_ENABLED, active).toBool());
+        m_lightModeCheck->setChecked(settings.value(SETTINGS_KEY_ENABLED, true).toBool());
     }
     connForm->addRow(QString(), m_lightModeCheck);
 

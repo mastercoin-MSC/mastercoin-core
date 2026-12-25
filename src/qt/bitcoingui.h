@@ -55,6 +55,7 @@ class QComboBox;
 class QDateTime;
 class QProgressBar;
 class QProgressDialog;
+class QPushButton;
 QT_END_NAMESPACE
 
 namespace GUIUtil {
@@ -155,6 +156,10 @@ private:
     QAction* m_load_psbt_action = nullptr;
     QAction* m_load_psbt_clipboard_action = nullptr;
     QAction* aboutAction = nullptr;
+    QAction* m_advanced_separator{nullptr};
+    QPushButton* m_sidebar_mode_btn{nullptr};
+    bool m_advanced_sidebar_visible{false};
+    void applySidebarMode(bool show_advanced);
     QAction* receiveCoinsAction = nullptr;
     QAction* optionsAction = nullptr;
     QAction* encryptWalletAction = nullptr;
