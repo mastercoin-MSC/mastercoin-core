@@ -12,14 +12,15 @@
 //! `stark_private_attack_suite.rs`: it accepts precisely one proof
 //! blob per `(network, roots, statements)`.
 
-use mastercoin_ledger_core::wal::{WalRecord, TAG_PRIVATE_BATCH_APPLIED};
+use mastercoin_ledger_core::wal::{WalBatchEntry, WalRecord, TAG_PRIVATE_BATCH_APPLIED};
 use mastercoin_ledger_core::{
     batch_funding_id, shield_signing_bytes, AccountId, DepositId, DepositProof, DepositVerifier,
     LedgerError, LedgerNetwork, LedgerState, PrivateBatchEntry, PrivateBatchVerifier,
     PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, PrivateTransferBatch,
     PrivateTransferStatement, RejectPrivateProofs, ShieldAuth, Signature, SignatureVerifier,
     Transition, TransitionKind, TransitionReceipt, WalSink, BABY_BEAR_P, EMPTY_LEAF,
-    MAX_BATCH_TRANSFERS, MIN_L1_CONFIRMATIONS,
+    MAX_BATCH_TRANSFERS, MAX_ENCRYPTED_MEMO_BYTES, MAX_STARK_BATCH_PROOF_BYTES,
+    MIN_L1_CONFIRMATIONS,
 };
 
 use std::cell::Cell;
@@ -573,16 +574,20 @@ fn attack_batch_empty_over_cap_and_root_table_bounds_refused() {
         "N=0 must refuse, got {r:?}"
     );
 
-    let big: Vec<PrivateBatchEntry> = (0..=MAX_BATCH_TRANSFERS as u32)
-        .map(|i| h.transfer_entry(1_000 + i, 20_000 + i))
-        .collect();
-    assert_eq!(big.len(), MAX_BATCH_TRANSFERS + 1);
+    // Literal pin (F-3): building the over-cap batch from the
+    // constant under test would stay green if the cap were raised,
+    // so the 101-entry refusal is literal (the constant itself is
+    // asserted only after the refusal, as a belt to its braces).
+    let big: Vec<PrivateBatchEntry> =
+        (0..101u32).map(|i| h.transfer_entry(1_000 + i, 20_000 + i)).collect();
+    assert_eq!(big.len(), 101, "literal 101 entries, one over the cap");
     let big = h.batch(big);
     let r = h.apply_batch(&big);
     assert!(
         matches!(r, Err(LedgerError::InvalidPrivateStatement)),
         "N=101 must refuse before any entry work, got {r:?}"
     );
+    assert_eq!(MAX_BATCH_TRANSFERS, 100, "the batch transfer cap is the literal 100");
 
     let no_roots = PrivateTransferBatch {
         roots: Vec::new(),
@@ -1389,6 +1394,385 @@ fn batch_valid_multi_root_entries_reference_distinct_roots() {
     let restored =
         LedgerState::replay_for_network_with_private(&h.wal.bytes(), NET, &MockBatchVerifier)
             .expect("multi-root batch replay");
+    assert_eq!(
+        restored.state_commitment().expect("restored commitment"),
+        h.state.state_commitment().expect("live commitment")
+    );
+    h.assert_conservation();
+}
+
+// ---------- batch intake caps (F-1: literal boundaries) ----------
+
+#[test]
+fn attack_batch_oversized_proof_and_entry_memo_caps_refused_atomic() {
+    let mut h = Harness::seeded(1_000, 100);
+    let before = h.snap();
+
+    // One byte over the batch proof cap: refused by size alone.
+    // Deleting the `MAX_STARK_BATCH_PROOF_BYTES` check in
+    // `apply_private_batch` turns this into InvalidStarkProof.
+    let mut batch = h.batch(vec![h.transfer_entry(1_000, 20_000)]);
+    batch.stark_proof = vec![0u8; 262_145];
+    assert_eq!(batch.stark_proof.len(), 262_145, "literal one over the batch proof cap");
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::ProofTooLarge)),
+        "262,145-byte batch proof must refuse as ProofTooLarge, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "oversized batch proof changes nothing");
+
+    // Exactly at the cap the size gate passes, so the (garbage)
+    // proof is refused by the verifier instead — never ProofTooLarge
+    // and never accepted. This pins the boundary from below.
+    let mut batch = h.batch(vec![h.transfer_entry(1_010, 20_010)]);
+    batch.stark_proof = vec![0u8; 262_144];
+    assert_eq!(batch.stark_proof.len(), 262_144, "literal exactly at the batch proof cap");
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidStarkProof)),
+        "262,144-byte batch proof must pass the size gate and refuse as \
+         InvalidStarkProof (not ProofTooLarge, not accepted), got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "at-cap garbage batch proof changes nothing");
+
+    // One byte over the per-entry memo cap on the only entry.
+    // Deleting the `MAX_ENCRYPTED_MEMO_BYTES` check in
+    // `apply_private_batch` accepts this otherwise-valid batch.
+    let mut e = h.transfer_entry(1_020, 20_020);
+    e.encrypted_memos = vec![0xAB; 513];
+    assert_eq!(e.encrypted_memos.len(), 513, "literal one over the memo cap");
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "513-byte entry memo must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "oversized entry memo changes nothing");
+
+    // The cap is per entry: an oversized memo on the SECOND entry
+    // refuses too (a first-entry-only check would accept this).
+    let mut e1 = h.transfer_entry(1_040, 20_040);
+    e1.encrypted_memos = vec![0xCD; 513];
+    let batch = h.batch(vec![h.transfer_entry(1_030, 20_030), e1]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "513-byte memo on entry 1 must refuse the whole batch, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "second-entry oversized memo changes nothing");
+
+    // Liveness at the boundary: a memo of exactly 512 bytes lands.
+    let mut e = h.transfer_entry(1_050, 20_050);
+    e.encrypted_memos = vec![0xEF; 512];
+    assert_eq!(e.encrypted_memos.len(), 512, "literal exactly at the memo cap");
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    must_ok_batch(&r, "batch entry memo at exactly the 512-byte cap");
+    let after = h.snap();
+    assert_eq!(after.wal_len, before.wal_len + 1, "at-cap memo batch appends one WAL record");
+    assert_eq!(after.note_count, before.note_count + 2);
+    // Belt to the literal refusals above: the caps themselves.
+    assert_eq!(MAX_STARK_BATCH_PROOF_BYTES, 262_144, "batch proof cap is 256 KiB");
+    assert_eq!(MAX_ENCRYPTED_MEMO_BYTES, 512, "per-entry memo cap is 512 bytes");
+    h.assert_conservation();
+}
+
+// ---------- batch mode/shape refusals (F-2: live path) ----------
+
+#[test]
+fn attack_batch_mode_shape_refusals_refused_atomic() {
+    let (alice, bob) = (acct(1), acct(2));
+    let mut h = Harness::seeded(1_000, 100);
+    // Fund bob (no nonce consumed) so the bound-mismatch case below
+    // is a real theft shape: without the `bound_account ==
+    // shield_auth.from` check it would debit bob on alice's signature.
+    h.fund(bob, 1_000, 2);
+    let before = h.snap();
+    assert_eq!(before.bob_balance, 1_000);
+    assert_eq!(before.alice_nonce, 1, "seeding consumed alice nonce 0");
+
+    // Shield with delta_amount == 0, correctly signed over the zero
+    // amount so only the ZeroAmount check can refuse it. Deleting
+    // that check mints notes and consumes the nonce for free.
+    let batch = h.batch(vec![h.shield_entry(alice, 0, 1, 5_000, 25_000)]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::ZeroAmount)),
+        "Shield with delta_amount == 0 must refuse as ZeroAmount, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "zero Shield changes nothing");
+
+    // Unshield with delta_amount == 0. Deleting its ZeroAmount
+    // check lets a no-value Unshield mint notes against the pool.
+    let batch = h.batch(vec![h.unshield_entry(bob, 0, 5_010, 25_010)]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::ZeroAmount)),
+        "Unshield with delta_amount == 0 must refuse as ZeroAmount, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "zero Unshield changes nothing");
+
+    // Transfer with a non-zero delta: a pure transfer must not move
+    // value across the turnstile in either direction.
+    let mut e = h.transfer_entry(5_020, 25_020);
+    e.delta_amount = 10;
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Transfer with delta_amount != 0 must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "valued Transfer changes nothing");
+
+    // Transfer with a bound account.
+    let mut e = h.transfer_entry(5_030, 25_030);
+    e.bound_account = Some(alice);
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Transfer with a bound account must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "bound Transfer changes nothing");
+
+    // Shield without shield_auth: no holder signature, no debit.
+    let mut e = h.shield_entry(alice, 10, 1, 5_040, 25_040);
+    e.shield_auth = None;
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Shield without shield_auth must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "unauthenticated Shield changes nothing");
+
+    // Shield whose bound_account != shield_auth.from: alice signs
+    // (nonce 0, which is bob's next nonce, so the sequential nonce
+    // check against bob would also pass) but the statement bounds
+    // bob. Without the binding check this debits bob's funded
+    // balance on alice's signature alone and succeeds.
+    let mut e = h.shield_entry(alice, 10, 0, 5_050, 25_050);
+    e.bound_account = Some(bob);
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Shield with bound_account != shield_auth.from must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "misbound Shield changes nothing (bob is not debited)");
+
+    // The None sub-case of the same binding: Shield with an auth
+    // but no bound account at all.
+    let mut e = h.shield_entry(alice, 10, 1, 5_060, 25_060);
+    e.bound_account = None;
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Shield with bound_account == None must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "unbound Shield changes nothing");
+
+    // Transfer carrying shield_auth. The auth is well-formed for
+    // this entry's commitments, so only the mode/auth shape check
+    // can refuse it; without that check the entry lands as a plain
+    // transfer and its WAL summary would claim a consumed nonce.
+    let mut e = h.transfer_entry(5_070, 25_070);
+    let cms = e.new_commitments;
+    e.shield_auth = Some(ShieldAuth {
+        from: alice,
+        nonce: 1,
+        signature: fake_sign(&alice, &shield_signing_bytes(NET, &alice, ASSET, 0, 1, &cms)),
+    });
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Transfer carrying shield_auth must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "auth-carrying Transfer changes nothing");
+
+    // Unshield carrying shield_auth: the release destination comes
+    // from the proof's bound account, never from a holder signature.
+    let mut e = h.unshield_entry(bob, 10, 5_080, 25_080);
+    let cms = e.new_commitments;
+    e.shield_auth = Some(ShieldAuth {
+        from: alice,
+        nonce: 1,
+        signature: fake_sign(&alice, &shield_signing_bytes(NET, &alice, ASSET, 10, 1, &cms)),
+    });
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Unshield carrying shield_auth must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "auth-carrying Unshield changes nothing");
+
+    // Unshield without a bound account has nowhere to release to.
+    let mut e = h.unshield_entry(bob, 10, 5_090, 25_090);
+    e.bound_account = None;
+    let batch = h.batch(vec![e]);
+    let r = h.apply_batch(&batch);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "Unshield with bound_account == None must refuse, got {r:?}"
+    );
+    assert_eq!(h.snap(), before, "unbound Unshield changes nothing");
+    h.assert_conservation();
+
+    // Liveness: the well-shaped versions of all three modes in one
+    // batch still land (alice nonce 1 was consumed by no refusal).
+    let batch = h.batch(vec![
+        h.shield_entry(alice, 10, 1, 6_100, 26_100),
+        h.transfer_entry(6_110, 26_110),
+        h.unshield_entry(bob, 10, 6_120, 26_120),
+    ]);
+    let r = h.apply_batch(&batch);
+    must_ok_batch(&r, "well-shaped Shield+Transfer+Unshield batch after shape refusals");
+    assert_eq!(h.state.nonce_of(&alice), 2);
+    assert_eq!(h.state.shielded_supply(ASSET), 100, "100 + 10 shield - 10 unshield");
+    assert_eq!(h.state.balance_of(&bob, ASSET), 1_010, "only the valid Unshield credits bob");
+    h.assert_conservation();
+}
+
+// ---------- batch mode/shape refusals (F-2: WAL-replay arm) ----------
+
+#[test]
+fn attack_batch_wal_replay_mode_shape_and_zero_delta_refusals() {
+    let (alice, bob) = (acct(1), acct(2));
+    let mut h = Harness::seeded(1_000, 100);
+    let before = h.snap();
+    let prefix = h.wal.bytes();
+    let root = h.root();
+
+    // Liveness: the seeded prefix alone replays to the live state,
+    // so every refusal below is caused by the forged 0x0b record.
+    let restored = LedgerState::replay_for_network_with_private(&prefix, NET, &MockBatchVerifier)
+        .expect("seeded WAL prefix replay (liveness)");
+    assert_eq!(
+        restored.state_commitment().expect("restored commitment"),
+        h.state.state_commitment().expect("live commitment")
+    );
+
+    fn wal_entry(
+        mode: PrivateDeltaMode,
+        delta_amount: u64,
+        bound_account: Option<AccountId>,
+        shield_nonce: Option<u64>,
+        nf: u32,
+        cm: u32,
+    ) -> WalBatchEntry {
+        WalBatchEntry {
+            asset: ASSET,
+            mode,
+            delta_amount,
+            bound_account,
+            root_idx: 0,
+            nullifiers: [digest(nf), digest(nf + 5_000)],
+            new_commitments: [digest(cm), digest(cm + 5_000)],
+            shield_nonce,
+        }
+    }
+
+    // Replay the honest prefix plus one forged 0x0b record. On
+    // replay the auth shape is `shield_nonce` (the live
+    // `shield_auth` is not stored), and `validate_private_batch`
+    // runs before the stored root is checked, so the dummy stored
+    // root (the canonical current root) is never reached when a
+    // shape check refuses. Each entry is otherwise valid against
+    // the prefix state: known root, fresh canonical nullifiers and
+    // commitments, alice's next nonce is 1, supply is 100.
+    let forge_replay = |entry: WalBatchEntry| -> Result<LedgerState, LedgerError> {
+        let record = WalRecord::PrivateBatchApplied {
+            roots: vec![root],
+            entries: vec![entry],
+            new_merkle_root: root,
+            proof_sha256: [0u8; 32],
+        };
+        let mut bytes = prefix.clone();
+        bytes.extend_from_slice(
+            &record.encode().expect("encode forged 0x0b record (counts within caps)"),
+        );
+        LedgerState::replay_for_network_with_private(&bytes, NET, &MockBatchVerifier)
+    };
+
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Shield, 0, Some(alice), Some(1), 7_000, 27_000)),
+            Err(LedgerError::ZeroAmount)
+        ),
+        "WAL Shield with delta_amount == 0 must refuse replay as ZeroAmount"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Unshield, 0, Some(bob), None, 7_010, 27_010)),
+            Err(LedgerError::ZeroAmount)
+        ),
+        "WAL Unshield with delta_amount == 0 must refuse replay as ZeroAmount"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Transfer, 10, None, None, 7_020, 27_020)),
+            Err(LedgerError::InvalidPrivateStatement)
+        ),
+        "WAL Transfer with delta_amount != 0 must refuse replay"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Transfer, 0, Some(alice), None, 7_030, 27_030)),
+            Err(LedgerError::InvalidPrivateStatement)
+        ),
+        "WAL Transfer with a bound account must refuse replay"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Transfer, 0, None, Some(1), 7_040, 27_040)),
+            Err(LedgerError::InvalidPrivateStatement)
+        ),
+        "WAL Transfer with shield_nonce == Some must refuse replay"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Unshield, 10, Some(bob), Some(1), 7_050, 27_050)),
+            Err(LedgerError::InvalidPrivateStatement)
+        ),
+        "WAL Unshield with shield_nonce == Some must refuse replay"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Shield, 10, Some(alice), None, 7_060, 27_060)),
+            Err(LedgerError::InvalidPrivateStatement)
+        ),
+        "WAL Shield with shield_nonce == None must refuse replay"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Shield, 10, None, Some(1), 7_070, 27_070)),
+            Err(LedgerError::InvalidPrivateStatement)
+        ),
+        "WAL Shield with bound_account == None must refuse replay"
+    );
+    assert!(
+        matches!(
+            forge_replay(wal_entry(PrivateDeltaMode::Unshield, 10, None, None, 7_080, 27_080)),
+            Err(LedgerError::InvalidPrivateStatement)
+        ),
+        "WAL Unshield with bound_account == None must refuse replay"
+    );
+    assert_eq!(h.snap(), before, "forged replay attempts never touch the live state");
+
+    // Liveness: a genuine batch applied live still replays from
+    // its WAL to exactly the live state.
+    let batch = h.batch(vec![
+        h.shield_entry(alice, 10, 1, 7_100, 27_100),
+        h.unshield_entry(bob, 10, 7_110, 27_110),
+    ]);
+    let r = h.apply_batch(&batch);
+    must_ok_batch(&r, "genuine batch for WAL-replay liveness");
+    let restored =
+        LedgerState::replay_for_network_with_private(&h.wal.bytes(), NET, &MockBatchVerifier)
+            .expect("genuine batch WAL replay (liveness)");
     assert_eq!(
         restored.state_commitment().expect("restored commitment"),
         h.state.state_commitment().expect("live commitment")
