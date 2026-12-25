@@ -37,6 +37,15 @@ These words are not interchangeable:
 
 See [PQB-USE-CASE.md](PQB-USE-CASE.md) §3 for the settled asset-type definition.
 
+### 1.4 Why Bitcoin Is the Global Settlement Clock
+
+Mastercoin anchors canonical issuance and batched settlement to **Bitcoin**, not Ethereum or a bespoke L1, because a 50-year settlement clock and a general-purpose smart-contract platform optimize for opposite properties:
+
+1. **Ossification as credible neutrality:** A global clock should not have an aggressive governance roadmap. Ethereum evolves continuously through scheduled hard forks, fee-market repricings, and active core-dev/foundation coordination — a strength for an application VM, a liability for a neutral settlement base. Bitcoin's conservatism makes its consensus rules extraordinarily hard for any foundation, cartel, or state to alter.
+2. **Objective Proof-of-Work finality vs. Proof-of-Stake capture:** PoW anchors ordering to real-world energy expenditure with objective fork choice (any node syncing after years offline verifies the heaviest chain from math alone, with no weak-subjectivity checkpoint). PoS concentrates validation and block building across large custodians, liquid staking pools, and regulated relays.
+3. **Minimal base-layer attack surface:** Without a Turing-complete L1 VM, Bitcoin's clock is insulated from EVM bugs, persistent smart-contract state bloat, and DeFi MEV. Mastercoin anchors compact commitments and deterministic parsing rules on Bitcoin without asking L1 to execute arbitrary programs.
+4. **Honest trade-off and multi-chain integration:** Ethereum genuinely beats Bitcoin today on **block cadence** (~12 s slots vs. ~10 min), **cheap blob data availability**, and **native L1 ZK-proof verification** (which already gives Ethereum rollups trustless L1-enforced forced exits, whereas Bitcoin unilateral exit remains an open engineering gate under #306 / BitVM / consensus-pool work — see [design/BATCHED-SETTLEMENT.md](design/BATCHED-SETTLEMENT.md)). Rather than forcing one chain to do everything, Mastercoin treats **Bitcoin as the immutable sovereign clock** and plugs Ethereum, Arbitrum, and Monero in via non-custodial atomic swaps (`mastercoin-swap`) and unified multi-chain wallet rails for fast liquidity and existing stablecoin ecosystems.
+
 ---
 
 ## 2. Monetary & Economic Model (`MSC` `#1`)

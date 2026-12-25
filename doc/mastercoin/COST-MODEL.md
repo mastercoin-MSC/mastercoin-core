@@ -24,6 +24,38 @@ persistent state, per operation, in gas. That is the whole
 difference: one fee for space, versus a meter running on
 computation and storage.
 
+## Why Bitcoin — not Ethereum — as the global settlement clock
+
+Fee math alone does not settle the choice of base layer, because
+Ethereum beats Bitcoin on raw slot speed (~12 s vs. ~10 min), cheap
+blob data availability, and native L1 ZK-proof verification (which
+gives Ethereum rollups trustless forced exits today, whereas
+Bitcoin's unilateral BTC exit remains an open gate under #306 and
+BitVM — see [design/BATCHED-SETTLEMENT.md](design/BATCHED-SETTLEMENT.md)).
+
+Mastercoin still uses **Bitcoin as the global settlement clock** for
+three structural properties that optimize for a 50-year neutral base
+rather than an evolving application VM:
+
+1. **Ossification equals credible neutrality.** A settlement clock
+   should not have a fast-moving governance roadmap. Bitcoin's
+   conservatism makes its base rules exceptionally hard for any
+   foundation, validator cartel, or jurisdiction to rewrite.
+2. **Objective PoW ordering vs. PoS concentration.** Proof-of-Work
+   ties history to thermodynamic cost with objective verification
+   (no weak-subjectivity checkpoints), avoiding the institutional
+   staking-pool and regulated block-builder concentration inherent
+   in Proof-of-Stake.
+3. **Minimal attack surface.** Keeping general-purpose computation
+   off L1 insulates the settlement clock from VM bugs, global state
+   bloat, and smart-contract MEV.
+
+The practical synthesis is **Bitcoin as the immutable sovereign
+clock, with Ethereum, Arbitrum, and Monero plugged in** via
+non-custodial atomic swaps (`mastercoin-swap`) and unified wallet
+rails — keeping Bitcoin's neutrality for canonical settlement while
+still tapping faster chains and existing stablecoin liquidity.
+
 ## Caveats — part of the claim, not footnotes to it
 
 - **Congestion narrows or erases the advantage.** Mastercoin
