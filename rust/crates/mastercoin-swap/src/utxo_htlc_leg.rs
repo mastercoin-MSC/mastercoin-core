@@ -1,7 +1,8 @@
 //! Chain-parameterized P2SH `OP_SHA256` + `OP_CHECKLOCKTIMEVERIFY` HTLC [`SwapLeg`]
 //! adapter (`LegacyUtxoHtlcLeg`) for non-Taproot Bitcoin-family UTXO chains:
 //! **Dogecoin (`DOGE`)**, **Bitcoin Cash (`BCH`)**, **Dash (`DASH`)**, and
-//! **Zcash transparent (`ZEC`)** (Issue #779 PR 4).
+//! **Zcash transparent (`ZEC`)** (Issue #779 PR 4). Zcash transparent fails
+//! closed at every entry point until ZIP-244 is implemented.
 //!
 //! Zero external `crates.io` dependencies; reuses `mastercoin_wire` hashing,
 //! Base58Check, and transaction serialization.
@@ -67,6 +68,46 @@ impl LegacyUtxoChain {
             _ => 0x01,
         }
     }
+
+    pub fn is_zcash_transparent(&self) -> bool {
+        matches!(
+            self,
+            Self::ZcashTransparentMainnet | Self::ZcashTransparentTestnet
+        )
+    }
+
+    /// Fail closed on Zcash transparent: this leg builds Bitcoin legacy
+    /// serialization and has no ZIP-244 BLAKE2b sighash or Zcash v4/v5 tx
+    /// encoding, so every artifact it could emit is unbroadcastable and the
+    /// CLTV refund would be unreachable. Refuse before any address,
+    /// receipt, claim, refund, or extracted secret can be produced.
+    fn require_supported(&self) -> Result<(), SwapError> {
+        if self.is_zcash_transparent() {
+            return Err(SwapError::InvalidState(
+                "Zcash transparent sighash not implemented: ZIP-244 BLAKE2b sighash required; refusing to emit a consensus-invalid SHA-256d digest".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reject caller-supplied signature bytes that are empty or not bound to
+/// this chain's sighash: the trailing byte must be exactly
+/// `chain.sighash_type()` (`0x41` BCH FORKID, `0x01` DOGE/DASH).
+fn check_sig_sighash(sig: &[u8], chain: LegacyUtxoChain, what: &str) -> Result<(), SwapError> {
+    let Some(actual) = sig.last() else {
+        return Err(SwapError::InvalidProof(format!(
+            "{what} signature must not be empty"
+        )));
+    };
+    let expected = chain.sighash_type();
+    if *actual != expected {
+        return Err(SwapError::InvalidProof(format!(
+            "{what} signature sighash byte 0x{actual:02x} does not match required 0x{expected:02x} for {}",
+            chain.asset_symbol()
+        )));
+    }
+    Ok(())
 }
 
 /// Push data onto a Bitcoin Script using minimal push opcodes (`<76`, `OP_PUSHDATA1`, `OP_PUSHDATA2`).
@@ -143,6 +184,8 @@ impl LegacyUtxoHtlcDescriptor {
         refund_pubkey_33: &[u8; 33],
         locktime_cltv: u32,
     ) -> Result<Self, SwapError> {
+        // No ZEC funds may be locked to a leg this code cannot spend.
+        chain.require_supported()?;
         let redeem_script =
             build_htlc_redeem_script(hashlock, claim_pubkey_33, refund_pubkey_33, locktime_cltv)?;
         let script_hash = hash160(&redeem_script);
@@ -200,14 +243,7 @@ impl LegacyUtxoHtlcLeg {
     ///   consensus-invalid (QA finding B-1).
     /// - DOGE / DASH: legacy `SHA256d(tx_with_redeem_script || sighash_type_le32)`.
     pub fn legacy_sighash(&self, lock_time: u32, sequence: u32, dest_spk: &[u8]) -> Result<[u8; 32], SwapError> {
-        if matches!(
-            self.descriptor.chain,
-            LegacyUtxoChain::ZcashTransparentMainnet | LegacyUtxoChain::ZcashTransparentTestnet
-        ) {
-            return Err(SwapError::InvalidState(
-                "Zcash transparent sighash not implemented: ZIP-244 BLAKE2b sighash required; refusing to emit a consensus-invalid SHA-256d digest".into(),
-            ));
-        }
+        self.descriptor.chain.require_supported()?;
         if self.funding_amount_atomic <= self.fee_atomic {
             return Err(SwapError::InvalidProof(
                 "funding_amount_atomic must exceed fee_atomic".into(),
@@ -286,10 +322,12 @@ impl SwapLeg for LegacyUtxoHtlcLeg {
     }
 
     fn lock_address(&self) -> Result<String, SwapError> {
+        self.descriptor.chain.require_supported()?;
         Ok(self.descriptor.address.clone())
     }
 
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+        self.descriptor.chain.require_supported()?;
         // N-1: a lock is not verified until it reaches min_confs confirmations.
         if self.funding_confirmations < self.min_confs {
             return Err(SwapError::InvalidProof(format!(
@@ -316,6 +354,8 @@ impl SwapLeg for LegacyUtxoHtlcLeg {
     }
 
     fn claim_with_secret(&self, preimage: &[u8; 32]) -> Result<ClaimArtifact, SwapError> {
+        self.descriptor.chain.require_supported()?;
+        check_sig_sighash(&self.claim_sig_bytes, self.descriptor.chain, "claim")?;
         if sha256(preimage) != self.descriptor.hashlock {
             return Err(SwapError::InvalidProof(
                 "HTLC preimage SHA-256 does not match hashlock".into(),
@@ -353,6 +393,7 @@ impl SwapLeg for LegacyUtxoHtlcLeg {
     }
 
     fn extract_secret_from_claim(&self, claim: &ClaimArtifact) -> Result<[u8; 32], SwapError> {
+        self.descriptor.chain.require_supported()?;
         let raw = hex::decode(&claim.txid_or_hex)
             .map_err(|e| SwapError::InvalidProof(format!("invalid HTLC claim tx hex: {e}")))?;
         let tx = Transaction::deserialize(&raw)
@@ -380,6 +421,8 @@ impl SwapLeg for LegacyUtxoHtlcLeg {
     }
 
     fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
+        self.descriptor.chain.require_supported()?;
+        check_sig_sighash(&self.refund_sig_bytes, self.descriptor.chain, "refund")?;
         if self.funding_amount_atomic <= self.fee_atomic {
             return Err(SwapError::InvalidProof(
                 "funding_amount_atomic must exceed fee_atomic".into(),
