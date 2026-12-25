@@ -36,6 +36,7 @@
       <nav class="nav" role="tablist">
         <button class="nav-btn active" data-view="overview" type="button">Home</button>
         <button class="nav-btn" data-view="send" type="button">Send</button>
+        <button class="nav-btn" data-view="exchange" type="button">Exchange</button>
         <button class="nav-btn" data-view="hardware" type="button">Hardware &amp; Signers</button>
         <button class="nav-btn nav-advanced" data-view="quantum-wizard" type="button">Quantum Wizard</button>
         <button class="nav-btn" data-view="contacts" type="button">Contacts</button>
@@ -230,6 +231,107 @@
           </article>
         </div>
         </details>
+      </section>
+
+      <!-- EASY PRIVATE EXCHANGE (Simple Mode First-Class Tab) -->
+      <section class="view" id="view-exchange">
+        <header class="view-header">
+          <h1>Easy Private Exchange</h1>
+          <p>Swap or pay across any chain at the <strong>lowest cost (0% protocol fee)</strong> with <strong>privacy preserved by default</strong> — batched crowd fees, gasless auto-sponsorship, and automatic crash recovery.</p>
+        </header>
+
+        <div class="studio-grid">
+          <article class="card">
+            <h3>1. What You Send</h3>
+            <div class="row">
+              <label class="field grow">
+                <span>Source Asset &amp; Rail</span>
+                <select id="ex-from-select">
+                  <option value="mastercoin-shielded|sUSDT">sUSDT (Mastercoin Shielded — Lowest Cost)</option>
+                  <option value="mastercoin-shielded|sMSC">sMSC (Mastercoin Shielded)</option>
+                  <option value="mastercoin-shielded|sBTC">sBTC (Mastercoin Shielded)</option>
+                  <option value="evm|USDT">USDT (Arbitrum / EVM — Gasless)</option>
+                  <option value="bitcoin-l1|MSC">MSC (Mastercoin L1 — Gasless Sponsor)</option>
+                  <option value="bitcoin-l1|BTC">BTC (Bitcoin L1)</option>
+                  <option value="monero|XMR">XMR (Monero Private)</option>
+                  <option value="bitcoin-lightning|LN-BTC">BTC (Lightning Instant)</option>
+                </select>
+              </label>
+              <label class="field grow">
+                <span>Amount (atomic units)</span>
+                <input id="ex-amount" type="text" value="100000000" placeholder="e.g. 100000000" />
+              </label>
+            </div>
+
+            <h3 style="margin-top:14px;">2. Destination (Paste Any Address or Invoice)</h3>
+            <label class="field">
+              <span>Auto-detects Mastercoin (<code>mscp1</code>/<code>msc1</code>), BTC, Lightning (<code>lnbc</code>), Monero, EVM (<code>0x</code>), Solana, DOGE, BCH, DASH, ZEC</span>
+              <input id="ex-dest" type="text" value="mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq" placeholder="Paste any address or payment URI..." />
+            </label>
+
+            <h3 style="margin-top:14px;">3. Cost &amp; Privacy Mode</h3>
+            <div class="row">
+              <label class="field grow">
+                <span>Preset</span>
+                <select id="ex-preset">
+                  <option value="lowest_cost_private">Lowest Cost + Private (Batched Crowd — Recommended)</option>
+                  <option value="instant_private">Instant + Private (Express / Lightning / L2)</option>
+                  <option value="max_stealth">Max Stealth (Tor Strict + 2-Hop Hub + Split)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>L1 Fee (sat/vB)</span>
+                <input id="ex-fee-rate" type="number" min="1" max="500" value="10" />
+              </label>
+              <label class="field">
+                <span>Batch Crowd</span>
+                <input id="ex-batch-size" type="number" min="1" max="2048" value="256" />
+              </label>
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <label class="toggle">
+                <input id="ex-gasless" type="checkbox" checked />
+                <span><strong>Gasless Auto-Sponsor</strong> (no native BTC/ETH gas token required)</span>
+              </label>
+            </div>
+            <div class="row" style="margin-top:10px;">
+              <button class="btn" id="btn-ex-quote" type="button">Calculate Best Private Route</button>
+            </div>
+          </article>
+
+          <article class="card">
+            <h3>Transparent Pre-Swap Receipt</h3>
+            <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+              <span class="badge emerald" id="ex-badge-fee">0% Protocol Fee</span>
+              <span class="badge emerald" id="ex-badge-privacy">Private</span>
+              <span class="badge cyan" id="ex-badge-gasless">Gasless</span>
+              <span class="badge cyan" id="ex-badge-watchtower">Auto-Protected</span>
+            </div>
+            <p id="ex-headline" style="font-weight:600; margin:6px 0;">Enter an amount and destination to preview your lowest-cost private route.</p>
+            <p class="muted" id="ex-privacy-detail" style="margin:0 0 10px;"></p>
+
+            <div class="grid-3" style="margin-bottom:10px;">
+              <div class="card">
+                <div class="card-kicker">Est. Network Fee</div>
+                <div id="ex-est-fee" style="font-weight:700;">—</div>
+              </div>
+              <div class="card">
+                <div class="card-kicker">Savings vs Solo L1</div>
+                <div id="ex-savings" style="font-weight:700;">—</div>
+              </div>
+              <div class="card">
+                <div class="card-kicker">Est. Time</div>
+                <div id="ex-eta" style="font-weight:700;">—</div>
+              </div>
+            </div>
+
+            <div class="compliance-box warn" id="ex-warnings-box" style="display:none; margin-bottom:10px;"></div>
+            <div>
+              <div class="card-kicker">Execution Steps</div>
+              <ol id="ex-steps-list" style="margin:6px 0 0 18px; padding:0;"></ol>
+            </div>
+          </article>
+        </div>
       </section>
 
       <!-- UNIFIED SEND STUDIO -->

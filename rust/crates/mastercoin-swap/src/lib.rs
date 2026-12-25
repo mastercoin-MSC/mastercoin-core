@@ -16,6 +16,7 @@ pub mod btc_rpc;
 pub mod daemon;
 pub mod dest_rule;
 pub mod dleq;
+pub mod easy_exchange;
 pub mod journal;
 pub mod live;
 pub mod ln_leg;

@@ -2596,6 +2596,69 @@ function renderReceiveQr(text) {
   }
   if ($("btn-hw-psbt-inspect")) $("btn-hw-psbt-inspect").addEventListener("click", inspectLoadedPsbt);
 
+  // Easy Private Exchange live quote preview (loopback-only, safe textContent rendering)
+  async function refreshEasyExchange() {
+    if (!$("ex-from-select") || !$("ex-dest")) return;
+    const parts = ($("ex-from-select").value || "mastercoin-shielded|sUSDT").split("|");
+    const payload = {
+      from_rail: parts[0] || "mastercoin-shielded",
+      from_asset: parts[1] || "sUSDT",
+      amount_atomic: ($("ex-amount").value || "100000000").trim(),
+      destination_input: ($("ex-dest").value || "").trim(),
+      preset: $("ex-preset").value || "lowest_cost_private",
+      user_has_zero_native_gas: !!($("ex-gasless") && $("ex-gasless").checked),
+      l1_fee_rate_sat_vb: Number($("ex-fee-rate").value) || 10,
+      batch_participants: Number($("ex-batch-size").value) || 256,
+    };
+    const res = await api("POST", "/api/v1/exchange/quote", payload);
+    const warnBox = $("ex-warnings-box");
+    const stepsEl = $("ex-steps-list");
+    if (!res.ok || !res.data || !res.data.ok) {
+      const msg = (res.data && res.data.error) ? res.data.error : "Unable to quote this route.";
+      $("ex-headline").textContent = msg;
+      $("ex-privacy-detail").textContent = "";
+      $("ex-est-fee").textContent = "—";
+      $("ex-savings").textContent = "—";
+      $("ex-eta").textContent = "—";
+      if (warnBox) { warnBox.style.display = "block"; warnBox.textContent = msg; }
+      if (stepsEl) { stepsEl.textContent = ""; }
+      return;
+    }
+    const q = res.data;
+    $("ex-headline").textContent = q.headline;
+    $("ex-privacy-detail").textContent = q.privacy_explanation;
+    $("ex-badge-fee").textContent = q.protocol_fee_bps + "% Protocol Fee";
+    $("ex-badge-privacy").textContent = q.privacy_badge;
+    $("ex-badge-gasless").textContent = q.gasless_enabled ? "Gasless Auto-Sponsor" : "Native Gas";
+    $("ex-badge-watchtower").textContent = q.watchtower_protected ? "Watchtower Protected" : "Manual Recovery";
+    $("ex-est-fee").textContent = q.estimated_network_fee_sats + " sat";
+    $("ex-savings").textContent = q.savings_pct + "% (" + q.savings_sats + " sat saved)";
+    $("ex-eta").textContent = q.estimated_eta_label;
+    if (warnBox) {
+      if (Array.isArray(q.warnings) && q.warnings.length > 0) {
+        warnBox.style.display = "block";
+        warnBox.textContent = q.warnings.join(" • ");
+      } else {
+        warnBox.style.display = "none";
+        warnBox.textContent = "";
+      }
+    }
+    if (stepsEl) {
+      stepsEl.textContent = "";
+      if (Array.isArray(q.steps)) {
+        q.steps.forEach((s) => {
+          const li = document.createElement("li");
+          li.textContent = s;
+          stepsEl.appendChild(li);
+        });
+      }
+    }
+  }
+  if ($("btn-ex-quote")) $("btn-ex-quote").addEventListener("click", refreshEasyExchange);
+  ["ex-from-select", "ex-preset", "ex-gasless", "ex-fee-rate", "ex-batch-size"].forEach((id) => {
+    if ($(id)) $(id).addEventListener("change", refreshEasyExchange);
+  });
+
   $("btn-refresh-all").addEventListener("click", () => {
     refreshWalletSetup();
     refreshHealth();
@@ -2611,4 +2674,5 @@ function renderReceiveQr(text) {
   refreshWatchOnlyWallets();
   scanHardwareDevices();
   refreshEstimate();
+  refreshEasyExchange();
 })();

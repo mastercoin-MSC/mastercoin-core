@@ -27,6 +27,10 @@ use mastercoin_escrow::{
     BlindedTradeProof, IdentityCard, MirrorCursorBook, PrivateEscrowSession, ReceiptOutcome,
     WotAttestation, WotGraph, WotMirrorClient, WotRole, MAX_TRACKED_MIRRORS,
 };
+use mastercoin_swap::easy_exchange::{
+    plan_easy_exchange, EasyExchangeRequest, ExchangePreset, DEFAULT_MAX_PRIVACY_OVERHEAD_BPS,
+};
+use mastercoin_swap::pay_intent::{NetworkClass, PaymentRail};
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hex;
 
@@ -583,6 +587,12 @@ fn handle_connection(
         // Universal Mastercoin Payment URI (mastercoin:) multi-rail parse & build
         ("POST", "/api/v1/uri/parse") => handle_uri_parse(&mut stream, cfg, body),
         ("POST", "/api/v1/uri/build") => handle_uri_build(&mut stream, cfg, body),
+
+        // Easy, Lowest-Cost, Private-by-Default Cross-Chain Exchange Planner
+        ("POST", "/api/v1/exchange/quote") => match handle_easy_exchange_quote(body, cfg) {
+            Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+            Err(e) => write_json_error(&mut stream, 400, &e),
+        },
 
         // Guided 4-Step Quantum-Safe (QSB) Spend Wizard bundle safety auditor
         ("POST", "/api/v1/qsb/wizard-audit") => {
@@ -4165,6 +4175,94 @@ fn take_unique_bool(fields: &[JsonField<'_>], key: &str) -> Result<Option<bool>,
 fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String> {
     let fields = parse_top_level_json_object(json).ok()?;
     take_unique_str(&fields, target_key).ok()?.map(str::to_string)
+}
+
+fn parse_payment_rail_slug(s: &str) -> Result<PaymentRail, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mastercoin-plonky3-private" => Ok(PaymentRail::MastercoinPlonky3Private),
+        "mastercoin-shielded" | "shielded" => Ok(PaymentRail::MastercoinShieldedPool),
+        "mastercoin-qsb" | "qsb" => Ok(PaymentRail::MastercoinQsb),
+        "bitcoin-l1" | "btc" => Ok(PaymentRail::BitcoinL1),
+        "bitcoin-lightning" | "lightning" | "ln" => Ok(PaymentRail::BitcoinLightning),
+        "monero" | "xmr" => Ok(PaymentRail::Monero),
+        "evm" | "eth" | "arbitrum" => Ok(PaymentRail::Evm),
+        "solana" | "sol" => Ok(PaymentRail::Solana),
+        "dogecoin" | "doge" => Ok(PaymentRail::Dogecoin),
+        "bitcoin-cash" | "bch" => Ok(PaymentRail::BitcoinCash),
+        "dash" => Ok(PaymentRail::Dash),
+        "zcash-transparent" | "zec" => Ok(PaymentRail::ZcashTransparent),
+        other => Err(format!("unsupported from_rail '{other}'")),
+    }
+}
+
+fn take_unique_u128_str_or_num(fields: &[JsonField<'_>], key: &str) -> Result<Option<u128>, String> {
+    let mut found: Option<u128> = None;
+    for f in fields {
+        if f.key == key {
+            if found.is_some() {
+                return Err(format!("duplicate '{key}' field"));
+            }
+            let parsed = match &f.value {
+                JsonValue::Str(s) => s
+                    .trim()
+                    .parse::<u128>()
+                    .map_err(|_| format!("'{key}' must be an unsigned integer"))?,
+                JsonValue::Num(raw) => raw
+                    .trim()
+                    .parse::<u128>()
+                    .map_err(|_| format!("'{key}' must be an unsigned integer"))?,
+                _ => return Err(format!("'{key}' must be a JSON string or unsigned integer")),
+            };
+            found = Some(parsed);
+        }
+    }
+    Ok(found)
+}
+
+/// Handle `POST /api/v1/exchange/quote` with strict top-level JSON parsing (rejects duplicate keys).
+pub fn handle_easy_exchange_quote(body: &str, cfg: &DesktopConfig) -> Result<String, String> {
+    let fields = parse_top_level_json_object(body)?;
+    let from_rail_s = take_unique_str(&fields, "from_rail")?
+        .unwrap_or("mastercoin-shielded");
+    let from_rail = parse_payment_rail_slug(from_rail_s)?;
+    let from_asset = take_unique_str(&fields, "from_asset")?
+        .unwrap_or("sUSDT")
+        .to_string();
+    let amount_atomic = take_unique_u128_str_or_num(&fields, "amount_atomic")?
+        .ok_or_else(|| "missing amount_atomic".to_string())?;
+    let destination_input = take_unique_str(&fields, "destination_input")?
+        .ok_or_else(|| "missing destination_input".to_string())?
+        .to_string();
+    let preset_s = take_unique_str(&fields, "preset")?.unwrap_or("lowest_cost_private");
+    let preset = ExchangePreset::parse(preset_s).map_err(|e| e.to_string())?;
+    let user_has_zero_native_gas = take_unique_bool(&fields, "user_has_zero_native_gas")?
+        .unwrap_or(true);
+    let l1_fee_rate_u128 = take_unique_u128_str_or_num(&fields, "l1_fee_rate_sat_vb")?.unwrap_or(10);
+    let l1_fee_rate_sat_vb = u64::try_from(l1_fee_rate_u128)
+        .map_err(|_| "l1_fee_rate_sat_vb overflows u64".to_string())?;
+    let batch_u128 = take_unique_u128_str_or_num(&fields, "batch_participants")?.unwrap_or(256);
+    let batch_participants = u32::try_from(batch_u128)
+        .map_err(|_| "batch_participants overflows u32".to_string())?;
+
+    let source_network = match cfg.network.to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => NetworkClass::Mainnet,
+        _ => NetworkClass::Testnet,
+    };
+    let req = EasyExchangeRequest {
+        from_rail,
+        from_asset,
+        amount_atomic,
+        destination_input,
+        source_network,
+        preset,
+        user_has_zero_native_gas,
+        tor_socks5_ready: cfg.socks5_proxy.is_some(),
+        l1_fee_rate_sat_vb,
+        batch_participants,
+        max_privacy_overhead_bps: DEFAULT_MAX_PRIVACY_OVERHEAD_BPS,
+    };
+    let plan = plan_easy_exchange(&req, &[]).map_err(|e| e.to_string())?;
+    Ok(plan.to_json())
 }
 
 #[cfg(test)]

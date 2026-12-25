@@ -9,6 +9,7 @@ description = "Zero-dependency standalone desktop shell unifying omnicored/maste
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-escrow = { path = "../mastercoin-escrow" }
+mastercoin-swap = { path = "../mastercoin-swap" }
 
 [dev-dependencies]
 mastercoin-tx = { path = "../mastercoin-tx" }
