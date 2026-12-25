@@ -245,6 +245,7 @@ impl OperatorSignError {
     }
 }
 
+/// In-memory only: anti-equivocation state is lost on restart (N-1, non-blocking).
 #[derive(Default)]
 struct OperatorCheckpointLedger {
     last_epoch_by_pool: BTreeMap<[u8; 32], u32>,
@@ -282,7 +283,10 @@ impl OperatorCheckpointLedger {
 struct OperatorAccountingLedger {
     block_hashes: BTreeMap<u64, [u8; 32]>,
     last_confirmed_height: Option<u64>,
-    l1_vault_reserves: BTreeMap<u32, u64>,
+    /// Confirmed L1 vault reserves keyed by block height, then asset id.
+    /// Trimmed alongside `block_hashes` on reorg so orphaned reserves
+    /// can never back a checkpoint at a surviving height.
+    reserves_by_height: BTreeMap<u64, BTreeMap<u32, u64>>,
     min_confirmations: u64,
     rpc: Option<OmniRpcClient>,
 }
@@ -292,7 +296,7 @@ impl Default for OperatorAccountingLedger {
         Self {
             block_hashes: BTreeMap::new(),
             last_confirmed_height: None,
-            l1_vault_reserves: BTreeMap::new(),
+            reserves_by_height: BTreeMap::new(),
             min_confirmations: 1,
             rpc: None,
         }
@@ -345,7 +349,8 @@ impl OperatorAccountingLedger {
         }
         self.block_hashes.insert(block_height, block_hash);
         self.last_confirmed_height = Some(block_height);
-        self.l1_vault_reserves = l1_vault_reserves;
+        self.reserves_by_height
+            .insert(block_height, l1_vault_reserves);
         Ok(())
     }
 
@@ -353,12 +358,13 @@ impl OperatorAccountingLedger {
         match common_ancestor_height {
             Some(ancestor) => {
                 self.block_hashes.retain(|&h, _| h <= ancestor);
+                self.reserves_by_height.retain(|&h, _| h <= ancestor);
                 self.last_confirmed_height = self.block_hashes.keys().next_back().copied();
             }
             None => {
                 self.block_hashes.clear();
                 self.last_confirmed_height = None;
-                self.l1_vault_reserves.clear();
+                self.reserves_by_height.clear();
             }
         }
     }
@@ -376,8 +382,13 @@ impl OperatorAccountingLedger {
         if recorded_hash != block_hash {
             return Err(OperatorSignError::BlockHashMismatch { block_height });
         }
+        // Fail closed: solvency is checked against the reserves confirmed
+        // at `block_height` itself, never a later (possibly orphaned) height.
+        let Some(reserves_at_height) = self.reserves_by_height.get(&block_height) else {
+            return Err(OperatorSignError::UnconfirmedBlock { block_height });
+        };
         for (&asset_id, &shielded_supply) in pool_net_supply {
-            let l1_reserve = self.l1_vault_reserves.get(&asset_id).copied().unwrap_or(0);
+            let l1_reserve = reserves_at_height.get(&asset_id).copied().unwrap_or(0);
             if shielded_supply > l1_reserve {
                 return Err(OperatorSignError::InsolventSupply {
                     asset_id,
@@ -532,7 +543,7 @@ impl OperatorSigner {
     /// Sign a v3 block-bound accounting checkpoint after independently verifying:
     /// 1. `pool_id` pinning,
     /// 2. confirmed L1 `(block_height, block_hash)` (and operator's own `mastercoind` RPC if set),
-    /// 3. hard per-asset solvency invariant `pool_net_supply[asset] <= l1_vault_reserves[asset]`,
+    /// 3. hard per-asset solvency invariant `pool_net_supply[asset] <= reserves_by_height[block_height][asset]`,
     /// 4. strict epoch monotonicity and anti-equivocation (#772).
     pub fn sign_block_checkpoint(
         &self,
@@ -1345,6 +1356,85 @@ mod tests {
         assert!(signer
             .record_confirmed_block(block_h, wrong_hash, new_reserves)
             .is_ok());
+    }
+
+    #[test]
+    fn redteam_partial_reorg_rolls_back_l1_vault_reserves() {
+        // B-1 regression (#774): a partial reorg must roll back the L1
+        // reserves recorded in orphaned blocks, not just `block_hashes`.
+        let pool = [0x66u8; 32];
+        let h = 400_000u64;
+        let hash_h = [0xa1u8; 32];
+        let hash_h1 = [0xa2u8; 32];
+        let state_root = [0xbbu8; 32];
+
+        let signer = test_signer("op1", 13)
+            .with_pinned_pool_id(pool)
+            .with_require_accounting(true);
+
+        // Block H confirms reserve 100 for asset 0; H+1 adds a deposit
+        // raising the confirmed reserve to 200.
+        let mut reserves_h = BTreeMap::new();
+        reserves_h.insert(0u32, 100u64);
+        signer.record_confirmed_block(h, hash_h, reserves_h).unwrap();
+        let mut reserves_h1 = BTreeMap::new();
+        reserves_h1.insert(0u32, 200u64);
+        signer
+            .record_confirmed_block(h + 1, hash_h1, reserves_h1)
+            .unwrap();
+
+        let mut supply_150 = BTreeMap::new();
+        supply_150.insert(0u32, 150u64);
+
+        // Even before any reorg, supply 150 at height H is checked against
+        // the reserves confirmed at H (100), not the latest reserves (200).
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 1, h, &hash_h, &state_root, &supply_150),
+            Err(OperatorSignError::InsolventSupply {
+                asset_id: 0,
+                shielded_supply: 150,
+                l1_reserve: 100,
+            })
+        );
+
+        // One-block reorg orphans H+1 and its 200 reserve.
+        signer.rollback_reorg(Some(h));
+
+        // The orphaned height itself is no longer confirmed.
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 1, h + 1, &hash_h1, &state_root, &supply_150),
+            Err(OperatorSignError::UnconfirmedBlock {
+                block_height: h + 1,
+            })
+        );
+
+        // Core attack: signing supply 150 at surviving height H must be
+        // refused; the orphaned H+1 reserve must not back it.
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 1, h, &hash_h, &state_root, &supply_150),
+            Err(OperatorSignError::InsolventSupply {
+                asset_id: 0,
+                shielded_supply: 150,
+                l1_reserve: 100,
+            })
+        );
+
+        // A supply that was solvent at H (100 <= 100) is still accepted.
+        let mut supply_100 = BTreeMap::new();
+        supply_100.insert(0u32, 100u64);
+        assert!(
+            signer
+                .sign_block_checkpoint(&pool, 1, h, &hash_h, &state_root, &supply_100)
+                .is_ok(),
+            "supply solvent at H must still sign after partial reorg rollback"
+        );
+
+        // Full rollback (None) clears hashes and reserves together.
+        signer.rollback_reorg(None);
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 2, h, &hash_h, &state_root, &supply_100),
+            Err(OperatorSignError::UnconfirmedBlock { block_height: h })
+        );
     }
 
     #[test]
