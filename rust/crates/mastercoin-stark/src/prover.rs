@@ -261,14 +261,21 @@ fn build_trace_values(
 /// Run `p3_uni_stark::prove` over the first `height` rows of
 /// `values` and serialize the proof, enforcing the 256 KiB cap.
 fn prove_trace_values(
-    values: Vec<Val>,
+    mut values: Vec<Val>,
     height: usize,
     pi: &[Val],
 ) -> Result<Vec<u8>, LedgerError> {
     if values.len() < height * WIDTH {
+        values.fill(Val::ZERO);
+        std::hint::black_box(&values);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         return Err(LedgerError::InvalidStarkProof);
     }
     let trace = RowMajorMatrix::new(values[..height * WIDTH].to_vec(), WIDTH);
+    // Scrub caller-side trace buffer containing 128 copies of sk/salt.
+    values.fill(Val::ZERO);
+    std::hint::black_box(&values);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 
     let config = prover_config();
     let air = TransferAir::new();

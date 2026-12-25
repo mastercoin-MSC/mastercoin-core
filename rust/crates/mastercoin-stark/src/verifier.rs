@@ -67,11 +67,26 @@ pub fn verify_stark_proof(
     }
     let config = verifier_config();
     let air = TransferAir::new();
-    p3_uni_stark::verify(&config, &air, &proof, &pi).map_err(|_e| {
-        #[cfg(debug_assertions)]
-        eprintln!("verify_stark_proof: Plonky3 verification failed: {:?}", _e);
-        LedgerError::InvalidStarkProof
-    })
+    // Defense-in-depth panic barrier: `verify_stark_proof` is a public
+    // consensus verification boundary (including C++ FFI callers). Any
+    // unexpected panic inside external pre-1.0 Plonky3 verification on
+    // malformed proof shapes must fail closed as `InvalidStarkProof`,
+    // never abort or unwind across callers.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        p3_uni_stark::verify(&config, &air, &proof, &pi)
+    })) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_e)) => {
+            #[cfg(debug_assertions)]
+            eprintln!("verify_stark_proof: Plonky3 verification failed: {:?}", _e);
+            Err(LedgerError::InvalidStarkProof)
+        }
+        Err(_) => {
+            #[cfg(debug_assertions)]
+            eprintln!("verify_stark_proof: Plonky3 verifier panicked on untrusted proof");
+            Err(LedgerError::InvalidStarkProof)
+        }
+    }
 }
 
 /// Drop-in `PrivateProofVerifier` for `LedgerState`.
