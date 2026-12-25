@@ -1,0 +1,495 @@
+//! Zero-dependency Ethereum RLP encoder, EIP-1559 transaction signer,
+//! `MastercoinXmrEvmSwap.sol` ABI encoder/decoder, and HTTP/1.1 (+ SOCKS5/Tor)
+//! JSON-RPC 2.0 client (MULTICHAIN-XMR-SWAP-SPEC Slice 3).
+
+use std::io::{Read, Write};
+
+use mastercoin_wire::hex;
+
+use crate::btc_rpc::connect_tcp_or_socks5;
+use crate::monero_leg::keccak256;
+use crate::secp340::{ecdsa_sign_recoverable, Scalar};
+use crate::swap_leg::SwapError;
+
+// ---------------------------------------------------------------------------
+// Minimal RLP Encoder (EIP-1559 Type-2 Transactions)
+// ---------------------------------------------------------------------------
+
+pub fn rlp_encode_bytes(data: &[u8]) -> Vec<u8> {
+    if data.len() == 1 && data[0] < 0x80 {
+        return vec![data[0]];
+    }
+    if data.len() <= 55 {
+        let mut out = Vec::with_capacity(1 + data.len());
+        out.push(0x80 + (data.len() as u8));
+        out.extend_from_slice(data);
+        out
+    } else {
+        let len_bytes = be_minimal_usize(data.len());
+        let mut out = Vec::with_capacity(1 + len_bytes.len() + data.len());
+        out.push(0xb7 + (len_bytes.len() as u8));
+        out.extend_from_slice(&len_bytes);
+        out.extend_from_slice(data);
+        out
+    }
+}
+
+pub fn rlp_encode_u64(v: u64) -> Vec<u8> {
+    if v == 0 {
+        return vec![0x80];
+    }
+    let bytes = v.to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(8);
+    rlp_encode_bytes(&bytes[first..])
+}
+
+pub fn rlp_encode_u128(v: u128) -> Vec<u8> {
+    if v == 0 {
+        return vec![0x80];
+    }
+    let bytes = v.to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(16);
+    rlp_encode_bytes(&bytes[first..])
+}
+
+pub fn rlp_encode_u256_be(bytes: &[u8; 32]) -> Vec<u8> {
+    let Some(first) = bytes.iter().position(|&b| b != 0) else {
+        return vec![0x80];
+    };
+    rlp_encode_bytes(&bytes[first..])
+}
+
+pub fn rlp_encode_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let payload_len: usize = items.iter().map(|i| i.len()).sum();
+    let mut out = Vec::with_capacity(1 + 8 + payload_len);
+    if payload_len <= 55 {
+        out.push(0xc0 + (payload_len as u8));
+    } else {
+        let len_bytes = be_minimal_usize(payload_len);
+        out.push(0xf7 + (len_bytes.len() as u8));
+        out.extend_from_slice(&len_bytes);
+    }
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+fn be_minimal_usize(v: usize) -> Vec<u8> {
+    let bytes = (v as u64).to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    bytes[first..].to_vec()
+}
+
+/// Unsigned EIP-1559 (Type `0x02`) Ethereum transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Eip1559Tx {
+    pub chain_id: u64,
+    pub nonce: u64,
+    pub max_priority_fee_per_gas: u128,
+    pub max_fee_per_gas: u128,
+    pub gas_limit: u64,
+    pub to: [u8; 20],
+    pub value: u128,
+    pub data: Vec<u8>,
+}
+
+impl Eip1559Tx {
+    /// Compute the EIP-1559 signing digest: `keccak256(0x02 || rlp([chain_id, nonce, ...]))`.
+    pub fn signing_hash(&self) -> [u8; 32] {
+        let fields = vec![
+            rlp_encode_u64(self.chain_id),
+            rlp_encode_u64(self.nonce),
+            rlp_encode_u128(self.max_priority_fee_per_gas),
+            rlp_encode_u128(self.max_fee_per_gas),
+            rlp_encode_u64(self.gas_limit),
+            rlp_encode_bytes(&self.to),
+            rlp_encode_u128(self.value),
+            rlp_encode_bytes(&self.data),
+            rlp_encode_list(&[]), // empty access_list
+        ];
+        let mut preimage = Vec::with_capacity(1 + 256);
+        preimage.push(0x02);
+        preimage.extend_from_slice(&rlp_encode_list(&fields));
+        keccak256(&preimage)
+    }
+
+    /// Sign with `sk` and return raw `0x02 || rlp(...)` bytes ready for `eth_sendRawTransaction`.
+    pub fn sign(&self, sk: Scalar) -> Result<Vec<u8>, SwapError> {
+        let digest = self.signing_hash();
+        let (r, s, y_parity) = ecdsa_sign_recoverable(sk, &digest).map_err(SwapError::Crypto)?;
+        let fields = vec![
+            rlp_encode_u64(self.chain_id),
+            rlp_encode_u64(self.nonce),
+            rlp_encode_u128(self.max_priority_fee_per_gas),
+            rlp_encode_u128(self.max_fee_per_gas),
+            rlp_encode_u64(self.gas_limit),
+            rlp_encode_bytes(&self.to),
+            rlp_encode_u128(self.value),
+            rlp_encode_bytes(&self.data),
+            rlp_encode_list(&[]), // empty access_list
+            rlp_encode_u64(y_parity as u64),
+            rlp_encode_u256_be(&r),
+            rlp_encode_u256_be(&s),
+        ];
+        let mut raw = Vec::with_capacity(1 + 320);
+        raw.push(0x02);
+        raw.extend_from_slice(&rlp_encode_list(&fields));
+        Ok(raw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Solidity ABI Encoders for `contracts/evm/MastercoinXmrEvmSwap.sol`
+// ---------------------------------------------------------------------------
+
+/// Solidity `MastercoinXmrEvmSwap.Swap` tuple fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvmSwapTuple {
+    pub depositor: [u8; 20],
+    pub recipient: [u8; 20],
+    pub asset: [u8; 20],
+    pub amount: u128,
+    pub claim_commitment: [u8; 20],
+    pub refund_commitment: [u8; 20],
+    pub t0: u64,
+    pub t1: u64,
+    pub nonce: u64,
+}
+
+fn abi_word_address(addr: &[u8; 20]) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[12..32].copy_from_slice(addr);
+    w
+}
+
+fn abi_word_u64(v: u64) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[24..32].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+fn abi_word_u128(v: u128) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[16..32].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+fn append_swap_tuple(out: &mut Vec<u8>, s: &EvmSwapTuple) {
+    out.extend_from_slice(&abi_word_address(&s.depositor));
+    out.extend_from_slice(&abi_word_address(&s.recipient));
+    out.extend_from_slice(&abi_word_address(&s.asset));
+    out.extend_from_slice(&abi_word_u128(s.amount));
+    out.extend_from_slice(&abi_word_address(&s.claim_commitment));
+    out.extend_from_slice(&abi_word_address(&s.refund_commitment));
+    out.extend_from_slice(&abi_word_u64(s.t0));
+    out.extend_from_slice(&abi_word_u64(s.t1));
+    out.extend_from_slice(&abi_word_u64(s.nonce));
+}
+
+pub fn abi_selector(signature: &str) -> [u8; 4] {
+    let h = keccak256(signature.as_bytes());
+    [h[0], h[1], h[2], h[3]]
+}
+
+/// Exact off-chain match for `MastercoinXmrEvmSwap.computeSwapId(Swap)`:
+/// `keccak256(abi.encode(keccak256("Mastercoin:XmrEvmSwap:v1"), chainId, escrow, swap))`.
+pub fn compute_evm_swap_id(chain_id: u64, escrow: &[u8; 20], s: &EvmSwapTuple) -> [u8; 32] {
+    let domain_tag = keccak256(b"Mastercoin:XmrEvmSwap:v1");
+    let mut buf = Vec::with_capacity(12 * 32);
+    buf.extend_from_slice(&domain_tag);
+    buf.extend_from_slice(&abi_word_u64(chain_id));
+    buf.extend_from_slice(&abi_word_address(escrow));
+    append_swap_tuple(&mut buf, s);
+    keccak256(&buf)
+}
+
+pub fn abi_encode_lock(
+    recipient: &[u8; 20],
+    asset: &[u8; 20],
+    amount: u128,
+    claim_commitment: &[u8; 20],
+    refund_commitment: &[u8; 20],
+    t0: u64,
+    t1: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 7 * 32);
+    out.extend_from_slice(&abi_selector(
+        "lock(address,address,uint256,address,address,uint64,uint64)",
+    ));
+    out.extend_from_slice(&abi_word_address(recipient));
+    out.extend_from_slice(&abi_word_address(asset));
+    out.extend_from_slice(&abi_word_u128(amount));
+    out.extend_from_slice(&abi_word_address(claim_commitment));
+    out.extend_from_slice(&abi_word_address(refund_commitment));
+    out.extend_from_slice(&abi_word_u64(t0));
+    out.extend_from_slice(&abi_word_u64(t1));
+    out
+}
+
+pub fn abi_encode_set_ready(s: &EvmSwapTuple) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 9 * 32);
+    out.extend_from_slice(&abi_selector(
+        "setReady((address,address,address,uint256,address,address,uint64,uint64,uint256))",
+    ));
+    append_swap_tuple(&mut out, s);
+    out
+}
+
+pub fn abi_encode_claim(s: &EvmSwapTuple, secret_be: &[u8; 32], payout_to: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 11 * 32);
+    out.extend_from_slice(&abi_selector(
+        "claim((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
+    ));
+    append_swap_tuple(&mut out, s);
+    out.extend_from_slice(secret_be);
+    out.extend_from_slice(&abi_word_address(payout_to));
+    out
+}
+
+pub fn abi_encode_refund(s: &EvmSwapTuple, secret_be: &[u8; 32], payout_to: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 11 * 32);
+    out.extend_from_slice(&abi_selector(
+        "refund((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
+    ));
+    append_swap_tuple(&mut out, s);
+    out.extend_from_slice(secret_be);
+    out.extend_from_slice(&abi_word_address(payout_to));
+    out
+}
+
+pub fn abi_encode_swaps_query(swap_id: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&abi_selector("swaps(bytes32)"));
+    out.extend_from_slice(swap_id);
+    out
+}
+
+pub fn abi_encode_revealed_secret_query(swap_id: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&abi_selector("revealedSecret(bytes32)"));
+    out.extend_from_slice(swap_id);
+    out
+}
+
+pub fn abi_encode_next_nonce_query() -> Vec<u8> {
+    abi_selector("nextNonce()").to_vec()
+}
+
+/// On-chain `MastercoinXmrEvmSwap.Stage` enum decoded from `swaps(bytes32)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvmSwapStage {
+    Invalid = 0,
+    Pending = 1,
+    Ready = 2,
+    Claimed = 3,
+    Refunded = 4,
+}
+
+impl EvmSwapStage {
+    pub fn from_abi_word(bytes: &[u8]) -> Result<Self, SwapError> {
+        if bytes.len() < 32 {
+            return Err(SwapError::Rpc("short ABI response for Stage".into()));
+        }
+        match bytes[31] {
+            0 => Ok(EvmSwapStage::Invalid),
+            1 => Ok(EvmSwapStage::Pending),
+            2 => Ok(EvmSwapStage::Ready),
+            3 => Ok(EvmSwapStage::Claimed),
+            4 => Ok(EvmSwapStage::Refunded),
+            other => Err(SwapError::Rpc(format!("unknown EVM swap stage {other}"))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Dependency HTTP/1.1 (+ SOCKS5/Tor) Ethereum JSON-RPC 2.0 Client
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvmBlockHeader {
+    pub number: u64,
+    pub timestamp: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EvmRpcClient {
+    pub url: String,
+    pub socks5_proxy: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl EvmRpcClient {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            socks5_proxy: None,
+            timeout_ms: 30_000,
+        }
+    }
+
+    pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.socks5_proxy = Some(proxy.into());
+        self
+    }
+
+    fn parse_host_path(&self) -> Result<(String, String), SwapError> {
+        let stripped = self
+            .url
+            .strip_prefix("http://")
+            .unwrap_or(self.url.as_str());
+        if self.url.starts_with("https://") {
+            return Err(SwapError::Rpc(
+                "EvmRpcClient is std-only HTTP/1.1; use a local RPC node or TLS-terminating proxy / Tor .onion HTTP endpoint".into(),
+            ));
+        }
+        let (host_port, path) = match stripped.split_once('/') {
+            Some((h, p)) => (h.to_string(), format!("/{p}")),
+            None => (stripped.to_string(), "/".to_string()),
+        };
+        if !host_port.contains(':') {
+            Ok((format!("{host_port}:8545"), path))
+        } else {
+            Ok((host_port, path))
+        }
+    }
+
+    pub fn call_raw(&self, method: &str, params_json: &str) -> Result<String, SwapError> {
+        let (host_port, path) = self.parse_host_path()?;
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params_json}}}"#
+        );
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream =
+            connect_tcp_or_socks5(&host_port, self.socks5_proxy.as_deref(), self.timeout_ms)?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| SwapError::Rpc(format!("evm rpc write: {e}")))?;
+        let mut resp = Vec::new();
+        stream
+            .read_to_end(&mut resp)
+            .map_err(|e| SwapError::Rpc(format!("evm rpc read: {e}")))?;
+        let text = String::from_utf8(resp)
+            .map_err(|e| SwapError::Rpc(format!("evm rpc non-utf8: {e}")))?;
+        let (headers, resp_body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| SwapError::Rpc("malformed EVM HTTP response".into()))?;
+        let status = headers.lines().next().unwrap_or("");
+        if !status.contains(" 200 ") {
+            return Err(SwapError::Rpc(format!("evm HTTP error: {status}")));
+        }
+        if resp_body.contains(r#""error""#) && !resp_body.contains(r#""error":null"#) {
+            return Err(SwapError::Rpc(format!("evm JSON-RPC error: {resp_body}")));
+        }
+        Ok(resp_body.to_string())
+    }
+
+    pub fn eth_chain_id(&self) -> Result<u64, SwapError> {
+        let resp = self.call_raw("eth_chainId", "[]")?;
+        let hex_str = extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_chainId: {resp}")))?;
+        parse_hex_u64(&hex_str)
+    }
+
+    pub fn eth_get_block_by_tag(&self, tag: &str) -> Result<EvmBlockHeader, SwapError> {
+        let params = format!(r#"["{tag}",false]"#);
+        let resp = self.call_raw("eth_getBlockByNumber", &params)?;
+        let num_hex = extract_json_str(&resp, "number")
+            .ok_or_else(|| SwapError::Rpc(format!("missing block number for tag {tag}: {resp}")))?;
+        let ts_hex = extract_json_str(&resp, "timestamp")
+            .ok_or_else(|| SwapError::Rpc(format!("missing timestamp for tag {tag}: {resp}")))?;
+        Ok(EvmBlockHeader {
+            number: parse_hex_u64(&num_hex)?,
+            timestamp: parse_hex_u64(&ts_hex)?,
+        })
+    }
+
+    pub fn eth_call(
+        &self,
+        to: &[u8; 20],
+        data: &[u8],
+        block_tag: &str,
+    ) -> Result<Vec<u8>, SwapError> {
+        let params = format!(
+            r#"[{{"to":"0x{}","data":"0x{}"}},"{block_tag}"]"#,
+            hex::encode(to),
+            hex::encode(data)
+        );
+        let resp = self.call_raw("eth_call", &params)?;
+        let hex_str = extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_call: {resp}")))?;
+        let stripped = hex_str.strip_prefix("0x").unwrap_or(&hex_str);
+        hex::decode(stripped).map_err(|e| SwapError::Rpc(format!("invalid eth_call hex: {e}")))
+    }
+
+    pub fn eth_get_transaction_count(&self, addr: &[u8; 20]) -> Result<u64, SwapError> {
+        let params = format!(r#"["0x{}","pending"]"#, hex::encode(addr));
+        let resp = self.call_raw("eth_getTransactionCount", &params)?;
+        let hex_str = extract_json_str(&resp, "result").ok_or_else(|| {
+            SwapError::Rpc(format!("missing result in eth_getTransactionCount: {resp}"))
+        })?;
+        parse_hex_u64(&hex_str)
+    }
+
+    pub fn eth_gas_price(&self) -> Result<u128, SwapError> {
+        let resp = self.call_raw("eth_gasPrice", "[]")?;
+        let hex_str = extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_gasPrice: {resp}")))?;
+        parse_hex_u128(&hex_str)
+    }
+
+    pub fn eth_send_raw_transaction(&self, raw_tx: &[u8]) -> Result<String, SwapError> {
+        let params = format!(r#"["0x{}"]"#, hex::encode(raw_tx));
+        let resp = self.call_raw("eth_sendRawTransaction", &params)?;
+        extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing tx hash in eth_sendRawTransaction: {resp}")))
+    }
+}
+
+pub fn parse_eth_address(s: &str) -> Result<[u8; 20], SwapError> {
+    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let bytes = hex::decode(stripped)
+        .map_err(|e| SwapError::InvalidProof(format!("invalid EVM address hex: {e}")))?;
+    if bytes.len() != 20 {
+        return Err(SwapError::InvalidProof(format!(
+            "EVM address must be 20 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes.try_into().unwrap())
+}
+
+fn parse_hex_u64(s: &str) -> Result<u64, SwapError> {
+    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if stripped.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(stripped, 16)
+        .map_err(|e| SwapError::Rpc(format!("invalid hex u64 '{s}': {e}")))
+}
+
+fn parse_hex_u128(s: &str) -> Result<u128, SwapError> {
+    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if stripped.is_empty() {
+        return Ok(0);
+    }
+    u128::from_str_radix(stripped, 16)
+        .map_err(|e| SwapError::Rpc(format!("invalid hex u128 '{s}': {e}")))
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
