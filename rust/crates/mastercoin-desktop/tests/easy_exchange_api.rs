@@ -51,4 +51,10 @@ fn test_desktop_easy_exchange_quote_api_and_adversarial_guards() {
     // 4. Adversarial: duplicate JSON keys rejected fail-closed!
     let dup = r#"{"from_rail":"evm","from_rail":"btc","amount_atomic":100,"destination_input":"mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"}"#;
     assert!(handle_easy_exchange_quote(dup, &cfg).is_err());
+
+    // 5. Adversarial: out-of-range l1_fee_rate_sat_vb and batch_participants rejected fail-closed!
+    let bad_fee = r#"{"from_rail":"evm","from_asset":"USDT","amount_atomic":100,"destination_input":"mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","l1_fee_rate_sat_vb":0}"#;
+    assert!(handle_easy_exchange_quote(bad_fee, &cfg).is_err());
+    let bad_batch = r#"{"from_rail":"evm","from_asset":"USDT","amount_atomic":100,"destination_input":"mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","batch_participants":999999}"#;
+    assert!(handle_easy_exchange_quote(bad_batch, &cfg).is_err());
 }

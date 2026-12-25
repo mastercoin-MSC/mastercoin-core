@@ -29,6 +29,7 @@ use mastercoin_escrow::{
 };
 use mastercoin_swap::easy_exchange::{
     plan_easy_exchange, EasyExchangeRequest, ExchangePreset, DEFAULT_MAX_PRIVACY_OVERHEAD_BPS,
+    MAX_BATCH_PARTICIPANTS, MAX_L1_FEE_RATE_SAT_VB,
 };
 use mastercoin_swap::pay_intent::{NetworkClass, PaymentRail};
 use mastercoin_wire::address::Network;
@@ -4240,9 +4241,19 @@ pub fn handle_easy_exchange_quote(body: &str, cfg: &DesktopConfig) -> Result<Str
     let l1_fee_rate_u128 = take_unique_u128_str_or_num(&fields, "l1_fee_rate_sat_vb")?.unwrap_or(10);
     let l1_fee_rate_sat_vb = u64::try_from(l1_fee_rate_u128)
         .map_err(|_| "l1_fee_rate_sat_vb overflows u64".to_string())?;
+    if l1_fee_rate_sat_vb == 0 || l1_fee_rate_sat_vb > MAX_L1_FEE_RATE_SAT_VB {
+        return Err(format!(
+            "l1_fee_rate_sat_vb must be in 1..={MAX_L1_FEE_RATE_SAT_VB}"
+        ));
+    }
     let batch_u128 = take_unique_u128_str_or_num(&fields, "batch_participants")?.unwrap_or(256);
     let batch_participants = u32::try_from(batch_u128)
         .map_err(|_| "batch_participants overflows u32".to_string())?;
+    if batch_participants == 0 || batch_participants > MAX_BATCH_PARTICIPANTS {
+        return Err(format!(
+            "batch_participants must be in 1..={MAX_BATCH_PARTICIPANTS}"
+        ));
+    }
 
     let source_network = match cfg.network.to_ascii_lowercase().as_str() {
         "mainnet" | "main" => NetworkClass::Mainnet,

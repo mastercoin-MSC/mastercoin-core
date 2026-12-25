@@ -111,4 +111,23 @@ fn test_candidate_ranking_zero_protocol_fee_guard_and_small_user_fee_aware_priva
     // 4. MaxStealth fails closed if Tor is NOT ready!
     small_stealth.tor_socks5_ready = false;
     assert!(plan_easy_exchange(&small_stealth, &[]).is_err());
+
+    // 5. Adversarial: spoofed `is_tor_v3: true` on a clearnet IP endpoint MUST be rejected under MaxStealth!
+    small_stealth.tor_socks5_ready = true;
+    let spoofed_tor = ExchangeCandidateQuote {
+        quote_id: "q-spoof".into(),
+        label: "Spoofed clearnet".into(),
+        maker_endpoint: "93.184.216.34:18900".into(),
+        output_atomic: 49_999,
+        network_fee_sats: 1,
+        protocol_fee_bps: 0,
+        estimated_secs: 10,
+        privacy_preserving: true,
+        uses_batch_crowd: true,
+        is_tor_v3: true, // LIE!
+    };
+    assert!(
+        plan_easy_exchange(&small_stealth, &[spoofed_tor]).is_err(),
+        "clearnet endpoint claiming is_tor_v3=true must be rejected under MaxStealth"
+    );
 }

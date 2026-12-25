@@ -28,6 +28,10 @@ pub const SOLO_L1_ANCHOR_VBYTES: u64 = 200;
 pub const MIN_L1_ANCHOR_FEE_SATS: u64 = 154;
 /// Maximum supported batch participants for fee amortization calculations.
 pub const MAX_BATCH_PARTICIPANTS: u32 = 2_048;
+/// Maximum candidate quotes evaluated per planning call (bounds CPU/sort DoS).
+pub const MAX_EXCHANGE_CANDIDATES: usize = 256;
+/// Maximum accepted Bitcoin L1 fee rate (sat/vB) for sanity bounds.
+pub const MAX_L1_FEE_RATE_SAT_VB: u64 = 10_000;
 /// Default maximum acceptable privacy-split fee overhead (50 bps = 0.50%).
 pub const DEFAULT_MAX_PRIVACY_OVERHEAD_BPS: u16 = 50;
 
@@ -190,14 +194,43 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn is_valid_tor_v3_endpoint(ep: &str) -> bool {
+    if ep.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return false;
+    }
+    let Some((host, port_s)) = ep.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_s.parse::<u16>() else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".onion") else {
+        return false;
+    };
+    stem.len() == 56
+        && stem
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+}
+
 /// Rank eligible live quotes enforcing the zero-protocol-fee invariant (`protocol_fee_bps == 0`),
-/// privacy preservation, and Tor-only constraint under `MaxStealth`.
+/// privacy preservation, input bounds, and verified Tor v3 `.onion` endpoints under `MaxStealth`.
 pub fn select_best_candidate<'a>(
     preset: ExchangePreset,
     candidates: &'a [ExchangeCandidateQuote],
 ) -> Result<Option<&'a ExchangeCandidateQuote>, SwapError> {
     if candidates.is_empty() {
         return Ok(None);
+    }
+    if candidates.len() > MAX_EXCHANGE_CANDIDATES {
+        return Err(SwapError::InvalidProof(format!(
+            "candidate quote count {} exceeds MAX_EXCHANGE_CANDIDATES ({MAX_EXCHANGE_CANDIDATES})",
+            candidates.len()
+        )));
     }
 
     let mut eligible: Vec<&'a ExchangeCandidateQuote> = Vec::new();
@@ -209,15 +242,26 @@ pub fn select_best_candidate<'a>(
                 c.quote_id, c.protocol_fee_bps
             )));
         }
+        if c.maker_endpoint.is_empty()
+            || c.maker_endpoint.len() > 256
+            || c.maker_endpoint.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        {
+            return Err(SwapError::InvalidProof(format!(
+                "candidate quote '{}' has invalid maker_endpoint",
+                c.quote_id
+            )));
+        }
         if c.output_atomic == 0 {
             continue;
         }
-        // Privacy is preserved across all presets — never select a non-private candidate if
-        // privacy is requested.
+        // Privacy is preserved across all presets — never select a non-private candidate.
         if !c.privacy_preserving {
             continue;
         }
-        if preset == ExchangePreset::MaxStealth && !c.is_tor_v3 {
+        // Never trust a spoofed `is_tor_v3: true` flag — validate the actual `.onion:port` host!
+        if preset == ExchangePreset::MaxStealth
+            && (!c.is_tor_v3 || !is_valid_tor_v3_endpoint(&c.maker_endpoint))
+        {
             continue;
         }
         eligible.push(c);
@@ -445,14 +489,26 @@ pub fn plan_easy_exchange(
     };
 
     let (gasless_enabled, gasless_badge) = match &intent.gas_mode {
-        GasSponsorshipMode::MastercoinSponsorPsbt { fee_asset } => (
-            true,
-            format!("Gasless — fee paid in {fee_asset} (0 BTC needed)"),
-        ),
-        GasSponsorshipMode::EvmGaslessPaymaster { fee_asset, .. } => (
-            true,
-            format!("Gasless — fee paid in {fee_asset} (0 ETH needed)"),
-        ),
+        GasSponsorshipMode::MastercoinSponsorPsbt { fee_asset } => {
+            if fee_asset.eq_ignore_ascii_case("BTC") {
+                (false, "Network fee deducted from BTC balance".into())
+            } else {
+                (
+                    true,
+                    format!("Gasless — fee paid in {fee_asset} (0 BTC needed)"),
+                )
+            }
+        }
+        GasSponsorshipMode::EvmGaslessPaymaster { fee_asset, .. } => {
+            if fee_asset.eq_ignore_ascii_case("ETH") {
+                (false, "Network fee deducted from ETH balance".into())
+            } else {
+                (
+                    true,
+                    format!("Gasless — fee paid in {fee_asset} (0 ETH needed)"),
+                )
+            }
+        }
         GasSponsorshipMode::NoneRequired => (true, "Zero L1 gas required (off-chain/instant)".into()),
         GasSponsorshipMode::SelfFundedNativeGas { native_gas_asset } => (
             false,

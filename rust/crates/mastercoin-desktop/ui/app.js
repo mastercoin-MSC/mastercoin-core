@@ -2627,7 +2627,7 @@ function renderReceiveQr(text) {
     const q = res.data;
     $("ex-headline").textContent = q.headline;
     $("ex-privacy-detail").textContent = q.privacy_explanation;
-    $("ex-badge-fee").textContent = q.protocol_fee_bps + "% Protocol Fee";
+    $("ex-badge-fee").textContent = (q.protocol_fee_bps / 100) + "% Protocol Fee";
     $("ex-badge-privacy").textContent = q.privacy_badge;
     $("ex-badge-gasless").textContent = q.gasless_enabled ? "Gasless Auto-Sponsor" : "Native Gas";
     $("ex-badge-watchtower").textContent = q.watchtower_protected ? "Watchtower Protected" : "Manual Recovery";
