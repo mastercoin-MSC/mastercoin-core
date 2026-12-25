@@ -3,8 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mastercoin_swap::clearinghouse::{
-    AssetRef, ClearinghouseClient, ClearinghouseOrderbook, ClearinghouseServer, RailKind,
-    SignedMakerQuote, MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS,
+    read_bounded_clearinghouse_response, AssetRef, ClearinghouseClient, ClearinghouseOrderbook,
+    ClearinghouseServer, RailKind, SignedMakerQuote, MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS,
 };
 use mastercoin_swap::dleq::{
     generate_adaptor_secret, prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS,
@@ -211,4 +211,93 @@ fn test_clearinghouse_http_server_publish_route_and_dleq_clear_handshake() {
     assert!(client
         .clear_route(&arb_usdt, &sol_usdc, 500_000_000, true, &t_secp2, &t_ed2, &bad_proof)
         .is_err());
+
+    // B-2 regression: publishing a better quote after /rfq/route does NOT break pinned route_id clear!
+    let maker_better = Scalar::from_be_bytes_mod_n(&sha256(b"maker-better-rate"));
+    let q1_better = SignedMakerQuote::sign(
+        maker_better,
+        "http://127.0.0.1:19999",
+        arb_usdt.clone(),
+        xmr.clone(),
+        10_000_000,
+        10_000_000_000,
+        6_000, // better output rate than q1 (5_000)
+        1,
+        9_900,
+        now + 3600,
+    )
+    .unwrap();
+    client.publish_quote(&q1_better).unwrap();
+    let (secret3, t_secp3, t_ed3) = generate_adaptor_secret();
+    let (_, _, proof3) = prove_cross_curve_dleq(&secret3, &ctx, DEFAULT_DLEQ_ROUNDS).unwrap();
+    let pinned_clearing = client
+        .clear_pinned_route(
+            &arb_usdt,
+            &sol_usdc,
+            500_000_000,
+            true,
+            Some(&route_id),
+            &t_secp3,
+            &t_ed3,
+            &proof3,
+        )
+        .expect("pinned route_id clearing must still succeed even after a newer quote arrives");
+    assert_ne!(pinned_clearing, clearing_id);
+}
+
+#[test]
+fn test_clearinghouse_security_bounds_ticket_expiry_json_overflow_and_tor_isolation() {
+    // 1. B-1a: bounded HTTP response read rejects oversized payloads
+    let ok = vec![b'a'; 128];
+    assert_eq!(
+        read_bounded_clearinghouse_response(&ok[..], 128).unwrap().len(),
+        128
+    );
+    let big = vec![b'a'; 129];
+    assert!(read_bounded_clearinghouse_response(&big[..], 128).is_err());
+
+    // 2. HIGH: SignedMakerQuote::from_json rejects u16/u32/u64 overflow instead of truncating to 0!
+    let sk = Scalar::from_be_bytes_mod_n(&sha256(b"overflow-quote-maker"));
+    let btc = AssetRef::new(RailKind::BitcoinTaproot, "mainnet", "BTC");
+    let xmr = AssetRef::new(RailKind::Monero, "mainnet", "XMR");
+    let q = SignedMakerQuote::sign(
+        sk,
+        "http://127.0.0.1:18800",
+        btc.clone(),
+        xmr.clone(),
+        10_000,
+        1_000_000,
+        1,
+        1,
+        100,
+        1_900_000_000,
+    )
+    .unwrap();
+    let overflow_fee_json = q
+        .to_json()
+        .replace(r#""protocol_fee_bps":0"#, r#""protocol_fee_bps":65536"#);
+    assert!(
+        SignedMakerQuote::from_json(&overflow_fee_json).is_err(),
+        "protocol_fee_bps=65536 must fail closed instead of wrapping to 0"
+    );
+
+    // 3. B-1b: expired clearing tickets are pruned automatically
+    let mut book = ClearinghouseOrderbook::new();
+    book.insert_quote(q.clone(), 1_800_000_000).unwrap();
+    let routes = book
+        .find_best_routes(&btc, &xmr, 100_000, 1_800_000_000, false, false)
+        .unwrap();
+    let (_s, ts, te) = generate_adaptor_secret();
+    book.insert_verified_ticket(&routes[0], ts, te, 1_800_000_000)
+        .unwrap();
+    assert_eq!(book.ticket_count(), 1);
+    assert_eq!(book.prune_expired_tickets(1_900_000_001), 1);
+    assert_eq!(book.ticket_count(), 0);
+
+    // 4. MEDIUM: unique per-session Tor stream isolation tokens + override
+    let c1 = ClearinghouseClient::new("127.0.0.1:18800");
+    let c2 = ClearinghouseClient::new("127.0.0.1:18800");
+    assert_ne!(c1.isolation_token, c2.isolation_token);
+    let c3 = c1.with_isolation_token("ch-swap-99");
+    assert_eq!(c3.isolation_token, "ch-swap-99");
 }

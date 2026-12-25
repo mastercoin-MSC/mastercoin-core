@@ -29,9 +29,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
-use crate::btc_rpc::connect_tcp_or_socks5;
+use crate::btc_rpc::connect_tcp_or_socks5_isolated;
 use crate::daemon::{decode_dleq_proof, encode_dleq_proof};
-use crate::dleq::{verify_cross_curve_dleq, CrossCurveDLEQProof};
+use crate::dleq::{fill_os_random, verify_cross_curve_dleq, CrossCurveDLEQProof};
 use crate::secp340::{bip340_sign, bip340_verify, mul_g_ct, Scalar};
 use crate::swap_leg::SwapError;
 
@@ -39,8 +39,27 @@ pub const MAX_BOOK_QUOTES: usize = 4096;
 pub const MAX_CLEARING_TICKETS: usize = 1024;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16_384;
 pub const MAX_HTTP_BODY_BYTES: usize = 128_000;
+pub const MAX_CLIENT_HTTP_RESPONSE_BYTES: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Read an HTTP response from a clearinghouse peer with a strict byte cap (prevents OOM DoS).
+pub fn read_bounded_clearinghouse_response<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, SwapError> {
+    let mut raw = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| SwapError::Rpc(format!("clearinghouse read: {e}")))?;
+    if raw.len() > max_bytes {
+        return Err(SwapError::Rpc(format!(
+            "clearinghouse HTTP response exceeded {max_bytes}-byte cap"
+        )));
+    }
+    Ok(raw)
+}
 
 /// Minimum timelock stagger (seconds) between Hop 1 and Hop 2 in a 2-hop atomic route
 /// so the intermediate Maker always has time to claim Hop 1 after Hop 2 reveals `t`.
@@ -378,12 +397,18 @@ impl SignedMakerQuote {
             .ok_or_else(|| SwapError::Rpc("missing rate_num".into()))?;
         let rate_den = extract_json_u128(json, "rate_den")
             .ok_or_else(|| SwapError::Rpc("missing rate_den".into()))?;
-        let protocol_fee_bps = extract_json_u128(json, "protocol_fee_bps")
-            .ok_or_else(|| SwapError::Rpc("missing protocol_fee_bps".into()))? as u16;
-        let reputation_score = extract_json_u128(json, "reputation_score")
-            .ok_or_else(|| SwapError::Rpc("missing reputation_score".into()))? as u32;
-        let valid_until_unix = extract_json_u128(json, "valid_until_unix")
-            .ok_or_else(|| SwapError::Rpc("missing valid_until_unix".into()))? as u64;
+        let protocol_fee_bps_u128 = extract_json_u128(json, "protocol_fee_bps")
+            .ok_or_else(|| SwapError::Rpc("missing protocol_fee_bps".into()))?;
+        let protocol_fee_bps = u16::try_from(protocol_fee_bps_u128)
+            .map_err(|_| SwapError::InvalidProof("protocol_fee_bps overflows u16".into()))?;
+        let reputation_score_u128 = extract_json_u128(json, "reputation_score")
+            .ok_or_else(|| SwapError::Rpc("missing reputation_score".into()))?;
+        let reputation_score = u32::try_from(reputation_score_u128)
+            .map_err(|_| SwapError::InvalidProof("reputation_score overflows u32".into()))?;
+        let valid_until_u128 = extract_json_u128(json, "valid_until_unix")
+            .ok_or_else(|| SwapError::Rpc("missing valid_until_unix".into()))?;
+        let valid_until_unix = u64::try_from(valid_until_u128)
+            .map_err(|_| SwapError::InvalidProof("valid_until_unix overflows u64".into()))?;
         let bip340_sig = parse_json_hex64(json, "bip340_sig")?;
 
         Ok(Self {
@@ -463,6 +488,7 @@ pub struct ClearingTicket {
     pub total_output_atomic: u128,
     pub privacy_preserving: bool,
     pub dleq_verified: bool,
+    pub expires_at_unix: u64,
 }
 
 /// Decentralized, bounded in-memory RFQ orderbook & multi-hop atomic router.
@@ -490,6 +516,13 @@ impl ClearinghouseOrderbook {
         let before = self.quotes.len();
         self.quotes.retain(|_, q| q.valid_until_unix >= now_unix);
         before - self.quotes.len()
+    }
+
+    /// Prune all expired clearing tickets as of `now_unix` so capacity cannot permanently wedge.
+    pub fn prune_expired_tickets(&mut self, now_unix: u64) -> usize {
+        let before = self.tickets.len();
+        self.tickets.retain(|_, t| t.expires_at_unix >= now_unix);
+        before - self.tickets.len()
     }
 
     /// Verify and insert a BIP-340 signed Maker RFQ quote.
@@ -635,14 +668,14 @@ impl ClearinghouseOrderbook {
         Ok(routes)
     }
 
-    /// Issue a deterministic zero-custody `ClearingTicket` for `route` after verifying
-    /// `(T_secp, T_ed)` and its 128-round `Mastercoin:CrossCurveDLEQ:v2` proof.
-    pub fn issue_clearing_ticket(
+    /// Insert a `ClearingTicket` whose 128-round cross-curve DLEQ proof has ALREADY been
+    /// verified outside the state mutex. Validates hop invariants, active quotes, replay,
+    /// and prunes expired tickets before enforcing `MAX_CLEARING_TICKETS`.
+    pub fn insert_verified_ticket(
         &mut self,
         route: &AtomicRoute,
         t_secp: [u8; 33],
         t_ed: [u8; 32],
-        dleq_proof: &CrossCurveDLEQProof,
         now_unix: u64,
     ) -> Result<ClearingTicket, SwapError> {
         if route.hops.is_empty() || route.hops.len() > 2 {
@@ -659,18 +692,13 @@ impl ClearinghouseOrderbook {
             }
         }
         // Verify every referenced quote is still active & valid in our book
+        let mut min_valid_until = u64::MAX;
         for hop in &route.hops {
             let stored = self.quotes.get(&hop.quote.quote_id).ok_or_else(|| {
                 SwapError::InvalidState("referenced quote not found in clearinghouse book".into())
             })?;
             stored.verify(now_unix)?;
-        }
-        // Verify 128-round cross-curve DLEQ proof bound to this exact route_id
-        let ctx = route.dleq_context();
-        if !verify_cross_curve_dleq(&t_secp, &t_ed, dleq_proof, &ctx) {
-            return Err(SwapError::InvalidProof(
-                "clearinghouse 128-round cross-curve DLEQ verification failed".into(),
-            ));
+            min_valid_until = min_valid_until.min(stored.valid_until_unix);
         }
 
         let mut id_pre = Vec::with_capacity(97);
@@ -678,6 +706,9 @@ impl ClearinghouseOrderbook {
         id_pre.extend_from_slice(&t_secp);
         id_pre.extend_from_slice(&t_ed);
         let clearing_id = sha256(&id_pre);
+
+        // Prune expired tickets first so 1,024 completed/expired clearings never wedge the server.
+        self.prune_expired_tickets(now_unix);
 
         if self.tickets.contains_key(&clearing_id) {
             return Err(SwapError::InvalidState("duplicate clearing_id replay".into()));
@@ -700,9 +731,30 @@ impl ClearinghouseOrderbook {
             total_output_atomic: route.output_atomic,
             privacy_preserving: route.privacy_preserving,
             dleq_verified: true,
+            expires_at_unix: min_valid_until,
         };
         self.tickets.insert(clearing_id, ticket.clone());
         Ok(ticket)
+    }
+
+    /// Issue a deterministic zero-custody `ClearingTicket` for `route` after verifying
+    /// `(T_secp, T_ed)` and its 128-round `Mastercoin:CrossCurveDLEQ:v2` proof.
+    pub fn issue_clearing_ticket(
+        &mut self,
+        route: &AtomicRoute,
+        t_secp: [u8; 33],
+        t_ed: [u8; 32],
+        dleq_proof: &CrossCurveDLEQProof,
+        now_unix: u64,
+    ) -> Result<ClearingTicket, SwapError> {
+        // Verify 128-round cross-curve DLEQ proof bound to this exact route_id
+        let ctx = route.dleq_context();
+        if !verify_cross_curve_dleq(&t_secp, &t_ed, dleq_proof, &ctx) {
+            return Err(SwapError::InvalidProof(
+                "clearinghouse 128-round cross-curve DLEQ verification failed".into(),
+            ));
+        }
+        self.insert_verified_ticket(route, t_secp, t_ed, now_unix)
     }
 }
 
@@ -1006,25 +1058,54 @@ fn handle_clearinghouse_http(stream: &mut TcpStream, book: &Arc<Mutex<Clearingho
             }
         };
 
-        // Select best route under lock, then verify 128-round DLEQ OUTSIDE lock!
-        let best_route = {
+        let pinned_route_id = match extract_json_str(&body, "route_id") {
+            Some(rid_hex) => match hex::decode(&rid_hex) {
+                Ok(v) if v.len() == 32 => Some(<[u8; 32]>::try_from(v).unwrap()),
+                _ => {
+                    write_err(stream, "400 Bad Request", "invalid route_id hex");
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        // Select matching pinned route (or best route) under lock, then verify 128-round DLEQ
+        // ONCE strictly OUTSIDE the mutex!
+        let chosen_route = {
             let bk = book.lock().unwrap_or_else(|e| e.into_inner());
             match bk.find_best_routes(&from_a, &to_a, amt, now, req_priv, true) {
-                Ok(mut rs) if !rs.is_empty() => rs.remove(0),
+                Ok(mut rs) if !rs.is_empty() => {
+                    if let Some(target_rid) = pinned_route_id {
+                        match rs.into_iter().find(|r| r.route_id == target_rid) {
+                            Some(found) => found,
+                            None => {
+                                write_err(
+                                    stream,
+                                    "404 Not Found",
+                                    "pinned route_id no longer active",
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        rs.remove(0)
+                    }
+                }
                 _ => {
                     write_err(stream, "404 Not Found", "no matching atomic route");
                     return;
                 }
             }
         };
-        let ctx = best_route.dleq_context();
+        let ctx = chosen_route.dleq_context();
         if !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &ctx) {
             write_err(stream, "400 Bad Request", "invalid 128-round cross-curve DLEQ proof");
             return;
         }
 
+        // Insert pre-verified ticket under lock (does NOT re-run DLEQ under mutex!).
         let mut bk = book.lock().unwrap_or_else(|e| e.into_inner());
-        let ticket = match bk.issue_clearing_ticket(&best_route, t_secp, t_ed, &proof, now) {
+        let ticket = match bk.insert_verified_ticket(&chosen_route, t_secp, t_ed, now) {
             Ok(t) => t,
             Err(e) => {
                 write_err(stream, "409 Conflict", &e.to_string());
@@ -1054,13 +1135,17 @@ fn handle_clearinghouse_http(stream: &mut TcpStream, book: &Arc<Mutex<Clearingho
 pub struct ClearinghouseClient {
     pub endpoint: String,
     pub socks5_proxy: Option<String>,
+    pub isolation_token: String,
 }
 
 impl ClearinghouseClient {
     pub fn new(endpoint: impl Into<String>) -> Self {
+        let mut tok = [0u8; 16];
+        fill_os_random(&mut tok);
         Self {
             endpoint: endpoint.into(),
             socks5_proxy: None,
+            isolation_token: format!("mc-ch-{}", hex::encode(&tok)),
         }
     }
 
@@ -1069,9 +1154,18 @@ impl ClearinghouseClient {
         self
     }
 
+    pub fn with_isolation_token(mut self, token: impl Into<String>) -> Self {
+        self.isolation_token = token.into();
+        self
+    }
+
     fn http_call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), SwapError> {
-        let mut stream =
-            connect_tcp_or_socks5(&self.endpoint, self.socks5_proxy.as_deref(), 30_000)?;
+        let mut stream = connect_tcp_or_socks5_isolated(
+            &self.endpoint,
+            self.socks5_proxy.as_deref(),
+            30_000,
+            Some(&self.isolation_token),
+        )?;
         let payload = body.unwrap_or("");
         let req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -1081,10 +1175,7 @@ impl ClearinghouseClient {
         stream
             .write_all(req.as_bytes())
             .map_err(|e| SwapError::Rpc(format!("clearinghouse write: {e}")))?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| SwapError::Rpc(format!("clearinghouse read: {e}")))?;
+        let raw = read_bounded_clearinghouse_response(&mut stream, MAX_CLIENT_HTTP_RESPONSE_BYTES)?;
         let text = String::from_utf8_lossy(&raw).to_string();
         let (hdr, resp_body) = text
             .split_once("\r\n\r\n")
@@ -1141,13 +1232,42 @@ impl ClearinghouseClient {
         t_ed: &[u8; 32],
         proof: &CrossCurveDLEQProof,
     ) -> Result<[u8; 32], SwapError> {
+        self.clear_pinned_route(
+            from,
+            to,
+            from_amount,
+            require_privacy_hop,
+            None,
+            t_secp,
+            t_ed,
+            proof,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn clear_pinned_route(
+        &self,
+        from: &AssetRef,
+        to: &AssetRef,
+        from_amount: u128,
+        require_privacy_hop: bool,
+        pinned_route_id: Option<&[u8; 32]>,
+        t_secp: &[u8; 33],
+        t_ed: &[u8; 32],
+        proof: &CrossCurveDLEQProof,
+    ) -> Result<[u8; 32], SwapError> {
         let dleq_bytes = encode_dleq_proof(proof)?;
+        let rid_field = match pinned_route_id {
+            Some(rid) => format!(r#","route_id":"{}""#, hex::encode(rid)),
+            None => String::new(),
+        };
         let req = format!(
-            r#"{{"from_asset":"{}","to_asset":"{}","from_amount":{},"require_privacy_hop":{},"t_secp":"{}","t_ed":"{}","dleq_hex":"{}"}}"#,
+            r#"{{"from_asset":"{}","to_asset":"{}","from_amount":{},"require_privacy_hop":{}{},"t_secp":"{}","t_ed":"{}","dleq_hex":"{}"}}"#,
             json_escape(&from.canonical_id()),
             json_escape(&to.canonical_id()),
             from_amount,
             require_privacy_hop,
+            rid_field,
             hex::encode(t_secp),
             hex::encode(t_ed),
             hex::encode(&dleq_bytes)
