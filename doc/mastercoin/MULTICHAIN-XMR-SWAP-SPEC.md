@@ -13,6 +13,9 @@
 > `adapter/mod.rs`; `journal.rs` does not write it. Treat every "UPGRADED"/v2 journal
 > statement below as planned, not implemented.
 >
+> **Follow-up implementation PRs (25 Dec 2026 — Issue [#779](https://github.com/mastercoin-MSC/mastercoin-core/issues/779), open & 6/6 CI green, pending maintainer merge):**
+> Slice 3 `EvmAdapter` chain I/O (PR [#780](https://github.com/mastercoin-MSC/mastercoin-core/pull/780), live-proven on Public Ethereum Sepolia ↔ Public Monero Stagenet), `SolanaAdapter` (PR [#781](https://github.com/mastercoin-MSC/mastercoin-core/pull/781)), `LightningSwapLeg` (PR [#782](https://github.com/mastercoin-MSC/mastercoin-core/pull/782)), `LegacyUtxoHtlcLeg` (PR [#783](https://github.com/mastercoin-MSC/mastercoin-core/pull/783)), the Unified Clearinghouse & 2-Hop Privacy Router (PR [#786](https://github.com/mastercoin-MSC/mastercoin-core/pull/786)), and Fail-Closed `private_link` + CLI (PR [#788](https://github.com/mastercoin-MSC/mastercoin-core/pull/788)). See **[CLEARINGHOUSE-AND-PRIVATE-LINK.md](CLEARINGHOUSE-AND-PRIVATE-LINK.md)** for the live operator guide and public testnet proof registry.
+>
 > **DLEQ context as built** (`EvmAdapter::dleq_domain_context`, the only place this
 > context is computed — the escrow contract never sees the Monero leg and computes no
 > DLEQ context, so there is no Solidity encoding to keep in sync):
