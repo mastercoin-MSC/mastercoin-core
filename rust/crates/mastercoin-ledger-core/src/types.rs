@@ -61,9 +61,12 @@ pub const MAX_BATCH_ROOTS: usize = 8;
 /// Intake cap for one batch STARK proof blob (slice 2A-1 keeps the
 /// v1 ceiling; spec §3.1 `MAX_STARK_BATCH_PROOF_BYTES`).
 pub const MAX_STARK_BATCH_PROOF_BYTES: usize = 262_144;
-/// Consensus feature id for STARK self-batching (`MCPT` v2). Parked
-/// at `NEVER_ACTIVATED_BLOCK` on mainnet and testnet; slice 2A-1
-/// adds no consensus dispatch for it.
+/// Reserved consensus feature id for STARK self-batching (`MCPT`
+/// v2). Reservation only: `src/omnicore/rules.{h,cpp}` declare no
+/// such feature or activation gate until slice 2A-3 ships v2
+/// consensus dispatch, so an on-chain activation of this id takes
+/// the default unsupported-feature alert path instead of silently
+/// reporting supported.
 pub const FEATURE_PRIVATE_BATCH: u16 = 27;
 /// The empty note leaf; never a valid output commitment (spec §1.2).
 pub const EMPTY_LEAF: [u8; 32] = [0u8; 32];
