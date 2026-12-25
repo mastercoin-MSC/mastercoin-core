@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="haven-token" content="__HAVEN_TOKEN__">
+  <title>Mastercoin Haven — Private Quantum-Safe Bitcoin Haven</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div>
+          <div class="brand-title">Mastercoin Haven</div>
+          <div class="brand-sub">Private · Quantum-Safe · On Bitcoin</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Main navigation">
+        <div class="nav-section">3-Tab Haven Journey</div>
+        <button class="nav-btn active" data-view="enter">1. Enter Haven</button>
+        <button class="nav-btn" data-view="haven">2. Pay Privately</button>
+        <button class="nav-btn" data-view="exit">3. Exit to Cold Vault</button>
+
+        <div class="nav-section">Tools &amp; Verification</div>
+        <button class="nav-btn" data-view="overview">Overview &amp; Guide</button>
+        <button class="nav-btn" data-view="qsb">Easy QSB Vault (L1)</button>
+        <button class="nav-btn" data-view="security">Vault Health &amp; Audit</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="pill-mode" class="pill ok">SIGNET DRY-RUN · MAINNET LOCKED</div>
+        <div id="pill-regime" class="pill regime-open">VAULT REGIME: OPEN · 0 ORACLES</div>
+        <div class="pill">Local 127.0.0.1 · Zero Cloud Deps</div>
+        <div class="pill warn">Zero Seeds in Browser or argv</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- Persistent 3-Tab Strip -->
+      <div class="tab-strip" role="tablist" aria-label="Private Quantum-Safe Bitcoin Haven Flow">
+        <button class="tab-card active" data-view="enter" role="tab">
+          <div class="tab-card-title">1. Enter Haven</div>
+          <div class="tab-card-sub">Deposit BTC &rarr; 6-conf P2WSH Vault &rarr; Shielded sBTC-MC</div>
+        </button>
+        <button class="tab-card" data-view="haven" role="tab">
+          <div class="tab-card-title">2. Pay Privately</div>
+          <div class="tab-card-sub">Instant Plonky3 STARK Send / Receive (0 grind)</div>
+        </button>
+        <button class="tab-card" data-view="exit" role="tab">
+          <div class="tab-card-title">3. Exit to Cold Vault</div>
+          <div class="tab-card-sub">Unshield &rarr; Redemption Epoch &rarr; Fresh #65 PQSB Vault</div>
+        </button>
+      </div>
+
+      <!-- TAB 1: ENTER HAVEN -->
+      <section id="view-enter" class="view active">
+        <header class="page-head">
+          <h1>1. Enter Haven — Deposit BTC into Shielded Sats (<code>sBTC-MC</code>)</h1>
+          <p class="lead">
+            Deposit Signet BTC (or sweep an existing <code>#65</code> PQSB-SegWit vault) into a hardened <code>0.1 BTC</code> P2WSH reserve tranche (<code>327 B</code>, zero pubkeys exposed at rest, zero price oracles), wait for 6 confirmations, take a verified local backup, and shield into Plonky3 STARK privacy.
+          </p>
+        </header>
+
+        <div class="notice-bar">
+          <strong>Signet Dry-Run Default · Mainnet Locked:</strong>
+          Zero transactions are broadcast automatically (<code>broadcast: false</code>).
+          <span id="security-banner-text"></span>
+        </div>
+
+        <div class="grid-2">
+          <!-- Step 1A: Create & Fund Hardened P2WSH Tranche -->
+          <article class="card">
+            <div class="badge blue">Hop 1 · #38 Hardened P2WSH Reserve Tranche</div>
+            <h3>Deposit BTC into Haven</h3>
+            <div class="form-row">
+              <label>
+                Tranche Label
+                <input id="enter-tranche-label" type="text" value="Signet 0.1 BTC Vault Tranche" maxlength="60">
+              </label>
+              <label>
+                Network
+                <select id="enter-network">
+                  <option value="signet" selected>Signet Dry-Run (Default)</option>
+                  <option value="regtest">Regtest</option>
+                  <option value="testnet">Testnet</option>
+                  <option value="mainnet">Mainnet (Hard-Refused)</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row mt-8">
+              <label>
+                Deposit Amount (sats · default 0.1 BTC)
+                <input id="enter-tranche-sats" type="number" value="10000000" min="10000">
+              </label>
+              <label>
+                Optional: Sweep Existing #65 PQSB Vault
+                <select id="enter-source-pqsb">
+                  <option value="">Direct L1 BTC Deposit (default)</option>
+                </select>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btn-bridge-create" class="btn primary">Generate Fresh P2WSH Tranche</button>
+            </div>
+
+            <div id="enter-tranche-detail" class="subpanel mt-12 hidden">
+              <div class="row-between">
+                <select id="enter-tranche-select" aria-label="Select P2WSH tranche"></select>
+                <span id="t-status-badge" class="badge blue"></span>
+              </div>
+              <div id="t-verified-badge" class="alert-ok mt-8 hidden"></div>
+              <div class="vault-meta mt-8">
+                <div><strong>P2WSH Address:</strong> <code id="t-addr" class="wrap-code"></code></div>
+                <div><strong>Script:</strong> <span id="t-script"></span></div>
+                <div><strong>At-Rest Keys Exposed:</strong> <span>0 (SHA-256 commitment)</span></div>
+                <div><strong>Watchtower &amp; Quorum:</strong> <span id="t-quorum"></span></div>
+              </div>
+
+              <div class="mt-12">
+                <div class="row-between small">
+                  <strong>Confirmation Progress (Mandatory &ge; 6 Blocks before Minting)</strong>
+                  <span id="t-conf-label">0 / 6</span>
+                </div>
+                <div class="progress-wrap">
+                  <div id="t-conf-bar" class="progress-fill" style="width: 0%;"></div>
+                </div>
+              </div>
+
+              <div id="t-qr-area" class="grid-qr mt-12">
+                <div id="t-qr-box" class="qr-box"></div>
+                <div>
+                  <div class="small muted">Local SVG QR (zero external APIs):</div>
+                  <code id="t-bip21" class="wrap-code"></code>
+                  <div class="actions mt-8">
+                    <button id="btn-bridge-deposit-0" class="btn">Simulate Deposit (0/6 conf)</button>
+                    <button id="btn-bridge-confirm-3" class="btn">Confirm 3/6 (Mint Locked)</button>
+                    <button id="btn-bridge-confirm-6" class="btn emerald">Confirm 6/6 &amp; Verify Vault</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Step 1B: Auto-Backup -> 1-Click Mint & Shield -->
+          <article class="card">
+            <div class="badge emerald">Hop 2 + 3a · 1:1 sBTC-MC Mint &amp; Plonky3 Shield</div>
+            <h3>Shield into Private Haven (~90 ms, 0 Grind)</h3>
+            <p class="small muted">
+              Once your P2WSH tranche reaches <strong>6/6 confirmations</strong>, verify your local wallet backup and shield 1:1 backed <code>sBTC-MC</code> directly into the Plonky3 STARK private pool.
+            </p>
+
+            <div class="form-row">
+              <label>
+                Private Haven Wallet
+                <select id="enter-wallet-select"></select>
+              </label>
+              <label>
+                Amount to Mint &amp; Shield (sats)
+                <input id="enter-mint-sats" type="number" value="10000000" min="1">
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btn-enter-quick-wallet" class="btn">Create Signet Haven Wallet</button>
+              <button id="btn-enter-backup" class="btn primary">Take Verified Backup (Required)</button>
+              <button id="btn-enter-mint-shield" class="btn emerald">Mint sBTC-MC &amp; Shield</button>
+            </div>
+            <div id="enter-wallet-badge-row" class="mt-12 small muted"></div>
+
+            <div class="subpanel mt-12">
+              <h4>Live Full-Stack Backing (<code>I4''</code> Conservation)</h4>
+              <div id="enter-conservation-box" class="vault-meta"></div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 2: PAY PRIVATELY -->
+      <section id="view-haven" class="view">
+        <header class="page-head">
+          <h1>2. Pay Privately — Plonky3 STARK Private Haven (<code>sBTC-MC</code>)</h1>
+          <p class="lead">Instant (~90 ms), zero-grinding private transfers settled on Bitcoin via Taproot commit &rarr; &ge;1 conf &rarr; reveal (<code>mastercoin-private-sender</code>, PR #767). Signet/Regtest only; mainnet hard-refused.</p>
+        </header>
+
+        <div id="pay-backing-banner" class="alert-ok hidden"></div>
+
+        <div class="grid-2 mt-12">
+          <article class="card">
+            <h3>Private Haven Wallet</h3>
+            <div class="form-row">
+              <label>
+                Wallet Label
+                <input id="haven-label" type="text" value="Signet Private Haven">
+              </label>
+              <label>
+                Network
+                <select id="haven-network">
+                  <option value="signet" selected>Signet (smscp1...)</option>
+                  <option value="regtest">Regtest (rmscp1...)</option>
+                  <option value="testnet">Testnet (tmscp1...)</option>
+                  <option value="mainnet">Mainnet (Hard-Refused)</option>
+                </select>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btn-haven-keygen" class="btn emerald">Create Private Wallet</button>
+              <button id="btn-haven-backup" class="btn primary">Take Verified Pre-Mutation Backup</button>
+            </div>
+            <div id="haven-wallet-info" class="mt-12 hidden">
+              <div class="row-between">
+                <select id="haven-wallet-select" aria-label="Select private wallet"></select>
+                <span id="h-backup-badge" class="badge"></span>
+              </div>
+              <div class="vault-meta mt-8">
+                <div><strong>Private Address:</strong> <code id="h-priv-addr" class="wrap-code"></code></div>
+                <div><strong>Shielded sBTC-MC (#2001):</strong> <span id="h-sbtc-shield-bal"></span> sats</div>
+                <div><strong>Transparent sBTC-MC (#2001):</strong> <span id="h-sbtc-trans-bal"></span> sats</div>
+                <div><strong>Signet Asset #1 (Trans / Shield):</strong> <span id="h-trans-bal"></span> / <span id="h-shield-bal"></span></div>
+                <div><strong>State Version:</strong> v<span id="h-ver"></span></div>
+              </div>
+            </div>
+          </article>
+
+          <article class="card">
+            <h3>Turnstile &amp; Full-Stack Conservation</h3>
+            <p class="small muted">Enforces <code>transparent + shielded == total_minted &lt;= verified_locked_sats</code> (zero minting or loss).</p>
+            <div id="turnstile-box" class="vault-meta"></div>
+            <div id="h-qr-box" class="qr-box mt-12 hidden"></div>
+          </article>
+        </div>
+
+        <div class="grid-3 mt-16">
+          <article class="card">
+            <h3>Shield</h3>
+            <p class="small muted">Move transparent units into a zero-knowledge Plonky3 STARK note.</p>
+            <label>
+              Asset
+              <select id="h-asset-id">
+                <option value="2001" selected>sBTC-MC (#2001 · Vault-Backed Sats)</option>
+                <option value="1">Signet Test Asset (#1)</option>
+              </select>
+            </label>
+            <label class="mt-8">
+              Amount (sats / base units)
+              <input id="h-shield-amt" type="number" value="10000000" min="1">
+            </label>
+            <button id="btn-h-shield" class="btn emerald mt-8">Shield into Private Haven</button>
+          </article>
+
+          <article class="card">
+            <h3>Private Transfer</h3>
+            <p class="small muted">Send privately to any matching-network <code>smscp1...</code> address (0 grind).</p>
+            <label>
+              Recipient Private Address
+              <input id="h-xfer-to" type="text" placeholder="smscp1...">
+            </label>
+            <label class="mt-8">
+              Amount (sats / base units)
+              <input id="h-xfer-amt" type="number" value="5000000" min="1">
+            </label>
+            <button id="btn-h-xfer" class="btn primary mt-8">Prove &amp; Build Private Transfer</button>
+          </article>
+
+          <article class="card">
+            <h3>Import <code>.pctx</code> Note Packet</h3>
+            <p class="small muted">Recipient 1-click import for private notes received off-band.</p>
+            <textarea id="h-import-packet" rows="3" placeholder='{"format":"MCPT-NOTE-PACKET-v1",...}'></textarea>
+            <button id="btn-h-import" class="btn mt-8">Import Note into Active Wallet</button>
+            <hr class="mt-12">
+            <h4>Direct Unshield (Advanced)</h4>
+            <label>
+              Destination Pubkey33
+              <input id="h-unshield-pk" type="text" value="0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798">
+            </label>
+            <label class="mt-8">
+              Amount
+              <input id="h-unshield-amt" type="number" value="2500000" min="1">
+            </label>
+            <label class="inline-check mt-8">
+              <input id="h-unshield-ack" type="checkbox">
+              <span class="small">Acknowledge Privacy Downgrade</span>
+            </label>
+            <button id="btn-h-unshield" class="btn mt-8">Unshield to Public Layer</button>
+          </article>
+        </div>
+
+        <article class="card mt-16">
+          <h3>Taproot Commit &rarr; &ge;1 Conf &rarr; Reveal Settlement Queue</h3>
+          <p class="small muted">PR #767 carries STARK proofs in a single-leaf Taproot script. Always wait for <code>commit_tx</code> to confirm before running <code>reveal_tx</code> pre-flight.</p>
+          <div id="settlements-list" class="stack mt-8"></div>
+        </article>
+      </section>
+
+      <!-- TAB 3: EXIT TO COLD VAULT -->
+      <section id="view-exit" class="view">
+        <header class="page-head">
+          <h1>3. Exit to Cold Vault — Redeem Straight to Fresh <code>#65</code> PQSB-SegWit L1 Vault</h1>
+          <p class="lead">
+            Auto-generate a brand-new quantum-safe <code>#65</code> PQSB-SegWit cold vault (local <code>0600</code> seed file, one-time lock pledge), unshield <code>sBTC-MC</code> into a Redemption Epoch, and track L1 payout via fast Cooperative L1 COOP (<code>240–283 vB</code>) or Issuer-Absent L2 Fallback (<code>1008</code> CSV).
+          </p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card">
+            <div class="badge blue">Hop 3b + 4a · Unshield &amp; Open Redemption Epoch</div>
+            <h3>Withdraw to Quantum-Safe L1 Cold Vault</h3>
+            <div class="form-row">
+              <label>
+                Source Private Haven Wallet
+                <select id="exit-wallet-select"></select>
+              </label>
+              <label>
+                Redeem Amount (sats of shielded sBTC-MC)
+                <input id="exit-amount-sats" type="number" value="6000000" min="1000">
+              </label>
+            </div>
+            <div class="form-row mt-8">
+              <label>
+                New Cold Vault Label
+                <input id="exit-vault-label" type="text" value="Redeemed PQSB Cold Vault" maxlength="60">
+              </label>
+              <label>
+                PQSB In-Flight Profile (Signet Dry-Run)
+                <select id="exit-pqsb-profile">
+                  <option value="rehearsal56" selected>rehearsal56 — Signet Rehearsal</option>
+                  <option value="bits80">bits80 — 80-bit operational</option>
+                  <option value="bits88">bits88 — 88-bit operational</option>
+                </select>
+              </label>
+            </div>
+            <div class="alert-warn mt-12">
+              <strong>Privacy Downgrade &amp; One-Time PQSB Pledge:</strong>
+              Unshielding reveals the redemption amount and destination L1 P2SH vault on-chain. The auto-created PQSB-SegWit vault is a strictly one-time lock (~150-bit classical at rest, 80–96-bit in-flight; Config A remains the multi-year treasury line).
+            </div>
+            <label class="inline-check mt-8">
+              <input id="exit-privacy-ack" type="checkbox">
+              <span class="small">I acknowledge the Privacy Downgrade and one-time PQSB lock discipline.</span>
+            </label>
+            <div class="actions mt-8">
+              <button id="btn-exit-backup" class="btn">Take Verified Backup</button>
+              <button id="btn-exit-start" class="btn primary">Auto-Create Cold Vault &amp; Open Epoch</button>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="badge emerald">Hop 4b · Redemption Epoch Tracker</div>
+            <h3>Active &amp; Completed Redemption Epochs</h3>
+            <p class="small muted">Execute L1 COOP (<code>I + 3-of-5 A</code>) or test the Issuer-Absent L2 Arbiter Fallback (<code>TxStage_arb &rarr; 1008 CSV &rarr; U1_arb</code>). All transactions are Script-VM-verified with <code>broadcast: false</code>.</p>
+            <div id="epochs-list" class="stack mt-8"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- OVERVIEW -->
+      <section id="view-overview" class="view">
+        <header class="page-head">
+          <h1>A Private, Quantum-Safe Haven on Bitcoin</h1>
+          <p class="lead">
+            Combines three proven Mastercoin building blocks under one calm, local, non-custodial 3-tab Signet dry-run wallet: <code>#65</code> PQSB-SegWit Personal Cold Vaults, <code>#38</code> Hardened P2WSH Oracle-Free BTC Bond Vaults, and <code>#767</code> Plonky3 STARK Private Transfers.
+          </p>
+        </header>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="badge blue">Tab 1 · Enter Haven</div>
+            <h3>Oracle-Free L1 Deposit</h3>
+            <p class="small muted">Fund a fresh <code>0.1 BTC</code> P2WSH tranche (<code>327 B</code>, zero pubkeys at rest), verify <code>&ge;6</code> confirmations and zero cross-tranche key reuse, back up your wallet, and shield 1:1 <code>sBTC-MC</code>.</p>
+            <button class="btn primary" data-jump="enter">Go to Enter Haven &rarr;</button>
+          </article>
+          <article class="card">
+            <div class="badge emerald">Tab 2 · Pay Privately</div>
+            <h3>Plonky3 STARK Transfers</h3>
+            <p class="small muted">Send shielded <code>sBTC-MC</code> in ~90 ms with zero grinding and 144-bit PQ FRI soundness, settled via Taproot commit &rarr; 1-conf &rarr; reveal.</p>
+            <button class="btn emerald" data-jump="haven">Go to Pay Privately &rarr;</button>
+          </article>
+          <article class="card">
+            <div class="badge blue">Tab 3 · Exit to Cold Vault</div>
+            <h3>Redeem to PQSB Cold Storage</h3>
+            <p class="small muted">Unshield into a Redemption Epoch and settle straight into a brand-new <code>#65</code> PQSB-SegWit L1 vault via L1 COOP or 1008-CSV L2 fallback.</p>
+            <button class="btn primary" data-jump="exit">Go to Exit to Cold Vault &rarr;</button>
+          </article>
+        </div>
+      </section>
+
+      <!-- STANDALONE EASY QSB VAULT -->
+      <section id="view-qsb" class="view">
+        <header class="page-head">
+          <h1>Easy QSB Vault — 3-Step Standalone Bitcoin L1 Flow</h1>
+          <p class="lead">Create a one-time quantum-safe P2SH-P2WSH vault, fund it via offline QR, and spend safely with automatic change protection and <code>testmempoolaccept</code> pre-flight.</p>
+        </header>
+
+        <article class="card">
+          <h3>Step 1 — Create One-Time QSB Vault</h3>
+          <div class="form-row">
+            <label>
+              Vault Name
+              <input id="qsb-label" type="text" value="Cold Signet Vault #1" maxlength="60">
+            </label>
+            <label>
+              Network
+              <select id="qsb-network">
+                <option value="signet" selected>Signet (Recommended Dry-Run)</option>
+                <option value="regtest">Regtest</option>
+                <option value="testnet">Testnet</option>
+                <option value="mainnet">Mainnet (Locked — Requires Explicit Opt-In)</option>
+              </select>
+            </label>
+            <label>
+              In-Flight Security Profile
+              <select id="qsb-profile">
+                <option value="rehearsal56" selected>rehearsal56 — Signet Rehearsal (~27 trials)</option>
+                <option value="bits80">bits80 — 80-bit in-flight (~2^28.69 trials)</option>
+                <option value="bits88">bits88 — 88-bit in-flight (~2^36.69 trials)</option>
+                <option value="bits95">bits95 — 95-bit in-flight (mu&le;2, GPU)</option>
+                <option value="bits96">bits96 — 96-bit in-flight (GPU)</option>
+              </select>
+            </label>
+          </div>
+          <p id="qsb-profile-desc" class="muted small"></p>
+          <div class="actions">
+            <button id="btn-qsb-create" class="btn primary">Create Vault (Local Seed File Only)</button>
+            <button id="btn-qsb-bench" class="btn">Run Non-Burning Grind Bench</button>
+          </div>
+          <pre id="qsb-bench-out" class="codebox hidden"></pre>
+        </article>
+
+        <article class="card mt-16">
+          <div class="row-between">
+            <h3>Active QSB Vaults</h3>
+            <select id="qsb-vault-select" aria-label="Select active vault"></select>
+          </div>
+          <div id="qsb-vault-empty" class="muted">Create a vault in Step 1 (or exit from Haven in Tab 3) to inspect it here.</div>
+
+          <div id="qsb-vault-detail" class="hidden">
+            <div class="vault-meta">
+              <div><strong>Address:</strong> <code id="v-addr"></code></div>
+              <div><strong>Status:</strong> <span id="v-status" class="badge blue"></span></div>
+              <div><strong>Script:</strong> <span id="v-script"></span></div>
+              <div><strong>Security:</strong> <span id="v-sec"></span></div>
+            </div>
+
+            <div class="subpanel mt-16">
+              <h4>Step 2 — Fund Vault (Local SVG QR / BIP-21 URI)</h4>
+              <div id="v-burned-notice" class="alert-danger hidden">
+                <strong>VAULT PERMANENTLY RETIRED (BURNED):</strong> This one-time lock has been spent. Deposit QR is hidden; never send funds to this address again.
+              </div>
+              <div id="v-fund-area" class="grid-qr">
+                <div id="v-qr-box" class="qr-box"></div>
+                <div>
+                  <div class="small muted">BIP-21 Funding URI (generated locally — zero external QR servers):</div>
+                  <code id="v-bip21" class="wrap-code"></code>
+                  <div class="form-row mt-8">
+                    <label>
+                      Simulated Funding Amount (sats)
+                      <input id="qsb-fund-sats" type="number" value="100000" min="3000">
+                    </label>
+                  </div>
+                  <div class="actions">
+                    <button id="btn-qsb-fund-0" class="btn">Simulate Deposit (0 conf — Step 3 Still Locked)</button>
+                    <button id="btn-qsb-confirm-1" class="btn primary">Confirm 1 Block (Unlock Step 3)</button>
+                  </div>
+                  <div id="v-funding-status" class="small mt-8 muted"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="subpanel mt-16">
+              <h4>Step 3 — Spend Vault (Safe Change + Grind + <code>testmempoolaccept</code>)</h4>
+              <div class="form-row">
+                <label>
+                  Classical Recipient Address (P2PKH / P2SH only — never bc1/tb1)
+                  <input id="qsb-recipient" type="text" placeholder="m... / n... / 2... (Signet classical)">
+                </label>
+                <label>
+                  Recipient Sats (&ge; 546)
+                  <input id="qsb-recipient-sats" type="number" value="10000" min="546">
+                </label>
+              </div>
+              <div class="form-row">
+                <label>
+                  Safe Change Address (Fresh Classical Auto-Routed)
+                  <input id="qsb-change-addr" type="text" value="AUTO">
+                </label>
+                <label>
+                  Change Sats (0 to sweep)
+                  <input id="qsb-change-sats" type="number" value="85000" min="0">
+                </label>
+                <label>
+                  Grinding Path
+                  <select id="qsb-grind-mode">
+                    <option value="local" selected>Local CPU/GPU Grind (Shipped · Zero Seed Exposure)</option>
+                    <option value="delegated_pqsb_segwit">Delegated Compute Market (Blocked by Guardrail 1)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div id="mainnet-unlock-box" class="alert-warn hidden mt-8">
+                <strong>MAINNET LOCK ACTIVE:</strong> Type exact phrase <code>I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT</code> and check opt-in to preview a mainnet spend (still never auto-broadcasts).
+                <div class="form-row mt-8">
+                  <label class="inline-check">
+                    <input id="qsb-mainnet-unlock" type="checkbox"> Enable Mainnet Opt-In
+                  </label>
+                  <input id="qsb-mainnet-phrase" type="text" placeholder="Type confirmation phrase exactly">
+                </div>
+              </div>
+
+              <div class="actions mt-8">
+                <button id="btn-qsb-fill-sample" class="btn">Fill Valid Signet Classical Recipient</button>
+                <button id="btn-qsb-preview" class="btn primary">Run Pre-Burn Safety Checklist</button>
+              </div>
+
+              <div id="qsb-preview-box" class="hidden mt-12">
+                <div class="alert-ok"><strong>All Pre-Burn Guardrails Passed!</strong> Output ordering verified: <code>[OP_RETURN, change, recipient]</code>.</div>
+                <pre id="qsb-preview-json" class="codebox"></pre>
+                <label class="inline-check mt-8">
+                  <input id="qsb-burn-ack" type="checkbox">
+                  <strong>I understand starting the grind permanently burns this one-time lock (no on-chain recovery path if aborted).</strong>
+                </label>
+                <div class="actions mt-8">
+                  <button id="btn-qsb-spend" class="btn danger">Burn Lock, Grind &amp; Run testmempoolaccept</button>
+                </div>
+              </div>
+
+              <div id="qsb-spend-result" class="hidden mt-12">
+                <div class="alert-ok"><strong>Spend Built &amp; Pre-Flight Verified (broadcast: false)</strong></div>
+                <pre id="qsb-spend-json" class="codebox"></pre>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- SECURITY & VAULT HEALTH DRAWER -->
+      <section id="view-security" class="view">
+        <header class="page-head">
+          <h1>Vault Health, Security Guardrails &amp; Redacted Audit Log</h1>
+          <p class="lead">Live <code>#38</code> vault regime pill, per-tranche watchtower readiness, <code>I4''</code> full-stack conservation meter, public <code>SpendEvidence</code> feed, and zero-secret audit log.</p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card">
+            <h3>Live Vault Health &amp; Conservation Meter (<code>I4''</code>)</h3>
+            <div id="sec-vault-health" class="vault-meta"></div>
+          </article>
+
+          <article class="card">
+            <h3>Config A Delegated GPU Bundle Audit (Guardrail 1)</h3>
+            <p class="small muted">Verify <code>contains_preimages: false</code> and zero secret fields before sending a public bundle to any external GPU.</p>
+            <textarea id="audit-bundle-input" rows="3">{"network":"signet","contains_preimages":false,"tx_template_hex":"0200000001","witness_commitments_hash":"abcd1234"}</textarea>
+            <div class="actions mt-8">
+              <button id="btn-audit-bundle" class="btn primary">Audit Public Grind Bundle</button>
+            </div>
+            <pre id="audit-bundle-out" class="codebox hidden"></pre>
+          </article>
+        </div>
+
+        <article class="card mt-16">
+          <h3>Per-Tranche Watchtower Readiness &amp; Clawback Drill</h3>
+          <div id="sec-tranches-list" class="stack mt-8"></div>
+        </article>
+
+        <article class="card mt-16">
+          <h3>Public <code>SpendEvidence</code> Log (In-Block Anomaly Detection)</h3>
+          <pre id="evidence-log-box" class="codebox"></pre>
+        </article>
+
+        <article class="card mt-16">
+          <h3>Live Redacted Audit Log</h3>
+          <pre id="audit-log-box" class="codebox"></pre>
+        </article>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
