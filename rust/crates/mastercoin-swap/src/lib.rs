@@ -22,6 +22,7 @@ pub mod monero_leg;
 pub mod omni_leg;
 pub mod omni_p2sh_leg;
 pub mod omni_p2sh_spend;
+pub mod pay_intent;
 pub mod secp340;
 pub mod shielded_leg;
 pub mod swap_leg;
