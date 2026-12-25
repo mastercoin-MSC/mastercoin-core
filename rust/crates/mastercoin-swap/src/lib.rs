@@ -24,6 +24,7 @@ pub mod omni_p2sh_leg;
 pub mod omni_p2sh_spend;
 pub mod secp340;
 pub mod shielded_leg;
+pub mod stealth_route;
 pub mod swap_leg;
 pub mod taproot_leg;
 pub mod utxo_leg;
