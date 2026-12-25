@@ -15,7 +15,7 @@ use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
     CounterpartySettlementStatus, VerifiedCounterpartyLock,
 };
-use crate::btc_rpc::connect_tcp_or_socks5;
+use crate::btc_rpc::connect_tcp_or_socks5_isolated;
 use crate::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use crate::monero_leg::MoneroNetwork;
 use crate::swap_leg::SwapError;
@@ -29,6 +29,52 @@ pub const SOLANA_MIN_TIMEOUT_DELTA_SECS: u64 = 300;
 /// `[stage: u8][swap_id: 32][depositor: 32][recipient: 32][mint: 32][amount_u64_le: 8]`
 /// `[claim_pk: 32][refund_pk: 32][t0_u64_le: 8][t1_u64_le: 8][revealed_secret: 32][reserved: 8]`.
 pub const SOLANA_ESCROW_ACCOUNT_LEN: usize = 257;
+
+/// Hard cap on a Solana JSON-RPC HTTP response body (4 MiB). A hostile or
+/// compromised RPC endpoint must not be able to exhaust memory with an
+/// unbounded `read_to_end`; reads beyond this bound fail closed.
+pub const MAX_SOLANA_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Process-local counter mixed into per-session Tor isolation tokens so two
+/// clients created in the same nanosecond still get distinct tokens.
+static SOLANA_SESSION_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Derive a fresh per-session Tor stream-isolation token (RFC 1929 password)
+/// for one `SolanaRpcClient` session. Std-only: SHA-256 over the RPC URL,
+/// the process id, the wall-clock nanos and a process-local counter.
+fn fresh_solana_session_token(url: &str) -> String {
+    let seq = SOLANA_SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"mastercoin-solana-tor-isolation-v1");
+    pre.extend_from_slice(url.as_bytes());
+    pre.extend_from_slice(&std::process::id().to_le_bytes());
+    pre.extend_from_slice(&nanos.to_le_bytes());
+    pre.extend_from_slice(&seq.to_le_bytes());
+    hex::encode(&sha256(&pre)[..16])
+}
+
+/// Read an HTTP response from `stream` with a hard size bound: at most
+/// `MAX_SOLANA_RPC_RESPONSE_BYTES` bytes are accepted; one extra byte is
+/// read so an oversized response is detected and fails closed with
+/// `SwapError::Rpc` instead of being silently truncated.
+fn read_bounded_solana_response(stream: &mut impl Read) -> Result<Vec<u8>, SwapError> {
+    let mut resp = Vec::new();
+    stream
+        .take(MAX_SOLANA_RPC_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut resp)
+        .map_err(|e| SwapError::Rpc(format!("solana rpc read: {e}")))?;
+    if resp.len() > MAX_SOLANA_RPC_RESPONSE_BYTES {
+        return Err(SwapError::Rpc(format!(
+            "solana rpc response exceeds {MAX_SOLANA_RPC_RESPONSE_BYTES} byte limit"
+        )));
+    }
+    Ok(resp)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolanaCluster {
@@ -209,20 +255,43 @@ pub struct SolanaRpcClient {
     pub url: String,
     pub socks5_proxy: Option<String>,
     pub timeout_ms: u64,
+    /// Explicit Tor stream-isolation token (RFC 1929 password). When `None`,
+    /// the per-session token generated at construction is used whenever a
+    /// SOCKS5 proxy is set, so this client's circuits are never pooled with
+    /// another adapter/session's circuits.
+    pub isolation_token: Option<String>,
+    /// Per-session isolation token generated in `new` (see
+    /// `fresh_solana_session_token`).
+    pub session_token: String,
 }
 
 impl SolanaRpcClient {
     pub fn new(url: impl Into<String>) -> Self {
+        let url = url.into();
+        let session_token = fresh_solana_session_token(&url);
         Self {
-            url: url.into(),
+            url,
             socks5_proxy: None,
             timeout_ms: 30_000,
+            isolation_token: None,
+            session_token,
         }
     }
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.socks5_proxy = Some(proxy.into());
         self
+    }
+
+    pub fn with_isolation_token(mut self, token: impl Into<String>) -> Self {
+        self.isolation_token = Some(token.into());
+        self
+    }
+
+    /// The isolation token in effect for proxied calls: the explicit token
+    /// when set, otherwise this session's generated token.
+    fn effective_isolation_token(&self) -> &str {
+        self.isolation_token.as_deref().unwrap_or(&self.session_token)
     }
 
     fn parse_host_path(&self) -> Result<(String, String), SwapError> {
@@ -252,15 +321,23 @@ impl SolanaRpcClient {
             "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let mut stream =
-            connect_tcp_or_socks5(&host_port, self.socks5_proxy.as_deref(), self.timeout_ms)?;
+        // Privacy: when a SOCKS5/Tor proxy is set, always connect with a
+        // per-session (or caller-supplied per-adapter) isolation token so
+        // Tor never pools this client's circuits with another session's.
+        let isolation = self
+            .socks5_proxy
+            .is_some()
+            .then(|| self.effective_isolation_token());
+        let mut stream = connect_tcp_or_socks5_isolated(
+            &host_port,
+            self.socks5_proxy.as_deref(),
+            self.timeout_ms,
+            isolation,
+        )?;
         stream
             .write_all(req.as_bytes())
             .map_err(|e| SwapError::Rpc(format!("solana rpc write: {e}")))?;
-        let mut resp = Vec::new();
-        stream
-            .read_to_end(&mut resp)
-            .map_err(|e| SwapError::Rpc(format!("solana rpc read: {e}")))?;
+        let resp = read_bounded_solana_response(&mut stream)?;
         let text = String::from_utf8(resp)
             .map_err(|e| SwapError::Rpc(format!("solana rpc non-utf8: {e}")))?;
         let (headers, resp_body) = text
@@ -320,6 +397,9 @@ pub struct SolanaAdapter {
     pub rpc_url: String,
     pub program_id: [u8; 32],
     pub socks5_proxy: Option<String>,
+    /// Per-adapter Tor stream-isolation token; forwarded to every RPC
+    /// client this adapter creates. `None` = per-session generated token.
+    pub isolation_token: Option<String>,
 }
 
 impl SolanaAdapter {
@@ -329,6 +409,7 @@ impl SolanaAdapter {
             rpc_url,
             program_id,
             socks5_proxy: None,
+            isolation_token: None,
         }
     }
 
@@ -337,10 +418,18 @@ impl SolanaAdapter {
         self
     }
 
+    pub fn with_isolation_token(mut self, token: impl Into<String>) -> Self {
+        self.isolation_token = Some(token.into());
+        self
+    }
+
     fn rpc(&self) -> SolanaRpcClient {
         let mut c = SolanaRpcClient::new(self.rpc_url.clone());
         if let Some(ref px) = self.socks5_proxy {
             c = c.with_socks5_proxy(px.clone());
+        }
+        if let Some(ref tok) = self.isolation_token {
+            c = c.with_isolation_token(tok.clone());
         }
         c
     }
@@ -849,4 +938,43 @@ fn extract_first_array_str(json: &str, key: &str) -> Option<String> {
     let inner = &after[1..];
     let end = inner.find('"')?;
     Some(inner[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn oversized_rpc_response_fails_closed() {
+        let big = vec![b'x'; MAX_SOLANA_RPC_RESPONSE_BYTES + 1];
+        let mut cur = Cursor::new(big);
+        let err = read_bounded_solana_response(&mut cur)
+            .expect_err("oversized RPC response must fail closed");
+        match err {
+            SwapError::Rpc(msg) => assert!(msg.contains("exceeds"), "unexpected error: {msg}"),
+            other => panic!("expected SwapError::Rpc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rpc_response_at_and_under_limit_is_accepted() {
+        let mut at = Cursor::new(vec![b'y'; MAX_SOLANA_RPC_RESPONSE_BYTES]);
+        let out = read_bounded_solana_response(&mut at).expect("at-limit response must pass");
+        assert_eq!(out.len(), MAX_SOLANA_RPC_RESPONSE_BYTES);
+        let mut small = Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n{}".to_vec());
+        let out = read_bounded_solana_response(&mut small).expect("small response must pass");
+        assert!(out.ends_with(b"{}"));
+    }
+
+    #[test]
+    fn solana_session_isolation_tokens_are_unique_and_overridable() {
+        let a = SolanaRpcClient::new("http://127.0.0.1:8899");
+        let b = SolanaRpcClient::new("http://127.0.0.1:8899");
+        assert_ne!(a.effective_isolation_token(), b.effective_isolation_token());
+        assert!(!a.effective_isolation_token().is_empty());
+        assert!(a.effective_isolation_token().len() <= 255);
+        let c = a.clone().with_isolation_token("per-adapter-token");
+        assert_eq!(c.effective_isolation_token(), "per-adapter-token");
+    }
 }
