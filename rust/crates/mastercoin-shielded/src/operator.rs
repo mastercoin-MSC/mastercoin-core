@@ -102,7 +102,8 @@ pub fn compute_supply_root(pool_net_supply: &BTreeMap<u32, u64>) -> [u8; 32] {
 ///
 /// Binds every operator attestation to a specific confirmed Bitcoin/Mastercoin
 /// block `(block_height, block_hash)` and the reconciled per-asset `supply_root`,
-/// eliminating blind-signer trust in the pool coordinator (#772).
+/// so an operator need not sign a checkpoint whose block and supply it has
+/// not checked against its own accounting ledger (#772).
 pub fn checkpoint_v3_signing_context(
     pool_id: &[u8; 32],
     epoch: u32,
@@ -199,6 +200,16 @@ pub enum OperatorSignError {
         shielded_supply: u64,
         l1_reserve: u64,
     },
+    StaleBlockHeight {
+        block_height: u64,
+        last_confirmed_height: u64,
+    },
+    ReserveConflict {
+        block_height: u64,
+    },
+    UnknownRollbackHeight {
+        block_height: u64,
+    },
     RpcError(String),
 }
 
@@ -239,6 +250,18 @@ impl OperatorSignError {
                 l1_reserve,
             } => format!(
                 "solvency invariant violated for asset {asset_id}: shielded supply {shielded_supply} > confirmed L1 vault reserve {l1_reserve}"
+            ),
+            Self::StaleBlockHeight {
+                block_height,
+                last_confirmed_height,
+            } => format!(
+                "stale block height refused: {block_height} < last confirmed height {last_confirmed_height}; only the latest confirmed height may be signed"
+            ),
+            Self::ReserveConflict { block_height } => format!(
+                "reserve conflict at height {block_height}: confirmed reserves are immutable; roll back the reorg before re-confirming"
+            ),
+            Self::UnknownRollbackHeight { block_height } => format!(
+                "rollback height {block_height} is not a confirmed height in the operator ledger"
             ),
             Self::RpcError(e) => format!("operator L1 RPC verification failed: {e}"),
         }
@@ -312,9 +335,7 @@ impl OperatorAccountingLedger {
         let Some(ref rpc) = self.rpc else {
             return Ok(());
         };
-        let tip = rpc
-            .get_block_count()
-            .map_err(OperatorSignError::RpcError)?;
+        let tip = rpc.get_block_count().map_err(OperatorSignError::RpcError)?;
         let confs = tip.saturating_sub(block_height).saturating_add(1);
         if tip < block_height || confs < self.min_confirmations.max(1) {
             return Err(OperatorSignError::UnconfirmedBlock { block_height });
@@ -330,12 +351,52 @@ impl OperatorAccountingLedger {
         Ok(())
     }
 
+    /// Highest recorded height whose hash still matches `canonical`, if any.
+    fn find_common_ancestor(&self, canonical: &dyn Fn(u64) -> Option<[u8; 32]>) -> Option<u64> {
+        self.block_hashes
+            .iter()
+            .rev()
+            .find(|(&h, recorded)| canonical(h).as_ref() == Some(*recorded))
+            .map(|(&h, _)| h)
+    }
+
+    /// With an RPC client set, detect a reorg at or below the confirmed tip
+    /// and roll the ledger back to the common ancestor automatically, so a
+    /// 1-block reorg cannot permanently wedge the daemon (#795 B-3). RPC
+    /// failures propagate (fail closed) instead of guessing an ancestor.
+    fn auto_rollback_reorg_rpc(&mut self) -> Result<(), OperatorSignError> {
+        let Some(last) = self.last_confirmed_height else {
+            return Ok(());
+        };
+        let Some(rpc) = self.rpc.clone() else {
+            return Ok(());
+        };
+        let mut ancestor = None;
+        for (&h, recorded) in self.block_hashes.iter().rev() {
+            let hex_hash = rpc.get_block_hash(h).map_err(OperatorSignError::RpcError)?;
+            let bytes = hex::decode(hex_hash.trim())
+                .map_err(|e| OperatorSignError::RpcError(format!("invalid block hash hex: {e}")))?;
+            if bytes.as_slice() == recorded {
+                ancestor = Some(h);
+                break;
+            }
+            if h == last {
+                continue; // tip orphaned; keep walking down
+            }
+        }
+        if ancestor != Some(last) {
+            self.rollback_reorg(ancestor);
+        }
+        Ok(())
+    }
+
     fn record_confirmed_block(
         &mut self,
         block_height: u64,
         block_hash: [u8; 32],
         l1_vault_reserves: BTreeMap<u32, u64>,
     ) -> Result<(), OperatorSignError> {
+        self.auto_rollback_reorg_rpc()?;
         self.verify_rpc_block(block_height, &block_hash)?;
         if let Some(last) = self.last_confirmed_height {
             if block_height < last {
@@ -345,6 +406,12 @@ impl OperatorAccountingLedger {
                 if self.block_hashes.get(&block_height) != Some(&block_hash) {
                     return Err(OperatorSignError::BlockHashMismatch { block_height });
                 }
+                // Confirmed reserves are immutable: identical re-confirmation
+                // is idempotent, different reserves are refused (#795 B-1).
+                if self.reserves_by_height.get(&block_height) != Some(&l1_vault_reserves) {
+                    return Err(OperatorSignError::ReserveConflict { block_height });
+                }
+                return Ok(());
             }
         }
         self.block_hashes.insert(block_height, block_hash);
@@ -369,13 +436,38 @@ impl OperatorAccountingLedger {
         }
     }
 
+    fn rollback_reorg_checked(
+        &mut self,
+        common_ancestor_height: Option<u64>,
+    ) -> Result<(), OperatorSignError> {
+        if let Some(h) = common_ancestor_height {
+            if !self.block_hashes.contains_key(&h) {
+                return Err(OperatorSignError::UnknownRollbackHeight { block_height: h });
+            }
+        }
+        self.rollback_reorg(common_ancestor_height);
+        Ok(())
+    }
+
     fn verify_block_accounting(
-        &self,
+        &mut self,
         block_height: u64,
         block_hash: &[u8; 32],
         pool_net_supply: &BTreeMap<u32, u64>,
     ) -> Result<(), OperatorSignError> {
+        self.auto_rollback_reorg_rpc()?;
         self.verify_rpc_block(block_height, block_hash)?;
+        // Only the latest confirmed height may be signed: an older height
+        // would replay pre-peg-out high-water-mark reserves (#795 B-2).
+        match self.last_confirmed_height {
+            Some(last) if block_height < last => {
+                return Err(OperatorSignError::StaleBlockHeight {
+                    block_height,
+                    last_confirmed_height: last,
+                });
+            }
+            _ => {}
+        }
         let Some(recorded_hash) = self.block_hashes.get(&block_height) else {
             return Err(OperatorSignError::UnconfirmedBlock { block_height });
         };
@@ -407,6 +499,7 @@ pub struct OperatorSigner {
     sk: SecretScalar,
     pub pubkey_bytes: [u8; 33],
     auth_token: SecretBytes<32>,
+    accounting_token: Option<SecretBytes<32>>,
     pinned_pool_id: Option<[u8; 32]>,
     require_accounting: bool,
     ledger: Mutex<OperatorCheckpointLedger>,
@@ -428,11 +521,34 @@ impl OperatorSigner {
             sk: SecretScalar::new(sk),
             pubkey_bytes,
             auth_token: SecretBytes::new(auth_token),
+            accounting_token: None,
             pinned_pool_id: None,
             require_accounting: false,
             ledger: Mutex::new(OperatorCheckpointLedger::default()),
             accounting: Mutex::new(OperatorAccountingLedger::default()),
         })
+    }
+
+    /// Set the distinct bearer token for `/accounting/*` endpoints. Without
+    /// it those endpoints are disabled, and the signing token (held by the
+    /// pool coordinator) can never confirm blocks or set reserves (#795 B-1).
+    pub fn with_accounting_token(mut self, token: [u8; 32]) -> Self {
+        self.accounting_token = Some(SecretBytes::new(token));
+        self
+    }
+
+    pub fn has_accounting_token(&self) -> bool {
+        self.accounting_token.is_some()
+    }
+
+    pub fn verify_accounting_bearer_hex(&self, presented_hex: &str) -> bool {
+        let Some(tok) = &self.accounting_token else {
+            return false;
+        };
+        let Ok(bytes) = hex::decode(presented_hex) else {
+            return false;
+        };
+        ct_eq_bytes(&bytes, tok.as_bytes())
     }
 
     /// Pin this operator to a single `pool_id`; foreign pool signing requests are rejected.
@@ -479,10 +595,22 @@ impl OperatorSigner {
         block_hash: [u8; 32],
         l1_vault_reserves: BTreeMap<u32, u64>,
     ) -> Result<(), OperatorSignError> {
+        self.accounting.lock().unwrap().record_confirmed_block(
+            block_height,
+            block_hash,
+            l1_vault_reserves,
+        )
+    }
+
+    /// Checked rollback: `Some(h)` must be a confirmed height (#795 B-3).
+    pub fn rollback_reorg_checked(
+        &self,
+        common_ancestor_height: Option<u64>,
+    ) -> Result<(), OperatorSignError> {
         self.accounting
             .lock()
             .unwrap()
-            .record_confirmed_block(block_height, block_hash, l1_vault_reserves)
+            .rollback_reorg_checked(common_ancestor_height)
     }
 
     /// Roll back operator L1 block accounting on chain reorganization.
@@ -562,10 +690,11 @@ impl OperatorSigner {
                 });
             }
         }
-        self.accounting
-            .lock()
-            .unwrap()
-            .verify_block_accounting(block_height, block_hash, pool_net_supply)?;
+        self.accounting.lock().unwrap().verify_block_accounting(
+            block_height,
+            block_hash,
+            pool_net_supply,
+        )?;
         let supply_root = compute_supply_root(pool_net_supply);
         let ctx = checkpoint_v3_signing_context(
             pool_id,
@@ -694,7 +823,7 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
 
 fn handle_operator_http(
     stream: &mut TcpStream,
-    peer_ip: Option< std::net::IpAddr>,
+    peer_ip: Option<std::net::IpAddr>,
     signer: &OperatorSigner,
     timing: OperatorTimingPolicy,
     server_origin: Instant,
@@ -709,11 +838,19 @@ fn handle_operator_http(
     ) {
         HttpReadOutcome::Ok { headers, body } => (headers, body),
         HttpReadOutcome::Timeout => {
-            write_http_json(stream, "408 Request Timeout", r#"{"error":"request read timeout"}"#);
+            write_http_json(
+                stream,
+                "408 Request Timeout",
+                r#"{"error":"request read timeout"}"#,
+            );
             return;
         }
         HttpReadOutcome::PayloadTooLarge => {
-            write_http_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+            write_http_json(
+                stream,
+                "413 Payload Too Large",
+                r#"{"error":"body too large"}"#,
+            );
             return;
         }
         HttpReadOutcome::MalformedOrEof => {
@@ -776,22 +913,98 @@ fn process_operator_auth_request(
             None
         }
     });
-    match bearer {
-        Some(tok) if signer.verify_bearer_hex(&tok) => {}
-        _ => {
-            return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    // Accounting endpoints require the distinct accounting token, never
+    // the signing token held by the pool coordinator (#795 B-1). Signing
+    // endpoints likewise reject the accounting token.
+    let is_accounting = request_line.starts_with("POST /accounting/");
+    if is_accounting {
+        if !signer.has_accounting_token() {
+            return (
+                "403 Forbidden",
+                r#"{"error":"accounting endpoints disabled: no accounting token configured"}"#
+                    .to_string(),
+            );
         }
+        match bearer {
+            Some(tok) if signer.verify_accounting_bearer_hex(&tok) => {}
+            _ => {
+                return (
+                    "401 Unauthorized",
+                    r#"{"error":"unauthorized"}"#.to_string(),
+                );
+            }
+        }
+    } else {
+        match bearer {
+            Some(tok) if signer.verify_bearer_hex(&tok) => {}
+            _ => {
+                return (
+                    "401 Unauthorized",
+                    r#"{"error":"unauthorized"}"#.to_string(),
+                );
+            }
+        }
+    }
+
+    if request_line.starts_with("POST /accounting/rollback-reorg ") {
+        let Ok(root) = parse_json_strict(body) else {
+            return (
+                "400 Bad Request",
+                r#"{"error":"malformed json"}"#.to_string(),
+            );
+        };
+        let ancestor = match root.get("common_ancestor_height") {
+            Some(JsonValue::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(h) => Some(h),
+                None => {
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"common_ancestor_height must be a u64 or null"}"#.to_string(),
+                    );
+                }
+            },
+            None => {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"missing common_ancestor_height"}"#.to_string(),
+                );
+            }
+        };
+        return match signer.rollback_reorg_checked(ancestor) {
+            Ok(()) => (
+                "200 OK",
+                format!(
+                    r#"{{"ok":true,"operator_id":"{}","last_confirmed_height":{}}}"#,
+                    json_escape(&signer.operator_id),
+                    signer
+                        .last_confirmed_height()
+                        .map(|h| h.to_string())
+                        .unwrap_or_else(|| "null".to_string())
+                ),
+            ),
+            Err(e) => (e.http_status(), error_json(&e.message())),
+        };
     }
 
     if request_line.starts_with("POST /accounting/confirm-block ") {
         let Some(block_height) = extract_json_u64(body, "block_height") else {
-            return ("400 Bad Request", r#"{"error":"missing block_height"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing block_height"}"#.to_string(),
+            );
         };
         let Some(hash_hex) = extract_json_str(body, "block_hash") else {
-            return ("400 Bad Request", r#"{"error":"missing block_hash"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing block_hash"}"#.to_string(),
+            );
         };
         let Ok(hash_v) = hex::decode(&hash_hex) else {
-            return ("400 Bad Request", r#"{"error":"invalid block_hash hex"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"invalid block_hash hex"}"#.to_string(),
+            );
         };
         if hash_v.len() != 32 {
             return (
@@ -803,7 +1016,7 @@ fn process_operator_auth_request(
         let reserves = match extract_json_u32_u64_map(body, "l1_vault_reserves") {
             Ok(m) => m,
             Err(e) => {
-                return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
+                return ("400 Bad Request", error_json(&e));
             }
         };
         return match signer.record_confirmed_block(block_height, block_hash, reserves) {
@@ -816,25 +1029,40 @@ fn process_operator_auth_request(
                     hex::encode(&block_hash)
                 ),
             ),
-            Err(e) => (e.http_status(), format!(r#"{{"error":"{}"}}"#, e.message())),
+            Err(e) => (e.http_status(), error_json(&e.message())),
         };
     }
 
     if request_line.starts_with("POST /sign/block-checkpoint ") {
         let Some(pool_hex) = extract_json_str(body, "pool_id") else {
-            return ("400 Bad Request", r#"{"error":"missing pool_id"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing pool_id"}"#.to_string(),
+            );
         };
         let Some(root_hex) = extract_json_str(body, "state_root") else {
-            return ("400 Bad Request", r#"{"error":"missing state_root"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing state_root"}"#.to_string(),
+            );
         };
         let Some(hash_hex) = extract_json_str(body, "block_hash") else {
-            return ("400 Bad Request", r#"{"error":"missing block_hash"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing block_hash"}"#.to_string(),
+            );
         };
         let Some(epoch) = extract_json_u32(body, "epoch") else {
-            return ("400 Bad Request", r#"{"error":"missing epoch"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing epoch"}"#.to_string(),
+            );
         };
         let Some(block_height) = extract_json_u64(body, "block_height") else {
-            return ("400 Bad Request", r#"{"error":"missing block_height"}"#.to_string());
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing block_height"}"#.to_string(),
+            );
         };
         let (Ok(pool_v), Ok(root_v), Ok(hash_v)) = (
             hex::decode(&pool_hex),
@@ -852,7 +1080,7 @@ fn process_operator_auth_request(
         let pool_net_supply = match extract_json_u32_u64_map(body, "pool_net_supply") {
             Ok(m) => m,
             Err(e) => {
-                return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
+                return ("400 Bad Request", error_json(&e));
             }
         };
         let pool_id: [u8; 32] = pool_v.try_into().unwrap();
@@ -877,7 +1105,7 @@ fn process_operator_auth_request(
                     hex::encode(&block_hash)
                 ),
             ),
-            Err(e) => (e.http_status(), format!(r#"{{"error":"{}"}}"#, e.message())),
+            Err(e) => (e.http_status(), error_json(&e.message())),
         };
     }
 
@@ -886,13 +1114,22 @@ fn process_operator_auth_request(
     }
 
     let Some(pool_hex) = extract_json_str(body, "pool_id") else {
-        return ("400 Bad Request", r#"{"error":"missing pool_id"}"#.to_string());
+        return (
+            "400 Bad Request",
+            r#"{"error":"missing pool_id"}"#.to_string(),
+        );
     };
     let Some(root_hex) = extract_json_str(body, "state_root") else {
-        return ("400 Bad Request", r#"{"error":"missing state_root"}"#.to_string());
+        return (
+            "400 Bad Request",
+            r#"{"error":"missing state_root"}"#.to_string(),
+        );
     };
     let Some(epoch) = extract_json_u32(body, "epoch") else {
-        return ("400 Bad Request", r#"{"error":"missing epoch"}"#.to_string());
+        return (
+            "400 Bad Request",
+            r#"{"error":"missing epoch"}"#.to_string(),
+        );
     };
     let (Ok(pool_v), Ok(root_v)) = (hex::decode(&pool_hex), hex::decode(&root_hex)) else {
         return ("400 Bad Request", r#"{"error":"invalid hex"}"#.to_string());
@@ -914,7 +1151,7 @@ fn process_operator_auth_request(
             );
             ("200 OK", resp)
         }
-        Err(e) => (e.http_status(), format!(r#"{{"error":"{}"}}"#, e.message())),
+        Err(e) => (e.http_status(), error_json(&e.message())),
     }
 }
 
@@ -1132,78 +1369,309 @@ fn post_operator_json(
     Ok(resp_body.to_string())
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
+/// Minimal strict JSON value for operator request bodies (#795 B-4).
+/// Numbers keep their raw token so integer fields can reject floats,
+/// signs, exponents and trailing garbage instead of truncating them.
+#[derive(Clone, Debug, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JsonValue>),
+    Obj(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
     }
-    let inner = &after[1..];
-    let end = inner.find('"')?;
-    Some(inner[..end].to_string())
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::Num(raw) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                raw.parse::<u64>().ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+/// Parse exactly one JSON value; duplicate object keys, trailing data,
+/// control characters in strings and malformed numbers are all rejected.
+fn parse_json_strict(input: &str) -> Result<JsonValue, String> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let v = p.value(0)?;
+    p.ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing data after JSON value".to_string());
+    }
+    Ok(v)
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 32 {
+            return Err("JSON nesting too deep".to_string());
+        }
+        self.ws();
+        match self.peek() {
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
+            Some(b'"') => Ok(JsonValue::Str(self.string()?)),
+            Some(b't') => self.literal("true", JsonValue::Bool(true)),
+            Some(b'f') => self.literal("false", JsonValue::Bool(false)),
+            Some(b'n') => self.literal("null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => Err("unexpected JSON token".to_string()),
+        }
+    }
+    fn literal(&mut self, lit: &str, v: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes.len() - self.pos >= lit.len()
+            && &self.bytes[self.pos..self.pos + lit.len()] == lit.as_bytes()
+        {
+            self.pos += lit.len();
+            Ok(v)
+        } else {
+            Err("invalid JSON literal".to_string())
+        }
+    }
+    fn object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // {
+        let mut entries: Vec<(String, JsonValue)> = Vec::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Obj(entries));
+        }
+        loop {
+            self.ws();
+            if self.peek() != Some(b'"') {
+                return Err("object key must be a string".to_string());
+            }
+            let key = self.string()?;
+            if entries.iter().any(|(k, _)| *k == key) {
+                return Err("duplicate object key".to_string());
+            }
+            self.ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' in object".to_string());
+            }
+            self.pos += 1;
+            let val = self.value(depth + 1)?;
+            entries.push((key, val));
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Obj(entries));
+                }
+                _ => return Err("expected ',' or '}' in object".to_string()),
+            }
+        }
+    }
+    fn array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // [
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Arr(items));
+        }
+        loop {
+            items.push(self.value(depth + 1)?);
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Arr(items));
+                }
+                _ => return Err("expected ',' or ']' in array".to_string()),
+            }
+        }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        self.pos += 1; // opening quote
+        let mut out = String::new();
+        loop {
+            let Some(b) = self.peek() else {
+                return Err("unterminated string".to_string());
+            };
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = self.peek().ok_or("unterminated escape")?;
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let cp = self.hex4()?;
+                            if (0xD800..0xE000).contains(&cp) {
+                                return Err("lone surrogate in string".to_string());
+                            }
+                            out.push(char::from_u32(cp).ok_or("invalid unicode escape")?);
+                        }
+                        _ => return Err("invalid string escape".to_string()),
+                    }
+                }
+                0x00..=0x1f => return Err("control character in string".to_string()),
+                _ => {
+                    // Re-decode the UTF-8 sequence starting at this byte.
+                    let start = self.pos - 1;
+                    let s = std::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| "invalid utf8 in string".to_string())?;
+                    let ch = s.chars().next().ok_or("invalid utf8 in string")?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+    }
+    fn hex4(&mut self) -> Result<u32, String> {
+        if self.bytes.len() - self.pos < 4 {
+            return Err("short unicode escape".to_string());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "bad unicode escape".to_string())?;
+        let v = u32::from_str_radix(s, 16).map_err(|_| "bad unicode escape".to_string())?;
+        self.pos += 4;
+        Ok(v)
+    }
+    fn number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid number".to_string()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid number fraction".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid number exponent".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid number".to_string())?
+            .to_string();
+        Ok(JsonValue::Num(raw))
+    }
+}
+
+/// Escape a string for safe embedding in a JSON string literal.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn error_json(msg: &str) -> String {
+    format!(r#"{{"error":"{}"}}"#, json_escape(msg))
+}
+
+fn top_object(json: &str) -> Option<JsonValue> {
+    match parse_json_strict(json) {
+        Ok(v @ JsonValue::Obj(_)) => Some(v),
+        _ => None,
+    }
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    match top_object(json)?.get(key) {
+        Some(JsonValue::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().ok()
+    let v = top_object(json)?.get(key)?.as_u64()?;
+    u32::try_from(v).ok()
 }
 
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
+    top_object(json)?.get(key)?.as_u64()
 }
 
 fn extract_json_u32_u64_map(json: &str, key: &str) -> Result<BTreeMap<u32, u64>, String> {
-    let needle = format!(r#""{key}""#);
-    let idx = json
-        .find(&needle)
-        .ok_or_else(|| format!("missing {key}"))?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest
-        .find(':')
-        .ok_or_else(|| format!("malformed {key}"))?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('{') {
-        return Err(format!("{key} must be a JSON object"));
-    }
-    let close = after
-        .find('}')
-        .ok_or_else(|| format!("unterminated {key} object"))?;
-    let inner = after[1..close].trim();
+    let root = parse_json_strict(json).map_err(|e| format!("malformed JSON: {e}"))?;
+    let Some(JsonValue::Obj(entries)) = root.get(key) else {
+        return Err(format!("missing or non-object {key}"));
+    };
     let mut out = BTreeMap::new();
-    if inner.is_empty() {
-        return Ok(out);
-    }
-    for entry in inner.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
+    for (k, v) in entries {
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid asset id in {key}"));
         }
-        let (k_raw, v_raw) = entry
-            .split_once(':')
-            .ok_or_else(|| format!("malformed entry in {key}"))?;
-        let k_str = k_raw.trim().trim_matches('"');
-        let asset_id = k_str
-            .parse::<u32>()
-            .map_err(|_| format!("invalid asset_id '{k_str}' in {key}"))?;
-        let amount = v_raw
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| format!("invalid u64 amount for asset {asset_id} in {key}"))?;
-        out.insert(asset_id, amount);
+        let asset_id: u32 = k
+            .parse()
+            .map_err(|_| format!("asset id out of range in {key}"))?;
+        let amount = v
+            .as_u64()
+            .ok_or_else(|| format!("invalid u64 amount in {key}"))?;
+        if out.insert(asset_id, amount).is_some() {
+            return Err(format!("duplicate asset id in {key}"));
+        }
     }
     Ok(out)
 }
@@ -1242,9 +1710,13 @@ mod tests {
         let signer = test_signer("op1", 9).with_pinned_pool_id(pool);
 
         // Epoch 5 signed with root A succeeds.
-        assert!(signer.sign_checkpoint_checked(&pool, 5, &[0xaa; 32]).is_ok());
+        assert!(signer
+            .sign_checkpoint_checked(&pool, 5, &[0xaa; 32])
+            .is_ok());
         // Idempotent retry on same (epoch 5, root A) succeeds.
-        assert!(signer.sign_checkpoint_checked(&pool, 5, &[0xaa; 32]).is_ok());
+        assert!(signer
+            .sign_checkpoint_checked(&pool, 5, &[0xaa; 32])
+            .is_ok());
         // Conflicting root B for same epoch 5 MUST fail (equivocation).
         let eq = signer
             .sign_checkpoint_checked(&pool, 5, &[0xbb; 32])
@@ -1376,7 +1848,9 @@ mod tests {
         // raising the confirmed reserve to 200.
         let mut reserves_h = BTreeMap::new();
         reserves_h.insert(0u32, 100u64);
-        signer.record_confirmed_block(h, hash_h, reserves_h).unwrap();
+        signer
+            .record_confirmed_block(h, hash_h, reserves_h)
+            .unwrap();
         let mut reserves_h1 = BTreeMap::new();
         reserves_h1.insert(0u32, 200u64);
         signer
@@ -1386,14 +1860,13 @@ mod tests {
         let mut supply_150 = BTreeMap::new();
         supply_150.insert(0u32, 150u64);
 
-        // Even before any reorg, supply 150 at height H is checked against
-        // the reserves confirmed at H (100), not the latest reserves (200).
+        // Even before any reorg, signing at superseded height H is refused
+        // outright (#795 B-2): only the latest confirmed height may sign.
         assert_eq!(
             signer.sign_block_checkpoint(&pool, 1, h, &hash_h, &state_root, &supply_150),
-            Err(OperatorSignError::InsolventSupply {
-                asset_id: 0,
-                shielded_supply: 150,
-                l1_reserve: 100,
+            Err(OperatorSignError::StaleBlockHeight {
+                block_height: h,
+                last_confirmed_height: h + 1,
             })
         );
 
@@ -1499,5 +1972,310 @@ mod tests {
             .collect_block_checkpoint(pool, 2, block_h, block_hash, [0xef; 32], &insolvent)
             .expect_err("insolvent checkpoint must fail quorum");
         assert!(err.contains("0/2"), "expected 0/2 quorum, got: {err}");
+    }
+
+    // --- PR #795 Gemini FAIL blockers B-1..B-4 attack tests ---
+
+    fn auth_headers(token: &[u8; 32]) -> String {
+        format!(
+            "POST /x HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            hex::encode(token)
+        )
+    }
+
+    #[test]
+    fn redteam795_b1_signing_token_cannot_confirm_block_or_overwrite_reserves() {
+        let pool = [0x71u8; 32];
+        let signer = test_signer("op1", 31)
+            .with_pinned_pool_id(pool)
+            .with_require_accounting(true)
+            .with_accounting_token([0xabu8; 32]);
+        let hash = hex::encode(&[0x99u8; 32]);
+        let body = format!(
+            r#"{{"block_height":100,"block_hash":"{hash}","l1_vault_reserves":{{"0":999999999}}}}"#
+        );
+        // The pool coordinator's signing token must not set reserves.
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/confirm-block HTTP/1.1",
+            &auth_headers(&[31u8; 32]),
+            &body,
+            &signer,
+        );
+        assert_ne!(status, "200 OK", "signing token must not confirm blocks");
+        assert_eq!(signer.last_confirmed_height(), None);
+        // The distinct accounting token can confirm honestly.
+        let honest = format!(
+            r#"{{"block_height":100,"block_hash":"{hash}","l1_vault_reserves":{{"0":100}}}}"#
+        );
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/confirm-block HTTP/1.1",
+            &auth_headers(&[0xabu8; 32]),
+            &honest,
+            &signer,
+        );
+        assert_eq!(status, "200 OK");
+        // Overwriting the same height with inflated reserves must fail.
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/confirm-block HTTP/1.1",
+            &auth_headers(&[0xabu8; 32]),
+            &body,
+            &signer,
+        );
+        assert_eq!(status, "409 Conflict", "reserve overwrite must be refused");
+        // Idempotent re-confirm with identical reserves is fine.
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/confirm-block HTTP/1.1",
+            &auth_headers(&[0xabu8; 32]),
+            &honest,
+            &signer,
+        );
+        assert_eq!(status, "200 OK");
+        // The accounting token must not obtain signatures.
+        let sign_body = format!(
+            r#"{{"pool_id":"{}","epoch":1,"block_height":100,"block_hash":"{hash}","state_root":"{}","pool_net_supply":{{"0":100}}}}"#,
+            hex::encode(&pool),
+            hex::encode(&[0x77u8; 32])
+        );
+        let (status, _) = process_operator_auth_request(
+            "POST /sign/block-checkpoint HTTP/1.1",
+            &auth_headers(&[0xabu8; 32]),
+            &sign_body,
+            &signer,
+        );
+        assert_ne!(status, "200 OK", "accounting token must not sign");
+    }
+
+    #[test]
+    fn redteam795_b1_confirm_block_disabled_without_accounting_token() {
+        let signer = test_signer("op1", 32).with_require_accounting(true);
+        let body = format!(
+            r#"{{"block_height":1,"block_hash":"{}","l1_vault_reserves":{{"0":5}}}}"#,
+            hex::encode(&[0x99u8; 32])
+        );
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/confirm-block HTTP/1.1",
+            &auth_headers(&[32u8; 32]),
+            &body,
+            &signer,
+        );
+        assert_ne!(status, "200 OK");
+        assert_eq!(signer.last_confirmed_height(), None);
+    }
+
+    #[test]
+    fn redteam795_b2_stale_height_replay_after_pegout_refused() {
+        let pool = [0x72u8; 32];
+        let signer = test_signer("op1", 33)
+            .with_pinned_pool_id(pool)
+            .with_require_accounting(true);
+        let mut r1000 = BTreeMap::new();
+        r1000.insert(0u32, 1000u64);
+        signer
+            .record_confirmed_block(100, [0xa1; 32], r1000)
+            .unwrap();
+        let mut r100 = BTreeMap::new();
+        r100.insert(0u32, 100u64);
+        signer
+            .record_confirmed_block(101, [0xa2; 32], r100)
+            .unwrap();
+        let mut supply = BTreeMap::new();
+        supply.insert(0u32, 1000u64);
+        // Insolvent at the tip (101).
+        assert!(signer
+            .sign_block_checkpoint(&pool, 1, 101, &[0xa2; 32], &[0x77; 32], &supply)
+            .is_err());
+        // Replaying the stale pre-peg-out height must also be refused.
+        let err = signer
+            .sign_block_checkpoint(&pool, 2, 100, &[0xa1; 32], &[0x77; 32], &supply)
+            .expect_err("stale height replay must be refused");
+        assert_eq!(
+            err,
+            OperatorSignError::StaleBlockHeight {
+                block_height: 100,
+                last_confirmed_height: 101
+            }
+        );
+        // Signing at the tip with solvent supply still works.
+        let mut ok = BTreeMap::new();
+        ok.insert(0u32, 100u64);
+        assert!(signer
+            .sign_block_checkpoint(&pool, 1, 101, &[0xa2; 32], &[0x77; 32], &ok)
+            .is_ok());
+    }
+
+    #[test]
+    fn redteam795_b3_http_rollback_unwedges_reorg() {
+        let signer = test_signer("op1", 34)
+            .with_require_accounting(true)
+            .with_accounting_token([0xcdu8; 32]);
+        let acct = auth_headers(&[0xcdu8; 32]);
+        let confirm = |h: u64, hash: [u8; 32], hdrs: &str| {
+            let body = format!(
+                r#"{{"block_height":{h},"block_hash":"{}","l1_vault_reserves":{{"0":100}}}}"#,
+                hex::encode(&hash)
+            );
+            process_operator_auth_request(
+                "POST /accounting/confirm-block HTTP/1.1",
+                hdrs,
+                &body,
+                &signer,
+            )
+            .0
+        };
+        assert_eq!(confirm(200, [0xb1; 32], &acct), "200 OK");
+        assert_eq!(confirm(201, [0xb2; 32], &acct), "200 OK");
+        // 1-block reorg: new hash at 201 is refused (wedged).
+        assert_eq!(confirm(201, [0xb3; 32], &acct), "409 Conflict");
+        // Signing token must not roll back.
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/rollback-reorg HTTP/1.1",
+            &auth_headers(&[34u8; 32]),
+            r#"{"common_ancestor_height":200}"#,
+            &signer,
+        );
+        assert_ne!(status, "200 OK");
+        // Accounting token rolls back; the new canonical block then confirms.
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/rollback-reorg HTTP/1.1",
+            &acct,
+            r#"{"common_ancestor_height":200}"#,
+            &signer,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(confirm(201, [0xb3; 32], &acct), "200 OK");
+        // Rollback to a height that was never confirmed fails closed.
+        let (status, _) = process_operator_auth_request(
+            "POST /accounting/rollback-reorg HTTP/1.1",
+            &acct,
+            r#"{"common_ancestor_height":150}"#,
+            &signer,
+        );
+        assert_eq!(status, "409 Conflict");
+    }
+
+    #[test]
+    fn redteam795_b3_rpc_reorg_detection_finds_common_ancestor() {
+        let mut ledger = OperatorAccountingLedger::default();
+        for (h, b) in [(300u64, 0xc1u8), (301, 0xc2), (302, 0xc3)] {
+            let mut r = BTreeMap::new();
+            r.insert(0u32, h);
+            ledger.record_confirmed_block(h, [b; 32], r).unwrap();
+        }
+        // Canonical chain now differs at 301+ (reorg depth 2).
+        let canonical = |h: u64| match h {
+            300 => Some([0xc1u8; 32]),
+            301 => Some([0xd2u8; 32]),
+            302 => Some([0xd3u8; 32]),
+            _ => None,
+        };
+        let ancestor = ledger.find_common_ancestor(&canonical);
+        assert_eq!(ancestor, Some(300));
+        ledger.rollback_reorg(ancestor);
+        assert_eq!(ledger.last_confirmed_height, Some(300));
+        assert!(ledger.reserves_by_height.get(&301).is_none());
+        let mut r = BTreeMap::new();
+        r.insert(0u32, 50u64);
+        assert!(ledger.record_confirmed_block(301, [0xd2; 32], r).is_ok());
+        // No common ancestor at all -> full rollback signal.
+        assert_eq!(ledger.find_common_ancestor(&|_| Some([0xff; 32])), None);
+    }
+
+    #[test]
+    fn redteam795_b4_strict_json_rejects_shadowing_duplicates_and_garbage() {
+        let pool = [0x73u8; 32];
+        let signer = test_signer("op1", 35)
+            .with_pinned_pool_id(pool)
+            .with_require_accounting(true);
+        let mut reserves = BTreeMap::new();
+        reserves.insert(0u32, 1000u64);
+        signer
+            .record_confirmed_block(400, [0xe1; 32], reserves)
+            .unwrap();
+        let hdrs = auth_headers(&[35u8; 32]);
+        let pool_h = hex::encode(&pool);
+        let hash_h = hex::encode(&[0xe1u8; 32]);
+        let root_h = hex::encode(&[0x77u8; 32]);
+        let sign = |body: String| {
+            process_operator_auth_request(
+                "POST /sign/block-checkpoint HTTP/1.1",
+                &hdrs,
+                &body,
+                &signer,
+            )
+            .0
+        };
+        // Nested-key shadowing: supply only inside "meta" must not count.
+        assert_eq!(
+            sign(format!(
+                r#"{{"pool_id":"{pool_h}","epoch":1,"block_height":400,"block_hash":"{hash_h}","state_root":"{root_h}","meta":{{"pool_net_supply":{{"0":1}}}}}}"#
+            )),
+            "400 Bad Request"
+        );
+        // Duplicate top-level key (last-wins smuggling).
+        assert_eq!(
+            sign(format!(
+                r#"{{"pool_id":"{pool_h}","epoch":1,"block_height":400,"block_hash":"{hash_h}","state_root":"{root_h}","pool_net_supply":{{"0":999999999}},"pool_net_supply":{{"0":1}}}}"#
+            )),
+            "400 Bad Request"
+        );
+        // Trailing garbage on an integer.
+        assert_eq!(
+            sign(format!(
+                r#"{{"pool_id":"{pool_h}","epoch":5abc,"block_height":400,"block_hash":"{hash_h}","state_root":"{root_h}","pool_net_supply":{{"0":1}}}}"#
+            )),
+            "400 Bad Request"
+        );
+        // Float where a u64 amount is required.
+        assert_eq!(
+            sign(format!(
+                r#"{{"pool_id":"{pool_h}","epoch":1,"block_height":400,"block_hash":"{hash_h}","state_root":"{root_h}","pool_net_supply":{{"0":400000.999}}}}"#
+            )),
+            "400 Bad Request"
+        );
+        // Duplicate asset id inside the supply map.
+        assert_eq!(
+            sign(format!(
+                r#"{{"pool_id":"{pool_h}","epoch":1,"block_height":400,"block_hash":"{hash_h}","state_root":"{root_h}","pool_net_supply":{{"0":999999999,"0":1}}}}"#
+            )),
+            "400 Bad Request"
+        );
+        // Trailing data after the top-level object.
+        assert_eq!(
+            sign(format!(
+                r#"{{"pool_id":"{pool_h}","epoch":1,"block_height":400,"block_hash":"{hash_h}","state_root":"{root_h}","pool_net_supply":{{"0":1}}}} {{"pool_net_supply":{{"0":999999999}}}}"#
+            )),
+            "400 Bad Request"
+        );
+        // Honest request still signs.
+        assert_eq!(
+            sign(format!(
+                r#"{{"pool_id":"{pool_h}","epoch":1,"block_height":400,"block_hash":"{hash_h}","state_root":"{root_h}","pool_net_supply":{{"0":1000}}}}"#
+            )),
+            "200 OK"
+        );
+    }
+
+    #[test]
+    fn redteam795_b4_error_output_is_json_escaped() {
+        let signer = test_signer("op1", 36).with_require_accounting(true);
+        // A malformed map value echoes attacker text into the error path;
+        // the response must remain a single valid JSON object.
+        let body = r#"{"pool_id":"x","epoch":1,"block_height":1,"block_hash":"x","state_root":"x","pool_net_supply":{"0":1,"bad\"key":2}}"#;
+        let (_, resp) = process_operator_auth_request(
+            "POST /sign/block-checkpoint HTTP/1.1",
+            &auth_headers(&[36u8; 32]),
+            body,
+            &signer,
+        );
+        assert!(
+            parse_json_strict(&resp).is_ok(),
+            "invalid JSON error: {resp}"
+        );
+        assert!(json_escape("a\"b\\c\nd").contains("\\\""));
+        assert!(parse_json_strict(&format!(
+            r#"{{"error":"{}"}}"#,
+            json_escape("x\"},{\"injected\":1")
+        ))
+        .is_ok());
     }
 }
