@@ -916,7 +916,7 @@ impl L1BridgeWatcher {
             return Err(e);
         }
         self.pending_pegouts.push(exit);
-        let _ = self.save_state();
+        self.save_state()?;
         Ok(())
     }
 
@@ -940,7 +940,7 @@ impl L1BridgeWatcher {
             exit_address,
             release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
         });
-        let _ = self.save_state();
+        self.save_state()?;
         Ok(())
     }
 
@@ -995,21 +995,36 @@ impl L1BridgeWatcher {
             self.timing.tick_ms,
         );
         let mut sent = Vec::with_capacity(mature.len());
-        for exit in mature {
+        let mut queue: std::collections::VecDeque<PendingPegout> = mature.into();
+        while let Some(exit) = queue.pop_front() {
             let broadcast_start = Instant::now();
-            let txid = if exit.asset_id == BTC_ASSET_ID {
+            let result = if exit.asset_id == BTC_ASSET_ID {
                 self.rpc
-                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
+                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)
             } else {
                 self.rpc.omni_send(
                     &self.peg_address,
                     &exit.exit_address,
                     exit.asset_id,
                     exit.amount_atomic,
-                )?
+                )
             };
-            sent.push(txid);
-            pegout_pacer.wait_from(broadcast_start);
+            match result {
+                Ok(txid) => {
+                    sent.push(txid);
+                    pegout_pacer.wait_from(broadcast_start);
+                }
+                Err(e) => {
+                    // Partial-flush safety: the dequeued state was already persisted
+                    // above, so re-queue the failed peg-out and every unsent one
+                    // behind it, and persist again BEFORE returning the error —
+                    // otherwise a mid-flush RPC failure would silently drop them.
+                    self.pending_pegouts.push(exit);
+                    self.pending_pegouts.extend(queue.into_iter());
+                    let _ = self.save_state();
+                    return Err(e);
+                }
+            }
         }
         Ok((sent, blocked))
     }
@@ -2148,5 +2163,50 @@ mod exit_address_tests {
         // A well-formed exit still queues normally.
         assert!(w.queue_pegout(exit(1, 500)).is_ok());
         assert_eq!(w.pending_pegouts.len(), 1);
+    }
+
+    #[test]
+    fn failed_flush_preserves_unsent_pegouts_on_disk() {
+        // MSC-HIGH-07: the watcher's RPC endpoint is 127.0.0.1:1, so every L1
+        // broadcast fails (connection refused). A flush that fails mid-way must
+        // re-queue the failed peg-out and every unsent one behind it and persist
+        // them, instead of dropping them after the pre-broadcast dequeue save.
+        let path = std::env::temp_dir().join(format!(
+            "mc-bridge-flush-preserve-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut w = watcher()
+            .with_state_file(&path)
+            .expect("attach durable state file");
+        for amt in [100u64, 200, 300] {
+            w.queue_pegout(exit(0, amt)).expect("queue peg-out");
+        }
+        assert_eq!(w.pending_pegouts.len(), 3);
+
+        let res = w.flush_pegouts_for_epoch(0);
+        assert!(res.is_err(), "flush must fail when the broadcast fails");
+        assert_eq!(
+            w.pending_pegouts.len(),
+            3,
+            "unsent peg-outs must be re-queued after a failed flush"
+        );
+        let total: u64 = w.pending_pegouts.iter().map(|p| p.amount_atomic).sum();
+        assert_eq!(total, 600, "no peg-out amount may be lost in a failed flush");
+
+        // Persisted: a fresh watcher loading the same state file sees all three.
+        let w2 = watcher()
+            .with_state_file(&path)
+            .expect("reload durable state file");
+        assert_eq!(
+            w2.pending_pegouts.len(),
+            3,
+            "re-queued peg-outs must survive on disk after a failed flush"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

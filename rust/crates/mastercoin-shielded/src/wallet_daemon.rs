@@ -639,6 +639,11 @@ impl ShieldedWallet {
         self.owned_notes.clear();
         self.synced_note_count = 0;
         self.cached_ring_points.clear();
+        // Re-derive the subaddress wallet from the NEW seed and drop every
+        // subaddress issued under the old seed, so restored wallets never keep
+        // receiving on (or scanning for) the previous wallet's subaddresses.
+        self.subaddresses = SubaddressWallet::from_seed(seed).ok();
+        self.issued_subaddresses.clear();
     }
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
@@ -2921,7 +2926,10 @@ pub fn target_host(target: &str) -> &str {
 
 /// True when the target host is a Tor `.onion` name.
 pub fn is_onion_target(target: &str) -> bool {
-    target_host(target).to_ascii_lowercase().ends_with(".onion")
+    target_host(target)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .ends_with(".onion")
 }
 
 /// Connect directly or through a SOCKS5 proxy, with optional RFC 1929
@@ -2962,7 +2970,9 @@ pub fn connect_tcp_or_socks5_isolated(
     let _ = stream.set_write_timeout(Some(timeout));
 
     let greeting: &[u8] = if isolation_token.is_some() {
-        &[0x05, 0x02, 0x00, 0x02]
+        // Stream isolation requires RFC 1929 auth: offer ONLY 0x02 so a proxy
+        // can never silently downgrade an isolated session to no-auth (0x00).
+        &[0x05, 0x01, 0x02]
     } else {
         &[0x05, 0x01, 0x00]
     };
@@ -2977,7 +2987,14 @@ pub fn connect_tcp_or_socks5_isolated(
         return Err(format!("SOCKS5 auth failed: {greet:?}"));
     }
     match greet[1] {
-        0x00 => {}
+        0x00 => {
+            if isolation_token.is_some() {
+                return Err(
+                    "SOCKS5 proxy selected no-auth (0x00) despite a stream-isolation token; refusing silent isolation downgrade"
+                        .to_string(),
+                );
+            }
+        }
         0x02 => {
             let token = isolation_token.ok_or(
                 "SOCKS5 proxy requires RFC 1929 auth but no isolation token was supplied",
@@ -3803,5 +3820,92 @@ mod socks5_isolation_tests {
         assert!(fresh_note_exit_guard(100, 102, 3).is_err());
         assert!(fresh_note_exit_guard(100, 103, 3).is_ok());
         assert!(fresh_note_exit_guard(100, 250, 3).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_wave1b_wallet_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// Mock SOCKS5 proxy that always selects no-auth (0x00), whatever was offered.
+    fn mock_socks5_select_noauth() -> (String, thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr).expect("greet hdr");
+            assert_eq!(hdr[0], 0x05);
+            let mut methods = vec![0u8; hdr[1] as usize];
+            stream.read_exact(&mut methods).expect("greet methods");
+            stream.write_all(&[0x05, 0x00]).expect("select no-auth");
+            methods
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn socks5_noauth_selection_rejected_when_isolation_token_set() {
+        // MSC-HIGH-04: with a stream-isolation token, the client must offer ONLY
+        // RFC 1929 (0x02) and fail closed if the proxy selects no-auth (0x00).
+        let (proxy, handle) = mock_socks5_select_noauth();
+        let err = connect_tcp_or_socks5_isolated(
+            "poolnode.onion:18700",
+            Some(&proxy),
+            5,
+            Some("wallet:send-1"),
+        )
+        .expect_err("no-auth selection must be refused for isolated sessions");
+        assert!(
+            err.contains("downgrade"),
+            "expected isolation-downgrade refusal, got: {err}"
+        );
+        let offered = handle.join().expect("join mock");
+        assert_eq!(
+            offered,
+            vec![0x02],
+            "isolated greeting must offer ONLY RFC 1929 auth"
+        );
+    }
+
+    #[test]
+    fn onion_trailing_dot_target_fails_closed_without_proxy() {
+        // MSC-HIGH-04: `example.onion.` (trailing dot) must still be recognised
+        // as an onion target so it is refused without a proxy (no DNS leak).
+        assert!(is_onion_target("example.onion.:80"));
+        assert!(is_onion_target("example.onion:80"));
+        assert!(!is_onion_target("example.com:80"));
+        let err = connect_tcp_or_socks5_isolated("example.onion.:18700", None, 1, None)
+            .expect_err("trailing-dot onion without proxy must be refused");
+        assert!(err.contains(".onion"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn restore_from_seed_rederives_subaddresses_and_clears_issued() {
+        // MSC-HIGH-05: restoring from a new seed must re-derive the subaddress
+        // wallet from that seed and clear subaddresses issued under the old one.
+        let seed_a = [0xA1u8; 32];
+        let seed_b = [0xB2u8; 32];
+        let idx = SubaddressIndex::new(0, 1);
+        let mut w = ShieldedWallet::from_seed(&seed_a, "127.0.0.1:1");
+        let before = w.subaddress(idx).expect("derive under seed A");
+        assert_eq!(w.issued_subaddresses().len(), 1);
+
+        w.restore_from_seed(&seed_b, None);
+        assert!(
+            w.issued_subaddresses().is_empty(),
+            "issued subaddresses from the old seed must be cleared on restore"
+        );
+        let after = w.subaddress(idx).expect("derive under seed B");
+        let mut fresh = ShieldedWallet::from_seed(&seed_b, "127.0.0.1:1");
+        let expected = fresh.subaddress(idx).expect("fresh seed B derive");
+        assert_eq!(
+            after, expected,
+            "subaddress after restore must derive from the NEW seed"
+        );
+        assert_ne!(before, after, "old-seed subaddress must not survive restore");
     }
 }
