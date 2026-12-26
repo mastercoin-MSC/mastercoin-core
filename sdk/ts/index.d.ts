@@ -1,5 +1,7 @@
 export class MastercoinSdkError extends Error {}
 
+export function parseU64Decimal(value: number | bigint | string, name: string): string;
+
 export interface VersionInfo {
   ok: true;
   abi_version: number;
@@ -86,12 +88,12 @@ export class MastercoinSdk {
   buildPaymentUri(opts: {
     recipient: string;
     assetId?: number;
-    amountAtomic?: number;
+    amountAtomic?: number | bigint | string;
     rails?: string | string[];
     clearinghouse?: string;
     label?: string;
     memo?: string;
-    expiresAtUnix?: number;
+    expiresAtUnix?: number | bigint | string;
   }): { ok: true; uri: string };
   estimateSend(opts?: {
     rail?: "shielded_pq" | "qsb_l1" | "gasless_sponsor" | "public_l1";
