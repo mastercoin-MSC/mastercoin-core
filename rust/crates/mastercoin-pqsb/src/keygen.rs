@@ -393,6 +393,75 @@ impl SolverTable {
         }
         out
     }
+
+    /// Zero-allocation stack probe for the grinder hot loop: returns `true`
+    /// iff at least one pool entry catches `d` at half-width `l_max` with its
+    /// canonical short difference `t` inside `[l_min, l_max]`.
+    ///
+    /// Preserves exact predicate equivalence with filtering
+    /// [`Self::candidates_for`]`(pool, d, l_max)` by `t in [l_min, l_max]`,
+    /// including positive-first tie-breaking (`scalar_catches`) when synthetic
+    /// test pools have overlapping intervals.
+    #[inline]
+    pub fn has_catch_in_band(
+        &self,
+        pool: &SecretPool,
+        d: U256,
+        l_min: U256,
+        l_max: U256,
+    ) -> bool {
+        let n = self.targets.len();
+        if n == 0 || l_min > l_max || l_max.is_zero() {
+            return false;
+        }
+        let lo = self.targets.partition_point(|t| t.point < d);
+        let matches = |t: &Target| -> bool {
+            if short_difference(d, t.point, l_max).is_some() {
+                let s = U256::from_be_bytes(pool.scalar(t.pool_index)).reduce_mod_q();
+                if let Some((_positive, t_val)) = crate::distance::scalar_catches(d, s, l_max) {
+                    if t_val >= l_min && t_val <= l_max {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut i = lo;
+        loop {
+            if i >= lo + n {
+                break;
+            }
+            let t = self.targets[i % n];
+            let gap = t.point.sub_mod_q(d);
+            if gap > l_max && i > lo {
+                break;
+            }
+            if matches(&t) {
+                return true;
+            }
+            if gap > l_max {
+                break;
+            }
+            i += 1;
+        }
+
+        let mut j: isize = lo as isize - 1;
+        let floor = lo as isize - n as isize;
+        while j >= floor {
+            let idx = ((j % n as isize) + n as isize) as usize % n;
+            let t = self.targets[idx];
+            let gap = d.sub_mod_q(t.point);
+            if gap > l_max {
+                break;
+            }
+            if matches(&t) {
+                return true;
+            }
+            j -= 1;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -494,4 +563,47 @@ mod tests {
         via_scan.sort_unstable();
         assert_eq!(sorted_table, via_scan);
     }
+
+    #[test]
+    fn has_catch_in_band_matches_candidates_for_across_wraparound_and_overlap_edges() {
+        let q = U256::q();
+        let q_minus_1 = q.sub_mod_q(U256::ONE);
+        let q_minus_5 = q.sub_mod_q(U256::from_u64(5));
+        // Include boundary scalars near 0 and q - 1 plus overlapping entries for tie-break parity.
+        let pool = SecretPool::from_scalars(vec![
+            U256::from_u64(3).to_be_bytes(),
+            U256::from_u64(15).to_be_bytes(),
+            U256::from_u64(17).to_be_bytes(),
+            q_minus_5.to_be_bytes(),
+        ])
+        .unwrap();
+        let table = SolverTable::new(&pool);
+
+        let l_min = U256::from_u64(4);
+        let l_max = U256::from_u64(10);
+        let reference = |d: U256| -> bool {
+            table.candidates_for(&pool, d, l_max).into_iter().any(|c| {
+                let t = U256::from_be_bytes(&c.t);
+                t >= l_min && t <= l_max
+            })
+        };
+
+        // Sweep d across [0, 40] and [q - 40, q - 1], covering d=0, d=q-1, d==s,
+        // t = l_min - 1, l_min, l_max, l_max + 1, and cyclic 0/q wrap in both directions.
+        for offset in 0..=40u64 {
+            let d_low = U256::from_u64(offset);
+            assert_eq!(
+                table.has_catch_in_band(&pool, d_low, l_min, l_max),
+                reference(d_low),
+                "low-boundary mismatch at d={offset}"
+            );
+            let d_high = q_minus_1.sub_mod_q(U256::from_u64(offset));
+            assert_eq!(
+                table.has_catch_in_band(&pool, d_high, l_min, l_max),
+                reference(d_high),
+                "high-boundary mismatch at d=q-1-{offset}"
+            );
+        }
+    }
 }
+
