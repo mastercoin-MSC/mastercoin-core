@@ -5,11 +5,14 @@ use std::env;
 use std::process::ExitCode;
 
 use mastercoin_tx::{
-    audit_tx_quantum_exposure, build_class_c_tx, build_pq_recovery_bind_tx,
+    audit_tx_quantum_exposure, build_class_c_tx, build_ductor_anchor_tx, build_pq_recovery_bind_tx,
     build_send_to_many_with_hygiene, build_simple_send_with_hygiene, sign_p2pkh_input,
     sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
     BuildSendToManyRequest, BuildSimpleSendRequest, BuiltTransaction, PrevOut,
     QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
+};
+use mastercoin_wire::ductor_anchor::{
+    ductor_profile_digest, is_canonical_chain_hash, DuctorL1Anchor, DUCTOR_BATCH_PROFILE_V1,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::pq_hash::{
@@ -62,6 +65,8 @@ Usage:
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-vote --proposal-id <64hex> --choice <0..16> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-ductor-anchor --epoch-seq <u64> --entry-count <1..50000> --merkle-root <64hex> [--profile <str> | --profile-digest <32hex>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--quantum-safe-hygiene]
+  mastercoin-tx verify-ductor-anchor (--tx <raw_tx_hex> | --op-return <script_hex>) [--expected-epoch <u64>] [--expected-count <u32>] [--expected-profile <str> | --expected-profile-digest <32hex>] [--index <usize> --chain-hash <64hex> (--path <hex1,hex2,...> | --sibling <64hex> ...)]
   mastercoin-tx pq-keygen (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>]
   mastercoin-tx pq-sign (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --msg-hash <64hex>
   mastercoin-tx pq-verify --root <64hex> --msg-hash <64hex> --sig <hex>
@@ -2578,6 +2583,364 @@ fn cmd_plan_wallet_migration(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_profile_digest_32hex(s: &str) -> Result<[u8; 16], String> {
+    if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("profile digest must be 32 lowercase hex characters".to_string());
+    }
+    let bytes = hex::decode(s).map_err(|e| e.to_string())?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn build_ductor_anchor_json(args: &[String]) -> Result<String, String> {
+    let mut epoch_seq: Option<u64> = None;
+    let mut entry_count: Option<u32> = None;
+    let mut merkle_root: Option<[u8; 32]> = None;
+    let mut profile: Option<String> = None;
+    let mut profile_digest: Option<[u8; 16]> = None;
+    let mut sender_inputs: Vec<UtxoInput> = Vec::new();
+    let mut fee_inputs: Vec<UtxoInput> = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut rate: u64 = 0;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+    let mut quantum_hygiene = QuantumHygienePolicy::Permissive;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epoch-seq" => {
+                i += 1;
+                epoch_seq = Some(
+                    args.get(i)
+                        .ok_or("missing --epoch-seq")?
+                        .parse()
+                        .map_err(|_| "invalid --epoch-seq u64")?,
+                );
+            }
+            "--entry-count" => {
+                i += 1;
+                entry_count = Some(
+                    args.get(i)
+                        .ok_or("missing --entry-count")?
+                        .parse()
+                        .map_err(|_| "invalid --entry-count u32")?,
+                );
+            }
+            "--merkle-root" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --merkle-root")?;
+                if !is_canonical_chain_hash(s) {
+                    return Err(
+                        "--merkle-root must be 64 lowercase hex characters".to_string(),
+                    );
+                }
+                let bytes = hex::decode(s).map_err(|e| e.to_string())?;
+                let mut root = [0u8; 32];
+                root.copy_from_slice(&bytes);
+                merkle_root = Some(root);
+            }
+            "--profile" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing --profile")?;
+                if p.is_empty() || p.len() > 256 {
+                    return Err("--profile must be 1..=256 bytes".to_string());
+                }
+                profile = Some(p.clone());
+            }
+            "--profile-digest" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --profile-digest")?;
+                profile_digest = Some(parse_profile_digest_32hex(s)?);
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate u64")?;
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb u64")?;
+            }
+            "--quantum-safe-hygiene" => {
+                quantum_hygiene = QuantumHygienePolicy::StrictAtRest;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    if profile.is_some() && profile_digest.is_some() {
+        return Err("pass at most one of --profile or --profile-digest".to_string());
+    }
+    let digest = match (profile, profile_digest) {
+        (Some(p), None) => ductor_profile_digest(&p),
+        (None, Some(d)) => d,
+        (None, None) => ductor_profile_digest(DUCTOR_BATCH_PROFILE_V1),
+        (Some(_), Some(_)) => unreachable!(),
+    };
+
+    let anchor = DuctorL1Anchor {
+        epoch_seq: epoch_seq.ok_or("--epoch-seq is required")?,
+        entry_count: entry_count.ok_or("--entry-count is required")?,
+        merkle_root: merkle_root.ok_or("--merkle-root is required")?,
+        profile_digest: digest,
+    };
+    anchor.validate().map_err(|e| e.to_string())?;
+    let op_return_script = anchor.to_op_return_script().map_err(|e| e.to_string())?;
+
+    let built = build_ductor_anchor_tx(
+        &anchor,
+        sender_inputs,
+        fee_inputs,
+        change_addr.ok_or("--change is required")?,
+        rate,
+        min_relay_kvb,
+        quantum_hygiene,
+    )?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    Ok(format!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":\"{}\",\"profile_digest\":\"{}\",\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        anchor.epoch_seq,
+        anchor.entry_count,
+        hex::encode(&anchor.merkle_root),
+        hex::encode(&anchor.profile_digest),
+        built.payload_hex,
+        hex::encode(&op_return_script),
+        op_return_script.len(),
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    ))
+}
+
+fn cmd_build_ductor_anchor(args: &[String]) -> Result<(), String> {
+    println!("{}", build_ductor_anchor_json(args)?);
+    Ok(())
+}
+
+fn verify_ductor_anchor_json(args: &[String]) -> Result<String, String> {
+    const MAX_TX_HEX_LEN: usize = 2_000_000;
+    const MAX_SCRIPT_HEX_LEN: usize = 512;
+
+    let mut tx_hex: Option<String> = None;
+    let mut op_return_hex: Option<String> = None;
+    let mut expected_epoch: Option<u64> = None;
+    let mut expected_count: Option<u32> = None;
+    let mut expected_profile: Option<String> = None;
+    let mut expected_profile_digest: Option<[u8; 16]> = None;
+    let mut index: Option<usize> = None;
+    let mut chain_hash: Option<String> = None;
+    let mut siblings: Vec<String> = Vec::new();
+    let mut saw_sibling_flag = false;
+    let mut path_csv: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tx" => {
+                i += 1;
+                tx_hex = Some(args.get(i).ok_or("missing --tx")?.clone());
+            }
+            "--op-return" => {
+                i += 1;
+                op_return_hex = Some(args.get(i).ok_or("missing --op-return")?.clone());
+            }
+            "--expected-epoch" => {
+                i += 1;
+                expected_epoch = Some(
+                    args.get(i)
+                        .ok_or("missing --expected-epoch")?
+                        .parse()
+                        .map_err(|_| "invalid --expected-epoch u64")?,
+                );
+            }
+            "--expected-count" => {
+                i += 1;
+                expected_count = Some(
+                    args.get(i)
+                        .ok_or("missing --expected-count")?
+                        .parse()
+                        .map_err(|_| "invalid --expected-count u32")?,
+                );
+            }
+            "--expected-profile" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing --expected-profile")?;
+                if p.is_empty() || p.len() > 256 {
+                    return Err("--expected-profile must be 1..=256 bytes".to_string());
+                }
+                expected_profile = Some(p.clone());
+            }
+            "--expected-profile-digest" => {
+                i += 1;
+                expected_profile_digest = Some(parse_profile_digest_32hex(
+                    args.get(i).ok_or("missing --expected-profile-digest")?,
+                )?);
+            }
+            "--index" => {
+                i += 1;
+                index = Some(
+                    args.get(i)
+                        .ok_or("missing --index")?
+                        .parse()
+                        .map_err(|_| "invalid --index usize")?,
+                );
+            }
+            "--chain-hash" => {
+                i += 1;
+                chain_hash = Some(args.get(i).ok_or("missing --chain-hash")?.clone());
+            }
+            "--sibling" => {
+                i += 1;
+                saw_sibling_flag = true;
+                siblings.push(args.get(i).ok_or("missing --sibling")?.clone());
+            }
+            "--path" => {
+                i += 1;
+                path_csv = Some(args.get(i).ok_or("missing --path")?.clone());
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    if expected_profile.is_some() && expected_profile_digest.is_some() {
+        return Err(
+            "pass at most one of --expected-profile or --expected-profile-digest".to_string(),
+        );
+    }
+    if saw_sibling_flag && path_csv.is_some() {
+        return Err("cannot mix --path and --sibling flags".to_string());
+    }
+
+    let anchor = match (tx_hex, op_return_hex) {
+        (Some(raw_hex), None) => {
+            if raw_hex.len() > MAX_TX_HEX_LEN {
+                return Err("--tx exceeds maximum allowed hex length".to_string());
+            }
+            let raw = hex::decode(&raw_hex).map_err(|e| e.to_string())?;
+            let tx = Transaction::deserialize(&raw).map_err(|e| e.to_string())?;
+            DuctorL1Anchor::from_transaction(&tx)
+                .ok_or_else(|| "transaction does not contain a DCAN AnyData anchor".to_string())?
+                .map_err(|e| e.to_string())?
+        }
+        (None, Some(script_hex)) => {
+            if script_hex.len() > MAX_SCRIPT_HEX_LEN {
+                return Err("--op-return exceeds maximum allowed hex length".to_string());
+            }
+            let script = hex::decode(&script_hex).map_err(|e| e.to_string())?;
+            DuctorL1Anchor::from_op_return_script(&script).map_err(|e| e.to_string())?
+        }
+        (Some(_), Some(_)) => {
+            return Err("pass exactly one of --tx or --op-return".to_string());
+        }
+        (None, None) => {
+            return Err("either --tx or --op-return is required".to_string());
+        }
+    };
+
+    if let Some(exp) = expected_epoch {
+        if anchor.epoch_seq != exp {
+            return Err(format!(
+                "anchor epoch_seq {} does not match expected {}",
+                anchor.epoch_seq, exp
+            ));
+        }
+    }
+    if let Some(exp) = expected_count {
+        if anchor.entry_count != exp {
+            return Err(format!(
+                "anchor entry_count {} does not match expected {}",
+                anchor.entry_count, exp
+            ));
+        }
+    }
+    if let Some(ref prof) = expected_profile {
+        let exp_digest = ductor_profile_digest(prof);
+        if anchor.profile_digest != exp_digest {
+            return Err(format!(
+                "anchor profile_digest {} does not match expected {} for profile '{}'",
+                hex::encode(&anchor.profile_digest),
+                hex::encode(&exp_digest),
+                prof
+            ));
+        }
+    }
+    if let Some(exp_digest) = expected_profile_digest {
+        if anchor.profile_digest != exp_digest {
+            return Err(format!(
+                "anchor profile_digest {} does not match expected {}",
+                hex::encode(&anchor.profile_digest),
+                hex::encode(&exp_digest)
+            ));
+        }
+    }
+
+    let wants_inclusion =
+        index.is_some() || chain_hash.is_some() || saw_sibling_flag || path_csv.is_some();
+    let (inclusion_verified, verified_index_json) = if wants_inclusion {
+        let idx = index.ok_or("--index is required when verifying entry inclusion")?;
+        let ch = chain_hash.ok_or("--chain-hash is required when verifying entry inclusion")?;
+        let path_vec: Vec<String> = if let Some(csv) = path_csv {
+            if csv.is_empty() {
+                Vec::new()
+            } else {
+                csv.split(',').map(str::to_string).collect()
+            }
+        } else {
+            siblings
+        };
+        let path_refs: Vec<&str> = path_vec.iter().map(String::as_str).collect();
+        anchor
+            .verify_entry_inclusion(idx, &ch, &path_refs)
+            .map_err(|e| e.to_string())?;
+        (true, idx.to_string())
+    } else {
+        (false, "null".to_string())
+    };
+
+    Ok(format!(
+        "{{\"verified\":true,\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":\"{}\",\"profile_digest\":\"{}\",\"inclusion_verified\":{},\"index\":{}}}",
+        anchor.epoch_seq,
+        anchor.entry_count,
+        hex::encode(&anchor.merkle_root),
+        hex::encode(&anchor.profile_digest),
+        inclusion_verified,
+        verified_index_json
+    ))
+}
+
+fn cmd_verify_ductor_anchor(args: &[String]) -> Result<(), String> {
+    println!("{}", verify_ductor_anchor_json(args)?);
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2603,6 +2966,8 @@ fn main() -> ExitCode {
         "build-activate-feature" => cmd_build_activate_feature(&args[2..]),
         "build-proposal-create" => cmd_build_proposal(&args[2..], true),
         "build-proposal-vote" => cmd_build_proposal(&args[2..], false),
+        "build-ductor-anchor" => cmd_build_ductor_anchor(&args[2..]),
+        "verify-ductor-anchor" => cmd_verify_ductor_anchor(&args[2..]),
         "pq-keygen" => cmd_pq_keygen(&args[2..]),
         "pq-sign" => cmd_pq_sign(&args[2..]),
         "pq-verify" => cmd_pq_verify(&args[2..]),
@@ -3241,6 +3606,173 @@ mod tests {
             "qs1_emergency_vault_dest_01".into(),
             "--sig".into(),
             "a".repeat(9_000),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn test_ductor_l1_anchor_cli_roundtrip_v13_and_adversarial_refusals() {
+        let sk = SecretKey::from_bytes([0x44; 32], Network::Regtest).unwrap();
+        let change_sk = SecretKey::from_bytes([0x45; 32], Network::Regtest).unwrap();
+        let change_addr_str =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest).encode();
+        let utxo_spec = format!("{}:0:100000:p2wpkh:{}", "77".repeat(32), sk.to_wif());
+
+        let v13_root = "0d7be24cc222790f9c2a6dc1ee4d1a2991fdab65a52f7e43421dbfa6b26f93cf";
+        let receipt_hash = "75407d112c9c3499f1d0f98e61356e719baf4fe4c032fdd70120752f2bfb2ab2";
+        let receipt_path_csv = concat!(
+            "04dfbe64e97ccf940c7d5a8c7e4531c4bd3efc6ccf92fd25c73f63e32399a518,",
+            "c6c43145e8367abba42557e14baf799dc170da75e73e116fea2828d7048c9c9d,",
+            "083e1f3571f5976e1031fe22de557c138df1fbf40a34e36f3b990418543e9736"
+        );
+        let anchor_hash = "6c4e7b3e0cadc32b17a33eb75c2cf4e85b2eb25948465406ee7739fb3433100d";
+        let anchor_sib = "cc37ed245136b28dd09e4cc4f404ed5d19bc051c4de716ce8002006aafacc951";
+
+        let built_json = build_ductor_anchor_json(&[
+            "--epoch-seq".into(),
+            "7".into(),
+            "--entry-count".into(),
+            "5".into(),
+            "--merkle-root".into(),
+            v13_root.into(),
+            "--profile".into(),
+            "ledger-selective-receipt-v1".into(),
+            "--utxo".into(),
+            utxo_spec.clone(),
+            "--change".into(),
+            change_addr_str.clone(),
+            "--rate".into(),
+            "5".into(),
+            "--quantum-safe-hygiene".into(),
+        ])
+        .expect("build signed DCAN L1 tx");
+        assert!(built_json.contains("\"signed\":true"));
+        assert!(built_json.contains("\"script_bytes\":75"));
+
+        let extract_str = |json: &str, key: &str| -> String {
+            let needle = format!("\"{}\":\"", key);
+            let start = json.find(&needle).unwrap() + needle.len();
+            let end = json[start..].find('"').unwrap() + start;
+            json[start..end].to_string()
+        };
+        let raw_tx_hex = extract_str(&built_json, "raw_tx_hex");
+        let spk_hex = extract_str(&built_json, "op_return_script_hex");
+
+        // Verify V13 receipt head (index 3) via --tx + --path + metadata pins
+        let v_receipt = verify_ductor_anchor_json(&[
+            "--tx".into(),
+            raw_tx_hex.clone(),
+            "--expected-epoch".into(),
+            "7".into(),
+            "--expected-count".into(),
+            "5".into(),
+            "--expected-profile".into(),
+            "ledger-selective-receipt-v1".into(),
+            "--index".into(),
+            "3".into(),
+            "--chain-hash".into(),
+            receipt_hash.into(),
+            "--path".into(),
+            receipt_path_csv.into(),
+        ])
+        .expect("V13 receipt_path must verify against Bitcoin L1 tx");
+        assert!(v_receipt.contains("\"verified\":true"));
+        assert!(v_receipt.contains("\"inclusion_verified\":true"));
+        assert!(v_receipt.contains("\"index\":3"));
+
+        // Verify V13 anchor head (index 4) via --op-return + --sibling
+        let v_anchor = verify_ductor_anchor_json(&[
+            "--op-return".into(),
+            spk_hex,
+            "--index".into(),
+            "4".into(),
+            "--chain-hash".into(),
+            anchor_hash.into(),
+            "--sibling".into(),
+            anchor_sib.into(),
+        ])
+        .expect("V13 anchor_path must verify against OP_RETURN script");
+        assert!(v_anchor.contains("\"inclusion_verified\":true"));
+        assert!(v_anchor.contains("\"index\":4"));
+
+        // Negative: V14 tampered sibling must fail
+        let bad_csv = concat!(
+            "0000000000000000000000000000000000000000000000000000000000000000,",
+            "c6c43145e8367abba42557e14baf799dc170da75e73e116fea2828d7048c9c9d,",
+            "083e1f3571f5976e1031fe22de557c138df1fbf40a34e36f3b990418543e9736"
+        );
+        assert!(verify_ductor_anchor_json(&[
+            "--tx".into(),
+            raw_tx_hex.clone(),
+            "--index".into(),
+            "3".into(),
+            "--chain-hash".into(),
+            receipt_hash.into(),
+            "--path".into(),
+            bad_csv.into(),
+        ])
+        .is_err());
+
+        // Negative: V15 empty anchor path must fail
+        assert!(verify_ductor_anchor_json(&[
+            "--tx".into(),
+            raw_tx_hex.clone(),
+            "--index".into(),
+            "4".into(),
+            "--chain-hash".into(),
+            anchor_hash.into(),
+            "--path".into(),
+            "".into(),
+        ])
+        .is_err());
+
+        // Negative: partial inclusion flags must fail closed
+        assert!(verify_ductor_anchor_json(&[
+            "--tx".into(),
+            raw_tx_hex.clone(),
+            "--index".into(),
+            "4".into(),
+        ])
+        .is_err());
+
+        // Negative: mixing --path and --sibling must fail
+        assert!(verify_ductor_anchor_json(&[
+            "--tx".into(),
+            raw_tx_hex.clone(),
+            "--index".into(),
+            "4".into(),
+            "--chain-hash".into(),
+            anchor_hash.into(),
+            "--path".into(),
+            anchor_sib.into(),
+            "--sibling".into(),
+            anchor_sib.into(),
+        ])
+        .is_err());
+
+        // Negative: wrong expected profile must fail
+        assert!(verify_ductor_anchor_json(&[
+            "--tx".into(),
+            raw_tx_hex,
+            "--expected-profile".into(),
+            "receipt-batch/v1".into(),
+        ])
+        .is_err());
+
+        // Negative: uppercase merkle root rejected on build
+        assert!(build_ductor_anchor_json(&[
+            "--epoch-seq".into(),
+            "1".into(),
+            "--entry-count".into(),
+            "5".into(),
+            "--merkle-root".into(),
+            v13_root.to_ascii_uppercase(),
+            "--utxo".into(),
+            utxo_spec,
+            "--change".into(),
+            change_addr_str,
+            "--rate".into(),
+            "5".into(),
         ])
         .is_err());
     }
