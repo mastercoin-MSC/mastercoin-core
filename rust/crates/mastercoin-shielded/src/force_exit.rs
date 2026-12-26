@@ -1054,7 +1054,22 @@ pub struct BindingRegistry {
     /// and a superseded vault may never be bound again (ss9.5: a
     /// spent/rotated vault backs nothing ever again).
     superseded: Vec<([u8; 33], Outpoint, u64)>,
+    /// Optional cryptographic digest of each live vault's
+    /// `(script_pubkey, holder_pubkey, denomination_sats)` pinned at
+    /// `bind_vault()` or `rotate()` time (MSC-MED-04), preventing a
+    /// caller from substituting a forged `old_vault` during `rotate()`.
+    vault_digests: Vec<Option<[u8; 32]>>,
     network_tag: u8,
+}
+
+fn vault_binding_digest(vault: &VaultDescriptor) -> FxResult<[u8; 32]> {
+    let spk = vault.script_pubkey()?;
+    let mut pre = Vec::with_capacity(24 + spk.len() + 33 + 8);
+    pre.extend_from_slice(b"MSC_FORCE_EXIT_V1_VAULT_");
+    pre.extend_from_slice(&spk);
+    pre.extend_from_slice(&vault.holder_pubkey);
+    pre.extend_from_slice(&vault.denomination_sats.to_le_bytes());
+    Ok(sha256(&pre))
 }
 
 impl BindingRegistry {
@@ -1065,6 +1080,7 @@ impl BindingRegistry {
             by_note: BTreeMap::new(),
             bindings: Vec::new(),
             superseded: Vec::new(),
+            vault_digests: Vec::new(),
             network_tag,
         }
     }
@@ -1099,6 +1115,12 @@ impl BindingRegistry {
         let idx = self.binding_index_for_note(note_commitment)? as usize;
         self.bindings.get(idx).map(|(_, vault, _)| *vault)
     }
+    /// Pinned vault descriptor digest for this note's live binding, if bound
+    /// via `bind_vault()` or already rotated (MSC-MED-04).
+    pub fn vault_digest_for_note(&self, note_commitment: &[u8; 33]) -> Option<[u8; 32]> {
+        let idx = self.binding_index_for_note(note_commitment)? as usize;
+        self.vault_digests.get(idx).copied().flatten()
+    }
     /// Read-only view of the binding leaves, in leaf-index order.
     pub fn leaves(&self) -> &[[u8; 32]] {
         &self.leaves
@@ -1118,6 +1140,7 @@ impl BindingRegistry {
         if self.by_vault.len() != self.leaves.len()
             || self.by_note.len() != self.leaves.len()
             || self.bindings.len() != self.leaves.len()
+            || self.vault_digests.len() != self.leaves.len()
         {
             return Err(ForceExitError::BindingMismatch);
         }
@@ -1153,6 +1176,22 @@ impl BindingRegistry {
         }
         Ok(())
     }
+    /// Bind a note to a validated [`VaultDescriptor`], pinning its
+    /// `(script_pubkey, holder_pubkey, denomination_sats)` digest so a
+    /// subsequent [`Self::rotate`] cannot substitute a forged `old_vault`
+    /// (MSC-MED-04).
+    pub fn bind_vault(
+        &mut self,
+        note_commitment: &[u8; 33],
+        vault_outpoint: &Outpoint,
+        vault: &VaultDescriptor,
+    ) -> FxResult<u64> {
+        vault.validate()?;
+        let digest = vault_binding_digest(vault)?;
+        let idx = self.bind(note_commitment, vault_outpoint, vault.denomination_sats)?;
+        self.vault_digests[idx as usize] = Some(digest);
+        Ok(idx)
+    }
     pub fn bind(
         &mut self,
         note_commitment: &[u8; 33],
@@ -1185,6 +1224,7 @@ impl BindingRegistry {
         self.by_vault.insert(key, idx);
         self.by_note.insert(*note_commitment, idx);
         self.bindings.push((*note_commitment, *vault_outpoint, denomination_sats));
+        self.vault_digests.push(None);
         Ok(idx)
     }
     /// Move a note's LIVE binding from its current vault to the
@@ -1261,6 +1301,11 @@ impl BindingRegistry {
         // validation guarantees the holder is not an operator, so
         // an operator key can never satisfy this equality.
         old_vault.validate()?;
+        if let Some(expected_digest) = self.vault_digests.get(idx as usize).copied().flatten() {
+            if vault_binding_digest(old_vault)? != expected_digest {
+                return Err(ForceExitError::BindingMismatch);
+            }
+        }
         if authorizing_holder_pubkey != &old_vault.holder_pubkey {
             return Err(ForceExitError::MissingHolderSig);
         }
@@ -1276,6 +1321,7 @@ impl BindingRegistry {
         if new_vault.denomination_sats != bound_denom {
             return Err(ForceExitError::BindingMismatch);
         }
+        let new_vault_digest = vault_binding_digest(new_vault)?;
         // The destination must be a fresh vault: not the old
         // outpoint, not any live vault, not a retired one.
         if new_vault_outpoint == old_vault_outpoint {
@@ -1302,6 +1348,7 @@ impl BindingRegistry {
             .remove(&(old_vault_outpoint.tx_hash, old_vault_outpoint.vout));
         self.by_vault.insert(new_key, idx);
         self.bindings[idx as usize] = (*note_commitment, *new_vault_outpoint, bound_denom);
+        self.vault_digests[idx as usize] = Some(new_vault_digest);
         self.superseded.push((bound_note, bound_vault, bound_denom));
         Ok(idx)
     }
