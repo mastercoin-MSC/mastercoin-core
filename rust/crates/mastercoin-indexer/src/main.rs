@@ -194,6 +194,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
             indexer.state.pq_recovery.min_indexed_height = h;
             indexer.state.voting.min_indexed_height = h;
             indexer.state.ductor_witness.min_indexed_height = h;
+            indexer.state.perps_checkpoints.min_indexed_height = h;
             indexer.state.query_indexed_from_height = h;
         }
         h

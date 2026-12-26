@@ -1974,11 +1974,215 @@ fn dispatch_omni_method(
             );
             (200, rpc_ok(id_json, &obj))
         }
+        "omni_getperpscheckpoint" => {
+            if params.is_empty() || params.len() > 2 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getperpscheckpoint requires [operator_address] or [operator_address, epoch]",
+                    ),
+                );
+            }
+            let Some(operator) = params[0].as_str() else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "operator_address must be a string"),
+                );
+            };
+            if operator.trim().is_empty() || operator.trim().len() > 256 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -8,
+                        "operator_address must be 1..=256 characters",
+                    ),
+                );
+            }
+            let found_cp = if params.len() == 2 {
+                let Some(epoch) = params[1].as_u64() else {
+                    return (500, rpc_err(id_json, -32602, "epoch must be a u64"));
+                };
+                if epoch == 0 {
+                    return (500, rpc_err(id_json, -8, "epoch must be >= 1"));
+                }
+                state.perps_checkpoints.checkpoint_for(operator, epoch)
+            } else {
+                state.perps_checkpoints.latest_for(operator)
+            };
+            let (cp_json, epoch_for_eq) = match found_cp {
+                Some(cp) => (format_perps_checkpoint_json(state, cp), cp.checkpoint.epoch),
+                None => ("null".to_string(), params.get(1).and_then(|v| v.as_u64()).unwrap_or(0)),
+            };
+            let eqs = if epoch_for_eq > 0 {
+                state.perps_checkpoints.equivocations_for(operator, epoch_for_eq)
+            } else {
+                &[]
+            };
+            let eq_items: Vec<String> = eqs
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"txid\":\"{}\",\"block\":{},\"positioninblock\":{},\"stateroot\":\"{}\",\"markprice\":{},\"vaultreserves\":{},\"insurancefund\":{},\"accountcount\":{}}}",
+                        json_escape(&e.txid),
+                        e.block_height,
+                        e.position_in_block,
+                        mastercoin_wire::hex::encode(&e.conflicting.state_root),
+                        e.conflicting.mark_price,
+                        e.conflicting.vault_reserves_atomic,
+                        e.conflicting.insurance_fund_atomic,
+                        e.conflicting.account_count,
+                    )
+                })
+                .collect();
+            let obj = format!(
+                "{{\"operator\":\"{}\",\"tipheight\":{},\"minindexedheight\":{},\"found\":{},\"equivocated\":{},\"checkpoint\":{},\"equivocations\":[{}]}}",
+                json_escape(operator.trim()),
+                state.tip_height,
+                state.perps_checkpoints.min_indexed_height,
+                cp_json != "null",
+                !eqs.is_empty(),
+                cp_json,
+                eq_items.join(","),
+            );
+            (200, rpc_ok(id_json, &obj))
+        }
+        "omni_listperpscheckpoints" => {
+            if params.len() > 1 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_listperpscheckpoints takes at most [operator_address]",
+                    ),
+                );
+            }
+            let op_opt = if params.len() == 1 {
+                let Some(s) = params[0].as_str() else {
+                    return (
+                        500,
+                        rpc_err(id_json, -32602, "operator_address must be a string"),
+                    );
+                };
+                if s.trim().len() > 256 {
+                    return (
+                        500,
+                        rpc_err(id_json, -8, "operator_address exceeds maximum allowed length"),
+                    );
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let items: Vec<String> = state
+                .perps_checkpoints
+                .checkpoints_for_operator(op_opt)
+                .into_iter()
+                .map(|cp| format_perps_checkpoint_json(state, cp))
+                .collect();
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_getperpshaltstatus" => {
+            if params.is_empty() || params.len() > 2 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getperpshaltstatus requires [operator_address] (and optional [halt_blocks])",
+                    ),
+                );
+            }
+            let Some(operator) = params[0].as_str() else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "operator_address must be a string"),
+                );
+            };
+            if operator.trim().is_empty() || operator.trim().len() > 256 {
+                return (
+                    500,
+                    rpc_err(id_json, -8, "operator_address must be 1..=256 characters"),
+                );
+            }
+            let halt_blocks = if params.len() == 2 {
+                let Some(hb) = params[1].as_u64() else {
+                    return (500, rpc_err(id_json, -32602, "halt_blocks must be a u64"));
+                };
+                if hb == 0 {
+                    return (500, rpc_err(id_json, -8, "halt_blocks must be >= 1"));
+                }
+                hb
+            } else {
+                crate::perps_checkpoint::DEFAULT_PERPS_HALT_BLOCKS
+            };
+            let st = state
+                .perps_checkpoints
+                .halt_status(operator, state.tip_height, halt_blocks);
+            let latest_json = match st.latest.as_ref() {
+                Some(cp) => format_perps_checkpoint_json(state, cp),
+                None => "null".to_string(),
+            };
+            let eq_epochs: Vec<String> = st
+                .equivocated_epochs
+                .iter()
+                .map(|e| e.to_string())
+                .collect();
+            let obj = format!(
+                "{{\"operator\":\"{}\",\"tipheight\":{},\"minindexedheight\":{},\"haltblocks\":{},\"blockssincecheckpoint\":{},\"equivocated\":{},\"equivocatedepochs\":[{}],\"forceexitarmed\":{},\"reason\":\"{}\",\"latest\":{}}}",
+                json_escape(&st.operator),
+                st.tip_height,
+                st.min_indexed_height,
+                st.halt_blocks,
+                st.blocks_since_checkpoint,
+                !st.equivocated_epochs.is_empty(),
+                eq_epochs.join(","),
+                st.force_exit_armed,
+                json_escape(&st.reason),
+                latest_json,
+            );
+            (200, rpc_ok(id_json, &obj))
+        }
         other => (
             404,
             rpc_err(id_json, -32601, &format!("Method not found: {}", other)),
         ),
     }
+}
+
+fn format_perps_checkpoint_json(
+    state: &OmniState,
+    cp: &crate::perps_checkpoint::IndexedPerpsCheckpoint,
+) -> String {
+    let confirmations: u64 = if state.tip_height >= cp.block_height {
+        u64::from(state.tip_height - cp.block_height) + 1
+    } else {
+        0
+    };
+    let eq_count = state
+        .perps_checkpoints
+        .equivocations_for(&cp.operator, cp.checkpoint.epoch)
+        .len();
+    format!(
+        "{{\"operator\":\"{}\",\"epoch\":{},\"stateroot\":\"{}\",\"markprice\":{},\"vaultreserves\":{},\"insurancefund\":{},\"accountcount\":{},\"protocolfeebps\":{},\"block\":{},\"positioninblock\":{},\"confirmations\":{},\"txid\":\"{}\",\"duplicatedeliveries\":{},\"equivocationcount\":{}}}",
+        json_escape(&cp.operator),
+        cp.checkpoint.epoch,
+        mastercoin_wire::hex::encode(&cp.checkpoint.state_root),
+        cp.checkpoint.mark_price,
+        cp.checkpoint.vault_reserves_atomic,
+        cp.checkpoint.insurance_fund_atomic,
+        cp.checkpoint.account_count,
+        cp.checkpoint.protocol_fee_bps,
+        cp.block_height,
+        cp.position_in_block,
+        confirmations,
+        json_escape(&cp.txid),
+        cp.duplicate_deliveries,
+        eq_count,
+    )
 }
 
 fn format_ductor_anchor_json(
