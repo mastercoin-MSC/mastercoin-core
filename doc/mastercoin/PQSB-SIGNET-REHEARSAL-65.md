@@ -119,10 +119,16 @@ $PQSB lock-info --create-lock-registry \
 #    Replace every <...> ; get <MTP> from the Signet node tip's
 #    mediantime (getblockheader <tip> .mediantime) immediately before,
 #    because the grind requires nLockTime < MTP at relay time.
+#    First export the raw confirmed funding transaction: exactly one
+#    of --prev-tx-file / --prev-tx-hex is REQUIRED on every network
+#    (the CLI verifies it against the prevout and lock scriptPubKey
+#    before burning the one-time lock):
+#      mastercoin-cli getrawtransaction <funding-txid> > prev-tx.hex
 $PQSB spend-class-c \
   --seed-hex 5151515151515151515151515151515151515151515151515151515151515151 \
   --network signet --profile rehearsal56 \
   --prev-txid <funding-txid> --prev-vout <vout> --prev-sats <funded-sats> \
+  --prev-tx-file ./prev-tx.hex \
   --recipient <classical-m/n/2...-address> --recipient-sats 546 \
   --change <fresh-classical-change-address> --change-sats <prev-546-fee> \
   --omni-payload-hex 00000000000000020000000098968000 \
@@ -307,23 +313,38 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
       (in-flight security is the profile's 80–96 bits only until buried).
 - [ ] Full Signet dress rehearsal of the *identical* flags (except
       `--network`/`--profile`) already done and decoded output archived.
-- [ ] Build the spend offline with the guarded opt-in on the command
-      line (`--seed-file <path> --network mainnet --profile bitsNN
-      --max-trials <sized per §4.4> --enable-mainnet
-      --mainnet-confirmation I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT`);
+- [ ] Offline raw funding transaction exported after ≥1 confirmation
+      (`mastercoin-cli getrawtransaction <FUND_TXID> > prev-tx.hex`) and
+      passed via `--prev-tx-file ./prev-tx.hex` (or `--prev-tx-hex <hex>`),
+      so `mastercoin-pqsb` cryptographically verifies **before burning**
+      that `txid(prev_tx) == --prev-txid`, `outputs[prev_vout].value ==
+      --prev-sats`, and `outputs[prev_vout].script_pubkey` matches the
+      lock derived from `--seed-file` + `--profile`. (The P2SH
+      `script_pubkey` is byte-identical on every network, so that
+      comparison cannot verify `--network`; network binding comes
+      from recipient/change address validation against the active
+      chain.)
+- [ ] Build the spend offline (`spend-class-c` for Omni Class C or
+      `spend-btc` for zero-`OP_RETURN` pure BTC) with the guarded opt-in
+      on the command line (`--seed-file <path> --prev-tx-file ./prev-tx.hex
+      --network mainnet --profile bitsNN --max-trials <sized per §4.4>
+      --enable-mainnet --mainnet-confirmation
+      I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT`);
       capture the full stdout
       JSON redundantly *immediately* — `tx_hex` is the one attempt
-      (§4.5). Before any broadcast, decode `tx_hex` and verify: single
-      input (the lock prevout), outputs exactly
-      `[OP_RETURN omni…, change, David]` in that order, recipient last,
+      (§4.5; `--hit-out` is also staged via atomic `.tmp` + `fsync` +
+      `rename`). Before any broadcast, decode `tx_hex` and verify: single
+      input (the lock prevout), outputs in expected order
+      (`[OP_RETURN omni…, change?, recipient]` for `spend-class-c`, or
+      `[change?, recipient]` with `0` `OP_RETURN` for `spend-btc`),
       amounts and fee as planned (`fee_sats` in the JSON),
       `vsize/weight` as expected, witness 44 items + 2,526 B script.
       `testmempoolaccept` on a synced node (`allowed=true`) is a
       *check*, not a broadcast.
 - [ ] **Human go/no-go by Antony.** Only then broadcast, watch for
-      1+ confirmations, and have David confirm via `omni_gettransaction`
-      (`valid: true`, sending/reference addresses as above). Archive
-      txid, `pqsb-hit.json`, and both confirmations; treat the lock/seed
+      1+ confirmations, and have David confirm receipt (and
+      `omni_gettransaction` when using `spend-class-c`). Archive
+      txid, `pqsb-hit.json`, and confirmations; treat the lock/seed
       and the lock address as permanently retired afterwards — any
       funds later sent to that address are stranded (§4.5), never a
       second spend.
@@ -355,25 +376,24 @@ number from another machine:
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml --bin mastercoin-pqsb
 PQSB=rust/target/release/mastercoin-pqsb        # .exe on Windows
-$PQSB grind-bench --profile bits80 --trials 20000
-# Sanity first: $PQSB grind-bench --profile rehearsal56 --trials 2000
+$PQSB grind-bench --profile bits80 --trials 1000000
+# Optional explicit worker count (0 = auto-detect all CPU cores):
+# $PQSB grind-bench --profile bits80 --trials 1000000 --threads 0
 ```
 
-`grind-bench` runs the real per-trial CPU grind loop (`nonce_at` →
-stamp → chained BIP 143 digests → `select_for_digests`) over a
-fictional regtest template and prints `trials_per_sec`,
-`log2_expected_owner_trials`, `expected_owner_trials`, and
-`projected_expected_seconds_at_measured_rate` (= expected ÷ measured
-rate; a projection, not a measurement). It creates no registry,
-burns no lock, releases no witness, and broadcasts nothing, so it is
-safe to run any number of times. **Status for this draft: throughput
-is UNMEASURED** — the sandbox that prepared it had no Rust toolchain
-and could not download one, so no trials/sec figure is claimed here;
-the ceremony host must run the bench and archive its JSON (§4.3).
-The design doc's GPU figures (§2: ~0.11 s at 80-bit to ~2 h at 96-bit
-on an RTX-5090-class GPU) are likewise quoted, not measured here;
-note the shipped `spend-class-c` grinder is the CPU loop the bench
-measures.
+`grind-bench` runs the production deterministic multi-core CPU grind
+loop (`PreparedBip143Chain` block-0 SHA-256 midstate → tail-first `D=58`
+`z_8, z_7` early-exit → `SolverTable::has_catch_in_band` across
+`std::thread::scope`) over a fictional regtest template and prints
+`threads`, `trials_per_sec`, `log2_expected_owner_trials`,
+`expected_owner_trials`, and `projected_expected_seconds_at_measured_rate`
+(= expected ÷ measured rate; a projection, not a measurement). Both
+`spend-class-c` and `spend-btc` use this exact multi-core loop (always
+selecting the deterministic lowest winning `trial` index across all
+threads and emitting `[pqsb-grind]` progress lines on `stderr` every
+5 seconds during multi-second grinds). `grind-bench` creates no
+registry, burns no lock, releases no witness, and broadcasts nothing,
+so it is safe to run any number of times.
 
 Budget rule: with expected trials `E`, the chance of no hit in `N`
 trials is ≈ `e^(−N/E)`, so set `--max-trials ≥ 20·E` (failure odds

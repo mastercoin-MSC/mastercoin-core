@@ -17,6 +17,11 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use mastercoin_pqsb::{SecurityProfile, SegwitKeyMaterial, ThresholdSchedule};
+use mastercoin_wire::hex;
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
+use mastercoin_wire::Network;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mastercoin-pqsb");
 const PHRASE: &str = "I-UNDERSTAND-MAINNET-PQSB-ONE-ATTEMPT";
 const RECIPIENT_MAIN: &str = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
@@ -84,6 +89,46 @@ fn write_seed_file(home: &PathBuf) -> String {
     path.display().to_string()
 }
 
+/// Build a fictional funding transaction whose vout 0 pays `sats` to
+/// the lock derived from the fixture seed on `network`/`schedule`.
+/// Returns the display txid and raw hex for `--prev-txid` /
+/// `--prev-tx-hex`, which both CLI spend paths require before the
+/// one-time lock is burned.
+fn funding_tx_hex(network: Network, schedule: ThresholdSchedule, sats: u64) -> (String, String) {
+    let seed = [0x51u8; 32];
+    let keys = SegwitKeyMaterial::from_seed_105(&seed, network).unwrap();
+    let pub_lock = keys.public_lock(schedule).unwrap();
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: OutPoint {
+                txid: [0xCD; 32],
+                vout: 0,
+            },
+            script_sig: vec![],
+            sequence: 0xFFFF_FFFD,
+            witness: vec![vec![0x30, 0x44, 0x01], vec![0x03; 33]],
+        }],
+        outputs: vec![TxOut {
+            value: sats,
+            script_pubkey: pub_lock.wrapper.script_pubkey,
+        }],
+        lock_time: 0,
+    };
+    let raw = hex::encode(&tx.serialize());
+    let mut le = tx.txid_bytes();
+    le.reverse();
+    (hex::encode(&le), raw)
+}
+
+fn mainnet_funding(sats: u64) -> (String, String) {
+    funding_tx_hex(
+        Network::Mainnet,
+        ThresholdSchedule::from_profile(SecurityProfile::Bits80),
+        sats,
+    )
+}
+
 fn lock_info_mainnet_bits80(home: &PathBuf) -> String {
     let out = run(
         home,
@@ -113,6 +158,7 @@ fn lock_info_mainnet_bits80(home: &PathBuf) -> String {
 /// `--max-trials 0` plus the explicit undersized override, so a
 /// *passing* guard fails at the grind stage).
 fn valid_spend_args(home: &PathBuf) -> Vec<String> {
+    let (funding_txid, funding_raw) = mainnet_funding(100_000);
     vec![
         "spend-class-c".into(),
         "--seed-file".into(),
@@ -122,11 +168,13 @@ fn valid_spend_args(home: &PathBuf) -> Vec<String> {
         "--profile".into(),
         "bits80".into(),
         "--prev-txid".into(),
-        "11".repeat(32),
+        funding_txid,
         "--prev-vout".into(),
         "0".into(),
         "--prev-sats".into(),
         "100000".into(),
+        "--prev-tx-hex".into(),
+        funding_raw,
         "--recipient".into(),
         RECIPIENT_MAIN.into(),
         "--recipient-sats".into(),
@@ -170,10 +218,30 @@ fn remove_switch(args: &mut Vec<String>, flag: &str) {
     args.retain(|a| a != flag);
 }
 
+/// Change `--prev-sats` together with the funding transaction that
+/// proves it, so fee/dust/MAX_MONEY mutations still reach the guard
+/// they mean to exercise instead of the prev-tx sats check.
+fn set_prev_sats_mainnet(args: &mut Vec<String>, sats: &str) {
+    let sats_u: u64 = sats.parse().expect("test prev-sats must parse");
+    let (txid, raw) = mainnet_funding(sats_u);
+    set_flag(args, "--prev-sats", sats);
+    set_flag(args, "--prev-txid", &txid);
+    set_flag(args, "--prev-tx-hex", &raw);
+}
+
 #[test]
 fn guard_refusals_never_burn_then_replay_after_failed_grind_is_refused() {
     let home = uniq_home("refusals");
     let lock_addr = lock_info_mainnet_bits80(&home);
+
+    // (a0) Missing prev-tx guard on mainnet: refused before burn
+    // even with the full mainnet opt-in present.
+    let mut args = valid_spend_args(&home);
+    remove_flag_with_value(&mut args, "--prev-tx-hex");
+    assert_refused(
+        &run(&home, &args),
+        "missing required --prev-tx-hex or --prev-tx-file",
+    );
 
     // (a) No explicit opt-in flag: refused by default.
     let mut args = valid_spend_args(&home);
@@ -215,7 +283,7 @@ fn guard_refusals_never_burn_then_replay_after_failed_grind_is_refused() {
 
     // (i) Insane fee (prevout mostly miner fee).
     let mut args = valid_spend_args(&home);
-    set_flag(&mut args, "--prev-sats", "10000000");
+    set_prev_sats_mainnet(&mut args, "10000000");
     assert_refused(&run(&home, &args), "sanity bound");
 
     // (j) Mainnet opt-in material on a non-mainnet spend.
@@ -243,7 +311,7 @@ fn guard_refusals_never_burn_then_replay_after_failed_grind_is_refused() {
 
     let mut args = valid_spend_args(&home);
     set_flag(&mut args, "--change-sats", "545");
-    set_flag(&mut args, "--prev-sats", "10000");
+    set_prev_sats_mainnet(&mut args, "10000");
     assert_refused(&run(&home, &args), "dust");
 
     // (n) Undersized --max-trials without the explicit override.
@@ -255,11 +323,11 @@ fn guard_refusals_never_burn_then_replay_after_failed_grind_is_refused() {
     // 1,250-sat floor. Both would burn-and-strand on
     // 'min relay fee not met' if they reached the grind.
     let mut args = valid_spend_args(&home);
-    set_flag(&mut args, "--prev-sats", "95547"); // 546 + 95_000 + 1
+    set_prev_sats_mainnet(&mut args, "95547"); // 546 + 95_000 + 1
     assert_refused(&run(&home, &args), "minimum relay fee");
 
     let mut args = valid_spend_args(&home);
-    set_flag(&mut args, "--prev-sats", "96795"); // 546 + 95_000 + 1_249
+    set_prev_sats_mainnet(&mut args, "96795"); // 546 + 95_000 + 1_249
     assert_refused(&run(&home, &args), "minimum relay fee");
 
     // (n3) Mainnet seed on the command line: --seed-hex is refused
@@ -354,13 +422,13 @@ fn max_payload_spend_at_old_fee_floor_refused_before_burn() {
     let max_payload_hex = format!("000000c8{}", "ab".repeat(72));
     let mut args = valid_spend_args(&home);
     set_flag(&mut args, "--omni-payload-hex", &max_payload_hex);
-    set_flag(&mut args, "--prev-sats", "96796"); // 546 + 95_000 + 1_250
+    set_prev_sats_mainnet(&mut args, "96796"); // 546 + 95_000 + 1_250
     assert_refused(&run(&home, &args), "minimum relay fee");
 
     // One sat below this shape's size-derived floor also refuses.
     let mut args = valid_spend_args(&home);
     set_flag(&mut args, "--omni-payload-hex", &max_payload_hex);
-    set_flag(&mut args, "--prev-sats", "96849"); // 546 + 95_000 + 1_303
+    set_prev_sats_mainnet(&mut args, "96849"); // 546 + 95_000 + 1_303
     assert_refused(&run(&home, &args), "minimum relay fee");
 
     // Neither refusal burned the lock: a fully guarded attempt on
@@ -387,7 +455,7 @@ fn over_max_money_mainnet_spend_refused_before_burn() {
     let prev_sats = (recipient_sats + 95_000 + 5_000).to_string();
     let mut args = valid_spend_args(&home);
     set_flag(&mut args, "--recipient-sats", &recipient_sats.to_string());
-    set_flag(&mut args, "--prev-sats", &prev_sats);
+    set_prev_sats_mainnet(&mut args, &prev_sats);
     assert_refused(&run(&home, &args), "MAX_MONEY");
 
     // The refusal did not burn the lock: a fully guarded attempt
@@ -732,6 +800,11 @@ fn lock_info_regtest_rehearsal(home: &PathBuf) -> PathBuf {
 }
 
 fn regtest_spend_args(hit_out: &str) -> Vec<String> {
+    let (funding_txid, funding_raw) = funding_tx_hex(
+        Network::Regtest,
+        ThresholdSchedule::rehearsal_56(),
+        100_000,
+    );
     vec![
         "spend-class-c".into(),
         "--seed-hex".into(),
@@ -741,11 +814,13 @@ fn regtest_spend_args(hit_out: &str) -> Vec<String> {
         "--profile".into(),
         "rehearsal56".into(),
         "--prev-txid".into(),
-        "11".repeat(32),
+        funding_txid,
         "--prev-vout".into(),
         "0".into(),
         "--prev-sats".into(),
         "100000".into(),
+        "--prev-tx-hex".into(),
+        funding_raw,
         "--recipient".into(),
         RECIPIENT_TEST.into(),
         "--recipient-sats".into(),

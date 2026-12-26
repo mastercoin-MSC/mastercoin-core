@@ -140,6 +140,27 @@ def build_unsigned_legacy_tx(
     return out.hex()
 
 
+def fabricated_funding_tx(script_pubkey: bytes, sats: int) -> tuple[str, str]:
+    """Fictional (never broadcast) legacy funding tx paying `sats` to
+    `script_pubkey` at vout 0, for the mandatory `--prev-tx-hex` guard.
+
+    `mastercoin-pqsb` verifies the raw funding transaction offline
+    (txid, value, and lock scriptPubKey) before burning the one-time
+    lock, on every network including regtest. Negative and burn-first
+    fixtures that run before the lock is funded on-chain therefore
+    fabricate a cryptographically valid funding transaction for the
+    lock under test, so each fixture reaches the specific refusal it
+    means to exercise instead of the missing/mismatched prev-tx guard.
+    Returns (display txid, raw hex); the txid is the reversed double
+    SHA-256 of the legacy serialization, exactly as
+    `Transaction::txid_bytes` computes it.
+    """
+    raw_hex = build_unsigned_legacy_tx("11" * 32, 0, [(sats, script_pubkey)])
+    raw = bytes.fromhex(raw_hex)
+    txid = hashlib.sha256(hashlib.sha256(raw).digest()).digest()[::-1].hex()
+    return txid, raw_hex
+
+
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -498,6 +519,14 @@ def main() -> int:
         # (4c) Verify mastercoin-pqsb refuses Exodus, Bech32 witness, mainnet addresses, AND
         # stateless CLI errors (bad MTP, zero sats, oversize payload, unwritable hit-out, typoed flags)
         # BEFORE burning the one-time lock on disk!
+        # The prev-tx guard is mandatory on every network, so the base
+        # invocation carries a fabricated funding transaction that pays
+        # the LIVE lock's own scriptPubKey. Without it every case below
+        # would be refused at the missing-prev-tx check and would prove
+        # nothing about the refusal it names.
+        live_funding_txid, live_funding_raw = fabricated_funding_tx(
+            bytes.fromhex(lock_info["script_pubkey_hex"]), 50_000
+        )
         base_valid_flags = [
             "--seed-hex",
             PQSB_LIVE_SEED_HEX,
@@ -508,11 +537,13 @@ def main() -> int:
             "--profile",
             "rehearsal56",
             "--prev-txid",
-            adv_b_txid,
+            live_funding_txid,
             "--prev-vout",
-            "1",
+            "0",
             "--prev-sats",
             "50000",
+            "--prev-tx-hex",
+            live_funding_raw,
             "--recipient",
             RECIPIENT_ADDR,
             "--recipient-sats",
@@ -529,24 +560,38 @@ def main() -> int:
             out[idx + 1] = val
             return out
 
+        # Each case must be refused for its OWN reason (asserted
+        # substring), never for a missing/mismatched prev-tx, and none
+        # may burn the live lock (registry bytes unchanged).
+        live_registry_before = Path(lock_info["lock_registry_path"]).read_bytes()
         pre_burn_invalid_invocations = [
-            replace_flag(base_valid_flags, "--recipient", REGTEST_EXODUS_ADDR),
-            replace_flag(base_valid_flags, "--recipient", "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"),
-            replace_flag(base_valid_flags, "--recipient", "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"),
-            replace_flag(base_valid_flags, "--mtp", "0"),
-            replace_flag(base_valid_flags, "--mtp", "500000000"),
-            replace_flag(base_valid_flags, "--recipient-sats", "0"),
-            replace_flag(base_valid_flags, "--omni-payload-hex", "00" * 120),
-            replace_flag(base_valid_flags, "--hit-out", str(tmpdir / "no_such_dir" / "out.hit")),
-            base_valid_flags + ["--max-trial", "0"],  # typoed flag (singular)
+            (replace_flag(base_valid_flags, "--recipient", REGTEST_EXODUS_ADDR), "invalid classical address"),
+            (replace_flag(base_valid_flags, "--recipient", "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"), "invalid classical address"),
+            (replace_flag(base_valid_flags, "--recipient", "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"), "invalid classical address"),
+            (replace_flag(base_valid_flags, "--mtp", "0"), "invalid --mtp"),
+            (replace_flag(base_valid_flags, "--mtp", "500000000"), "invalid --mtp"),
+            (replace_flag(base_valid_flags, "--recipient-sats", "0"), "--recipient-sats must be greater than zero"),
+            (replace_flag(base_valid_flags, "--omni-payload-hex", "00" * 120), "invalid --omni-payload-hex"),
+            (replace_flag(base_valid_flags, "--hit-out", str(tmpdir / "no_such_dir" / "out.hit")), "--hit-out"),
+            (base_valid_flags + ["--max-trial", "0"], "unknown or unsupported flag '--max-trial'"),  # typoed flag (singular)
         ]
-        for bad_flags in pre_burn_invalid_invocations:
+        for bad_flags, expected in pre_burn_invalid_invocations:
             bad_proc = subprocess.run(
                 [str(pqsb_bin), "spend-class-c", *bad_flags],
                 capture_output=True,
                 text=True,
             )
+            combined = (bad_proc.stderr + bad_proc.stdout).lower()
             assert bad_proc.returncode != 0, f"expected refusal for flags {bad_flags}"
+            assert "missing required --prev-tx-hex" not in combined, (
+                f"case masked by the prev-tx guard instead of '{expected}': {bad_proc.stderr}"
+            )
+            assert expected.lower() in combined, (
+                f"expected refusal containing '{expected}', got: {bad_proc.stderr}"
+            )
+            assert Path(lock_info["lock_registry_path"]).read_bytes() == live_registry_before, (
+                f"pre-burn refusal for '{expected}' must not burn the live lock"
+            )
         print("      Fixture 4c verified: stateless & recipient errors fail cleanly before burning lock")
 
         # 5. Gate 1 Burden #4: One-time lock burn-first persistence under failure!
@@ -554,8 +599,17 @@ def main() -> int:
         fail_info = run_json_cli([str(pqsb_bin), "lock-info", "--create-lock-registry", "--seed-hex", PQSB_FAIL_BURN_SEED_HEX, "--network", "regtest", "--profile", "rehearsal56"])
         fail_lock_file = Path(fail_info["lock_registry_path"])
         fail_hit_file = tmpdir / "fail_burn_test.hit"
-        fail_proc = subprocess.run(
-            [
+        # Fabricated funding pays the FAIL lock's own scriptPubKey, so
+        # the mandatory prev-tx guard passes and `--max-trials 0`
+        # actually reaches (and burns past) the lock reservation.
+        # `adv_b_txid:1` pays a P2PKH change output, not this lock, so
+        # it could never satisfy the guard.
+        fail_funding_txid, fail_funding_raw = fabricated_funding_tx(
+            bytes.fromhex(fail_info["script_pubkey_hex"]), 50_000
+        )
+
+        def fail_spend_args(max_trials: str) -> list[str]:
+            return [
                 str(pqsb_bin),
                 "spend-class-c",
                 "--seed-hex",
@@ -567,11 +621,13 @@ def main() -> int:
                 "--profile",
                 "rehearsal56",
                 "--prev-txid",
-                adv_b_txid,
+                fail_funding_txid,
                 "--prev-vout",
-                "1",
+                "0",
                 "--prev-sats",
                 "50000",
+                "--prev-tx-hex",
+                fail_funding_raw,
                 "--recipient",
                 RECIPIENT_ADDR,
                 "--recipient-sats",
@@ -581,44 +637,27 @@ def main() -> int:
                 "--mtp",
                 "1796000000",
                 "--max-trials",
-                "0",  # Force grind exhaustion error AFTER lock reservation!
-            ],
+                max_trials,
+            ]
+
+        fail_registry_before = fail_lock_file.read_bytes()
+        fail_proc = subprocess.run(
+            fail_spend_args("0"),  # Force grind exhaustion error AFTER lock reservation!
             capture_output=True,
             text=True,
         )
         assert fail_proc.returncode != 0, "expected --max-trials 0 to fail"
-        assert fail_lock_file.is_file(), (
+        assert "missing required --prev-tx-hex" not in fail_proc.stderr.lower(), (
+            f"failed grind must pass the prev-tx guard and reach the grind, got: {fail_proc.stderr}"
+        )
+        assert "lock remains burned" in fail_proc.stderr.lower(), (
+            f"expected grind failure after burn, got: {fail_proc.stderr}"
+        )
+        assert fail_lock_file.is_file() and fail_lock_file.read_bytes() != fail_registry_before, (
             "failed grind must leave persistent lock file BURNED on disk"
         )
         retry_proc = subprocess.run(
-            [
-                str(pqsb_bin),
-                "spend-class-c",
-                "--seed-hex",
-                PQSB_FAIL_BURN_SEED_HEX,
-                "--hit-out",
-                str(fail_hit_file),
-                "--network",
-                "regtest",
-                "--profile",
-                "rehearsal56",
-                "--prev-txid",
-                adv_b_txid,
-                "--prev-vout",
-                "1",
-                "--prev-sats",
-                "50000",
-                "--recipient",
-                RECIPIENT_ADDR,
-                "--recipient-sats",
-                "546",
-                "--omni-payload-hex",
-                payload_1_token.hex(),
-                "--mtp",
-                "1796000000",
-                "--max-trials",
-                "50000",
-            ],
+            fail_spend_args("50000"),
             capture_output=True,
             text=True,
         )
@@ -627,8 +666,15 @@ def main() -> int:
         )
         print("      Burn-first persistence verified: failed grind burned lock on disk; retry refused")
         fail_lock_file.unlink()
-        deleted_proc = subprocess.run([str(pqsb_bin), 'spend-class-c', '--seed-hex', PQSB_FAIL_BURN_SEED_HEX, '--hit-out', str(fail_hit_file), '--network', 'regtest', '--profile', 'rehearsal56', '--prev-txid', adv_b_txid, '--prev-vout', '1', '--prev-sats', '50000', '--recipient', RECIPIENT_ADDR, '--recipient-sats', '546', '--omni-payload-hex', payload_1_token.hex(), '--mtp', '1796000000', '--max-trials', '50000'], capture_output=True, text=True)
+        deleted_proc = subprocess.run(
+            fail_spend_args("50000"),
+            capture_output=True,
+            text=True,
+        )
         assert deleted_proc.returncode != 0 and not fail_lock_file.exists(), 'spend after deleting lock registry must refuse and not recreate it'
+        assert "missing required --prev-tx-hex" not in deleted_proc.stderr.lower(), (
+            f"delete-state refusal must come from the registry guard, got: {deleted_proc.stderr}"
+        )
         print('      Delete-state attack verified: spend refused, registry not recreated')
 
         # 6. Fund PQSB P2SH-P2WSH lock with 50,000 sats BTC + 10.00000000 PQSBGate1USD!
@@ -663,6 +709,10 @@ def main() -> int:
         fund_dec = rpc_ok(rpc_url, "getrawtransaction", [fund_txid, True], headers)
         pqsb_vout, pqsb_sats = find_output(fund_dec, pqsb_addr)
         assert pqsb_sats == 50_000, f"expected 50,000 sats on PQSB lock, got {pqsb_sats}"
+        # Raw confirmed funding transaction for the mandatory prev-tx
+        # guard (non-verbose `getrawtransaction` returns the hex).
+        fund_raw_hex = rpc_ok(rpc_url, "getrawtransaction", [fund_txid, False], headers)
+        assert isinstance(fund_raw_hex, str) and fund_raw_hex, fund_raw_hex
 
         # 7. Gate 1 Burdens #1 & #3: Grind, prove, tamper-test, standard-relay accept, broadcast,
         #    mine, and prove Omni sender/recipient attribution on live omnicored!
@@ -692,6 +742,8 @@ def main() -> int:
                 str(pqsb_vout),
                 "--prev-sats",
                 str(pqsb_sats),
+                "--prev-tx-hex",
+                fund_raw_hex,
                 "--recipient",
                 RECIPIENT_ADDR,
                 "--recipient-sats",
@@ -742,6 +794,8 @@ def main() -> int:
                 str(pqsb_vout),
                 "--prev-sats",
                 str(pqsb_sats),
+                "--prev-tx-hex",
+                fund_raw_hex,
                 "--recipient",
                 RECIPIENT_ADDR,
                 "--recipient-sats",
@@ -754,7 +808,9 @@ def main() -> int:
             capture_output=True,
             text=True,
         )
-        assert replay_proc.returncode != 0 and "already used" in replay_proc.stderr.lower()
+        assert replay_proc.returncode != 0 and "already used" in replay_proc.stderr.lower(), (
+            f"replay on the spent live lock must fail with LockAlreadyUsed, got: {replay_proc.stderr}"
+        )
 
         # Adversarial mempool tamper checks on live omnicored:
         # (a) Flip 1 byte in recipient P2PKH hash -> rejected by OP_CHECKSIGVERIFY / NULLFAIL:
