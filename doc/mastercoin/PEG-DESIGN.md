@@ -1,7 +1,8 @@
 # Pegged currencies: hardened Phase A / Phase B design (bonded redemption fund)
 
-Status: design specification, for implementation. No code in this document's
-change. It is the blue-team counterpart to the red-team pass on the design
+Status: design specification — C++ implementation merged in PR #79
+(15 Dec 2026, parked at `NEVER_ACTIVATED_BLOCK` on mainnet). It is the
+blue-team counterpart to the red-team pass on the design
 settled in issue #38 of this repository, and it answers, one by one, the
 breaks in the seeded break list for that pass and every attack in the
 adversarial map posted on #38 (2026-12-12). Where a break cannot be closed,
@@ -12,8 +13,8 @@ disclosed, priced risk. That is the standard this design is written to.
 Source note: this document was originally written against the seeded break
 list (items (a)–(g) below) plus the full adversarial map from #38, before the
 red-team report landed. **Reconciliation (2026-12-12):** the red-team report
-`doc/mastercoin/PEG-REDTEAM.md` has since landed on `maintained` alongside
-this document, and every finding and amendment in it (§2.1–§2.12, §3.1–§3.12,
+`doc/mastercoin/PEG-REDTEAM.md` landed alongside this document on `main`
+(then `maintained`), and every finding and amendment in it (§2.1–§2.12, §3.1–§3.12,
 the §4 re-attacks, and the §5 summary conditions) has been checked against
 this spec. The gaps that check found — bond-supply dilution (§3.1), bond-side
 freezing eligibility (§3.2), the per-consumer tally table (§3.4), Phase A
@@ -1001,7 +1002,7 @@ document states the required wording for any user-facing material:
     enforce attest-before-mint, fixed-denomination vault minimums plus
     epoch-batched minting bound the stutter to at most one window per batch.
 
-## 12. Implementation checklist (for the follow-up code change)
+## 12. Implementation checklist (implemented in PR #79, parked at `NEVER_ACTIVATED_BLOCK`)
 
 1. `tally.h`: append `BOND_RESERVE`, `REDEEM_RESERVE`; extend
    `getMoneyReserved()`.
