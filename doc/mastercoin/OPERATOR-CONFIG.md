@@ -182,13 +182,13 @@ Zero-dependency HTTP/1.1 JSON-RPC client for `omnicored` (with optional SOCKS5/T
 | `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:89` |
 | `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:90` |
 
-### `mastercoin-indexer` — `ServerConfig` (`rust/crates/mastercoin-indexer/src/server.rs:42`)
+### `mastercoin-indexer` — `ServerConfig` (`rust/crates/mastercoin-indexer/src/server.rs:51`)
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `listen` | `SocketAddr` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-indexer/src/server.rs:43` |
-| `expected_auth` | `Option<String>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`expected_auth`) | — | `rust/crates/mastercoin-indexer/src/server.rs:44` |
-| `upstream` | `Option<BitcoinRpcClient>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-indexer/src/server.rs:45` |
+| `listen` | `SocketAddr` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-indexer/src/server.rs:52` |
+| `expected_auth` | `Option<String>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`expected_auth`) | — | `rust/crates/mastercoin-indexer/src/server.rs:53` |
+| `upstream` | `Option<BitcoinRpcClient>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-indexer/src/server.rs:54` |
 
 ## 4. MCP Secret-Redaction Parity (`FORBIDDEN_SECRET_SUBSTRINGS`)
 
