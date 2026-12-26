@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""2-Minute Skeptic Verifier for Mastercoin Core (stdlib Python 3, zero deps).
+"""2-Minute Skeptic Verifier for Mastercoin Core (stdlib Python 3.11+, zero deps).
 
 Runs fast, concrete, falsifiable checks so any skeptical engineer can verify
 what is real vs. experimental in Mastercoin Core without trusting marketing copy:
 
-  1. Zero-external-crate audit: verifies `rust/Cargo.lock` has ZERO crates.io
-     registry dependencies (`source = "registry+..."`).
+  1. Core zero-crates.io audit: parses every core wallet/protocol crate's
+     `Cargo.toml` with stdlib `tomllib` (including `[dependencies]`,
+     `[dev-dependencies]`, `[build-dependencies]`, table-form `[dependencies.X]`,
+     and `[target.*.dependencies]`) and rejects any non-path dependency
+     (external workspace crates are isolated to `mastercoin-stark` / Plonky3).
   2. Guix reproducible build manifest check: verifies the committed 13-artifact
      multi-target Guix SHA-256 manifest (`doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS`).
-  3. Shielded mirror parity check: runs `check_shielded_mirror.py`.
+  3. Shielded mirror parity check: runs `check_shielded_mirror.py` and reports its
+     live output.
   4. Fast Rust crypto/protocol verification (unless `--no-cargo`): runs `--release`
      unit tests across `mastercoin-wire`, `mastercoin-wasm`, `mastercoin-hyperliquid`,
      and `mastercoin-mcp`.
@@ -25,28 +29,20 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 GUIX_MANIFEST = REPO_ROOT / "doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS"
-CARGO_LOCK = REPO_ROOT / "rust/Cargo.lock"
 MIRROR_CHECK = REPO_ROOT / "contrib/mastercoin/tools/check_shielded_mirror.py"
 
 QSB_SIGNET_TXID = "3fa3551944847a8d66f3fc7f1e9c07cfa67d5b5bfa01bfd47b431892e921399b"
 QSB_SIGNET_BLOCK = 336575
 
 SHA256_LINE_RE = re.compile(r"^[0-9a-f]{64}  \S+$")
-
-
-@dataclass
-class CheckResult:
-    name: str
-    ok: bool
-    detail: str
-
 
 CORE_ZERO_DEP_CRATES = (
     "mastercoin-wire",
@@ -65,6 +61,36 @@ CORE_ZERO_DEP_CRATES = (
     "mastercoin-indexer",
 )
 
+DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
+
+
+@dataclass
+class CheckResult:
+    name: str
+    ok: bool
+    detail: str
+
+
+def _collect_external_deps(crate_name: str, table: Dict[str, Any], prefix: str = "") -> List[str]:
+    violations: List[str] = []
+    for sec in DEP_SECTIONS:
+        deps = table.get(sec)
+        if not isinstance(deps, dict):
+            continue
+        for dep_name, spec in deps.items():
+            # Only pure local workspace path dependencies (with no registry/git/version) are allowed.
+            is_local_path = (
+                isinstance(spec, dict)
+                and isinstance(spec.get("path"), str)
+                and "version" not in spec
+                and "git" not in spec
+                and "registry" not in spec
+            )
+            if not is_local_path:
+                label = f"{crate_name}:{prefix}{sec}.{dep_name}"
+                violations.append(label)
+    return violations
+
 
 def check_zero_crates_io(crates_dir: Path = REPO_ROOT / "rust/crates") -> CheckResult:
     external_violations: List[str] = []
@@ -73,18 +99,19 @@ def check_zero_crates_io(crates_dir: Path = REPO_ROOT / "rust/crates") -> CheckR
         toml_path = crates_dir / name / "Cargo.toml"
         if not toml_path.is_file():
             return CheckResult("zero_crates_io_core", False, f"missing {toml_path}")
+        try:
+            doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return CheckResult("zero_crates_io_core", False, f"invalid TOML in {toml_path}: {exc}")
         checked += 1
-        in_deps = False
-        for raw_line in toml_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            if line.startswith("["):
-                in_deps = line in ("[dependencies]", "[dev-dependencies]", "[build-dependencies]")
-                continue
-            if in_deps and "=" in line and "path" not in line:
-                dep_name = line.split("=", 1)[0].strip()
-                external_violations.append(f"{name}:{dep_name}")
+        external_violations.extend(_collect_external_deps(name, doc))
+        targets = doc.get("target")
+        if isinstance(targets, dict):
+            for cfg_expr, target_tbl in targets.items():
+                if isinstance(target_tbl, dict):
+                    external_violations.extend(
+                        _collect_external_deps(name, target_tbl, prefix=f"target[{cfg_expr}].")
+                    )
     if external_violations:
         return CheckResult(
             "zero_crates_io_core",
@@ -129,7 +156,8 @@ def check_shielded_mirror(script_path: Path = MIRROR_CHECK) -> CheckResult:
             False,
             (proc.stderr or proc.stdout).strip()[:200],
         )
-    return CheckResult("shielded_mirror", True, "12/12 shielded modules byte-identical")
+    out = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "mirror check passed"
+    return CheckResult("shielded_mirror", True, out)
 
 
 def check_rust_core_tests() -> CheckResult:
@@ -196,7 +224,7 @@ HONEST_STATUS = {
         "Zero external crates.io dependencies across all 14 core wallet/protocol crates + 287 KiB WASM build (external crates isolated to mastercoin-stark/Plonky3)",
     ],
     "pending_or_experimental": [
-        "#448 First GPG-signed 24.1 release tag (waiting on PR #831 Linux depends fix + maintainer GPG signing)",
+        "#448 First GPG-signed 24.1 release tag (pending green portable release.yml run + maintainer GPG signing)",
         "#65 Mainnet QSB ceremony (scheduled with David & Bernardo)",
         "#751 Live Signet shielded quantum-safe transfer rehearsal txid (receivers posted; rehearsal in progress)",
         "Native Mastercoin Private Perps CLOB L2 (Phase 2 design spec; Phase 1 Hyperliquid crate is dry-run/testnet-by-default)",
