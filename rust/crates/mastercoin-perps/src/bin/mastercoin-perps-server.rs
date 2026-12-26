@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mastercoin_perps::oracle::{OracleQuorumConfig, OracleQuorumVerifier};
+use mastercoin_perps::oracle::{OracleQuorumConfig, OracleQuorumVerifier, DEFAULT_NETWORK_TAG};
 use mastercoin_perps::server::{spawn_loopback_server, PerpEngineState};
 use mastercoin_perps::{MarketParams, PerpMarket, PROTOCOL_FEE_BPS, SCALE};
 use mastercoin_wire::hex::decode as hex_decode;
@@ -25,10 +25,12 @@ fn usage() {
          \n\
          Options:\n\
            --bind <127.0.0.1:PORT>         Loopback bind address (default: 127.0.0.1:8787)\n\
+           --network <TAG>                 Network domain tag (default: mainnet)\n\
            --symbol <SYM>                  Market symbol (default: BTC-USD-PERP)\n\
            --initial-mark <1e8_UNITS>      Initial mark price in 1e8 quote units (default: 10000000000000)\n\
            --oracle-pubkey <64-HEX>        Authorized BIP-340 x-only oracle pubkey (repeatable)\n\
            --oracle-threshold <T>          Required quorum threshold (default: 1)\n\
+           --admin-token <TOKEN>           Admin bearer token for X-Perps-Admin on /deposit (or env MASTERCOIN_PERPS_ADMIN_TOKEN)\n\
            --require-session-auth          Require BIP-340 signed trade-only session keys on /order & /cancel\n\
            --help                          Show this help message",
         PROTOCOL_FEE_BPS
@@ -38,11 +40,15 @@ fn usage() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut bind_str = "127.0.0.1:8787".to_string();
+    let mut network_tag = DEFAULT_NETWORK_TAG.to_string();
     let mut symbol = "BTC-USD-PERP".to_string();
     let mut initial_mark: u64 = 100_000 * SCALE as u64;
     let mut oracle_pubkeys: Vec<[u8; 32]> = Vec::new();
     let mut oracle_threshold: usize = 1;
     let mut require_session_auth = false;
+    let mut admin_token: Option<String> = std::env::var("MASTERCOIN_PERPS_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
 
     let mut i = 0;
     while i < args.len() {
@@ -57,6 +63,25 @@ fn main() {
                     eprintln!("--bind requires an address");
                     std::process::exit(2);
                 });
+            }
+            "--network" => {
+                i += 1;
+                network_tag = args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--network requires a tag");
+                    std::process::exit(2);
+                });
+            }
+            "--admin-token" => {
+                i += 1;
+                let tok = args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--admin-token requires a non-empty token");
+                    std::process::exit(2);
+                });
+                if tok.is_empty() {
+                    eprintln!("--admin-token cannot be empty");
+                    std::process::exit(2);
+                }
+                admin_token = Some(tok);
             }
             "--symbol" => {
                 i += 1;
@@ -135,33 +160,50 @@ fn main() {
     let oracle = if oracle_pubkeys.is_empty() {
         None
     } else {
-        let cfg = OracleQuorumConfig::new(symbol.clone(), oracle_threshold, oracle_pubkeys)
-            .unwrap_or_else(|e| {
-                eprintln!("invalid oracle quorum config: {e}");
-                std::process::exit(1);
-            });
+        let cfg = OracleQuorumConfig::new_for_network(
+            network_tag.clone(),
+            symbol.clone(),
+            oracle_threshold,
+            oracle_pubkeys,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("invalid oracle quorum config: {e}");
+            std::process::exit(1);
+        });
         Some(OracleQuorumVerifier::new(cfg).unwrap_or_else(|e| {
             eprintln!("failed to initialize oracle verifier: {e}");
             std::process::exit(1);
         }))
     };
 
-    let state = Arc::new(Mutex::new(PerpEngineState::new(
+    let mut engine = PerpEngineState::new_for_network(
+        network_tag.clone(),
         market,
         oracle,
         require_session_auth,
-    )));
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("failed to initialize engine state: {e}");
+        std::process::exit(1);
+    });
+    let admin_deposit_enabled = admin_token.is_some();
+    if let Some(tok) = admin_token {
+        engine = engine.with_admin_token(tok);
+    }
+    let state = Arc::new(Mutex::new(engine));
     let handle = spawn_loopback_server(bind_addr, state).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
 
     println!(
-        "mastercoin-perps-server listening on http://{} (market={}, protocol_fee_bps={}, require_session_auth={})",
+        "mastercoin-perps-server listening on http://{} (network={}, market={}, protocol_fee_bps={}, require_session_auth={}, admin_deposit_enabled={})",
         handle.local_addr(),
+        network_tag,
         symbol,
         PROTOCOL_FEE_BPS,
-        require_session_auth
+        require_session_auth,
+        admin_deposit_enabled
     );
 
     loop {

@@ -8,18 +8,21 @@
 //!   and are explicitly blocked from `/withdraw` (`403 Forbidden`).
 //! - `/oracle/mark` requires a valid t-of-n BIP-340 Schnorr quorum attestation batch.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mastercoin_tx::crypto::{tagged_hash, verify_bip340_schnorr};
 use mastercoin_wire::hex::{decode as hex_decode, encode as hex_encode};
 
-use crate::oracle::{OraclePriceAttestation, OracleQuorumVerifier};
+use crate::oracle::{
+    validate_network_tag, validate_xonly_pubkey, OraclePriceAttestation, OracleQuorumVerifier,
+    DEFAULT_NETWORK_TAG, MAX_ORACLE_QUORUM_SIZE,
+};
 use crate::{
     AccountId, OrderId, PerpMarket, SessionKeyRegistry, SessionPubKey, Side, TimeInForce,
     PROTOCOL_FEE_BPS,
@@ -28,13 +31,26 @@ use crate::{
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_JSON_DEPTH: usize = 16;
-pub const MAX_SESSION_NONCES: usize = 100_000;
+pub const MAX_CONCURRENT_CONNS: usize = 64;
+pub const TOTAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_TRACKED_NONCE_KEYS: usize = 100_000;
 
 pub const SESSION_ORDER_TAG: &str = "mastercoin-perps-order-v1";
 pub const SESSION_CANCEL_TAG: &str = "mastercoin-perps-cancel-v1";
+pub const OWNER_WITHDRAW_TAG: &str = "MSC_PERPS_WITHDRAW_V1";
+pub const OWNER_SESSION_AUTH_TAG: &str = "MSC_PERPS_SESSION_AUTH_V1";
+pub const OWNER_SESSION_REVOKE_TAG: &str = "MSC_PERPS_SESSION_REVOKE_V1";
+
+fn push_len_prefixed(pre: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    pre.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    pre.extend_from_slice(b);
+}
 
 /// Canonical 32-byte BIP-340 digest signed by a trade-only session key when placing an order.
+#[allow(clippy::too_many_arguments)]
 pub fn session_order_digest(
+    network_tag: &str,
     market_symbol: &str,
     account: &AccountId,
     side: Side,
@@ -44,10 +60,11 @@ pub fn session_order_digest(
     reduce_only: bool,
     nonce: u64,
 ) -> [u8; 32] {
-    let sym = market_symbol.as_bytes();
-    let mut pre = Vec::with_capacity(4 + sym.len() + 32 + 1 + 8 + 8 + 1 + 1 + 8);
-    pre.extend_from_slice(&(sym.len() as u32).to_be_bytes());
-    pre.extend_from_slice(sym);
+    let mut pre = Vec::with_capacity(
+        4 + network_tag.len() + 4 + market_symbol.len() + 32 + 1 + 8 + 8 + 1 + 1 + 8,
+    );
+    push_len_prefixed(&mut pre, network_tag);
+    push_len_prefixed(&mut pre, market_symbol);
     pre.extend_from_slice(account);
     pre.push(match side {
         Side::Buy => 1,
@@ -67,28 +84,116 @@ pub fn session_order_digest(
 
 /// Canonical 32-byte BIP-340 digest signed by a trade-only session key when canceling an order.
 pub fn session_cancel_digest(
+    network_tag: &str,
     market_symbol: &str,
     account: &AccountId,
     order_id: OrderId,
     nonce: u64,
 ) -> [u8; 32] {
-    let sym = market_symbol.as_bytes();
-    let mut pre = Vec::with_capacity(4 + sym.len() + 32 + 8 + 8);
-    pre.extend_from_slice(&(sym.len() as u32).to_be_bytes());
-    pre.extend_from_slice(sym);
+    let mut pre = Vec::with_capacity(4 + network_tag.len() + 4 + market_symbol.len() + 32 + 8 + 8);
+    push_len_prefixed(&mut pre, network_tag);
+    push_len_prefixed(&mut pre, market_symbol);
     pre.extend_from_slice(account);
     pre.extend_from_slice(&order_id.to_be_bytes());
     pre.extend_from_slice(&nonce.to_be_bytes());
     tagged_hash(SESSION_CANCEL_TAG, &pre)
 }
 
+/// Canonical 32-byte BIP-340 digest signed by the account owner to withdraw collateral.
+pub fn owner_withdraw_digest(
+    network_tag: &str,
+    market_symbol: &str,
+    account: &AccountId,
+    amount: i128,
+    nonce: u64,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(4 + network_tag.len() + 4 + market_symbol.len() + 32 + 16 + 8);
+    push_len_prefixed(&mut pre, network_tag);
+    push_len_prefixed(&mut pre, market_symbol);
+    pre.extend_from_slice(account);
+    pre.extend_from_slice(&amount.to_be_bytes());
+    pre.extend_from_slice(&nonce.to_be_bytes());
+    tagged_hash(OWNER_WITHDRAW_TAG, &pre)
+}
+
+/// Canonical 32-byte BIP-340 digest signed by the account owner to authorize a trade-only session key.
+pub fn owner_session_auth_digest(
+    network_tag: &str,
+    market_symbol: &str,
+    owner: &AccountId,
+    session_key: &SessionPubKey,
+    max_notional: i128,
+    expires_at: u64,
+    nonce: u64,
+) -> [u8; 32] {
+    let mut pre =
+        Vec::with_capacity(4 + network_tag.len() + 4 + market_symbol.len() + 32 + 32 + 16 + 8 + 8);
+    push_len_prefixed(&mut pre, network_tag);
+    push_len_prefixed(&mut pre, market_symbol);
+    pre.extend_from_slice(owner);
+    pre.extend_from_slice(session_key);
+    pre.extend_from_slice(&max_notional.to_be_bytes());
+    pre.extend_from_slice(&expires_at.to_be_bytes());
+    pre.extend_from_slice(&nonce.to_be_bytes());
+    tagged_hash(OWNER_SESSION_AUTH_TAG, &pre)
+}
+
+/// Canonical 32-byte BIP-340 digest signed by the account owner to revoke a trade-only session key.
+pub fn owner_session_revoke_digest(
+    network_tag: &str,
+    market_symbol: &str,
+    owner: &AccountId,
+    session_key: &SessionPubKey,
+    nonce: u64,
+) -> [u8; 32] {
+    let mut pre =
+        Vec::with_capacity(4 + network_tag.len() + 4 + market_symbol.len() + 32 + 32 + 8);
+    push_len_prefixed(&mut pre, network_tag);
+    push_len_prefixed(&mut pre, market_symbol);
+    pre.extend_from_slice(owner);
+    pre.extend_from_slice(session_key);
+    pre.extend_from_slice(&nonce.to_be_bytes());
+    tagged_hash(OWNER_SESSION_REVOKE_TAG, &pre)
+}
+
+/// Constant-time string comparison (never short-circuits on length or byte mismatch).
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff: u8 = u8::from(ab.len() != bb.len());
+    let max_len = ab.len().max(bb.len());
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Combined state owned by the loopback HTTP matching server.
 pub struct PerpEngineState {
+    pub network_tag: String,
     pub market: PerpMarket,
     pub sessions: SessionKeyRegistry,
     pub oracle: Option<OracleQuorumVerifier>,
     pub require_session_auth: bool,
-    used_session_nonces: BTreeSet<(SessionPubKey, u64)>,
+    admin_token: Option<String>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    last_session_nonce: BTreeMap<SessionPubKey, u64>,
+    last_owner_nonce: BTreeMap<AccountId, u64>,
+}
+
+impl Drop for PerpEngineState {
+    fn drop(&mut self) {
+        if let Some(ref mut tok) = self.admin_token {
+            // SAFETY: zeroize the underlying UTF-8 buffer with all-zero ASCII bytes before drop.
+            let bytes = unsafe { tok.as_bytes_mut() };
+            for b in bytes.iter_mut() {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        }
+    }
 }
 
 impl PerpEngineState {
@@ -97,23 +202,107 @@ impl PerpEngineState {
         oracle: Option<OracleQuorumVerifier>,
         require_session_auth: bool,
     ) -> Self {
+        let network_tag = oracle
+            .as_ref()
+            .map(|o| o.config.network_tag.clone())
+            .unwrap_or_else(|| DEFAULT_NETWORK_TAG.to_string());
         Self {
+            network_tag,
             market,
             sessions: SessionKeyRegistry::default(),
             oracle,
             require_session_auth,
-            used_session_nonces: BTreeSet::new(),
+            admin_token: None,
+            clock: Arc::new(current_unix_secs),
+            last_session_nonce: BTreeMap::new(),
+            last_owner_nonce: BTreeMap::new(),
         }
     }
 
-    fn consume_nonce(&mut self, session_key: SessionPubKey, nonce: u64) -> Result<(), String> {
-        if self.used_session_nonces.contains(&(session_key, nonce)) {
-            return Err("session nonce replay rejected".to_string());
+    pub fn new_for_network(
+        network_tag: impl Into<String>,
+        market: PerpMarket,
+        oracle: Option<OracleQuorumVerifier>,
+        require_session_auth: bool,
+    ) -> Result<Self, String> {
+        let network_tag = network_tag.into();
+        validate_network_tag(&network_tag)?;
+        if let Some(ref o) = oracle {
+            o.config.validate()?;
+            if o.config.network_tag != network_tag {
+                return Err(format!(
+                    "oracle network_tag '{}' does not match engine network_tag '{network_tag}'",
+                    o.config.network_tag
+                ));
+            }
         }
-        if self.used_session_nonces.len() >= MAX_SESSION_NONCES {
-            return Err("session nonce table full".to_string());
+        Ok(Self {
+            network_tag,
+            market,
+            sessions: SessionKeyRegistry::default(),
+            oracle,
+            require_session_auth,
+            admin_token: None,
+            clock: Arc::new(current_unix_secs),
+            last_session_nonce: BTreeMap::new(),
+            last_owner_nonce: BTreeMap::new(),
+        })
+    }
+
+    /// Configure the constant-time `X-Perps-Admin` bearer token required for `/deposit`.
+    /// Passing an empty string leaves `/deposit` fail-closed (`403 Forbidden`).
+    pub fn with_admin_token(mut self, token: impl Into<String>) -> Self {
+        let tok = token.into();
+        self.admin_token = if tok.is_empty() { None } else { Some(tok) };
+        self
+    }
+
+    /// Inject a custom server-side clock (for deterministic tests; never exposed over HTTP).
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Authoritative server-side Unix timestamp (seconds).
+    pub fn now_unix_secs(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn check_and_advance_session_nonce(
+        &mut self,
+        session_key: SessionPubKey,
+        nonce: u64,
+    ) -> Result<(), String> {
+        if nonce == 0 {
+            return Err("session nonce must be >= 1".to_string());
         }
-        self.used_session_nonces.insert((session_key, nonce));
+        if let Some(&last) = self.last_session_nonce.get(&session_key) {
+            if nonce <= last {
+                return Err("session nonce replay rejected (must strictly increase)".to_string());
+            }
+        } else if self.last_session_nonce.len() >= MAX_TRACKED_NONCE_KEYS {
+            return Err("session nonce key table full".to_string());
+        }
+        self.last_session_nonce.insert(session_key, nonce);
+        Ok(())
+    }
+
+    fn check_and_advance_owner_nonce(
+        &mut self,
+        owner: AccountId,
+        nonce: u64,
+    ) -> Result<(), String> {
+        if nonce == 0 {
+            return Err("owner nonce must be >= 1".to_string());
+        }
+        if let Some(&last) = self.last_owner_nonce.get(&owner) {
+            if nonce <= last {
+                return Err("owner nonce replay rejected (must strictly increase)".to_string());
+            }
+        } else if self.last_owner_nonce.len() >= MAX_TRACKED_NONCE_KEYS {
+            return Err("owner nonce key table full".to_string());
+        }
+        self.last_owner_nonce.insert(owner, nonce);
         Ok(())
     }
 }
@@ -149,7 +338,35 @@ impl Drop for PerpServerHandle {
     }
 }
 
-/// Bind and spawn the loopback-only HTTP/1.1 matching server.
+struct ConnPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn_permit(active: &Arc<AtomicUsize>) -> Option<ConnPermit> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(ConnPermit {
+                    active: Arc::clone(active),
+                })
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Bind and spawn the loopback-only HTTP/1.1 matching server with bounded worker threads
+/// (`MAX_CONCURRENT_CONNS`) and a single wall-clock total read deadline (`TOTAL_READ_TIMEOUT`).
 pub fn spawn_loopback_server(
     bind_addr: SocketAddr,
     state: Arc<Mutex<PerpEngineState>>,
@@ -166,6 +383,7 @@ pub fn spawn_loopback_server(
         .map_err(|e| format!("local_addr failed: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     let join = thread::spawn(move || {
         for stream_res in listener.incoming() {
@@ -173,9 +391,26 @@ pub fn spawn_loopback_server(
                 break;
             }
             if let Ok(mut stream) = stream_res {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                handle_connection(&mut stream, &state);
+                let Some(permit) = try_acquire_conn_permit(&active_conns) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    write_http_json(
+                        &mut stream,
+                        503,
+                        "{\"error\":\"server busy: max concurrent connections reached\"}",
+                    );
+                    continue;
+                };
+                let state_clone = Arc::clone(&state);
+                let spawned = thread::Builder::new()
+                    .name("perps-http-worker".to_string())
+                    .spawn(move || {
+                        let _permit = permit;
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        handle_connection(&mut stream, &state_clone);
+                    });
+                if spawned.is_err() {
+                    // `permit` dropped automatically if thread spawn failed.
+                }
             }
         }
     });
@@ -195,7 +430,7 @@ fn current_unix_secs() -> u64 {
 }
 
 fn handle_connection(stream: &mut TcpStream, state: &Arc<Mutex<PerpEngineState>>) {
-    let req = match read_http_request(stream) {
+    let req = match read_http_request(stream, TOTAL_READ_TIMEOUT) {
         Ok(r) => r,
         Err((status, msg)) => {
             write_http_json(stream, status, &format!("{{\"error\":{}}}", json_str(&msg)));
@@ -203,17 +438,49 @@ fn handle_connection(stream: &mut TcpStream, state: &Arc<Mutex<PerpEngineState>>
         }
     };
 
-    let (status, body) = dispatch_request(&req.method, &req.path, &req.body, state);
+    let (status, body) = dispatch_request(
+        &req.method,
+        &req.path,
+        req.admin_header.as_deref(),
+        &req.body,
+        state,
+    );
     write_http_json(stream, status, &body);
 }
 
 struct HttpRequest {
     method: String,
     path: String,
+    admin_header: Option<String>,
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, (u16, String)> {
+    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+        return Err((408, "HTTP read deadline exceeded".to_string()));
+    };
+    if rem.is_zero() {
+        return Err((408, "HTTP read deadline exceeded".to_string()));
+    }
+    let _ = stream.set_read_timeout(Some(rem));
+    match stream.read(buf) {
+        Ok(n) => Ok(n),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Err((408, "HTTP read deadline exceeded".to_string()))
+        }
+        Err(_) => Err((400, "failed reading HTTP request".to_string())),
+    }
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    total_timeout: Duration,
+) -> Result<HttpRequest, (u16, String)> {
+    let deadline = Instant::now() + total_timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -223,9 +490,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err((431, "HTTP headers exceed 16 KiB limit".to_string()));
         }
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|_| (400, "failed reading HTTP request".to_string()))?;
+        let n = read_with_deadline(stream, &mut tmp, deadline)?;
         if n == 0 {
             return Err((400, "unexpected EOF before end of HTTP headers".to_string()));
         }
@@ -235,39 +500,63 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     let header_bytes = &buf[..header_end];
     let header_str = std::str::from_utf8(header_bytes)
         .map_err(|_| (400, "invalid UTF-8 in HTTP headers".to_string()))?;
+    // Reject bare LF or bare CR inside header block (strict RFC 9112 CRLF framing).
+    if header_str
+        .split("\r\n")
+        .any(|line| line.contains('\n') || line.contains('\r'))
+    {
+        return Err((400, "malformed CR/LF in HTTP headers".to_string()));
+    }
     let mut lines = header_str.split("\r\n");
     let request_line = lines
         .next()
         .ok_or_else(|| (400, "missing HTTP request line".to_string()))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP method".to_string()))?
-        .to_string();
-    let raw_target = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP path".to_string()))?;
+    let req_parts: Vec<&str> = request_line.split_whitespace().collect();
+    if req_parts.len() != 3 || !req_parts[2].starts_with("HTTP/1.") {
+        return Err((400, "malformed HTTP/1.x request line".to_string()));
+    }
+    let method = req_parts[0].to_string();
+    let raw_target = req_parts[1];
     let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
 
     let mut content_length: usize = 0;
+    let mut seen_content_length = false;
+    let mut admin_header: Option<String> = None;
     for line in lines {
         if line.is_empty() {
-            continue;
+            return Err((400, "unexpected empty header line".to_string()));
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "transfer-encoding" {
-                return Err((400, "Transfer-Encoding is not supported".to_string()));
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            return Err((400, "malformed HTTP header line missing ':'".to_string()));
+        };
+        if raw_key.is_empty() || raw_key.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err((400, "invalid HTTP header name".to_string()));
+        }
+        let key = raw_key.to_ascii_lowercase();
+        let val = raw_val.trim();
+        if key == "transfer-encoding" {
+            return Err((400, "Transfer-Encoding is not supported".to_string()));
+        }
+        if key == "content-length" {
+            if seen_content_length {
+                return Err((400, "duplicate Content-Length header".to_string()));
             }
-            if key == "content-length" {
-                content_length = val
-                    .parse::<usize>()
-                    .map_err(|_| (400, "invalid Content-Length".to_string()))?;
-                if content_length > MAX_HTTP_BODY_BYTES {
-                    return Err((413, "request body exceeds 256 KiB limit".to_string()));
-                }
+            seen_content_length = true;
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, "invalid Content-Length".to_string()));
             }
+            content_length = val
+                .parse::<usize>()
+                .map_err(|_| (400, "invalid Content-Length".to_string()))?;
+            if content_length > MAX_HTTP_BODY_BYTES {
+                return Err((413, "request body exceeds 256 KiB limit".to_string()));
+            }
+        }
+        if key == "x-perps-admin" {
+            if admin_header.is_some() {
+                return Err((400, "duplicate X-Perps-Admin header".to_string()));
+            }
+            admin_header = Some(val.to_string());
         }
     }
 
@@ -276,23 +565,25 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     if buf.len() > body_start {
         let already = &buf[body_start..];
         if already.len() > content_length {
-            body.extend_from_slice(&already[..content_length]);
-        } else {
-            body.extend_from_slice(already);
+            return Err((400, "trailing bytes beyond Content-Length".to_string()));
         }
+        body.extend_from_slice(already);
     }
     while body.len() < content_length {
         let need = (content_length - body.len()).min(tmp.len());
-        let n = stream
-            .read(&mut tmp[..need])
-            .map_err(|_| (400, "failed reading HTTP body".to_string()))?;
+        let n = read_with_deadline(stream, &mut tmp[..need], deadline)?;
         if n == 0 {
             return Err((400, "unexpected EOF while reading HTTP body".to_string()));
         }
         body.extend_from_slice(&tmp[..n]);
     }
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        admin_header,
+        body,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -303,11 +594,14 @@ fn write_http_json(stream: &mut TcpStream, status: u16, json_body: &str) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let resp = format!(
@@ -326,6 +620,7 @@ fn write_http_json(stream: &mut TcpStream, status: u16, json_body: &str) {
 fn dispatch_request(
     method: &str,
     path: &str,
+    admin_header: Option<&str>,
     body: &[u8],
     state: &Arc<Mutex<PerpEngineState>>,
 ) -> (u16, String) {
@@ -339,13 +634,15 @@ fn dispatch_request(
             let m = &guard.market;
             debug_assert_eq!(m.protocol_fee_bps, PROTOCOL_FEE_BPS);
             let out = format!(
-                "{{\"status\":\"ok\",\"market\":{},\"mark_price\":{},\"protocol_fee_bps\":{},\"total_fills\":{},\"oracle_configured\":{},\"require_session_auth\":{}}}",
+                "{{\"status\":\"ok\",\"network\":{},\"market\":{},\"mark_price\":{},\"protocol_fee_bps\":{},\"total_fills\":{},\"oracle_configured\":{},\"require_session_auth\":{},\"admin_deposit_enabled\":{}}}",
+                json_str(&guard.network_tag),
                 json_str(&m.params.symbol),
                 m.mark_price,
                 m.protocol_fee_bps,
                 m.total_fills,
                 guard.oracle.is_some(),
                 guard.require_session_auth,
+                guard.admin_token.is_some(),
             );
             (200, out)
         }
@@ -415,7 +712,7 @@ fn dispatch_request(
                 format!("{{\"solvent\":false,\"error\":{}}}", json_str(&e)),
             ),
         },
-        ("POST", "/deposit") => handle_deposit(body, &mut guard),
+        ("POST", "/deposit") => handle_deposit(admin_header, body, &mut guard),
         ("POST", "/withdraw") => handle_withdraw(body, &mut guard),
         ("POST", "/session/authorize") => handle_session_authorize(body, &mut guard),
         ("POST", "/session/revoke") => handle_session_revoke(body, &mut guard),
@@ -439,7 +736,32 @@ fn parse_body_obj(body: &[u8]) -> Result<BTreeMap<String, JsonVal>, (u16, String
     }
 }
 
-fn handle_deposit(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
+fn handle_deposit(
+    admin_header: Option<&str>,
+    body: &[u8],
+    state: &mut PerpEngineState,
+) -> (u16, String) {
+    let expected = match state.admin_token.as_deref() {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            return (
+                403,
+                err_json("SECURITY BLOCK: /deposit disabled (admin_token not configured)"),
+            )
+        }
+    };
+    let supplied_raw = match admin_header {
+        Some(h) if !h.is_empty() => h,
+        _ => return (401, err_json("missing X-Perps-Admin authentication header")),
+    };
+    let supplied = supplied_raw
+        .strip_prefix("Bearer ")
+        .or_else(|| supplied_raw.strip_prefix("bearer "))
+        .unwrap_or(supplied_raw);
+    if !ct_eq_str(supplied, expected) {
+        return (401, err_json("invalid X-Perps-Admin bearer token"));
+    }
+
     let obj = match parse_body_obj(body) {
         Ok(o) => o,
         Err((s, e)) => return (s, err_json(&e)),
@@ -486,8 +808,10 @@ fn handle_withdraw(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
         Err((s, e)) => return (s, err_json(&e)),
     };
     // Trade-only session keys are unconditionally blocked from withdrawing collateral.
-    if let Some(sk_hex) = opt_str(&obj, "session_key_hex") {
-        let sk = decode_hex32(sk_hex).unwrap_or([0u8; 32]);
+    if obj.contains_key("session_key_hex") {
+        let sk = opt_str(&obj, "session_key_hex")
+            .and_then(|s| decode_hex32(s).ok())
+            .unwrap_or([0u8; 32]);
         let err = state
             .sessions
             .verify_withdraw_permission(&sk)
@@ -498,10 +822,35 @@ fn handle_withdraw(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
         Ok(a) => a,
         Err(e) => return (400, err_json(&e)),
     };
+    if let Err(e) = validate_xonly_pubkey(&acct) {
+        return (403, err_json(&e));
+    }
     let amount = match req_i128(&obj, "amount") {
         Ok(v) => v,
         Err(e) => return (400, err_json(&e)),
     };
+    let nonce = match req_u64(&obj, "nonce") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+    let owner_sig = match req_hex64(&obj, "owner_sig_hex") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+    let digest = owner_withdraw_digest(
+        &state.network_tag,
+        &state.market.params.symbol,
+        &acct,
+        amount,
+        nonce,
+    );
+    let sig_ok = verify_bip340_schnorr(&acct, &digest, &owner_sig).unwrap_or(false);
+    if !sig_ok {
+        return (403, err_json("invalid BIP-340 owner withdrawal signature"));
+    }
+    if let Err(e) = state.check_and_advance_owner_nonce(acct, nonce) {
+        return (403, err_json(&e));
+    }
     match state.market.withdraw_collateral(acct, amount) {
         Ok(()) => (200, "{\"ok\":true}".to_string()),
         Err(e) => (400, err_json(&e)),
@@ -517,10 +866,16 @@ fn handle_session_authorize(body: &[u8], state: &mut PerpEngineState) -> (u16, S
         Ok(v) => v,
         Err(e) => return (400, err_json(&e)),
     };
+    if let Err(e) = validate_xonly_pubkey(&owner) {
+        return (403, err_json(&e));
+    }
     let session_key = match req_hex32(&obj, "session_key_hex") {
         Ok(v) => v,
         Err(e) => return (400, err_json(&e)),
     };
+    if let Err(e) = validate_xonly_pubkey(&session_key) {
+        return (400, err_json(&e));
+    }
     let max_notional = match req_i128(&obj, "max_notional") {
         Ok(v) => v,
         Err(e) => return (400, err_json(&e)),
@@ -529,6 +884,37 @@ fn handle_session_authorize(body: &[u8], state: &mut PerpEngineState) -> (u16, S
         Ok(v) => v,
         Err(e) => return (400, err_json(&e)),
     };
+    let nonce = match req_u64(&obj, "nonce") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+    let owner_sig = match req_hex64(&obj, "owner_sig_hex") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+    let now_unix = state.now_unix_secs();
+    if expires_at <= now_unix {
+        return (400, err_json("session expires_at must be in the future"));
+    }
+    let digest = owner_session_auth_digest(
+        &state.network_tag,
+        &state.market.params.symbol,
+        &owner,
+        &session_key,
+        max_notional,
+        expires_at,
+        nonce,
+    );
+    let sig_ok = verify_bip340_schnorr(&owner, &digest, &owner_sig).unwrap_or(false);
+    if !sig_ok {
+        return (
+            403,
+            err_json("invalid BIP-340 owner session authorization signature"),
+        );
+    }
+    if let Err(e) = state.check_and_advance_owner_nonce(owner, nonce) {
+        return (403, err_json(&e));
+    }
     match state
         .sessions
         .authorize(owner, session_key, max_notional, expires_at)
@@ -547,10 +933,38 @@ fn handle_session_revoke(body: &[u8], state: &mut PerpEngineState) -> (u16, Stri
         Ok(v) => v,
         Err(e) => return (400, err_json(&e)),
     };
+    if let Err(e) = validate_xonly_pubkey(&owner) {
+        return (403, err_json(&e));
+    }
     let session_key = match req_hex32(&obj, "session_key_hex") {
         Ok(v) => v,
         Err(e) => return (400, err_json(&e)),
     };
+    let nonce = match req_u64(&obj, "nonce") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+    let owner_sig = match req_hex64(&obj, "owner_sig_hex") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+    let digest = owner_session_revoke_digest(
+        &state.network_tag,
+        &state.market.params.symbol,
+        &owner,
+        &session_key,
+        nonce,
+    );
+    let sig_ok = verify_bip340_schnorr(&owner, &digest, &owner_sig).unwrap_or(false);
+    if !sig_ok {
+        return (
+            403,
+            err_json("invalid BIP-340 owner session revocation signature"),
+        );
+    }
+    if let Err(e) = state.check_and_advance_owner_nonce(owner, nonce) {
+        return (403, err_json(&e));
+    }
     match state.sessions.revoke(owner, session_key) {
         Ok(()) => (200, "{\"ok\":true}".to_string()),
         Err(e) => (400, err_json(&e)),
@@ -601,7 +1015,8 @@ fn handle_order(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
             Ok(v) => v,
             Err(e) => return (400, err_json(&e)),
         };
-        let now_unix = opt_u64(&obj, "now_unix").unwrap_or_else(current_unix_secs);
+        // Server-authoritative wall clock only (never trust client-supplied now_unix).
+        let now_unix = state.now_unix_secs();
         let order_notional = ((price as i128).saturating_mul(size as i128) / crate::SCALE).max(1);
         match state
             .sessions
@@ -612,6 +1027,7 @@ fn handle_order(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
             Err(e) => return (403, err_json(&e)),
         }
         let digest = session_order_digest(
+            &state.network_tag,
             &state.market.params.symbol,
             &acct,
             side,
@@ -625,7 +1041,7 @@ fn handle_order(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
         if !sig_ok {
             return (403, err_json("invalid BIP-340 session key signature"));
         }
-        if let Err(e) = state.consume_nonce(session_key, nonce) {
+        if let Err(e) = state.check_and_advance_session_nonce(session_key, nonce) {
             return (403, err_json(&e));
         }
     }
@@ -685,7 +1101,8 @@ fn handle_cancel(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
             Ok(v) => v,
             Err(e) => return (400, err_json(&e)),
         };
-        let now_unix = opt_u64(&obj, "now_unix").unwrap_or_else(current_unix_secs);
+        // Server-authoritative wall clock only (never trust client-supplied now_unix).
+        let now_unix = state.now_unix_secs();
         match state
             .sessions
             .verify_trade_permission(&session_key, 1, now_unix)
@@ -694,12 +1111,18 @@ fn handle_cancel(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
             Ok(_) => return (403, err_json("session_key does not belong to account_hex")),
             Err(e) => return (403, err_json(&e)),
         }
-        let digest = session_cancel_digest(&state.market.params.symbol, &acct, order_id, nonce);
+        let digest = session_cancel_digest(
+            &state.network_tag,
+            &state.market.params.symbol,
+            &acct,
+            order_id,
+            nonce,
+        );
         let sig_ok = verify_bip340_schnorr(&session_key, &digest, &sig).unwrap_or(false);
         if !sig_ok {
             return (403, err_json("invalid BIP-340 session key cancel signature"));
         }
-        if let Err(e) = state.consume_nonce(session_key, nonce) {
+        if let Err(e) = state.check_and_advance_session_nonce(session_key, nonce) {
             return (403, err_json(&e));
         }
     }
@@ -715,11 +1138,20 @@ fn handle_oracle_mark(body: &[u8], state: &mut PerpEngineState) -> (u16, String)
         Ok(o) => o,
         Err((s, e)) => return (s, err_json(&e)),
     };
-    let now_unix = opt_u64(&obj, "now_unix").unwrap_or_else(current_unix_secs);
+    // Server-authoritative wall clock only (never trust client-supplied now_unix).
+    let now_unix = state.now_unix_secs();
     let arr = match obj.get("attestations") {
         Some(JsonVal::Array(a)) => a,
         _ => return (400, err_json("missing 'attestations' array")),
     };
+    if arr.is_empty() || arr.len() > MAX_ORACLE_QUORUM_SIZE {
+        return (
+            400,
+            err_json(&format!(
+                "attestations length must be in 1..={MAX_ORACLE_QUORUM_SIZE}"
+            )),
+        );
+    }
 
     let mut attestations = Vec::with_capacity(arr.len());
     for item in arr {
@@ -891,6 +1323,9 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
+            if map.contains_key(&key) {
+                return Err(format!("duplicate JSON key '{key}'"));
+            }
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {
@@ -1040,13 +1475,6 @@ fn req_u64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64, String> {
     u64::try_from(n).map_err(|_| format!("field '{key}' out of u64 range"))
 }
 
-fn opt_u64(obj: &BTreeMap<String, JsonVal>, key: &str) -> Option<u64> {
-    match obj.get(key) {
-        Some(JsonVal::Int(n)) => u64::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
 fn decode_hex32(s: &str) -> Result<[u8; 32], String> {
     let raw = hex_decode(s).map_err(|_| "invalid hex".to_string())?;
     if raw.len() != 32 {
@@ -1083,6 +1511,7 @@ mod tests {
     use crate::{MarketParams, SCALE};
     use mastercoin_tx::crypto::SecretKey;
     use mastercoin_wire::Network;
+    use std::sync::atomic::AtomicU64;
 
     fn test_sk(seed: u8) -> SecretKey {
         let mut bytes = [0u8; 32];
@@ -1091,13 +1520,44 @@ mod tests {
         SecretKey::from_bytes(bytes, Network::Mainnet).expect("valid sk")
     }
 
-    fn http_req(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    fn http_req_with_headers(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &str,
+        body: &str,
+    ) -> (u16, String) {
         let mut stream = TcpStream::connect(addr).expect("connect loopback");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(req.as_bytes()).expect("write req");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read resp");
+        let (hdr, b) = resp.split_once("\r\n\r\n").expect("valid http response");
+        let status = hdr
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (status, b.to_string())
+    }
+
+    fn http_req(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+        http_req_with_headers(addr, method, path, "", body)
+    }
+
+    fn http_raw(addr: SocketAddr, raw: &[u8]) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect loopback");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(raw).expect("write raw");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
         stream.read_to_string(&mut resp).expect("read resp");
         let (hdr, b) = resp.split_once("\r\n\r\n").expect("valid http response");
@@ -1135,11 +1595,17 @@ mod tests {
         let o1 = test_sk(1);
         let o2 = test_sk(2);
         let o3 = test_sk(3);
+        let alice_owner = test_sk(20);
+        let bob_owner = test_sk(21);
         let alice_session = test_sk(10);
         let bob_session = test_sk(11);
+        let net = DEFAULT_NETWORK_TAG;
+        let sym = "BTC-USD-PERP";
+        let admin_tok = "perps-admin-secret-token-32bytes";
 
-        let oracle_cfg = OracleQuorumConfig::new(
-            "BTC-USD-PERP",
+        let oracle_cfg = OracleQuorumConfig::new_for_network(
+            net,
+            sym,
             2,
             vec![o1.xonly_pubkey(), o2.xonly_pubkey(), o3.xonly_pubkey()],
         )
@@ -1147,84 +1613,97 @@ mod tests {
         let verifier = OracleQuorumVerifier::new(oracle_cfg).unwrap();
 
         let params = MarketParams {
-            symbol: "BTC-USD-PERP".to_string(),
-            initial_margin_bps: 1_000,    // 10x max leverage
-            maintenance_margin_bps: 500,  // 5% maintenance
-            tick_size: 100_000_000,       // $1 tick
-            lot_size: 1_000_000,          // 0.01 BTC lot
+            symbol: sym.to_string(),
+            initial_margin_bps: 1_000,
+            maintenance_margin_bps: 500,
+            tick_size: 100_000_000,
+            lot_size: 1_000_000,
         };
         let market = PerpMarket::new(params, 100_000 * SCALE as u64).unwrap();
-        let state = Arc::new(Mutex::new(PerpEngineState::new(
-            market,
-            Some(verifier),
-            true, // enforce BIP-340 session key auth
-        )));
+        let clock_val = Arc::new(AtomicU64::new(1_766_800_000));
+        let clock_bg = Arc::clone(&clock_val);
+        let engine = PerpEngineState::new_for_network(net, market, Some(verifier), true)
+            .unwrap()
+            .with_admin_token(admin_tok)
+            .with_clock(Arc::new(move || clock_bg.load(Ordering::SeqCst)));
+        let state = Arc::new(Mutex::new(engine));
 
         let handle = spawn_loopback_server("127.0.0.1:0".parse().unwrap(), state)
             .expect("spawn loopback server");
         let addr = handle.local_addr();
+        let admin_hdr = format!("X-Perps-Admin: Bearer {admin_tok}\r\n");
 
         // 1. /health reports zero-tollman protocol_fee_bps == 0
         let (st, body) = http_req(addr, "GET", "/health", "");
         assert_eq!(st, 200);
         assert!(body.contains("\"protocol_fee_bps\":0"), "body: {body}");
 
-        let alice = [0xAAu8; 32];
-        let bob = [0xBBu8; 32];
+        let alice = alice_owner.xonly_pubkey();
+        let bob = bob_owner.xonly_pubkey();
         let alice_hex = hex_encode(&alice);
         let bob_hex = hex_encode(&bob);
 
-        // 2. Deposit collateral + fund insurance
-        let (st, _) = http_req(
+        // 2. Admin-authenticated deposit collateral + fund insurance
+        let (st, _) = http_req_with_headers(
             addr,
             "POST",
             "/deposit",
+            &admin_hdr,
             &format!("{{\"account_hex\":\"{alice_hex}\",\"amount\":{}}}", 20_000 * SCALE),
         );
         assert_eq!(st, 200);
-        let (st, _) = http_req(
+        let (st, _) = http_req_with_headers(
             addr,
             "POST",
             "/deposit",
+            &admin_hdr,
             &format!("{{\"account_hex\":\"{bob_hex}\",\"amount\":{}}}", 20_000 * SCALE),
         );
         assert_eq!(st, 200);
-        let (st, _) = http_req(
+        let (st, _) = http_req_with_headers(
             addr,
             "POST",
             "/deposit",
+            &admin_hdr,
             &format!("{{\"insurance\":true,\"amount\":{}}}", 50_000 * SCALE),
         );
         assert_eq!(st, 200);
 
-        let now = 1_766_800_000u64;
-        // 3. Authorize trade-only session keys for Alice & Bob
-        let alice_sk_hex = hex_encode(&alice_session.xonly_pubkey());
-        let bob_sk_hex = hex_encode(&bob_session.xonly_pubkey());
+        let now = clock_val.load(Ordering::SeqCst);
+        let expires = now + 3600;
+        let max_notional = 200_000 * SCALE;
+
+        // 3. Owner-signed session authorization for Alice & Bob
+        let alice_sk = alice_session.xonly_pubkey();
+        let bob_sk = bob_session.xonly_pubkey();
+        let alice_sk_hex = hex_encode(&alice_sk);
+        let bob_sk_hex = hex_encode(&bob_sk);
+
+        let auth_d_a =
+            owner_session_auth_digest(net, sym, &alice, &alice_sk, max_notional, expires, 1);
+        let auth_sig_a = hex_encode(&alice_owner.sign_bip340(&auth_d_a).unwrap());
         let (st, body) = http_req(
             addr,
             "POST",
             "/session/authorize",
             &format!(
-                "{{\"owner_hex\":\"{alice_hex}\",\"session_key_hex\":\"{alice_sk_hex}\",\"max_notional\":{},\"expires_at\":{},\"now_unix\":{now}}}",
-                200_000 * SCALE,
-                now + 3600
+                "{{\"owner_hex\":\"{alice_hex}\",\"session_key_hex\":\"{alice_sk_hex}\",\"max_notional\":{max_notional},\"expires_at\":{expires},\"nonce\":1,\"owner_sig_hex\":\"{auth_sig_a}\"}}"
             ),
         );
-        assert_eq!(st, 200);
+        assert_eq!(st, 200, "body: {body}");
         assert!(body.contains("\"can_withdraw\":false"), "body: {body}");
 
-        let (st, _) = http_req(
+        let auth_d_b = owner_session_auth_digest(net, sym, &bob, &bob_sk, max_notional, expires, 1);
+        let auth_sig_b = hex_encode(&bob_owner.sign_bip340(&auth_d_b).unwrap());
+        let (st, body) = http_req(
             addr,
             "POST",
             "/session/authorize",
             &format!(
-                "{{\"owner_hex\":\"{bob_hex}\",\"session_key_hex\":\"{bob_sk_hex}\",\"max_notional\":{},\"expires_at\":{},\"now_unix\":{now}}}",
-                200_000 * SCALE,
-                now + 3600
+                "{{\"owner_hex\":\"{bob_hex}\",\"session_key_hex\":\"{bob_sk_hex}\",\"max_notional\":{max_notional},\"expires_at\":{expires},\"nonce\":1,\"owner_sig_hex\":\"{auth_sig_b}\"}}"
             ),
         );
-        assert_eq!(st, 200);
+        assert_eq!(st, 200, "bob auth body: {body}");
 
         // 4. Session key CANNOT withdraw collateral -> 403 Forbidden
         let (st, body) = http_req(
@@ -1242,19 +1721,11 @@ mod tests {
         // 5. Alice posts signed limit BUY 1 BTC @ $100,000; Bob crosses with signed SELL 1 BTC @ $100,000
         let px = 100_000 * SCALE as u64;
         let sz = SCALE as u64;
-        let d_alice = session_order_digest(
-            "BTC-USD-PERP",
-            &alice,
-            Side::Buy,
-            px,
-            sz,
-            TimeInForce::Gtc,
-            false,
-            1,
-        );
+        let d_alice =
+            session_order_digest(net, sym, &alice, Side::Buy, px, sz, TimeInForce::Gtc, false, 1);
         let sig_alice = hex_encode(&alice_session.sign_bip340(&d_alice).unwrap());
         let order_alice = format!(
-            "{{\"account_hex\":\"{alice_hex}\",\"side\":\"buy\",\"price\":{px},\"size\":{sz},\"tif\":\"gtc\",\"reduce_only\":false,\"session_key_hex\":\"{alice_sk_hex}\",\"session_sig_hex\":\"{sig_alice}\",\"nonce\":1,\"now_unix\":{now}}}"
+            "{{\"account_hex\":\"{alice_hex}\",\"side\":\"buy\",\"price\":{px},\"size\":{sz},\"tif\":\"gtc\",\"reduce_only\":false,\"session_key_hex\":\"{alice_sk_hex}\",\"session_sig_hex\":\"{sig_alice}\",\"nonce\":1}}"
         );
         let (st, body) = http_req(addr, "POST", "/order", &order_alice);
         assert_eq!(st, 200, "body: {body}");
@@ -1264,23 +1735,15 @@ mod tests {
         assert_eq!(st, 403, "replay body: {body}");
         assert!(body.contains("replay"), "body: {body}");
 
-        let d_bob = session_order_digest(
-            "BTC-USD-PERP",
-            &bob,
-            Side::Sell,
-            px,
-            sz,
-            TimeInForce::Gtc,
-            false,
-            1,
-        );
+        let d_bob =
+            session_order_digest(net, sym, &bob, Side::Sell, px, sz, TimeInForce::Gtc, false, 1);
         let sig_bob = hex_encode(&bob_session.sign_bip340(&d_bob).unwrap());
         let (st, body) = http_req(
             addr,
             "POST",
             "/order",
             &format!(
-                "{{\"account_hex\":\"{bob_hex}\",\"side\":\"sell\",\"price\":{px},\"size\":{sz},\"tif\":\"gtc\",\"reduce_only\":false,\"session_key_hex\":\"{bob_sk_hex}\",\"session_sig_hex\":\"{sig_bob}\",\"nonce\":1,\"now_unix\":{now}}}"
+                "{{\"account_hex\":\"{bob_hex}\",\"side\":\"sell\",\"price\":{px},\"size\":{sz},\"tif\":\"gtc\",\"reduce_only\":false,\"session_key_hex\":\"{bob_sk_hex}\",\"session_sig_hex\":\"{sig_bob}\",\"nonce\":1}}"
             ),
         );
         assert_eq!(st, 200, "bob body: {body}");
@@ -1288,19 +1751,20 @@ mod tests {
         assert!(body.contains(&format!("\"size\":{sz}")), "body: {body}");
 
         // 6. Oracle update: 1-of-3 fails (403); 2-of-3 Schnorr quorum updates mark to $82,000
+        clock_val.store(now + 5, Ordering::SeqCst);
         let drop_px = 82_000 * SCALE as u64;
-        let att1 = sign_oracle_attestation(&o1, "BTC-USD-PERP", drop_px, now + 5).unwrap();
-        let att2 = sign_oracle_attestation(&o2, "BTC-USD-PERP", drop_px, now + 5).unwrap();
+        let att1 = sign_oracle_attestation(&o1, net, sym, drop_px, now + 5).unwrap();
+        let att2 = sign_oracle_attestation(&o2, net, sym, drop_px, now + 5).unwrap();
 
         let att1_json = format!(
-            "{{\"oracle_pubkey_hex\":\"{}\",\"market_symbol\":\"BTC-USD-PERP\",\"mark_price\":{},\"timestamp_unix\":{},\"signature_hex\":\"{}\"}}",
+            "{{\"oracle_pubkey_hex\":\"{}\",\"market_symbol\":\"{sym}\",\"mark_price\":{},\"timestamp_unix\":{},\"signature_hex\":\"{}\"}}",
             hex_encode(&att1.oracle_pubkey),
             att1.mark_price,
             att1.timestamp_unix,
             hex_encode(&att1.signature)
         );
         let att2_json = format!(
-            "{{\"oracle_pubkey_hex\":\"{}\",\"market_symbol\":\"BTC-USD-PERP\",\"mark_price\":{},\"timestamp_unix\":{},\"signature_hex\":\"{}\"}}",
+            "{{\"oracle_pubkey_hex\":\"{}\",\"market_symbol\":\"{sym}\",\"mark_price\":{},\"timestamp_unix\":{},\"signature_hex\":\"{}\"}}",
             hex_encode(&att2.oracle_pubkey),
             att2.mark_price,
             att2.timestamp_unix,
@@ -1311,7 +1775,7 @@ mod tests {
             addr,
             "POST",
             "/oracle/mark",
-            &format!("{{\"now_unix\":{},\"attestations\":[{att1_json}]}}", now + 5),
+            &format!("{{\"attestations\":[{att1_json}]}}"),
         );
         assert_eq!(st, 403, "1-of-3 must fail: {body}");
 
@@ -1319,10 +1783,7 @@ mod tests {
             addr,
             "POST",
             "/oracle/mark",
-            &format!(
-                "{{\"now_unix\":{},\"attestations\":[{att1_json},{att2_json}]}}",
-                now + 5
-            ),
+            &format!("{{\"attestations\":[{att1_json},{att2_json}]}}"),
         );
         assert_eq!(st, 200, "2-of-3 must pass: {body}");
         assert!(body.contains(&format!("\"mark_price\":{drop_px}")), "body: {body}");
@@ -1342,6 +1803,307 @@ mod tests {
         assert_eq!(st, 200, "solvency body: {body}");
         assert!(body.contains("\"solvent\":true"), "body: {body}");
         assert!(body.contains("\"protocol_fee_bps\":0"), "body: {body}");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn qa_b1_b2_b3_b4_http_auth_clock_framing_and_dos_guards() {
+        let o1 = test_sk(31);
+        let o2 = test_sk(32);
+        let o3 = test_sk(33);
+        let alice_owner = test_sk(41);
+        let attacker = test_sk(42);
+        let alice_session = test_sk(43);
+        let net = "mainnet";
+        let sym = "BTC-USD-PERP";
+        let admin_tok = "super-secret-admin-bearer-token-999";
+
+        let params = MarketParams {
+            symbol: sym.to_string(),
+            initial_margin_bps: 1_000,
+            maintenance_margin_bps: 500,
+            tick_size: 100_000_000,
+            lot_size: 1_000_000,
+        };
+
+        // B1: Server with NO admin_token fails closed on /deposit (403 Forbidden).
+        let no_admin_market = PerpMarket::new(params.clone(), 100_000 * SCALE as u64).unwrap();
+        let no_admin_handle = spawn_loopback_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Mutex::new(PerpEngineState::new(no_admin_market, None, true))),
+        )
+        .unwrap();
+        let alice = alice_owner.xonly_pubkey();
+        let alice_hex = hex_encode(&alice);
+        let (st, body) = http_req(
+            no_admin_handle.local_addr(),
+            "POST",
+            "/deposit",
+            &format!("{{\"account_hex\":\"{alice_hex}\",\"amount\":{}}}", 5_000 * SCALE),
+        );
+        assert_eq!(st, 403, "B1 no admin_token must fail closed 403: {body}");
+        no_admin_handle.shutdown();
+
+        // Main hardened server with admin_token, 2-of-3 oracle, and controllable server clock.
+        let oracle_cfg = OracleQuorumConfig::new_for_network(
+            net,
+            sym,
+            2,
+            vec![o1.xonly_pubkey(), o2.xonly_pubkey(), o3.xonly_pubkey()],
+        )
+        .unwrap();
+        let verifier = OracleQuorumVerifier::new(oracle_cfg).unwrap();
+        let market = PerpMarket::new(params, 100_000 * SCALE as u64).unwrap();
+        let clock_val = Arc::new(AtomicU64::new(1_766_800_000));
+        let clock_bg = Arc::clone(&clock_val);
+        let engine = PerpEngineState::new_for_network(net, market, Some(verifier), true)
+            .unwrap()
+            .with_admin_token(admin_tok)
+            .with_clock(Arc::new(move || clock_bg.load(Ordering::SeqCst)));
+        let handle = spawn_loopback_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Mutex::new(engine)),
+        )
+        .unwrap();
+        let addr = handle.local_addr();
+        let admin_hdr = format!("X-Perps-Admin: Bearer {admin_tok}\r\n");
+
+        // B1: /deposit missing or wrong X-Perps-Admin -> 401 Unauthorized.
+        let dep_body = format!("{{\"account_hex\":\"{alice_hex}\",\"amount\":{}}}", 10_000 * SCALE);
+        let (st, _) = http_req(addr, "POST", "/deposit", &dep_body);
+        assert_eq!(st, 401, "B1 missing admin header must return 401");
+        let (st, _) = http_req_with_headers(
+            addr,
+            "POST",
+            "/deposit",
+            "X-Perps-Admin: Bearer wrong-token\r\n",
+            &dep_body,
+        );
+        assert_eq!(st, 401, "B1 wrong admin header must return 401");
+        let (st, _) = http_req_with_headers(addr, "POST", "/deposit", &admin_hdr, &dep_body);
+        assert_eq!(st, 200, "B1 valid admin header must succeed");
+
+        // B1: /withdraw WITHOUT session_key_hex and WITHOUT owner_sig_hex -> 403 (no unauthenticated drain!).
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/withdraw",
+            &format!("{{\"account_hex\":\"{alice_hex}\",\"amount\":{}}}", 1_000 * SCALE),
+        );
+        assert_eq!(st, 403, "B1 unauthenticated withdraw must fail 403: {body}");
+
+        // B1: /withdraw signed by attacker (wrong key) -> 403.
+        let wd_amt = 1_000 * SCALE;
+        let wd_d = owner_withdraw_digest(net, sym, &alice, wd_amt, 1);
+        let bad_sig = hex_encode(&attacker.sign_bip340(&wd_d).unwrap());
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/withdraw",
+            &format!(
+                "{{\"account_hex\":\"{alice_hex}\",\"amount\":{wd_amt},\"nonce\":1,\"owner_sig_hex\":\"{bad_sig}\"}}"
+            ),
+        );
+        assert_eq!(st, 403, "B1 attacker-signed withdraw must fail 403");
+
+        // B3: /withdraw signed for wrong network ("testnet") -> 403.
+        let tn_wd_d = owner_withdraw_digest("testnet", sym, &alice, wd_amt, 1);
+        let tn_wd_sig = hex_encode(&alice_owner.sign_bip340(&tn_wd_d).unwrap());
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/withdraw",
+            &format!(
+                "{{\"account_hex\":\"{alice_hex}\",\"amount\":{wd_amt},\"nonce\":1,\"owner_sig_hex\":\"{tn_wd_sig}\"}}"
+            ),
+        );
+        assert_eq!(st, 403, "B3 cross-network withdraw sig must fail 403");
+
+        // B1: Valid owner-signed /withdraw succeeds, and nonce replay is rejected (403).
+        let good_wd_sig = hex_encode(&alice_owner.sign_bip340(&wd_d).unwrap());
+        let good_wd_body = format!(
+            "{{\"account_hex\":\"{alice_hex}\",\"amount\":{wd_amt},\"nonce\":1,\"owner_sig_hex\":\"{good_wd_sig}\"}}"
+        );
+        let (st, body) = http_req(addr, "POST", "/withdraw", &good_wd_body);
+        assert_eq!(st, 200, "B1 valid owner withdraw failed: {body}");
+        let (st, body) = http_req(addr, "POST", "/withdraw", &good_wd_body);
+        assert_eq!(st, 403, "B1 withdraw nonce replay must fail 403: {body}");
+
+        // B1: Unauthenticated /session/authorize -> 403.
+        let now = clock_val.load(Ordering::SeqCst);
+        let expires = now + 60;
+        let max_notional = 200_000 * SCALE;
+        let sk_pub = alice_session.xonly_pubkey();
+        let sk_hex = hex_encode(&sk_pub);
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/session/authorize",
+            &format!(
+                "{{\"owner_hex\":\"{alice_hex}\",\"session_key_hex\":\"{sk_hex}\",\"max_notional\":{max_notional},\"expires_at\":{expires}}}"
+            ),
+        );
+        assert_eq!(st, 403, "B1 unauthenticated session/authorize must fail 403");
+
+        // Authorize properly with owner nonce=2.
+        let auth_d = owner_session_auth_digest(net, sym, &alice, &sk_pub, max_notional, expires, 2);
+        let auth_sig = hex_encode(&alice_owner.sign_bip340(&auth_d).unwrap());
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/session/authorize",
+            &format!(
+                "{{\"owner_hex\":\"{alice_hex}\",\"session_key_hex\":\"{sk_hex}\",\"max_notional\":{max_notional},\"expires_at\":{expires},\"nonce\":2,\"owner_sig_hex\":\"{auth_sig}\"}}"
+            ),
+        );
+        assert_eq!(st, 200, "valid session/authorize failed: {body}");
+
+        // B3: Cross-network session order signature ("testnet") rejected on "mainnet".
+        let px = 100_000 * SCALE as u64;
+        let sz = SCALE as u64 / 2;
+        let tn_ord_d =
+            session_order_digest("testnet", sym, &alice, Side::Buy, px, sz, TimeInForce::Gtc, false, 1);
+        let tn_ord_sig = hex_encode(&alice_session.sign_bip340(&tn_ord_d).unwrap());
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/order",
+            &format!(
+                "{{\"account_hex\":\"{alice_hex}\",\"side\":\"buy\",\"price\":{px},\"size\":{sz},\"tif\":\"gtc\",\"reduce_only\":false,\"session_key_hex\":\"{sk_hex}\",\"session_sig_hex\":\"{tn_ord_sig}\",\"nonce\":1}}"
+            ),
+        );
+        assert_eq!(st, 403, "B3 cross-network order sig must fail 403");
+
+        // B2: Advance server clock past expires_at; client spoofing "now_unix": 1 MUST still fail 403!
+        clock_val.store(expires + 100, Ordering::SeqCst);
+        let exp_ord_d =
+            session_order_digest(net, sym, &alice, Side::Buy, px, sz, TimeInForce::Gtc, false, 1);
+        let exp_ord_sig = hex_encode(&alice_session.sign_bip340(&exp_ord_d).unwrap());
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/order",
+            &format!(
+                "{{\"account_hex\":\"{alice_hex}\",\"side\":\"buy\",\"price\":{px},\"size\":{sz},\"tif\":\"gtc\",\"reduce_only\":false,\"session_key_hex\":\"{sk_hex}\",\"session_sig_hex\":\"{exp_ord_sig}\",\"nonce\":1,\"now_unix\":1}}"
+            ),
+        );
+        assert_eq!(st, 403, "B2 client now_unix must not bypass session expiry: {body}");
+        assert!(body.contains("expired"), "body: {body}");
+
+        // B2: Stale oracle attestation with spoofed client "now_unix" MUST still fail 403!
+        let stale_ts = now - 10; // > 120s behind clock_val (expires + 100 = now + 160)
+        let s1 = sign_oracle_attestation(&o1, net, sym, px, stale_ts).unwrap();
+        let s2 = sign_oracle_attestation(&o2, net, sym, px, stale_ts).unwrap();
+        let mk_att = |a: &OraclePriceAttestation| {
+            format!(
+                "{{\"oracle_pubkey_hex\":\"{}\",\"market_symbol\":\"{sym}\",\"mark_price\":{},\"timestamp_unix\":{},\"signature_hex\":\"{}\"}}",
+                hex_encode(&a.oracle_pubkey),
+                a.mark_price,
+                a.timestamp_unix,
+                hex_encode(&a.signature)
+            )
+        };
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/oracle/mark",
+            &format!(
+                "{{\"now_unix\":{stale_ts},\"attestations\":[{},{}]}}",
+                mk_att(&s1),
+                mk_att(&s2)
+            ),
+        );
+        assert_eq!(st, 403, "B2 client now_unix must not bypass oracle staleness: {body}");
+
+        // B3: Same-timestamp oracle oscillation rejected on second call via HTTP.
+        let live_ts = clock_val.load(Ordering::SeqCst);
+        let l1 = sign_oracle_attestation(&o1, net, sym, 100_000 * SCALE as u64, live_ts).unwrap();
+        let l2 = sign_oracle_attestation(&o2, net, sym, 100_100 * SCALE as u64, live_ts).unwrap();
+        let l3 = sign_oracle_attestation(&o3, net, sym, 99_500 * SCALE as u64, live_ts).unwrap();
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/oracle/mark",
+            &format!("{{\"attestations\":[{},{}]}}", mk_att(&l1), mk_att(&l2)),
+        );
+        assert_eq!(st, 200);
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/oracle/mark",
+            &format!("{{\"attestations\":[{},{}]}}", mk_att(&l2), mk_att(&l3)),
+        );
+        assert_eq!(st, 403, "B3 same-timestamp oscillation must fail 403: {body}");
+
+        // B1: Unauthenticated /session/revoke -> 403; valid owner-signed revoke -> 200.
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/session/revoke",
+            &format!("{{\"owner_hex\":\"{alice_hex}\",\"session_key_hex\":\"{sk_hex}\"}}"),
+        );
+        assert_eq!(st, 403, "B1 unauthenticated revoke must fail 403");
+        let rev_d = owner_session_revoke_digest(net, sym, &alice, &sk_pub, 3);
+        let rev_sig = hex_encode(&alice_owner.sign_bip340(&rev_d).unwrap());
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/session/revoke",
+            &format!(
+                "{{\"owner_hex\":\"{alice_hex}\",\"session_key_hex\":\"{sk_hex}\",\"nonce\":3,\"owner_sig_hex\":\"{rev_sig}\"}}"
+            ),
+        );
+        assert_eq!(st, 200, "valid revoke failed: {body}");
+
+        // B4: Duplicate Content-Length header -> 400 Bad Request.
+        let (st, body) = http_raw(
+            addr,
+            b"POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert_eq!(st, 400, "B4 duplicate Content-Length must return 400: {body}");
+
+        // B4: Malformed header line without ':' -> 400 Bad Request.
+        let (st, body) = http_raw(
+            addr,
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nMalformedHeaderLine\r\n\r\n",
+        );
+        assert_eq!(st, 400, "B4 malformed header must return 400: {body}");
+
+        // B4: Premature EOF mid-body -> 400 Bad Request.
+        let (st, body) = http_raw(
+            addr,
+            b"POST /liquidate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{\"a\":1}",
+        );
+        assert_eq!(st, 400, "B4 premature EOF must return 400: {body}");
+
+        // B4: Duplicate JSON object key -> 400 Bad Request.
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/liquidate",
+            &format!("{{\"account_hex\":\"{alice_hex}\",\"account_hex\":\"{alice_hex}\"}}"),
+        );
+        assert_eq!(st, 400, "B4 duplicate JSON key must return 400: {body}");
+        assert!(body.contains("duplicate JSON key"), "body: {body}");
+
+        // B4: Oversize attestations array (> MAX_ORACLE_QUORUM_SIZE) -> 400 Bad Request.
+        let many_atts = vec!["{}"; MAX_ORACLE_QUORUM_SIZE + 1].join(",");
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/oracle/mark",
+            &format!("{{\"attestations\":[{many_atts}]}}"),
+        );
+        assert_eq!(st, 400, "B4 oversize attestations must return 400: {body}");
+
+        // B4: Slowloris client holding open a partial request MUST NOT stall another client.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .unwrap();
+        let (st, body) = http_req(addr, "GET", "/health", "");
+        assert_eq!(st, 200, "B4 slowloris stalled concurrent client: {body}");
+        drop(slow);
 
         handle.shutdown();
     }
