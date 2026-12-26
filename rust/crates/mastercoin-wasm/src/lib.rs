@@ -25,7 +25,7 @@ use mastercoin_shielded::wallet_daemon::{HybridShieldedAddress, ShieldedWallet};
 use mastercoin_shielded::wallet_store::{
     decode_base64, decode_recovery_code, decrypt_wallet_bytes, encode_base64, encode_recovery_code,
     encrypt_wallet_bytes_with_salt, seed_fingerprint_hex, DEFAULT_KDF_ROUNDS,
-    MAX_WALLET_FILE_BYTES, MIN_BACKUP_PASSPHRASE_LEN,
+    MAX_KDF_ROUNDS, MAX_WALLET_FILE_BYTES, MIN_BACKUP_PASSPHRASE_LEN,
 };
 use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
@@ -33,6 +33,9 @@ use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, Mast
 const ABI_VERSION: u32 = 1;
 const MAX_WASM_INPUT_BYTES: usize = 256 * 1024;
 const MAX_OPEN_SESSIONS: usize = 16;
+/// Floor for KDF rounds on *newly sealed* vaults. Accepting a caller-chosen
+/// `kdf_rounds: 1` would make an exported MCW1 backup trivially brute-forceable.
+const MIN_NEW_VAULT_KDF_ROUNDS: u32 = 1_000;
 
 struct WasmWalletSession {
     root_seed: SecretBytes<32>,
@@ -51,6 +54,54 @@ fn next_handle() -> u32 {
     let id = *g;
     *g = id.wrapping_add(1).max(1);
     id
+}
+
+/// Volatile-wipe the heap bytes backing a secret-bearing `String`.
+fn wipe_string(s: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8 (NUL), so the `String` invariant
+    // holds while wiping; the caller then clears or drops the buffer.
+    let bytes = unsafe { s.as_mut_vec() };
+    zeroize_bytes(bytes);
+}
+
+/// A secret-bearing string (passphrase, entropy hex, mnemonic, recovery
+/// code) that volatile-wipes its heap buffer on drop, including on early
+/// `?` returns that plain `String` would leave in freed memory.
+struct SensitiveString(String);
+
+impl SensitiveString {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SensitiveString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SensitiveString {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+        self.0.clear();
+    }
+}
+
+// Registries that let the C ABI refuse double frees and length-mismatched
+// frees instead of reconstructing a `Box` from a hostile pointer/length pair
+// (which is heap corruption), and that bound `read_c_str` scans for buffers
+// the host really allocated with `wasm_alloc`.
+static ALLOCATIONS: OnceLock<Mutex<BTreeMap<usize, usize>>> = OnceLock::new();
+static RETURNED_STRINGS: OnceLock<Mutex<BTreeMap<usize, ()>>> = OnceLock::new();
+
+fn allocations() -> &'static Mutex<BTreeMap<usize, usize>> {
+    ALLOCATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn returned_strings() -> &'static Mutex<BTreeMap<usize, ()>> {
+    RETURNED_STRINGS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 fn json_escape(s: &str) -> String {
@@ -73,27 +124,49 @@ fn err_json(msg: &str) -> String {
     format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(msg))
 }
 
-fn to_c_string(s: String) -> *mut c_char {
-    let sanitized = if s.as_bytes().contains(&0) {
-        s.replace('\0', "")
-    } else {
-        s
-    };
-    match CString::new(sanitized) {
+fn to_c_string(mut s: String) -> *mut c_char {
+    // Copy into the `CString` first, then volatile-wipe the source buffer:
+    // wallet results can carry a mnemonic/recovery code and a plain drop
+    // would leave that copy in freed heap memory.
+    let ptr = match CString::new(s.as_str()) {
         Ok(cs) => cs.into_raw(),
         Err(_) => CString::new(r#"{"ok":false,"error":"internal CString error"}"#)
             .unwrap()
             .into_raw(),
-    }
+    };
+    wipe_string(&mut s);
+    returned_strings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr as usize, ());
+    ptr
 }
 
 fn read_c_str<'a>(ptr: *const c_char, label: &str) -> Result<&'a str, String> {
     if ptr.is_null() {
         return Err(format!("{label} pointer must not be null"));
     }
-    // SAFETY: Host passes a valid NUL-terminated UTF-8 string allocated via `wasm_alloc`.
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    let bytes = cstr.to_bytes();
+    let alloc_len = allocations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(ptr as usize))
+        .copied();
+    let bytes: &[u8] = if let Some(len) = alloc_len {
+        // SAFETY: `ptr`/`len` are a live `wasm_alloc` allocation, so the scan
+        // for the NUL terminator is bounded by the allocation itself. A host
+        // buffer with no NUL inside its allocation is refused here instead of
+        // being over-read by an unbounded `CStr::from_ptr` scan.
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+        CStr::from_bytes_until_nul(slice)
+            .map_err(|_| {
+                format!("{label} must be NUL-terminated within its wasm_alloc allocation")
+            })?
+            .to_bytes()
+    } else {
+        // SAFETY: Host passes a valid NUL-terminated UTF-8 string (the ABI
+        // contract); unregistered pointers keep the legacy unbounded scan.
+        unsafe { CStr::from_ptr(ptr) }.to_bytes()
+    };
     if bytes.len() > MAX_WASM_INPUT_BYTES {
         return Err(format!(
             "{label} exceeds maximum size ({MAX_WASM_INPUT_BYTES} bytes)"
@@ -118,49 +191,156 @@ where
 // Minimal strict JSON helpers (zero external deps)
 // ---------------------------------------------------------------------------
 
-fn find_json_key_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+/// Parse the JSON string token starting at `quote_idx`, returning the
+/// decoded string and the index just past the closing quote. Rejects raw
+/// control characters, bad escapes and lone surrogates; combines valid
+/// `\uD800-\uDBFF` + `\uDC00-\uDFFF` surrogate pairs.
+fn parse_json_string_token(json: &str, quote_idx: usize) -> Option<(String, usize)> {
     let bytes = json.as_bytes();
-    let needle = format!(r#""{key}""#);
-    let mut i = 0usize;
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escaped = false;
+    if bytes.get(quote_idx) != Some(&b'"') {
+        return None;
+    }
+    let parse_hex4 = |start: usize| -> Option<u32> {
+        let text = json.get(start..start + 4)?;
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(text, 16).ok()
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = quote_idx + 1;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'{' | b'[' => {
-                depth += 1;
+        match bytes[i] {
+            b'"' => return String::from_utf8(out).ok().map(|s| (s, i + 1)),
+            b'\\' => {
                 i += 1;
-            }
-            b'}' | b']' => {
-                depth -= 1;
-                i += 1;
-            }
-            b'"' => {
-                if depth == 1 && json[i..].starts_with(&needle) {
-                    let after_key = &json[i + needle.len()..];
-                    if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
-                        return Some(after_colon.trim_start());
+                let decoded = match *bytes.get(i)? {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let cp = parse_hex4(i + 1)?;
+                        i += 4;
+                        let scalar = if (0xD800..0xDC00).contains(&cp) {
+                            // High surrogate: a `\uDC00..=\uDFFF` must follow.
+                            if bytes.get(i + 1) != Some(&b'\\')
+                                || bytes.get(i + 2) != Some(&b'u')
+                            {
+                                return None;
+                            }
+                            let lo = parse_hex4(i + 3)?;
+                            if !(0xDC00..0xE000).contains(&lo) {
+                                return None;
+                            }
+                            i += 6;
+                            0x1_0000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                        } else if (0xDC00..0xE000).contains(&cp) {
+                            return None; // lone low surrogate
+                        } else {
+                            cp
+                        };
+                        char::from_u32(scalar)?
                     }
-                }
-                in_str = true;
-                i += 1;
+                    _ => return None,
+                };
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(decoded.encode_utf8(&mut buf).as_bytes());
             }
-            _ => i += 1,
+            0x00..=0x1F => return None,
+            b => out.push(b),
         }
+        i += 1;
     }
     None
+}
+
+#[derive(Clone, Copy)]
+struct JsonCtx {
+    is_object: bool,
+    expecting_key: bool,
+}
+
+/// Find a *top-level object key* (never a string value, a nested key, or a
+/// key-shaped substring inside a string) and return its raw value slice.
+/// Duplicate top-level keys fail closed (`None`) instead of disagreeing
+/// with strict parsers about which occurrence wins.
+fn find_json_key_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let mut stack: Vec<JsonCtx> = Vec::new();
+    let mut found: Option<usize> = None;
+    let mut matches = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let is_key = stack
+                    .last()
+                    .map(|c| c.is_object && c.expecting_key)
+                    .unwrap_or(false);
+                let (decoded, end) = parse_json_string_token(json, i)?;
+                if is_key {
+                    if let Some(top) = stack.last_mut() {
+                        top.expecting_key = false;
+                    }
+                    if stack.len() == 1 && decoded == key {
+                        matches += 1;
+                        let mut j = end;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if bytes.get(j) != Some(&b':') {
+                            return None;
+                        }
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if matches == 1 {
+                            found = Some(j);
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+            b'{' => stack.push(JsonCtx {
+                is_object: true,
+                expecting_key: true,
+            }),
+            b'[' => stack.push(JsonCtx {
+                is_object: false,
+                expecting_key: false,
+            }),
+            b'}' | b']' => {
+                stack.pop();
+            }
+            b':' => {
+                if let Some(top) = stack.last_mut() {
+                    if top.is_object {
+                        top.expecting_key = false;
+                    }
+                }
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut() {
+                    if top.is_object {
+                        top.expecting_key = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if matches != 1 {
+        return None;
+    }
+    found.map(|idx| &json[idx..])
 }
 
 fn json_str(json: &str, key: &str) -> Option<String> {
@@ -168,34 +348,7 @@ fn json_str(json: &str, key: &str) -> Option<String> {
     if !val.starts_with('"') {
         return None;
     }
-    let mut out = String::new();
-    let mut chars = val[1..].chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'b' => out.push('\u{0008}'),
-                'f' => out.push('\u{000C}'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let mut hex4 = String::with_capacity(4);
-                    for _ in 0..4 {
-                        hex4.push(chars.next()?);
-                    }
-                    let cp = u32::from_str_radix(&hex4, 16).ok()?;
-                    out.push(char::from_u32(cp)?);
-                }
-                _ => return None,
-            },
-            c => out.push(c),
-        }
-    }
-    None
+    parse_json_string_token(val, 0).map(|(decoded, _)| decoded)
 }
 
 fn json_u64(json: &str, key: &str) -> Option<u64> {
@@ -240,6 +393,42 @@ fn parse_hex_fixed<const N: usize>(s: &str, label: &str) -> Result<[u8; N], Stri
     Ok(arr)
 }
 
+/// KDF rounds for sealing a *new* vault (create/restore). An explicit but
+/// out-of-range request is refused rather than silently downgraded (or
+/// upgraded) to the default.
+fn parse_new_vault_kdf_rounds(params_json: &str) -> Result<u32, String> {
+    match json_u64(params_json, "kdf_rounds") {
+        None => Ok(DEFAULT_KDF_ROUNDS),
+        Some(v) => {
+            let rounds = u32::try_from(v).map_err(|_| {
+                format!(
+                    "kdf_rounds must be in {MIN_NEW_VAULT_KDF_ROUNDS}..={MAX_KDF_ROUNDS}"
+                )
+            })?;
+            if rounds < MIN_NEW_VAULT_KDF_ROUNDS || rounds > MAX_KDF_ROUNDS {
+                return Err(format!(
+                    "kdf_rounds must be in {MIN_NEW_VAULT_KDF_ROUNDS}..={MAX_KDF_ROUNDS} for a new vault"
+                ));
+            }
+            Ok(rounds)
+        }
+    }
+}
+
+/// Derive an unpredictable session handle from the (secret) root seed and a
+/// monotonic counter. Sequential handles (`1, 2, 3, ...`) are guessable by
+/// any script that can reach the WASM exports, and a handle is the only
+/// credential `wallet_subaddress`/`wallet_lock` check.
+fn derive_session_handle(root_seed: &[u8; 32], counter: u32) -> u32 {
+    let mut pre = Vec::with_capacity(32 + 32 + 4);
+    pre.extend_from_slice(b"Mastercoin:WasmSessionHandle:v1:");
+    pre.extend_from_slice(root_seed);
+    pre.extend_from_slice(&counter.to_be_bytes());
+    let digest = sha256(&pre);
+    zeroize_bytes(&mut pre);
+    u32::from_be_bytes(digest[..4].try_into().expect("sha256 is 32 bytes"))
+}
+
 fn insert_session(root_seed: SecretBytes<32>, pool_addr: String) -> Result<(u32, String, String), String> {
     let wallet = ShieldedWallet::from_seed(root_seed.as_bytes(), pool_addr);
     let unified = wallet.address().encode_unified()?;
@@ -250,9 +439,11 @@ fn insert_session(root_seed: SecretBytes<32>, pool_addr: String) -> Result<(u32,
             "maximum open webapp sessions ({MAX_OPEN_SESSIONS}) reached; lock an existing session first"
         ));
     }
-    let mut handle = next_handle();
-    while guard.contains_key(&handle) {
-        handle = handle.wrapping_add(1).max(1);
+    let mut counter = next_handle();
+    let mut handle = derive_session_handle(root_seed.as_bytes(), counter);
+    while handle == 0 || guard.contains_key(&handle) {
+        counter = counter.wrapping_add(1).max(1);
+        handle = derive_session_handle(root_seed.as_bytes(), counter);
     }
     guard.insert(handle, WasmWalletSession { root_seed });
     Ok((handle, unified, fp))
@@ -271,55 +462,78 @@ pub fn version_impl() -> String {
 }
 
 pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
-    let passphrase = json_str(params_json, "passphrase")
-        .ok_or_else(|| "missing required 'passphrase'".to_string())?;
+    let passphrase = SensitiveString(
+        json_str(params_json, "passphrase")
+            .ok_or_else(|| "missing required 'passphrase'".to_string())?,
+    );
     if passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN || passphrase.len() > 512 {
         return Err(format!(
             "passphrase must be {}..=512 characters",
             MIN_BACKUP_PASSPHRASE_LEN
         ));
     }
-    let entropy_hex = json_str(params_json, "entropy_hex")
-        .ok_or_else(|| "missing required 'entropy_hex' (64 hex chars from crypto.getRandomValues)".to_string())?;
+    let entropy_hex = SensitiveString(
+        json_str(params_json, "entropy_hex").ok_or_else(|| {
+            "missing required 'entropy_hex' (64 hex chars from crypto.getRandomValues)"
+                .to_string()
+        })?,
+    );
     let salt_hex = json_str(params_json, "salt_hex")
         .ok_or_else(|| "missing required 'salt_hex' (32 hex chars from crypto.getRandomValues)".to_string())?;
-    let mut seed = parse_hex_fixed::<32>(&entropy_hex, "entropy_hex")?;
+    let mut seed = parse_hex_fixed::<32>(entropy_hex.as_str(), "entropy_hex")?;
+    if seed.iter().all(|&b| b == 0) {
+        // An all-zero buffer is the signature of an unfilled
+        // `crypto.getRandomValues` buffer, and its BIP-39 phrase is public.
+        zeroize_bytes(&mut seed);
+        return Err(
+            "entropy_hex must not be all zero (check the crypto.getRandomValues entropy source)"
+                .to_string(),
+        );
+    }
     let salt = parse_hex_fixed::<16>(&salt_hex, "salt_hex")?;
-    let kdf_rounds = json_u64(params_json, "kdf_rounds")
-        .map(|v| u32::try_from(v).unwrap_or(DEFAULT_KDF_ROUNDS))
-        .unwrap_or(DEFAULT_KDF_ROUNDS);
+    let kdf_rounds = parse_new_vault_kdf_rounds(params_json)?;
     let pool_addr = json_str(params_json, "pool_addr")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:18700".to_string());
 
-    let mcw_bytes = encrypt_wallet_bytes_with_salt(&seed, &pool_addr, &passphrase, kdf_rounds, salt)?;
-    let mcw_b64 = encode_base64(&mcw_bytes);
+    let mcw_bytes =
+        encrypt_wallet_bytes_with_salt(&seed, &pool_addr, passphrase.as_str(), kdf_rounds, salt)?;
+    let mut mcw_b64 = encode_base64(&mcw_bytes);
     let mcw_sha = hex::encode(&sha256(&mcw_bytes));
-    let recovery_code = encode_recovery_code(&seed);
-    let mnemonic = bip39::seed32_to_mnemonic24(&seed);
+    let recovery_code = SensitiveString(encode_recovery_code(&seed));
+    let mnemonic = SensitiveString(bip39::seed32_to_mnemonic24(&seed));
 
     let root_seed = SecretBytes::new(seed);
     zeroize_bytes(&mut seed);
     let (handle, unified, fp) = insert_session(root_seed, pool_addr.clone())?;
 
-    Ok(format!(
-        r#"{{"ok":true,"handle":{handle},"address":"{}","mnemonic":"{}","recovery_code":"{recovery_code}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
+    let out = format!(
+        r#"{{"ok":true,"handle":{handle},"address":"{}","mnemonic":"{}","recovery_code":"{}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
         json_escape(&unified),
-        json_escape(&mnemonic),
+        json_escape(mnemonic.as_str()),
+        recovery_code.as_str(),
         mcw_bytes.len(),
         json_escape(&pool_addr)
-    ))
+    );
+    wipe_string(&mut mcw_b64);
+    Ok(out)
 }
 
 pub fn wallet_unlock_mcw_impl(params_json: &str) -> Result<String, String> {
-    let mcw_b64 = json_str(params_json, "mcw_base64")
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "missing required 'mcw_base64'".to_string())?;
-    let passphrase = json_str(params_json, "passphrase")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing required 'passphrase'".to_string())?;
-    let raw = decode_base64(&mcw_b64, MAX_WALLET_FILE_BYTES)?;
-    let stored = decrypt_wallet_bytes(&raw, &passphrase)?;
+    let mcw_b64 = SensitiveString(
+        json_str(params_json, "mcw_base64")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "missing required 'mcw_base64'".to_string())?,
+    );
+    let passphrase = SensitiveString(
+        json_str(params_json, "passphrase")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required 'passphrase'".to_string())?,
+    );
+    let mut raw = decode_base64(mcw_b64.as_str(), MAX_WALLET_FILE_BYTES)?;
+    let stored = decrypt_wallet_bytes(&raw, passphrase.as_str());
+    zeroize_bytes(&mut raw);
+    let stored = stored?;
     let pool_addr = json_str(params_json, "pool_addr")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(stored.pool_addr);
@@ -332,8 +546,10 @@ pub fn wallet_unlock_mcw_impl(params_json: &str) -> Result<String, String> {
 }
 
 pub fn wallet_restore_impl(params_json: &str) -> Result<String, String> {
-    let passphrase = json_str(params_json, "passphrase")
-        .ok_or_else(|| "missing required 'passphrase' to seal MCW1 vault".to_string())?;
+    let passphrase = SensitiveString(
+        json_str(params_json, "passphrase")
+            .ok_or_else(|| "missing required 'passphrase' to seal MCW1 vault".to_string())?,
+    );
     if passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN || passphrase.len() > 512 {
         return Err(format!(
             "passphrase must be {}..=512 characters",
@@ -343,20 +559,24 @@ pub fn wallet_restore_impl(params_json: &str) -> Result<String, String> {
     let salt_hex = json_str(params_json, "salt_hex")
         .ok_or_else(|| "missing required 'salt_hex' (32 hex chars)".to_string())?;
     let salt = parse_hex_fixed::<16>(&salt_hex, "salt_hex")?;
-    let kdf_rounds = json_u64(params_json, "kdf_rounds")
-        .map(|v| u32::try_from(v).unwrap_or(DEFAULT_KDF_ROUNDS))
-        .unwrap_or(DEFAULT_KDF_ROUNDS);
+    let kdf_rounds = parse_new_vault_kdf_rounds(params_json)?;
     let pool_addr = json_str(params_json, "pool_addr")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:18700".to_string());
 
-    let root_seed = if let Some(phrase) = json_str(params_json, "mnemonic").filter(|s| !s.trim().is_empty()) {
-        let mut arr = bip39::mnemonic_to_seed32(&phrase)?;
+    let root_seed = if let Some(phrase) = json_str(params_json, "mnemonic")
+        .filter(|s| !s.trim().is_empty())
+        .map(SensitiveString)
+    {
+        let mut arr = bip39::mnemonic_to_seed32(phrase.as_str())?;
         let sb = SecretBytes::new(arr);
         zeroize_bytes(&mut arr);
         sb
-    } else if let Some(code) = json_str(params_json, "recovery_code").filter(|s| !s.trim().is_empty()) {
-        decode_recovery_code(&code)?
+    } else if let Some(code) = json_str(params_json, "recovery_code")
+        .filter(|s| !s.trim().is_empty())
+        .map(SensitiveString)
+    {
+        decode_recovery_code(code.as_str())?
     } else {
         return Err("provide either 'mnemonic' (12/24-word BIP-39) or 'recovery_code' (mscseed1...)".to_string());
     };
@@ -364,20 +584,22 @@ pub fn wallet_restore_impl(params_json: &str) -> Result<String, String> {
     let mcw_bytes = encrypt_wallet_bytes_with_salt(
         root_seed.as_bytes(),
         &pool_addr,
-        &passphrase,
+        passphrase.as_str(),
         kdf_rounds,
         salt,
     )?;
-    let mcw_b64 = encode_base64(&mcw_bytes);
+    let mut mcw_b64 = encode_base64(&mcw_bytes);
     let mcw_sha = hex::encode(&sha256(&mcw_bytes));
     let (handle, unified, fp) = insert_session(root_seed, pool_addr.clone())?;
 
-    Ok(format!(
+    let out = format!(
         r#"{{"ok":true,"handle":{handle},"address":"{}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
         json_escape(&unified),
         mcw_bytes.len(),
         json_escape(&pool_addr)
-    ))
+    );
+    wipe_string(&mut mcw_b64);
+    Ok(out)
 }
 
 pub fn wallet_lock_impl(handle: u32) -> Result<String, String> {
@@ -517,14 +739,37 @@ pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
     let mut buf = vec![0u8; len].into_boxed_slice();
     let ptr = buf.as_mut_ptr();
     std::mem::forget(buf);
+    allocations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr as usize, len);
     ptr
 }
 
 #[no_mangle]
 pub extern "C" fn wasm_free(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 || len > MAX_WASM_INPUT_BYTES + 1 {
+    if ptr.is_null() {
         return;
     }
+    // Only free a live, registered allocation at its exact allocation
+    // length. A mismatched length, an unknown pointer or a second free is
+    // refused (the allocation leaks) rather than reconstructing a `Box`
+    // with a hostile layout, which would corrupt the heap.
+    let registered = {
+        let mut guard = allocations().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&(ptr as usize)) {
+            Some(&alloc_len) if alloc_len == len => {
+                guard.remove(&(ptr as usize));
+                true
+            }
+            _ => false,
+        }
+    };
+    if !registered {
+        return;
+    }
+    // SAFETY: `ptr`/`len` are a live `wasm_alloc` allocation (checked above)
+    // and it has been removed from the registry, so this is its only free.
     let mut slice = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) };
     zeroize_bytes(&mut slice);
 }
@@ -534,6 +779,18 @@ pub extern "C" fn wasm_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
+    // Only free strings this module handed out, and only once: a foreign or
+    // already-freed pointer is refused instead of being double-freed.
+    let registered = returned_strings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(ptr as usize))
+        .is_some();
+    if !registered {
+        return;
+    }
+    // SAFETY: `ptr` came from `to_c_string`'s `CString::into_raw` (checked
+    // above) and has been removed from the registry, so this is its only free.
     let mut bytes = unsafe { CString::from_raw(ptr) }.into_bytes_with_nul();
     zeroize_bytes(&mut bytes);
 }
@@ -645,5 +902,164 @@ mod tests {
         assert_eq!(json_str(&restored, "address").unwrap(), addr);
         let h3 = json_u64(&restored, "handle").unwrap() as u32;
         let _ = take(wasm_wallet_lock(h3));
+    }
+
+    #[test]
+    fn adversarial_json_value_as_key_spoof_and_duplicates() {
+        // A top-level string *value* equal to the key name, followed by a
+        // colon (malformed JSON), must not shadow the real key.
+        assert_eq!(
+            json_str(
+                r#"{"x":"passphrase" : "SPOOFED","passphrase":"real-pass"}"#,
+                "passphrase"
+            )
+            .as_deref(),
+            Some("real-pass")
+        );
+        // Nested-object and in-string spoofs must not shadow the real key.
+        assert_eq!(
+            json_str(
+                r#"{"outer":{"passphrase":"evil"},"passphrase":"real-pass"}"#,
+                "passphrase"
+            )
+            .as_deref(),
+            Some("real-pass")
+        );
+        assert_eq!(
+            json_str(
+                r#"{"note":"\"passphrase\":\"evil\"","passphrase":"real-pass"}"#,
+                "passphrase"
+            )
+            .as_deref(),
+            Some("real-pass")
+        );
+        // Duplicate top-level keys are a parser differential: fail closed.
+        assert_eq!(
+            json_str(
+                r#"{"passphrase":"first","passphrase":"second"}"#,
+                "passphrase"
+            ),
+            None
+        );
+        // A unicode-escaped key is the same key after JSON decoding.
+        assert_eq!(
+            json_str(r#"{"\u0070assphrase":"escaped-key"}"#, "passphrase").as_deref(),
+            Some("escaped-key")
+        );
+    }
+
+    #[test]
+    fn adversarial_json_surrogate_pairs_and_control_chars() {
+        assert_eq!(
+            json_str(r#"{"passphrase":"a\uD83D\uDE00b"}"#, "passphrase").as_deref(),
+            Some("a\u{1F600}b")
+        );
+        // Lone surrogates are not valid scalar values.
+        assert_eq!(
+            json_str(r#"{"passphrase":"a\uD83Db"}"#, "passphrase"),
+            None
+        );
+        assert_eq!(
+            json_str(r#"{"passphrase":"a\uDE00b"}"#, "passphrase"),
+            None
+        );
+        // Raw (unescaped) control characters inside a string are invalid JSON.
+        assert_eq!(
+            json_str("{\"passphrase\":\"a\nb\"}", "passphrase"),
+            None
+        );
+    }
+
+    #[test]
+    fn adversarial_wallet_create_rejects_zero_entropy_and_weak_kdf() {
+        let zero_entropy = format!(
+            r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
+            "00".repeat(32),
+            "11".repeat(16)
+        );
+        assert!(
+            wallet_create_impl(&zero_entropy).is_err(),
+            "all-zero (uninitialised) entropy must be refused"
+        );
+        for rounds in ["1", "999", "4294967296", "5000001"] {
+            let weak = format!(
+                r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":{rounds}}}"#,
+                "42".repeat(32),
+                "11".repeat(16)
+            );
+            if let Ok(created) = wallet_create_impl(&weak) {
+                if let Some(h) = json_u64(&created, "handle") {
+                    let _ = wallet_lock_impl(h as u32);
+                }
+                panic!("kdf_rounds={rounds} must be refused for a new vault");
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_session_handles_are_not_a_predictable_sequence() {
+        let mk = |entropy: &str| {
+            let req = format!(
+                r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
+                entropy,
+                "11".repeat(16)
+            );
+            let created = wallet_create_impl(&req).expect("create wallet");
+            json_u64(&created, "handle").expect("handle") as u32
+        };
+        let h1 = mk(&"42".repeat(32));
+        let h2 = mk(&"43".repeat(32));
+        let _ = wallet_lock_impl(h1);
+        let _ = wallet_lock_impl(h2);
+        assert_ne!(h1, 0);
+        assert_ne!(h2, 0);
+        assert_ne!(h1, h2);
+        assert_ne!(
+            h2,
+            h1.wrapping_add(1),
+            "session handles must not be a guessable +1 sequence (got {h1}, {h2})"
+        );
+        assert_ne!(h1, 1, "first session handle must not be the guessable 1");
+    }
+
+    #[test]
+    fn adversarial_sensitive_string_wipe_zeroes_buffer() {
+        let mut s = String::from("correct horse battery staple");
+        wipe_string(&mut s);
+        assert!(s.as_bytes().iter().all(|&b| b == 0));
+        let sensitive = SensitiveString(String::from("hunter2-hunter2"));
+        assert_eq!(sensitive.as_str(), "hunter2-hunter2");
+        assert_eq!(&*sensitive, "hunter2-hunter2");
+    }
+
+    #[test]
+    fn adversarial_wasm_free_rejects_mismatched_len_and_double_free() {
+        let ptr = wasm_alloc(16);
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` is a live 16-byte `wasm_alloc` allocation.
+        unsafe { std::ptr::write(ptr, 0xA5) };
+        wasm_free(ptr, 8);
+        // SAFETY: the mismatched free above must have been refused, so the
+        // allocation is still live and readable.
+        assert_eq!(unsafe { std::ptr::read(ptr) }, 0xA5);
+        wasm_free(ptr, 16);
+        wasm_free(ptr, 16);
+
+        let str_ptr = wasm_version();
+        let text = take(str_ptr);
+        assert!(text.contains("\"ok\":true"), "text: {text}");
+        wasm_free_string(str_ptr);
+    }
+
+    #[test]
+    fn adversarial_unterminated_wasm_alloc_input_is_bounded() {
+        let ptr = wasm_alloc(8);
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` is a live 8-byte `wasm_alloc` allocation; fill it
+        // with no NUL terminator at all.
+        unsafe { std::ptr::copy_nonoverlapping(b"AAAAAAAA".as_ptr(), ptr, 8) };
+        let out = take(wasm_validate_address(ptr as *const c_char));
+        assert!(out.contains("\"ok\":false"), "out: {out}");
+        wasm_free(ptr, 8);
     }
 }
