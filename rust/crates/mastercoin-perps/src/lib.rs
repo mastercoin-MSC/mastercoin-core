@@ -27,6 +27,7 @@
 
 pub mod oracle;
 pub mod server;
+pub mod solvency;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
