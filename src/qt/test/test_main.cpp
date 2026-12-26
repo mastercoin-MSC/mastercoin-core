@@ -14,6 +14,7 @@
 #include <qt/test/optiontests.h>
 #include <qt/test/rpcnestedtests.h>
 #include <qt/test/themetests.h>
+#include <qt/test/txhistorytests.h>
 #include <qt/test/uritests.h>
 #include <test/util/setup_common.h>
 
@@ -103,6 +104,9 @@ int main(int argc, char* argv[])
 
     URITests test1;
     num_test_failures += QTest::qExec(&test1);
+
+    TXHistoryTests test_txhistory;
+    num_test_failures += QTest::qExec(&test_txhistory);
 
     RPCNestedTests test3(app.node());
     num_test_failures += QTest::qExec(&test3);

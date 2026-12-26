@@ -11,6 +11,7 @@ TEST_QT_MOC_CPP = \
   qt/test/moc_optiontests.cpp \
   qt/test/moc_rpcnestedtests.cpp \
   qt/test/moc_themetests.cpp \
+  qt/test/moc_txhistorytests.cpp \
   qt/test/moc_uritests.cpp
 
 if ENABLE_WALLET
@@ -26,6 +27,7 @@ TEST_QT_H = \
   qt/test/optiontests.h \
   qt/test/rpcnestedtests.h \
   qt/test/themetests.h \
+  qt/test/txhistorytests.h \
   qt/test/uritests.h \
   qt/test/util.h \
   qt/test/wallettests.h
@@ -41,6 +43,7 @@ qt_test_test_omnicore_qt_SOURCES = \
   qt/test/rpcnestedtests.cpp \
   qt/test/test_main.cpp \
   qt/test/themetests.cpp \
+  qt/test/txhistorytests.cpp \
   qt/test/uritests.cpp \
   qt/test/util.cpp \
   $(TEST_QT_H)
