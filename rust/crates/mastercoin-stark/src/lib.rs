@@ -35,6 +35,7 @@ pub mod poseidon2_merkle_air;
 pub mod proof_inspect;
 pub mod prover;
 pub mod public_inputs;
+pub mod recursive_aggregator;
 pub mod recursive_fri_air;
 pub mod recursive_ood_air;
 pub mod recursive_sponge_air;
@@ -72,6 +73,13 @@ pub use poseidon2_merkle_air::{
     Poseidon2MerkleOpening,
 };
 pub use prover::prove_private_transfer;
+pub use recursive_aggregator::{
+    compute_aggregate_binding_digest, decode_recursive_aggregate_proof,
+    encode_recursive_aggregate_proof, extract_real_inner_merkle_openings,
+    prove_recursive_inner_batch, verify_recursive_inner_batch, RecursiveAggregateInnerClaim,
+    RecursiveAggregateProof, AGG_PROOF_MAGIC, AGG_PROOF_VERSION, MAX_RECURSIVE_AGG_BATCH,
+    MAX_RECURSIVE_AGG_PROOF_BYTES,
+};
 pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};
 pub use recursive_fri_air::{
     build_fri_fold_air_trace, build_fri_fold_periodic_columns, build_fri_fold_public_inputs,
