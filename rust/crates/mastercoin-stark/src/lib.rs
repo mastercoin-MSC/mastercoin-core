@@ -23,6 +23,9 @@ pub mod batch_prover;
 pub mod batch_verifier;
 pub mod config;
 pub mod digest;
+pub mod inner_codec;
+pub mod inner_config;
+pub mod inner_stark;
 pub mod keccak;
 pub mod params;
 pub mod poseidon2;
@@ -48,6 +51,14 @@ pub use batch_codec::{
 pub use batch_prover::{prove_private_batch, BatchTransferInput};
 pub use batch_verifier::verify_batch_stark_proof;
 pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDigest};
+pub use inner_codec::{
+    decode_inner_proof, encode_inner_proof, parse_inner_proof_degree_bits,
+    with_inner_proof_degree_bits, INNER_PROOF_MAGIC,
+};
+pub use inner_stark::{
+    build_inner_public_inputs, prove_inner_private_transfer, verify_inner_batch_parallel,
+    verify_inner_private_transfer, InnerBatchVerificationReport,
+};
 pub use prover::prove_private_transfer;
 pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
