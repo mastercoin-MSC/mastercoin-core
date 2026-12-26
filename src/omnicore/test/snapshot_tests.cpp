@@ -751,4 +751,116 @@ BOOST_AUTO_TEST_CASE(snapshot_boot2_marker_skips_precutover_tx_checkpoints)
     BOOST_CHECK_EQUAL(pDbSpInfo->getSnapshotCutover(), -1);
 }
 
+BOOST_AUTO_TEST_CASE(snapshot_manifest_strict_integer_and_hash_parsing)
+{
+    PopulateState(*this);
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    std::string error;
+    BOOST_REQUIRE(ExportSnapshot(dir, tip, error));
+
+    const fs::path manifestPath = dir / "manifest.txt";
+    const std::vector<std::string> origLines = ReadLines(manifestPath);
+    SnapshotManifest parsed;
+
+    // 1. Trailing garbage in integer fields must fail closed (no silent std::stoi truncation).
+    WriteLines(manifestPath, origLines);
+    EditManifestValue(dir, "cutover_height", "100garbage");
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    WriteLines(manifestPath, origLines);
+    EditManifestValue(dir, "format_version", "1extra");
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    // 2. Overflowing (> UINT32_MAX) or trailing-garbage property id in balances_hash.<id> must fail closed.
+    WriteLines(manifestPath, origLines);
+    {
+        std::ofstream out(manifestPath, std::ios::app);
+        out << "balances_hash.4294967296=" << std::string(64, 'a') << "\n";
+    }
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    WriteLines(manifestPath, origLines);
+    {
+        std::ofstream out(manifestPath, std::ios::app);
+        out << "balances_hash.3abc=" << std::string(64, 'a') << "\n";
+    }
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    // 3. Short, oversized, or non-hex hashes must fail closed (no silent uint256S zero-padding).
+    WriteLines(manifestPath, origLines);
+    EditManifestValue(dir, "consensus_hash", "deadbeef");
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    WriteLines(manifestPath, origLines);
+    EditManifestValue(dir, "state_hash", std::string(64, 'z'));
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    WriteLines(manifestPath, origLines);
+    EditManifestValue(dir, "metadex_hash", "not-a-hash");
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    WriteLines(manifestPath, origLines);
+    EditManifestValue(dir, "file.spinfo.dat", "short");
+    BOOST_CHECK(!ReadSnapshotManifest(dir, parsed, error));
+
+    // Original manifest still parses cleanly.
+    WriteLines(manifestPath, origLines);
+    BOOST_CHECK(ReadSnapshotManifest(dir, parsed, error));
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_spinfo_crlf_accepted_and_malformed_spinfo_preserves_live_state)
+{
+    const uint256 replayHash = PopulateState(*this);
+    const uint256 oracleHash = GetSnapshotStateHash();
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    std::string error;
+    BOOST_REQUIRE(ExportSnapshot(dir, tip, error));
+
+    const fs::path spinfoPath = dir / "spinfo.dat";
+    const std::vector<std::string> origSpLines = ReadLines(spinfoPath);
+
+    // 1. CRLF line endings in spinfo.dat must import cleanly when rehashed.
+    {
+        std::ofstream out(spinfoPath, std::ios::binary | std::ios::trunc);
+        for (const std::string& l : origSpLines) out << l << "\r\n";
+    }
+    RehashManifestFileEntry(dir, "spinfo.dat");
+    mp_tally_map.clear();
+    pDbSpInfo->Clear();
+    int importedHeight = -1;
+    BOOST_REQUIRE_MESSAGE(ImportSnapshot(dir, oracleHash, true, tip->nHeight, importedHeight, error), error);
+    BOOST_CHECK_EQUAL(importedHeight, tip->nHeight);
+    BOOST_CHECK(GetConsensusHash() == replayHash);
+
+    // 2. Malformed spinfo.dat (even with repaired hashes) must fail BEFORE pDbSpInfo->Clear(),
+    //    leaving live pDbSpInfo and balances completely untouched.
+    const std::vector<std::string> badPayloads = {
+        "4294967299 7b7d",       // > UINT32_MAX property ID (would truncate to 3)
+        "3abc 7b7d",             // trailing garbage after property ID
+        "3 not-valid-hex!",      // non-hex payload
+        "3 abc",                 // odd-length hex payload
+    };
+    for (const std::string& badLine : badPayloads) {
+        std::vector<std::string> tampered = origSpLines;
+        for (std::string& l : tampered) {
+            if (!l.empty() && l[0] != '!' && l[0] != '#') {
+                l = badLine;
+                break;
+            }
+        }
+        WriteLines(spinfoPath, tampered);
+        RehashEmbedded(spinfoPath);
+        RehashManifestFileEntry(dir, "spinfo.dat");
+
+        int badHeight = -1;
+        BOOST_CHECK(!ImportSnapshot(dir, oracleHash, true, tip->nHeight, badHeight, error));
+        BOOST_CHECK_EQUAL(badHeight, -1);
+        // Existing live state and SP database survived intact.
+        BOOST_CHECK_EQUAL(GetTokenBalance(ADDR_ALICE, g_property, BALANCE), 7000);
+        CMPSPInfo::Entry liveSp;
+        BOOST_REQUIRE(pDbSpInfo->getSP(g_property, liveSp));
+        BOOST_CHECK_EQUAL(liveSp.name, "SnapshotTest");
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
