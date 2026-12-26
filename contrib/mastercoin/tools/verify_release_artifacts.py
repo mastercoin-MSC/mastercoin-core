@@ -50,6 +50,7 @@ import argparse
 import hashlib
 import json
 import re
+import stat
 import sys
 import tarfile
 import zipfile
@@ -199,14 +200,25 @@ def _is_bundle_root_dir(prefix: str, name: str) -> bool:
 
 def _rel_member(prefix: str, name: str) -> str | None:
     """Member path relative to the bundle root, or None if unsafe/foreign."""
+    if "\x00" in name or "\\" in name:
+        return None
     cleaned = name[2:] if name.startswith("./") else name
     if cleaned.startswith(prefix + "/"):
         cleaned = cleaned[len(prefix) + 1:]
     parts = cleaned.split("/")
     if (not cleaned or cleaned.startswith("/") or ".." in parts
+            or "." in parts or ":" in parts[0]
             or len(cleaned) > MAX_NAME_LEN):
         return None
     return cleaned
+
+
+def _zip_entry_sha256(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+    digest = hashlib.sha256()
+    with zf.open(info, "r") as handle:
+        for chunk in iter(lambda: handle.read(CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _check_member_set(rep: Report, bundle: str, prefix_label: str,
@@ -222,6 +234,8 @@ def _check_member_set(rep: Report, bundle: str, prefix_label: str,
 
 def check_tar_contents(path: Path, platform: str, rep: Report) -> None:
     prefix = path.name[:-len(".tar.gz")]
+    ext = _ext(platform)
+    allowed_alias_paths = {f"bin/{alias}{ext}" for alias, _ in ALIASES}
     present: set[str] = set()
     alias_links: dict[str, str] = {}
     try:
@@ -242,14 +256,32 @@ def check_tar_contents(path: Path, platform: str, rep: Report) -> None:
                     continue
                 if member.isdir():
                     continue
-                present.add(rel)
-                if member.issym() or member.islnk():
+                if rel in present:
+                    rep.error(f"contents: {path.name} has duplicate member "
+                              f"{rel!r}")
+                    continue
+                if member.islnk():
+                    rep.error(f"contents: {path.name} contains disallowed "
+                              f"hardlink {rel!r} -> {member.linkname!r}")
+                    continue
+                if member.issym():
+                    if rel not in allowed_alias_paths:
+                        rep.error(f"contents: {path.name} contains disallowed "
+                                  f"non-alias symlink {rel!r} -> "
+                                  f"{member.linkname!r}")
+                        continue
+                    present.add(rel)
                     alias_links[rel] = member.linkname
+                    continue
+                if not member.isreg():
+                    rep.error(f"contents: {path.name} contains non-regular "
+                              f"special member {rel!r}")
+                    continue
+                present.add(rel)
     except (tarfile.TarError, OSError, EOFError) as exc:
         rep.error(f"contents: cannot read {path.name} as a tar.gz: {exc}")
         return
     _check_member_set(rep, path.name, "", present, platform)
-    ext = _ext(platform)
     for alias, primary in ALIASES:
         rel = f"bin/{alias}{ext}"
         if rel not in present:
@@ -265,7 +297,13 @@ def check_tar_contents(path: Path, platform: str, rep: Report) -> None:
 def check_zip_contents(path: Path, platform: str, rep: Report) -> None:
     prefix = path.name[:-len(".zip")]
     present: set[str] = set()
-    crc: dict[str, tuple[int, int]] = {}
+    infos_by_rel: dict[str, zipfile.ZipInfo] = {}
+    alias_hashes: dict[str, str] = {}
+    alias_watch = {
+        f"bin/{name}.exe"
+        for pair in ALIASES
+        for name in pair
+    }
     try:
         with zipfile.ZipFile(path) as zf:
             infos = zf.infolist()
@@ -283,18 +321,29 @@ def check_zip_contents(path: Path, platform: str, rep: Report) -> None:
                     continue
                 if info.is_dir():
                     continue
+                if rel in present:
+                    rep.error(f"contents: {path.name} has duplicate member "
+                              f"{rel!r}")
+                    continue
+                mode = info.external_attr >> 16
+                if mode and stat.S_ISLNK(mode):
+                    rep.error(f"contents: {path.name} contains disallowed "
+                              f"zip symlink {rel!r}")
+                    continue
                 present.add(rel)
-                crc[rel] = (info.CRC, info.file_size)
+                infos_by_rel[rel] = info
+                if rel in alias_watch:
+                    alias_hashes[rel] = _zip_entry_sha256(zf, info)
     except (zipfile.BadZipFile, OSError, EOFError) as exc:
         rep.error(f"contents: cannot read {path.name} as a zip: {exc}")
         return
     _check_member_set(rep, path.name, "", present, platform)
     for alias, primary in ALIASES:
         alias_rel, primary_rel = f"bin/{alias}.exe", f"bin/{primary}.exe"
-        if alias_rel not in crc:
+        if alias_rel not in infos_by_rel:
             rep.error(f"contents: {path.name} is missing alias {alias_rel}")
-        elif primary_rel in crc \
-                and crc[alias_rel] != crc[primary_rel]:
+        elif primary_rel in infos_by_rel \
+                and alias_hashes.get(alias_rel) != alias_hashes.get(primary_rel):
             rep.error(f"contents: {path.name} alias {alias_rel} differs "
                       f"from {primary_rel} (Windows aliases are copies)")
 
@@ -320,12 +369,16 @@ def check_extracted_layout(directory: Path, rep: Report) -> None:
             continue
         if alias_path.is_symlink():
             try:
-                target = alias_path.resolve().name
+                resolved_alias = alias_path.resolve(strict=True)
+                resolved_primary = primary_path.resolve(strict=True)
             except OSError:
-                target = ""
-            if target != f"{primary}{ext}":
-                rep.error(f"contents: alias bin/{alias}{ext} resolves to "
-                          f"{target!r}, expected {primary}{ext!r}")
+                resolved_alias = None
+                resolved_primary = None
+            if (resolved_alias is None or resolved_primary is None
+                    or primary_path.is_symlink()
+                    or resolved_alias != resolved_primary):
+                rep.error(f"contents: alias bin/{alias}{ext} resolves outside "
+                          f"bin/{primary}{ext}")
         elif primary_path.is_file():
             try:
                 if sha256_file(alias_path) != sha256_file(primary_path):
@@ -478,7 +531,9 @@ def verify(directory: Path, tag: str | None = None, platform: str = "all",
             rep.warn(f"SHA256SUMS: per-bundle {name}.sha256 not present")
             continue
         sub = parse_sha256sums(per_bundle, rep)
-        if name in sub and name in entries and sub[name] != entries[name]:
+        if set(sub.keys()) != {name}:
+            rep.error(f"SHA256SUMS: {name}.sha256 must list only {name}")
+        elif name in entries and sub[name] != entries[name]:
             rep.error(f"SHA256SUMS: {name}.sha256 disagrees with SHA256SUMS")
 
     _check_signature(directory, rep, allow_unsigned)

@@ -364,6 +364,31 @@ def authorize_and_execute_signing(
     return sign_callback(manifest)
 
 
+def _no_duplicate_keys_hook(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ManifestValidationError(f"duplicate JSON key '{k}' in manifest")
+        obj[k] = v
+    return obj
+
+
+def _reject_json_constant(token):
+    raise ManifestValidationError(f"non-standard JSON constant '{token}' is not allowed")
+
+
+def parse_manifest_json(raw_text):
+    """Strictly parse a manifest JSON string, rejecting duplicate keys and NaN/Infinity."""
+    try:
+        return json.loads(
+            raw_text,
+            object_pairs_hook=_no_duplicate_keys_hook,
+            parse_constant=_reject_json_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ManifestValidationError(f"invalid JSON: {exc}") from exc
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Validate an ActivationApprovalManifest against consensus rules before steward signing."
@@ -395,9 +420,9 @@ def main(argv=None):
         return 2
 
     try:
-        manifest = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        print(f"REFUSED: invalid JSON in '{args.manifest}': {exc}", file=sys.stderr)
+        manifest = parse_manifest_json(raw_text)
+    except ManifestValidationError as exc:
+        print(f"REFUSED: {exc} in '{args.manifest}'", file=sys.stderr)
         return 2
 
     def _cli_sign_noop(approved_manifest):
