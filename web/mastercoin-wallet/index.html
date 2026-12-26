@@ -139,6 +139,28 @@
       </section>
     </section>
 
+    <!-- OFFLINE BITCOIN L1 ANCHOR VERIFIER (WORKS PRE-WASM / NO NETWORK) -->
+    <section id="view-l1-verifier" class="card">
+      <div class="row-between">
+        <div>
+          <span class="badge">OFFLINE VERIFIER · BITCOIN L1 OP_RETURN</span>
+          <h2 class="section-title">Bitcoin L1 Anchor Inspector (<code>MCPP1</code> · <code>MCPR1</code> · <code>DCAN</code>)</h2>
+        </div>
+      </div>
+      <p class="muted">
+        Paste any raw <code>MCPP1</code> (76B Private Perps solvency checkpoint), <code>MCPR1</code> (72B Issuer Proof-of-Reserve),
+        <code>DCAN</code> (65B Ductor STH witness), or full Bitcoin Class C <code>OP_RETURN</code> <code>scriptPubKey</code> hex to verify invariants locally offline.
+      </p>
+      <label>Anchor Payload or Class C <code>OP_RETURN</code> Script Hex
+        <textarea id="anchor-hex-input" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" class="mono" placeholder="Paste hex (with or without 0x prefix)..."></textarea>
+      </label>
+      <div class="row">
+        <button id="btn-verify-anchor" type="button" class="btn primary">Verify L1 Anchor Offline</button>
+        <button id="btn-clear-anchor" type="button" class="btn">Clear</button>
+      </div>
+      <pre id="anchor-verify-output" class="mono-box hidden"></pre>
+    </section>
+
     <!-- NATIVE DESKTOP & MOBILE BUILD AVAILABILITY -->
     <section id="view-downloads" class="card">
       <div class="row-between">

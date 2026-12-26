@@ -210,7 +210,206 @@ function refreshEstimate() {
   }
 }
 
+function bytesToHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isAllZero(bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function unwrapOmniAnydataScript(scriptBytes) {
+  if (scriptBytes.length > 83) {
+    return { ok: false, error: `OP_RETURN script length ${scriptBytes.length} exceeds 83-byte MAX_OP_RETURN_RELAY` };
+  }
+  if (scriptBytes.length < 2 || scriptBytes[0] !== 0x6a) {
+    return { ok: false, error: "scriptPubKey must start with OP_RETURN (0x6a)" };
+  }
+  const op = scriptBytes[1];
+  let pushLen = 0;
+  let offset = 0;
+  if (op >= 1 && op <= 75) {
+    pushLen = op;
+    offset = 2;
+  } else if (op === 0x4c) {
+    if (scriptBytes.length < 3) {
+      return { ok: false, error: "Truncated OP_PUSHDATA1 in OP_RETURN" };
+    }
+    pushLen = scriptBytes[2];
+    if (pushLen <= 75) {
+      return { ok: false, error: "Non-minimal OP_PUSHDATA1 encoding" };
+    }
+    offset = 3;
+  } else {
+    return { ok: false, error: `Unsupported OP_RETURN push opcode 0x${op.toString(16)}` };
+  }
+  if (offset + pushLen !== scriptBytes.length) {
+    return { ok: false, error: "OP_RETURN push length mismatch" };
+  }
+  const pushed = scriptBytes.subarray(offset);
+  // "omni" (0x6f 0x6d 0x6e 0x69) + ver=0 (0x00 0x00) + type=200 (0x00 0xc8)
+  if (
+    pushed.length < 8 ||
+    pushed[0] !== 0x6f ||
+    pushed[1] !== 0x6d ||
+    pushed[2] !== 0x6e ||
+    pushed[3] !== 0x69
+  ) {
+    return { ok: false, error: "OP_RETURN push missing 'omni' Class C prefix" };
+  }
+  if (pushed[4] !== 0x00 || pushed[5] !== 0x00 || pushed[6] !== 0x00 || pushed[7] !== 0xc8) {
+    return { ok: false, error: "Expected Omni AnyData header (ver=0, type=200)" };
+  }
+  return { ok: true, body: pushed.subarray(8) };
+}
+
+export function verifyL1AnchorHex(rawHex) {
+  if (typeof rawHex !== "string" || rawHex.includes("\0")) {
+    return { ok: false, error: "payload_hex must be a non-empty hex string without NUL bytes" };
+  }
+  const clean = rawHex.trim().toLowerCase().replace(/^0x/, "");
+  if (clean.length === 0 || clean.length > 512 || clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) {
+    return { ok: false, error: "payload_hex must be valid even-length hex <= 256 bytes" };
+  }
+  let bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  let unwrappedClassC = false;
+  if (bytes.length >= 10 && bytes[0] === 0x6a) {
+    const unwrapped = unwrapOmniAnydataScript(bytes);
+    if (!unwrapped.ok) return unwrapped;
+    bytes = unwrapped.body;
+    unwrappedClassC = true;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // 1. MCPP1 (76 bytes): Mastercoin Private Perps L1 Solvency Checkpoint
+  if (bytes.length === 76 && bytes[0] === 0x4d && bytes[1] === 0x43 && bytes[2] === 0x50 && bytes[3] === 0x50 && bytes[4] === 0x31) {
+    if (bytes[5] !== 1) return { ok: false, error: `Unsupported MCPP1 version ${bytes[5]}` };
+    const epoch = view.getBigUint64(6, false);
+    const stateRoot = bytes.subarray(14, 46);
+    const markPrice = view.getBigUint64(46, false);
+    const vaultReserves = view.getBigUint64(54, false);
+    const insuranceFund = view.getBigUint64(62, false);
+    const accountCount = view.getUint32(70, false);
+    const protocolFeeBps = view.getUint16(74, false);
+    if (epoch === 0n) return { ok: false, error: "MCPP1 epoch must be >= 1" };
+    if (isAllZero(stateRoot)) return { ok: false, error: "MCPP1 state_root must be non-zero" };
+    if (markPrice === 0n) return { ok: false, error: "MCPP1 mark_price must be > 0" };
+    if (protocolFeeBps !== 0) {
+      return { ok: false, error: `MCPP1 zero-tollman violation: protocol_fee_bps=${protocolFeeBps} != 0` };
+    }
+    if (insuranceFund > vaultReserves) {
+      return { ok: false, error: "MCPP1 insurance_fund exceeds vault_reserves" };
+    }
+    return {
+      ok: true,
+      result: {
+        kind: "MCPP1",
+        version: 1,
+        unwrapped_class_c: unwrappedClassC,
+        epoch: epoch.toString(10),
+        state_root_hex: bytesToHex(stateRoot),
+        mark_price: markPrice.toString(10),
+        vault_reserves_atomic: vaultReserves.toString(10),
+        insurance_fund_atomic: insuranceFund.toString(10),
+        account_count: accountCount,
+        protocol_fee_bps: 0,
+      },
+    };
+  }
+
+  // 2. MCPR1 (72 bytes): Mastercoin Issuer Proof-of-Reserve Anchor
+  if (bytes.length === 72 && bytes[0] === 0x4d && bytes[1] === 0x43 && bytes[2] === 0x50 && bytes[3] === 0x52 && bytes[4] === 0x31) {
+    if (bytes[5] !== 1) return { ok: false, error: `Unsupported MCPR1 version ${bytes[5]}` };
+    const propertyId = view.getUint32(6, false);
+    const epoch = view.getBigUint64(10, false);
+    const l1Circulating = view.getBigUint64(18, false);
+    const offchainReserves = view.getBigUint64(26, false);
+    let expiryUnix = 0n;
+    for (let i = 34; i < 40; i++) {
+      expiryUnix = (expiryUnix << 8n) | BigInt(bytes[i]);
+    }
+    const digest = bytes.subarray(40, 72);
+    if (propertyId === 0) return { ok: false, error: "MCPR1 property_id must be >= 1" };
+    if (epoch === 0n) return { ok: false, error: "MCPR1 epoch must be >= 1" };
+    if (offchainReserves < l1Circulating) {
+      return { ok: false, error: "MCPR1 under-collateralized: offchain_reserves < l1_circulating" };
+    }
+    if (expiryUnix === 0n) return { ok: false, error: "MCPR1 expiry_unix must be >= 1" };
+    if (isAllZero(digest)) return { ok: false, error: "MCPR1 attestation_digest must be non-zero" };
+    return {
+      ok: true,
+      result: {
+        kind: "MCPR1",
+        version: 1,
+        unwrapped_class_c: unwrappedClassC,
+        property_id: propertyId,
+        epoch: epoch.toString(10),
+        l1_circulating_atomic: l1Circulating.toString(10),
+        offchain_reserves_atomic: offchainReserves.toString(10),
+        reserve_surplus_atomic: (offchainReserves - l1Circulating).toString(10),
+        expiry_unix: expiryUnix.toString(10),
+        attestation_digest_hex: bytesToHex(digest),
+      },
+    };
+  }
+
+  // 3. DCAN (65 bytes): Ductor RFC 9162 Bitcoin L1 Witness Anchor
+  if (bytes.length === 65 && bytes[0] === 0x44 && bytes[1] === 0x43 && bytes[2] === 0x41 && bytes[3] === 0x4e) {
+    if (bytes[4] !== 1) return { ok: false, error: `Unsupported DCAN version ${bytes[4]}` };
+    const epochSeq = view.getBigUint64(5, false);
+    const entryCount = view.getUint32(13, false);
+    const merkleRoot = bytes.subarray(17, 49);
+    const profileDigest = bytes.subarray(49, 65);
+    if (epochSeq === 0n) return { ok: false, error: "DCAN epoch_seq must be >= 1" };
+    if (entryCount === 0 || entryCount > 50_000) {
+      return { ok: false, error: `DCAN entry_count ${entryCount} outside 1..=50000` };
+    }
+    if (isAllZero(merkleRoot)) return { ok: false, error: "DCAN merkle_root must be non-zero" };
+    if (isAllZero(profileDigest)) return { ok: false, error: "DCAN profile_digest must be non-zero" };
+    return {
+      ok: true,
+      result: {
+        kind: "DCAN",
+        version: 1,
+        unwrapped_class_c: unwrappedClassC,
+        epoch_seq: epochSeq.toString(10),
+        entry_count: entryCount,
+        merkle_root_hex: bytesToHex(merkleRoot),
+        profile_digest_hex: bytesToHex(profileDigest),
+      },
+    };
+  }
+
+  return { ok: false, error: "Unrecognized or malformed Bitcoin L1 anchor payload (expected MCPP1 76B, MCPR1 72B, or DCAN 65B)" };
+}
+
+function wireOfflineAnchorVerifier() {
+  const verifyBtn = $("btn-verify-anchor");
+  const clearBtn = $("btn-clear-anchor");
+  const input = $("anchor-hex-input");
+  const output = $("anchor-verify-output");
+  if (!verifyBtn || !clearBtn || !input || !output) return;
+
+  verifyBtn.addEventListener("click", () => {
+    const res = verifyL1AnchorHex(input.value);
+    output.textContent = JSON.stringify(res, null, 2);
+    output.classList.remove("hidden");
+  });
+  clearBtn.addEventListener("click", () => {
+    input.value = "";
+    output.textContent = "";
+    output.classList.add("hidden");
+  });
+}
+
 async function boot() {
+  wireOfflineAnchorVerifier();
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
@@ -372,4 +571,6 @@ async function boot() {
   });
 }
 
-boot();
+if (typeof document !== "undefined") {
+  boot();
+}
