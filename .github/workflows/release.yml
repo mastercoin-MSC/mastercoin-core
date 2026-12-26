@@ -29,7 +29,7 @@ permissions:
 jobs:
   build-linux-x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3G
@@ -60,18 +60,35 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies
+      # Portable Linux release (#448): build against depends/ (static
+      # Boost/libevent/BDB/SQLite/Qt/qrencode/zmq/miniupnpc/libnatpmp)
+      # instead of system apt libraries, mirroring build-windows-x86_64.
+      # Only host build tools are installed here; no libdb/libevent/Qt/
+      # Boost -dev packages, so the shipped binaries cannot dynamically
+      # link them. gperf/bison/cmake/curl are depends build-time tools.
+      - name: Install host build tools (depends prerequisites)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
-            bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev \
-            qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev ccache
+            bsdmainutils python3 ccache curl patch bison gperf cmake
 
       # Issue #751/#767: C++ configure + make link the Rust mastercoin-consensus-ffi
       # staticlib via cargo, so Rust must be installed before ./configure.
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache depends (x86_64-pc-linux-gnu)
+        id: cache-depends-linux
+        uses: actions/cache@v6
+        with:
+          path: |
+            depends/built
+            depends/sources
+            depends/x86_64-pc-linux-gnu
+          key: depends-linux64-${{ hashFiles('depends/**') }}
+          restore-keys: |
+            depends-linux64-
 
       - name: Restore ccache
         uses: actions/cache@v6
@@ -83,10 +100,20 @@ jobs:
             ccache-qt-Linux-
             ccache-Linux-
 
+      - name: Build depends for Linux (x86_64-pc-linux-gnu)
+        run: |
+          if [ "${{ steps.cache-depends-linux.outputs.cache-hit }}" = "true" ] && [ -f depends/x86_64-pc-linux-gnu/share/config.site ]; then
+            echo "Exact Linux depends cache hit — skipping make -C depends"
+          else
+            make -C depends HOST=x86_64-pc-linux-gnu -j"$(nproc)"
+          fi
+          test -f depends/x86_64-pc-linux-gnu/share/config.site
+
       - name: Configure and build Mastercoin Core + Mastercoin-Qt
         run: |
           ./autogen.sh
-          ./configure --with-gui=qt5 --disable-bench --disable-tests --with-incompatible-bdb \
+          CONFIG_SITE="$PWD/depends/x86_64-pc-linux-gnu/share/config.site" \
+            ./configure --with-gui=qt5 --disable-bench --disable-tests \
             CC="ccache gcc" CXX="ccache g++" CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0"
           make -j"$(nproc)" -C src omnicored omnicore-cli bitcoin-tx bitcoin-wallet qt/omnicore-qt
 
@@ -131,6 +158,58 @@ jobs:
           (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh "dist/${PKG}.tar.gz"
           cat "dist/${PKG}.tar.gz.sha256"
+
+      # Portability gate (#448): shipped C++ binaries must run on a clean
+      # Ubuntu 24.04 host. Fail on any `not found` library or any NEEDED
+      # entry outside the base allowlist (glibc/libstdc++/libgcc and, for
+      # Qt, the X11/xcb/fontconfig/freetype set allowed by
+      # contrib/devtools/symbol-check.py). This rejects libdb_cxx,
+      # libevent, libQt5, libboost, libzmq, libminiupnpc, libnatpmp,
+      # libsqlite3, libqrencode and any other non-base library.
+      - name: Verify Linux binaries are portable (no non-base shared libs)
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          PKG="mastercoin-core-${TAG}-x86_64-linux-gnu"
+          fail=0
+          for bin in mastercoind mastercoin-cli mastercoin-qt omnicored omnicore-cli bitcoin-tx bitcoin-wallet; do
+            path="dist/${PKG}/bin/${bin}"
+            if [ ! -e "${path}" ]; then
+              echo "::error::portability: missing packaged binary ${path}"
+              fail=1
+              continue
+            fi
+            echo "== ${path} =="
+            readelf -d "${path}" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+            if readelf -d "${path}" | grep -Eq 'RPATH|RUNPATH'; then
+              echo "::error::portability: ${bin} carries RPATH/RUNPATH (depends libs must be static)"
+              fail=1
+            fi
+            if ldd "${path}" 2>&1 | grep -q 'not found'; then
+              echo "::error::portability: ${bin} has unresolved shared libraries:"
+              ldd "${path}" | grep 'not found' || true
+              fail=1
+            fi
+            while IFS= read -r lib; do
+              [ -n "${lib}" ] || continue
+              case "${lib}" in
+                libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libatomic.so.1|\
+                libgcc_s.so.1|libstdc++.so.6|ld-linux-x86-64.so.2|\
+                libxcb.so.1|libxcb-*.so.*|libxkbcommon.so.0|libxkbcommon-x11.so.0|\
+                libfontconfig.so.1|libfreetype.so.6|libXau.so.6|libXdmcp.so.6)
+                  echo "  ok (base): ${lib}" ;;
+                *)
+                  echo "::error::portability: ${bin} requires non-base shared library '${lib}' (must be statically linked via depends)"
+                  fail=1 ;;
+              esac
+            done < <(readelf -d "${path}" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p')
+          done
+          if [ "${fail}" -ne 0 ]; then
+            echo "::error::portability check failed — Linux binaries are not self-contained"
+            exit 1
+          fi
+          echo "Portability check passed: no non-base shared libraries, no missing libraries."
 
       - name: Upload Linux x86_64 artifact
         uses: actions/upload-artifact@v7
