@@ -326,7 +326,11 @@ fn main() {
     };
 
     let url = format!("http://{}", srv.listen_addr);
+    let bootstrap_url = srv.bootstrap_url();
     println!("Mastercoin Desktop Shell listening on {}", url);
+    if !should_open {
+        println!("  One-time browser URL: {}", bootstrap_url);
+    }
     println!("  L1 Proxy:        http://{}", cfg.proxy_addr);
     println!(
         "  Shielded Wallet: http://{} (token {})",
@@ -359,7 +363,7 @@ fn main() {
     println!("Press Ctrl+C to stop.");
 
     if should_open {
-        open_browser(&url);
+        open_browser(&bootstrap_url);
     }
 
     loop {
