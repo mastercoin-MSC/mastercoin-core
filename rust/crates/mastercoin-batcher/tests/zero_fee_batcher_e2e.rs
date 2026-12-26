@@ -220,6 +220,19 @@ fn test_zero_fee_batcher_http_server_e2e() {
         "unauth sponsor fund must fail closed: {fund_unauth}"
     );
 
+    let fund_wrong_tok = http_call(
+        srv.addr,
+        &format!(
+            "POST /v1/sponsor/fund HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Batcher-Admin: wrong-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            fund_body.len(),
+            fund_body
+        ),
+    );
+    assert!(
+        fund_wrong_tok.contains("401 Unauthorized"),
+        "wrong-token sponsor fund must be rejected: {fund_wrong_tok}"
+    );
+
     let fund = http_call(
         srv.addr,
         &format!(
