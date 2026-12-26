@@ -24,7 +24,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-linux-x86_64:
@@ -120,7 +120,7 @@ jobs:
       - name: Build Mastercoin Rust suite (desktop, shielded, sponsor, proxy, swap, tx, issuer)
         run: |
           cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
-          cargo build --release --workspace --manifest-path rust/Cargo.toml
+          cargo build --release --locked --workspace --manifest-path rust/Cargo.toml
 
       - name: Package Linux x86_64 tarball
         env:
@@ -290,7 +290,7 @@ jobs:
       - name: Build Mastercoin Rust suite (desktop, shielded, sponsor, proxy, swap, tx, issuer)
         run: |
           cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
-          cargo build --release --workspace --manifest-path rust/Cargo.toml
+          cargo build --release --locked --workspace --manifest-path rust/Cargo.toml
 
       - name: Package self-contained macOS arm64 tarball and DMG
         env:
@@ -408,7 +408,7 @@ jobs:
             cargo build --release --target x86_64-pc-windows-gnu \
               --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-            cargo build --release --workspace --target x86_64-pc-windows-gnu \
+            cargo build --release --locked --workspace --target x86_64-pc-windows-gnu \
               --manifest-path rust/Cargo.toml
 
       - name: Package Windows x86_64 zip and NSIS installer
@@ -466,6 +466,8 @@ jobs:
       needs.build-linux-x86_64.result == 'success' &&
       needs.build-windows-x86_64.result == 'success'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Warn if macOS arm64 bundle was not produced
         if: needs.build-macos-arm64.result != 'success'
@@ -478,11 +480,19 @@ jobs:
           path: release-files
           merge-multiple: true
 
-      - name: Combine SHA256SUMS
+      - name: Combine and verify SHA256SUMS
         run: |
+          set -euo pipefail
           cd release-files
-          cat *.sha256 | sort > SHA256SUMS
+          shopt -s nullglob
+          sha_files=(*.sha256)
+          if [ "${#sha_files[@]}" -eq 0 ]; then
+            echo "::error::No .sha256 checksum files found in downloaded release artifacts"
+            exit 1
+          fi
+          cat "${sha_files[@]}" | sort > SHA256SUMS
           cat SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@v7

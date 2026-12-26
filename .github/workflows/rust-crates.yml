@@ -34,9 +34,9 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
       - name: Test rust/ workspace (release)
-        run: cargo test --release --manifest-path rust/Cargo.toml
+        run: cargo test --release --locked --manifest-path rust/Cargo.toml
       - name: Build release binaries
-        run: cargo build --release --manifest-path rust/Cargo.toml
+        run: cargo build --release --locked --manifest-path rust/Cargo.toml
 
   rust-workspace-macos:
     name: Workspace (macos-latest)
@@ -47,9 +47,9 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
       - name: Test rust/ workspace (release)
-        run: cargo test --release --manifest-path rust/Cargo.toml
+        run: cargo test --release --locked --manifest-path rust/Cargo.toml
       - name: Build release binaries
-        run: cargo build --release --manifest-path rust/Cargo.toml
+        run: cargo build --release --locked --manifest-path rust/Cargo.toml
 
   rust-shielded-poc:
     name: Shielded Layer poc-rs (${{ matrix.os }})
