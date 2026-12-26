@@ -12,7 +12,7 @@
 //! - All derived keys and plaintext seed buffers are scrubbed with volatile `zeroize_bytes`.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::keccak::{sha3_256, shake256};
@@ -39,6 +39,15 @@ const SEED_FP_DOMAIN: &[u8] = b"Mastercoin:ShieldedSeedFP:v1:";
 pub struct StoredWalletSeed {
     pub seed: SecretBytes<32>,
     pub pool_addr: String,
+}
+
+impl std::fmt::Debug for StoredWalletSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredWalletSeed")
+            .field("seed", &"[redacted]")
+            .field("pool_addr", &self.pool_addr)
+            .finish()
+    }
 }
 
 fn read_os_random_16() -> [u8; 16] {
@@ -225,9 +234,11 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
         }
     };
     zeroize_bytes(&mut pt);
+    let secret_seed = SecretBytes::new(seed_arr);
+    zeroize_bytes(&mut seed_arr);
 
     Ok(StoredWalletSeed {
-        seed: SecretBytes::new(seed_arr),
+        seed: secret_seed,
         pool_addr,
     })
 }
@@ -308,14 +319,18 @@ pub fn save_encrypted_wallet(
 }
 
 /// Decrypt and load an encrypted wallet file (`MCW1`) using `passphrase`.
+/// Uses a bounded `take()` read to avoid metadata-to-read TOCTOU OOM races.
 pub fn load_encrypted_wallet(path: &Path, passphrase: &str) -> Result<StoredWalletSeed, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if meta.len() > MAX_WALLET_FILE_BYTES as u64 {
+    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut data = Vec::new();
+    file.take(MAX_WALLET_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if data.len() > MAX_WALLET_FILE_BYTES {
         return Err(format!(
             "wallet file exceeds maximum size ({MAX_WALLET_FILE_BYTES} bytes)"
         ));
     }
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     decrypt_wallet_bytes(&data, passphrase)
 }
 
@@ -431,7 +446,9 @@ pub fn decode_recovery_code(raw: &str) -> Result<SecretBytes<32>, String> {
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&wire[1..33]);
     zeroize_bytes(&mut wire);
-    Ok(SecretBytes::new(seed))
+    let out = SecretBytes::new(seed);
+    zeroize_bytes(&mut seed);
+    Ok(out)
 }
 
 /// Standard RFC 4648 Base64 encoder (zero external deps).

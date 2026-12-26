@@ -77,6 +77,11 @@ pub const DUST_LIMIT_SATS: u64 = 546;
 pub const MAX_OPRETURN_LEN: usize = 80;
 /// Serialized block header length.
 pub const BLOCK_HEADER_LEN: usize = 80;
+/// Hard upper bound on serialized raw block bytes accepted by [`parse_block`] (8 MiB,
+/// 2x Bitcoin's 4 MB max serialized block) to prevent untrusted-RPC OOM DoS.
+pub const MAX_RAW_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+/// BIP65 locktime threshold: values `< 500_000_000` are block heights, values `>=` are timestamps.
+const EXIT_LOCKTIME_HEIGHT_THRESHOLD: u32 = 500_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExitL1Error {
@@ -481,6 +486,9 @@ pub fn parse_exit_transaction(tx: &Transaction) -> ExitL1Result<ParsedExit> {
     if tx.version != 2 {
         return Err(bad("nVersion must be 2"));
     }
+    if tx.lock_time == 0 || tx.lock_time >= EXIT_LOCKTIME_HEIGHT_THRESHOLD {
+        return Err(bad("nLockTime must be a BIP65 block height"));
+    }
     if tx.inputs.len() != 1 || tx.outputs.len() != 3 {
         return Err(bad("exit must have exactly 1 input and 3 outputs"));
     }
@@ -663,6 +671,33 @@ fn tx_span_end(data: &[u8], mut pos: usize) -> ExitL1Result<usize> {
     Ok(pos)
 }
 
+/// Bitcoin merkle root over internal-order txids, returning `None` if the tree
+/// contains a duplicate adjacent node at any level (**CVE-2012-2459** mutation check).
+/// Without this check, duplicating the last transaction (`[a, b, c, c]`) produces the
+/// exact same block hash as `[a, b, c]` and lets a hostile peer/RPC inject duplicate
+/// transactions into block scanning.
+pub fn merkle_root_checked(txids: &[[u8; 32]]) -> Option<[u8; 32]> {
+    if txids.is_empty() {
+        return Some([0u8; 32]);
+    }
+    let mut level: Vec<[u8; 32]> = txids.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            if pair.len() == 2 && pair[0] == pair[1] {
+                return None;
+            }
+            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+            let mut cat = [0u8; 64];
+            cat[..32].copy_from_slice(&pair[0]);
+            cat[32..].copy_from_slice(&right);
+            next.push(wire_sha256d(&cat));
+        }
+        level = next;
+    }
+    Some(level[0])
+}
+
 /// Bitcoin merkle root over internal-order txids.
 pub fn merkle_root(txids: &[[u8; 32]]) -> [u8; 32] {
     if txids.is_empty() {
@@ -685,9 +720,13 @@ pub fn merkle_root(txids: &[[u8; 32]]) -> [u8; 32] {
 
 /// Parse a raw serialized block and verify its transactions hash
 /// to the header merkle root (so the txs provably are this
-/// block's txs, not appended fabrications). Trailing bytes and
-/// truncation are refused, never panicked on.
+/// block's txs, not appended fabrications or CVE-2012-2459
+/// duplicate-txid mutations). Trailing bytes, oversize blocks,
+/// and truncation are refused, never panicked on.
 pub fn parse_block(raw: &[u8]) -> ExitL1Result<ParsedBlock> {
+    if raw.len() > MAX_RAW_BLOCK_BYTES {
+        return Err(malformed("raw block exceeds maximum allowed size"));
+    }
     if raw.len() < BLOCK_HEADER_LEN + 1 {
         return Err(malformed("block shorter than header + tx count"));
     }
@@ -727,7 +766,7 @@ pub fn parse_block(raw: &[u8]) -> ExitL1Result<ParsedBlock> {
     if pos != raw.len() {
         return Err(malformed("trailing bytes after block transactions"));
     }
-    if merkle_root(&txids) != header.merkle_root {
+    if merkle_root_checked(&txids) != Some(header.merkle_root) {
         return Err(ExitL1Error::MerkleMismatch);
     }
     Ok(ParsedBlock {
@@ -1254,16 +1293,36 @@ impl RpcChainView {
         Self { client }
     }
     fn result_string(resp: &str) -> Result<String, String> {
-        let marker = "\"result\":\"";
-        let start = resp
+        let trimmed = resp.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            return Err("malformed JSON-RPC response".to_string());
+        }
+        // Fail closed if top-level JSON-RPC response contains a non-null "error" field.
+        if let Some(err_idx) = trimmed.find("\"error\":") {
+            let after_err = trimmed[err_idx + "\"error\":".len()..].trim_start();
+            if !after_err.starts_with("null") {
+                return Err("JSON-RPC returned non-null error".to_string());
+            }
+        }
+        let marker = "\"result\":";
+        let start_key = trimmed
             .find(marker)
-            .map(|i| i + marker.len())
-            .ok_or("missing string result")?;
-        let end = resp[start..]
+            .ok_or_else(|| "missing result field".to_string())?;
+        let after_colon = trimmed[start_key + marker.len()..].trim_start();
+        let rest = after_colon
+            .strip_prefix('"')
+            .ok_or_else(|| "missing string result".to_string())?;
+        let end = rest
             .find('"')
-            .map(|i| start + i)
-            .ok_or("unterminated result")?;
-        Ok(resp[start..end].to_string())
+            .ok_or_else(|| "unterminated result".to_string())?;
+        let s = &rest[..end];
+        if s.len() > MAX_RAW_BLOCK_BYTES * 2 {
+            return Err("raw block hex exceeds maximum allowed size".to_string());
+        }
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("non-hex characters in raw block result".to_string());
+        }
+        Ok(s.to_string())
     }
 }
 
