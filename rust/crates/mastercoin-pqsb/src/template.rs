@@ -322,9 +322,13 @@ pub fn build_btc_template(
 /// `expected_value_sats`, and optionally the derived PQSB lock `scriptPubKey`)
 /// against the raw serialized funding transaction (`--prev-tx-hex` / `--prev-tx-file`).
 ///
-/// Prevents burning a one-time, no-recovery-path PQSB lock on a mis-typed
-/// `--prev-sats`, `--prev-vout`, RBF-replaced `--prev-txid`, or mismatched
-/// `--seed-file`/`--profile`/`--network`.
+/// Both CLI spend paths require the raw funding transaction
+/// (`--prev-tx-hex` / `--prev-tx-file`) and call this before burning the
+/// one-time lock, so a mis-typed `--prev-sats`, `--prev-vout`,
+/// RBF-replaced `--prev-txid`, or mismatched
+/// `--seed-file`/`--profile`/`--network` is refused while the lock is
+/// still unburned. Callers must invoke it pre-burn; this check alone
+/// does not burn or reserve anything.
 pub fn validate_prevout_against_raw_tx(
     raw_prev_tx: &[u8],
     expected_prevout: &OutPoint,
