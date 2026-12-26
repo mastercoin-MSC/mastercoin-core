@@ -104,8 +104,30 @@ fn bech32_v0_address(network: LedgerNetwork, program: &[u8]) -> String {
     out
 }
 
-#[derive(Clone, Debug)]
+pub mod hardening;
+
+#[derive(Clone)]
 pub struct Note { pub asset: u32, pub amount: u64, pub salt: StarkDigest, pub leaf: usize, pub spent: bool }
+
+impl std::fmt::Debug for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Note")
+            .field("asset", &self.asset)
+            .field("amount", &self.amount)
+            .field("salt", &"[redacted]")
+            .field("leaf", &self.leaf)
+            .field("spent", &self.spent)
+            .finish()
+    }
+}
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        self.salt.0.fill(0);
+        std::hint::black_box(&self.salt.0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 pub struct Wallet {
@@ -116,7 +138,32 @@ pub struct Wallet {
     pub notes: Vec<Note>,
 }
 
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallet")
+            .field("network", &self.network)
+            .field("seed", &"[redacted]")
+            .field("shield_nonce", &self.shield_nonce)
+            .field("leaves_len", &self.leaves.len())
+            .field("notes_len", &self.notes.len())
+            .finish()
+    }
+}
+
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        mastercoin_shielded::zeroize::zeroize_bytes(&mut self.seed);
+    }
+}
+
 impl Wallet {
+    pub(crate) fn seed_bytes(&self) -> &[u8; 32] {
+        &self.seed
+    }
+    #[cfg(test)]
+    pub(crate) fn from_seed_for_test(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
+        Wallet { network, seed, shield_nonce: 0, leaves: Vec::new(), notes: Vec::new() }
+    }
     pub fn generate(network: LedgerNetwork) -> Wallet {
         let mut seed = [0u8; 32]; fill_os_random(&mut seed);
         Wallet { network, seed, shield_nonce: 0, leaves: Vec::new(), notes: Vec::new() }
@@ -129,7 +176,9 @@ impl Wallet {
         for counter in 0u8..=255 {
             let mut pre = Vec::with_capacity(53);
             pre.extend_from_slice(b"MCPT-SENDER-v1/btc"); pre.extend_from_slice(&self.seed); pre.push(counter);
-            if let Ok(k) = SecretKey::from_bytes(sha256(&pre), wire_network(self.network)) { return Ok(k); }
+            let h = sha256(&pre);
+            mastercoin_shielded::zeroize::zeroize_bytes(&mut pre);
+            if let Ok(k) = SecretKey::from_bytes(h, wire_network(self.network)) { return Ok(k); }
         }
         Err("could not derive a valid BTC key".into())
     }
@@ -153,7 +202,7 @@ impl Wallet {
         for l in &self.leaves { if let Ok(d) = StarkDigest::from_bytes(l) { t.push(d); } }
         t
     }
-    pub fn save(&self, path: &Path) -> SResult<()> {
+    pub(crate) fn serialize_plaintext(&self) -> String {
         let mut s = String::new();
         s.push_str("version=1\n");
         s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
@@ -161,10 +210,9 @@ impl Wallet {
         for n in &self.notes {
             s.push_str(&format!("note={},{},{},{},{}\n", n.asset, n.amount, hex::encode(&n.salt.to_bytes()), n.leaf, n.spent as u8));
         }
-        write_secret_file(path, s.as_bytes())
+        s
     }
-    pub fn load(path: &Path) -> SResult<Wallet> {
-        let text = fs::read_to_string(path).map_err(|e| format!("read wallet: {e}"))?;
+    pub(crate) fn parse_plaintext(text: &str) -> SResult<Wallet> {
         let (mut network, mut seed, mut nonce) = (None, None, 0u64);
         let (mut leaves, mut notes) = (Vec::new(), Vec::new());
         for line in text.lines() {
@@ -187,6 +235,18 @@ impl Wallet {
         }
         Ok(Wallet { network: network.ok_or("wallet missing network")?, seed: seed.ok_or("wallet missing seed")?,
                     shield_nonce: nonce, leaves, notes })
+    }
+    pub fn save(&self, path: &Path) -> SResult<()> {
+        let s = self.serialize_plaintext();
+        write_secret_file(path, s.as_bytes())
+    }
+    pub fn load(path: &Path) -> SResult<Wallet> {
+        let raw = fs::read(path).map_err(|e| format!("read wallet: {e}"))?;
+        if raw.starts_with(&hardening::WALLET_ENC_MAGIC) {
+            return Err("wallet file is encrypted (MCPW1) — use Wallet::load_encrypted with passphrase".into());
+        }
+        let text = String::from_utf8(raw).map_err(|_| "wallet file is not valid UTF-8".to_string())?;
+        Self::parse_plaintext(&text)
     }
 }
 
