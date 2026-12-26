@@ -217,6 +217,13 @@ pub fn to_be_bytes(limbs: &[u64; 4]) -> [u8; 32] {
 pub struct Fe(pub [u64; 4]);
 
 impl Fe {
+    /// True iff the limbs are the canonical field representative (`< P`).
+    pub fn is_canonical(self) -> bool {
+        cmp_u256(&self.0, &P) == std::cmp::Ordering::Less
+    }
+}
+
+impl Fe {
     pub const ZERO: Fe = Fe([0, 0, 0, 0]);
     pub const ONE: Fe = Fe([1, 0, 0, 0]);
 
@@ -378,8 +385,23 @@ impl Fe {
 // ---------------------------------------------------------------------------
 // Scalar mod N
 // ---------------------------------------------------------------------------
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Scalar(pub [u64; 4]);
+
+/// Scalars routinely carry secret material (note keys, blindings, adaptor
+/// secrets), so `Debug` must never print the raw limbs.
+impl core::fmt::Debug for Scalar {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Scalar([redacted])")
+    }
+}
+
+impl Scalar {
+    /// True iff the limbs are the canonical scalar representative (`< N`).
+    pub fn is_canonical(self) -> bool {
+        cmp_u256(&self.0, &N) == std::cmp::Ordering::Less
+    }
+}
 
 impl Scalar {
     pub const ZERO: Scalar = Scalar([0, 0, 0, 0]);
@@ -545,6 +567,9 @@ impl AffinePoint {
 
     pub fn is_on_curve(self) -> bool {
         if self.infinity {
+            return false;
+        }
+        if !self.x.is_canonical() || !self.y.is_canonical() {
             return false;
         }
         let lhs = self.y.sq();

@@ -139,6 +139,9 @@ pub fn verify_asset_surjection(
     if k == 0 || proof.responses.len() != k || !blinded_tag.is_on_curve() || proof.c0.is_zero() {
         return false;
     }
+    if !proof.c0.is_canonical() || proof.responses.iter().any(|s| !s.is_canonical()) {
+        return false;
+    }
     let tag_bytes = blinded_tag.to_bytes();
     let mut c = proof.c0;
     for (i, &aid) in allowed_asset_ids.iter().enumerate() {

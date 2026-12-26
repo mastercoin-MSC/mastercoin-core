@@ -633,13 +633,25 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
 
 /// Decrypted incoming subaddress note payload (returned by both [`SubaddressViewKey`] and
 /// [`SubaddressWallet`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecryptedSubaddressNote {
     pub index: SubaddressIndex,
     pub asset_id: u32,
     pub amount: u64,
     pub total_blinding: [u8; 32],
     pub memo: Vec<u8>,
+}
+
+impl fmt::Debug for DecryptedSubaddressNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptedSubaddressNote")
+            .field("index", &self.index)
+            .field("asset_id", &self.asset_id)
+            .field("amount", &self.amount)
+            .field("total_blinding", &"[redacted]")
+            .field("memo_len", &self.memo.len())
+            .finish()
+    }
 }
 
 /// Owned note credited to a specific [`SubaddressIndex`], including its spendable `note_sk`
@@ -840,19 +852,16 @@ impl SubaddressViewKey {
     }
 
     fn expand_account_gap(&mut self, matched: SubaddressIndex) {
+        // Register only the bounded gap window following the matched index.
+        // Never backfill the whole span from the account watermark: a single
+        // payment to a sparse far-ahead subaddress (e.g. minor 200_000) must
+        // not force O(minor) curve derivations and exhaust the lookahead cap.
+        let start = matched.minor.saturating_add(1);
         let target_end = matched
             .minor
             .saturating_add(self.gap_limit)
             .saturating_add(1);
-        let cur = self
-            .account_watermarks
-            .get(&matched.major)
-            .copied()
-            .unwrap_or(0);
-        if target_end <= cur {
-            return;
-        }
-        for minor in cur..target_end {
+        for minor in start..target_end {
             if self.registered_count >= MAX_LOOKAHEAD_ENTRIES {
                 break;
             }

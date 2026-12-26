@@ -476,6 +476,17 @@ pub fn verify_triptych(
     if !c_in_blinded.is_on_curve() || !nullifier_j.is_on_curve() {
         return false;
     }
+    if proof
+        .f_scalars
+        .iter()
+        .any(|s| !s.is_canonical())
+        || !proof.z_a.is_canonical()
+        || !proof.z_c.is_canonical()
+        || !proof.z_sk.is_canonical()
+        || !proof.z_delta.is_canonical()
+    {
+        return false;
+    }
     for &(c_i, p_i) in ring {
         if !c_i.is_on_curve() || !p_i.is_on_curve() {
             return false;
