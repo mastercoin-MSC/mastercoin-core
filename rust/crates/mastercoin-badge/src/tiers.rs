@@ -96,6 +96,13 @@ impl MscTier {
         }
     }
 
+    /// Construct a validated canonical [`MscTier`] from a willet threshold (`1..=MAX_MSC_SUPPLY_WILLETS`).
+    pub fn from_min_willets(willets: u64) -> Result<Self, String> {
+        let tier = MscTier::Custom(willets).canonical();
+        tier.validate()?;
+        Ok(tier)
+    }
+
     /// Validate that the threshold is strictly positive and within total `MSC` supply.
     pub fn validate(self) -> Result<(), String> {
         let w = self.min_willets();

@@ -178,3 +178,107 @@ pub fn verify_l1_msc_badge(
     }
     Ok(())
 }
+
+const L1_PROOF_WIRE_MAGIC: &[u8; 4] = b"MBL1";
+const L1_PROOF_WIRE_VERSION: u8 = 1;
+
+fn encode_net_byte(net: Network) -> u8 {
+    match net {
+        Network::Mainnet => 0,
+        Network::Testnet => 1,
+        Network::Regtest => 2,
+    }
+}
+
+fn decode_net_byte(b: u8) -> Result<Network, String> {
+    match b {
+        0 => Ok(Network::Mainnet),
+        1 => Ok(Network::Testnet),
+        2 => Ok(Network::Regtest),
+        other => Err(format!("invalid network byte {other}")),
+    }
+}
+
+impl L1BadgeProof {
+    /// Encode this L1 badge proof into a canonical length-prefixed binary representation.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        self.claim.validate()?;
+        let scope_b = self.claim.scope_id.as_bytes();
+        let handle_b = self.claim.handle.as_bytes();
+        let mut out = Vec::with_capacity(4 + 1 + 1 + 2 + scope_b.len() + 8 + 4 + 4 + 8 + 2 + handle_b.len() + 32 + 32 + 64);
+        out.extend_from_slice(L1_PROOF_WIRE_MAGIC);
+        out.push(L1_PROOF_WIRE_VERSION);
+        out.push(encode_net_byte(self.claim.network));
+        out.extend_from_slice(&(scope_b.len() as u16).to_be_bytes());
+        out.extend_from_slice(scope_b);
+        out.extend_from_slice(&self.claim.epoch.to_be_bytes());
+        out.extend_from_slice(&self.claim.block_height.to_be_bytes());
+        out.extend_from_slice(&self.claim.min_age_blocks.to_be_bytes());
+        out.extend_from_slice(&self.claim.tier.min_willets().to_be_bytes());
+        out.extend_from_slice(&(handle_b.len() as u16).to_be_bytes());
+        out.extend_from_slice(handle_b);
+        out.extend_from_slice(&self.claim.holder_pubkey_xonly);
+        out.extend_from_slice(&self.claim.posting_pubkey_xonly);
+        out.extend_from_slice(&self.signature);
+        Ok(out)
+    }
+
+    /// Decode and validate a canonical [`L1BadgeProof`] rejecting truncation or trailing bytes.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = pos.checked_add(n).ok_or_else(|| "length overflow".to_string())?;
+            if end > data.len() {
+                return Err("truncated L1BadgeProof wire payload".to_string());
+            }
+            let slice = &data[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+
+        if take(&mut pos, 4)? != L1_PROOF_WIRE_MAGIC {
+            return Err("invalid L1BadgeProof magic".to_string());
+        }
+        let ver = take(&mut pos, 1)?[0];
+        if ver != L1_PROOF_WIRE_VERSION {
+            return Err(format!("unsupported L1BadgeProof version {ver}"));
+        }
+        let network = decode_net_byte(take(&mut pos, 1)?[0])?;
+        let scope_len = u16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let scope_id = std::str::from_utf8(take(&mut pos, scope_len)?)
+            .map_err(|_| "invalid UTF-8 in scope_id".to_string())?
+            .to_string();
+        let epoch = u64::from_be_bytes(take(&mut pos, 8)?.try_into().unwrap());
+        let block_height = u32::from_be_bytes(take(&mut pos, 4)?.try_into().unwrap());
+        let min_age_blocks = u32::from_be_bytes(take(&mut pos, 4)?.try_into().unwrap());
+        let tier_willets = u64::from_be_bytes(take(&mut pos, 8)?.try_into().unwrap());
+        let tier = MscTier::from_min_willets(tier_willets)?;
+        let handle_len = u16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let handle = std::str::from_utf8(take(&mut pos, handle_len)?)
+            .map_err(|_| "invalid UTF-8 in handle".to_string())?
+            .to_string();
+        let mut holder_pubkey_xonly = [0u8; 32];
+        holder_pubkey_xonly.copy_from_slice(take(&mut pos, 32)?);
+        let mut posting_pubkey_xonly = [0u8; 32];
+        posting_pubkey_xonly.copy_from_slice(take(&mut pos, 32)?);
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(take(&mut pos, 64)?);
+        if pos != data.len() {
+            return Err("trailing bytes in L1BadgeProof wire payload".to_string());
+        }
+        let claim = L1BadgeClaim {
+            network,
+            scope_id,
+            epoch,
+            block_height,
+            min_age_blocks,
+            tier,
+            handle,
+            holder_pubkey_xonly,
+            posting_pubkey_xonly,
+        };
+        claim.validate()?;
+        Ok(Self { claim, signature })
+    }
+}
+
