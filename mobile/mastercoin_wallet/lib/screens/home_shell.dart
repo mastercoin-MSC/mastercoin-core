@@ -39,6 +39,13 @@ class _HomeShellState extends State<HomeShell> {
   final _ctQsbCtrl = TextEditingController();
   final _ctL1Ctrl = TextEditingController();
 
+  // Zero-Fee Batcher & Settle to Bitcoin Now controllers
+  final _batcherAddrCtrl = TextEditingController(text: '127.0.0.1:18900');
+  final _batcherWireCtrl = TextEditingController();
+  final _batcherSponsorTxidCtrl = TextEditingController();
+  final _batcherSponsorValCtrl = TextEditingController(text: '50000');
+  String? _batcherOutput;
+
   // Backup controllers
   final _bakPassCtrl = TextEditingController();
   String? _backupOutput;
@@ -54,6 +61,10 @@ class _HomeShellState extends State<HomeShell> {
     _ctShieldedCtrl.dispose();
     _ctQsbCtrl.dispose();
     _ctL1Ctrl.dispose();
+    _batcherAddrCtrl.dispose();
+    _batcherWireCtrl.dispose();
+    _batcherSponsorTxidCtrl.dispose();
+    _batcherSponsorValCtrl.dispose();
     _bakPassCtrl.dispose();
     super.dispose();
   }
@@ -698,6 +709,107 @@ class _HomeShellState extends State<HomeShell> {
                           ? 'Open QSB Cloud-GPU Delegate'
                           : 'Prepare L1 / Gasless Send'),
                 ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Zero-Fee STARK Batcher (0 Satoshis BTC)',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Auto-solves client micro-PoW for 0-satoshi private transfers, supports '
+                  'MCPM2 2-byte view tags + per-tx TxViewKey selective disclosure, and '
+                  'flushes batches to Bitcoin L1 on demand.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _batcherAddrCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Batcher Address (host:port or .onion:port via Tor)',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _batcherWireCtrl,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Plonky3 PrivateTransfer Wire Hex',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: () {
+                        final res = ctrl.submitZeroFeeTransfer(
+                          wireHex: _batcherWireCtrl.text.trim(),
+                          batcherAddr: _batcherAddrCtrl.text.trim(),
+                        );
+                        setState(() => _batcherOutput = res?.toString() ?? ctrl.lastError);
+                      },
+                      icon: const Icon(Icons.flash_on),
+                      label: const Text('Send Privately (0 Satoshis)'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        final res = ctrl.fetchBatcherStatus(
+                          batcherAddr: _batcherAddrCtrl.text.trim(),
+                        );
+                        setState(() => _batcherOutput = res?.toString() ?? ctrl.lastError);
+                      },
+                      icon: const Icon(Icons.sync),
+                      label: const Text('Batcher Status'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _batcherSponsorTxidCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Sponsor UTXO Txid (64 hex for L1 anchor)',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _batcherSponsorValCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Sponsor UTXO Value (sats)',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                FilledButton.tonalIcon(
+                  onPressed: () {
+                    final res = ctrl.settleBatchToBitcoinNow(
+                      sponsorTxid: _batcherSponsorTxidCtrl.text.trim(),
+                      sponsorValueSats:
+                          int.tryParse(_batcherSponsorValCtrl.text.trim()) ?? 50000,
+                      batcherAddr: _batcherAddrCtrl.text.trim(),
+                    );
+                    setState(() => _batcherOutput = res?.toString() ?? ctrl.lastError);
+                  },
+                  icon: const Icon(Icons.anchor),
+                  label: const Text('Settle to Bitcoin Now'),
+                ),
+                if (_batcherOutput != null) ...[
+                  const SizedBox(height: 8),
+                  SelectableText(
+                    _batcherOutput!,
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  ),
+                ],
               ],
             ),
           ),

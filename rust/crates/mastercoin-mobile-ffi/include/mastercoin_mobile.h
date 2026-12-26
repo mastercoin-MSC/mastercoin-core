@@ -53,6 +53,16 @@ char* mastercoin_mobile_build_payment_uri(const char* params_json);
 char* mastercoin_mobile_wallet_detect_import(const char* params_json);
 char* mastercoin_mobile_wallet_import(const char* params_json);
 
+char* mastercoin_mobile_batcher_status(const char* params_json);
+char* mastercoin_mobile_batcher_submit_zero_fee(const char* params_json);
+char* mastercoin_mobile_batcher_settle_now(const char* params_json);
+char* mastercoin_mobile_batcher_receipt(const char* params_json);
+char* mastercoin_mobile_batcher_escape(const char* params_json);
+char* mastercoin_mobile_mcpm2_seal(const char* params_json);
+char* mastercoin_mobile_mcpm2_scan(const char* params_json);
+char* mastercoin_mobile_mcpm2_verify_tvk(const char* params_json);
+char* mastercoin_mobile_batcher_auto_split_plan(const char* params_json);
+
 #ifdef __cplusplus
 }
 #endif

@@ -135,6 +135,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-batcher"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-consensus-ffi",
+ "mastercoin-ledger-core",
+ "mastercoin-private-sender",
+ "mastercoin-shielded",
+ "mastercoin-stark",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-consensus-ffi"
 version = "0.1.0"
 dependencies = [
@@ -148,7 +161,13 @@ dependencies = [
 name = "mastercoin-desktop"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-batcher",
+ "mastercoin-consensus-ffi",
  "mastercoin-escrow",
+ "mastercoin-ledger-core",
+ "mastercoin-private-sender",
+ "mastercoin-shielded",
+ "mastercoin-stark",
  "mastercoin-swap",
  "mastercoin-tx",
  "mastercoin-wire",
@@ -204,7 +223,12 @@ dependencies = [
 name = "mastercoin-mobile-ffi"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-batcher",
+ "mastercoin-consensus-ffi",
+ "mastercoin-ledger-core",
+ "mastercoin-private-sender",
  "mastercoin-shielded",
+ "mastercoin-stark",
  "mastercoin-tx",
  "mastercoin-wire",
 ]

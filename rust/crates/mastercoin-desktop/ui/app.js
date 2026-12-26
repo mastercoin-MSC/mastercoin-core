@@ -2659,16 +2659,129 @@ function renderReceiveQr(text) {
     if ($(id)) $(id).addEventListener("change", refreshEasyExchange);
   });
 
+  // Zero-Fee STARK Batcher + Settle to Bitcoin Now + MCPM2 TxViewKey UI wiring
+  async function refreshBatcherStatus() {
+    const badge = $("batcher-status-badge");
+    if (!badge) return;
+    const res = await api("GET", "/api/v1/batcher/status");
+    if (!res.ok || !res.data || !res.data.ok) {
+      badge.textContent = "Batcher: offline";
+      return;
+    }
+    const d = res.data;
+    badge.textContent =
+      "Pending " + d.pending_count + "/" + d.target_batch_size +
+      " · Settled " + d.settled_batches +
+      " · Pot " + d.sponsor_pot_sats + " sat · PoW " + d.pow_difficulty_bits + "b";
+  }
+
+  if ($("btn-batcher-refresh")) {
+    $("btn-batcher-refresh").addEventListener("click", refreshBatcherStatus);
+  }
+  if ($("btn-batcher-submit")) {
+    $("btn-batcher-submit").addEventListener("click", async () => {
+      const out = $("out-batcher");
+      const wire_hex = ($("batcher-wire-hex").value || "").trim();
+      const sender_tag = ($("batcher-sender-tag").value || "desktop-wallet").trim();
+      const funding_deposit_id_hex = ($("batcher-funding-id").value || "").trim();
+      if (!wire_hex) {
+        out.textContent = "Enter wire_hex for a Plonky3 PrivateTransfer first.";
+        return;
+      }
+      out.textContent = "Solving micro-PoW & submitting zero-fee transfer (0 satoshis)...";
+      const payload = { wire_hex, sender_tag };
+      if (funding_deposit_id_hex) payload.funding_deposit_id_hex = funding_deposit_id_hex;
+      const res = await api("POST", "/api/v1/batcher/submit-zero-fee", payload);
+      out.textContent = pretty(res.data);
+      if (res.ok && res.data && res.data.transfer_digest && $("batcher-last-digest")) {
+        $("batcher-last-digest").value = res.data.transfer_digest;
+      }
+      refreshBatcherStatus();
+    });
+  }
+  if ($("btn-batcher-receipt")) {
+    $("btn-batcher-receipt").addEventListener("click", async () => {
+      const digest = ($("batcher-last-digest").value || "").trim();
+      if (!digest) {
+        $("out-batcher").textContent = "Enter a 64-hex transfer digest first.";
+        return;
+      }
+      const res = await api("GET", "/api/v1/batcher/receipt/" + encodeURIComponent(digest));
+      $("out-batcher").textContent = pretty(res.data);
+    });
+  }
+  if ($("btn-batcher-escape")) {
+    $("btn-batcher-escape").addEventListener("click", async () => {
+      const digest = ($("batcher-last-digest").value || "").trim();
+      if (!digest) {
+        $("out-batcher").textContent = "Enter a 64-hex transfer digest first.";
+        return;
+      }
+      const res = await api("GET", "/api/v1/batcher/escape/" + encodeURIComponent(digest));
+      $("out-batcher").textContent = pretty(res.data);
+    });
+  }
+  if ($("btn-batcher-settle-now")) {
+    $("btn-batcher-settle-now").addEventListener("click", async () => {
+      const out = $("out-batcher");
+      const sponsor_txid = ($("batcher-sponsor-txid").value || "").trim();
+      const sponsor_vout = Number($("batcher-sponsor-vout").value) || 0;
+      const sponsor_value_sats = Number($("batcher-sponsor-value").value) || 0;
+      const fee_sats = Number($("batcher-fee-sats").value) || 500;
+      const sponsor_change_spk_hex = ($("batcher-change-spk").value || "").trim();
+      out.textContent = "Aggregating STARK batch & anchoring to Bitcoin L1...";
+      const res = await api("POST", "/api/v1/batcher/settle-now", {
+        sponsor_txid,
+        sponsor_vout,
+        sponsor_value_sats,
+        fee_sats,
+        sponsor_change_spk_hex,
+      });
+      out.textContent = pretty(res.data);
+      refreshBatcherStatus();
+    });
+  }
+  if ($("btn-mcpm2-seal")) {
+    $("btn-mcpm2-seal").addEventListener("click", async () => {
+      const res = await api("POST", "/api/v1/batcher/envelope/seal", {
+        recipient_vpk_hex: ($("mcpm2-vpk").value || "").trim(),
+        recipient_pk_hash_hex: ($("mcpm2-pk-hash").value || "").trim(),
+        asset: Number($("mcpm2-asset").value) || 1,
+        amount: Number($("mcpm2-amount").value) || 0,
+        salt_hex: ($("mcpm2-salt").value || "").trim(),
+      });
+      $("out-mcpm2").textContent = pretty(res.data);
+      if (res.ok && res.data && res.data.ok) {
+        $("mcpm2-env-hex").value = res.data.envelope_hex || "";
+        $("mcpm2-cm-hex").value = res.data.commitment_hex || "";
+        $("mcpm2-tvk-hex").value = res.data.tvk_hex || "";
+      }
+    });
+  }
+  if ($("btn-mcpm2-verify-tvk")) {
+    $("btn-mcpm2-verify-tvk").addEventListener("click", async () => {
+      const res = await api("POST", "/api/v1/batcher/envelope/verify-tvk", {
+        envelope_hex: ($("mcpm2-env-hex").value || "").trim(),
+        tvk_hex: ($("mcpm2-tvk-hex").value || "").trim(),
+        commitment_hex: ($("mcpm2-cm-hex").value || "").trim(),
+        recipient_pk_hash_hex: ($("mcpm2-pk-hash").value || "").trim(),
+      });
+      $("out-mcpm2").textContent = pretty(res.data);
+    });
+  }
+
   $("btn-refresh-all").addEventListener("click", () => {
     refreshWalletSetup();
     refreshHealth();
     refreshShieldedStatus();
+    refreshBatcherStatus();
   });
   refreshWalletSetup().then(() => {
     refreshHealth();
     refreshShieldedStatus();
     refreshPortfolio();
     refreshHomeBackupBanner();
+    refreshBatcherStatus();
   });
   refreshContacts();
   refreshWatchOnlyWallets();

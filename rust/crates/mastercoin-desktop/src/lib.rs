@@ -35,6 +35,7 @@ use mastercoin_swap::pay_intent::{NetworkClass, PaymentRail};
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hex;
 
+pub mod batcher;
 pub mod hw;
 pub mod supervisor;
 pub mod ux;
@@ -67,6 +68,8 @@ pub struct DesktopConfig {
     pub shielded_wallet_passphrase: Option<String>,
     pub pool_addr: String,
     pub sponsor_addr: SocketAddr,
+    pub batcher_addr: SocketAddr,
+    pub batcher_admin_token: Option<String>,
     pub socks5_proxy: Option<SocketAddr>,
     pub wot_store_path: Option<PathBuf>,
     pub wot_cursors_path: Option<PathBuf>,
@@ -90,6 +93,8 @@ impl Default for DesktopConfig {
             shielded_wallet_passphrase: None,
             pool_addr: "127.0.0.1:18700".to_string(),
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
+            batcher_addr: "127.0.0.1:18900".parse().unwrap(),
+            batcher_admin_token: None,
             socks5_proxy: None,
             wot_store_path: None,
             wot_cursors_path: None,
@@ -135,6 +140,12 @@ impl DesktopConfig {
             return Err(format!(
                 "refusing non-loopback --sponsor-addr {}",
                 self.sponsor_addr
+            ));
+        }
+        if !is_loopback_addr(&self.batcher_addr) {
+            return Err(format!(
+                "refusing non-loopback --batcher-addr {}",
+                self.batcher_addr
             ));
         }
         if let Some(socks5) = self.socks5_proxy {
@@ -376,7 +387,7 @@ fn handle_connection(
             return Ok(());
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > MAX_HTTP_BODY_BYTES + 8192 {
+        if buf.len() > crate::batcher::MAX_BATCHER_BODY_BYTES + 8192 {
             return write_json_error(&mut stream, 413, "request payload too large");
         }
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
@@ -426,8 +437,21 @@ fn handle_connection(
             content_type_hdr,
         )
     };
-    if content_length > MAX_HTTP_BODY_BYTES {
-        return write_json_error(&mut stream, 413, "Content-Length exceeds 64 KiB cap");
+    let max_body = if target.starts_with("/api/v1/batcher/") {
+        crate::batcher::MAX_BATCHER_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    if content_length > max_body {
+        return write_json_error(
+            &mut stream,
+            413,
+            if target.starts_with("/api/v1/batcher/") {
+                "Content-Length exceeds 512 KiB batcher cap"
+            } else {
+                "Content-Length exceeds 64 KiB cap"
+            },
+        );
     }
 
     while buf.len() < header_end + content_length {
@@ -721,6 +745,9 @@ fn handle_connection(
         ("POST", "/api/v1/commerce/escrow-draft") => {
             proxy_sponsor(&mut stream, cfg, "POST", "/api/v1/escrow/draft", Some(body))
         }
+        (m, p) if p.starts_with("/api/v1/batcher/") => {
+            crate::batcher::handle_batcher_route(&mut stream, cfg, m, p, body)
+        }
         _ => write_json_error(&mut stream, 404, "not found"),
     }
 }
@@ -744,6 +771,7 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
     let proxy_up = probe_tcp(cfg.proxy_addr);
     let shielded_up = probe_tcp(cfg.shielded_addr);
     let sponsor_up = probe_tcp(cfg.sponsor_addr);
+    let batcher_up = probe_tcp(cfg.batcher_addr);
     let (socks_configured, socks_addr_str, socks_up) = match cfg.socks5_proxy {
         Some(a) => (true, a.to_string(), probe_tcp(a)),
         None => (false, String::new(), false),
@@ -763,6 +791,7 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
             "\"proxy\":{{\"addr\":\"{}\",\"reachable\":{}}},",
             "\"shielded_wallet\":{{\"addr\":\"{}\",\"reachable\":{},\"token_configured\":{}}},",
             "\"sponsor\":{{\"addr\":\"{}\",\"reachable\":{}}},",
+            "\"batcher\":{{\"addr\":\"{}\",\"reachable\":{},\"admin_configured\":{}}},",
             "\"qsb_wallet\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}},",
             "\"tor_socks5\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}},",
             "\"wot_mirrors\":{{\"configured\":{},\"tor_socks5_ready\":{}}}",
@@ -776,6 +805,9 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
         cfg.shielded_token_hex.is_some(),
         cfg.sponsor_addr,
         sponsor_up,
+        cfg.batcher_addr,
+        batcher_up,
+        cfg.batcher_admin_token.is_some(),
         qsb_configured,
         qsb_addr_str,
         qsb_up,

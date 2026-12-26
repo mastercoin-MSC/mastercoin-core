@@ -30,8 +30,11 @@ use mastercoin_tx::{
 use mastercoin_wire::hex;
 use mastercoin_wire::{decode_qsb_address, Address, AddressKind, Network, OutPoint};
 
+mod batcher_bridge;
+
 const ABI_VERSION: u32 = 1;
 const MAX_FFI_INPUT_BYTES: usize = 256 * 1024;
+const MAX_BATCHER_FFI_INPUT_BYTES: usize = 512 * 1024;
 const MAX_OPEN_SESSIONS: usize = 16;
 
 struct MobileWalletSession {
@@ -91,19 +94,25 @@ fn to_c_string(s: String) -> *mut c_char {
     }
 }
 
-fn read_c_str<'a>(ptr: *const c_char, label: &str) -> Result<&'a str, String> {
+fn read_c_str_with_limit<'a>(
+    ptr: *const c_char,
+    label: &str,
+    limit: usize,
+) -> Result<&'a str, String> {
     if ptr.is_null() {
         return Err(format!("{label} pointer must not be null"));
     }
     // SAFETY: Caller passes a valid NUL-terminated C string per C-ABI contract.
     let cstr = unsafe { CStr::from_ptr(ptr) };
     let bytes = cstr.to_bytes();
-    if bytes.len() > MAX_FFI_INPUT_BYTES {
-        return Err(format!(
-            "{label} exceeds maximum size ({MAX_FFI_INPUT_BYTES} bytes)"
-        ));
+    if bytes.len() > limit {
+        return Err(format!("{label} exceeds maximum size ({limit} bytes)"));
     }
     std::str::from_utf8(bytes).map_err(|_| format!("{label} must be valid UTF-8"))
+}
+
+fn read_c_str<'a>(ptr: *const c_char, label: &str) -> Result<&'a str, String> {
+    read_c_str_with_limit(ptr, label, MAX_FFI_INPUT_BYTES)
 }
 
 fn ffi_guard<F>(f: F) -> *mut c_char
@@ -1431,6 +1440,84 @@ pub extern "C" fn mastercoin_mobile_wallet_import(params_json: *const c_char) ->
     ffi_guard(|| {
         let s = read_c_str(params_json, "params_json")?;
         wallet_import_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_batcher_status(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::batcher_status_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_batcher_submit_zero_fee(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str_with_limit(params_json, "params_json", MAX_BATCHER_FFI_INPUT_BYTES)?;
+        batcher_bridge::batcher_submit_zero_fee_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_batcher_settle_now(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::batcher_settle_now_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_batcher_receipt(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::batcher_receipt_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_batcher_escape(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::batcher_escape_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_mcpm2_seal(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::mcpm2_seal_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_mcpm2_scan(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::mcpm2_scan_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_mcpm2_verify_tvk(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::mcpm2_verify_tvk_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_batcher_auto_split_plan(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        batcher_bridge::batcher_auto_split_plan_impl(s)
     })
 }
 

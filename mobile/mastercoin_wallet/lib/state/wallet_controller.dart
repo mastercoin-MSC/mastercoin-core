@@ -400,6 +400,192 @@ class WalletController extends ChangeNotifier {
     }
   }
 
+  Map<String, dynamic>? fetchBatcherStatus({
+    String batcherAddr = '127.0.0.1:18900',
+    String socks5Proxy = '',
+  }) {
+    lastError = null;
+    try {
+      return ffi.batcherStatus(
+        batcherAddr: batcherAddr,
+        socks5Proxy: socks5Proxy,
+      );
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? submitZeroFeeTransfer({
+    required String wireHex,
+    String batcherAddr = '127.0.0.1:18900',
+    String senderTag = 'mobile-wallet',
+    String fundingDepositIdHex = '',
+    String socks5Proxy = '',
+  }) {
+    lastError = null;
+    try {
+      final res = ffi.batcherSubmitZeroFee(
+        wireHex: wireHex,
+        batcherAddr: batcherAddr,
+        senderTag: senderTag,
+        fundingDepositIdHex: fundingDepositIdHex,
+        socks5Proxy: socks5Proxy,
+      );
+      lastNotice =
+          'Zero-fee transfer sequenced (0 satoshis): ${res['transfer_digest']}';
+      notifyListeners();
+      return res;
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? settleBatchToBitcoinNow({
+    required String sponsorTxid,
+    required int sponsorValueSats,
+    String sponsorChangeSpkHex = '',
+    int sponsorVout = 0,
+    int feeSats = 500,
+    String batcherAddr = '127.0.0.1:18900',
+    String adminToken = '',
+    String socks5Proxy = '',
+  }) {
+    lastError = null;
+    try {
+      final res = ffi.batcherSettleNow(
+        sponsorTxid: sponsorTxid,
+        sponsorValueSats: sponsorValueSats,
+        sponsorChangeSpkHex: sponsorChangeSpkHex,
+        sponsorVout: sponsorVout,
+        feeSats: feeSats,
+        batcherAddr: batcherAddr,
+        adminToken: adminToken,
+        socks5Proxy: socks5Proxy,
+      );
+      lastNotice =
+          'Settled batch #${res['batch_id']} to Bitcoin L1 (${res['anchor_txid']}, user fee 0 sat).';
+      notifyListeners();
+      return res;
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? fetchBatcherReceipt({
+    required String transferDigest,
+    String batcherAddr = '127.0.0.1:18900',
+    String socks5Proxy = '',
+  }) {
+    lastError = null;
+    try {
+      return ffi.batcherReceipt(
+        transferDigest: transferDigest,
+        batcherAddr: batcherAddr,
+        socks5Proxy: socks5Proxy,
+      );
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? exportBatcherEscape({
+    required String transferDigest,
+    String batcherAddr = '127.0.0.1:18900',
+    String socks5Proxy = '',
+  }) {
+    lastError = null;
+    try {
+      return ffi.batcherEscape(
+        transferDigest: transferDigest,
+        batcherAddr: batcherAddr,
+        socks5Proxy: socks5Proxy,
+      );
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? sealMcpm2Envelope({
+    required String recipientVpkHex,
+    required String recipientPkHashHex,
+    required int asset,
+    required int amount,
+    required String saltHex,
+    String network = 'signet',
+  }) {
+    lastError = null;
+    try {
+      final res = ffi.mcpm2Seal(
+        recipientVpkHex: recipientVpkHex,
+        recipientPkHashHex: recipientPkHashHex,
+        asset: asset,
+        amount: amount,
+        saltHex: saltHex,
+        network: network,
+      );
+      lastNotice =
+          'Sealed 121-byte MCPM2 envelope (view tag ${res['view_tag_hex']}).';
+      notifyListeners();
+      return res;
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? scanMcpm2Envelope({
+    required String viewSkHex,
+    required String recipientVpkHex,
+    required String commitmentHex,
+    required String envelopeHex,
+  }) {
+    lastError = null;
+    try {
+      return ffi.mcpm2Scan(
+        viewSkHex: viewSkHex,
+        recipientVpkHex: recipientVpkHex,
+        commitmentHex: commitmentHex,
+        envelopeHex: envelopeHex,
+      );
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? verifyMcpm2TxViewKey({
+    required String envelopeHex,
+    required String tvkHex,
+    required String commitmentHex,
+    required String recipientPkHashHex,
+  }) {
+    lastError = null;
+    try {
+      return ffi.mcpm2VerifyTvk(
+        envelopeHex: envelopeHex,
+        tvkHex: tvkHex,
+        commitmentHex: commitmentHex,
+        recipientPkHashHex: recipientPkHashHex,
+      );
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return null;
+    }
+  }
+
   Future<void> addContact(ContactEntry entry) async {
     contacts = [entry, ...contacts.where((c) => c.id != entry.id)];
     await storage.saveContacts(contacts);
