@@ -329,3 +329,122 @@ fn live_http_checkpoint_and_owner_signed_force_exit_proof_e2e() {
 
     srv.shutdown();
 }
+
+#[test]
+fn test_adversarial_secret_salt_blinding_floor_division_and_conservation_check() {
+    use mastercoin_perps::solvency::{
+        compute_leaf_equity_at_mark, ForceExitProof, ForceExitStep, SolvencyLeaf,
+    };
+
+    // 1. Asymmetric zero-sum market: two -1_000_000 shorts vs one +2_000_000 long,
+    //    insurance_fund == 0, and mark_price not divisible by 100 (previously caused +1
+    //    truncating-division drift DoS in SolvencyTree::build!).
+    let entry_px = 100_000 * (SCALE as u64);
+    let mut market = PerpMarket::new(btc_perp_params(), entry_px).unwrap();
+    let alice = test_sk(11).xonly_pubkey();
+    let bob = test_sk(12).xonly_pubkey();
+    let carol = test_sk(13).xonly_pubkey();
+    market.deposit_collateral(alice, 50_000 * SCALE).unwrap();
+    market.deposit_collateral(bob, 50_000 * SCALE).unwrap();
+    market.deposit_collateral(carol, 50_000 * SCALE).unwrap();
+
+    // Bob and Carol each sell 1_000_000 (0.01 BTC); Alice buys 2_000_000 (0.02 BTC)
+    market
+        .place_order(bob, Side::Sell, entry_px, 1_000_000, TimeInForce::Gtc, false)
+        .unwrap();
+    market
+        .place_order(carol, Side::Sell, entry_px, 1_000_000, TimeInForce::Gtc, false)
+        .unwrap();
+    let (_oid, fills) = market
+        .place_order(alice, Side::Buy, entry_px, 2_000_000, TimeInForce::Ioc, false)
+        .unwrap();
+    assert_eq!(fills.len(), 2);
+
+    // Move mark_price to non-divisible 100_000 * SCALE + 50 with insurance_fund == 0
+    market.update_mark_price(entry_px + 50).unwrap();
+    assert_eq!(market.insurance_fund, 0);
+
+    // Build twice with fresh OS CSPRNG secrets: both MUST succeed (no rounding-drift DoS)
+    // and MUST produce distinct leaf_salts and roots!
+    let tree1 = SolvencyTree::build(&market, 1).expect("floor division prevents rounding drift DoS");
+    let tree2 = SolvencyTree::build(&market, 1).expect("second CSPRNG build succeeds");
+    assert_ne!(
+        tree1.checkpoint.state_root, tree2.checkpoint.state_root,
+        "CSPRNG per-epoch blinding must prevent publicly recomputable deterministic roots"
+    );
+    assert_ne!(
+        tree1.leaves[0].leaf_salt, tree2.leaves[0].leaf_salt,
+        "CSPRNG leaf_salt must differ across independent builds"
+    );
+    assert!(
+        SolvencyTree::build_with_secret_salt(&market, 1, &[0u8; 32]).is_err(),
+        "all-zero blinding secret must fail closed"
+    );
+
+    // 2. Immediate sibling (proof_steps[0]) MUST be a zero-balance blinded dummy leaf,
+    //    revealing zero adjacent trader balance, equity, or position!
+    for acct in [alice, bob, carol] {
+        let proof = tree1.generate_force_exit_proof(&acct).unwrap();
+        assert!(!proof.proof_steps.is_empty());
+        let step0 = proof.proof_steps[0];
+        assert!(step0.is_right_sibling);
+        assert_eq!(step0.sibling_sum_equity, 0);
+        assert_eq!(step0.sibling_sum_net_balance, 0);
+        assert_eq!(step0.sibling_sum_position, 0);
+        let (payout, _) = verify_force_exit_proof(
+            &proof,
+            900_000,
+            900_000 + DEFAULT_FORCE_EXIT_HALT_BLOCKS,
+            DEFAULT_FORCE_EXIT_HALT_BLOCKS,
+        )
+        .expect("verified offline force-exit proof");
+        assert!(payout > 0);
+    }
+
+    // 3. Offline verifier MUST reject a forged proof whose root sum_net_balance + insurance_fund
+    //    does NOT equal checkpoint.vault_reserves_atomic (even if root hash & sum_position == 0 match)!
+    let fake_acct = [0x44u8; 32];
+    let col = 10_000i128;
+    let eq = compute_leaf_equity_at_mark(col, 0, 0, entry_px).unwrap() as u128;
+    let fake_leaf = SolvencyLeaf {
+        account_id: fake_acct,
+        collateral: col,
+        position_size: 0,
+        open_notional: 0,
+        net_balance: col,
+        equity: eq,
+        leaf_salt: [0x99u8; 32],
+    };
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"MC_PERPS_SUM_LEAF_V1");
+    pre.extend_from_slice(&fake_leaf.account_id);
+    pre.extend_from_slice(&fake_leaf.leaf_salt);
+    pre.extend_from_slice(&fake_leaf.collateral.to_be_bytes());
+    pre.extend_from_slice(&fake_leaf.position_size.to_be_bytes());
+    pre.extend_from_slice(&fake_leaf.open_notional.to_be_bytes());
+    pre.extend_from_slice(&fake_leaf.net_balance.to_be_bytes());
+    pre.extend_from_slice(&fake_leaf.equity.to_be_bytes());
+    let leaf_hash = mastercoin_wire::hash::sha256(&pre);
+    let forged = ForceExitProof {
+        checkpoint: PerpsL1Checkpoint {
+            epoch: 1,
+            state_root: leaf_hash,
+            mark_price: entry_px,
+            vault_reserves_atomic: 20_000,
+            insurance_fund_atomic: 0,
+            account_count: 1,
+            protocol_fee_bps: 0,
+        },
+        leaf: fake_leaf,
+        proof_steps: Vec::<ForceExitStep>::new(),
+        claimable_atomic: 10_000,
+    };
+    let err = verify_force_exit_proof(
+        &forged,
+        900_000,
+        900_000 + DEFAULT_FORCE_EXIT_HALT_BLOCKS,
+        DEFAULT_FORCE_EXIT_HALT_BLOCKS,
+    )
+    .expect_err("offline verifier must reject sum_net_balance conservation mismatch");
+    assert!(err.contains("conservation mismatch"), "got: {err}");
+}

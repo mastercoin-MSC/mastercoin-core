@@ -2,11 +2,21 @@
 //! and Unilateral Force-Exit Proofs for Mastercoin Private Perps (#816).
 //!
 //! Pure `std`-only, zero-external-dep implementation providing:
-//! 1. **Privacy-Preserving Maxwell Merkle-Sum Tree (`SolvencyTree`):**
-//!    - Every active account is committed with a per-epoch deterministic salt
-//!      so sibling hashes in inclusion proofs reveal zero neighbor account IDs
-//!      or positions, while internal nodes commit exact `(sum_equity,
-//!      sum_net_balance, sum_position)` using checked arithmetic.
+//! 1. **Privacy-Hardened Maxwell Merkle-Sum Tree (`SolvencyTree`):**
+//!    - Every active account leaf is salted with a secret per-epoch 32-byte OS CSPRNG
+//!      blinding key (`MC_PERPS_LEAF_SALT_V2 || epoch_secret || epoch || mark_price ||
+//!      account_id`) so offline dictionary/hash-matching against neighbor `AccountId`s
+//!      is infeasible.
+//!    - Each real account leaf at even index `2 * i` is paired at level 0 with a
+//!      zero-equity, zero-balance, zero-position CSPRNG-blinded dummy sibling leaf at
+//!      odd index `2 * i + 1` so `proof_steps[0]` never leaks an adjacent trader's
+//!      individual balance, equity, or position.
+//!    - **Honest privacy trade-off:** Higher internal levels (`proof_steps[1..]`) in a
+//!      Maxwell Merkle-Sum tree reveal aggregate subtree sums across groups of accounts
+//!      (inherent to transparent Merkle-Sum proofs without ZK-SNARKs/STARKs).
+//!    - Uses Euclidean floor division (`div_euclid(SCALE)`) for mark-to-market equity
+//!      so zero-sum markets satisfy `sum(equity) <= vault_reserves` unconditionally
+//!      even when `mark_price` is not divisible by `SCALE` (preventing rounding-drift DoS).
 //!    - Enforces at build time:
 //!      * `PerpMarket::check_solvency_invariant()` passes
 //!      * `root.sum_position == 0` (exact zero-sum open interest)
@@ -20,14 +30,16 @@
 //!    - If the matching engine halts or censors withdrawals for `>= min_halt_blocks`
 //!      L1 blocks past `l1_anchor_height`, any trader can prove their exact
 //!      claimable equity offline against the L1-anchored `MCPP1` root.
-//!    - Independently recomputes exact mark-to-market equity from leaf fields
-//!      (preventing any inflated equity claim), enforces `INSURANCE_BACKSTOP_ACCOUNT`
+//!    - Independently recomputes exact mark-to-market equity from leaf fields, verifies
+//!      `sum_position == 0`, `sum_net_balance + insurance_fund == vault_reserves`,
+//!      and `sum_equity <= vault_reserves`, enforces `INSURANCE_BACKSTOP_ACCOUNT`
 //!      exclusion, bounds tree depth (`MAX_SOLVENCY_TREE_DEPTH`), and prevents
 //!      double-exit replay via domain-separated `exit_nullifier`.
 
 use std::collections::BTreeSet;
 
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::pq_hash::zeroize_bytes;
 
 use crate::{AccountId, PerpMarket, INSURANCE_BACKSTOP_ACCOUNT, PROTOCOL_FEE_BPS, SCALE};
 
@@ -43,14 +55,57 @@ pub const PERPS_CHECKPOINT_WIRE_BYTES: usize = 76;
 /// Default L1 halt window before unilateral force-exit unlocks (~24 hours of Bitcoin blocks).
 pub const DEFAULT_FORCE_EXIT_HALT_BLOCKS: u64 = 144;
 
-/// Maximum Merkle-Sum tree depth accepted by the offline force-exit verifier (up to 2^32 accounts).
-pub const MAX_SOLVENCY_TREE_DEPTH: usize = 32;
+/// Maximum Merkle-Sum tree depth accepted by the offline force-exit verifier
+/// (up to 2^32 real accounts + 1 paired zero-balance blinding level).
+pub const MAX_SOLVENCY_TREE_DEPTH: usize = 33;
 
-const DOMAIN_LEAF_SALT: &[u8] = b"MC_PERPS_LEAF_SALT_V1";
+const DOMAIN_LEAF_SALT: &[u8] = b"MC_PERPS_LEAF_SALT_V2";
+const DOMAIN_DUMMY_LEAF: &[u8] = b"MC_PERPS_DUMMY_LEAF_V1";
 const DOMAIN_SUM_LEAF: &[u8] = b"MC_PERPS_SUM_LEAF_V1";
 const DOMAIN_SUM_NODE: &[u8] = b"MC_PERPS_SUM_NODE_V1";
 const DOMAIN_EMPTY_ROOT: &[u8] = b"MC_PERPS_EMPTY_ROOT_V1";
 const DOMAIN_FORCE_EXIT_NULLIFIER: &[u8] = b"MC_PERPS_FORCE_EXIT_NULLIFIER_V1";
+
+#[cfg(windows)]
+fn fill_os_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    for chunk in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `chunk` is a valid mutable slice whose length fits in `u32`.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return Err(format!("BCryptGenRandom failed with NTSTATUS 0x{:08x}", status as u32));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn fill_os_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    use std::fs::File;
+    use std::io::Read;
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    f.read_exact(buf)
+        .map_err(|e| format!("read /dev/urandom: {e}"))
+}
 
 /// Compact 76-byte Bitcoin Class C `OP_RETURN` solvency checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +249,9 @@ impl ForceExitProof {
     }
 }
 
-/// Independently compute exact mark-to-market equity at `mark_price`, matching `PerpMarket`.
+/// Independently compute conservative mark-to-market equity at `mark_price` using
+/// Euclidean floor division (`div_euclid(SCALE)`), guaranteeing `sum(floor(p_i * m / S)) <= 0`
+/// for any zero-sum position set regardless of `mark_price` divisibility.
 pub fn compute_leaf_equity_at_mark(
     collateral: i128,
     position_size: i64,
@@ -213,7 +270,7 @@ pub fn compute_leaf_equity_at_mark(
     let mark_notional = (position_size as i128)
         .checked_mul(mark_price as i128)
         .ok_or_else(|| "mark_notional overflow".to_string())?
-        / SCALE;
+        .div_euclid(SCALE);
     let upnl = mark_notional
         .checked_sub(open_notional)
         .ok_or_else(|| "unrealized pnl underflow".to_string())?;
@@ -222,13 +279,32 @@ pub fn compute_leaf_equity_at_mark(
         .ok_or_else(|| "account equity overflow".to_string())
 }
 
-fn derive_leaf_salt(epoch: u64, mark_price: u64, account_id: &AccountId) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(DOMAIN_LEAF_SALT.len() + 8 + 8 + 32);
+fn derive_leaf_salt(
+    epoch_secret: &[u8; 32],
+    epoch: u64,
+    mark_price: u64,
+    account_id: &AccountId,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(DOMAIN_LEAF_SALT.len() + 32 + 8 + 8 + 32);
     pre.extend_from_slice(DOMAIN_LEAF_SALT);
+    pre.extend_from_slice(epoch_secret);
     pre.extend_from_slice(&epoch.to_be_bytes());
     pre.extend_from_slice(&mark_price.to_be_bytes());
     pre.extend_from_slice(account_id);
-    sha256(&pre)
+    let out = sha256(&pre);
+    zeroize_bytes(&mut pre);
+    out
+}
+
+fn derive_dummy_leaf_hash(epoch_secret: &[u8; 32], epoch: u64, pair_index: u64) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(DOMAIN_DUMMY_LEAF.len() + 32 + 8 + 8);
+    pre.extend_from_slice(DOMAIN_DUMMY_LEAF);
+    pre.extend_from_slice(epoch_secret);
+    pre.extend_from_slice(&epoch.to_be_bytes());
+    pre.extend_from_slice(&pair_index.to_be_bytes());
+    let out = sha256(&pre);
+    zeroize_bytes(&mut pre);
+    out
 }
 
 fn hash_leaf(leaf: &SolvencyLeaf) -> [u8; 32] {
@@ -284,18 +360,38 @@ pub struct SolvencyTree {
 }
 
 impl SolvencyTree {
-    /// Build a verified [`SolvencyTree`] and 76-byte [`PerpsL1Checkpoint`] from a live [`PerpMarket`].
+    /// Build a verified [`SolvencyTree`] and 76-byte [`PerpsL1Checkpoint`] from a live [`PerpMarket`]
+    /// using fresh 32-byte OS CSPRNG blinding entropy for per-leaf salts and zero-balance dummy siblings.
+    pub fn build(market: &PerpMarket, epoch: u64) -> Result<Self, String> {
+        let mut epoch_secret = [0u8; 32];
+        fill_os_random_bytes(&mut epoch_secret)?;
+        if epoch_secret == [0u8; 32] {
+            return Err("OS CSPRNG returned all-zero blinding secret".to_string());
+        }
+        let res = Self::build_with_secret_salt(market, epoch, &epoch_secret);
+        zeroize_bytes(&mut epoch_secret);
+        res
+    }
+
+    /// Build a verified [`SolvencyTree`] with an explicit non-zero 32-byte secret blinding key.
     ///
     /// Fails closed if:
-    /// - `epoch == 0`
+    /// - `epoch == 0` or `epoch_secret == [0u8; 32]`
     /// - `PerpMarket::check_solvency_invariant()` fails
     /// - net vault reserves `< 0` or exceed `u64::MAX`
     /// - `sum_position != 0`
     /// - `sum_net_balance + insurance_fund != total_deposits - total_withdrawals`
     /// - `sum_equity > vault_reserves` (any fractional reserve shortfall)
-    pub fn build(market: &PerpMarket, epoch: u64) -> Result<Self, String> {
+    pub fn build_with_secret_salt(
+        market: &PerpMarket,
+        epoch: u64,
+        epoch_secret: &[u8; 32],
+    ) -> Result<Self, String> {
         if epoch == 0 {
             return Err("checkpoint epoch must be >= 1".to_string());
+        }
+        if *epoch_secret == [0u8; 32] {
+            return Err("epoch_secret must be non-zero CSPRNG entropy".to_string());
         }
         if market.protocol_fee_bps != PROTOCOL_FEE_BPS {
             return Err(format!(
@@ -322,10 +418,12 @@ impl SolvencyTree {
         let insurance_fund_atomic = u64::try_from(market.insurance_fund)
             .map_err(|_| "insurance fund exceeds u64::MAX".to_string())?;
 
-        // Build deterministic leaves ordered by AccountId (BTreeMap iteration order).
+        // Build leaves ordered by AccountId (BTreeMap order), pairing every real account
+        // leaf at `2 * i` with a zero-balance CSPRNG-blinded dummy sibling at `2 * i + 1`
+        // so `proof_steps[0]` never exposes an adjacent real trader's balance or position.
         let mut leaves = Vec::with_capacity(market.accounts.len());
-        let mut leaf_nodes = Vec::with_capacity(market.accounts.len());
-        for (acct_id, st) in &market.accounts {
+        let mut leaf_nodes = Vec::with_capacity(market.accounts.len().saturating_mul(2));
+        for (pair_idx, (acct_id, st)) in market.accounts.iter().enumerate() {
             let eq_i128 = compute_leaf_equity_at_mark(
                 st.collateral,
                 st.position_size,
@@ -337,7 +435,7 @@ impl SolvencyTree {
                 .collateral
                 .checked_sub(st.open_notional)
                 .ok_or_else(|| "leaf net_balance underflow".to_string())?;
-            let leaf_salt = derive_leaf_salt(epoch, market.mark_price, acct_id);
+            let leaf_salt = derive_leaf_salt(epoch_secret, epoch, market.mark_price, acct_id);
             let leaf = SolvencyLeaf {
                 account_id: *acct_id,
                 collateral: st.collateral,
@@ -353,8 +451,15 @@ impl SolvencyTree {
                 sum_net_balance: net_balance,
                 sum_position: st.position_size as i128,
             };
+            let dummy = SolvencyNode {
+                hash: derive_dummy_leaf_hash(epoch_secret, epoch, pair_idx as u64),
+                sum_equity: 0,
+                sum_net_balance: 0,
+                sum_position: 0,
+            };
             leaves.push(leaf);
             leaf_nodes.push(node);
+            leaf_nodes.push(dummy);
         }
 
         let (root, levels) = if leaf_nodes.is_empty() {
@@ -461,7 +566,10 @@ impl SolvencyTree {
         }
 
         let mut steps = Vec::new();
-        let mut idx = pos;
+        // Real leaves occupy even positions `pos * 2` paired with blinded dummy siblings at `pos * 2 + 1`.
+        let mut idx = pos
+            .checked_mul(2)
+            .ok_or_else(|| "leaf index overflow".to_string())?;
         // Walk every level below the root (levels[0..levels.len()-1]).
         for lvl in self.levels.iter().take(self.levels.len().saturating_sub(1)) {
             if idx % 2 == 0 {
@@ -500,7 +608,7 @@ impl SolvencyTree {
 /// Offline verifier for a unilateral Bitcoin L1 [`ForceExitProof`].
 ///
 /// Returns `(claimable_atomic, exit_nullifier)` iff EVERY cryptographic,
-/// arithmetic, halt-window, and zero-tollman invariant holds.
+/// arithmetic, conservation, halt-window, and zero-tollman invariant holds.
 pub fn verify_force_exit_proof(
     proof: &ForceExitProof,
     l1_anchor_height: u64,
@@ -598,6 +706,18 @@ pub fn verify_force_exit_proof(
         return Err(format!(
             "Merkle-Sum root open-interest imbalance: sum_position={}",
             cur.sum_position
+        ));
+    }
+    let conserved = cur
+        .sum_net_balance
+        .checked_add(proof.checkpoint.insurance_fund_atomic as i128)
+        .ok_or_else(|| "Merkle-Sum conservation sum overflow".to_string())?;
+    if conserved != proof.checkpoint.vault_reserves_atomic as i128 {
+        return Err(format!(
+            "Merkle-Sum conservation mismatch: sum_net_balance({}) + insurance_fund({}) != vault_reserves({})",
+            cur.sum_net_balance,
+            proof.checkpoint.insurance_fund_atomic,
+            proof.checkpoint.vault_reserves_atomic
         ));
     }
     if cur.sum_equity > proof.checkpoint.vault_reserves_atomic as u128 {
