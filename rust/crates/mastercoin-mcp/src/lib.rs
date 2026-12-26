@@ -164,7 +164,7 @@ pub fn equalize_shielded_mcp_response(started_at: Instant, min_ms: u64, tick_ms:
 }
 
 /// Configuration for the local `mastercoin-mcp` stdio server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpConfig {
     pub network: String,
     pub allow_mainnet: bool,
@@ -190,6 +190,60 @@ pub struct McpConfig {
     pub approval_audit_log: Option<PathBuf>,
     pub actor_id: String,
     pub actor_roles: Vec<String>,
+}
+
+fn zeroize_opt_string(opt: &mut Option<String>) {
+    if let Some(ref mut s) = opt {
+        // SAFETY: Overwriting every byte with ASCII NUL (0x00) preserves UTF-8 validity.
+        unsafe {
+            for b in s.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        s.clear();
+    }
+}
+
+impl Drop for McpConfig {
+    fn drop(&mut self) {
+        zeroize_opt_string(&mut self.rpc_pass);
+        zeroize_opt_string(&mut self.proxy_api_key);
+        zeroize_opt_string(&mut self.shielded_token_hex);
+    }
+}
+
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpConfig")
+            .field("network", &self.network)
+            .field("allow_mainnet", &self.allow_mainnet)
+            .field("rpc_addr", &self.rpc_addr)
+            .field("rpc_wallet", &self.rpc_wallet)
+            .field("rpc_user", &self.rpc_user)
+            .field("rpc_pass", &self.rpc_pass.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "proxy_api_key",
+                &self.proxy_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("shielded_addr", &self.shielded_addr)
+            .field(
+                "shielded_token_hex",
+                &self.shielded_token_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("shielded_pad_ms", &self.shielded_pad_ms)
+            .field("shielded_sync_pad_ms", &self.shielded_sync_pad_ms)
+            .field("shielded_send_pad_ms", &self.shielded_send_pad_ms)
+            .field("shielded_tick_ms", &self.shielded_tick_ms)
+            .field("sponsor_addr", &self.sponsor_addr)
+            .field("wot_store", &self.wot_store)
+            .field("socks5_proxy", &self.socks5_proxy)
+            .field("wot_mirrors", &self.wot_mirrors)
+            .field("approval_audit_log", &self.approval_audit_log)
+            .field("actor_id", &self.actor_id)
+            .field("actor_roles", &self.actor_roles)
+            .finish()
+    }
 }
 
 impl Default for McpConfig {
@@ -2221,6 +2275,17 @@ fn tool_wallet_build_payment_uri(args: &Json) -> (bool, String) {
 
 fn tool_wallet_plan_consolidation(args: &Json) -> (bool, String) {
     const MAX_HOLDINGS: usize = 64;
+    const MAX_USD_ESTIMATE: f64 = 1e15;
+    const MAX_LABEL_LEN: usize = 128;
+    const MAX_ADDR_LEN: usize = 256;
+
+    let (_scrubbed, had_secret_keys) = scrub_arguments_for_audit(args);
+    if had_secret_keys {
+        return (
+            true,
+            "REFUSED: forbidden secret-like field in tool arguments.".to_string(),
+        );
+    }
     let target_asset = match args.get("target_asset").and_then(|v| v.as_str()) {
         Some(s) if !s.trim().is_empty() => s.trim().to_ascii_uppercase(),
         _ => return (true, "missing required string 'target_asset' (e.g. XMR, USDT, BTC, MSC)".to_string()),
@@ -2279,15 +2344,26 @@ fn tool_wallet_plan_consolidation(args: &Json) -> (bool, String) {
             .unwrap_or("imported-wallet")
             .trim()
             .to_string();
+        if wallet_label.len() > MAX_LABEL_LEN {
+            return (
+                true,
+                format!("holdings[{idx}] wallet_label exceeds {MAX_LABEL_LEN} bytes"),
+            );
+        }
         let chain = h
             .get("chain")
             .and_then(|v| v.as_str())
             .unwrap_or("bitcoin")
             .trim()
             .to_ascii_lowercase();
+        if chain.len() > 64 {
+            return (true, format!("holdings[{idx}] chain exceeds 64 bytes"));
+        }
         let asset = match h.get("asset").and_then(|v| v.as_str()) {
-            Some(s) if !s.trim().is_empty() => s.trim().to_ascii_uppercase(),
-            _ => return (true, format!("holdings[{idx}] missing required 'asset'")),
+            Some(s) if !s.trim().is_empty() && s.trim().len() <= 32 => {
+                s.trim().to_ascii_uppercase()
+            }
+            _ => return (true, format!("holdings[{idx}] missing or oversized 'asset'")),
         };
         let amount = h
             .get("amount")
@@ -2300,12 +2376,22 @@ fn tool_wallet_plan_consolidation(args: &Json) -> (bool, String) {
                 format!("holdings[{idx}] must have positive finite 'amount'"),
             );
         }
-        let usd = h
-            .get("usd_estimate")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
+        let usd = match h.get("usd_estimate") {
+            None | Some(Json::Null) => 0.0,
+            Some(Json::Number(v)) if v.is_finite() && *v >= 0.0 && *v <= MAX_USD_ESTIMATE => *v,
+            _ => {
+                return (
+                    true,
+                    format!(
+                        "holdings[{idx}] usd_estimate must be finite and in 0..={MAX_USD_ESTIMATE}"
+                    ),
+                )
+            }
+        };
         total_input_usd += usd;
+        if !total_input_usd.is_finite() || total_input_usd > MAX_USD_ESTIMATE {
+            return (true, "total_input_usd exceeds finite safety bound".to_string());
+        }
 
         if asset == target_asset {
             already_in_target.push(obj(vec![
@@ -2377,19 +2463,28 @@ fn tool_wallet_plan_consolidation(args: &Json) -> (bool, String) {
         ]));
     }
 
+    let target_address = match args.get("target_address") {
+        None | Some(Json::Null) => Json::Null,
+        Some(Json::Str(s)) => {
+            let t = s.trim();
+            if t.len() > MAX_ADDR_LEN || t.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return (
+                    true,
+                    format!("target_address must be <= {MAX_ADDR_LEN} printable bytes"),
+                );
+            }
+            Json::Str(t.to_string())
+        }
+        _ => return (true, "target_address must be a string".to_string()),
+    };
+
     let out = obj(vec![
         ("ok", Json::Bool(true)),
         ("dry_run", Json::Bool(true)),
         ("requires_human_approval", Json::Bool(true)),
         ("custody_model", Json::Str("zero_custodian_atomic_swap".to_string())),
         ("target_asset", Json::Str(target_asset)),
-        (
-            "target_address",
-            args.get("target_address")
-                .and_then(|v| v.as_str())
-                .map(|s| Json::Str(s.trim().to_string()))
-                .unwrap_or(Json::Null),
-        ),
+        ("target_address", target_address),
         ("privacy_mode", Json::Str(privacy_mode)),
         ("tor_onion_required", Json::Bool(require_tor)),
         ("total_input_usd", Json::Number((total_input_usd * 100.0).round() / 100.0)),
@@ -2403,6 +2498,13 @@ fn tool_wallet_plan_consolidation(args: &Json) -> (bool, String) {
 }
 
 fn tool_hl_build_order_intent(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let (_scrubbed, had_secret_keys) = scrub_arguments_for_audit(args);
+    if had_secret_keys {
+        return (
+            true,
+            "REFUSED: forbidden secret-like field in tool arguments.".to_string(),
+        );
+    }
     let asset_index = match args.get("asset_index") {
         Some(Json::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 => {
             *n as u32
@@ -2487,6 +2589,13 @@ fn tool_hl_build_order_intent(args: &Json, cfg: &McpConfig) -> (bool, String) {
 }
 
 fn tool_hl_plan_private_funding(args: &Json) -> (bool, String) {
+    let (_scrubbed, had_secret_keys) = scrub_arguments_for_audit(args);
+    if had_secret_keys {
+        return (
+            true,
+            "REFUSED: forbidden secret-like field in tool arguments.".to_string(),
+        );
+    }
     let direction = match args.get("direction").and_then(|v| v.as_str()) {
         Some(s) => s,
         None => return (true, "missing required string 'direction' (deposit | withdraw)".to_string()),
@@ -4089,5 +4198,72 @@ mod tests {
         assert!(fund.contains("\"isError\":false"), "fund: {fund}");
         assert!(fund.contains("zero_custodian_2hop_atomic"), "fund: {fund}");
         assert!(fund.contains("zero_tollman"), "fund: {fund}");
+    }
+
+    #[test]
+    fn post_merge_security_audit_redacts_config_debug_and_rejects_secret_args_and_overflow() {
+        // 1. McpConfig Debug MUST redact rpc_pass, proxy_api_key, and shielded_token_hex
+        let mut cfg = McpConfig::default();
+        cfg.rpc_pass = Some("SuperSecretRpcPass_12345".to_string());
+        cfg.proxy_api_key = Some("SuperSecretProxyKey_67890".to_string());
+        cfg.shielded_token_hex = Some("deadbeefcafebabe0011223344556677".to_string());
+        let dbg = format!("{:?}", cfg);
+        assert!(dbg.contains("[REDACTED]"), "dbg: {dbg}");
+        assert!(!dbg.contains("SuperSecretRpcPass_12345"));
+        assert!(!dbg.contains("SuperSecretProxyKey_67890"));
+        assert!(!dbg.contains("deadbeefcafebabe0011223344556677"));
+
+        // 2. wallet_plan_consolidation MUST reject huge usd_estimate overflow and secret-like keys
+        let overflow_plan = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"wallet_plan_consolidation","arguments":{"target_asset":"XMR","holdings":[{"chain":"btc","asset":"BTC","amount":1.0,"usd_estimate":1e307}]}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            overflow_plan.contains("\"isError\":true"),
+            "overflow_plan: {overflow_plan}"
+        );
+
+        let secret_plan = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"wallet_plan_consolidation","arguments":{"target_asset":"XMR","privkey":"L5SecretWif","holdings":[{"chain":"btc","asset":"BTC","amount":1.0,"usd_estimate":100.0}]}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(secret_plan.contains("\"isError\":true"));
+        assert!(!secret_plan.contains("L5SecretWif"));
+
+        // 3. hl_build_order_intent & hl_plan_private_funding MUST refuse secret-like args
+        let secret_hl = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":303,"method":"tools/call","params":{"name":"hl_build_order_intent","arguments":{"asset_index":0,"symbol":"BTC","is_buy":true,"limit_px":"95000.0","size":"0.01","nonce_ms":1766700000000,"private_key":"0xdeadbeef"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(secret_hl.contains("\"isError\":true"));
+        assert!(!secret_hl.contains("0xdeadbeef"));
+
+        let secret_fund = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":304,"method":"tools/call","params":{"name":"hl_plan_private_funding","arguments":{"direction":"deposit","asset":"MSC","amount_usd":500,"mnemonic":"abandon about"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(secret_fund.contains("\"isError\":true"));
+        assert!(!secret_fund.contains("abandon about"));
+
+        // 4. wallet_detect_import_format classifies WIF-bearing BIP-380 descriptor as private
+        let mut wif_payload = vec![0x80u8];
+        wif_payload.extend_from_slice(&[0x33u8; 32]);
+        wif_payload.push(0x01);
+        let wif = mastercoin_wire::base58::encode_check(&wif_payload);
+        let det_wif_desc = handle_mcp_line(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":305,"method":"tools/call","params":{{"name":"wallet_detect_import_format","arguments":{{"input":"wpkh({wif})"}}}}}}"#
+            ),
+            &cfg,
+        )
+        .unwrap();
+        assert!(det_wif_desc.contains("\"isError\":false"), "det: {det_wif_desc}");
+        assert!(det_wif_desc.contains("\\\"watch_only\\\":false"), "det: {det_wif_desc}");
+        assert!(det_wif_desc.contains("\\\"can_spend\\\":true"), "det: {det_wif_desc}");
+        assert!(!det_wif_desc.contains(&wif), "must never echo WIF: {det_wif_desc}");
     }
 }

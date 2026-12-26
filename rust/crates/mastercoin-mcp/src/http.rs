@@ -36,6 +36,10 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn has_http_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 pub fn http_request(
     addr: SocketAddr,
     method: &str,
@@ -45,6 +49,24 @@ pub fn http_request(
 ) -> Result<(u16, String), String> {
     if !is_loopback(&addr) {
         return Err(format!("refusing non-loopback address {}", addr));
+    }
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err("invalid HTTP method".to_string());
+    }
+    if !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid HTTP request path".to_string());
+    }
+    for (k, v) in headers {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("invalid HTTP header name".to_string());
+        }
+        if has_http_ctl(v) {
+            return Err("refusing HTTP header value containing control characters".to_string());
+        }
     }
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .map_err(|e| format!("connect {}: {}", addr, e))?;
@@ -104,7 +126,13 @@ pub fn call_omnicore_rpc(
 ) -> Result<String, String> {
     let path = match wallet {
         Some(w) if !w.trim().is_empty() => {
-            if !w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+            if w == "."
+                || w == ".."
+                || w.contains("..")
+                || !w
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
                 return Err("invalid wallet name characters".to_string());
             }
             format!("/wallet/{}", w)
@@ -129,4 +157,32 @@ pub fn call_omnicore_rpc(
         return Err(format!("HTTP {} from {}", status, addr));
     }
     Ok(resp_body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_rejects_crlf_header_injection_and_wallet_path_traversal() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(http_request(
+            addr,
+            "GET",
+            "/ok",
+            &[("X-API-Key", "tok\r\nX-Injected: evil")],
+            None
+        )
+        .unwrap_err()
+        .contains("control characters"));
+        assert!(http_request(addr, "GET", "/bad\r\npath", &[], None)
+            .unwrap_err()
+            .contains("invalid HTTP request path"));
+        assert!(call_omnicore_rpc(addr, Some(".."), None, None, "getinfo", "[]")
+            .unwrap_err()
+            .contains("invalid wallet name"));
+        assert!(call_omnicore_rpc(addr, Some("a..b"), None, None, "getinfo", "[]")
+            .unwrap_err()
+            .contains("invalid wallet name"));
+    }
 }

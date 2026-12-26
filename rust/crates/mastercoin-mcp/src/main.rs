@@ -1,10 +1,49 @@
 //! Stdio CLI entrypoint for `mastercoin-mcp` (Model Context Protocol server).
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use mastercoin_mcp::{handle_mcp_line, McpConfig};
+
+/// Maximum single MCP JSON-RPC stdio line length (4 MiB) to prevent unbounded line OOM DoS.
+const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Result<String, String>>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes as u64) + 1);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        // Drain remaining bytes of the oversized line until '\n' or EOF so the next request aligns.
+        if *buf.last().unwrap_or(&0) != b'\n' {
+            let mut drain = [0u8; 4096];
+            loop {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
+                    break;
+                }
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    let consume = pos + 1;
+                    reader.consume(consume);
+                    break;
+                }
+                let len = avail.len().min(drain.len());
+                drain[..len].copy_from_slice(&avail[..len]);
+                reader.consume(len);
+            }
+        }
+        return Ok(Some(Err(format!(
+            "MCP JSON-RPC line exceeds maximum size ({max_bytes} bytes)"
+        ))));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(_) => Ok(Some(Err("MCP JSON-RPC line is not valid UTF-8".to_string()))),
+    }
+}
 
 fn usage() {
     eprintln!(
@@ -338,14 +377,23 @@ fn main() {
     }
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(resp) = handle_mcp_line(trimmed, &cfg) {
+    while let Ok(Some(line_res)) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+        let resp_opt = match line_res {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                handle_mcp_line(trimmed, &cfg)
+            }
+            Err(msg) => Some(format!(
+                r#"{{"error":{{"code":-32700,"message":"{}"}},"id":null,"jsonrpc":"2.0"}}"#,
+                msg.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
+        };
+        if let Some(resp) = resp_opt {
             if writeln!(stdout, "{}", resp).is_err() || stdout.flush().is_err() {
                 break;
             }
@@ -440,5 +488,15 @@ mod tests {
             let mut c = McpConfig::default();
             assert!(apply_cli_args(&mut c, bad.into_iter().map(String::from)).is_err());
         }
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_line_and_recovers_next_line() {
+        let data = format!("{}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}\n", "x".repeat(200));
+        let mut cursor = io::Cursor::new(data.as_bytes());
+        let first = read_bounded_line(&mut cursor, 64).unwrap().unwrap();
+        assert!(first.unwrap_err().contains("exceeds maximum size"));
+        let second = read_bounded_line(&mut cursor, 64).unwrap().unwrap().unwrap();
+        assert!(second.contains("\"method\":\"ping\""));
     }
 }

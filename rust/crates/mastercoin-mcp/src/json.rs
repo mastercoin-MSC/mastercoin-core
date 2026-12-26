@@ -128,6 +128,7 @@ pub fn obj(entries: Vec<(&str, Json)>) -> Json {
 
 pub fn parse_json(input: &str) -> Result<Json, String> {
     let mut p = Parser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -140,6 +141,7 @@ pub fn parse_json(input: &str) -> Result<Json, String> {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -226,10 +228,18 @@ impl<'a> Parser<'a> {
                     }
                     other => return Err(format!("invalid escape '\\{}'", other as char)),
                 }
+            } else if b < 0x80 {
+                if b < 0x20 {
+                    return Err(format!("unescaped control byte 0x{:02x} in JSON string", b));
+                }
+                out.push(b as char);
+                self.pos += 1;
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid utf8 in JSON string")?;
-                let ch = s.chars().next().ok_or("unexpected EOF")?;
+                // O(1) UTF-8 char decoding on already-validated `&str` (prevents O(N^2) rescan DoS).
+                let ch = self.input[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or("unexpected EOF")?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -262,6 +272,9 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad number")?;
         let n = s.parse::<f64>().map_err(|_| format!("invalid number '{}'", s))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite JSON number '{}'", s));
+        }
         Ok(Json::Number(n))
     }
 
@@ -331,5 +344,17 @@ mod tests {
         assert_eq!(parsed.get("c").and_then(Json::as_str), Some("hi \"world\"\nline2"));
         let reparsed = parse_json(&parsed.to_json_string()).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn json_rejects_non_finite_numbers_and_parses_large_string_linearly() {
+        assert!(parse_json("1e999").is_err());
+        assert!(parse_json("-1e999").is_err());
+        assert!(parse_json("\"bad\nnewline\"").is_err());
+
+        // 256 KiB string (e.g., dumpwallet) must parse linearly in milliseconds (not O(N^2))
+        let big = format!("\"{}\"", "a".repeat(256 * 1024));
+        let parsed = parse_json(&big).unwrap();
+        assert_eq!(parsed.as_str().unwrap().len(), 256 * 1024);
     }
 }
