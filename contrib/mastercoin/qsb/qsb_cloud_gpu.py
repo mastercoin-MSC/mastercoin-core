@@ -50,7 +50,7 @@ COLAB_NOTEBOOK_URL = (
 FORBIDDEN_SECRET_SUBSTRINGS = (
     "preimage",
     "privkey",
-    "private_key",
+    "privatekey",
     "secret",
     "mnemonic",
     "seed",
@@ -58,9 +58,17 @@ FORBIDDEN_SECRET_SUBSTRINGS = (
     "xprv",
     "passphrase",
     "password",
-    "hors_sk",
-    "spend_sk",
+    "horssk",
+    "spendsk",
+    "apikey",
 )
+
+MAX_BUNDLE_TOKEN_CHARS = 2 * 1024 * 1024
+MAX_BUNDLE_JSON_BYTES = 4 * 1024 * 1024
+
+
+def _normalize_key_for_secret_scan(key_path: str) -> str:
+    return "".join(ch for ch in key_path.lower() if ch.isalnum())
 
 REQUIRED_PUBLIC_FIELDS = (
     "funding_txid",
@@ -105,8 +113,9 @@ def audit_public_bundle(bundle: Dict[str, Any]) -> Tuple[bool, List[str]]:
         lower = key_path.lower()
         if lower in ALLOWED_PUBLIC_PREIMAGE_KEYS:
             continue
+        norm = _normalize_key_for_secret_scan(key_path)
         for bad in FORBIDDEN_SECRET_SUBSTRINGS:
-            if bad in lower:
+            if bad in norm:
                 errors.append(f"REFUSED: forbidden secret-like field '{key_path}' detected")
 
     for req in REQUIRED_PUBLIC_FIELDS:
@@ -140,8 +149,17 @@ def decode_bundle_token(token: str) -> Dict[str, Any]:
     t = token.strip()
     if not t.startswith("QSB1:"):
         raise ValueError("token must start with 'QSB1:'")
+    if len(t) > MAX_BUNDLE_TOKEN_CHARS:
+        raise ValueError(f"bundle token exceeds {MAX_BUNDLE_TOKEN_CHARS} character safety cap")
     data = base64.urlsafe_b64decode(t[5:].encode("ascii"))
-    raw = zlib.decompress(data)
+    dobj = zlib.decompressobj()
+    raw = dobj.decompress(data, MAX_BUNDLE_JSON_BYTES + 1)
+    if len(raw) > MAX_BUNDLE_JSON_BYTES or dobj.unconsumed_tail:
+        raise ValueError(f"decompressed bundle exceeds {MAX_BUNDLE_JSON_BYTES} byte safety cap")
+    tail = dobj.flush(MAX_BUNDLE_JSON_BYTES + 1 - len(raw))
+    raw += tail
+    if len(raw) > MAX_BUNDLE_JSON_BYTES or not dobj.eof:
+        raise ValueError("truncated or oversized compressed bundle stream")
     bundle = json.loads(raw.decode("utf-8"))
     ok, errs = audit_public_bundle(bundle)
     if not ok:
@@ -1356,17 +1374,34 @@ def create_fleet_server(
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
+            self.wfile.flush()
+            self.close_connection = True
 
         def _require_auth(self) -> bool:
-            if not coordinator.check_token(self.headers.get("Authorization")):
+            auth_headers = self.headers.get_all("Authorization") or []
+            if len(auth_headers) > 1:
+                self._send_json(400, {"error": "duplicate Authorization header"})
+                return False
+            auth = auth_headers[0] if auth_headers else None
+            if not coordinator.check_token(auth):
                 self._send_json(401, {"error": "unauthorized"})
                 return False
             return True
 
         def _read_json_body(self) -> Optional[Dict[str, Any]]:
-            cl_raw = self.headers.get("Content-Length", "0")
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._send_json(501, {"error": "Transfer-Encoding is not supported"})
+                return None
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1:
+                self._send_json(400, {"error": "duplicate Content-Length header"})
+                return None
+            cl_raw = cl_headers[0] if cl_headers else "0"
             try:
                 cl = int(cl_raw)
             except ValueError:
@@ -1376,8 +1411,10 @@ def create_fleet_server(
                 self._send_json(413, {"error": f"request body exceeds {MAX_COORDINATOR_BODY_BYTES} bytes"})
                 return None
             body = self.rfile.read(cl) if cl > 0 else b"{}"
+            def _reject_const(tok: str) -> None:
+                raise ValueError(f"non-standard JSON constant {tok}")
             try:
-                data = json.loads(body.decode("utf-8"))
+                data = json.loads(body.decode("utf-8"), parse_constant=_reject_const)
             except Exception:
                 self._send_json(400, {"error": "malformed JSON body"})
                 return None

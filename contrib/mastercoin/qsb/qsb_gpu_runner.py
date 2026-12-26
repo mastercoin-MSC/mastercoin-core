@@ -117,15 +117,28 @@ def ensure_grinder_binary(
 
     src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:16]
     if cache_dir is None:
-        cache_dir = Path(tempfile.gettempdir()) / "mastercoin-qsb-cache"
+        uid_tag = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+        cache_dir = Path(tempfile.gettempdir()) / f"mastercoin-qsb-cache{uid_tag}"
+    if cache_dir.is_symlink():
+        raise RuntimeError(f"refusing symlink QSB cache directory: {cache_dir}")
     cache_dir.mkdir(parents=True, exist_ok=True)
+    if hasattr(os, "getuid"):
+        st = os.lstat(cache_dir)
+        if st.st_uid != os.getuid():
+            raise RuntimeError(
+                f"refusing QSB cache directory not owned by current user: {cache_dir}"
+            )
+        if st.st_mode & 0o022:
+            os.chmod(cache_dir, 0o700)
     exe_suffix = ".exe" if platform.system() == "Windows" else ""
 
     if use_cuda:
         arch = gpus[0]["arch"]
         bin_path = cache_dir / f"qsb_grinder_cuda_{arch}_{src_hash}{exe_suffix}"
+        if bin_path.is_symlink():
+            raise RuntimeError(f"refusing symlink cached binary: {bin_path}")
         if not bin_path.exists():
-            tmp_bin = bin_path.with_suffix(".tmp" + exe_suffix)
+            tmp_bin = cache_dir / f"{bin_path.stem}.{os.getpid()}.tmp{exe_suffix}"
             cmd = [nvcc, "-O3", "-std=c++17", f"-arch={arch}", str(src_path), "-o", str(tmp_bin)]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
@@ -137,8 +150,10 @@ def ensure_grinder_binary(
     if not compiler:
         raise RuntimeError("No C++17 compiler (g++ or clang++) found on PATH to build qsb_grinder")
     bin_path = cache_dir / f"qsb_grinder_cpu_{src_hash}{exe_suffix}"
+    if bin_path.is_symlink():
+        raise RuntimeError(f"refusing symlink cached binary: {bin_path}")
     if not bin_path.exists():
-        tmp_bin = bin_path.with_suffix(".tmp" + exe_suffix)
+        tmp_bin = cache_dir / f"{bin_path.stem}.{os.getpid()}.tmp{exe_suffix}"
         cmd = [
             compiler, "-O3", "-std=c++17", "-pthread", "-x", "c++",
             str(src_path), "-o", str(tmp_bin),
