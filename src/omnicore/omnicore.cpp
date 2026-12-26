@@ -1475,8 +1475,12 @@ static void ProcessActivations(int blockHeight, const std::vector<activation>& a
             }
             continue;
         }
-        // activations
-        if (OMNICORE_MESSAGE_TYPE_ACTIVATION == mp_obj.getType()) {
+        // activations and deactivations: both mutate consensus parameters
+        // and both must be rebuilt from the surviving chain state, otherwise
+        // a deactivation replayed at startup (or after a reorg rescan) is
+        // silently dropped and the feature stays active.
+        if (OMNICORE_MESSAGE_TYPE_ACTIVATION == mp_obj.getType()
+            || OMNICORE_MESSAGE_TYPE_DEACTIVATION == mp_obj.getType()) {
             mp_obj.unlockLogic();
             if (0 != mp_obj.interpretPacket()) {
                 PrintToLog("ERROR: While loading activation transaction %s: non-zero return from interpretPacket\n", mp_obj.getHash().GetHex());
@@ -1766,6 +1770,7 @@ int mastercore_init(node::NodeContext& node)
                                                     MSC_TYPE_FREEZE_PROPERTY_TOKENS,
                                                     MSC_TYPE_UNFREEZE_PROPERTY_TOKENS,
                                                     OMNICORE_MESSAGE_TYPE_ACTIVATION,
+                                                    OMNICORE_MESSAGE_TYPE_DEACTIVATION,
                                                     OMNICORE_MESSAGE_TYPE_ALERT});
         for (auto& [txid, block] : txs) {
             auto txpos = pDbTransaction->FetchTransactionPosition(txid);
