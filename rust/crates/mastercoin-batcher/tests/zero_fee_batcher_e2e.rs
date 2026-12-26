@@ -65,8 +65,19 @@ fn test_zero_fee_stark_sequencing_antispam_sponsored_l1_anchor_and_escape_hatch(
         .unwrap_err();
     assert!(err.contains("micro-PoW"), "unexpected err: {err}");
 
-    // Valid PoW -> accepted at 0 satoshis!
+    // Valid PoW without L1 deposit approval must be rejected (prevents unbacked Shield minting)
     let shield_nonce = solve_pow(net.tag_byte(), &shield_digest, 8, 1_000_000).unwrap();
+    let unapproved_err = seq
+        .submit_zero_fee(&shield_wire, Some(funding_id), "alice", shield_nonce, 1_000)
+        .unwrap_err();
+    assert!(
+        unapproved_err.contains("unverified Shield"),
+        "expected unapproved shield refusal, got: {unapproved_err}"
+    );
+
+    // Approve confirmed L1 Shield deposit -> accepted at 0 satoshis!
+    seq.approve_l1_shield_deposit(funding_id)
+        .expect("approve L1 deposit");
     let r0 = seq
         .submit_zero_fee(&shield_wire, Some(funding_id), "alice", shield_nonce, 1_000)
         .expect("submit shield zero-fee");
@@ -194,9 +205,9 @@ fn test_zero_fee_batcher_http_server_e2e() {
     assert!(status.contains("200 OK"), "status: {status}");
     assert!(status.contains("\"user_fee_sats\":0"));
 
-    // 2. POST /v1/sponsor/fund
+    // 2. POST /v1/sponsor/fund must reject unauthenticated calls (401) and accept valid admin token (200)
     let fund_body = r#"{"sats":5000}"#;
-    let fund = http_call(
+    let fund_unauth = http_call(
         srv.addr,
         &format!(
             "POST /v1/sponsor/fund HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -204,9 +215,22 @@ fn test_zero_fee_batcher_http_server_e2e() {
             fund_body
         ),
     );
+    assert!(
+        fund_unauth.contains("401 Unauthorized"),
+        "unauth sponsor fund must fail closed: {fund_unauth}"
+    );
+
+    let fund = http_call(
+        srv.addr,
+        &format!(
+            "POST /v1/sponsor/fund HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Batcher-Admin: secret-admin-tok\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            fund_body.len(),
+            fund_body
+        ),
+    );
     assert!(fund.contains("\"sponsor_pot_sats\":5000"), "fund: {fund}");
 
-    // 3. POST /v1/submit (real Plonky3 Shield at 0 satoshis!)
+    // 3. POST /v1/submit rejects unapproved Shield deposit, then succeeds after admin approves L1 deposit!
     let alice = Wallet::generate(net);
     let shield = alice
         .prepare_shield(ASSET_MSC, 50_000_000, None)
@@ -214,11 +238,35 @@ fn test_zero_fee_batcher_http_server_e2e() {
     let shield_wire = wire::encode(net, &shield.pt);
     let digest = sha256(&shield_wire);
     let nonce = solve_pow(net.tag_byte(), &digest, 6, 100_000).unwrap();
+    let dep_hex = "22".repeat(36);
     let submit_body = format!(
-        r#"{{"wire_hex":"{}","sender_tag":"alice","pow_nonce":{nonce},"funding_deposit_id_hex":"{}"}}"#,
+        r#"{{"wire_hex":"{}","sender_tag":"alice","pow_nonce":{nonce},"funding_deposit_id_hex":"{dep_hex}"}}"#,
         hex::encode(&shield_wire),
-        "22".repeat(36)
     );
+    let unapproved = http_call(
+        srv.addr,
+        &format!(
+            "POST /v1/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            submit_body.len(),
+            submit_body
+        ),
+    );
+    assert!(
+        unapproved.contains("400 Bad Request") && unapproved.contains("unverified Shield"),
+        "unapproved Shield must be rejected: {unapproved}"
+    );
+
+    let approve_body = format!(r#"{{"funding_deposit_id_hex":"{dep_hex}"}}"#);
+    let approved = http_call(
+        srv.addr,
+        &format!(
+            "POST /v1/l1-deposit/approve HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Batcher-Admin: secret-admin-tok\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            approve_body.len(),
+            approve_body
+        ),
+    );
+    assert!(approved.contains("200 OK"), "approve: {approved}");
+
     let submit = http_call(
         srv.addr,
         &format!(
@@ -274,4 +322,148 @@ fn test_zero_fee_batcher_http_server_e2e() {
     assert!(rec.contains("\"has_inclusion_proof\":true"));
 
     srv.stop();
+}
+
+#[test]
+fn test_admin_fail_closed_peer_ip_rate_limit_eof_and_crash_safe_snapshot() {
+    let net = LedgerNetwork::Regtest;
+    let cfg = BatcherConfig {
+        network: net,
+        pow_difficulty_bits: 0,
+        rate_limit_window_secs: 60,
+        max_txs_per_window: 2,
+        target_batch_size: 4,
+        max_pending_batch: 16,
+        target_l1_fee_sats: 500,
+    };
+
+    // 1. Server with admin_token == None MUST fail closed (403 Forbidden) on ALL admin routes.
+    let seq_no_admin = Arc::new(Mutex::new(ZeroFeeSequencer::new(cfg.clone()).unwrap()));
+    let mut srv_closed = spawn_batcher_server("127.0.0.1:0", seq_no_admin, None).unwrap();
+
+    for (path, body) in [
+        ("/v1/sponsor/fund", r#"{"sats":1000}"#),
+        (
+            "/v1/l1-deposit/approve",
+            &format!(r#"{{"funding_deposit_id_hex":"{}"}}"#, "33".repeat(36)),
+        ),
+        (
+            "/v1/settle-now",
+            &format!(
+                r#"{{"sponsor_txid":"{}","sponsor_vout":0,"sponsor_value_sats":5000,"fee_sats":500}}"#,
+                "cc".repeat(32)
+            ),
+        ),
+    ] {
+        let resp = http_call(
+            srv_closed.addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(
+            resp.contains("403 Forbidden"),
+            "{path} must fail closed (403) when admin_token is None, got: {resp}"
+        );
+    }
+
+    // 2. Peer-IP rate limiter ignores randomized attacker JSON `sender_tag`!
+    //    After 2 requests from 127.0.0.1 with different `sender_tag`s, the 3rd MUST be rate-limited.
+    for i in 0..3u8 {
+        let fake_wire = hex::encode(&[i, 1, 2, 3, 4]);
+        let body = format!(
+            r#"{{"wire_hex":"{fake_wire}","sender_tag":"sybil-tag-{i}","pow_nonce":0}}"#
+        );
+        let resp = http_call(
+            srv_closed.addr,
+            &format!(
+                "POST /v1/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        if i == 2 {
+            assert!(
+                resp.contains("rate limit"),
+                "3rd request from same peer_ip with distinct sender_tag must hit rate limit, got: {resp}"
+            );
+        }
+    }
+
+    // 3. Premature EOF (declared Content-Length larger than sent body) must be rejected (400), never truncated!
+    {
+        let mut s = TcpStream::connect(srv_closed.addr).unwrap();
+        let req = "POST /v1/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"wire_hex\":\"aa\"}";
+        s.write_all(req.as_bytes()).unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "premature EOF must return HTTP 400, got: {resp}"
+        );
+    }
+    srv_closed.stop();
+
+    // 4. Overflowing sponsor_vout (> u32::MAX) must be rejected with 400 (no silent truncation).
+    let seq_admin = Arc::new(Mutex::new(ZeroFeeSequencer::new(cfg.clone()).unwrap()));
+    let mut srv_admin = spawn_batcher_server(
+        "127.0.0.1:0",
+        seq_admin,
+        Some("tok-vout".to_string()),
+    )
+    .unwrap();
+    let bad_vout_body = format!(
+        r#"{{"sponsor_txid":"{}","sponsor_vout":4294967296,"sponsor_value_sats":5000,"fee_sats":500}}"#,
+        "dd".repeat(32)
+    );
+    let bad_vout = http_call(
+        srv_admin.addr,
+        &format!(
+            "POST /v1/settle-now HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Batcher-Admin: tok-vout\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_vout_body}",
+            bad_vout_body.len()
+        ),
+    );
+    assert!(
+        bad_vout.contains("400 Bad Request") && bad_vout.contains("u32::MAX"),
+        "sponsor_vout > u32::MAX must fail with 400, got: {bad_vout}"
+    );
+    srv_admin.stop();
+
+    // 5. Crash-safe atomic snapshot roundtrip preserves Pool WAL, next_batch_id, sponsor pot,
+    //    and pending escape carriers, and refuses corrupted snapshot bytes.
+    let mut seq = ZeroFeeSequencer::new(cfg.clone()).unwrap();
+    seq.fund_sponsor_pot(9_999).unwrap();
+    let alice = Wallet::generate(net);
+    let shield = alice.prepare_shield(ASSET_MSC, 25_000_000, None).unwrap();
+    let shield_wire = wire::encode(net, &shield.pt);
+    let digest = sha256(&shield_wire);
+    let dep = [0x44u8; 36];
+    seq.approve_l1_shield_deposit(dep).unwrap();
+    seq.submit_zero_fee(&shield_wire, Some(dep), "127.0.0.1", 0, 2_000)
+        .unwrap();
+
+    let snap_path = std::env::temp_dir().join(format!(
+        "mastercoin_batcher_snap_{}.bin",
+        std::process::id()
+    ));
+    seq.save_snapshot_atomic(&snap_path)
+        .expect("save snapshot atomically");
+
+    let reloaded = ZeroFeeSequencer::load_snapshot(&snap_path, cfg.clone())
+        .expect("reload snapshot after simulated crash");
+    assert_eq!(reloaded.status().sponsor_pot_sats, 9_999);
+    assert_eq!(reloaded.status().pending_count, 1);
+    assert_eq!(reloaded.pool().shielded_supply(ASSET_MSC), 25_000_000);
+    assert_eq!(
+        reloaded.export_unilateral_escape_carrier(&digest),
+        Some(shield_wire.as_slice())
+    );
+
+    // Corrupting 1 byte in snapshot must fail checksum check cleanly!
+    let mut raw = std::fs::read(&snap_path).unwrap();
+    raw[10] ^= 0xff;
+    std::fs::write(&snap_path, &raw).unwrap();
+    assert!(ZeroFeeSequencer::load_snapshot(&snap_path, cfg).is_err());
+    let _ = std::fs::remove_file(&snap_path);
 }

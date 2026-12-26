@@ -22,6 +22,10 @@ pub const BATCH_MERKLE_LEAF_DOMAIN: &[u8] = b"MSC_STARK_BATCH_LEAF_V1";
 /// Domain tag for internal nodes in the STARK batch Merkle tree.
 pub const BATCH_MERKLE_NODE_DOMAIN: &[u8] = b"MSC_STARK_BATCH_NODE_V1";
 
+/// Domain tag for the final batch Merkle root binding exact `leaf_count`.
+/// Prevents odd-leaf tail-duplication second-preimage ambiguity (`[A,B,C]` vs `[A,B,C,C]`).
+pub const BATCH_MERKLE_ROOT_DOMAIN: &[u8] = b"MSC_STARK_BATCH_ROOT_V1";
+
 /// Domain tag for the 32-byte Bitcoin L1 settlement commitment.
 pub const L1_ANCHOR_COMMITMENT_DOMAIN: &[u8] = b"MSC_L1_SETTLE_ANCHOR_V1";
 
@@ -47,6 +51,14 @@ impl BatchInclusionProof {
         if self.leaf_count == 0 || self.leaf_index >= self.leaf_count {
             return false;
         }
+        let expected_depth = if self.leaf_count == 1 {
+            0
+        } else {
+            (usize::BITS - (self.leaf_count - 1).leading_zeros()) as usize
+        };
+        if self.siblings.len() != expected_depth {
+            return false;
+        }
         if &self.batch_root != expected_root {
             return false;
         }
@@ -58,8 +70,17 @@ impl BatchInclusionProof {
                 hash_batch_node(sib, &cur)
             };
         }
-        &cur == expected_root
+        let finalized = finalize_batch_root(self.leaf_count, &cur);
+        &finalized == expected_root
     }
+}
+
+pub fn finalize_batch_root(leaf_count: usize, raw_root: &[u8; 32]) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(BATCH_MERKLE_ROOT_DOMAIN.len() + 8 + 32);
+    pre.extend_from_slice(BATCH_MERKLE_ROOT_DOMAIN);
+    pre.extend_from_slice(&(leaf_count as u64).to_le_bytes());
+    pre.extend_from_slice(raw_root);
+    sha256(&pre)
 }
 
 pub fn hash_batch_leaf(transfer_digest: &[u8; 32]) -> [u8; 32] {
@@ -103,7 +124,8 @@ pub fn build_batch_merkle_tree(
         levels.push(next);
     }
 
-    let root = levels.last().unwrap()[0];
+    let raw_root = levels.last().unwrap()[0];
+    let root = finalize_batch_root(digests.len(), &raw_root);
     let mut proofs = Vec::with_capacity(digests.len());
     for (leaf_idx, digest) in digests.iter().enumerate() {
         let mut siblings = Vec::with_capacity(levels.len().saturating_sub(1));
@@ -319,6 +341,15 @@ mod tests {
         let mut tampered = proofs[3].clone();
         tampered.transfer_digest[0] ^= 0xff;
         assert!(!tampered.verify(&root));
+
+        // Regression: odd-leaf tail duplication ([A,B,C] vs [A,B,C,C]) must NOT collide.
+        let d3 = vec![digests[0], digests[1], digests[2]];
+        let d4 = vec![digests[0], digests[1], digests[2], digests[2]];
+        let (root3, proofs3) = build_batch_merkle_tree(7, &d3).unwrap();
+        let (root4, proofs4) = build_batch_merkle_tree(7, &d4).unwrap();
+        assert_ne!(root3, root4, "odd-leaf duplication must produce distinct roots");
+        assert!(!proofs3[0].verify(&root4));
+        assert!(!proofs4[0].verify(&root3));
     }
 
     #[test]

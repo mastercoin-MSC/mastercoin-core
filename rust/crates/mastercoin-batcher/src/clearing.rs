@@ -152,46 +152,69 @@ pub fn clear_sealed_epoch_batch(orders: &[SealedSwapOrder]) -> Option<EpochClear
             .then_with(|| a.order_id.cmp(&b.order_id))
     });
 
-    let mut fills = Vec::new();
+    // Pair buys and sells in deterministic priority order so each matched trade leg
+    // shares ONE exact `pair_quote = (leg_qty * best_price) / PRICE_SCALE_E8`.
+    // Guarantees exact quote conservation: sum(buy.quote_amount) == sum(sell.quote_amount).
+    let mut buy_filled = vec![0u64; buys.len()];
+    let mut buy_quote = vec![0u64; buys.len()];
+    let mut sell_filled = vec![0u64; sells.len()];
+    let mut sell_quote = vec![0u64; sells.len()];
 
-    let mut rem_buy = total_matched_base;
-    for b in buys {
-        if rem_buy == 0 {
-            break;
+    let mut bi = 0usize;
+    let mut si = 0usize;
+    let mut rem_total = total_matched_base;
+    while rem_total > 0 && bi < buys.len() && si < sells.len() {
+        let b_avail = buys[bi].base_amount - buy_filled[bi];
+        let s_avail = sells[si].base_amount - sell_filled[si];
+        let leg = b_avail.min(s_avail).min(rem_total);
+        if leg == 0 {
+            if b_avail == 0 {
+                bi += 1;
+            }
+            if s_avail == 0 {
+                si += 1;
+            }
+            continue;
         }
-        let fill = b.base_amount.min(rem_buy);
-        let quote = u64::try_from(
-            (u128::from(fill) * u128::from(best_price)) / PRICE_SCALE_E8,
+        let leg_quote = u64::try_from(
+            (u128::from(leg) * u128::from(best_price)) / PRICE_SCALE_E8,
         )
         .ok()?;
-        fills.push(BatchOrderFill {
-            order_id: b.order_id,
-            side: OrderSide::Buy,
-            filled_base: fill,
-            quote_amount: quote,
-            uniform_price_e8: best_price,
-        });
-        rem_buy -= fill;
+        buy_filled[bi] = buy_filled[bi].checked_add(leg)?;
+        buy_quote[bi] = buy_quote[bi].checked_add(leg_quote)?;
+        sell_filled[si] = sell_filled[si].checked_add(leg)?;
+        sell_quote[si] = sell_quote[si].checked_add(leg_quote)?;
+        rem_total -= leg;
+        if buy_filled[bi] == buys[bi].base_amount {
+            bi += 1;
+        }
+        if sell_filled[si] == sells[si].base_amount {
+            si += 1;
+        }
     }
 
-    let mut rem_sell = total_matched_base;
-    for s in sells {
-        if rem_sell == 0 {
-            break;
+    let mut fills = Vec::new();
+    for (idx, b) in buys.iter().enumerate() {
+        if buy_filled[idx] > 0 {
+            fills.push(BatchOrderFill {
+                order_id: b.order_id,
+                side: OrderSide::Buy,
+                filled_base: buy_filled[idx],
+                quote_amount: buy_quote[idx],
+                uniform_price_e8: best_price,
+            });
         }
-        let fill = s.base_amount.min(rem_sell);
-        let quote = u64::try_from(
-            (u128::from(fill) * u128::from(best_price)) / PRICE_SCALE_E8,
-        )
-        .ok()?;
-        fills.push(BatchOrderFill {
-            order_id: s.order_id,
-            side: OrderSide::Sell,
-            filled_base: fill,
-            quote_amount: quote,
-            uniform_price_e8: best_price,
-        });
-        rem_sell -= fill;
+    }
+    for (idx, s) in sells.iter().enumerate() {
+        if sell_filled[idx] > 0 {
+            fills.push(BatchOrderFill {
+                order_id: s.order_id,
+                side: OrderSide::Sell,
+                filled_base: sell_filled[idx],
+                quote_amount: sell_quote[idx],
+                uniform_price_e8: best_price,
+            });
+        }
     }
 
     Some(EpochClearingResult {
@@ -261,5 +284,53 @@ mod tests {
             .fills
             .iter()
             .all(|f| f.uniform_price_e8 == res.clearing_price_e8));
+    }
+
+    #[test]
+    fn sealed_epoch_clearing_preserves_exact_quote_conservation_under_fractional_partial_fills() {
+        // Fractional price 1.33333333 where independent floor divisions would drift by 1+ units.
+        let orders = vec![
+            SealedSwapOrder {
+                order_id: [1u8; 32],
+                side: OrderSide::Buy,
+                base_amount: 1,
+                limit_price_e8: 133_333_333,
+            },
+            SealedSwapOrder {
+                order_id: [2u8; 32],
+                side: OrderSide::Buy,
+                base_amount: 1,
+                limit_price_e8: 133_333_333,
+            },
+            SealedSwapOrder {
+                order_id: [3u8; 32],
+                side: OrderSide::Buy,
+                base_amount: 1,
+                limit_price_e8: 133_333_333,
+            },
+            SealedSwapOrder {
+                order_id: [4u8; 32],
+                side: OrderSide::Sell,
+                base_amount: 3,
+                limit_price_e8: 133_333_333,
+            },
+        ];
+        let res = clear_sealed_epoch_batch(&orders).expect("clearing match");
+        let buy_quote: u64 = res
+            .fills
+            .iter()
+            .filter(|f| f.side == OrderSide::Buy)
+            .map(|f| f.quote_amount)
+            .sum();
+        let sell_quote: u64 = res
+            .fills
+            .iter()
+            .filter(|f| f.side == OrderSide::Sell)
+            .map(|f| f.quote_amount)
+            .sum();
+        assert_eq!(
+            buy_quote, sell_quote,
+            "buyer quote debits must exactly equal seller quote credits"
+        );
     }
 }
