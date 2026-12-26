@@ -135,6 +135,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-badge"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-shielded",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-consensus-ffi"
 version = "0.1.0"
 dependencies = [
