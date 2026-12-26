@@ -70,6 +70,10 @@ class MastercoinFfi {
   late final _StrArgDart _estimateSend;
   late final _StrArgDart _buildL1SimpleSend;
   late final _StrArgDart _auditQsbBundle;
+  late final _StrArgDart _parsePaymentUri;
+  late final _StrArgDart _buildPaymentUri;
+  late final _StrArgDart _walletDetectImport;
+  late final _StrArgDart _walletImport;
 
   MastercoinFfi(this._lib) {
     _allocBytes =
@@ -115,6 +119,14 @@ class MastercoinFfi {
         'mastercoin_mobile_build_l1_simple_send');
     _auditQsbBundle = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
         'mastercoin_mobile_audit_qsb_bundle');
+    _parsePaymentUri = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_parse_payment_uri');
+    _buildPaymentUri = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_build_payment_uri');
+    _walletDetectImport = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_wallet_detect_import');
+    _walletImport = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_wallet_import');
   }
 
   /// Opens `libmastercoin_mobile` for the current platform (iOS staticlib,
@@ -361,4 +373,39 @@ class MastercoinFfi {
           _auditQsbBundle,
         ),
       );
+
+  Map<String, dynamic> parsePaymentUri(Map<String, dynamic> params) =>
+      _callWithStr(jsonEncode(params), _parsePaymentUri);
+
+  Map<String, dynamic> buildPaymentUri(Map<String, dynamic> params) =>
+      _callWithStr(jsonEncode(params), _buildPaymentUri);
+
+  /// Zero-secret auto-detection for any supported wallet import format
+  /// (BIP-39, WIF, xprv/yprv/zprv, xpub/ypub/zpub, BIP-380 descriptor,
+  /// Bitcoin Core dumpwallet, MCW1, mscseed1, or raw 64-hex seed).
+  Map<String, dynamic> detectImportFormat(String input) =>
+      _callWithStr(jsonEncode({'input': input}), _walletDetectImport);
+
+  /// Universal wallet import: normalizes any supported wallet format into an
+  /// encrypted MCW1 Mastercoin vault + active session handle (or watch-only descriptor).
+  Map<String, dynamic> importUniversalWallet({
+    required String input,
+    String? vaultPassphrase,
+    String? bip39Passphrase,
+    String poolAddr = '127.0.0.1:18700',
+    String socks5Proxy = '',
+  }) {
+    final payload = <String, dynamic>{
+      'input': input,
+      'pool_addr': poolAddr,
+      'socks5_proxy': socks5Proxy,
+    };
+    if (vaultPassphrase != null && vaultPassphrase.isNotEmpty) {
+      payload['vault_passphrase'] = vaultPassphrase;
+    }
+    if (bip39Passphrase != null && bip39Passphrase.isNotEmpty) {
+      payload['bip39_passphrase'] = bip39Passphrase;
+    }
+    return _callWithStr(jsonEncode(payload), _walletImport);
+  }
 }

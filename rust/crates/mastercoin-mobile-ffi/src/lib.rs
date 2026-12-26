@@ -282,7 +282,7 @@ fn balances_json(w: &ShieldedWallet) -> String {
 
 pub fn version_json() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","bip39_recovery_phrase","mscseed1_recovery","universal_payment_uri","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","bip39_recovery_phrase","mscseed1_recovery","universal_payment_uri","universal_wallet_import","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -1243,6 +1243,197 @@ pub extern "C" fn mastercoin_mobile_build_payment_uri(params_json: *const c_char
     })
 }
 
+fn network_opt_str(n: Option<Network>) -> &'static str {
+    match n {
+        Some(Network::Mainnet) => "mainnet",
+        Some(Network::Testnet) => "testnet_or_signet",
+        Some(Network::Regtest) => "regtest",
+        None => "any",
+    }
+}
+
+/// Zero-secret auto-detection for any supported wallet import format.
+pub fn wallet_detect_import_impl(params_json: &str) -> Result<String, String> {
+    let input = json_str(params_json, "input")
+        .ok_or_else(|| "missing required 'input'".to_string())?;
+    let insp = mastercoin_wire::inspect_wallet_import(&input)?;
+    Ok(format!(
+        r#"{{"ok":true,"format":"{}","can_spend":{},"watch_only":{},"network_hint":"{}","script_hint":"{}","requires_passphrase":{},"supports_optional_passphrase":{},"summary":"{}"}}"#,
+        insp.format.kind_name(),
+        insp.can_spend,
+        insp.watch_only,
+        network_opt_str(insp.network_hint),
+        json_escape(&insp.script_hint),
+        insp.requires_passphrase,
+        insp.supports_optional_passphrase,
+        json_escape(&insp.summary),
+    ))
+}
+
+/// Universal wallet import: auto-detects BIP-39 (12/15/18/21/24 words + optional passphrase),
+/// WIF, xprv/yprv/zprv/tprv/uprv/vprv, xpub/ypub/zpub/tpub/upub/vpub, BIP-380 descriptors,
+/// Bitcoin Core dumpwallet, MCW1, mscseed1, or raw 64-hex seed and seals spendable imports
+/// into a single encrypted `MCW1` Mastercoin vault + active session handle.
+pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
+    let input = json_str(params_json, "input")
+        .ok_or_else(|| "missing required 'input'".to_string())?;
+    let bip39_pass = json_str(params_json, "bip39_passphrase");
+    let pool_raw = json_str(params_json, "pool_addr")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:18700".to_string());
+    let pool_addr = validate_host_port(&pool_raw, "pool_addr")?;
+    let socks5_opt = match json_str(params_json, "socks5_proxy").filter(|s| !s.trim().is_empty()) {
+        Some(s) => Some(validate_host_port(&s, "socks5_proxy")?),
+        None => None,
+    };
+    if is_onion_host_port(&pool_addr) && socks5_opt.is_none() {
+        return Err("refusing .onion pool_addr without socks5_proxy (fail-closed RFC 7686)".into());
+    }
+
+    let normalized = mastercoin_wire::normalize_wallet_import(&input, bip39_pass.as_deref())?;
+
+    match &normalized {
+        mastercoin_wire::NormalizedWalletImport::WatchOnly {
+            inspection,
+            descriptor_or_xpub,
+        } => Ok(format!(
+            r#"{{"ok":true,"watch_only":true,"format":"{}","network_hint":"{}","script_hint":"{}","watch_only_descriptor":"{}","summary":"{}"}}"#,
+            inspection.format.kind_name(),
+            network_opt_str(inspection.network_hint),
+            json_escape(&inspection.script_hint),
+            json_escape(descriptor_or_xpub),
+            json_escape(&inspection.summary),
+        )),
+        mastercoin_wire::NormalizedWalletImport::EncryptedMcw {
+            inspection,
+            mcw_base64,
+        } => {
+            let pass = json_str(params_json, "vault_passphrase")
+                .or_else(|| json_str(params_json, "passphrase"))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "unlocking MCW1 backup requires 'vault_passphrase' or 'passphrase'".to_string())?;
+            let raw = decode_base64(mcw_base64, MAX_WALLET_FILE_BYTES)?;
+            let stored = decrypt_wallet_bytes(&raw, &pass)?;
+            let effective_pool = json_str(params_json, "pool_addr")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(stored.pool_addr);
+            let effective_pool = validate_host_port(&effective_pool, "pool_addr")?;
+            if is_onion_host_port(&effective_pool) && socks5_opt.is_none() {
+                return Err("refusing .onion pool_addr without socks5_proxy (fail-closed RFC 7686)".into());
+            }
+            seal_imported_seed(
+                stored.seed,
+                inspection,
+                &pass,
+                effective_pool,
+                socks5_opt,
+                Some(mcw_base64.clone()),
+            )
+        }
+        mastercoin_wire::NormalizedWalletImport::MastercoinRecovery {
+            inspection,
+            recovery_code,
+        } => {
+            let vault_pass = json_str(params_json, "vault_passphrase")
+                .or_else(|| json_str(params_json, "passphrase"))
+                .ok_or_else(|| "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault".to_string())?;
+            let root_seed = decode_recovery_code(recovery_code)?;
+            seal_imported_seed(root_seed, inspection, &vault_pass, pool_addr, socks5_opt, None)
+        }
+        mastercoin_wire::NormalizedWalletImport::Spendable {
+            inspection,
+            root_seed_32,
+            ..
+        } => {
+            let vault_pass = json_str(params_json, "vault_passphrase")
+                .or_else(|| json_str(params_json, "passphrase"))
+                .ok_or_else(|| "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault".to_string())?;
+            let root_seed = SecretBytes::new(*root_seed_32);
+            seal_imported_seed(root_seed, inspection, &vault_pass, pool_addr, socks5_opt, None)
+        }
+    }
+}
+
+fn seal_imported_seed(
+    root_seed: SecretBytes<32>,
+    inspection: &mastercoin_wire::WalletImportInspection,
+    vault_passphrase: &str,
+    pool_addr: String,
+    socks5_opt: Option<String>,
+    existing_mcw_b64: Option<String>,
+) -> Result<String, String> {
+    if vault_passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN || vault_passphrase.len() > 512 {
+        return Err(format!(
+            "vault_passphrase must be {}..=512 characters",
+            MIN_BACKUP_PASSPHRASE_LEN
+        ));
+    }
+
+    let (mcw_b64, mcw_sha, mcw_len) = match existing_mcw_b64 {
+        Some(b64) => {
+            let raw = decode_base64(&b64, MAX_WALLET_FILE_BYTES)?;
+            let sha = hex::encode(&sha256(&raw));
+            (b64, sha, raw.len())
+        }
+        None => {
+            let mcw_bytes = encrypt_wallet_bytes(
+                root_seed.as_bytes(),
+                &pool_addr,
+                vault_passphrase,
+                DEFAULT_KDF_ROUNDS,
+            )?;
+            let b64 = encode_base64(&mcw_bytes);
+            let sha = hex::encode(&sha256(&mcw_bytes));
+            (b64, sha, mcw_bytes.len())
+        }
+    };
+
+    let fp = seed_fingerprint_hex(root_seed.as_bytes());
+    let mut wallet = ShieldedWallet::from_seed(root_seed.as_bytes(), pool_addr.clone());
+    if let Some(ref s5) = socks5_opt {
+        wallet = wallet.with_socks5_proxy(s5.clone());
+    }
+    let unified = wallet.address().encode_unified()?;
+
+    let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_OPEN_SESSIONS {
+        return Err(format!(
+            "maximum open mobile wallet sessions ({MAX_OPEN_SESSIONS}) reached; lock an existing session first"
+        ));
+    }
+    let mut handle = generate_session_handle();
+    while guard.contains_key(&handle) {
+        handle = handle.wrapping_add(1).max(1);
+    }
+    guard.insert(handle, MobileWalletSession { root_seed, wallet });
+
+    Ok(format!(
+        r#"{{"ok":true,"watch_only":false,"handle":{handle},"format":"{}","network_hint":"{}","script_hint":"{}","address":"{}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{mcw_len},"pool_addr":"{}","summary":"{}"}}"#,
+        inspection.format.kind_name(),
+        network_opt_str(inspection.network_hint),
+        json_escape(&inspection.script_hint),
+        json_escape(&unified),
+        json_escape(&pool_addr),
+        json_escape(&inspection.summary),
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_wallet_detect_import(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        wallet_detect_import_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_wallet_import(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        wallet_import_impl(s)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1503,6 +1694,44 @@ mod tests {
         )
         .unwrap();
         assert!(take_c_str(mastercoin_mobile_parse_payment_uri(bad_exodus.as_ptr()))
+            .contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn c_abi_universal_wallet_detect_and_import() {
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let det_req = CString::new(format!(r#"{{"input":"{mnemonic}"}}"#)).unwrap();
+        let det_resp = take_c_str(mastercoin_mobile_wallet_detect_import(det_req.as_ptr()));
+        assert!(det_resp.contains("\"ok\":true"), "det: {det_resp}");
+        assert!(det_resp.contains("\"format\":\"bip39_mnemonic\""), "det: {det_resp}");
+        assert!(det_resp.contains("\"can_spend\":true"), "det: {det_resp}");
+        // Zero-secret invariant: detect response must never echo the mnemonic words
+        assert!(!det_resp.contains("abandon"), "detect must not echo secret: {det_resp}");
+
+        // Import BIP-39 into encrypted MCW1 vault + active session handle
+        let imp_req = CString::new(format!(
+            r#"{{"input":"{mnemonic}","vault_passphrase":"strong-vault-pass","bip39_passphrase":"TREZOR"}}"#
+        ))
+        .unwrap();
+        let imp_resp = take_c_str(mastercoin_mobile_wallet_import(imp_req.as_ptr()));
+        assert!(imp_resp.contains("\"ok\":true"), "imp: {imp_resp}");
+        assert!(imp_resp.contains("\"watch_only\":false"), "imp: {imp_resp}");
+        assert!(imp_resp.contains("\"format\":\"bip39_mnemonic\""), "imp: {imp_resp}");
+        let handle = json_u64(&imp_resp, "handle").unwrap();
+        let mcw_b64 = json_str(&imp_resp, "mcw_base64").unwrap();
+        assert!(!mcw_b64.is_empty());
+        let _ = take_c_str(mastercoin_mobile_wallet_lock(handle));
+
+        // Watch-only xpub import returns watch_only=true without requiring a vault_passphrase
+        let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+        let xpub_req = CString::new(format!(r#"{{"input":"{xpub}"}}"#)).unwrap();
+        let xpub_resp = take_c_str(mastercoin_mobile_wallet_import(xpub_req.as_ptr()));
+        assert!(xpub_resp.contains("\"ok\":true"), "xpub: {xpub_resp}");
+        assert!(xpub_resp.contains("\"watch_only\":true"), "xpub: {xpub_resp}");
+
+        // Invalid input fails closed
+        let bad_req = CString::new(r#"{"input":"not-a-wallet"}"#).unwrap();
+        assert!(take_c_str(mastercoin_mobile_wallet_detect_import(bad_req.as_ptr()))
             .contains("\"ok\":false"));
     }
 }

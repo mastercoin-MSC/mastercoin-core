@@ -48,6 +48,10 @@ char* mastercoin_mobile_validate_address(const char* address);
 char* mastercoin_mobile_estimate_send(const char* params_json);
 char* mastercoin_mobile_build_l1_simple_send(const char* params_json);
 char* mastercoin_mobile_audit_qsb_bundle(const char* params_json);
+char* mastercoin_mobile_parse_payment_uri(const char* params_json);
+char* mastercoin_mobile_build_payment_uri(const char* params_json);
+char* mastercoin_mobile_wallet_detect_import(const char* params_json);
+char* mastercoin_mobile_wallet_import(const char* params_json);
 
 #ifdef __cplusplus
 }
