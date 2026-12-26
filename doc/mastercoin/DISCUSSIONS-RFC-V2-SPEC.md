@@ -19,7 +19,7 @@ We have just published the canonical **Mastercoin v2 Protocol Specification** an
 - **Canonical v2 Specification:** [`doc/mastercoin/MASTERCOIN-SPEC.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/MASTERCOIN-SPEC.md)
 - **Subsystem Spec Index:** [`doc/mastercoin/README.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/README.md)
 - **Sequenced Roadmap:** [`doc/mastercoin/REVIVAL-ROADMAP.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md)
-- **Feature-Gate Disposition Registry:** [`doc/mastercoin/FEATURE-GATES.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEATURE-GATES.md) (the generated inventory currently parses 33 gates; `src/omnicore/rules.h` carries 34 gate fields because the parser misses `PEGGED_FEATURE_BLOCK` until the F-1 parser fix lands — see [`FEATURE-GATE-PARSER-FIX-SPEC.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEATURE-GATE-PARSER-FIX-SPEC.md))
+- **Feature-Gate Disposition Registry:** [`doc/mastercoin/FEATURE-GATES.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEATURE-GATES.md) (machine-verified inventory of all 35 `src/omnicore/rules.{h,cpp}` gates — 20 active, 13 planned, 2 retired — with the [F-1 parser fix](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEATURE-GATE-PARSER-FIX-SPEC.md) implemented)
 - **2013 Whitepaper 10/10 Audit:** [`doc/mastercoin/WHITEPAPER-AUDIT.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/WHITEPAPER-AUDIT.md)
 
 ---

@@ -75,8 +75,15 @@ def parse_feature_constants(header_text):
 
 def parse_gate_fields(header_text):
     """CConsensusParams fields that act as activation gates (*_BLOCK, plus
-    the NONFUNGIBLETOKEN_ISSUER_DATA feature field)."""
+    the NONFUNGIBLETOKEN_ISSUER_DATA feature field).
+
+    Accepts plain declarations (`int NAME;`) and single-line brace-initialized
+    declarations (`int NAME{<initializer>};`). Any other `int <NAME>` member
+    form for a gate field inside `CConsensusParams` is recorded in `unparsed`
+    instead of being silently skipped.
+    """
     fields = {}
+    unparsed = []
     lines = _lines(header_text)
     in_class = False
     desc = None
@@ -92,7 +99,7 @@ def parse_gate_fields(header_text):
         if m:
             desc = (desc + " " + m.group(1).strip()) if desc else m.group(1).strip()
             continue
-        m = re.match(r"\s*int\s+([A-Z0-9_]+)\s*;", line)
+        m = re.match(r"\s*int\s+([A-Z0-9_]+)\s*(?:\{([^{}]*)\})?\s*;", line)
         if m:
             name = m.group(1)
             if _is_gate(name):
@@ -102,7 +109,18 @@ def parse_gate_fields(header_text):
                     "location": f"src/omnicore/rules.h:{i}",
                 }
             desc = None
-    return fields
+            continue
+        m_any = re.match(r"\s*int\s+([A-Z0-9_]+)\b", line)
+        if m_any:
+            name = m_any.group(1)
+            if _is_gate(name):
+                unparsed.append({
+                    "item": name,
+                    "reason": f"unsupported initializer form for gate field: {line.strip()}",
+                    "location": f"src/omnicore/rules.h:{i}",
+                })
+            desc = None
+    return fields, unparsed
 
 
 # *_BLOCK fields that are NOT feature gates: the Exodus crowdsale bounds.
@@ -257,6 +275,16 @@ MAINNET_NEVER_DISPOSITIONS = {
         "target": "Phase 3",
         "rationale": "Restrict NFT issuer-data updates to the property issuer (companion to FEATURE_NONFUNGIBLE).",
     },
+    "PEGGED_FEATURE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3 (#38)",
+        "rationale": "Protocol-level bonded pegged currencies (Types 57-62 & type 54 peg flag), C++ merged in PR #79; parked at NEVER_ACTIVATED_BLOCK pending explicit mainnet activation (doc/mastercoin/PEG-DESIGN.md).",
+    },
+    "PRIVATE_TRANSFER_FEATURE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Issue #751 (Signet/Regtest active; Mainnet parked)",
+        "rationale": "Plonky3 hash-only STARK private transfers verified on-chain (issue #751); active from genesis on signet and regtest, parked at NEVER_ACTIVATED_BLOCK on mainnet pending explicit activation.",
+    },
     "QSB_BLOCK": {
         "status": "PLANNED",
         "target": "QSB milestone (#41/#65)",
@@ -288,8 +316,9 @@ def build_inventory(repo_root, dispositions=None):
     header = h_path.read_text(encoding="utf-8")
     cpp = c_path.read_text(encoding="utf-8")
     features = parse_feature_constants(header)
-    fields = parse_gate_fields(header)
-    assigns, unparsed = parse_assignments(cpp)
+    fields, field_unparsed = parse_gate_fields(header)
+    assigns, assign_unparsed = parse_assignments(cpp)
+    unparsed = list(field_unparsed) + assign_unparsed
     act_map = parse_activation_map(cpp)
 
     param_to_feature = {v["parameter"]: k for k, v in act_map.items()}
@@ -345,6 +374,25 @@ def build_inventory(repo_root, dispositions=None):
             })
         gates.append(entry)
 
+    feature_gate_missing = {
+        const: {
+            "parameter": act_map[const]["parameter"],
+            "location": act_map[const]["location"],
+        }
+        for const in sorted(features)
+        if const in act_map and act_map[const]["parameter"] not in fields
+    }
+    for const, missing in feature_gate_missing.items():
+        param = missing["parameter"]
+        unparsed.append({
+            "item": const,
+            "reason": (
+                f"{const} maps to {param} in ActivateFeature(), "
+                f"but {param} is not a parsed gate field in CConsensusParams"
+            ),
+            "location": missing["location"],
+        })
+
     for const, feat in sorted(features.items()):
         if const not in act_map:
             unparsed.append({"item": const,
@@ -357,6 +405,7 @@ def build_inventory(repo_root, dispositions=None):
         "never_sentinel": "NEVER_ACTIVATED_BLOCK = std::numeric_limits<int>::max() (INT_MAX)",
         "gate_count": len(gates),
         "gates": gates,
+        "feature_gate_missing": feature_gate_missing,
         "unparsed": unparsed,
     }
 
@@ -535,11 +584,39 @@ def cross_check_spec(inventory, registry, features):
                 at(row["line"]))
         param = gate_of_feature.get(const)
         if param is None:
-            # Feature not wired into ActivateFeature() (e.g. a newly declared id);
-            # still hold the row's own height claims against the constructors.
+            missing = inventory.get("feature_gate_missing", {}).get(const)
+            if missing is not None:
+                add(
+                    "error",
+                    "feature-gate-missing",
+                    f"{const} (id {feat['id']}) maps in ActivateFeature() to "
+                    f"{missing['parameter']}, but {missing['parameter']} is not a "
+                    f"parsed gate field in rules.h",
+                    missing["location"],
+                )
+                continue
+            # Feature not wired into ActivateFeature() (e.g. a newly declared id):
+            # hold any named row parameter against parsed gates, and fail closed
+            # if the row names an unparsed parameter or no parsed gate at all.
+            matched_any = False
             for named in row["parameters"]:
                 if named in gates:
+                    matched_any = True
                     check_height(named, _mainnet_height(gates[named]), row, at(row["line"]))
+                else:
+                    add(
+                        "error",
+                        "gate-missing",
+                        f"{named} is named in §3.1 for {const} but rules.h declares no such gate",
+                        at(row["line"]),
+                    )
+            if not matched_any and not row["parameters"]:
+                add(
+                    "error",
+                    "feature-gate-missing",
+                    f"{const} (id {feat['id']}) has no parsed gate field in rules.h",
+                    feat["location"],
+                )
             continue
         if row["parameters"] and set(row["parameters"]) != {param}:
             add("error", "parameter-mismatch",
@@ -681,6 +758,23 @@ def main(argv=None):
               f"{len(findings) - len(errors)} note(s)")
         return 1 if errors else 0
     if args.check:
+        missing_errors = []
+        for const, missing in sorted(inv.get("feature_gate_missing", {}).items()):
+            missing_errors.append(
+                f"check: ERROR feature-gate-missing: {const} maps in ActivateFeature() to "
+                f"{missing['parameter']}, but {missing['parameter']} is not a parsed gate field "
+                f"in rules.h ({missing['location']})"
+            )
+        for u in inv.get("unparsed", []):
+            if u.get("reason") == "FEATURE_* constant has no case in ActivateFeature()":
+                missing_errors.append(
+                    f"check: ERROR feature-gate-missing: {u['item']} has no case in "
+                    f"ActivateFeature() and no parsed gate row ({u['location']})"
+                )
+        if missing_errors:
+            for msg in missing_errors:
+                print(msg, file=sys.stderr)
+            return 1
         generated = render_markdown(inv)
         try:
             committed = Path(args.check).read_text(encoding="utf-8")
