@@ -253,7 +253,7 @@ impl Transaction {
         if in_count > (data.len() - pos) / 41 {
             return Err(WireError::UnexpectedEof);
         }
-        let mut inputs = Vec::with_capacity(in_count);
+        let mut inputs = Vec::with_capacity(in_count.min(4096));
         for _ in 0..in_count {
             let txid_slice = read_bytes(data, &mut pos, 32)?;
             let mut txid = [0u8; 32];
@@ -277,7 +277,7 @@ impl Transaction {
         if out_count > (data.len() - pos) / 9 {
             return Err(WireError::UnexpectedEof);
         }
-        let mut outputs = Vec::with_capacity(out_count);
+        let mut outputs = Vec::with_capacity(out_count.min(4096));
         for _ in 0..out_count {
             let val_b = read_bytes(data, &mut pos, 8)?;
             let value = u64::from_le_bytes([
@@ -304,7 +304,7 @@ impl Transaction {
                 if stack_len > data.len() - pos {
                     return Err(WireError::UnexpectedEof);
                 }
-                let mut stack = Vec::with_capacity(stack_len);
+                let mut stack = Vec::with_capacity(stack_len.min(1024));
                 for _ in 0..stack_len {
                     let item_len = read_compact_size(data, &mut pos)?;
                     stack.push(read_bytes(data, &mut pos, item_len)?.to_vec());
@@ -352,12 +352,12 @@ impl Transaction {
     pub fn weight(&self) -> usize {
         let base = self.serialize_legacy().len();
         let total = self.serialize().len();
-        base * 3 + total
+        base.saturating_mul(3).saturating_add(total)
     }
 
     /// BIP141 virtual size = `ceil(weight / 4)`.
     pub fn vsize(&self) -> usize {
-        (self.weight() + 3) / 4
+        self.weight().div_ceil(4)
     }
 }
 
@@ -434,5 +434,22 @@ mod tests {
         bad_val.push(0);
         bad_val.extend_from_slice(&0u32.to_le_bytes());
         assert!(Transaction::deserialize(&bad_val).is_err());
+
+        // 5. Witness stack pre-allocation amplification bomb (crafted SegWit tx claiming
+        //    huge stack_len with truncated item) must fail closed without OOM.
+        let mut wit_bomb = Vec::new();
+        wit_bomb.extend_from_slice(&2i32.to_le_bytes());
+        wit_bomb.extend_from_slice(&[0x00, 0x01]); // segwit marker + flag
+        wit_bomb.push(1); // 1 input
+        wit_bomb.extend_from_slice(&[0x22u8; 32]);
+        wit_bomb.extend_from_slice(&0u32.to_le_bytes());
+        wit_bomb.push(0); // empty scriptSig
+        wit_bomb.extend_from_slice(&DEFAULT_SEQUENCE.to_le_bytes());
+        wit_bomb.push(1); // 1 output
+        wit_bomb.extend_from_slice(&1_000u64.to_le_bytes());
+        wit_bomb.push(0); // empty scriptPubKey
+        write_compact_size(&mut wit_bomb, 50_000); // claims 50,000 witness items
+        wit_bomb.resize(wit_bomb.len() + 50_000, 0x01); // each item claims 1 byte -> runs out halfway
+        assert!(Transaction::deserialize(&wit_bomb).is_err());
     }
 }

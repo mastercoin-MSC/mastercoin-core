@@ -35,6 +35,8 @@ const EXODUS_MAINNET: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
 const EXODUS_TESTNET: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const STARK_ADDRESS_VERSION: u8 = 0x00;
+const BABY_BEAR_P: u32 = 0x7800_0001;
 
 /// Network class inferred from a URI recipient address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,12 +413,18 @@ impl MastercoinPaymentUri {
         Ok(uri)
     }
 
-    /// Returns `true` if `clearinghouse` is a Tor `.onion` hidden service.
+    /// Returns `true` if `clearinghouse` is a valid Tor `.onion` hidden service.
     pub fn clearing_is_onion(&self) -> bool {
         self.clearinghouse
             .as_deref()
-            .and_then(|hp| hp.rsplit_once(':'))
-            .map(|(host, _)| host.to_ascii_lowercase().ends_with(".onion"))
+            .and_then(|hp| {
+                validate_host_port(hp).ok()?;
+                hp.rsplit_once(':')
+            })
+            .map(|(host, _)| {
+                let lower = host.to_ascii_lowercase();
+                lower.len() > ".onion".len() && lower.ends_with(".onion")
+            })
             .unwrap_or(false)
     }
 
@@ -463,6 +471,14 @@ impl MastercoinPaymentUri {
                     key: "rails".into(),
                     reason: format!("exceeds max {} rails", MAX_URI_RAILS),
                 });
+            }
+            for (i, rail) in self.rails.iter().enumerate() {
+                if self.rails[..i].contains(rail) {
+                    return Err(PaymentUriError::InvalidParameter {
+                        key: "rails".into(),
+                        reason: format!("duplicate rail '{}'", rail.as_str()),
+                    });
+                }
             }
             let joined: Vec<&str> = self.rails.iter().map(|r| r.as_str()).collect();
             params.push(format!("rails={}", joined.join(",")));
@@ -530,8 +546,8 @@ fn classify_and_validate_recipient(
         return Ok((RecipientKind::StarkPrivate, net));
     }
 
-    // 2. Hybrid-PQ shielded pool addresses (msc1 / tmsc1).
-    if lower.starts_with("msc1") || lower.starts_with("tmsc1") {
+    // 2. Hybrid-PQ shielded pool addresses (msc1 / tmsc1 / rmsc1).
+    if lower.starts_with("msc1") || lower.starts_with("tmsc1") || lower.starts_with("rmsc1") {
         let net = validate_hybrid_shielded_address(addr)?;
         return Ok((RecipientKind::ShieldedHybridPq, net));
     }
@@ -612,10 +628,54 @@ fn validate_stark_bech32m_address(addr: &str) -> Result<UriNetwork, PaymentUriEr
     if bech32_polymod(&values) != BECH32M_CONST {
         return Err(PaymentUriError::InvalidRecipient("invalid Bech32m checksum".into()));
     }
+    // Enforce strict 5-to-8 bit conversion (no non-zero trailing padding bit),
+    // version byte == 0x00, and canonical BabyBear pk_hash words (< BABY_BEAR_P),
+    // matching mastercoin-stark::address::decode_private_address.
+    let payload_5bit = &data[..53];
+    let mut payload = Vec::with_capacity(33);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &w in payload_5bit {
+        acc = (acc << 5) | w;
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            payload.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0 {
+        return Err(PaymentUriError::InvalidRecipient(
+            "non-canonical Bech32m padding in STARK address".into(),
+        ));
+    }
+    if payload.len() != 33 {
+        return Err(PaymentUriError::InvalidRecipient(
+            "STARK address payload must decode to 33 bytes".into(),
+        ));
+    }
+    if payload[0] != STARK_ADDRESS_VERSION {
+        return Err(PaymentUriError::InvalidRecipient(format!(
+            "unsupported STARK address version 0x{:02x}",
+            payload[0]
+        )));
+    }
+    for i in 0..8 {
+        let word = u32::from_be_bytes([
+            payload[1 + i * 4],
+            payload[2 + i * 4],
+            payload[3 + i * 4],
+            payload[4 + i * 4],
+        ]);
+        if word >= BABY_BEAR_P {
+            return Err(PaymentUriError::InvalidRecipient(
+                "non-canonical BabyBear pk_hash in STARK address".into(),
+            ));
+        }
+    }
     Ok(net)
 }
 
-/// Structural check for Hybrid-PQ shielded pool addresses (`msc1...` / `tmsc1...`).
+/// Structural check for Hybrid-PQ shielded pool addresses (`msc1...` / `tmsc1...` / `rmsc1...`).
 fn validate_hybrid_shielded_address(addr: &str) -> Result<UriNetwork, PaymentUriError> {
     if addr.len() < 40 || addr.len() > 2600 {
         return Err(PaymentUriError::InvalidRecipient(
@@ -632,6 +692,8 @@ fn validate_hybrid_shielded_address(addr: &str) -> Result<UriNetwork, PaymentUri
         (UriNetwork::Mainnet, p)
     } else if let Some(p) = lower.strip_prefix("tmsc1") {
         (UriNetwork::Testnet, p)
+    } else if let Some(p) = lower.strip_prefix("rmsc1") {
+        (UriNetwork::Regtest, p)
     } else {
         return Err(PaymentUriError::InvalidRecipient("invalid shielded HRP".into()));
     };
@@ -688,19 +750,32 @@ fn validate_host_port(hp: &str) -> Result<(), String> {
     let (host, port_str) = hp
         .rsplit_once(':')
         .ok_or_else(|| "clearinghouse must be host:port".to_string())?;
-    if host.is_empty() {
-        return Err("empty clearinghouse host".into());
+    if host.is_empty() || host.len() > 253 {
+        return Err("clearinghouse host length out of bounds".into());
     }
     let port: u16 = parse_strict_u32(port_str)
         .and_then(|v| u16::try_from(v).ok())
         .filter(|&p| p > 0)
         .ok_or_else(|| "invalid clearinghouse port".to_string())?;
     let _ = port;
-    if !host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
-        return Err("invalid characters in clearinghouse host".into());
+    // Strict RFC 1035/1123 host label validation: rejects ".onion", "..onion",
+    // "a..b", "-bad.onion", "foo.", and oversized labels.
+    let mut label_count = 0usize;
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("invalid empty or oversized DNS label in clearinghouse host".into());
+        }
+        let lb = label.as_bytes();
+        if !lb[0].is_ascii_alphanumeric() || !lb[lb.len() - 1].is_ascii_alphanumeric() {
+            return Err("DNS label in clearinghouse host must start and end with alphanumeric".into());
+        }
+        if !lb.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return Err("invalid characters in clearinghouse host".into());
+        }
+        label_count += 1;
+    }
+    if label_count == 0 {
+        return Err("empty clearinghouse host".into());
     }
     Ok(())
 }
@@ -709,8 +784,16 @@ fn validate_text_field(s: &str, max_bytes: usize) -> Result<(), String> {
     if s.is_empty() || s.len() > max_bytes {
         return Err(format!("must be 1..={} UTF-8 bytes", max_bytes));
     }
-    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("contains forbidden ASCII control characters".into());
+    // Reject ASCII controls, Unicode C1 controls, and Unicode Bidi override/isolate
+    // characters (Trojan-Source UI spoofing in label/memo).
+    if s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    }) {
+        return Err("contains forbidden control or bidirectional override characters".into());
     }
     Ok(())
 }
@@ -914,5 +997,137 @@ mod tests {
             MastercoinPaymentUri::parse(&format!("mastercoin:{bad_stark}")),
             Err(PaymentUriError::InvalidRecipient(_))
         ));
+    }
+
+    #[test]
+    fn rejects_invalid_stark_payload_padding_version_and_noncanonical_field() {
+        let encode_stark_raw = |hrp: &str, data5: &[u32]| -> String {
+            let mut values = Vec::new();
+            for b in hrp.bytes() {
+                values.push(u32::from(b >> 5));
+            }
+            values.push(0);
+            for b in hrp.bytes() {
+                values.push(u32::from(b & 31));
+            }
+            values.extend_from_slice(data5);
+            values.extend_from_slice(&[0; 6]);
+            let pm = bech32_polymod(&values) ^ BECH32M_CONST;
+            let mut out = format!("{hrp}1");
+            for &d in data5 {
+                out.push(BECH32_CHARSET[d as usize] as char);
+            }
+            for i in 0..6 {
+                let c = ((pm >> (5 * (5 - i))) & 31) as usize;
+                out.push(BECH32_CHARSET[c] as char);
+            }
+            out
+        };
+
+        // 1. Non-zero trailing padding bit (last 5-bit word has LSB = 1) with valid Bech32m checksum
+        let mut bad_pad = vec![0u32; 53];
+        bad_pad[52] = 1;
+        let bad_pad_addr = encode_stark_raw("smscp", &bad_pad);
+        assert!(matches!(
+            MastercoinPaymentUri::parse(&format!("mastercoin:{bad_pad_addr}")),
+            Err(PaymentUriError::InvalidRecipient(_))
+        ));
+
+        // 2. Unsupported version byte (0x01 instead of 0x00) with valid Bech32m checksum
+        let mut bad_ver = vec![0u32; 53];
+        bad_ver[1] = 0b00100; // bit 7 of byte 0 -> version = 0x01
+        let bad_ver_addr = encode_stark_raw("smscp", &bad_ver);
+        assert!(matches!(
+            MastercoinPaymentUri::parse(&format!("mastercoin:{bad_ver_addr}")),
+            Err(PaymentUriError::InvalidRecipient(_))
+        ));
+
+        // 3. Non-canonical BabyBear word (all 0xff in pk_hash >= 0x7800_0001)
+        let mut raw_bytes = [0u8; 33];
+        raw_bytes[0] = 0x00;
+        raw_bytes[1..5].copy_from_slice(&BABY_BEAR_P.to_be_bytes());
+        let mut data5 = Vec::new();
+        let (mut acc, mut bits) = (0u32, 0u32);
+        for &b in &raw_bytes {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                data5.push((acc >> bits) & 31);
+            }
+        }
+        if bits > 0 {
+            data5.push((acc << (5 - bits)) & 31);
+        }
+        let non_canon_addr = encode_stark_raw("smscp", &data5);
+        assert!(matches!(
+            MastercoinPaymentUri::parse(&format!("mastercoin:{non_canon_addr}")),
+            Err(PaymentUriError::InvalidRecipient(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_onion_hosts_duplicate_rails_and_bidi_spoofing() {
+        let addr = sample_stark_signet_addr();
+
+        // Malformed .onion / DNS clearinghouse hosts must be rejected
+        for bad_host in [
+            ".onion:18800",
+            "..onion:18800",
+            "-bad.onion:18800",
+            "bad-.onion:18800",
+            "foo..bar.onion:18800",
+            "foo.onion.:18800",
+        ] {
+            assert!(
+                MastercoinPaymentUri::parse(&format!("mastercoin:{addr}?clearing={bad_host}"))
+                    .is_err(),
+                "malformed clearinghouse host '{bad_host}' must be rejected"
+            );
+        }
+
+        // Direct struct with ".onion:18800" must NOT pass clearing_is_onion() or to_uri_string()
+        let bogus_onion = MastercoinPaymentUri {
+            recipient: addr.clone(),
+            recipient_kind: RecipientKind::StarkPrivate,
+            network: UriNetwork::Signet,
+            asset_id: None,
+            amount_atomic: None,
+            rails: vec![],
+            clearinghouse: Some(".onion:18800".to_string()),
+            expires_at_unix: None,
+            label: None,
+            memo: None,
+        };
+        assert!(!bogus_onion.clearing_is_onion());
+        assert!(bogus_onion.to_uri_string().is_err());
+
+        // Duplicate rails in to_uri_string() must be rejected so serializer never emits unparseable URI
+        let dup_rails = MastercoinPaymentUri {
+            recipient: addr.clone(),
+            recipient_kind: RecipientKind::StarkPrivate,
+            network: UriNetwork::Signet,
+            asset_id: None,
+            amount_atomic: None,
+            rails: vec![PaymentRail::Btc, PaymentRail::Btc],
+            clearinghouse: None,
+            expires_at_unix: None,
+            label: None,
+            memo: None,
+        };
+        assert!(dup_rails.to_uri_string().is_err());
+
+        // Unicode Bidi RLO (U+202E = %E2%80%AE) and C1 control (U+0085 = %C2%85) rejected
+        assert!(MastercoinPaymentUri::parse(&format!("mastercoin:{addr}?memo=pay%E2%80%AE100")).is_err());
+        assert!(MastercoinPaymentUri::parse(&format!("mastercoin:{addr}?label=hi%C2%85bob")).is_err());
+
+        // Regtest hybrid shielded address rmsc1... recognized cleanly
+        let reg_hybrid = MastercoinPaymentUri::parse(&format!(
+            "mastercoin:rmsc1{}?rails=shielded",
+            "q".repeat(60)
+        ))
+        .expect("rmsc1 regtest");
+        assert_eq!(reg_hybrid.recipient_kind, RecipientKind::ShieldedHybridPq);
+        assert_eq!(reg_hybrid.network, UriNetwork::Regtest);
     }
 }

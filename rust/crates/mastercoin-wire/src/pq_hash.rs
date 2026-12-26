@@ -165,7 +165,7 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     for i in 0..32 {
         diff |= a[i] ^ b[i];
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Encode a 32-byte message digest into `67` base-16 Winternitz digits (`64` message nibbles +
@@ -222,9 +222,14 @@ fn wots_chain(
         step_h.update(&leaf_index.to_be_bytes());
         step_h.update(&[chain_index, s]);
         step_h.update(&masked);
-        cur = step_h.finalize();
+        zeroize_bytes(&mut masked);
+        let next = step_h.finalize();
+        zeroize_bytes(&mut cur);
+        cur = next;
     }
-    cur
+    let out = cur;
+    zeroize_bytes(&mut cur);
+    out
 }
 
 fn derive_wots_chain_sk(
