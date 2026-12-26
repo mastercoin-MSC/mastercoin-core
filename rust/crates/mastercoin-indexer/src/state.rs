@@ -10,6 +10,7 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::{hex, BondWithdrawAction, Network, OmniPayload, PegConfig, PegMode};
 
 use crate::parse::{decode_omni_address_bytes, ParsedOmniTx};
+use crate::ductor_witness::DuctorWitnessState;
 use crate::pq_recovery::PqRecoveryState;
 use crate::voting::VotingState;
 
@@ -224,6 +225,8 @@ pub struct OmniState {
     pub voting: VotingState,
     /// L1 `MCQR` v1 quantum-emergency recovery query index (excluded from consensus `state_hash`).
     pub pq_recovery: PqRecoveryState,
+    /// L1 `DCAN` v1 Ductor witness anchor query index (excluded from consensus `state_hash`).
+    pub ductor_witness: DuctorWitnessState,
 }
 
 impl PartialEq for OmniState {
@@ -312,6 +315,7 @@ impl OmniState {
             query_indexed_from_height: 0,
             voting: VotingState::new(),
             pq_recovery: PqRecoveryState::new(),
+            ductor_witness: DuctorWitnessState::new(),
         }
     }
 
@@ -652,6 +656,7 @@ impl OmniState {
         let mut address_txs = std::mem::take(&mut self.address_txs);
         let mut voting = std::mem::take(&mut self.voting);
         let mut pq_recovery = std::mem::take(&mut self.pq_recovery);
+        let mut ductor_witness = std::mem::take(&mut self.ductor_witness);
         let prev_main_id = self.next_main_property_id;
         let prev_test_id = self.next_test_property_id;
 
@@ -705,6 +710,13 @@ impl OmniState {
                     position_in_block,
                 );
                 pq_recovery.process_anydata(
+                    &tx.txid,
+                    &tx.sender,
+                    &tx.payload,
+                    block_height,
+                    position_in_block,
+                );
+                ductor_witness.process_anydata(
                     &tx.txid,
                     &tx.sender,
                     &tx.payload,
@@ -774,6 +786,7 @@ impl OmniState {
         self.address_txs = address_txs;
         self.voting = voting;
         self.pq_recovery = pq_recovery;
+        self.ductor_witness = ductor_witness;
 
         IndexedTxResult {
             txid: tx.txid.clone(),
@@ -2811,6 +2824,7 @@ impl OmniState {
             },
             voting,
             pq_recovery,
+            ductor_witness: DuctorWitnessState::seed_from_snapshot(tip_height),
         })
     }
 }
