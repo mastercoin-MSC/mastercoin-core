@@ -599,6 +599,20 @@ impl OmniState {
                 buf.push(0);
             }
         }
+        for (&seq, o) in &self.metadex_orders {
+            buf.push(b'M');
+            buf.extend_from_slice(&seq.to_be_bytes());
+            buf.extend_from_slice(&o.block_height.to_be_bytes());
+            buf.extend_from_slice(&o.property_for_sale.to_be_bytes());
+            buf.extend_from_slice(&o.amount_for_sale.to_be_bytes());
+            buf.extend_from_slice(&o.property_desired.to_be_bytes());
+            buf.extend_from_slice(&o.amount_desired.to_be_bytes());
+            buf.extend_from_slice(&o.remaining_for_sale.to_be_bytes());
+            buf.extend_from_slice(o.seller.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(o.txid.as_bytes());
+            buf.push(0);
+        }
         for (pid, peg) in &self.pegs {
             buf.push(b'P');
             buf.extend_from_slice(&pid.to_be_bytes());
@@ -1004,10 +1018,14 @@ impl OmniState {
                 if !prop.managed {
                     return Err("Grant only valid for managed properties".to_string());
                 }
-                let authorized =
-                    prop.issuer == tx.sender || prop.delegate.as_deref() == Some(tx.sender.as_str());
+                // Exact parity with `src/omnicore/tx.cpp:2827-2839`:
+                // when a delegate is active, ONLY the delegate (not the issuer) may Grant.
+                let authorized = match prop.delegate.as_deref() {
+                    Some(del) => tx.sender == del,
+                    None => tx.sender == prop.issuer,
+                };
                 if !authorized {
-                    return Err("Grant sender is neither issuer nor delegate".to_string());
+                    return Err("Grant sender is not authorized issuer/delegate".to_string());
                 }
                 let prev_total = prop.total_tokens;
                 let next_total = prev_total
@@ -1074,6 +1092,9 @@ impl OmniState {
                 if *amount == 0 || *amount > MAX_INT_8_BYTES {
                     return Err("Revoke amount out of range".to_string());
                 }
+                if self.is_frozen(&tx.sender, *property_id) {
+                    return Err("Revoke sender is frozen".to_string());
+                }
                 let prop = self
                     .properties
                     .get(property_id)
@@ -1081,8 +1102,14 @@ impl OmniState {
                 if prop.property_type == PROPERTY_TYPE_NONFUNGIBLE {
                     return Err("Revoke is invalid for non-fungible properties".to_string());
                 }
-                if !prop.managed || prop.issuer != tx.sender {
-                    return Err("Revoke requires managed property and issuer sender".to_string());
+                if !prop.managed {
+                    return Err("Revoke requires managed property".to_string());
+                }
+                // Exact parity with `src/omnicore/tx.cpp:2934-2937`:
+                // any token holder may revoke their own balance on a normal managed property;
+                // only pegged managed properties restrict Revoke to the issuer.
+                if self.pegs.contains_key(property_id) && prop.issuer != tx.sender {
+                    return Err("Revoke on pegged property requires issuer sender".to_string());
                 }
                 self.debit(&tx.sender, *property_id, *amount)?;
                 let prop = self.properties.get_mut(property_id).unwrap();
@@ -1166,8 +1193,12 @@ impl OmniState {
                     .properties
                     .get_mut(property_id)
                     .ok_or_else(|| format!("property #{} does not exist", property_id))?;
-                if !prop.managed || prop.issuer != tx.sender {
-                    return Err("RemoveDelegate requires managed property issuer".to_string());
+                // Exact parity with `src/omnicore/tx.cpp:3383`:
+                // either the issuer OR the active delegate itself may remove the delegate.
+                let authorized = prop.issuer == tx.sender
+                    || prop.delegate.as_deref() == Some(tx.sender.as_str());
+                if !prop.managed || !authorized {
+                    return Err("RemoveDelegate requires managed property issuer or delegate".to_string());
                 }
                 if prop.delegate.as_deref() != Some(del) {
                     return Err("RemoveDelegate target is not current delegate".to_string());
@@ -1184,13 +1215,21 @@ impl OmniState {
                     .properties
                     .get(property_id)
                     .ok_or_else(|| format!("property #{} does not exist", property_id))?;
-                if !prop.managed || prop.issuer != tx.sender || !prop.freezing_enabled {
-                    return Err("FreezeTokens requires managed issuer with freezing enabled".to_string());
+                // Exact parity with `src/omnicore/tx.cpp:3198-3225`:
+                // when a delegate is active, ONLY the delegate may freeze; already-frozen is rejected.
+                let authorized = match prop.delegate.as_deref() {
+                    Some(del) => tx.sender == del,
+                    None => tx.sender == prop.issuer,
+                };
+                if !prop.managed || !authorized || !prop.freezing_enabled {
+                    return Err("FreezeTokens requires authorized issuer/delegate with freezing enabled".to_string());
                 }
                 let target = decode_omni_address_bytes(address_bytes, self.network)
                     .ok_or("FreezeTokens invalid address bytes")?
                     .encode();
-                self.frozen.insert((target, *property_id));
+                if !self.frozen.insert((target, *property_id)) {
+                    return Err("FreezeTokens target address is already frozen".to_string());
+                }
                 Ok(())
             }
             OmniPayload::UnfreezeTokens {
@@ -1202,13 +1241,21 @@ impl OmniState {
                     .properties
                     .get(property_id)
                     .ok_or_else(|| format!("property #{} does not exist", property_id))?;
-                if !prop.managed || prop.issuer != tx.sender || !prop.freezing_enabled {
-                    return Err("UnfreezeTokens requires managed issuer with freezing enabled".to_string());
+                // Exact parity with `src/omnicore/tx.cpp:3264-3290`:
+                // when a delegate is active, ONLY the delegate may unfreeze; not-frozen is rejected.
+                let authorized = match prop.delegate.as_deref() {
+                    Some(del) => tx.sender == del,
+                    None => tx.sender == prop.issuer,
+                };
+                if !prop.managed || !authorized || !prop.freezing_enabled {
+                    return Err("UnfreezeTokens requires authorized issuer/delegate with freezing enabled".to_string());
                 }
                 let target = decode_omni_address_bytes(address_bytes, self.network)
                     .ok_or("UnfreezeTokens invalid address bytes")?
                     .encode();
-                self.frozen.remove(&(target, *property_id));
+                if !self.frozen.remove(&(target, *property_id)) {
+                    return Err("UnfreezeTokens target address is not frozen".to_string());
+                }
                 Ok(())
             }
             OmniPayload::MetaDexTrade {
@@ -1301,9 +1348,9 @@ impl OmniState {
                 if holders.is_empty() {
                     return Err("SendToOwners has no eligible holders".to_string());
                 }
-                // Deterministic ordering: highest balance first, then lexicographical address tie-break
-                // (matches OwnerAddrType::reverse_iterator in src/omnicore/sto.cpp:74).
-                holders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                // Deterministic ordering: highest balance first, then DESCENDING address tie-break
+                // (exact match to `OwnerAddrType::reverse_iterator` (`rbegin()`) in `src/omnicore/sto.cpp:74`).
+                holders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
                 let total_eligible: u128 = holders.iter().map(|(_, b)| *b as u128).sum();
                 let mut receivers: Vec<(String, u64)> = Vec::new();
@@ -1450,6 +1497,11 @@ impl OmniState {
                     .properties
                     .get(property_id_desired)
                     .ok_or("IssuanceVariable property_id_desired does not exist")?;
+                if desired_prop.property_type == PROPERTY_TYPE_NONFUNGIBLE {
+                    return Err(
+                        "IssuanceVariable property_id_desired cannot be non-fungible".to_string(),
+                    );
+                }
                 if desired_prop.ecosystem != *ecosystem {
                     return Err("IssuanceVariable property_id_desired wrong ecosystem".to_string());
                 }
@@ -3445,8 +3497,35 @@ impl ReorgSafeIndexer {
             }
         }
 
-        // Expire any crowdsales whose deadline has elapsed prior to processing block transactions
+        // Expire any crowdsales whose deadline has elapsed prior to processing block transactions,
+        // and record any missed-issuer-bonus balance deltas into voting/MCQR history at `height`.
+        let pre_expiry_balances = if block_time > 0
+            && self
+                .state
+                .crowdsales
+                .values()
+                .any(|cs| cs.active && block_time > cs.deadline)
+        {
+            Some(self.state.balances.clone())
+        } else {
+            None
+        };
         self.state.expire_crowdsales(block_time);
+        if let Some(prev_balances) = pre_expiry_balances {
+            let mut voting = std::mem::take(&mut self.state.voting);
+            voting.record_tx_deltas(
+                height,
+                &self.state.properties,
+                &self.state.properties,
+                &prev_balances,
+                &self.state.balances,
+                &self.state.reserved,
+                &self.state.reserved,
+                &self.state.frozen,
+                &self.state.frozen,
+            );
+            self.state.voting = voting;
+        }
 
         let mut results = Vec::with_capacity(txs.len());
         for tx in txs {

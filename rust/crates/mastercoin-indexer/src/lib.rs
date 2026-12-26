@@ -276,9 +276,11 @@ mod tests {
         };
         let freeze_tr_payload =
             OmniPayload::freeze_tokens_for_address(3, 0, &taproot_user.encode()).unwrap();
+        // Property #3 has an active delegate, so per omnicored (`tx.cpp:3200-3209`)
+        // the delegate (not the issuer) authorizes FreezeTokens.
         let freeze_tr = ParsedOmniTx {
             txid: "ee".repeat(32),
-            sender: issuer.encode(),
+            sender: delegate.encode(),
             reference: None,
             stm_outputs: BTreeMap::new(),
             raw_payload: freeze_tr_payload.encode(),
@@ -531,8 +533,9 @@ mod tests {
         assert_eq!(idx.state.balance_of(&issuer, 1), 7_000); // 10_000 - 3*1000 fee
         assert_eq!(idx.state.balance_of(&issuer, 4), 990);
         assert_eq!(idx.state.balance_of(&alice, 4), 5);
-        // Between Bob and Carol (tied at balance 1), lexicographically smaller address gets 3, other gets 2
-        let (first_tied, second_tied) = if bob < carol {
+        // Between Bob and Carol (tied at balance 1), `OwnerAddrType::reverse_iterator`
+        // (`src/omnicore/sto.cpp:74`) visits the lexicographically LARGER address first!
+        let (first_tied, second_tied) = if bob > carol {
             (&bob, &carol)
         } else {
             (&carol, &bob)
@@ -1970,5 +1973,228 @@ mod tests {
             )],
         );
         assert!(r_at[0].valid, "non-OMNI pair must be accepted at 438500");
+    }
+
+    #[test]
+    fn test_l1_consensus_parity_revoke_delegate_sto_metadex_hash_and_expiry_voting() {
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest).encode();
+        let delegate = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
+        let holder = Address::p2tr_from_xonly(&[0x44; 32], Network::Regtest).encode();
+
+        let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            let raw_payload = payload.encode();
+            ParsedOmniTx {
+                txid: txid.to_string(),
+                sender: sender.to_string(),
+                reference: reference.map(str::to_string),
+                stm_outputs: BTreeMap::new(),
+                raw_payload,
+                payload,
+            }
+        };
+
+        // Block 1: Create managed #3, enable freezing, set delegate, verify delegate exclusivity
+        // on Grant/Freeze/Unfreeze and delegate self-removal (`src/omnicore/tx.cpp`).
+        let r1 = idx.connect_block(
+            1,
+            "b1".into(),
+            &[
+                ptx(
+                    "c1",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceManaged {
+                        ecosystem: 1,
+                        property_type: 1,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "Test".into(),
+                        name: "ManagedParity".into(),
+                        url: String::new(),
+                        data: String::new(),
+                    },
+                ),
+                ptx("c2", &issuer, None, OmniPayload::EnableFreezing { property_id: 3 }),
+                ptx("c3", &issuer, Some(&delegate), OmniPayload::AddDelegate { property_id: 3 }),
+                // Issuer MUST be rejected on Grant while delegate is active (`tx.cpp:2827-2839`).
+                ptx(
+                    "c4_bad_issuer_grant",
+                    &issuer,
+                    Some(&holder),
+                    OmniPayload::Grant { property_id: 3, amount: 100, info: String::new() },
+                ),
+                // Delegate succeeds on Grant.
+                ptx(
+                    "c5_del_grant",
+                    &delegate,
+                    Some(&holder),
+                    OmniPayload::Grant { property_id: 3, amount: 100, info: String::new() },
+                ),
+                // Issuer MUST be rejected on FreezeTokens while delegate is active (`tx.cpp:3200-3209`).
+                ptx(
+                    "c6_bad_issuer_freeze",
+                    &issuer,
+                    None,
+                    OmniPayload::freeze_tokens_for_address(3, 0, &holder).unwrap(),
+                ),
+                // Delegate succeeds on FreezeTokens, and duplicate FreezeTokens MUST be rejected (`tx.cpp:3221`).
+                ptx(
+                    "c7_del_freeze",
+                    &delegate,
+                    None,
+                    OmniPayload::freeze_tokens_for_address(3, 0, &holder).unwrap(),
+                ),
+                ptx(
+                    "c8_dup_freeze",
+                    &delegate,
+                    None,
+                    OmniPayload::freeze_tokens_for_address(3, 0, &holder).unwrap(),
+                ),
+                // Frozen holder MUST be rejected on Revoke (`tx.cpp:1427`).
+                ptx(
+                    "c9_frozen_revoke",
+                    &holder,
+                    None,
+                    OmniPayload::Revoke { property_id: 3, amount: 10, memo: String::new() },
+                ),
+                // Delegate succeeds on UnfreezeTokens; duplicate UnfreezeTokens MUST be rejected (`tx.cpp:3285`).
+                ptx(
+                    "c10_del_unfreeze",
+                    &delegate,
+                    None,
+                    OmniPayload::unfreeze_tokens_for_address(3, 0, &holder).unwrap(),
+                ),
+                ptx(
+                    "c11_dup_unfreeze",
+                    &delegate,
+                    None,
+                    OmniPayload::unfreeze_tokens_for_address(3, 0, &holder).unwrap(),
+                ),
+                // Unfrozen non-issuer holder MUST succeed on Revoke for normal managed property (`tx.cpp:2934`).
+                ptx(
+                    "c12_holder_revoke",
+                    &holder,
+                    None,
+                    OmniPayload::Revoke { property_id: 3, amount: 25, memo: String::new() },
+                ),
+                // Delegate MUST be able to remove itself (`tx.cpp:3383`).
+                ptx(
+                    "c13_del_self_remove",
+                    &delegate,
+                    Some(&delegate),
+                    OmniPayload::RemoveDelegate { property_id: 3 },
+                ),
+            ],
+        );
+        assert!(r1[0].valid && r1[1].valid && r1[2].valid);
+        assert!(!r1[3].valid, "issuer must be rejected on Grant while delegate active");
+        assert!(r1[4].valid, "delegate must succeed on Grant");
+        assert!(!r1[5].valid, "issuer must be rejected on Freeze while delegate active");
+        assert!(r1[6].valid, "delegate must succeed on Freeze");
+        assert!(!r1[7].valid, "duplicate Freeze must be rejected");
+        assert!(!r1[8].valid, "frozen holder must be rejected on Revoke");
+        assert!(r1[9].valid, "delegate must succeed on Unfreeze");
+        assert!(!r1[10].valid, "unfreezing non-frozen address must be rejected");
+        assert!(r1[11].valid, "non-issuer holder must succeed on Revoke");
+        assert!(r1[12].valid, "delegate self-removal must succeed");
+        assert_eq!(idx.state.balance_of(&holder, 3), 75);
+        assert_eq!(idx.state.properties[&3].total_tokens, 75);
+        assert!(idx.state.properties[&3].delegate.is_none());
+
+        // Verify OmniState::state_hash() commits to metadex_orders (different prices hash differently!).
+        let mut s_a = idx.state.clone();
+        let mut s_b = idx.state.clone();
+        s_a.apply_tx(
+            &ptx(
+                "ord1",
+                &holder,
+                None,
+                OmniPayload::MetaDexTrade {
+                    property_for_sale: 3,
+                    amount_for_sale: 10,
+                    property_desired: 1,
+                    amount_desired: 100,
+                },
+            ),
+            2,
+        );
+        s_b.apply_tx(
+            &ptx(
+                "ord1",
+                &holder,
+                None,
+                OmniPayload::MetaDexTrade {
+                    property_for_sale: 3,
+                    amount_for_sale: 10,
+                    property_desired: 1,
+                    amount_desired: 200,
+                },
+            ),
+            2,
+        );
+        assert_eq!(s_a.balances, s_b.balances);
+        assert_eq!(s_a.reserved, s_b.reserved);
+        assert_ne!(
+            s_a.state_hash(),
+            s_b.state_hash(),
+            "state_hash must commit to MetaDEx resting orders"
+        );
+
+        // Verify crowdsale expiry missed-issuer-bonus credits update voting/MCQR balance_history!
+        // Create crowdsale #4 wanting #3 (10 tokens per unit, 10% issuer bonus, deadline=2000).
+        let r2 = idx.connect_block_with_time(
+            2,
+            "b2".into(),
+            1000,
+            &[
+                ptx(
+                    "cs_open",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceVariable {
+                        ecosystem: 1,
+                        property_type: 1,
+                        previous_property_id: 0,
+                        category: "CS".into(),
+                        subcategory: "Test".into(),
+                        name: "ExpiryCS".into(),
+                        url: String::new(),
+                        data: String::new(),
+                        property_id_desired: 3,
+                        amount_per_unit: 1,
+                        deadline: 2000,
+                        early_bonus: 0,
+                        issuer_percentage: 10,
+                    },
+                ),
+                // Holder invests 5 units -> 5 indivisible tokens; per-tx 10% floor = 0,
+                // leaving 0 missed; invest 10 units -> 10 tokens (10% = 1); invest 9+9 = 18
+                // so per-tx floor(9*10/100)=0 twice while total user_created=18 -> missed=1!
+                ptx(
+                    "cs_buy1",
+                    &holder,
+                    Some(&issuer),
+                    OmniPayload::SimpleSend { property_id: 3, amount: 9 },
+                ),
+                ptx(
+                    "cs_buy2",
+                    &holder,
+                    Some(&issuer),
+                    OmniPayload::SimpleSend { property_id: 3, amount: 9 },
+                ),
+            ],
+        );
+        assert!(r2.iter().all(|r| r.valid));
+        assert_eq!(idx.state.balance_of(&issuer, 4), 0);
+
+        // Block 3 at block_time=2001 > deadline=2000 triggers expire_crowdsales -> credits missed=1!
+        idx.connect_block_with_time(3, "b3".into(), 2001, &[]);
+        assert_eq!(idx.state.balance_of(&issuer, 4), 1);
+        assert_eq!(
+            idx.state.voting.balance_at(&issuer, 4, 3),
+            1,
+            "voting/MCQR historical balance must record missed-issuer-bonus on crowdsale expiry"
+        );
     }
 }
