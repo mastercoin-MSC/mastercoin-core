@@ -49,7 +49,11 @@ impl Json {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Number(n) if n.is_finite() && *n >= 0.0 && *n <= (u64::MAX as f64) => {
+            // Reject fractional values outright: silently truncating e.g. a
+            // 100.5 shielded amount to 100 would misstate the transferred sum.
+            Json::Number(n)
+                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= (u64::MAX as f64) =>
+            {
                 Some(*n as u64)
             }
             _ => None,
@@ -226,29 +230,57 @@ impl<'a> Parser<'a> {
                     }
                     other => return Err(format!("invalid escape '\\{}'", other as char)),
                 }
+            } else if b < 0x20 {
+                return Err("unescaped control character in JSON string".to_string());
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                // Decode exactly one UTF-8 code point. Scanning the whole
+                // remainder per character (the previous behaviour) made
+                // parsing a large string quadratic and trivially DoS-able.
+                let width = match b {
+                    0x00..=0x7F => 1,
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => return Err("invalid utf8 in JSON string".to_string()),
+                };
+                if self.pos + width > self.bytes.len() {
+                    return Err("invalid utf8 in JSON string".to_string());
+                }
+                let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + width])
                     .map_err(|_| "invalid utf8 in JSON string")?;
                 let ch = s.chars().next().ok_or("unexpected EOF")?;
                 out.push(ch);
-                self.pos += ch.len_utf8();
+                self.pos += width;
             }
         }
         Err("unterminated JSON string".to_string())
     }
 
     fn parse_number(&mut self) -> Result<Json, String> {
+        // Strict RFC 8259 number grammar: no leading zeros, a fraction and an
+        // exponent each require at least one digit, and the value must stay
+        // finite (so `1e999` cannot smuggle Infinity into amount fields).
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid number at offset {}", start)),
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
+            let frac_start = self.pos;
             while let Some(b'0'..=b'9') = self.peek() {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("invalid number at offset {}", start));
             }
         }
         if matches!(self.peek(), Some(b'e') | Some(b'E')) {
@@ -256,12 +288,19 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+') | Some(b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while let Some(b'0'..=b'9') = self.peek() {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("invalid number at offset {}", start));
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad number")?;
         let n = s.parse::<f64>().map_err(|_| format!("invalid number '{}'", s))?;
+        if !n.is_finite() {
+            return Err(format!("number '{}' out of range", s));
+        }
         Ok(Json::Number(n))
     }
 

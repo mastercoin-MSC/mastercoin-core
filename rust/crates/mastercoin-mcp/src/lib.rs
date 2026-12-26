@@ -33,13 +33,18 @@ use mastercoin_escrow::{
 use mastercoin_wire::hex;
 
 use crate::approval_audit::{
-    enforce_pre_key_mutating_scope, record_approval_decision, scrub_arguments_for_audit,
-    validate_actor_principal, PreKeyFenceError, DEFAULT_ACTOR_ID, DEFAULT_ACTOR_ROLE,
+    enforce_pre_key_mutating_scope, is_forbidden_secret_key, record_approval_decision,
+    scrub_arguments_for_audit, validate_actor_principal, PreKeyFenceError, DEFAULT_ACTOR_ID,
+    DEFAULT_ACTOR_ROLE,
 };
 use crate::http::{base64_encode, call_omnicore_rpc, http_request, is_loopback, tcp_reachable};
 use crate::json::{obj, parse_json, Json};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Maximum byte length of a single MCP JSON-RPC message. The stdio loop and
+/// [`handle_mcp_line`] both enforce it so a hostile or broken client cannot
+/// force unbounded allocation with one endless line.
+pub const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const COLAB_NOTEBOOK_URL: &str =
     "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/main/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
 
@@ -164,7 +169,7 @@ pub fn equalize_shielded_mcp_response(started_at: Instant, min_ms: u64, tick_ms:
 }
 
 /// Configuration for the local `mastercoin-mcp` stdio server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpConfig {
     pub network: String,
     pub allow_mainnet: bool,
@@ -190,6 +195,39 @@ pub struct McpConfig {
     pub approval_audit_log: Option<PathBuf>,
     pub actor_id: String,
     pub actor_roles: Vec<String>,
+}
+
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Credentials are redacted to presence flags: a derived Debug impl
+        // would print the RPC password, proxy API key, and shielded Bearer
+        // token verbatim into any log or panic message that formats a config.
+        f.debug_struct("McpConfig")
+            .field("network", &self.network)
+            .field("allow_mainnet", &self.allow_mainnet)
+            .field("rpc_addr", &self.rpc_addr)
+            .field("rpc_wallet", &self.rpc_wallet)
+            .field("rpc_user_configured", &self.rpc_user.is_some())
+            .field("rpc_pass_configured", &self.rpc_pass.is_some())
+            .field("proxy_api_key_configured", &self.proxy_api_key.is_some())
+            .field("shielded_addr", &self.shielded_addr)
+            .field(
+                "shielded_token_configured",
+                &self.shielded_token_hex.is_some(),
+            )
+            .field("shielded_pad_ms", &self.shielded_pad_ms)
+            .field("shielded_sync_pad_ms", &self.shielded_sync_pad_ms)
+            .field("shielded_send_pad_ms", &self.shielded_send_pad_ms)
+            .field("shielded_tick_ms", &self.shielded_tick_ms)
+            .field("sponsor_addr", &self.sponsor_addr)
+            .field("wot_store", &self.wot_store)
+            .field("socks5_proxy", &self.socks5_proxy)
+            .field("wot_mirrors", &self.wot_mirrors)
+            .field("approval_audit_log", &self.approval_audit_log)
+            .field("actor_id", &self.actor_id)
+            .field("actor_roles", &self.actor_roles)
+            .finish()
+    }
 }
 
 impl Default for McpConfig {
@@ -295,17 +333,19 @@ pub fn audit_qsb_public_bundle(bundle: &Json) -> Result<(), Vec<String>> {
                     } else {
                         format!("{}.{}", prefix, k)
                     };
-                    let leaf_lower = k.to_ascii_lowercase();
-                    if !ALLOWED_PUBLIC_PREIMAGE_KEYS.contains(&leaf_lower.as_str()) {
-                        let lower = full.to_ascii_lowercase();
-                        for bad in FORBIDDEN_SECRET_SUBSTRINGS {
-                            if lower.contains(bad) {
-                                errors.push(format!(
-                                    "REFUSED: forbidden secret-like field '{}' detected",
-                                    full
-                                ));
-                            }
-                        }
+                    // Separator/camelCase-normalized screening (see
+                    // approval_audit::is_forbidden_secret_key) so spellings
+                    // like `privateKey` or `private-key` cannot slip a secret
+                    // past the audit by evading the underscore forms.
+                    let leaf_allowed = ALLOWED_PUBLIC_PREIMAGE_KEYS
+                        .contains(&k.to_ascii_lowercase().as_str());
+                    if is_forbidden_secret_key(k)
+                        || (!leaf_allowed && is_forbidden_secret_key(&full))
+                    {
+                        errors.push(format!(
+                            "REFUSED: forbidden secret-like field '{}' detected",
+                            full
+                        ));
                     }
                     walk(v, &full, errors);
                 }
@@ -348,6 +388,13 @@ pub fn audit_qsb_public_bundle(bundle: &Json) -> Result<(), Vec<String>> {
 /// Processes a single JSON-RPC 2.0 MCP message line.
 /// Returns `Ok(None)` for JSON-RPC notifications (no response should be emitted).
 pub fn handle_mcp_line(line: &str, cfg: &McpConfig) -> Option<String> {
+    if line.len() > MAX_MCP_MESSAGE_BYTES {
+        return Some(rpc_error(
+            Json::Null,
+            -32700,
+            "Parse error: message exceeds size cap",
+        ));
+    }
     let req = match parse_json(line) {
         Ok(v) => v,
         Err(e) => {
@@ -2525,8 +2572,40 @@ fn tool_hl_plan_private_funding(args: &Json) -> (bool, String) {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
+
+    /// Reads one complete HTTP/1.1 request (headers plus Content-Length body)
+    /// from a mock daemon socket. A single `read` can return only the headers
+    /// on some platforms; responding and closing then with the body still
+    /// unread resets the connection and eats the response.
+    fn read_full_request(s: &mut TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(pos) = text.find("\r\n\r\n") {
+                        let mut need = pos + 4;
+                        for line in text[..pos].lines() {
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(v) = lower.strip_prefix("content-length:") {
+                                need += v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        if raw.len() >= need {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
 
     #[test]
     fn mcp_initialize_and_tools_list() {
@@ -2636,9 +2715,7 @@ mod tests {
         thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_full_request(&mut s);
                     let ok = req.contains("Authorization: Bearer tok123");
                     let body = if ok {
                         r#"{"ok":true,"new_notes":1}"#
@@ -2750,9 +2827,7 @@ mod tests {
         let sponsor_thread = thread::spawn(move || {
             for _ in 0..4 {
                 if let Ok((mut s, _)) = sponsor_listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_full_request(&mut s);
                     let first_line = req.lines().next().unwrap_or("");
                     let (status_line, body) = if first_line == "GET /api/v1/status HTTP/1.1" {
                         ("HTTP/1.1 200 OK", r#"{"ok":true,"sponsor_msc_bonded":true,"live_block_height":115}"#)
@@ -2781,9 +2856,7 @@ mod tests {
         let rpc_thread = thread::spawn(move || {
             for _ in 0..6 {
                 if let Ok((mut s, _)) = rpc_listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_full_request(&mut s);
                     let body = if req.contains(r#""method":"omni_getpegstatus""#)
                         && req.contains(r#""params":[7]"#)
                     {
@@ -3206,9 +3279,7 @@ mod tests {
         let rpc_thread = thread::spawn(move || {
             for _ in 0..3 {
                 if let Ok((mut s, _)) = rpc_listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_full_request(&mut s);
                     let body = if req.contains(r#""method":"omni_listproposals""#)
                         && req.contains(r#""params":[]"#)
                     {
@@ -3405,8 +3476,7 @@ mod tests {
         let rpc_addr = rpc_listener.local_addr().unwrap();
         let rpc_thread = thread::spawn(move || {
             if let Ok((mut s, _)) = rpc_listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                let _req = read_full_request(&mut s);
                 let body = r#"{"result":{"txid":"deadbeef"},"error":null,"id":"mcp"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3421,8 +3491,7 @@ mod tests {
         let sh_addr = sh_listener.local_addr().unwrap();
         let sh_thread = thread::spawn(move || {
             if let Ok((mut s, _)) = sh_listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                let _req = read_full_request(&mut s);
                 let body = r#"{"ok":true,"commitment":"02abcd"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
