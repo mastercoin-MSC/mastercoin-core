@@ -17,11 +17,21 @@
 pub mod address;
 pub mod air;
 pub mod balance;
+pub mod batch_air;
+pub mod batch_codec;
+pub mod batch_prover;
+pub mod batch_verifier;
 pub mod config;
 pub mod digest;
+pub mod ext5_air;
+pub mod inner_codec;
+pub mod inner_config;
+pub mod inner_stark;
+pub mod inner_transcript;
 pub mod keccak;
 pub mod params;
 pub mod poseidon2;
+pub mod poseidon2_merkle_air;
 pub mod proof_inspect;
 pub mod prover;
 pub mod public_inputs;
@@ -37,7 +47,27 @@ pub use balance::{
     check_conservation_limbs, check_conservation_u64, check_dummy_amount,
     check_note_asset_binding,
 };
+pub use batch_codec::{
+    decode_batch_proof, encode_batch_proof, parse_batch_proof_degree_bits,
+    with_batch_proof_degree_bits, BATCH_PROOF_MAGIC,
+};
+pub use batch_prover::{prove_private_batch, BatchTransferInput};
+pub use batch_verifier::verify_batch_stark_proof;
 pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDigest};
+pub use inner_codec::{
+    decode_inner_proof, encode_inner_proof, parse_inner_proof_degree_bits,
+    with_inner_proof_degree_bits, INNER_PROOF_MAGIC,
+};
+pub use inner_stark::{
+    build_inner_public_inputs, prove_inner_private_transfer, verify_inner_batch_parallel,
+    verify_inner_private_transfer, InnerBatchVerificationReport,
+};
+pub use inner_transcript::{extract_and_verify_recursive_witness, RecursiveInnerWitness};
+pub use poseidon2_merkle_air::{
+    fold_truncated_merkle_path, prove_poseidon2_merkle_batch, truncated_poseidon2_compress,
+    verify_poseidon2_merkle_batch, Poseidon2MerkleAir, Poseidon2MerkleClaim,
+    Poseidon2MerkleOpening,
+};
 pub use prover::prove_private_transfer;
 pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
