@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*" />
+  <meta name="referrer" content="no-referrer" />
   <title>Mastercoin — Gasless Dollars, Protected Escrow &amp; Community Reserve</title>
   <meta name="description" content="Send digital dollars on Bitcoin without holding BTC, pay strangers safely with 2-of-3 non-custodial escrow, and audit live community reserves." />
   <link rel="stylesheet" href="/styles.css" />
@@ -456,7 +458,7 @@
                 </div>
                 <div class="field-group">
                   <label for="sh-wallet-token">Bearer Auth Token (64-char hex)</label>
-                  <input id="sh-wallet-token" class="mono-input" type="password" placeholder="paste 32-byte hex token" />
+                  <input id="sh-wallet-token" class="mono-input" type="password" autocomplete="off" spellcheck="false" placeholder="paste 32-byte hex token" />
                 </div>
               </div>
               <div class="btn-row">
