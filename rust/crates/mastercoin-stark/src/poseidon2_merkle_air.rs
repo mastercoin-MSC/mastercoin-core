@@ -38,7 +38,7 @@ pub const MERKLE_AIR_WIDTH: usize = M_UNUSED + 1;
 
 const _: () = assert!(MERKLE_AIR_WIDTH == 138);
 
-// Periodic columns (17):
+// Periodic columns (18):
 pub const MP_PH0: usize = 0;
 pub const MP_PH1: usize = 1;
 pub const MP_PH2: usize = 2;
@@ -49,7 +49,8 @@ pub const MP_CHAIN_CUR: usize = 6; // 1 on phase 4 of non-final step of a path (
 pub const MP_CHECK_LEAF: usize = 7; // 1 on phase 0 of first step of a path (M_CUR == MP_DIGEST)
 pub const MP_CHECK_ROOT: usize = 8; // 1 on phase 4 of final step of a path (full_out == MP_DIGEST)
 pub const MP_DIGEST: usize = 9; // [8] contextual leaf (on CHECK_LEAF) or root (on CHECK_ROOT)
-pub const MERKLE_NUM_PERIODIC: usize = 17;
+pub const MP_IS_RIGHT: usize = 17; // [1] pinned path direction bit `(leaf_index >> step_idx) & 1` on phase 0
+pub const MERKLE_NUM_PERIODIC: usize = 18;
 
 /// Public inputs length: PROTO_V3_AGG_0/1 (2) + net (1) + num_paths (1) +
 /// total_steps (1) + 16 u16 limbs of SHA256 commitment over all (leaf, root) pairs = 21.
@@ -64,6 +65,23 @@ pub struct Poseidon2MerkleOpening {
     /// `(sibling_digest, is_right_child)` from leaf level up to root.
     /// `is_right_child == true` means `hash(sibling, cur)`; `false` means `hash(cur, sibling)`.
     pub steps: Vec<([Val; 8], bool)>,
+}
+
+impl Poseidon2MerkleOpening {
+    /// Positional leaf index implied by the path's `is_right_child` bits
+    /// (`sum_{lvl=0..depth-1} ((is_right as u32) << lvl)`).
+    pub fn leaf_index(&self) -> Option<u32> {
+        if self.steps.is_empty() || self.steps.len() > MAX_MERKLE_PATH_DEPTH {
+            return None;
+        }
+        let mut idx = 0u32;
+        for (lvl, (_, is_right)) in self.steps.iter().enumerate() {
+            if *is_right {
+                idx |= 1u32 << lvl;
+            }
+        }
+        Some(idx)
+    }
 }
 
 /// Native reference 2-to-1 `TruncatedPermutation<Poseidon2BabyBear<24>, 2, 8, 24>` compression.
@@ -88,13 +106,18 @@ pub fn fold_truncated_merkle_path(leaf: &[Val; 8], steps: &[([Val; 8], bool)]) -
     cur
 }
 
-/// Public statement for one verified Merkle path inside [`Poseidon2MerkleAir`]:
-/// `(leaf, root, depth)`.
+/// Public statement for one verified positional Merkle path inside
+/// [`Poseidon2MerkleAir`]: `(leaf, root, depth, leaf_index)`.
+///
+/// `leaf_index` pins every `M_IS_RIGHT` direction bit in-circuit via
+/// `MP_IS_RIGHT`, proving a positional MMCS query opening rather than
+/// existential set membership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Poseidon2MerkleClaim {
     pub leaf: [Val; 8],
     pub root: [Val; 8],
     pub depth: usize,
+    pub leaf_index: u32,
 }
 
 /// Maximum Merkle path depth accepted by [`Poseidon2MerkleAir`].
@@ -110,7 +133,10 @@ pub fn merkle_air_trace_height(claims: &[Poseidon2MerkleClaim]) -> Option<usize>
     }
     let mut total_steps: usize = 0;
     for c in claims {
-        if c.depth == 0 || c.depth > MAX_MERKLE_PATH_DEPTH {
+        if c.depth == 0
+            || c.depth > MAX_MERKLE_PATH_DEPTH
+            || (c.depth < 32 && (c.leaf_index >> c.depth) != 0)
+        {
             return None;
         }
         total_steps = total_steps.checked_add(c.depth)?;
@@ -140,7 +166,10 @@ pub fn build_merkle_public_inputs(
     pre.push(network.tag_byte());
     pre.extend_from_slice(&(claims.len() as u32).to_be_bytes());
     for c in claims {
-        if c.depth == 0 || c.depth > MAX_MERKLE_PATH_DEPTH {
+        if c.depth == 0
+            || c.depth > MAX_MERKLE_PATH_DEPTH
+            || (c.depth < 32 && (c.leaf_index >> c.depth) != 0)
+        {
             return Err(LedgerError::InvalidPrivateStatement);
         }
         total_steps = total_steps
@@ -150,6 +179,7 @@ pub fn build_merkle_public_inputs(
             return Err(LedgerError::InvalidPrivateStatement);
         }
         pre.extend_from_slice(&(c.depth as u32).to_be_bytes());
+        pre.extend_from_slice(&c.leaf_index.to_be_bytes());
         for w in &c.leaf {
             pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
         }
@@ -183,6 +213,7 @@ pub fn build_merkle_periodic_columns(
                 cols[MP_PH0 + ph][row] = Val::ONE;
             }
             cols[MP_IS_STEP0][r] = Val::ONE;
+            cols[MP_IS_RIGHT][r] = Val::new((c.leaf_index >> step_idx) & 1);
             if step_idx == 0 {
                 cols[MP_CHECK_LEAF][r] = Val::ONE;
                 for j in 0..8 {
@@ -330,6 +361,8 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for Poseidon2MerkleAir {
         let one_minus_r = E::<AB>::ONE - is_right.clone();
 
         let is_step0 = per(MP_IS_STEP0);
+        // Pin positional path direction bit against `leaf_index` (degree 2).
+        builder.assert_zero(is_step0.clone() * (is_right.clone() - per(MP_IS_RIGHT)));
         let mut step_in: [E<AB>; W] = core::array::from_fn(|j| {
             if j < 8 {
                 is_right.clone() * v(M_SIB + j) + one_minus_r.clone() * v(M_CUR + j)
@@ -369,12 +402,16 @@ pub fn build_merkle_air_trace(
     }
     let claims: Vec<Poseidon2MerkleClaim> = openings
         .iter()
-        .map(|o| Poseidon2MerkleClaim {
-            leaf: o.leaf,
-            root: o.root,
-            depth: o.steps.len(),
+        .map(|o| {
+            let leaf_index = o.leaf_index().ok_or(LedgerError::InvalidPrivateStatement)?;
+            Ok(Poseidon2MerkleClaim {
+                leaf: o.leaf,
+                root: o.root,
+                depth: o.steps.len(),
+                leaf_index,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, LedgerError>>()?;
     let height = merkle_air_trace_height(&claims).ok_or(LedgerError::InvalidPrivateStatement)?;
     let mut values = vec![Val::ZERO; height * MERKLE_AIR_WIDTH];
 
