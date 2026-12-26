@@ -118,15 +118,15 @@ fn assert_both_reject(payload_for: impl Fn(&[u8; 4]) -> Vec<u8>) {
         batch.len()
     );
     assert_eq!(
-        decode_batch_proof(&batch),
-        Err(LedgerError::InvalidStarkProof),
+        decode_batch_proof(&batch).err(),
+        Some(LedgerError::InvalidStarkProof),
         "P3B2 decoder must fail fast on the OOM-bomb payload"
     );
     let inner = payload_for(&INNER_PROOF_MAGIC);
     assert!(inner.len() <= MAX_INNER_STARK_PROOF_BYTES);
     assert_eq!(
-        decode_inner_proof(&inner),
-        Err(LedgerError::InvalidStarkProof),
+        decode_inner_proof(&inner).err(),
+        Some(LedgerError::InvalidStarkProof),
         "P3I3 decoder must fail fast on the OOM-bomb payload"
     );
 }
