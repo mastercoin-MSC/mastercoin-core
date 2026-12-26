@@ -738,6 +738,17 @@ fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) -> std::
     stream.write_all(resp.as_bytes())?;
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
+    // Bounded lingering drain so macOS/BSD kernels do not emit TCP RST when
+    // unread request body bytes remain on early 400/401/413 rejections.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 512];
+    let mut drained = 0usize;
+    while drained < 8192 {
+        match stream.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
     Ok(())
 }
 
