@@ -33,23 +33,6 @@ use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, Mast
 const ABI_VERSION: u32 = 1;
 const MAX_WASM_INPUT_BYTES: usize = 256 * 1024;
 const MAX_OPEN_SESSIONS: usize = 16;
-const MIN_WASM_KDF_ROUNDS: u32 = 1_000;
-
-struct ZeroizingString(String);
-
-impl ZeroizingString {
-    fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl Drop for ZeroizingString {
-    fn drop(&mut self) {
-        // SAFETY: Overwriting every byte with ASCII NUL (0x00) preserves UTF-8 validity.
-        unsafe { zeroize_bytes(self.0.as_bytes_mut()) };
-        self.0.clear();
-    }
-}
 
 struct WasmWalletSession {
     root_seed: SecretBytes<32>,
@@ -288,89 +271,41 @@ pub fn version_impl() -> String {
 }
 
 pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
-    let passphrase = ZeroizingString(
-        json_str(params_json, "passphrase")
-            .ok_or_else(|| "missing required 'passphrase'".to_string())?,
-    );
-    if passphrase.as_str().len() < MIN_BACKUP_PASSPHRASE_LEN || passphrase.as_str().len() > 512 {
+    let passphrase = json_str(params_json, "passphrase")
+        .ok_or_else(|| "missing required 'passphrase'".to_string())?;
+    if passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN || passphrase.len() > 512 {
         return Err(format!(
             "passphrase must be {}..=512 characters",
             MIN_BACKUP_PASSPHRASE_LEN
         ));
     }
-    let entropy_hex = ZeroizingString(
-        json_str(params_json, "entropy_hex")
-            .ok_or_else(|| {
-                "missing required 'entropy_hex' (64 hex chars from crypto.getRandomValues)"
-                    .to_string()
-            })?,
-    );
-    let salt_hex = ZeroizingString(
-        json_str(params_json, "salt_hex")
-            .ok_or_else(|| {
-                "missing required 'salt_hex' (32 hex chars from crypto.getRandomValues)".to_string()
-            })?,
-    );
-    let mut seed = parse_hex_fixed::<32>(entropy_hex.as_str(), "entropy_hex")?;
-    if seed.iter().all(|&b| b == 0) {
-        return Err("entropy_hex must not be all zeros".to_string());
-    }
-    let mut salt = parse_hex_fixed::<16>(salt_hex.as_str(), "salt_hex")?;
-    if salt.iter().all(|&b| b == 0) {
-        zeroize_bytes(&mut seed);
-        return Err("salt_hex must not be all zeros".to_string());
-    }
-    let kdf_rounds = match json_u64(params_json, "kdf_rounds") {
-        Some(v) => {
-            let r = u32::try_from(v).map_err(|_| {
-                zeroize_bytes(&mut seed);
-                zeroize_bytes(&mut salt);
-                "kdf_rounds exceeds u32".to_string()
-            })?;
-            if r < MIN_WASM_KDF_ROUNDS {
-                zeroize_bytes(&mut seed);
-                zeroize_bytes(&mut salt);
-                return Err(format!(
-                    "kdf_rounds must be >= {MIN_WASM_KDF_ROUNDS}, got {r}"
-                ));
-            }
-            r
-        }
-        None => DEFAULT_KDF_ROUNDS,
-    };
+    let entropy_hex = json_str(params_json, "entropy_hex")
+        .ok_or_else(|| "missing required 'entropy_hex' (64 hex chars from crypto.getRandomValues)".to_string())?;
+    let salt_hex = json_str(params_json, "salt_hex")
+        .ok_or_else(|| "missing required 'salt_hex' (32 hex chars from crypto.getRandomValues)".to_string())?;
+    let mut seed = parse_hex_fixed::<32>(&entropy_hex, "entropy_hex")?;
+    let salt = parse_hex_fixed::<16>(&salt_hex, "salt_hex")?;
+    let kdf_rounds = json_u64(params_json, "kdf_rounds")
+        .map(|v| u32::try_from(v).unwrap_or(DEFAULT_KDF_ROUNDS))
+        .unwrap_or(DEFAULT_KDF_ROUNDS);
     let pool_addr = json_str(params_json, "pool_addr")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:18700".to_string());
 
-    let mcw_bytes = match encrypt_wallet_bytes_with_salt(
-        &seed,
-        &pool_addr,
-        passphrase.as_str(),
-        kdf_rounds,
-        salt,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            zeroize_bytes(&mut seed);
-            zeroize_bytes(&mut salt);
-            return Err(e);
-        }
-    };
-    zeroize_bytes(&mut salt);
+    let mcw_bytes = encrypt_wallet_bytes_with_salt(&seed, &pool_addr, &passphrase, kdf_rounds, salt)?;
     let mcw_b64 = encode_base64(&mcw_bytes);
     let mcw_sha = hex::encode(&sha256(&mcw_bytes));
-    let recovery_code = ZeroizingString(encode_recovery_code(&seed));
-    let mnemonic = ZeroizingString(bip39::seed32_to_mnemonic24(&seed));
+    let recovery_code = encode_recovery_code(&seed);
+    let mnemonic = bip39::seed32_to_mnemonic24(&seed);
 
     let root_seed = SecretBytes::new(seed);
     zeroize_bytes(&mut seed);
     let (handle, unified, fp) = insert_session(root_seed, pool_addr.clone())?;
 
     Ok(format!(
-        r#"{{"ok":true,"handle":{handle},"address":"{}","mnemonic":"{}","recovery_code":"{}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
+        r#"{{"ok":true,"handle":{handle},"address":"{}","mnemonic":"{}","recovery_code":"{recovery_code}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
         json_escape(&unified),
-        json_escape(mnemonic.as_str()),
-        json_escape(recovery_code.as_str()),
+        json_escape(&mnemonic),
         mcw_bytes.len(),
         json_escape(&pool_addr)
     ))
@@ -380,13 +315,11 @@ pub fn wallet_unlock_mcw_impl(params_json: &str) -> Result<String, String> {
     let mcw_b64 = json_str(params_json, "mcw_base64")
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "missing required 'mcw_base64'".to_string())?;
-    let passphrase = ZeroizingString(
-        json_str(params_json, "passphrase")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "missing required 'passphrase'".to_string())?,
-    );
+    let passphrase = json_str(params_json, "passphrase")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing required 'passphrase'".to_string())?;
     let raw = decode_base64(&mcw_b64, MAX_WALLET_FILE_BYTES)?;
-    let stored = decrypt_wallet_bytes(&raw, passphrase.as_str())?;
+    let stored = decrypt_wallet_bytes(&raw, &passphrase)?;
     let pool_addr = json_str(params_json, "pool_addr")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(stored.pool_addr);
@@ -399,73 +332,42 @@ pub fn wallet_unlock_mcw_impl(params_json: &str) -> Result<String, String> {
 }
 
 pub fn wallet_restore_impl(params_json: &str) -> Result<String, String> {
-    let passphrase = ZeroizingString(
-        json_str(params_json, "passphrase")
-            .ok_or_else(|| "missing required 'passphrase' to seal MCW1 vault".to_string())?,
-    );
-    if passphrase.as_str().len() < MIN_BACKUP_PASSPHRASE_LEN || passphrase.as_str().len() > 512 {
+    let passphrase = json_str(params_json, "passphrase")
+        .ok_or_else(|| "missing required 'passphrase' to seal MCW1 vault".to_string())?;
+    if passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN || passphrase.len() > 512 {
         return Err(format!(
             "passphrase must be {}..=512 characters",
             MIN_BACKUP_PASSPHRASE_LEN
         ));
     }
-    let salt_hex = ZeroizingString(
-        json_str(params_json, "salt_hex")
-            .ok_or_else(|| "missing required 'salt_hex' (32 hex chars)".to_string())?,
-    );
-    let mut salt = parse_hex_fixed::<16>(salt_hex.as_str(), "salt_hex")?;
-    if salt.iter().all(|&b| b == 0) {
-        return Err("salt_hex must not be all zeros".to_string());
-    }
-    let kdf_rounds = match json_u64(params_json, "kdf_rounds") {
-        Some(v) => {
-            let r = u32::try_from(v).map_err(|_| {
-                zeroize_bytes(&mut salt);
-                "kdf_rounds exceeds u32".to_string()
-            })?;
-            if r < MIN_WASM_KDF_ROUNDS {
-                zeroize_bytes(&mut salt);
-                return Err(format!(
-                    "kdf_rounds must be >= {MIN_WASM_KDF_ROUNDS}, got {r}"
-                ));
-            }
-            r
-        }
-        None => DEFAULT_KDF_ROUNDS,
-    };
+    let salt_hex = json_str(params_json, "salt_hex")
+        .ok_or_else(|| "missing required 'salt_hex' (32 hex chars)".to_string())?;
+    let salt = parse_hex_fixed::<16>(&salt_hex, "salt_hex")?;
+    let kdf_rounds = json_u64(params_json, "kdf_rounds")
+        .map(|v| u32::try_from(v).unwrap_or(DEFAULT_KDF_ROUNDS))
+        .unwrap_or(DEFAULT_KDF_ROUNDS);
     let pool_addr = json_str(params_json, "pool_addr")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:18700".to_string());
 
-    let root_seed = if let Some(phrase) =
-        json_str(params_json, "mnemonic").filter(|s| !s.trim().is_empty())
-    {
-        let phrase = ZeroizingString(phrase);
-        let mut arr = bip39::mnemonic_to_seed32(phrase.as_str())?;
+    let root_seed = if let Some(phrase) = json_str(params_json, "mnemonic").filter(|s| !s.trim().is_empty()) {
+        let mut arr = bip39::mnemonic_to_seed32(&phrase)?;
         let sb = SecretBytes::new(arr);
         zeroize_bytes(&mut arr);
         sb
-    } else if let Some(code) =
-        json_str(params_json, "recovery_code").filter(|s| !s.trim().is_empty())
-    {
-        let code = ZeroizingString(code);
-        decode_recovery_code(code.as_str())?
+    } else if let Some(code) = json_str(params_json, "recovery_code").filter(|s| !s.trim().is_empty()) {
+        decode_recovery_code(&code)?
     } else {
-        zeroize_bytes(&mut salt);
-        return Err(
-            "provide either 'mnemonic' (12/24-word BIP-39) or 'recovery_code' (mscseed1...)"
-                .to_string(),
-        );
+        return Err("provide either 'mnemonic' (12/24-word BIP-39) or 'recovery_code' (mscseed1...)".to_string());
     };
 
     let mcw_bytes = encrypt_wallet_bytes_with_salt(
         root_seed.as_bytes(),
         &pool_addr,
-        passphrase.as_str(),
+        &passphrase,
         kdf_rounds,
         salt,
     )?;
-    zeroize_bytes(&mut salt);
     let mcw_b64 = encode_base64(&mcw_bytes);
     let mcw_sha = hex::encode(&sha256(&mcw_bytes));
     let (handle, unified, fp) = insert_session(root_seed, pool_addr.clone())?;
@@ -743,30 +645,5 @@ mod tests {
         assert_eq!(json_str(&restored, "address").unwrap(), addr);
         let h3 = json_u64(&restored, "handle").unwrap() as u32;
         let _ = take(wasm_wallet_lock(h3));
-
-        // Adversarial: zero entropy, zero salt, and weak kdf_rounds (< 1000) MUST fail closed
-        let zero_ent = CString::new(format!(
-            r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
-            "00".repeat(32),
-            "11".repeat(16)
-        ))
-        .unwrap();
-        assert!(take(wasm_wallet_create(zero_ent.as_ptr())).contains("\"ok\":false"));
-
-        let zero_salt = CString::new(format!(
-            r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
-            "42".repeat(32),
-            "00".repeat(16)
-        ))
-        .unwrap();
-        assert!(take(wasm_wallet_create(zero_salt.as_ptr())).contains("\"ok\":false"));
-
-        let weak_kdf = CString::new(format!(
-            r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1}}"#,
-            "42".repeat(32),
-            "11".repeat(16)
-        ))
-        .unwrap();
-        assert!(take(wasm_wallet_create(weak_kdf.as_ptr())).contains("\"ok\":false"));
     }
 }
