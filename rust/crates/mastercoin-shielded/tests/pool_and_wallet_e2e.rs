@@ -164,7 +164,8 @@ fn test_full_rust_pool_wallet_and_2of3_operator_e2e() {
         let mut raw = String::new();
         s.read_to_string(&mut raw).unwrap();
         assert!(raw.starts_with("HTTP/1.1 204 No Content\r\n"), "got: {raw}");
-        assert!(raw.contains("Access-Control-Allow-Origin: *"));
+        assert!(raw.contains("Access-Control-Allow-Origin: http://127.0.0.1:8787"));
+        assert!(!raw.contains("Access-Control-Allow-Origin: *"));
         assert!(raw.contains("Access-Control-Allow-Headers: Authorization, Content-Type"));
     }
 
