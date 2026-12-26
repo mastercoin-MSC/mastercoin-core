@@ -58,6 +58,8 @@
       request({ method: "mastercoin_classifyAddress", params: { address } }),
     buildPaymentUri: (params) =>
       request({ method: "mastercoin_buildPaymentUri", params }),
+    verifyL1Anchor: (payloadHex) =>
+      request({ method: "mastercoin_verifyL1Anchor", params: { payload_hex: payloadHex } }),
     disconnect: () => request({ method: "mastercoin_disconnect" }),
   });
 
