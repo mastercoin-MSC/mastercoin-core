@@ -205,6 +205,9 @@ pub fn ensure_safe_btc_claim_window(
     csv_btc_blocks: u32,
     claim_safety_blocks: u32,
 ) -> Result<(), SwapError> {
+    if current_btc_confs == 0 {
+        return Err(SwapError::InsufficientConfirmations { have: 0, need: 1 });
+    }
     let safety = claim_safety_blocks.max(1) as u64;
     let csv = csv_btc_blocks as u64;
     if current_btc_confs.saturating_add(safety) >= csv {
@@ -422,6 +425,20 @@ pub fn evm_depositor_verify_and_claim_btc(
         return Err(SwapError::InvalidState(
             "refusing non-aggregate Taproot claim".into(),
         ));
+    }
+    // Enforce reorg-safety floor before revealing adaptor secret `t` on Bitcoin:
+    // mainnet enforces the 6-conf floor via effective_btc_sweep_min_confs; test
+    // networks enforce leg.min_confs.max(1). Never allow 0-conf RBF double-spends!
+    let required_min_confs = if leg.descriptor.network == TaprootNetwork::Mainnet {
+        effective_btc_sweep_min_confs(leg.min_confs)
+    } else {
+        leg.min_confs.max(1)
+    };
+    if current_btc_confs < required_min_confs {
+        return Err(SwapError::InsufficientConfirmations {
+            have: current_btc_confs,
+            need: required_min_confs,
+        });
     }
     ensure_safe_btc_claim_window(
         current_btc_confs,

@@ -365,6 +365,9 @@ impl EvmAdapter {
         if *token == [0u8; 20] || required_amount == 0 {
             return Ok(Vec::new());
         }
+        // Fail closed before broadcasting any ERC-20 approve() to an EOA,
+        // undeployed address, or fake/proxy contract whose bytecode differs from pin.
+        self.verify_escrow_bytecode("latest")?;
         let (_, sender) = self.require_signer()?;
         let rpc = self.rpc_client();
         let raw = rpc.eth_call(token, &abi_encode_erc20_allowance(&sender, &self.escrow), "latest")?;
@@ -376,13 +379,14 @@ impl EvmAdapter {
             Some(n) => n,
             None => rpc.eth_get_transaction_count(&sender)?,
         };
+        let approve_gas = self.gas_limit.max(100_000);
         let mut txs = Vec::new();
         if current > 0 {
             let reset_tx = self.sign_and_send_to_with_nonce(
                 *token,
                 abi_encode_erc20_approve(&self.escrow, 0),
                 0,
-                100_000,
+                approve_gas,
                 Some(nonce),
             )?;
             nonce = nonce.checked_add(1).ok_or_else(|| SwapError::InvalidState("EVM nonce overflow".into()))?;
@@ -392,7 +396,7 @@ impl EvmAdapter {
             *token,
             abi_encode_erc20_approve(&self.escrow, required_amount),
             0,
-            100_000,
+            approve_gas,
             Some(nonce),
         )?;
         nonce = nonce.checked_add(1).ok_or_else(|| SwapError::InvalidState("EVM nonce overflow".into()))?;
@@ -420,6 +424,8 @@ impl EvmAdapter {
         explicit_nonce: Option<u64>,
     ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
         self.validate_params(p)?;
+        // Fail closed on empty or mismatched escrow bytecode before sending lock() / ETH.
+        self.verify_escrow_bytecode("latest")?;
         let (_, sender) = self.require_signer()?;
         if sender != p.depositor {
             return Err(SwapError::InvalidState(format!(
@@ -531,6 +537,8 @@ impl EvmAdapter {
         p: &EvmLockParams,
     ) -> Result<(Vec<String>, EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
         self.validate_params(p)?;
+        // Verify escrow bytecode up front before approving or locking any asset.
+        self.verify_escrow_bytecode("latest")?;
         let mut next_nonce = None;
         let approval_txs = if p.asset != [0u8; 20] {
             self.ensure_erc20_allowance_with_nonce(&p.asset, p.amount_atomic, &mut next_nonce)?

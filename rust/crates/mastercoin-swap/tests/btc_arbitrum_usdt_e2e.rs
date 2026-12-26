@@ -605,16 +605,27 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     .expect("Bob signs BTC claim adaptor presig");
     leg.adaptor_presig = presig.clone();
 
-    // Step 3: Alice verifies pre-signature, checks safe claim window, and broadcasts Taproot claim!
+    // Step 3: Alice refuses 0-conf (RBF theft) and < 6-conf mainnet funding UTXOs before claiming!
     let t_be = alice_secret_t.to_be_bytes();
+    assert!(
+        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, 0, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
+        "0-conf BTC claim broadcast must fail closed"
+    );
+    assert!(
+        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, 2, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
+        "sub-6-conf mainnet BTC claim broadcast must fail closed"
+    );
+    assert!(!btc_state.lock().unwrap().utxos[&btc_fund.txid].2);
+
+    // Once Bob's BTC funding reaches 6 confirmations, Alice verifies pre-signature and broadcasts claim!
     let btc_claim = evm_depositor_verify_and_claim_btc(
         &btc_rpc,
         &leg,
         &t_be,
-        2,
+        6,
         DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
     )
-    .expect("Alice broadcasts BTC Taproot claim");
+    .expect("Alice broadcasts BTC Taproot claim at 6 confs");
     assert_eq!(btc_claim.txid.len(), 64);
     assert!(btc_state.lock().unwrap().utxos[&btc_fund.txid].2);
 
@@ -1031,4 +1042,38 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
 
     // 5. Zero escrow address MUST be refused by EvmAdapter::new
     assert!(EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), [0u8; 20]).is_err());
+
+    // 6. Alice-side approve() / lock() bytecode pin enforcement: ZERO approve or lock txs
+    //    may be broadcast if escrow runtime bytecode is empty (EOA) or mismatches pinned hash!
+    let tx_count_before = arb_state.lock().unwrap().raw_txs.len();
+    let alice_wrong_pin = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+        .unwrap()
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash([0xeeu8; 32]);
+    let alice_pin_err = evm_depositor_lock_asset(&alice_wrong_pin, &bundle)
+        .expect_err("Alice must refuse approve/lock when escrow bytecode hash mismatches pin");
+    assert!(alice_pin_err.to_string().contains("bytecode hash"), "got: {alice_pin_err}");
+    assert_eq!(
+        arb_state.lock().unwrap().raw_txs.len(),
+        tx_count_before,
+        "zero approve/lock txs may be broadcast on bytecode pin mismatch"
+    );
+
+    let saved_code2 = arb_state.lock().unwrap().escrow_code.clone();
+    arb_state.lock().unwrap().escrow_code.clear();
+    let alice_empty_err = evm_depositor_lock_asset(&alice_arb, &bundle)
+        .expect_err("Alice must refuse approve/lock when escrow has empty bytecode (EOA)");
+    assert!(alice_empty_err.to_string().contains("empty runtime bytecode"), "got: {alice_empty_err}");
+    assert_eq!(
+        arb_state.lock().unwrap().raw_txs.len(),
+        tx_count_before,
+        "zero approve/lock txs may be broadcast to an EOA / undeployed escrow"
+    );
+    arb_state.lock().unwrap().escrow_code = saved_code2;
+
+    // 7. ensure_safe_btc_claim_window MUST reject 0 confirmations fail-closed
+    assert!(
+        ensure_safe_btc_claim_window(0, 72, 12).is_err(),
+        "0-conf funding UTXO must fail closed in ensure_safe_btc_claim_window"
+    );
 }

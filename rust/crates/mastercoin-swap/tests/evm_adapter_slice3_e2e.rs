@@ -103,6 +103,9 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
             st.block_number, st.block_timestamp
         );
     }
+    if body.contains(r#""method":"eth_getCode""#) {
+        return r#"{"jsonrpc":"2.0","id":1,"result":"0x6080604052"}"#.to_string();
+    }
     if body.contains(r#""method":"eth_getTransactionCount""#) {
         return format!(
             r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:x}"}}"#,
