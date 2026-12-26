@@ -5,8 +5,9 @@
 //! wiring). The plain `TwoAdicFriPcs` is never constructed here.
 
 use crate::params::{
-    FRI_LOG_BLOWUP, FRI_LOG_FINAL_POLY_LEN, FRI_MAX_LOG_ARITY, FRI_NUM_QUERIES,
-    FRI_QUERY_POW_BITS, NUM_RANDOM_CODEWORDS,
+    BATCH_FRI_LOG_BLOWUP, BATCH_FRI_LOG_FINAL_POLY_LEN, BATCH_FRI_MAX_LOG_ARITY,
+    BATCH_FRI_NUM_QUERIES, BATCH_FRI_QUERY_POW_BITS, FRI_LOG_BLOWUP, FRI_LOG_FINAL_POLY_LEN,
+    FRI_MAX_LOG_ARITY, FRI_NUM_QUERIES, FRI_QUERY_POW_BITS, NUM_RANDOM_CODEWORDS,
 };
 use p3_baby_bear::BabyBear;
 use p3_challenger::{HashChallenger, SerializingChallenger32};
@@ -36,7 +37,26 @@ pub type Challenger = SerializingChallenger32<Val, HashChallenger<u8, ByteHash, 
 pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 pub type StarkProof = p3_uni_stark::Proof<Config>;
 
-fn build(mut rng: StdRng) -> Config {
+fn build(rng: StdRng) -> Config {
+    build_with_fri(
+        rng,
+        FRI_LOG_BLOWUP,
+        FRI_NUM_QUERIES,
+        FRI_QUERY_POW_BITS,
+        FRI_MAX_LOG_ARITY,
+        FRI_LOG_FINAL_POLY_LEN,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_with_fri(
+    mut rng: StdRng,
+    log_blowup: usize,
+    num_queries: usize,
+    query_pow_bits: usize,
+    max_log_arity: usize,
+    log_final_poly_len: usize,
+) -> Config {
     // StdRng is not Clone in rand 0.10: derive independent child
     // RNGs from the parent stream for each hiding consumer.
     let rng_challenge = StdRng::from_rng(&mut rng);
@@ -50,13 +70,13 @@ fn build(mut rng: StdRng) -> Config {
     let challenge_mmcs = ChallengeMmcs::new(challenge_val_mmcs);
     let dft = Dft::default();
     let fri_params = FriParameters {
-        log_blowup: FRI_LOG_BLOWUP,
-        log_final_poly_len: FRI_LOG_FINAL_POLY_LEN,
-        max_log_arity: FRI_MAX_LOG_ARITY,
-        num_queries: FRI_NUM_QUERIES,
+        log_blowup,
+        log_final_poly_len,
+        max_log_arity,
+        num_queries,
         batch_proof_of_work_bits: 0,
         commit_proof_of_work_bits: 0,
-        query_proof_of_work_bits: FRI_QUERY_POW_BITS,
+        query_proof_of_work_bits: query_pow_bits,
         mmcs: challenge_mmcs,
     };
     let pcs = Pcs::new(dft, val_mmcs, fri_params, NUM_RANDOM_CODEWORDS, rng_pcs);
@@ -76,4 +96,31 @@ pub fn prover_config() -> Config {
 /// seed is safe here and keeps verifier construction total.
 pub fn verifier_config() -> Config {
     build(StdRng::seed_from_u64(0))
+}
+
+/// Batch (`MCPT` v2) prover config: identical PCS/challenger types
+/// as v1 — so the `StarkProof` type is shared — but the batch FRI
+/// parameters (`BATCH_FRI_*`: 32x blowup, 26 queries). A v1 proof
+/// does not verify under this config and vice versa.
+pub fn batch_prover_config() -> Config {
+    build_with_fri(
+        StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG unavailable"),
+        BATCH_FRI_LOG_BLOWUP,
+        BATCH_FRI_NUM_QUERIES,
+        BATCH_FRI_QUERY_POW_BITS,
+        BATCH_FRI_MAX_LOG_ARITY,
+        BATCH_FRI_LOG_FINAL_POLY_LEN,
+    )
+}
+
+/// Batch verifier config (fixed RNG seed, as [`verifier_config`]).
+pub fn batch_verifier_config() -> Config {
+    build_with_fri(
+        StdRng::seed_from_u64(0),
+        BATCH_FRI_LOG_BLOWUP,
+        BATCH_FRI_NUM_QUERIES,
+        BATCH_FRI_QUERY_POW_BITS,
+        BATCH_FRI_MAX_LOG_ARITY,
+        BATCH_FRI_LOG_FINAL_POLY_LEN,
+    )
 }
