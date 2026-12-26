@@ -145,6 +145,9 @@ pub fn verify_adaptor_balance_presig(
         Ok(p) if !p.infinity && p.is_on_curve() => p,
         _ => return false,
     };
+    if !presig.s_hat.is_canonical() {
+        return false;
+    }
     if point_add(r_nonce_pt, t_secp) != r_total_pt {
         return false;
     }
@@ -277,8 +280,12 @@ pub fn verify_transfer_m2_zk_core(
 
     let first_nf = tx.inputs[0].nullifier;
     let mut sum_out = AffinePoint::INFINITY;
+    let mut seen_note_pks: BTreeSet<[u8; 33]> = BTreeSet::new();
 
     for (idx, out) in tx.outputs.iter().enumerate() {
+        if !seen_note_pks.insert(out.note_pk) {
+            return Err(format!("output {} duplicate note_pk", idx));
+        }
         let c_out = AffinePoint::from_bytes(&out.commitment)?;
         let a_out = AffinePoint::from_bytes(&out.blinded_asset_tag)?;
         let p_out = AffinePoint::from_bytes(&out.note_pk)?;
@@ -723,17 +730,11 @@ pub fn verify_shielded_adaptor_lock(
         return Err("claim_tx and refund_tx must spend the exact same input nullifier set".into());
     }
 
-    // Full verification of refund branch
-    verify_transfer_m2(pool_notes, pool_id, allowed_assets, &lock.refund_tx)?;
+    // Cheap deterministic commitment check BEFORE any expensive ZK work, so
+    // a stale/forged swap_id (e.g. tampered refund_epoch) cannot force the
+    // pool to burn two branches of proof verification per rejection.
+    let claim_digest = lock.claim_tx_unsigned.digest(pool_notes)?;
     let refund_digest = lock.refund_tx.digest(pool_notes)?;
-
-    // Full ZK verification of claim branch + adaptor balance pre-signature
-    let (claim_digest, claim_bal_pt) =
-        verify_transfer_m2_zk_core(pool_notes, pool_id, allowed_assets, &lock.claim_tx_unsigned)?;
-    if !verify_adaptor_balance_presig(claim_bal_pt, t_pt, &claim_digest, &lock.presig) {
-        return Err("claim_tx adaptor balance pre-signature invalid".into());
-    }
-
     let expected_id = compute_shielded_swap_id(
         pool_id,
         &lock.t_secp,
@@ -743,6 +744,16 @@ pub fn verify_shielded_adaptor_lock(
     );
     if !ct_eq_bytes(&expected_id, &lock.swap_id) {
         return Err("swap_id does not match deterministic lock commitment".into());
+    }
+
+    // Full verification of refund branch
+    verify_transfer_m2(pool_notes, pool_id, allowed_assets, &lock.refund_tx)?;
+
+    // Full ZK verification of claim branch + adaptor balance pre-signature
+    let (claim_digest, claim_bal_pt) =
+        verify_transfer_m2_zk_core(pool_notes, pool_id, allowed_assets, &lock.claim_tx_unsigned)?;
+    if !verify_adaptor_balance_presig(claim_bal_pt, t_pt, &claim_digest, &lock.presig) {
+        return Err("claim_tx adaptor balance pre-signature invalid".into());
     }
 
     Ok((claim_digest, refund_digest, claim_bal_pt))
@@ -868,7 +879,7 @@ fn prove_dex_balance_pok(
 }
 
 fn verify_dex_balance_pok(pub_pt: AffinePoint, proof: &SchnorrProof, context: &[u8]) -> bool {
-    if pub_pt.infinity || !pub_pt.is_on_curve() {
+    if pub_pt.infinity || !pub_pt.is_on_curve() || !proof.s.is_canonical() {
         return false;
     }
     let r_pt = match AffinePoint::from_bytes(&proof.r_point) {
@@ -897,6 +908,23 @@ pub fn verify_dex_party_public_half(
 ) -> Result<(AffinePoint, AffinePoint, AffinePoint), String> {
     if half.outputs.is_empty() {
         return Err("DEX party public half must contain at least one output".into());
+    }
+    if half.input_shell.ring_indices.is_empty()
+        || half
+            .input_shell
+            .ring_indices
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+    {
+        return Err("DEX input ring_indices must be non-empty and strictly ascending".into());
+    }
+    {
+        let mut seen_pks: BTreeSet<[u8; 33]> = BTreeSet::new();
+        for out in &half.outputs {
+            if !seen_pks.insert(out.note_pk) {
+                return Err("DEX party outputs contain duplicate note_pk".into());
+            }
+        }
     }
     let c_in = AffinePoint::from_bytes(&half.input_shell.c_in_blinded)
         .map_err(|e| format!("DEX c_in_blinded: {e}"))?;
@@ -1201,6 +1229,18 @@ pub fn dex_party_round2_sign(
     ) {
         return Err("sec_state nullifier does not match signer's public half".into());
     }
+    if sec_state.ring_indices != my_half.input_shell.ring_indices
+        || sec_state.ring_indices.is_empty()
+        || sec_state.secret_pos_in_ring >= sec_state.ring_indices.len()
+        || sec_state
+            .ring_indices
+            .last()
+            .map_or(false, |&last| (last as usize) >= pool_notes.len())
+    {
+        return Err(
+            "sec_state decoy ring does not match signer's public half or pool snapshot".into(),
+        );
+    }
     if payout_verified.verified_amount == 0
         || !ct_eq_bytes(
             &payout_verified.counterparty_nullifier,
@@ -1231,6 +1271,14 @@ pub fn dex_party_round2_sign(
     let mut outputs = Vec::with_capacity(maker_half.outputs.len() + taker_half.outputs.len());
     outputs.extend_from_slice(&maker_half.outputs);
     outputs.extend_from_slice(&taker_half.outputs);
+    {
+        let mut seen_pks: BTreeSet<[u8; 33]> = BTreeSet::new();
+        for out in &outputs {
+            if !seen_pks.insert(out.note_pk) {
+                return Err("2-party DEX swap contains duplicate output note_pk".into());
+            }
+        }
+    }
     let shell_tx = ShieldedTransferM2 {
         version: WIRE_VERSION_M2,
         pool_id,
@@ -1327,6 +1375,14 @@ pub fn assemble_2party_atomic_dex_m2(
     let mut outputs = Vec::with_capacity(maker_half.outputs.len() + taker_half.outputs.len());
     outputs.extend_from_slice(&maker_half.outputs);
     outputs.extend_from_slice(&taker_half.outputs);
+    {
+        let mut seen_pks: BTreeSet<[u8; 33]> = BTreeSet::new();
+        for out in &outputs {
+            if !seen_pks.insert(out.note_pk) {
+                return Err("assembled DEX swap contains duplicate output note_pk".into());
+            }
+        }
+    }
 
     let mut tx = ShieldedTransferM2 {
         version: WIRE_VERSION_M2,
@@ -1349,4 +1405,186 @@ pub fn assemble_2party_atomic_dex_m2(
     };
     verify_transfer_m2(pool_notes, &pool_id, allowed_asset_ids, &tx)?;
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secp256k1::pedersen_commit_asset;
+    use crate::shielded_m2::BlindedOutputSpecM2;
+
+    fn dex_fixture() -> (
+        Vec<(AffinePoint, AffinePoint)>,
+        [u8; 32],
+        [u32; 2],
+        DexPartyPublicHalfM2,
+        DexPartySecretStateM2,
+        DexPartyPublicHalfM2,
+    ) {
+        let pool_id = [0x5Au8; 32];
+        let assets = [1u32, 31u32];
+        let maker_sk = Scalar::from_u64(0xA1_001);
+        let taker_sk = Scalar::from_u64(0xA2_001);
+        let maker_bl = Scalar::from_u64(0xB1_001);
+        let taker_bl = Scalar::from_u64(0xB2_001);
+        let mut notes = Vec::new();
+        for i in 0..8u64 {
+            let (c, p) = if i == 2 {
+                (pedersen_commit_asset(1000, maker_bl, 1), mul_g_ct(maker_sk))
+            } else if i == 5 {
+                (pedersen_commit_asset(2000, taker_bl, 1), mul_g_ct(taker_sk))
+            } else {
+                (
+                    pedersen_commit_asset(100 + i, Scalar::from_u64(0xC0_000 + i), 1),
+                    mul_g_ct(Scalar::from_u64(0xD0_000 + i)),
+                )
+            };
+            notes.push((c, p));
+        }
+        let maker_w = DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            secret_pos_in_ring: 2,
+            amount: 1000,
+            asset_id: 1,
+            blinding: maker_bl,
+            note_sk: maker_sk,
+        };
+        let taker_w = DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            secret_pos_in_ring: 5,
+            amount: 2000,
+            asset_id: 1,
+            blinding: taker_bl,
+            note_sk: taker_sk,
+        };
+        let first_nf = compute_triptych_nullifier(maker_sk).to_bytes();
+        let maker_specs = vec![BlindedOutputSpecM2 {
+            amount: 1000,
+            asset_id: 1,
+            note_pk: mul_g_ct(Scalar::from_u64(0xE1_001)).to_bytes(),
+            envelope_bytes: vec![1u8; 16],
+            r_a: None,
+            r_v: None,
+        }];
+        let taker_specs = vec![BlindedOutputSpecM2 {
+            amount: 2000,
+            asset_id: 1,
+            note_pk: mul_g_ct(Scalar::from_u64(0xE2_001)).to_bytes(),
+            envelope_bytes: vec![2u8; 16],
+            r_a: None,
+            r_v: None,
+        }];
+        let (maker_half, maker_state) = dex_party_round1_prepare(
+            &notes, pool_id, &assets, &maker_w, &maker_specs, &first_nf, 0,
+        )
+        .expect("maker round1");
+        let (taker_half, _taker_state) = dex_party_round1_prepare(
+            &notes, pool_id, &assets, &taker_w, &taker_specs, &first_nf, 1,
+        )
+        .expect("taker round1");
+        (notes, pool_id, assets, maker_half, maker_state, taker_half)
+    }
+
+    #[test]
+    fn dex_round2_mismatched_ring_returns_err_not_panic() {
+        let (notes, pool_id, assets, maker_half, maker_state, taker_half) = dex_fixture();
+        let token = DexCounterpartyPayoutVerified {
+            counterparty_nullifier: taker_half.input_shell.nullifier,
+            counterparty_outputs_hash: hash_dex_party_outputs(&taker_half.outputs),
+            verified_asset_id: 1,
+            verified_amount: 1000,
+        };
+        let mut tampered = maker_half.clone();
+        tampered.input_shell.ring_indices = vec![0, 1];
+        let mut tampered_taker = taker_half.clone();
+        tampered_taker.input_shell.ring_indices = vec![0, 1];
+        let res = dex_party_round2_sign(
+            &notes[..2],
+            pool_id,
+            &assets,
+            &tampered,
+            &tampered_taker,
+            0,
+            &token,
+            maker_state,
+        );
+        assert!(res.is_err(), "mismatched ring must return Err, got Ok");
+    }
+
+    #[test]
+    fn dex_round2_rejects_cross_half_duplicate_note_pk_before_signing() {
+        let (notes, pool_id, assets, maker_half, maker_state, _taker_half) = dex_fixture();
+        // Build a valid taker half whose output reuses maker's output note_pk.
+        let dup_pk = maker_half.outputs[0].note_pk;
+        let taker_sk = Scalar::from_u64(0xA2_001);
+        let taker_bl = Scalar::from_u64(0xB2_001);
+        let taker_w = DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            secret_pos_in_ring: 5,
+            amount: 2000,
+            asset_id: 1,
+            blinding: taker_bl,
+            note_sk: taker_sk,
+        };
+        let first_nf = maker_half.input_shell.nullifier;
+        let taker_specs = vec![BlindedOutputSpecM2 {
+            amount: 2000,
+            asset_id: 1,
+            note_pk: dup_pk,
+            envelope_bytes: vec![2u8; 16],
+            r_a: None,
+            r_v: None,
+        }];
+        let (dup_taker_half, _dup_taker_state) = dex_party_round1_prepare(
+            &notes,
+            pool_id,
+            &assets,
+            &taker_w,
+            &taker_specs,
+            &first_nf,
+            maker_half.outputs.len(),
+        )
+        .expect("taker round1");
+        let token = DexCounterpartyPayoutVerified {
+            counterparty_nullifier: dup_taker_half.input_shell.nullifier,
+            counterparty_outputs_hash: hash_dex_party_outputs(&dup_taker_half.outputs),
+            verified_asset_id: 1,
+            verified_amount: 2000,
+        };
+        let err = dex_party_round2_sign(
+            &notes,
+            pool_id,
+            &assets,
+            &maker_half,
+            &dup_taker_half,
+            0,
+            &token,
+            maker_state,
+        )
+        .expect_err("B1: cross-half duplicate note_pk must be rejected before Round 2 signing");
+        assert!(err.contains("duplicate"), "got: {err}");
+    }
+
+    #[test]
+    fn dex_balance_pok_rejects_noncanonical_aliased_scalar() {
+        let sk = Scalar::from_u64(0x5555);
+        let pub_pt = mul_g_ct(sk);
+        let pub_bytes = pub_pt.to_bytes();
+        let sk_sec = SecretScalar::new(sk);
+        let ctx = b"dex-pok-canonical-test";
+        let proof = prove_dex_balance_pok(&sk_sec, &pub_bytes, ctx).expect("prove pok");
+        assert!(verify_dex_balance_pok(pub_pt, &proof, ctx));
+        let mut aliased = proof.clone();
+        aliased.s = Scalar([
+            crate::secp256k1::N[0] + 1,
+            crate::secp256k1::N[1],
+            crate::secp256k1::N[2],
+            crate::secp256k1::N[3],
+        ]);
+        assert!(!aliased.s.is_canonical());
+        assert!(
+            !verify_dex_balance_pok(pub_pt, &aliased, ctx),
+            "B2: non-canonical scalar in verify_dex_balance_pok must be rejected"
+        );
+    }
 }

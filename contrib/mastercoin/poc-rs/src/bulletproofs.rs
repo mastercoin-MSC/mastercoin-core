@@ -421,6 +421,19 @@ pub fn verify_bulletproof_64_with_base(
     if !v_commit.is_on_curve() || !h_val.is_on_curve() {
         return false;
     }
+    // The value base must be a nothing-up-my-sleeve generator independent of
+    // G; with base == G or -G the discrete log is public (+/-1) and the proof is vacuous.
+    if h_val == AffinePoint::G || h_val == AffinePoint::G.neg() {
+        return false;
+    }
+    if !proof.tau_x.is_canonical()
+        || !proof.mu.is_canonical()
+        || !proof.t_hat.is_canonical()
+        || !proof.ipa_a.is_canonical()
+        || !proof.ipa_b.is_canonical()
+    {
+        return false;
+    }
     let a_pt = match AffinePoint::from_bytes(&proof.a_pt) {
         Ok(p) if p.is_on_curve() => p,
         _ => return false,
