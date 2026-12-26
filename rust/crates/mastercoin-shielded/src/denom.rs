@@ -52,6 +52,11 @@ pub fn xorshift64star(state: &mut u64) -> u64 {
 ///   pure denominations — that is the documented cost of a tight cap.
 /// * Output order is shuffled with `seed` so the largest-first greedy order
 ///   does not leak through position.
+///
+/// Deterministic variant: the same `(amount, max_outputs, seed)` always
+/// yields the same plan. Production callers should use
+/// [`plan_denomination_split`], which seeds from the OS CSPRNG; pass an
+/// explicit seed only for reproducible tests or vectors.
 pub fn plan_denomination_split_seeded(amount: u64, max_outputs: usize, seed: u64) -> Vec<u64> {
     if amount == 0 {
         return Vec::new();
@@ -88,14 +93,17 @@ pub fn plan_denomination_split_seeded(amount: u64, max_outputs: usize, seed: u64
     plan
 }
 
-/// Plan `amount` with a time-derived seed (see
+/// Plan `amount` with a shuffle seed drawn from the OS CSPRNG
+/// (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix; see
 /// [`plan_denomination_split_seeded`] for the deterministic variant).
+///
+/// The shuffle exists so output order does not leak the greedy
+/// largest-first plan, so its seed must be unpredictable: it must never
+/// be derived from wall-clock time or any other guessable value.
 pub fn plan_denomination_split(amount: u64, max_outputs: usize) -> Vec<u64> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    plan_denomination_split_seeded(amount, max_outputs, nanos)
+    let mut seed_bytes = [0u8; 8];
+    crate::secp256k1::fill_os_random(&mut seed_bytes);
+    plan_denomination_split_seeded(amount, max_outputs, u64::from_le_bytes(seed_bytes))
 }
 
 /// True when `value` is a single 1-2-5-series denomination.
@@ -147,6 +155,27 @@ mod tests {
         // Greedy descending order must not survive the shuffle verbatim for
         // this fixed seed (checked once, deterministic).
         assert_ne!(a, sorted, "shuffle should reorder outputs");
+    }
+
+    #[test]
+    fn os_seeded_plan_conserves_sum_and_varies() {
+        // The production entry point must draw its shuffle seed from the OS
+        // CSPRNG, not from a fixed or time-derived value: the multiset of
+        // denominations is fixed, but the order must not be constant.
+        let first = plan_denomination_split(12_345, 64);
+        assert_eq!(first.iter().sum::<u64>(), 12_345);
+        assert!(first.iter().all(|&v| is_standard_denomination(v)));
+        let mut sorted = first.clone();
+        sorted.sort_unstable();
+        let varied = (0..16).any(|_| {
+            let p = plan_denomination_split(12_345, 64);
+            assert_eq!(p.iter().sum::<u64>(), 12_345);
+            let mut ps = p.clone();
+            ps.sort_unstable();
+            assert_eq!(ps, sorted, "CSPRNG-seeded plan must keep the same denominations");
+            p != first
+        });
+        assert!(varied, "OS-seeded shuffle produced a constant order over 16 plans");
     }
 
     #[test]

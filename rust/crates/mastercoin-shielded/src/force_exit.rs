@@ -608,13 +608,38 @@ pub fn derive_nullifier(note_commitment: &[u8; 33], vault_outpoint: &Outpoint) -
 
 /// Everything the holder mirrors at binding time so the exit needs no
 /// operator fetch (ss9.6 data-light exit). Treated as a secret.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExitPackage {
     pub vault_outpoint: Outpoint,
     pub vault: VaultDescriptor,
     pub preimage: [u8; EXIT_PREIMAGE_LEN],
     pub nullifier: [u8; 32],
     pub note_commitment: [u8; 33],
+}
+
+impl std::fmt::Debug for ExitPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExitPackage")
+            .field("vault_outpoint", &self.vault_outpoint)
+            .field("vault", &self.vault)
+            .field("preimage", &"[redacted]")
+            .field("nullifier", &self.nullifier)
+            .field("note_commitment", &self.note_commitment)
+            .finish()
+    }
+}
+
+impl ExitPackage {
+    /// Scrub the secret exit preimage in place.
+    pub fn zeroize(&mut self) {
+        crate::zeroize::zeroize_bytes(&mut self.preimage);
+    }
+}
+
+impl Drop for ExitPackage {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl ExitPackage {

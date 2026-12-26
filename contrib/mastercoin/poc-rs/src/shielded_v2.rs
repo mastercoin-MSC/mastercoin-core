@@ -140,6 +140,20 @@ pub struct InputWitnessV2 {
     pub note_sk: Scalar,
 }
 
+impl InputWitnessV2 {
+    /// Scrub the secret scalars (`blinding`, `note_sk`) in place.
+    pub fn zeroize(&mut self) {
+        crate::zeroize::zeroize_u64s(&mut self.blinding.0);
+        crate::zeroize::zeroize_u64s(&mut self.note_sk.0);
+    }
+}
+
+impl Drop for InputWitnessV2 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl std::fmt::Debug for InputWitnessV2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InputWitnessV2")
@@ -161,6 +175,19 @@ pub struct OutputSpecV2 {
     pub blinding: Scalar,
     pub note_pk: [u8; 33],
     pub envelope_bytes: Vec<u8>,
+}
+
+impl OutputSpecV2 {
+    /// Scrub the secret output blinding in place.
+    pub fn zeroize(&mut self) {
+        crate::zeroize::zeroize_u64s(&mut self.blinding.0);
+    }
+}
+
+impl Drop for OutputSpecV2 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl std::fmt::Debug for OutputSpecV2 {
@@ -566,8 +593,14 @@ pub fn prove_transfer_v2(
     }
 
     // 5. Aggregated Schnorr balance proof: sum(C_in') - sum(C_out) - sum(exit*H_a) = dr * G
-    let dr = sum_in_blinding.sub(sum_out_blinding);
+    let mut dr = sum_in_blinding.sub(sum_out_blinding);
     tx.balance_proof = prove_schnorr(dr, &msg);
+    for d in &mut deltas {
+        crate::zeroize::zeroize_u64s(&mut d.0);
+    }
+    crate::zeroize::zeroize_u64s(&mut sum_in_blinding.0);
+    crate::zeroize::zeroize_u64s(&mut sum_out_blinding.0);
+    crate::zeroize::zeroize_u64s(&mut dr.0);
     Ok(tx)
 }
 

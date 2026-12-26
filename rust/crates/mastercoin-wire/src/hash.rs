@@ -152,11 +152,20 @@ pub fn sha256d(data: &[u8]) -> [u8; 32] {
     sha256(&sha256(data))
 }
 
+fn volatile_zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed `u8`.
+        unsafe { std::ptr::write_volatile(b, 0u8) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let kh = sha256(key);
+        let mut kh = sha256(key);
         k_block[..32].copy_from_slice(&kh);
+        volatile_zeroize(&mut kh);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -167,16 +176,20 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         i_pad[i] ^= k_block[i];
         o_pad[i] ^= k_block[i];
     }
+    volatile_zeroize(&mut k_block);
 
     let mut inner = Sha256::new();
     inner.update(&i_pad);
     inner.update(data);
     let inner_hash = inner.finalize();
+    volatile_zeroize(&mut i_pad);
 
     let mut outer = Sha256::new();
     outer.update(&o_pad);
     outer.update(&inner_hash);
-    outer.finalize()
+    let out = outer.finalize();
+    volatile_zeroize(&mut o_pad);
+    out
 }
 
 /// Pure-Rust RIPEMD-160 (per Dobbertin, Bosselaers, Preneel 1996).

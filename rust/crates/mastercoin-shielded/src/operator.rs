@@ -1156,12 +1156,31 @@ fn process_operator_auth_request(
 }
 
 /// Endpoint descriptor used by [`QuorumCoordinator`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OperatorEndpoint {
     pub operator_id: String,
     pub addr: String,
     pub pubkey_bytes: [u8; 33],
     pub bearer_token_hex: String,
+}
+
+impl std::fmt::Debug for OperatorEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorEndpoint")
+            .field("operator_id", &self.operator_id)
+            .field("addr", &self.addr)
+            .field("pubkey_bytes", &self.pubkey_bytes)
+            .field("bearer_token_hex", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for OperatorEndpoint {
+    fn drop(&mut self) {
+        // SAFETY: scrubbing bytes in place keeps the buffer valid UTF-8
+        // (zero bytes) and the String is about to be destroyed.
+        unsafe { crate::zeroize::zeroize_bytes(self.bearer_token_hex.as_mut_vec()) };
+    }
 }
 
 /// Collects and verifies M-of-N checkpoint signatures from isolated Rust operator daemons

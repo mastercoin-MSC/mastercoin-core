@@ -213,8 +213,18 @@ pub fn to_be_bytes(limbs: &[u64; 4]) -> [u8; 32] {
 // ---------------------------------------------------------------------------
 // FieldElement mod P
 // ---------------------------------------------------------------------------
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct Fe(pub [u64; 4]);
+
+/// Constant-time equality: derived `PartialEq` on `[u64; 4]` short-circuits
+/// on the first differing limb, which would leak limb positions when a
+/// field element is secret-derived. Semantics are unchanged.
+impl PartialEq for Fe {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        core::hint::black_box(self.ct_eq(*other)) == 1
+    }
+}
 
 impl Fe {
     pub const ZERO: Fe = Fe([0, 0, 0, 0]);
@@ -378,8 +388,23 @@ impl Fe {
 // ---------------------------------------------------------------------------
 // Scalar mod N
 // ---------------------------------------------------------------------------
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct Scalar(pub [u64; 4]);
+
+/// Constant-time equality: scalars routinely carry secrets (note keys,
+/// blindings, proof nonces), and derived limb-wise `PartialEq` would
+/// short-circuit on the first differing limb. Semantics are unchanged.
+impl PartialEq for Scalar {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let diff = (self.0[0] ^ other.0[0])
+            | (self.0[1] ^ other.0[1])
+            | (self.0[2] ^ other.0[2])
+            | (self.0[3] ^ other.0[3]);
+        let nz = (diff | diff.wrapping_neg()) >> 63;
+        core::hint::black_box(nz) == 0
+    }
+}
 
 impl Scalar {
     pub const ZERO: Scalar = Scalar([0, 0, 0, 0]);
@@ -1031,8 +1056,10 @@ pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {
     hash_to_curve(b"Mastercoin:Nullifier:Hp:v1", &pub_pt.to_bytes())
 }
 
-pub fn compute_nullifier(note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {
-    scalar_mul_ct(note_sk, hash_point_for_nullifier(note_pk))
+pub fn compute_nullifier(mut note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {
+    let nullifier = scalar_mul_ct(note_sk, hash_point_for_nullifier(note_pk));
+    zeroize_u64s(&mut note_sk.0);
+    nullifier
 }
 
 /// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
@@ -1107,6 +1134,17 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fe_and_scalar_eq_semantics_match_value_equality() {
+        assert_eq!(Fe([1, 2, 3, 4]), Fe([1, 2, 3, 4]));
+        assert_ne!(Fe([1, 2, 3, 4]), Fe([9, 2, 3, 4]));
+        assert_ne!(Fe([1, 2, 3, 4]), Fe([1, 2, 3, 5]));
+        assert_eq!(Scalar([0, 0, 0, 0]), Scalar::ZERO);
+        assert_eq!(Scalar([u64::MAX; 4]), Scalar([u64::MAX; 4]));
+        assert_ne!(Scalar([1, 0, 0, 0]), Scalar([0, 1, 0, 0]));
+        assert_ne!(Scalar([1, 2, 3, 4]), Scalar([1, 2, 9, 4]));
+    }
 
     #[test]
     fn test_fill_os_random_nonzero_and_distinct() {

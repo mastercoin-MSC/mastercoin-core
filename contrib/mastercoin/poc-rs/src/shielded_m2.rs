@@ -67,6 +67,20 @@ pub struct DecoyInputWitnessM2 {
     pub note_sk: Scalar,
 }
 
+impl DecoyInputWitnessM2 {
+    /// Scrub the secret scalars (`blinding`, `note_sk`) in place.
+    pub fn zeroize(&mut self) {
+        crate::zeroize::zeroize_u64s(&mut self.blinding.0);
+        crate::zeroize::zeroize_u64s(&mut self.note_sk.0);
+    }
+}
+
+impl Drop for DecoyInputWitnessM2 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl std::fmt::Debug for DecoyInputWitnessM2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DecoyInputWitnessM2")
@@ -89,6 +103,24 @@ pub struct BlindedOutputSpecM2 {
     /// inside Hybrid PQ envelopes before calling `prove-m2`.
     pub r_a: Option<Scalar>,
     pub r_v: Option<Scalar>,
+}
+
+impl BlindedOutputSpecM2 {
+    /// Scrub the optional secret blindings (`r_a`, `r_v`) in place.
+    pub fn zeroize(&mut self) {
+        if let Some(r) = &mut self.r_a {
+            crate::zeroize::zeroize_u64s(&mut r.0);
+        }
+        if let Some(r) = &mut self.r_v {
+            crate::zeroize::zeroize_u64s(&mut r.0);
+        }
+    }
+}
+
+impl Drop for BlindedOutputSpecM2 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl std::fmt::Debug for BlindedOutputSpecM2 {
@@ -587,8 +619,14 @@ pub fn prove_transfer_m2(
         )?);
     }
 
-    let dr = sum_in_blinding.sub(sum_out_blinding);
+    let mut dr = sum_in_blinding.sub(sum_out_blinding);
     tx.balance_proof = prove_schnorr(dr, &msg);
+    for d in &mut deltas {
+        crate::zeroize::zeroize_u64s(&mut d.0);
+    }
+    crate::zeroize::zeroize_u64s(&mut sum_in_blinding.0);
+    crate::zeroize::zeroize_u64s(&mut sum_out_blinding.0);
+    crate::zeroize::zeroize_u64s(&mut dr.0);
     Ok((tx, total_out_blindings))
 }
 

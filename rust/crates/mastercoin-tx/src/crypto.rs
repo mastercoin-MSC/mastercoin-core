@@ -461,7 +461,7 @@ impl SecretKey {
 
     /// Decode a Bitcoin WIF private key (compressed or uncompressed, mainnet or testnet/regtest).
     pub fn from_wif(wif: &str) -> Result<Self, String> {
-        let raw = base58::decode_check(wif).map_err(|e| format!("invalid WIF: {}", e))?;
+        let mut raw = base58::decode_check(wif).map_err(|e| format!("invalid WIF: {}", e))?;
         let (network, compressed) = match (raw.first().copied(), raw.len()) {
             (Some(0x80), 34) if raw[33] == 0x01 => (Network::Mainnet, true),
             (Some(0x80), 33) => (Network::Mainnet, false),
@@ -471,6 +471,10 @@ impl SecretKey {
         };
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(&raw[1..33]);
+        for b in &mut raw {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         let s = U256::from_be_bytes(&bytes);
         if s.is_zero() || s.cmp_u256(&N) != std::cmp::Ordering::Less {
             return Err("WIF key scalar out of range".to_string());
@@ -566,7 +570,17 @@ impl SecretKey {
                             if s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater {
                                 s = U256::sub_raw(N, s).0;
                             }
-                            return encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes());
+                            let der = encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes());
+                            for b in &mut v {
+                                unsafe { std::ptr::write_volatile(b, 0) };
+                            }
+                            for b in &mut k_mac {
+                                unsafe { std::ptr::write_volatile(b, 0) };
+                            }
+                            std::sync::atomic::compiler_fence(
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            return der;
                         }
                     }
                 }

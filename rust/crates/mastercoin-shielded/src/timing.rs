@@ -1023,17 +1023,16 @@ pub fn jitter_delay_ms(max_jitter_ms: u64, seed: u64) -> u64 {
     crate::denom::xorshift64star(&mut state) % (max_jitter_ms + 1)
 }
 
-/// Sleep for a time-seeded jitter delay bounded by `max_jitter_ms`.
-/// A bound of 0 is a no-op.
+/// Sleep for an OS-CSPRNG-seeded jitter delay bounded by `max_jitter_ms`.
+/// A bound of 0 is a no-op. The seed comes from the OS CSPRNG (never
+/// wall-clock time) so a network observer cannot predict the delay.
 pub fn apply_submission_jitter(max_jitter_ms: u64) {
     if max_jitter_ms == 0 {
         return;
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x2545_F491_4F6C_DD1D);
-    let delay = jitter_delay_ms(max_jitter_ms, nanos);
+    let mut seed_bytes = [0u8; 8];
+    crate::secp256k1::fill_os_random(&mut seed_bytes);
+    let delay = jitter_delay_ms(max_jitter_ms, u64::from_le_bytes(seed_bytes));
     if delay > 0 {
         std::thread::sleep(Duration::from_millis(delay));
     }
