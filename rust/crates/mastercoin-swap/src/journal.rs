@@ -762,22 +762,29 @@ impl SwapJournal {
     }
 
     pub fn load(&self, swap_id: &[u8; 32]) -> Result<SwapJournalRecord, SwapError> {
+        use std::io::Read;
         let path = self.record_path(swap_id);
-        let file_len = fs::metadata(&path)
-            .map_err(|e| SwapError::InvalidState(format!("stat journal {}: {e}", path.display())))?
-            .len();
-        if file_len > MAX_JOURNAL_FILE_BYTES {
+        let file = fs::File::open(&path)
+            .map_err(|e| SwapError::InvalidState(format!("open journal {}: {e}", path.display())))?;
+        let mut raw = Vec::new();
+        file.take(MAX_JOURNAL_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| SwapError::InvalidState(format!("read journal {}: {e}", path.display())))?;
+        if raw.len() as u64 > MAX_JOURNAL_FILE_BYTES {
+            zeroize_slice(&mut raw);
             return Err(SwapError::InvalidState(format!(
-                "journal file {} exceeds maximum size ({file_len} > {MAX_JOURNAL_FILE_BYTES} bytes)",
+                "journal file {} exceeds maximum size (> {MAX_JOURNAL_FILE_BYTES} bytes)",
                 path.display()
             )));
         }
-        let mut raw = fs::read(&path)
-            .map_err(|e| SwapError::InvalidState(format!("read journal {}: {e}", path.display())))?;
-        let text = String::from_utf8(raw.clone())
-            .map_err(|e| SwapError::InvalidState(format!("non-utf8 journal: {e}")));
-        zeroize_slice(&mut raw);
-        let mut text = text?;
+        let mut text = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut bad = e.into_bytes();
+                zeroize_slice(&mut bad);
+                return Err(SwapError::InvalidState("non-utf8 journal".to_string()));
+            }
+        };
         let parsed = SwapJournalRecord::from_json(&text);
         // Zeroize the raw JSON buffer that may contain hex-encoded secrets.
         unsafe { zeroize_slice(text.as_bytes_mut()) };

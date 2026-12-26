@@ -404,6 +404,15 @@ impl BitcoinRpcClient {
     pub fn call_raw(&self, method: &str, params_json: &str) -> Result<String, SwapError> {
         check_no_crlf(&self.endpoint, "RPC endpoint")?;
         check_no_crlf(method, "RPC method")?;
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        {
+            return Err(SwapError::Rpc(
+                "RPC method contains invalid characters".to_string(),
+            ));
+        }
         let body = format!(
             r#"{{"jsonrpc":"1.0","id":"mastercoin-swap","method":"{}","params":{}}}"#,
             method, params_json

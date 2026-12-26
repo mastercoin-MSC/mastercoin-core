@@ -1114,13 +1114,18 @@ pub fn agg_internal_xonly(maker_internal_xonly: &[u8; 32], t_pt: AffinePoint) ->
     if p_agg.infinity || !p_agg.is_on_curve() {
         return None;
     }
-    // Rogue-key guard: `P_agg == +/-P_maker` (same x-only key, e.g. via
-    // `T = -2*P_maker`) would make the tweaked output a maker-solo key
-    // path, spendable without ever revealing `t`.
-    if p_agg.x_only_bytes() == *maker_internal_xonly {
+    // Rogue-key guard:
+    // 1. `P_agg == +/-P_maker` (same x-only key, e.g. via `T = -2*P_maker`)
+    //    would make the tweaked output a maker-solo key path, spendable
+    //    without ever revealing `t`.
+    // 2. Symmetrically, `P_agg == +/-T` (same x-only key, e.g. via
+    //    `P_maker = -2*T`) would make the tweaked output a taker-solo key
+    //    path spendable with `t` alone without the maker's pre-signature.
+    let agg_x = p_agg.x_only_bytes();
+    if agg_x == *maker_internal_xonly || agg_x == t_pt.x_only_bytes() {
         return None;
     }
-    Some(p_agg.x_only_bytes())
+    Some(agg_x)
 }
 
 fn agg_challenge(r_x: &[u8; 32], output_xonly: &[u8; 32], msg: &[u8; 32]) -> Scalar {

@@ -80,6 +80,56 @@ fn agg_internal_key_rejects_maker_solo_collapse() {
     );
 }
 
+#[test]
+fn agg_internal_key_rejects_taker_solo_collapse() {
+    // Symmetric rogue-key collapse: a malicious taker or maker constructs a
+    // pair where `lift_x(maker_x) + T = -T` (same x-only key as `T`), which
+    // would give the taker unilateral key-path spend control using `t` alone
+    // without the maker's pre-signature.
+    // Find one even-y `T` and one odd-y `T` such that `P_maker = -2*T` has
+    // even y (so `lift_x(P_maker.x) == -2*T` and `P_maker + T == -T`).
+    let mut tested_even_t = false;
+    let mut tested_odd_t = false;
+    for seed in 1u64..100 {
+        let t_base = mul_g_ct(Scalar::from_u64(0xB0B_5EED + seed));
+        for t_cand in [t_base, t_base.neg()] {
+            let p_maker_evil = point_add(t_cand, t_cand).neg();
+            if p_maker_evil.to_compressed_bytes()[0] == 0x02 {
+                let maker_x_evil = p_maker_evil.x_only_bytes();
+                assert_eq!(
+                    point_add(AffinePoint::lift_x(&maker_x_evil).unwrap(), t_cand).x_only_bytes(),
+                    t_cand.x_only_bytes()
+                );
+                assert!(
+                    agg_internal_xonly(&maker_x_evil, t_cand).is_none(),
+                    "aggregate internal key collapsing to taker solo key T must be refused"
+                );
+                if t_cand.to_compressed_bytes()[0] == 0x02 {
+                    tested_even_t = true;
+                } else {
+                    tested_odd_t = true;
+                }
+            }
+        }
+        if tested_even_t && tested_odd_t {
+            break;
+        }
+    }
+    assert!(tested_even_t && tested_odd_t, "must cover both even-y and odd-y T");
+}
+
+#[test]
+fn btc_rpc_rejects_method_quote_injection() {
+    let client = BitcoinRpcClient::new("127.0.0.1:18443");
+    let err = client
+        .call_raw("getblockcount\",\"params\":[],\"extra\":\"", "[]")
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("invalid characters"),
+        "RPC method with quotes/JSON injection must be rejected: {err}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // secp340 / swap_leg: Debug output must never print secret scalars
 // ---------------------------------------------------------------------------
