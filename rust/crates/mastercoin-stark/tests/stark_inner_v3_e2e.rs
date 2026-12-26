@@ -285,6 +285,75 @@ fn attack_inner_v3_domain_separation_mainnet_and_tamper_refused() {
         Some(LedgerError::NonCanonicalFieldEncoding)
     );
 
+    // Valid-header P3I3 zero-width OOM bombs must be rejected immediately without
+    // allocating huge nested Vecs.
+    let valid_prefix = || {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"P3I3");
+        b.push(EXPECTED_INNER_PROOF_DEGREE_BITS as u8);
+        b.extend_from_slice(&0u32.to_le_bytes()); // ood_pow
+        b.extend_from_slice(&[0u8; 32 * 3]); // 3 zero Poseidon2 caps (all lanes 0 < BABY_BEAR_P)
+        let trace_evals_end = 4 + 1 + 4 + 96 + (mastercoin_stark::batch_air::WIDTH * 2 * 20);
+        b.extend_from_slice(&inner_proof[4 + 1 + 4 + 96..trace_evals_end]);
+        b.push(0); // num_chunks
+        b.push(0); // chunk_cols
+        b.extend_from_slice(&vec![0u8; mastercoin_stark::params::NUM_RANDOM_CODEWORDS * 20]);
+        b.push(0); // num_rand_rounds
+        b.extend_from_slice(&0u32.to_le_bytes()); // batch_pow_witness
+        b.push(0); // num_commits
+        b.push(0); // num_pows
+        b
+    };
+
+    // Bomb 1: input_openings zero-width bomb (num_queries=65535, num_mats=255, mat_widths=[0; 255]).
+    let mut bomb_input = valid_prefix();
+    bomb_input.push(1);
+    bomb_input.extend_from_slice(&u16::MAX.to_le_bytes());
+    bomb_input.push(255);
+    bomb_input.extend_from_slice(&[0u8; 255 * 2]);
+    bomb_input.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_inner_proof(&bomb_input).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
+
+    // Bomb 2: input_openings zero mat_width with in-range num_queries=26.
+    let mut bomb_input_zero_w = valid_prefix();
+    bomb_input_zero_w.push(1);
+    bomb_input_zero_w.extend_from_slice(&26u16.to_le_bytes());
+    bomb_input_zero_w.push(1);
+    bomb_input_zero_w.extend_from_slice(&0u16.to_le_bytes());
+    bomb_input_zero_w.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_inner_proof(&bomb_input_zero_w).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
+
+    // Bomb 3: commit_phase_openings zero-sibling bomb (num_queries=65535, sib_per_q=0).
+    let mut bomb_commit = valid_prefix();
+    bomb_commit.push(0); // num_input_batches = 0
+    bomb_commit.push(1); // num_commit_steps = 1
+    bomb_commit.extend_from_slice(&u16::MAX.to_le_bytes());
+    bomb_commit.push(0); // sib_per_q = 0
+    bomb_commit.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_inner_proof(&bomb_commit).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
+
+    // Bomb 4: read_hiding_multiproof zero-mats bomb (num_queries=65535, num_mats=0).
+    let mut bomb_hiding = valid_prefix();
+    bomb_hiding.push(1); // num_input_batches = 1
+    bomb_hiding.extend_from_slice(&0u16.to_le_bytes());
+    bomb_hiding.push(0);
+    bomb_hiding.extend_from_slice(&u16::MAX.to_le_bytes());
+    bomb_hiding.push(0);
+    bomb_hiding.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_inner_proof(&bomb_hiding).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
+
     // Parallel batch verifier rejects duplicate nullifiers and any single poisoned proof.
     let dup_batch = vec![(stmt.clone(), inner_proof.clone()), (stmt.clone(), inner_proof.clone())];
     assert_eq!(
