@@ -12,8 +12,13 @@ import 'theme/mastercoin_theme.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final ffi = MastercoinFfi.open();
-  final homeDir = Platform.environment['HOME'] ?? Directory.systemTemp.path;
-  final storage = LocalFileVaultStorage(Directory('$homeDir/.mastercoin-mobile'));
+  final VaultStorage storage;
+  if (Platform.isIOS || Platform.isAndroid) {
+    storage = const PlatformSecureVaultStorage();
+  } else {
+    final homeDir = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+    storage = LocalFileVaultStorage(Directory('$homeDir/.mastercoin-mobile'));
+  }
   final controller = WalletController(ffi: ffi, storage: storage);
   runApp(MastercoinMobileApp(controller: controller));
 }
