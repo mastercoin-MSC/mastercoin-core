@@ -11,6 +11,7 @@ use mastercoin_swap::utxo_htlc_leg::{
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
+use mastercoin_wire::base58;
 use mastercoin_wire::hash::{hash160, sha256};
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
@@ -656,4 +657,325 @@ fn test_bad_destinations_dust_and_overflow_rejected() {
     assert!(tampered.lock_address().is_err());
     assert!(matches!(tampered.claim_with_secret(&preimage), Err(SwapError::InvalidProof(_))));
     assert!(matches!(tampered.build_refund(), Err(SwapError::InvalidProof(_))));
+}
+
+// QA #802 F1.1: destination validation must be pinned *before signing*.
+// The signed-leg mutations above still return Err if
+// `validate_dest_script_pubkey` becomes a no-op, because the pre-signed
+// signature then fails over the mutated template. The realistic attack is
+// a signer asked to sign a template whose destination was bad from the
+// start, so these assertions use UNSIGNED legs and require the sighash
+// gateways themselves (`claim_sighash` / `refund_sighash` /
+// `legacy_sighash`) to refuse -- there is no signature to fall back on.
+// Deleting the destination check makes every sighash below succeed.
+#[test]
+fn test_bad_destinations_rejected_before_signing_at_sighash() {
+    let preimage = sha256(b"bch-forkid-vector");
+    for chain in [
+        LegacyUtxoChain::DogecoinMainnet,
+        LegacyUtxoChain::BitcoinCashMainnet,
+        LegacyUtxoChain::DashMainnet,
+    ] {
+        let base = unsigned_leg(chain, 6, 6, &preimage, 880_000);
+        // Positive controls: the gateways accept standard P2PKH and a
+        // distinct (non-HTLC) P2SH destination before signing.
+        assert!(base.claim_sighash().is_ok(), "P2PKH claim dest must sign on {chain:?}");
+        assert!(base.refund_sighash().is_ok(), "P2PKH refund dest must sign on {chain:?}");
+        let mut other_p2sh = vec![0xa9, 0x14];
+        other_p2sh.extend_from_slice(&hash160(b"some other script"));
+        other_p2sh.push(0x87);
+        assert_ne!(other_p2sh, base.descriptor.script_pubkey.to_vec());
+        assert!(base.legacy_sighash(0, 0xffff_fffe, &other_p2sh).is_ok());
+        let mut p2sh_leg = base.clone();
+        p2sh_leg.claim_dest_script_pubkey = other_p2sh.clone();
+        p2sh_leg.refund_dest_script_pubkey = other_p2sh;
+        assert!(p2sh_leg.claim_sighash().is_ok(), "P2SH claim dest must sign on {chain:?}");
+        assert!(p2sh_leg.refund_sighash().is_ok(), "P2SH refund dest must sign on {chain:?}");
+
+        let bad_spks: Vec<Vec<u8>> = vec![
+            Vec::new(),                             // anyone-can-spend
+            vec![0x6a, 0x04, 1, 2, 3, 4],           // OP_RETURN burn
+            base.descriptor.script_pubkey.to_vec(), // self-HTLC re-lock
+            vec![0x51],                             // non-standard
+            vec![0x00, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], // P2WPKH
+        ];
+        for spk in bad_spks {
+            assert!(
+                matches!(base.legacy_sighash(0, 0xffff_fffe, &spk), Err(SwapError::InvalidProof(_))),
+                "legacy_sighash must refuse bad dest {spk:?} before signing on {chain:?}"
+            );
+            let mut claim_leg = base.clone();
+            claim_leg.claim_dest_script_pubkey = spk.clone();
+            assert!(
+                matches!(claim_leg.claim_sighash(), Err(SwapError::InvalidProof(_))),
+                "claim_sighash must refuse bad claim dest before signing on {chain:?}"
+            );
+            let mut refund_leg = base.clone();
+            refund_leg.refund_dest_script_pubkey = spk;
+            assert!(
+                matches!(refund_leg.refund_sighash(), Err(SwapError::InvalidProof(_))),
+                "refund_sighash must refuse bad refund dest before signing on {chain:?}"
+            );
+        }
+
+        // `verify_lock`'s refund-destination check in isolation: a fully
+        // signed leg whose *refund* destination alone is made a burn
+        // script. The claim signature still verifies (its template is
+        // untouched), so only verify_lock's own refund validation can
+        // reject this -- deleting it lets verify_lock succeed.
+        let mut signed = make_leg(chain, 6, 6);
+        signed.refund_dest_script_pubkey = vec![0x6a, 0x04, 1, 2, 3, 4];
+        assert!(
+            matches!(signed.verify_lock(100_000_000), Err(SwapError::InvalidProof(_))),
+            "verify_lock must refuse a burn refund dest on {chain:?}"
+        );
+        let mut signed_claim = make_leg(chain, 6, 6);
+        signed_claim.claim_dest_script_pubkey = Vec::new();
+        assert!(matches!(
+            signed_claim.verify_lock(100_000_000),
+            Err(SwapError::InvalidProof(_))
+        ));
+    }
+}
+
+// QA #802 F1.2: the dust floor (and the other `validated_output_value`
+// bounds) must be pinned at the sighash gateway, not through a signed
+// leg whose mutated amount also invalidates its pre-signed signature.
+// These legs are unsigned and carry a valid destination, so deleting
+// the `out < dust` branch (or the fee/overflow guards) makes the
+// sighashes below succeed and fails this test.
+#[test]
+fn test_dust_and_amount_bounds_rejected_before_signing() {
+    let preimage = sha256(b"bch-forkid-vector");
+    for chain in [
+        LegacyUtxoChain::DogecoinMainnet,
+        LegacyUtxoChain::BitcoinCashMainnet,
+        LegacyUtxoChain::DashMainnet,
+    ] {
+        let dust = chain.dust_limit_atomic();
+        let fee = 100_000u64;
+        let mut leg = unsigned_leg(chain, 6, 6, &preimage, 880_000);
+        assert_eq!(leg.fee_atomic, fee);
+        let dest = leg.claim_dest_script_pubkey.clone();
+
+        // One atomic unit below the chain dust floor.
+        leg.funding_amount_atomic = fee + dust - 1;
+        assert!(
+            matches!(leg.claim_sighash(), Err(SwapError::InvalidProof(_))),
+            "dust-1 claim output must not be signable on {chain:?}"
+        );
+        assert!(matches!(leg.refund_sighash(), Err(SwapError::InvalidProof(_))));
+        assert!(matches!(
+            leg.legacy_sighash(0, 0xffff_fffe, &dest),
+            Err(SwapError::InvalidProof(_))
+        ));
+        // Exactly at the dust floor is signable (pins >=, not >).
+        leg.funding_amount_atomic = fee + dust;
+        assert!(leg.claim_sighash().is_ok(), "exact-dust output must sign on {chain:?}");
+        assert!(leg.refund_sighash().is_ok());
+
+        // Zero and negative (underflowing) outputs.
+        leg.funding_amount_atomic = fee;
+        assert!(matches!(leg.claim_sighash(), Err(SwapError::InvalidProof(_))));
+        leg.funding_amount_atomic = fee - 1;
+        assert!(matches!(leg.claim_sighash(), Err(SwapError::InvalidProof(_))));
+        assert!(matches!(leg.refund_sighash(), Err(SwapError::InvalidProof(_))));
+
+        // Funding = 9223372036854775808 = i64::MAX + 1 (literal) at both
+        // signing gateways; exactly i64::MAX stays signable.
+        leg.funding_amount_atomic = 9_223_372_036_854_775_808u64;
+        assert!(matches!(leg.claim_sighash(), Err(SwapError::InvalidProof(_))));
+        assert!(matches!(leg.refund_sighash(), Err(SwapError::InvalidProof(_))));
+        leg.funding_amount_atomic = 9_223_372_036_854_775_807u64; // i64::MAX
+        assert!(leg.claim_sighash().is_ok(), "i64::MAX funding must sign on {chain:?}");
+    }
+}
+
+// QA #802 F1.3: `verify_lock`'s `min_confs >= 1` (0-conf refusal) and
+// `expected_amount > 0` gates had no test. Both legs below are fully
+// signed and otherwise valid, so deleting either gate makes the call
+// succeed and fails this test.
+#[test]
+fn test_verify_lock_rejects_zero_min_confs_and_zero_expected_amount() {
+    for chain in [
+        LegacyUtxoChain::DogecoinMainnet,
+        LegacyUtxoChain::BitcoinCashMainnet,
+        LegacyUtxoChain::DashMainnet,
+    ] {
+        // 6 confirmations, min_confs = 0: without the 0-conf gate this
+        // verifies fine (6 >= 0), so the gate alone rejects it.
+        let zero_min = make_leg(chain, 6, 0);
+        assert!(
+            matches!(zero_min.verify_lock(100_000_000), Err(SwapError::InvalidProof(_))),
+            "min_confs == 0 must be refused on {chain:?}"
+        );
+        // expected_amount == 0 on an otherwise valid lock.
+        let good = make_leg(chain, 6, 6);
+        assert!(
+            matches!(good.verify_lock(0), Err(SwapError::InvalidProof(_))),
+            "expected_amount == 0 must be refused on {chain:?}"
+        );
+        // Boundaries: exact expected amount passes, one unit more fails.
+        assert!(good.verify_lock(100_000_000).is_ok());
+        assert!(matches!(
+            good.verify_lock(100_000_001),
+            Err(SwapError::InvalidProof(_))
+        ));
+    }
+    // min_confs boundary: 1 conf against min 1 passes; 0 against 1 is
+    // the insufficient-confirmations path, not the 0-conf gate.
+    assert!(make_leg(LegacyUtxoChain::DogecoinMainnet, 1, 1).verify_lock(100_000_000).is_ok());
+    assert!(matches!(
+        make_leg(LegacyUtxoChain::DogecoinMainnet, 0, 1).verify_lock(100_000_000),
+        Err(SwapError::InsufficientConfirmations { have: 0, need: 1 })
+    ));
+}
+
+// QA #802 F1.4: every `validate_descriptor` comparison must be pinned by
+// a tamper that only that comparison can catch. `lock_address` and the
+// sighash gateways run descriptor validation and nothing
+// signature-related, so no ECDSA failure masks a removed comparison
+// (the legs are unsigned). The script_hash tamper is *coherent* --
+// script_pubkey and address are rebuilt from the fake hash -- so only
+// the `hash160(redeem_script) == script_hash` comparison rejects it;
+// likewise the redeem_script tamper leaves the stored hash equal to
+// the hash of the re-derived script, so only the redeem-script
+// comparison rejects it.
+#[test]
+fn test_validate_descriptor_single_field_tampers_rejected() {
+    let preimage = sha256(b"bch-forkid-vector");
+    for chain in [LegacyUtxoChain::DogecoinMainnet, LegacyUtxoChain::BitcoinCashMainnet] {
+        let base = unsigned_leg(chain, 6, 6, &preimage, 880_000);
+        // Positive control: the untampered descriptor validates.
+        assert!(base.lock_address().is_ok());
+        assert!(base.claim_sighash().is_ok());
+
+        let mut tampers: Vec<(&str, LegacyUtxoHtlcLeg)> = Vec::new();
+
+        let mut l = base.clone();
+        l.descriptor.redeem_script = vec![0x51];
+        tampers.push(("redeem_script", l));
+
+        // Coherent script_hash: spk + address rebuilt from the fake hash.
+        let mut l = base.clone();
+        let fake_hash = [0x11u8; 20];
+        l.descriptor.script_hash = fake_hash;
+        let mut spk = [0u8; 23];
+        spk[0] = 0xa9;
+        spk[1] = 0x14;
+        spk[2..22].copy_from_slice(&fake_hash);
+        spk[22] = 0x87;
+        l.descriptor.script_pubkey = spk;
+        let mut payload = chain.p2sh_version_prefix().to_vec();
+        payload.extend_from_slice(&fake_hash);
+        l.descriptor.address = base58::encode_check(&payload);
+        tampers.push(("script_hash (coherent spk+address)", l));
+
+        let mut l = base.clone();
+        l.descriptor.script_hash[0] ^= 1;
+        tampers.push(("script_hash alone", l));
+
+        let mut l = base.clone();
+        l.descriptor.script_pubkey[10] ^= 1;
+        tampers.push(("script_pubkey hash byte", l));
+
+        let mut l = base.clone();
+        l.descriptor.script_pubkey[22] = 0x88;
+        tampers.push(("script_pubkey OP_EQUAL byte", l));
+
+        let mut l = base.clone();
+        l.descriptor.address = "tampered-address-not-the-derived-one".to_string();
+        tampers.push(("address alone", l));
+
+        let mut l = base.clone();
+        l.descriptor.address.push('x');
+        tampers.push(("address appended char", l));
+
+        let mut l = base.clone();
+        l.descriptor.hashlock[0] ^= 1;
+        tampers.push(("hashlock", l));
+
+        let mut l = base.clone();
+        l.descriptor.claim_pubkey_33 = sk_from_scalar(5).compressed_pubkey();
+        tampers.push(("claim_pubkey swapped for another valid key", l));
+
+        let mut l = base.clone();
+        l.descriptor.refund_pubkey_33 = sk_from_scalar(6).compressed_pubkey();
+        tampers.push(("refund_pubkey swapped for another valid key", l));
+
+        let mut l = base.clone();
+        l.descriptor.refund_pubkey_33 = l.descriptor.claim_pubkey_33;
+        tampers.push(("claim == refund pubkey", l));
+
+        let mut l = base.clone();
+        l.descriptor.refund_pubkey_33 = sample_pk(b"refund-pk");
+        tampers.push(("off-curve refund pubkey", l));
+
+        let mut l = base.clone();
+        l.descriptor.locktime_cltv += 1;
+        tampers.push(("locktime_cltv + 1", l));
+
+        let mut l = base.clone();
+        l.descriptor.locktime_cltv = 0;
+        tampers.push(("locktime_cltv = 0", l));
+
+        let mut l = base.clone();
+        l.descriptor.locktime_cltv = 500_000_000;
+        tampers.push(("locktime_cltv = 500_000_000", l));
+
+        // Chain alone: redeem/hash/spk are chain-independent, so only
+        // the address-prefix re-derivation catches a chain swap.
+        let mut l = base.clone();
+        l.descriptor.chain = if chain == LegacyUtxoChain::DogecoinMainnet {
+            LegacyUtxoChain::DashMainnet
+        } else {
+            LegacyUtxoChain::DogecoinMainnet
+        };
+        tampers.push(("chain swapped (address prefix)", l));
+
+        let mut l = base.clone();
+        l.descriptor.chain = if chain == LegacyUtxoChain::DogecoinMainnet {
+            LegacyUtxoChain::DogecoinTestnet
+        } else {
+            LegacyUtxoChain::BitcoinCashTestnet
+        };
+        tampers.push(("chain mainnet->testnet (address prefix)", l));
+
+        for (name, leg) in tampers {
+            assert!(leg.lock_address().is_err(), "lock_address must reject {name} on {chain:?}");
+            assert!(leg.claim_sighash().is_err(), "claim_sighash must reject {name} on {chain:?}");
+            assert!(leg.refund_sighash().is_err(), "refund_sighash must reject {name} on {chain:?}");
+            assert!(leg.verify_lock(100_000_000).is_err(), "verify_lock must reject {name} on {chain:?}");
+            assert!(
+                leg.claim_with_secret(&preimage).is_err(),
+                "claim_with_secret must reject {name} on {chain:?}"
+            );
+            assert!(leg.build_refund().is_err(), "build_refund must reject {name} on {chain:?}");
+        }
+    }
+
+    // Extraction in isolation: a genuine claim artifact from a valid leg,
+    // presented to a leg copy whose descriptor `address` (or
+    // `script_pubkey`) alone was tampered. Neither field is used by the
+    // extraction logic itself, so only `validate_descriptor` running in
+    // `extract_secret_from_claim` can reject these.
+    let doge_preimage = sha256(b"doge-htlc-secret-v1");
+    let good = signed_leg(unsigned_leg(
+        LegacyUtxoChain::DogecoinMainnet,
+        6,
+        6,
+        &doge_preimage,
+        5_500_100,
+    ));
+    let claim = good.claim_with_secret(&doge_preimage).unwrap();
+    assert_eq!(good.extract_secret_from_claim(&claim).unwrap(), doge_preimage);
+    let mut addr_tampered = good.clone();
+    addr_tampered.descriptor.address = "tampered-address-not-the-derived-one".to_string();
+    assert!(addr_tampered.extract_secret_from_claim(&claim).is_err());
+    let mut spk_tampered = good.clone();
+    spk_tampered.descriptor.script_pubkey[10] ^= 1;
+    assert!(spk_tampered.extract_secret_from_claim(&claim).is_err());
+    let mut hash_tampered = good.clone();
+    hash_tampered.descriptor.script_hash[0] ^= 1;
+    assert!(hash_tampered.extract_secret_from_claim(&claim).is_err());
 }
