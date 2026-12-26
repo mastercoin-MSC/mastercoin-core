@@ -36,6 +36,54 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn is_header_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Rejects CR/LF and other control bytes in any request component before a
+/// socket is opened, so a poisoned config value or caller string can never
+/// smuggle extra headers or a second request onto the loopback wire.
+fn validate_request_shape(method: &str, path: &str, headers: &[(&str, &str)]) -> Result<(), String> {
+    if !is_header_token(method) {
+        return Err("invalid HTTP method".to_string());
+    }
+    if !path.starts_with('/')
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || path.contains('#')
+    {
+        return Err("invalid HTTP path".to_string());
+    }
+    for (name, value) in headers {
+        if !is_header_token(name) {
+            return Err(format!("invalid HTTP header name '{}'", name));
+        }
+        if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(format!("invalid HTTP header value for '{}'", name));
+        }
+    }
+    Ok(())
+}
+
 pub fn http_request(
     addr: SocketAddr,
     method: &str,
@@ -46,6 +94,7 @@ pub fn http_request(
     if !is_loopback(&addr) {
         return Err(format!("refusing non-loopback address {}", addr));
     }
+    validate_request_shape(method, path, headers)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .map_err(|e| format!("connect {}: {}", addr, e))?;
     let timeout = Duration::from_secs(IO_TIMEOUT_SECS);
