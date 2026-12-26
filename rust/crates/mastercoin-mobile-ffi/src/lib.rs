@@ -1252,11 +1252,29 @@ fn network_opt_str(n: Option<Network>) -> &'static str {
     }
 }
 
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        // SAFETY: Overwriting every byte with ASCII NUL (0x00) preserves UTF-8 validity.
+        unsafe { zeroize_bytes(self.0.as_bytes_mut()) };
+        self.0.clear();
+    }
+}
+
 /// Zero-secret auto-detection for any supported wallet import format.
 pub fn wallet_detect_import_impl(params_json: &str) -> Result<String, String> {
-    let input = json_str(params_json, "input")
-        .ok_or_else(|| "missing required 'input'".to_string())?;
-    let insp = mastercoin_wire::inspect_wallet_import(&input)?;
+    let input = ZeroizingString(
+        json_str(params_json, "input")
+            .ok_or_else(|| "missing required 'input'".to_string())?,
+    );
+    let insp = mastercoin_wire::inspect_wallet_import(input.as_str())?;
     Ok(format!(
         r#"{{"ok":true,"format":"{}","can_spend":{},"watch_only":{},"network_hint":"{}","script_hint":"{}","requires_passphrase":{},"supports_optional_passphrase":{},"summary":"{}"}}"#,
         insp.format.kind_name(),
@@ -1275,9 +1293,11 @@ pub fn wallet_detect_import_impl(params_json: &str) -> Result<String, String> {
 /// Bitcoin Core dumpwallet, MCW1, mscseed1, or raw 64-hex seed and seals spendable imports
 /// into a single encrypted `MCW1` Mastercoin vault + active session handle.
 pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
-    let input = json_str(params_json, "input")
-        .ok_or_else(|| "missing required 'input'".to_string())?;
-    let bip39_pass = json_str(params_json, "bip39_passphrase");
+    let input = ZeroizingString(
+        json_str(params_json, "input")
+            .ok_or_else(|| "missing required 'input'".to_string())?,
+    );
+    let bip39_pass = json_str(params_json, "bip39_passphrase").map(ZeroizingString);
     let pool_raw = json_str(params_json, "pool_addr")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:18700".to_string());
@@ -1290,7 +1310,10 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
         return Err("refusing .onion pool_addr without socks5_proxy (fail-closed RFC 7686)".into());
     }
 
-    let normalized = mastercoin_wire::normalize_wallet_import(&input, bip39_pass.as_deref())?;
+    let normalized = mastercoin_wire::normalize_wallet_import(
+        input.as_str(),
+        bip39_pass.as_ref().map(ZeroizingString::as_str),
+    )?;
 
     match &normalized {
         mastercoin_wire::NormalizedWalletImport::WatchOnly {
@@ -1308,12 +1331,17 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
             inspection,
             mcw_base64,
         } => {
-            let pass = json_str(params_json, "vault_passphrase")
-                .or_else(|| json_str(params_json, "passphrase"))
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "unlocking MCW1 backup requires 'vault_passphrase' or 'passphrase'".to_string())?;
+            let pass = ZeroizingString(
+                json_str(params_json, "vault_passphrase")
+                    .or_else(|| json_str(params_json, "passphrase"))
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "unlocking MCW1 backup requires 'vault_passphrase' or 'passphrase'"
+                            .to_string()
+                    })?,
+            );
             let raw = decode_base64(mcw_base64, MAX_WALLET_FILE_BYTES)?;
-            let stored = decrypt_wallet_bytes(&raw, &pass)?;
+            let stored = decrypt_wallet_bytes(&raw, pass.as_str())?;
             let effective_pool = json_str(params_json, "pool_addr")
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(stored.pool_addr);
@@ -1324,7 +1352,7 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
             seal_imported_seed(
                 stored.seed,
                 inspection,
-                &pass,
+                pass.as_str(),
                 effective_pool,
                 socks5_opt,
                 Some(mcw_base64.clone()),
@@ -1334,22 +1362,46 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
             inspection,
             recovery_code,
         } => {
-            let vault_pass = json_str(params_json, "vault_passphrase")
-                .or_else(|| json_str(params_json, "passphrase"))
-                .ok_or_else(|| "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault".to_string())?;
+            let vault_pass = ZeroizingString(
+                json_str(params_json, "vault_passphrase")
+                    .or_else(|| json_str(params_json, "passphrase"))
+                    .ok_or_else(|| {
+                        "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault"
+                            .to_string()
+                    })?,
+            );
             let root_seed = decode_recovery_code(recovery_code)?;
-            seal_imported_seed(root_seed, inspection, &vault_pass, pool_addr, socks5_opt, None)
+            seal_imported_seed(
+                root_seed,
+                inspection,
+                vault_pass.as_str(),
+                pool_addr,
+                socks5_opt,
+                None,
+            )
         }
         mastercoin_wire::NormalizedWalletImport::Spendable {
             inspection,
             root_seed_32,
             ..
         } => {
-            let vault_pass = json_str(params_json, "vault_passphrase")
-                .or_else(|| json_str(params_json, "passphrase"))
-                .ok_or_else(|| "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault".to_string())?;
+            let vault_pass = ZeroizingString(
+                json_str(params_json, "vault_passphrase")
+                    .or_else(|| json_str(params_json, "passphrase"))
+                    .ok_or_else(|| {
+                        "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault"
+                            .to_string()
+                    })?,
+            );
             let root_seed = SecretBytes::new(*root_seed_32);
-            seal_imported_seed(root_seed, inspection, &vault_pass, pool_addr, socks5_opt, None)
+            seal_imported_seed(
+                root_seed,
+                inspection,
+                vault_pass.as_str(),
+                pool_addr,
+                socks5_opt,
+                None,
+            )
         }
     }
 }
@@ -1728,6 +1780,34 @@ mod tests {
         let xpub_resp = take_c_str(mastercoin_mobile_wallet_import(xpub_req.as_ptr()));
         assert!(xpub_resp.contains("\"ok\":true"), "xpub: {xpub_resp}");
         assert!(xpub_resp.contains("\"watch_only\":true"), "xpub: {xpub_resp}");
+
+        // WIF-bearing BIP-380 descriptor MUST be treated as private (requires vault_passphrase,
+        // NEVER echoed as watch_only_descriptor!)
+        let mut wif_payload = vec![0x80u8];
+        wif_payload.extend_from_slice(&[0x44u8; 32]);
+        wif_payload.push(0x01);
+        let wif = mastercoin_wire::base58::encode_check(&wif_payload);
+        let wif_desc_no_pass = CString::new(format!(r#"{{"input":"wpkh({wif})"}}"#)).unwrap();
+        let wif_no_pass_resp = take_c_str(mastercoin_mobile_wallet_import(wif_desc_no_pass.as_ptr()));
+        assert!(
+            wif_no_pass_resp.contains("\"ok\":false"),
+            "private WIF descriptor without vault_passphrase must fail: {wif_no_pass_resp}"
+        );
+        assert!(
+            !wif_no_pass_resp.contains(&wif),
+            "error must never echo WIF: {wif_no_pass_resp}"
+        );
+
+        let wif_desc_with_pass = CString::new(format!(
+            r#"{{"input":"wpkh({wif})","vault_passphrase":"strong-vault-pass"}}"#
+        ))
+        .unwrap();
+        let wif_imp_resp = take_c_str(mastercoin_mobile_wallet_import(wif_desc_with_pass.as_ptr()));
+        assert!(wif_imp_resp.contains("\"ok\":true"), "wif_imp: {wif_imp_resp}");
+        assert!(wif_imp_resp.contains("\"watch_only\":false"), "wif_imp: {wif_imp_resp}");
+        assert!(!wif_imp_resp.contains(&wif), "vault response must never echo raw WIF");
+        let wif_handle = json_u64(&wif_imp_resp, "handle").unwrap();
+        let _ = take_c_str(mastercoin_mobile_wallet_lock(wif_handle));
 
         // Invalid input fails closed
         let bad_req = CString::new(r#"{"input":"not-a-wallet"}"#).unwrap();

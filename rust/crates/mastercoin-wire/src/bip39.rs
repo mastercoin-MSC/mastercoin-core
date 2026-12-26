@@ -309,7 +309,7 @@ pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, String> {
 
 /// Decodes and checksum-verifies a 12/15/18/21/24-word BIP-39 English phrase into raw entropy.
 pub fn mnemonic_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
-    let words: Vec<String> = phrase
+    let mut words: Vec<String> = phrase
         .split_whitespace()
         .map(|w| w.to_ascii_lowercase())
         .collect();
@@ -320,6 +320,7 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
         21 => (28usize, 7usize),
         24 => (32usize, 8usize),
         n => {
+            zeroize_strings(&mut words);
             return Err(format!(
                 "invalid recovery phrase word count {} (expected 12 or 24 words)",
                 n
@@ -332,20 +333,22 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
         match ENGLISH_WORDLIST.binary_search(&w.as_str()) {
             Ok(i) => indices.push(i as u16),
             Err(_) => {
+                zeroize_strings(&mut words);
+                zeroize_u16s(&mut indices);
                 return Err(format!(
-                    "word #{} ('{}') is not in the BIP-39 English wordlist",
-                    pos + 1,
-                    w
+                    "word #{} is not in the BIP-39 English wordlist",
+                    pos + 1
                 ));
             }
         }
     }
+    zeroize_strings(&mut words);
 
     let mut entropy = vec![0u8; ent_bytes];
     let mut checksum = 0u8;
     let mut bit_idx = 0usize;
     let ent_bits = ent_bytes * 8;
-    for idx in indices {
+    for &idx in &indices {
         for shift in (0..11).rev() {
             let bit = ((idx >> shift) & 1) as u8;
             if bit_idx < ent_bits {
@@ -357,10 +360,12 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
             bit_idx += 1;
         }
     }
+    zeroize_u16s(&mut indices);
 
     let expected_digest = sha256(&entropy);
     let expected_checksum = expected_digest[0] >> (8 - checksum_bits);
     if checksum != expected_checksum {
+        zeroize_slice(&mut entropy);
         return Err("invalid BIP-39 recovery phrase checksum (check word spelling and order)".to_string());
     }
     Ok(entropy)
@@ -372,6 +377,22 @@ fn zeroize_slice(buf: &mut [u8]) {
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn zeroize_u16s(buf: &mut [u16]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid mutable reference to an initialized u16.
+        unsafe { std::ptr::write_volatile(w, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn zeroize_strings(list: &mut [String]) {
+    for s in list.iter_mut() {
+        // SAFETY: Overwriting every byte with ASCII NUL (0x00) preserves UTF-8 validity.
+        unsafe { zeroize_slice(s.as_bytes_mut()) };
+        s.clear();
+    }
 }
 
 /// Lossless bijective encoding of a 32-byte Mastercoin shielded seed as a 24-word BIP-39 phrase.
@@ -476,9 +497,13 @@ mod tests {
         let bad_cs = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon zoo";
         assert!(mnemonic24_to_seed32(bad_cs).unwrap_err().contains("checksum"));
 
-        // Unknown word
-        let bad_w = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon notaword";
-        assert!(mnemonic_to_entropy(bad_w).unwrap_err().contains("not in the BIP-39"));
+        // Unknown word — must NOT echo secret/unknown token text into error string
+        let bad_w = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon SuperSecretToken999";
+        let bad_err = mnemonic_to_entropy(bad_w).unwrap_err();
+        assert!(bad_err.contains("not in the BIP-39"));
+        assert!(bad_err.contains("word #12"));
+        assert!(!bad_err.contains("SuperSecretToken999"));
+        assert!(!bad_err.contains("supersecrettoken999"));
 
         // Wrong word count
         assert!(mnemonic_to_entropy("abandon abandon").unwrap_err().contains("word count"));
