@@ -1219,8 +1219,40 @@ impl LedgerState {
                     self.transitions_in_current_epoch.saturating_add(1);
                 Ok(())
             }
-            WalRecord::ExitApplied { from, asset, amount, nonce, .. }
-            | WalRecord::PegOutApplied { from, asset, amount, nonce, .. } => {
+            WalRecord::ExitApplied {
+                from,
+                asset,
+                amount,
+                nonce,
+                l1_destination,
+            } => {
+                if *amount == 0 {
+                    return Err(LedgerError::ZeroAmount);
+                }
+                // Replay enforces the same precommitment binding as the
+                // live Exit path; a WAL the live path could not have
+                // produced must refuse rather than burn.
+                let pre = self
+                    .exit_precommitments
+                    .get(&(*from, *asset))
+                    .ok_or(LedgerError::ExitNoPrecommitment)?;
+                if pre.l1_destination != *l1_destination {
+                    return Err(LedgerError::ExitDestinationMismatch);
+                }
+                let next = self.check_nonce(from, *nonce)?;
+                let balance = self.balance_of(from, *asset);
+                if balance < *amount {
+                    return Err(LedgerError::InsufficientBalance);
+                }
+                let new_reserve = self.burn_reserve(*asset, *amount)?;
+                self.balances.insert((*from, *asset), balance - amount);
+                self.reserve.insert(*asset, new_reserve);
+                self.next_nonce.insert(*from, next);
+                self.transitions_in_current_epoch =
+                    self.transitions_in_current_epoch.saturating_add(1);
+                Ok(())
+            }
+            WalRecord::PegOutApplied { from, asset, amount, nonce, .. } => {
                 if *amount == 0 {
                     return Err(LedgerError::ZeroAmount);
                 }
@@ -1279,6 +1311,7 @@ impl LedgerState {
                 account,
                 asset,
                 amount,
+                l1_destination,
                 ..
             } => {
                 if *amount == 0 {
@@ -1286,6 +1319,13 @@ impl LedgerState {
                 }
                 if self.imported_l1_exits.contains(exit_id) {
                     return Err(LedgerError::L1ExitAlreadyImported);
+                }
+                let pre = self
+                    .exit_precommitments
+                    .get(&(*account, *asset))
+                    .ok_or(LedgerError::ExitNoPrecommitment)?;
+                if pre.l1_destination != *l1_destination {
+                    return Err(LedgerError::ExitDestinationMismatch);
                 }
                 let balance = self.balance_of(account, *asset);
                 if balance < *amount {
@@ -1491,15 +1531,26 @@ impl LedgerState {
                 self.commit_private_batch(plan);
                 Ok(())
             }
-            WalRecord::PrivateUnshieldSettled { account, asset, amount } => {
+            WalRecord::PrivateUnshieldSettled {
+                account,
+                asset,
+                amount,
+                nullifiers,
+            } => {
                 // Live settle only writes this record against an
                 // applied, unsettled Unshield with exactly these
-                // fields; a WAL without one could not have been
-                // produced by the live path.
+                // fields (nullifiers included); a WAL without one
+                // could not have been produced by the live path.
                 let pos = self
                     .unsettled_unshields
                     .iter()
-                    .position(|u| u.0 == *account && u.1 == *asset && u.2 == *amount)
+                    .position(|u| {
+                        u.0 == *account
+                            && u.1 == *asset
+                            && u.2 == *amount
+                            && u.3 == nullifiers[0]
+                            && u.4 == nullifiers[1]
+                    })
                     .ok_or(LedgerError::InvalidPrivateStatement)?;
                 if *amount == 0 {
                     return Err(LedgerError::ZeroAmount);
@@ -1569,7 +1620,12 @@ impl LedgerState {
             return Err(LedgerError::InsufficientBalance);
         }
         let new_reserve = self.burn_reserve(asset, amount)?;
-        let record = WalRecord::PrivateUnshieldSettled { account, asset, amount };
+        let record = WalRecord::PrivateUnshieldSettled {
+            account,
+            asset,
+            amount,
+            nullifiers: statement.nullifiers,
+        };
         append_wal(wal, &record)?;
         self.unsettled_unshields.remove(pos);
         self.balances.insert((account, asset), balance - amount);

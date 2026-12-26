@@ -187,11 +187,21 @@ fn all_spks_for_sec1_pubkey(sec1: &[u8]) -> Option<Vec<Vec<u8>>> {
     bare_p2pk_uncomp.extend_from_slice(&pk65);
     bare_p2pk_uncomp.push(0xac);
 
+    // P2SH wrappers of the same key: P2SH-P2PK (compressed/uncompressed)
+    // and P2SH-P2PKH redeem scripts also re-reveal the key when spent.
+    let p2sh_p2pk_comp = p2sh_script_pubkey(&hash160(&bare_p2pk_comp));
+    let p2sh_p2pk_uncomp = p2sh_script_pubkey(&hash160(&bare_p2pk_uncomp));
+    let p2sh_p2pkh_comp = p2sh_script_pubkey(&hash160(&p2pkh_script_pubkey(&pkh_comp)));
+    let p2sh_p2pkh_uncomp = p2sh_script_pubkey(&hash160(&p2pkh_script_pubkey(&pkh_uncomp)));
     let mut out = vec![
         p2pkh_script_pubkey(&pkh_comp),
         p2pkh_script_pubkey(&pkh_uncomp),
         p2wpkh_script_pubkey(&pkh_comp),
         p2sh_script_pubkey(&hash160(&redeem)),
+        p2sh_p2pk_comp,
+        p2sh_p2pk_uncomp,
+        p2sh_p2pkh_comp,
+        p2sh_p2pkh_uncomp,
         bare_p2pk_comp,
         bare_p2pk_uncomp,
     ];
@@ -298,11 +308,13 @@ pub fn audit_tx_quantum_exposure(tx: &Transaction) -> TxQuantumAuditReport {
     let mut taproot_keypath_vins = Vec::new();
 
     for (vin_idx, inp) in tx.inputs.iter().enumerate() {
-        // Detect Taproot key-path witness (empty scriptSig, 1 witness item of 64 or 65 bytes)
-        if inp.script_sig.is_empty()
-            && inp.witness.len() == 1
-            && (inp.witness[0].len() == 64 || inp.witness[0].len() == 65)
-        {
+        // Detect Taproot key-path witness: a lone 64/65-byte Schnorr sig,
+        // optionally followed by one annex item (BIP-341, first byte 0x50).
+        let keypath_sig = inp.witness.first().map(|w| w.len() == 64 || w.len() == 65);
+        let annex_ok = inp.witness.len() == 1
+            || (inp.witness.len() == 2
+                && inp.witness[1].first() == Some(&0x50));
+        if inp.script_sig.is_empty() && keypath_sig == Some(true) && annex_ok {
             taproot_keypath_vins.push(vin_idx);
         }
 
@@ -368,7 +380,17 @@ pub fn audit_tx_quantum_exposure(tx: &Transaction) -> TxQuantumAuditReport {
     }
 }
 
+const MAX_SCRIPT_NEST_DEPTH: u8 = 1;
+
 fn extract_revealed_pubkeys_from_script(script: &[u8], out_spks: &mut BTreeSet<Vec<u8>>) {
+    extract_revealed_pubkeys_from_script_bounded(script, out_spks, 0);
+}
+
+fn extract_revealed_pubkeys_from_script_bounded(
+    script: &[u8],
+    out_spks: &mut BTreeSet<Vec<u8>>,
+    depth: u8,
+) {
     let mut pc = 0usize;
     while pc < script.len() {
         let op = script[pc];
@@ -406,6 +428,25 @@ fn extract_revealed_pubkeys_from_script(script: &[u8], out_spks: &mut BTreeSet<V
                     out_spks.insert(spk);
                 }
             }
+        } else if data.len() == 32 {
+            // 32-byte x-only push (e.g. in a tapscript): both SEC1
+            // parities name the same x coordinate; enumerate both.
+            for prefix in [0x02u8, 0x03] {
+                let mut sec1 = Vec::with_capacity(33);
+                sec1.push(prefix);
+                sec1.extend_from_slice(data);
+                if let Some(spks) = all_spks_for_sec1_pubkey(&sec1) {
+                    for spk in spks {
+                        out_spks.insert(spk);
+                    }
+                }
+            }
+        } else if data.len() > 65 && depth < MAX_SCRIPT_NEST_DEPTH {
+            // A large push may itself be a script (P2SH redeemScript /
+            // witness script) nesting the revealed keys one level down.
+            // Hard depth bound prevents stack-overflow DoS on deeply nested
+            // untrusted OP_PUSHDATA2 chains.
+            extract_revealed_pubkeys_from_script_bounded(data, out_spks, depth + 1);
         }
     }
 }
@@ -510,5 +551,124 @@ mod tests {
             vec![ScriptQuantumPosture::UnknownScript]
         );
         assert!(!rep_unknown.tier1_at_rest_clean);
+    }
+
+    #[test]
+    fn attack_annex_keypath_xonly_and_nested_multisig_reuse_detected() {
+        let sk1 = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
+        let pk = sk1.compressed_pubkey();
+        let pkh = hash160(&pk);
+        let out_p2wpkh = TxOut { value: 1_000, script_pubkey: p2wpkh_script_pubkey(&pkh) };
+        let mk = |witness: Vec<Vec<u8>>, script_sig: Vec<u8>| Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"77".repeat(32), 0).unwrap(),
+                script_sig,
+                sequence: 0xffff_ffff,
+                witness,
+            }],
+            outputs: vec![out_p2wpkh.clone()],
+            lock_time: 0,
+        };
+        // Taproot key-path spend carrying an annex is still a key-path spend.
+        let rep = audit_tx_quantum_exposure(&mk(vec![vec![0x30; 64], vec![0x50, 0x01]], vec![]));
+        assert_eq!(rep.taproot_keypath_vins, vec![0]);
+        assert!(!rep.tier1_at_rest_clean);
+        // A 32-byte x-only push in a tapscript reveals the same key (even-Y form).
+        let xonly: Vec<u8> = pk[1..].to_vec();
+        let mut tapscript = vec![0x20];
+        tapscript.extend_from_slice(&xonly);
+        tapscript.push(0xac);
+        let rep2 = audit_tx_quantum_exposure(&mk(
+            vec![vec![0x30; 64], tapscript, vec![0xc0; 33]],
+            vec![],
+        ));
+        assert_eq!(rep2.reused_input_key_vouts, vec![0], "x-only reuse must be caught");
+        // Keys nested inside a pushed multisig redeemScript are revealed too.
+        let mut redeem = vec![0x51, 33];
+        redeem.extend_from_slice(&pk);
+        redeem.push(33);
+        redeem.extend_from_slice(&pk);
+        redeem.extend_from_slice(&[0x52, 0xae]);
+        let mut script_sig = vec![0x00, 0x47];
+        script_sig.extend_from_slice(&[0x30; 71]);
+        script_sig.push(redeem.len() as u8);
+        script_sig.extend_from_slice(&redeem);
+        let rep3 = audit_tx_quantum_exposure(&mk(vec![], script_sig));
+        assert_eq!(rep3.reused_input_key_vouts, vec![0], "nested multisig reuse must be caught");
+    }
+
+    #[test]
+    fn attack_strict_at_rest_rejects_p2sh_p2pk_change_of_spent_key() {
+        let sk1 = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
+        let sk2 = SecretKey::from_bytes([0x32; 32], Network::Regtest).unwrap();
+        let inp = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&"44".repeat(32), 0).unwrap(),
+            value_sats: 50_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(sk1.clone()),
+        };
+        // P2SH wrapping a bare P2PK redeem of the spent key.
+        let mut redeem = vec![33];
+        redeem.extend_from_slice(&sk1.compressed_pubkey());
+        redeem.push(0xac);
+        let p2sh_p2pk = Address {
+            network: Network::Regtest,
+            kind: AddressKind::P2sh(hash160(&redeem)),
+        };
+        let fresh = Address::p2wpkh_from_pubkey(&sk2.compressed_pubkey(), Network::Regtest);
+        assert!(enforce_builder_quantum_hygiene(
+            QuantumHygienePolicy::StrictAtRest,
+            &[inp.clone()],
+            &[],
+            &[],
+            &fresh,
+        )
+        .is_ok());
+        let err = enforce_builder_quantum_hygiene(
+            QuantumHygienePolicy::StrictAtRest,
+            &[inp],
+            &[],
+            &[],
+            &p2sh_p2pk,
+        )
+        .unwrap_err();
+        assert!(err.contains("reuses"), "got: {err}");
+    }
+
+    #[test]
+    fn attack_deeply_nested_pushdata2_does_not_stack_overflow() {
+        // Construct a ~60 KiB witness item containing ~20,000 nested
+        // OP_PUSHDATA2 (0x4d) pushes, each peeling 3 bytes down to 66 bytes.
+        // Without a recursion depth cap, `extract_revealed_pubkeys_from_script`
+        // would exhaust the thread stack on untrusted transaction input.
+        const LEVELS: usize = 20_000;
+        let base_len: usize = 66;
+        let total_len = base_len + LEVELS * 3;
+        let mut payload = Vec::with_capacity(total_len);
+        for level in 0..LEVELS {
+            let inner_len = (base_len + (LEVELS - 1 - level) * 3) as u16;
+            payload.push(0x4d); // OP_PUSHDATA2
+            payload.extend_from_slice(&inner_len.to_le_bytes());
+        }
+        payload.extend(std::iter::repeat(0x51u8).take(base_len));
+        assert_eq!(payload.len(), total_len);
+
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"55".repeat(32), 0).unwrap(),
+                script_sig: payload.clone(),
+                sequence: 0xffff_fffe,
+                witness: vec![payload],
+            }],
+            outputs: vec![TxOut {
+                value: 10_000,
+                script_pubkey: vec![0x00, 0x14, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11],
+            }],
+            lock_time: 0,
+        };
+        let rep = audit_tx_quantum_exposure(&tx);
+        assert!(rep.reused_input_key_vouts.is_empty());
     }
 }

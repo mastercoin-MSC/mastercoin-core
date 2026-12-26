@@ -998,3 +998,36 @@ fn private_state_commitment_v2_anchors_after_first_note() {
     );
     h.assert_conservation();
 }
+
+#[test]
+fn attack_identical_amount_unshields_cannot_double_settle_after_replay() {
+    let alice = acct(1);
+    let mut h = Harness::new();
+    h.fund(alice, 200, 1, None);
+    h.shield(alice, 100, 0, 100, 200);
+    let un1 = h.unshield_tx(alice, 40, 300, 400);
+    let un2 = h.unshield_tx(alice, 40, 500, 600);
+    let stmt1 = as_private(&un1).statement.clone();
+    let stmt2 = as_private(&un2).statement.clone();
+    must_ok(&h.apply_private(&un1), "first identical-amount unshield");
+    must_ok(&h.apply_private(&un2), "second identical-amount unshield");
+    h.state
+        .settle_private_unshield(&stmt2, &mut h.wal)
+        .expect("live settle of the second unshield");
+    assert_eq!(h.state.balance_of(&alice, ASSET), 140);
+
+    let mut restored =
+        LedgerState::replay_for_network_with_private(&h.wal.bytes(), NET, &MockPrivateVerifier)
+            .expect("replay with two identical-amount unshields");
+    assert_eq!(restored.balance_of(&alice, ASSET), 140);
+    let mut sink = VecWal::default();
+    let r = restored.settle_private_unshield(&stmt2, &mut sink);
+    assert!(
+        matches!(r, Err(LedgerError::InvalidPrivateStatement)),
+        "an already-settled unshield must not settle again after replay, got {r:?}"
+    );
+    restored
+        .settle_private_unshield(&stmt1, &mut sink)
+        .expect("the still-unsettled unshield settles exactly once after replay");
+    assert_eq!(restored.balance_of(&alice, ASSET), 100);
+}

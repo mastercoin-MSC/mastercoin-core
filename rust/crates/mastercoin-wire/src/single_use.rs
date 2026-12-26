@@ -366,17 +366,21 @@ impl WotsLeafPinSet {
         }
     }
 
-    /// Snapshot: `MAGIC (6B) || count_u32_be || (key 36B || digest 32B)*`, keys strictly
-    /// increasing (BTreeMap order). Decoding caps `count` before allocating and refuses
-    /// any non-canonical ordering, truncation, or trailing byte.
+    /// Snapshot: `MAGIC (6B) || count_u32_be || (key 36B || digest 32B)* ||
+    /// sha256(all preceding bytes) (32B)`, keys strictly increasing
+    /// (BTreeMap order). Decoding caps `count` before allocating and
+    /// refuses any non-canonical ordering, truncation, trailing byte, or
+    /// checksum mismatch — a same-length digest bitflip must not load.
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(6 + 4 + self.pins.len() * PIN_SNAPSHOT_ENTRY_LEN);
+        let mut out = Vec::with_capacity(6 + 4 + self.pins.len() * PIN_SNAPSHOT_ENTRY_LEN + 32);
         out.extend_from_slice(PIN_SNAPSHOT_MAGIC);
         out.extend_from_slice(&(self.pins.len() as u32).to_be_bytes());
         for (key, digest) in &self.pins {
             out.extend_from_slice(&key.to_bytes());
             out.extend_from_slice(digest);
         }
+        let checksum = sha256_of(&out);
+        out.extend_from_slice(&checksum);
         out
     }
 
@@ -396,13 +400,17 @@ impl WotsLeafPinSet {
                 count, capacity
             )));
         }
-        if bytes.len() != 10 + count * PIN_SNAPSHOT_ENTRY_LEN {
+        if bytes.len() != 10 + count * PIN_SNAPSHOT_ENTRY_LEN + 32 {
             return Err(err(format!(
                 "WotsLeafPinSet snapshot: expected {} bytes for count {}, got {}",
-                10 + count * PIN_SNAPSHOT_ENTRY_LEN,
+                10 + count * PIN_SNAPSHOT_ENTRY_LEN + 32,
                 count,
                 bytes.len()
             )));
+        }
+        let (body, checksum) = bytes.split_at(bytes.len() - 32);
+        if sha256_of(body) != checksum {
+            return Err(err("WotsLeafPinSet snapshot: checksum mismatch"));
         }
         let mut set = Self::with_capacity(capacity);
         let mut prev: Option<WotsLeafKey> = None;
@@ -883,5 +891,20 @@ mod audit_tests {
         store.claim_burn_once(nonce).expect("first burn");
         assert!(store.claim_burn_once(nonce).is_err(), "second burn must fail");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snapshot_digest_bitflip_is_refused() {
+        let mut set = WotsLeafPinSet::new();
+        let key = WotsLeafKey { pq_root: [0x11; 32], leaf_index: 3 };
+        set.pin_or_verify(key, [0x22; 32]).unwrap();
+        let mut bytes = set.to_snapshot_bytes();
+        assert_eq!(WotsLeafPinSet::from_snapshot_bytes(&bytes).unwrap(), set);
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        assert!(
+            WotsLeafPinSet::from_snapshot_bytes(&bytes).is_err(),
+            "a same-length digest bitflip must not load as a poisoned pin"
+        );
     }
 }

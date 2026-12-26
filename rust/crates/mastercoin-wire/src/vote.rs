@@ -341,7 +341,17 @@ impl McvtMessage {
 
 /// Convert a 64-character hex txid string (Bitcoin display / big-endian order, e.g. `tx.txid_hex()`)
 /// into 32 display-order proposal ID bytes.
+///
+/// Only the canonical form is accepted: exactly 64 lowercase hex
+/// characters — no `0x` prefix, no uppercase, no surrounding whitespace
+/// (the generic hex decoder's leniency must not alias two spellings of
+/// an ID onto the same proposal).
 pub fn proposal_id_from_hex(s: &str) -> Result<[u8; 32], WireError> {
+    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(WireError::InvalidHex(
+            "proposal_id must be exactly 64 lowercase hex characters".to_string(),
+        ));
+    }
     let bytes = hex::decode(s)?;
     if bytes.len() != 32 {
         return Err(WireError::InvalidHex(format!(
@@ -606,5 +616,15 @@ mod tests {
         assert!(offchain_ballot_digest("devnet", &pid, "1abc", 1, 0).is_err());
         assert!(offchain_ballot_digest("mainnet", &pid, "", 1, 0).is_err());
         assert!(offchain_ballot_digest("mainnet", &pid, "1abc", 17, 0).is_err());
+    }
+
+    #[test]
+    fn proposal_id_hex_is_strictly_canonical() {
+        let canonical = "ab".repeat(32);
+        assert!(proposal_id_from_hex(&canonical).is_ok());
+        assert!(proposal_id_from_hex(&format!("0x{canonical}")).is_err());
+        assert!(proposal_id_from_hex(&canonical.to_ascii_uppercase()).is_err());
+        assert!(proposal_id_from_hex(&format!(" {canonical} ")).is_err());
+        assert!(proposal_id_from_hex(&format!("0X{canonical}")).is_err());
     }
 }

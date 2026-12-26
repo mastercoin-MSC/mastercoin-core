@@ -133,6 +133,36 @@ impl SpendingKind {
     }
 }
 
+fn check_builder_inputs(
+    all_inputs: &[&UtxoInput],
+    min_relay_fee_sat_kvb: u64,
+) -> Result<usize, String> {
+    if min_relay_fee_sat_kvb == 0 {
+        return Err("min_relay_fee_sat_kvb must be >= 1".to_string());
+    }
+    let mut seen: std::collections::HashSet<([u8; 32], u32)> =
+        std::collections::HashSet::with_capacity(all_inputs.len());
+    for u in all_inputs {
+        if !seen.insert((u.outpoint.txid, u.outpoint.vout)) {
+            return Err(format!(
+                "duplicate input outpoint {}:{} (the same UTXO cannot be spent twice)",
+                u.outpoint.display_txid(),
+                u.outpoint.vout
+            ));
+        }
+    }
+    // Each uncompressed P2PKH input pushes a 65-byte (not 33-byte) pubkey,
+    // adding 32 non-witness bytes = 32 vB the compressed model misses.
+    Ok(all_inputs
+        .iter()
+        .filter(|u| {
+            u.kind == SpendingKind::P2pkh
+                && u.secret_key.as_ref().map(|sk| !sk.compressed).unwrap_or(false)
+        })
+        .count()
+        * 32)
+}
+
 fn derive_prevouts_from_inputs(all_inputs: &[&UtxoInput]) -> Result<Vec<PrevOut>, String> {
     let mut prevouts = Vec::with_capacity(all_inputs.len());
     for (idx, u) in all_inputs.iter().enumerate() {
@@ -295,6 +325,7 @@ fn build_op_return_tx(
             return Err("cross-network mismatch between recipient and change_address".to_string());
         }
     }
+    let uncompressed_extra_vb = check_builder_inputs(&all_inputs, min_relay_fee_sat_kvb)?;
 
     let total_in: u64 = all_inputs
         .iter()
@@ -324,7 +355,8 @@ fn build_op_return_tx(
     with_change_sizes.push(change_out_size);
 
     let vsize_with_change =
-        estimate_vsize(&input_types, &with_change_sizes).map_err(|e| e.to_string())?;
+        estimate_vsize(&input_types, &with_change_sizes).map_err(|e| e.to_string())?
+            + uncompressed_extra_vb;
     let fee_with_change = fee_sats(vsize_with_change, fee_rate_sat_vb);
 
     let (outputs, change_sats, actual_fee, modeled_vsize) = if total_in
@@ -353,7 +385,8 @@ fn build_op_return_tx(
         (outs, change, fee_with_change, vsize_with_change)
     } else {
         let vsize_no_change =
-            estimate_vsize(&input_types, &base_out_sizes).map_err(|e| e.to_string())?;
+            estimate_vsize(&input_types, &base_out_sizes).map_err(|e| e.to_string())?
+                + uncompressed_extra_vb;
         let min_fee_no_change = fee_sats(vsize_no_change, fee_rate_sat_vb);
         let required = reference_sats.saturating_add(min_fee_no_change);
         if total_in < required {
@@ -675,6 +708,8 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
         all_inputs.push(u);
     }
     check_no_duplicate_outpoints(&all_inputs)?;
+    let uncompressed_extra_vb =
+        check_builder_inputs(&all_inputs, req.min_relay_fee_sat_kvb)?;
 
     let total_in: u64 = all_inputs
         .iter()
@@ -701,7 +736,8 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
     with_change_sizes.push(output_size_for_script(change_spk.len()));
 
     let vsize_with_change =
-        estimate_vsize(&input_types, &with_change_sizes).map_err(|e| e.to_string())?;
+        estimate_vsize(&input_types, &with_change_sizes).map_err(|e| e.to_string())?
+            + uncompressed_extra_vb;
     let fee_with_change = fee_sats(vsize_with_change, req.fee_rate_sat_vb);
 
     let (outputs, change_sats, actual_fee, modeled_vsize) = if total_in
@@ -723,7 +759,8 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
         (outs, change, fee_with_change, vsize_with_change)
     } else {
         let vsize_no_change =
-            estimate_vsize(&input_types, &base_out_sizes).map_err(|e| e.to_string())?;
+            estimate_vsize(&input_types, &base_out_sizes).map_err(|e| e.to_string())?
+                + uncompressed_extra_vb;
         let min_fee_no_change = fee_sats(vsize_no_change, req.fee_rate_sat_vb);
         let required = total_ref_sats.saturating_add(min_fee_no_change);
         if total_in < required {
@@ -1296,6 +1333,54 @@ mod tests {
         assert!(ok_legacy.signed);
         // Uncompressed P2PKH scriptSig pushes a 65-byte SEC1 pubkey
         assert!(ok_legacy.tx.inputs[0].script_sig.len() >= 1 + 70 + 1 + 65);
+    }
+
+    #[test]
+    fn attack_duplicate_outpoint_zero_min_relay_and_uncompressed_fee_model() {
+        let sk = test_key(61, Network::Mainnet);
+        let addr = Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Mainnet);
+        let utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x61u8; 32]), 0).unwrap(),
+            value_sats: 50_000,
+            kind: SpendingKind::P2pkh,
+            secret_key: Some(sk.clone()),
+        };
+        let base = BuildSimpleSendRequest {
+            property_id: 1,
+            amount: 100,
+            recipient: addr.clone(),
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: Vec::new(),
+            change_address: addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        };
+        // The same UTXO listed twice must not double-count funds.
+        let mut dup = base.clone();
+        dup.sender_inputs = vec![utxo.clone(), utxo.clone()];
+        let err = build_simple_send(&dup).unwrap_err();
+        assert!(err.contains("duplicate"), "got: {err}");
+        // A zero min-relay rate must not mint a 0-sat recipient output.
+        let mut zero_relay = base.clone();
+        zero_relay.min_relay_fee_sat_kvb = 0;
+        assert!(build_simple_send(&zero_relay).is_err());
+        // Uncompressed P2PKH: the fee model must cover the 65-byte pubkey push.
+        let mut uncomp = sk.clone();
+        uncomp.compressed = false;
+        let mut req = base.clone();
+        req.sender_inputs = vec![UtxoInput {
+            secret_key: Some(uncomp),
+            ..utxo.clone()
+        }];
+        let built = build_simple_send(&req).unwrap();
+        assert!(
+            built.modeled_vsize >= built.actual_vsize,
+            "modeled {} must cover actual {} vsize",
+            built.modeled_vsize,
+            built.actual_vsize
+        );
+        assert_eq!(built.fee_sats, built.modeled_vsize as u64 * 10);
     }
 
     #[test]

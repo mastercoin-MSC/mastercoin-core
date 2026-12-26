@@ -33,6 +33,6 @@ pub use quantum_hygiene::{
 pub use sighash::{
     bip143_p2wpkh_sighash, bip143_p2wsh_sighash, bip341_keypath_sighash, bip341_scriptpath_sighash,
     legacy_p2pkh_sighash, sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input,
-    sign_p2tr_scriptpath_input, sign_p2wpkh_input, tapleaf_hash, PrevOut, SIGHASH_ALL,
-    SIGHASH_DEFAULT,
+    sign_p2tr_scriptpath_input, sign_p2wpkh_input, tapleaf_hash, try_bip143_p2wpkh_sighash,
+    try_legacy_p2pkh_sighash, PrevOut, SIGHASH_ALL, SIGHASH_DEFAULT,
 };

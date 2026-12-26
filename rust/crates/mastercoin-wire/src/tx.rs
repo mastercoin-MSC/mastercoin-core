@@ -278,15 +278,25 @@ impl Transaction {
             return Err(WireError::UnexpectedEof);
         }
         let mut outputs = Vec::with_capacity(out_count.min(4096));
+        let mut total_out: u64 = 0;
         for _ in 0..out_count {
             let val_b = read_bytes(data, &mut pos, 8)?;
             let value = u64::from_le_bytes([
                 val_b[0], val_b[1], val_b[2], val_b[3], val_b[4], val_b[5], val_b[6], val_b[7],
             ]);
-            if value > i64::MAX as u64 {
+            if value > MAX_MONEY_SATS {
                 return Err(WireError::InvalidTransaction(format!(
-                    "TxOut value {} overflows signed 64-bit CAmount",
-                    value
+                    "TxOut value {} exceeds MAX_MONEY {}",
+                    value, MAX_MONEY_SATS
+                )));
+            }
+            total_out = total_out.checked_add(value).ok_or_else(|| {
+                WireError::InvalidTransaction("TxOut total overflows u64".to_string())
+            })?;
+            if total_out > MAX_MONEY_SATS {
+                return Err(WireError::InvalidTransaction(format!(
+                    "TxOut total {} exceeds MAX_MONEY {}",
+                    total_out, MAX_MONEY_SATS
                 )));
             }
             let script_len = read_compact_size(data, &mut pos)?;
@@ -304,7 +314,10 @@ impl Transaction {
                 if stack_len > data.len() - pos {
                     return Err(WireError::UnexpectedEof);
                 }
-                let mut stack = Vec::with_capacity(stack_len.min(1024));
+                // Never pre-size from the untrusted item count: each
+                // claimed item costs 1 input byte but a Vec header costs
+                // far more, so with_capacity(stack_len) amplifies memory.
+                let mut stack = Vec::new();
                 for _ in 0..stack_len {
                     let item_len = read_compact_size(data, &mut pos)?;
                     stack.push(read_bytes(data, &mut pos, item_len)?.to_vec());
@@ -451,5 +464,36 @@ mod tests {
         write_compact_size(&mut wit_bomb, 50_000); // claims 50,000 witness items
         wit_bomb.resize(wit_bomb.len() + 50_000, 0x01); // each item claims 1 byte -> runs out halfway
         assert!(Transaction::deserialize(&wit_bomb).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_rejects_over_max_money_value_and_sum() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_le_bytes());
+        raw.push(1);
+        raw.extend_from_slice(&[0x11u8; 32]);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.push(0);
+        raw.extend_from_slice(&DEFAULT_SEQUENCE.to_le_bytes());
+        raw.push(1);
+        raw.extend_from_slice(&(MAX_MONEY_SATS + 1).to_le_bytes());
+        raw.push(0);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Transaction::deserialize(&raw).is_err(), "single output over MAX_MONEY must reject");
+
+        let mut raw2 = Vec::new();
+        raw2.extend_from_slice(&2i32.to_le_bytes());
+        raw2.push(1);
+        raw2.extend_from_slice(&[0x11u8; 32]);
+        raw2.extend_from_slice(&0u32.to_le_bytes());
+        raw2.push(0);
+        raw2.extend_from_slice(&DEFAULT_SEQUENCE.to_le_bytes());
+        raw2.push(2);
+        raw2.extend_from_slice(&MAX_MONEY_SATS.to_le_bytes());
+        raw2.push(0);
+        raw2.extend_from_slice(&1u64.to_le_bytes());
+        raw2.push(0);
+        raw2.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Transaction::deserialize(&raw2).is_err(), "output sum over MAX_MONEY must reject");
     }
 }

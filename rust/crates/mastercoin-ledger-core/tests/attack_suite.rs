@@ -1159,7 +1159,7 @@ fn sample_records() -> Vec<WalRecord> {
         WalRecord::EpochAnchored { epoch: 0, state_commitment: [0x11; 32], payload_commitment: [0x12; 32], anchor_txid: [0x13; 32] },
         WalRecord::EpochUnwound { epoch: 0 },
         WalRecord::L1ExitImported { exit_id: [0xE9; 36], account: acct(1), asset: ASSET, amount: 10, l1_destination: [0xD0; 32], l1_height: 200 },
-        WalRecord::PrivateUnshieldSettled { account: acct(1), asset: ASSET, amount: 4 },
+        WalRecord::PrivateUnshieldSettled { account: acct(1), asset: ASSET, amount: 4, nullifiers: [[4u8; 32], [5u8; 32]] },
     ]
 }
 
@@ -1563,6 +1563,103 @@ fn no_public_mutation_bypasses_apply_transition() {
     assert_eq!(h.snapshot(&[alice, bob]), before, "a public read mutated balances/nonces");
     assert_eq!(h.state.reserve(ASSET), 33, "a public read mutated reserve");
     assert_eq!(h.wal.records.len(), wal_len, "a public read appended to the WAL");
+}
+
+#[test]
+fn attack_replay_exit_without_precommitment_refused() {
+    let alice = acct(1);
+    let mut wal = WalRecord::PegInCredited {
+        deposit_id: [3u8; 36],
+        account: alice,
+        asset: ASSET,
+        amount: 100,
+        exit_precommitment: None,
+    }
+    .encode()
+    .unwrap();
+    wal.extend_from_slice(
+        &WalRecord::ExitApplied {
+            from: alice,
+            asset: ASSET,
+            amount: 100,
+            nonce: 0,
+            l1_destination: [0xEE; 32],
+        }
+        .encode()
+        .unwrap(),
+    );
+    assert!(
+        matches!(
+            LedgerState::replay(&wal),
+            Err(LedgerError::ExitNoPrecommitment)
+        ),
+        "replayed ExitApplied without a precommitment must refuse"
+    );
+}
+
+#[test]
+fn attack_replay_l1_exit_without_precommitment_refused() {
+    let alice = acct(1);
+    let mut wal = WalRecord::PegInCredited {
+        deposit_id: [3u8; 36],
+        account: alice,
+        asset: ASSET,
+        amount: 100,
+        exit_precommitment: None,
+    }
+    .encode()
+    .unwrap();
+    wal.extend_from_slice(
+        &WalRecord::L1ExitImported {
+            exit_id: [9u8; 36],
+            account: alice,
+            asset: ASSET,
+            amount: 100,
+            l1_destination: [0xEE; 32],
+            l1_height: 200,
+        }
+        .encode()
+        .unwrap(),
+    );
+    assert!(
+        matches!(
+            LedgerState::replay(&wal),
+            Err(LedgerError::ExitNoPrecommitment)
+        ),
+        "replayed L1ExitImported without a precommitment must refuse"
+    );
+}
+
+#[test]
+fn attack_wal_noncanonical_zero_padding_refused() {
+    use mastercoin_ledger_core::PrivateDeltaMode;
+    let rec = WalRecord::PrivateTransferApplied {
+        asset: ASSET,
+        mode: PrivateDeltaMode::Transfer,
+        delta_amount: 0,
+        bound_account: None,
+        merkle_root: [1u8; 32],
+        nullifiers: [[2u8; 32], [3u8; 32]],
+        new_commitments: [[4u8; 32], [5u8; 32]],
+        shield_nonce: None,
+        new_merkle_root: [6u8; 32],
+        proof_sha256: [7u8; 32],
+    };
+    let mut bytes = rec.encode().unwrap();
+    // First bound-account padding byte (framing 4 + tag/payload offsets).
+    bytes[20] = 0xFF;
+    // Recompute the FNV-1a-32 checksum over tag+payload.
+    let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in &bytes[4..4 + len] {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    bytes[4 + len..4 + len + 4].copy_from_slice(&h.to_be_bytes());
+    assert!(
+        WalRecord::decode(&bytes).is_err(),
+        "non-zero reserved padding must not decode as the canonical record"
+    );
 }
 
 

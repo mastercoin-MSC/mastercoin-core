@@ -339,7 +339,11 @@ pub fn recognize_qsb_bare(script: &[u8]) -> Option<QsbRecognition> {
             }
             let mut c = [0u8; 20];
             c.copy_from_slice(data);
-            commitments.push(c);
+            // Only distinct commitments count toward the minimum:
+            // repeating one commitment must not inflate the tally.
+            if !commitments.contains(&c) {
+                commitments.push(c);
+            }
         }
     }
 
@@ -475,5 +479,20 @@ mod tests {
         // BIP 173 max-length (> 90 chars) and non-printable HRP rejected
         assert!(bech32_encode_v0("qs\x01", &[0u8; 20]).is_err());
         assert!(bech32_decode_v0(&"a".repeat(91)).is_err());
+
+        // Duplicate commitments must not inflate the distinct-commitment count.
+        let mut dup = Vec::new();
+        dup.push(71);
+        dup.extend_from_slice(&[0x00u8; 71]);
+        dup.extend_from_slice(&PIN_PATTERN_RIPEMD);
+        for _ in 0..20 {
+            dup.push(20);
+            dup.extend_from_slice(&[0x07u8; 20]);
+        }
+        while dup.len() < 6000 {
+            dup.push(64);
+            dup.extend_from_slice(&[0x01u8; 64]);
+        }
+        assert!(recognize_qsb_bare(&dup).is_none(), "20 copies of one commitment are not 20 commitments");
     }
 }

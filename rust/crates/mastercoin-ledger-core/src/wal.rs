@@ -135,6 +135,10 @@ pub enum WalRecord {
         account: AccountId,
         asset: AssetId,
         amount: Amount,
+        /// Nullifier pair of the settled Unshield, bound so replay
+        /// settles exactly the same unsettled entry the live path did
+        /// (identical-amount unshields are otherwise indistinguishable).
+        nullifiers: [[u8; 32]; 2],
     },
     PrivateBatchApplied {
         /// Snapshot root table (`1..=MAX_BATCH_ROOTS`), all valid
@@ -319,10 +323,17 @@ impl WalRecord {
                 payload.extend_from_slice(new_merkle_root);
                 payload.extend_from_slice(proof_sha256);
             }
-            WalRecord::PrivateUnshieldSettled { account, asset, amount } => {
+            WalRecord::PrivateUnshieldSettled {
+                account,
+                asset,
+                amount,
+                nullifiers,
+            } => {
                 payload.extend_from_slice(account);
                 payload.extend_from_slice(&asset.to_be_bytes());
                 payload.extend_from_slice(&amount.to_be_bytes());
+                payload.extend_from_slice(&nullifiers[0]);
+                payload.extend_from_slice(&nullifiers[1]);
             }
             WalRecord::PrivateBatchApplied { roots, entries, new_merkle_root, proof_sha256 } => {
                 // Never emit a record `decode` must refuse: the caps
@@ -502,7 +513,10 @@ impl WalRecord {
                 let bound_flag = cur.byte()?;
                 let bound_bytes = cur.take33()?;
                 let bound_account = match bound_flag {
-                    0 => None,
+                    // The encoder zeroes the slot when absent; nonzero
+                    // padding is non-canonical and must not decode.
+                    0 if bound_bytes == [0u8; 33] => None,
+                    0 => return Err(LedgerError::WalChecksumMismatch),
                     1 => Some(bound_bytes),
                     _ => return Err(LedgerError::WalChecksumMismatch),
                 };
@@ -512,7 +526,8 @@ impl WalRecord {
                 let nonce_flag = cur.byte()?;
                 let nonce_value = cur.u64be()?;
                 let shield_nonce = match nonce_flag {
-                    0 => None,
+                    0 if nonce_value == 0 => None,
+                    0 => return Err(LedgerError::WalChecksumMismatch),
                     1 => Some(nonce_value),
                     _ => return Err(LedgerError::WalChecksumMismatch),
                 };
@@ -533,6 +548,7 @@ impl WalRecord {
                 account: cur.take33()?,
                 asset: cur.u32be()?,
                 amount: cur.u64be()?,
+                nullifiers: [cur.take32()?, cur.take32()?],
             },
             TAG_PRIVATE_BATCH_APPLIED => {
                 // Cap every count taken from the payload BEFORE it
