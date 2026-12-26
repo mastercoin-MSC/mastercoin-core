@@ -23,7 +23,7 @@ use mastercoin_ledger_core::{
 };
 use mastercoin_shielded::keccak::{sha3_256, shake256};
 use mastercoin_shielded::pq_kem::{x25519, x25519_base};
-use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes};
+use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
 use mastercoin_stark::poseidon2::hash_nullifier;
 use mastercoin_stark::{OutputNoteWitness, StarkDigest};
 
@@ -532,17 +532,25 @@ impl Wallet {
             start
         };
 
-        let records = decode_memo_bundle(&pt.encrypted_memos)?;
+        // `encrypted_memos` is untrusted opaque on-chain bytes (L1 consensus does not require
+        // `MCPM1` framing). Skip unrecognized/malformed bundles cleanly so third-party
+        // transactions can never DoS block scanning.
+        let Ok(records) = decode_memo_bundle(&pt.encrypted_memos) else {
+            return Ok(0);
+        };
         if records.is_empty() {
             return Ok(0);
         }
 
-        let (mut view_sk, _) = self.viewing_keypair();
+        let (mut raw_view_sk, _) = self.viewing_keypair();
+        let view_sk = SecretBytes::new(raw_view_sk);
+        zeroize_bytes(&mut raw_view_sk);
         let (_, my_pk_hash) = self.stark_keypair();
         let mut discovered = 0usize;
 
         for rec in records {
-            let Some(memo) = decrypt_note_memo(&view_sk, rec)? else {
+            // Skip malformed or foreign records without aborting remaining memos in the bundle.
+            let Ok(Some(memo)) = decrypt_note_memo(view_sk.as_bytes(), rec) else {
                 continue;
             };
             if memo.network != self.network || memo.asset != pt.statement.asset {
@@ -578,7 +586,6 @@ impl Wallet {
                 discovered += 1;
             }
         }
-        zeroize_bytes(&mut view_sk);
         Ok(discovered)
     }
 
@@ -740,6 +747,38 @@ mod tests {
         assert_eq!(bob_fresh.scan_transfer(&shield.pt).unwrap(), 0);
         assert_eq!(bob_fresh.scan_transfer(&spoofed_pt).unwrap(), 0);
         assert!(bob_fresh.notes.is_empty(), "spoofed memo must never credit wallet");
+
+        // 4b. Untrusted arbitrary non-MCPM1 on-chain memo bytes must return Ok(0) (no scan DoS),
+        //     and a malformed first record in a bundle must not prevent discovering a valid second record.
+        let mut third_party_pt = transfer.pt.clone();
+        third_party_pt.encrypted_memos = b"unrelated third-party opaque memo bytes!".to_vec();
+        let mut bob_untrusted =
+            Wallet::from_seed_for_test(LedgerNetwork::Regtest, *bob.seed_bytes());
+        assert_eq!(bob_untrusted.scan_transfer(&shield.pt).unwrap(), 0);
+        assert_eq!(
+            bob_untrusted.scan_transfer(&third_party_pt).unwrap(),
+            0,
+            "non-MCPM1 on-chain memo bytes must be skipped cleanly without error"
+        );
+        assert_eq!(bob_untrusted.leaves.len(), 4);
+
+        let mut mixed_pt = transfer.pt.clone();
+        let mut bad_rec = [0u8; MEMO_RECORD_LEN];
+        bad_rec[0..4].copy_from_slice(&MEMO_MAGIC);
+        bad_rec[4] = MEMO_VERSION;
+        // All-zero ephemeral pubkey triggers low-order rejection in decrypt_note_memo
+        let valid_bob_rec: [u8; MEMO_RECORD_LEN] =
+            transfer.pt.encrypted_memos[0..MEMO_RECORD_LEN].try_into().unwrap();
+        mixed_pt.encrypted_memos = encode_memo_bundle(&[bad_rec, valid_bob_rec]).unwrap();
+        let mut bob_mixed = Wallet::from_seed_for_test(LedgerNetwork::Regtest, *bob.seed_bytes());
+        assert_eq!(bob_mixed.scan_transfer(&shield.pt).unwrap(), 0);
+        assert_eq!(
+            bob_mixed.scan_transfer(&mixed_pt).unwrap(),
+            1,
+            "malformed memo record must be skipped so valid sibling memo is still discovered"
+        );
+        assert_eq!(bob_mixed.notes.len(), 1);
+        assert_eq!(bob_mixed.notes[0].amount, 40_000_000);
 
         // 5. Reorg reconciliation: simulate the transfer tx being reorged out!
         // Only shield's 2 leaves survive on chain, with no spent nullifiers.
