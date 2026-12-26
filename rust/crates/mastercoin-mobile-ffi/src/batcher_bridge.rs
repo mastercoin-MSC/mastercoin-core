@@ -14,8 +14,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use mastercoin_batcher::{
-    encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2, solve_pow, verify_tx_view_key,
-    TxViewKey, ENVELOPE_V2_LEN, MAX_SENDER_TAG_LEN,
+    encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2, scan_envelope_v2_verified,
+    solve_pow, verify_tx_view_key, TxViewKey, ENVELOPE_V2_LEN, MAX_SENDER_TAG_LEN,
 };
 use mastercoin_ledger_core::LedgerNetwork;
 use mastercoin_shielded::zeroize::zeroize_bytes;
@@ -26,7 +26,7 @@ use mastercoin_wire::hex;
 use crate::{json_escape, json_str, json_u64};
 
 const BATCHER_HTTP_TIMEOUT_SECS: u64 = 15;
-const MAX_BATCHER_RESP_BYTES: usize = 512 * 1024;
+const MAX_BATCHER_RESP_BYTES: usize = 768 * 1024;
 const MOBILE_POW_MAX_ITERS: u64 = 16_000_000;
 
 fn parse_host_port(raw: &str) -> Result<(String, u16), String> {
@@ -467,7 +467,32 @@ pub(crate) fn mcpm2_scan_impl(params_json: &str) -> Result<String, String> {
         }
     };
 
-    let res = scan_envelope_v2(&view_sk, &recipient_vpk, &env_bytes, &commitment);
+    let pk_hash_opt = if json_str(params_json, "recipient_pk_hash_hex").is_some() {
+        let pk_bytes = match parse_hex_32(params_json, "recipient_pk_hash_hex") {
+            Ok(v) => v,
+            Err(e) => {
+                zeroize_bytes(&mut view_sk);
+                return Err(e);
+            }
+        };
+        match StarkDigest::from_bytes(&pk_bytes) {
+            Ok(d) => Some(d),
+            Err(_) => {
+                zeroize_bytes(&mut view_sk);
+                return Err(
+                    "recipient_pk_hash_hex must be canonical BabyBear field elements".into(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let res = if let Some(ref pk_hash) = pk_hash_opt {
+        scan_envelope_v2_verified(&view_sk, &recipient_vpk, pk_hash, &env_bytes, &commitment)
+    } else {
+        scan_envelope_v2(&view_sk, &recipient_vpk, &env_bytes, &commitment)
+    };
     zeroize_bytes(&mut view_sk);
 
     match res? {
