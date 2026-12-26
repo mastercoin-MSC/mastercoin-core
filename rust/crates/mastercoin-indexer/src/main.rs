@@ -35,10 +35,17 @@ Usage:
 }
 
 fn save_snapshot_atomic(state: &mastercoin_indexer::OmniState, path: &str) -> Result<(), String> {
+    use std::io::Write;
     let bytes = state.to_snapshot_bytes();
     let tmp_path = format!("{}.tmp.{}", path, std::process::id());
-    std::fs::write(&tmp_path, &bytes)
-        .map_err(|e| format!("failed to write temp snapshot '{}': {}", tmp_path, e))?;
+    {
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create temp snapshot '{}': {}", tmp_path, e))?;
+        if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to write/sync temp snapshot '{}': {}", tmp_path, e));
+        }
+    }
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("failed to commit snapshot '{}': {}", path, e));
@@ -186,6 +193,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         if h > 1 {
             indexer.state.pq_recovery.min_indexed_height = h;
             indexer.state.voting.min_indexed_height = h;
+            indexer.state.ductor_witness.min_indexed_height = h;
             indexer.state.query_indexed_from_height = h;
         }
         h
