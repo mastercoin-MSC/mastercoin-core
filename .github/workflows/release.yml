@@ -1,5 +1,5 @@
 # Release binary packaging for Mastercoin Core (omnicored, omnicore-cli,
-# omnicore-tx, Mastercoin-Qt / omnicore-qt, and mastercoin-shielded).
+# bitcoin-tx, bitcoin-wallet, Mastercoin-Qt / omnicore-qt, and Rust suite).
 #
 # Runs on:
 #   - Pushing a version tag matching `v*` (publishes a Draft GitHub Release)
@@ -17,6 +17,11 @@ on:
         description: 'Version label for tarballs (defaults to short SHA)'
         required: false
         default: ''
+      include_macos:
+        description: 'Run macos-latest arm64 build (set false if GitHub macOS runner queue is degraded)'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -136,6 +141,7 @@ jobs:
             dist/*.sha256
 
   build-macos-arm64:
+    if: github.event_name != 'workflow_dispatch' || inputs.include_macos != false
     runs-on: macos-latest
     timeout-minutes: 120
     env:
@@ -375,8 +381,18 @@ jobs:
 
   publish:
     needs: [build-linux-x86_64, build-macos-arm64, build-windows-x86_64]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.build-linux-x86_64.result == 'success' &&
+      needs.build-windows-x86_64.result == 'success'
     runs-on: ubuntu-24.04
     steps:
+      - name: Warn if macOS arm64 bundle was not produced
+        if: needs.build-macos-arm64.result != 'success'
+        run: |
+          echo "::warning::build-macos-arm64 ended with '${{ needs.build-macos-arm64.result }}'; combined bundle includes Linux + Windows only. Build & attach macOS arm64 locally via contrib/mastercoin/tools/bundle_macos_release.sh before publishing."
+
       - name: Download all available release artifacts
         uses: actions/download-artifact@v8
         with:
