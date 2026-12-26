@@ -790,7 +790,19 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
         }
 
         if (inputLineFunc) {
-            if (inputLineFunc(line) < 0) {
+            // The per-type parsers convert file content with
+            // boost::lexical_cast; a corrupt, truncated, or
+            // version-skewed state file must fail the load cleanly
+            // (res = -1, the same outcome as any other unreadable
+            // state) instead of letting boost::bad_lexical_cast
+            // escape into node init and crash the node.
+            try {
+                if (inputLineFunc(line) < 0) {
+                    res = -1;
+                    break;
+                }
+            } catch (const boost::bad_lexical_cast&) {
+                PrintToLog("File %s has an unparseable numeric field in line: %s\n", filename, line);
                 res = -1;
                 break;
             }
