@@ -11,6 +11,7 @@
 //! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`) and counterparty-signed
 //!   `TradeReceipt` (§1.7 / issue #70)
 
+pub mod commerce_link;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
