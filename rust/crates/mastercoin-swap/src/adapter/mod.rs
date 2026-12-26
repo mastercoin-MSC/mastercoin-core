@@ -9,6 +9,7 @@
 pub mod evm;
 pub mod evm_rpc;
 pub mod solana;
+pub mod utxo;
 
 use crate::swap_leg::SwapError;
 
