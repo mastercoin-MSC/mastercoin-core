@@ -1,12 +1,307 @@
 (function () {
   "use strict";
 
+  const PERPS_HALT_BLOCKS = 144n;
+  const MAX_CLASS_C_SCRIPT_BYTES = 83;
+  const MAX_DCAN_ENTRIES = 50000;
+
+  function parseHexStrict(raw) {
+    if (typeof raw !== "string") {
+      throw new Error("Expected hex string");
+    }
+    const clean = raw.trim().replace(/^0x/i, "");
+    if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+      throw new Error("Invalid even-length hex string");
+    }
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < out.length; i += 1) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  function bytesToHex(bytes) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      s += bytes[i].toString(16).padStart(2, "0");
+    }
+    return s;
+  }
+
+  function readU16BE(b, off) {
+    return (b[off] << 8) | b[off + 1];
+  }
+
+  function readU32BE(b, off) {
+    return (
+      ((b[off] << 24) >>> 0) +
+      (b[off + 1] << 16) +
+      (b[off + 2] << 8) +
+      b[off + 3]
+    );
+  }
+
+  function readU48BE(b, off) {
+    let v = 0n;
+    for (let i = 0; i < 6; i += 1) {
+      v = (v << 8n) | BigInt(b[off + i]);
+    }
+    return v;
+  }
+
+  function readU64BE(b, off) {
+    let v = 0n;
+    for (let i = 0; i < 8; i += 1) {
+      v = (v << 8n) | BigInt(b[off + i]);
+    }
+    return v;
+  }
+
+  function asciiMatches(bytes, off, tag) {
+    if (bytes.length < off + tag.length) return false;
+    for (let i = 0; i < tag.length; i += 1) {
+      if (bytes[off + i] !== tag.charCodeAt(i)) return false;
+    }
+    return true;
+  }
+
+  function unwrapClassCAnyData(bytes) {
+    if (bytes.length < 2 || bytes[0] !== 0x6a) {
+      return { framing: "raw_payload", payload: bytes, script_bytes: null };
+    }
+    if (bytes.length > MAX_CLASS_C_SCRIPT_BYTES) {
+      throw new Error(
+        "Class C OP_RETURN scriptPubKey exceeds Bitcoin Core 83-byte standardness limit"
+      );
+    }
+    const pushOp = bytes[1];
+    let dataStart;
+    let pushLen;
+    if (pushOp >= 1 && pushOp <= 75) {
+      pushLen = pushOp;
+      dataStart = 2;
+    } else if (pushOp === 0x4c) {
+      if (bytes.length < 3) {
+        throw new Error("Truncated OP_PUSHDATA1 in Class C scriptPubKey");
+      }
+      pushLen = bytes[2];
+      if (pushLen < 76) {
+        throw new Error("Non-minimal OP_PUSHDATA1 encoding in Class C scriptPubKey");
+      }
+      dataStart = 3;
+    } else {
+      throw new Error("Unsupported or non-minimal push opcode in Class C OP_RETURN");
+    }
+    if (dataStart + pushLen !== bytes.length) {
+      throw new Error("Trailing or truncated bytes in Class C OP_RETURN push");
+    }
+    const omni = bytes.subarray(dataStart);
+    if (omni.length < 8 || !asciiMatches(omni, 0, "omni")) {
+      throw new Error("Class C OP_RETURN missing 'omni' 4-byte prefix");
+    }
+    const ver = readU16BE(omni, 4);
+    const txType = readU16BE(omni, 6);
+    if (ver !== 0 || txType !== 200) {
+      throw new Error(
+        `Class C OP_RETURN is not AnyData (ver=0, type=200): got ver=${ver}, type=${txType}`
+      );
+    }
+    return {
+      framing: "class_c_anydata_type_200",
+      payload: omni.subarray(8),
+      script_bytes: bytes.length,
+    };
+  }
+
+  function evaluatePerpsHalt(lastAnchorHeight, tipHeight, equivocationObserved) {
+    const lastH = BigInt(lastAnchorHeight);
+    const tipH = BigInt(tipHeight);
+    if (lastH < 0n || tipH < 0n) {
+      throw new Error("Block heights must be non-negative integers");
+    }
+    const blocksSince = tipH >= lastH ? tipH - lastH : 0n;
+    const stale = blocksSince >= PERPS_HALT_BLOCKS;
+    const equiv = Boolean(equivocationObserved);
+    const halted = stale || equiv;
+    const reason = equiv
+      ? "equivocation_conflicting_state_root"
+      : stale
+        ? "stale_anchor_144_blocks"
+        : "active";
+    return {
+      halted,
+      unilateral_force_exit_open: halted,
+      blocks_since_anchor: blocksSince.toString(),
+      halt_threshold_blocks: PERPS_HALT_BLOCKS.toString(),
+      reason,
+    };
+  }
+
+  function verifyL1AnchorHex(rawHex, opts) {
+    const options = opts || {};
+    const rawBytes = parseHexStrict(rawHex);
+    const { framing, payload, script_bytes } = unwrapClassCAnyData(rawBytes);
+
+    if (asciiMatches(payload, 0, "MCPP1")) {
+      if (payload.length !== 76) {
+        throw new Error(`MCPP1 payload must be 76 bytes, got ${payload.length}`);
+      }
+      const version = payload[5];
+      if (version !== 1) {
+        throw new Error(`Unsupported MCPP1 version: ${version}`);
+      }
+      const epoch = readU64BE(payload, 6);
+      const stateRootHex = bytesToHex(payload.subarray(14, 46));
+      const markPrice = readU64BE(payload, 46);
+      const vaultReserves = readU64BE(payload, 54);
+      const insuranceFund = readU64BE(payload, 62);
+      const accountCount = readU32BE(payload, 70);
+      const protocolFeeBps = readU16BE(payload, 74);
+      if (protocolFeeBps !== 0) {
+        throw new Error(`MCPP1 protocol_fee_bps must be 0, got ${protocolFeeBps}`);
+      }
+      const result = {
+        kind: "MCPP1",
+        description: "Mastercoin Private Perps L1 Solvency Checkpoint",
+        framing,
+        payload_bytes: payload.length,
+        script_bytes,
+        version,
+        epoch: epoch.toString(),
+        state_root_hex: stateRootHex,
+        mark_price_e8: markPrice.toString(),
+        vault_reserves_atomic: vaultReserves.toString(),
+        insurance_fund_atomic: insuranceFund.toString(),
+        account_count: accountCount,
+        protocol_fee_bps: protocolFeeBps,
+      };
+      if (
+        options.lastAnchorHeight !== undefined &&
+        options.lastAnchorHeight !== null &&
+        options.lastAnchorHeight !== "" &&
+        options.tipHeight !== undefined &&
+        options.tipHeight !== null &&
+        options.tipHeight !== ""
+      ) {
+        result.halt_status = evaluatePerpsHalt(
+          options.lastAnchorHeight,
+          options.tipHeight,
+          options.equivocationObserved
+        );
+      } else if (options.equivocationObserved) {
+        result.halt_status = evaluatePerpsHalt(0, 0, true);
+      }
+      return result;
+    }
+
+    if (asciiMatches(payload, 0, "MCPR1")) {
+      if (payload.length !== 72) {
+        throw new Error(`MCPR1 payload must be 72 bytes, got ${payload.length}`);
+      }
+      const version = payload[5];
+      if (version !== 1) {
+        throw new Error(`Unsupported MCPR1 version: ${version}`);
+      }
+      const propertyId = readU32BE(payload, 6);
+      if (propertyId === 0) {
+        throw new Error("MCPR1 property_id must be >= 1");
+      }
+      const epoch = readU64BE(payload, 10);
+      if (epoch === 0n) {
+        throw new Error("MCPR1 epoch must be >= 1");
+      }
+      const l1Circulating = readU64BE(payload, 18);
+      const offchainReserves = readU64BE(payload, 26);
+      if (offchainReserves < l1Circulating) {
+        throw new Error("MCPR1 undercollateralized: offchain_reserves < l1_circulating");
+      }
+      const expiryUnix = readU48BE(payload, 34);
+      if (expiryUnix === 0n) {
+        throw new Error("MCPR1 expiry_unix must be >= 1");
+      }
+      const digest = payload.subarray(40, 72);
+      if (digest.every((b) => b === 0)) {
+        throw new Error("MCPR1 attestation_digest cannot be all-zero");
+      }
+      const result = {
+        kind: "MCPR1",
+        description: "Mastercoin Issuer Proof-of-Reserve L1 Anchor",
+        framing,
+        payload_bytes: payload.length,
+        script_bytes,
+        version,
+        property_id: propertyId,
+        epoch: epoch.toString(),
+        l1_circulating_atomic: l1Circulating.toString(),
+        offchain_reserves_atomic: offchainReserves.toString(),
+        surplus_atomic: (offchainReserves - l1Circulating).toString(),
+        expiry_unix: expiryUnix.toString(),
+        attestation_digest_hex: bytesToHex(digest),
+      };
+      if (
+        options.nowUnix !== undefined &&
+        options.nowUnix !== null &&
+        options.nowUnix !== ""
+      ) {
+        const now = BigInt(options.nowUnix);
+        result.expired = now >= expiryUnix;
+      }
+      return result;
+    }
+
+    if (asciiMatches(payload, 0, "DCAN")) {
+      if (payload.length !== 65) {
+        throw new Error(`DCAN payload must be 65 bytes, got ${payload.length}`);
+      }
+      const version = payload[4];
+      if (version !== 1) {
+        throw new Error(`Unsupported DCAN version: ${version}`);
+      }
+      const epochSeq = readU64BE(payload, 5);
+      if (epochSeq === 0n) {
+        throw new Error("DCAN epoch_seq must be >= 1");
+      }
+      const entryCount = readU32BE(payload, 13);
+      if (entryCount === 0 || entryCount > MAX_DCAN_ENTRIES) {
+        throw new Error(`DCAN entry_count out of bounds (1..=${MAX_DCAN_ENTRIES}): ${entryCount}`);
+      }
+      const merkleRootHex = bytesToHex(payload.subarray(17, 49));
+      const profileDigestHex = bytesToHex(payload.subarray(49, 65));
+      return {
+        kind: "DCAN",
+        description: "Mastercoin Ductor RFC 9162 Transparency Anchor",
+        framing,
+        payload_bytes: payload.length,
+        script_bytes,
+        version,
+        epoch_seq: epochSeq.toString(),
+        entry_count: entryCount,
+        merkle_root_hex: merkleRootHex,
+        profile_digest_hex: profileDigestHex,
+      };
+    }
+
+    throw new Error("Unrecognized Bitcoin L1 anchor magic (expected MCPP1, MCPR1, or DCAN)");
+  }
+
+  if (typeof globalThis !== "undefined") {
+    globalThis.__mastercoinUiL1Anchor = {
+      verifyL1AnchorHex,
+      evaluatePerpsHalt,
+    };
+  }
+
+  if (typeof document === "undefined") {
+    return;
+  }
+
   const tabs = [
     { btn: "tab-btn-gasless", panel: "panel-gasless" },
     { btn: "tab-btn-escrow", panel: "panel-escrow" },
     { btn: "tab-btn-treasury", panel: "panel-treasury" },
     { btn: "tab-btn-swap", panel: "panel-swap" },
     { btn: "tab-btn-shielded", panel: "panel-shielded" },
+    { btn: "tab-btn-l1-anchor", panel: "panel-l1-anchor" },
   ];
 
   tabs.forEach(({ btn, panel }) => {
@@ -735,6 +1030,68 @@
         );
       } catch (err) {
         setText("sh-st-status", "Send failed");
+        errBox.textContent = err.message;
+        errBox.hidden = false;
+      }
+    });
+  }
+
+  const laForm = document.getElementById("l1-anchor-form");
+  if (laForm) {
+    laForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const errBox = document.getElementById("la-error");
+      errBox.hidden = true;
+      try {
+        const hexInput = document.getElementById("la-payload-hex").value.trim();
+        const nowUnix = document.getElementById("la-now-unix").value.trim();
+        const lastHeight = document.getElementById("la-last-height").value.trim();
+        const tipHeight = document.getElementById("la-tip-height").value.trim();
+        const equiv = document.getElementById("la-equivocation").checked;
+        const parsed = verifyL1AnchorHex(hexInput, {
+          nowUnix: nowUnix || undefined,
+          lastAnchorHeight: lastHeight || undefined,
+          tipHeight: tipHeight || undefined,
+          equivocationObserved: equiv,
+        });
+        setText("la-st-kind", `${parsed.kind} — ${parsed.description}`);
+        setText(
+          "la-st-framing",
+          parsed.script_bytes
+            ? `${parsed.framing} (${parsed.script_bytes} B script / ${parsed.payload_bytes} B payload)`
+            : `${parsed.framing} (${parsed.payload_bytes} B payload)`
+        );
+        if (parsed.kind === "MCPP1") {
+          const status = parsed.halt_status
+            ? parsed.halt_status.halted
+              ? `HALTED (${parsed.halt_status.reason}) · Force-Exit OPEN`
+              : `ACTIVE (${parsed.halt_status.blocks_since_anchor}/144 blocks) · 0 bps protocol fee`
+            : "VALID · 0 bps protocol fee";
+          setText("la-st-status", status);
+          setText("la-st-digest", parsed.state_root_hex);
+        } else if (parsed.kind === "MCPR1") {
+          const expLabel =
+            parsed.expired === undefined
+              ? "Expiry not checked"
+              : parsed.expired
+                ? "EXPIRED"
+                : "CURRENT";
+          setText(
+            "la-st-status",
+            `Property #${parsed.property_id} · Surplus ${parsed.surplus_atomic} atomic · ${expLabel}`
+          );
+          setText("la-st-digest", parsed.attestation_digest_hex);
+        } else {
+          setText(
+            "la-st-status",
+            `Epoch ${parsed.epoch_seq} · ${parsed.entry_count} entries`
+          );
+          setText("la-st-digest", parsed.merkle_root_hex);
+        }
+        setText("la-out-json", JSON.stringify(parsed, null, 2));
+      } catch (err) {
+        setText("la-st-kind", "Invalid anchor");
+        setText("la-st-status", "Verification rejected");
         errBox.textContent = err.message;
         errBox.hidden = false;
       }

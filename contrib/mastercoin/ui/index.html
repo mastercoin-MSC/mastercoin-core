@@ -38,6 +38,9 @@
       <button type="button" class="mode-tab" role="tab" id="tab-btn-shielded" aria-selected="false" aria-controls="panel-shielded">
         5. Shielded Privacy (PQ)
       </button>
+      <button type="button" class="mode-tab" role="tab" id="tab-btn-l1-anchor" aria-selected="false" aria-controls="panel-l1-anchor">
+        6. Verify L1 Anchor
+      </button>
     </nav>
 
     <main>
@@ -534,6 +537,65 @@
             <div class="code-drawer" id="sh-out-json">Enter your local wallet daemon URL and Bearer token, then click "Load PQ Address &amp; Sync Pool".</div>
             <div class="honesty-note">
               <strong>Post-Quantum &amp; Metadata Guarantee:</strong> Note envelopes are encrypted with hybrid <code>ML-KEM-768 + X25519</code> for harvest-now-decrypt-later protection. Spend proofs use single-nullifier Triptych rings with recency-weighted decoys; enabling Shuffled Epoch Batching decorrelates submission timestamps on the pool.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 6: OFFLINE BITCOIN L1 ANCHOR INSPECTOR -->
+      <section id="panel-l1-anchor" class="panel-section" role="tabpanel" aria-labelledby="tab-btn-l1-anchor" hidden>
+        <div class="two-col-layout">
+          <div class="surface-card">
+            <h2>Offline Bitcoin L1 Anchor Verifier</h2>
+            <p class="card-lead">
+              Decode and audit raw Mastercoin Bitcoin L1 <code>OP_RETURN</code> commitments locally in your browser with zero network calls: <code>MCPP1</code> (76&nbsp;B Perps solvency), <code>MCPR1</code> (72&nbsp;B issuer Proof-of-Reserve), and <code>DCAN</code> (65&nbsp;B Ductor epoch anchor), or a full standard Bitcoin Class C <code>AnyData</code> (Type&nbsp;200) <code>scriptPubKey</code> (&le;&nbsp;83&nbsp;B).
+            </p>
+            <form id="l1-anchor-form" class="field-stack">
+              <div class="field-group">
+                <label for="la-payload-hex">Anchor Payload or Class C <code>OP_RETURN</code> Script Hex</label>
+                <textarea id="la-payload-hex" class="mono-input" rows="4" placeholder="Paste raw MCPP1 / MCPR1 / DCAN hex or 6a... Class C scriptPubKey hex" required></textarea>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="la-now-unix">Reference Unix Time (Optional · for <code>MCPR1</code> expiry)</label>
+                  <input id="la-now-unix" type="number" min="0" placeholder="Leave blank to skip expiry check" />
+                </div>
+                <div class="field-group">
+                  <label for="la-last-height">Last Anchor Height (Optional · for <code>MCPP1</code> halt)</label>
+                  <input id="la-last-height" type="number" min="0" placeholder="e.g. 900000" />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="la-tip-height">Current Bitcoin Tip Height (Optional · 144-block halt)</label>
+                  <input id="la-tip-height" type="number" min="0" placeholder="e.g. 900144" />
+                </div>
+                <div class="field-group" style="justify-content:flex-end;">
+                  <label style="display:flex;align-items:center;gap:8px;font-size:0.86rem;color:var(--ink-secondary);cursor:pointer;">
+                    <input id="la-equivocation" type="checkbox" />
+                    <span>Conflicting State Root Observed (Equivocation)</span>
+                  </label>
+                </div>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn-primary" id="btn-verify-l1-anchor">Verify L1 Anchor Offline</button>
+              </div>
+            </form>
+            <div id="la-error" class="error-box" hidden></div>
+          </div>
+
+          <div class="surface-card">
+            <h2>Verified Bitcoin L1 Commitment</h2>
+            <p class="card-lead">All 64-bit amounts and epochs are decoded with exact <code>BigInt</code> precision.</p>
+            <ul class="spec-list">
+              <li class="spec-item"><span class="spec-label">Anchor Kind</span><span class="spec-val" id="la-st-kind">—</span></li>
+              <li class="spec-item"><span class="spec-label">Framing</span><span class="spec-val" id="la-st-framing">—</span></li>
+              <li class="spec-item"><span class="spec-label">Status / Policy</span><span class="spec-val" id="la-st-status">Awaiting hex input</span></li>
+              <li class="spec-item"><span class="spec-label">Primary Root / Digest</span><span class="spec-val" id="la-st-digest">—</span></li>
+            </ul>
+            <div class="code-drawer" id="la-out-json">Paste an MCPP1, MCPR1, or DCAN hex commitment and click "Verify L1 Anchor Offline".</div>
+            <div class="honesty-note">
+              <strong>Zero-trust offline guarantee:</strong> Verification runs 100% client-side with strict minimal-push Class C checks, zero-protocol-fee enforcement (<code>MCPP1</code>), reserve coverage checks (<code>MCPR1</code>), and 144-block unilateral Perps halt detection.
             </div>
           </div>
         </div>
