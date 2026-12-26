@@ -1,0 +1,70 @@
+// Mastercoin in-page dApp provider (window.mastercoin).
+// Injected into the page world by content.js; communicates only via scoped
+// window.postMessage requests with random request IDs.
+
+(() => {
+  if (window.mastercoin && window.mastercoin.isMastercoin) return;
+
+  const CHANNEL = "mastercoin-provider-v1";
+  const pending = new Map();
+
+  function nextId() {
+    const buf = new Uint8Array(12);
+    crypto.getRandomValues(buf);
+    return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    const msg = event.data;
+    if (!msg || msg.channel !== CHANNEL || msg.direction !== "from-extension") return;
+    const entry = pending.get(msg.id);
+    if (!entry) return;
+    pending.delete(msg.id);
+    clearTimeout(entry.timer);
+    if (msg.ok) {
+      entry.resolve(msg.result);
+    } else {
+      entry.reject(new Error(msg.error || "Mastercoin provider error"));
+    }
+  });
+
+  function request({ method, params = {} } = {}) {
+    if (typeof method !== "string" || !method) {
+      return Promise.reject(new Error("method must be a non-empty string"));
+    }
+    const id = nextId();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("Mastercoin provider request timed out"));
+      }, 60_000);
+      pending.set(id, { resolve, reject, timer });
+      window.postMessage(
+        { channel: CHANNEL, direction: "from-page", id, method, params },
+        window.location.origin
+      );
+    });
+  }
+
+  const provider = Object.freeze({
+    isMastercoin: true,
+    version: "0.1.0",
+    request,
+    connect: () => request({ method: "mastercoin_connect" }),
+    getAddress: () => request({ method: "mastercoin_getAddress" }),
+    classifyAddress: (address) =>
+      request({ method: "mastercoin_classifyAddress", params: { address } }),
+    buildPaymentUri: (params) =>
+      request({ method: "mastercoin_buildPaymentUri", params }),
+    disconnect: () => request({ method: "mastercoin_disconnect" }),
+  });
+
+  Object.defineProperty(window, "mastercoin", {
+    value: provider,
+    writable: false,
+    configurable: false,
+  });
+
+  window.dispatchEvent(new Event("mastercoin#initialized"));
+})();
