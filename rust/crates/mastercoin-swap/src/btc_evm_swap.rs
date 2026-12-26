@@ -212,6 +212,13 @@ pub fn derive_btc_evm_lock_bundle(
     let evm_chain = chain_by_id(terms.evm_chain_id).ok_or_else(|| {
         SwapError::InvalidState(format!("unsupported evm_chain_id {}", terms.evm_chain_id))
     })?;
+    let btc_is_mainnet = terms.btc_network == TaprootNetwork::Mainnet;
+    if btc_is_mainnet != evm_chain.mainnet {
+        return Err(SwapError::InvalidState(format!(
+            "refusing cross-network swap pairing {:?} BTC with {} (chain_id={}, mainnet={})",
+            terms.btc_network, evm_chain.name, evm_chain.chain_id, evm_chain.mainnet
+        )));
+    }
     let min_remaining = validate_btc_evm_timelocks(
         terms.btc_network,
         evm_chain,
@@ -300,7 +307,21 @@ pub fn evm_depositor_lock_asset(
     })
 }
 
+/// Step 1b (EVM Depositor / Alice): call `setReady(swap)` on `MastercoinXmrEvmSwap.sol`
+/// to transition the escrow from `Stage.Pending` to `Stage.Ready` so Alice can no longer
+/// early-abort `refund()` before `t0`. Required before Bob locks BTC if `now < t0`.
+pub fn evm_depositor_mark_ready(
+    evm_adapter: &EvmAdapter,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+) -> Result<String, SwapError> {
+    evm_adapter
+        .signal_xmr_locked_ready(&bundle.evm_params, evm_handle)?
+        .ok_or_else(|| SwapError::InvalidState("EVM setReady returned no tx hash".into()))
+}
+
 /// Step 2 (BTC Locker / Bob): verify Alice's Arbitrum/EVM escrow lock is finalized (`safe`)
+/// and irrevocable (`Stage.Ready`, or `Stage.Pending` with `finalized_block.timestamp >= t0`),
 /// with matching `secp256k1` commitments and sufficient remaining claim window BEFORE funding
 /// Bitcoin into the aggregate Taproot lock.
 #[allow(clippy::too_many_arguments)]

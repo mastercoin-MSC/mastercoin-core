@@ -280,12 +280,13 @@ impl EvmAdapter {
         decode_abi_u128(&raw)
     }
 
-    fn sign_and_send_to(
+    fn sign_and_send_to_with_nonce(
         &self,
         to: [u8; 20],
         calldata: Vec<u8>,
         value_wei: u128,
         gas_limit: u64,
+        explicit_nonce: Option<u64>,
     ) -> Result<String, SwapError> {
         let (sk, sender) = self.require_signer()?;
         let rpc = self.rpc_client();
@@ -296,7 +297,10 @@ impl EvmAdapter {
                 chain_id, self.chain.chain_id
             )));
         }
-        let nonce = rpc.eth_get_transaction_count(&sender)?;
+        let nonce = match explicit_nonce {
+            Some(n) => n,
+            None => rpc.eth_get_transaction_count(&sender)?,
+        };
         let gas_price = rpc.eth_gas_price()?;
         // L2 rollups (Arbitrum/Base/Optimism) routinely price gas at 0.01-0.1 gwei;
         // avoid a 1 gwei floor that would overpay 10x-100x on Arbitrum.
@@ -320,18 +324,25 @@ impl EvmAdapter {
         rpc.eth_send_raw_transaction(&raw)
     }
 
+    fn sign_and_send_to(
+        &self,
+        to: [u8; 20],
+        calldata: Vec<u8>,
+        value_wei: u128,
+        gas_limit: u64,
+    ) -> Result<String, SwapError> {
+        self.sign_and_send_to_with_nonce(to, calldata, value_wei, gas_limit, None)
+    }
+
     fn sign_and_send(&self, calldata: Vec<u8>, value_wei: u128) -> Result<String, SwapError> {
         self.sign_and_send_to(self.escrow, calldata, value_wei, self.gas_limit)
     }
 
-    /// Ensure ERC-20 `allowance(signer, self.escrow) >= required_amount`.
-    /// Handles legacy USDT's non-zero-to-non-zero approve revert quirk by resetting
-    /// allowance to `0` first when `0 < current < required_amount`. Returns any
-    /// broadcast approval tx hashes (empty if allowance was already sufficient).
-    pub fn ensure_erc20_allowance(
+    fn ensure_erc20_allowance_with_nonce(
         &self,
         token: &[u8; 20],
         required_amount: u128,
+        next_nonce: &mut Option<u64>,
     ) -> Result<Vec<String>, SwapError> {
         if *token == [0u8; 20] || required_amount == 0 {
             return Ok(Vec::new());
@@ -343,38 +354,115 @@ impl EvmAdapter {
         if current >= required_amount {
             return Ok(Vec::new());
         }
+        let mut nonce = match *next_nonce {
+            Some(n) => n,
+            None => rpc.eth_get_transaction_count(&sender)?,
+        };
         let mut txs = Vec::new();
         if current > 0 {
-            let reset_tx = self.sign_and_send_to(
+            let reset_tx = self.sign_and_send_to_with_nonce(
                 *token,
                 abi_encode_erc20_approve(&self.escrow, 0),
                 0,
                 100_000,
+                Some(nonce),
             )?;
+            nonce = nonce.checked_add(1).ok_or_else(|| SwapError::InvalidState("EVM nonce overflow".into()))?;
             txs.push(reset_tx);
         }
-        let approve_tx = self.sign_and_send_to(
+        let approve_tx = self.sign_and_send_to_with_nonce(
             *token,
             abi_encode_erc20_approve(&self.escrow, required_amount),
             0,
             100_000,
+            Some(nonce),
         )?;
+        nonce = nonce.checked_add(1).ok_or_else(|| SwapError::InvalidState("EVM nonce overflow".into()))?;
         txs.push(approve_tx);
+        *next_nonce = Some(nonce);
         Ok(txs)
     }
 
-    /// Approve ERC-20 allowance if needed (USDT-safe) and lock into `MastercoinXmrEvmSwap`.
+    /// Ensure ERC-20 `allowance(signer, self.escrow) >= required_amount`.
+    /// Handles legacy USDT's non-zero-to-non-zero approve revert quirk by resetting
+    /// allowance to `0` first when `0 < current < required_amount`, assigning
+    /// deterministic sequential nonces so load-balanced RPCs cannot collide.
+    pub fn ensure_erc20_allowance(
+        &self,
+        token: &[u8; 20],
+        required_amount: u128,
+    ) -> Result<Vec<String>, SwapError> {
+        let mut next_nonce = None;
+        self.ensure_erc20_allowance_with_nonce(token, required_amount, &mut next_nonce)
+    }
+
+    fn fund_counterparty_lock_with_nonce(
+        &self,
+        p: &EvmLockParams,
+        explicit_nonce: Option<u64>,
+    ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
+        self.validate_params(p)?;
+        let (_, sender) = self.require_signer()?;
+        if sender != p.depositor {
+            return Err(SwapError::InvalidState(format!(
+                "signer address 0x{} != depositor 0x{}",
+                hex::encode(&sender),
+                hex::encode(&p.depositor)
+            )));
+        }
+        let rpc = self.rpc_client();
+        let nonce_raw = rpc.eth_call(&self.escrow, &abi_encode_next_nonce_query(), "latest")?;
+        if nonce_raw.len() < 32 {
+            return Err(SwapError::Rpc("short ABI response for nextNonce()".into()));
+        }
+        let escrow_nonce = u64::from_be_bytes(nonce_raw[24..32].try_into().unwrap());
+        let tuple = Self::swap_tuple(p, escrow_nonce);
+        let swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+
+        let calldata = abi_encode_lock(
+            &p.recipient,
+            &p.asset,
+            p.amount_atomic,
+            &p.claim_commitment,
+            &p.refund_commitment,
+            p.t0,
+            p.t1,
+        );
+        let value_wei = if p.asset == [0u8; 20] {
+            p.amount_atomic
+        } else {
+            0
+        };
+        let tx_hash =
+            self.sign_and_send_to_with_nonce(self.escrow, calldata, value_wei, self.gas_limit, explicit_nonce)?;
+        let latest = rpc.eth_get_block_by_tag("latest")?;
+        let handle = EvmLockHandle {
+            swap_id,
+            nonce: escrow_nonce,
+            lock_tx_hash: tx_hash,
+            lock_block: latest.number,
+        };
+        let env = CounterpartyJournalEnvelope::Evm(EvmJournalState {
+            params: p.clone(),
+            handle: Some(handle.clone()),
+        });
+        Ok((handle, env))
+    }
+
+    /// Approve ERC-20 allowance if needed (USDT-safe, monotonic sequential nonces)
+    /// and lock into `MastercoinXmrEvmSwap`.
     pub fn fund_erc20_lock_with_approve(
         &self,
         p: &EvmLockParams,
     ) -> Result<(Vec<String>, EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
         self.validate_params(p)?;
+        let mut next_nonce = None;
         let approval_txs = if p.asset != [0u8; 20] {
-            self.ensure_erc20_allowance(&p.asset, p.amount_atomic)?
+            self.ensure_erc20_allowance_with_nonce(&p.asset, p.amount_atomic, &mut next_nonce)?
         } else {
             Vec::new()
         };
-        let (handle, env) = self.fund_counterparty_lock(p)?;
+        let (handle, env) = self.fund_counterparty_lock_with_nonce(p, next_nonce)?;
         Ok((approval_txs, handle, env))
     }
 
@@ -383,7 +471,9 @@ impl EvmAdapter {
     /// - `ethAddr(expected_claim_pt) == p.claim_commitment`
     /// - `ethAddr(expected_refund_pt) == p.refund_commitment`
     /// - canonical `computeSwapId` parity and `eth_chainId` match
-    /// - finalized (`safe` / `finalized`) block inclusion & active `Pending|Ready` stage
+    /// - finalized (`safe` / `finalized`) block inclusion
+    /// - **irrevocable claim window (closes `Stage.Pending && now < t0` early-abort theft)**:
+    ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0`)
     /// - remaining claim window before `t1` is at least `min_remaining_to_t1_secs`
     pub fn verify_lock_finalized_same_curve(
         &self,
@@ -429,9 +519,15 @@ impl EvmAdapter {
         }
         let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
         let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
-        if !matches!(stage, EvmSwapStage::Pending | EvmSwapStage::Ready) {
+        let early_refund_closed = match stage {
+            EvmSwapStage::Ready => true,
+            EvmSwapStage::Pending => finalized_blk.timestamp >= p.t0,
+            _ => false,
+        };
+        if !early_refund_closed {
             return Err(SwapError::InvalidState(format!(
-                "EVM swap is not active at '{tag}' block (stage={stage:?})"
+                "EVM swap at '{tag}' block is not irrevocably claimable (stage={stage:?}, finalized_timestamp={}, t0={}); require Stage::Ready or timestamp >= t0 before funding BTC",
+                finalized_blk.timestamp, p.t0
             )));
         }
         if finalized_blk

@@ -29,9 +29,9 @@ use mastercoin_swap::adapter::evm_rpc::{
 use mastercoin_swap::btc_evm_swap::{
     btc_locker_extract_and_claim_evm, btc_locker_presign_claim, btc_locker_refund_btc,
     btc_locker_verify_evm_and_fund_btc, derive_btc_evm_lock_bundle, ensure_safe_btc_claim_window,
-    evm_depositor_lock_asset, evm_depositor_refund_asset, evm_depositor_verify_and_claim_btc,
-    validate_btc_evm_timelocks, BtcEvmSwapTerms, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
-    DEFAULT_BTC_EVM_CSV_BLOCKS,
+    evm_depositor_lock_asset, evm_depositor_mark_ready, evm_depositor_refund_asset,
+    evm_depositor_verify_and_claim_btc, validate_btc_evm_timelocks, BtcEvmSwapTerms,
+    DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::secp340::{mul_g_ct, point_add, AffinePoint, Scalar};
@@ -137,10 +137,58 @@ struct MockArbitrumState {
     usdt_allowance: u128,
     approve_amounts_seen: Vec<u128>,
     lock_tx_count: usize,
+    set_ready_tx_count: usize,
     claim_tx_count: usize,
     refund_tx_count: usize,
     stage: u8, // 0=Invalid, 1=Pending, 2=Ready, 3=Claimed, 4=Refunded
     raw_txs: Vec<Vec<u8>>,
+    raw_tx_nonces_seen: Vec<u64>,
+}
+
+/// Minimal EIP-1559 (type 0x02) RLP decoder extracting the 2nd list element (`nonce`).
+fn decode_eip1559_tx_nonce(raw: &[u8]) -> Option<u64> {
+    if raw.first().copied()? != 0x02 {
+        return None;
+    }
+    let body = &raw[1..];
+    let b0 = *body.first()?;
+    let list_start = if (0xc0..=0xf7).contains(&b0) {
+        1
+    } else if b0 > 0xf7 {
+        1 + (b0 - 0xf7) as usize
+    } else {
+        return None;
+    };
+    let read_item = |buf: &[u8], off: usize| -> Option<(Vec<u8>, usize)> {
+        let lead = *buf.get(off)?;
+        if lead < 0x80 {
+            Some((vec![lead], off + 1))
+        } else if lead <= 0xb7 {
+            let len = (lead - 0x80) as usize;
+            Some((buf.get(off + 1..off + 1 + len)?.to_vec(), off + 1 + len))
+        } else if lead <= 0xbf {
+            let ll = (lead - 0xb7) as usize;
+            let len_bytes = buf.get(off + 1..off + 1 + ll)?;
+            let mut len = 0usize;
+            for &x in len_bytes {
+                len = (len << 8) | (x as usize);
+            }
+            Some((
+                buf.get(off + 1 + ll..off + 1 + ll + len)?.to_vec(),
+                off + 1 + ll + len,
+            ))
+        } else {
+            None
+        }
+    };
+    // Element 0: chain_id, Element 1: nonce
+    let (_, after_chain) = read_item(body, list_start)?;
+    let (nonce_bytes, _) = read_item(body, after_chain)?;
+    let mut n = 0u64;
+    for b in nonce_bytes {
+        n = (n << 8) | (b as u64);
+    }
+    Some(n)
 }
 
 #[derive(Default)]
@@ -177,6 +225,9 @@ fn spawn_mock_arbitrum_and_btc(
     let sel_swaps = hex::encode(&abi_selector("swaps(bytes32)"));
     let sel_lock = hex::encode(&abi_selector(
         "lock(address,address,uint256,address,address,uint64,uint64)",
+    ));
+    let sel_set_ready = hex::encode(&abi_selector(
+        "setReady((address,address,address,uint256,address,address,uint64,uint64,uint256))",
     ));
     let sel_claim = hex::encode(&abi_selector(
         "claim((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
@@ -232,6 +283,9 @@ fn spawn_mock_arbitrum_and_btc(
             let raw_clean = raw_hex.strip_prefix("0x").unwrap_or(&raw_hex);
             let raw_bytes = hex::decode(raw_clean).expect("valid raw evm tx hex");
             let tx_hash = hex::encode(&sha256(&raw_bytes));
+            if let Some(n) = decode_eip1559_tx_nonce(&raw_bytes) {
+                st.raw_tx_nonces_seen.push(n);
+            }
             st.raw_txs.push(raw_bytes);
 
             if raw_clean.contains(&sel_approve) {
@@ -247,6 +301,10 @@ fn spawn_mock_arbitrum_and_btc(
                 st.lock_tx_count += 1;
                 st.next_nonce += 1;
                 st.stage = 1; // Pending
+                st.block_number += 1;
+            } else if raw_clean.contains(&sel_set_ready) {
+                st.set_ready_tx_count += 1;
+                st.stage = 2; // Ready
                 st.block_number += 1;
             } else if raw_clean.contains(&sel_claim) {
                 st.claim_tx_count += 1;
@@ -420,6 +478,11 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         let st = arb_state.lock().unwrap();
         assert_eq!(st.approve_amounts_seen, vec![0, usdt_amount_atomic]);
         assert_eq!(st.lock_tx_count, 1);
+        assert_eq!(
+            st.raw_tx_nonces_seen,
+            vec![0, 1, 2],
+            "approve(0), approve(amount), and lock() MUST use strictly sequential nonces"
+        );
     }
 
     // Verify canonical computeSwapId parity
@@ -439,7 +502,36 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         compute_evm_swap_id(42161, &escrow, &expected_tuple)
     );
 
-    // Step 2: Bob verifies Alice's Arbitrum USDT lock at `safe` finality tag and locks BTC Taproot
+    // CRITICAL security invariant: while Arbitrum escrow is still Stage.Pending and timestamp < t0,
+    // Alice could early-abort `refund()` on Arbitrum while sweeping Bob's BTC. Bob MUST fail closed!
+    let pending_err = btc_locker_verify_evm_and_fund_btc(
+        &bob_arb,
+        &btc_rpc,
+        &bundle,
+        &lock_receipt.evm_handle,
+        t_pt,
+        r_pt,
+        btc_amount_sats,
+    )
+    .expect_err("Bob MUST refuse to lock BTC while EVM escrow is Pending before t0");
+    assert!(
+        pending_err.to_string().contains("Pending") || pending_err.to_string().contains("setReady"),
+        "expected Pending/setReady error, got: {pending_err}"
+    );
+    assert_eq!(
+        btc_state.lock().unwrap().send_count,
+        0,
+        "no BTC may be sent before EVM escrow is irrevocable"
+    );
+
+    // Step 1b: Alice calls `setReady(swap)` to irrevocably commit the Arbitrum escrow (Stage.Ready)
+    let ready_tx = evm_depositor_mark_ready(&alice_arb, &bundle, &lock_receipt.evm_handle)
+        .expect("Alice setReady must succeed");
+    assert!(ready_tx.starts_with("0x"));
+    assert_eq!(arb_state.lock().unwrap().set_ready_tx_count, 1);
+    assert_eq!(arb_state.lock().unwrap().stage, 2);
+
+    // Step 2: Bob verifies Alice's irrevocable Arbitrum USDT lock at `safe` finality tag and locks BTC Taproot
     let btc_fund = btc_locker_verify_evm_and_fund_btc(
         &bob_arb,
         &btc_rpc,
@@ -611,6 +703,29 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         "maker-solo rogue-key collapse must be refused"
     );
 
+    // 3b. Cross-network pairing guard (Mainnet BTC + Testnet EVM, or Testnet BTC + Mainnet EVM)
+    let mut mixed_btc_main_evm_test = terms.clone();
+    mixed_btc_main_evm_test.evm_chain_id = 421614; // Arbitrum Sepolia (testnet) with Mainnet BTC
+    let mix1 = derive_btc_evm_lock_bundle(
+        &mixed_btc_main_evm_test,
+        mul_g_ct(Scalar::from_u64(4242)),
+        r_pt,
+        now_unix,
+    )
+    .expect_err("Mainnet BTC + Arbitrum Sepolia must be refused");
+    assert!(mix1.to_string().contains("cross-network"), "got: {mix1}");
+
+    let mut mixed_btc_test_evm_main = terms.clone();
+    mixed_btc_test_evm_main.btc_network = TaprootNetwork::Signet; // Signet BTC with Arbitrum One
+    let mix2 = derive_btc_evm_lock_bundle(
+        &mixed_btc_test_evm_main,
+        mul_g_ct(Scalar::from_u64(4242)),
+        r_pt,
+        now_unix,
+    )
+    .expect_err("Signet BTC + Arbitrum One mainnet must be refused");
+    assert!(mix2.to_string().contains("cross-network"), "got: {mix2}");
+
     // 4. EVM RPC CRLF & method injection guards
     let bad_url_rpc = EvmRpcClient::new("http://127.0.0.1:8545\r\nX-Injected: 1");
     assert!(bad_url_rpc.eth_chain_id().is_err());
@@ -643,6 +758,9 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
     let lock_rcpt = evm_depositor_lock_asset(&alice_arb, &bundle).unwrap();
+    // Advance finalized Arbitrum block timestamp to t0 so Stage.Pending is now irrevocable
+    // (early-abort refund window closed on-chain) and Bob may safely lock BTC.
+    arb_state.lock().unwrap().block_timestamp = t0;
     let btc_fund = btc_locker_verify_evm_and_fund_btc(
         &alice_arb,
         &btc_rpc,
