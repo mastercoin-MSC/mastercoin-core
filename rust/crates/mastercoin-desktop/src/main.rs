@@ -25,6 +25,8 @@ fn usage() {
            --socks5 <127.0.0.1:port>         Optional local Tor SOCKS5 proxy for .onion pool & WOT mirror routing (auto-enabled by default when Tor is installed/running)\n\
            --no-auto-tor                     Disable automatic local Tor detection/startup\n\
            --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
+           --batcher-addr <127.0.0.1:port>   Local mastercoin-batcher zero-fee sequencer (default: 127.0.0.1:18900)\n\
+           --batcher-admin-token <secret>    Optional X-Batcher-Admin token for Settle to Bitcoin Now (or env MASTERCOIN_BATCHER_ADMIN_TOKEN; kept server-side)\n\
            --wot-store <path>                Optional persistent Private Web-of-Trust JSON store file\n\
            --wot-cursors <path>              Optional persistent WOT mirror cursor book JSON file\n\
            --wot-mirrors <m1,m2,...>         Optional comma-separated WOT mirrors (.onion requires --socks5)\n\
@@ -73,6 +75,9 @@ fn main() {
     }
     cfg.qsb_rpc_user = std::env::var("MASTERCOIN_RPC_USER").ok();
     cfg.qsb_rpc_pass = std::env::var("MASTERCOIN_RPC_PASS").ok();
+    cfg.batcher_admin_token = std::env::var("MASTERCOIN_BATCHER_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
     cfg.shielded_wallet_file = std::env::var("MASTERCOIN_SHIELDED_WALLET_FILE")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -213,6 +218,22 @@ fn main() {
                     eprintln!("invalid --sponsor-addr '{}': {}", v, e);
                     std::process::exit(2);
                 });
+            }
+            "--batcher-addr" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --batcher-addr");
+                    std::process::exit(2);
+                });
+                cfg.batcher_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --batcher-addr '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            "--batcher-admin-token" => {
+                cfg.batcher_admin_token = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --batcher-admin-token");
+                    std::process::exit(2);
+                }));
             }
             "--wot-store" => {
                 let v = args.next().unwrap_or_else(|| {

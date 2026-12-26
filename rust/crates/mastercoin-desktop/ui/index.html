@@ -463,6 +463,122 @@
             </details>
           </aside>
         </div>
+
+        <!-- ZERO-FEE STARK BATCHER & MCPM2 SELECTIVE DISCLOSURE -->
+        <div class="studio-grid" style="margin-top: 1rem;">
+          <article class="card" id="card-zero-fee-batcher">
+            <div class="card-kicker">Zero-Fee STARK Sequencer · 0 Satoshis User Fee</div>
+            <h3>Zero-Fee Send &amp; Settle to Bitcoin Now</h3>
+            <p class="muted">
+              Submit Plonky3 <code>PrivateTransfer</code> payloads at <strong>0 satoshis</strong> with automatic client micro-PoW,
+              instant off-chain receipts, unilateral Bitcoin L1 escape hatches, and 1-click sponsored Bitcoin settlement.
+            </p>
+            <div class="row" style="align-items: center; gap: 0.5rem; margin-bottom: 0.75rem;">
+              <span class="badge emerald" id="batcher-fee-badge">USER FEE: 0 SAT</span>
+              <span class="badge cyan" id="batcher-status-badge">Batcher: checking…</span>
+              <button class="btn ghost" id="btn-batcher-refresh" type="button">Refresh Batcher</button>
+            </div>
+            <label class="field">
+              <span>Plonky3 <code>PrivateTransfer</code> Wire Hex (auto-solves micro-PoW)</span>
+              <textarea id="batcher-wire-hex" rows="2" placeholder="Paste wire-encoded PrivateTransfer hex..."></textarea>
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Sender Tag (rate-limit bucket)</span>
+                <input id="batcher-sender-tag" type="text" value="desktop-wallet" />
+              </label>
+              <label class="field grow">
+                <span>Funding Deposit ID Hex (optional, 72 hex for Shield)</span>
+                <input id="batcher-funding-id" type="text" placeholder="Optional 36-byte hex" />
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-batcher-submit" type="button">Send Privately (0 Satoshis)</button>
+              <button class="btn ghost" id="btn-batcher-receipt" type="button">Check Receipt</button>
+              <button class="btn ghost" id="btn-batcher-escape" type="button">Export L1 Escape Hatch</button>
+            </div>
+            <label class="field" style="margin-top: 0.75rem;">
+              <span>Last Transfer Digest (64 hex)</span>
+              <input id="batcher-last-digest" type="text" class="mono" placeholder="Auto-filled after zero-fee submit" />
+            </label>
+            <hr style="border-color: rgba(255,255,255,0.08); margin: 0.9rem 0;" />
+            <h4>Sponsored Bitcoin L1 Settlement Anchor</h4>
+            <div class="row">
+              <label class="field grow">
+                <span>Sponsor UTXO Txid (64 hex)</span>
+                <input id="batcher-sponsor-txid" type="text" class="mono" placeholder="64-char hex txid" />
+              </label>
+              <label class="field">
+                <span>Vout</span>
+                <input id="batcher-sponsor-vout" type="number" min="0" value="0" />
+              </label>
+              <label class="field">
+                <span>Value (sats)</span>
+                <input id="batcher-sponsor-value" type="number" min="1000" value="50000" />
+              </label>
+              <label class="field">
+                <span>L1 Fee (sats)</span>
+                <input id="batcher-fee-sats" type="number" min="100" value="500" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Sponsor Change scriptPubKey Hex</span>
+              <input id="batcher-change-spk" type="text" class="mono" placeholder="e.g. 5120..." />
+            </label>
+            <div class="row">
+              <button class="btn" id="btn-batcher-settle-now" type="button">Settle to Bitcoin Now</button>
+            </div>
+            <pre class="out" id="out-batcher">Ready — submit a zero-fee transfer or flush pending transfers to Bitcoin L1.</pre>
+          </article>
+
+          <aside class="card" id="card-mcpm2-envelope">
+            <div class="card-kicker">MCPM2 · 2-Byte View Tag + Janus Proof + TxViewKey</div>
+            <h3>Per-Tx Selective Disclosure (<code>tvk</code>)</h3>
+            <p class="muted">
+              Seal 121-byte <code>MCPM2</code> note envelopes (skips 99.9985% of foreign notes in 1 hash),
+              verify Janus-bound commitments, and hand auditors a single-tx <code>TxViewKey</code> without exposing your account view key.
+            </p>
+            <label class="field">
+              <span>Recipient X25519 Viewing Pubkey (64 hex)</span>
+              <input id="mcpm2-vpk" type="text" class="mono" placeholder="64-char hex X25519 pubkey" />
+            </label>
+            <label class="field">
+              <span>Recipient STARK <code>pk_hash</code> (64 hex)</span>
+              <input id="mcpm2-pk-hash" type="text" class="mono" placeholder="64-char canonical BabyBear digest hex" />
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Asset ID</span>
+                <input id="mcpm2-asset" type="number" min="0" value="1" />
+              </label>
+              <label class="field grow">
+                <span>Amount (atomic)</span>
+                <input id="mcpm2-amount" type="number" min="1" value="100000000" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Note Salt (64 hex)</span>
+              <input id="mcpm2-salt" type="text" class="mono" placeholder="64-char canonical BabyBear digest hex" />
+            </label>
+            <div class="row">
+              <button class="btn" id="btn-mcpm2-seal" type="button">Seal MCPM2 &amp; Export TxViewKey</button>
+              <button class="btn ghost" id="btn-mcpm2-verify-tvk" type="button">Verify TxViewKey Proof</button>
+            </div>
+            <label class="field" style="margin-top: 0.6rem;">
+              <span>Envelope Hex (121 B)</span>
+              <textarea id="mcpm2-env-hex" rows="2" class="mono" placeholder="Auto-filled on seal"></textarea>
+            </label>
+            <label class="field">
+              <span>Commitment Hex (32 B)</span>
+              <input id="mcpm2-cm-hex" type="text" class="mono" placeholder="Auto-filled on seal" />
+            </label>
+            <label class="field">
+              <span>Per-Tx <code>TxViewKey</code> Hex (96 B)</span>
+              <textarea id="mcpm2-tvk-hex" rows="2" class="mono" placeholder="Share ONLY this key with an auditor for 1 tx"></textarea>
+            </label>
+            <pre class="out" id="out-mcpm2">Ready — seal an MCPM2 envelope or verify a per-tx TxViewKey.</pre>
+          </aside>
+        </div>
       </section>
 
       <!-- HARDWARE WALLETS & EXTERNAL SIGNERS -->

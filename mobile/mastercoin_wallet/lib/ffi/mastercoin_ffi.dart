@@ -74,6 +74,15 @@ class MastercoinFfi {
   late final _StrArgDart _buildPaymentUri;
   late final _StrArgDart _walletDetectImport;
   late final _StrArgDart _walletImport;
+  late final _StrArgDart _batcherStatus;
+  late final _StrArgDart _batcherSubmitZeroFee;
+  late final _StrArgDart _batcherSettleNow;
+  late final _StrArgDart _batcherReceipt;
+  late final _StrArgDart _batcherEscape;
+  late final _StrArgDart _mcpm2Seal;
+  late final _StrArgDart _mcpm2Scan;
+  late final _StrArgDart _mcpm2VerifyTvk;
+  late final _StrArgDart _batcherAutoSplitPlan;
 
   MastercoinFfi(this._lib) {
     _allocBytes =
@@ -127,6 +136,24 @@ class MastercoinFfi {
         'mastercoin_mobile_wallet_detect_import');
     _walletImport = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
         'mastercoin_mobile_wallet_import');
+    _batcherStatus = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_batcher_status');
+    _batcherSubmitZeroFee = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_batcher_submit_zero_fee');
+    _batcherSettleNow = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_batcher_settle_now');
+    _batcherReceipt = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_batcher_receipt');
+    _batcherEscape = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_batcher_escape');
+    _mcpm2Seal = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_mcpm2_seal');
+    _mcpm2Scan = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_mcpm2_scan');
+    _mcpm2VerifyTvk = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_mcpm2_verify_tvk');
+    _batcherAutoSplitPlan = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'mastercoin_mobile_batcher_auto_split_plan');
   }
 
   /// Opens `libmastercoin_mobile` for the current platform (iOS staticlib,
@@ -408,4 +435,155 @@ class MastercoinFfi {
     }
     return _callWithStr(jsonEncode(payload), _walletImport);
   }
+
+  Map<String, dynamic> batcherStatus({
+    String batcherAddr = '127.0.0.1:18900',
+    String socks5Proxy = '',
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'batcher_addr': batcherAddr.trim(),
+          'socks5_proxy': socks5Proxy.trim(),
+        }),
+        _batcherStatus,
+      );
+
+  Map<String, dynamic> batcherSubmitZeroFee({
+    required String wireHex,
+    String batcherAddr = '127.0.0.1:18900',
+    String senderTag = 'mobile-wallet',
+    String fundingDepositIdHex = '',
+    String socks5Proxy = '',
+    int? powNonce,
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'batcher_addr': batcherAddr.trim(),
+          'wire_hex': wireHex.trim(),
+          'sender_tag': senderTag.trim(),
+          if (fundingDepositIdHex.trim().isNotEmpty)
+            'funding_deposit_id_hex': fundingDepositIdHex.trim(),
+          if (socks5Proxy.trim().isNotEmpty) 'socks5_proxy': socks5Proxy.trim(),
+          if (powNonce != null) 'pow_nonce': powNonce,
+        }),
+        _batcherSubmitZeroFee,
+      );
+
+  Map<String, dynamic> batcherSettleNow({
+    required String sponsorTxid,
+    required int sponsorValueSats,
+    String sponsorChangeSpkHex = '',
+    int sponsorVout = 0,
+    int feeSats = 500,
+    String batcherAddr = '127.0.0.1:18900',
+    String adminToken = '',
+    String socks5Proxy = '',
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'batcher_addr': batcherAddr.trim(),
+          'sponsor_txid': sponsorTxid.trim(),
+          'sponsor_vout': sponsorVout,
+          'sponsor_value_sats': sponsorValueSats,
+          'sponsor_change_spk_hex': sponsorChangeSpkHex.trim(),
+          'fee_sats': feeSats,
+          if (adminToken.isNotEmpty) 'admin_token': adminToken,
+          if (socks5Proxy.trim().isNotEmpty) 'socks5_proxy': socks5Proxy.trim(),
+        }),
+        _batcherSettleNow,
+      );
+
+  Map<String, dynamic> batcherReceipt({
+    required String transferDigest,
+    String batcherAddr = '127.0.0.1:18900',
+    String socks5Proxy = '',
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'batcher_addr': batcherAddr.trim(),
+          'transfer_digest': transferDigest.trim(),
+          if (socks5Proxy.trim().isNotEmpty) 'socks5_proxy': socks5Proxy.trim(),
+        }),
+        _batcherReceipt,
+      );
+
+  Map<String, dynamic> batcherEscape({
+    required String transferDigest,
+    String batcherAddr = '127.0.0.1:18900',
+    String socks5Proxy = '',
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'batcher_addr': batcherAddr.trim(),
+          'transfer_digest': transferDigest.trim(),
+          if (socks5Proxy.trim().isNotEmpty) 'socks5_proxy': socks5Proxy.trim(),
+        }),
+        _batcherEscape,
+      );
+
+  Map<String, dynamic> mcpm2Seal({
+    required String recipientVpkHex,
+    required String recipientPkHashHex,
+    required int asset,
+    required int amount,
+    required String saltHex,
+    String network = 'signet',
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'network': network,
+          'recipient_vpk_hex': recipientVpkHex.trim(),
+          'recipient_pk_hash_hex': recipientPkHashHex.trim(),
+          'asset': asset,
+          'amount': amount,
+          'salt_hex': saltHex.trim(),
+        }),
+        _mcpm2Seal,
+      );
+
+  Map<String, dynamic> mcpm2Scan({
+    required String viewSkHex,
+    required String recipientVpkHex,
+    required String commitmentHex,
+    required String envelopeHex,
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'view_sk_hex': viewSkHex.trim(),
+          'recipient_vpk_hex': recipientVpkHex.trim(),
+          'commitment_hex': commitmentHex.trim(),
+          'envelope_hex': envelopeHex.trim(),
+        }),
+        _mcpm2Scan,
+      );
+
+  Map<String, dynamic> mcpm2VerifyTvk({
+    required String envelopeHex,
+    required String tvkHex,
+    required String commitmentHex,
+    required String recipientPkHashHex,
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'envelope_hex': envelopeHex.trim(),
+          'tvk_hex': tvkHex.trim(),
+          'commitment_hex': commitmentHex.trim(),
+          'recipient_pk_hash_hex': recipientPkHashHex.trim(),
+        }),
+        _mcpm2VerifyTvk,
+      );
+
+  Map<String, dynamic> batcherAutoSplitPlan({
+    required List<int> noteAmounts,
+    int targetReadyNotes = 3,
+    int minNoteAmount = 1000000,
+  }) =>
+      _callWithStr(
+        jsonEncode({
+          'note_amounts_csv': noteAmounts.join(','),
+          'target_ready_notes': targetReadyNotes,
+          'min_note_amount': minNoteAmount,
+        }),
+        _batcherAutoSplitPlan,
+      );
 }
