@@ -57,15 +57,8 @@ fn zeroize_string(s: &mut String) {
     if s.is_empty() {
         return;
     }
-    // SAFETY: overwriting every byte with 0 keeps the buffer valid UTF-8-
-    // adjacent storage only momentarily before `clear` resets the length;
-    // no reference observes the intermediate state.
-    unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: Overwriting every byte with ASCII NUL (0x00) preserves UTF-8 validity.
+    unsafe { zeroize_slice(s.as_bytes_mut()) };
     s.clear();
 }
 
@@ -425,7 +418,10 @@ fn try_decode_ext_key(s: &str) -> Option<([u8; 78], &'static ExtKeyVersion)> {
         zeroize_slice(&mut payload);
         return None;
     }
-    let ver = EXT_KEY_VERSIONS.iter().find(|v| v.bytes == payload[0..4])?;
+    let Some(ver) = EXT_KEY_VERSIONS.iter().find(|v| v.bytes == payload[0..4]) else {
+        zeroize_slice(&mut payload);
+        return None;
+    };
     if ver.is_private {
         if payload[45] != 0x00 {
             zeroize_slice(&mut payload);
@@ -506,33 +502,29 @@ fn try_classify_descriptor(s: &str) -> Option<(String, bool, Option<Network>)> {
     }
 
     // BIP-380 descriptors may embed WIF private keys directly
-    // (`wpkh(L5...)`, `multi(2,L5...,Kx...)`). A substring scan for
-    // extended-key prefixes misses those, and the descriptor would then be
-    // stored as "watch-only" with a plaintext spend key inside — so every
-    // base58 token is tested against the strict WIF decoder as well.
-    let token_is_wif = |tok: &str| -> bool {
-        if tok.len() < 50 || tok.len() > 54 {
-            return false;
-        }
-        match try_decode_wif(tok) {
-            Some((mut k, _, _)) => {
-                zeroize_slice(&mut k);
-                true
-            }
-            None => false,
-        }
-    };
-    let has_embedded_wif = body
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| token_is_wif(tok));
-    let has_priv = has_embedded_wif
-        || body.contains("xprv")
+    // (`wpkh(L5...)`, `multi(2,L5...,Kx...)`). Scan every base58 token
+    // against the strict WIF decoder and capture its network hint.
+    let mut has_priv = body.contains("xprv")
         || body.contains("yprv")
         || body.contains("zprv")
         || body.contains("tprv")
         || body.contains("uprv")
         || body.contains("vprv");
-    let net = if body.contains("tpub")
+    let mut wif_net: Option<Network> = None;
+    for tok in body.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() >= 50 && tok.len() <= 54 {
+            if let Some((mut k, net, _)) = try_decode_wif(tok) {
+                zeroize_slice(&mut k);
+                has_priv = true;
+                if wif_net.is_none() {
+                    wif_net = Some(net);
+                }
+            }
+        }
+    }
+    let net = if let Some(n) = wif_net {
+        Some(n)
+    } else if body.contains("tpub")
         || body.contains("tprv")
         || body.contains("upub")
         || body.contains("uprv")
@@ -565,6 +557,17 @@ struct DumpWalletParsed {
     first_wif: Option<([u8; 32], Network, bool)>,
 }
 
+impl Drop for DumpWalletParsed {
+    fn drop(&mut self) {
+        if let Some((ref mut xprv, _)) = self.hd_master {
+            zeroize_slice(xprv);
+        }
+        if let Some((ref mut key, _, _)) = self.first_wif {
+            zeroize_slice(key);
+        }
+    }
+}
+
 fn try_parse_dumpwallet(s: &str) -> Option<DumpWalletParsed> {
     if !s.contains('\n') {
         return None;
@@ -589,9 +592,14 @@ fn try_parse_dumpwallet(s: &str) -> Option<DumpWalletParsed> {
             if let Some(idx) = lower.find("extended private masterkey:") {
                 let rest = trimmed[idx + "extended private masterkey:".len()..].trim();
                 if let Some(tok) = rest.split_whitespace().next() {
-                    if let Some(ext) = try_decode_ext_key(tok) {
-                        if ext.1.is_private {
-                            hd_master = Some(ext);
+                    if let Some((mut arr, ver)) = try_decode_ext_key(tok) {
+                        if ver.is_private {
+                            if let Some((ref mut old, _)) = hd_master {
+                                zeroize_slice(old);
+                            }
+                            hd_master = Some((arr, ver));
+                        } else {
+                            zeroize_slice(&mut arr);
                         }
                     }
                 }
@@ -601,21 +609,27 @@ fn try_parse_dumpwallet(s: &str) -> Option<DumpWalletParsed> {
         let Some(first_tok) = trimmed.split_whitespace().next() else {
             continue;
         };
-        if let Some(wif) = try_decode_wif(first_tok) {
+        if let Some((mut key, net, comp)) = try_decode_wif(first_tok) {
             key_count += 1;
             if first_wif.is_none() {
-                first_wif = Some(wif);
+                first_wif = Some((key, net, comp));
+            } else {
+                zeroize_slice(&mut key);
             }
         }
     }
 
-    if (saw_dump_header || key_count >= 2) && (hd_master.is_some() || first_wif.is_some()) {
-        Some(DumpWalletParsed {
-            key_count,
-            hd_master,
-            first_wif,
-        })
+    let parsed = DumpWalletParsed {
+        key_count,
+        hd_master,
+        first_wif,
+    };
+    if (saw_dump_header || parsed.key_count >= 2)
+        && (parsed.hd_master.is_some() || parsed.first_wif.is_some())
+    {
+        Some(parsed)
     } else {
+        // `parsed` drops here and zeroizes any decoded `hd_master` / `first_wif`.
         None
     }
 }
@@ -835,7 +849,8 @@ pub fn inspect_wallet_import(raw: &str) -> Result<WalletImportInspection, String
     // 4. BIP-39 mnemonic (12 / 15 / 18 / 21 / 24 English words)
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     if matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
-        if bip39::mnemonic_to_entropy(trimmed).is_ok() {
+        if let Ok(mut ent) = bip39::mnemonic_to_entropy(trimmed) {
+            zeroize_slice(&mut ent);
             return Ok(WalletImportInspection {
                 format: ImportedWalletFormat::Bip39Mnemonic {
                     word_count: words.len(),
@@ -855,7 +870,8 @@ pub fn inspect_wallet_import(raw: &str) -> Result<WalletImportInspection, String
     }
 
     // 5. BIP-32 / SLIP-132 Extended Key (xprv/yprv/zprv/tprv/uprv/vprv or xpub/ypub/zpub/tpub/upub/vpub)
-    if let Some((_, ver)) = try_decode_ext_key(trimmed) {
+    if let Some((mut raw_ext, ver)) = try_decode_ext_key(trimmed) {
+        zeroize_slice(&mut raw_ext);
         let format = if ver.is_private {
             ImportedWalletFormat::ExtendedPrivateKey {
                 prefix: ver.prefix.to_string(),
@@ -892,7 +908,8 @@ pub fn inspect_wallet_import(raw: &str) -> Result<WalletImportInspection, String
     }
 
     // 6. WIF single private key
-    if let Some((_, net, compressed)) = try_decode_wif(trimmed) {
+    if let Some((mut key, net, compressed)) = try_decode_wif(trimmed) {
+        zeroize_slice(&mut key);
         return Ok(WalletImportInspection {
             format: ImportedWalletFormat::WifPrivateKey {
                 network: net,
@@ -937,12 +954,12 @@ pub fn inspect_wallet_import(raw: &str) -> Result<WalletImportInspection, String
         });
     }
 
-    // 8. Raw 64-character hex seed (32 bytes). The all-zero seed is refused
-    // just like a zero private scalar: it would derive a publicly known vault.
-    if trimmed.len() == 64
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-        && !trimmed.bytes().all(|b| b == b'0')
-    {
+    // 8. Raw 64-character hex seed (32 non-zero bytes). The all-zero seed is
+    // refused just like a zero private scalar: it would derive a publicly known vault.
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if trimmed.bytes().all(|b| b == b'0') {
+            return Err("raw hex seed must not be all zeros".to_string());
+        }
         return Ok(WalletImportInspection {
             format: ImportedWalletFormat::RawHexSeed,
             can_spend: true,
@@ -985,7 +1002,7 @@ pub fn normalize_wallet_import(
                 .collect::<Vec<_>>()
                 .join(" ");
             let pass = optional_bip39_passphrase.unwrap_or("");
-            let bip39_seed = bip39_mnemonic_to_seed64(&normalized_words, pass);
+            let mut bip39_seed = bip39_mnemonic_to_seed64(&normalized_words, pass);
 
             // Preserve exact compatibility with existing `bip39::mnemonic_to_seed32` when
             // no optional BIP-39 passphrase is provided; domain-separate with the PBKDF2
@@ -1001,8 +1018,7 @@ pub fn normalize_wallet_import(
             let root_seed_32 = match root_seed_result {
                 Ok(s) => s,
                 Err(e) => {
-                    let mut seed_copy = bip39_seed;
-                    zeroize_slice(&mut seed_copy);
+                    zeroize_slice(&mut bip39_seed);
                     return Err(e);
                 }
             };
@@ -1250,7 +1266,8 @@ mod tests {
         let i_hex = inspect_wallet_import(&raw_hex).unwrap();
         assert_eq!(i_hex.format, ImportedWalletFormat::RawHexSeed);
 
-        // Garbage rejected fail-closed
+        // Garbage & all-zero raw hex seed rejected fail-closed
+        assert!(inspect_wallet_import(&"00".repeat(32)).is_err());
         assert!(inspect_wallet_import("not a wallet at all").is_err());
         assert!(inspect_wallet_import("").is_err());
     }
@@ -1263,5 +1280,42 @@ mod tests {
         let mut empty = String::new();
         zeroize_string(&mut empty);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_wif_bearing_bip380_descriptor_classified_as_private_not_watch_only() {
+        // Mainnet compressed WIF embedded in wpkh(...) descriptor MUST be classified as private
+        // spendable material, NEVER WatchOnly (which would echo raw WIF keys unencrypted!).
+        let mut main_payload = vec![0x80u8];
+        main_payload.extend_from_slice(&[0x11u8; 32]);
+        main_payload.push(0x01);
+        let main_wif = base58::encode_check(&main_payload);
+        let main_desc = format!("wpkh({main_wif})");
+
+        let insp = inspect_wallet_import(&main_desc).unwrap();
+        assert!(!insp.watch_only, "WIF descriptor must NOT be watch_only");
+        assert!(insp.can_spend, "WIF descriptor must be spendable");
+        assert_eq!(insp.network_hint, Some(Network::Mainnet));
+        assert!(!insp.summary.contains(&main_wif), "summary must never echo WIF");
+        assert!(matches!(
+            normalize_wallet_import(&main_desc, None).unwrap(),
+            NormalizedWalletImport::Spendable { .. }
+        ));
+
+        // Testnet WIF embedded in sh(wpkh(...)) MUST also be private with Testnet hint
+        let mut test_payload = vec![0xEFu8];
+        test_payload.extend_from_slice(&[0x22u8; 32]);
+        test_payload.push(0x01);
+        let test_wif = base58::encode_check(&test_payload);
+        let test_desc = format!("sh(wpkh([deadbeef/49h/1h/0h]{test_wif}))");
+
+        let t_insp = inspect_wallet_import(&test_desc).unwrap();
+        assert!(!t_insp.watch_only && t_insp.can_spend);
+        assert_eq!(t_insp.network_hint, Some(Network::Testnet));
+        assert!(!t_insp.summary.contains(&test_wif));
+        assert!(matches!(
+            normalize_wallet_import(&test_desc, None).unwrap(),
+            NormalizedWalletImport::Spendable { .. }
+        ));
     }
 }

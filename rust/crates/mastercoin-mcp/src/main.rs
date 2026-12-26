@@ -1,10 +1,46 @@
 //! Stdio CLI entrypoint for `mastercoin-mcp` (Model Context Protocol server).
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use mastercoin_mcp::{handle_mcp_line, McpConfig, MAX_MCP_MESSAGE_BYTES};
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Result<String, String>>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes as u64) + 1);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        // Drain remaining bytes of the oversized line until '\n' or EOF so the next request aligns.
+        if *buf.last().unwrap_or(&0) != b'\n' {
+            let mut drain = [0u8; 4096];
+            loop {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
+                    break;
+                }
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    let consume = pos + 1;
+                    reader.consume(consume);
+                    break;
+                }
+                let len = avail.len().min(drain.len());
+                drain[..len].copy_from_slice(&avail[..len]);
+                reader.consume(len);
+            }
+        }
+        return Ok(Some(Err(format!(
+            "MCP JSON-RPC line exceeds maximum size ({max_bytes} bytes)"
+        ))));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(_) => Ok(Some(Err("MCP JSON-RPC line is not valid UTF-8".to_string()))),
+    }
+}
 
 fn usage() {
     eprintln!(
@@ -340,78 +376,26 @@ fn main() {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::stdout();
-    // Read line-by-line with a hard byte cap. `BufRead::lines` would buffer a
-    // hostile never-terminated line without bound until the process OOMs;
-    // here an overlong line is drained, answered with a parse error, and the
-    // server keeps serving subsequent well-formed requests.
-    'outer: loop {
-        let mut raw: Vec<u8> = Vec::new();
-        let mut overlong = false;
-        let mut saw_eof = false;
-        loop {
-            let avail = match reader.fill_buf() {
-                Ok(b) => b,
-                Err(_) => break 'outer,
-            };
-            if avail.is_empty() {
-                saw_eof = true;
+    // Read line-by-line with a hard byte cap so a hostile never-terminated line
+    // is drained, answered with a parse error, and cannot OOM the server.
+    while let Ok(Some(line_res)) = read_bounded_line(&mut reader, MAX_MCP_MESSAGE_BYTES) {
+        let resp_opt = match line_res {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                handle_mcp_line(trimmed, &cfg)
+            }
+            Err(msg) => Some(format!(
+                r#"{{"error":{{"code":-32700,"message":"{}"}},"id":null,"jsonrpc":"2.0"}}"#,
+                msg.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
+        };
+        if let Some(resp) = resp_opt {
+            if writeln!(stdout, "{}", resp).is_err() || stdout.flush().is_err() {
                 break;
             }
-            match avail.iter().position(|&b| b == b'\n') {
-                Some(pos) => {
-                    let chunk = avail[..pos].to_vec();
-                    reader.consume(pos + 1);
-                    if !overlong {
-                        if raw.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
-                            overlong = true;
-                            raw = Vec::new();
-                        } else {
-                            raw.extend_from_slice(&chunk);
-                        }
-                    }
-                    break;
-                }
-                None => {
-                    let chunk = avail.to_vec();
-                    let n = chunk.len();
-                    reader.consume(n);
-                    if !overlong {
-                        if raw.len() + n > MAX_MCP_MESSAGE_BYTES {
-                            overlong = true;
-                            raw = Vec::new();
-                        } else {
-                            raw.extend_from_slice(&chunk);
-                        }
-                    }
-                }
-            }
-        }
-        if overlong {
-            if writeln!(
-                stdout,
-                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32700,\"message\":\"Parse error: message exceeds size cap\"}}}}"
-            )
-            .is_err()
-                || stdout.flush().is_err()
-            {
-                break;
-            }
-        } else if !raw.is_empty() || !saw_eof {
-            let line = match String::from_utf8(raw) {
-                Ok(s) => s,
-                Err(_) => break,
-            };
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                if let Some(resp) = handle_mcp_line(trimmed, &cfg) {
-                    if writeln!(stdout, "{}", resp).is_err() || stdout.flush().is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        if saw_eof {
-            break;
         }
     }
 }
@@ -503,5 +487,15 @@ mod tests {
             let mut c = McpConfig::default();
             assert!(apply_cli_args(&mut c, bad.into_iter().map(String::from)).is_err());
         }
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_line_and_recovers_next_line() {
+        let data = format!("{}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}\n", "x".repeat(200));
+        let mut cursor = io::Cursor::new(data.as_bytes());
+        let first = read_bounded_line(&mut cursor, 64).unwrap().unwrap();
+        assert!(first.unwrap_err().contains("exceeds maximum size"));
+        let second = read_bounded_line(&mut cursor, 64).unwrap().unwrap().unwrap();
+        assert!(second.contains("\"method\":\"ping\""));
     }
 }
