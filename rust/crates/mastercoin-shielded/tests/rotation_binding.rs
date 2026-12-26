@@ -561,3 +561,76 @@ fn rotation_to_off_curve_new_holder_is_refused_and_moves_nothing() {
     assert!(f.reg.superseded_bindings().is_empty());
     assert!(f.reg.audit().is_ok());
 }
+
+/// Adversarial (MSC-MED-04): once a vault's `(script_pubkey, holder_pubkey, denomination)`
+/// digest is pinned via `bind_vault()` (or after a first `rotate()`), a caller cannot
+/// substitute a forged `old_vault` with an attacker's `holder_pubkey` to hijack rotation.
+#[test]
+fn test_msc_med_04_bind_vault_and_rotate_reject_forged_old_vault() {
+    let f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+    let ledger = ExitLedger::new();
+
+    // Bind via `bind_vault()` so the vault descriptor digest is pinned from inception.
+    let mut reg = BindingRegistry::new(f.reg.network_tag());
+    reg.bind_vault(&old_pkg.note_commitment, &old_op, &old_vault)
+        .expect("bind_vault");
+    assert!(reg.vault_digest_for_note(&old_pkg.note_commitment).is_some());
+    assert!(reg.audit().is_ok());
+
+    // Attacker fabricates a forged `old_vault` with the same denomination/operators
+    // but `holder_pubkey = holder_b()` so `authorizing_holder_pubkey` matches!
+    let forged_plan =
+        plan_direct_pegin(100_000, holder_b(), ops(), 800_000, &[42u8; 32]).unwrap();
+    let forged_old = forged_plan.vaults[0].1.clone();
+    let new_op = op(0xE1, 0);
+    assert_eq!(
+        plan_note_rotation(
+            &mut reg,
+            &ledger,
+            &old_pkg.note_commitment,
+            &(old_op, forged_old),
+            new_op,
+            holder_b(),
+            [81u8; 32],
+            &holder_b(),
+        ),
+        Err(ForceExitError::BindingMismatch),
+        "forged old_vault with substituted holder_pubkey must fail closed"
+    );
+
+    // Genuine rotation with the real `old_vault` + `holder_a()` succeeds and pins `new_vault`.
+    let rotated = plan_note_rotation(
+        &mut reg,
+        &ledger,
+        &old_pkg.note_commitment,
+        &(old_op, old_vault.clone()),
+        new_op,
+        holder_b(),
+        [82u8; 32],
+        &holder_a(),
+    )
+    .expect("genuine rotation succeeds");
+    assert!(reg.audit().is_ok());
+    assert!(reg.vault_digest_for_note(&old_pkg.note_commitment).is_some());
+
+    // Second rotation with forged `old_vault` (replaying pre-rotation `old_vault` controlled
+    // by `holder_a()` instead of `rotated.rotation.new_vault`) MUST fail closed!
+    assert_eq!(
+        plan_note_rotation(
+            &mut reg,
+            &ledger,
+            &old_pkg.note_commitment,
+            &(new_op, old_vault),
+            op(0xE2, 0),
+            holder_a(),
+            [83u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::BindingMismatch),
+        "replaying stale vault descriptor on second rotation must fail closed"
+    );
+    let _ = rotated.rotation.new_vault;
+}
+
