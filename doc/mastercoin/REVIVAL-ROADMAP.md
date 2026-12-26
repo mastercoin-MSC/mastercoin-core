@@ -6,7 +6,7 @@
 specification this plan sequences the delivery of.
 
 Sequenced plan adopted 11 Dec 2026 (the maintainers), reassessed 13 Dec 2026
-and synced 26 Dec 2026 against the live `main` tree (`2ecc2071c`). Each item
+and synced 26 Dec 2026 against the live `main` tree (`8aa2e6915`). Each item
 names its status and its gate. The base line is `main` (Bitcoin Core 24.1,
 v0.12.0.1 consensus rules); the stable v0.12.0.1 reference is
 `muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ `4c2d24bb`.
@@ -319,12 +319,16 @@ maintainer height decision. Activation sequence:
       transport, shuffled epoch batching, recency-weighted decoy
       sampling, peg-out decorrelation, L1 bridge watcher, adversarial
       fuzz harness (PRs #101, #104, #112, #115), reorg reserve rollback
-      (PR #795), and Audit Wave 1B hardening (PR #815). For the approved
-      consensus-enforced STARK pool direction, `mastercoin-stark`,
-      `mastercoin-ledger-core`, `mastercoin-consensus-ffi`, and
-      `mastercoin-private-sender` are also landed on `main` (double-gated
-      OFF via `NEVER_ACTIVATED_BLOCK` on mainnet).
-    - **Remaining gate:** complete Audit Waves 1/2 + external/adversarial
+      (PR #795), Audit Wave 1B hardening (PR #815), and post-merge
+      shielded/daemon/crypto security waves (PRs #855, #860, #875). For
+      the approved consensus-enforced STARK pool direction,
+      `mastercoin-stark`, `mastercoin-ledger-core`,
+      `mastercoin-consensus-ffi`, and `mastercoin-private-sender` are
+      landed on `main` (double-gated OFF via `NEVER_ACTIVATED_BLOCK` on
+      mainnet), with recursive STARK batching (`P3B2`/`P3I3`/`P3U3`) and
+      zero-fee sequencing (`mastercoin-batcher`) in review (PRs
+      #821–#853).
+    - **Remaining gate:** complete Audit Wave 2 + external/adversarial
       cryptography & operator security audit
       (`doc/mastercoin/PRIVACY-HARDENING-AUDIT.md`) and live
       testnet/signet pilot (issues #307, #751) before any real-funds use.
@@ -333,39 +337,62 @@ maintainer height decision. Activation sequence:
 
 13. **First private stablecoin issuer pilot.** `mastercoin-issuer`
     (managed issuance, mint/revoke, freeze/unfreeze, compliance
-    reporting) and `mastercoin-proxy` are built and regtest-verified.
+    reporting; hardened in PRs #856, #858) and `mastercoin-proxy` are
+    built and regtest-verified.
     The pilot thesis: pair Mastercoin's decade-live managed-property L1
     with the Phase 4 shielded layer so retail users get default privacy
     while the issuer's compliance desk uses programmable, time-boxed
     disclosure rules (issue #307), settled on Bitcoin. Gate: one live
     issuer pilot.
-14. **DEX & trustless atomic swaps (issues #30, #779, #806).**
-    - **(a) MetaDEx UX & Easy Exchange:** live 128-bit quote simulator,
-      gasless Type 25 swap flow (`mastercoin-sponsor` +
-      `mastercoin-desktop`), universal payment URIs (PRs #787, #794),
-      and the privacy-preserving Easy Exchange engine (PR #797) are
-      shipped on `main`.
+14. **DEX, trustless multi-chain atomic swaps, unified wallets & zero-tollman perps (issues #30, #779, #806, #816).**
+    - **(a) MetaDEx UX, Easy Exchange & opt-in MSC badges:** live
+      128-bit quote simulator, gasless Type 25 swap flow
+      (`mastercoin-sponsor` + `mastercoin-desktop`), universal payment
+      URIs (PRs #787, #794), the privacy-preserving Easy Exchange engine
+      (PR #797), and opt-in tiered MSC ownership badges + signed private
+      L2 forum primitives (`mastercoin-badge`, PR #845; blind E2EE relay
+      server in PR #882) are shipped on `main`.
     - **(b) Trustless atomic swaps (`mastercoin-swap`):**
       BTC/MSC ↔ XMR cross-curve DLEQ, Taproot/P2WSH adaptor scripts,
       hardened 128-round CT proofs, and Monero RPC integration are
       shipped on `main` (issue #30 closed; audit in
       `doc/mastercoin/M8-SECURITY-AUDIT.md`), alongside Watchtower,
       Pay-by-Intent, Stealth Route, Lightning BOLT-11 submarine swaps
-      (PR #801), and Legacy UTXO HTLC legs (PR #802). Multi-chain
-      expansion (issue #779 — EVM, Solana, Clearinghouse, Tor Private
-      Link) and unified wallet suite scaffolding (issue #806 — universal
-      importer, WASM/PWA, native Android/iOS Keychain/Keystore, MCP)
-      are in active PR review.
-    - **(c) External venue routes (e.g. Hyperliquid):** zero-tollman
-      scaffolding is in review (PR #817 / issue #816); live production
-      routing stays gated behind Steps 13 and 14(b) so no bridged venue
-      locks the architecture by sunk cost.
-15. **Standalone Rust L1 indexer (retiring the C++ Bitcoin Core fork
-    tax).** `mastercoin-indexer` is built on `main` and its differential
-    verification harness (issue #449) is closed. Once the Stage 0
-    `omni_getcurrentconsensushash` mainnet oracle is published
-    (issue #425), verify the standalone `std`-only Rust Omni indexer
-    block-for-block against unmodified upstream `bitcoind` via RPC/ZMQ.
+      (PR #801), Legacy UTXO HTLC legs (PR #802), and the multi-chain
+      expansion (issue #779): `EvmAdapter` + `MastercoinXmrEvmSwap.sol`
+      (PR #780), `SolanaAdapter` (PR #838), `Clearinghouse` RFQ engine
+      (PR #833), and Tor E2EE `PrivateLink` (PR #847). Direct 1-hop
+      BTC ↔ Arbitrum USDT swaps (PR #885), live BTC ↔ XMR CLI/Desktop
+      bridge (PR #879), and Universal `UtxoAdapter` for BTC/LTC/DOGE
+      (PR #890) are in review.
+    - **(c) Unified wallet suite (issue #806):** shipped and hardened on
+      `main`: universal wallet importer (`mastercoin-wire::wallet_import`,
+      PR #843), `mastercoin-wasm` + Offline Web Wallet PWA (PRs #814,
+      #852, #859), Chrome/Brave/Edge MV3 Extension (PR #870), native
+      Android/iOS Keychain/Keystore Flutter bridge (`mastercoin-mobile-ffi`,
+      PR #876), authenticated Desktop shell (`mastercoin-desktop`, PRs
+      #814, #869, #877), `mastercoin-wire` hardening (PR #871), and
+      `mastercoin-mcp` stdio server (PR #848).
+    - **(d) Zero-tollman perpetuals & external venue routes (issue #816):**
+      `mastercoin-hyperliquid` zero-tollman (`0` builder fee) order &
+      private-funding planner (PR #817, hardened in PR #852) and
+      `mastercoin-perps` Phase 2A matching engine (`protocol_fee_bps == 0`,
+      PRs #850, #862) + Phase 2B BIP-340 oracle quorum & loopback HTTP
+      server (PR #883) are shipped on `main`; Phase 2C Maxwell
+      Merkle-Sum solvency tree + 76-byte `MCPP1` Bitcoin L1 checkpoint &
+      unilateral force-exit (PR #888) and MCP Perps tools (PR #892) are
+      in review. Live production external-venue routing stays gated
+      behind Steps 13 and 14(b) so no bridged venue locks the
+      architecture by sunk cost.
+15. **Standalone Rust L1 indexer & Ductor L1 anchoring (retiring the C++ Bitcoin Core fork tax).**
+    `mastercoin-indexer` is built on `main` with its differential
+    verification harness (issue #449 closed), plus Ductor RFC 9162
+    inclusion verification, `DCAN` Bitcoin L1 anchor codec/CLI, and
+    `ductor_witness` receipt-batch v1 indexing (PRs #836, #840, #842,
+    hardened in PR #852). Once the Stage 0 `omni_getcurrentconsensushash`
+    mainnet oracle is published (issue #425), verify the standalone
+    `std`-only Rust Omni indexer block-for-block against unmodified
+    upstream `bitcoind` via RPC/ZMQ.
 
 ## Rust-first architecture policy (adopted 11 Dec 2026)
 
@@ -373,14 +400,17 @@ maintainer height decision. Activation sequence:
   `src/omnicore/` remains the reference L1 engine while 24.1 ships and
   Stage 0 mainnet replay completes.
 - **All new Mastercoin layers are `std`-only Rust:** Zero external
-  `crates.io` dependencies across the 17 workspace crates under
-  `rust/crates/` (`mastercoin-consensus-ffi`, `mastercoin-desktop`,
-  `mastercoin-escrow`, `mastercoin-indexer`, `mastercoin-issuer`,
+  `crates.io` dependencies across the core wallet and protocol crates in
+  the 21-crate workspace under `rust/crates/` (`mastercoin-badge`,
+  `mastercoin-consensus-ffi`, `mastercoin-desktop`, `mastercoin-escrow`,
+  `mastercoin-hyperliquid`, `mastercoin-indexer`, `mastercoin-issuer`,
   `mastercoin-ledger-core`, `mastercoin-mcp`, `mastercoin-mobile-ffi`,
-  `mastercoin-pqsb`, `mastercoin-private-sender`, `mastercoin-proxy`,
-  `mastercoin-shielded`, `mastercoin-sponsor`, `mastercoin-stark`,
-  `mastercoin-swap`, `mastercoin-tx`, `mastercoin-wire`) plus
-  `contrib/mastercoin/poc-rs/`.
+  `mastercoin-perps`, `mastercoin-pqsb`, `mastercoin-private-sender`,
+  `mastercoin-proxy`, `mastercoin-shielded`, `mastercoin-sponsor`,
+  `mastercoin-stark` [isolated Plonky3 STARK engine], `mastercoin-swap`,
+  `mastercoin-tx`, `mastercoin-wasm`, `mastercoin-wire`) plus
+  `contrib/mastercoin/poc-rs/` (enforced in CI by
+  `contrib/mastercoin/tools/skeptic_verify.py`).
 
 ## Standing gates
 
