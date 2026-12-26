@@ -51,8 +51,9 @@ For public profiles, escrow arbiter directories, or sponsor listings where addre
    ```
 3. Holder signs `challenge` using BIP-340 Schnorr (`sign_bip340`) with the Bitcoin key controlling `MSC` on L1.
 4. Any verifier checks:
-   - Valid BIP-340 Schnorr signature over `challenge`, and
-   - `omni_getbalance(holder_address, 1)` at `block_height` (from `mastercoin-indexer` or `omnicored`) is `>= tier_willets` (and optionally held for `>= min_age_blocks` to prevent flash-borrow badges).
+   - Valid BIP-340 Schnorr signature over `challenge`,
+   - Snapshot identity and network binding (`snapshot.network == expected_network`, `snapshot.holder_pubkey_xonly == claim.holder_pubkey_xonly`), and
+   - `omni_getbalance(holder_address, 1)` at `block_height` (from `mastercoin-indexer` or `omnicored`) is `>= tier_willets` and held for at least the verifier-enforced `min_required_age_blocks` (`claim.min_age_blocks >= min_required_age_blocks` and `snapshot.held_age_blocks >= claim.min_age_blocks`) to prevent flash-borrow badges.
 
 ---
 
@@ -73,7 +74,7 @@ The prover demonstrates knowledge of a secret index `l in 0..N`, secret key `sk_
    - Prover computes `delta = v_l - tier_willets`, samples fresh random blinding `r_delta`, forms `C_delta = delta * H_msc + r_delta * G`, and creates a 64-bit Bulletproofs range proof over `(C_delta, H_msc)` proving `0 <= delta < 2^64`.
    - Verifier computes `C_target = C_delta + tier_willets * H_msc` and shifted commitments `D_i = C_i - C_target`. For the real note `l`, `D_l = (r_l - r_delta) * G` (zero `H_msc` component).
 2. **Simultaneous Dual-Key Linkable Ring Signature + Scoped Anti-Sybil Nullifier:**
-   - Scope generator: `U_scope = hash_to_curve("MCBG-SCOPE-V1", len(scope_id) || scope_id || u64_be(epoch))`.
+   - Scope generator: `U_scope = hash_to_curve("MCBG-SCOPE-GEN-V1\0", len(network_tag) || network_tag || len(scope_id) || scope_id || u64_be(epoch))`.
    - Deterministic scoped nullifier (key image): `I_scope = sk_l * U_scope`.
    - Over the ring `[(PK_i, D_i)]_{i=0..N-1}`, a single shared-challenge AOS ring loop proves simultaneous knowledge of:
      - `sk_l` satisfying **both** `PK_l = sk_l * G` and `I_scope = sk_l * U_scope`, **and**
@@ -97,7 +98,8 @@ Hosting full forum posts directly in Bitcoin L1 `OP_RETURN` (80 bytes) is expens
    - A member generates an ephemeral posting keypair `posting_sk / posting_pk` for `(forum_id, epoch)` and binds `posting_pk` inside their ZK `MSC` badge proof (`ZkMscBadgeProof`).
    - Room relays enforce `tier_willets >= room_min_tier` and reject duplicate `I_scope` nullifiers within the same epoch.
 2. **Off-Chain Encrypted Message Layer (P2P / Tor / Self-Hosted Relay):**
-   - Posts are signed by `posting_sk` (BIP-340 Schnorr) and encrypted with the room's epoch key using Encrypt-then-MAC (`SHAKE256` keystream + keyed `SHA3-256` MAC with constant-time verification over associated data binding `(forum_id, epoch, post_seq, author_nullifier, tier_willets, posting_pubkey)`).
+   - Posts are signed by `posting_sk` (BIP-340 Schnorr) and encrypted under a per-`(forum_id, epoch)` subkey derived from the room's epoch key using Encrypt-then-MAC (`SHAKE256` keystream + keyed `SHA3-256` MAC with constant-time verification over associated data binding `(forum_id, epoch, post_seq, author_nullifier, tier_willets, author_handle, posting_pubkey)`).
+   - Clients verify every decrypted envelope directly against the sender's verified `AdmittedMember` record (`posting_pubkey_xonly`, `scoped_nullifier`, `tier`, `handle`) so neither a low-tier member nor an untrusted relay can forge tier flair, handles, or nullifiers.
    - Relays see only authenticated metadata and opaque ciphertext; posts never touch Bitcoin L1.
 3. **Optional Censorship-Evident History Anchor (Bitcoin L1 `AnyData`):**
    - Periodically (e.g., hourly/daily), a room relay may commit an RFC 9162 §2.1 SHA-256 Merkle root over envelope hashes into a compact `OP_RETURN` anchor on Bitcoin L1 — making silent history rewriting publicly detectable for a few hundred satoshis with **zero private message text or handles on-chain**.

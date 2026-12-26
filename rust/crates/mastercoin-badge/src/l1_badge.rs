@@ -10,7 +10,7 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::vote::network_tag;
 use mastercoin_wire::Network;
 
-use crate::tiers::{validate_handle, validate_scope_id, MscTier};
+use crate::tiers::{validate_handle, validate_scope_id, validate_xonly_pubkey, MscTier};
 
 const L1_BADGE_DOMAIN: &[u8] = b"MCBG-L1-V1\x00";
 
@@ -40,6 +40,10 @@ pub struct L1BadgeClaim {
 /// when checking an [`L1BadgeProof`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct L1BalanceSnapshot {
+    /// Network on which this snapshot was queried (must match `expected_network`).
+    pub network: Network,
+    /// Holder's x-only secp256k1 public key whose L1 `MSC` balance was queried.
+    pub holder_pubkey_xonly: [u8; 32],
     pub block_height: u32,
     /// Confirmed Property `1` (`MSC`) balance in willets at `block_height`.
     pub msc_balance_willets: u64,
@@ -63,12 +67,8 @@ impl L1BadgeClaim {
         if self.block_height == 0 {
             return Err("block_height must be >= 1".to_string());
         }
-        if self.holder_pubkey_xonly == [0u8; 32] {
-            return Err("holder_pubkey_xonly must not be all zeros".to_string());
-        }
-        if self.posting_pubkey_xonly == [0u8; 32] {
-            return Err("posting_pubkey_xonly must not be all zeros".to_string());
-        }
+        validate_xonly_pubkey(&self.holder_pubkey_xonly, "holder_pubkey_xonly")?;
+        validate_xonly_pubkey(&self.posting_pubkey_xonly, "posting_pubkey_xonly")?;
         Ok(())
     }
 
@@ -96,24 +96,30 @@ impl L1BadgeClaim {
 
 /// Sign an L1 public `MSC` ownership badge with `holder_sk`.
 pub fn prove_l1_msc_badge(
-    claim: L1BadgeClaim,
+    mut claim: L1BadgeClaim,
     holder_sk: &SecretKey,
 ) -> Result<L1BadgeProof, String> {
     if holder_sk.xonly_pubkey() != claim.holder_pubkey_xonly {
         return Err("holder_sk does not match claim.holder_pubkey_xonly".to_string());
     }
+    claim.tier = claim.tier.canonical();
     let digest = claim.challenge_digest()?;
     let signature = holder_sk.sign_bip340(&digest)?;
     Ok(L1BadgeProof { claim, signature })
 }
 
 /// Verify an L1 public `MSC` ownership badge against a confirmed L1 balance snapshot.
+///
+/// Enforces verifier-controlled policy floors (`expected_network`, `expected_scope_id`,
+/// `expected_epoch`, `min_required_tier`, and `min_required_age_blocks`) as well as exact
+/// binding of `snapshot` to `proof.claim.holder_pubkey_xonly` and `expected_network`.
 pub fn verify_l1_msc_badge(
     proof: &L1BadgeProof,
     expected_network: Network,
     expected_scope_id: &str,
     expected_epoch: u64,
     min_required_tier: MscTier,
+    min_required_age_blocks: u32,
     snapshot: L1BalanceSnapshot,
 ) -> Result<(), String> {
     min_required_tier.validate()?;
@@ -121,17 +127,29 @@ pub fn verify_l1_msc_badge(
     if proof.claim.network != expected_network {
         return Err("badge network mismatch".to_string());
     }
+    if snapshot.network != expected_network {
+        return Err("snapshot network mismatch".to_string());
+    }
+    if snapshot.holder_pubkey_xonly != proof.claim.holder_pubkey_xonly {
+        return Err("snapshot holder_pubkey_xonly does not match badge claim".to_string());
+    }
     if proof.claim.scope_id != expected_scope_id {
         return Err("badge scope_id mismatch".to_string());
     }
     if proof.claim.epoch != expected_epoch {
         return Err("badge epoch mismatch".to_string());
     }
-    if proof.claim.tier.min_willets() < min_required_tier.min_willets() {
+    if proof.claim.tier < min_required_tier {
         return Err(format!(
             "badge tier {} below required minimum {}",
             proof.claim.tier.label(),
             min_required_tier.label()
+        ));
+    }
+    if proof.claim.min_age_blocks < min_required_age_blocks {
+        return Err(format!(
+            "badge claimed min_age_blocks {} is below verifier policy {} blocks",
+            proof.claim.min_age_blocks, min_required_age_blocks
         ));
     }
     if snapshot.block_height != proof.claim.block_height {
@@ -147,10 +165,11 @@ pub fn verify_l1_msc_badge(
             proof.claim.tier.min_willets()
         ));
     }
-    if snapshot.held_age_blocks < proof.claim.min_age_blocks {
+    let effective_min_age = proof.claim.min_age_blocks.max(min_required_age_blocks);
+    if snapshot.held_age_blocks < effective_min_age {
         return Err(format!(
             "MSC holding age {} blocks is below required {} blocks",
-            snapshot.held_age_blocks, proof.claim.min_age_blocks
+            snapshot.held_age_blocks, effective_min_age
         ));
     }
     let ok = verify_bip340_schnorr(&proof.claim.holder_pubkey_xonly, &digest, &proof.signature)?;
