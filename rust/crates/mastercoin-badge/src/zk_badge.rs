@@ -21,8 +21,12 @@ use mastercoin_shielded::secp256k1::{
     point_sub, random_scalar_from_urandom, scalar_mul_ct, zeroize_u64s, AffinePoint, Scalar,
 };
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::vote::network_tag;
+use mastercoin_wire::Network;
 
-use crate::tiers::{validate_handle, validate_scope_id, MscTier, MSC_PROPERTY_ID};
+use crate::tiers::{
+    validate_handle, validate_scope_id, validate_xonly_pubkey, MscTier, MSC_PROPERTY_ID,
+};
 
 /// Minimum anonymity ring size (`>= 2` so the prover's note index is hidden).
 pub const MIN_ZK_BADGE_RING_SIZE: usize = 2;
@@ -80,9 +84,11 @@ impl ShieldedMscNoteSecret {
     }
 }
 
-/// Domain scope binding a ZK badge to one forum/directory and epoch.
+/// Domain scope binding a ZK badge to one network, forum/directory, and epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZkBadgeScope {
+    /// Network tag preventing cross-network nullifier reuse or replay.
+    pub network: Network,
     /// Scope identifier (e.g. `forum:mastercoin-dev`, `escrow:arbiter`, `sponsor:directory`).
     pub scope_id: String,
     /// Epoch number (rotating `epoch` refreshes active badges and issues fresh unlinkable nullifiers).
@@ -100,9 +106,7 @@ impl ZkBadgeScope {
         validate_scope_id(&self.scope_id)?;
         validate_handle(&self.handle)?;
         self.tier.validate()?;
-        if self.posting_pubkey_xonly == [0u8; 32] {
-            return Err("posting_pubkey_xonly must not be all zeros".to_string());
-        }
+        validate_xonly_pubkey(&self.posting_pubkey_xonly, "posting_pubkey_xonly")?;
         Ok(())
     }
 }
@@ -162,10 +166,18 @@ impl BadgeNullifierRegistry {
     }
 }
 
-/// Derive the scope-specific curve generator `U_scope = hash_to_curve("MCBG-SCOPE-GEN-V1\0", scope_id || epoch)`.
-pub fn scope_nullifier_generator(scope_id: &str, epoch: u64) -> Result<AffinePoint, String> {
+/// Derive the scope-specific curve generator
+/// `U_scope = hash_to_curve("MCBG-SCOPE-GEN-V1\0", network_tag || scope_id || epoch)`.
+pub fn scope_nullifier_generator(
+    network: Network,
+    scope_id: &str,
+    epoch: u64,
+) -> Result<AffinePoint, String> {
     validate_scope_id(scope_id)?;
-    let mut data = Vec::with_capacity(2 + scope_id.len() + 8);
+    let net_tag = network_tag(network);
+    let mut data = Vec::with_capacity(2 + net_tag.len() + 2 + scope_id.len() + 8);
+    data.extend_from_slice(&(net_tag.len() as u16).to_be_bytes());
+    data.extend_from_slice(net_tag.as_bytes());
     data.extend_from_slice(&(scope_id.len() as u16).to_be_bytes());
     data.extend_from_slice(scope_id.as_bytes());
     data.extend_from_slice(&epoch.to_be_bytes());
@@ -215,10 +227,13 @@ fn ring_digest(ring: &[ShieldedMscNotePublic]) -> [u8; 32] {
 }
 
 fn range_context(scope: &ZkBadgeScope, r_digest: &[u8; 32], scoped_nullifier: &[u8; 33]) -> Vec<u8> {
-    let mut ctx = Vec::with_capacity(160);
+    let net_tag = network_tag(scope.network);
+    let mut ctx = Vec::with_capacity(176);
     ctx.extend_from_slice(RANGE_CTX_DOMAIN);
     ctx.extend_from_slice(r_digest);
     ctx.extend_from_slice(scoped_nullifier);
+    ctx.extend_from_slice(&(net_tag.len() as u16).to_be_bytes());
+    ctx.extend_from_slice(net_tag.as_bytes());
     ctx.extend_from_slice(&(scope.scope_id.len() as u16).to_be_bytes());
     ctx.extend_from_slice(scope.scope_id.as_bytes());
     ctx.extend_from_slice(&scope.epoch.to_be_bytes());
@@ -236,12 +251,15 @@ fn ring_transcript_digest(
     scoped_nullifier: &[u8; 33],
     delta_commitment: &[u8; 33],
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(256);
+    let net_tag = network_tag(scope.network);
+    let mut buf = Vec::with_capacity(272);
     buf.extend_from_slice(TRANSCRIPT_DOMAIN);
     buf.extend_from_slice(r_digest);
     buf.extend_from_slice(u_scope_bytes);
     buf.extend_from_slice(scoped_nullifier);
     buf.extend_from_slice(delta_commitment);
+    buf.extend_from_slice(&(net_tag.len() as u16).to_be_bytes());
+    buf.extend_from_slice(net_tag.as_bytes());
     buf.extend_from_slice(&(scope.scope_id.len() as u16).to_be_bytes());
     buf.extend_from_slice(scope.scope_id.as_bytes());
     buf.extend_from_slice(&scope.epoch.to_be_bytes());
@@ -298,7 +316,7 @@ pub fn prove_zk_msc_badge(
 
     let n = decoded.len();
     let h_msc = asset_generator(MSC_PROPERTY_ID);
-    let u_scope = scope_nullifier_generator(&scope.scope_id, scope.epoch)?;
+    let u_scope = scope_nullifier_generator(scope.network, &scope.scope_id, scope.epoch)?;
     let u_scope_bytes = u_scope.to_bytes();
     let key_image = scalar_mul_ct(secret.note_sk, u_scope);
     if key_image.infinity || !key_image.is_on_curve() {
@@ -377,6 +395,9 @@ pub fn prove_zk_msc_badge(
     zeroize_u64s(&mut r_delta.0);
     zeroize_u64s(&mut x2.0);
 
+    let mut scope = scope;
+    scope.tier = scope.tier.canonical();
+
     Ok(ZkMscBadgeProof {
         scope,
         scoped_nullifier,
@@ -389,23 +410,27 @@ pub fn prove_zk_msc_badge(
 }
 
 /// Verify a zero-knowledge `MSC` ownership tier badge against `ring`, enforcing minimum tier
-/// and exact `(scope_id, epoch)` binding.
+/// and exact `(network, scope_id, epoch)` binding.
 pub fn verify_zk_msc_badge(
     ring: &[ShieldedMscNotePublic],
     proof: &ZkMscBadgeProof,
+    expected_network: Network,
     expected_scope_id: &str,
     expected_epoch: u64,
     min_required_tier: MscTier,
 ) -> Result<(), String> {
     min_required_tier.validate()?;
     proof.scope.validate()?;
+    if proof.scope.network != expected_network {
+        return Err("ZK badge network mismatch".to_string());
+    }
     if proof.scope.scope_id != expected_scope_id {
         return Err("ZK badge scope_id mismatch".to_string());
     }
     if proof.scope.epoch != expected_epoch {
         return Err("ZK badge epoch mismatch".to_string());
     }
-    if proof.scope.tier.min_willets() < min_required_tier.min_willets() {
+    if proof.scope.tier < min_required_tier {
         return Err(format!(
             "ZK badge tier {} below required minimum {}",
             proof.scope.tier.label(),
@@ -448,7 +473,8 @@ pub fn verify_zk_msc_badge(
     let tier_w = proof.scope.tier.min_willets();
     let tier_term = scalar_mul_ct(Scalar::from_u64(tier_w), h_msc);
     let c_target = point_add_ct(c_delta, tier_term);
-    let u_scope = scope_nullifier_generator(&proof.scope.scope_id, proof.scope.epoch)?;
+    let u_scope =
+        scope_nullifier_generator(proof.scope.network, &proof.scope.scope_id, proof.scope.epoch)?;
     let u_scope_bytes = u_scope.to_bytes();
     let msg_digest = ring_transcript_digest(
         &proof.scope,
