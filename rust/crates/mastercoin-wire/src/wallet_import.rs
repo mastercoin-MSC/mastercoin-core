@@ -33,12 +33,40 @@ const SECP256K1_ORDER: [u8; 32] = [
     0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
 ];
 
+/// secp256k1 field prime `p` (big-endian); a compressed public key's
+/// x-coordinate must satisfy `x < p` to name a field element at all.
+const SECP256K1_FIELD_P: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFC, 0x2F,
+];
+
 fn zeroize_slice(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites a `String`'s bytes with zeros in place, then clears it, so
+/// secret text (recovery codes, descriptors carrying keys) does not linger
+/// in the heap allocation after the owning value is dropped.
+fn zeroize_string(s: &mut String) {
+    if s.is_empty() {
+        return;
+    }
+    // SAFETY: overwriting every byte with 0 keeps the buffer valid UTF-8-
+    // adjacent storage only momentarily before `clear` resets the length;
+    // no reference observes the intermediate state.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
 }
 
 fn is_valid_secp256k1_scalar(bytes: &[u8; 32]) -> bool {
@@ -310,23 +338,38 @@ pub enum NormalizedWalletImport {
 
 impl Drop for NormalizedWalletImport {
     fn drop(&mut self) {
-        if let NormalizedWalletImport::Spendable {
-            root_seed_32,
-            bip39_seed_64,
-            wif_privkey,
-            extended_privkey,
-            ..
-        } = self
-        {
-            zeroize_slice(root_seed_32);
-            if let Some(ref mut s64) = bip39_seed_64 {
-                zeroize_slice(s64);
+        match self {
+            NormalizedWalletImport::Spendable {
+                root_seed_32,
+                bip39_seed_64,
+                wif_privkey,
+                extended_privkey,
+                ..
+            } => {
+                zeroize_slice(root_seed_32);
+                if let Some(ref mut s64) = bip39_seed_64 {
+                    zeroize_slice(s64);
+                }
+                if let Some((ref mut k, _, _)) = wif_privkey {
+                    zeroize_slice(k);
+                }
+                if let Some(ref mut x) = extended_privkey {
+                    zeroize_slice(x);
+                }
             }
-            if let Some((ref mut k, _, _)) = wif_privkey {
-                zeroize_slice(k);
+            // A recovery code is seed-equivalent and an MCW blob's ciphertext
+            // container must still not sit in freed heap; descriptors are
+            // wiped too so a key-bearing descriptor can never linger.
+            NormalizedWalletImport::EncryptedMcw { mcw_base64, .. } => {
+                zeroize_string(mcw_base64);
             }
-            if let Some(ref mut x) = extended_privkey {
-                zeroize_slice(x);
+            NormalizedWalletImport::MastercoinRecovery { recovery_code, .. } => {
+                zeroize_string(recovery_code);
+            }
+            NormalizedWalletImport::WatchOnly {
+                descriptor_or_xpub, ..
+            } => {
+                zeroize_string(descriptor_or_xpub);
             }
         }
     }
@@ -399,6 +442,17 @@ fn try_decode_ext_key(s: &str) -> Option<([u8; 78], &'static ExtKeyVersion)> {
     } else if payload[45] != 0x02 && payload[45] != 0x03 {
         zeroize_slice(&mut payload);
         return None;
+    } else {
+        // A compressed public key must at least name a field element:
+        // reject x-coordinates >= p instead of importing a garbage xpub.
+        let mut x = [0u8; 32];
+        x.copy_from_slice(&payload[46..78]);
+        let in_field = x < SECP256K1_FIELD_P;
+        zeroize_slice(&mut x);
+        if !in_field {
+            zeroize_slice(&mut payload);
+            return None;
+        }
     }
     let mut arr = [0u8; 78];
     arr.copy_from_slice(&payload);
@@ -451,7 +505,28 @@ fn try_classify_descriptor(s: &str) -> Option<(String, bool, Option<Network>)> {
         return None;
     }
 
-    let has_priv = body.contains("xprv")
+    // BIP-380 descriptors may embed WIF private keys directly
+    // (`wpkh(L5...)`, `multi(2,L5...,Kx...)`). A substring scan for
+    // extended-key prefixes misses those, and the descriptor would then be
+    // stored as "watch-only" with a plaintext spend key inside — so every
+    // base58 token is tested against the strict WIF decoder as well.
+    let token_is_wif = |tok: &str| -> bool {
+        if tok.len() < 50 || tok.len() > 54 {
+            return false;
+        }
+        match try_decode_wif(tok) {
+            Some((mut k, _, _)) => {
+                zeroize_slice(&mut k);
+                true
+            }
+            None => false,
+        }
+    };
+    let has_embedded_wif = body
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| token_is_wif(tok));
+    let has_priv = has_embedded_wif
+        || body.contains("xprv")
         || body.contains("yprv")
         || body.contains("zprv")
         || body.contains("tprv")
@@ -545,19 +620,145 @@ fn try_parse_dumpwallet(s: &str) -> Option<DumpWalletParsed> {
     }
 }
 
-fn looks_like_mcw1_base64(s: &str) -> bool {
-    let trimmed = s.trim();
-    // Standard base64 of magic bytes b"MCW1" (0x4D 0x43 0x57 0x31) begins with "TUNXMQ".
-    trimmed.len() >= 64
-        && trimmed.starts_with("TUNXMQ")
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\n' | b'\r'))
+/// Strict RFC 4648 base64 decoder: whitespace between groups is tolerated
+/// (wrapped backups), but length, alphabet, padding placement, and canonical
+/// trailing bits are all enforced.
+fn decode_base64_strict(s: &str) -> Option<Vec<u8>> {
+    let mut cleaned: Vec<u8> = Vec::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => cleaned.push(b),
+        }
+    }
+    if cleaned.len() < 4 || cleaned.len() % 4 != 0 {
+        return None;
+    }
+    let pad = if cleaned.ends_with(b"==") {
+        2
+    } else if cleaned.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    if cleaned[..cleaned.len() - pad].contains(&b'=') {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    // Canonical encoding: unused trailing bits in the final group must be 0.
+    if pad == 1 && val(cleaned[cleaned.len() - 2])? & 0x03 != 0 {
+        return None;
+    }
+    if pad == 2 && val(cleaned[cleaned.len() - 3])? & 0x0f != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let mut n: u32 = 0;
+        for (i, &c) in chunk.iter().enumerate() {
+            let v = if c == b'=' { 0 } else { val(c)? };
+            n |= v << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk[2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
-fn looks_like_mscseed1(s: &str) -> bool {
-    let lower = s.trim().to_ascii_lowercase();
-    lower.starts_with("mscseed1") && lower.len() >= 48 && lower.len() <= 128
+/// Accepts only a structurally valid MCW1 backup (mirrors the header checks
+/// in `mastercoin-shielded` `wallet_store::decrypt_wallet_bytes`): correct
+/// base64, `MCW1` magic, version 1, KDF rounds in `1..=5_000_000`, and at
+/// least a minimal ciphertext. A bare `TUNXMQ` prefix proves nothing.
+fn is_valid_mcw1_base64(s: &str) -> bool {
+    let Some(mut data) = decode_base64_strict(s.trim()) else {
+        return false;
+    };
+    let rounds = if data.len() >= 9 {
+        u32::from_be_bytes(data[5..9].try_into().expect("4-byte slice"))
+    } else {
+        0
+    };
+    let ok = data.len() >= 4 + 1 + 4 + 16 + 32 + 34
+        && data.len() <= 64 * 1024
+        && data[0..4] == *b"MCW1"
+        && data[4] == 1
+        && (1..=5_000_000).contains(&rounds);
+    zeroize_slice(&mut data);
+    ok
+}
+
+const MSCSEED_BECH32_ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const MSCSEED_DOMAIN: &[u8] = b"Mastercoin:ShieldedSeed:v1:";
+
+/// Fully validates an `mscseed1...` recovery code (mirrors
+/// `mastercoin-shielded` `wallet_store::decode_recovery_code`): Bech32 data
+/// alphabet, no mixed case, canonical padding, 37-byte wire payload,
+/// version 1, and the 4-byte double-SHA-256 domain checksum. The checksum
+/// covers the seed itself, so it is verified without exposing it.
+fn is_valid_mscseed1(s: &str) -> bool {
+    let trimmed = s.trim();
+    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(data) = lower.strip_prefix("mscseed1") else {
+        return false;
+    };
+    if data.is_empty() || data.len() > 64 {
+        return false;
+    }
+    let mut rev = [-1i16; 128];
+    for (i, &c) in MSCSEED_BECH32_ALPHABET.iter().enumerate() {
+        rev[c as usize] = i as i16;
+    }
+    let mut wire: Vec<u8> = Vec::with_capacity(37);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in data.bytes() {
+        if b >= 128 || rev[b as usize] < 0 {
+            zeroize_slice(&mut wire);
+            return false;
+        }
+        acc = (acc << 5) | (rev[b as usize] as u32);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            wire.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || (acc & ((1u32 << bits) - 1)) != 0 {
+        zeroize_slice(&mut wire);
+        return false;
+    }
+    if wire.len() != 37 || wire[0] != 1 {
+        zeroize_slice(&mut wire);
+        return false;
+    }
+    let mut pre = Vec::with_capacity(MSCSEED_DOMAIN.len() + 33);
+    pre.extend_from_slice(MSCSEED_DOMAIN);
+    pre.extend_from_slice(&wire[..33]);
+    let h1 = sha256(&pre);
+    zeroize_slice(&mut pre);
+    let h2 = sha256(&h1);
+    let ok = wire[33..37] == h2[..4];
+    zeroize_slice(&mut wire);
+    ok
 }
 
 /// Auto-detect wallet format and return **zero-secret** inspection metadata.
@@ -573,7 +774,7 @@ pub fn inspect_wallet_import(raw: &str) -> Result<WalletImportInspection, String
     }
 
     // 1. Mastercoin encrypted MCW1 backup (base64)
-    if looks_like_mcw1_base64(trimmed) {
+    if is_valid_mcw1_base64(trimmed) {
         return Ok(WalletImportInspection {
             format: ImportedWalletFormat::MastercoinMcwBackup,
             can_spend: true,
@@ -587,7 +788,7 @@ pub fn inspect_wallet_import(raw: &str) -> Result<WalletImportInspection, String
     }
 
     // 2. Mastercoin mscseed1... recovery code
-    if looks_like_mscseed1(trimmed) {
+    if is_valid_mscseed1(trimmed) {
         return Ok(WalletImportInspection {
             format: ImportedWalletFormat::MastercoinRecoveryCode,
             can_spend: true,
@@ -736,8 +937,12 @@ pub fn inspect_wallet_import(raw: &str) -> Result<WalletImportInspection, String
         });
     }
 
-    // 8. Raw 64-character hex seed (32 bytes)
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // 8. Raw 64-character hex seed (32 bytes). The all-zero seed is refused
+    // just like a zero private scalar: it would derive a publicly known vault.
+    if trimmed.len() == 64
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && !trimmed.bytes().all(|b| b == b'0')
+    {
         return Ok(WalletImportInspection {
             format: ImportedWalletFormat::RawHexSeed,
             can_spend: true,
@@ -774,7 +979,7 @@ pub fn normalize_wallet_import(
             })
         }
         ImportedWalletFormat::Bip39Mnemonic { word_count } => {
-            let normalized_words = trimmed
+            let mut normalized_words = trimmed
                 .split_whitespace()
                 .map(|w| w.to_ascii_lowercase())
                 .collect::<Vec<_>>()
@@ -785,10 +990,21 @@ pub fn normalize_wallet_import(
             // Preserve exact compatibility with existing `bip39::mnemonic_to_seed32` when
             // no optional BIP-39 passphrase is provided; domain-separate with the PBKDF2
             // 64-byte seed when a BIP-39 passphrase is set.
-            let root_seed_32 = if pass.is_empty() && (*word_count == 24 || *word_count == 12) {
-                bip39::mnemonic_to_seed32(&normalized_words)?
+            let root_seed_result = if pass.is_empty() && (*word_count == 24 || *word_count == 12) {
+                bip39::mnemonic_to_seed32(&normalized_words)
             } else {
-                domain_seed_32(b"mastercoin-universal-bip39-v1", &bip39_seed)
+                Ok(domain_seed_32(b"mastercoin-universal-bip39-v1", &bip39_seed))
+            };
+            // The normalized mnemonic is a fresh owned copy of the secret
+            // phrase; scrub it before it drops, on success and error alike.
+            zeroize_string(&mut normalized_words);
+            let root_seed_32 = match root_seed_result {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut seed_copy = bip39_seed;
+                    zeroize_slice(&mut seed_copy);
+                    return Err(e);
+                }
             };
 
             Ok(NormalizedWalletImport::Spendable {
@@ -826,6 +1042,19 @@ pub fn normalize_wallet_import(
         ImportedWalletFormat::BitcoinCoreDumpWallet { .. } => {
             let parsed = try_parse_dumpwallet(trimmed)
                 .ok_or_else(|| "failed to parse dumpwallet export".to_string())?;
+            // Fail closed on a dump that mixes networks (e.g. a mainnet HD
+            // master with testnet WIF keys) instead of silently combining
+            // keys that belong to different wallets/chains.
+            if let (Some((_, master_ver)), Some((_, wif_net, _))) =
+                (parsed.hd_master.as_ref(), parsed.first_wif.as_ref())
+            {
+                if master_ver.network != *wif_net {
+                    return Err(
+                        "dumpwallet mixes mainnet and testnet keys; refusing to normalize"
+                            .to_string(),
+                    );
+                }
+            }
             if let Some((xprv, _)) = parsed.hd_master {
                 let root_seed_32 = domain_seed_32(b"mastercoin-universal-xprv-v1", &xprv);
                 Ok(NormalizedWalletImport::Spendable {
@@ -1024,5 +1253,15 @@ mod tests {
         // Garbage rejected fail-closed
         assert!(inspect_wallet_import("not a wallet at all").is_err());
         assert!(inspect_wallet_import("").is_err());
+    }
+
+    #[test]
+    fn test_zeroize_string_scrubs_and_clears() {
+        let mut s = "L5-secret-wif-material".to_string();
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+        let mut empty = String::new();
+        zeroize_string(&mut empty);
+        assert!(empty.is_empty());
     }
 }

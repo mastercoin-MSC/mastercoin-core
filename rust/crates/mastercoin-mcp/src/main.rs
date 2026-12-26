@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use mastercoin_mcp::{handle_mcp_line, McpConfig};
+use mastercoin_mcp::{handle_mcp_line, McpConfig, MAX_MCP_MESSAGE_BYTES};
 
 fn usage() {
     eprintln!(
@@ -338,17 +338,80 @@ fn main() {
     }
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(resp) = handle_mcp_line(trimmed, &cfg) {
-            if writeln!(stdout, "{}", resp).is_err() || stdout.flush().is_err() {
+    // Read line-by-line with a hard byte cap. `BufRead::lines` would buffer a
+    // hostile never-terminated line without bound until the process OOMs;
+    // here an overlong line is drained, answered with a parse error, and the
+    // server keeps serving subsequent well-formed requests.
+    'outer: loop {
+        let mut raw: Vec<u8> = Vec::new();
+        let mut overlong = false;
+        let mut saw_eof = false;
+        loop {
+            let avail = match reader.fill_buf() {
+                Ok(b) => b,
+                Err(_) => break 'outer,
+            };
+            if avail.is_empty() {
+                saw_eof = true;
                 break;
             }
+            match avail.iter().position(|&b| b == b'\n') {
+                Some(pos) => {
+                    let chunk = avail[..pos].to_vec();
+                    reader.consume(pos + 1);
+                    if !overlong {
+                        if raw.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
+                            overlong = true;
+                            raw = Vec::new();
+                        } else {
+                            raw.extend_from_slice(&chunk);
+                        }
+                    }
+                    break;
+                }
+                None => {
+                    let chunk = avail.to_vec();
+                    let n = chunk.len();
+                    reader.consume(n);
+                    if !overlong {
+                        if raw.len() + n > MAX_MCP_MESSAGE_BYTES {
+                            overlong = true;
+                            raw = Vec::new();
+                        } else {
+                            raw.extend_from_slice(&chunk);
+                        }
+                    }
+                }
+            }
+        }
+        if overlong {
+            if writeln!(
+                stdout,
+                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32700,\"message\":\"Parse error: message exceeds size cap\"}}}}"
+            )
+            .is_err()
+                || stdout.flush().is_err()
+            {
+                break;
+            }
+        } else if !raw.is_empty() || !saw_eof {
+            let line = match String::from_utf8(raw) {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if let Some(resp) = handle_mcp_line(trimmed, &cfg) {
+                    if writeln!(stdout, "{}", resp).is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if saw_eof {
+            break;
         }
     }
 }

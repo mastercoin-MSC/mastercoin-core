@@ -180,15 +180,30 @@ pub fn enforce_pre_key_mutating_scope(
     Ok(roles_snapshot)
 }
 
-fn is_forbidden_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if ALLOWED_PUBLIC_PREIMAGE_KEYS.contains(&lower.as_str()) {
+/// Normalizes a key for secret screening: ASCII-lowercased with every
+/// non-alphanumeric byte removed, so camelCase (`privateKey`), hyphenated
+/// (`private-key`), dotted, and underscored spellings of the same secret
+/// concept all collapse to one comparable form.
+fn normalize_secret_match_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+pub(crate) fn is_forbidden_secret_key(key: &str) -> bool {
+    let normalized = normalize_secret_match_key(key);
+    if ALLOWED_PUBLIC_PREIMAGE_KEYS
+        .iter()
+        .any(|allowed| normalize_secret_match_key(allowed) == normalized)
+    {
         return false;
     }
     FORBIDDEN_SECRET_SUBSTRINGS
         .iter()
         .chain(EXTRA_AUDIT_SECRET_SUBSTRINGS.iter())
-        .any(|bad| lower.contains(bad))
+        .map(|bad| normalize_secret_match_key(bad))
+        .any(|bad| !bad.is_empty() && normalized.contains(&bad))
 }
 
 /// Recursively strips any object entries whose key matches `FORBIDDEN_SECRET_SUBSTRINGS`
