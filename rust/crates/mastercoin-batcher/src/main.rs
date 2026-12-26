@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +16,7 @@ fn main() {
         println!(
             "mastercoin-batcher — Zero-Fee Off-Chain Mastercoin Sequencer & STARK Batch Aggregator\n\
              Usage: mastercoin-batcher [--listen 127.0.0.1:18900] [--network signet|regtest|mainnet] \
-             [--pow-bits 12] [--target-batch 64] [--admin-token <secret>]"
+             [--pow-bits 12] [--target-batch 64] [--admin-token <secret>] [--state-file <path>]"
         );
         return;
     }
@@ -33,6 +34,7 @@ fn main() {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(64);
     let admin_token = flag_val(&args, "--admin-token");
+    let state_file = flag_val(&args, "--state-file").map(PathBuf::from);
 
     let cfg = BatcherConfig {
         network,
@@ -40,15 +42,38 @@ fn main() {
         target_batch_size: target_batch,
         ..BatcherConfig::default()
     };
-    let seq = ZeroFeeSequencer::new(cfg).expect("valid batcher config");
-    let srv = spawn_batcher_server(&listen, Arc::new(Mutex::new(seq)), admin_token)
+    let seq = if let Some(ref p) = state_file {
+        if p.exists() {
+            ZeroFeeSequencer::load_snapshot(p, cfg).expect("reload batcher snapshot")
+        } else {
+            ZeroFeeSequencer::new(cfg).expect("valid batcher config")
+        }
+    } else {
+        ZeroFeeSequencer::new(cfg).expect("valid batcher config")
+    };
+
+    let admin_status = if admin_token.as_deref().map_or(true, str::is_empty) {
+        "DISABLED (fail-closed; pass --admin-token to enable admin routes)"
+    } else {
+        "ENABLED (constant-time x-batcher-admin auth)"
+    };
+
+    let seq_arc = Arc::new(Mutex::new(seq));
+    let srv = spawn_batcher_server(&listen, seq_arc.clone(), admin_token)
         .expect("start mastercoin-batcher HTTP server");
     println!(
-        "[mastercoin-batcher] listening on http://{} (network={:?}, user_fee_sats=0, pow_bits={})",
-        srv.addr, network, pow_bits
+        "[mastercoin-batcher] listening on http://{} (network={:?}, user_fee_sats=0, pow_bits={}, admin={})",
+        srv.addr, network, pow_bits, admin_status
     );
     loop {
-        thread::sleep(Duration::from_secs(60));
+        thread::sleep(Duration::from_secs(30));
+        if let Some(ref p) = state_file {
+            if let Ok(guard) = seq_arc.lock() {
+                if let Err(e) = guard.save_snapshot_atomic(p) {
+                    eprintln!("[mastercoin-batcher] warning: snapshot save failed: {e}");
+                }
+            }
+        }
     }
 }
 
