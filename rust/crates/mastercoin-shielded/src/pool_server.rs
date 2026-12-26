@@ -691,6 +691,12 @@ impl ShieldedPoolState {
                 rec.lock.refund_epoch, current_epoch
             ));
         }
+        for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+        }
+        for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+        }
         // Verify completed balance signature AND valid adaptor secret extraction against T_secp
         let _secret_check = extract_adaptor_balance_secret(
             &rec.lock.presig,
@@ -755,6 +761,12 @@ impl ShieldedPoolState {
                 "swap refund locked until epoch {} (current={})",
                 rec.lock.refund_epoch, current_epoch
             ));
+        }
+        for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+        }
+        for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
         }
         let refund_digest = rec.refund_digest;
         let outputs = rec.lock.refund_tx.outputs.clone();
@@ -832,22 +844,27 @@ impl ShieldedPoolState {
         if !c.is_on_curve() || !p.is_on_curve() {
             return Err("pegin points must be on secp256k1".to_string());
         }
+        if vault.rebind_count() != 0 {
+            return Err(
+                "initial vault peg-in requires rebind_count == 0 (fresh vault)".to_string(),
+            );
+        }
         let spk = vault.script_pubkey().map_err(|e| e.to_string())?;
         let ws = vault.witness_script();
         wallet_verify_vault(&vault, &spk, &ws).map_err(|e| format!("vault verify: {e}"))?;
 
-        if self.exit_registry.leaf_count() == 0 {
-            self.exit_registry = BindingRegistry::new(network_tag);
+        // Pre-validate binding on a staged copy before touching WAL or live state.
+        let mut staged_reg = if self.exit_registry.leaf_count() == 0 {
+            BindingRegistry::new(network_tag)
         } else if self.exit_registry.network_tag() != network_tag {
             return Err(format!(
                 "vault network_tag {} != pool exit_registry network_tag {}",
                 network_tag,
                 self.exit_registry.network_tag()
             ));
-        }
-
-        // Pre-validate binding on a staged copy before touching WAL or live state.
-        let mut staged_reg = self.exit_registry.clone();
+        } else {
+            self.exit_registry.clone()
+        };
         let bind_idx = staged_reg
             .bind(&commitment, &vault_outpoint, vault.denomination_sats())
             .map_err(|e| format!("vault bind refused: {e}"))?;
@@ -972,6 +989,7 @@ impl ShieldedPoolState {
         }
 
         self.exit_registry = staged_reg;
+        self.vault_descriptors.remove(&old_key);
         self.vault_descriptors
             .insert((new_outpoint.tx_hash, new_outpoint.vout), new_vault);
         Ok(leaf_idx)
@@ -1051,6 +1069,39 @@ impl ShieldedPoolState {
             self.pending_nullifiers = rebuilt_pending_nfs;
         }
 
+        // Purge any active Locked adaptor swaps referencing an L1-exited note so
+        // neither `claim_adaptor_swap` nor `refund_adaptor_swap` can mint shielded
+        // notes from a vault already exited on L1 (and dead swaps never consume
+        // `MAX_POOL_SWAP_RECORDS` capacity).
+        if !self.swaps.is_empty() {
+            let mut doomed_swaps = Vec::new();
+            for (swap_id, rec) in &self.swaps {
+                if !matches!(rec.status, ShieldedSwapStatus::Locked) {
+                    continue;
+                }
+                let claim_ok = rec
+                    .lock
+                    .claim_tx_unsigned
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, inp)| self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok());
+                let refund_ok = rec
+                    .lock
+                    .refund_tx
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, inp)| self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok());
+                if !claim_ok || !refund_ok {
+                    doomed_swaps.push(*swap_id);
+                }
+            }
+            for swap_id in doomed_swaps {
+                self.swaps.remove(&swap_id);
+            }
+        }
+
         Ok(true)
     }
 
@@ -1127,7 +1178,7 @@ impl ShieldedPoolState {
                     let funding_height = u32::from_be_bytes(rec[244..248].try_into().unwrap());
                     let preimage_hash: [u8; 32] = rec[248..280].try_into().unwrap();
                     let ev_len = u32::from_be_bytes(rec[280..284].try_into().unwrap()) as usize;
-                    if rec.len() != HDR + ev_len {
+                    if HDR.checked_add(ev_len) != Some(rec.len()) {
                         return Err("WAL vault bind length mismatch".to_string());
                     }
                     let vault = VaultDescriptor::new(

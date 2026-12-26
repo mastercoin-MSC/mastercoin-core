@@ -197,18 +197,20 @@ pub fn build_vault_funding_tx(
     let fee_with_change = (skel_with_change.vsize() as u64)
         .checked_mul(fee_rate_sat_per_vb)
         .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
-    let mut tx = if total_in
-        >= denomination_sats
-            .saturating_add(fee_with_change)
-            .saturating_add(DUST_LIMIT_SATS)
-    {
-        let change = total_in - denomination_sats - fee_with_change;
+    let need_with_change = denomination_sats
+        .checked_add(fee_with_change)
+        .and_then(|v| v.checked_add(DUST_LIMIT_SATS));
+    let mut tx = if need_with_change.is_some_and(|threshold| total_in >= threshold) {
         if fee_with_change > MAX_VAULT_TX_FEE_SATS {
             return Err(VaultTxError::FeeExceedsCap {
                 fee: fee_with_change,
                 cap: MAX_VAULT_TX_FEE_SATS,
             });
         }
+        let change = total_in
+            .checked_sub(denomination_sats)
+            .and_then(|v| v.checked_sub(fee_with_change))
+            .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
         make_skeleton(true, change)
     } else {
         let skel_no_change = make_skeleton(false, 0);
@@ -224,7 +226,9 @@ pub fn build_vault_funding_tx(
                 need,
             });
         }
-        let actual_fee = total_in - denomination_sats;
+        let actual_fee = total_in
+            .checked_sub(denomination_sats)
+            .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
         if actual_fee > MAX_VAULT_TX_FEE_SATS {
             return Err(VaultTxError::FeeExceedsCap {
                 fee: actual_fee,
@@ -246,7 +250,10 @@ pub fn build_vault_funding_tx(
     }
 
     let change_sats = tx.outputs.get(1).map_or(0, |o| o.value);
-    let fee_sats = total_in - denomination_sats - change_sats;
+    let fee_sats = total_in
+        .checked_sub(denomination_sats)
+        .and_then(|v| v.checked_sub(change_sats))
+        .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
     let vsize = tx.vsize() as u64;
     let vault_outpoint = Outpoint {
         tx_hash: tx.txid_bytes(),
@@ -412,14 +419,19 @@ pub fn build_cooperative_rotation_tx(
     let fee_with_change = (skel_with_change.vsize() as u64)
         .checked_mul(fee_rate_sat_per_vb)
         .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
-    let mut tx = if fee_utxo.value_sats >= fee_with_change.saturating_add(DUST_LIMIT_SATS) {
+    let need_with_change = fee_with_change.checked_add(DUST_LIMIT_SATS);
+    let mut tx = if need_with_change.is_some_and(|threshold| fee_utxo.value_sats >= threshold) {
         if fee_with_change > MAX_VAULT_TX_FEE_SATS {
             return Err(VaultTxError::FeeExceedsCap {
                 fee: fee_with_change,
                 cap: MAX_VAULT_TX_FEE_SATS,
             });
         }
-        make_skeleton(true, fee_utxo.value_sats - fee_with_change)
+        let change = fee_utxo
+            .value_sats
+            .checked_sub(fee_with_change)
+            .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
+        make_skeleton(true, change)
     } else {
         let skel_no_change = make_skeleton(false, 0);
         let min_fee = (skel_no_change.vsize() as u64)
@@ -493,7 +505,10 @@ pub fn build_cooperative_rotation_tx(
     }
 
     let change_sats = tx.outputs.get(1).map_or(0, |o| o.value);
-    let fee_sats = fee_utxo.value_sats - change_sats;
+    let fee_sats = fee_utxo
+        .value_sats
+        .checked_sub(change_sats)
+        .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
     let vsize = tx.vsize() as u64;
     let new_outpoint = Outpoint {
         tx_hash: tx.txid_bytes(),
@@ -635,7 +650,9 @@ pub fn build_cpfp_exit_bump_tx(
             need,
         });
     }
-    let change_sats = total_in - target_child_fee;
+    let change_sats = total_in
+        .checked_sub(target_child_fee)
+        .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
     tx.outputs[0].value = change_sats;
 
     sign_p2wpkh_input(&mut tx, 0, CPFP_ANCHOR_SATS, &anchor_key)
@@ -650,8 +667,14 @@ pub fn build_cpfp_exit_bump_tx(
     }
 
     let child_vsize = tx.vsize() as u64;
-    let combined_vsize = parent.vsize + child_vsize;
-    let combined_fee_sats = parent.fee_sats + target_child_fee;
+    let combined_vsize = parent
+        .vsize
+        .checked_add(child_vsize)
+        .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
+    let combined_fee_sats = parent
+        .fee_sats
+        .checked_add(target_child_fee)
+        .ok_or(VaultTxError::ForceExit(ForceExitError::Overflow))?;
     let effective_fee_rate_sat_per_vb = combined_fee_sats / combined_vsize.max(1);
 
     Ok(CpfpExitBumpTx {

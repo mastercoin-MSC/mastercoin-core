@@ -9,8 +9,8 @@ use mastercoin_shielded::exit_l1::{
     build_and_serialize_exit, classify_vault_spend, VaultSpendBranch,
 };
 use mastercoin_shielded::force_exit::{
-    derive_nullifier, ConfirmedExitEvidence, Outpoint, VaultDescriptor, VaultOuterForm,
-    CLTV_DECREMENT_STEP, EXIT_MARKER,
+    derive_nullifier, ConfirmedExitEvidence, ForceExitError, Outpoint, VaultDescriptor,
+    VaultOuterForm, CLTV_DECREMENT_STEP, EXIT_MARKER,
 };
 use mastercoin_shielded::pool_server::ShieldedPoolState;
 use mastercoin_shielded::secp256k1::{
@@ -19,6 +19,9 @@ use mastercoin_shielded::secp256k1::{
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
+};
+use mastercoin_shielded::swap_lock::{
+    complete_adaptor_balance_sig, prove_transfer_m2_adaptor, ShieldedAdaptorLockM2,
 };
 use mastercoin_shielded::vault_tx::{
     build_cooperative_rotation_tx, build_cpfp_exit_bump_tx, build_vault_funding_tx, FundingUtxo,
@@ -510,6 +513,328 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
     assert_eq!(replayed.exit_ledger.spent_notes(), pool.exit_ledger.spent_notes());
     assert_eq!(replayed.unexited_note_indices(), pool.unexited_note_indices());
     assert_eq!(replayed.vault_descriptors.len(), pool.vault_descriptors.len());
+    // Rotation must remove the superseded outpoint from `vault_descriptors` so
+    // rotated-away descriptors never accumulate in memory.
+    assert!(
+        !pool.vault_descriptors.contains_key(&(outpoints[0].tx_hash, outpoints[0].vout)),
+        "superseded old_outpoint must be removed from vault_descriptors on rotation"
+    );
+    assert!(pool.vault_descriptors.contains_key(&(rot_op.tx_hash, rot_op.vout)));
+    assert_eq!(pool.vault_descriptors.len(), 5);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_spend() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "msc-vault-swap-exit-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let wal_path = tmp_dir.join("pool.wal");
+    let _ = std::fs::remove_file(&wal_path);
+
+    let pool_id = sha256(b"msc-vault-swap-race-pool");
+    let allowed_assets = vec![0u32, 1u32];
+    let mut pool =
+        ShieldedPoolState::new(pool_id, allowed_assets.clone(), 4, Some(wal_path.clone()))
+            .expect("pool init");
+
+    let operators = [pubkey_for(101), pubkey_for(102), pubkey_for(103)];
+    let holders = [pubkey_for(111), pubkey_for(112), pubkey_for(113), pubkey_for(114)];
+
+    let mut notes = Vec::new();
+    let mut outpoints = Vec::new();
+    let mut vaults = Vec::new();
+    for i in 0..4usize {
+        let note = make_m2_note(0, 10_000, 120 + i as u8);
+        let op = Outpoint {
+            tx_hash: tagged_hash(b"swap-vault-utxo", i as u8),
+            vout: 0,
+        };
+        let vault = VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            10_000,
+            holders[i],
+            operators,
+            200_000,
+            tagged_hash(b"swap-vault-pre", i as u8),
+        )
+        .unwrap();
+        pool.peg_in_vault_backed(
+            note.commitment,
+            note.note_pk,
+            vec![0xAA; 24],
+            op,
+            vault.clone(),
+            2,
+        )
+        .unwrap();
+        notes.push(note);
+        outpoints.push(op);
+        vaults.push(vault);
+    }
+
+    // Build a real cryptographic ShieldedAdaptorLockM2 spending vault-backed note 0.
+    let ring_pts = pool.ring_points().unwrap();
+    let t_secret_scalar = Scalar::from_be_bytes_mod_n(&secret_bytes(200));
+    let t_secret_be = t_secret_scalar.to_be_bytes();
+    let t_point = mul_g_ct(t_secret_scalar);
+    let t_secp = t_point.to_bytes();
+
+    let taker_pk = mul_g_ct(Scalar::from_be_bytes_mod_n(&secret_bytes(201))).to_bytes();
+    let maker_refund_pk = mul_g_ct(Scalar::from_be_bytes_mod_n(&secret_bytes(202))).to_bytes();
+
+    let witness = DecoyInputWitnessM2 {
+        ring_indices: vec![0, 1, 2, 3],
+        secret_pos_in_ring: 0,
+        amount: notes[0].amount,
+        asset_id: notes[0].asset_id,
+        blinding: notes[0].blinding,
+        note_sk: notes[0].note_sk,
+    };
+
+    let (claim_tx_unsigned, presig, _) = prove_transfer_m2_adaptor(
+        &ring_pts,
+        pool_id,
+        &allowed_assets,
+        &[witness.clone()],
+        &[BlindedOutputSpecM2 {
+            amount: 10_000,
+            asset_id: 0,
+            note_pk: taker_pk,
+            envelope_bytes: vec![0x11; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+        t_point,
+    )
+    .expect("prove claim adaptor branch");
+
+    let (refund_tx, _) = prove_transfer_m2(
+        &ring_pts,
+        pool_id,
+        &allowed_assets,
+        &[witness],
+        &[BlindedOutputSpecM2 {
+            amount: 10_000,
+            asset_id: 0,
+            note_pk: maker_refund_pk,
+            envelope_bytes: vec![0x22; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .expect("prove refund branch");
+
+    let lock = ShieldedAdaptorLockM2::new(
+        &ring_pts,
+        t_secp,
+        1, // refund_epoch = 1
+        presig.clone(),
+        claim_tx_unsigned,
+        refund_tx,
+    )
+    .expect("build adaptor lock");
+    let completed_sig =
+        complete_adaptor_balance_sig(&presig, &t_secret_be, &t_secp).expect("complete sig");
+
+    // 1. Lock the swap while note 0 is still unexited on L1.
+    let swap_id = pool
+        .lock_adaptor_swap(&lock.serialize())
+        .expect("locking unexited note 0 must succeed");
+    let saved_swap_record = pool.swaps.get(&swap_id).cloned().expect("swap locked");
+    assert_eq!(pool.notes.len(), 4);
+
+    // 2. Attacker force-exits note 0's BTC vault unilaterally on L1 and pool imports it.
+    let nf0 = derive_nullifier(&notes[0].commitment, &outpoints[0]);
+    let mut opret0 = Vec::from(EXIT_MARKER.as_slice());
+    opret0.extend_from_slice(&nf0);
+    let ev0 = ConfirmedExitEvidence {
+        vault_outpoint: outpoints[0],
+        nullifier: nf0,
+        nullifier_opreturn: opret0,
+    };
+    assert!(pool.import_confirmed_l1_exit(&ev0).expect("import L1 exit"));
+
+    // 3. The conflicting Locked swap MUST be immediately purged on L1 exit import.
+    assert!(
+        !pool.swaps.contains_key(&swap_id),
+        "L1 exit import must purge conflicting Locked adaptor swaps"
+    );
+    assert!(pool.claim_adaptor_swap(&swap_id, completed_sig.clone()).is_err());
+    assert_eq!(pool.notes.len(), 4, "rejected claim must mint zero notes");
+
+    // 4. Advance epoch to refund_epoch and verify refund is also rejected and mints zero notes.
+    let _ = pool.flush_epoch(None).expect("flush to epoch 1");
+    assert!(pool.refund_adaptor_swap(&swap_id).is_err());
+    assert_eq!(pool.notes.len(), 4, "rejected refund must mint zero notes");
+
+    // 5. WAL replay must match exact post-purge state root and empty swap table.
+    let (replayed, torn) =
+        ShieldedPoolState::replay_from_wal(pool_id, allowed_assets.clone(), 4, &wal_path)
+            .expect("WAL replay");
+    assert_eq!(torn, 0);
+    assert_eq!(replayed.state_root(), pool.state_root());
+    assert!(replayed.swaps.is_empty());
+
+    // 6. Defense-in-depth: even if a Locked swap record somehow coexisted with an exited note,
+    // BOTH `claim_adaptor_swap` and `refund_adaptor_swap` MUST independently reject it.
+    let mut defense_pool = ShieldedPoolState::new(pool_id, allowed_assets, 4, None).unwrap();
+    for i in 0..4usize {
+        defense_pool
+            .peg_in_vault_backed(
+                notes[i].commitment,
+                notes[i].note_pk,
+                vec![0xAA; 24],
+                outpoints[i],
+                vaults[i].clone(),
+                2,
+            )
+            .unwrap();
+    }
+    defense_pool.import_confirmed_l1_exit(&ev0).unwrap();
+    defense_pool.swaps.insert(swap_id, saved_swap_record);
+    let err_claim = defense_pool
+        .claim_adaptor_swap(&swap_id, completed_sig)
+        .expect_err("defense-in-depth claim must reject exited ring");
+    assert!(err_claim.contains("force-exited on L1"), "got: {err_claim}");
+    assert_eq!(defense_pool.notes.len(), 4);
+
+    defense_pool.epoch = 1;
+    let err_refund = defense_pool
+        .refund_adaptor_swap(&swap_id)
+        .expect_err("defense-in-depth refund must reject exited ring");
+    assert!(err_refund.contains("force-exited on L1"), "got: {err_refund}");
+    assert_eq!(defense_pool.notes.len(), 4);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn vault_pegin_rejects_rebound_vault_and_vault_tx_rejects_u64_max_overflow_without_panic() {
+    let pool_id = sha256(b"msc-vault-rebind-guard-pool");
+    let mut pool = ShieldedPoolState::new(pool_id, vec![0u32], 4, None).unwrap();
+
+    let operators = [pubkey_for(131), pubkey_for(132), pubkey_for(133)];
+    let holder_a = pubkey_for(134);
+    let holder_b = pubkey_for(135);
+    let fresh_vault = VaultDescriptor::new(
+        VaultOuterForm::default_form(),
+        10_000,
+        holder_a,
+        operators,
+        200_000,
+        sha256(b"fresh-pre"),
+    )
+    .unwrap();
+    let rebound_vault = fresh_vault
+        .rebind(holder_b, sha256(b"rebound-pre"))
+        .expect("rebind_count == 1");
+    assert_eq!(rebound_vault.rebind_count(), 1);
+
+    let note = make_m2_note(0, 10_000, 140);
+    let op = Outpoint {
+        tx_hash: sha256(b"rebound-op"),
+        vout: 0,
+    };
+    let root_before = pool.state_root();
+    let err = pool
+        .peg_in_vault_backed(note.commitment, note.note_pk, vec![0x55; 8], op, rebound_vault, 2)
+        .expect_err("initial vault peg-in must reject rebind_count != 0");
+    assert!(err.contains("rebind_count"), "got: {err}");
+    assert_eq!(pool.state_root(), root_before);
+    assert_eq!(pool.notes.len(), 0);
+    // Failed first peg-in must not mutate `exit_registry.network_tag`.
+    assert_eq!(pool.exit_registry.network_tag(), 0);
+
+    // Checked arithmetic in `vault_tx.rs`: u64::MAX funding input + extreme fee rate must
+    // return an error cleanly (never panic on saturating_add + underflow in debug builds).
+    let funder_sk = secret_bytes(141);
+    let max_utxo = FundingUtxo {
+        outpoint: Outpoint {
+            tx_hash: [0x99; 32],
+            vout: 0,
+        },
+        value_sats: u64::MAX,
+    };
+    let extreme_rate = (u64::MAX - 100) / 152;
+    let res = build_vault_funding_tx(
+        &[max_utxo],
+        &funder_sk,
+        holder_a,
+        operators,
+        10_000_000,
+        200_000,
+        sha256(b"overflow-pre"),
+        note.commitment,
+        extreme_rate,
+        Network::Regtest,
+    );
+    assert!(
+        matches!(
+            res,
+            Err(VaultTxError::ForceExit(ForceExitError::Overflow))
+                | Err(VaultTxError::FeeExceedsCap { .. })
+                | Err(VaultTxError::InsufficientFunds { .. })
+        ),
+        "expected clean error on u64::MAX fee overflow, got: {res:?}"
+    );
+
+    // Checked arithmetic in `build_cpfp_exit_bump_tx`: extreme `parent.fee_sats == u64::MAX`
+    // must return Overflow cleanly instead of panicking on `parent.fee_sats + target_child_fee`.
+    let anchor_sk = secret_bytes(142);
+    let fee_sk = secret_bytes(143);
+    let holder_sk = secret_bytes(134);
+    let funded = build_vault_funding_tx(
+        &[FundingUtxo {
+            outpoint: Outpoint {
+                tx_hash: [0x77; 32],
+                vout: 0,
+            },
+            value_sats: 50_000,
+        }],
+        &funder_sk,
+        holder_a,
+        operators,
+        10_000,
+        200_000,
+        sha256(b"cpfp-ovf-pre"),
+        note.commitment,
+        2,
+        Network::Regtest,
+    )
+    .unwrap();
+    let mut parent_exit = build_and_serialize_exit(
+        &funded.exit_package,
+        &holder_sk,
+        1,
+        funded.vault.cltv_height(),
+        &p2wpkh_for(134),
+        &p2wpkh_for(142),
+    )
+    .unwrap();
+    parent_exit.fee_sats = u64::MAX;
+    let bump_res = build_cpfp_exit_bump_tx(
+        &parent_exit,
+        &anchor_sk,
+        FundingUtxo {
+            outpoint: Outpoint {
+                tx_hash: [0x88; 32],
+                vout: 0,
+            },
+            value_sats: 100_000,
+        },
+        &fee_sk,
+        &p2wpkh_for(134),
+        10,
+        Network::Regtest,
+    );
+    assert_eq!(
+        bump_res.unwrap_err(),
+        VaultTxError::ForceExit(ForceExitError::Overflow)
+    );
 }
