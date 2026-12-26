@@ -1501,10 +1501,12 @@ fn process_transfer(
                     ),
                 );
             }
-            if st.nullifiers.contains(&inp.nullifier) {
+            if st.nullifiers.contains(&inp.nullifier)
+                || st.pending_nullifiers.contains(&inp.nullifier)
+            {
                 return (
                     "400 Bad Request",
-                    format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                    format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
                 );
             }
         }
@@ -1526,10 +1528,12 @@ fn process_transfer(
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
-        if st.nullifiers.contains(&inp.nullifier) {
+        if st.nullifiers.contains(&inp.nullifier)
+            || st.pending_nullifiers.contains(&inp.nullifier)
+        {
             return (
                 "400 Bad Request",
-                format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
             );
         }
     }
