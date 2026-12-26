@@ -22,10 +22,11 @@ use std::sync::{Mutex, OnceLock};
 
 use mastercoin_ledger_core::wal::WalRecord;
 use mastercoin_ledger_core::{
-    shield_signing_bytes, validate_canonical_digest, AccountId, DepositProof, DepositVerifier,
-    L1ExitProof, L1ExitVerifier, LedgerError, LedgerNetwork, LedgerState, PrivateDeltaMode,
-    PrivateProofVerifier, PrivateTransfer, Signature, SignatureVerifier, Transition, WalSink,
-    EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES, MAX_STARK_PROOF_BYTES, MIN_L1_CONFIRMATIONS,
+    extract_private_pool_sync_from_wal, shield_signing_bytes, validate_canonical_digest, AccountId,
+    DepositProof, DepositVerifier, L1ExitProof, L1ExitVerifier, LedgerError, LedgerNetwork,
+    LedgerState, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, Signature,
+    SignatureVerifier, Transition, WalSink, EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES,
+    MAX_STARK_PROOF_BYTES, MIN_L1_CONFIRMATIONS,
 };
 use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::Plonky3PrivateVerifier;
@@ -130,11 +131,19 @@ impl WalSink for VecWalSink {
 pub struct Pool {
     state: LedgerState,
     wal: VecWalSink,
+    /// Ordered Merkle leaves kept alongside `wal` (never inside `LedgerState`)
+    /// so `LedgerState::clone()` stays O(1) w.r.t. tree size and rollback is
+    /// an O(1) `truncate(pre_leaves_len)` (MSC-MED-01).
+    note_leaves: Vec<[u8; 32]>,
 }
 
 impl Pool {
     pub fn new(network: LedgerNetwork) -> Self {
-        Pool { state: LedgerState::with_network(network), wal: VecWalSink::default() }
+        Pool {
+            state: LedgerState::with_network(network),
+            wal: VecWalSink::default(),
+            note_leaves: Vec::new(),
+        }
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
@@ -172,8 +181,10 @@ impl Pool {
             self.state.network(),
             &Plonky3PrivateVerifier,
         )?;
+        let sync = extract_private_pool_sync_from_wal(snapshot)?;
         self.state = state;
         self.wal.bytes = snapshot.to_vec();
+        self.note_leaves = sync.leaves;
         Ok(())
     }
 
@@ -194,7 +205,7 @@ impl Pool {
     }
 
     pub fn note_leaves(&self) -> &[[u8; 32]] {
-        self.state.note_leaves()
+        &self.note_leaves
     }
 
     pub fn current_note_root(&self) -> Option<[u8; 32]> {
@@ -238,11 +249,19 @@ impl Pool {
             return pre;
         }
         let pre_state = self.state.clone();
-        let pre_wal = self.wal.bytes.clone();
+        let pre_wal_len = self.wal.bytes.len();
+        let pre_leaves_len = self.note_leaves.len();
+        let is_terminal = pt.statement.mode == PrivateDeltaMode::Unshield
+            && self.state.is_terminal_drain_mode();
+        let new_cms = pt.statement.new_commitments;
         let code = self.apply_validated(pt, funding_deposit_id);
         if code != MCPT_OK {
             self.state = pre_state;
-            self.wal.bytes = pre_wal;
+            self.wal.bytes.truncate(pre_wal_len);
+            self.note_leaves.truncate(pre_leaves_len);
+        } else if !is_terminal {
+            self.note_leaves.push(new_cms[0]);
+            self.note_leaves.push(new_cms[1]);
         }
         code
     }
@@ -357,6 +376,27 @@ impl Pool {
         }
         if st.mode != PrivateDeltaMode::Unshield && state.is_exit_only_mode() {
             return map_error(&LedgerError::InvalidPrivateStatement);
+        }
+        if st.mode == PrivateDeltaMode::Unshield && state.is_terminal_drain_mode() {
+            let expected0 = match Plonky3PrivateVerifier.terminal_drain_zero_commitment(
+                state.network(),
+                st.asset,
+                &st.nullifiers[0],
+            ) {
+                Ok(c) => c,
+                Err(e) => return map_error(&e),
+            };
+            let expected1 = match Plonky3PrivateVerifier.terminal_drain_zero_commitment(
+                state.network(),
+                st.asset,
+                &st.nullifiers[1],
+            ) {
+                Ok(c) => c,
+                Err(e) => return map_error(&e),
+            };
+            if st.new_commitments[0] != expected0 || st.new_commitments[1] != expected1 {
+                return map_error(&LedgerError::InvalidPrivateStatement);
+            }
         }
         // Root freshness once the tree exists (at genesis the ledger
         // derives the empty root itself, so there is nothing to
@@ -725,6 +765,20 @@ mod tests {
         assert!(pool.rollback(genesis).is_ok());
         assert_eq!(pool.checkpoint(), genesis);
         assert!(pool.snapshot().is_empty());
+        assert!(pool.note_leaves().is_empty());
         assert_eq!(pool.balance_of(&account, 1), 0);
+    }
+
+    #[test]
+    fn ledger_state_clone_is_decoupled_from_pool_note_leaves() {
+        let mut pool = Pool::new(LedgerNetwork::Regtest);
+        // Pool stores note_leaves outside LedgerState so LedgerState::clone()
+        // never copies a 33.5 MB leaf vector per transfer (MSC-MED-01).
+        pool.note_leaves.push([0x11; 32]);
+        pool.note_leaves.push([0x22; 32]);
+        assert_eq!(pool.note_leaves().len(), 2);
+        // Rolling back to genesis restores note_leaves cleanly.
+        assert!(pool.rollback(0).is_ok());
+        assert!(pool.note_leaves().is_empty());
     }
 }

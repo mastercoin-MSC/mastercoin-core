@@ -98,10 +98,6 @@ pub struct LedgerState {
     nullifiers: BTreeSet<[u8; 32]>,
     /// Every note commitment ever appended (global uniqueness, §1.2).
     note_commitments: BTreeSet<[u8; 32]>,
-    /// Ordered leaves inserted into the note Merkle tree (exact length
-    /// `note_count` in normal operation, capped at `NOTE_TREE_CAPACITY`),
-    /// enabling deterministic wallet Merkle-path reconstruction for exit.
-    note_leaves: Vec<[u8; 32]>,
     note_count: u64,
     /// Incremental Merkle frontier, built lazily through the verifier
     /// on the first private transfer (this crate has no hash of its own
@@ -156,7 +152,6 @@ impl LedgerState {
             shielded_pool_supply: BTreeMap::new(),
             nullifiers: BTreeSet::new(),
             note_commitments: BTreeSet::new(),
-            note_leaves: Vec::new(),
             note_count: 0,
             note_frontier: None,
             empty_subtree_hashes: None,
@@ -640,6 +635,24 @@ impl LedgerState {
         }
         let terminal_drain =
             st.mode == PrivateDeltaMode::Unshield && self.note_count > NOTE_TREE_CAPACITY - 2;
+        if terminal_drain {
+            // Consensus zero-change enforcement: because terminal drain does
+            // not insert new leaves into the full tree, both outputs MUST be
+            // the canonical zero-value commitments bound to the spent
+            // nullifiers (`amount == 0`, `pk_hash == EMPTY_LEAF`, `salt == nf`).
+            // Combined with the STARK conservation & commitment constraints,
+            // this mathematically prevents partial Unshields from silently
+            // burning change.
+            let expected_cm0 =
+                private.terminal_drain_zero_commitment(self.network, st.asset, &st.nullifiers[0])?;
+            let expected_cm1 =
+                private.terminal_drain_zero_commitment(self.network, st.asset, &st.nullifiers[1])?;
+            validate_canonical_digest(&expected_cm0)?;
+            validate_canonical_digest(&expected_cm1)?;
+            if st.new_commitments[0] != expected_cm0 || st.new_commitments[1] != expected_cm1 {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
+        }
         let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
         let tree_was_uninitialized = self.note_frontier.is_none();
         if st.merkle_root != current_root
@@ -718,8 +731,6 @@ impl LedgerState {
             while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
                 self.valid_merkle_roots.pop_front();
             }
-            self.note_leaves.push(st.new_commitments[0]);
-            self.note_leaves.push(st.new_commitments[1]);
             self.note_count += 2;
         }
         self.nullifiers.insert(st.nullifiers[0]);
@@ -1397,6 +1408,23 @@ impl LedgerState {
                 }
                 let terminal_drain = *mode == PrivateDeltaMode::Unshield
                     && self.note_count > NOTE_TREE_CAPACITY - 2;
+                if terminal_drain {
+                    let expected_cm0 = private.terminal_drain_zero_commitment(
+                        self.network,
+                        *asset,
+                        &nullifiers[0],
+                    )?;
+                    let expected_cm1 = private.terminal_drain_zero_commitment(
+                        self.network,
+                        *asset,
+                        &nullifiers[1],
+                    )?;
+                    validate_canonical_digest(&expected_cm0)?;
+                    validate_canonical_digest(&expected_cm1)?;
+                    if new_commitments[0] != expected_cm0 || new_commitments[1] != expected_cm1 {
+                        return Err(LedgerError::InvalidPrivateStatement);
+                    }
+                }
                 let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
                 let tree_was_uninitialized = self.note_frontier.is_none();
                 if *merkle_root != current_root
@@ -1464,8 +1492,6 @@ impl LedgerState {
                     while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
                         self.valid_merkle_roots.pop_front();
                     }
-                    self.note_leaves.push(new_commitments[0]);
-                    self.note_leaves.push(new_commitments[1]);
                     self.note_count += 2;
                 }
                 self.nullifiers.insert(nullifiers[0]);
@@ -1720,12 +1746,6 @@ impl LedgerState {
 
     pub fn note_count(&self) -> u64 {
         self.note_count
-    }
-
-    /// Ordered note commitments currently in the Merkle tree (length equals
-    /// `note_count()`). Used by wallets to sync Merkle paths before exiting.
-    pub fn note_leaves(&self) -> &[[u8; 32]] {
-        &self.note_leaves
     }
 
     /// True once `note_count` has reached `NOTE_TREE_ENTRY_CAP`: new `Shield`
@@ -2082,6 +2102,21 @@ mod tests {
         ) -> Result<(), LedgerError> {
             Ok(())
         }
+        fn terminal_drain_zero_commitment(
+            &self,
+            _network: LedgerNetwork,
+            asset: AssetId,
+            nullifier: &[u8; 32],
+        ) -> Result<[u8; 32], LedgerError> {
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                out[i] = (nullifier[i] ^ (asset as u8).wrapping_add(0x55).wrapping_add(i as u8)) & 0x3f;
+            }
+            if out == EMPTY_LEAF {
+                out[31] = 1;
+            }
+            Ok(out)
+        }
     }
 
     fn canonical_digest(seed: u8) -> [u8; 32] {
@@ -2159,7 +2194,7 @@ mod tests {
             )
             .expect("initial shield");
         assert_eq!(state.shielded_supply(asset), 500);
-        assert_eq!(state.note_leaves().len(), 2);
+        assert_eq!(state.note_count(), 2);
         assert!(!state.is_exit_only_mode());
 
         // 1. Simulate reaching NOTE_TREE_ENTRY_CAP (exit-only reserve zone).
@@ -2261,8 +2296,49 @@ mod tests {
         state.note_count = NOTE_TREE_CAPACITY;
         assert!(state.is_terminal_drain_mode());
         let root_full = state.current_note_root().expect("root at full capacity");
-        let leaves_before_terminal = state.note_leaves().len();
 
+        // Partial / non-canonical-commitment Unshield MUST be refused in terminal
+        // drain mode so change can NEVER be silently burned!
+        let partial_terminal_unshield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Unshield,
+                delta_amount: 100,
+                bound_account: Some(alice),
+                merkle_root: root_full,
+                nullifiers: [canonical_digest(30), canonical_digest(31)],
+                new_commitments: [canonical_digest(32), canonical_digest(33)],
+            },
+            shield_auth: None,
+            stark_proof: vec![0xEE; 16],
+            encrypted_memos: Vec::new(),
+        };
+        let wal_len_before_partial = wal.records.len();
+        assert_eq!(
+            state.apply_transition_with_private(
+                &Transition::PrivateTransfer(partial_terminal_unshield),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            ),
+            Err(LedgerError::InvalidPrivateStatement),
+            "partial / non-zero-output Unshield in terminal drain mode must be refused"
+        );
+        assert_eq!(wal.records.len(), wal_len_before_partial);
+        assert_eq!(state.shielded_supply(asset), 300);
+
+        // Full-note zero-output Unshield with canonical terminal_drain_zero_commitment
+        // outputs MUST succeed!
+        let nf0 = canonical_digest(30);
+        let nf1 = canonical_digest(31);
+        let cm0 = AcceptPrivate
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, asset, &nf0)
+            .expect("cm0");
+        let cm1 = AcceptPrivate
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, asset, &nf1)
+            .expect("cm1");
         let terminal_unshield = PrivateTransfer {
             statement: PrivateTransferStatement {
                 asset,
@@ -2270,8 +2346,8 @@ mod tests {
                 delta_amount: 300,
                 bound_account: Some(alice),
                 merkle_root: root_full,
-                nullifiers: [canonical_digest(30), canonical_digest(31)],
-                new_commitments: [canonical_digest(32), canonical_digest(33)],
+                nullifiers: [nf0, nf1],
+                new_commitments: [cm0, cm1],
             },
             shield_auth: None,
             stark_proof: vec![0xEE; 16],
@@ -2290,7 +2366,6 @@ mod tests {
             .expect("terminal full-tree unshield must NEVER lock out");
         assert_eq!(state.shielded_supply(asset), 0);
         assert_eq!(state.note_count(), NOTE_TREE_CAPACITY);
-        assert_eq!(state.note_leaves().len(), leaves_before_terminal);
         assert_eq!(state.current_note_root(), Some(root_full));
         assert_eq!(state.total_balances(asset) + state.shielded_supply(asset), state.reserve(asset));
 
@@ -2392,7 +2467,8 @@ mod tests {
             .expect("shield");
 
         let sync = extract_private_pool_sync_from_wal(&wal_bytes).expect("extract sync");
-        assert_eq!(sync.leaves.as_slice(), state.note_leaves());
+        assert_eq!(sync.leaves, vec![canonical_digest(43), canonical_digest(44)]);
+        assert_eq!(sync.leaves.len() as u64, state.note_count());
         assert_eq!(sync.latest_root, state.current_note_root());
         assert!(sync.spent_nullifiers.contains(&canonical_digest(41)));
         assert!(sync.spent_nullifiers.contains(&canonical_digest(42)));

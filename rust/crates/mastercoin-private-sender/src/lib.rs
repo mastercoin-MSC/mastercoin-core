@@ -23,7 +23,9 @@ use std::path::Path;
 
 use mastercoin_ledger_core::{
     shield_signing_bytes, LedgerNetwork, PrivateDeltaMode, PrivateTransfer, ShieldAuth,
+    NOTE_TREE_CAPACITY,
 };
+use mastercoin_shielded::zeroize::zeroize_bytes;
 use mastercoin_stark::digest::StarkDigest;
 use mastercoin_stark::poseidon2::derive_secret_key;
 use mastercoin_stark::{
@@ -62,7 +64,9 @@ pub fn fill_os_random(buf: &mut [u8]) {
 fn random_digest(network: LedgerNetwork) -> StarkDigest {
     let mut seed = [0u8; 32];
     fill_os_random(&mut seed);
-    derive_secret_key(network, &seed)
+    let d = derive_secret_key(network, &seed);
+    zeroize_bytes(&mut seed);
+    d
 }
 
 pub fn parse_network(s: &str) -> SResult<LedgerNetwork> {
@@ -138,6 +142,10 @@ pub struct Wallet {
     pub shield_nonce: u64,
     pub leaves: Vec<[u8; 32]>,
     pub notes: Vec<Note>,
+    /// Set when the canonical pool has reached full tree capacity
+    /// (`NOTE_TREE_CAPACITY`): only zero-change `Unshield` drains are valid
+    /// and new commitments are not inserted into `leaves`.
+    pub terminal_drain_mode: bool,
 }
 
 impl std::fmt::Debug for Wallet {
@@ -148,32 +156,63 @@ impl std::fmt::Debug for Wallet {
             .field("shield_nonce", &self.shield_nonce)
             .field("leaves_len", &self.leaves.len())
             .field("notes_len", &self.notes.len())
+            .field("terminal_drain_mode", &self.terminal_drain_mode)
             .finish()
     }
 }
 
 impl Drop for Wallet {
     fn drop(&mut self) {
-        mastercoin_shielded::zeroize::zeroize_bytes(&mut self.seed);
+        zeroize_bytes(&mut self.seed);
+        for n in &mut self.notes {
+            n.salt.0.fill(0);
+            std::hint::black_box(&n.salt.0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl Wallet {
-    pub(crate) fn seed_bytes(&self) -> &[u8; 32] {
-        &self.seed
-    }
     #[cfg(test)]
     pub(crate) fn from_seed_for_test(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
-        Wallet { network, seed, shield_nonce: 0, leaves: Vec::new(), notes: Vec::new() }
+        Wallet {
+            network,
+            seed,
+            shield_nonce: 0,
+            leaves: Vec::new(),
+            notes: Vec::new(),
+            terminal_drain_mode: false,
+        }
     }
     pub fn generate(network: LedgerNetwork) -> Wallet {
         let mut seed = [0u8; 32]; fill_os_random(&mut seed);
-        Wallet { network, seed, shield_nonce: 0, leaves: Vec::new(), notes: Vec::new() }
+        let w = Wallet {
+            network,
+            seed,
+            shield_nonce: 0,
+            leaves: Vec::new(),
+            notes: Vec::new(),
+            terminal_drain_mode: false,
+        };
+        zeroize_bytes(&mut seed);
+        w
     }
     /// Construct a fresh wallet from an existing 32-byte master seed (used by
     /// seed-only chain recovery in [`exit_recovery::recover_wallet_from_seed_and_wires`]).
-    pub fn from_seed(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
-        Wallet { network, seed, shield_nonce: 0, leaves: Vec::new(), notes: Vec::new() }
+    pub fn from_seed(network: LedgerNetwork, mut seed: [u8; 32]) -> Wallet {
+        let w = Wallet {
+            network,
+            seed,
+            shield_nonce: 0,
+            leaves: Vec::new(),
+            notes: Vec::new(),
+            terminal_drain_mode: false,
+        };
+        zeroize_bytes(&mut seed);
+        w
+    }
+    pub fn is_terminal_drain_mode(&self) -> bool {
+        self.terminal_drain_mode || (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2
     }
     pub fn seed_bytes(&self) -> &[u8; 32] { &self.seed }
     pub fn unspent_balance(&self, asset: u32) -> u64 {
@@ -184,13 +223,19 @@ impl Wallet {
     /// BTC key authorizing Shield (its P2PKH address holds the MSC
     /// tally) and signing every carrier input. Derived from the seed.
     pub fn btc_key(&self) -> SResult<SecretKey> {
+        let mut pre = Vec::with_capacity(53);
         for counter in 0u8..=255 {
-            let mut pre = Vec::with_capacity(53);
+            pre.clear();
             pre.extend_from_slice(b"MCPT-SENDER-v1/btc"); pre.extend_from_slice(&self.seed); pre.push(counter);
-            let h = sha256(&pre);
-            mastercoin_shielded::zeroize::zeroize_bytes(&mut pre);
-            if let Ok(k) = SecretKey::from_bytes(h, wire_network(self.network)) { return Ok(k); }
+            let mut digest = sha256(&pre);
+            let res = SecretKey::from_bytes(digest, wire_network(self.network));
+            zeroize_bytes(&mut digest);
+            if let Ok(k) = res {
+                zeroize_bytes(&mut pre);
+                return Ok(k);
+            }
         }
+        zeroize_bytes(&mut pre);
         Err("could not derive a valid BTC key".into())
     }
     pub fn shield_address(&self) -> SResult<String> {
@@ -219,7 +264,9 @@ impl Wallet {
         s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
         for l in &self.leaves { s.push_str(&format!("leaf={}\n", hex::encode(l))); }
         for n in &self.notes {
-            s.push_str(&format!("note={},{},{},{},{}\n", n.asset, n.amount, hex::encode(&n.salt.to_bytes()), n.leaf, n.spent as u8));
+            let mut sb = n.salt.to_bytes();
+            s.push_str(&format!("note={},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8));
+            zeroize_bytes(&mut sb);
         }
         s
     }
@@ -231,33 +278,68 @@ impl Wallet {
             match k {
                 "version" => if v != "1" { return Err("unsupported wallet version".into()); },
                 "network" => network = LedgerNetwork::from_tag_byte(v.parse().map_err(|_| "bad network")?),
-                "seed" => { let b = hex::decode(v).map_err(|_| "bad seed")?; seed = Some(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seed")?); }
+                "seed" => {
+                    let mut b = hex::decode(v).map_err(|_| "bad seed")?;
+                    let arr = <[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seed");
+                    zeroize_bytes(&mut b);
+                    seed = Some(arr?);
+                }
                 "shield_nonce" => nonce = v.parse().map_err(|_| "bad nonce")?,
                 "leaf" => { let b = hex::decode(v).map_err(|_| "bad leaf")?; leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad leaf")?); }
-                "note" => { let p: Vec<&str> = v.split(',').collect();
+                "note" => {
+                    let p: Vec<&str> = v.split(',').collect();
                     if p.len() != 5 { return Err("bad note".into()); }
-                    let sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
+                    let mut sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
+                    let arr = <[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt");
+                    zeroize_bytes(&mut sb);
+                    let mut salt_arr = arr?;
+                    let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
+                    zeroize_bytes(&mut salt_arr);
                     notes.push(Note { asset: p[0].parse().map_err(|_| "bad note")?,
                         amount: p[1].parse().map_err(|_| "bad note")?,
-                        salt: StarkDigest::from_bytes(&<[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt")?).map_err(|_| "non-canonical salt")?,
-                        leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1" }); }
+                        salt: salt?,
+                        leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1" });
+                }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
         }
-        Ok(Wallet { network: network.ok_or("wallet missing network")?, seed: seed.ok_or("wallet missing seed")?,
-                    shield_nonce: nonce, leaves, notes })
+        let terminal_drain_mode = (leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
+        let mut seed_val = seed.ok_or("wallet missing seed")?;
+        let w = Wallet {
+            network: network.ok_or("wallet missing network")?,
+            seed: seed_val,
+            shield_nonce: nonce,
+            leaves,
+            notes,
+            terminal_drain_mode,
+        };
+        zeroize_bytes(&mut seed_val);
+        Ok(w)
     }
     pub fn save(&self, path: &Path) -> SResult<()> {
-        let s = self.serialize_plaintext();
-        write_secret_file(path, s.as_bytes())
+        let mut bytes = self.serialize_plaintext().into_bytes();
+        let res = write_secret_file(path, &bytes);
+        zeroize_bytes(&mut bytes);
+        res
     }
     pub fn load(path: &Path) -> SResult<Wallet> {
-        let raw = fs::read(path).map_err(|e| format!("read wallet: {e}"))?;
+        let mut raw = fs::read(path).map_err(|e| format!("read wallet: {e}"))?;
         if raw.starts_with(&hardening::WALLET_ENC_MAGIC) {
+            zeroize_bytes(&mut raw);
             return Err("wallet file is encrypted (MCPW1) — use Wallet::load_encrypted with passphrase".into());
         }
-        let text = String::from_utf8(raw).map_err(|_| "wallet file is not valid UTF-8".to_string())?;
-        Self::parse_plaintext(&text)
+        let text = match String::from_utf8(raw) {
+            Ok(t) => t,
+            Err(e) => {
+                let mut bad = e.into_bytes();
+                zeroize_bytes(&mut bad);
+                return Err("wallet file is not valid UTF-8".to_string());
+            }
+        };
+        let res = Self::parse_plaintext(&text);
+        let mut raw_text = text.into_bytes();
+        zeroize_bytes(&mut raw_text);
+        res
     }
 }
 
@@ -480,11 +562,53 @@ impl Wallet {
                  if mine { None } else { Some(salt0) }, None, 0, self_rec) }
             PrivateDeltaMode::Unshield => {
                 let change = in_total - amount;
-                let self_rec = if change > 0 { vec![(0, change, salt0)] } else { Vec::new() };
-                ([OutputNoteWitness { amount: change, pk_hash: my_pk, salt: salt0 },
-                  OutputNoteWitness { amount: 0, pk_hash: my_pk, salt: salt1 }],
-                 vec![(change, salt0), (0, salt1)], None,
-                 Some(unshield_to.ok_or("unshield needs a bound account pubkey")?), amount, self_rec) }
+                let bound_to = unshield_to.ok_or("unshield needs a bound account pubkey")?;
+                if self.is_terminal_drain_mode() {
+                    if change > 0 {
+                        return Err(
+                            "terminal drain mode requires full-note Unshield (change == 0); use full-drain exit"
+                                .into(),
+                        );
+                    }
+                    // Consensus terminal-drain outputs are canonical zero-value
+                    // commitments bound to each input's nullifier (`pk_hash = 0`,
+                    // `salt = nf`), proving change == 0 without inserting leaves.
+                    let nf0 = inputs[0].nullifier(net, asset);
+                    let nf1 = inputs[1].nullifier(net, asset);
+                    (
+                        [
+                            OutputNoteWitness {
+                                amount: 0,
+                                pk_hash: StarkDigest::zero(),
+                                salt: nf0,
+                            },
+                            OutputNoteWitness {
+                                amount: 0,
+                                pk_hash: StarkDigest::zero(),
+                                salt: nf1,
+                            },
+                        ],
+                        Vec::new(),
+                        None,
+                        Some(bound_to),
+                        amount,
+                        Vec::new(),
+                    )
+                } else {
+                    let self_rec = if change > 0 { vec![(0, change, salt0)] } else { Vec::new() };
+                    (
+                        [
+                            OutputNoteWitness { amount: change, pk_hash: my_pk, salt: salt0 },
+                            OutputNoteWitness { amount: 0, pk_hash: my_pk, salt: salt1 },
+                        ],
+                        vec![(change, salt0), (0, salt1)],
+                        None,
+                        Some(bound_to),
+                        amount,
+                        self_rec,
+                    )
+                }
+            }
         };
         let witness = TransferWitness { inputs, outputs };
         let (stmt, proof) = prove_private_transfer(net, asset, mode, delta, bound, root, &witness)
@@ -509,6 +633,16 @@ impl Wallet {
         } else { None };
         Ok(Prepared { pt: PrivateTransfer { statement: stmt, shield_auth, stark_proof: proof, encrypted_memos },
                       spent, own_notes: own, recipient_amount: amount, recipient_salt, shield: mode == PrivateDeltaMode::Shield })
+    }
+    pub(crate) fn prepare(
+        &self,
+        mode: PrivateDeltaMode,
+        asset: u32,
+        amount: u64,
+        to: Option<StarkDigest>,
+        unshield_to: Option<[u8; 33]>,
+    ) -> SResult<Prepared> {
+        self.prepare_with_inputs(mode, asset, amount, to, unshield_to, None)
     }
     pub fn prepare_shield(&self, asset: u32, amount: u64, to: Option<StarkDigest>) -> SResult<Prepared> {
         self.prepare_with_inputs(PrivateDeltaMode::Shield, asset, amount, to, None, None)
@@ -553,21 +687,28 @@ impl Wallet {
     /// tracking in this first sender.
     pub fn apply_prepared(&mut self, p: &Prepared) {
         for &i in &p.spent { self.notes[i].spent = true; }
-        let first_leaf = self.leaves.len();
-        for cm in &p.pt.statement.new_commitments { self.leaves.push(*cm); }
-        // own_notes are in output order, but only for outputs owned by
-        // this wallet; recover their leaf indices from output position.
-        let cms = p.pt.statement.new_commitments;
-        let mut own_iter = p.own_notes.iter();
-        let tree_note = |w: &Wallet, cm: &[u8; 32]| p.own_notes.iter().any(|(amt, salt)| {
-            OutputNoteWitness { amount: *amt, pk_hash: w.stark_keypair().1, salt: *salt }.commitment(w.network, p.pt.statement.asset).to_bytes() == *cm
-        });
-        for (j, cm) in cms.iter().enumerate() {
-            if tree_note(self, cm) { if let Some((amt, salt)) = own_iter.next() {
-                let asset = p.pt.statement.asset;
-                // Amount/salt order follows own_notes construction above.
-                self.notes.push(Note { asset, amount: *amt, salt: *salt, leaf: first_leaf + j, spent: false });
-            } }
+        let terminal_drain =
+            p.pt.statement.mode == PrivateDeltaMode::Unshield && self.is_terminal_drain_mode();
+        if !terminal_drain {
+            let first_leaf = self.leaves.len();
+            for cm in &p.pt.statement.new_commitments { self.leaves.push(*cm); }
+            // own_notes are in output order, but only for outputs owned by
+            // this wallet; recover their leaf indices from output position.
+            let cms = p.pt.statement.new_commitments;
+            let mut own_iter = p.own_notes.iter();
+            let tree_note = |w: &Wallet, cm: &[u8; 32]| p.own_notes.iter().any(|(amt, salt)| {
+                OutputNoteWitness { amount: *amt, pk_hash: w.stark_keypair().1, salt: *salt }.commitment(w.network, p.pt.statement.asset).to_bytes() == *cm
+            });
+            for (j, cm) in cms.iter().enumerate() {
+                if tree_note(self, cm) { if let Some((amt, salt)) = own_iter.next() {
+                    let asset = p.pt.statement.asset;
+                    // Amount/salt order follows own_notes construction above.
+                    self.notes.push(Note { asset, amount: *amt, salt: *salt, leaf: first_leaf + j, spent: false });
+                } }
+            }
+            if (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2 {
+                self.terminal_drain_mode = true;
+            }
         }
         if p.shield { self.shield_nonce += 1; }
     }
@@ -954,5 +1095,166 @@ mod tests {
         let mut tampered = memo.clone();
         tampered[25] ^= 0x80;
         assert!(exit_recovery::decrypt_self_recovery_memo(net, &alice_seed, &tampered, &cm).is_none());
+    }
+
+    #[test]
+    fn terminal_drain_refuses_partial_unshield_and_drains_multi_batch_without_leaf_drift() {
+        use mastercoin_ledger_core::PrivateProofVerifier;
+        use mastercoin_stark::Plonky3PrivateVerifier;
+
+        let net = LedgerNetwork::Regtest;
+        let mut pool = mastercoin_consensus_ffi::Pool::new(net);
+        let mut w = Wallet::generate(net);
+        let exit_pk = w.btc_key().unwrap().compressed_pubkey();
+
+        // Shield 3 fragmented notes (10 + 20 + 30 = 60 MSC).
+        for (i, amt) in [10u64, 20, 30].into_iter().enumerate() {
+            let p = w.prepare_shield(ASSET_MSC, amt, None).expect("shield");
+            let mut dep = [0u8; 36];
+            dep[0] = (i + 10) as u8;
+            assert_eq!(pool.apply_wire(&wire_of(net, &p.pt), Some(dep)), 0);
+            w.apply_prepared(&p);
+        }
+        let leaves_before = w.leaves.clone();
+        let root_before = w.tree().root().to_bytes();
+
+        // Enter terminal drain mode (full-tree state).
+        w.terminal_drain_mode = true;
+        assert!(w.is_terminal_drain_mode());
+
+        // 1. Partial Unshield (change > 0) MUST be refused so change can never be burned!
+        let partial_err = w.prepare_unshield(ASSET_MSC, 5, exit_pk);
+        assert!(
+            partial_err.is_err(),
+            "partial Unshield must be refused in terminal drain mode"
+        );
+
+        // 2. Multi-batch full-drain exit across 3 notes (2 batches) MUST keep leaves
+        //    and Merkle root 100% unchanged between batch 1 and batch 2, emit
+        //    canonical zero-value terminal-drain commitments, and pass Plonky3 verification!
+        let batches = w
+            .prepare_full_drain_unshields(ASSET_MSC, exit_pk)
+            .expect("multi-batch full drain in terminal drain mode");
+        assert_eq!(batches.len(), 2);
+
+        let mut total_drained = 0u64;
+        for (idx, batch) in batches.iter().enumerate() {
+            let st = &batch.pt.statement;
+            assert_eq!(
+                st.merkle_root, root_before,
+                "batch {idx} must prove against the exact invariant full-tree root"
+            );
+            let exp0 = Plonky3PrivateVerifier
+                .terminal_drain_zero_commitment(net, ASSET_MSC, &st.nullifiers[0])
+                .expect("exp0");
+            let exp1 = Plonky3PrivateVerifier
+                .terminal_drain_zero_commitment(net, ASSET_MSC, &st.nullifiers[1])
+                .expect("exp1");
+            assert_eq!(st.new_commitments[0], exp0);
+            assert_eq!(st.new_commitments[1], exp1);
+            Plonky3PrivateVerifier
+                .verify_private_transfer(net, st, &batch.pt.stark_proof)
+                .expect("real Plonky3 STARK proof must verify");
+            assert!(
+                batch.pt.encrypted_memos.is_empty(),
+                "zero-change terminal drain must emit no change recovery memo"
+            );
+            w.apply_prepared(batch);
+            assert_eq!(
+                w.leaves, leaves_before,
+                "apply_prepared in terminal drain mode must NOT append leaves"
+            );
+            total_drained += st.delta_amount;
+        }
+        assert_eq!(total_drained, 60);
+        assert_eq!(w.unspent_balance(ASSET_MSC), 0);
+    }
+
+    #[test]
+    fn parse_private_pool_wal_input_handles_omnicored_dat_empty_and_tampered_checksum() {
+        let net = LedgerNetwork::Regtest;
+        let mut pool = mastercoin_consensus_ffi::Pool::new(net);
+        let w = Wallet::generate(net);
+        let p = w.prepare_shield(ASSET_MSC, 25, None).expect("shield");
+        assert_eq!(pool.apply_wire(&wire_of(net, &p.pt), Some([0x55u8; 36])), 0);
+        let raw_wal = pool.snapshot();
+        assert!(!raw_wal.is_empty());
+
+        // Helper matching src/omnicore/persistence.cpp: CHash256(line) reversed hex.
+        let omnicored_hash = |line: &str| -> String {
+            let mut h = sha256(&sha256(line.as_bytes()));
+            h.reverse();
+            hex::encode(&h)
+        };
+
+        // 1. Real omnicored non-empty privatepool-<blockhash>.dat (with CRLF & comment)
+        let wal_hex = hex::encode(&raw_wal);
+        let dat = format!("# omnicore privatepool\r\n{wal_hex}\r\n!{}\r\n", omnicored_hash(&wal_hex));
+        let parsed = exit_recovery::parse_private_pool_wal_input(dat.as_bytes())
+            .expect("must parse real omnicored privatepool.dat");
+        assert_eq!(parsed, raw_wal);
+
+        // 2. Real omnicored empty pool file: "-\n!<sha256d>\n"
+        let empty_dat = format!("-\n!{}\n", omnicored_hash("-"));
+        let parsed_empty = exit_recovery::parse_private_pool_wal_input(empty_dat.as_bytes())
+            .expect("must parse empty omnicored privatepool.dat");
+        assert!(parsed_empty.is_empty());
+
+        // 3. Tampered checksum MUST fail closed!
+        let mut bad_hash = omnicored_hash(&wal_hex);
+        let flipped = if bad_hash.starts_with('0') { '1' } else { '0' };
+        bad_hash.replace_range(0..1, &flipped.to_string());
+        let tampered_dat = format!("{wal_hex}\n!{bad_hash}\n");
+        assert!(
+            exit_recovery::parse_private_pool_wal_input(tampered_dat.as_bytes()).is_err(),
+            "tampered privatepool.dat checksum must fail closed"
+        );
+
+        // 4. Missing data line or extra data line MUST fail closed!
+        let missing_line = format!("!{}\n", omnicored_hash("-"));
+        assert!(exit_recovery::parse_private_pool_wal_input(missing_line.as_bytes()).is_err());
+        let extra_line = format!("{wal_hex}\n{wal_hex}\n!{}\n", omnicored_hash(&wal_hex));
+        assert!(exit_recovery::parse_private_pool_wal_input(extra_line.as_bytes()).is_err());
+
+        // 5. Plain hex, plain "-", and raw binary WAL all remain supported.
+        assert_eq!(
+            exit_recovery::parse_private_pool_wal_input(wal_hex.as_bytes()).expect("plain hex"),
+            raw_wal
+        );
+        assert!(exit_recovery::parse_private_pool_wal_input(b"-\n")
+            .expect("plain dash")
+            .is_empty());
+        assert_eq!(
+            exit_recovery::parse_private_pool_wal_input(&raw_wal).expect("raw binary"),
+            raw_wal
+        );
+    }
+
+    #[test]
+    fn seed_recovery_deduplicates_duplicate_memos_and_rejects_replayed_nullifiers() {
+        let net = LedgerNetwork::Regtest;
+        let w = Wallet::generate(net);
+        let seed = *w.seed_bytes();
+        let mut p = w.prepare_shield(ASSET_MSC, 40, None).expect("shield");
+        assert_eq!(p.pt.encrypted_memos.len(), exit_recovery::SELF_RECOVERY_MEMO_LEN);
+
+        // Duplicate the valid 84-byte MCSR1 memo chunk inside encrypted_memos.
+        let single_memo = p.pt.encrypted_memos.clone();
+        p.pt.encrypted_memos.extend_from_slice(&single_memo);
+        let dup_memo_wire = wire_of(net, &p.pt);
+
+        // Recovery must deduplicate (leaf, commitment) and report exactly 40 (never 80!).
+        let recovered = Wallet::recover_from_seed_and_wires(net, seed, &[dup_memo_wire.clone()])
+            .expect("recover with duplicated memo");
+        assert_eq!(recovered.unspent_balance(ASSET_MSC), 40);
+        assert_eq!(recovered.notes.len(), 1);
+
+        // Replaying the same wire (duplicate nullifiers) MUST fail closed!
+        let replayed =
+            Wallet::recover_from_seed_and_wires(net, seed, &[dup_memo_wire.clone(), dup_memo_wire]);
+        assert!(
+            replayed.is_err(),
+            "replayed wire with duplicate nullifiers must be refused"
+        );
     }
 }

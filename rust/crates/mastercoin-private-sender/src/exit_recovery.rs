@@ -23,11 +23,23 @@ use mastercoin_consensus_ffi::wire;
 use mastercoin_ledger_core::{
     extract_private_pool_sync_from_wal, LedgerNetwork, PrivateDeltaMode, NOTE_TREE_CAPACITY,
 };
+use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes};
 use mastercoin_stark::poseidon2::hash_nullifier;
 use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::{OutputNoteWitness, StarkDigest};
+use mastercoin_wire::hex;
 
 use crate::{fill_os_random, Note, Prepared, SResult, Wallet};
+
+/// Fixed-size stack buffer scrubbed with volatile zero writes on drop so
+/// early `?` / `None` returns can never skip secret zeroization.
+struct ZeroizeBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for ZeroizeBuf<N> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
 
 /// Magic prefix for pure-hash self-recovery memos (`84` bytes total,
 /// well under `MAX_ENCRYPTED_MEMO_BYTES = 512`).
@@ -36,28 +48,33 @@ pub const SELF_RECOVERY_MEMO_LEN: usize = 5 + 16 + 47 + 16; // 84 bytes
 
 const PLAINTEXT_LEN: usize = 47;
 
-fn derive_memo_key(network: LedgerNetwork, seed: &[u8; 32]) -> [u8; 32] {
+fn derive_memo_key(network: LedgerNetwork, seed: &[u8; 32]) -> ZeroizeBuf<32> {
     let mut pre = Vec::with_capacity(10 + 1 + 32);
     pre.extend_from_slice(b"MCSR1-KEY!");
     pre.push(network.tag_byte());
     pre.extend_from_slice(seed);
-    sha256(&pre)
+    let key = sha256(&pre);
+    zeroize_bytes(&mut pre);
+    ZeroizeBuf(key)
 }
 
-fn memo_keystream(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; PLAINTEXT_LEN] {
+fn memo_keystream(key: &[u8; 32], nonce: &[u8; 16]) -> ZeroizeBuf<PLAINTEXT_LEN> {
     let mut block0_in = Vec::with_capacity(12 + 32 + 16 + 1);
     block0_in.extend_from_slice(b"MCSR1-STREAM");
     block0_in.extend_from_slice(key);
     block0_in.extend_from_slice(nonce);
     block0_in.push(0x00);
-    let b0 = sha256(&block0_in);
+    let mut b0 = sha256(&block0_in);
 
     block0_in[12 + 32 + 16] = 0x01;
-    let b1 = sha256(&block0_in);
+    let mut b1 = sha256(&block0_in);
+    zeroize_bytes(&mut block0_in);
 
-    let mut ks = [0u8; PLAINTEXT_LEN];
-    ks[..32].copy_from_slice(&b0);
-    ks[32..].copy_from_slice(&b1[..PLAINTEXT_LEN - 32]);
+    let mut ks = ZeroizeBuf([0u8; PLAINTEXT_LEN]);
+    ks.0[..32].copy_from_slice(&b0);
+    ks.0[32..].copy_from_slice(&b1[..PLAINTEXT_LEN - 32]);
+    zeroize_bytes(&mut b0);
+    zeroize_bytes(&mut b1);
     ks
 }
 
@@ -74,18 +91,12 @@ fn memo_mac(
     pre.extend_from_slice(nonce);
     pre.extend_from_slice(ciphertext);
     pre.extend_from_slice(commitment);
-    let full = sha256(&pre);
+    let mut full = sha256(&pre);
+    zeroize_bytes(&mut pre);
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&full[..16]);
+    zeroize_bytes(&mut full);
     tag
-}
-
-fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
 }
 
 /// Encrypt a self-recovery note opening bound to `commitment` using only
@@ -103,20 +114,22 @@ pub fn encrypt_self_recovery_memo(
     let mut nonce = [0u8; 16];
     fill_os_random(&mut nonce);
 
-    let mut pt = [0u8; PLAINTEXT_LEN];
-    pt[0] = output_slot;
-    pt[1..5].copy_from_slice(&asset.to_be_bytes());
-    pt[5..13].copy_from_slice(&amount.to_be_bytes());
-    pt[13..45].copy_from_slice(&salt.to_bytes());
-    pt[45] = network.tag_byte();
-    pt[46] = 0x00;
+    let mut pt = ZeroizeBuf([0u8; PLAINTEXT_LEN]);
+    pt.0[0] = output_slot;
+    pt.0[1..5].copy_from_slice(&asset.to_be_bytes());
+    pt.0[5..13].copy_from_slice(&amount.to_be_bytes());
+    let mut salt_bytes = salt.to_bytes();
+    pt.0[13..45].copy_from_slice(&salt_bytes);
+    zeroize_bytes(&mut salt_bytes);
+    pt.0[45] = network.tag_byte();
+    pt.0[46] = 0x00;
 
-    let ks = memo_keystream(&key, &nonce);
+    let ks = memo_keystream(&key.0, &nonce);
     let mut ct = [0u8; PLAINTEXT_LEN];
     for i in 0..PLAINTEXT_LEN {
-        ct[i] = pt[i] ^ ks[i];
+        ct[i] = pt.0[i] ^ ks.0[i];
     }
-    let tag = memo_mac(&key, &nonce, &ct, commitment);
+    let tag = memo_mac(&key.0, &nonce, &ct, commitment);
 
     let mut out = Vec::with_capacity(SELF_RECOVERY_MEMO_LEN);
     out.extend_from_slice(SELF_RECOVERY_MEMO_MAGIC);
@@ -151,33 +164,120 @@ pub fn decrypt_self_recovery_memo(
     let nonce: [u8; 16] = memo[5..21].try_into().ok()?;
     let ct: [u8; PLAINTEXT_LEN] = memo[21..68].try_into().ok()?;
     let tag: [u8; 16] = memo[68..84].try_into().ok()?;
-    let expected = memo_mac(&key, &nonce, &ct, commitment);
-    if !ct_eq_16(&tag, &expected) {
+    let expected = memo_mac(&key.0, &nonce, &ct, commitment);
+    if !ct_eq_bytes(&tag, &expected) {
         return None;
     }
 
-    let ks = memo_keystream(&key, &nonce);
-    let mut pt = [0u8; PLAINTEXT_LEN];
+    let ks = memo_keystream(&key.0, &nonce);
+    let mut pt = ZeroizeBuf([0u8; PLAINTEXT_LEN]);
     for i in 0..PLAINTEXT_LEN {
-        pt[i] = ct[i] ^ ks[i];
+        pt.0[i] = ct[i] ^ ks.0[i];
     }
-    if pt[45] != network.tag_byte() || pt[46] != 0x00 {
+    if pt.0[45] != network.tag_byte() || pt.0[46] != 0x00 {
         return None;
     }
-    let output_slot = pt[0];
+    let output_slot = pt.0[0];
     if output_slot > 1 {
         return None;
     }
-    let asset = u32::from_be_bytes(pt[1..5].try_into().ok()?);
-    let amount = u64::from_be_bytes(pt[5..13].try_into().ok()?);
-    let salt_bytes: [u8; 32] = pt[13..45].try_into().ok()?;
-    let salt = StarkDigest::from_bytes(&salt_bytes).ok()?;
+    let asset = u32::from_be_bytes(pt.0[1..5].try_into().ok()?);
+    let amount = u64::from_be_bytes(pt.0[5..13].try_into().ok()?);
+    let salt_bytes = ZeroizeBuf(<[u8; 32]>::try_from(&pt.0[13..45]).ok()?);
+    let salt = StarkDigest::from_bytes(&salt_bytes.0).ok()?;
     Some(RecoveredSelfMemo {
         output_slot,
         asset,
         amount,
         salt,
     })
+}
+
+/// Parse a private-pool WAL input file from any supported source:
+/// 1. `omnicored` `MP_persist` `privatepool-<blockhash>.dat` format:
+///    optional `#` comment lines, exactly one data line (`<hex>` or `"-"` for
+///    an empty pool), and a trailing `!<sha256d_display_hex>` integrity line
+///    (verified strictly against `CHash256(data_line)` in Bitcoin display byte
+///    order, failing closed on corruption or extra/missing lines).
+/// 2. Plain hex-encoded WAL line or `"-"` marker.
+/// 3. Raw binary WAL bytes (e.g. direct `Pool::snapshot()` dump).
+pub fn parse_private_pool_wal_input(raw: &[u8]) -> SResult<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Any non-empty binary WAL record begins with a 4-byte big-endian length
+    // (< 16 MiB) and therefore contains NUL bytes; text files never do.
+    if !raw.contains(&0u8) {
+        if let Ok(text) = std::str::from_utf8(raw) {
+            let mut data_lines: Vec<&str> = Vec::new();
+            let mut hash_lines: Vec<&str> = Vec::new();
+            let mut saw_comment = false;
+            for raw_line in text.split('\n') {
+                let line = raw_line.trim_end_matches('\r');
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with('#') {
+                    saw_comment = true;
+                    continue;
+                }
+                if let Some(h) = line.strip_prefix('!') {
+                    hash_lines.push(h);
+                    continue;
+                }
+                data_lines.push(line);
+            }
+            if !hash_lines.is_empty() || saw_comment {
+                if hash_lines.len() != 1 {
+                    return Err(format!(
+                        "privatepool.dat must contain exactly 1 checksum line, found {}",
+                        hash_lines.len()
+                    ));
+                }
+                if data_lines.len() != 1 {
+                    return Err(format!(
+                        "privatepool.dat must contain exactly 1 data line, found {}",
+                        data_lines.len()
+                    ));
+                }
+                let data_line = data_lines[0];
+                let expected_hex = hash_lines[0];
+                if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("privatepool.dat checksum line is not 64 hex chars".into());
+                }
+                let expected_bytes =
+                    hex::decode(expected_hex).map_err(|_| "bad privatepool.dat checksum hex")?;
+                // Match src/omnicore/persistence.cpp: CHash256(data_line) formatted
+                // via uint256::ToString() (reversed / display byte order).
+                let mut computed = sha256(&sha256(data_line.as_bytes()));
+                computed.reverse();
+                if !ct_eq_bytes(&computed, &expected_bytes) {
+                    return Err("privatepool.dat checksum mismatch".into());
+                }
+                if data_line == "-" {
+                    return Ok(Vec::new());
+                }
+                if data_line.len() % 2 != 0 || !data_line.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("privatepool.dat payload is not valid hex".into());
+                }
+                return hex::decode(data_line).map_err(|_| "bad WAL hex".into());
+            }
+            if data_lines.is_empty() {
+                return Ok(Vec::new());
+            }
+            if data_lines.len() == 1 {
+                let trimmed = data_lines[0].trim();
+                if trimmed == "-" || trimmed.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return hex::decode(trimmed).map_err(|_| "bad WAL hex".into());
+                }
+            }
+        }
+    }
+    Ok(raw.to_vec())
 }
 
 /// Summary returned by [`Wallet::sync_from_wal`].
@@ -236,6 +336,7 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
     }
 
     wallet.leaves = sync.leaves;
+    wallet.terminal_drain_mode = sync.terminal_drain_mode;
     if let Ok(btc_key) = wallet.btc_key() {
         let acct = btc_key.compressed_pubkey();
         if let Some(&wal_nonce) = sync.next_nonces.get(&acct) {
@@ -283,6 +384,8 @@ pub fn recover_wallet_from_seed_and_wires(
     let (sk, my_pk) = wallet.stark_keypair();
     let my_acct = wallet.btc_key()?.compressed_pubkey();
     let mut spent_nullifiers: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut seen_commitments: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut seen_notes: BTreeSet<(usize, [u8; 32])> = BTreeSet::new();
 
     for wire_bytes in onchain_wires {
         let (wire_net, pt) = match wire::decode(wire_bytes) {
@@ -293,8 +396,18 @@ pub fn recover_wallet_from_seed_and_wires(
             continue;
         }
         let st = &pt.statement;
-        spent_nullifiers.insert(st.nullifiers[0]);
-        spent_nullifiers.insert(st.nullifiers[1]);
+        if st.nullifiers[0] == st.nullifiers[1]
+            || !spent_nullifiers.insert(st.nullifiers[0])
+            || !spent_nullifiers.insert(st.nullifiers[1])
+        {
+            return Err("duplicate or replayed nullifier in on-chain wire stream".into());
+        }
+        if st.new_commitments[0] == st.new_commitments[1]
+            || !seen_commitments.insert(st.new_commitments[0])
+            || !seen_commitments.insert(st.new_commitments[1])
+        {
+            return Err("duplicate note commitment in on-chain wire stream".into());
+        }
 
         if st.mode == PrivateDeltaMode::Shield {
             if let Some(auth) = &pt.shield_auth {
@@ -331,13 +444,14 @@ pub fn recover_wallet_from_seed_and_wires(
                                 salt: rec.salt,
                             }
                             .commitment(network, rec.asset);
-                            if check_cm.to_bytes() == *cm {
+                            let leaf = base_leaf + slot as usize;
+                            if check_cm.to_bytes() == *cm && seen_notes.insert((leaf, *cm)) {
                                 let nf = hash_nullifier(network, &sk, &check_cm).to_bytes();
                                 wallet.notes.push(Note {
                                     asset: rec.asset,
                                     amount: rec.amount,
                                     salt: rec.salt,
-                                    leaf: base_leaf + slot as usize,
+                                    leaf,
                                     spent: spent_nullifiers.contains(&nf),
                                 });
                             }
@@ -347,6 +461,8 @@ pub fn recover_wallet_from_seed_and_wires(
             }
         }
     }
+
+    wallet.terminal_drain_mode = (wallet.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
 
     // Re-pass spent nullifiers in case a recovered note was spent in a later tx.
     let flags: Vec<bool> = wallet

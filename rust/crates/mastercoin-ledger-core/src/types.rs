@@ -553,6 +553,24 @@ pub trait PrivateProofVerifier {
         statement: &PrivateTransferStatement,
         stark_proof: &[u8],
     ) -> Result<(), LedgerError>;
+    /// Canonical zero-value note commitment bound to `nullifier` for
+    /// terminal full-tree `Unshield` drain mode (`amount == 0`,
+    /// `pk_hash == EMPTY_LEAF`, `salt == nullifier`). Consensus requires
+    /// `new_commitments[i] == terminal_drain_zero_commitment(network, asset, &nullifiers[i])`
+    /// whenever `note_count > NOTE_TREE_CAPACITY - 2`, mathematically
+    /// guaranteeing that both outputs carry zero value so change can
+    /// never be silently burned when the tree stops inserting leaves.
+    ///
+    /// Fails closed by default so verifiers that do not implement note
+    /// commitment hashing cannot admit terminal drains.
+    fn terminal_drain_zero_commitment(
+        &self,
+        _network: LedgerNetwork,
+        _asset: AssetId,
+        _nullifier: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        Err(LedgerError::InvalidPrivateStatement)
+    }
 }
 
 /// Batch STARK evidence (slice 2A-1): one proof attesting every

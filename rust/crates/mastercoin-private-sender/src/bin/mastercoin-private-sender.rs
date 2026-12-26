@@ -50,19 +50,7 @@ fn run(args: Vec<String>) -> SResult<()> {
             let mut w = Wallet::load(&path)?;
             let wal_path = PathBuf::from(req(rest, "--wal")?);
             let wal_raw = std::fs::read(&wal_path).map_err(|e| format!("read wal: {e}"))?;
-            // Accept either raw binary WAL bytes or hex-encoded privatepool-*.dat lines.
-            let wal_bytes = if let Ok(s) = std::str::from_utf8(&wal_raw) {
-                let trimmed = s.trim();
-                if trimmed == "-" || trimmed.is_empty() {
-                    Vec::new()
-                } else if trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    hex::decode(trimmed).map_err(|_| "bad WAL hex")?
-                } else {
-                    wal_raw
-                }
-            } else {
-                wal_raw
-            };
+            let wal_bytes = exit_recovery::parse_private_pool_wal_input(&wal_raw)?;
             let summary = w.sync_from_wal(&wal_bytes)?;
             w.save(&path)?;
             println!(
