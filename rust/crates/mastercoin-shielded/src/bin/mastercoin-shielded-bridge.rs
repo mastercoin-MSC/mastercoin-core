@@ -234,8 +234,22 @@ fn main() -> ExitCode {
                 },
             };
 
+            // Resolve the network BEFORE constructing/loading the watcher
+            // so peg-out address validation is bound to it (#689): queue,
+            // persisted-state load and flush all refuse cross-network,
+            // witness-on-token, Exodus and peg self-loop exits against
+            // this network.
+            let network = match selected_network(&args) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
             let mut watcher =
                 L1BridgeWatcher::new(client, pool, pool_tok, peg_addr, &assets, min_conf)
+                    .with_network(network)
                     .with_timing_policy(BridgeTimingPolicy {
                         scan_pad_ms,
                         pegout_pace_ms,
@@ -252,13 +266,6 @@ fn main() -> ExitCode {
                 };
             }
 
-            let network = match selected_network(&args) {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
             for spec in flag_vals(&args, "--btc-deposit") {
                 match parse_intent_pair(&spec, "--btc-deposit", network) {
                     Ok((addr, dest)) => watcher.register_btc_deposit_address(addr, dest),

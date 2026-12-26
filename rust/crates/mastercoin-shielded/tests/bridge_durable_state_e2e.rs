@@ -12,6 +12,7 @@ use std::thread;
 use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient, PendingPegout, BTC_ASSET_ID};
 use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::wallet_daemon::ShieldedWallet;
 use mastercoin_wire::hex;
 
@@ -106,6 +107,7 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
             &[BTC_ASSET_ID],
             1,
         )
+        .with_network(ShieldedNetwork::Testnet)
         .with_state_file(&state_file)
         .unwrap();
         w1.register_btc_deposit_address("tb1qdavidbridge", david.address());
@@ -134,6 +136,7 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
             &[BTC_ASSET_ID],
             1,
         )
+        .with_network(ShieldedNetwork::Testnet)
         .with_state_file(&state_file)
         .unwrap();
         w2.register_btc_deposit_address("tb1qdavidbridge", david.address());
