@@ -711,6 +711,14 @@ impl ProveV2Request {
         let pool_id = cur.read_32()?;
 
         let ring_len = cur.read_u32()? as usize;
+        // Each ring note is 66 wire bytes; never allocate from the
+        // untrusted count before checking it against the input left.
+        if cur.remaining() < ring_len.saturating_mul(66) {
+            return Err(format!(
+                "prove-v2 ring_len {} exceeds remaining input",
+                ring_len
+            ));
+        }
         let mut ring = Vec::with_capacity(ring_len);
         for _ in 0..ring_len {
             let c_pt = AffinePoint::from_bytes(&cur.read_33()?)?;
@@ -719,6 +727,9 @@ impl ProveV2Request {
         }
 
         let num_inputs = cur.read_u16()? as usize;
+        if num_inputs > MAX_WIRE_INPUTS || cur.remaining() < num_inputs.saturating_mul(84) {
+            return Err(format!("prove-v2 num_inputs {} invalid", num_inputs));
+        }
         let mut inputs = Vec::with_capacity(num_inputs);
         for _ in 0..num_inputs {
             let secret_index = cur.read_u32()? as usize;
@@ -738,6 +749,9 @@ impl ProveV2Request {
         }
 
         let num_outputs = cur.read_u16()? as usize;
+        if num_outputs > MAX_WIRE_OUTPUTS || cur.remaining() < num_outputs.saturating_mul(81) {
+            return Err(format!("prove-v2 num_outputs {} invalid", num_outputs));
+        }
         let mut outputs = Vec::with_capacity(num_outputs);
         for _ in 0..num_outputs {
             let amount = cur.read_u64()?;
@@ -756,6 +770,9 @@ impl ProveV2Request {
         }
 
         let num_exits = cur.read_u16()? as usize;
+        if num_exits > MAX_WIRE_EXITS || cur.remaining() < num_exits.saturating_mul(14) {
+            return Err(format!("prove-v2 num_exits {} invalid", num_exits));
+        }
         let mut exits = Vec::with_capacity(num_exits);
         for _ in 0..num_exits {
             let asset_id = cur.read_u32()?;
