@@ -17,7 +17,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use mastercoin_wire::hex;
+use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
+use mastercoin_tx::sighash::{bip143_p2wsh_sighash, SIGHASH_ALL};
+use mastercoin_wire::{hex, Address, AddressKind, Network, OutPoint, Transaction, TxIn, TxOut};
 
 use crate::sha256::sha256;
 use crate::timing::{BridgeTimingPolicy, ResponsePacer};
@@ -228,6 +230,23 @@ impl OmniRpcClient {
         let resp = self.call_raw("sendtoaddress", &params)?;
         extract_json_str(&resp, "result")
             .ok_or_else(|| format!("missing sendtoaddress txid: {resp}"))
+    }
+
+    /// Broadcast a signed raw Bitcoin transaction hex via `sendrawtransaction`
+    /// (used for `m-of-n` threshold-signed `BTC_ASSET_ID = 0` peg-outs).
+    pub fn send_raw_transaction(&self, raw_tx_hex: &str) -> Result<String, String> {
+        let trimmed = raw_tx_hex.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 200_000
+            || trimmed.len() % 2 != 0
+            || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("invalid raw_tx_hex for sendrawtransaction".to_string());
+        }
+        let params = format!(r#"["{trimmed}"]"#);
+        let resp = self.call_raw("sendrawtransaction", &params)?;
+        extract_json_str(&resp, "result")
+            .ok_or_else(|| format!("missing sendrawtransaction txid: {resp}"))
     }
 }
 
@@ -505,6 +524,11 @@ pub struct L1BridgeWatcher {
     /// Optional outbound pacing / timing-equalization policy for scans and L1 peg-out broadcasts.
     pub timing: BridgeTimingPolicy,
     timing_origin: Instant,
+    /// Optional BIP-67 `m-of-n` (`m >= 2`) P2WSH multisig vault for `BTC_ASSET_ID = 0` peg-outs.
+    pub btc_threshold_vault: Option<BtcMultisigVaultConfig>,
+    /// When true, `flush_pegouts_for_epoch` refuses single-node `sendtoaddress` for `BTC_ASSET_ID = 0`
+    /// and requires threshold-signed peg-outs via `broadcast_btc_threshold_pegout`.
+    pub require_threshold_for_btc_pegouts: bool,
 }
 
 const BRIDGE_STATE_SCHEMA: &str = "mastercoin-bridge-state-v1";
@@ -539,7 +563,22 @@ impl L1BridgeWatcher {
             state_path: None,
             timing: BridgeTimingPolicy::disabled(),
             timing_origin: Instant::now(),
+            btc_threshold_vault: None,
+            require_threshold_for_btc_pegouts: false,
         }
+    }
+
+    /// Configure a BIP-67 `m-of-n` (`m >= 2`) P2WSH multisig vault for `BTC_ASSET_ID = 0` peg-outs.
+    /// When `require_threshold` is true, `flush_pegouts_for_epoch` fails closed rather than
+    /// falling back to single-wallet `sendtoaddress`.
+    pub fn with_btc_threshold_vault(
+        mut self,
+        vault: BtcMultisigVaultConfig,
+        require_threshold: bool,
+    ) -> Self {
+        self.btc_threshold_vault = Some(vault);
+        self.require_threshold_for_btc_pegouts = require_threshold;
+        self
     }
 
     /// Configure outbound scan / peg-out timing equalization on this bridge watcher.
@@ -999,8 +1038,12 @@ impl L1BridgeWatcher {
         while let Some(exit) = queue.pop_front() {
             let broadcast_start = Instant::now();
             let result = if exit.asset_id == BTC_ASSET_ID {
-                self.rpc
-                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)
+                if self.require_threshold_for_btc_pegouts {
+                    Err("BTC peg-outs require threshold multisig signing (single-wallet sendtoaddress disabled); use broadcast_btc_threshold_pegout".to_string())
+                } else {
+                    self.rpc
+                        .send_to_address_btc(&exit.exit_address, exit.amount_atomic)
+                }
             } else {
                 self.rpc.omni_send(
                     &self.peg_address,
@@ -1032,6 +1075,35 @@ impl L1BridgeWatcher {
     /// Convenience wrapper flushing all peg-outs immediately (`current_epoch = u32::MAX`).
     pub fn flush_pegouts(&mut self) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         self.flush_pegouts_for_epoch(u32::MAX)
+    }
+
+    /// Finalize and broadcast a threshold-signed (`m-of-n`, `m >= 2`) native BTC (`BTC_ASSET_ID = 0`)
+    /// peg-out via `sendrawtransaction`. Enforces `frozen_exit_addresses` and full BIP-143 ECDSA
+    /// verification across all `m` distinct vault operators before touching the RPC transport.
+    pub fn broadcast_btc_threshold_pegout(
+        &self,
+        proposal: &BtcThresholdPegoutProposal,
+        operator_bundles: &[BtcPegoutOperatorBundle],
+    ) -> Result<FinalizedBtcPegout, String> {
+        let vault = self
+            .btc_threshold_vault
+            .as_ref()
+            .ok_or_else(|| "btc_threshold_vault is not configured on L1BridgeWatcher".to_string())?;
+        if self.frozen_exit_addresses.contains(&proposal.exit_address) {
+            return Err(format!(
+                "exit address '{}' is frozen; refusing threshold BTC peg-out",
+                proposal.exit_address
+            ));
+        }
+        let finalized = finalize_btc_pegout_tx(vault, proposal, operator_bundles)?;
+        let rpc_txid = self.rpc.send_raw_transaction(&finalized.raw_tx_hex)?;
+        if rpc_txid != finalized.txid {
+            return Err(format!(
+                "sendrawtransaction returned unexpected txid '{}' (expected '{}')",
+                rpc_txid, finalized.txid
+            ));
+        }
+        Ok(finalized)
     }
 }
 
@@ -2091,6 +2163,432 @@ fn extract_decimal_8_atomic(json: &str, key: &str) -> Option<u64> {
     whole.checked_mul(100_000_000)?.checked_add(frac)
 }
 
+// ===========================================================================
+// BIP-67 m-of-n (m >= 2) P2WSH Threshold Signing for Native BTC Peg-Outs
+// ===========================================================================
+
+/// Minimum non-dust Bitcoin peg-out / change output (satoshis).
+pub const MIN_BTC_PEGOUT_DUST_SAT: u64 = 546;
+/// Sanity cap on a single threshold BTC peg-out miner fee (0.01 BTC) so a bug
+/// or tampered proposal can never burn vault reserves to miners.
+pub const MAX_BTC_PEGOUT_FEE_SAT: u64 = 1_000_000;
+/// Maximum UTXO inputs per threshold BTC peg-out transaction.
+pub const MAX_BTC_PEGOUT_INPUTS: usize = 64;
+
+/// Canonical BIP-67 `m-of-n` (`2 <= m <= n <= 15`) P2WSH multisig vault
+/// holding native Bitcoin (`BTC_ASSET_ID = 0`) L2 reserves on L1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtcMultisigVaultConfig {
+    pub threshold: u8,
+    /// Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys.
+    pub pubkeys: Vec<[u8; 33]>,
+    pub network: Network,
+}
+
+impl BtcMultisigVaultConfig {
+    /// Construct and validate a BIP-67 `m-of-n` (`2 <= m <= n <= 15`) P2WSH vault.
+    /// Fails closed on `threshold < 2`, `n > 15`, invalid SEC1 prefixes, or duplicate keys.
+    pub fn new(threshold: u8, mut pubkeys: Vec<[u8; 33]>, network: Network) -> Result<Self, String> {
+        if threshold < 2 {
+            return Err("BTC threshold vault requires threshold >= 2 (single-key custody refused)".into());
+        }
+        if pubkeys.len() < threshold as usize || pubkeys.len() > 15 {
+            return Err(format!(
+                "BTC threshold vault requires {}..=15 operator pubkeys (got {})",
+                threshold,
+                pubkeys.len()
+            ));
+        }
+        for (i, pk) in pubkeys.iter().enumerate() {
+            validate_compressed_pubkey(pk)
+                .map_err(|e| format!("invalid compressed secp256k1 pubkey at index {i}: {e}"))?;
+        }
+        pubkeys.sort();
+        if pubkeys.windows(2).any(|w| w[0] == w[1]) {
+            return Err("duplicate operator pubkey in BTC threshold vault".into());
+        }
+        Ok(Self {
+            threshold,
+            pubkeys,
+            network,
+        })
+    }
+
+    /// Standard BIP-67 witness script: `OP_m <pk_1> ... <pk_n> OP_n OP_CHECKMULTISIG`.
+    pub fn witness_script(&self) -> Vec<u8> {
+        let n = self.pubkeys.len() as u8;
+        let mut script = Vec::with_capacity(3 + self.pubkeys.len() * 34);
+        script.push(0x50 + self.threshold); // OP_2 .. OP_15
+        for pk in &self.pubkeys {
+            script.push(33);
+            script.extend_from_slice(pk);
+        }
+        script.push(0x50 + n); // OP_2 .. OP_15
+        script.push(0xae); // OP_CHECKMULTISIG
+        script
+    }
+
+    /// Witness program (`SHA-256(witness_script)`).
+    pub fn witness_program(&self) -> [u8; 32] {
+        sha256(&self.witness_script())
+    }
+
+    /// Canonical SegWit v0 P2WSH `scriptPubKey` (`OP_0 <32-byte sha256(witness_script)>`).
+    pub fn script_pubkey(&self) -> Vec<u8> {
+        Address {
+            network: self.network,
+            kind: AddressKind::P2wsh(self.witness_program()),
+        }
+        .script_pubkey()
+    }
+
+    /// Canonical Bech32 P2WSH deposit address (`bc1q...` / `tb1q...` / `bcrt1q...`).
+    pub fn deposit_address(&self) -> String {
+        Address {
+            network: self.network,
+            kind: AddressKind::P2wsh(self.witness_program()),
+        }
+        .encode()
+    }
+}
+
+/// One confirmed L1 UTXO locked to `BtcMultisigVaultConfig::script_pubkey()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtcVaultUtxo {
+    pub outpoint: OutPoint,
+    pub amount_sat: u64,
+}
+
+/// Unsigned threshold BTC peg-out proposal shared with operators for independent verification & signing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtcThresholdPegoutProposal {
+    pub epoch: u32,
+    pub exit_address: String,
+    pub amount_sat: u64,
+    pub fee_sat: u64,
+    pub inputs: Vec<BtcVaultUtxo>,
+    pub unsigned_tx: Transaction,
+    pub pegout_id: [u8; 32],
+}
+
+/// One operator's ECDSA DER + `SIGHASH_ALL` signature bundle covering every input of a proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtcPegoutOperatorBundle {
+    pub pubkey: [u8; 33],
+    pub input_sigs: Vec<Vec<u8>>,
+}
+
+/// Finalized, threshold-signed SegWit P2WSH BTC peg-out ready for `sendrawtransaction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizedBtcPegout {
+    pub txid: String,
+    pub raw_tx_hex: String,
+    pub vsize: usize,
+    pub signers: Vec<[u8; 33]>,
+}
+
+/// Build an unsigned SegWit v0 P2WSH threshold BTC peg-out proposal.
+/// Enforces network matching, dust limits, checked arithmetic, fee sanity caps,
+/// and routes any non-dust change strictly back to `vault.script_pubkey()`.
+pub fn build_btc_threshold_pegout(
+    vault: &BtcMultisigVaultConfig,
+    inputs: Vec<BtcVaultUtxo>,
+    exit_address: &str,
+    amount_sat: u64,
+    fee_sat: u64,
+    epoch: u32,
+) -> Result<BtcThresholdPegoutProposal, String> {
+    if inputs.is_empty() || inputs.len() > MAX_BTC_PEGOUT_INPUTS {
+        return Err(format!(
+            "threshold BTC peg-out requires 1..={MAX_BTC_PEGOUT_INPUTS} inputs (got {})",
+            inputs.len()
+        ));
+    }
+    if amount_sat < MIN_BTC_PEGOUT_DUST_SAT || amount_sat > MAX_BTC_SATS {
+        return Err(format!(
+            "invalid BTC peg-out amount_sat {amount_sat} (must be {MIN_BTC_PEGOUT_DUST_SAT}..={MAX_BTC_SATS})"
+        ));
+    }
+    if fee_sat == 0 || fee_sat > MAX_BTC_PEGOUT_FEE_SAT {
+        return Err(format!(
+            "invalid BTC peg-out fee_sat {fee_sat} (must be 1..={MAX_BTC_PEGOUT_FEE_SAT})"
+        ));
+    }
+
+    let parsed_exit = Address::parse(exit_address.trim())
+        .map_err(|e| format!("invalid BTC exit_address '{exit_address}': {e}"))?;
+    if parsed_exit.network != vault.network {
+        return Err(format!(
+            "exit_address network {:?} does not match vault network {:?}",
+            parsed_exit.network, vault.network
+        ));
+    }
+    let exit_spk = parsed_exit.script_pubkey();
+
+    let mut seen_outpoints = BTreeSet::new();
+    let mut total_in: u64 = 0;
+    let mut tx_inputs = Vec::with_capacity(inputs.len());
+    for utxo in &inputs {
+        if utxo.amount_sat == 0 || utxo.amount_sat > MAX_BTC_SATS {
+            return Err(format!("invalid vault UTXO amount_sat {}", utxo.amount_sat));
+        }
+        let key = (utxo.outpoint.txid, utxo.outpoint.vout);
+        if !seen_outpoints.insert(key) {
+            return Err("duplicate outpoint in threshold BTC peg-out inputs".into());
+        }
+        total_in = total_in
+            .checked_add(utxo.amount_sat)
+            .ok_or_else(|| "vault UTXO sum overflow".to_string())?;
+        if total_in > MAX_BTC_SATS {
+            return Err("vault UTXO sum exceeds MAX_BTC_SATS".into());
+        }
+        tx_inputs.push(TxIn {
+            previous_output: utxo.outpoint.clone(),
+            script_sig: Vec::new(),
+            sequence: 0xffff_fffd, // RBF-enabled, no relative timelock
+            witness: Vec::new(),
+        });
+    }
+
+    let required = amount_sat
+        .checked_add(fee_sat)
+        .ok_or_else(|| "amount_sat + fee_sat overflow".to_string())?;
+    if total_in < required {
+        return Err(format!(
+            "insufficient vault UTXO balance: have {total_in} sat, need {required} sat"
+        ));
+    }
+
+    let change_sat = total_in - required;
+    let mut outputs = Vec::with_capacity(2);
+    outputs.push(TxOut {
+        value: amount_sat,
+        script_pubkey: exit_spk.clone(),
+    });
+    let effective_fee = if change_sat >= MIN_BTC_PEGOUT_DUST_SAT {
+        outputs.push(TxOut {
+            value: change_sat,
+            script_pubkey: vault.script_pubkey(),
+        });
+        fee_sat
+    } else {
+        let folded = fee_sat
+            .checked_add(change_sat)
+            .ok_or_else(|| "fee overflow".to_string())?;
+        if folded > MAX_BTC_PEGOUT_FEE_SAT {
+            return Err(format!(
+                "effective fee {folded} sat exceeds MAX_BTC_PEGOUT_FEE_SAT ({MAX_BTC_PEGOUT_FEE_SAT})"
+            ));
+        }
+        folded
+    };
+
+    let unsigned_tx = Transaction {
+        version: 2,
+        inputs: tx_inputs,
+        outputs,
+        lock_time: 0,
+    };
+    let mut id_pre = Vec::with_capacity(17 + 32 + 4 + exit_spk.len() + 8);
+    id_pre.extend_from_slice(b"MSC_BTC_PEGOUT_V1");
+    id_pre.extend_from_slice(&unsigned_tx.txid_bytes());
+    id_pre.extend_from_slice(&epoch.to_be_bytes());
+    id_pre.extend_from_slice(&exit_spk);
+    id_pre.extend_from_slice(&amount_sat.to_le_bytes());
+    let pegout_id = sha256(&id_pre);
+
+    Ok(BtcThresholdPegoutProposal {
+        epoch,
+        exit_address: exit_address.trim().to_string(),
+        amount_sat,
+        fee_sat: effective_fee,
+        inputs,
+        unsigned_tx,
+        pegout_id,
+    })
+}
+
+fn verify_btc_pegout_proposal_invariants(
+    vault: &BtcMultisigVaultConfig,
+    proposal: &BtcThresholdPegoutProposal,
+) -> Result<(), String> {
+    if proposal.inputs.is_empty() || proposal.inputs.len() > MAX_BTC_PEGOUT_INPUTS {
+        return Err("invalid proposal input count".into());
+    }
+    if proposal.unsigned_tx.inputs.len() != proposal.inputs.len() {
+        return Err("proposal inputs length does not match unsigned_tx.inputs".into());
+    }
+    if proposal.unsigned_tx.outputs.is_empty() || proposal.unsigned_tx.outputs.len() > 2 {
+        return Err("proposal must have 1 or 2 outputs (exit + optional vault change)".into());
+    }
+    let parsed_exit = Address::parse(&proposal.exit_address)
+        .map_err(|e| format!("invalid proposal exit_address: {e}"))?;
+    if parsed_exit.network != vault.network {
+        return Err("proposal exit_address network mismatch".into());
+    }
+    let out0 = &proposal.unsigned_tx.outputs[0];
+    if out0.script_pubkey != parsed_exit.script_pubkey() || out0.value != proposal.amount_sat {
+        return Err("proposal output[0] does not match exit_address and amount_sat".into());
+    }
+    if proposal.amount_sat < MIN_BTC_PEGOUT_DUST_SAT || proposal.amount_sat > MAX_BTC_SATS {
+        return Err("proposal amount_sat out of bounds".into());
+    }
+    let mut total_out = out0.value;
+    if let Some(out1) = proposal.unsigned_tx.outputs.get(1) {
+        if out1.script_pubkey != vault.script_pubkey() {
+            return Err("proposal change output does not return strictly to vault script_pubkey".into());
+        }
+        if out1.value < MIN_BTC_PEGOUT_DUST_SAT {
+            return Err("proposal change output is below dust limit".into());
+        }
+        total_out = total_out
+            .checked_add(out1.value)
+            .ok_or_else(|| "proposal output sum overflow".to_string())?;
+    }
+    let mut seen = BTreeSet::new();
+    let mut total_in: u64 = 0;
+    for (idx, utxo) in proposal.inputs.iter().enumerate() {
+        if proposal.unsigned_tx.inputs[idx].previous_output != utxo.outpoint {
+            return Err(format!("proposal input[{idx}] outpoint mismatch"));
+        }
+        if !seen.insert((utxo.outpoint.txid, utxo.outpoint.vout)) {
+            return Err("duplicate outpoint in proposal".into());
+        }
+        total_in = total_in
+            .checked_add(utxo.amount_sat)
+            .ok_or_else(|| "proposal input sum overflow".to_string())?;
+    }
+    if total_in <= total_out {
+        return Err("proposal has non-positive miner fee".into());
+    }
+    let actual_fee = total_in - total_out;
+    if actual_fee > MAX_BTC_PEGOUT_FEE_SAT {
+        return Err(format!(
+            "proposal fee {actual_fee} sat exceeds MAX_BTC_PEGOUT_FEE_SAT ({MAX_BTC_PEGOUT_FEE_SAT})"
+        ));
+    }
+    Ok(())
+}
+
+/// Independently verify a threshold BTC peg-out proposal and sign every input
+/// with `operator_sk` using BIP-143 P2WSH `SIGHASH_ALL`.
+pub fn sign_btc_threshold_pegout(
+    vault: &BtcMultisigVaultConfig,
+    proposal: &BtcThresholdPegoutProposal,
+    operator_sk: &SecretKey,
+) -> Result<BtcPegoutOperatorBundle, String> {
+    verify_btc_pegout_proposal_invariants(vault, proposal)?;
+    let pubkey = operator_sk.compressed_pubkey();
+    if !vault.pubkeys.contains(&pubkey) {
+        return Err("signing key is not a member of this BTC threshold vault".into());
+    }
+    let witness_script = vault.witness_script();
+    let mut input_sigs = Vec::with_capacity(proposal.inputs.len());
+    for (idx, utxo) in proposal.inputs.iter().enumerate() {
+        let sighash = bip143_p2wsh_sighash(
+            &proposal.unsigned_tx,
+            idx,
+            &witness_script,
+            utxo.amount_sat,
+        )?;
+        let der = operator_sk.sign_ecdsa_der(&sighash);
+        if !verify_ecdsa_der(&pubkey, &sighash, &der)? {
+            return Err(format!("self-verification failed for input {idx}"));
+        }
+        let mut sig_with_hashtype = der;
+        sig_with_hashtype.push(SIGHASH_ALL as u8);
+        input_sigs.push(sig_with_hashtype);
+    }
+    Ok(BtcPegoutOperatorBundle { pubkey, input_sigs })
+}
+
+/// Cryptographically verify `m` distinct operator signature bundles against the
+/// BIP-67 P2WSH vault and assemble the finalized SegWit BTC peg-out transaction.
+pub fn finalize_btc_pegout_tx(
+    vault: &BtcMultisigVaultConfig,
+    proposal: &BtcThresholdPegoutProposal,
+    operator_bundles: &[BtcPegoutOperatorBundle],
+) -> Result<FinalizedBtcPegout, String> {
+    verify_btc_pegout_proposal_invariants(vault, proposal)?;
+    let witness_script = vault.witness_script();
+    let n_inputs = proposal.inputs.len();
+    let sighashes: Vec<[u8; 32]> = proposal
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, utxo)| {
+            bip143_p2wsh_sighash(&proposal.unsigned_tx, idx, &witness_script, utxo.amount_sat)
+        })
+        .collect::<Result<Vec<[u8; 32]>, String>>()?;
+
+    // Map vault pubkey index -> verified operator bundle (rejecting unknown or duplicate keys).
+    let mut verified_by_pos: BTreeMap<usize, &BtcPegoutOperatorBundle> = BTreeMap::new();
+    for bundle in operator_bundles {
+        let pos = vault
+            .pubkeys
+            .iter()
+            .position(|pk| pk == &bundle.pubkey)
+            .ok_or_else(|| "signature bundle from unknown operator pubkey".to_string())?;
+        if verified_by_pos.contains_key(&pos) {
+            return Err("duplicate operator pubkey in threshold signature bundles".into());
+        }
+        if bundle.input_sigs.len() != n_inputs {
+            return Err(format!(
+                "operator signature count {} != input count {n_inputs}",
+                bundle.input_sigs.len()
+            ));
+        }
+        for (idx, sig) in bundle.input_sigs.iter().enumerate() {
+            if sig.len() < 9 || *sig.last().unwrap() != SIGHASH_ALL as u8 {
+                return Err(format!(
+                    "operator signature for input {idx} missing SIGHASH_ALL (0x01)"
+                ));
+            }
+            let der = &sig[..sig.len() - 1];
+            if !verify_ecdsa_der(&bundle.pubkey, &sighashes[idx], der)? {
+                return Err(format!(
+                    "invalid ECDSA signature from operator pos {pos} on input {idx}"
+                ));
+            }
+        }
+        verified_by_pos.insert(pos, bundle);
+    }
+
+    let required = vault.threshold as usize;
+    if verified_by_pos.len() < required {
+        return Err(format!(
+            "insufficient valid operator signatures: have {}, need {required}",
+            verified_by_pos.len()
+        ));
+    }
+
+    // BTreeMap iteration yields operators in exact BIP-67 `vault.pubkeys` order.
+    let chosen: Vec<&BtcPegoutOperatorBundle> =
+        verified_by_pos.values().take(required).copied().collect();
+    let signers: Vec<[u8; 33]> = chosen.iter().map(|b| b.pubkey).collect();
+
+    let mut tx = proposal.unsigned_tx.clone();
+    for (idx, tx_in) in tx.inputs.iter_mut().enumerate() {
+        let mut witness = Vec::with_capacity(required + 2);
+        witness.push(Vec::new()); // BIP-147 / OP_CHECKMULTISIG dummy empty stack element
+        for bundle in &chosen {
+            witness.push(bundle.input_sigs[idx].clone());
+        }
+        witness.push(witness_script.clone());
+        tx_in.witness = witness;
+    }
+
+    let raw_bytes = tx.serialize();
+    let txid = tx.txid_hex();
+    let vsize = tx.vsize();
+    Ok(FinalizedBtcPegout {
+        txid,
+        raw_tx_hex: hex::encode(&raw_bytes),
+        vsize,
+        signers,
+    })
+}
+
 #[cfg(test)]
 mod exit_address_tests {
     use super::*;
@@ -2208,5 +2706,120 @@ mod exit_address_tests {
             "re-queued peg-outs must survive on disk after a failed flush"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn btc_threshold_2of3_pegout_sign_finalize_and_adversarial_guards() {
+        let sk1 = SecretKey::from_bytes([0x11u8; 32], Network::Testnet).unwrap();
+        let sk2 = SecretKey::from_bytes([0x22u8; 32], Network::Testnet).unwrap();
+        let sk3 = SecretKey::from_bytes([0x33u8; 32], Network::Testnet).unwrap();
+        let sk_outsider = SecretKey::from_bytes([0x44u8; 32], Network::Testnet).unwrap();
+
+        let pk1 = sk1.compressed_pubkey();
+        let pk2 = sk2.compressed_pubkey();
+        let pk3 = sk3.compressed_pubkey();
+
+        // 1-of-3 single-key custody MUST be rejected
+        assert!(BtcMultisigVaultConfig::new(1, vec![pk1, pk2, pk3], Network::Testnet).is_err());
+        // Duplicate operator pubkey MUST be rejected
+        assert!(BtcMultisigVaultConfig::new(2, vec![pk1, pk1, pk3], Network::Testnet).is_err());
+
+        // BIP-67 canonical sorting: different input order yields identical deposit address
+        let vault_a =
+            BtcMultisigVaultConfig::new(2, vec![pk3, pk1, pk2], Network::Testnet).unwrap();
+        let vault_b =
+            BtcMultisigVaultConfig::new(2, vec![pk1, pk2, pk3], Network::Testnet).unwrap();
+        assert_eq!(vault_a.deposit_address(), vault_b.deposit_address());
+        assert!(vault_a.deposit_address().starts_with("tb1q"));
+
+        let exit_addr = Address::p2wpkh_from_pubkey(&sk_outsider.compressed_pubkey(), Network::Testnet).encode();
+        let mainnet_addr = Address::p2wpkh_from_pubkey(&sk_outsider.compressed_pubkey(), Network::Mainnet).encode();
+
+        let utxos = vec![
+            BtcVaultUtxo {
+                outpoint: OutPoint::from_display_hex(&"aa".repeat(32), 0).unwrap(),
+                amount_sat: 60_000,
+            },
+            BtcVaultUtxo {
+                outpoint: OutPoint::from_display_hex(&"bb".repeat(32), 1).unwrap(),
+                amount_sat: 50_000,
+            },
+        ];
+
+        // Cross-network exit address rejected
+        assert!(build_btc_threshold_pegout(&vault_a, utxos.clone(), &mainnet_addr, 70_000, 1_000, 5).is_err());
+        // Dust exit rejected
+        assert!(build_btc_threshold_pegout(&vault_a, utxos.clone(), &exit_addr, 500, 1_000, 5).is_err());
+        // Excessive miner fee rejected
+        assert!(build_btc_threshold_pegout(&vault_a, utxos.clone(), &exit_addr, 10_000, MAX_BTC_PEGOUT_FEE_SAT + 1, 5).is_err());
+        // Duplicate outpoint rejected
+        assert!(build_btc_threshold_pegout(&vault_a, vec![utxos[0].clone(), utxos[0].clone()], &exit_addr, 70_000, 1_000, 5).is_err());
+
+        // Valid 2-input proposal with change returning strictly to vault_a.script_pubkey()
+        let prop = build_btc_threshold_pegout(&vault_a, utxos, &exit_addr, 70_000, 1_000, 5)
+            .expect("build threshold peg-out");
+        assert_eq!(prop.unsigned_tx.outputs.len(), 2);
+        assert_eq!(prop.unsigned_tx.outputs[0].value, 70_000);
+        assert_eq!(prop.unsigned_tx.outputs[1].value, 39_000);
+        assert_eq!(prop.unsigned_tx.outputs[1].script_pubkey, vault_a.script_pubkey());
+
+        // Outsider key refused at signing time
+        assert!(sign_btc_threshold_pegout(&vault_a, &prop, &sk_outsider).is_err());
+
+        // Tampered change output refused at signing time
+        let mut tampered_prop = prop.clone();
+        tampered_prop.unsigned_tx.outputs[1].script_pubkey =
+            Address::p2wpkh_from_pubkey(&sk_outsider.compressed_pubkey(), Network::Testnet)
+                .script_pubkey();
+        assert!(sign_btc_threshold_pegout(&vault_a, &tampered_prop, &sk1).is_err());
+
+        // Operators 3 and 1 sign independently (out of BIP-67 order)
+        let b3 = sign_btc_threshold_pegout(&vault_a, &prop, &sk3).expect("op3 sign");
+        let b1 = sign_btc_threshold_pegout(&vault_a, &prop, &sk1).expect("op1 sign");
+
+        // 1-of-3 alone MUST fail finalization
+        assert!(finalize_btc_pegout_tx(&vault_a, &prop, &[b1.clone()]).is_err());
+        // Duplicate operator bundle (b1 twice) MUST fail finalization
+        assert!(finalize_btc_pegout_tx(&vault_a, &prop, &[b1.clone(), b1.clone()]).is_err());
+        // Tampered signature byte MUST fail finalization
+        let mut b3_bad = b3.clone();
+        b3_bad.input_sigs[0][5] ^= 0x01;
+        assert!(finalize_btc_pegout_tx(&vault_a, &prop, &[b1.clone(), b3_bad]).is_err());
+
+        // Valid 2-of-3 finalization orders signatures in exact BIP-67 pubkey order
+        let fin = finalize_btc_pegout_tx(&vault_a, &prop, &[b3, b1]).expect("finalize 2-of-3");
+        assert_eq!(fin.txid.len(), 64);
+        assert!(fin.vsize > 100);
+        assert_eq!(fin.signers.len(), 2);
+        assert!(fin.signers[0] < fin.signers[1], "signers must be in BIP-67 order");
+
+        // Deserialize final SegWit transaction and verify witness stack structure
+        let raw = hex::decode(&fin.raw_tx_hex).expect("valid hex");
+        let parsed_tx = Transaction::deserialize(&raw).expect("valid SegWit tx");
+        assert!(parsed_tx.has_witness());
+        assert_eq!(parsed_tx.inputs.len(), 2);
+        for tx_in in &parsed_tx.inputs {
+            // [empty_dummy, sig_1, sig_2, witness_script]
+            assert_eq!(tx_in.witness.len(), 4);
+            assert!(tx_in.witness[0].is_empty());
+            assert_eq!(tx_in.witness[3], vault_a.witness_script());
+        }
+
+        // L1BridgeWatcher with require_threshold=true refuses single-wallet sendtoaddress
+        // and preserves the queued BTC peg-out.
+        let mut w = watcher().with_btc_threshold_vault(vault_a, true);
+        w.queue_pegout(PendingPegout {
+            asset_id: BTC_ASSET_ID,
+            amount_atomic: 70_000,
+            exit_address: exit_addr,
+            release_after_epoch: 0,
+        })
+        .expect("queue btc pegout");
+        let err = w.flush_pegouts_for_epoch(0).unwrap_err();
+        assert!(
+            err.contains("threshold multisig"),
+            "expected threshold refusal, got: {err}"
+        );
+        assert_eq!(w.pending_pegouts.len(), 1, "refused BTC peg-out must remain queued");
     }
 }
