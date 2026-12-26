@@ -10,6 +10,8 @@
 
 pub mod aggregator;
 pub mod antispam;
+pub mod clearing;
+pub mod envelope;
 pub mod sequencer;
 pub mod server;
 
@@ -21,6 +23,14 @@ pub use aggregator::{
 pub use antispam::{
     leading_zero_bits, pow_hash, solve_pow, verify_pow, ZeroFeeRateLimiter,
     MAX_POW_DIFFICULTY_BITS, MAX_SENDER_TAG_LEN, MAX_TRACKED_SENDERS, ZERO_FEE_POW_DOMAIN,
+};
+pub use clearing::{
+    clear_sealed_epoch_batch, plan_zero_fee_auto_split, AutoSplitPlan, BatchOrderFill,
+    EpochClearingResult, OrderSide, SealedSwapOrder, PRICE_SCALE_E8,
+};
+pub use envelope::{
+    encrypt_envelope_v2, scan_envelope_v2, verify_tx_view_key, DisclosedPayment, TxViewKey,
+    ENVELOPE_V2_LEN, ENVELOPE_V2_MAGIC, ENVELOPE_V2_PLAINTEXT_LEN, ENVELOPE_V2_VERSION,
 };
 pub use sequencer::{
     BatcherConfig, ReceiptStatus, SequencerStatus, SettledBatch, ZeroFeeReceipt, ZeroFeeSequencer,
