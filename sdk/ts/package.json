@@ -1,0 +1,22 @@
+{
+  "name": "@mastercoin/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript/ESM SDK & <mastercoin-pay> widget powered by std-only Rust mastercoin-wasm (Node.js & Browser)",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./index.mjs",
+      "types": "./index.d.ts"
+    },
+    "./pay-widget": "./pay-widget.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/sdk.test.mjs"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
