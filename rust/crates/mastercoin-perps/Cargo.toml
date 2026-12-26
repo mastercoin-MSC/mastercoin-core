@@ -1,0 +1,9 @@
+[package]
+name = "mastercoin-perps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-tollman, std-only deterministic CLOB orderbook, cross-margin perpetuals, funding, liquidation, and solvency state machine for Mastercoin Private Perps (Phase 2A)"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
