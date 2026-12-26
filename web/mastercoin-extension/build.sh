@@ -5,7 +5,9 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 EXT="$ROOT/web/mastercoin-extension"
 DIST="$EXT/dist"
 
-cargo build --release --target wasm32-unknown-unknown -p mastercoin-wasm \
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/rust/target}"
+
+cargo build --locked --release --target wasm32-unknown-unknown -p mastercoin-wasm \
   --manifest-path "$ROOT/rust/Cargo.toml"
 
 rm -rf "$DIST"
@@ -21,7 +23,7 @@ cp "$EXT/manifest.json" \
    "$EXT/popup.js" \
    "$DIST/"
 
-cp "$ROOT/rust/target/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" \
+cp "$TARGET_DIR/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" \
    "$DIST/mastercoin_wasm.wasm"
 
 (

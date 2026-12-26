@@ -6,7 +6,7 @@ Zero-`npm`, zero-`crates.io` Manifest V3 browser wallet extension powered by Mas
 - **Encrypted `MCW1` Vault:** Passphrase-encrypted vault stored locally in `chrome.storage.local` — byte-for-byte portable with **Mastercoin Desktop**, **Mastercoin Mobile**, and **Mastercoin Web PWA**.
 - **Per-Origin Unlinkable Subaddresses:** Approving a site in the popup derives a fresh, unlinkable `msc1...` hybrid-PQ subaddress dedicated to that origin.
 - **Zero Secret Leakage:** Web pages can only call a strict allowlist on `window.mastercoin`; raw seeds, passphrases, and `MCW1` vault bytes are never exposed to content scripts or dApps.
-- **Strict MV3 Security:** `storage`-only permission, HTTPS + loopback-only content script injection, and strict `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'` CSP.
+- **Strict MV3 Security:** `storage`-only permission, HTTPS + loopback-only content script injection, and strict `script-src 'self' 'wasm-unsafe-eval'; object-src 'none'` CSP.
 
 ## Build & Load Unpacked (30 seconds)
 

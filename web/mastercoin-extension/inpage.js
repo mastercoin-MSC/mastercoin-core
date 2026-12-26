@@ -16,6 +16,7 @@
 
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
+    if (event.origin !== window.location.origin) return;
     const msg = event.data;
     if (!msg || msg.channel !== CHANNEL || msg.direction !== "from-extension") return;
     const entry = pending.get(msg.id);

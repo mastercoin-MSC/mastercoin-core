@@ -59,7 +59,6 @@
     chrome.runtime.sendMessage(
       {
         type: "dapp_request",
-        origin: window.location.origin,
         method: msg.method,
         params: msg.params ?? {},
       },
