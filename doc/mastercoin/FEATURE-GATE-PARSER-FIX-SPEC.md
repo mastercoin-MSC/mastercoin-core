@@ -1,9 +1,15 @@
 # F-1 Fix Specification — Feature-Gate Inventory Parser Misses `PEGGED_FEATURE_BLOCK`
 
 - **Source finding:** `doc/mastercoin/COHESION-AUDIT.md` F-1 (merged audit, PR #402).
-- **Scope:** specification/analysis only. This document proposes a later implementation
-  change; it does not modify `src/`, the inventory tool, generated docs, or tests.
-- **Tree verified:** commit `8962c000a0` (`deepseek/f1-feature-gate-parser-spec-20261218`,
+- **Status:** **Implemented** in `contrib/mastercoin/tools/feature_gate_inventory.py`
+  (now parses both plain `int NAME;` and brace-initialized `int NAME{...};` gate fields —
+  capturing both `PEGGED_FEATURE_BLOCK` (`FEATURE_PEGGED`, ID 22) and
+  `PRIVATE_TRANSFER_FEATURE_BLOCK` (`FEATURE_PRIVATE_TRANSFER`, ID 26) for **35** live
+  gates: 20 active, 13 planned, 2 retired — rejects unsupported initializer forms under
+  `UNPARSED`, and fails closed in `--check` and `--check-spec` whenever any `FEATURE_*`
+  constant lacks a parsed gate row). The sections below preserve the original design
+  specification and baseline reproduction notes.
+- **Tree verified (baseline spec):** commit `8962c000a0` (`deepseek/f1-feature-gate-parser-spec-20261218`,
   branched from `main` after PR #402).
 
 ## 1. Verified defect in the current tree

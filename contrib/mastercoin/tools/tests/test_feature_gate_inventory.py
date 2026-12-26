@@ -82,7 +82,8 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(feats["FEATURE_WIDGET"]["id"], 99)
 
     def test_gate_fields_exclude_exodus_bounds(self):
-        fields = inv.parse_gate_fields(HEADER)
+        fields, rejected = inv.parse_gate_fields(HEADER)
+        self.assertEqual(rejected, [])
         self.assertIn("NULLDATA_BLOCK", fields)
         self.assertIn("MSC_WIDGET_BLOCK", fields)
         self.assertIn("AUTHORITY_ROTATION_BLOCK", fields)
@@ -143,10 +144,28 @@ class TestParsers(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[4]
         result = inv.build_inventory(repo_root)
         self.assertEqual(result["unparsed"], [])
+        self.assertEqual(result["feature_gate_missing"], {})
+        self.assertEqual(result["gate_count"], 35)
         by_param = {g["parameter"]: g for g in result["gates"]}
         self.assertEqual(by_param["MSC_BET_BLOCK"]["disposition"]["status"], "RETIRED")
         self.assertEqual(by_param["FEES_FEATURE_BLOCK"]["disposition"]["status"], "RETIRED")
         self.assertEqual(by_param["MSC_SEND_TO_MANY_BLOCK"]["disposition"]["status"], "PLANNED")
+        # F-1: brace-initialized PEGGED_FEATURE_BLOCK and PRIVATE_TRANSFER_FEATURE_BLOCK
+        pegged = by_param["PEGGED_FEATURE_BLOCK"]
+        self.assertEqual(pegged["feature"]["constant"], "FEATURE_PEGGED")
+        self.assertEqual(pegged["feature"]["id"], 22)
+        self.assertTrue(pegged["heights"]["mainnet"]["never"])
+        self.assertTrue(pegged["heights"]["testnet"]["never"])
+        self.assertTrue(pegged["heights"]["regtest"]["never"])
+        self.assertEqual(pegged["disposition"]["status"], "PLANNED")
+        priv = by_param["PRIVATE_TRANSFER_FEATURE_BLOCK"]
+        self.assertEqual(priv["feature"]["constant"], "FEATURE_PRIVATE_TRANSFER")
+        self.assertEqual(priv["feature"]["id"], 26)
+        self.assertTrue(priv["heights"]["mainnet"]["never"])
+        self.assertTrue(priv["heights"]["testnet"]["never"])
+        self.assertFalse(priv["heights"]["regtest"]["never"])
+        self.assertEqual(priv["heights"]["regtest"]["value"], 0)
+        self.assertEqual(priv["disposition"]["status"], "PLANNED")
         # FEATURE_FREEDEX (15): NEVER in the mainnet constructor, but activated on
         # mainnet by an on-chain feature activation at block 627250 (April 2020).
         freedex = by_param["FREEDEX_FEATURE_BLOCK"]
@@ -158,6 +177,115 @@ class TestParsers(unittest.TestCase):
             "--check", str(repo_root / "doc/mastercoin/FEATURE-GATES.md"),
         ])
         self.assertEqual(rc, 0)
+
+    def test_brace_initialized_gate_field_from_pegged_declaration(self):
+        fields, rejected = inv.parse_gate_fields(PEGGED_HEADER)
+        self.assertEqual(rejected, [])
+        self.assertIn("PEGGED_FEATURE_BLOCK", fields)
+        self.assertIn("protocol-level pegged currencies", fields["PEGGED_FEATURE_BLOCK"]["description"])
+        self.assertEqual(fields["PEGGED_FEATURE_BLOCK"]["location"], "src/omnicore/rules.h:12")
+
+    def test_unsupported_gate_initializer_form_is_reported(self):
+        weird_header = """\
+namespace mastercore
+{
+class CConsensusParams
+{
+public:
+    //! Unsupported copy-init form
+    int WEIRD_FEATURE_BLOCK = 0;
+};
+}
+"""
+        fields, rejected = inv.parse_gate_fields(weird_header)
+        self.assertNotIn("WEIRD_FEATURE_BLOCK", fields)
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["item"], "WEIRD_FEATURE_BLOCK")
+        self.assertIn("unsupported initializer form", rejected[0]["reason"])
+        self.assertEqual(rejected[0]["location"], "src/omnicore/rules.h:7")
+
+    def test_pegged_regression_end_to_end_from_real_declaration(self):
+        result = _inventory(PEGGED_HEADER, PEGGED_CPP)
+        self.assertEqual(result["gate_count"], 1)
+        self.assertEqual(result["unparsed"], [])
+        self.assertEqual(result["feature_gate_missing"], {})
+        by_param = {g["parameter"]: g for g in result["gates"]}
+        g = by_param["PEGGED_FEATURE_BLOCK"]
+        self.assertEqual(g["feature"]["constant"], "FEATURE_PEGGED")
+        self.assertEqual(g["feature"]["id"], 22)
+        self.assertTrue(g["heights"]["mainnet"]["never"])
+        self.assertTrue(g["heights"]["testnet"]["never"])
+        self.assertTrue(g["heights"]["regtest"]["never"])
+        self.assertEqual(g["disposition"]["status"], "PLANNED")
+        self.assertEqual(g["location"], "src/omnicore/rules.h:12")
+        md = inv.render_markdown(result)
+        self.assertIn("Gate count: 1", md)
+        self.assertIn(
+            "| PEGGED_FEATURE_BLOCK | FEATURE_PEGGED (22) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | PLANNED (Phase 3 (#38)) |",
+            md,
+        )
+        self.assertIn("| PEGGED_FEATURE_BLOCK | PLANNED | Phase 3 (#38) |", md)
+
+
+PEGGED_HEADER = """\
+namespace mastercore
+{
+//! Feature identifier to enable protocol-level pegged currencies (PEG-DESIGN.md, types 57-62 & type 54 peg flag)
+const uint16_t FEATURE_PEGGED = 22;
+
+class CConsensusParams
+{
+public:
+    //! Block to enable protocol-level pegged currencies (types 57-62 & type 54 peg flag).
+    //! Default-initialized to NEVER_ACTIVATED_BLOCK (INT_MAX) so derived consensus params
+    //! (including CSigNetConsensusParams) stay inert unless explicitly activated.
+    int PEGGED_FEATURE_BLOCK{std::numeric_limits<int>::max()};
+};
+}
+"""
+
+PEGGED_CPP = """\
+CMainConsensusParams::CMainConsensusParams()
+{
+    PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+}
+
+CTestNetConsensusParams::CTestNetConsensusParams()
+{
+    PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+}
+
+CRegTestConsensusParams::CRegTestConsensusParams()
+{
+    PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+}
+
+bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClientVersion, int transactionBlock)
+{
+    switch (featureId) {
+        case FEATURE_PEGGED:
+            MutableConsensusParams().PEGGED_FEATURE_BLOCK = activationBlock;
+        break;
+        default:
+            supported = false;
+        break;
+    }
+}
+
+bool DeactivateFeature(uint16_t featureId, int transactionBlock)
+{
+}
+"""
+
+PEGGED_SPEC = """\
+# Mastercoin Protocol Specification
+
+### 3.1 Consensus Feature Gate Registry (`FEATURE_*` & Height Gates)
+
+| ID | Identifier / Parameter | Mainnet Height | Disposition | Specification / Source |
+|---|---|---|---|---|
+| `22` | `FEATURE_PEGGED` (`PEGGED_FEATURE_BLOCK`) | `NEVER` | **BUILT (Gated)** | `rules.h:196` |
+"""
 
 
 SPEC = """\
@@ -273,10 +401,11 @@ class TestSpecRegistry(unittest.TestCase):
         mutated = SPEC.replace("| `1` | `FEATURE_CLASS_C`", dup + "| `1` | `FEATURE_CLASS_C`")
         errors = self._errors(mutated)
         # The duplicate is flagged, and because the earlier row now owns the lookup it
-        # also carries no id where rules.h has one — both are real findings.
+        # carries neither an id nor a gate parameter where rules.h declares FEATURE_WIDGET
+        # without an ActivateFeature() mapping — all three are real fail-closed findings.
         self.assertEqual([f["code"] for f in errors],
-                         ["feature-id-mismatch", "duplicate-feature"])
-        self.assertIn("FEATURE_WIDGET", errors[1]["message"])
+                         ["feature-id-mismatch", "feature-gate-missing", "duplicate-feature"])
+        self.assertIn("FEATURE_WIDGET", errors[2]["message"])
 
     def test_duplicate_parameter_is_detected(self):
         dup = "| — | `MSC_WIDGET_BLOCK` | `NEVER` | **BUILT (Gated)** | `rules.h:24` |\n"
@@ -332,6 +461,117 @@ class TestSpecRegistry(unittest.TestCase):
                                         "**BUILT (Gated)** | `rules.cpp:27` |\n", "")
         codes = [f["code"] for f in self._findings(with_missing_row) if f["severity"] == "note"]
         self.assertEqual(codes, ["gates-unlisted"])
+
+    def test_pegged_spec_row_is_height_checked(self):
+        pegged_inv = _inventory(PEGGED_HEADER, PEGGED_CPP)
+        feats = inv.parse_feature_constants(PEGGED_HEADER)
+        findings = inv.cross_check_spec(
+            pegged_inv, inv.parse_spec_registry(PEGGED_SPEC), feats
+        )
+        self.assertEqual([f for f in findings if f["severity"] == "error"], [])
+
+        mutated = PEGGED_SPEC.replace("`NEVER`", "`400000`")
+        errors = [
+            f
+            for f in inv.cross_check_spec(pegged_inv, inv.parse_spec_registry(mutated), feats)
+            if f["severity"] == "error"
+        ]
+        self.assertEqual([f["code"] for f in errors], ["height-mismatch"])
+        self.assertIn("FEATURE_PEGGED", errors[0]["message"])
+        self.assertIn("400000", errors[0]["message"])
+        self.assertIn("NEVER", errors[0]["message"])
+
+    def test_feature_without_parsed_gate_is_error_not_silent(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+
+        broken_header = PEGGED_HEADER.replace(
+            "int PEGGED_FEATURE_BLOCK{std::numeric_limits<int>::max()};",
+            "int PEGGED_FEATURE_BLOCK = std::numeric_limits<int>::max();",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src/omnicore").mkdir(parents=True)
+            (root / "src/omnicore/rules.h").write_text(broken_header, encoding="utf-8")
+            (root / "src/omnicore/rules.cpp").write_text(PEGGED_CPP, encoding="utf-8")
+            spec_path = root / "MASTERCOIN-SPEC.md"
+            spec_path.write_text(PEGGED_SPEC, encoding="utf-8")
+
+            built = inv.build_inventory(root)
+            self.assertIn("FEATURE_PEGGED", built["feature_gate_missing"])
+            self.assertEqual(
+                built["feature_gate_missing"]["FEATURE_PEGGED"]["parameter"],
+                "PEGGED_FEATURE_BLOCK",
+            )
+            self.assertTrue(
+                any(u["item"] == "FEATURE_PEGGED" for u in built["unparsed"])
+            )
+
+            feats = inv.parse_feature_constants(broken_header)
+            findings = inv.cross_check_spec(
+                built, inv.parse_spec_registry(PEGGED_SPEC), feats
+            )
+            errors = [f for f in findings if f["severity"] == "error"]
+            self.assertEqual([f["code"] for f in errors], ["feature-gate-missing"])
+            self.assertIn("FEATURE_PEGGED (id 22)", errors[0]["message"])
+            self.assertIn("PEGGED_FEATURE_BLOCK", errors[0]["message"])
+            self.assertEqual(errors[0]["location"], "src/omnicore/rules.cpp:19")
+
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            with redirect_stderr(err_buf), redirect_stdout(out_buf):
+                rc = inv.main(["--repo-root", td, "--check-spec", str(spec_path)])
+            self.assertEqual(rc, 1)
+            self.assertIn("check-spec: ERROR feature-gate-missing:", err_buf.getvalue())
+
+    def test_check_fails_when_feature_gate_is_unparsed(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stderr
+
+        broken_header = PEGGED_HEADER.replace(
+            "int PEGGED_FEATURE_BLOCK{std::numeric_limits<int>::max()};",
+            "int PEGGED_FEATURE_BLOCK = std::numeric_limits<int>::max();",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src/omnicore").mkdir(parents=True)
+            (root / "src/omnicore/rules.h").write_text(broken_header, encoding="utf-8")
+            (root / "src/omnicore/rules.cpp").write_text(PEGGED_CPP, encoding="utf-8")
+            built = inv.build_inventory(root)
+            md_path = root / "FEATURE-GATES.md"
+            md_path.write_text(inv.render_markdown(built), encoding="utf-8")
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = inv.main(["--repo-root", td, "--check", str(md_path)])
+            self.assertEqual(rc, 1)
+            self.assertIn(
+                "check: ERROR feature-gate-missing: FEATURE_PEGGED", err_buf.getvalue()
+            )
+
+    def test_check_fails_when_feature_constant_has_no_activate_case(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src/omnicore").mkdir(parents=True)
+            (root / "src/omnicore/rules.h").write_text(HEADER, encoding="utf-8")
+            (root / "src/omnicore/rules.cpp").write_text(CPP, encoding="utf-8")
+            built = inv.build_inventory(root)
+            md_path = root / "FEATURE-GATES.md"
+            md_path.write_text(inv.render_markdown(built), encoding="utf-8")
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = inv.main(["--repo-root", td, "--check", str(md_path)])
+            self.assertEqual(rc, 1)
+            self.assertIn(
+                "check: ERROR feature-gate-missing: FEATURE_WIDGET", err_buf.getvalue()
+            )
 
     def test_live_repo_spec_is_in_sync(self):
         repo_root = Path(__file__).resolve().parents[4]

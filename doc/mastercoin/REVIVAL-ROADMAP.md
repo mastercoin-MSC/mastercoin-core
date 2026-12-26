@@ -194,12 +194,11 @@ perpetual Bitcoin Core fork tax.)*
    (`INT_MAX`) on `maintained`. PR #124 established the enforced
    disposition registry in
    `contrib/mastercoin/tools/feature_gate_inventory.py --check
-   doc/mastercoin/FEATURE-GATES.md` covering all 33 gates in the
-   generated registry (19 active, 12 planned, 2 retired,
-   0 undecided/unparsed). One recorded gap: the inventory parser
-   misses `PEGGED_FEATURE_BLOCK` (FEATURE-GATE-PARSER-FIX-SPEC.md),
-   so `src/omnicore/rules.h` carries 34 gate fields (13 planned)
-   until the F-1 parser fix lands;
+   doc/mastercoin/FEATURE-GATES.md` covering all 35 gates in
+   `src/omnicore/rules.{h,cpp}` (20 active, 13 planned, 2 retired,
+   0 undecided/unparsed; F-1 parser fix implemented so brace-initialized
+   `PEGGED_FEATURE_BLOCK` and `PRIVATE_TRANSFER_FEATURE_BLOCK` are
+   parsed and any missing `FEATURE_*` gate fails closed).
    `FEATURE_SAVINGS`, `FEATURE_RATELIMIT` and `FEATURE_VOTING` are
    spec-only and carry no gate constant yet:
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —

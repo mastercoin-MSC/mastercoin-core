@@ -6,7 +6,7 @@ regenerate with `--markdown`, and verify with `--check` (the drift-detection
 half of the operator-config inventory pattern adopted from Ductor PR #189 —
 see doc/mastercoin/DUCTOR-ADOPTION.md).
 
-Gate count: 33 (mainnet: 20 active, 11 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
+Gate count: 35 (mainnet: 20 active, 13 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
 `NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:
 the feature cannot activate at any real block height there unless a feature-
 activation transaction (or a code change) sets a real height. A gate marked
@@ -41,6 +41,8 @@ transaction at block N: its constructor value is only the pre-activation default
 | MULTISIG_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:134 |
 | NONFUNGIBLETOKEN_ISSUER_DATA | FEATURE_NONFUNGIBLE_ISSUER (18) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3) | src/omnicore/rules.h:192 |
 | NULLDATA_BLOCK | FEATURE_CLASS_C (1) | 395000 | 0 | 0 | ACTIVE (block 395000) | src/omnicore/rules.h:136 |
+| PEGGED_FEATURE_BLOCK | FEATURE_PEGGED (22) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | PLANNED (Phase 3 (#38)) | src/omnicore/rules.h:198 |
+| PRIVATE_TRANSFER_FEATURE_BLOCK | FEATURE_PRIVATE_TRANSFER (26) | NEVER (INT_MAX) | NEVER (INT_MAX) | 0 | PLANNED (Issue #751 (Signet/Regtest active; Mainnet parked)) | src/omnicore/rules.h:202 |
 | PUBKEYHASH_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:130 |
 | QSB_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB milestone (#41/#65)) | src/omnicore/rules.h:142 |
 | QSB_ID_V2_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (QSB audit remediation (#118 H-2 / #179)) | src/omnicore/rules.h:144 |
@@ -66,6 +68,8 @@ transaction at block N: its constructor value is only the pre-activation default
 | MSC_SEND_TO_MANY_BLOCK | PLANNED | Phase 3 | Send-to-Many (Tx 7) batched transfers; public disclosure complete; gated on FEATURE_AMOUNTBOUNDS and authority rotation. |
 | MSC_STOV1_BLOCK | PLANNED | Phase 3/5 | Cross-property Send-to-Owners v1 distributions. |
 | NONFUNGIBLETOKEN_ISSUER_DATA | PLANNED | Phase 3 | Restrict NFT issuer-data updates to the property issuer (companion to FEATURE_NONFUNGIBLE). |
+| PEGGED_FEATURE_BLOCK | PLANNED | Phase 3 (#38) | Protocol-level bonded pegged currencies (Types 57-62 & type 54 peg flag), C++ merged in PR #79; parked at NEVER_ACTIVATED_BLOCK pending explicit mainnet activation (doc/mastercoin/PEG-DESIGN.md). |
+| PRIVATE_TRANSFER_FEATURE_BLOCK | PLANNED | Issue #751 (Signet/Regtest active; Mainnet parked) | Plonky3 hash-only STARK private transfers verified on-chain (issue #751); active from genesis on signet and regtest, parked at NEVER_ACTIVATED_BLOCK on mainnet pending explicit activation. |
 | QSB_BLOCK | PLANNED | QSB milestone (#41/#65) | Quantum-Safe Bitcoin bare script spend authorization. |
 | QSB_ID_V2_BLOCK | PLANNED | QSB audit remediation (#118 H-2 / #179) | Height-gated switch of QSB Omni destination identity (QSBHash) from commitment-only Hash160 (v1) to full-script Hash160 (v2). |
 | WITNESS_V0_BLOCK | PLANNED | Phase 2/3 L1 friction | Native SegWit (bc1q) support to reduce L1 transaction vsize and fees. |
