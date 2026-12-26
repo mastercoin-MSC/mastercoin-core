@@ -1789,7 +1789,7 @@ impl ShieldedWalletServer {
                         } else {
                             drain_and_shed_overload(
                                 &mut stream,
-                                WALLET_CORS_HEADERS,
+                                WALLET_BASE_SECURITY_HEADERS,
                                 timing.fast_pad_ms,
                                 &stop_bg,
                             );
@@ -1845,11 +1845,82 @@ fn wallet_error_json(msg: &str) -> String {
     format!(r#"{{"error":"{}"}}"#, json_escape_str(msg))
 }
 
-const WALLET_CORS_HEADERS: &str = concat!(
-    "Access-Control-Allow-Origin: *\r\n",
-    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n",
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+const WALLET_BASE_SECURITY_HEADERS: &str = concat!(
+    "Cache-Control: no-store\r\n",
+    "X-Content-Type-Options: nosniff\r\n",
+    "Vary: Origin\r\n"
 );
+
+/// True iff `origin` is strictly a loopback browser origin (`http://localhost`,
+/// `http://127.0.0.1`, or `http://[::1]`, with an optional valid `u16` port and
+/// zero path, userinfo, credentials, or suffix spoofing like `127.0.0.1.evil.com`).
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
+    if origin.is_empty()
+        || origin.len() > 64
+        || origin.bytes().any(|b| b.is_ascii_control() || b == b'/' && !origin.starts_with("http://"))
+    {
+        return false;
+    }
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_v6) = rest.strip_prefix("[::1]") {
+        if after_v6.is_empty() {
+            ("[::1]", None)
+        } else if let Some(port_s) = after_v6.strip_prefix(':') {
+            ("[::1]", Some(port_s))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = rest.split_once(':') {
+        (h, Some(p))
+    } else {
+        (rest, None)
+    };
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if p.parse::<u16>().map_or(true, |n| n == 0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_single_origin_header(headers: &str) -> Result<Option<String>, &'static str> {
+    let mut found: Option<String> = None;
+    for line in headers.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("origin") {
+                if found.is_some() {
+                    return Err("duplicate Origin header");
+                }
+                found = Some(val.trim().to_string());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn wallet_response_headers(allowed_origin: Option<&str>) -> String {
+    let mut hdrs = String::with_capacity(256);
+    if let Some(origin) = allowed_origin {
+        hdrs.push_str("Access-Control-Allow-Origin: ");
+        hdrs.push_str(origin);
+        hdrs.push_str("\r\n");
+        hdrs.push_str("Access-Control-Allow-Headers: Authorization, Content-Type\r\n");
+        hdrs.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+    }
+    hdrs.push_str(WALLET_BASE_SECURITY_HEADERS);
+    hdrs
+}
 
 const WALLET_POISONED_JSON: &str = r#"{"error":"internal state lock poisoned"}"#;
 
@@ -1872,32 +1943,51 @@ fn handle_wallet_http(
     ) {
         HttpReadOutcome::Ok { headers, body } => (headers, body),
         HttpReadOutcome::Timeout => {
-            write_wallet_json(stream, "408 Request Timeout", r#"{"error":"request read timeout"}"#);
+            write_wallet_json(stream, "408 Request Timeout", None, r#"{"error":"request read timeout"}"#);
             return;
         }
         HttpReadOutcome::PayloadTooLarge => {
-            write_wallet_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+            write_wallet_json(stream, "413 Payload Too Large", None, r#"{"error":"body too large"}"#);
             return;
         }
         HttpReadOutcome::MalformedOrEof => {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
+            write_wallet_json(stream, "400 Bad Request", None, r#"{"error":"malformed http"}"#);
             return;
         }
     };
 
     let req_line = headers.lines().next().unwrap_or("");
 
+    // Fail-closed loopback Origin enforcement (replaces wildcard CORS '*'):
+    // non-loopback Origin headers are rejected with 403 on BOTH OPTIONS preflight and requests.
+    let origin_opt = match extract_single_origin_header(&headers) {
+        Ok(o) => o,
+        Err(msg) => {
+            write_wallet_json(stream, "400 Bad Request", None, &wallet_error_json(msg));
+            return;
+        }
+    };
+    if let Some(ref origin) = origin_opt {
+        if !is_loopback_origin(origin) {
+            write_wallet_json(
+                stream,
+                "403 Forbidden",
+                None,
+                r#"{"error":"forbidden cross-origin request"}"#,
+            );
+            return;
+        }
+    }
+    let allowed_origin = origin_opt.as_deref();
+
     // Handle browser CORS preflight before Bearer auth check (browsers omit Authorization on OPTIONS)
     if req_line.starts_with("OPTIONS ") {
-        let resp = concat!(
-            "HTTP/1.1 204 No Content\r\n",
-            "Access-Control-Allow-Origin: *\r\n",
-            "Access-Control-Allow-Headers: Authorization, Content-Type\r\n",
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-            "Access-Control-Max-Age: 600\r\n",
-            "Content-Length: 0\r\n",
-            "Connection: close\r\n\r\n"
-        );
+        let mut resp = String::from("HTTP/1.1 204 No Content\r\n");
+        resp.push_str(&wallet_response_headers(allowed_origin));
+        if allowed_origin.is_some() {
+            resp.push_str("Access-Control-Max-Age: 600\r\n");
+        }
+        resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.flush();
         let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -1909,7 +1999,7 @@ fn handle_wallet_http(
     let pacer = ResponsePacer::new(server_origin, base_pad_ms, timing.tick_ms);
     let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
         pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
-        let extra_hdrs = format!("Retry-After: 1\r\n{WALLET_CORS_HEADERS}");
+        let extra_hdrs = format!("Retry-After: 1\r\n{}", wallet_response_headers(allowed_origin));
         write_http_json_graceful(
             stream,
             "503 Service Unavailable",
@@ -1923,11 +2013,54 @@ fn handle_wallet_http(
 
     let extra = timing.sync_extra_duration(public_fetched_notes);
     pacer.wait_from_until_stopped(started_at, extra, stop);
-    write_wallet_json(stream, status, &resp);
+    write_wallet_json(stream, status, allowed_origin, &resp);
     if zeroize_resp {
         let mut resp_bytes = resp.into_bytes();
         zeroize_bytes(&mut resp_bytes);
     }
+}
+
+/// Constant-time, non-short-circuiting Bearer token verification rejecting duplicate
+/// `Authorization` headers and zeroizing decoded token material immediately after comparison.
+fn verify_bearer_header(headers: &str, auth_token: &SecretBytes<32>) -> bool {
+    let mut auth_count = 0usize;
+    let mut presented_opt: Option<String> = None;
+    for line in headers.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("authorization") {
+                auth_count += 1;
+                if auth_count == 1 {
+                    presented_opt = val.trim().strip_prefix("Bearer ").map(|t| t.trim().to_string());
+                }
+            }
+        }
+    }
+    if auth_count != 1 {
+        if let Some(s) = presented_opt {
+            let mut b = s.into_bytes();
+            zeroize_bytes(&mut b);
+        }
+        return false;
+    }
+    let Some(presented) = presented_opt else {
+        return false;
+    };
+    let mut presented_bytes = presented.into_bytes();
+    let decoded_res = std::str::from_utf8(&presented_bytes)
+        .ok()
+        .and_then(|s| hex::decode(s).ok());
+    zeroize_bytes(&mut presented_bytes);
+    let Some(mut decoded) = decoded_res else {
+        return false;
+    };
+    let expected = auth_token.as_bytes();
+    let mut diff: u8 = if decoded.len() == expected.len() { 0 } else { 1 };
+    for (i, &exp_b) in expected.iter().enumerate() {
+        let got_b = decoded.get(i).copied().unwrap_or(0);
+        diff |= got_b ^ exp_b;
+    }
+    zeroize_bytes(&mut decoded);
+    diff == 0
 }
 
 /// Dispatch an authenticated wallet HTTP request, returning
@@ -1939,20 +2072,8 @@ fn dispatch_wallet_http_inner(
     wallet: &Arc<Mutex<ShieldedWallet>>,
     auth_token: &SecretBytes<32>,
 ) -> (&'static str, String, bool, usize) {
-    // Constant-time Bearer auth required on ALL wallet endpoints
-    let presented = headers.lines().find_map(|line| {
-        if line.to_ascii_lowercase().starts_with("authorization:") {
-            let val = line.split_once(':')?.1.trim();
-            val.strip_prefix("Bearer ").map(|t| t.trim().to_string())
-        } else {
-            None
-        }
-    });
-    let auth_ok = presented
-        .and_then(|h| hex::decode(&h).ok())
-        .map(|b| ct_eq_bytes(&b, auth_token.as_bytes()))
-        .unwrap_or(false);
-    if !auth_ok {
+    // Constant-time Bearer auth required on ALL wallet endpoints (rejects duplicates, scrubs memory).
+    if !verify_bearer_header(headers, auth_token) {
         return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string(), false, 0);
     }
 
@@ -2162,37 +2283,91 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("POST /wallet/send ") {
-        let (Some(aid), Some(amt)) = (
-            extract_json_u64(body, "asset_id"),
-            extract_json_u64(body, "amount"),
-        ) else {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if !matches!(
+                k.as_str(),
+                "asset_id"
+                    | "amount"
+                    | "memo"
+                    | "batched"
+                    | "address"
+                    | "spend_pk"
+                    | "x25519_pk"
+                    | "mlkem768_ek"
+            ) {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!("unknown field '{k}' in /wallet/send")),
+                    false,
+                    0,
+                );
+            }
+        }
+        let (Some(aid_raw), Some(amt_raw)) = (fields.get("asset_id"), fields.get("amount")) else {
             return ("400 Bad Request", r#"{"error":"missing send fields"}"#.to_string(), false, 0);
         };
-        let Ok(aid_u32) = u32::try_from(aid) else {
+        let aid_u32 = match parse_strict_json_u32(aid_raw, "asset_id") {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let amt = match parse_strict_json_u64(amt_raw, "amount") {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        if amt == 0 {
+            return ("400 Bad Request", r#"{"error":"amount must be > 0"}"#.to_string(), false, 0);
+        }
+        let memo_str = match fields.get("memo") {
+            None => String::new(),
+            Some(raw) => match parse_strict_json_string(raw, "memo") {
+                Ok(s) => s,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+        };
+        let batched = match fields.get("batched") {
+            None => false,
+            Some(raw) => match parse_strict_json_bool(raw, "batched") {
+                Ok(b) => b,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+        };
+
+        let expected_net = {
+            let Ok(w) = wallet.lock() else {
+                return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+            };
+            w.network
+        };
+        let has_address = fields.contains_key("address");
+        let has_raw_keys = fields.contains_key("spend_pk")
+            || fields.contains_key("x25519_pk")
+            || fields.contains_key("mlkem768_ek");
+        if has_address && has_raw_keys {
             return (
                 "400 Bad Request",
-                r#"{"error":"asset_id exceeds u32::MAX"}"#.to_string(),
+                r#"{"error":"cannot specify both address and raw recipient keys"}"#.to_string(),
                 false,
                 0,
             );
-        };
-        let memo_str = extract_json_str(body, "memo").unwrap_or_default();
-        let batched = extract_json_bool(body, "batched").unwrap_or(false);
-
-        let expected_net = {
-            let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-            w.network
-        };
-        let recipient = if let Some(addr_str) = extract_json_str(body, "address") {
+        }
+        let recipient = if let Some(addr_raw) = fields.get("address") {
+            let addr_str = match parse_strict_json_string(addr_raw, "address") {
+                Ok(s) => s,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            };
             match ShieldedRecipient::decode_unified_for_network(&addr_str, expected_net) {
                 Ok(r) => r,
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else {
-            let (Some(sp_hex), Some(xp_hex), Some(ek_hex)) = (
-                extract_json_str(body, "spend_pk"),
-                extract_json_str(body, "x25519_pk"),
-                extract_json_str(body, "mlkem768_ek"),
+            let (Some(sp_raw), Some(xp_raw), Some(ek_raw)) = (
+                fields.get("spend_pk"),
+                fields.get("x25519_pk"),
+                fields.get("mlkem768_ek"),
             ) else {
                 return (
                     "400 Bad Request",
@@ -2200,6 +2375,13 @@ fn dispatch_wallet_http_inner(
                     false,
                     0,
                 );
+            };
+            let (Ok(sp_hex), Ok(xp_hex), Ok(ek_hex)) = (
+                parse_strict_json_string(sp_raw, "spend_pk"),
+                parse_strict_json_string(xp_raw, "x25519_pk"),
+                parse_strict_json_string(ek_raw, "mlkem768_ek"),
+            ) else {
+                return ("400 Bad Request", r#"{"error":"invalid recipient key strings"}"#.to_string(), false, 0);
             };
             let (Ok(sp_v), Ok(xp_v), Ok(ek_v)) =
                 (hex::decode(&sp_hex), hex::decode(&xp_hex), hex::decode(&ek_hex))
@@ -2217,6 +2399,19 @@ fn dispatch_wallet_http_inner(
                     0,
                 );
             };
+            if (spend_pk[0] != 0x02 && spend_pk[0] != 0x03)
+                || AffinePoint::from_bytes(&spend_pk).is_err()
+                || x25519_pk.iter().all(|&b| b == 0)
+                || ek_v.len() != MLKEM768_EK_BYTES
+                || ek_v.iter().all(|&b| b == 0)
+            {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid recipient cryptographic keys"}"#.to_string(),
+                    false,
+                    0,
+                );
+            }
             ShieldedRecipient::Primary(HybridShieldedAddress {
                 spend_pk,
                 x25519_pk,
@@ -2239,16 +2434,26 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("POST /wallet/cover ") {
-        let Some(aid) = extract_json_u64(body, "asset_id") else {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if k != "asset_id" {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!("unknown field '{k}' in /wallet/cover")),
+                    false,
+                    0,
+                );
+            }
+        }
+        let Some(aid_raw) = fields.get("asset_id") else {
             return ("400 Bad Request", r#"{"error":"missing asset_id"}"#.to_string(), false, 0);
         };
-        let Ok(aid_u32) = u32::try_from(aid) else {
-            return (
-                "400 Bad Request",
-                r#"{"error":"asset_id exceeds u32::MAX"}"#.to_string(),
-                false,
-                0,
-            );
+        let aid_u32 = match parse_strict_json_u32(aid_raw, "asset_id") {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
         };
         let Ok(mut w) = wallet.lock() else {
             return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
@@ -2329,7 +2534,10 @@ fn dispatch_wallet_http_inner(
                 }
             };
             let expected_net = {
-                let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(w) = wallet.lock() else {
+                    zeroize_u64s(&mut bl.0);
+                    return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+                };
                 w.network
             };
             match ShieldedRecipient::decode_unified_for_network(&addr_str, expected_net) {
@@ -2429,7 +2637,28 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("POST /wallet/backup ") {
-        if extract_json_bool(body, "confirm") != Some(true) {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if k != "confirm" && k != "passphrase" {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!("unknown field '{k}' in /wallet/backup")),
+                    false,
+                    0,
+                );
+            }
+        }
+        let confirm = match fields.get("confirm") {
+            Some(raw) => match parse_strict_json_bool(raw, "confirm") {
+                Ok(b) => b,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+            None => false,
+        };
+        if !confirm {
             return (
                 "400 Bad Request",
                 wallet_error_json("backup requires explicit confirm=true"),
@@ -2437,7 +2666,7 @@ fn dispatch_wallet_http_inner(
                 0,
             );
         }
-        let Some(passphrase) = extract_json_str(body, "passphrase") else {
+        let Some(pass_raw) = fields.get("passphrase") else {
             return (
                 "400 Bad Request",
                 wallet_error_json("missing required 'passphrase' (min 8 characters)"),
@@ -2445,10 +2674,19 @@ fn dispatch_wallet_http_inner(
                 0,
             );
         };
+        let passphrase = match parse_strict_json_string(pass_raw, "passphrase") {
+            Ok(s) => s,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
         let Ok(w) = wallet.lock() else {
+            let mut pb = passphrase.into_bytes();
+            zeroize_bytes(&mut pb);
             return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
         };
-        return match w.export_encrypted_backup_bytes(&passphrase) {
+        let res = w.export_encrypted_backup_bytes(&passphrase);
+        let mut pb = passphrase.into_bytes();
+        zeroize_bytes(&mut pb);
+        return match res {
             Ok(raw_mcw) => {
                 let b64 = crate::wallet_store::encode_base64(&raw_mcw);
                 let sha = hex::encode(&crate::sha256::sha256(&raw_mcw));
@@ -2465,7 +2703,28 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("POST /wallet/export-seed ") {
-        if extract_json_bool(body, "confirm_reveal_secret") != Some(true) {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if k != "confirm_reveal_secret" {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!("unknown field '{k}' in /wallet/export-seed")),
+                    false,
+                    0,
+                );
+            }
+        }
+        let confirm = match fields.get("confirm_reveal_secret") {
+            Some(raw) => match parse_strict_json_bool(raw, "confirm_reveal_secret") {
+                Ok(b) => b,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+            None => false,
+        };
+        if !confirm {
             return (
                 "400 Bad Request",
                 wallet_error_json("export-seed requires explicit confirm_reveal_secret=true"),
@@ -2484,11 +2743,48 @@ fn dispatch_wallet_http_inner(
             r#"{{"ok":true,"recovery_phrase":"{phrase}","recovery_code":"{code}","seed_hex":"{seed_hex}","seed_fingerprint":"{fp}","persistent":{},"warning":"KEEP OFFLINE — anyone with this 24-word recovery phrase, recovery code, or hex seed can spend all your shielded funds."}}"#,
             w.is_persistent()
         );
+        let mut cb = code.into_bytes();
+        let mut pb = phrase.into_bytes();
+        let mut sb = seed_hex.into_bytes();
+        zeroize_bytes(&mut cb);
+        zeroize_bytes(&mut pb);
+        zeroize_bytes(&mut sb);
         return ("200 OK", resp, true, 0);
     }
 
     if req_line.starts_with("POST /wallet/restore ") {
-        if extract_json_bool(body, "confirm_overwrite") != Some(true) {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        for k in fields.keys() {
+            if !matches!(
+                k.as_str(),
+                "confirm_overwrite"
+                    | "mcw_base64"
+                    | "recovery_phrase"
+                    | "recovery_code"
+                    | "seed_hex"
+                    | "passphrase"
+                    | "save_passphrase"
+                    | "keep_current_pool"
+            ) {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!("unknown field '{k}' in /wallet/restore")),
+                    false,
+                    0,
+                );
+            }
+        }
+        let confirm_overwrite = match fields.get("confirm_overwrite") {
+            Some(raw) => match parse_strict_json_bool(raw, "confirm_overwrite") {
+                Ok(b) => b,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+            None => false,
+        };
+        if !confirm_overwrite {
             return (
                 "400 Bad Request",
                 wallet_error_json("restore requires explicit confirm_overwrite=true"),
@@ -2496,12 +2792,57 @@ fn dispatch_wallet_http_inner(
                 0,
             );
         }
-        let mcw_b64 = extract_json_str(body, "mcw_base64").filter(|s| !s.trim().is_empty());
-        let recovery_phrase =
-            extract_json_str(body, "recovery_phrase").filter(|s| !s.trim().is_empty());
-        let recovery_code =
-            extract_json_str(body, "recovery_code").filter(|s| !s.trim().is_empty());
-        let seed_hex_opt = extract_json_str(body, "seed_hex").filter(|s| !s.trim().is_empty());
+        let parse_opt_str = |key: &str| -> Result<Option<String>, String> {
+            match fields.get(key) {
+                None => Ok(None),
+                Some(raw) => {
+                    let s = parse_strict_json_string(raw, key)?;
+                    if s.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(s))
+                    }
+                }
+            }
+        };
+        let mcw_b64 = match parse_opt_str("mcw_base64") {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let recovery_phrase = match parse_opt_str("recovery_phrase") {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let recovery_code = match parse_opt_str("recovery_code") {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let seed_hex_opt = match parse_opt_str("seed_hex") {
+            Ok(v) => v,
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
+        let passphrase_opt = match fields.get("passphrase") {
+            None => None,
+            Some(raw) => match parse_strict_json_string(raw, "passphrase") {
+                Ok(s) => Some(s),
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+        };
+        let save_passphrase_opt = match fields.get("save_passphrase") {
+            None => None,
+            Some(raw) => match parse_strict_json_string(raw, "save_passphrase") {
+                Ok(s) => Some(s),
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+        };
+        let preserve_pool = match fields.get("keep_current_pool") {
+            None => true,
+            Some(raw) => match parse_strict_json_bool(raw, "keep_current_pool") {
+                Ok(b) => b,
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
+            },
+        };
+
         let supplied_count = [
             mcw_b64.is_some(),
             recovery_phrase.is_some(),
@@ -2522,7 +2863,6 @@ fn dispatch_wallet_http_inner(
             );
         }
 
-        let passphrase_opt = extract_json_str(body, "passphrase");
         let (restored_seed, restored_pool) = if let Some(b64) = mcw_b64 {
             let Some(ref pass) = passphrase_opt else {
                 return (
@@ -2544,7 +2884,10 @@ fn dispatch_wallet_http_inner(
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else if let Some(phrase) = recovery_phrase {
-            match mastercoin_wire::bip39::mnemonic_to_seed32(&phrase) {
+            let res = mastercoin_wire::bip39::mnemonic_to_seed32(&phrase);
+            let mut pb = phrase.into_bytes();
+            zeroize_bytes(&mut pb);
+            match res {
                 Ok(mut arr) => {
                     let s = SecretBytes::new(arr);
                     zeroize_bytes(&mut arr);
@@ -2553,7 +2896,10 @@ fn dispatch_wallet_http_inner(
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else if let Some(code) = recovery_code {
-            match crate::wallet_store::decode_recovery_code(&code) {
+            let res = crate::wallet_store::decode_recovery_code(&code);
+            let mut cb = code.into_bytes();
+            zeroize_bytes(&mut cb);
+            match res {
                 Ok(s) => (s, None),
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
@@ -2561,6 +2907,8 @@ fn dispatch_wallet_http_inner(
             let sh = seed_hex_opt.unwrap();
             let trimmed = sh.trim();
             if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let mut sb = sh.into_bytes();
+                zeroize_bytes(&mut sb);
                 return (
                     "400 Bad Request",
                     wallet_error_json("seed_hex must be exactly 64 hex characters"),
@@ -2568,7 +2916,10 @@ fn dispatch_wallet_http_inner(
                     0,
                 );
             }
-            let Ok(mut v) = hex::decode(trimmed) else {
+            let dec_res = hex::decode(trimmed);
+            let mut sb = sh.into_bytes();
+            zeroize_bytes(&mut sb);
+            let Ok(mut v) = dec_res else {
                 return ("400 Bad Request", wallet_error_json("invalid seed_hex"), false, 0);
             };
             let mut arr = [0u8; 32];
@@ -2579,26 +2930,46 @@ fn dispatch_wallet_http_inner(
             (s, None)
         };
 
+        let save_pass = save_passphrase_opt
+            .filter(|s| !s.is_empty())
+            .or_else(|| passphrase_opt.filter(|s| !s.is_empty()));
+        if let Some(ref pass) = save_pass {
+            if pass.len() < crate::wallet_store::MIN_BACKUP_PASSPHRASE_LEN {
+                return (
+                    "400 Bad Request",
+                    wallet_error_json(&format!(
+                        "save_passphrase must be at least {} characters",
+                        crate::wallet_store::MIN_BACKUP_PASSPHRASE_LEN
+                    )),
+                    false,
+                    0,
+                );
+            }
+        }
+
         let Ok(mut w) = wallet.lock() else {
+            if let Some(p) = save_pass {
+                let mut pb = p.into_bytes();
+                zeroize_bytes(&mut pb);
+            }
             return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
         };
-        let preserve_pool = extract_json_bool(body, "keep_current_pool").unwrap_or(true);
         let next_pool = if preserve_pool { None } else { restored_pool };
         w.restore_from_seed(restored_seed.as_bytes(), next_pool);
 
-        let save_pass = extract_json_str(body, "save_passphrase")
-            .filter(|s| !s.is_empty())
-            .or_else(|| passphrase_opt.filter(|s| !s.is_empty()));
         let mut persisted_to_disk = false;
         if let (Some(path), Some(pass)) = (w.persistent_path().map(|p| p.to_path_buf()), save_pass)
         {
-            if let Err(e) = crate::wallet_store::save_encrypted_wallet(
+            let save_res = crate::wallet_store::save_encrypted_wallet(
                 &path,
                 restored_seed.as_bytes(),
                 &w.pool_addr,
                 &pass,
                 crate::wallet_store::DEFAULT_KDF_ROUNDS,
-            ) {
+            );
+            let mut pb = pass.into_bytes();
+            zeroize_bytes(&mut pb);
+            if let Err(e) = save_res {
                 return (
                     "500 Internal Server Error",
                     wallet_error_json(&format!(
@@ -2895,6 +3266,14 @@ fn parse_strict_json_string(raw: &str, field: &str) -> Result<String, String> {
     Ok(out)
 }
 
+fn parse_strict_json_bool(raw: &str, field: &str) -> Result<bool, String> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("invalid {field}: expected JSON boolean")),
+    }
+}
+
 fn json_escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -2911,8 +3290,14 @@ fn json_escape_str(s: &str) -> String {
     out
 }
 
-fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
-    write_http_json_graceful(stream, status, WALLET_CORS_HEADERS, body);
+fn write_wallet_json(
+    stream: &mut TcpStream,
+    status: &str,
+    allowed_origin: Option<&str>,
+    body: &str,
+) {
+    let hdrs = wallet_response_headers(allowed_origin);
+    write_http_json_graceful(stream, status, &hdrs, body);
 }
 
 /// Connect directly or through an RFC 1928 SOCKS5 proxy (e.g. Tor `127.0.0.1:9050` for `.onion`).
@@ -3114,6 +3499,17 @@ pub fn http_request_via_isolated(
     bearer_hex: Option<&str>,
     body: Option<&str>,
 ) -> Result<String, String> {
+    let has_crlf_or_nul = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    if method.is_empty()
+        || method.bytes().any(|b| !b.is_ascii_uppercase())
+        || path.is_empty()
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || has_crlf_or_nul(addr)
+        || bearer_hex.is_some_and(has_crlf_or_nul)
+    {
+        return Err("invalid HTTP request line or header parameter (CRLF/control rejected)".to_string());
+    }
     let mut stream = connect_tcp_or_socks5_isolated(addr, socks5_proxy, 60, isolation_token)?;
     let payload = body.unwrap_or("");
     let mut req = format!(
@@ -3125,9 +3521,10 @@ pub fn http_request_via_isolated(
     }
     req.push_str("\r\n");
     req.push_str(payload);
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
+    let write_res = stream.write_all(req.as_bytes());
+    let mut req_bytes = req.into_bytes();
+    zeroize_bytes(&mut req_bytes);
+    write_res.map_err(|e| format!("write: {e}"))?;
 
     const MAX_HTTP_CLIENT_RESP_BYTES: u64 = 32 * 1024 * 1024;
     let mut resp = Vec::new();
@@ -3218,26 +3615,6 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
         }
     }
     digits.parse::<u64>().ok()
-}
-
-fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let val = after_colon.trim_start();
-    if val.starts_with("true") {
-        let next = val[4..].chars().next();
-        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
-            return Some(true);
-        }
-    } else if val.starts_with("false") {
-        let next = val[5..].chars().next();
-        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
-            return Some(false);
-        }
-    }
-    None
 }
 
 fn extract_json_u32_array(json: &str, key: &str) -> Vec<u32> {
