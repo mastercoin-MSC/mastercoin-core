@@ -16,16 +16,26 @@ use mastercoin_shielded::secp256k1::fill_os_random;
 use mastercoin_stark::StarkDigest;
 use mastercoin_wire::hex;
 
-fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+fn http_req(
+    addr: SocketAddr,
+    session_token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect desktop HTTP");
     let payload = body.unwrap_or("");
+    let auth_hdr = match session_token {
+        Some(tok) => format!("X-Mastercoin-Session: {tok}\r\n"),
+        None => String::new(),
+    };
     let req = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n")
     };
     stream.write_all(req.as_bytes()).expect("write request");
     stream.flush().expect("flush");
@@ -86,19 +96,24 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     let desktop_srv = spawn_desktop_server(d_cfg).expect("spawn desktop");
 
     // 3. Health reports batcher reachable + admin_configured
-    let (code, health) = http_req(desktop_srv.listen_addr, "GET", "/api/v1/health", None);
+    let (code, health) = http_req(desktop_srv.listen_addr, Some(desktop_srv.session_token()), "GET", "/api/v1/health", None);
     assert_eq!(code, 200, "health: {health}");
     assert!(health.contains("\"batcher\":"), "health: {health}");
     assert!(health.contains("\"admin_configured\":true"), "health: {health}");
 
+    // 3b. Unauthenticated /api/v1/batcher/status MUST fail closed (401) under PR #814 session auth
+    let (unauth_code, _) = http_req(desktop_srv.listen_addr, None, "GET", "/api/v1/batcher/status", None);
+    assert_eq!(unauth_code, 401, "unauthenticated batcher status must return 401");
+
     // 4. GET /api/v1/batcher/status -> 0 satoshi user fee
-    let (code, st) = http_req(desktop_srv.listen_addr, "GET", "/api/v1/batcher/status", None);
+    let (code, st) = http_req(desktop_srv.listen_addr, Some(desktop_srv.session_token()), "GET", "/api/v1/batcher/status", None);
     assert_eq!(code, 200, "status: {st}");
     assert!(st.contains("\"user_fee_sats\":0"), "status: {st}");
 
     // 5. Fund sponsor pot through Desktop proxy
     let (code, fund) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/sponsor/fund",
         Some(r#"{"sats":5000}"#),
@@ -111,6 +126,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     let dep_hex = "33".repeat(36);
     let (code, approved) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/l1-deposit/approve",
         Some(&format!(r#"{{"funding_deposit_id_hex":"{dep_hex}"}}"#)),
@@ -127,6 +143,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (code, submitted) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/submit-zero-fee",
         Some(&submit_body),
@@ -142,6 +159,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     // 7. Unilateral escape hatch returns exact wire_hex
     let (code, esc) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "GET",
         &format!("/api/v1/batcher/escape/{digest}"),
         None,
@@ -152,6 +170,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     // Invalid digest fails closed with 400
     let (bad_code, _) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "GET",
         "/api/v1/batcher/receipt/not-hex",
         None,
@@ -165,6 +184,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (code, settled) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/settle-now",
         Some(&settle_body),
@@ -176,6 +196,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     // 9. Receipt is upgraded to settled_on_bitcoin with Merkle inclusion proof
     let (code, rcpt) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "GET",
         &format!("/api/v1/batcher/receipt/{digest}"),
         None,
@@ -208,6 +229,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (code, sealed) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/envelope/seal",
         Some(&seal_body),
@@ -229,6 +251,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (code, scan_ok) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/envelope/scan",
         Some(&bob_scan),
@@ -248,6 +271,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (code, scan_spoof) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/envelope/scan",
         Some(&wrong_pk_scan),
@@ -268,6 +292,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (code, scan_miss) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/envelope/scan",
         Some(&carol_scan),
@@ -285,6 +310,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (code, tvk_ok) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/envelope/verify-tvk",
         Some(&tvk_body),
@@ -299,6 +325,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     );
     let (bad_tvk_code, _) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/envelope/verify-tvk",
         Some(&tvk_bad_body),
@@ -308,6 +335,7 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     // 11. Zero-fee auto-split planner
     let (code, split) = http_req(
         desktop_srv.listen_addr,
+        Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/auto-split/plan",
         Some(r#"{"note_amounts_csv":"100000000","target_ready_notes":3,"min_note_amount":1000000}"#),
