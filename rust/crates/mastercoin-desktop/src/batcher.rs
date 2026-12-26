@@ -12,13 +12,12 @@
 
 use std::net::TcpStream;
 
-use mastercoin_batcher::{
+use mastercoin_shielded::batcher_envelope::{
     encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2, scan_envelope_v2_verified,
-    solve_pow, verify_tx_view_key, TxViewKey, ENVELOPE_V2_LEN,
+    solve_pow, verify_tx_view_key, LedgerNetwork, OutputNoteWitness, StarkDigest, TxViewKey,
+    ENVELOPE_V2_LEN, MAX_SENDER_TAG_LEN,
 };
-use mastercoin_ledger_core::LedgerNetwork;
 use mastercoin_shielded::zeroize::zeroize_bytes;
-use mastercoin_stark::{OutputNoteWitness, StarkDigest};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
@@ -149,7 +148,7 @@ fn handle_submit_zero_fee(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "desktop-wallet".to_string());
-    if sender_tag.len() > mastercoin_batcher::MAX_SENDER_TAG_LEN {
+    if sender_tag.len() > MAX_SENDER_TAG_LEN {
         return write_json_error(stream, 400, "sender_tag exceeds maximum length");
     }
 

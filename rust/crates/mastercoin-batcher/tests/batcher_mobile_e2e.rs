@@ -249,3 +249,89 @@ fn mobile_ffi_zero_fee_batcher_settle_now_mcpm2_and_tor_isolation() {
 
     srv.stop();
 }
+
+#[test]
+fn zero_dep_shielded_poseidon2_and_mcpm2_match_stark_and_batcher_bit_for_bit() {
+    use mastercoin_shielded::batcher_envelope as zero_dep;
+
+    let pk_words = [111, 222, 333, 444, 555, 666, 777, 888];
+    let salt_words = [1001, 2002, 3003, 4004, 5005, 6006, 7007, 8008];
+    let stark_pk = StarkDigest(pk_words);
+    let stark_salt = StarkDigest(salt_words);
+    let zd_pk = zero_dep::StarkDigest(pk_words);
+    let zd_salt = zero_dep::StarkDigest(salt_words);
+
+    let networks = [
+        (LedgerNetwork::Mainnet, zero_dep::LedgerNetwork::Mainnet),
+        (LedgerNetwork::Testnet, zero_dep::LedgerNetwork::Testnet),
+        (LedgerNetwork::Signet, zero_dep::LedgerNetwork::Signet),
+        (LedgerNetwork::Regtest, zero_dep::LedgerNetwork::Regtest),
+    ];
+
+    let mut vsk = [0u8; 32];
+    fill_os_random(&mut vsk);
+    let vpk = x25519_base(&vsk);
+
+    for (l_net, z_net) in networks {
+        let cm_stark = mastercoin_stark::OutputNoteWitness {
+            amount: 123_456_789_012,
+            pk_hash: stark_pk,
+            salt: stark_salt,
+        }
+        .commitment(l_net, 31)
+        .to_bytes();
+
+        let cm_zd = zero_dep::OutputNoteWitness {
+            amount: 123_456_789_012,
+            pk_hash: zd_pk,
+            salt: zd_salt,
+        }
+        .commitment(z_net, 31)
+        .to_bytes();
+
+        assert_eq!(
+            cm_zd, cm_stark,
+            "zero-dep Poseidon2 commitment diverged from mastercoin-stark on {l_net:?}"
+        );
+
+        // Seal with zero-dep client -> verify with mastercoin-batcher (Plonky3 side)
+        let (env, tvk_zd) = zero_dep::encrypt_envelope_v2(
+            z_net,
+            &vpk,
+            31,
+            123_456_789_012,
+            &zd_salt,
+            &cm_zd,
+        )
+        .expect("zero-dep seal");
+
+        let scanned = mastercoin_batcher::scan_envelope_v2_verified(
+            &vsk, &vpk, &stark_pk, &env, &cm_stark,
+        )
+        .expect("batcher scan")
+        .expect("batcher must match zero-dep envelope");
+        assert_eq!(scanned.network, l_net);
+        assert_eq!(scanned.asset, 31);
+        assert_eq!(scanned.amount, 123_456_789_012);
+
+        let tvk_batcher = mastercoin_batcher::TxViewKey::from_bytes(&tvk_zd.to_bytes());
+        let verified = mastercoin_batcher::verify_tx_view_key(
+            &env,
+            &tvk_batcher,
+            &cm_stark,
+            &stark_pk,
+        )
+        .expect("batcher must verify zero-dep TxViewKey");
+        assert_eq!(verified.amount, 123_456_789_012);
+
+        // Micro-PoW digest parity
+        let digest = [0x42u8; 32];
+        let nonce = zero_dep::solve_pow(z_net.tag_byte(), &digest, 8, 1_000_000).unwrap();
+        assert!(mastercoin_batcher::verify_pow(
+            l_net.tag_byte(),
+            &digest,
+            nonce,
+            8
+        ));
+    }
+}

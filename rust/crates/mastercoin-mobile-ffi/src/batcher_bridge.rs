@@ -13,13 +13,12 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use mastercoin_batcher::{
+use mastercoin_shielded::batcher_envelope::{
     encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2, scan_envelope_v2_verified,
-    solve_pow, verify_tx_view_key, TxViewKey, ENVELOPE_V2_LEN, MAX_SENDER_TAG_LEN,
+    solve_pow, verify_tx_view_key, LedgerNetwork, OutputNoteWitness, StarkDigest, TxViewKey,
+    ENVELOPE_V2_LEN, MAX_SENDER_TAG_LEN,
 };
-use mastercoin_ledger_core::LedgerNetwork;
 use mastercoin_shielded::zeroize::zeroize_bytes;
-use mastercoin_stark::{OutputNoteWitness, StarkDigest};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 

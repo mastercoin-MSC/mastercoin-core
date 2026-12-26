@@ -20,3 +20,5 @@ mastercoin-wire = { path = "../mastercoin-wire" }
 
 [dev-dependencies]
 mastercoin-private-sender = { path = "../mastercoin-private-sender" }
+mastercoin-desktop = { path = "../mastercoin-desktop" }
+mastercoin-mobile-ffi = { path = "../mastercoin-mobile-ffi" }

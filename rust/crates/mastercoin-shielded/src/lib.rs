@@ -25,6 +25,7 @@
 //!   state to deterministic unsigned L1 exit bytes, strict raw-byte parsing, a
 //!   documented payout floor the fee can never eat below, and finalize/audit.
 
+pub mod batcher_envelope;
 pub mod bulletproofs;
 pub mod denom;
 pub mod exit_l1;
