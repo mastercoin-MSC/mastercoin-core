@@ -19,6 +19,7 @@ members = [
     "crates/mastercoin-consensus-ffi",
     "crates/mastercoin-private-sender",
     "crates/mastercoin-wasm",
+    "crates/mastercoin-hyperliquid",
 ]
 
 [workspace.package]

@@ -755,6 +755,37 @@ fn tool_definitions() -> Vec<Json> {
                 vec!["target_asset", "holdings"],
             ),
         ),
+        tool_def(
+            "hl_build_order_intent",
+            "Build and risk-check a zero-tollman (0 builder fee) Hyperliquid perpetual/spot limit order intent (MessagePack + EIP-712 Phantom Agent digest) for trade-only Agent Wallet signing. Testnet by default unless --allow-mainnet is set; dry-run preview requiring human approval.",
+            schema_obj(
+                vec![
+                    ("asset_index", prop_num("Hyperliquid asset index (e.g. 0 for BTC)")),
+                    ("symbol", prop_str("Market symbol (e.g. BTC, ETH, SOL, XMR)")),
+                    ("is_buy", prop_bool("true for long/buy, false for short/sell")),
+                    ("limit_px", prop_str("Limit price decimal string (e.g. '95000.0')")),
+                    ("size", prop_str("Order size decimal string (e.g. '0.01')")),
+                    ("reduce_only", prop_bool("If true, order can only reduce an existing position (default: false)")),
+                    ("tif", prop_str("Time-in-force: Gtc (default) | Ioc | Alo")),
+                    ("leverage", prop_num("Requested leverage integer (enforced against max_leverage, default 3)")),
+                    ("nonce_ms", prop_num("Monotonic millisecond nonce")),
+                    ("is_mainnet", prop_bool("If true, target Hyperliquid mainnet (refused unless --allow-mainnet is set; default: false)")),
+                ],
+                vec!["asset_index", "symbol", "is_buy", "limit_px", "size", "nonce_ms"],
+            ),
+        ),
+        tool_def(
+            "hl_plan_private_funding",
+            "Plan a zero-tollman, zero-custodian 2-hop private deposit or profit withdrawal between Mastercoin Shielded (msc1...) / XMR / BTC and Hyperliquid Arbitrum USDC over Tor .onion.",
+            schema_obj(
+                vec![
+                    ("direction", prop_str("Direction: deposit | withdraw")),
+                    ("asset", prop_str("Mastercoin/source/destination asset symbol (e.g. MSC, XMR, BTC, USDT)")),
+                    ("amount_usd", prop_num("Approximate USD amount to bridge")),
+                ],
+                vec!["direction", "asset", "amount_usd"],
+            ),
+        ),
     ]
 }
 
@@ -789,6 +820,8 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "wallet_parse_payment_uri" => tool_wallet_parse_payment_uri(args),
         "wallet_build_payment_uri" => tool_wallet_build_payment_uri(args),
         "wallet_plan_consolidation" => tool_wallet_plan_consolidation(args),
+        "hl_build_order_intent" => tool_hl_build_order_intent(args, cfg),
+        "hl_plan_private_funding" => tool_hl_plan_private_funding(args),
         other => (true, format!("Unknown MCP tool '{}'", other)),
     }
 }
@@ -2369,6 +2402,125 @@ fn tool_wallet_plan_consolidation(args: &Json) -> (bool, String) {
     (false, out.to_json_string())
 }
 
+fn tool_hl_build_order_intent(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let asset_index = match args.get("asset_index") {
+        Some(Json::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 => {
+            *n as u32
+        }
+        _ => return (true, "missing or invalid integer 'asset_index'".to_string()),
+    };
+    let symbol = match args.get("symbol").and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => return (true, "missing required string 'symbol'".to_string()),
+    };
+    let is_buy = match args.get("is_buy").and_then(|v| v.as_bool()) {
+        Some(b) => b,
+        None => return (true, "missing required boolean 'is_buy'".to_string()),
+    };
+    let limit_px = match args.get("limit_px").and_then(|v| v.as_str()) {
+        Some(s) => s.trim().to_string(),
+        None => return (true, "missing required string 'limit_px'".to_string()),
+    };
+    let size = match args.get("size").and_then(|v| v.as_str()) {
+        Some(s) => s.trim().to_string(),
+        None => return (true, "missing required string 'size'".to_string()),
+    };
+    let reduce_only = args
+        .get("reduce_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let tif_str = args.get("tif").and_then(|v| v.as_str()).unwrap_or("Gtc");
+    let tif = match mastercoin_hyperliquid::TimeInForce::parse_strict(tif_str) {
+        Ok(t) => t,
+        Err(e) => return (true, e),
+    };
+    let leverage = match args.get("leverage") {
+        Some(Json::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= 100.0 => *n as u32,
+        None | Some(Json::Null) => 3,
+        _ => return (true, "leverage must be an integer between 1 and 100".to_string()),
+    };
+    let nonce_ms = match args.get("nonce_ms") {
+        Some(Json::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
+            *n as u64
+        }
+        _ => return (true, "missing or invalid positive integer 'nonce_ms'".to_string()),
+    };
+    let is_mainnet = args
+        .get("is_mainnet")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut policy = mastercoin_hyperliquid::TradeRiskPolicy::default();
+    policy.allow_mainnet = cfg.allow_mainnet;
+
+    let order = mastercoin_hyperliquid::OrderIntent {
+        asset_index,
+        symbol,
+        is_buy,
+        limit_px,
+        size,
+        reduce_only,
+        tif,
+        leverage,
+        nonce_ms,
+        is_mainnet,
+    };
+    let built = match mastercoin_hyperliquid::build_order_intent(&order, &policy) {
+        Ok(b) => b,
+        Err(e) => return (true, e),
+    };
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("dry_run", Json::Bool(true)),
+        ("requires_human_approval", Json::Bool(true)),
+        ("zero_tollman", Json::Bool(built.builder_fee_bps == 0)),
+        ("builder_fee_bps", Json::Number(built.builder_fee_bps as f64)),
+        ("endpoint", Json::Str(built.endpoint.to_string())),
+        ("is_mainnet", Json::Bool(built.is_mainnet)),
+        ("notional_usd", Json::Number((built.notional_usd * 100.0).round() / 100.0)),
+        ("msgpack_hex", Json::Str(built.msgpack_hex)),
+        ("connection_id_hex", Json::Str(built.connection_id_hex)),
+        ("eip712_digest_hex", Json::Str(built.eip712_digest_hex)),
+        ("action_json", Json::Str(built.action_json)),
+    ]);
+    (false, out.to_json_string())
+}
+
+fn tool_hl_plan_private_funding(args: &Json) -> (bool, String) {
+    let direction = match args.get("direction").and_then(|v| v.as_str()) {
+        Some(s) => s,
+        None => return (true, "missing required string 'direction' (deposit | withdraw)".to_string()),
+    };
+    let asset = match args.get("asset").and_then(|v| v.as_str()) {
+        Some(s) => s,
+        None => return (true, "missing required string 'asset'".to_string()),
+    };
+    let amount_usd = match args.get("amount_usd").and_then(|v| v.as_f64()) {
+        Some(v) => v,
+        None => return (true, "missing required number 'amount_usd'".to_string()),
+    };
+    let plan = match mastercoin_hyperliquid::plan_private_funding(direction, asset, amount_usd) {
+        Ok(p) => p,
+        Err(e) => return (true, e),
+    };
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("dry_run", Json::Bool(true)),
+        ("zero_tollman", Json::Bool(plan.zero_tollman)),
+        ("tor_onion_required", Json::Bool(plan.tor_onion_required)),
+        ("custody_model", Json::Str(plan.custody_model.to_string())),
+        ("direction", Json::Str(plan.direction)),
+        ("source_asset", Json::Str(plan.source_asset)),
+        ("destination_asset", Json::Str(plan.destination_asset)),
+        ("amount_usd", Json::Number(plan.amount_usd)),
+        (
+            "hops",
+            Json::Array(plan.hops.into_iter().map(Json::Str).collect()),
+        ),
+    ]);
+    (false, out.to_json_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3896,5 +4048,46 @@ mod tests {
         )
         .unwrap();
         assert!(bad_plan.contains("\"isError\":true"), "bad_plan: {bad_plan}");
+    }
+
+    #[test]
+    fn hyperliquid_zero_tollman_order_and_private_funding_mcp_tools() {
+        let cfg = McpConfig::default();
+
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":200,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(list_resp.contains("hl_build_order_intent"));
+        assert!(list_resp.contains("hl_plan_private_funding"));
+
+        // Valid testnet order succeeds with zero_tollman=true and builder_fee_bps=0
+        let ok_order = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"hl_build_order_intent","arguments":{"asset_index":0,"symbol":"BTC","is_buy":true,"limit_px":"95000.0","size":"0.01","leverage":3,"nonce_ms":1766700000000,"is_mainnet":false}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(ok_order.contains("\"isError\":false"), "ok_order: {ok_order}");
+        assert!(ok_order.contains("zero_tollman"), "ok_order: {ok_order}");
+        assert!(ok_order.contains("eip712_digest_hex"), "ok_order: {ok_order}");
+
+        // Mainnet order refused when cfg.allow_mainnet == false
+        let bad_main = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"hl_build_order_intent","arguments":{"asset_index":0,"symbol":"BTC","is_buy":true,"limit_px":"95000.0","size":"0.01","leverage":3,"nonce_ms":1766700000000,"is_mainnet":true}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(bad_main.contains("\"isError\":true"), "bad_main: {bad_main}");
+
+        // Private 2-hop zero-tollman funding plan
+        let fund = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"hl_plan_private_funding","arguments":{"direction":"deposit","asset":"MSC","amount_usd":500}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(fund.contains("\"isError\":false"), "fund: {fund}");
+        assert!(fund.contains("zero_custodian_2hop_atomic"), "fund: {fund}");
+        assert!(fund.contains("zero_tollman"), "fund: {fund}");
     }
 }
