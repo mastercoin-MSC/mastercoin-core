@@ -585,6 +585,14 @@ pub fn verify_ring_spend(
     if !c_in_blinded.is_on_curve() || !nullifier.is_on_curve() || proof.c0.is_zero() {
         return false;
     }
+    if !proof.c0.is_canonical()
+        || proof
+            .responses
+            .iter()
+            .any(|&(s_d, s_k)| !s_d.is_canonical() || !s_k.is_canonical())
+    {
+        return false;
+    }
 
     let mut c = proof.c0;
     for (i, &(c_i, p_i)) in ring.iter().enumerate() {
@@ -621,6 +629,9 @@ pub fn prove_schnorr(secret: Scalar, context: &[u8]) -> SchnorrProof {
 }
 
 pub fn verify_schnorr(pub_pt: AffinePoint, proof: &SchnorrProof, context: &[u8]) -> bool {
+    if !proof.s.is_canonical() {
+        return false;
+    }
     let r_pt = match AffinePoint::from_bytes(&proof.r_point) {
         Ok(p) if p.is_on_curve() => p,
         _ => return false,
