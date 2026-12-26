@@ -17,6 +17,10 @@
 pub mod address;
 pub mod air;
 pub mod balance;
+pub mod batch_air;
+pub mod batch_codec;
+pub mod batch_prover;
+pub mod batch_verifier;
 pub mod config;
 pub mod digest;
 pub mod keccak;
@@ -37,6 +41,12 @@ pub use balance::{
     check_conservation_limbs, check_conservation_u64, check_dummy_amount,
     check_note_asset_binding,
 };
+pub use batch_codec::{
+    decode_batch_proof, encode_batch_proof, parse_batch_proof_degree_bits,
+    with_batch_proof_degree_bits, BATCH_PROOF_MAGIC,
+};
+pub use batch_prover::{prove_private_batch, BatchTransferInput};
+pub use batch_verifier::verify_batch_stark_proof;
 pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDigest};
 pub use prover::prove_private_transfer;
 pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};

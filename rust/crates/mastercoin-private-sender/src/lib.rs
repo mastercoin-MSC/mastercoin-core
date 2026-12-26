@@ -16,6 +16,8 @@
 //! there).
 #![forbid(unsafe_code)]
 
+pub mod batch;
+
 use std::fs;
 use std::path::Path;
 
