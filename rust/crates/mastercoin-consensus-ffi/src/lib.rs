@@ -243,13 +243,13 @@ fn pool() -> &'static Mutex<Option<Pool>> {
     POOL.get_or_init(|| Mutex::new(None))
 }
 
-fn ffi<T: Default>(f: impl FnOnce() -> T) -> T {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or_default()
+fn ffi_or<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
 #[no_mangle]
 pub extern "C" fn mcpt_init(network_tag: u8) -> i32 {
-    ffi(|| {
+    ffi_or(ERR_INTERNAL, || {
         let Some(network) = LedgerNetwork::from_tag_byte(network_tag) else {
             return ERR_DECODE;
         };
@@ -264,7 +264,7 @@ pub extern "C" fn mcpt_apply_private_transfer(
     wire_len: usize,
     funding_deposit_id: *const u8,
 ) -> i32 {
-    ffi(|| {
+    ffi_or(ERR_INTERNAL, || {
         if wire_ptr.is_null() || wire_len == 0 {
             return ERR_DECODE;
         }
@@ -287,7 +287,7 @@ pub extern "C" fn mcpt_apply_private_transfer(
 
 #[no_mangle]
 pub extern "C" fn mcpt_snapshot(out: *mut u8, out_cap: usize) -> i64 {
-    ffi(|| {
+    ffi_or(-1, || {
         let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = guard.as_ref() else { return -1 };
         let snap = p.snapshot();
@@ -307,7 +307,7 @@ pub extern "C" fn mcpt_snapshot(out: *mut u8, out_cap: usize) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn mcpt_restore(snapshot: *const u8, snapshot_len: usize) -> i32 {
-    ffi(|| {
+    ffi_or(ERR_INTERNAL, || {
         if snapshot_len > 0 && snapshot.is_null() {
             return ERR_DECODE;
         }
@@ -330,7 +330,7 @@ pub extern "C" fn mcpt_restore(snapshot: *const u8, snapshot_len: usize) -> i32 
 
 #[no_mangle]
 pub extern "C" fn mcpt_pool_supply(asset: u32) -> u64 {
-    ffi(|| {
+    ffi_or(0, || {
         let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         guard.as_ref().map_or(0, |p| p.state.shielded_supply(asset))
     })
@@ -338,7 +338,7 @@ pub extern "C" fn mcpt_pool_supply(asset: u32) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
-    ffi(|| {
+    ffi_or(0, || {
         if nullifier.is_null() {
             return 0;
         }
@@ -348,4 +348,30 @@ pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
         let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
         i32::from(guard.as_ref().map_or(false, |p| p.state.nullifier_spent(&nf)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_or_returns_error_fallback_on_panic() {
+        // A panic inside the FFI boundary must fail closed: the old
+        // unwrap_or_default() returned MCPT_OK (0) for i32 results,
+        // crediting an unverified transfer as applied.
+        let rc = ffi_or(ERR_INTERNAL, || -> i32 { panic!("simulated FFI panic") });
+        assert_eq!(rc, ERR_INTERNAL);
+        assert_ne!(rc, MCPT_OK);
+    }
+
+    #[test]
+    fn ffi_or_snapshot_fallback_is_minus_one() {
+        let n = ffi_or(-1i64, || -> i64 { panic!("simulated FFI panic") });
+        assert_eq!(n, -1);
+    }
+
+    #[test]
+    fn ffi_or_passes_through_value() {
+        assert_eq!(ffi_or(ERR_INTERNAL, || 42), 42);
+    }
 }

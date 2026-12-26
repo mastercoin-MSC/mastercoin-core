@@ -175,14 +175,13 @@ bool RestorePrivatePoolHex(const std::string& hex)
 
 bool HasPrivateTransferCarrier(const CTransaction& tx)
 {
-    for (const CTxIn& in : tx.vin) {
-        const std::vector<unsigned char>* chunk = nullptr;
-        if (InputChunk(in, chunk) && chunk->size() >= 4 &&
-            std::memcmp(chunk->data(), "MCPT", 4) == 0) {
-            return true;
-        }
-    }
-    return false;
+    // ProcessPrivateTransfer only ever reads the carrier from input 0.
+    // An "MCPT" chunk in a later input must not intercept an ordinary
+    // Omni transaction before parseTransaction() runs.
+    if (tx.vin.empty()) return false;
+    const std::vector<unsigned char>* chunk = nullptr;
+    return InputChunk(tx.vin[0], chunk) && chunk->size() >= 4 &&
+           std::memcmp(chunk->data(), "MCPT", 4) == 0;
 }
 
 int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nBlock)
@@ -203,7 +202,7 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
         if (wire.size() > MAX_MCPT_WIRE_BYTES) return -1;
         expected = ExpectedWireLen(wire);
         if (expected == SIZE_MAX) return -1;
-        if (expected > 0) break;
+        if (expected > 0 && wire.size() >= expected) break;
     }
     if (expected == 0 || wire.size() != expected || consumedInputs == 0) {
         PrintToLog("MCPT: malformed carrier in tx %s (have %u, want %u)\n",
@@ -255,6 +254,17 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
     }
     if (mode == MODE_TRANSFER && delta != 0) return -1;
 
+    // Snapshot the Rust pool before the FFI mutates it: if the
+    // transparent-side tally update below fails, the pool must be
+    // rolled back, or pool and tally diverge (pool moved, tally not).
+    const bool poolMayMove = (mode == MODE_SHIELD || mode == MODE_UNSHIELD);
+    const std::string poolSnapshot = poolMayMove ? PrivatePoolSnapshotHex() : "";
+    if (poolMayMove && poolSnapshot.empty()) {
+        PrintToLog("MCPT: could not snapshot private pool before apply in tx %s\n",
+                   tx.GetHash().ToString());
+        return -4;
+    }
+
     const int32_t rc = mcpt_apply_private_transfer(wire.data(), wire.size(), fundingPtr);
     if (rc != MCPT_OK) {
         PrintToLog("MCPT: private transfer refused by FFI (code %d) in tx %s\n",
@@ -263,10 +273,18 @@ int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nB
     }
 
     // Pool accepted; settle the transparent side atomically with it.
+    // On tally failure, restore the pre-apply pool snapshot so the
+    // Rust pool does not keep a transfer the tally never settled.
     if (mode == MODE_SHIELD) {
-        if (!update_tally_map(shieldSender, asset, -int64_t(delta), BALANCE)) return -2;
+        if (!update_tally_map(shieldSender, asset, -int64_t(delta), BALANCE)) {
+            RestorePrivatePoolHex(poolSnapshot);
+            return -2;
+        }
     } else if (mode == MODE_UNSHIELD) {
-        if (!update_tally_map(unshieldRecipient, asset, int64_t(delta), BALANCE)) return -3;
+        if (!update_tally_map(unshieldRecipient, asset, int64_t(delta), BALANCE)) {
+            RestorePrivatePoolHex(poolSnapshot);
+            return -3;
+        }
     }
     PrintToLog("MCPT: applied mode %u delta %llu property %u in tx %s\n",
                mode, (unsigned long long)delta, asset, tx.GetHash().ToString());
