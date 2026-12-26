@@ -461,18 +461,23 @@ impl SecretKey {
 
     /// Decode a Bitcoin WIF private key (compressed or uncompressed, mainnet or testnet/regtest).
     pub fn from_wif(wif: &str) -> Result<Self, String> {
-        let raw = base58::decode_check(wif).map_err(|e| format!("invalid WIF: {}", e))?;
+        let mut raw = base58::decode_check(wif).map_err(|e| format!("invalid WIF: {}", e))?;
         let (network, compressed) = match (raw.first().copied(), raw.len()) {
             (Some(0x80), 34) if raw[33] == 0x01 => (Network::Mainnet, true),
             (Some(0x80), 33) => (Network::Mainnet, false),
             (Some(0xef), 34) if raw[33] == 0x01 => (Network::Testnet, true),
             (Some(0xef), 33) => (Network::Testnet, false),
-            _ => return Err("unsupported WIF version or length".to_string()),
+            _ => {
+                zeroize_bytes(&mut raw);
+                return Err("unsupported WIF version or length".to_string());
+            }
         };
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(&raw[1..33]);
+        zeroize_bytes(&mut raw);
         let s = U256::from_be_bytes(&bytes);
         if s.is_zero() || s.cmp_u256(&N) != std::cmp::Ordering::Less {
+            zeroize_bytes(&mut bytes);
             return Err("WIF key scalar out of range".to_string());
         }
         Ok(Self {
@@ -524,7 +529,7 @@ impl SecretKey {
 
     /// Deterministic RFC 6979 ECDSA signing with BIP 62 low-S normalization, returning DER bytes.
     pub fn sign_ecdsa_der(&self, msg_hash: &[u8; 32]) -> Vec<u8> {
-        let d = U256::from_be_bytes(&self.bytes);
+        let mut d = U256::from_be_bytes(&self.bytes);
         let z = U256::reduce_mod(U256::from_be_bytes(msg_hash), N);
         let h1 = z.to_be_bytes();
 
@@ -546,36 +551,48 @@ impl SecretKey {
         msg.extend_from_slice(&h1);
         k_mac = hmac_sha256(&k_mac, &msg);
         v = hmac_sha256(&k_mac, &v);
-        for b in &mut msg {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        zeroize_bytes(&mut msg);
 
         loop {
             v = hmac_sha256(&k_mac, &v);
-            let k = U256::from_be_bytes(&v);
+            let mut k = U256::from_be_bytes(&v);
             if !k.is_zero() && k.cmp_u256(&N) == std::cmp::Ordering::Less {
                 if let Some((rx, _)) = Point::generator().mul_scalar(k).to_affine() {
                     let r = U256::reduce_mod(rx, N);
                     if !r.is_zero() {
-                        let k_inv = U256::inv_mod(k, N);
-                        let rd = U256::mul_mod(r, d, N);
+                        let mut k_inv = U256::inv_mod(k, N);
+                        let mut rd = U256::mul_mod(r, d, N);
                         let z_plus_rd = U256::add_mod(z, rd, N);
                         let mut s = U256::mul_mod(k_inv, z_plus_rd, N);
+                        unsafe {
+                            std::ptr::write_volatile(&mut k_inv, U256::ZERO);
+                            std::ptr::write_volatile(&mut rd, U256::ZERO);
+                        }
                         if !s.is_zero() {
                             // BIP 62 low-S canonicalization
                             if s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater {
                                 s = U256::sub_raw(N, s).0;
                             }
-                            return encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes());
+                            let der = encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes());
+                            zeroize_bytes(&mut v);
+                            zeroize_bytes(&mut k_mac);
+                            unsafe {
+                                std::ptr::write_volatile(&mut k, U256::ZERO);
+                                std::ptr::write_volatile(&mut d, U256::ZERO);
+                            }
+                            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                            return der;
                         }
                     }
                 }
             }
+            unsafe { std::ptr::write_volatile(&mut k, U256::ZERO) };
             let mut retry = [0u8; 33];
             retry[..32].copy_from_slice(&v);
             retry[32] = 0x00;
             k_mac = hmac_sha256(&k_mac, &retry);
             v = hmac_sha256(&k_mac, &v);
+            zeroize_bytes(&mut retry);
         }
     }
 
@@ -606,31 +623,44 @@ impl SecretKey {
     /// Sign a 32-byte BIP-341 sighash using the BIP-341 key-path tweaked secret key
     /// and deterministic BIP-340 Schnorr (`aux_rand = [0u8; 32]`), returning a 64-byte signature.
     pub fn sign_bip340_taproot_keypath(&self, msg: &[u8; 32]) -> Result<[u8; 64], String> {
-        let d = U256::from_be_bytes(&self.bytes);
+        let mut d = U256::from_be_bytes(&self.bytes);
         let (px, py) = Point::generator()
             .mul_scalar(d)
             .to_affine()
             .ok_or("invalid internal secret key")?;
-        let d0 = if py.is_odd() { U256::sub_raw(N, d).0 } else { d };
+        let mut d0 = if py.is_odd() { U256::sub_raw(N, d).0 } else { d };
+        unsafe { std::ptr::write_volatile(&mut d, U256::ZERO) };
         let px_bytes = px.to_be_bytes();
         let tweak = U256::from_be_bytes(&tagged_hash("TapTweak", &px_bytes));
         if tweak.cmp_u256(&N) != std::cmp::Ordering::Less {
+            unsafe { std::ptr::write_volatile(&mut d0, U256::ZERO) };
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             return Err("TapTweak scalar >= n".to_string());
         }
-        let d_tweaked_raw = U256::add_mod(d0, tweak, N);
+        let mut d_tweaked_raw = U256::add_mod(d0, tweak, N);
+        unsafe { std::ptr::write_volatile(&mut d0, U256::ZERO) };
         if d_tweaked_raw.is_zero() {
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             return Err("tweaked Taproot secret key is zero".to_string());
         }
-        let (qx, qy) = Point::generator()
-            .mul_scalar(d_tweaked_raw)
-            .to_affine()
-            .ok_or("tweaked Taproot point at infinity")?;
-        let d_eff = if qy.is_odd() {
+        let (qx, qy) = match Point::generator().mul_scalar(d_tweaked_raw).to_affine() {
+            Some(pt) => pt,
+            None => {
+                unsafe { std::ptr::write_volatile(&mut d_tweaked_raw, U256::ZERO) };
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                return Err("tweaked Taproot point at infinity".to_string());
+            }
+        };
+        let mut d_eff = if qy.is_odd() {
             U256::sub_raw(N, d_tweaked_raw).0
         } else {
             d_tweaked_raw
         };
-        bip340_sign_raw(d_eff, &qx.to_be_bytes(), msg)
+        unsafe { std::ptr::write_volatile(&mut d_tweaked_raw, U256::ZERO) };
+        let res = bip340_sign_raw(d_eff, &qx.to_be_bytes(), msg);
+        unsafe { std::ptr::write_volatile(&mut d_eff, U256::ZERO) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        res
     }
 
     /// The 32-byte x-only public key for this secret (BIP-340 encoding).
@@ -648,13 +678,17 @@ impl SecretKey {
     /// for tapscript `OP_CHECKSIG` in script-path spends, where the
     /// leaf names the untweaked x-only key.
     pub fn sign_bip340(&self, msg: &[u8; 32]) -> Result<[u8; 64], String> {
-        let d = U256::from_be_bytes(&self.bytes);
+        let mut d = U256::from_be_bytes(&self.bytes);
         let (px, py) = Point::generator()
             .mul_scalar(d)
             .to_affine()
             .ok_or("invalid internal secret key")?;
-        let d_eff = if py.is_odd() { U256::sub_raw(N, d).0 } else { d };
-        bip340_sign_raw(d_eff, &px.to_be_bytes(), msg)
+        let mut d_eff = if py.is_odd() { U256::sub_raw(N, d).0 } else { d };
+        unsafe { std::ptr::write_volatile(&mut d, U256::ZERO) };
+        let res = bip340_sign_raw(d_eff, &px.to_be_bytes(), msg);
+        unsafe { std::ptr::write_volatile(&mut d_eff, U256::ZERO) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        res
     }
 
     /// Derive an additive tweaked secret key `d' = (d + tweak) mod n` (BIP-32 / stealth style).
@@ -863,39 +897,43 @@ pub fn tweak_compressed_pubkey_add(
 /// BIP-340 signing core over an already even-Y-normalized secret
 /// scalar `d_eff` and its x-only public key (deterministic nonce,
 /// `aux_rand = [0u8; 32]`).
-fn bip340_sign_raw(d_eff: U256, qx_bytes: &[u8; 32], msg: &[u8; 32]) -> Result<[u8; 64], String> {
+fn bip340_sign_raw(mut d_eff: U256, qx_bytes: &[u8; 32], msg: &[u8; 32]) -> Result<[u8; 64], String> {
     let mut d_bytes = d_eff.to_be_bytes();
     let aux_hash = tagged_hash("BIP0340/aux", &[0u8; 32]);
     let mut t_xor = [0u8; 32];
     for i in 0..32 {
         t_xor[i] = d_bytes[i] ^ aux_hash[i];
     }
-    for b in &mut d_bytes {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize_bytes(&mut d_bytes);
 
     let mut nonce_pre = [0u8; 96];
     nonce_pre[..32].copy_from_slice(&t_xor);
     nonce_pre[32..64].copy_from_slice(qx_bytes);
     nonce_pre[64..96].copy_from_slice(msg);
-    let rand = tagged_hash("BIP0340/nonce", &nonce_pre);
-    for b in &mut t_xor {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    for b in &mut nonce_pre[..32] {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
+    let mut rand = tagged_hash("BIP0340/nonce", &nonce_pre);
+    zeroize_bytes(&mut t_xor);
+    zeroize_bytes(&mut nonce_pre[..32]);
 
-    let k0 = U256::reduce_mod(U256::from_be_bytes(&rand), N);
+    let mut k0 = U256::reduce_mod(U256::from_be_bytes(&rand), N);
+    zeroize_bytes(&mut rand);
     if k0.is_zero() {
+        unsafe { std::ptr::write_volatile(&mut d_eff, U256::ZERO) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         return Err("BIP-340 nonce k0 == 0".to_string());
     }
-    let (rx, ry) = Point::generator()
-        .mul_scalar(k0)
-        .to_affine()
-        .ok_or("BIP-340 R at infinity")?;
-    let k = if ry.is_odd() { U256::sub_raw(N, k0).0 } else { k0 };
+    let (rx, ry) = match Point::generator().mul_scalar(k0).to_affine() {
+        Some(pt) => pt,
+        None => {
+            unsafe {
+                std::ptr::write_volatile(&mut k0, U256::ZERO);
+                std::ptr::write_volatile(&mut d_eff, U256::ZERO);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            return Err("BIP-340 R at infinity".to_string());
+        }
+    };
+    let mut k = if ry.is_odd() { U256::sub_raw(N, k0).0 } else { k0 };
+    unsafe { std::ptr::write_volatile(&mut k0, U256::ZERO) };
     let rx_bytes = rx.to_be_bytes();
 
     let mut chal_pre = [0u8; 96];
@@ -904,8 +942,14 @@ fn bip340_sign_raw(d_eff: U256, qx_bytes: &[u8; 32], msg: &[u8; 32]) -> Result<[
     chal_pre[64..96].copy_from_slice(msg);
     let e = U256::reduce_mod(U256::from_be_bytes(&tagged_hash("BIP0340/challenge", &chal_pre)), N);
 
-    let ed = U256::mul_mod(e, d_eff, N);
+    let mut ed = U256::mul_mod(e, d_eff, N);
     let s = U256::add_mod(k, ed, N);
+    unsafe {
+        std::ptr::write_volatile(&mut d_eff, U256::ZERO);
+        std::ptr::write_volatile(&mut k, U256::ZERO);
+        std::ptr::write_volatile(&mut ed, U256::ZERO);
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&rx_bytes);
     sig[32..].copy_from_slice(&s.to_be_bytes());

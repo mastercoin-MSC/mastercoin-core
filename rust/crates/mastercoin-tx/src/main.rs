@@ -486,7 +486,16 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
     if index >= tx.inputs.len() {
         return Err(format!("input index {} out of range", index));
     }
-    let sk = SecretKey::from_wif(&wif.ok_or("--wif is required")?)?;
+    let mut wif_str = wif.ok_or("--wif is required")?;
+    let sk_res = SecretKey::from_wif(&wif_str);
+    unsafe {
+        for b in wif_str.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    wif_str.clear();
+    let sk = sk_res?;
     match kind {
         SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, index, &sk)?,
         SpendingKind::P2shP2wpkh => {
@@ -779,7 +788,16 @@ fn cmd_derive_address(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let sk = SecretKey::from_wif(&wif.ok_or("--wif is required")?)?;
+    let mut wif_str = wif.ok_or("--wif is required")?;
+    let sk_res = SecretKey::from_wif(&wif_str);
+    unsafe {
+        for b in wif_str.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    wif_str.clear();
+    let sk = sk_res?;
     if !sk.compressed {
         return Err(
             "derive-address requires a compressed WIF (SegWit requires compressed public keys)"
@@ -1163,9 +1181,10 @@ fn sender_address_from_inputs(inputs: &[UtxoInput]) -> Option<Address> {
     let first = inputs.first()?;
     let sk = first.secret_key.as_ref()?;
     let addr = match first.kind {
-        SpendingKind::P2pkh => {
-            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), sk.network)
-        }
+        SpendingKind::P2pkh => Address {
+            network: sk.network,
+            kind: AddressKind::P2pkh(mastercoin_wire::hash::hash160(&sk.sec1_pubkey_bytes())),
+        },
         SpendingKind::P2shP2wpkh => {
             Address::p2sh_p2wpkh_from_pubkey(&sk.compressed_pubkey(), sk.network)
         }

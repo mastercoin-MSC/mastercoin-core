@@ -82,12 +82,37 @@ fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
     })
 }
 
-#[derive(Debug)]
 struct CommonFlags {
     funding: IssuerFunding,
     proxy: Option<SocketAddr>,
     api_key: Option<String>,
     broadcast: bool,
+}
+
+impl std::fmt::Debug for CommonFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommonFlags")
+            .field("funding", &self.funding)
+            .field("proxy", &self.proxy)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("broadcast", &self.broadcast)
+            .finish()
+    }
+}
+
+impl Drop for CommonFlags {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.api_key {
+            // SAFETY: writing ASCII zeroes preserves valid UTF-8 and scrubs the bearer key.
+            unsafe {
+                for b in key.as_bytes_mut() {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            key.clear();
+        }
+    }
 }
 
 fn finish_tx(built: &BuiltTransaction, flags: &CommonFlags) -> Result<(), String> {
