@@ -149,6 +149,7 @@ name = "mastercoin-desktop"
 version = "0.1.0"
 dependencies = [
  "mastercoin-escrow",
+ "mastercoin-swap",
  "mastercoin-tx",
  "mastercoin-wire",
 ]
