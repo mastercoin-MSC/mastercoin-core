@@ -1,0 +1,38 @@
+# Mastercoin Core (`mastercoin-MSC/mastercoin-core`)
+
+> Maintained fork of Omni Core (Omni Layer / Mastercoin protocol on Bitcoin Core 24.1, with a frozen Core 32.1 port on `port/core-v32.1`). Zero-tollman, non-custodial L1 + Hybrid-PQ Shielded L2 + Atomic Swaps + AI MCP Control Plane.
+
+## Ground Truth: Verified Today vs. Experimental
+
+### Verified Today
+- **Live BTC ↔ XMR Atomic Swaps (`#30`):** Verified on public Bitcoin Signet ↔ Monero Stagenet (happy-path Taproot sweep + 2-block CSV refund).
+- **L1 Quantum-Safe Bitcoin (`#65` Signet rehearsal):** Confirmed on public Bitcoin Signet block `336,575` (`3fa3551944847a8d66f3fc7f1e9c07cfa67d5b5bfa01bfd47b431892e921399b`).
+- **Guix Reproducible Builds:** 13/13 multi-target SHA-256 match at `8daa6a7c695d` (`doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS`).
+- **Stage 0 Mainnet Replay:** Full replay to tip completed with 0 mismatches against embedded checkpoints.
+- **Zero-External-Dep Core Crates:** All 14 core wallet/protocol Rust crates have zero `crates.io` dependencies (external crates in `rust/` are isolated to `mastercoin-stark` / Plonky3).
+
+### Pending / Experimental (Not Yet Claimed Production Mainnet)
+- **#448:** First GPG-signed 24.1 release tag (CI portable Linux `depends` build + maintainer GPG signing).
+- **#65 Mainnet & #751 Signet shielded transfer:** Live rehearsals / ceremonies scheduled.
+- **Private Perps (`mastercoin-perps` / `mastercoin-hyperliquid`):** Phase 1 Hyperliquid signer is dry-run/testnet-by-default; Phase 2A CLOB engine is local state-machine only (no live L2 sequencer yet).
+
+## Critical Protocol Gotchas for Integrators
+1. **Class C Reference Output Ordering (`src/omnicore/omnicore.cpp`):** `omnicored` picks the **highest-`vout`** spendable output as the Class C recipient reference and **explicitly skips `ExodusAddress`** (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P` / `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`). Always place BTC change *before* the recipient output, or use `mastercoin-tx` / `mastercoin-mobile-ffi` / `@mastercoin/sdk`.
+2. **Zero Tollman:** Never inject rent-seeking builder/relayer fees.
+3. **2-Minute Skeptic Verification:** Run `python3 contrib/mastercoin/tools/skeptic_verify.py` (or `--online` to verify the `#65` Signet tx via mempool.space).
+
+## Key Surfaces & Entrypoints
+- **C++ L1 Node (`src/omnicore/`):** `mastercoind`, `mastercoin-cli`, `mastercoin-qt` (`omni_*` RPCs).
+- **Universal Wallet Importer (`rust/crates/mastercoin-wire/src/wallet_import.rs`):** Auto-detects BIP-39 (12–24 words + PBKDF2-HMAC-SHA512), WIF, `xprv`/`yprv`/`zprv`, watch-only `xpub`/`ypub`/`zpub`, BIP-380 descriptors, `dumpwallet`, `MCW1`, `mscseed1...`, and 64-hex seeds.
+- **AI MCP Server (`rust/crates/mastercoin-mcp`):** Zero-dep stdio MCP server with pre-key `approval_audit.rs` fence, wallet import detection, Universal `mastercoin:` URI parse/build, multi-wallet consolidation planner (`wallet_plan_consolidation`), and zero-tollman Hyperliquid intent builder (`hl_build_order_intent`).
+- **TypeScript / Browser SDK (`sdk/ts/`):** `@mastercoin/sdk` + `<mastercoin-pay>` web component wrapping the 287 KiB `mastercoin_wasm.wasm` binary.
+- **Standalone Webapp PWA (`web/mastercoin-wallet/`):** Offline-first IndexedDB `MCW1` browser wallet deployable to Cloudflare Workers.
+- **Mobile Wallet (`mobile/mastercoin_wallet/` + `rust/crates/mastercoin-mobile-ffi/`):** Flutter iOS & Android app with `dart:ffi`, iOS Keychain, and AndroidKeyStore AES-256-GCM storage.
+
+## Key Design Docs
+- `doc/mastercoin/REVIVAL-ROADMAP.md`
+- `doc/mastercoin/MASTERCOIN-SPEC.md`
+- `doc/mastercoin/MOBILE-WALLET-DESIGN.md`
+- `doc/mastercoin/PRIVATE-PERPS-DESIGN.md`
+- `doc/mastercoin/PRIVACY-FOUNDATION.md`
+- `doc/mastercoin/RELEASE-READINESS.md`
