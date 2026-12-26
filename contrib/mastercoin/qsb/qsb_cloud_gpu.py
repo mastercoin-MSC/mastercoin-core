@@ -28,12 +28,14 @@ import hashlib
 import hmac
 import http.server
 import json
+import math
 import os
 import re
 import secrets
 import shlex
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -45,8 +47,13 @@ COLAB_NOTEBOOK_URL = (
     "blob/main/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb"
 )
 
-# Any key containing one of these substrings is unconditionally forbidden
-# from leaving the local machine in a public grind bundle.
+# Maximum compact token size and decompressed JSON size (prevents zlib OOM bombs).
+MAX_BUNDLE_TOKEN_CHARS = 2 * 1024 * 1024
+MAX_BUNDLE_JSON_BYTES = 1 * 1024 * 1024
+
+# Any key containing one of these substrings (checked after normalizing away
+# separators like `_` and `-` to block camelCase/hyphen bypasses) is unconditionally
+# forbidden from leaving the local machine in a public grind bundle.
 FORBIDDEN_SECRET_SUBSTRINGS = (
     "preimage",
     "privkey",
@@ -62,13 +69,9 @@ FORBIDDEN_SECRET_SUBSTRINGS = (
     "spendsk",
     "apikey",
 )
-
-MAX_BUNDLE_TOKEN_CHARS = 2 * 1024 * 1024
-MAX_BUNDLE_JSON_BYTES = 4 * 1024 * 1024
-
-
-def _normalize_key_for_secret_scan(key_path: str) -> str:
-    return "".join(ch for ch in key_path.lower() if ch.isalnum())
+_FORBIDDEN_SECRET_NORMALIZED = tuple(
+    re.sub(r"[^a-z0-9]+", "", s.lower()) for s in FORBIDDEN_SECRET_SUBSTRINGS
+)
 
 REQUIRED_PUBLIC_FIELDS = (
     "funding_txid",
@@ -80,17 +83,25 @@ REQUIRED_PUBLIC_FIELDS = (
 )
 
 
-def _walk_keys(obj: Any, prefix: str = "") -> List[str]:
-    keys: List[str] = []
+def _normalize_key_token(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def _walk_items(obj: Any, prefix: str = "") -> List[Tuple[str, Any]]:
+    items: List[Tuple[str, Any]] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
             full = f"{prefix}.{k}" if prefix else str(k)
-            keys.append(full)
-            keys.extend(_walk_keys(v, full))
+            items.append((full, v))
+            items.extend(_walk_items(v, full))
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            keys.extend(_walk_keys(item, f"{prefix}[{idx}]"))
-    return keys
+            items.extend(_walk_items(item, f"{prefix}[{idx}]"))
+    return items
+
+
+def _walk_keys(obj: Any, prefix: str = "") -> List[str]:
+    return [k for k, _ in _walk_items(obj, prefix)]
 
 
 ALLOWED_PUBLIC_PREIMAGE_KEYS = frozenset({
@@ -98,6 +109,17 @@ ALLOWED_PUBLIC_PREIMAGE_KEYS = frozenset({
     "helpers_preimage_hex",
     "contains_preimages",
 })
+
+
+def _key_matches_forbidden(key_path: str) -> Optional[str]:
+    # Check each dot/bracket segment normalized (catches privateKey, private-key, horsSk, spend-sk)
+    segments = [seg for seg in re.split(r"[.\[\]]+", key_path) if seg and not seg.isdigit()]
+    for seg in segments:
+        norm = _normalize_key_token(seg)
+        for bad in _FORBIDDEN_SECRET_NORMALIZED:
+            if bad in norm:
+                return bad
+    return None
 
 
 def audit_public_bundle(bundle: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -109,14 +131,19 @@ def audit_public_bundle(bundle: Dict[str, Any]) -> Tuple[bool, List[str]]:
     if "contains_preimages" in bundle and bundle["contains_preimages"] is not False:
         errors.append("REFUSED: bundle marks contains_preimages != false")
 
-    for key_path in _walk_keys(bundle):
+    for key_path, val in _walk_items(bundle):
         lower = key_path.lower()
-        if lower in ALLOWED_PUBLIC_PREIMAGE_KEYS:
+        # Only allow the exact top-level public preimage keys with strict value types.
+        if lower == "contains_preimages":
+            if val is not False:
+                errors.append("REFUSED: bundle marks contains_preimages != false")
             continue
-        norm = _normalize_key_for_secret_scan(key_path)
-        for bad in FORBIDDEN_SECRET_SUBSTRINGS:
-            if bad in norm:
-                errors.append(f"REFUSED: forbidden secret-like field '{key_path}' detected")
+        if lower in ("txin0_preimage_hex", "helpers_preimage_hex"):
+            if not isinstance(val, str):
+                errors.append(f"REFUSED: '{key_path}' must be a hex string, not {type(val).__name__}")
+            continue
+        if _key_matches_forbidden(key_path) is not None:
+            errors.append(f"REFUSED: forbidden secret-like field '{key_path}' detected")
 
     for req in REQUIRED_PUBLIC_FIELDS:
         if req not in bundle or bundle[req] in (None, ""):
@@ -139,13 +166,17 @@ def encode_bundle_token(bundle: Dict[str, Any]) -> str:
     ok, errs = audit_public_bundle(bundle)
     if not ok:
         raise ValueError("; ".join(errs))
-    raw = json.dumps(bundle, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    raw = json.dumps(bundle, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
+    if len(raw) > MAX_BUNDLE_JSON_BYTES:
+        raise ValueError(f"bundle JSON exceeds {MAX_BUNDLE_JSON_BYTES} bytes")
     compressed = zlib.compress(raw, level=9)
     return "QSB1:" + base64.urlsafe_b64encode(compressed).decode("ascii")
 
 
 def decode_bundle_token(token: str) -> Dict[str, Any]:
-    """Decodes a `QSB1:...` compact copy-paste token and audits it for safety."""
+    """Decodes a `QSB1:...` compact copy-paste token with bounded decompression and audits it."""
+    if not isinstance(token, str):
+        raise ValueError("token must be a string")
     t = token.strip()
     if not t.startswith("QSB1:"):
         raise ValueError("token must start with 'QSB1:'")
@@ -159,7 +190,7 @@ def decode_bundle_token(token: str) -> Dict[str, Any]:
     tail = dobj.flush(MAX_BUNDLE_JSON_BYTES + 1 - len(raw))
     raw += tail
     if len(raw) > MAX_BUNDLE_JSON_BYTES or not dobj.eof:
-        raise ValueError("truncated or oversized compressed bundle stream")
+        raise ValueError("truncated or oversized compressed bundle stream (safety cap)")
     bundle = json.loads(raw.decode("utf-8"))
     ok, errs = audit_public_bundle(bundle)
     if not ok:
@@ -200,12 +231,24 @@ PINNING_SEQ_MAX = 0xFFFFFFFE
 PINNING_LT_SPAN = 1_000_000_000
 
 
-def pinning_cursor_domain(seq_base: int = PINNING_SEQ_BASE, lt_span: int = PINNING_LT_SPAN) -> int:
-    """Total number of flat pinning cursor values in the sanctioned plane."""
-    if isinstance(seq_base, bool) or not isinstance(seq_base, int) or not (0 <= seq_base <= PINNING_SEQ_MAX):
-        raise ValueError("seq_base must be an integer in [0, 0xFFFFFFFE]")
+def pinning_cursor_domain(
+    seq_base: int = PINNING_SEQ_BASE,
+    lt_span: int = PINNING_LT_SPAN,
+    lt_min: int = 500_000_000,
+) -> int:
+    """Total number of flat pinning cursor values in the sanctioned non-wrapping plane."""
+    if (
+        isinstance(seq_base, bool)
+        or not isinstance(seq_base, int)
+        or not (PINNING_SEQ_BASE <= seq_base <= PINNING_SEQ_MAX)
+    ):
+        raise ValueError("seq_base must be an integer in [0x80000000, 0xFFFFFFFE]")
     if isinstance(lt_span, bool) or not isinstance(lt_span, int) or lt_span <= 0:
         raise ValueError("lt_span must be a positive integer")
+    if isinstance(lt_min, bool) or not isinstance(lt_min, int) or not (0 <= lt_min <= U32_MAX):
+        raise ValueError("lt_min must be a u32 integer in [0, 2^32-1]")
+    if lt_min + lt_span > U32_MAX + 1:
+        raise ValueError("lt_min + lt_span must not exceed 2^32 (would wrap u32 locktime)")
     return (PINNING_SEQ_MAX - seq_base + 1) * lt_span
 
 
@@ -233,14 +276,18 @@ def _now_utc_iso() -> str:
 
 def _audit_no_secrets(obj: Any, context: str = "checkpoint") -> None:
     """Fail-closed check ensuring no secret-like keys or preimage flags appear in serialized state."""
-    for key_path in _walk_keys(obj):
-        leaf = key_path.rsplit(".", 1)[-1].lower()
-        if leaf in ALLOWED_PUBLIC_PREIMAGE_KEYS:
-            continue
+    for key_path, val in _walk_items(obj):
         lower = key_path.lower()
-        for bad in FORBIDDEN_SECRET_SUBSTRINGS:
-            if bad in lower:
-                raise ValueError(f"REFUSED: secret-like key '{key_path}' in {context}")
+        if lower == "contains_preimages":
+            if val is not False:
+                raise ValueError(f"REFUSED: {context} contains_preimages is not false")
+            continue
+        if lower in ("txin0_preimage_hex", "helpers_preimage_hex"):
+            if not isinstance(val, str):
+                raise ValueError(f"REFUSED: '{key_path}' in {context} must be a hex string")
+            continue
+        if _key_matches_forbidden(key_path) is not None:
+            raise ValueError(f"REFUSED: secret-like key '{key_path}' in {context}")
     if isinstance(obj, dict) and "contains_preimages" in obj and obj["contains_preimages"] is not False:
         raise ValueError(f"REFUSED: {context} contains_preimages is not false")
 
@@ -251,12 +298,43 @@ def _validate_u32(value: Any, name: str) -> int:
     return int(value)
 
 
+def _validate_optional_nonneg_finite(value: Any, name: str) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")
+    f = float(value)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return f
+
+
 def _atomic_write_json(path: Path, data: Dict[str, Any], *, context: str = "file") -> None:
     _audit_no_secrets(data, context=context)
+    payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def save_checkpoint_atomic(path: Path, ckpt: Dict[str, Any]) -> None:
@@ -338,6 +416,8 @@ def claim_non_overlapping_range(
     ckpt_path: Optional[Path] = None,
     seq_base: int = PINNING_SEQ_BASE,
     lt_span: int = PINNING_LT_SPAN,
+    lt_min: int = 500_000_000,
+    round_n: Optional[int] = None,
 ) -> Tuple[int, int]:
     """Allocates the next non-overlapping `[start, end)` search range for a resumed or parallel GPU."""
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
@@ -355,7 +435,7 @@ def claim_non_overlapping_range(
         if int(r["end"]) > start:
             start = int(r["end"])
     if stage == "pinning":
-        domain = pinning_cursor_domain(seq_base, lt_span)
+        domain = pinning_cursor_domain(seq_base, lt_span, lt_min=lt_min)
         if start >= domain:
             raise ValueError(
                 "pinning cursor exhausted: sanctioned sequence x locktime domain "
@@ -363,7 +443,17 @@ def claim_non_overlapping_range(
             )
         end = min(start + size, domain)
     else:
-        end = start + size
+        if round_n is not None:
+            if isinstance(round_n, bool) or not isinstance(round_n, int) or round_n < 9:
+                raise ValueError("round_n must be an integer >= 9")
+            round_domain = math.comb(round_n - 2, 7)
+            if start >= round_domain:
+                raise ValueError(
+                    f"{stage} cursor exhausted: all {round_domain} 7-subset ranks claimed"
+                )
+            end = min(start + size, round_domain)
+        else:
+            end = start + size
     claimed.append({"start": start, "end": end, "worker": worker, "claimed_utc": _now_utc_iso()})
     if ckpt_path is not None:
         save_checkpoint_atomic(ckpt_path, ckpt)
@@ -397,6 +487,8 @@ def record_stage_hit(
 ) -> Dict[str, Any]:
     """Records a solved stage hit into the checkpoint and persists atomically."""
     skey = _stage_key(stage)
+    wall_secs = _validate_optional_nonneg_finite(wall_secs, "wall_secs")
+    cost_usd = _validate_optional_nonneg_finite(cost_usd, "cost_usd")
     if stage == "pinning":
         if sequence is None or locktime is None:
             raise ValueError("pinning stage requires both sequence and locktime")
@@ -416,8 +508,9 @@ def record_stage_hit(
             raise ValueError("record stage1_pinning before recording round1/round2")
         if indices is None:
             raise ValueError(f"{stage} requires 9 HORS indices")
+        cleaned_indices = _validate_hors_indices(indices)
         ckpt[skey]["status"] = "solved"
-        ckpt[skey]["indices"] = _validate_hors_indices(indices)
+        ckpt[skey]["indices"] = cleaned_indices
 
     ckpt.setdefault("workers", []).append(
         {
@@ -1113,8 +1206,19 @@ class FleetCoordinator:
             raise ValueError("; ".join(errs))
         if not token or len(token) < 16:
             raise ValueError("coordinator token must be at least 16 characters")
-        if lease_secs <= 0:
-            raise ValueError("lease_secs must be positive")
+        if (
+            isinstance(lease_secs, bool)
+            or not isinstance(lease_secs, (int, float))
+            or not math.isfinite(lease_secs)
+            or lease_secs <= 0
+        ):
+            raise ValueError("lease_secs must be a finite positive number")
+        # Validate pinning plane up front so u32 sequence/locktime can never wrap.
+        pinning_cursor_domain(seq_base, lt_span, lt_min=lt_min)
+        if verify_hits and "full_script_hex" not in bundle:
+            raise ValueError(
+                "verify_hits=True requires 'full_script_hex' in bundle (fail-closed)"
+            )
 
         self.bundle = copy.deepcopy(bundle)
         self.bundle_sha256 = compute_bundle_sha256(self.bundle)
@@ -1230,14 +1334,27 @@ class FleetCoordinator:
 
             default_sz = self.pinning_chunk if stage == "pinning" else self.round_chunk
             max_sz = MAX_PINNING_LEASE_SIZE if stage == "pinning" else MAX_ROUND_LEASE_SIZE
-            if requested_size is not None and not isinstance(requested_size, bool):
-                size = max(1, min(int(requested_size), max_sz))
+            if requested_size is not None:
+                if (
+                    isinstance(requested_size, bool)
+                    or not isinstance(requested_size, int)
+                    or requested_size <= 0
+                ):
+                    raise ValueError("requested lease size must be a positive integer")
+                size = min(requested_size, max_sz)
             else:
                 size = default_sz
 
+            round_n = None
+            if stage in ("round1", "round2"):
+                dk = "round1_dummy_sigs" if stage == "round1" else "round2_dummy_sigs"
+                if isinstance(self.bundle.get(dk), list):
+                    round_n = len(self.bundle[dk])
+
             start, end = claim_non_overlapping_range(
                 self.ckpt, stage, size, worker=wname, ckpt_path=self.ckpt_path,
-                seq_base=self.seq_base, lt_span=self.lt_span,
+                seq_base=self.seq_base, lt_span=self.lt_span, lt_min=self.lt_min,
+                round_n=round_n,
             )
             lid = secrets.token_hex(12)
             lease = {
@@ -1314,7 +1431,9 @@ class FleetCoordinator:
             if stage != "pinning" and self.ckpt["stage1_pinning"]["status"] != "solved":
                 raise ValueError("cannot submit round1/round2 hit before stage1_pinning is solved")
 
-            if self.verify_hits and "full_script_hex" in self.bundle:
+            if self.verify_hits:
+                if "full_script_hex" not in self.bundle:
+                    raise ValueError("cannot verify submitted hit: bundle missing 'full_script_hex'")
                 qsb_dir = str(Path(__file__).resolve().parent)
                 if qsb_dir not in sys.path:
                     sys.path.insert(0, qsb_dir)

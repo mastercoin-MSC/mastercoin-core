@@ -1818,6 +1818,14 @@ static int run_pinning_search(
         std::printf("STATUS=NO_HIT checked=0\n");
         return 0;
     }
+    if (seq_base < 0x80000000U || seq_base == 0xFFFFFFFFU) {
+        std::fprintf(stderr, "ERROR: seq_base must be in [0x80000000, 0xFFFFFFFE]\n");
+        return 2;
+    }
+    if (static_cast<uint64_t>(lt_min) + static_cast<uint64_t>(lt_span) > 0x100000000ULL) {
+        std::fprintf(stderr, "ERROR: lt_min + lt_span exceeds 2^32 (would wrap u32 locktime)\n");
+        return 2;
+    }
 
 #ifdef __CUDACC__
     int dev_count = 0;
@@ -1848,10 +1856,10 @@ static int run_pinning_search(
     while (cur < range_end && !final_hit.found) {
         uint64_t seq_off = cur / lt_span;
         uint32_t lt_off = static_cast<uint32_t>(cur % lt_span);
+        if (seq_off > static_cast<uint64_t>(0xFFFFFFFEU - seq_base)) {
+            break;
+        }
         uint32_t qsb_seq = seq_base + static_cast<uint32_t>(seq_off);
-        // Ensure bit 31 stays set and < 0xFFFFFFFF (BIP 68 disabled, locktime active)
-        qsb_seq |= 0x80000000U;
-        if (qsb_seq == 0xFFFFFFFFU) qsb_seq = 0xFFFFFFFEU;
 
         uint64_t rem_in_seq = static_cast<uint64_t>(lt_span) - lt_off;
         uint64_t chunk = std::min(rem_in_seq, range_end - cur);

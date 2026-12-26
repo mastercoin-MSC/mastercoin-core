@@ -445,8 +445,17 @@ def cmd_prepare(args):
             raise SystemExit(f"ERROR: invalid DER signature in bundle[{key}]: {exc}")
 
     bundle["gpu_ec_constants"] = gpu_constants
+    qsb_dir = str(Path(__file__).resolve().parent)
+    if qsb_dir not in sys.path:
+        sys.path.insert(0, qsb_dir)
+    import qsb_cloud_gpu as qcg
+
+    ok_audit, audit_errs = qcg.audit_public_bundle(bundle)
+    if not ok_audit:
+        raise SystemExit(f"SAFETY ABORT: public bundle audit failed: {'; '.join(audit_errs)}")
+
     out_path = Path(args.out)
-    out_path.write_text(json.dumps(bundle, indent=2) + "\n")
+    qcg._atomic_write_json(out_path, bundle, context="grind_bundle")
     print(f"Wrote public-only QSB grind bundle to {out_path}")
     print(f"  funding: {bundle['funding_txid']}:{bundle['funding_vout']} ({bundle['funding_value_sat']} sats)")
     print(f"  helper:  {bundle['helper_txid']}:{bundle['helper_vout']} ({bundle['helper_value_sat']} sats)")
