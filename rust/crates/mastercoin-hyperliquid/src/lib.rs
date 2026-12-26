@@ -23,18 +23,10 @@ pub const BUILDER_FEE_BPS: u32 = 0;
 pub const HYPERLIQUID_MAINNET_API: &str = "https://api.hyperliquid.xyz";
 pub const HYPERLIQUID_TESTNET_API: &str = "https://api.hyperliquid-testnet.xyz";
 
-/// secp256k1 group order `n` (big-endian); valid private scalars satisfy `1 <= key < n`.
-const SECP256K1_N: [u8; 32] = [
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
-    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
-];
-
 const MAX_DECIMAL_FRAC_DIGITS: usize = 18;
 const MAX_TICKER_LEN: usize = 32;
-
-fn is_valid_secp256k1_scalar(key: &[u8; 32]) -> bool {
-    *key != [0u8; 32] && *key < SECP256K1_N
-}
+/// Upper bound on cancel entries per batch to prevent unbounded allocation / oversized payloads.
+pub const MAX_BATCH_CANCELS: usize = 64;
 
 fn validate_ticker(raw: &str, label: &str) -> Result<String, String> {
     let sym = raw.trim().to_ascii_uppercase();
@@ -575,6 +567,178 @@ pub fn build_order_intent(
     })
 }
 
+/// Single `(asset_index, oid)` target inside a Hyperliquid `cancel` action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelTarget {
+    pub asset_index: u32,
+    pub symbol: String,
+    pub oid: u64,
+}
+
+/// Trade-only Hyperliquid `cancel` / batch-cancel action intent.
+#[derive(Debug, Clone)]
+pub struct BatchCancelIntent {
+    pub cancels: Vec<CancelTarget>,
+    pub nonce_ms: u64,
+    pub is_mainnet: bool,
+}
+
+/// Trade-only Hyperliquid `updateLeverage` action intent.
+#[derive(Debug, Clone)]
+pub struct UpdateLeverageIntent {
+    pub asset_index: u32,
+    pub symbol: String,
+    pub is_cross: bool,
+    pub leverage: u32,
+    pub nonce_ms: u64,
+    pub is_mainnet: bool,
+}
+
+/// Canonical formatted Hyperliquid trade-only action digest & wire payload
+/// (`cancel` or `updateLeverage`, zero builder/tollman fee).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltTradeAction {
+    pub action_type: &'static str,
+    pub endpoint: &'static str,
+    pub is_mainnet: bool,
+    pub builder_fee_bps: u32,
+    pub msgpack_hex: String,
+    pub connection_id_hex: String,
+    pub eip712_digest_hex: String,
+    pub action_json: String,
+}
+
+fn check_symbol_against_policy(raw_symbol: &str, policy: &TradeRiskPolicy) -> Result<String, String> {
+    let sym = validate_ticker(raw_symbol, "symbol")?;
+    if !policy.allowed_symbols.is_empty()
+        && !policy
+            .allowed_symbols
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&sym))
+    {
+        return Err(format!(
+            "symbol '{sym}' is not in TradeRiskPolicy.allowed_symbols"
+        ));
+    }
+    Ok(sym)
+}
+
+/// Validate a batch cancel against `TradeRiskPolicy` and build the canonical
+/// zero-tollman Hyperliquid `cancel` MessagePack + EIP-712 Phantom Agent digest.
+pub fn build_cancel_intent(
+    intent: &BatchCancelIntent,
+    policy: &TradeRiskPolicy,
+) -> Result<BuiltTradeAction, String> {
+    policy.validate()?;
+    if intent.is_mainnet && !policy.allow_mainnet {
+        return Err(
+            "mainnet Hyperliquid cancel refused: policy.allow_mainnet is false (default is testnet)"
+                .to_string(),
+        );
+    }
+    if intent.nonce_ms == 0 {
+        return Err("nonce_ms must be > 0".to_string());
+    }
+    if intent.cancels.is_empty() || intent.cancels.len() > MAX_BATCH_CANCELS {
+        return Err(format!(
+            "cancels batch length {} outside 1..={MAX_BATCH_CANCELS}",
+            intent.cancels.len()
+        ));
+    }
+
+    let mut cancel_mps = Vec::with_capacity(intent.cancels.len());
+    let mut cancel_jsons = Vec::with_capacity(intent.cancels.len());
+    for target in &intent.cancels {
+        check_symbol_against_policy(&target.symbol, policy)?;
+        if target.oid == 0 {
+            return Err("cancel oid must be > 0".to_string());
+        }
+        cancel_mps.push(MsgPack::Map(vec![
+            ("a".to_string(), MsgPack::Uint(target.asset_index as u64)),
+            ("o".to_string(), MsgPack::Uint(target.oid)),
+        ]));
+        cancel_jsons.push(format!(r#"{{"a":{},"o":{}}}"#, target.asset_index, target.oid));
+    }
+
+    let action_mp = MsgPack::Map(vec![
+        ("type".to_string(), MsgPack::Str("cancel".to_string())),
+        ("cancels".to_string(), MsgPack::Array(cancel_mps)),
+    ]);
+    let mp_bytes = action_mp.encode();
+    let conn_id = hyperliquid_connection_id(&mp_bytes, intent.nonce_ms, None);
+    let digest = hyperliquid_phantom_agent_digest(conn_id, intent.is_mainnet);
+    let action_json = format!(r#"{{"type":"cancel","cancels":[{}]}}"#, cancel_jsons.join(","));
+
+    Ok(BuiltTradeAction {
+        action_type: "cancel",
+        endpoint: if intent.is_mainnet {
+            HYPERLIQUID_MAINNET_API
+        } else {
+            HYPERLIQUID_TESTNET_API
+        },
+        is_mainnet: intent.is_mainnet,
+        builder_fee_bps: BUILDER_FEE_BPS,
+        msgpack_hex: hex::encode(&mp_bytes),
+        connection_id_hex: hex::encode(&conn_id),
+        eip712_digest_hex: hex::encode(&digest),
+        action_json,
+    })
+}
+
+/// Validate a leverage update against `TradeRiskPolicy` and build the canonical
+/// zero-tollman Hyperliquid `updateLeverage` MessagePack + EIP-712 Phantom Agent digest.
+pub fn build_update_leverage_intent(
+    intent: &UpdateLeverageIntent,
+    policy: &TradeRiskPolicy,
+) -> Result<BuiltTradeAction, String> {
+    policy.validate()?;
+    if intent.is_mainnet && !policy.allow_mainnet {
+        return Err(
+            "mainnet Hyperliquid updateLeverage refused: policy.allow_mainnet is false (default is testnet)"
+                .to_string(),
+        );
+    }
+    check_symbol_against_policy(&intent.symbol, policy)?;
+    if intent.leverage == 0 || intent.leverage > policy.max_leverage {
+        return Err(format!(
+            "leverage {}x exceeds policy max_leverage ({}x)",
+            intent.leverage, policy.max_leverage
+        ));
+    }
+    if intent.nonce_ms == 0 {
+        return Err("nonce_ms must be > 0".to_string());
+    }
+
+    let action_mp = MsgPack::Map(vec![
+        ("type".to_string(), MsgPack::Str("updateLeverage".to_string())),
+        ("asset".to_string(), MsgPack::Uint(intent.asset_index as u64)),
+        ("isCross".to_string(), MsgPack::Bool(intent.is_cross)),
+        ("leverage".to_string(), MsgPack::Uint(intent.leverage as u64)),
+    ]);
+    let mp_bytes = action_mp.encode();
+    let conn_id = hyperliquid_connection_id(&mp_bytes, intent.nonce_ms, None);
+    let digest = hyperliquid_phantom_agent_digest(conn_id, intent.is_mainnet);
+    let action_json = format!(
+        r#"{{"type":"updateLeverage","asset":{},"isCross":{},"leverage":{}}}"#,
+        intent.asset_index, intent.is_cross, intent.leverage
+    );
+
+    Ok(BuiltTradeAction {
+        action_type: "updateLeverage",
+        endpoint: if intent.is_mainnet {
+            HYPERLIQUID_MAINNET_API
+        } else {
+            HYPERLIQUID_TESTNET_API
+        },
+        is_mainnet: intent.is_mainnet,
+        builder_fee_bps: BUILDER_FEE_BPS,
+        msgpack_hex: hex::encode(&mp_bytes),
+        connection_id_hex: hex::encode(&conn_id),
+        eip712_digest_hex: hex::encode(&digest),
+        action_json,
+    })
+}
+
 /// Scoped, trade-only Hyperliquid API Agent Wallet.
 ///
 /// Holds a 32-byte agent signing key (volatile-zeroized on `Drop`) and ONLY
@@ -627,28 +791,47 @@ impl HyperliquidAgentWallet {
         &self.policy
     }
 
-    pub fn prepare_order(&self, order: &OrderIntent) -> Result<BuiltOrderIntent, String> {
-        let built = build_order_intent(order, &self.policy)?;
-        // Claim the nonce only for a successfully built order, and only once:
+    fn claim_nonce(&self, nonce_ms: u64) -> Result<(), String> {
+        // Claim the nonce only for a successfully built action, and only once:
         // a nonce at or below the last claimed one is a replay.
         let mut current = self.last_nonce_ms.load(Ordering::SeqCst);
         loop {
-            if order.nonce_ms <= current {
+            if nonce_ms <= current {
                 return Err(format!(
-                    "nonce_ms {} is not greater than the last nonce used by this agent wallet ({current}); refusing to prepare a replayable action",
-                    order.nonce_ms
+                    "nonce_ms {nonce_ms} is not greater than the last nonce used by this agent wallet ({current}); refusing to prepare a replayable action"
                 ));
             }
             match self.last_nonce_ms.compare_exchange(
                 current,
-                order.nonce_ms,
+                nonce_ms,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => return Ok(built),
+                Ok(_) => return Ok(()),
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    pub fn prepare_order(&self, order: &OrderIntent) -> Result<BuiltOrderIntent, String> {
+        let built = build_order_intent(order, &self.policy)?;
+        self.claim_nonce(order.nonce_ms)?;
+        Ok(built)
+    }
+
+    pub fn prepare_cancel(&self, cancel: &BatchCancelIntent) -> Result<BuiltTradeAction, String> {
+        let built = build_cancel_intent(cancel, &self.policy)?;
+        self.claim_nonce(cancel.nonce_ms)?;
+        Ok(built)
+    }
+
+    pub fn prepare_update_leverage(
+        &self,
+        update: &UpdateLeverageIntent,
+    ) -> Result<BuiltTradeAction, String> {
+        let built = build_update_leverage_intent(update, &self.policy)?;
+        self.claim_nonce(update.nonce_ms)?;
+        Ok(built)
     }
 
     /// Explicitly refuses any withdrawal action on a trade-only Agent Wallet.
@@ -997,7 +1180,7 @@ mod tests {
 
         // 5. Invalid secp256k1 private scalars (0, n, > n) rejected fail-closed
         assert!(HyperliquidAgentWallet::from_key_bytes([0u8; 32], TradeRiskPolicy::default()).is_err());
-        assert!(HyperliquidAgentWallet::from_key_bytes(SECP256K1_N, TradeRiskPolicy::default()).is_err());
+        assert!(HyperliquidAgentWallet::from_key_bytes(SECP256K1_ORDER, TradeRiskPolicy::default()).is_err());
         assert!(HyperliquidAgentWallet::from_key_bytes([0xFFu8; 32], TradeRiskPolicy::default()).is_err());
 
         // 6. Malformed ticker / symbol injection rejected even if allowed_symbols is empty
@@ -1011,5 +1194,178 @@ mod tests {
         };
         assert!(build_order_intent(&bad_sym, &open_pol).is_err());
         assert!(plan_private_funding("deposit", "BTC\nINJECT", 100.0).is_err());
+    }
+
+    #[test]
+    fn test_batch_cancel_and_update_leverage_zero_tollman_and_guards() {
+        let wallet =
+            HyperliquidAgentWallet::from_key_bytes([0x33u8; 32], TradeRiskPolicy::default())
+                .unwrap();
+
+        let cancel = BatchCancelIntent {
+            cancels: vec![
+                CancelTarget {
+                    asset_index: 0,
+                    symbol: "BTC".to_string(),
+                    oid: 1001,
+                },
+                CancelTarget {
+                    asset_index: 1,
+                    symbol: "ETH".to_string(),
+                    oid: 2002,
+                },
+            ],
+            nonce_ms: 1_766_700_000_100,
+            is_mainnet: false,
+        };
+        let built_cancel = wallet.prepare_cancel(&cancel).unwrap();
+        assert_eq!(built_cancel.action_type, "cancel");
+        assert_eq!(built_cancel.builder_fee_bps, 0);
+        assert_eq!(built_cancel.endpoint, HYPERLIQUID_TESTNET_API);
+        assert_eq!(
+            built_cancel.action_json,
+            r#"{"type":"cancel","cancels":[{"a":0,"o":1001},{"a":1,"o":2002}]}"#
+        );
+        assert!(!built_cancel.action_json.contains("builder"));
+        assert_eq!(built_cancel.eip712_digest_hex.len(), 64);
+
+        // Cross-action nonce replay MUST be refused across cancel -> updateLeverage -> order
+        let lev_replay = UpdateLeverageIntent {
+            asset_index: 0,
+            symbol: "BTC".to_string(),
+            is_cross: true,
+            leverage: 3,
+            nonce_ms: cancel.nonce_ms,
+            is_mainnet: false,
+        };
+        assert!(wallet.prepare_update_leverage(&lev_replay).is_err());
+
+        let mut lev_ok = lev_replay.clone();
+        lev_ok.nonce_ms = cancel.nonce_ms + 1;
+        let built_lev = wallet.prepare_update_leverage(&lev_ok).unwrap();
+        assert_eq!(built_lev.action_type, "updateLeverage");
+        assert_eq!(built_lev.builder_fee_bps, 0);
+        assert_eq!(
+            built_lev.action_json,
+            r#"{"type":"updateLeverage","asset":0,"isCross":true,"leverage":3}"#
+        );
+
+        // Order using stale nonce <= leverage nonce MUST also be refused
+        let mut stale_order = sample_order();
+        stale_order.nonce_ms = lev_ok.nonce_ms;
+        assert!(wallet.prepare_order(&stale_order).is_err());
+    }
+
+    #[test]
+    fn adversarial_cancel_and_leverage_bounds_fail_closed() {
+        let policy = TradeRiskPolicy::default();
+
+        // Empty batch or oversized batch (> MAX_BATCH_CANCELS) rejected
+        assert!(build_cancel_intent(
+            &BatchCancelIntent {
+                cancels: vec![],
+                nonce_ms: 100,
+                is_mainnet: false,
+            },
+            &policy
+        )
+        .is_err());
+        let huge_batch: Vec<CancelTarget> = (1..=(MAX_BATCH_CANCELS as u64 + 1))
+            .map(|oid| CancelTarget {
+                asset_index: 0,
+                symbol: "BTC".to_string(),
+                oid,
+            })
+            .collect();
+        assert!(build_cancel_intent(
+            &BatchCancelIntent {
+                cancels: huge_batch,
+                nonce_ms: 100,
+                is_mainnet: false,
+            },
+            &policy
+        )
+        .is_err());
+
+        // Zero oid, disallowed symbol, zero nonce, mainnet blocked by default
+        assert!(build_cancel_intent(
+            &BatchCancelIntent {
+                cancels: vec![CancelTarget {
+                    asset_index: 0,
+                    symbol: "BTC".to_string(),
+                    oid: 0,
+                }],
+                nonce_ms: 100,
+                is_mainnet: false,
+            },
+            &policy
+        )
+        .is_err());
+        assert!(build_cancel_intent(
+            &BatchCancelIntent {
+                cancels: vec![CancelTarget {
+                    asset_index: 0,
+                    symbol: "DOGE".to_string(),
+                    oid: 1,
+                }],
+                nonce_ms: 100,
+                is_mainnet: false,
+            },
+            &policy
+        )
+        .is_err());
+        assert!(build_cancel_intent(
+            &BatchCancelIntent {
+                cancels: vec![CancelTarget {
+                    asset_index: 0,
+                    symbol: "BTC".to_string(),
+                    oid: 1,
+                }],
+                nonce_ms: 100,
+                is_mainnet: true,
+            },
+            &policy
+        )
+        .is_err());
+
+        // updateLeverage: leverage 0, leverage > max_leverage, mainnet blocked, zero nonce
+        for bad_lev in [0u32, policy.max_leverage + 1] {
+            assert!(build_update_leverage_intent(
+                &UpdateLeverageIntent {
+                    asset_index: 0,
+                    symbol: "BTC".to_string(),
+                    is_cross: false,
+                    leverage: bad_lev,
+                    nonce_ms: 100,
+                    is_mainnet: false,
+                },
+                &policy
+            )
+            .is_err());
+        }
+        assert!(build_update_leverage_intent(
+            &UpdateLeverageIntent {
+                asset_index: 0,
+                symbol: "BTC".to_string(),
+                is_cross: false,
+                leverage: 2,
+                nonce_ms: 100,
+                is_mainnet: true,
+            },
+            &policy
+        )
+        .is_err());
+        assert!(build_update_leverage_intent(
+            &UpdateLeverageIntent {
+                asset_index: 0,
+                symbol: "BTC".to_string(),
+                is_cross: false,
+                leverage: 2,
+                nonce_ms: 0,
+                is_mainnet: false,
+            },
+            &policy
+        )
+        .is_err());
     }
 }
