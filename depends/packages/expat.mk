@@ -2,7 +2,7 @@ package=expat
 $(package)_version=2.6.4
 $(package)_download_path=https://github.com/libexpat/libexpat/releases/download/R_$(subst .,_,$($(package)_version))/
 $(package)_file_name=$(package)-$($(package)_version).tar.xz
-$(package)_sha256_hash=a695629dae047055b37d50aff4776d1d45d0a4c842cf4ccee158441f55ff7ee
+$(package)_sha256_hash=a695629dae047055b37d50a0ff4776d1d45d0a4c842cf4ccee158441f55ff7ee
 
 # -D_DEFAULT_SOURCE defines __USE_MISC, which exposes additional
 # definitions in endian.h, which are required for a working
