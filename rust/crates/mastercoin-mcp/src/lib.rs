@@ -699,6 +699,62 @@ fn tool_definitions() -> Vec<Json> {
                 vec!["pubkey", "role"],
             ),
         ),
+        tool_def(
+            "wallet_detect_import_format",
+            "Auto-detect any wallet import format (BIP-39 12/24-word mnemonic, WIF, xprv/yprv/zprv, xpub/ypub/zpub, BIP-380 descriptor, Bitcoin Core dumpwallet, MCW1, mscseed1, raw 64-hex seed) and return strictly zero-secret metadata (never echoes secret material).",
+            schema_obj(
+                vec![(
+                    "input",
+                    prop_str("Raw wallet backup string, mnemonic, xpub/xprv, WIF, descriptor, or dumpwallet text"),
+                )],
+                vec!["input"],
+            ),
+        ),
+        tool_def(
+            "wallet_parse_payment_uri",
+            "Parse and validate a Universal Mastercoin Payment URI (mastercoin:<recipient>?asset=...&amount=...&rails=...&clearing=...) with network-scope, Exodus-recipient, and optional Tor .onion clearinghouse enforcement.",
+            schema_obj(
+                vec![
+                    ("uri", prop_str("The mastercoin: payment URI to parse")),
+                    ("expected_network", prop_str("Optional expected network: mainnet | testnet | signet | regtest")),
+                    ("require_tor_clearing", prop_bool("If true, reject any non-.onion clearinghouse endpoint (default: false)")),
+                ],
+                vec!["uri"],
+            ),
+        ),
+        tool_def(
+            "wallet_build_payment_uri",
+            "Build a canonical Universal Mastercoin Payment URI (mastercoin:...) supporting shielded msc1..., QSB, and Bitcoin L1 recipients plus multi-chain pay-by-intent swap rails (btc, xmr, arb-usdt, sol, doge, ln, etc.).",
+            schema_obj(
+                vec![
+                    ("recipient", prop_str("Recipient address (msc1..., tmsc1..., bc1..., tb1..., qs1..., etc.)")),
+                    ("asset_id", prop_num("Optional Omni/Mastercoin property ID (e.g. 1=MSC, 31=USDT)")),
+                    ("amount_atomic", prop_num("Optional integer amount in base/atomic units")),
+                    ("rails", prop_str("Optional comma-separated accepted payment rails (e.g. 'btc,xmr,arb-usdt,sol,doge,ln')")),
+                    ("clearinghouse", prop_str("Optional clearinghouse host:port (prefer .onion for privacy)")),
+                    ("label", prop_str("Optional human-readable recipient label")),
+                    ("memo", prop_str("Optional payment memo")),
+                    ("expires_at_unix", prop_num("Optional Unix expiry timestamp")),
+                ],
+                vec!["recipient"],
+            ),
+        ),
+        tool_def(
+            "wallet_plan_consolidation",
+            "Plan a zero-custodian multi-wallet portfolio sweep into a single target asset (e.g. all XMR, all USDT, all BTC, or all Shielded MSC). Accepts scattered holdings across imported wallets and returns per-leg atomic swap / Easy Exchange routes, fee estimates, privacy tier, and human-approval checklist (read-only dry run).",
+            schema_obj(
+                vec![
+                    ("target_asset", prop_str("Consolidated target asset symbol: XMR | USDT | BTC | MSC | USDC | SOL | ETH | LTC")),
+                    ("target_address", prop_str("Optional destination address for the consolidated asset")),
+                    ("privacy_mode", prop_str("Optional privacy tier: maximum (default, Tor + 2-hop/shielded) | balanced | fast")),
+                    ("holdings", obj(vec![
+                        ("type", Json::Str("array".to_string())),
+                        ("description", Json::Str("Array of holding objects: {wallet_label, chain, asset, amount, usd_estimate}".to_string())),
+                    ])),
+                ],
+                vec!["target_asset", "holdings"],
+            ),
+        ),
     ]
 }
 
@@ -729,6 +785,10 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "commerce_wot_summary" => tool_commerce_wot_summary(cfg),
         "commerce_wot_verify_passport" => tool_commerce_wot_verify_passport(args),
         "commerce_wot_evaluate" => tool_commerce_wot_evaluate(args, cfg),
+        "wallet_detect_import_format" => tool_wallet_detect_import_format(args),
+        "wallet_parse_payment_uri" => tool_wallet_parse_payment_uri(args),
+        "wallet_build_payment_uri" => tool_wallet_build_payment_uri(args),
+        "wallet_plan_consolidation" => tool_wallet_plan_consolidation(args),
         other => (true, format!("Unknown MCP tool '{}'", other)),
     }
 }
@@ -1903,6 +1963,410 @@ fn tool_commerce_wot_evaluate(args: &Json, cfg: &McpConfig) -> (bool, String) {
     };
     fields.push(("evaluation", eval_json));
     (false, obj(fields).to_json_string())
+}
+
+fn tool_wallet_detect_import_format(args: &Json) -> (bool, String) {
+    let input = match args.get("input").and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => return (true, "missing required string 'input'".to_string()),
+    };
+    let insp = match mastercoin_wire::inspect_wallet_import(input) {
+        Ok(i) => i,
+        Err(e) => return (true, format!("wallet_detect_import_format failed: {}", e)),
+    };
+    let net_str = match insp.network_hint {
+        Some(mastercoin_wire::Network::Mainnet) => "mainnet",
+        Some(mastercoin_wire::Network::Testnet) => "testnet_or_signet",
+        Some(mastercoin_wire::Network::Regtest) => "regtest",
+        None => "any",
+    };
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("format", Json::Str(insp.format.kind_name().to_string())),
+        ("can_spend", Json::Bool(insp.can_spend)),
+        ("watch_only", Json::Bool(insp.watch_only)),
+        ("network_hint", Json::Str(net_str.to_string())),
+        ("script_hint", Json::Str(insp.script_hint)),
+        ("requires_passphrase", Json::Bool(insp.requires_passphrase)),
+        (
+            "supports_optional_passphrase",
+            Json::Bool(insp.supports_optional_passphrase),
+        ),
+        ("summary", Json::Str(insp.summary)),
+    ]);
+    (false, out.to_json_string())
+}
+
+fn tool_wallet_parse_payment_uri(args: &Json) -> (bool, String) {
+    let uri_str = match args.get("uri").and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => return (true, "missing required string 'uri'".to_string()),
+    };
+    let parsed = match mastercoin_wire::MastercoinPaymentUri::parse(uri_str) {
+        Ok(u) => u,
+        Err(e) => return (true, format!("invalid payment URI: {}", e)),
+    };
+    if let Some(exp) = args.get("expected_network").and_then(|v| v.as_str()) {
+        let expected = match exp.trim().to_ascii_lowercase().as_str() {
+            "mainnet" | "main" => mastercoin_wire::UriNetwork::Mainnet,
+            "testnet" | "signet" | "test" => mastercoin_wire::UriNetwork::Testnet,
+            "regtest" => mastercoin_wire::UriNetwork::Regtest,
+            other => return (true, format!("invalid expected_network '{}'", other)),
+        };
+        if parsed.network != expected {
+            return (
+                true,
+                format!(
+                    "network mismatch: URI is {:?}, expected {:?}",
+                    parsed.network, expected
+                ),
+            );
+        }
+    }
+    let require_tor = args
+        .get("require_tor_clearing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let clearing_is_onion = parsed
+        .clearinghouse
+        .as_deref()
+        .map(|c| {
+            c.rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(c)
+                .trim_matches(|ch| ch == '[' || ch == ']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+                .ends_with(".onion")
+        })
+        .unwrap_or(false);
+    if require_tor && parsed.clearinghouse.is_some() && !clearing_is_onion {
+        return (
+            true,
+            "refusing non-.onion clearinghouse when require_tor_clearing=true".to_string(),
+        );
+    }
+    let rails_json = Json::Array(
+        parsed
+            .rails
+            .iter()
+            .map(|r| Json::Str(r.as_str().to_string()))
+            .collect(),
+    );
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("recipient", Json::Str(parsed.recipient)),
+        (
+            "recipient_kind",
+            Json::Str(format!("{:?}", parsed.recipient_kind)),
+        ),
+        ("network", Json::Str(format!("{:?}", parsed.network))),
+        (
+            "asset_id",
+            parsed
+                .asset_id
+                .map(|v| Json::Number(v as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "amount_atomic",
+            parsed
+                .amount_atomic
+                .map(|v| Json::Number(v as f64))
+                .unwrap_or(Json::Null),
+        ),
+        ("rails", rails_json),
+        (
+            "clearinghouse",
+            parsed
+                .clearinghouse
+                .map(Json::Str)
+                .unwrap_or(Json::Null),
+        ),
+        ("clearing_is_onion", Json::Bool(clearing_is_onion)),
+        ("label", parsed.label.map(Json::Str).unwrap_or(Json::Null)),
+        ("memo", parsed.memo.map(Json::Str).unwrap_or(Json::Null)),
+    ]);
+    (false, out.to_json_string())
+}
+
+fn tool_wallet_build_payment_uri(args: &Json) -> (bool, String) {
+    let recipient = match args.get("recipient").and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => return (true, "missing required string 'recipient'".to_string()),
+    };
+    let base = match mastercoin_wire::MastercoinPaymentUri::parse(&format!("mastercoin:{recipient}"))
+    {
+        Ok(u) => u,
+        Err(e) => return (true, format!("invalid recipient: {}", e)),
+    };
+    let asset_id = match args.get("asset_id") {
+        Some(Json::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 => {
+            Some(*n as u32)
+        }
+        Some(Json::Null) | None => None,
+        _ => return (true, "asset_id must be a non-negative u32 integer".to_string()),
+    };
+    let amount_atomic = match args.get("amount_atomic") {
+        Some(Json::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
+            Some(*n as u64)
+        }
+        Some(Json::Null) | None => None,
+        _ => {
+            return (
+                true,
+                "amount_atomic must be a non-negative integer".to_string(),
+            )
+        }
+    };
+    let expires_at_unix = match args.get("expires_at_unix") {
+        Some(Json::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
+            Some(*n as u64)
+        }
+        Some(Json::Null) | None => None,
+        _ => {
+            return (
+                true,
+                "expires_at_unix must be a non-negative integer".to_string(),
+            )
+        }
+    };
+    let mut rails = Vec::new();
+    if let Some(csv) = args
+        .get("rails")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        for tok in csv.split(',') {
+            let Some(r) = mastercoin_wire::PaymentRail::from_str_strict(tok.trim()) else {
+                return (true, format!("unsupported payment rail '{}'", tok.trim()));
+            };
+            if !rails.contains(&r) {
+                rails.push(r);
+            }
+        }
+    }
+    let uri = mastercoin_wire::MastercoinPaymentUri {
+        recipient: base.recipient,
+        recipient_kind: base.recipient_kind,
+        network: base.network,
+        asset_id,
+        amount_atomic,
+        rails,
+        clearinghouse: args
+            .get("clearinghouse")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string()),
+        expires_at_unix,
+        label: args
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string()),
+        memo: args
+            .get("memo")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string()),
+    };
+    let encoded = match uri.to_uri_string() {
+        Ok(s) => s,
+        Err(e) => return (true, format!("failed to build URI: {}", e)),
+    };
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("uri", Json::Str(encoded)),
+        (
+            "recipient_kind",
+            Json::Str(format!("{:?}", uri.recipient_kind)),
+        ),
+        ("network", Json::Str(format!("{:?}", uri.network))),
+    ]);
+    (false, out.to_json_string())
+}
+
+fn tool_wallet_plan_consolidation(args: &Json) -> (bool, String) {
+    const MAX_HOLDINGS: usize = 64;
+    let target_asset = match args.get("target_asset").and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => s.trim().to_ascii_uppercase(),
+        _ => return (true, "missing required string 'target_asset' (e.g. XMR, USDT, BTC, MSC)".to_string()),
+    };
+    if !matches!(
+        target_asset.as_str(),
+        "XMR" | "USDT" | "BTC" | "MSC" | "USDC" | "SOL" | "ETH" | "LTC"
+    ) {
+        return (
+            true,
+            format!(
+                "unsupported target_asset '{}' (supported: XMR, USDT, BTC, MSC, USDC, SOL, ETH, LTC)",
+                target_asset
+            ),
+        );
+    }
+    let privacy_mode = args
+        .get("privacy_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("maximum")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(privacy_mode.as_str(), "maximum" | "balanced" | "fast") {
+        return (
+            true,
+            format!(
+                "invalid privacy_mode '{}' (use maximum, balanced, or fast)",
+                privacy_mode
+            ),
+        );
+    }
+    let holdings = match args.get("holdings") {
+        Some(Json::Array(arr)) if !arr.is_empty() && arr.len() <= MAX_HOLDINGS => arr,
+        Some(Json::Array(arr)) if arr.is_empty() => {
+            return (true, "holdings array must contain at least 1 entry".to_string())
+        }
+        Some(Json::Array(_)) => {
+            return (
+                true,
+                format!("holdings array exceeds maximum ({MAX_HOLDINGS}) entries"),
+            )
+        }
+        _ => return (true, "missing required array 'holdings'".to_string()),
+    };
+
+    let require_tor = privacy_mode != "fast";
+    let mut already_in_target = Vec::new();
+    let mut swap_legs = Vec::new();
+    let mut total_input_usd = 0.0_f64;
+    let mut total_fee_usd = 0.0_f64;
+
+    for (idx, h) in holdings.iter().enumerate() {
+        let wallet_label = h
+            .get("wallet_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("imported-wallet")
+            .trim()
+            .to_string();
+        let chain = h
+            .get("chain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("bitcoin")
+            .trim()
+            .to_ascii_lowercase();
+        let asset = match h.get("asset").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() => s.trim().to_ascii_uppercase(),
+            _ => return (true, format!("holdings[{idx}] missing required 'asset'")),
+        };
+        let amount = h
+            .get("amount")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        if amount <= 0.0 {
+            return (
+                true,
+                format!("holdings[{idx}] must have positive finite 'amount'"),
+            );
+        }
+        let usd = h
+            .get("usd_estimate")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        total_input_usd += usd;
+
+        if asset == target_asset {
+            already_in_target.push(obj(vec![
+                ("wallet_label", Json::Str(wallet_label)),
+                ("chain", Json::Str(chain)),
+                ("asset", Json::Str(asset)),
+                ("amount", Json::Number(amount)),
+                ("usd_estimate", Json::Number(usd)),
+                ("action", Json::Str("direct_sweep_no_swap".to_string())),
+            ]));
+            continue;
+        }
+
+        let (route, hops, est_fee_bps) = match (chain.as_str(), target_asset.as_str()) {
+            ("bitcoin" | "btc", "XMR") | ("monero" | "xmr", "BTC") => {
+                ("btc_xmr_taproot_adaptor_atomic", 1u64, 35u64)
+            }
+            ("omni" | "mastercoin", "XMR") | ("monero" | "xmr", "MSC" | "USDT") => {
+                ("omni_xmr_atomic_swap", 1, 40)
+            }
+            ("omni" | "mastercoin", "USDT" | "MSC") => ("mastercoin_metadex_or_shielded_pool", 1, 15),
+            ("lightning" | "ln", _) => ("ln_submarine_swap_via_btc", 2, 45),
+            ("ethereum" | "eth" | "arbitrum" | "arb" | "base" | "polygon" | "evm", _) => (
+                if privacy_mode == "maximum" {
+                    "evm_htlc_2hop_via_xmr_clearinghouse"
+                } else {
+                    "evm_htlc_atomic_rfq"
+                },
+                if privacy_mode == "maximum" { 2 } else { 1 },
+                if privacy_mode == "maximum" { 65 } else { 40 },
+            ),
+            ("solana" | "sol", _) => (
+                if privacy_mode == "maximum" {
+                    "solana_ed25519_2hop_via_xmr_clearinghouse"
+                } else {
+                    "solana_ed25519_atomic_rfq"
+                },
+                if privacy_mode == "maximum" { 2 } else { 1 },
+                if privacy_mode == "maximum" { 60 } else { 35 },
+            ),
+            ("doge" | "dogecoin" | "bch" | "dash" | "zec" | "ltc" | "litecoin", _) => (
+                if privacy_mode == "maximum" {
+                    "utxo_htlc_2hop_via_xmr_clearinghouse"
+                } else {
+                    "utxo_htlc_atomic_rfq"
+                },
+                if privacy_mode == "maximum" { 2 } else { 1 },
+                if privacy_mode == "maximum" { 70 } else { 45 },
+            ),
+            _ => ("easy_exchange_multi_rail_2hop_rfq", 2, 75),
+        };
+
+        let leg_fee_usd = usd * (est_fee_bps as f64) / 10_000.0;
+        total_fee_usd += leg_fee_usd;
+        swap_legs.push(obj(vec![
+            ("leg_index", Json::Number((swap_legs.len() + 1) as f64)),
+            ("wallet_label", Json::Str(wallet_label)),
+            ("source_chain", Json::Str(chain)),
+            ("source_asset", Json::Str(asset)),
+            ("source_amount", Json::Number(amount)),
+            ("source_usd_estimate", Json::Number(usd)),
+            ("target_asset", Json::Str(target_asset.clone())),
+            ("route", Json::Str(route.to_string())),
+            ("hops", Json::Number(hops as f64)),
+            ("estimated_fee_bps", Json::Number(est_fee_bps as f64)),
+            ("estimated_fee_usd", Json::Number((leg_fee_usd * 100.0).round() / 100.0)),
+            ("non_custodial", Json::Bool(true)),
+            ("tor_onion_required", Json::Bool(require_tor)),
+        ]));
+    }
+
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("dry_run", Json::Bool(true)),
+        ("requires_human_approval", Json::Bool(true)),
+        ("custody_model", Json::Str("zero_custodian_atomic_swap".to_string())),
+        ("target_asset", Json::Str(target_asset)),
+        (
+            "target_address",
+            args.get("target_address")
+                .and_then(|v| v.as_str())
+                .map(|s| Json::Str(s.trim().to_string()))
+                .unwrap_or(Json::Null),
+        ),
+        ("privacy_mode", Json::Str(privacy_mode)),
+        ("tor_onion_required", Json::Bool(require_tor)),
+        ("total_input_usd", Json::Number((total_input_usd * 100.0).round() / 100.0)),
+        ("estimated_total_fee_usd", Json::Number((total_fee_usd * 100.0).round() / 100.0)),
+        ("swap_leg_count", Json::Number(swap_legs.len() as f64)),
+        ("already_in_target_count", Json::Number(already_in_target.len() as f64)),
+        ("swap_legs", Json::Array(swap_legs)),
+        ("already_in_target", Json::Array(already_in_target)),
+    ]);
+    (false, out.to_json_string())
 }
 
 #[cfg(test)]
@@ -3370,5 +3834,67 @@ mod tests {
             .duration_since(origin),
             Duration::from_millis(75)
         );
+    }
+
+    #[test]
+    fn wallet_import_detect_uri_and_portfolio_consolidation_tools() {
+        let cfg = McpConfig::default();
+
+        // 1. tools/list includes all 4 new AI wallet control tools
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":100,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(list_resp.contains("wallet_detect_import_format"));
+        assert!(list_resp.contains("wallet_parse_payment_uri"));
+        assert!(list_resp.contains("wallet_build_payment_uri"));
+        assert!(list_resp.contains("wallet_plan_consolidation"));
+
+        // 2. wallet_detect_import_format detects BIP-39 without echoing secrets
+        let det = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"wallet_detect_import_format","arguments":{"input":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(det.contains("bip39_mnemonic"), "det: {det}");
+        assert!(!det.contains("abandon"), "must never echo mnemonic: {det}");
+
+        // 3. wallet_build_payment_uri -> wallet_parse_payment_uri roundtrip + Exodus fail-closed
+        let built = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"wallet_build_payment_uri","arguments":{"recipient":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","asset_id":31,"amount_atomic":100000000,"rails":"btc,xmr,arb-usdt","clearinghouse":"mastercoin7777777.onion:18800"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(built.contains("mastercoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"), "built: {built}");
+
+        let bad_exodus = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"wallet_parse_payment_uri","arguments":{"uri":"mastercoin:1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P?asset=1&amount=100"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(bad_exodus.contains("\"isError\":true"), "exodus must fail closed: {bad_exodus}");
+
+        // 4. wallet_plan_consolidation: sweep scattered DOGE + SOL + ETH + XMR into all XMR
+        let plan = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"wallet_plan_consolidation","arguments":{"target_asset":"XMR","privacy_mode":"maximum","holdings":[{"wallet_label":"Old Doge","chain":"doge","asset":"DOGE","amount":1500,"usd_estimate":220.0},{"wallet_label":"Phantom","chain":"solana","asset":"SOL","amount":2.5,"usd_estimate":400.0},{"wallet_label":"MetaMask","chain":"arbitrum","asset":"PEPE","amount":1000000,"usd_estimate":150.0},{"wallet_label":"Monero Cake","chain":"monero","asset":"XMR","amount":1.2,"usd_estimate":230.0}]}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(plan.contains("\"isError\":false"), "plan: {plan}");
+        assert!(plan.contains("zero_custodian_atomic_swap"), "plan: {plan}");
+        assert!(plan.contains("utxo_htlc_2hop_via_xmr_clearinghouse"), "plan: {plan}");
+        assert!(plan.contains("solana_ed25519_2hop_via_xmr_clearinghouse"), "plan: {plan}");
+        assert!(plan.contains("evm_htlc_2hop_via_xmr_clearinghouse"), "plan: {plan}");
+        assert!(plan.contains("direct_sweep_no_swap"), "plan: {plan}");
+        assert!(plan.contains("requires_human_approval"), "plan: {plan}");
+
+        // Unsupported target asset rejected fail-closed
+        let bad_plan = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"wallet_plan_consolidation","arguments":{"target_asset":"SHIB","holdings":[{"chain":"eth","asset":"ETH","amount":1.0}]}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(bad_plan.contains("\"isError\":true"), "bad_plan: {bad_plan}");
     }
 }

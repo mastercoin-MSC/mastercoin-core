@@ -20,8 +20,13 @@ pub mod tx;
 pub mod uri;
 pub mod vote;
 pub mod vsize;
+pub mod wallet_import;
 
 pub use address::{Address, AddressKind, Network};
+pub use wallet_import::{
+    bip39_mnemonic_to_seed64, hmac_sha512, inspect_wallet_import, normalize_wallet_import, sha512,
+    ImportedWalletFormat, NormalizedWalletImport, WalletImportInspection, MAX_WALLET_IMPORT_BYTES,
+};
 pub use uri::{
     MastercoinPaymentUri, PaymentRail, PaymentUriError, RecipientKind, UriNetwork,
     MAX_PAYMENT_URI_LEN, MAX_URI_LABEL_BYTES, MAX_URI_MEMO_BYTES, MAX_URI_RAILS,

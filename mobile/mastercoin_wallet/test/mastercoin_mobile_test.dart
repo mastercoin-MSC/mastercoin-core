@@ -130,6 +130,32 @@ void main() {
         throwsA(isA<MastercoinFfiException>()),
       );
     });
+
+    test('universal wallet import detects and imports BIP-39 & watch-only xpub', () {
+      const mnemonic =
+          'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+      final det = ffi.detectImportFormat(mnemonic);
+      expect(det['format'], 'bip39_mnemonic');
+      expect(det['can_spend'], isTrue);
+      expect(det['watch_only'], isFalse);
+
+      final imp = ffi.importUniversalWallet(
+        input: mnemonic,
+        vaultPassphrase: 'flutter-universal-pass',
+        bip39Passphrase: 'TREZOR',
+      );
+      expect(imp['watch_only'], isFalse);
+      expect(imp['format'], 'bip39_mnemonic');
+      expect((imp['address'] as String), startsWith('msc1'));
+      expect((imp['mcw_base64'] as String), isNotEmpty);
+      ffi.lockWallet((imp['handle'] as num).toInt());
+
+      const xpub =
+          'xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8';
+      final wo = ffi.importUniversalWallet(input: xpub);
+      expect(wo['watch_only'], isTrue);
+      expect(wo['format'], 'extended_public_key');
+    });
   });
 
   testWidgets('Full Flutter wallet create -> Receive PQ subaddress -> Lock UI flow',
