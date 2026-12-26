@@ -551,9 +551,46 @@ function renderReceiveQr(text) {
     });
   }
 
+  const SECRET_CLIPBOARD_CLEAR_MS = 60000;
+  let secretClipboardTimer = null;
+  let lastCopiedSecret = "";
+  let modalSeedCache = "";
+  let freshRecoveryCode = "";
+  let revealedRecoveryCode = "";
+
+  async function clearSecretClipboardNow() {
+    if (secretClipboardTimer !== null) {
+      clearTimeout(secretClipboardTimer);
+      secretClipboardTimer = null;
+    }
+    const expected = lastCopiedSecret;
+    lastCopiedSecret = "";
+    if (!expected || !navigator.clipboard) return;
+    try {
+      if (typeof navigator.clipboard.readText === "function") {
+        const current = await navigator.clipboard.readText();
+        if (current !== expected) return;
+      }
+      await navigator.clipboard.writeText("");
+    } catch (_) {
+      try { await navigator.clipboard.writeText(""); } catch (__) {}
+    }
+  }
+
+  async function copySecretWithAutoClear(secret) {
+    if (!secret || !navigator.clipboard) throw new Error("Clipboard unavailable");
+    await navigator.clipboard.writeText(secret);
+    lastCopiedSecret = secret;
+    if (secretClipboardTimer !== null) clearTimeout(secretClipboardTimer);
+    secretClipboardTimer = setTimeout(() => {
+      void clearSecretClipboardNow();
+    }, SECRET_CLIPBOARD_CLEAR_MS);
+  }
+
   function openBackupModal() {
     const modal = $("backup-modal");
     if (!modal) { switchView("shielded"); return; }
+    modalSeedCache = "";
     modal.style.display = "flex";
     if ($("bak-modal-status")) $("bak-modal-status").textContent = "";
     if ($("bak-modal-grid")) { $("bak-modal-grid").style.display = "none"; $("bak-modal-grid").textContent = ""; }
@@ -563,6 +600,7 @@ function renderReceiveQr(text) {
     if ($("bak-modal-reveal-ack")) $("bak-modal-reveal-ack").checked = false;
   }
   function closeBackupModal() {
+    modalSeedCache = "";
     const modal = $("backup-modal");
     if (!modal) return;
     modal.style.display = "none";
@@ -572,6 +610,34 @@ function renderReceiveQr(text) {
     if ($("bak-modal-code-details")) $("bak-modal-code-details").style.display = "none";
     if ($("bak-modal-seed")) $("bak-modal-seed").textContent = "";
     if ($("btn-bak-modal-copy")) $("btn-bak-modal-copy").style.display = "none";
+    if ($("bak-modal-reveal-ack")) $("bak-modal-reveal-ack").checked = false;
+  }
+  function clearAllRevealedSecrets() {
+    closeBackupModal();
+    freshRecoveryCode = "";
+    revealedRecoveryCode = "";
+    if ($("onb-seed-grid")) $("onb-seed-grid").textContent = "";
+    if ($("onb-seed-value")) $("onb-seed-value").textContent = "";
+    if ($("out-sh-backup")) $("out-sh-backup").textContent = "";
+    if ($("out-sh-audit")) $("out-sh-audit").textContent = "";
+    if ($("sh-reveal-ack")) $("sh-reveal-ack").checked = false;
+    if ($("btn-sh-copy-seed")) $("btn-sh-copy-seed").style.display = "none";
+    if ($("btn-sh-hide-seed")) $("btn-sh-hide-seed").style.display = "none";
+    [
+      "onb-unlock-pass",
+      "onb-create-pass",
+      "onb-create-pass2",
+      "onb-import-code",
+      "onb-import-mcw-pass",
+      "onb-import-pass",
+      "sh-bak-pass",
+      "sh-bak-pass2",
+      "sh-restore-pass",
+      "sh-restore-code",
+    ].forEach((id) => {
+      if ($(id)) $(id).value = "";
+    });
+    void clearSecretClipboardNow();
   }
 
   if ($("btn-hero-send")) $("btn-hero-send").addEventListener("click", () => switchView("send"));
@@ -590,7 +656,6 @@ function renderReceiveQr(text) {
       if (bModal && bModal.style.display !== "none") closeBackupModal();
     }
   });
-  let modalSeedCache = "";
   if ($("btn-bak-modal-download")) {
     $("btn-bak-modal-download").addEventListener("click", async () => {
       const p1 = $("bak-modal-pass").value;
@@ -649,8 +714,8 @@ function renderReceiveQr(text) {
     $("btn-bak-modal-copy").addEventListener("click", async () => {
       if (!modalSeedCache) return;
       try {
-        await navigator.clipboard.writeText(modalSeedCache);
-        showToast("24-word recovery phrase copied");
+        await copySecretWithAutoClear(modalSeedCache);
+        showToast("24-word recovery phrase copied (auto-clears in 60s)");
       } catch (_) {
         showToast("Select and copy the words manually");
       }
@@ -721,7 +786,6 @@ function renderReceiveQr(text) {
   let lastWalletSetup = null;
   let onboardingTab = "create";
   let showingSeedConfirmation = false;
-  let freshRecoveryCode = "";
   let escrowNetSynced = false;
 
   function renderOnboardingPanel() {
@@ -928,8 +992,8 @@ function renderReceiveQr(text) {
     $("btn-onb-copy-seed").addEventListener("click", async () => {
       if (!freshRecoveryCode) return;
       try {
-        await navigator.clipboard.writeText(freshRecoveryCode);
-        showToast("24-word recovery phrase copied");
+        await copySecretWithAutoClear(freshRecoveryCode);
+        showToast("24-word recovery phrase copied (auto-clears in 60s)");
       } catch (_) {
         showToast("Select and copy the phrase manually");
       }
@@ -1000,7 +1064,7 @@ function renderReceiveQr(text) {
         return;
       }
       showingSeedConfirmation = false;
-      freshRecoveryCode = "";
+      clearAllRevealedSecrets();
       onboardingTab = "unlock";
       showToast("Wallet locked");
       await Promise.all([refreshWalletSetup(), refreshHealth(), refreshPortfolio(), refreshHomeBackupBanner()]);
@@ -1020,6 +1084,8 @@ function renderReceiveQr(text) {
         return;
       }
       if (res.data && res.data.wallet_locked_for_tor) {
+        showingSeedConfirmation = false;
+        clearAllRevealedSecrets();
         showToast("Tor enabled on " + (res.data.socks5_addr || "localhost") + " — wallet locked; unlock again to route over Tor.");
         await Promise.all([refreshWalletSetup(), refreshHealth(), refreshPortfolio(), refreshHomeBackupBanner()]);
       } else if (res.data && res.data.restart_required) {
@@ -1356,16 +1422,17 @@ function renderReceiveQr(text) {
   if ($("btn-qsb-fund")) {
     $("btn-qsb-fund").addEventListener("click", async () => {
       const qsbId = $("qsb-live-addr").value.trim();
-      const amountBtc = parseFloat($("qsb-live-amt").value);
-      if (!qsbId || !(amountBtc >= 0.0003)) {
-        $("out-qsb-live").textContent = "Enter a valid QSB address and amount >= 0.0003 BTC.";
+      const amountSats = decimalToAtomic($("qsb-live-amt").value);
+      if (!qsbId || amountSats === null || amountSats < 30000 || amountSats > 2100000000000000) {
+        $("out-qsb-live").textContent = "Enter a valid QSB address and exact BTC amount between 0.0003 and 21000000 (max 8 decimal places).";
         return;
       }
-      if (!window.confirm("Fund QSB address " + qsbId + " with " + amountBtc + " BTC?")) return;
+      const amountBtcStr = formatAtomicHuman(amountSats);
+      if (!window.confirm("Fund QSB address " + qsbId + " with " + amountBtcStr + " BTC?")) return;
       $("out-qsb-live").textContent = "Funding QSB address via local wallet…";
       const res = await api("POST", "/api/v1/qsb/fund", {
         qsb_id: qsbId,
-        amount_btc: amountBtc,
+        amount_btc: amountBtcStr,
         confirm: true,
       });
       $("out-qsb-live").textContent = pretty(res.data);
@@ -2083,13 +2150,29 @@ function renderReceiveQr(text) {
     $("out-cm-status").textContent = pretty(res.data);
   });
   $("btn-cm-quote").addEventListener("click", async () => {
-    const sp = parseInt($("cm-sell-prop").value, 10) || 3;
-    const bp = parseInt($("cm-buy-prop").value, 10) || 1;
-    const amt = parseInt($("cm-sell-amt").value, 10) || 100000000;
+    const spRaw = ($("cm-sell-prop").value || "").trim();
+    const bpRaw = ($("cm-buy-prop").value || "").trim();
+    const amtRaw = ($("cm-sell-amt").value || "").trim();
+    const sp = spRaw === "" ? 3 : Number(spRaw);
+    const bp = bpRaw === "" ? 1 : Number(bpRaw);
+    if (!Number.isInteger(sp) || sp < 1 || sp > 4294967295 || !Number.isInteger(bp) || bp < 1 || bp > 4294967295) {
+      $("out-cm-quote").textContent = "Property IDs must be integers between 1 and 4294967295.";
+      return;
+    }
+    const amtStr = amtRaw === "" ? "100000000" : amtRaw;
+    if (!/^\d+$/.test(amtStr) || BigInt(amtStr) <= 0n || BigInt(amtStr) > 9223372036854775807n) {
+      $("out-cm-quote").textContent = "Sell amount must be a positive integer in base units (<= 9223372036854775807).";
+      return;
+    }
     $("out-cm-quote").textContent = "Simulating 128-bit MetaDEx quote…";
     const res = await api(
       "GET",
-      "/api/v1/commerce/quote?sell_property=" + sp + "&buy_property=" + bp + "&sell_amount=" + amt
+      "/api/v1/commerce/quote?sell_property=" +
+        encodeURIComponent(String(sp)) +
+        "&buy_property=" +
+        encodeURIComponent(String(bp)) +
+        "&sell_amount=" +
+        encodeURIComponent(amtStr)
     );
     $("out-cm-quote").textContent = pretty(res.data);
   });
@@ -2139,7 +2222,6 @@ function renderReceiveQr(text) {
   });
 
   // Shielded Wallet Backup, Recovery & Persistence Banner
-  let revealedRecoveryCode = "";
   async function refreshShieldedStatus() {
     const banner = $("sh-backup-banner");
     if (!banner) return;
@@ -2264,8 +2346,8 @@ function renderReceiveQr(text) {
     $("btn-sh-copy-seed").addEventListener("click", async () => {
       if (!revealedRecoveryCode) return;
       try {
-        await navigator.clipboard.writeText(revealedRecoveryCode);
-        $("out-sh-backup").textContent += "\n\n[Copied mscseed1... recovery code to clipboard — clear clipboard after saving offline!]";
+        await copySecretWithAutoClear(revealedRecoveryCode);
+        $("out-sh-backup").textContent += "\n\n[Copied mscseed1... recovery code to clipboard — will auto-clear in 60 seconds]";
       } catch (_) {}
     });
   }
