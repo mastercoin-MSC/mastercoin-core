@@ -207,6 +207,55 @@ pub struct MoneroIncomingTransfer {
     pub amount_piconero: u64,
     pub confirmations: u64,
     pub address: String,
+    /// Transaction `unlock_time` reported by `monero-wallet-rpc` `get_transfers`.
+    /// Any non-zero `unlock_time` (future block height or Unix timestamp) can freeze
+    /// locked XMR indefinitely and MUST be rejected for swap locks (MSC-CRIT-01).
+    pub unlock_time: u64,
+    /// Whether `monero-wallet-rpc` reports the output as still `locked`.
+    /// Standard Monero maturity unlocks at 10 confirmations; `locked == true` at
+    /// `confirmations >= 10` indicates an abnormal lock and MUST be rejected.
+    pub locked: bool,
+    /// Whether `monero-wallet-rpc` observed a double-spend attempt for this transfer.
+    pub double_spend_seen: bool,
+}
+
+impl MoneroIncomingTransfer {
+    /// Returns `true` if this incoming transfer is a safe, non-timelocked, non-double-spent
+    /// lock candidate for `lock_address` with at least `expected_amount` piconero (ignoring
+    /// confirmation count so callers can report `InsufficientConfirmations` separately).
+    pub fn is_unencumbered_lock_candidate(
+        &self,
+        lock_address: &str,
+        expected_amount: u64,
+    ) -> bool {
+        if self.amount_piconero < expected_amount {
+            return false;
+        }
+        if !self.address.is_empty() && self.address != lock_address {
+            return false;
+        }
+        if self.unlock_time != 0 {
+            return false;
+        }
+        if self.double_spend_seen {
+            return false;
+        }
+        if self.locked && self.confirmations >= 10 {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` if this transfer is both unencumbered and confirmed to at least `min_confs`.
+    pub fn is_safe_lock(
+        &self,
+        lock_address: &str,
+        expected_amount: u64,
+        min_confs: u64,
+    ) -> bool {
+        self.is_unencumbered_lock_candidate(lock_address, expected_amount)
+            && self.confirmations >= min_confs
+    }
 }
 
 /// Zero-dependency HTTP/1.1 JSON-RPC 2.0 client targeting `monero-wallet-rpc` (`/json_rpc`).
@@ -530,6 +579,35 @@ fn extract_json_array_objects<'a>(json: &'a str, array_key: &str) -> Vec<&'a str
     objects
 }
 
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!(r#""{}""#, key);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if let Some(tail) = after.strip_prefix("true") {
+        if tail.is_empty()
+            || matches!(
+                tail.as_bytes()[0],
+                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+            )
+        {
+            return Some(true);
+        }
+    }
+    if let Some(tail) = after.strip_prefix("false") {
+        if tail.is_empty()
+            || matches!(
+                tail.as_bytes()[0],
+                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+            )
+        {
+            return Some(false);
+        }
+    }
+    None
+}
+
 fn parse_incoming_transfers(json: &str) -> Vec<MoneroIncomingTransfer> {
     let mut out = Vec::new();
     for (arr_key, default_zero_confs) in [("in", false), ("pool", true)] {
@@ -542,11 +620,31 @@ fn parse_incoming_transfers(json: &str) -> Vec<MoneroIncomingTransfer> {
                 confs_opt,
             ) {
                 let address = extract_json_string(obj, "address").unwrap_or_default();
+                // Fail closed if a safety field is present in the JSON object but malformed
+                // (e.g., negative/overflowing unlock_time or non-boolean locked/double_spend_seen).
+                let unlock_time = if obj.contains(r#""unlock_time""#) {
+                    extract_json_u64(obj, "unlock_time").unwrap_or(u64::MAX)
+                } else {
+                    0
+                };
+                let locked = if obj.contains(r#""locked""#) {
+                    extract_json_bool(obj, "locked").unwrap_or(true)
+                } else {
+                    false
+                };
+                let double_spend_seen = if obj.contains(r#""double_spend_seen""#) {
+                    extract_json_bool(obj, "double_spend_seen").unwrap_or(true)
+                } else {
+                    false
+                };
                 out.push(MoneroIncomingTransfer {
                     txid,
                     amount_piconero: amount,
                     confirmations: confs,
                     address,
+                    unlock_time,
+                    locked,
+                    double_spend_seen,
                 });
             }
         }
@@ -833,20 +931,25 @@ impl SwapLeg for MoneroAdapterLeg {
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
         let lock_addr = self.lock_standard_address();
         let transfers = self.rpc.get_incoming_transfers()?;
-        // Find an incoming transfer matching lock_addr (or any transfer if wallet is dedicated)
+        // Find an unencumbered (unlock_time == 0, !double_spend_seen, not abnormally locked)
+        // incoming transfer matching lock_addr (or any transfer if wallet is dedicated)
         // with at least `expected_amount` piconero.
         let matching = transfers
             .into_iter()
-            .filter(|t| {
-                t.amount_piconero >= expected_amount
-                    && (t.address.is_empty() || t.address == lock_addr)
-            })
+            .filter(|t| t.is_unencumbered_lock_candidate(&lock_addr, expected_amount))
             .max_by_key(|t| t.confirmations)
             .ok_or_else(|| {
                 SwapError::InvalidProof(format!(
-                    "no Monero incoming transfer >= {expected_amount} piconero found for {lock_addr}"
+                    "no unencumbered Monero incoming transfer >= {expected_amount} piconero found for {lock_addr}"
                 ))
             })?;
+
+        if matching.confirmations < self.min_confs {
+            return Err(SwapError::InsufficientConfirmations {
+                have: matching.confirmations,
+                need: self.min_confs,
+            });
+        }
 
         Ok(LockReceipt {
             txid: matching.txid,
@@ -1037,8 +1140,91 @@ mod tests {
         assert_eq!(parsed[0].amount_piconero, 750_000_000_000);
         assert_eq!(parsed[0].confirmations, 12);
         assert!(parsed[0].address.starts_with("55LTR8"));
+        assert_eq!(parsed[0].unlock_time, 0);
+        assert!(!parsed[0].locked);
+        assert!(!parsed[0].double_spend_seen);
+        assert!(parsed[0].is_safe_lock(&parsed[0].address, 750_000_000_000, 10));
         assert_eq!(parsed[1].txid, "d".repeat(64));
         assert_eq!(parsed[1].amount_piconero, 1_000_000_000);
         assert_eq!(parsed[1].confirmations, 0);
+    }
+
+    #[test]
+    fn test_msc_crit_01_rejects_nonzero_unlock_time_locked_and_double_spend() {
+        let addr = "55LTR8KniP4LQGJSPtbYDacR7dz8RBFnsfAKMaMuwUNYX6aQbBcovzDPyrQF9KXF9tVU6Xk3K8no1BywnJX6GvZX8yJsXvt";
+        let rpc_json = format!(
+            r#"{{
+            "id": "0",
+            "jsonrpc": "2.0",
+            "result": {{
+                "in": [
+                    {{
+                        "address": "{addr}",
+                        "amount": 1000000000000,
+                        "confirmations": 20,
+                        "double_spend_seen": false,
+                        "locked": true,
+                        "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+                        "unlock_time": 27524100
+                    }},
+                    {{
+                        "address": "{addr}",
+                        "amount": 1000000000000,
+                        "confirmations": 15,
+                        "double_spend_seen": true,
+                        "locked": false,
+                        "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+                        "unlock_time": 0
+                    }},
+                    {{
+                        "address": "{addr}",
+                        "amount": 1000000000000,
+                        "confirmations": 12,
+                        "double_spend_seen": false,
+                        "locked": true,
+                        "txid": "3333333333333333333333333333333333333333333333333333333333333333",
+                        "unlock_time": 0
+                    }},
+                    {{
+                        "address": "{addr}",
+                        "amount": 1000000000000,
+                        "confirmations": 12,
+                        "double_spend_seen": false,
+                        "locked": false,
+                        "txid": "4444444444444444444444444444444444444444444444444444444444444444",
+                        "unlock_time": -1
+                    }},
+                    {{
+                        "address": "{addr}",
+                        "amount": 1000000000000,
+                        "confirmations": 10,
+                        "double_spend_seen": false,
+                        "locked": false,
+                        "txid": "5555555555555555555555555555555555555555555555555555555555555555",
+                        "unlock_time": 0
+                    }}
+                ]
+            }}
+        }}"#
+        );
+
+        let parsed = parse_incoming_transfers(&rpc_json);
+        assert_eq!(parsed.len(), 5);
+        // 1. Non-zero unlock_time (100-year freeze attack) MUST be rejected
+        assert_eq!(parsed[0].unlock_time, 27_524_100);
+        assert!(!parsed[0].is_unencumbered_lock_candidate(addr, 1_000_000_000_000));
+        assert!(!parsed[0].is_safe_lock(addr, 1_000_000_000_000, 10));
+        // 2. double_spend_seen: true MUST be rejected
+        assert!(parsed[1].double_spend_seen);
+        assert!(!parsed[1].is_unencumbered_lock_candidate(addr, 1_000_000_000_000));
+        // 3. locked: true at confirmations >= 10 MUST be rejected
+        assert!(parsed[2].locked);
+        assert!(!parsed[2].is_unencumbered_lock_candidate(addr, 1_000_000_000_000));
+        // 4. Malformed negative unlock_time fails closed to u64::MAX
+        assert_eq!(parsed[3].unlock_time, u64::MAX);
+        assert!(!parsed[3].is_unencumbered_lock_candidate(addr, 1_000_000_000_000));
+        // 5. Clean transfer at 10 confirmations passes, but fails if min_confs == 11
+        assert!(parsed[4].is_safe_lock(addr, 1_000_000_000_000, 10));
+        assert!(!parsed[4].is_safe_lock(addr, 1_000_000_000_000, 11));
     }
 }
