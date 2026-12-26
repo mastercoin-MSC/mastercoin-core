@@ -120,7 +120,11 @@ class _HomeShellState extends State<HomeShell> {
             key: const Key('btn-lock-vault'),
             tooltip: 'Lock Vault & Zeroize Keys',
             icon: const Icon(Icons.lock),
-            onPressed: ctrl.lockVault,
+            onPressed: () {
+              setState(() => _backupOutput = null);
+              _bakPassCtrl.clear();
+              ctrl.lockVault();
+            },
           ),
         ],
       ),
@@ -155,7 +159,12 @@ class _HomeShellState extends State<HomeShell> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: (idx) => setState(() => _tab = idx),
+        onDestinationSelected: (idx) => setState(() {
+          if (_tab == 4 && idx != 4) {
+            _backupOutput = null;
+          }
+          _tab = idx;
+        }),
         destinations: const [
           NavigationDestination(
               icon: Icon(Icons.account_balance_wallet), label: 'Home'),
@@ -823,6 +832,8 @@ class _HomeShellState extends State<HomeShell> {
                 TextField(
                   controller: _bakPassCtrl,
                   obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
                   decoration: const InputDecoration(
                     labelText: 'Backup Passphrase (min 8 chars)',
                   ),

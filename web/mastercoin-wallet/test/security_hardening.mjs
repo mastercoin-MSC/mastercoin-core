@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../../..");
+const webDir = path.join(repoRoot, "web/mastercoin-wallet");
+const mobileDir = path.join(repoRoot, "mobile/mastercoin_wallet");
+
+// 1. Cloudflare PWA _headers & build.sh packaging
+const headers = fs.readFileSync(path.join(webDir, "_headers"), "utf8");
+for (const required of [
+  "Content-Security-Policy:",
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  "X-Frame-Options: DENY",
+  "X-Content-Type-Options: nosniff",
+  "Referrer-Policy: no-referrer",
+  "Cache-Control: no-store",
+  "Permissions-Policy:",
+  "Cross-Origin-Opener-Policy: same-origin",
+  "Cross-Origin-Resource-Policy: same-origin",
+]) {
+  assert.ok(headers.includes(required), `_headers missing '${required}'`);
+}
+const buildSh = fs.readFileSync(path.join(webDir, "build.sh"), "utf8");
+assert.ok(buildSh.includes("_headers"), "build.sh must copy _headers into dist/");
+
+// 2. PWA index.html CSP, referrer, and secret input hygiene
+const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+assert.ok(html.includes('http-equiv="Content-Security-Policy"'));
+assert.ok(html.includes('name="referrer" content="no-referrer"'));
+assert.ok(html.includes('id="restore-secret"') && html.includes('spellcheck="false"'));
+assert.ok(!/<script(?![^>]*src=)/i.test(html), "index.html must not contain inline scripts");
+
+// 3. PWA app.js XSS, zero-localStorage, DOM secret scrub, and Blob URL hygiene
+const appJs = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+for (const forbidden of [
+  "innerHTML",
+  "outerHTML",
+  "document.write",
+  "eval(",
+  "new Function",
+  "localStorage",
+  "sessionStorage",
+]) {
+  assert.ok(!appJs.includes(forbidden), `app.js must not use '${forbidden}'`);
+}
+assert.ok(appJs.includes("scrubUnlockedDomAndLock"));
+assert.ok(appJs.includes('addEventListener("pagehide"'));
+assert.ok(appJs.includes("URL.revokeObjectURL"));
+
+// 4. PWA Service Worker cache purge & same-origin GET scoping
+const swJs = fs.readFileSync(path.join(webDir, "sw.js"), "utf8");
+assert.ok(swJs.includes('addEventListener("activate"'));
+assert.ok(swJs.includes("caches.delete"));
+assert.ok(swJs.includes('ev.request.method !== "GET"'));
+assert.ok(swJs.includes("reqUrl.origin !== self.location.origin"));
+
+// 5. Android Manifest & Keystore native security invariants
+const manifest = fs.readFileSync(
+  path.join(mobileDir, "android/app/src/main/AndroidManifest.xml"),
+  "utf8"
+);
+assert.ok(manifest.includes('android:allowBackup="false"'));
+assert.ok(manifest.includes('android:fullBackupContent="false"'));
+assert.ok(manifest.includes('android:usesCleartextTraffic="false"'));
+
+const mainActivity = fs.readFileSync(
+  path.join(mobileDir, "android/app/src/main/kotlin/org/mastercoin/mastercoin_wallet/MainActivity.kt"),
+  "utf8"
+);
+assert.ok(mainActivity.includes("FLAG_SECURE"));
+assert.ok(mainActivity.includes("allowedKeys"));
+assert.ok(mainActivity.includes("updateAAD"));
+assert.ok(mainActivity.includes("Arrays.fill(plainBytes, 0.toByte())"));
+assert.ok(mainActivity.includes("Arrays.fill(pt, 0.toByte())"));
+assert.ok(mainActivity.includes(".commit()"));
+assert.ok(!mainActivity.includes("e.message"), "MainActivity must not echo raw exception messages");
+
+// 6. iOS Keychain & app-switcher privacy invariants
+const appDelegate = fs.readFileSync(
+  path.join(mobileDir, "ios/Runner/AppDelegate.swift"),
+  "utf8"
+);
+assert.ok(appDelegate.includes("kSecAttrAccessibleWhenUnlockedThisDeviceOnly"));
+assert.ok(appDelegate.includes("allowedKeys"));
+assert.ok(appDelegate.includes("SecItemUpdate"));
+assert.ok(appDelegate.includes("errSecItemNotFound"));
+assert.ok(appDelegate.includes("applicationWillResignActive"));
+assert.ok(appDelegate.includes("privacyCurtain"));
+
+console.log("PASS: Mobile (Android/iOS) & Cloudflare PWA security hardening audit checks passed.");

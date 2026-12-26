@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta name="theme-color" content="#084987" />
   <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
   <title>Mastercoin Web Wallet — Non-Custodial Post-Quantum PWA</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
@@ -39,29 +39,29 @@
         <button class="tab" data-auth-tab="restore">Restore (24-Word / mscseed1)</button>
       </div>
 
-      <form id="form-create" class="stack">
+      <form id="form-create" class="stack" autocomplete="off">
         <label>Vault Passphrase (min 8 chars)
-          <input type="password" id="create-pass" minlength="8" required placeholder="Strong passphrase to seal MCW1 vault" />
+          <input type="password" id="create-pass" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Strong passphrase to seal MCW1 vault" />
         </label>
         <label>Confirm Passphrase
-          <input type="password" id="create-pass2" minlength="8" required placeholder="Re-enter passphrase" />
+          <input type="password" id="create-pass2" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Re-enter passphrase" />
         </label>
         <button type="submit" class="btn primary">Generate Hybrid-PQ Vault (WASM)</button>
       </form>
 
-      <form id="form-unlock" class="stack hidden">
+      <form id="form-unlock" class="stack hidden" autocomplete="off">
         <label>Vault Passphrase
-          <input type="password" id="unlock-pass" required placeholder="Enter your MCW1 vault passphrase" />
+          <input type="password" id="unlock-pass" required autocomplete="current-password" spellcheck="false" autocapitalize="off" placeholder="Enter your MCW1 vault passphrase" />
         </label>
         <button type="submit" class="btn primary">Unlock Encrypted Vault</button>
       </form>
 
-      <form id="form-restore" class="stack hidden">
+      <form id="form-restore" class="stack hidden" autocomplete="off">
         <label>24-Word / 12-Word BIP-39 Phrase or <code>mscseed1...</code> Recovery Code
-          <textarea id="restore-secret" rows="3" required placeholder="Paste your 24-word mnemonic or mscseed1... code"></textarea>
+          <textarea id="restore-secret" rows="3" required autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Paste your 24-word mnemonic or mscseed1... code"></textarea>
         </label>
         <label>New Local Vault Passphrase (min 8 chars)
-          <input type="password" id="restore-pass" minlength="8" required placeholder="Passphrase to seal restored MCW1 vault" />
+          <input type="password" id="restore-pass" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Passphrase to seal restored MCW1 vault" />
         </label>
         <button type="submit" class="btn primary">Restore &amp; Seal MCW1 Vault</button>
       </form>
