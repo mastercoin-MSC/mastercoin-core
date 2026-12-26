@@ -74,14 +74,23 @@ jobs:
               exit 1
             fi
           fi
-          if [[ ! "${INPUT_SUBS}" =~ ^https://[A-Za-z0-9._:/\ -]+$ ]]; then
-            echo "::error::Invalid substitute_urls '${INPUT_SUBS}'"
+          URL_REGEX='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?$'
+          read -ra SUB_TOKENS <<< "${INPUT_SUBS}"
+          if [ "${#SUB_TOKENS[@]}" -eq 0 ]; then
+            echo "::error::Invalid substitute_urls (must contain at least one https:// URL)"
             exit 1
           fi
+          for tok in "${SUB_TOKENS[@]}"; do
+            if [[ ! "${tok}" =~ ${URL_REGEX} ]] || [[ "${tok}" == *..* ]]; then
+              echo "::error::Invalid substitute URL token '${tok}' (every URL must be https:// with safe hostname/path)"
+              exit 1
+            fi
+          done
+          NORMALIZED_SUBS="${SUB_TOKENS[*]}"
           echo "commit=${INPUT_COMMIT}" >> "$GITHUB_OUTPUT"
           echo "host=${INPUT_HOST}" >> "$GITHUB_OUTPUT"
           echo "expected=${INPUT_EXPECTED}" >> "$GITHUB_OUTPUT"
-          echo "subs=${INPUT_SUBS}" >> "$GITHUB_OUTPUT"
+          echo "subs=${NORMALIZED_SUBS}" >> "$GITHUB_OUTPUT"
 
       - name: Free runner disk space for Guix store and build tree
         run: |

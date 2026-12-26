@@ -73,6 +73,18 @@ jobs:
             git diff src/omnicore/parsing.h
           fi
 
+      # Issue #751: the C++ build links the Rust consensus FFI staticlib.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # Issue #751/#767: omni_privatetransfer.py requires mcpt-gen via MCPT_GEN.
+      - name: Build mcpt-gen helper for omni_privatetransfer.py
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p mastercoin-private-sender --bin mcpt-gen
+          echo "MCPT_GEN=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/rust/target}/release/mcpt-gen" >> "$GITHUB_ENV"
+
       - name: Restore ccache
         uses: actions/cache@v4
         with:
@@ -88,16 +100,19 @@ jobs:
 
       - name: Build
         run: |
+          set -euo pipefail
           mkdir -p nightly-logs
           make -j"$(nproc)" 2>&1 | tee nightly-logs/build.log
 
       - name: make check
         run: |
+          set -euo pipefail
           mkdir -p nightly-logs
           make -j"$(nproc)" check 2>&1 | tee nightly-logs/make-check.log
 
       - name: Omni functional tests (full suite)
         run: |
+          set -euo pipefail
           mkdir -p nightly-logs
           mapfile -t OMNI_TESTS < <(cd test/functional && ls omni_*.py | sort)
           echo "Running ${#OMNI_TESTS[@]} Omni functional tests: ${OMNI_TESTS[*]}"
@@ -147,6 +162,10 @@ jobs:
             git diff src/omnicore/parsing.h
           fi
 
+      # Issue #751: the C++ build links the Rust consensus FFI staticlib.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Restore ccache
         uses: actions/cache@v4
         with:
@@ -162,11 +181,13 @@ jobs:
 
       - name: Build
         run: |
+          set -euo pipefail
           mkdir -p nightly-logs
           make -j"$(nproc)" 2>&1 | tee nightly-logs/build.log
 
       - name: Flake hunt (5 repetitions per test)
         run: |
+          set -euo pipefail
           # Known-flaky Omni functional tests. Add one line per test here
           # to hunt another flake; each test runs FLAKE_REPETITIONS times
           # in sequence and any single failure fails this job.
@@ -225,12 +246,14 @@ jobs:
 
       - name: Contrib tools unit tests
         run: |
+          set -euo pipefail
           mkdir -p nightly-logs
           python3 -m unittest discover -s contrib/mastercoin/tools/tests -t . -p 'test_*.py' -v \
             2>&1 | tee nightly-logs/contrib-tools-tests.log
 
       - name: Relative-link check (doc/mastercoin)
         run: |
+          set -euo pipefail
           mkdir -p nightly-logs
           python3 contrib/mastercoin/tools/check_doc_links.py doc/mastercoin \
             2>&1 | tee nightly-logs/doc-links.log
