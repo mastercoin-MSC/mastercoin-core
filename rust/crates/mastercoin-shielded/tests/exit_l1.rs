@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use mastercoin_shielded::exit_l1::*;
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_tx::SecretKey;
 use mastercoin_wire::hash::hash160;
@@ -430,7 +431,7 @@ fn producer_happy_path_and_double_import_refused() {
     assert_eq!(scanned.evidence.nullifier, pkg.nullifier);
     assert_eq!(scanned.confirmations_at_scan, 6);
 
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, scanned, 6),
         Ok(true)
@@ -510,7 +511,7 @@ fn producer_reorged_out_exit_not_importable() {
         chain.append(&[], n);
     }
     // Import of the previously scanned evidence is refused...
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, &scanned, 6),
         Err(ExitL1Error::ReorgedOut)
@@ -581,7 +582,7 @@ fn producer_unilateral_marker_variants_all_retire() {
         assert_eq!(s.evidence.nullifier, pkg.nullifier);
     }
     // The first import retires the note; the rest are double claims.
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, &scan.exits[0], 6),
         Ok(true)
@@ -615,7 +616,7 @@ fn producer_two_exits_one_block() {
     }
     let scan = scan_block_at_height(&chain, 1, &registry, 6).unwrap();
     assert_eq!(scan.exits.len(), 2);
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     for s in &scan.exits {
         assert_eq!(
             import_scanned_exit(&mut ledger, &registry, &chain, s, 6),
@@ -706,8 +707,8 @@ fn importer_refuses_forged_scanned_evidence() {
         .find(|s| s.evidence.vault_outpoint == other.vault_outpoint)
         .unwrap()
         .clone();
-    let mut ledger = ExitLedger::new();
-    let refused = |ledger: &mut ExitLedger, forged: &ScannedExit| {
+    let mut ledger = CanonicalSpendStore::default();
+    let refused = |ledger: &mut CanonicalSpendStore, forged: &ScannedExit| {
         import_scanned_exit(ledger, &registry, &chain, forged, 6)
     };
 
@@ -800,7 +801,7 @@ fn importer_unilateral_wrong_or_missing_marker_uses_derived() {
     }
     let height = 1;
     let hash = chain.blocks[&height].0;
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     let claim = |txid: [u8; 32], nullifier: [u8; 32]| ScannedExit {
         evidence: evidence_for(pkg.vault_outpoint, nullifier),
         block_hash: hash,
@@ -839,7 +840,7 @@ fn importer_unilateral_wrong_or_missing_marker_uses_derived() {
     assert!(!ledger.is_nullifier_spent(&other.nullifier));
     // A unilateral spend publishing no MCEX marker at all also
     // imports under the derived nullifier (fresh ledger).
-    let mut ledger2 = ExitLedger::new();
+    let mut ledger2 = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(
             &mut ledger2,
@@ -900,7 +901,7 @@ fn attack_uncovenanted_exit_without_mcex_still_retires_note() {
         "unilateral vault spend without MCEX must produce exit evidence"
     );
     assert_eq!(scan.exits[0].evidence.nullifier, pkg.nullifier);
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, &scan.exits[0], 6),
         Ok(true)
@@ -939,7 +940,7 @@ fn attack_cooperative_spend_with_public_mcex_does_not_burn_note() {
         txid: coop_txid,
         confirmations_at_scan: 6,
     };
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert!(matches!(
         import_scanned_exit(&mut ledger, &registry, &chain, &forged, 6),
         Err(ExitL1Error::NotAnExitTx(_))
@@ -1038,7 +1039,7 @@ fn attack_ambiguous_witness_with_mcex_refused() {
         txid: amb_txid,
         confirmations_at_scan: 6,
     };
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     assert!(matches!(
         import_scanned_exit(&mut ledger, &registry, &chain, &forged, 6),
         Err(ExitL1Error::NotAnExitTx(_))
@@ -1083,7 +1084,7 @@ fn importer_refusal_branches() {
         .unwrap()
         .exits[0]
         .clone();
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
 
     assert_eq!(
         import_scanned_exit(&mut ledger, &registry, &chain, &genuine, 0),

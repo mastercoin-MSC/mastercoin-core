@@ -7,6 +7,17 @@
 
 use mastercoin_shielded::force_exit::*;
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::pool_server::CanonicalSpendStore;
+
+/// SR-3: stateless verify + the one spend store records. Replaces the
+/// deleted `ExitLedger::import_confirmed_exit` writer in these tests.
+fn import_exit(spend: &mut CanonicalSpendStore, registry: &BindingRegistry, evidence: Option<&ConfirmedExitEvidence>) -> Result<bool, ForceExitError> {
+    let Some(ev) = evidence else { return Ok(false) };
+    let verified = verify_exit_evidence(registry, ev)?;
+    spend.apply_l1_exit(verified.note_commitment, verified.pair_nullifier).map_err(|_| ForceExitError::DoubleClaim)?;
+    Ok(true)
+}
+
 
 fn ops() -> [[u8; 33]; 3] {
     [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
@@ -156,21 +167,21 @@ fn blocking_q1_cross_vault_nullifier_burn_refused() {
     // The pair is verified as a pair: the forged exit is refused.
     assert_eq!(l1.mine_unilateral_exit(&attacker, 2), Err(ForceExitError::BindingMismatch));
     assert!(l1.is_unspent(&attacker.vault_outpoint), "refused exit must not consume backing");
-    assert!(!l1.ledger.is_nullifier_spent(&victim.nullifier), "victim must not be burned");
+    assert!(!l1.spend.spent_pair_nullifiers.contains(&victim.nullifier), "victim must not be burned");
     // Direct pair-forged import is likewise refused: evidence naming
     // the victim's vault but publishing the attacker's nullifier
     // does not match the registry's bound pair for that vault.
-    let mut ledger = ExitLedger::new();
+    let mut ledger = CanonicalSpendStore::default();
     let mut reg = BindingRegistry::new(0);
     reg.bind(&victim.note_commitment, &victim.vault_outpoint, victim.vault.denomination_sats()).unwrap();
     let mut payload = EXIT_MARKER.to_vec();
     payload.extend_from_slice(&attacker_real_nf);
     let forged_ev = ConfirmedExitEvidence::from_l1_observation(victim.vault_outpoint, payload).unwrap();
     assert_eq!(
-        ledger.import_confirmed_exit(&reg, Some(&forged_ev)),
+        import_exit(&mut ledger, &reg, Some(&forged_ev)),
         Err(ForceExitError::BindingMismatch)
     );
-    assert!(!ledger.is_nullifier_spent(&attacker_real_nf));
+    assert!(!ledger.spent_pair_nullifiers.contains(&attacker_real_nf));
     // Victim's genuine exit still succeeds, exactly once.
     let tx = l1.mine_unilateral_exit(&victim, 2).unwrap();
     assert!(tx.payout_sats > 0);

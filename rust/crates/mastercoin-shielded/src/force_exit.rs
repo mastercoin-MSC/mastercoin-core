@@ -55,7 +55,7 @@
 //!   (ss9.6/A7), and only at the wallet's expected current epoch.
 //!
 //! Round-2 hardening (delta re-QA N1/N3/N5/N2 on PR #416):
-//! - Confirmed-exit import (`ExitLedger::import_confirmed_exit`) never
+//! - Confirmed-exit verification (`verify_exit_evidence`, stateless) never
 //!   trusts a caller-supplied note or spend assertion. The caller
 //!   presents L1 evidence (`ConfirmedExitEvidence`: the spent vault
 //!   outpoint plus the `MCEX` nullifier publication observed in the
@@ -65,8 +65,9 @@
 //!   is refused and spends nothing. Production sync constructs
 //!   evidence only from scanned confirmed blocks.
 //! - One-note-one-exit (the A-PROOF assumption) is enforced per NOTE,
-//!   not per (note, vault) pair: `ExitLedger` keeps a spent-note set
-//!   alongside the spent-nullifier set, so a second exit package for
+//!   not per (note, vault) pair: the pool's one `CanonicalSpendStore`
+//!   keeps spent commitments alongside spent pair nullifiers, so a
+//!   second exit package for
 //!   the same note is a `DoubleClaim` at import and at mining
 //!   regardless of which vault it names. `BindingRegistry::bind`
 //!   (one binding per note) is the issuance-time half of the same
@@ -106,7 +107,7 @@
 //!   in `SpendAttempt`/`QuorumCheckpoint`). An operator key — or any
 //!   key that is not the old holder — is `MissingHolderSig`: there
 //!   is no operator-only re-binding.
-//! - Rotation consults the `ExitLedger` per-note spent set: a note
+//! - Rotation consults the pool's `CanonicalSpendStore` per-note spent set: a note
 //!   spent before rotation stays spent and cannot be rotated
 //!   (`DoubleClaim`), and after rotation a confirmed-exit import
 //!   against the old vault is refused (no live bound pair) while
@@ -125,6 +126,7 @@ use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
 use crate::operator::checkpoint_signing_context;
 use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::sha256::{sha256, Sha256};
+use crate::pool_server::CanonicalSpendStore;
 use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
 use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
 
@@ -920,7 +922,7 @@ pub struct NoteRotation {
 #[allow(clippy::too_many_arguments)]
 pub fn plan_note_rotation(
     registry: &mut BindingRegistry,
-    ledger: &ExitLedger,
+    spend: &CanonicalSpendStore,
     note_commitment: &[u8; 33],
     old: &(Outpoint, VaultDescriptor),
     new_outpoint: Outpoint,
@@ -949,7 +951,7 @@ pub fn plan_note_rotation(
         &rotation.new_vault,
         &new_holder,
         authorizing_holder_pubkey,
-        ledger,
+        spend,
     )?;
     Ok(NoteRotation {
         rotation,
@@ -1229,15 +1231,15 @@ impl BindingRegistry {
         new_vault: &VaultDescriptor,
         expected_new_holder: &[u8; 33],
         authorizing_holder_pubkey: &[u8; 33],
-        ledger: &ExitLedger,
+        spend: &CanonicalSpendStore,
     ) -> FxResult<u64> {
         // Spent before rotation stays spent: refuse before any
         // other work, and under either spent key (per-note set is
         // the load-bearing one; the old pair nullifier is defence
-        // in depth for ledgers imported under another registry view).
-        if ledger.is_note_spent(note_commitment)
-            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, old_vault_outpoint))
-            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
+        // in depth for stores imported under another registry view).
+        if spend.is_note_spent(note_commitment)
+            || spend.is_nullifier_spent(&derive_nullifier(note_commitment, old_vault_outpoint))
+            || spend.is_nullifier_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
         {
             return Err(ForceExitError::DoubleClaim);
         }
@@ -1627,12 +1629,13 @@ pub fn accept_note(
 //
 // One note exits at most once in the whole pool (the A-PROOF
 // assumption the design rests on), never once per vault and never
-// once per (note, vault) pair. Enforcement lives HERE, in
-// `ExitLedger`: because nullifiers are pair-derived
+// once per (note, vault) pair. Recording lives in the pool's one
+// `CanonicalSpendStore` (SR-3); this module only *verifies*:
+// because nullifiers are pair-derived
 // (`derive_nullifier`), one note has a different nullifier at every
 // vault, so the spent-nullifier set alone only enforces
-// one-spend-per-pair (delta re-QA N3/N5). The ledger therefore ALSO
-// keys exclusion by the note commitment itself (`spent_notes`): a
+// one-spend-per-pair (delta re-QA N3/N5). The spend store therefore
+// ALSO keys exclusion by the note commitment itself: a
 // second exit for the same note is a `DoubleClaim` regardless of
 // which vault or which pair-derived nullifier it presents. This is
 // the spend-time half of per-note uniqueness and is independent of
@@ -1646,7 +1649,7 @@ pub fn accept_note(
 /// nullifier) carried by the same transaction (§5 pair rule).
 ///
 /// Production code constructs this ONLY from scanned confirmed L1
-/// transactions; `ExitLedger::import_confirmed_exit` re-verifies it
+/// transactions; `verify_exit_evidence` re-verifies it
 /// against the binding registry's bound pair and never accepts a
 /// caller-supplied note or a bare spend assertion (round-2 / N1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1683,133 +1686,44 @@ impl ConfirmedExitEvidence {
     }
 }
 
-/// Global exit-spent ledger. All state is private (round-2 / N1):
-/// the only writers are `import_confirmed_exit` (registry- and
-/// evidence-verified) and the L1 harness's mined-exit recording, so
-/// no holder of `&mut ExitLedger` can burn a note by inserting into
-/// the spent sets directly.
-#[derive(Clone, Debug, Default)]
-pub struct ExitLedger {
-    /// Globally spent nullifiers, across all vaults.
-    spent_nullifiers: BTreeSet<[u8; 32]>,
-    /// Globally exit-spent NOTES, across all vaults. This set is what
-    /// makes uniqueness per-note rather than per-pair (N3/N5).
-    spent_notes: BTreeSet<[u8; 33]>,
-    /// Audit record: nullifier -> the vault outpoint whose confirmed
-    /// spend first spent it. Diagnostic only; exclusion never depends
-    /// on the vault.
-    first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
+/// A registry-verified exit, produced only by [`verify_exit_evidence`].
+/// Carrying one proves the pair-derived nullifier and bound note were
+/// checked; *recording* it is the pool's `CanonicalSpendStore` job (SR-3),
+/// never a second mutable ledger's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedExit {
+    pub note_commitment: [u8; 33],
+    pub pair_nullifier: [u8; 32],
+    pub vault_outpoint: Outpoint,
 }
 
-impl ExitLedger {
-    pub fn new() -> Self {
-        Self::default()
+/// Pure, stateless exit-evidence verification (SR-3). Verifies the bound
+/// (note, vault) pair and pair-derived nullifier, and requires the evidence
+/// OP_RETURN to be exactly `EXIT_MARKER || nullifier` when present as a
+/// publication — but burn authority comes from the verified pair, so callers
+/// that proved an `OP_ELSE` unilateral spend via `exit_l1::classify_vault_spend`
+/// do not need to trust an uncovenanted `MCEX` marker (#529/#599).
+pub fn verify_exit_evidence(
+    registry: &BindingRegistry,
+    evidence: &ConfirmedExitEvidence,
+) -> FxResult<VerifiedExit> {
+    let bound_note = registry
+        .bound_note_for_vault(&evidence.vault_outpoint)
+        .ok_or(ForceExitError::BindingMismatch)?;
+    if evidence.nullifier != derive_nullifier(&bound_note, &evidence.vault_outpoint) {
+        return Err(ForceExitError::BindingMismatch);
     }
-    /// Read-only view of the globally spent nullifiers.
-    pub fn spent_nullifiers(&self) -> &BTreeSet<[u8; 32]> {
-        &self.spent_nullifiers
+    let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
+    expected_opreturn.extend_from_slice(EXIT_MARKER);
+    expected_opreturn.extend_from_slice(&evidence.nullifier);
+    if evidence.nullifier_opreturn != expected_opreturn {
+        return Err(ForceExitError::BindingMismatch);
     }
-    /// Read-only view of the globally exit-spent notes.
-    pub fn spent_notes(&self) -> &BTreeSet<[u8; 33]> {
-        &self.spent_notes
-    }
-    /// Read-only audit record (nullifier -> first spending vault).
-    pub fn first_spent_by(&self) -> &BTreeMap<[u8; 32], ([u8; 32], u32)> {
-        &self.first_spent_by
-    }
-    /// Mark one verified (note, nullifier, vault) exit spent. Shared
-    /// by import and by the L1 harness; per-note AND per-nullifier
-    /// exclusion are checked before anything is recorded, so a
-    /// refused claim consumes nothing.
-    fn mark_spent(
-        &mut self,
-        note_commitment: &[u8; 33],
-        nullifier: [u8; 32],
-        vault_outpoint: &Outpoint,
-    ) -> FxResult<()> {
-        if self.spent_notes.contains(note_commitment)
-            || self.spent_nullifiers.contains(&nullifier)
-        {
-            return Err(ForceExitError::DoubleClaim);
-        }
-        self.spent_notes.insert(*note_commitment);
-        self.spent_nullifiers.insert(nullifier);
-        self.first_spent_by
-            .insert(nullifier, (vault_outpoint.tx_hash, vault_outpoint.vout));
-        Ok(())
-    }
-    /// Import a confirmed exit from L1 evidence, verified against
-    /// the binding registry — never against caller-supplied claims.
-    ///
-    /// - `None` evidence is a bare nullifier publication (no vault
-    ///   spend in the same tx): IGNORED, returns Ok(false), burns
-    ///   nothing (part-d A5).
-    /// - The note is sourced from the registry's bound pair for the
-    ///   spent vault (`BindingRegistry::bound_note_for_vault`); the
-    ///   API takes no caller-supplied note, so a lying caller cannot
-    ///   name a victim's note against any vault (N1). An evidence
-    ///   vault with no bound pair is refused (`BindingMismatch`).
-    /// - The evidence nullifier must be the pair-derived nullifier
-    ///   of that bound (note, vault) pair (Q1/F3), and the evidence
-    ///   OP_RETURN must be exactly `EXIT_MARKER` || nullifier.
-    /// - Per-note uniqueness (N3/N5): if the bound note already
-    ///   exit-spent — under any vault, via any registry view — the
-    ///   import is a `DoubleClaim`.
-    ///
-    /// Every refusal is checked before any mutation: a refused
-    /// import spends nothing.
-    pub fn import_confirmed_exit(
-        &mut self,
-        registry: &BindingRegistry,
-        evidence: Option<&ConfirmedExitEvidence>,
-    ) -> FxResult<bool> {
-        let Some(ev) = evidence else {
-            return Ok(false);
-        };
-        // Registry-sourced bound pair: the ONLY note this vault's
-        // confirmed spend may burn.
-        let bound_note = registry
-            .bound_note_for_vault(&ev.vault_outpoint)
-            .ok_or(ForceExitError::BindingMismatch)?;
-        if ev.nullifier != derive_nullifier(&bound_note, &ev.vault_outpoint) {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
-        expected_opreturn.extend_from_slice(EXIT_MARKER);
-        expected_opreturn.extend_from_slice(&ev.nullifier);
-        if ev.nullifier_opreturn != expected_opreturn {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        self.mark_spent(&bound_note, ev.nullifier, &ev.vault_outpoint)?;
-        Ok(true)
-    }
-    /// Record a vault spend the L1 layer itself confirmed (the
-    /// harness removed the UTXO after verifying the on-chain vault,
-    /// the pair-derived nullifier and the holder preimage). Module-
-    /// private: external callers must go through the registry- and
-    /// evidence-verified `import_confirmed_exit`.
-    fn record_mined_exit(&mut self, pkg: &ExitPackage) -> FxResult<()> {
-        if pkg.nullifier != derive_nullifier(&pkg.note_commitment, &pkg.vault_outpoint) {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        self.mark_spent(&pkg.note_commitment, pkg.nullifier, &pkg.vault_outpoint)
-    }
-    /// Whether this nullifier has been spent anywhere in the pool.
-    pub fn is_nullifier_spent(&self, nullifier: &[u8; 32]) -> bool {
-        self.spent_nullifiers.contains(nullifier)
-    }
-    /// Whether this NOTE has exit-spent anywhere in the pool, under
-    /// any vault and any pair-derived nullifier (per-note uniqueness).
-    pub fn is_note_spent(&self, note_commitment: &[u8; 33]) -> bool {
-        self.spent_notes.contains(note_commitment)
-    }
-    /// Whether the note is exit-spent. The answer is GLOBAL: once its
-    /// nullifier is spent, the note is spent no matter which vault the
-    /// claim is presented against (`_op` is kept for call-site clarity
-    /// and is deliberately not part of the key).
-    pub fn is_exit_spent(&self, _op: &Outpoint, nullifier: &[u8; 32]) -> bool {
-        self.is_nullifier_spent(nullifier)
-    }
+    Ok(VerifiedExit {
+        note_commitment: bound_note,
+        pair_nullifier: evidence.nullifier,
+        vault_outpoint: evidence.vault_outpoint,
+    })
 }
 
 // --- Template hygiene (ss9.7/12.5) ---
@@ -1851,13 +1765,15 @@ pub fn validate_template(t: &PresignedTemplate) -> FxResult<()> {
 pub struct L1Harness {
     pub height: u32,
     pub utxos: BTreeMap<( [u8; 32], u32), (VaultDescriptor, u64)>,
-    pub ledger: ExitLedger,
+    /// Harness-only spend recording (never a public ledger type):
+    /// the same `CanonicalSpendStore` the pool records through.
+    pub spend: CanonicalSpendStore,
     pub operators_alive: bool,
 }
 
 impl L1Harness {
     pub fn new(height: u32) -> Self {
-        Self { height, utxos: BTreeMap::new(), ledger: ExitLedger::new(), operators_alive: true }
+        Self { height, utxos: BTreeMap::new(), spend: CanonicalSpendStore::default(), operators_alive: true }
     }
     pub fn fund_vault(&mut self, op: Outpoint, vault: VaultDescriptor) {
         self.utxos.insert((op.tx_hash, op.vout), (vault.clone(), vault.denomination_sats));
@@ -1889,8 +1805,8 @@ impl L1Harness {
         // pair-consistent package for the same note carries a fresh
         // pair-derived nullifier, so the note check is the one that
         // refuses it.
-        if self.ledger.is_nullifier_spent(&pkg.nullifier)
-            || self.ledger.is_note_spent(&pkg.note_commitment)
+        if self.spend.spent_pair_nullifiers.contains(&pkg.nullifier)
+            || self.spend.spent_commitments.contains(&pkg.note_commitment)
         {
             return Err(ForceExitError::DoubleClaim);
         }
@@ -1905,7 +1821,12 @@ impl L1Harness {
         // the (note, vault) pair and the holder preimage. Record
         // before consuming the UTXO so a refused recording leaves
         // the backing untouched.
-        self.ledger.record_mined_exit(pkg)?;
+        if pkg.nullifier != derive_nullifier(&pkg.note_commitment, &pkg.vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        self.spend
+            .apply_l1_exit(pkg.note_commitment, pkg.nullifier)
+            .map_err(|_| ForceExitError::DoubleClaim)?;
         self.utxos.remove(&key);
         Ok(tx)
     }
@@ -1956,7 +1877,7 @@ mod tests {
         assert_eq!(tx.anchor_sats, CPFP_ANCHOR_SATS);
         assert!(tx.nullifier_opreturn.starts_with(EXIT_MARKER));
         assert!(!l1.is_unspent(op0));
-        assert!(l1.ledger.is_exit_spent(op0, &plan.exit_packages[0].nullifier));
+        assert!(l1.spend.spent_pair_nullifiers.contains(&plan.exit_packages[0].nullifier));
     }
 
     /// Hardening 1 (sweep-proof / Rule A): operators alone cannot sweep.
@@ -2021,7 +1942,14 @@ mod tests {
     /// note cannot be bound to two vaults (F1).
     #[test]
     fn attack_double_claim_and_bare_nullifier_refused() {
-        let mut ledger = ExitLedger::new();
+        let mut spend = CanonicalSpendStore::default();
+        // Stateless verify, then the one spend store records (SR-3).
+        fn import_exit(spend: &mut CanonicalSpendStore, registry: &BindingRegistry, evidence: Option<&ConfirmedExitEvidence>) -> FxResult<bool> {
+            let Some(ev) = evidence else { return Ok(false) };
+            let verified = verify_exit_evidence(registry, ev)?;
+            spend.apply_l1_exit(verified.note_commitment, verified.pair_nullifier).map_err(|_| ForceExitError::DoubleClaim)?;
+            Ok(true)
+        }
         let op = Outpoint { tx_hash: [1u8; 32], vout: 0 };
         let other_vault = Outpoint { tx_hash: [3u8; 32], vout: 1 };
         let mut note_c = [0u8; 33];
@@ -2037,19 +1965,19 @@ mod tests {
             payload.extend_from_slice(&nullifier);
             ConfirmedExitEvidence::from_l1_observation(vault, payload).unwrap()
         };
-        assert_eq!(ledger.import_confirmed_exit(&import_reg, None), Ok(false));
-        assert!(!ledger.is_exit_spent(&op, &nf));
-        assert_eq!(ledger.import_confirmed_exit(&import_reg, Some(&ev(op, nf))), Ok(true));
+        assert_eq!(import_exit(&mut spend, &import_reg, None), Ok(false));
+        assert!(!spend.spent_pair_nullifiers.contains(&nf));
+        assert_eq!(import_exit(&mut spend, &import_reg, Some(&ev(op, nf))), Ok(true));
         assert_eq!(
-            ledger.import_confirmed_exit(&import_reg, Some(&ev(op, nf))),
+            import_exit(&mut spend, &import_reg, Some(&ev(op, nf))),
             Err(ForceExitError::DoubleClaim)
         );
         // Same nullifier against another vault: that vault has no
         // bound pair for this note (and the pair check would fail),
         // so the import is refused and spends nothing further.
-        assert!(ledger.import_confirmed_exit(&import_reg, Some(&ev(other_vault, nf))).is_err());
-        assert!(ledger.is_nullifier_spent(&nf));
-        assert!(ledger.is_exit_spent(&other_vault, &nf));
+        assert!(import_exit(&mut spend, &import_reg, Some(&ev(other_vault, nf))).is_err());
+        assert!(spend.spent_pair_nullifiers.contains(&nf));
+        assert!(spend.spent_pair_nullifiers.contains(&nf));
 
         let mut reg = BindingRegistry::new(0);
         let mut note = [0u8; 33];

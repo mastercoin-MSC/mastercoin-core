@@ -2,7 +2,7 @@
 //!
 //! PR #416 shipped `force_exit` as a standalone library: `ExitTx`
 //! carries its `nSequence` (M5) for a serializer that did not exist,
-//! and `ExitLedger::import_confirmed_exit` consumes
+//! and `import_scanned_exit` (SR-3: verify + `CanonicalSpendStore`) consumes
 //! `ConfirmedExitEvidence` that no code produced. This module builds
 //! both missing pieces on top of the production transaction crates
 //! (`mastercoin-wire` transaction model, `mastercoin-tx` BIP143
@@ -63,10 +63,12 @@ use mastercoin_wire::tx::{read_compact_size, OutPoint as WireOutPoint, Transacti
 use mastercoin_wire::Network;
 
 use crate::force_exit::{
-    build_unilateral_exit, derive_nullifier, BindingRegistry, ConfirmedExitEvidence, ExitLedger,
-    ExitPackage, ExitTx, ForceExitError, Outpoint, CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
+    build_unilateral_exit, derive_nullifier, verify_exit_evidence, BindingRegistry,
+    ConfirmedExitEvidence, ExitPackage, ExitTx, ForceExitError, Outpoint, CPFP_ANCHOR_SATS,
+    EXIT_MARKER, EXIT_SEQUENCE,
 };
 use crate::l1_bridge::OmniRpcClient;
+use crate::pool_server::CanonicalSpendStore;
 use crate::sha256::sha256;
 
 /// SIGHASH_ALL: the holder-authored exit signs all inputs/outputs.
@@ -1128,7 +1130,7 @@ pub fn scan_block_at_height(
 /// all three checks pass does the #416 registry-verified
 /// `import_confirmed_exit` write, exactly as before.
 pub fn import_scanned_exit(
-    ledger: &mut ExitLedger,
+    spend: &mut CanonicalSpendStore,
     registry: &BindingRegistry,
     chain: &dyn ConfirmedChainView,
     scanned: &ScannedExit,
@@ -1185,7 +1187,7 @@ pub fn import_scanned_exit(
         ))?;
     // (2) That transaction must spend the claimed vault UTXO
     // exactly once, and the spending input must provably take
-    // the OP_ELSE unilateral branch (529-F1/F2): a cooperative
+    // the OP_ELSE unilateral branch (529-F1/F2, #599): a cooperative
     // OP_IF spend is refused even when it publishes the pair's
     // public MCEX marker, and an ambiguous witness is refused
     // rather than guessed.
@@ -1194,13 +1196,13 @@ pub fn import_scanned_exit(
         .inputs
         .iter()
         .filter(|inp| from_wire_outpoint(&inp.previous_output) == vault);
-    let spend = spends.next().ok_or(ExitL1Error::VaultOutpointMismatch)?;
+    let vault_input = spends.next().ok_or(ExitL1Error::VaultOutpointMismatch)?;
     if spends.next().is_some() {
         return Err(ExitL1Error::NotAnExitTx(
             "vault outpoint spent more than once in one tx",
         ));
     }
-    match classify_vault_spend(spend) {
+    match classify_vault_spend(vault_input) {
         VaultSpendBranch::UnilateralExit => {}
         VaultSpendBranch::Cooperative => {
             return Err(ExitL1Error::NotAnExitTx(
@@ -1238,7 +1240,14 @@ pub fn import_scanned_exit(
     if observed != scanned.evidence {
         return Err(ExitL1Error::OpReturnMismatch);
     }
-    Ok(ledger.import_confirmed_exit(registry, Some(&scanned.evidence))?)
+    // SR-3: stateless verify, then the ONE spend store records.
+    // The deleted `ExitLedger::import_confirmed_exit` writer is not
+    // resurrected here; a second import is a `DoubleClaim`.
+    let verified = verify_exit_evidence(registry, &scanned.evidence)?;
+    spend
+        .apply_l1_exit(verified.note_commitment, verified.pair_nullifier)
+        .map_err(|_| ForceExitError::DoubleClaim)?;
+    Ok(true)
 }
 
 // --- Production chain view over omnicored JSON-RPC ---
