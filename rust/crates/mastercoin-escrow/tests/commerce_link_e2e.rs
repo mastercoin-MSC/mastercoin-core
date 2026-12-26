@@ -155,10 +155,13 @@ fn test_signed_p2p_pay_and_escrow_links_roundtrip_and_adversarial() {
 
 #[test]
 fn test_iso18004_qr_code_generation_terminal_svg_and_sovereign_bootstrap() {
-    let sample_uri = "mastercoin://link?ep=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:18900&net=mainnet&mode=tor-strict";
-    let qr = QrCode::encode_byte_m(sample_uri.as_bytes()).expect("encode QR V1..V10");
+    // Use a real signed commerce URI (several hundred bytes), not a short
+    // look-alike string: real links need a version well past V10.
+    let (seller_sk, _) = test_keys();
+    let sample_uri = signed_pay_link(&seller_sk).to_uri().expect("encode pay uri");
+    let qr = QrCode::encode_byte_m(sample_uri.as_bytes()).expect("encode QR for real commerce URI");
 
-    assert!(qr.version >= 5 && qr.version <= 10);
+    assert!(qr.version > 10, "real commerce URI needs V11+, got V{}", qr.version);
     assert_eq!(qr.size, 17 + 4 * (qr.version as usize));
     assert_eq!(qr.modules.len(), qr.size * qr.size);
 
@@ -331,4 +334,153 @@ fn test_bootstrap_rejects_torrc_injection_zero_ports_and_non_socks_listeners() {
     });
     assert!(is_socks5_endpoint(socks_addr, 2_000));
     socks_thread.join().expect("socks listener thread");
+}
+
+#[test]
+fn test_self_arbitration_is_rejected() {
+    let (seller_sk, _arbiter_sk) = test_keys();
+
+    // Attack: the seller names their own key as the proposed arbiter. A
+    // 2-of-3 escrow built on these terms would let the seller reach quorum
+    // alone (seller + "arbiter"), so the advertisement must be refused at
+    // validation, signing, URI encoding, and verification time.
+    let mut link = escrow_terms_link(&seller_sk, &seller_sk, 144);
+    let err = link.validate_fields().expect_err("self-arbitration must be rejected");
+    assert!(err.contains("arbiter"), "unexpected error: {err}");
+    assert!(link.sign(&seller_sk).is_err());
+    assert!(link.to_uri().is_err());
+    assert!(link.verify_at(1_799_000_000).is_err());
+}
+
+#[test]
+fn test_sign_verifies_seller_key_and_never_mutates_on_error() {
+    let (seller_sk, arbiter_sk) = test_keys();
+
+    // Attack/regression: sign() with a secret key that does not match the
+    // advertised seller_pubkey must fail instead of silently rewriting the
+    // seller identity on the link.
+    let mut link = signed_pay_link(&seller_sk);
+    link.signature = Vec::new();
+    link.seller_pubkey = arbiter_sk.compressed_pubkey();
+    let pk_before = link.seller_pubkey;
+    assert!(link.sign(&seller_sk).is_err(), "mismatched seller_sk must be rejected");
+    assert_eq!(link.seller_pubkey, pk_before, "failed sign() must not rewrite seller_pubkey");
+    assert!(link.signature.is_empty(), "failed sign() must not set a signature");
+
+    // A validation failure during sign() must likewise leave the link
+    // byte-for-byte untouched.
+    let mut bad = escrow_terms_link(&seller_sk, &arbiter_sk, 1);
+    let pk_before = bad.seller_pubkey;
+    assert!(bad.sign(&seller_sk).is_err());
+    assert_eq!(bad.seller_pubkey, pk_before);
+    assert!(bad.signature.is_empty());
+}
+
+#[test]
+fn test_uri_malleability_is_rejected() {
+    let (seller_sk, arbiter_sk) = test_keys();
+    let pay_link = signed_pay_link(&seller_sk);
+    let pay_uri = pay_link.to_uri().expect("encode pay uri");
+    let body = strip_checksum(&pay_uri).to_string();
+    assert!(CommercePaymentLink::parse_and_verify_uri(&pay_uri, 1_799_000_000).is_ok());
+
+    let pk_hex = hex::encode(&seller_sk.compressed_pubkey());
+    let mut attacks: Vec<String> = Vec::new();
+
+    // Non-canonical hex for the seller key: uppercase and 0x-prefixed forms
+    // decode to the signed key, so a lenient parser verifies them unchanged.
+    attacks.push(with_valid_checksum(&body.replace(&pk_hex, &pk_hex.to_uppercase())));
+    attacks.push(with_valid_checksum(&body.replace(&pk_hex, &format!("0x{pk_hex}"))));
+    // Non-canonical decimals: leading zeros and a '+' sign parse to the
+    // signed values with str::parse.
+    attacks.push(with_valid_checksum(&body.replace("amt=250000000", "amt=0250000000")));
+    attacks.push(with_valid_checksum(&body.replace("amt=250000000", "amt=+250000000")));
+    attacks.push(with_valid_checksum(&body.replace("exp=1800000000", "exp=01800000000")));
+    // Non-canonical onion port.
+    attacks.push(with_valid_checksum(&body.replace(".onion:18900", ".onion:018900")));
+    attacks.push(with_valid_checksum(&body.replace(".onion:18900", ".onion:+18900")));
+    // Parameter reordering: swap the asset and amt parameters.
+    let asset_pair = "asset=sUSDT";
+    let amt_pair = "amt=250000000";
+    let reordered = body
+        .replace(asset_pair, "@@AMT@@")
+        .replace(amt_pair, asset_pair)
+        .replace("@@AMT@@", amt_pair);
+    assert_ne!(reordered, body);
+    attacks.push(with_valid_checksum(&reordered));
+    // Surrounding whitespace / CR-LF must not be trimmed away.
+    attacks.push(format!(" {pay_uri}"));
+    attacks.push(format!("{pay_uri}\n"));
+    attacks.push(format!("\r\n{pay_uri}\r\n"));
+    // Oversized URIs: zero-padding the amount past the 2048-byte bound (and
+    // to ~1 MB) must fail before signature verification, not verify.
+    let padded = body.replace("amt=250000000", &format!("amt={}250000000", "0".repeat(3_000)));
+    attacks.push(with_valid_checksum(&padded));
+    let huge = body.replace("amt=250000000", &format!("amt={}250000000", "0".repeat(1_000_000)));
+    attacks.push(with_valid_checksum(&huge));
+
+    for (i, attack) in attacks.iter().enumerate() {
+        assert!(
+            CommercePaymentLink::parse_and_verify_uri(attack, 1_799_000_000).is_err(),
+            "malleable pay URI #{i} must be rejected"
+        );
+    }
+
+    // The escrow-terms decimals (to/fee) get the same canonical treatment.
+    let mut escrow_link = escrow_terms_link(&seller_sk, &arbiter_sk, 144);
+    escrow_link.sign(&seller_sk).expect("sign escrow link");
+    let escrow_uri = escrow_link.to_uri().expect("encode escrow uri");
+    let ebody = strip_checksum(&escrow_uri).to_string();
+    assert!(CommercePaymentLink::parse_and_verify_uri(&escrow_uri, 1_799_000_000).is_ok());
+    for (from, to) in [("to=144", "to=0144"), ("to=144", "to=+144"), ("fee=100", "fee=0100"), ("fee=100", "fee=+100")] {
+        let attack = with_valid_checksum(&ebody.replace(from, to));
+        assert!(
+            CommercePaymentLink::parse_and_verify_uri(&attack, 1_799_000_000).is_err(),
+            "malleable escrow URI '{to}' must be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_qr_encodes_real_commerce_uris() {
+    let (seller_sk, arbiter_sk) = test_keys();
+
+    // Every real commerce link URI must be QR-encodable: the smallest
+    // possible pay URI is already far beyond the old V10-M byte capacity.
+    let pay_link = signed_pay_link(&seller_sk);
+    let pay_uri = pay_link.to_uri().expect("encode pay uri");
+    assert!(pay_uri.len() > 213, "fixture must exceed V10-M capacity: {}", pay_uri.len());
+    let qr = QrCode::encode_byte_m(pay_uri.as_bytes()).expect("QR-encode real pay URI");
+    assert_eq!(qr.size, 17 + 4 * (qr.version as usize));
+    assert_eq!(qr.modules.len(), qr.size * qr.size);
+    assert!(qr.get(8, qr.size - 8), "fixed dark module");
+
+    let mut escrow_link = escrow_terms_link(&seller_sk, &arbiter_sk, 144);
+    escrow_link.sign(&seller_sk).expect("sign escrow link");
+    let escrow_uri = escrow_link.to_uri().expect("encode escrow uri");
+    assert!(escrow_uri.len() > 213);
+    let qr = QrCode::encode_byte_m(escrow_uri.as_bytes()).expect("QR-encode real escrow URI");
+    assert_eq!(qr.size, 17 + 4 * (qr.version as usize));
+    assert_eq!(qr.modules.len(), qr.size * qr.size);
+
+    // A minimal-field pay link (shortest URI this module can produce) also
+    // encodes, and an over-capacity payload still fails with an error.
+    let mut minimal = CommercePaymentLink {
+        kind: CommerceLinkKind::DirectPay,
+        seller_pubkey: seller_sk.compressed_pubkey(),
+        settle_asset: "MSC".into(),
+        amount_atomic: 1,
+        network: "regtest".into(),
+        accepted_rails: vec!["xmr".into()],
+        private_onion: None,
+        memo_hash: None,
+        expires_at_unix: 1_800_000_000,
+        escrow_terms: None,
+        signature: Vec::new(),
+    };
+    minimal.sign(&seller_sk).expect("sign minimal link");
+    let minimal_uri = minimal.to_uri().expect("encode minimal uri");
+    assert!(minimal_uri.len() > 213, "even the minimal URI exceeds V10-M: {}", minimal_uri.len());
+    QrCode::encode_byte_m(minimal_uri.as_bytes()).expect("QR-encode minimal commerce URI");
+    assert!(QrCode::encode_byte_m(&vec![b'a'; 100_000]).is_err());
 }

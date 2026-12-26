@@ -30,6 +30,12 @@ pub const ESCROW_TIMEOUT_MIN_BLOCKS: u32 = 6;
 /// Anything longer would lock a future escrow beyond a sane commerce horizon.
 pub const ESCROW_TIMEOUT_MAX_BLOCKS: u32 = 100_800;
 
+/// Hard upper bound on a commerce-link URI, in bytes. The longest URI
+/// [`CommercePaymentLink::to_uri`] can produce from valid fields (16 rails,
+/// memo, onion endpoint, escrow terms, maximal integers) is well under
+/// half of this, so anything longer is rejected before any parsing work.
+pub const MAX_URI_LEN: usize = 2048;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommerceLinkKind {
     /// Direct P2P payment invoice (`mastercoin://pay?...`).
@@ -108,18 +114,52 @@ fn valid_token(s: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
+/// True iff `s` is the canonical decimal form of some unsigned integer:
+/// digits only, no sign, and no leading zeros (except the value `0` itself).
+fn is_canonical_decimal(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s.len() == 1 || !s.starts_with('0'))
+}
+
+/// Parse a canonical-decimal unsigned integer, rejecting `+`/leading zeros.
+fn parse_canonical<T: std::str::FromStr>(s: &str, param: &str) -> Result<T, String> {
+    if !is_canonical_decimal(s) {
+        return Err(format!("non-canonical decimal in commerce URI param '{param}'"));
+    }
+    s.parse::<T>()
+        .map_err(|_| format!("invalid {param} in commerce URI"))
+}
+
+/// Decode canonical lowercase hex (the only form [`hex::encode`] emits):
+/// no `0x` prefix, no uppercase, no surrounding whitespace.
+fn decode_canonical_hex(s: &str, param: &str) -> Result<Vec<u8>, String> {
+    if s.is_empty()
+        || s.len() % 2 != 0
+        || !s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "non-canonical hex in commerce URI param '{param}'"
+        ));
+    }
+    hex::decode(s).map_err(|e| format!("bad {param}: {e}"))
+}
+
 fn is_valid_v3_onion_ep(ep: &str) -> bool {
     let Some((host, port_s)) = ep.rsplit_once(':') else {
         return false;
     };
+    if !is_canonical_decimal(port_s) {
+        return false;
+    }
     let Ok(port) = port_s.parse::<u16>() else {
         return false;
     };
     if port == 0 {
         return false;
     }
-    let lower = host.to_ascii_lowercase();
-    let Some(stem) = lower.strip_suffix(".onion") else {
+    let Some(stem) = host.strip_suffix(".onion") else {
         return false;
     };
     stem.len() == 56
@@ -164,6 +204,12 @@ impl CommercePaymentLink {
             (CommerceLinkKind::EscrowTermsAdvertisement, Some(e)) => {
                 validate_compressed_pubkey(&e.arbiter_pubkey)
                     .map_err(|err| format!("invalid arbiter_pubkey: {err}"))?;
+                if e.arbiter_pubkey == self.seller_pubkey {
+                    return Err(
+                        "advertised arbiter_pubkey must be distinct from seller_pubkey (self-arbitration)"
+                            .into(),
+                    );
+                }
                 if !(ESCROW_TIMEOUT_MIN_BLOCKS..=ESCROW_TIMEOUT_MAX_BLOCKS)
                     .contains(&e.timeout_blocks)
                 {
@@ -228,8 +274,11 @@ impl CommercePaymentLink {
     }
 
     /// Sign this link using `seller_sk`, verifying `seller_sk` matches `self.seller_pubkey`.
+    /// On any error `self` is left completely unchanged.
     pub fn sign(&mut self, seller_sk: &SecretKey) -> Result<(), String> {
-        self.seller_pubkey = seller_sk.compressed_pubkey();
+        if seller_sk.compressed_pubkey() != self.seller_pubkey {
+            return Err("seller_sk does not match seller_pubkey".into());
+        }
         self.validate_fields()?;
         let digest = self.signing_digest();
         self.signature = seller_sk.sign_ecdsa_der(&digest);
@@ -300,19 +349,27 @@ impl CommercePaymentLink {
     /// Strictly parse, checksum-check, and signature-verify a `mastercoin://pay` or
     /// `mastercoin://escrow` URI at timestamp `now_unix`.
     pub fn parse_and_verify_uri(uri: &str, now_unix: u64) -> Result<Self, String> {
-        let trimmed = uri.trim();
-        let (kind, query) = if let Some(q) = trimmed.strip_prefix("mastercoin://pay?") {
+        if uri.len() > MAX_URI_LEN {
+            return Err(format!(
+                "commerce URI of {} bytes exceeds MAX_URI_LEN ({MAX_URI_LEN})",
+                uri.len()
+            ));
+        }
+        if !uri.is_ascii() || uri.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err("commerce URI must be printable ASCII with no whitespace".into());
+        }
+        let (kind, query) = if let Some(q) = uri.strip_prefix("mastercoin://pay?") {
             (CommerceLinkKind::DirectPay, q)
-        } else if let Some(q) = trimmed.strip_prefix("mastercoin://escrow?") {
+        } else if let Some(q) = uri.strip_prefix("mastercoin://escrow?") {
             (CommerceLinkKind::EscrowTermsAdvertisement, q)
         } else {
             return Err("URI must start with mastercoin://pay? or mastercoin://escrow?".into());
         };
 
-        let (without_cs, cs_hex) = trimmed
+        let (without_cs, cs_hex) = uri
             .rsplit_once("&cs=")
             .ok_or_else(|| "missing trailing &cs= checksum".to_string())?;
-        let cs_bytes = hex::decode(cs_hex).map_err(|e| format!("invalid cs hex: {e}"))?;
+        let cs_bytes = decode_canonical_hex(cs_hex, "cs")?;
         if cs_bytes.len() != 4 || cs_bytes.as_slice() != Self::uri_checksum(without_cs) {
             return Err("commerce URI checksum mismatch (tampered or corrupted)".into());
         }
@@ -330,34 +387,68 @@ impl CommercePaymentLink {
         let mut fee = None;
         let mut sig_hex = None;
 
+        // Parameters must appear exactly once and in the canonical order
+        // emitted by to_uri: pk, asset, amt, net, rails, exp, [onion],
+        // [memo], [arb, to, fee], sig, cs.
+        fn param_rank(k: &str) -> Option<usize> {
+            Some(match k {
+                "pk" => 0,
+                "asset" => 1,
+                "amt" => 2,
+                "net" => 3,
+                "rails" => 4,
+                "exp" => 5,
+                "onion" => 6,
+                "memo" => 7,
+                "arb" => 8,
+                "to" => 9,
+                "fee" => 10,
+                "sig" => 11,
+                "cs" => 12,
+                _ => return None,
+            })
+        }
         let mut seen_keys: Vec<&str> = Vec::new();
+        let mut last_rank: Option<usize> = None;
         for pair in query.split('&') {
             let (k, v) = pair
                 .split_once('=')
                 .ok_or_else(|| "malformed query parameter".to_string())?;
+            if v.is_empty() || v.contains('=') {
+                return Err(format!("malformed value in commerce URI param '{k}'"));
+            }
             if seen_keys.contains(&k) {
                 return Err(format!("duplicate commerce URI param '{k}'"));
             }
             seen_keys.push(k);
+            let rank = param_rank(k)
+                .ok_or_else(|| format!("unknown commerce URI param '{k}'"))?;
+            if last_rank.is_some_and(|prev| rank <= prev) {
+                return Err("commerce URI params are not in canonical order".into());
+            }
+            last_rank = Some(rank);
             match k {
                 "pk" => pk_hex = Some(v),
                 "asset" => asset = Some(v.to_string()),
-                "amt" => amt = Some(v.parse::<u128>().map_err(|_| "invalid amt")?),
+                "amt" => amt = Some(parse_canonical::<u128>(v, "amt")?),
                 "net" => net = Some(v.to_string()),
                 "rails" => rails_csv = Some(v),
-                "exp" => exp = Some(v.parse::<u64>().map_err(|_| "invalid exp")?),
+                "exp" => exp = Some(parse_canonical::<u64>(v, "exp")?),
                 "onion" => onion = Some(v.to_string()),
                 "memo" => memo_hex = Some(v),
                 "arb" => arb_hex = Some(v),
-                "to" => timeout = Some(v.parse::<u32>().map_err(|_| "invalid to")?),
-                "fee" => fee = Some(v.parse::<u16>().map_err(|_| "invalid fee")?),
+                "to" => timeout = Some(parse_canonical::<u32>(v, "to")?),
+                "fee" => fee = Some(parse_canonical::<u16>(v, "fee")?),
                 "sig" => sig_hex = Some(v),
                 "cs" => {}
-                other => return Err(format!("unknown commerce URI param '{other}'")),
+                _ => unreachable!("param_rank accepted only known keys"),
             }
         }
+        if seen_keys.last() != Some(&"cs") {
+            return Err("commerce URI checksum param 'cs' must be last".into());
+        }
 
-        let pk_v = hex::decode(pk_hex.ok_or("missing pk")?).map_err(|e| format!("bad pk: {e}"))?;
+        let pk_v = decode_canonical_hex(pk_hex.ok_or("missing pk")?, "pk")?;
         if pk_v.len() != 33 {
             return Err("pk must be 33 bytes".into());
         }
@@ -365,7 +456,7 @@ impl CommercePaymentLink {
 
         let memo_hash = match memo_hex {
             Some(h) => {
-                let b = hex::decode(h).map_err(|e| format!("bad memo: {e}"))?;
+                let b = decode_canonical_hex(h, "memo")?;
                 if b.len() != 32 {
                     return Err("memo must be 32 bytes".into());
                 }
@@ -378,8 +469,7 @@ impl CommercePaymentLink {
         // direct-pay link and must never be silently discarded there (two distinct
         // URI strings would otherwise verify as the same signed link).
         let escrow_terms = if kind == CommerceLinkKind::EscrowTermsAdvertisement {
-            let arb_v =
-                hex::decode(arb_hex.ok_or("missing arb")?).map_err(|e| format!("bad arb: {e}"))?;
+            let arb_v = decode_canonical_hex(arb_hex.ok_or("missing arb")?, "arb")?;
             if arb_v.len() != 33 {
                 return Err("arb must be 33 bytes".into());
             }
@@ -398,8 +488,7 @@ impl CommercePaymentLink {
             None
         };
 
-        let signature =
-            hex::decode(sig_hex.ok_or("missing sig")?).map_err(|e| format!("bad sig: {e}"))?;
+        let signature = decode_canonical_hex(sig_hex.ok_or("missing sig")?, "sig")?;
 
         let rails_raw = rails_csv.ok_or("missing rails")?;
         let mut accepted_rails: Vec<String> = Vec::new();
@@ -424,12 +513,18 @@ impl CommercePaymentLink {
             signature,
         };
         link.verify_at(now_unix)?;
+        // Canonical-form invariant: exactly one URI string may verify as a
+        // given signed link, the one to_uri emits. This catches any residual
+        // spelling the field parsers above might have normalized away.
+        if link.to_uri()? != uri {
+            return Err("non-canonical commerce URI".into());
+        }
         Ok(link)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Dependency ISO/IEC 18004 QR Code Generator (Byte Mode, Level M, V1..V10)
+// Zero-Dependency ISO/IEC 18004 QR Code Generator (Byte Mode, Level M, V1..V22)
 // ---------------------------------------------------------------------------
 
 struct QrVersionSpec {
@@ -442,21 +537,97 @@ struct QrVersionSpec {
     /// (group1_blocks, group1_data_cw, group2_blocks, group2_data_cw).
     blocks: (usize, usize, usize, usize),
     /// Alignment pattern center coordinates (empty for V1).
-    align: &'static [usize],
+    align: Vec<usize>,
 }
 
-const QR_SPECS_M: &[QrVersionSpec] = &[
-    QrVersionSpec { version: 1, size: 21, data_cw: 16, ec_per_block: 10, blocks: (1, 16, 0, 0), align: &[] },
-    QrVersionSpec { version: 2, size: 25, data_cw: 28, ec_per_block: 16, blocks: (1, 28, 0, 0), align: &[6, 18] },
-    QrVersionSpec { version: 3, size: 29, data_cw: 44, ec_per_block: 26, blocks: (1, 44, 0, 0), align: &[6, 22] },
-    QrVersionSpec { version: 4, size: 33, data_cw: 64, ec_per_block: 18, blocks: (2, 32, 0, 0), align: &[6, 26] },
-    QrVersionSpec { version: 5, size: 37, data_cw: 86, ec_per_block: 24, blocks: (2, 43, 0, 0), align: &[6, 30] },
-    QrVersionSpec { version: 6, size: 41, data_cw: 108, ec_per_block: 16, blocks: (4, 27, 0, 0), align: &[6, 34] },
-    QrVersionSpec { version: 7, size: 45, data_cw: 124, ec_per_block: 18, blocks: (4, 31, 0, 0), align: &[6, 22, 38] },
-    QrVersionSpec { version: 8, size: 49, data_cw: 154, ec_per_block: 22, blocks: (2, 38, 2, 39), align: &[6, 24, 42] },
-    QrVersionSpec { version: 9, size: 53, data_cw: 182, ec_per_block: 22, blocks: (3, 36, 2, 37), align: &[6, 26, 46] },
-    QrVersionSpec { version: 10, size: 57, data_cw: 216, ec_per_block: 26, blocks: (4, 43, 1, 44), align: &[6, 28, 50] },
+/// Highest QR version [`QrCode::encode_byte_m`] will emit at Level M.
+/// Capped at V22 (779 byte-mode bytes): every version in 1..=22 is
+/// decode-verified, and 779 bytes covers commerce-link URIs (the largest
+/// realistic fixture is under 500 bytes). Longer payloads fail with an
+/// explicit capacity error rather than emitting an unverified symbol.
+const QR_MAX_VERSION_M: u8 = 22;
+
+/// ISO/IEC 18004 EC codewords per block at Level M, for Versions 1..=22.
+const QR_EC_PER_BLOCK_M: [usize; 22] = [
+    10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28,
 ];
+
+/// ISO/IEC 18004 number of EC blocks at Level M, for Versions 1..=22.
+const QR_NUM_BLOCKS_M: [usize; 22] = [
+    1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17,
+];
+
+/// Total (data + EC) codewords that fit in a Version-`version` symbol: the
+/// raw module count less function patterns (and version info from V7 up).
+fn qr_raw_data_codewords(version: u8) -> usize {
+    let v = version as usize;
+    let mut result = (16 * v + 128) * v + 64;
+    if v >= 2 {
+        let num_align = v / 7 + 2;
+        result -= (25 * num_align - 10) * num_align - 55;
+        if v >= 7 {
+            result -= 36;
+        }
+    }
+    result / 8
+}
+
+/// Alignment pattern center coordinates for `version` (empty for V1).
+fn qr_alignment_positions(version: u8) -> Vec<usize> {
+    let v = version as usize;
+    if v == 1 {
+        return Vec::new();
+    }
+    let num = v / 7 + 2;
+    let step = if v == 32 {
+        26
+    } else {
+        (v * 4 + num * 2 + 1) / (num * 2 - 2) * 2
+    };
+    let size = 17 + 4 * v;
+    let mut result = vec![0usize; num];
+    result[0] = 6;
+    let mut pos = size - 7;
+    for i in (1..num).rev() {
+        result[i] = pos;
+        pos -= step;
+    }
+    result
+}
+
+fn qr_spec_m(version: u8) -> QrVersionSpec {
+    let idx = (version - 1) as usize;
+    let ec_per_block = QR_EC_PER_BLOCK_M[idx];
+    let num_blocks = QR_NUM_BLOCKS_M[idx];
+    let raw_cw = qr_raw_data_codewords(version);
+    let data_cw = raw_cw - ec_per_block * num_blocks;
+    let short_block_total = raw_cw / num_blocks;
+    let num_short = num_blocks - raw_cw % num_blocks;
+    let num_long = num_blocks - num_short;
+    QrVersionSpec {
+        version,
+        size: 17 + 4 * (version as usize),
+        data_cw,
+        ec_per_block,
+        blocks: (
+            num_short,
+            short_block_total - ec_per_block,
+            num_long,
+            if num_long == 0 {
+                0
+            } else {
+                short_block_total + 1 - ec_per_block
+            },
+        ),
+        align: qr_alignment_positions(version),
+    }
+}
+
+/// Byte-mode payload capacity of `spec` at Level M, in bytes.
+fn qr_byte_capacity_m(spec: &QrVersionSpec) -> usize {
+    let count_bits = if spec.version <= 9 { 8 } else { 16 };
+    (spec.data_cw * 8 - 4 - count_bits) / 8
+}
 
 fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
     let mut res = 0u8;
@@ -515,7 +686,7 @@ fn qr_format_bits_level_m(mask: u8) -> u16 {
     ((data << 10) | rem) ^ 0x5412
 }
 
-/// Golay(18, 6) version info bits for Versions 7..=10.
+/// Golay(18, 6) version info bits for Versions 7 and up.
 fn qr_version_bits(version: u8) -> u32 {
     let mut rem = (version as u32) << 12;
     for i in (0..6).rev() {
@@ -541,20 +712,17 @@ impl QrCode {
         self.modules[y * self.size + x]
     }
 
-    /// Encode arbitrary UTF-8 / binary bytes into a scannable Level-M QR Code (Version 1–10).
+    /// Encode arbitrary UTF-8 / binary bytes into a scannable Level-M QR Code
+    /// (smallest fitting Version, 1 through [`QR_MAX_VERSION_M`]).
     pub fn encode_byte_m(payload: &[u8]) -> Result<Self, String> {
-        // Choose smallest version whose Byte-mode Level-M capacity holds payload
-        let spec = QR_SPECS_M
-            .iter()
-            .find(|s| {
-                let count_bits = if s.version <= 9 { 8 } else { 16 };
-                let needed_bits = 4 + count_bits + payload.len() * 8;
-                needed_bits <= s.data_cw * 8
-            })
+        let spec = (1..=QR_MAX_VERSION_M)
+            .map(qr_spec_m)
+            .find(|s| payload.len() <= qr_byte_capacity_m(s))
             .ok_or_else(|| {
                 format!(
-                    "payload of {} bytes exceeds QR V10-M capacity (213 bytes)",
-                    payload.len()
+                    "payload of {} bytes exceeds QR V{QR_MAX_VERSION_M}-M capacity ({} bytes)",
+                    payload.len(),
+                    qr_byte_capacity_m(&qr_spec_m(QR_MAX_VERSION_M))
                 )
             })?;
 
@@ -661,8 +829,8 @@ impl QrCode {
         }
 
         // Alignment patterns
-        for &ay in spec.align {
-            for &ax in spec.align {
+        for &ay in &spec.align {
+            for &ax in &spec.align {
                 // Skip if overlapping any of the 3 finder patterns
                 if (ax <= 8 && ay <= 8)
                     || (ax >= n - 9 && ay <= 8)
@@ -699,7 +867,7 @@ impl QrCode {
         }
         set_fn(&mut base, &mut is_fn, 8, n - 8, true); // dark module
 
-        // Version info blocks (V7..=V10)
+        // Version info blocks (V7 and up)
         if spec.version >= 7 {
             let vbits = qr_version_bits(spec.version);
             for i in 0..18 {
@@ -1073,6 +1241,52 @@ mod tests {
         assert!(!socks5_no_auth_handshake(&mut MockStream::new(&[0x05, 0xff])));
         assert!(!socks5_no_auth_handshake(&mut MockStream::new(&[0x05])));
         assert!(!socks5_no_auth_handshake(&mut MockStream::new(&[])));
+    }
+
+    #[test]
+    fn qr_computed_specs_match_legacy_v1_to_v10_table() {
+        // (data_cw, ec_per_block, blocks, align) as in the original
+        // hand-written V1..V10 table this computation replaced.
+        let legacy: [(usize, usize, (usize, usize, usize, usize), &[usize]); 10] = [
+            (16, 10, (1, 16, 0, 0), &[]),
+            (28, 16, (1, 28, 0, 0), &[6, 18]),
+            (44, 26, (1, 44, 0, 0), &[6, 22]),
+            (64, 18, (2, 32, 0, 0), &[6, 26]),
+            (86, 24, (2, 43, 0, 0), &[6, 30]),
+            (108, 16, (4, 27, 0, 0), &[6, 34]),
+            (124, 18, (4, 31, 0, 0), &[6, 22, 38]),
+            (154, 22, (2, 38, 2, 39), &[6, 24, 42]),
+            (182, 22, (3, 36, 2, 37), &[6, 26, 46]),
+            (216, 26, (4, 43, 1, 44), &[6, 28, 50]),
+        ];
+        for (i, (data_cw, ec, blocks, align)) in legacy.iter().enumerate() {
+            let spec = qr_spec_m((i + 1) as u8);
+            assert_eq!(spec.data_cw, *data_cw, "V{} data_cw", i + 1);
+            assert_eq!(spec.ec_per_block, *ec, "V{} ec_per_block", i + 1);
+            assert_eq!(spec.blocks, *blocks, "V{} blocks", i + 1);
+            assert_eq!(spec.align.as_slice(), *align, "V{} align", i + 1);
+            assert_eq!(spec.size, 17 + 4 * (i + 1));
+        }
+        assert_eq!(qr_byte_capacity_m(&qr_spec_m(10)), 213);
+
+        // Capacities grow monotonically and every block split accounts for
+        // exactly the data codewords and the raw codeword total.
+        let mut prev_capacity = 0;
+        for v in 1..=QR_MAX_VERSION_M {
+            let spec = qr_spec_m(v);
+            let capacity = qr_byte_capacity_m(&spec);
+            assert!(capacity > prev_capacity, "V{v} capacity must grow");
+            prev_capacity = capacity;
+            let (g1_n, g1_len, g2_n, g2_len) = spec.blocks;
+            assert_eq!(g1_n * g1_len + g2_n * g2_len, spec.data_cw, "V{v} block split");
+            assert_eq!(
+                spec.data_cw + spec.ec_per_block * (g1_n + g2_n),
+                qr_raw_data_codewords(v),
+                "V{v} raw total"
+            );
+        }
+        // V22-M holds 779 byte-mode bytes, well past real commerce URIs.
+        assert_eq!(prev_capacity, 779, "V{QR_MAX_VERSION_M} capacity");
     }
 
     #[test]
