@@ -21,19 +21,29 @@ use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
 
-fn http_req(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+fn http_req(
+    addr: &str,
+    session_token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect desktop");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let payload = body.unwrap_or("");
+    let auth_hdr = match session_token {
+        Some(tok) => format!("X-Mastercoin-Session: {tok}\r\n"),
+        None => String::new(),
+    };
     let req = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n")
     };
     stream.write_all(req.as_bytes()).unwrap();
     let mut raw = String::new();
@@ -171,9 +181,14 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
     let srv = spawn_desktop_server(cfg).expect("spawn desktop server");
     let desktop_addr = srv.listen_addr.to_string();
 
+    // 4b. Unauthenticated /api/v1/swap/list MUST fail closed (401) under PR #814 session auth
+    let (unauth_code, _) = http_req(&desktop_addr, None, "GET", "/api/v1/swap/list", None);
+    assert_eq!(unauth_code, 401, "unauthenticated swap/list must return 401");
+
     // 5. POST /api/v1/swap/maker-quote returns live Maker BTC <-> XMR quote
     let (code, body) = http_req(
         &desktop_addr,
+        Some(srv.session_token()),
         "POST",
         "/api/v1/swap/maker-quote",
         Some(&format!(r#"{{"maker_endpoint":"{}"}}"#, maker_a.bind_addr)),
@@ -187,6 +202,7 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
     // 6. POST /api/v1/swap/maker-quote refuses .onion without --socks5 (400 Bad Request)
     let (code_onion, body_onion) = http_req(
         &desktop_addr,
+        Some(srv.session_token()),
         "POST",
         "/api/v1/swap/maker-quote",
         Some(&format!(r#"{{"maker_endpoint":"{onion_v3}"}}"#)),
@@ -197,6 +213,7 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
     let stagenet_xmr_dest = "55LTR8KniP4LQGJSPtbYDacR7dz8RBFnsfAKMaMuwUNj6aQbB8iG7sQ2x9rA11111111111111111111111111111111111";
     let (ex_code, ex_body) = http_req(
         &desktop_addr,
+        Some(srv.session_token()),
         "POST",
         "/api/v1/exchange/quote",
         Some(&format!(
@@ -216,7 +233,7 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
     );
 
     // 8. GET /api/v1/swap/list returns persisted swap metadata and NEVER leaks any secret bytes!
-    let (list_code, list_body) = http_req(&desktop_addr, "GET", "/api/v1/swap/list", None);
+    let (list_code, list_body) = http_req(&desktop_addr, Some(srv.session_token()), "GET", "/api/v1/swap/list", None);
     assert_eq!(list_code, 200, "swap list failed: {list_body}");
     assert!(list_body.contains(r#""journal_configured":true"#), "got: {list_body}");
     assert!(list_body.contains(r#""phase":"xmr_funded""#), "got: {list_body}");

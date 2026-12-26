@@ -60,7 +60,7 @@ use crate::journal::{
 };
 use crate::live::{
     broadcast_taproot_claim, effective_btc_sweep_min_confs, fund_monero_lock_after_btc_lock,
-    fund_taproot_lock, poll_xmr_lock_confirmations, sweep_monero_lock_with_secret,
+    poll_xmr_lock_confirmations, sweep_monero_lock_with_secret,
     verify_btc_lock_confirmed,
 };
 use crate::monero_leg::{
@@ -854,6 +854,8 @@ struct MakerSwapRecord {
     live_claim_presig_issued: bool,
     btc_claim_dest_spk: Option<Vec<u8>>,
     btc_claim_fee_sats: Option<u64>,
+    staged_btc_funding_raw_hex: Option<String>,
+    btc_funding_broadcast: bool,
     btc_funding_txid: Option<String>,
     btc_funding_vout: Option<u32>,
     btc_funding_height: Option<u64>,
@@ -1805,6 +1807,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             live_claim_presig_issued: false,
             btc_claim_dest_spk: None,
             btc_claim_fee_sats: None,
+            staged_btc_funding_raw_hex: None,
+            btc_funding_broadcast: false,
             btc_funding_txid: None,
             btc_funding_vout: None,
             btc_funding_height: None,
@@ -2081,6 +2085,193 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         return;
     }
 
+    if req_line.starts_with("POST /swap/prepare_btc_funding ") {
+        struct BtcPrepareInProgressGuard<'a> {
+            state: &'a Arc<Mutex<MakerSwapState>>,
+            swap_id: [u8; 32],
+            armed: bool,
+        }
+        impl<'a> Drop for BtcPrepareInProgressGuard<'a> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(rec) = st.records.get_mut(&self.swap_id) {
+                        rec.btc_fund_in_progress = false;
+                    }
+                }
+            }
+        }
+
+        let Some(id_hex) = extract_json_str(&body, "swap_id") else {
+            write_error(stream, "400 Bad Request", "missing swap_id in prepare_btc_funding");
+            return;
+        };
+        let Ok(id_v) = hex::decode(&id_hex) else {
+            write_error(stream, "400 Bad Request", "invalid swap_id hex");
+            return;
+        };
+        if id_v.len() != 32 {
+            write_error(stream, "400 Bad Request", "swap_id must be 32 bytes");
+            return;
+        }
+        let swap_id: [u8; 32] = id_v.try_into().unwrap();
+
+        let (
+            btc_rpc,
+            btc_network,
+            btc_internal_xonly,
+            maker_refund_xonly,
+            taker_refund_xonly,
+            csv_refund_blocks,
+            expected_output_xonly,
+            expected_address,
+            btc_amount_sats,
+        ) = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(st.asset_mode, SwapAssetMode::L1Btc) {
+                write_error(stream, "400 Bad Request", "maker is not in l1_btc swap mode");
+                return;
+            }
+            let Some(btc_rpc) = st.live.as_ref().and_then(|l| l.btc_rpc.clone()) else {
+                write_error(
+                    stream,
+                    "503 Service Unavailable",
+                    "maker requires live bitcoind RPC (--btc-rpc) to prepare BTC lock funding",
+                );
+                return;
+            };
+            let btc_network = st.config.btc_network;
+            let maker_refund_xonly = st.config.refund_xonly;
+            let csv_refund_blocks = st.config.csv_refund_blocks;
+            let btc_amount_sats = st.config.btc_amount_sats;
+
+            let Some(rec) = st.records.get_mut(&swap_id) else {
+                write_error(stream, "404 Not Found", "unknown swap_id");
+                return;
+            };
+            if rec.claimed {
+                write_error(stream, "409 Conflict", "swap already settled");
+                return;
+            }
+            if let (Some(txid), Some(vout)) = (&rec.btc_funding_txid, rec.btc_funding_vout) {
+                let height_field = match rec.btc_funding_height {
+                    Some(h) => format!(r#","btc_funding_height":{h}"#),
+                    None => String::new(),
+                };
+                let phase = if rec.btc_funding_broadcast {
+                    "btc_funded"
+                } else {
+                    "btc_prepared"
+                };
+                let resp = format!(
+                    r#"{{"ok":true,"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":{},"btc_funding_sats":{}{height_field},"staged":{},"phase":"{phase}"}}"#,
+                    hex::encode(&swap_id),
+                    json_escape(txid),
+                    vout,
+                    btc_amount_sats,
+                    !rec.btc_funding_broadcast,
+                );
+                write_json(stream, "200 OK", &resp);
+                return;
+            }
+            if rec.btc_fund_in_progress {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "BTC lock funding preparation already in progress for swap_id",
+                );
+                return;
+            }
+            let Some(taker_refund_xonly) = rec.taker_refund_xonly else {
+                write_error(stream, "409 Conflict", "swap has no Taproot dual-refund leg");
+                return;
+            };
+            rec.btc_fund_in_progress = true;
+            (
+                btc_rpc,
+                btc_network,
+                rec.btc_internal_xonly,
+                maker_refund_xonly,
+                taker_refund_xonly,
+                csv_refund_blocks,
+                rec.btc_output_xonly,
+                rec.btc_p2tr_address.clone(),
+                btc_amount_sats,
+            )
+        };
+
+        let mut prep_guard = BtcPrepareInProgressGuard {
+            state,
+            swap_id,
+            armed: true,
+        };
+
+        let desc = match TaprootLockDescriptor::derive_dual_refund(
+            btc_network,
+            btc_internal_xonly,
+            maker_refund_xonly,
+            taker_refund_xonly,
+            csv_refund_blocks,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                write_error(stream, "500 Internal Server Error", &e.to_string());
+                return;
+            }
+        };
+        if desc.output_xonly != expected_output_xonly || desc.address != expected_address {
+            write_error(
+                stream,
+                "500 Internal Server Error",
+                "re-derived Taproot lock descriptor does not match recorded proposal",
+            );
+            return;
+        }
+
+        // Build, fund (lockUnspents: true), and sign a non-malleable SegWit funding tx
+        // WITHOUT broadcasting it. No BTC leaves the wallet until Taker registers a valid
+        // dual-key CSV refund adaptor pre-signature over this exact (txid, vout).
+        let prepared = match btc_rpc.create_and_sign_funding_tx(
+            &desc.address,
+            btc_amount_sats,
+            &desc.script_pubkey,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                write_error(
+                    stream,
+                    "502 Bad Gateway",
+                    &format!("btc lock funding preparation failed: {e}"),
+                );
+                return;
+            }
+        };
+
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = st.records.get_mut(&swap_id) else {
+            write_error(stream, "404 Not Found", "unknown swap_id");
+            return;
+        };
+        rec.btc_fund_in_progress = false;
+        rec.staged_btc_funding_raw_hex = Some(prepared.raw_tx_hex);
+        rec.btc_funding_broadcast = false;
+        rec.btc_funding_txid = Some(prepared.txid.clone());
+        rec.btc_funding_vout = Some(prepared.vout);
+        rec.btc_funding_height = Some(prepared.start_height);
+        prep_guard.armed = false;
+
+        let resp = format!(
+            r#"{{"ok":true,"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":{},"btc_funding_sats":{},"btc_funding_height":{},"staged":true,"phase":"btc_prepared"}}"#,
+            hex::encode(&swap_id),
+            json_escape(&prepared.txid),
+            prepared.vout,
+            prepared.amount_sats,
+            prepared.start_height,
+        );
+        write_json(stream, "200 OK", &resp);
+        return;
+    }
+
     if req_line.starts_with("POST /swap/fund_btc ") {
         struct BtcFundInProgressGuard<'a> {
             state: &'a Arc<Mutex<MakerSwapState>>,
@@ -2114,13 +2305,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
 
         let (
             btc_rpc,
-            btc_network,
-            btc_internal_xonly,
-            maker_refund_xonly,
-            taker_refund_xonly,
-            csv_refund_blocks,
-            expected_output_xonly,
-            expected_address,
+            staged_raw_hex,
+            expected_txid,
+            expected_vout,
+            start_height,
             btc_amount_sats,
         ) = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2136,9 +2324,6 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             };
-            let btc_network = st.config.btc_network;
-            let maker_refund_xonly = st.config.refund_xonly;
-            let csv_refund_blocks = st.config.csv_refund_blocks;
             let btc_amount_sats = st.config.btc_amount_sats;
 
             let Some(rec) = st.records.get_mut(&swap_id) else {
@@ -2149,20 +2334,22 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "409 Conflict", "swap already settled");
                 return;
             }
-            if let (Some(txid), Some(vout)) = (&rec.btc_funding_txid, rec.btc_funding_vout) {
-                let height_field = match rec.btc_funding_height {
-                    Some(h) => format!(r#","btc_funding_height":{h}"#),
-                    None => String::new(),
-                };
-                let resp = format!(
-                    r#"{{"ok":true,"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":{},"btc_funding_sats":{}{height_field},"phase":"btc_funded"}}"#,
-                    hex::encode(&swap_id),
-                    json_escape(txid),
-                    vout,
-                    btc_amount_sats,
-                );
-                write_json(stream, "200 OK", &resp);
-                return;
+            if rec.btc_funding_broadcast {
+                if let (Some(txid), Some(vout)) = (&rec.btc_funding_txid, rec.btc_funding_vout) {
+                    let height_field = match rec.btc_funding_height {
+                        Some(h) => format!(r#","btc_funding_height":{h}"#),
+                        None => String::new(),
+                    };
+                    let resp = format!(
+                        r#"{{"ok":true,"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":{},"btc_funding_sats":{}{height_field},"phase":"btc_funded"}}"#,
+                        hex::encode(&swap_id),
+                        json_escape(txid),
+                        vout,
+                        btc_amount_sats,
+                    );
+                    write_json(stream, "200 OK", &resp);
+                    return;
+                }
             }
             if rec.btc_fund_in_progress {
                 write_error(
@@ -2172,22 +2359,33 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             }
-            let Some(taker_refund_xonly) = rec.taker_refund_xonly else {
-                write_error(stream, "409 Conflict", "swap has no Taproot dual-refund leg");
+            // CRITICAL safety gate: NEVER broadcast real BTC to a 2-of-2 dual-refund Taproot
+            // lock until Taker's dual-key refund adaptor pre-signature has been cryptographically
+            // verified over the exact staged (txid, vout). Otherwise an unauthenticated caller
+            // could ghost after broadcast and permanently burn Maker's BTC hot wallet.
+            if rec.refund_presig.is_none() {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "refund_presig must be registered (POST /swap/refund_presig) before broadcasting BTC lock funding",
+                );
+                return;
+            }
+            let (Some(raw_hex), Some(txid), Some(vout)) = (
+                rec.staged_btc_funding_raw_hex.clone(),
+                rec.btc_funding_txid.clone(),
+                rec.btc_funding_vout,
+            ) else {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "BTC funding tx must be prepared (POST /swap/prepare_btc_funding) before broadcasting",
+                );
                 return;
             };
+            let start_height = rec.btc_funding_height.unwrap_or(0);
             rec.btc_fund_in_progress = true;
-            (
-                btc_rpc,
-                btc_network,
-                rec.btc_internal_xonly,
-                maker_refund_xonly,
-                taker_refund_xonly,
-                csv_refund_blocks,
-                rec.btc_output_xonly,
-                rec.btc_p2tr_address.clone(),
-                btc_amount_sats,
-            )
+            (btc_rpc, raw_hex, txid, vout, start_height, btc_amount_sats)
         };
 
         let mut fund_guard = BtcFundInProgressGuard {
@@ -2196,35 +2394,27 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             armed: true,
         };
 
-        let desc = match TaprootLockDescriptor::derive_dual_refund(
-            btc_network,
-            btc_internal_xonly,
-            maker_refund_xonly,
-            taker_refund_xonly,
-            csv_refund_blocks,
-        ) {
-            Ok(d) => d,
+        let broadcast_txid = match btc_rpc.send_raw_transaction(&staged_raw_hex) {
+            Ok(t) => t,
             Err(e) => {
-                write_error(stream, "500 Internal Server Error", &e.to_string());
+                write_error(
+                    stream,
+                    "502 Bad Gateway",
+                    &format!("btc lock broadcast failed: {e}"),
+                );
                 return;
             }
         };
-        if desc.output_xonly != expected_output_xonly || desc.address != expected_address {
+        if broadcast_txid.to_ascii_lowercase() != expected_txid.to_ascii_lowercase() {
             write_error(
                 stream,
-                "500 Internal Server Error",
-                "re-derived Taproot lock descriptor does not match recorded proposal",
+                "502 Bad Gateway",
+                &format!(
+                    "broadcast txid {broadcast_txid} does not match prepared SegWit txid {expected_txid}"
+                ),
             );
             return;
         }
-
-        let funding = match fund_taproot_lock(&btc_rpc, &desc, btc_amount_sats) {
-            Ok(f) => f,
-            Err(e) => {
-                write_error(stream, "502 Bad Gateway", &format!("btc lock funding failed: {e}"));
-                return;
-            }
-        };
 
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = st.records.get_mut(&swap_id) else {
@@ -2232,9 +2422,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         };
         rec.btc_fund_in_progress = false;
-        rec.btc_funding_txid = Some(funding.txid.clone());
-        rec.btc_funding_vout = Some(funding.vout);
-        rec.btc_funding_height = Some(funding.start_height);
+        rec.btc_funding_broadcast = true;
+        rec.staged_btc_funding_raw_hex = None;
         let rec_clone = rec.clone();
         if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::BtcFunded) {
             write_error(
@@ -2249,10 +2438,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let resp = format!(
             r#"{{"ok":true,"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":{},"btc_funding_sats":{},"btc_funding_height":{},"phase":"btc_funded"}}"#,
             hex::encode(&swap_id),
-            json_escape(&funding.txid),
-            funding.vout,
-            funding.amount_sats,
-            funding.start_height,
+            json_escape(&expected_txid),
+            expected_vout,
+            btc_amount_sats,
+            start_height,
         );
         write_json(stream, "200 OK", &resp);
         return;
@@ -2351,11 +2540,14 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             }
-            if rec.btc_funding_txid.is_none() || rec.btc_funding_vout.is_none() {
+            if !rec.btc_funding_broadcast
+                || rec.btc_funding_txid.is_none()
+                || rec.btc_funding_vout.is_none()
+            {
                 write_error(
                     stream,
                     "409 Conflict",
-                    "BTC lock must be funded before requesting live claim_presig",
+                    "BTC lock must be funded and broadcast before requesting live claim_presig",
                 );
                 return;
             }
@@ -2390,63 +2582,72 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             )
         };
 
-        // When Maker has live monero-wallet-rpc attached, verify Taker's Monero lock
-        // has reached `xmr_min_confs` confirmations BEFORE releasing the real BTC claim presig!
-        if let Some(ref live) = live_snapshot {
-            if let Some(ref xmr_rpc) = live.xmr_rpc {
-                let Some(mut view_sk_le) = swap_view_sk_le else {
-                    write_error(
-                        stream,
-                        "503 Service Unavailable",
-                        "maker missing per-swap view secret to verify XMR lock confirmations",
-                    );
-                    return;
-                };
-                let restore_height = rec_snapshot.xmr_restore_height.unwrap_or(0);
-                let watch_wallet = format!("maker-btc-watch-{}", &hex::encode(&swap_id)[..16]);
-                let mut view_sk_hex = hex::encode(&view_sk_le);
-                zeroize_bytes(&mut view_sk_le);
-                let poll_res = {
-                    let _xmr_guard = xmr_rpc_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                    let gen_res = xmr_rpc.generate_from_keys(
-                        &watch_wallet,
-                        &rec_snapshot.xmr_lock_address,
-                        "",
-                        &view_sk_hex,
-                        "",
-                        restore_height,
-                    );
-                    unsafe {
-                        zeroize_bytes(view_sk_hex.as_bytes_mut());
-                    }
-                    if let Err(e) = gen_res {
-                        Err(SwapError::Rpc(format!(
-                            "monero watch-wallet provisioning failed: {e}"
-                        )))
-                    } else {
-                        let r = poll_xmr_lock_confirmations(
-                            xmr_rpc,
-                            &rec_snapshot.xmr_lock_address,
-                            expected_xmr_piconero,
-                            live.xmr_min_confs,
-                            Duration::from_millis(50),
-                            Duration::from_secs(5),
-                        );
-                        let _ = xmr_rpc.close_wallet();
-                        r
-                    }
-                };
-                if let Err(e) = poll_res {
-                    write_error(
-                        stream,
-                        "400 Bad Request",
-                        &format!(
-                            "monero lock funding unconfirmed at {}: {e}",
-                            rec_snapshot.xmr_lock_address
-                        ),
-                    );
-                    return;
+        // Fail closed: NEVER issue a real BIP-341 BTC claim adaptor pre-signature without
+        // verifying Taker's Monero lock confirmations via a live monero-wallet-rpc backend!
+        let (live, xmr_rpc) = match live_snapshot.as_ref().and_then(|l| l.xmr_rpc.as_ref().map(|x| (l, x))) {
+            Some(pair) => pair,
+            None => {
+                write_error(
+                    stream,
+                    "503 Service Unavailable",
+                    "maker requires live monero-wallet-rpc (--xmr-rpc) to verify XMR lock confirmations before issuing live claim_presig",
+                );
+                return;
+            }
+        };
+        {
+            let Some(mut view_sk_le) = swap_view_sk_le else {
+                write_error(
+                    stream,
+                    "503 Service Unavailable",
+                    "maker missing per-swap view secret to verify XMR lock confirmations",
+                );
+                return;
+            };
+            let restore_height = rec_snapshot.xmr_restore_height.unwrap_or(0);
+            let watch_wallet = format!("maker-btc-watch-{}", &hex::encode(&swap_id)[..16]);
+            let mut view_sk_hex = hex::encode(&view_sk_le);
+            zeroize_bytes(&mut view_sk_le);
+            let poll_res = {
+                let _xmr_guard = xmr_rpc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let gen_res = xmr_rpc.generate_from_keys(
+                    &watch_wallet,
+                    &rec_snapshot.xmr_lock_address,
+                    "",
+                    &view_sk_hex,
+                    "",
+                    restore_height,
+                );
+                unsafe {
+                    zeroize_bytes(view_sk_hex.as_bytes_mut());
                 }
+                if let Err(e) = gen_res {
+                    Err(SwapError::Rpc(format!(
+                        "monero watch-wallet provisioning failed: {e}"
+                    )))
+                } else {
+                    let r = poll_xmr_lock_confirmations(
+                        xmr_rpc,
+                        &rec_snapshot.xmr_lock_address,
+                        expected_xmr_piconero,
+                        live.xmr_min_confs,
+                        Duration::from_millis(50),
+                        Duration::from_secs(5),
+                    );
+                    let _ = xmr_rpc.close_wallet();
+                    r
+                }
+            };
+            if let Err(e) = poll_res {
+                write_error(
+                    stream,
+                    "400 Bad Request",
+                    &format!(
+                        "monero lock funding unconfirmed at {}: {e}",
+                        rec_snapshot.xmr_lock_address
+                    ),
+                );
+                return;
             }
         }
 
@@ -2718,6 +2919,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         if let Some(txid) = btc_txid {
             rec.btc_funding_txid = Some(txid);
+            rec.btc_funding_broadcast = true;
         }
         if let Some(vout) = btc_vout {
             rec.btc_funding_vout = Some(vout);
@@ -3264,6 +3466,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             live_claim_presig_issued: false,
             btc_claim_dest_spk: None,
             btc_claim_fee_sats: None,
+            staged_btc_funding_raw_hex: None,
+            btc_funding_broadcast: false,
             btc_funding_txid: None,
             btc_funding_vout: None,
             btc_funding_height: None,
@@ -4172,7 +4376,36 @@ impl TakerSwapClient {
         Ok(())
     }
 
-    /// Request Maker to fund the proposed Taproot P2TR lock on Bitcoin via `POST /swap/fund_btc`.
+    /// Ask Maker to prepare (build, fund with lockUnspents, and sign WITHOUT broadcasting)
+    /// a non-malleable SegWit BTC funding transaction via `POST /swap/prepare_btc_funding`.
+    pub fn prepare_btc_funding(&self, swap_id: &[u8; 32]) -> Result<BtcFundingReceipt, SwapError> {
+        let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
+        let (code, body) = self.http_call("POST", "/swap/prepare_btc_funding", Some(&req_body))?;
+        if code != 200 {
+            return Err(SwapError::Rpc(format!(
+                "prepare_btc_funding HTTP {code}: {body}"
+            )));
+        }
+        let txid = extract_json_str(&body, "btc_funding_txid")
+            .ok_or_else(|| SwapError::Rpc("missing btc_funding_txid".to_string()))?;
+        let txid = validate_txid_hex(&txid).map_err(|m| SwapError::Rpc(m.to_string()))?;
+        let vout_u64 = extract_json_u64(&body, "btc_funding_vout")
+            .ok_or_else(|| SwapError::Rpc("missing btc_funding_vout".to_string()))?;
+        let vout = u32::try_from(vout_u64)
+            .map_err(|_| SwapError::Rpc("btc_funding_vout overflow".to_string()))?;
+        let sats = extract_json_u64(&body, "btc_funding_sats")
+            .ok_or_else(|| SwapError::Rpc("missing btc_funding_sats".to_string()))?;
+        let height = extract_json_u64(&body, "btc_funding_height");
+        Ok(BtcFundingReceipt {
+            txid,
+            vout,
+            amount_sats: sats,
+            start_height: height,
+        })
+    }
+
+    /// Request Maker to broadcast the prepared Taproot P2TR funding tx via `POST /swap/fund_btc`
+    /// (succeeds only after `POST /swap/refund_presig` has verified Taker's refund adaptor).
     pub fn request_btc_funding(&self, swap_id: &[u8; 32]) -> Result<BtcFundingReceipt, SwapError> {
         let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
         let (code, body) = self.http_call("POST", "/swap/fund_btc", Some(&req_body))?;
@@ -4450,28 +4683,21 @@ impl TakerSwapClient {
             ));
         }
 
-        // Request Maker BTC lock funding and enforce F2 (BTC confirmed BEFORE XMR moves!).
-        let btc_funding = self.request_btc_funding(&proposal.swap_id)?;
-        let verified_btc = verify_btc_lock_confirmed(
-            &params.btc_rpc,
-            &btc_funding.txid,
-            btc_funding.vout,
-            &expected_desc.script_pubkey,
-            quote.btc_amount_sats,
-            params.btc_min_confs.max(1),
-            params.poll_interval,
-            params.timeout,
-        )?;
-
-        // Sign and register the dual-key CSV refund adaptor pre-signature before moving any XMR.
-        let funding_outpoint = OutPoint::from_display_hex(&btc_funding.txid, btc_funding.vout)
-            .map_err(|e| SwapError::InvalidState(format!("invalid btc_funding_txid: {e}")))?;
+        // Safe 2-phase funding order:
+        // 1. Maker builds & signs a non-malleable SegWit BTC funding tx WITHOUT broadcasting.
+        // 2. Taker signs & registers the dual-key CSV refund adaptor pre-signature over that
+        //    exact staged (txid, vout) so Maker can never have BTC permanently burned.
+        // 3. Maker broadcasts the exact staged funding tx via `POST /swap/fund_btc`.
+        // 4. Taker verifies on-chain BTC confirmation BEFORE moving any XMR (F2).
+        let staged_btc = self.prepare_btc_funding(&proposal.swap_id)?;
+        let funding_outpoint = OutPoint::from_display_hex(&staged_btc.txid, staged_btc.vout)
+            .map_err(|e| SwapError::InvalidState(format!("invalid staged btc_funding_txid: {e}")))?;
         let maker_refund_dest_spk = p2tr_spk_from_xonly(&quote.maker_refund_xonly);
         let mut leg_for_refund = BitcoinTaprootLeg {
             descriptor: expected_desc.clone(),
             funding_outpoint,
             funding_amount_sats: quote.btc_amount_sats,
-            funding_confirmations: verified_btc.confirmations,
+            funding_confirmations: 0,
             min_confs: params.btc_min_confs.max(1),
             claim_dest_script_pubkey: params.btc_claim_dest_spk.clone(),
             refund_dest_script_pubkey: maker_refund_dest_spk.clone(),
@@ -4494,6 +4720,25 @@ impl TakerSwapClient {
         taker_refund_sk.zeroize();
         let refund_presig = refund_presig?;
         self.submit_refund_presig(&proposal.swap_id, &taker_refund_xonly, &refund_presig)?;
+
+        let btc_funding = self.request_btc_funding(&proposal.swap_id)?;
+        if btc_funding.txid != staged_btc.txid || btc_funding.vout != staged_btc.vout {
+            return Err(SwapError::InvalidProof(format!(
+                "maker broadcast btc funding {}:{} != prepared {}:{}",
+                btc_funding.txid, btc_funding.vout, staged_btc.txid, staged_btc.vout
+            )));
+        }
+        let verified_btc = verify_btc_lock_confirmed(
+            &params.btc_rpc,
+            &btc_funding.txid,
+            btc_funding.vout,
+            &expected_desc.script_pubkey,
+            quote.btc_amount_sats,
+            params.btc_min_confs.max(1),
+            params.poll_interval,
+            params.timeout,
+        )?;
+        leg_for_refund.funding_confirmations = verified_btc.confirmations;
 
         let mut t_be = secret.to_secp_scalar().to_be_bytes();
 

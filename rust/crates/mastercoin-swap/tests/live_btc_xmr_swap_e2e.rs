@@ -98,6 +98,8 @@ struct MockBtcNode {
     /// txid -> (spk_hex, value_sats, spent, confs, raw_hex)
     utxos: HashMap<String, (String, u64, bool, u64, String)>,
     claim_txs: HashMap<String, (String, u64)>, // txid -> (raw_hex, confs)
+    prepared_txs: HashMap<String, (String, u64, String)>, // txid -> (spk_hex, sats, raw_hex)
+    prepare_count: usize,
     send_count: usize,
 }
 
@@ -161,6 +163,59 @@ fn spawn_mock_btc_and_xmr(
         if body.contains(r#""method":"getblockcount""#) {
             return format!(r#"{{"result":{},"error":null,"id":"mastercoin-swap"}}"#, st.height);
         }
+        if body.contains(r#""method":"createrawtransaction""#) {
+            // params: [[],{"<addr>":<btc>}] -> first quoted string in params is the target address
+            let addr_str = json_str_arg(body, 0).expect("createrawtransaction addr");
+            let parsed = Address::parse(&addr_str).expect("valid lock addr");
+            let spk = parsed.script_pubkey();
+            st.prepare_count += 1;
+            let mut prev_txid =
+                sha256(format!("btc-prep-{}-{}", st.prepare_count, addr_str).as_bytes());
+            prev_txid[0] ^= st.prepare_count as u8;
+            let unsigned_tx = Transaction {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: prev_txid,
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffe,
+                    witness: Vec::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: btc_amount_sats,
+                    script_pubkey: spk,
+                }],
+                lock_time: 0,
+            };
+            let raw_hex = hex::encode(&unsigned_tx.serialize_legacy());
+            return format!(r#"{{"result":"{raw_hex}","error":null,"id":"mastercoin-swap"}}"#);
+        }
+        if body.contains(r#""method":"fundrawtransaction""#) {
+            let unsigned_hex = json_str_arg(body, 0).expect("fundrawtransaction hex");
+            return format!(
+                r#"{{"result":{{"hex":"{unsigned_hex}","fee":0.00000500,"changepos":-1}},"error":null,"id":"mastercoin-swap"}}"#
+            );
+        }
+        if body.contains(r#""method":"signrawtransactionwithwallet""#) {
+            let funded_hex = json_str_arg(body, 0).expect("signrawtransactionwithwallet hex");
+            let raw_bytes = hex::decode(&funded_hex).expect("valid funded hex");
+            let mut tx = Transaction::deserialize(&raw_bytes).expect("valid tx");
+            // Attach a SegWit witness item so the txid is BIP-141/341 non-malleable.
+            for inp in &mut tx.inputs {
+                inp.witness = vec![vec![0x30u8; 64]];
+            }
+            let signed_hex = hex::encode(&tx.serialize());
+            let txid = tx.txid_hex();
+            let spk_hex = hex::encode(&tx.outputs[0].script_pubkey);
+            let sats = tx.outputs[0].value;
+            st.prepared_txs
+                .insert(txid, (spk_hex, sats, signed_hex.clone()));
+            return format!(
+                r#"{{"result":{{"hex":"{signed_hex}","complete":true}},"error":null,"id":"mastercoin-swap"}}"#
+            );
+        }
         if body.contains(r#""method":"sendtoaddress""#) {
             let addr_str = json_str_arg(body, 0).expect("sendtoaddress addr");
             let parsed = Address::parse(&addr_str).expect("valid lock addr");
@@ -219,6 +274,12 @@ fn spawn_mock_btc_and_xmr(
             let raw_bytes = hex::decode(&raw_hex).expect("valid raw tx hex");
             let tx = Transaction::deserialize(&raw_bytes).expect("valid serialized bitcoin tx");
             let txid = tx.txid_hex();
+            if let Some((spk_hex, sats, _)) = st.prepared_txs.remove(&txid) {
+                st.send_count += 1;
+                st.utxos
+                    .insert(txid.clone(), (spk_hex, sats, false, 2, raw_hex));
+                return format!(r#"{{"result":"{txid}","error":null,"id":"mastercoin-swap"}}"#);
+            }
             if let Some(inp) = tx.inputs.first() {
                 let spent_txid = inp.previous_output.display_txid();
                 if let Some(entry) = st.utxos.get_mut(&spent_txid) {
@@ -617,3 +678,162 @@ fn test_mastercoin_swap_cli_quote_live_taker_fail_closed_and_watchtower() {
     let _ = std::fs::remove_dir_all(&maker_journal_dir);
     let _ = std::fs::remove_dir_all(&taker_journal_dir);
 }
+
+#[test]
+fn test_fund_btc_refused_before_refund_presig_and_claim_presig_requires_xmr_rpc() {
+    use mastercoin_swap::daemon::{compute_swap_id, verify_maker_share_conveyance};
+    use mastercoin_swap::dleq::{
+        generate_adaptor_secret, prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS,
+    };
+    use mastercoin_swap::secp340::agg_internal_xonly;
+    use mastercoin_swap::taproot_leg::{
+        presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor,
+    };
+
+    let btc_amount_sats = 100_000u64;
+    let xmr_amount_piconero = 500_000_000_000u64;
+    let (btc_mock, _xmr_mock, btc_state, _xmr_state) =
+        spawn_mock_btc_and_xmr(btc_amount_sats, 10, 6);
+
+    let maker_journal_dir = unique_temp_dir("mc-adv-maker");
+    let maker_journal = SwapJournal::open(&maker_journal_dir).unwrap();
+
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"adv-maker-internal"));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"adv-maker-refund"));
+    let view_sk_scalar = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"adv-maker-view")));
+
+    let cfg = MakerConfig {
+        internal_sk,
+        refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+        xmr_view_pk: ed_point_to_bytes(ed_mul_g_ct(view_sk_scalar)),
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
+        btc_network: TaprootNetwork::Regtest,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats,
+        xmr_amount_piconero,
+        csv_refund_blocks: SAFE_CSV_BLOCKS,
+        context: "mastercoin-swap:adv-e2e:v1".to_string(),
+    };
+    // Configure live btc_rpc WITHOUT xmr_rpc to test BOTH critical invariants:
+    // 1. POST /swap/fund_btc MUST fail closed (409) before refund_presig is registered (0 BTC broadcast!).
+    // 2. POST /swap/claim_presig MUST fail closed (503) when xmr_rpc is None.
+    let live_backend = MakerLiveBackend {
+        journal: Some(maker_journal),
+        btc_rpc: Some(BitcoinRpcClient::new(btc_mock.addr.clone())),
+        xmr_rpc: None,
+        refund_sk: Some(refund_sk),
+        xmr_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
+        xmr_claim_dest_address: None,
+        btc_min_confs: 6,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+    let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live_backend).unwrap();
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+
+    let quote = client.fetch_quote().unwrap();
+    let (secret, t_secp, t_ed) = generate_adaptor_secret();
+    let (_p_secp, _p_ed, proof) =
+        prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
+    let placeholder_sighash = sha256(b"adv-placeholder-sighash");
+    let commitment = compute_swap_id(&t_secp, &t_ed, &placeholder_sighash);
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"adv-taker-refund"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+
+    let proposal = client
+        .propose_swap(
+            &commitment,
+            &t_secp,
+            &t_ed,
+            &proof,
+            &placeholder_sighash,
+            &taker_refund_xonly,
+        )
+        .unwrap();
+
+    // Attack 1a: Calling /swap/fund_btc right after /swap/propose MUST fail closed (409) with 0 BTC sent.
+    let err_no_prep = client
+        .request_btc_funding(&proposal.swap_id)
+        .expect_err("fund_btc before refund_presig MUST be rejected");
+    assert!(err_no_prep.to_string().contains("409"), "got: {err_no_prep}");
+    assert_eq!(btc_state.lock().unwrap().send_count, 0);
+    assert!(btc_state.lock().unwrap().utxos.is_empty());
+
+    // Step 1: Prepare non-malleable SegWit funding tx WITHOUT broadcasting.
+    let staged = client.prepare_btc_funding(&proposal.swap_id).unwrap();
+    assert_eq!(btc_state.lock().unwrap().send_count, 0, "prepare MUST NOT broadcast BTC");
+    assert!(btc_state.lock().unwrap().utxos.is_empty());
+
+    // Attack 1b: Calling /swap/fund_btc after prepare but STILL before refund_presig MUST fail (409).
+    let err_no_presig = client
+        .request_btc_funding(&proposal.swap_id)
+        .expect_err("fund_btc before refund_presig MUST be rejected even after prepare");
+    assert!(err_no_presig.to_string().contains("409"), "got: {err_no_presig}");
+    assert_eq!(btc_state.lock().unwrap().send_count, 0);
+
+    // Step 2: Register valid dual-key refund adaptor pre-signature over staged (txid, vout).
+    let t_pt = mul_g_ct(secret.to_secp_scalar());
+    let agg_x = agg_internal_xonly(&quote.maker_internal_xonly, t_pt).unwrap();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        quote.btc_network,
+        agg_x,
+        quote.maker_refund_xonly,
+        taker_refund_xonly,
+        quote.csv_refund_blocks,
+    )
+    .unwrap();
+    let maker_refund_spk = Address {
+        network: Network::Regtest,
+        kind: AddressKind::P2tr(quote.maker_refund_xonly),
+    }
+    .script_pubkey();
+    let leg = BitcoinTaprootLeg {
+        descriptor: desc,
+        funding_outpoint: OutPoint::from_display_hex(&staged.txid, staged.vout).unwrap(),
+        funding_amount_sats: quote.btc_amount_sats,
+        funding_confirmations: 0,
+        min_confs: 1,
+        claim_dest_script_pubkey: maker_refund_spk.clone(),
+        refund_dest_script_pubkey: maker_refund_spk.clone(),
+        fee_sats: 500,
+        adaptor_point: t_pt,
+        adaptor_presig: proposal.presig.clone(),
+        maker_refund_sk: None,
+        agg_internal_claim: true,
+    };
+    let refund_sighash = leg.refund_sighash().unwrap();
+    let verified_maker_share =
+        verify_maker_share_conveyance(&proposal, quote.context.as_bytes()).unwrap();
+    let refund_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        verified_maker_share,
+        &refund_sighash,
+        &sha256(b"adv-refund-nonce"),
+    )
+    .unwrap();
+    client
+        .submit_refund_presig(&proposal.swap_id, &taker_refund_xonly, &refund_presig)
+        .unwrap();
+
+    // Now /swap/fund_btc succeeds and broadcasts the exact staged SegWit txid.
+    let funded = client.request_btc_funding(&proposal.swap_id).unwrap();
+    assert_eq!(funded.txid, staged.txid);
+    assert_eq!(btc_state.lock().unwrap().send_count, 1);
+
+    // Attack 2: Register a bogus xmr_lock_txid and call /swap/claim_presig when xmr_rpc is None.
+    // Maker MUST fail closed with 503 Service Unavailable!
+    let fake_xmr_txid = hex::encode(&sha256(b"fake-xmr-txid"));
+    client
+        .notify_funding(&proposal.swap_id, None, Some((&fake_xmr_txid, Some(1_500_000))))
+        .unwrap();
+    let claim_err = client
+        .request_claim_presig(&proposal.swap_id, &maker_refund_spk, 500)
+        .expect_err("claim_presig MUST fail closed when xmr_rpc is None");
+    assert!(
+        claim_err.to_string().contains("503"),
+        "expected 503 Service Unavailable, got: {claim_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&maker_journal_dir);
+}
+
