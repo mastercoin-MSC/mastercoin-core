@@ -71,7 +71,11 @@ fn mobile_ffi_zero_fee_batcher_settle_now_mcpm2_and_tor_isolation() {
         ..BatcherConfig::default()
     };
     let seq = Arc::new(Mutex::new(ZeroFeeSequencer::new(cfg).unwrap()));
-    seq.lock().unwrap().fund_sponsor_pot(5_000).unwrap();
+    {
+        let mut s = seq.lock().unwrap();
+        s.fund_sponsor_pot(5_000).unwrap();
+        s.approve_l1_shield_deposit([0x44u8; 36]).unwrap();
+    }
     let mut srv =
         spawn_batcher_server("127.0.0.1:0", seq, Some("mobile-admin-tok".to_string())).unwrap();
     let addr = srv.addr.to_string();
@@ -162,19 +166,37 @@ fn mobile_ffi_zero_fee_batcher_settle_now_mcpm2_and_tor_isolation() {
     let cm_hex = json_str(&sealed, "commitment_hex").unwrap();
     let tvk_hex = json_str(&sealed, "tvk_hex").unwrap();
 
-    // Bob scans -> matched
+    // Bob scans with verified commitment opening -> matched
     let bob_scan = call_c(
         mastercoin_mobile_mcpm2_scan,
         &format!(
-            r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
+            r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","recipient_pk_hash_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
             hex::encode(&bob_vsk),
             hex::encode(&bob_vpk),
+            hex::encode(&bob_pk_hash.to_bytes()),
             cm_hex,
             env_hex
         ),
     );
     assert!(bob_scan.contains("\"matched\":true"), "bob_scan: {bob_scan}");
     assert!(bob_scan.contains("\"amount\":77000000"), "bob_scan: {bob_scan}");
+
+    // Verified scan rejects wrong recipient_pk_hash even with Bob's valid view_sk
+    let wrong_pk_scan = call_c(
+        mastercoin_mobile_mcpm2_scan,
+        &format!(
+            r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","recipient_pk_hash_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
+            hex::encode(&bob_vsk),
+            hex::encode(&bob_vpk),
+            hex::encode(&StarkDigest([9, 9, 9, 9, 9, 9, 9, 9]).to_bytes()),
+            cm_hex,
+            env_hex
+        ),
+    );
+    assert!(
+        wrong_pk_scan.contains("\"matched\":false"),
+        "verified scan must reject mismatched commitment opening: {wrong_pk_scan}"
+    );
 
     // Janus replay with Carol's vpk fails even with Bob's view_sk
     let janus_scan = call_c(
