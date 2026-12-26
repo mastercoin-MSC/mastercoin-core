@@ -35,6 +35,9 @@ pub mod poseidon2_merkle_air;
 pub mod proof_inspect;
 pub mod prover;
 pub mod public_inputs;
+pub mod recursive_fri_air;
+pub mod recursive_ood_air;
+pub mod recursive_sponge_air;
 pub mod sha256;
 pub mod verifier;
 pub mod witness;
@@ -70,6 +73,23 @@ pub use poseidon2_merkle_air::{
 };
 pub use prover::prove_private_transfer;
 pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};
+pub use recursive_fri_air::{
+    build_fri_fold_air_trace, build_fri_fold_periodic_columns, build_fri_fold_public_inputs,
+    extract_real_inner_fri_fold_chains, fold_binary_native, fri_fold_trace_height,
+    prove_fri_fold_batch, tree_fold_native, verify_fri_fold_batch,
+    verify_fri_fold_opening_native, verify_fri_fold_round_native,
+    verify_fri_quotient_opening_native, FriFoldAir, FriFoldBatchClaim, FriFoldChainClaim,
+    FriFoldExtraction, FriFoldOpening, FriFoldRound, FriQuotientOpening, FriQuotientStep,
+    FRI_FOLD_AIR_WIDTH, FRI_FOLD_NUM_PERIODIC, FRI_FOLD_PUBLIC_INPUTS_LEN, MAX_FRI_FOLD_STEPS,
+};
+pub use recursive_ood_air::{
+    extract_inner_ood_claim, prove_recursive_ood_batch, verify_ood_claim_native,
+    verify_recursive_ood_batch, RecursiveOodAir, RecursiveOodClaim,
+};
+pub use recursive_sponge_air::{
+    execute_duplex_sponge_native, prove_duplex_sponge_batch, record_inner_proof_sponge_transcript,
+    verify_duplex_sponge_batch, DuplexSpongeAir, DuplexSpongeStep, DuplexSpongeTranscript,
+};
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
 pub use witness::{
     fold_merkle_path, keypair_from_seed, statement_for_witness, InputNoteWitness, NoteTree,
