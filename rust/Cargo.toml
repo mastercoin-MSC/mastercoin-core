@@ -19,6 +19,9 @@ members = [
     "crates/mastercoin-consensus-ffi",
     "crates/mastercoin-private-sender",
 ]
+exclude = [
+    "crates/mastercoin-shielded/fuzz",
+]
 
 [workspace.package]
 version = "0.1.0"
