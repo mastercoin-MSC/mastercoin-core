@@ -6,9 +6,9 @@
 specification this plan sequences the delivery of.
 
 Sequenced plan adopted 11 Dec 2026 (the maintainers), reassessed 13 Dec 2026
-against the live `main` tree. Each item names its status and its
-gate. The base line is `main` (Bitcoin Core 24.1, v0.12.0.1
-consensus rules); the stable v0.12.0.1 reference is
+and synced 26 Dec 2026 against the live `main` tree (`2ecc2071c`). Each item
+names its status and its gate. The base line is `main` (Bitcoin Core 24.1,
+v0.12.0.1 consensus rules); the stable v0.12.0.1 reference is
 `muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ `4c2d24bb`.
 
 Stewardship: as of December 2026 the `mastercoin-MSC` organization is
@@ -176,12 +176,12 @@ issue #70.
    capturing `omni_getcurrentconsensushash` checkpoints as the authoritative
    consensus oracle against v0.12.0.1. Gate: replay reaches tip;
    consensus hashes published with the release notes. (Status,
-   18 Dec 2026: a full reparse to tip completed on 17 Dec 2026 with
+   26 Dec 2026: a full reparse to tip completed on 17 Dec 2026 with
    zero mismatches against the embedded checkpoints
-   (design/FAST-SYNC-STATE-SNAPSHOT.md §2). Oracle publication is
-   held pending a consensus-hash cross-check (issue #449); that
-   cross-check is in motion (issue #425). The oracle is published
-   only once the cross-check completes.)
+   (design/FAST-SYNC-STATE-SNAPSHOT.md §2), and the Rust indexer
+   differential harness (issue #449) is closed. Oracle publication
+   remains held pending the verified state snapshot & cross-check
+   (issue #425); the oracle is published only once that completes.)
 
 *(Note: `port/core-v32.1`, whose Stage 1 CMake baseline landed at
 `de927bbe`, is tracked as a secondary C++ maintenance line rather than a
@@ -269,17 +269,17 @@ maintainer height decision. Activation sequence:
    behind both.)
 9. **Quantum-Safe Bitcoin (QSB) spend authorization (issues #41, #65).**
    Core QSB recognition, Bech32 addressing (`qs1`/`qst1`/`qsrt1`), and
-   wallet/pregen/RPC tooling are landed on `maintained` (PRs #108,
-   #110), and the full-script `QSBHash` security hardening has since
-   landed (PR #97). Mastercoin-Qt QSB extensions — 2-helper spends
-   with fail-closed Class C sender handling — merged 13 Dec 2026
-   (PR #143), as did durable encrypted `wallet.dat` persistence for
-   QSB key material (PR #150); `QSB_BLOCK` remains
-   `NEVER_ACTIVATED_BLOCK` on mainnet.
-   Gate: complete the pre-mainnet security & consensus audit
-   remediation (issue #118) and execute the first on-chain QSB
-   milestone (#65). A gated Class C sender rule is a separate open
-   proposal (issue #162), deliberately not part of this gate.
+   wallet/pregen/RPC tooling are landed on `main` (PRs #108, #110),
+   full-script `QSBHash` security hardening landed in PR #97,
+   Mastercoin-Qt QSB extensions (2-helper spends with fail-closed Class C
+   sender handling) merged 13 Dec 2026 (PR #143), durable encrypted
+   `wallet.dat` persistence for QSB key material merged in PR #150,
+   the standalone `mastercoin-pqsb` crate is on `main`, and the
+   pre-mainnet security & consensus audit remediation (issue #118) is
+   closed; `QSB_BLOCK` remains `NEVER_ACTIVATED_BLOCK` on mainnet.
+   Gate: execute the first on-chain QSB milestone (#65). A gated Class C
+   sender rule is a separate open proposal (issue #162), deliberately
+   not part of this gate.
 10. **L1 fee friction & approved feature activations.**
     - Native SegWit (`WITNESS_V0_BLOCK`), Taproot (`WITNESS_V1_BLOCK`),
       and 3× dust multiplier review to cut L1 lockup and vsize costs.
@@ -317,14 +317,20 @@ maintainer height decision. Activation sequence:
     before refund maturity). `OMNILAB-EVAL.md` §1 rejected OmniBOLT
     (frozen LND v0.14.2); the shielded federation pool is the shipped
     architecture.
-    - **Built on `maintained`:** `ShieldedPoolServer`,
-      `ShieldedWalletServer`, 2-of-3 operator quorum, encrypted wallet
-      store, SOCKS5/Tor transport, shuffled epoch batching, recency-
-      weighted decoy sampling, peg-out decorrelation, L1 bridge watcher,
-      and adversarial fuzz harness (PRs #101, #104, #112, #115).
-    - **Remaining gate:** external/adversarial cryptography & operator
-      security audit (`doc/mastercoin/PRIVACY-HARDENING-AUDIT.md`) +
-      live testnet/signet multi-operator pilot before any real-funds use.
+    - **Built on `main`:** `ShieldedPoolServer`, `ShieldedWalletServer`,
+      2-of-3 operator quorum, encrypted wallet store, SOCKS5/Tor
+      transport, shuffled epoch batching, recency-weighted decoy
+      sampling, peg-out decorrelation, L1 bridge watcher, adversarial
+      fuzz harness (PRs #101, #104, #112, #115), reorg reserve rollback
+      (PR #795), and Audit Wave 1B hardening (PR #815). For the approved
+      consensus-enforced STARK pool direction, `mastercoin-stark`,
+      `mastercoin-ledger-core`, `mastercoin-consensus-ffi`, and
+      `mastercoin-private-sender` are also landed on `main` (double-gated
+      OFF via `NEVER_ACTIVATED_BLOCK` on mainnet).
+    - **Remaining gate:** complete Audit Waves 1/2 + external/adversarial
+      cryptography & operator security audit
+      (`doc/mastercoin/PRIVACY-HARDENING-AUDIT.md`) and live
+      testnet/signet pilot (issues #307, #751) before any real-funds use.
 
 ## Phase 5 — Real economy & L1 independence (in progress)
 
@@ -336,25 +342,33 @@ maintainer height decision. Activation sequence:
     while the issuer's compliance desk uses programmable, time-boxed
     disclosure rules (issue #307), settled on Bitcoin. Gate: one live
     issuer pilot.
-14. **DEX & trustless atomic swaps (issue #30).**
-    - **(a) MetaDEx UX:** live 128-bit quote simulator and gasless Type
-      25 swap flow shipped in `mastercoin-sponsor` + `mastercoin-desktop`.
-    - **(b) BTC/MSC ↔ XMR adaptor swaps (`mastercoin-swap`):**
-      cross-curve DLEQ, Taproot/P2WSH adaptor scripts, hardened 128-
-      round CT proofs, and Monero RPC integration merged on `maintained`
-      (PRs #74, #76, #98, #103; audit in
-      `doc/mastercoin/M8-SECURITY-AUDIT.md`).
-      **Remaining gate:** live Signet ↔ Stagenet end-to-end atomic swap
-      + abort/refund acceptance run (issue #30).
-    - **(c) External venue routes (e.g. Hyperliquid):** deferred until
-      Steps 13 and 14(b) ship; do not let a bridged listing lock the
-      architecture by sunk cost.
+14. **DEX & trustless atomic swaps (issues #30, #779, #806).**
+    - **(a) MetaDEx UX & Easy Exchange:** live 128-bit quote simulator,
+      gasless Type 25 swap flow (`mastercoin-sponsor` +
+      `mastercoin-desktop`), universal payment URIs (PRs #787, #794),
+      and the privacy-preserving Easy Exchange engine (PR #797) are
+      shipped on `main`.
+    - **(b) Trustless atomic swaps (`mastercoin-swap`):**
+      BTC/MSC ↔ XMR cross-curve DLEQ, Taproot/P2WSH adaptor scripts,
+      hardened 128-round CT proofs, and Monero RPC integration are
+      shipped on `main` (issue #30 closed; audit in
+      `doc/mastercoin/M8-SECURITY-AUDIT.md`), alongside Watchtower,
+      Pay-by-Intent, Stealth Route, Lightning BOLT-11 submarine swaps
+      (PR #801), and Legacy UTXO HTLC legs (PR #802). Multi-chain
+      expansion (issue #779 — EVM, Solana, Clearinghouse, Tor Private
+      Link) and unified wallet suite scaffolding (issue #806 — universal
+      importer, WASM/PWA, native Android/iOS Keychain/Keystore, MCP)
+      are in active PR review.
+    - **(c) External venue routes (e.g. Hyperliquid):** zero-tollman
+      scaffolding is in review (PR #817 / issue #816); live production
+      routing stays gated behind Steps 13 and 14(b) so no bridged venue
+      locks the architecture by sunk cost.
 15. **Standalone Rust L1 indexer (retiring the C++ Bitcoin Core fork
-    tax).** Once the Stage 0 `omni_getcurrentconsensushash` mainnet oracle is
-    published, build a standalone `std`-only Rust Omni indexer talking
-    to unmodified upstream `bitcoind` via RPC/ZMQ (reusing
-    `mastercoin-wire`), differentially verified block-for-block against
-    the Stage 0 consensus-hash oracle.
+    tax).** `mastercoin-indexer` is built on `main` and its differential
+    verification harness (issue #449) is closed. Once the Stage 0
+    `omni_getcurrentconsensushash` mainnet oracle is published
+    (issue #425), verify the standalone `std`-only Rust Omni indexer
+    block-for-block against unmodified upstream `bitcoind` via RPC/ZMQ.
 
 ## Rust-first architecture policy (adopted 11 Dec 2026)
 
@@ -362,12 +376,14 @@ maintainer height decision. Activation sequence:
   `src/omnicore/` remains the reference L1 engine while 24.1 ships and
   Stage 0 mainnet replay completes.
 - **All new Mastercoin layers are `std`-only Rust:** Zero external
-  `crates.io` dependencies across the 12 workspace crates under
-  `rust/crates/` (`mastercoin-wire`, `mastercoin-tx`,
-  `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-issuer`,
-  `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-shielded`,
-  `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`,
-  `mastercoin-mobile-ffi`) plus `contrib/mastercoin/poc-rs/`.
+  `crates.io` dependencies across the 17 workspace crates under
+  `rust/crates/` (`mastercoin-consensus-ffi`, `mastercoin-desktop`,
+  `mastercoin-escrow`, `mastercoin-indexer`, `mastercoin-issuer`,
+  `mastercoin-ledger-core`, `mastercoin-mcp`, `mastercoin-mobile-ffi`,
+  `mastercoin-pqsb`, `mastercoin-private-sender`, `mastercoin-proxy`,
+  `mastercoin-shielded`, `mastercoin-sponsor`, `mastercoin-stark`,
+  `mastercoin-swap`, `mastercoin-tx`, `mastercoin-wire`) plus
+  `contrib/mastercoin/poc-rs/`.
 
 ## Standing gates
 
