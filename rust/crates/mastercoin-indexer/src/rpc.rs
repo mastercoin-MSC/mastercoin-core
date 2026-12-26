@@ -4,9 +4,11 @@
 //! upstream `bitcoind`) so every transaction's raw hex AND `vin[0].prevout.scriptPubKey.hex`
 //! arrive in a single RPC roundtrip per block.
 
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use mastercoin_wire::{hex, Network, Transaction};
 
@@ -14,25 +16,66 @@ use crate::parse::{is_allowed_input_type, parse_class_c_tx, script_pubkey_to_add
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cap for full 4MB blocks in JSON
 
-#[derive(Debug, Clone)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[derive(Clone)]
 pub struct BitcoinRpcClient {
     pub addr: SocketAddr,
     auth_header: String,
     timeout: Duration,
 }
 
+impl fmt::Debug for BitcoinRpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitcoinRpcClient")
+            .field("addr", &self.addr)
+            .field("auth_header", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl Drop for BitcoinRpcClient {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.auth_header).into_bytes();
+        zeroize_bytes(&mut bytes);
+    }
+}
+
 impl BitcoinRpcClient {
     pub fn new(addr: SocketAddr, rpc_user: &str, rpc_pass: &str) -> Self {
         let creds = format!("{}:{}", rpc_user, rpc_pass);
         let b64 = base64_encode(creds.as_bytes());
+        let mut creds_bytes = creds.into_bytes();
+        zeroize_bytes(&mut creds_bytes);
+        let auth_header = format!("Basic {}", b64);
+        let mut b64_bytes = b64.into_bytes();
+        zeroize_bytes(&mut b64_bytes);
         Self {
             addr,
-            auth_header: format!("Basic {}", b64),
+            auth_header,
             timeout: Duration::from_secs(30),
         }
     }
 
     pub fn call(&self, method: &str, params_json: &str) -> Result<String, String> {
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!("invalid JSON-RPC method name '{}'", method));
+        }
+        if self.auth_header.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("RPC auth header contains invalid control characters".to_string());
+        }
+        let t0 = Instant::now();
         let body = format!(
             "{{\"jsonrpc\":\"1.0\",\"id\":\"mc-idx\",\"method\":\"{}\",\"params\":{}}}",
             method, params_json
@@ -48,46 +91,32 @@ impl BitcoinRpcClient {
             .map_err(|e| format!("RPC connect {} failed: {}", self.addr, e))?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("RPC write failed: {}", e))?;
+        let write_res = stream.write_all(req.as_bytes()).and_then(|_| stream.flush());
+        let mut req_bytes = req.into_bytes();
+        zeroize_bytes(&mut req_bytes);
+        write_res.map_err(|e| format!("RPC write failed: {}", e))?;
 
         let mut raw = Vec::with_capacity(8192);
         let mut chunk = [0u8; 8192];
         loop {
+            let remaining = self.timeout.saturating_sub(t0.elapsed());
+            if remaining.is_zero() {
+                return Err("RPC response exceeded wall-clock timeout".to_string());
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
             let n = stream
                 .read(&mut chunk)
                 .map_err(|e| format!("RPC read failed: {}", e))?;
             if n == 0 {
                 break;
             }
-            if raw.len() + n > MAX_RPC_RESPONSE_BYTES {
+            if raw.len().saturating_add(n) > MAX_RPC_RESPONSE_BYTES {
                 return Err("RPC response exceeded 32 MiB cap".to_string());
             }
             raw.extend_from_slice(&chunk[..n]);
         }
 
-        let header_end = find_subslice(&raw, b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response from RPC".to_string())?;
-        let header_str = std::str::from_utf8(&raw[..header_end])
-            .map_err(|_| "non-UTF8 HTTP headers from RPC".to_string())?;
-        let status_line = header_str.lines().next().unwrap_or("");
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let body_bytes = &raw[header_end + 4..];
-        let is_chunked = header_str
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked");
-        let assembled_bytes = if is_chunked {
-            decode_chunked_bytes(body_bytes)?
-        } else {
-            body_bytes.to_vec()
-        };
-        let decoded_body = String::from_utf8(assembled_bytes)
-            .map_err(|_| "non-UTF8 JSON body from RPC".to_string())?;
+        let (status_code, decoded_body) = parse_rpc_http_response(&raw, MAX_RPC_RESPONSE_BYTES)?;
 
         if status_code != 200 {
             return Err(format!(
@@ -98,7 +127,7 @@ impl BitcoinRpcClient {
             ));
         }
         if let Some(err_val) = extract_top_level_json_raw(&decoded_body, "error") {
-            if !err_val.starts_with("null") {
+            if !is_exact_json_null(err_val.as_bytes()) {
                 return Err(format!("RPC {} error: {}", method, decoded_body.trim()));
             }
         }
@@ -108,6 +137,10 @@ impl BitcoinRpcClient {
     /// Forward a raw JSON-RPC request body to the upstream Bitcoin Core node and return
     /// `(http_status_code, decoded_json_body)` without re-encoding.
     pub fn forward_raw(&self, body: &[u8]) -> Result<(u16, String), String> {
+        if self.auth_header.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("RPC auth header contains invalid control characters".to_string());
+        }
+        let t0 = Instant::now();
         let header = format!(
             "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.addr,
@@ -118,48 +151,35 @@ impl BitcoinRpcClient {
             .map_err(|e| format!("RPC connect {} failed: {}", self.addr, e))?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
-        stream
+        let write_res = stream
             .write_all(header.as_bytes())
             .and_then(|_| stream.write_all(body))
-            .map_err(|e| format!("RPC forward write failed: {}", e))?;
+            .and_then(|_| stream.flush());
+        let mut hdr_bytes = header.into_bytes();
+        zeroize_bytes(&mut hdr_bytes);
+        write_res.map_err(|e| format!("RPC forward write failed: {}", e))?;
 
         let mut raw = Vec::with_capacity(4096);
         let mut chunk = [0u8; 8192];
         loop {
+            let remaining = self.timeout.saturating_sub(t0.elapsed());
+            if remaining.is_zero() {
+                return Err("RPC forward response exceeded wall-clock timeout".to_string());
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
             let n = stream
                 .read(&mut chunk)
                 .map_err(|e| format!("RPC forward read failed: {}", e))?;
             if n == 0 {
                 break;
             }
-            if raw.len() + n > MAX_RPC_RESPONSE_BYTES {
+            if raw.len().saturating_add(n) > MAX_RPC_RESPONSE_BYTES {
                 return Err("RPC response exceeded 32 MiB cap".to_string());
             }
             raw.extend_from_slice(&chunk[..n]);
         }
 
-        let header_end = find_subslice(&raw, b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response from upstream RPC".to_string())?;
-        let header_str = std::str::from_utf8(&raw[..header_end])
-            .map_err(|_| "non-UTF8 HTTP headers from upstream RPC".to_string())?;
-        let status_line = header_str.lines().next().unwrap_or("");
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(502);
-        let body_bytes = &raw[header_end + 4..];
-        let is_chunked = header_str
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked");
-        let assembled_bytes = if is_chunked {
-            decode_chunked_bytes(body_bytes)?
-        } else {
-            body_bytes.to_vec()
-        };
-        let decoded_body = String::from_utf8(assembled_bytes)
-            .map_err(|_| "non-UTF8 JSON body from upstream RPC".to_string())?;
-        Ok((status_code, decoded_body))
+        parse_rpc_http_response(&raw, MAX_RPC_RESPONSE_BYTES)
     }
 
     pub fn get_block_count(&self) -> Result<u32, String> {
@@ -495,9 +515,73 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn is_exact_json_null(rest: &[u8]) -> bool {
+    if !rest.starts_with(b"null") {
+        return false;
+    }
+    match rest.get(4) {
+        None => true,
+        Some(b) => matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'),
+    }
+}
+
+pub(crate) fn parse_rpc_http_response(
+    raw: &[u8],
+    max_body_bytes: usize,
+) -> Result<(u16, String), String> {
+    let header_end = find_subslice(raw, b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from RPC".to_string())?;
+    let header_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| "non-UTF8 HTTP headers from RPC".to_string())?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    if status_line.contains('\r') || status_line.contains('\n') {
+        return Err("bare CR/LF in RPC HTTP status line".to_string());
+    }
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "invalid HTTP status line from RPC".to_string())?;
+
+    let mut is_chunked = false;
+    let mut has_content_length = false;
+    for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err("bare CR/LF in RPC HTTP header".to_string());
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                has_content_length = true;
+            }
+        }
+    }
+    if is_chunked && has_content_length {
+        return Err("ambiguous RPC response: both transfer-encoding and content-length".to_string());
+    }
+
+    let body_bytes = &raw[header_end + 4..];
+    let assembled_bytes = if is_chunked {
+        decode_chunked_bytes(body_bytes)?
+    } else {
+        if body_bytes.len() > max_body_bytes {
+            return Err("RPC response body exceeded safety cap".to_string());
+        }
+        body_bytes.to_vec()
+    };
+    let decoded_body = String::from_utf8(assembled_bytes)
+        .map_err(|_| "non-UTF8 JSON body from RPC".to_string())?;
+    Ok((status_code, decoded_body))
+}
+
 /// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body on raw bytes (RFC 9112 §7.1),
-/// stripping optional `;ext=val` chunk extensions and preserving multi-byte UTF-8 sequences
-/// split across chunk boundaries.
+/// stripping optional `;ext=val` chunk extensions, requiring a clean terminal `0\r\n\r\n`
+/// without trailing smuggled data, and preserving multi-byte UTF-8 sequences split across chunks.
 pub fn decode_chunked_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut rest = body;
@@ -512,7 +596,13 @@ pub fn decode_chunked_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| format!("invalid chunked encoding size '{}'", hex_size))?;
         let after = &rest[crlf + 2..];
         if size == 0 {
+            if after != b"\r\n" {
+                return Err("malformed or trailing data after terminal chunk".to_string());
+            }
             break;
+        }
+        if out.len().saturating_add(size) > MAX_RPC_RESPONSE_BYTES {
+            return Err("chunked RPC response exceeded 32 MiB cap".to_string());
         }
         let Some(need) = size.checked_add(2) else {
             return Err("chunked size overflow".to_string());
@@ -548,4 +638,41 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexer_sec1_rpc_client_debug_redacts_auth_and_blocks_smuggling() {
+        let client = BitcoinRpcClient::new(
+            "127.0.0.1:18332".parse().unwrap(),
+            "omniuser",
+            "super-secret-rpc-pass",
+        );
+        let dbg = format!("{:?}", client);
+        assert!(!dbg.contains("super-secret-rpc-pass"));
+        assert!(!dbg.contains("b21uaXVzZXI")); // base64("omniuser")
+        assert!(dbg.contains("<redacted>"));
+
+        // Method injection rejected before connecting
+        assert!(client.call("getblockcount\",\"injected\":1", "[]").is_err());
+
+        // Smuggled / ambiguous upstream responses rejected
+        let te_cl = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert!(parse_rpc_http_response(te_cl, 4096).is_err());
+
+        let bare_lf = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\nContent-Length: 2\r\n\r\n{}";
+        assert!(parse_rpc_http_response(bare_lf, 4096).is_err());
+
+        assert!(decode_chunked_bytes(b"2\r\n{}\r\n0\r\n\r\nSMUGGLED").is_err());
+        assert!(decode_chunked_bytes(b"2\r\n{}\r\n0\r\n").is_err());
+        assert_eq!(decode_chunked_bytes(b"2\r\n{}\r\n0\r\n\r\n").unwrap(), b"{}");
+
+        // Exact null token boundary check
+        assert!(is_exact_json_null(b"null}"));
+        assert!(is_exact_json_null(b"null,"));
+        assert!(!is_exact_json_null(b"nullify}"));
+    }
 }

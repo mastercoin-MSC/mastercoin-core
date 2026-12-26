@@ -186,6 +186,17 @@ pub fn seal_receipt_batch_v1(
     }
 
     let mut ordered: Vec<ReceiptBatchEntry> = by_id.into_values().collect();
+    // Reject private salt reuse across distinct non-conflicting receipts (prevents cross-receipt
+    // disclosure correlation in receipt-batch/v1).
+    let mut seen_salts: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for e in &ordered {
+        if !seen_salts.insert(e.salt) {
+            return Err(format!(
+                "duplicate private salt reused across distinct receipts (conflicting receipt '{}')",
+                e.receipt_id
+            ));
+        }
+    }
     ordered.sort_by(|a, b| {
         a.export_seq
             .cmp(&b.export_seq)
@@ -319,6 +330,23 @@ pub fn resolve_profile_digest(profile_or_digest: Option<&str>) -> Result<[u8; 16
     Ok(ductor_profile_digest(s))
 }
 
+/// Normalize a publisher address for Ductor scope indexing: Bech32/Bech32m addresses
+/// (`bc1`/`tb1`/`bcrt1` per BIP-173/350) are ASCII-case-insensitive and canonicalized to
+/// lowercase so mixed-case queries or publications cannot split equivocation scopes;
+/// Base58 addresses remain case-sensitive.
+pub fn normalize_ductor_sender(sender: &str) -> String {
+    let trimmed = sender.trim();
+    let lower_prefix = trimmed.len() >= 4
+        && (trimmed[..3].eq_ignore_ascii_case("bc1")
+            || trimmed[..3].eq_ignore_ascii_case("tb1")
+            || (trimmed.len() >= 6 && trimmed[..5].eq_ignore_ascii_case("bcrt1")));
+    if lower_prefix {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Reorg-safe Bitcoin L1 `DCAN` v1 witness index attached to `OmniState`.
 #[derive(Debug, Clone, Default)]
 pub struct DuctorWitnessState {
@@ -362,15 +390,15 @@ impl DuctorWitnessState {
         block_height: u32,
         position_in_block: usize,
     ) {
-        let sender_trimmed = sender.trim();
-        if sender_trimmed.is_empty() || is_exodus_str(sender_trimmed) {
+        let sender_norm = normalize_ductor_sender(sender);
+        if sender_norm.is_empty() || is_exodus_str(&sender_norm) {
             return;
         }
         let Some(Ok(anchor)) = DuctorL1Anchor::from_anydata_payload(payload) else {
             return;
         };
         let key: DuctorAnchorKey = (
-            sender_trimmed.to_string(),
+            sender_norm.clone(),
             anchor.profile_digest,
             anchor.epoch_seq,
         );
@@ -391,7 +419,7 @@ impl DuctorWitnessState {
                 let eqs = self.equivocations.entry(key).or_default();
                 if eqs.len() < MAX_RECORDED_EQUIVOCATIONS {
                     eqs.push(DuctorEquivocation {
-                        sender: sender_trimmed.to_string(),
+                        sender: sender_norm.clone(),
                         epoch_seq: anchor.epoch_seq,
                         profile_digest: anchor.profile_digest,
                         conflicting_entry_count: anchor.entry_count,
@@ -412,7 +440,7 @@ impl DuctorWitnessState {
         self.anchors.insert(
             key,
             IndexedDuctorAnchor {
-                sender: sender_trimmed.to_string(),
+                sender: sender_norm,
                 epoch_seq: anchor.epoch_seq,
                 entry_count: anchor.entry_count,
                 merkle_root: anchor.merkle_root,
@@ -433,7 +461,7 @@ impl DuctorWitnessState {
         epoch_seq: u64,
     ) -> Option<&IndexedDuctorAnchor> {
         self.anchors
-            .get(&(sender.trim().to_string(), profile_digest, epoch_seq))
+            .get(&(normalize_ductor_sender(sender), profile_digest, epoch_seq))
     }
 
     pub fn equivocations_for(
@@ -443,16 +471,18 @@ impl DuctorWitnessState {
         epoch_seq: u64,
     ) -> &[DuctorEquivocation] {
         self.equivocations
-            .get(&(sender.trim().to_string(), profile_digest, epoch_seq))
+            .get(&(normalize_ductor_sender(sender), profile_digest, epoch_seq))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
     pub fn anchors_for_sender(&self, sender: Option<&str>) -> Vec<&IndexedDuctorAnchor> {
-        let filter = sender.map(str::trim).filter(|s| !s.is_empty());
+        let filter = sender
+            .map(normalize_ductor_sender)
+            .filter(|s| !s.is_empty());
         self.anchors
             .values()
-            .filter(|a| filter.map_or(true, |s| a.sender == s))
+            .filter(|a| filter.as_deref().map_or(true, |s| a.sender == s))
             .take(MAX_LIST_DUCTOR_ANCHORS)
             .collect()
     }
@@ -823,5 +853,60 @@ mod tests {
             &["cc37ed245136b28dd09e4cc4f404ed5d19bc051c4de716ce8002006aafacc951"],
         );
         assert!(v13_ver.valid && !v13_ver.equivocated);
+    }
+
+    #[test]
+    fn ductor_sec1_bech32_case_normalization_blocks_equivocation_split_and_sec2_rejects_salt_reuse() {
+        // DUCTOR-SEC-1: Uppercase Bech32 publisher address must normalize to lowercase so a
+        // conflicting commitment published/queried in uppercase cannot bypass equivocation detection.
+        let mut state = DuctorWitnessState::new();
+        let lower_pub = "bcrt1qductorpublisher0000000000000000000001";
+        let upper_pub = lower_pub.to_ascii_uppercase();
+        let pd = ductor_profile_digest(DUCTOR_BATCH_PROFILE_V1);
+
+        let a1 = DuctorL1Anchor {
+            epoch_seq: 7,
+            entry_count: 1,
+            merkle_root: sha256(b"root-1"),
+            profile_digest: pd,
+        };
+        let a2 = DuctorL1Anchor {
+            epoch_seq: 7,
+            entry_count: 1,
+            merkle_root: sha256(b"root-2-equivocate"),
+            profile_digest: pd,
+        };
+        state.process_anydata("tx1", lower_pub, &a1.to_anydata_payload().unwrap(), 10, 0);
+        state.process_anydata("tx2", &upper_pub, &a2.to_anydata_payload().unwrap(), 11, 0);
+
+        assert_eq!(state.anchors.len(), 1);
+        assert_eq!(state.equivocations_for(lower_pub, pd, 7).len(), 1);
+        assert_eq!(state.equivocations_for(&upper_pub, pd, 7).len(), 1);
+        assert!(state.anchor_for(&upper_pub, pd, 7).is_some());
+
+        // Base58 remains strictly case-sensitive
+        assert_eq!(normalize_ductor_sender("1AbCdEf"), "1AbCdEf");
+
+        // DUCTOR-SEC-2: Reusing the same private 32-byte salt across two distinct receipts fails closed.
+        let dup_salt_err = seal_receipt_batch_v1(
+            1,
+            DUCTOR_BATCH_PROFILE_V1,
+            &[
+                ReceiptBatchEntry {
+                    receipt_id: "r1".to_string(),
+                    export_seq: 1,
+                    receipt_digest: sha256(b"r1"),
+                    salt: [0x77; 32],
+                },
+                ReceiptBatchEntry {
+                    receipt_id: "r2".to_string(),
+                    export_seq: 2,
+                    receipt_digest: sha256(b"r2"),
+                    salt: [0x77; 32],
+                },
+            ],
+        )
+        .expect_err("duplicate salt across distinct receipts must be rejected");
+        assert!(dup_salt_err.contains("duplicate private salt"));
     }
 }

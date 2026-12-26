@@ -1,16 +1,43 @@
 //! Authenticated HTTP/1.1 JSON-RPC client for `mastercoin-proxy` (Track 2a).
 
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[derive(Clone)]
 pub struct ProxyRpcClient {
     pub proxy_addr: SocketAddr,
     pub api_key: String,
     pub timeout: Duration,
+}
+
+impl fmt::Debug for ProxyRpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyRpcClient")
+            .field("proxy_addr", &self.proxy_addr)
+            .field("api_key", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl Drop for ProxyRpcClient {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.api_key).into_bytes();
+        zeroize_bytes(&mut bytes);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,18 +87,20 @@ impl ProxyRpcClient {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
 
-        stream
-            .write_all(req.as_bytes())
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("proxy write failed: {}", e))?;
+        let write_res = stream.write_all(req.as_bytes()).and_then(|_| stream.flush());
+        let mut req_bytes = req.into_bytes();
+        zeroize_bytes(&mut req_bytes);
+        write_res.map_err(|e| format!("proxy write failed: {}", e))?;
 
         let hard_cap = MAX_RPC_RESPONSE_BYTES + 32_768;
         let mut raw = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
-            if t0.elapsed() > self.timeout {
+            let remaining = self.timeout.saturating_sub(t0.elapsed());
+            if remaining.is_zero() {
                 return Err("proxy response exceeded wall-clock timeout".to_string());
             }
+            let _ = stream.set_read_timeout(Some(remaining));
             match stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -84,43 +113,7 @@ impl ProxyRpcClient {
             }
         }
 
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response from proxy".to_string())?;
-        let head = std::str::from_utf8(&raw[..header_end])
-            .map_err(|_| "non-UTF8 HTTP headers from proxy".to_string())?;
-        let mut lines = head.lines();
-        let status_code = lines
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| "invalid HTTP status line from proxy".to_string())?;
-
-        let mut is_chunked = false;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-                {
-                    is_chunked = true;
-                }
-            }
-        }
-
-        let body_raw = &raw[header_end + 4..];
-        let body_bytes = if is_chunked {
-            decode_chunked_response(body_raw, MAX_RPC_RESPONSE_BYTES)?
-        } else {
-            if body_raw.len() > MAX_RPC_RESPONSE_BYTES {
-                return Err("proxy response body exceeded 16 MiB safety cap".to_string());
-            }
-            body_raw.to_vec()
-        };
-        let body =
-            String::from_utf8(body_bytes).map_err(|_| "non-UTF8 proxy response body".to_string())?;
-
-        Ok(RpcRawResponse { status_code, body })
+        parse_proxy_http_response(&raw, MAX_RPC_RESPONSE_BYTES)
     }
 
     pub fn get_info(&self) -> Result<RpcRawResponse, String> {
@@ -202,6 +195,61 @@ impl ProxyRpcClient {
     }
 }
 
+fn parse_proxy_http_response(raw: &[u8], max_bytes: usize) -> Result<RpcRawResponse, String> {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from proxy".to_string())?;
+    let head = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| "non-UTF8 HTTP headers from proxy".to_string())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP status line from proxy".to_string())?;
+    if status_line.contains('\r') || status_line.contains('\n') {
+        return Err("bare CR/LF in proxy HTTP status line".to_string());
+    }
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| "invalid HTTP status line from proxy".to_string())?;
+
+    let mut is_chunked = false;
+    let mut has_content_length = false;
+    for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err("bare CR/LF in proxy HTTP header".to_string());
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                has_content_length = true;
+            }
+        }
+    }
+    if is_chunked && has_content_length {
+        return Err("ambiguous proxy response: both transfer-encoding and content-length".to_string());
+    }
+
+    let body_raw = &raw[header_end + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked_response(body_raw, max_bytes)?
+    } else {
+        if body_raw.len() > max_bytes {
+            return Err("proxy response body exceeded 16 MiB safety cap".to_string());
+        }
+        body_raw.to_vec()
+    };
+    let body =
+        String::from_utf8(body_bytes).map_err(|_| "non-UTF8 proxy response body".to_string())?;
+    Ok(RpcRawResponse { status_code, body })
+}
+
 fn decode_chunked_response(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut pos = 0;
     let mut out = Vec::new();
@@ -220,6 +268,9 @@ fn decode_chunked_response(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, Str
             usize::from_str_radix(size_str, 16).map_err(|_| "invalid chunked hex length")?;
         pos += crlf + 2;
         if chunk_len == 0 {
+            if data.get(pos..pos + 2) != Some(b"\r\n") || pos + 2 != data.len() {
+                return Err("malformed or trailing data after terminal chunk".to_string());
+            }
             break;
         }
         if out.len().saturating_add(chunk_len) > max_bytes {
@@ -236,6 +287,16 @@ fn decode_chunked_response(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
+fn is_exact_json_null(rest: &[u8]) -> bool {
+    if !rest.starts_with(b"null") {
+        return false;
+    }
+    match rest.get(4) {
+        None => true,
+        Some(b) => matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'),
+    }
+}
+
 /// Returns `true` if a JSON-RPC response object has a non-null top-level `"error"` field.
 pub fn jsonrpc_has_error(body: &str) -> bool {
     let bytes = body.as_bytes();
@@ -248,7 +309,7 @@ pub fn jsonrpc_has_error(body: &str) -> bool {
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' {
-                        i += 2;
+                        i = i.saturating_add(2).min(bytes.len());
                         continue;
                     }
                     if bytes[i] == b'"' {
@@ -267,7 +328,7 @@ pub fn jsonrpc_has_error(body: &str) -> bool {
                         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                             i += 1;
                         }
-                        return !bytes[i..].starts_with(b"null");
+                        return !is_exact_json_null(&bytes[i..]);
                     }
                 }
             }
@@ -303,4 +364,49 @@ pub(crate) fn escape_json_str(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issuer_sec1_debug_redacts_api_key() {
+        let client = ProxyRpcClient::new("127.0.0.1:8332".parse().unwrap(), "super-secret-api-key");
+        let dbg = format!("{:?}", client);
+        assert!(!dbg.contains("super-secret-api-key"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn issuer_sec2_http_response_parser_blocks_smuggling_and_trailing_chunks() {
+        let te_cl = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert!(parse_proxy_http_response(te_cl, 4096).is_err());
+
+        let bare_lf = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\nContent-Length: 2\r\n\r\n{}";
+        assert!(parse_proxy_http_response(bare_lf, 4096).is_err());
+
+        let trailing = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\nSMUGGLED";
+        assert!(parse_proxy_http_response(trailing, 4096).is_err());
+
+        let missing_crlf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n";
+        assert!(parse_proxy_http_response(missing_crlf, 4096).is_err());
+
+        let ok = parse_proxy_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            4096,
+        )
+        .unwrap();
+        assert_eq!(ok.status_code, 200);
+        assert_eq!(ok.body, "{}");
+    }
+
+    #[test]
+    fn issuer_sec3_jsonrpc_has_error_requires_exact_null_boundary() {
+        assert!(!jsonrpc_has_error(r#"{"result":"ok","error":null,"id":1}"#));
+        assert!(jsonrpc_has_error(r#"{"result":null,"error":{"code":-1},"id":1}"#));
+        assert!(jsonrpc_has_error(r#"{"result":"ok","error":nullify,"id":1}"#));
+        assert!(jsonrpc_has_error(r#"{"result":"ok","error":null1,"id":1}"#));
+        assert!(!jsonrpc_has_error(r#"{"result":"trailing-escape\"#));
+    }
 }
