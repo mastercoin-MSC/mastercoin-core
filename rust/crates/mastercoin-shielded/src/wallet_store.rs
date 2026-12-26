@@ -107,6 +107,18 @@ pub fn encrypt_wallet_bytes(
     passphrase: &str,
     kdf_rounds: u32,
 ) -> Result<Vec<u8>, String> {
+    let salt = read_os_random_16();
+    encrypt_wallet_bytes_with_salt(seed, pool_addr, passphrase, kdf_rounds, salt)
+}
+
+/// Encrypt `(seed, pool_addr)` with caller-supplied 16-byte CSPRNG `salt` (for browser WASM `crypto.getRandomValues`).
+pub fn encrypt_wallet_bytes_with_salt(
+    seed: &[u8; 32],
+    pool_addr: &str,
+    passphrase: &str,
+    kdf_rounds: u32,
+    salt: [u8; 16],
+) -> Result<Vec<u8>, String> {
     if passphrase.is_empty() {
         return Err("passphrase must be non-empty".to_string());
     }
@@ -120,7 +132,6 @@ pub fn encrypt_wallet_bytes(
         return Err("pool_addr too long".to_string());
     }
 
-    let salt = read_os_random_16();
     let (mut enc_key, mut mac_key) = derive_keys(passphrase.as_bytes(), &salt, kdf_rounds);
 
     let mut pt = Vec::with_capacity(32 + 2 + addr_bytes.len());

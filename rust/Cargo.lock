@@ -288,6 +288,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-wasm"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-shielded",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-wire"
 version = "0.1.0"
 

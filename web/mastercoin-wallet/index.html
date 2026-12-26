@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#084987" />
+  <title>Mastercoin Web Wallet — Non-Custodial Post-Quantum PWA</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot">M</span>
+      <div>
+        <h1>Mastercoin Web Wallet</h1>
+        <p class="subtitle">Zero-Custody Rust WASM · Hybrid-PQ Shielded (<code>msc1...</code>) · Offline PWA</p>
+      </div>
+    </div>
+    <div class="status-pill" id="wasm-status">Loading WASM…</div>
+  </header>
+
+  <main class="container">
+    <div id="banner" class="banner hidden"></div>
+
+    <!-- LOCKED / ONBOARDING VIEW -->
+    <section id="view-locked" class="card">
+      <h2 id="locked-title">Create or Unlock Encrypted MCW1 Vault</h2>
+      <p class="muted">
+        All cryptography runs locally in your browser via audited <code>std</code>-only Rust WebAssembly.
+        Only your passphrase-encrypted <code>MCW1</code> vault is stored in IndexedDB — never plaintext keys.
+      </p>
+
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-auth-tab="create">Create New</button>
+        <button class="tab" data-auth-tab="unlock" id="tab-unlock">Unlock Saved</button>
+        <button class="tab" data-auth-tab="restore">Restore (24-Word / mscseed1)</button>
+      </div>
+
+      <form id="form-create" class="stack">
+        <label>Vault Passphrase (min 8 chars)
+          <input type="password" id="create-pass" minlength="8" required placeholder="Strong passphrase to seal MCW1 vault" />
+        </label>
+        <label>Confirm Passphrase
+          <input type="password" id="create-pass2" minlength="8" required placeholder="Re-enter passphrase" />
+        </label>
+        <button type="submit" class="btn primary">Generate Hybrid-PQ Vault (WASM)</button>
+      </form>
+
+      <form id="form-unlock" class="stack hidden">
+        <label>Vault Passphrase
+          <input type="password" id="unlock-pass" required placeholder="Enter your MCW1 vault passphrase" />
+        </label>
+        <button type="submit" class="btn primary">Unlock Encrypted Vault</button>
+      </form>
+
+      <form id="form-restore" class="stack hidden">
+        <label>24-Word / 12-Word BIP-39 Phrase or <code>mscseed1...</code> Recovery Code
+          <textarea id="restore-secret" rows="3" required placeholder="Paste your 24-word mnemonic or mscseed1... code"></textarea>
+        </label>
+        <label>New Local Vault Passphrase (min 8 chars)
+          <input type="password" id="restore-pass" minlength="8" required placeholder="Passphrase to seal restored MCW1 vault" />
+        </label>
+        <button type="submit" class="btn primary">Restore &amp; Seal MCW1 Vault</button>
+      </form>
+    </section>
+
+    <!-- UNLOCKED WALLET SHELL -->
+    <section id="view-unlocked" class="hidden">
+      <div class="card hero">
+        <div class="row-between">
+          <div>
+            <span class="badge">SHIELDED HYBRID-PQ VAULT</span>
+            <h2 id="vault-fp">Fingerprint: —</h2>
+          </div>
+          <button id="btn-lock" class="btn danger">Lock &amp; Zeroize</button>
+        </div>
+        <div id="backup-box" class="alert hidden">
+          <strong>Back Up Your 24-Word Recovery Phrase Now (Shown Once):</strong>
+          <pre id="backup-mnemonic" class="mono-box"></pre>
+          <button id="btn-dismiss-backup" class="btn">I Saved It Offline</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <section class="card">
+          <h3>Receive · Universal <code>msc1...</code> &amp; PQ Subaddresses</h3>
+          <label>Primary Shielded Address (ML-KEM-768 + X25519)
+            <textarea id="primary-addr" rows="3" readonly class="mono"></textarea>
+          </label>
+          <div class="row">
+            <button id="btn-copy-addr" class="btn">Copy Address</button>
+            <button id="btn-derive-sub" class="btn primary">+ Derive Unlinkable Subaddress</button>
+          </div>
+          <div id="subaddr-list" class="stack"></div>
+          <hr />
+          <h4>Universal <code>mastercoin:</code> Payment URI</h4>
+          <div class="row">
+            <input type="number" id="uri-asset" value="1" min="1" placeholder="Asset ID (1=MSC, 31=USDT)" />
+            <input type="number" id="uri-amount" value="100000000" min="1" placeholder="Atomic amount" />
+          </div>
+          <input type="text" id="uri-rails" value="btc,xmr,arb-usdt,sol" placeholder="Accepted swap rails" />
+          <button id="btn-build-uri" class="btn">Build Payment URI</button>
+          <pre id="uri-output" class="mono-box hidden"></pre>
+        </section>
+
+        <section class="card">
+          <h3>Send Studio · Address Classifier &amp; Guardrails</h3>
+          <label>Recipient Address (<code>msc1...</code>, <code>qs1...</code>, <code>bc1...</code>, <code>1...</code>)
+            <input type="text" id="send-addr" placeholder="Paste any Mastercoin or Bitcoin address" />
+          </label>
+          <div id="addr-classification" class="muted">Enter an address to classify rail, privacy, and quantum safety.</div>
+
+          <label>Rail
+            <select id="send-rail">
+              <option value="shielded_pq">Shielded Hybrid-PQ (Maximum Privacy · Quantum-Safe)</option>
+              <option value="qsb_l1">QSB Bitcoin L1 (Quantum-Safe · Public L1)</option>
+              <option value="gasless_sponsor">Gasless Sponsor (0 sat BTC · Public L1)</option>
+              <option value="public_l1">Public Bitcoin L1 Class C</option>
+            </select>
+          </label>
+          <label class="checkbox">
+            <input type="checkbox" id="req-qs" checked />
+            Require Quantum-Safe Rail (block classical ECDSA)
+          </label>
+          <pre id="send-estimate" class="mono-box"></pre>
+        </section>
+      </div>
+
+      <section class="card">
+        <h3>Encrypted <code>MCW1</code> Backup (Portable to Desktop &amp; Mobile)</h3>
+        <p class="muted">Download or copy your authenticated <code>MCW1</code> backup — byte-for-byte compatible with Mastercoin Desktop and Mastercoin Mobile (iOS/Android).</p>
+        <div class="row">
+          <button id="btn-download-mcw" class="btn primary">Download .mcw.b64 Backup</button>
+          <button id="btn-wipe-vault" class="btn danger">Wipe Browser Vault</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
