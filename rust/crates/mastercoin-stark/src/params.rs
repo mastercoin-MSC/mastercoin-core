@@ -68,6 +68,23 @@ pub fn proto_v3_inner_constants() -> (u32, u32) {
     (w0, w1)
 }
 
+/// Domain-separation string for the v3 outer recursive aggregation STARK
+/// (`STARK-BATCHING-DESIGN` §3.1).
+pub const PROTOCOL_DOMAIN_V3_AGG: &[u8] = b"MCL1-STARK-v3-AGG";
+
+/// `u32_be(SHA256("MCL1-STARK-v3-AGG")[0..4]) & 0x3fff_ffff`.
+pub const PROTO_V3_AGG_0: u32 = 0x232d_d049;
+/// `u32_be(SHA256("MCL1-STARK-v3-AGG")[4..8]) & 0x3fff_ffff`.
+pub const PROTO_V3_AGG_1: u32 = 0x34bf_a8d6;
+
+/// Recompute `(PROTO_V3_AGG_0, PROTO_V3_AGG_1)` from the v3 outer aggregate domain string.
+pub fn proto_v3_agg_constants() -> (u32, u32) {
+    let h = sha256(PROTOCOL_DOMAIN_V3_AGG);
+    let w0 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x3fff_ffff;
+    let w1 = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) & 0x3fff_ffff;
+    (w0, w1)
+}
+
 /// Exact `degree_bits` for every v3 inner single-transfer proof (`N = 1`,
 /// base trace height 512 + `ZK_DEGREE_BITS_OFFSET = 1` = `10`).
 pub const EXPECTED_INNER_PROOF_DEGREE_BITS: usize = 10;
@@ -279,6 +296,21 @@ mod tests {
         assert_eq!(
             Some(EXPECTED_INNER_PROOF_DEGREE_BITS),
             expected_batch_proof_degree_bits(1)
+        );
+    }
+
+    #[test]
+    fn proto_v3_agg_constants_pinned_by_recomputation() {
+        let (w0, w1) = proto_v3_agg_constants();
+        assert_eq!(w0, PROTO_V3_AGG_0);
+        assert_eq!(w1, PROTO_V3_AGG_1);
+        assert!(PROTO_V3_AGG_0 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert!(PROTO_V3_AGG_1 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert_ne!((PROTO_V3_AGG_0, PROTO_V3_AGG_1), (PROTO_0, PROTO_1));
+        assert_ne!((PROTO_V3_AGG_0, PROTO_V3_AGG_1), (PROTO_V2_0, PROTO_V2_1));
+        assert_ne!(
+            (PROTO_V3_AGG_0, PROTO_V3_AGG_1),
+            (PROTO_V3_INNER_0, PROTO_V3_INNER_1)
         );
     }
 
