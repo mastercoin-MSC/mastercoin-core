@@ -6,10 +6,11 @@ Status: **FROZEN** at the freeze head below. This file measures and records the 
 |---|---|
 | Project | Mastercoin (Omni Core layer on Bitcoin Core 32.1) |
 | Freeze head commit | `f160441ede13da4829ba1e32953bdd7f50f83e65` |
+| Pinned Core 32.1 base commit | `f0de87f040621468b956f01f526a43a010310501` (`Merge bitcoin/bitcoin#36658: [32.x] Finalise 32.1`) |
 | Base branch | `port/core-v32.1` (freeze head is its current head) |
 | Recorded on branch | `muse/20261218-port-freeze-manifest` |
 | Freeze date | 2026-12-18 |
-| Frozen file count | 167 files under `src/omnicore/` (parser files and `rules.cpp` included, and named separately below) |
+| Frozen file count | 167 tracked files under `src/omnicore/` recorded (non-test/non-doc consensus files trigger restart per Q3) + `src/CMakeLists.txt` (Q2) |
 | Hash algorithm | SHA-256 over the raw file bytes (LF line endings, `core.autocrlf=false`; working-tree bytes equal the committed blob bytes at the freeze head) |
 
 ## Decisions of record (17 Dec 2026, port plan)
@@ -216,11 +217,23 @@ Related parsing helpers (`parse_string.cpp/.h`, `encoding.cpp/.h`, `script.cpp/.
 
 The whole file is frozen, so any change to its activation blocks, feature blocks, or other parameter values (for example the `MSC_*_BLOCK` / `*_FEATURE_BLOCK` values and the `INT_MAX` witness sentinels) breaks the freeze under the mechanical rule. The header `src/omnicore/rules.h` is frozen via section 1a.
 
+### 1d. Consensus build gate (`src/CMakeLists.txt`) - frozen per Q2
+
+| File | SHA-256 |
+|---|---|
+| `src/CMakeLists.txt` | `1478437becbe4b7348d2eae3e244ceac8738e01469c6eff00c8d8f3a53aaed41` |
+
+`src/CMakeLists.txt` controls the `ENABLE_OMNI` gate and `add_subdirectory(omnicore)` compilation wiring. `src/test/CMakeLists.txt` remains unfrozen per Q2 so unit tests can be added without restarting the mainnet differential.
+
 ## 2. Verification - re-checking the freeze in one command
 
 From the repository root, on any later checkout, run:
 
-    git diff --exit-code f160441ede13da4829ba1e32953bdd7f50f83e65 -- src/omnicore/
+    git merge-base --is-ancestor f0de87f040621468b956f01f526a43a010310501 HEAD && \
+      git diff --exit-code f160441ede13da4829ba1e32953bdd7f50f83e65 -- \
+        src/CMakeLists.txt src/omnicore/ \
+        ":(exclude)src/omnicore/test/**" ":(exclude)src/omnicore/doc/**" \
+        ":(exclude)src/omnicore/README.md" ":(exclude)src/omnicore/COPYING.md"
 
 - Exit code 0 and no output: the frozen surface is untouched since the freeze head (this covers modified and deleted tracked files under `src/omnicore/`, which includes the parser files and `rules.cpp`; a newly added file there is caught by the hash check below and by `git status`).
 - Non-zero exit code, or any diff output: a frozen file changed. Under the mechanical breaking rule, the mainnet differential restarts. No judgement call is involved.
@@ -231,20 +244,20 @@ To verify content hashes instead of git state (for example outside a git checkou
 
 Every line must report OK. Any FAILED line, or a missing file, breaks the freeze. On Windows PowerShell the equivalent check is to recompute `Get-FileHash -Algorithm SHA256` for each path in section 1a and compare with the recorded value.
 
-## 3. Scope questions for the maintainer
+## 3. Scope rulings (Antony Vo, 2026-12-26)
 
-The items below sit outside the three frozen categories as worded, but plausibly belong to the consensus surface. They are NOT included in the frozen set above and NOT silently excluded from consideration - each needs a maintainer decision. Until decided, the mechanical rule does not cover them.
+All five scope questions from the 18 Dec 2026 draft are resolved as follows:
 
-- **Q1. `src/node/interface_ui.h` (Core-side Omni hook).** The port adds the `OmniStateChanged` / `OmniPendingChanged` / `OmniStateInvalidated` signals to this Bitcoin Core header - the only non-build Core source file the port touches. A change here does not alter parsing or activation, but it is part of the port hook surface. Freeze it, or leave it outside?
-- **Q2. Build wiring that decides what actually compiles.** `src/CMakeLists.txt` (the `ENABLE_OMNI` gate and `add_subdirectory(omnicore)`) and `src/test/CMakeLists.txt` (the Omni unit-test list). Guix is explicitly out; CMake is not addressed by the decisions of record. (`src/omnicore/CMakeLists.txt` is already frozen as a file via 1a.) Should the CMake wiring that selects the frozen sources be frozen too?
-- **Q3. Tests and docs inside `src/omnicore/`.** Section 1a freezes `src/omnicore/test/*`, `src/omnicore/doc/*`, the release notes, `README.md` and `COPYING.md` along with the consensus code, because the decision says `src/omnicore/` in full. A test-only or doc-only change would therefore restart the mainnet differential. Is that strictness intended, or should the mechanical rule apply only to non-test, non-doc files?
-- **Q4. The Bitcoin Core 32.1 base itself.** The differential compares against this port, whose base is the Core 32.1 finalisation commit in the ancestry below the Stage 1 import. Rebasing `port/core-v32.1` onto a different Core commit changes the code the frozen layer runs on without touching any frozen file. Should the freeze head ancestry (in particular the Core base commit) be pinned as part of the freeze?
-- **Q5. Functional tests under `test/functional/omni_*.py`.** These are differential/soak evidence rather than consensus code, and decision 4 makes that evidence load-bearing. They are outside `src/omnicore/` and unfrozen. Should the evidence tests be frozen so the evidence cannot drift after the freeze?
+- **Q1. `src/node/interface_ui.h` (Core-side Omni UI hook):** **Outside freeze.** UI notification signals (`OmniStateChanged` / `OmniPendingChanged` / `OmniStateInvalidated`) do not alter consensus parsing or activation.
+- **Q2. CMake build wiring:** **Freeze `src/CMakeLists.txt`** (recorded in §1d above; controls `ENABLE_OMNI` and consensus compilation). **Leave `src/test/CMakeLists.txt` unfrozen** so unit tests can be added without restarting the mainnet differential.
+- **Q3. Tests and docs inside `src/omnicore/`:** **Excluded from the differential restart trigger.** All 167 hashes remain recorded in §1a for auditability, while the mechanical restart rule applies only to non-test, non-doc consensus/code files under `src/omnicore/` (excluding `src/omnicore/test/**`, `src/omnicore/doc/**`, `src/omnicore/README.md`, and `src/omnicore/COPYING.md`).
+- **Q4. Bitcoin Core 32.1 base commit:** **Pinned.** `f0de87f040621468b956f01f526a43a010310501` (`Merge bitcoin/bitcoin#36658: [32.x] Finalise 32.1`) is pinned as required ancestry of the frozen port; rebasing onto a different Core commit restarts the mainnet differential.
+- **Q5. Functional tests under `test/functional/omni_*.py`:** **Unfrozen.** Regression and differential tests may be added freely; record the test-suite commit SHA alongside each differential evidence run.
 
 ## 4. What the freeze does not cover
 
-- Guix and the rest of the build system (decision 3), apart from open question Q2.
-- Anything outside `src/omnicore/` other than the items raised in section 3.
+- Guix and the rest of the build system (decision 3), other than `src/CMakeLists.txt` (frozen per Q2).
+- `src/node/interface_ui.h` (Q1), `src/test/CMakeLists.txt` (Q2), `src/omnicore/test/**`, `src/omnicore/doc/**`, `src/omnicore/README.md`, `src/omnicore/COPYING.md` (Q3), and `test/functional/omni_*.py` (Q5).
 - Runtime data (chainstate, Omni persistence databases, seed/checkpoint data produced at runtime); the freeze covers source content only.
 
 ## Method
