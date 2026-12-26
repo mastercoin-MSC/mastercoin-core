@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -116,6 +118,16 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
             TextButton(
               onPressed: () {
                 Clipboard.setData(ClipboardData(text: phrase));
+                // Auto-clear clipboard after 60s if the secret phrase is still on it.
+                Timer(const Duration(seconds: 60), () async {
+                  try {
+                    final cur = await Clipboard.getData(Clipboard.kTextPlain);
+                    if (cur?.text == phrase) {
+                      await Clipboard.setData(const ClipboardData(text: ''));
+                    }
+                  } catch (_) {}
+                });
+                _showMsg('Copied recovery phrase (clipboard auto-clears in 60s).');
               },
               child: const Text('Copy 24-Word Phrase'),
             ),
@@ -153,6 +165,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       return;
     }
     _passCtrl.clear();
+    _restoreInputCtrl.clear();
     if (input.toLowerCase().startsWith('mscseed1')) {
       await widget.controller.restoreFromRecoveryCode(
         recoveryCode: input,
@@ -271,6 +284,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 TextField(
                   key: const Key('restore-input'),
                   controller: _restoreInputCtrl,
+                  autocorrect: false,
+                  enableSuggestions: false,
                   maxLines: 3,
                   decoration: const InputDecoration(
                     labelText:
@@ -285,6 +300,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 key: const Key('vault-passphrase'),
                 controller: _passCtrl,
                 obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
                 decoration: InputDecoration(
                   labelText: _mode == 0
                       ? 'Vault Passphrase'

@@ -146,14 +146,34 @@ function showUnlocked(sess, mnemonicOnce = null) {
   $("view-unlocked").classList.remove("hidden");
   $("vault-fp").textContent = `Fingerprint: ${sess.seed_fingerprint}`;
   $("primary-addr").value = sess.address;
-  $("subaddr-list").innerHTML = "";
+  $("subaddr-list").replaceChildren();
+  $("uri-output").textContent = "";
+  $("uri-output").classList.add("hidden");
   if (mnemonicOnce) {
     $("backup-mnemonic").textContent = mnemonicOnce;
     $("backup-box").classList.remove("hidden");
   } else {
+    $("backup-mnemonic").textContent = "";
     $("backup-box").classList.add("hidden");
   }
   refreshEstimate();
+}
+
+function scrubUnlockedDomAndLock() {
+  if (session && wasm) {
+    try {
+      wasm.lockWallet(session.handle);
+    } catch (_) {}
+  }
+  session = null;
+  nextSubIdx = 1;
+  $("backup-mnemonic").textContent = "";
+  $("backup-box").classList.add("hidden");
+  $("primary-addr").value = "";
+  $("subaddr-list").replaceChildren();
+  $("uri-output").textContent = "";
+  $("uri-output").classList.add("hidden");
+  $("vault-fp").textContent = "Fingerprint: —";
 }
 
 function refreshEstimate() {
@@ -206,22 +226,24 @@ async function boot() {
     try {
       const created = wasm.createWallet(p1);
       await idbSet(MCW_KEY, created.mcw_base64);
-      $("create-pass").value = "";
-      $("create-pass2").value = "";
       showBanner(`Created encrypted MCW1 vault (${created.mcw_bytes} B).`);
       showUnlocked(created, created.mnemonic);
     } catch (e) {
       showBanner(e.message, true);
+    } finally {
+      $("create-pass").value = "";
+      $("create-pass2").value = "";
     }
   });
 
   $("form-unlock").addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    const pass = $("unlock-pass").value;
+    $("unlock-pass").value = "";
     try {
       const mcw = await idbGet(MCW_KEY);
       if (!mcw) return showBanner("No saved MCW1 vault in IndexedDB.", true);
-      const unlocked = wasm.unlockMcw(mcw, $("unlock-pass").value);
-      $("unlock-pass").value = "";
+      const unlocked = wasm.unlockMcw(mcw, pass);
       showBanner(`Vault unlocked (${unlocked.seed_fingerprint}).`);
       showUnlocked(unlocked);
     } catch (e) {
@@ -231,11 +253,13 @@ async function boot() {
 
   $("form-restore").addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    const secret = $("restore-secret").value;
+    const pass = $("restore-pass").value;
+    $("restore-secret").value = "";
+    $("restore-pass").value = "";
     try {
-      const restored = wasm.restoreWallet($("restore-secret").value, $("restore-pass").value);
+      const restored = wasm.restoreWallet(secret, pass);
       await idbSet(MCW_KEY, restored.mcw_base64);
-      $("restore-secret").value = "";
-      $("restore-pass").value = "";
       showBanner(`Restored & sealed encrypted MCW1 vault (${restored.seed_fingerprint}).`);
       showUnlocked(restored);
     } catch (e) {
@@ -249,12 +273,15 @@ async function boot() {
   });
 
   $("btn-lock").addEventListener("click", () => {
-    if (session) wasm.lockWallet(session.handle);
-    session = null;
+    scrubUnlockedDomAndLock();
     $("view-unlocked").classList.add("hidden");
     $("view-locked").classList.remove("hidden");
     $("tab-unlock").click();
     showBanner("Vault locked & WASM key memory zeroized.");
+  });
+
+  window.addEventListener("pagehide", () => {
+    scrubUnlockedDomAndLock();
   });
 
   $("btn-copy-addr").addEventListener("click", async () => {
@@ -305,15 +332,19 @@ async function boot() {
     const mcw = await idbGet(MCW_KEY);
     if (!mcw) return showBanner("No MCW1 vault saved.", true);
     const blob = new Blob([mcw], { type: "text/plain" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `mastercoin-vault-${session?.seed_fingerprint || "backup"}.mcw.b64`;
-    a.click();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `mastercoin-vault-${session?.seed_fingerprint || "backup"}.mcw.b64`;
+      a.click();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    }
   });
 
   $("btn-wipe-vault").addEventListener("click", async () => {
-    if (session) wasm.lockWallet(session.handle);
-    session = null;
+    scrubUnlockedDomAndLock();
     await idbDelete(MCW_KEY);
     $("view-unlocked").classList.add("hidden");
     $("view-locked").classList.remove("hidden");
