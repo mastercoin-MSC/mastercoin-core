@@ -152,7 +152,8 @@ reveal_weight_from_wire = taproot_reveal_weight
 def batch_wire_len(proof_len, num_transfers, num_roots=1,
                    shield_count=0, unshield_count=0, memo_bytes_total=0):
     """MCPT v2/v3 batch wire length (§3.1)."""
-    if proof_len < 0 or num_transfers < 0 or num_roots < 0:
+    if (proof_len < 0 or num_transfers < 0 or num_roots < 0
+            or shield_count < 0 or unshield_count < 0):
         raise ValueError("negative batch component")
     if shield_count + unshield_count > num_transfers:
         raise ValueError("shield+unshield counts exceed batch size")
@@ -205,6 +206,8 @@ def _costs(total_vbytes, num_transfers, btc_usd):
 
 
 def _row(label, num_transfers, proof_bytes, wire_bytes, btc_usd):
+    if num_transfers <= 0:
+        raise ValueError("num_transfers must be positive")
     weight = taproot_reveal_weight(wire_bytes)
     reveal = math.ceil(weight / 4)
     total = reveal + COMMIT_VBYTES

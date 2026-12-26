@@ -7,7 +7,7 @@ use std::process::exit;
 use mastercoin_ledger_core::{LedgerNetwork, PrivateDeltaMode};
 use mastercoin_private_sender::batch::{
     build_self_batch, encode_batch_wire, parse_batch_spec_json, shield_auths_for_artifact,
-    WalletBatchSpec, COMMIT_VBYTES, V1_TOTAL_VBYTES,
+    validate_batch_size, WalletBatchSpec, COMMIT_VBYTES, V1_TOTAL_VBYTES,
 };
 use mastercoin_private_sender::*;
 use mastercoin_wire::hex;
@@ -111,21 +111,34 @@ fn batch_send(args: Vec<String>) -> SResult<()> {
         if parse_network(&n)? != w.network { return Err("network does not match wallet".into()); }
     }
     let verify_only = rest.iter().any(|a| a == "--verify-only");
-    let asset: u32 = get(rest, "--asset").unwrap_or_else(|| "1".into()).parse().map_err(|_| "bad --asset")?;
+    let asset_flag = get(rest, "--asset");
+    let asset: u32 = asset_flag
+        .as_deref()
+        .unwrap_or("1")
+        .parse()
+        .map_err(|_| "bad --asset")?;
     let specs: Vec<WalletBatchSpec> = if let Some(spec_path) = get(rest, "--batch-spec") {
         let text = std::fs::read_to_string(&spec_path).map_err(|e| e.to_string())?;
-        let (spec_asset, mut parsed) = parse_batch_spec_json(&text)?;
+        let (_spec_asset, mut parsed) = parse_batch_spec_json(w.network, &text)?;
         for spec in &mut parsed {
-            if get(rest, "--asset").is_none() { spec.asset = spec_asset; }
+            if asset_flag.is_some() {
+                spec.asset = asset;
+            }
             if spec.mode == PrivateDeltaMode::Unshield && spec.unshield_to.is_none() {
                 spec.unshield_to = Some(w.btc_key()?.compressed_pubkey());
             }
         }
         parsed
     } else {
-        let batch_size: usize = get(rest, "--batch-size").unwrap_or_else(|| "1".into()).parse().map_err(|_| "bad --batch-size")?;
-        if batch_size == 0 { return Err("empty batch refused: --batch-size must be >= 1".into()); }
-        let amount: u64 = get(rest, "--amount").unwrap_or_else(|| "1000".into()).parse().map_err(|_| "bad --amount (base units)")?;
+        let batch_size_raw: usize = get(rest, "--batch-size")
+            .unwrap_or_else(|| "1".into())
+            .parse()
+            .map_err(|_| "bad --batch-size")?;
+        let batch_size = validate_batch_size(batch_size_raw)?;
+        let amount: u64 = get(rest, "--amount")
+            .unwrap_or_else(|| "1000".into())
+            .parse()
+            .map_err(|_| "bad --amount (base units)")?;
         let mode = match get(rest, "--batch-mode").unwrap_or_else(|| "shield".into()).as_str() {
             "shield" => PrivateDeltaMode::Shield,
             "transfer" => PrivateDeltaMode::Transfer,

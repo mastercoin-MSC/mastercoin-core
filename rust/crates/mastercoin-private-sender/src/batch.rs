@@ -38,8 +38,12 @@ use mastercoin_stark::{
 };
 
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
 
-use crate::{der_to_compact, random_digest, SResult, Wallet, MAX_STANDARD_TX_WEIGHT};
+use crate::{
+    decode_recipient, der_to_compact, parse_pubkey33, random_digest, SResult, Wallet,
+    MAX_STANDARD_TX_WEIGHT,
+};
 
 /// Bitcoin Core standardness ceiling in virtual bytes
 /// (`MAX_STANDARD_TX_WEIGHT / 4`).
@@ -535,7 +539,9 @@ impl Wallet {
                         }
                         if !note.spent && note.asset == spec.asset && note.amount > 0 {
                             picked.push(i);
-                            total += note.amount;
+                            total = total
+                                .checked_add(note.amount)
+                                .ok_or("input note total overflow")?;
                             if total >= spec.amount {
                                 break;
                             }
@@ -657,7 +663,9 @@ pub fn shield_auths_for_artifact(
                 nonce,
                 signature: der_to_compact(&der)?,
             }));
-            nonce += 1;
+            nonce = nonce
+                .checked_add(1)
+                .ok_or("shield nonce overflow")?;
         } else {
             out.push(None);
         }
@@ -665,68 +673,402 @@ pub fn shield_auths_for_artifact(
     Ok(out)
 }
 
-/// Minimal batch-spec JSON parser (std-only, no serde): accepts
-/// `{"asset":1,"entries":[{"mode":"shield","amount":1000},...]}`
-/// or a bare array of entry objects. Modes are
-/// `shield|transfer|unshield`; `to` is a private address (decoded by
-/// the caller into `to_pk`), `unshield_to` is a 33-byte compressed
-/// pubkey hex. Returns `(asset, specs)` with `to_pk` unresolved
-/// (`specs[i].to_pk` stays `None`; the CLI resolves addresses).
-pub fn parse_batch_spec_json(text: &str) -> SResult<(u32, Vec<WalletBatchSpec>)> {
-    let asset: u32 = extract_json_u64(text, "asset")
-        .map(|v| v as u32)
-        .unwrap_or(crate::ASSET_MSC);
-    let mut specs = Vec::new();
-    let mut rest = text;
-    while let Some(pos) = rest.find("\"mode\"") {
-        rest = &rest[pos + 6..];
-        let mode_str = extract_json_string(rest)
-            .ok_or("batch spec: mode must be a string")?;
-        let mode = match mode_str.as_str() {
-            "shield" => PrivateDeltaMode::Shield,
-            "transfer" => PrivateDeltaMode::Transfer,
-            "unshield" => PrivateDeltaMode::Unshield,
-            other => return Err(format!("batch spec: unknown mode {other}")),
-        };
-        // Amount is the next "amount" after this mode, before the
-        // next "mode" (or end of input).
-        let window_end = rest.find("\"mode\"").unwrap_or(rest.len());
-        let window = &rest[..window_end];
-        let amount = extract_json_u64(window, "amount")
-            .ok_or("batch spec: each entry needs an amount")?;
-        specs.push(WalletBatchSpec {
-            mode,
-            asset,
-            amount,
-            to_pk: None,
-            unshield_to: None,
-        });
+/// Fail-closed `--batch-size` check applied BEFORE any `Vec` allocation
+/// so an oversized CLI argument cannot trigger OOM.
+pub fn validate_batch_size(batch_size: usize) -> SResult<usize> {
+    if batch_size == 0 {
+        return Err("empty batch refused: --batch-size must be >= 1".into());
     }
-    if specs.is_empty() {
-        return Err("batch spec: no entries found".into());
-    }
-    if specs.len() > MAX_BATCH_TRANSFERS {
+    if batch_size > MAX_BATCH_TRANSFERS {
         return Err(format!(
-            "batch spec of {} entries exceeds MAX_BATCH_TRANSFERS ({MAX_BATCH_TRANSFERS})",
-            specs.len()
+            "batch of {batch_size} transfers exceeds MAX_BATCH_TRANSFERS ({MAX_BATCH_TRANSFERS})"
         ));
     }
-    Ok((asset, specs))
+    Ok(batch_size)
 }
 
-fn extract_json_string(s: &str) -> Option<String> {
-    let start = s.find('"')? + 1;
-    let end = s[start..].find('"')? + start;
-    Some(s[start..end].to_string())
+/// Strict recursive-descent JSON parser for `--batch-spec` (std-only,
+/// zero external dependencies).
+///
+/// Accepts either `{"asset": 1, "entries": [ ... ]}` or a bare JSON
+/// array `[ ... ]`. Each entry object is parsed independently so JSON
+/// key order never matters. Supported entry fields:
+/// - `"mode"` (required): `"shield" | "transfer" | "unshield"`
+/// - `"amount"` (required): positive `u64` base units
+/// - `"asset"` (optional): `u32` property ID (defaults to top-level
+///   `"asset"` or `ASSET_MSC`; values `> u32::MAX` are rejected)
+/// - `"to"` (optional, `shield`/`transfer` only): private address for
+///   `network` (e.g. `smscp1...`/`rmscp1...`/`tmscp1...`) OR 64-char
+///   hex canonical `StarkDigest`
+/// - `"unshield_to"` (optional, `unshield` only): 33-byte compressed
+///   secp256k1 pubkey hex
+///
+/// Unknown keys, duplicate keys, mismatched recipient fields (`"to"`
+/// on `unshield`, `"unshield_to"` on `shield`/`transfer`), invalid
+/// recipients, non-canonical field values, and trailing tokens fail
+/// closed — recipients are never silently dropped or redirected.
+pub fn parse_batch_spec_json(
+    network: LedgerNetwork,
+    text: &str,
+) -> SResult<(u32, Vec<WalletBatchSpec>)> {
+    if network == LedgerNetwork::Mainnet {
+        return Err("mainnet refused: PRIVATE_TRANSFER is off on mainnet".into());
+    }
+    let mut p = JsonParser::new(text);
+    let root = p.parse_value(0)?;
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err("batch spec: trailing characters after JSON value".into());
+    }
+
+    let (default_asset, entries) = match root {
+        JsonValue::Array(items) => (crate::ASSET_MSC, items),
+        JsonValue::Object(fields) => {
+            let mut asset: Option<u32> = None;
+            let mut entries: Option<Vec<JsonValue>> = None;
+            for (k, v) in fields {
+                match k.as_str() {
+                    "asset" => {
+                        if asset.is_some() {
+                            return Err("batch spec: duplicate top-level 'asset' field".into());
+                        }
+                        asset = Some(json_as_u32(&v, "asset")?);
+                    }
+                    "entries" => {
+                        if entries.is_some() {
+                            return Err("batch spec: duplicate top-level 'entries' field".into());
+                        }
+                        match v {
+                            JsonValue::Array(arr) => entries = Some(arr),
+                            _ => return Err("batch spec: 'entries' must be a JSON array".into()),
+                        }
+                    }
+                    other => {
+                        return Err(format!("batch spec: unknown top-level field '{other}'"));
+                    }
+                }
+            }
+            let entries = entries.ok_or("batch spec: missing 'entries' array")?;
+            (asset.unwrap_or(crate::ASSET_MSC), entries)
+        }
+        _ => return Err("batch spec: root must be a JSON object or array".into()),
+    };
+
+    if entries.is_empty() {
+        return Err("batch spec: no entries found".into());
+    }
+    if entries.len() > MAX_BATCH_TRANSFERS {
+        return Err(format!(
+            "batch spec of {} entries exceeds MAX_BATCH_TRANSFERS ({MAX_BATCH_TRANSFERS})",
+            entries.len()
+        ));
+    }
+
+    let mut specs = Vec::with_capacity(entries.len());
+    for (idx, item) in entries.into_iter().enumerate() {
+        let fields = match item {
+            JsonValue::Object(f) => f,
+            _ => return Err(format!("batch spec: entry {idx} must be a JSON object")),
+        };
+        let mut mode: Option<PrivateDeltaMode> = None;
+        let mut amount: Option<u64> = None;
+        let mut entry_asset: Option<u32> = None;
+        let mut to_raw: Option<String> = None;
+        let mut unshield_to_raw: Option<String> = None;
+
+        for (k, v) in fields {
+            match k.as_str() {
+                "mode" => {
+                    if mode.is_some() {
+                        return Err(format!("batch spec: entry {idx} has duplicate 'mode'"));
+                    }
+                    let s = json_as_str(&v, "mode")?;
+                    mode = Some(match s {
+                        "shield" => PrivateDeltaMode::Shield,
+                        "transfer" => PrivateDeltaMode::Transfer,
+                        "unshield" => PrivateDeltaMode::Unshield,
+                        other => return Err(format!("batch spec: unknown mode {other}")),
+                    });
+                }
+                "amount" => {
+                    if amount.is_some() {
+                        return Err(format!("batch spec: entry {idx} has duplicate 'amount'"));
+                    }
+                    let a = json_as_u64(&v, "amount")?;
+                    if a == 0 {
+                        return Err(format!("batch spec: entry {idx} amount must be positive"));
+                    }
+                    amount = Some(a);
+                }
+                "asset" => {
+                    if entry_asset.is_some() {
+                        return Err(format!("batch spec: entry {idx} has duplicate 'asset'"));
+                    }
+                    entry_asset = Some(json_as_u32(&v, "asset")?);
+                }
+                "to" => {
+                    if to_raw.is_some() {
+                        return Err(format!("batch spec: entry {idx} has duplicate 'to'"));
+                    }
+                    to_raw = Some(json_as_str(&v, "to")?.to_string());
+                }
+                "unshield_to" => {
+                    if unshield_to_raw.is_some() {
+                        return Err(format!(
+                            "batch spec: entry {idx} has duplicate 'unshield_to'"
+                        ));
+                    }
+                    unshield_to_raw = Some(json_as_str(&v, "unshield_to")?.to_string());
+                }
+                other => {
+                    return Err(format!(
+                        "batch spec: entry {idx} has unknown field '{other}'"
+                    ));
+                }
+            }
+        }
+
+        let mode = mode.ok_or_else(|| format!("batch spec: entry {idx} missing 'mode'"))?;
+        let amount = amount.ok_or_else(|| format!("batch spec: entry {idx} missing 'amount'"))?;
+
+        let to_pk = match to_raw {
+            Some(ref s) => {
+                if mode == PrivateDeltaMode::Unshield {
+                    return Err(format!(
+                        "batch spec: entry {idx} cannot set 'to' on unshield (use 'unshield_to')"
+                    ));
+                }
+                Some(parse_private_recipient(network, s).map_err(|e| {
+                    format!("batch spec: entry {idx} invalid 'to': {e}")
+                })?)
+            }
+            None => None,
+        };
+        let unshield_to = match unshield_to_raw {
+            Some(ref s) => {
+                if mode != PrivateDeltaMode::Unshield {
+                    return Err(format!(
+                        "batch spec: entry {idx} cannot set 'unshield_to' on non-unshield mode"
+                    ));
+                }
+                Some(parse_pubkey33(s).map_err(|e| {
+                    format!("batch spec: entry {idx} invalid 'unshield_to': {e}")
+                })?)
+            }
+            None => None,
+        };
+
+        specs.push(WalletBatchSpec {
+            mode,
+            asset: entry_asset.unwrap_or(default_asset),
+            amount,
+            to_pk,
+            unshield_to,
+        });
+    }
+
+    Ok((default_asset, specs))
 }
 
-fn extract_json_u64(s: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{key}\"");
-    let pos = s.find(&pat)? + pat.len();
-    let tail = &s[pos..];
-    let tail = tail.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
-    let num: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-    num.parse().ok()
+fn parse_private_recipient(network: LedgerNetwork, s: &str) -> SResult<StarkDigest> {
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let raw = hex::decode(s).map_err(|_| "invalid hex pk_hash")?;
+        let arr: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| "pk_hash must be 32 bytes")?;
+        return StarkDigest::from_bytes(&arr)
+            .map_err(|_| "non-canonical BabyBear limbs in pk_hash".to_string());
+    }
+    decode_recipient(network, s)
+}
+
+const MAX_JSON_DEPTH: usize = 8;
+
+enum JsonValue {
+    U64(u64),
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+fn json_as_u64(v: &JsonValue, name: &str) -> SResult<u64> {
+    match v {
+        JsonValue::U64(n) => Ok(*n),
+        _ => Err(format!("batch spec: '{name}' must be an unsigned integer")),
+    }
+}
+
+fn json_as_u32(v: &JsonValue, name: &str) -> SResult<u32> {
+    let n = json_as_u64(v, name)?;
+    u32::try_from(n).map_err(|_| format!("batch spec: '{name}' value {n} exceeds u32::MAX"))
+}
+
+fn json_as_str<'a>(v: &'a JsonValue, name: &str) -> SResult<&'a str> {
+    match v {
+        JsonValue::Str(s) => Ok(s.as_str()),
+        _ => Err(format!("batch spec: '{name}' must be a string")),
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> SResult<JsonValue> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("batch spec: JSON nesting too deep".into());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::Str),
+            Some(b'0'..=b'9') => self.parse_u64().map(JsonValue::U64),
+            Some(b'-') => Err("batch spec: negative numbers are not allowed".into()),
+            Some(_) => Err("batch spec: unexpected JSON token".into()),
+            None => Err("batch spec: unexpected end of JSON".into()),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> SResult<JsonValue> {
+        self.pos += 1; // '{'
+        let mut fields = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(fields));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("batch spec: expected string key in JSON object".into());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("batch spec: expected ':' after object key".into());
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            fields.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(fields));
+                }
+                _ => return Err("batch spec: expected ',' or '}' in JSON object".into()),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> SResult<JsonValue> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err("batch spec: expected ',' or ']' in JSON array".into()),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> SResult<String> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self.peek().ok_or("batch spec: truncated escape")?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        _ => return Err("batch spec: unsupported JSON string escape".into()),
+                    }
+                }
+                0x00..=0x1F => return Err("batch spec: unescaped control character in string".into()),
+                _ => {
+                    // Preserve UTF-8 cleanly by decoding from the original &str slice.
+                    let start = self.pos - 1;
+                    let s = std::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| "batch spec: invalid UTF-8")?;
+                    let ch = s.chars().next().ok_or("batch spec: truncated UTF-8")?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+        Err("batch spec: unterminated JSON string".into())
+    }
+
+    fn parse_u64(&mut self) -> SResult<u64> {
+        let start = self.pos;
+        if self.peek() == Some(b'0') {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("batch spec: leading zeros not allowed in JSON numbers".into());
+            }
+        } else {
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            return Err("batch spec: fractional/exponent numbers are not allowed".into());
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "batch spec: invalid number")?;
+        s.parse::<u64>()
+            .map_err(|_| format!("batch spec: integer '{s}' overflows u64"))
+    }
 }
 
 #[cfg(test)]
@@ -998,5 +1340,86 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.contains("MAX_BATCH_TRANSFERS"), "got: {err}");
+    }
+
+    #[test]
+    fn batch_spec_json_preserves_key_order_recipients_and_rejects_bad_inputs() {
+        let net = LedgerNetwork::Regtest;
+        let sender = Wallet::generate(net);
+        let recipient = Wallet::generate(net);
+        let recipient_addr = recipient.private_address();
+        let recipient_pk = recipient.stark_keypair().1;
+        let recipient_pk_hex = hex::encode(&recipient_pk.to_bytes());
+        let recipient_btc = recipient.btc_key().unwrap().compressed_pubkey();
+        let recipient_btc_hex = hex::encode(&recipient_btc);
+        let sender_pk = sender.stark_keypair().1;
+        let sender_btc = sender.btc_key().unwrap().compressed_pubkey();
+        assert_ne!(recipient_pk, sender_pk);
+        assert_ne!(recipient_btc, sender_btc);
+
+        // (a) Order-independent keys: "amount" before "mode" must never steal the next entry's amount.
+        let reordered = format!(
+            r#"{{"asset": 31, "entries": [
+                {{"amount": 500, "mode": "transfer", "to": "{recipient_addr}"}},
+                {{"amount": 999999, "mode": "transfer", "to": "{recipient_pk_hex}"}},
+                {{"unshield_to": "{recipient_btc_hex}", "amount": 1234, "mode": "unshield"}},
+                {{"mode": "shield", "amount": 777, "to": "{recipient_addr}"}}
+            ]}}"#
+        );
+        let (asset, specs) = parse_batch_spec_json(net, &reordered).expect("valid spec");
+        assert_eq!(asset, 31);
+        assert_eq!(specs.len(), 4);
+        assert_eq!(specs[0].mode, PrivateDeltaMode::Transfer);
+        assert_eq!(specs[0].amount, 500);
+        assert_eq!(specs[0].asset, 31);
+        assert_eq!(specs[0].to_pk, Some(recipient_pk));
+        assert_eq!(specs[1].mode, PrivateDeltaMode::Transfer);
+        assert_eq!(specs[1].amount, 999_999);
+        assert_eq!(specs[1].to_pk, Some(recipient_pk));
+        assert_eq!(specs[2].mode, PrivateDeltaMode::Unshield);
+        assert_eq!(specs[2].amount, 1_234);
+        assert_eq!(specs[2].unshield_to, Some(recipient_btc));
+        assert_eq!(specs[3].mode, PrivateDeltaMode::Shield);
+        assert_eq!(specs[3].amount, 777);
+        assert_eq!(specs[3].to_pk, Some(recipient_pk));
+
+        // (b) Verify recipients are respected in build_self_batch_request (never redirected to self).
+        let req = sender
+            .build_self_batch_request(&[specs[3].clone()])
+            .expect("shield to recipient");
+        assert_eq!(req.items[0].witness.outputs[0].pk_hash, recipient_pk);
+        assert_ne!(req.items[0].witness.outputs[0].pk_hash, sender_pk);
+
+        // Cross-network private address must be rejected.
+        let signet_addr = Wallet::generate(LedgerNetwork::Signet).private_address();
+        let bad_net = format!(r#"[{{"mode":"transfer","amount":100,"to":"{signet_addr}"}}]"#);
+        assert!(parse_batch_spec_json(net, &bad_net).is_err());
+
+        // Mismatched recipient fields fail closed.
+        let to_on_unshield = format!(r#"[{{"mode":"unshield","amount":100,"to":"{recipient_addr}"}}]"#);
+        assert!(parse_batch_spec_json(net, &to_on_unshield).is_err());
+        let unshield_on_xfer =
+            format!(r#"[{{"mode":"transfer","amount":100,"unshield_to":"{recipient_btc_hex}"}}]"#);
+        assert!(parse_batch_spec_json(net, &unshield_on_xfer).is_err());
+
+        // Unknown / duplicate keys and trailing junk fail closed.
+        assert!(parse_batch_spec_json(net, r#"[{"mode":"shield","amount":10,"bogus":1}]"#).is_err());
+        assert!(parse_batch_spec_json(net, r#"[{"mode":"shield","amount":10,"amount":20}]"#).is_err());
+        assert!(parse_batch_spec_json(net, r#"[{"mode":"shield","amount":10}] trailing"#).is_err());
+
+        // (c) asset > u32::MAX must be rejected (no silent truncation to asset 1).
+        let big_asset = r#"{"asset": 4294967297, "entries": [{"mode": "shield", "amount": 100}]}"#;
+        let err = parse_batch_spec_json(net, big_asset).unwrap_err();
+        assert!(err.contains("u32::MAX"), "got: {err}");
+        let big_entry_asset = r#"[{"mode": "shield", "amount": 100, "asset": 4294967297}]"#;
+        assert!(parse_batch_spec_json(net, big_entry_asset).is_err());
+
+        // (d) --batch-size cap fails closed before any Vec allocation (including usize::MAX).
+        assert!(validate_batch_size(0).is_err());
+        assert_eq!(validate_batch_size(1).unwrap(), 1);
+        assert_eq!(validate_batch_size(MAX_BATCH_TRANSFERS).unwrap(), MAX_BATCH_TRANSFERS);
+        let err = validate_batch_size(MAX_BATCH_TRANSFERS + 1).unwrap_err();
+        assert!(err.contains("MAX_BATCH_TRANSFERS"), "got: {err}");
+        assert!(validate_batch_size(usize::MAX).is_err());
     }
 }
