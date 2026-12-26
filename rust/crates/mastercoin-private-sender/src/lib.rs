@@ -16,6 +16,7 @@
 //! there).
 #![forbid(unsafe_code)]
 
+pub mod batch;
 pub mod exit_recovery;
 
 use std::fs;
