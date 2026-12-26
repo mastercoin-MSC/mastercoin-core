@@ -19,6 +19,13 @@
 pub mod approval_audit;
 pub mod http;
 pub mod json;
+pub mod ux;
+
+pub use ux::{
+    asset_display_name, btc_amount_to_sats, detect_address_rail, detect_address_rail_for_network,
+    format_atomic, format_atomic_trimmed, human_amount, omni_amount_str_to_atomic,
+    parse_decimal_to_atomic, AddressRailReport, SendPreview,
+};
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -486,6 +493,17 @@ fn tool_definitions() -> Vec<Json> {
             schema_obj(vec![], vec![]),
         ),
         tool_def(
+            "detect_address_rail",
+            "Classify any pasted address and recommend the safest way to pay it: shielded msc1.../tmsc1.../rmsc1... (private + post-quantum), QSB qs1.../qst1.../qsrt1... or payment code qsb1.../qsbt1... (quantum-safe but public), Bitcoin bc1.../tb1.../bcrt1... or legacy Base58 (public, not quantum-safe). Read-only; warns in plain English on invalid checksums and network mismatches.",
+            schema_obj(
+                vec![
+                    ("address", prop_str("Any pasted address or payment code to classify")),
+                    ("expected_network", prop_str("Optional network the wallet expects (e.g. signet); defaults to the server --network and warns on mismatch")),
+                ],
+                vec!["address"],
+            ),
+        ),
+        tool_def(
             "signet_get_faucet_address",
             "Generate a standard Signet BTC receiving address (tb1q...) from the local wallet for requesting free Signet sBTC from a public faucet.",
             schema_obj(vec![("label", prop_str("Optional wallet address label"))], vec![]),
@@ -705,6 +723,7 @@ fn tool_definitions() -> Vec<Json> {
 fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
     match name {
         "mastercoin_status" => tool_status(cfg),
+        "detect_address_rail" => tool_detect_address_rail(args, cfg),
         "signet_get_faucet_address" => tool_signet_get_faucet_address(args, cfg),
         "signet_get_balance" => tool_signet_get_balance(cfg),
         "qsb_pool_status" => tool_qsb_pool_status(cfg),
@@ -731,6 +750,29 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "commerce_wot_evaluate" => tool_commerce_wot_evaluate(args, cfg),
         other => (true, format!("Unknown MCP tool '{}'", other)),
     }
+}
+
+fn tool_detect_address_rail(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(address) = args.get("address").and_then(Json::as_str) else {
+        return (true, "missing required argument 'address'".to_string());
+    };
+    let expected: String = match args.get("expected_network") {
+        None | Some(Json::Null) => cfg.network.clone(),
+        Some(Json::Str(s)) => s.clone(),
+        Some(_) => {
+            return (
+                true,
+                "optional parameter 'expected_network' must be a string".to_string(),
+            )
+        }
+    };
+    let report = ux::detect_address_rail_for_network(address, Some(expected.as_str()));
+    let Json::Object(mut map) = report.to_json() else {
+        return (true, "internal error building address report".to_string());
+    };
+    map.insert("address".to_string(), Json::Str(address.trim().to_string()));
+    map.insert("expected_network".to_string(), Json::Str(expected));
+    (false, Json::Object(map).to_json_string())
 }
 
 fn tool_status(cfg: &McpConfig) -> (bool, String) {
@@ -818,15 +860,33 @@ fn tool_signet_get_balance(cfg: &McpConfig) -> (bool, String) {
     let unspent = rpc_call(cfg, "listunspent", "[]");
     let info = rpc_call(cfg, "omni_getinfo", "[]");
     match (bal, unspent, info) {
-        (Ok(b), Ok(u), Ok(i)) => (
-            false,
-            obj(vec![
-                ("getbalance", Json::Str(b)),
-                ("listunspent", Json::Str(u)),
+        (Ok(b), Ok(u), Ok(i)) => {
+            let mut fields = vec![
+                ("getbalance", Json::Str(b.clone())),
+                ("listunspent", Json::Str(u.clone())),
                 ("omni_getinfo", Json::Str(i)),
-            ])
-            .to_json_string(),
-        ),
+            ];
+            if let Some(sats) = ux::rpc_result_decimal_sats(&b) {
+                fields.push(("balance_sat", ux::json_exact_u64(sats)));
+                fields.push((
+                    "balance_human",
+                    Json::Str(format!("{} BTC", ux::format_atomic(sats, ux::OMNI_DECIMALS))),
+                ));
+                fields.push((
+                    "balance_human_readable",
+                    Json::Str(format!(
+                        "You have {} Bitcoin (BTC) in this wallet.",
+                        ux::format_atomic_trimmed(sats, ux::OMNI_DECIMALS)
+                    )),
+                ));
+            }
+            if let Ok(env) = parse_json(&u) {
+                if let Some(Json::Array(arr)) = env.get("result") {
+                    fields.push(("utxo_count", Json::Number(arr.len() as f64)));
+                }
+            }
+            (false, obj(fields).to_json_string())
+        }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             (true, format!("balance query failed: {}", e))
         }
@@ -936,6 +996,8 @@ fn tool_qsb_fund_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
         {
             return (true, format!("REFUSED: approval audit log error: {}", e));
         }
+        let amount_sat = ux::btc_amount_to_sats(amount).unwrap_or(0);
+        let preview = ux::qsb_fund_preview(amount_sat, &cfg.network);
         return (
             false,
             obj(vec![
@@ -943,12 +1005,19 @@ fn tool_qsb_fund_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
                 ("network", Json::Str(cfg.network.clone())),
                 ("qsb_id", Json::Str(qsb_id.to_string())),
                 ("amount_btc", Json::Number(amount)),
+                ("amount_sat", ux::json_exact_u64(amount_sat)),
+                ("amount_human", Json::Str(preview.human_amount.clone())),
+                ("asset_name", Json::Str(preview.asset_name.clone())),
+                ("fee_plain_english", Json::Str(preview.fee_plain_english.clone())),
+                ("privacy_plain_english", Json::Str(preview.privacy_plain_english.to_string())),
+                ("quantum_plain_english", Json::Str(preview.quantum_plain_english.to_string())),
+                ("preview", Json::Str(preview.summary.clone())),
                 (
                     "message",
-                    Json::Str(
-                        "DRY-RUN ONLY. Ask the user to confirm this QSB funding transaction, then re-call with confirm=true. Note: omnicored must be started with -acceptnonstdtxn=1 on Signet."
-                            .to_string(),
-                    ),
+                    Json::Str(format!(
+                        "DRY-RUN ONLY. {} Ask the user to confirm this QSB funding transaction, then re-call with confirm=true. Note: omnicored must be started with -acceptnonstdtxn=1 on Signet.",
+                        preview.summary
+                    )),
                 ),
             ])
             .to_json_string(),
@@ -1238,14 +1307,16 @@ fn tool_shielded_get_wallet(cfg: &McpConfig) -> (bool, String) {
     let addr = shielded_call(cfg, "GET", "/wallet/address", None);
     let bal = shielded_call(cfg, "GET", "/wallet/balance", None);
     let out = match (addr, bal) {
-        (Ok((_, a)), Ok((_, b))) => (
-            false,
-            obj(vec![
+        (Ok((_, a)), Ok((_, b))) => {
+            let mut fields = vec![
                 ("address_json", Json::Str(a)),
-                ("balance_json", Json::Str(b)),
-            ])
-            .to_json_string(),
-        ),
+                ("balance_json", Json::Str(b.clone())),
+            ];
+            if let Some(entries) = ux::shielded_balance_entries(&b) {
+                fields.push(("balances_human", Json::Array(entries)));
+            }
+            (false, obj(fields).to_json_string())
+        }
         (Err(e), _) | (_, Err(e)) => (true, format!("shielded wallet error: {}", e)),
     };
     equalize_shielded_mcp_response(started_at, cfg.shielded_pad_ms, cfg.shielded_tick_ms);
@@ -1366,21 +1437,30 @@ fn tool_shielded_send_private(args: &Json, cfg: &McpConfig) -> (bool, String) {
         ) {
             return (true, format!("REFUSED: approval audit log error: {}", e));
         }
+        let preview = ux::shielded_send_preview(asset_id, amount);
         return (
             false,
             obj(vec![
                 ("dry_run", Json::Bool(true)),
                 ("rail", Json::Str("shielded_pq (ML-KEM-768 + 64-bit Bulletproofs, 0 vB L1)".to_string())),
                 ("asset_id", Json::Number(asset_id as f64)),
-                ("amount_base_units", Json::Number(amount as f64)),
+                ("asset_name", Json::Str(preview.asset_name.clone())),
+                ("amount_base_units", ux::json_exact_u64(amount)),
+                ("amount_atomic", ux::json_exact_u64(amount)),
+                ("amount_human", Json::Str(preview.human_amount.clone())),
+                ("fee_sat", Json::Number(0.0)),
+                ("fee_plain_english", Json::Str(preview.fee_plain_english.clone())),
+                ("privacy_plain_english", Json::Str(preview.privacy_plain_english.to_string())),
+                ("quantum_plain_english", Json::Str(preview.quantum_plain_english.to_string())),
+                ("preview", Json::Str(preview.summary.clone())),
                 ("recipient_spend_pk", Json::Str(spend_pk.to_string())),
                 ("memo", Json::Str(memo.to_string())),
                 (
                     "message",
-                    Json::Str(
-                        "DRY-RUN ONLY. Ask the user to confirm recipient, asset, and amount, then re-call with confirm=true."
-                            .to_string(),
-                    ),
+                    Json::Str(format!(
+                        "DRY-RUN ONLY. {} Ask the user to confirm recipient, asset, and amount, then re-call with confirm=true.",
+                        preview.summary
+                    )),
                 ),
             ])
             .to_json_string(),
@@ -1557,7 +1637,43 @@ fn tool_commerce_get_balance(args: &Json, cfg: &McpConfig) -> (bool, String) {
         },
     };
     let path = format!("/api/v1/balance?address={}&property={}", addr, property_id);
-    sponsor_get(cfg, &path)
+    let (is_error, body) = sponsor_get(cfg, &path);
+    if is_error {
+        return (true, body);
+    }
+    // Enrich the sponsor's Omni amount strings with exact atomic integers and
+    // human-readable strings alongside them; keep the raw body on any surprise.
+    if let Ok(Json::Object(mut map)) = parse_json(&body) {
+        let mut added = false;
+        for (field, atomic_key, human_key) in [
+            ("balance", "balance_atomic", "balance_human"),
+            ("reserved", "reserved_atomic", "reserved_human"),
+            ("frozen", "frozen_atomic", "frozen_human"),
+        ] {
+            if let Some(Json::Str(s)) = map.get(field).cloned() {
+                if let Ok(atomic) = ux::omni_amount_str_to_atomic(&s) {
+                    map.insert(atomic_key.to_string(), ux::json_exact_u64(atomic));
+                    if s.contains('.') {
+                        map.insert(
+                            human_key.to_string(),
+                            Json::Str(ux::format_atomic(atomic, ux::OMNI_DECIMALS)),
+                        );
+                        if field == "balance" {
+                            map.insert(
+                                "balance_human_readable".to_string(),
+                                Json::Str(ux::human_amount(atomic, property_id as u64)),
+                            );
+                        }
+                    }
+                    added = true;
+                }
+            }
+        }
+        if added {
+            return (false, Json::Object(map).to_json_string());
+        }
+    }
+    (false, body)
 }
 
 fn tool_omni_get_peg_status(args: &Json, cfg: &McpConfig) -> (bool, String) {
@@ -3370,5 +3486,77 @@ mod tests {
             .duration_since(origin),
             Duration::from_millis(75)
         );
+    }
+
+    #[test]
+    fn consumer_ux_rail_tool_and_dry_run_previews_are_plain_english() {
+        let cfg = McpConfig::default(); // signet
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":300,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(list_resp.contains("detect_address_rail"), "got: {list_resp}");
+
+        // Shielded signet address: safest rail, no mismatch warning on signet.
+        let sh_addr = format!("tmsc1{}", "q".repeat(80));
+        let req = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(301.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("detect_address_rail".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![("address", Json::Str(sh_addr))]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let r = handle_mcp_line(&req, &cfg).unwrap();
+        assert!(r.contains("\\\"kind\\\":\\\"shielded_pq\\\""), "got: {r}");
+        assert!(r.contains("\\\"recommended_rail\\\":\\\"shielded_pq\\\""), "got: {r}");
+        assert!(r.contains("\\\"private\\\":true"), "got: {r}");
+
+        // Mainnet Bitcoin address on a signet wallet warns about the mismatch.
+        let r2 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"detect_address_rail","arguments":{"address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r2.contains("Network mismatch"), "got: {r2}");
+        assert!(r2.contains("\\\"quantum_safe\\\":false"), "got: {r2}");
+
+        // Invalid pasted text is a calm classification, not a tool crash.
+        let r3 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":303,"method":"tools/call","params":{"name":"detect_address_rail","arguments":{"address":"hello world"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r3.contains("\\\"kind\\\":\\\"invalid\\\""), "got: {r3}");
+        assert!(r3.contains("\"isError\":false"), "got: {r3}");
+
+        // Dry-run previews state amount, asset, fee, and guarantees in words.
+        let qsb = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":304,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qst1abc","amount_btc":0.001}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(qsb.contains("0.001 Bitcoin (BTC)"), "got: {qsb}");
+        assert!(qsb.contains("separate Bitcoin miner fee"), "got: {qsb}");
+        assert!(qsb.contains("Quantum-safe"), "got: {qsb}");
+
+        let sh = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":305,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":150000000}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(sh.contains("1.5 Mastercoin (MSC)"), "got: {sh}");
+        assert!(sh.contains("Fee: 0 sat"), "got: {sh}");
+        assert!(sh.contains("ML-KEM-768"), "got: {sh}");
+        assert!(sh.contains("Private:"), "got: {sh}");
     }
 }
