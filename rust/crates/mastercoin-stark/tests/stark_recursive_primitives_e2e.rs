@@ -223,6 +223,17 @@ fn poseidon2_merkle_air_verifies_real_inner_val_mmcs_openings() {
 
     let (claims, proof) = prove_poseidon2_merkle_batch(LedgerNetwork::Regtest, &openings)
         .expect("proving real InnerValMmcs Merkle openings must succeed");
+    for (c, &idx) in claims.iter().zip(query_indices.iter()) {
+        assert_eq!(c.leaf_index, idx as u32);
+    }
     verify_poseidon2_merkle_batch(LedgerNetwork::Regtest, &claims, &proof)
         .expect("verifying real InnerValMmcs Merkle openings must succeed");
+
+    // Flipping positional `leaf_index` must fail verification in-circuit!
+    let mut bad_idx = claims.clone();
+    bad_idx[0].leaf_index ^= 1;
+    assert_eq!(
+        verify_poseidon2_merkle_batch(LedgerNetwork::Regtest, &bad_idx, &proof).unwrap_err(),
+        LedgerError::InvalidStarkProof
+    );
 }

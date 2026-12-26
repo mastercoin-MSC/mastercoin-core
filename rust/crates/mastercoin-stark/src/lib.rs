@@ -76,9 +76,10 @@ pub use prover::prove_private_transfer;
 pub use recursive_aggregator::{
     compute_aggregate_binding_digest, decode_recursive_aggregate_proof,
     encode_recursive_aggregate_proof, extract_real_inner_merkle_openings,
-    prove_recursive_inner_batch, verify_recursive_inner_batch, RecursiveAggregateInnerClaim,
-    RecursiveAggregateProof, AGG_PROOF_MAGIC, AGG_PROOF_VERSION, MAX_RECURSIVE_AGG_BATCH,
-    MAX_RECURSIVE_AGG_PROOF_BYTES,
+    prove_recursive_inner_batch, verify_inner_cross_binding, verify_recursive_inner_batch,
+    RecursiveAggregateInnerClaim, RecursiveAggregateProof, AGG_PROOF_MAGIC, AGG_PROOF_VERSION,
+    EXPECTED_INNER_FRI_LOG_ARITIES, EXPECTED_INNER_MERKLE_DEPTH, EXPECTED_INNER_QUOTIENT_CHUNKS,
+    MAX_RECURSIVE_AGG_BATCH, MAX_RECURSIVE_AGG_PROOF_BYTES,
 };
 pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};
 pub use recursive_fri_air::{
