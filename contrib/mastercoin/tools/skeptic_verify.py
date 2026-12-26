@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""2-Minute Skeptic Verifier for Mastercoin Core (stdlib Python 3.11+, zero deps).
+"""2-Minute Skeptic Verifier for Mastercoin Core (stdlib Python 3.9+, zero deps).
 
 Runs fast, concrete, falsifiable checks so any skeptical engineer can verify
 what is real vs. experimental in Mastercoin Core without trusting marketing copy:
 
   1. Core zero-crates.io audit: parses every core wallet/protocol crate's
-     `Cargo.toml` with stdlib `tomllib` (including `[dependencies]`,
+     `Cargo.toml` (via stdlib `tomllib` on Python 3.11+ or a stdlib TOML
+     fallback on Python 3.9–3.10), covering `[dependencies]`,
      `[dev-dependencies]`, `[build-dependencies]`, table-form `[dependencies.X]`,
-     and `[target.*.dependencies]`) and rejects any non-path dependency
-     (external workspace crates are isolated to `mastercoin-stark` / Plonky3).
+     and `[target.*.dependencies]`, and rejects any external dependency or any
+     path dependency escaping the audited zero-dep core set (external workspace
+     crates are isolated to `mastercoin-stark` / Plonky3).
   2. Guix reproducible build manifest check: verifies the committed 13-artifact
      multi-target Guix SHA-256 manifest (`doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS`).
   3. Shielded mirror parity check: runs `check_shielded_mirror.py` and reports its
@@ -29,11 +31,15 @@ import json
 import re
 import subprocess
 import sys
-import tomllib
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python < 3.11 (e.g. macOS system Python 3.9)
+    tomllib = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 GUIX_MANIFEST = REPO_ROOT / "doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS"
@@ -71,46 +77,332 @@ class CheckResult:
     detail: str
 
 
-def _collect_external_deps(crate_name: str, table: Dict[str, Any], prefix: str = "") -> List[str]:
+def _strip_toml_comment(line: str) -> str:
+    in_quote: Optional[str] = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#":
+            return line[:i]
+    return line
+
+
+def _parse_toml_key_path(raw: str) -> List[str]:
+    parts: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        while i < n and raw[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        if raw[i] in ('"', "'"):
+            quote = raw[i]
+            i += 1
+            buf: List[str] = []
+            while i < n:
+                ch = raw[i]
+                if quote == '"' and ch == "\\" and i + 1 < n:
+                    buf.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == quote:
+                    i += 1
+                    break
+                buf.append(ch)
+                i += 1
+            else:
+                raise ValueError(f"unterminated quoted key in {raw!r}")
+            parts.append("".join(buf))
+        else:
+            start = i
+            while i < n and raw[i] not in ". \t":
+                i += 1
+            part = raw[start:i]
+            if not part:
+                raise ValueError(f"empty key segment in {raw!r}")
+            parts.append(part)
+        while i < n and raw[i] in " \t":
+            i += 1
+        if i < n:
+            if raw[i] != ".":
+                raise ValueError(f"expected '.' in key path {raw!r}")
+            i += 1
+    if not parts:
+        raise ValueError(f"empty key path in {raw!r}")
+    return parts
+
+
+def _split_top_level(text: str, sep: str) -> List[str]:
+    items: List[str] = []
+    cur: List[str] = []
+    in_quote: Optional[str] = None
+    escaped = False
+    depth = 0
+    for ch in text:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            cur.append(ch)
+            escaped = True
+            continue
+        if in_quote:
+            cur.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            cur.append(ch)
+        elif ch in "{[":
+            depth += 1
+            cur.append(ch)
+        elif ch in "}]":
+            depth -= 1
+            cur.append(ch)
+        elif ch == sep and depth == 0:
+            items.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur or items:
+        items.append("".join(cur))
+    return items
+
+
+def _find_top_level_eq(line: str) -> int:
+    in_quote: Optional[str] = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "=":
+            return i
+    return -1
+
+
+def _parse_toml_value(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        raise ValueError("empty TOML value")
+    if (val.startswith('"""') and val.endswith('"""') and len(val) >= 6) or (
+        val.startswith("'''") and val.endswith("'''") and len(val) >= 6
+    ):
+        return val[3:-3]
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        return json.loads(val)
+    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+        return val[1:-1]
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        tbl: Dict[str, Any] = {}
+        if not inner:
+            return tbl
+        for item in _split_top_level(inner, ","):
+            item = item.strip()
+            if not item:
+                continue
+            eq = _find_top_level_eq(item)
+            if eq < 0:
+                raise ValueError(f"invalid inline table entry: {item!r}")
+            kpath = _parse_toml_key_path(item[:eq])
+            v = _parse_toml_value(item[eq + 1 :])
+            _set_nested(tbl, kpath, v)
+        return tbl
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_toml_value(x) for x in _split_top_level(inner, ",") if x.strip()]
+    return val
+
+
+def _ensure_table(root: Dict[str, Any], path: List[str]) -> Dict[str, Any]:
+    cur = root
+    for seg in path:
+        nxt = cur.get(seg)
+        if nxt is None:
+            nxt = {}
+            cur[seg] = nxt
+        elif not isinstance(nxt, dict):
+            raise ValueError(f"TOML key conflict at {'.'.join(path)}")
+        cur = nxt
+    return cur
+
+
+def _set_nested(table: Dict[str, Any], path: List[str], value: Any) -> None:
+    target = _ensure_table(table, path[:-1]) if len(path) > 1 else table
+    target[path[-1]] = value
+
+
+def _bracket_balance(text: str) -> Tuple[int, Optional[str]]:
+    in_quote: Optional[str] = None
+    escaped = False
+    depth = 0
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+    return depth, in_quote
+
+
+def _parse_toml_fallback(text: str) -> Dict[str, Any]:
+    """Minimal stdlib TOML parser for Cargo.toml on Python < 3.11 (no tomllib)."""
+    root: Dict[str, Any] = {}
+    current: Dict[str, Any] = root
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = _strip_toml_comment(lines[idx]).strip()
+        idx += 1
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            path = _parse_toml_key_path(line[2:-2])
+            parent = _ensure_table(root, path[:-1]) if len(path) > 1 else root
+            arr = parent.setdefault(path[-1], [])
+            if not isinstance(arr, list):
+                raise ValueError(f"TOML array-of-tables conflict at {line}")
+            entry: Dict[str, Any] = {}
+            arr.append(entry)
+            current = entry
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            path = _parse_toml_key_path(line[1:-1])
+            current = _ensure_table(root, path)
+            continue
+        eq = _find_top_level_eq(line)
+        if eq < 0:
+            raise ValueError(f"unexpected TOML line: {line!r}")
+        kpath = _parse_toml_key_path(line[:eq])
+        rhs = line[eq + 1 :].strip()
+        # Handle multiline triple-quoted strings or multiline arrays/inline tables.
+        if rhs.startswith(('"""', "'''")):
+            delim = rhs[:3]
+            while (len(rhs) < 6 or not rhs.endswith(delim)) and idx < len(lines):
+                rhs += "\n" + lines[idx]
+                idx += 1
+        else:
+            depth, in_quote = _bracket_balance(rhs)
+            while depth > 0 and in_quote is None and idx < len(lines):
+                rhs += " " + _strip_toml_comment(lines[idx]).strip()
+                idx += 1
+                depth, in_quote = _bracket_balance(rhs)
+        _set_nested(current, kpath, _parse_toml_value(rhs))
+    return root
+
+
+def _parse_toml(text: str) -> Dict[str, Any]:
+    if tomllib is not None:
+        return tomllib.loads(text)
+    return _parse_toml_fallback(text)
+
+
+def _collect_external_deps(
+    crate_name: str,
+    crate_dir: Path,
+    allowed_crate_dirs: Set[Path],
+    table: Dict[str, Any],
+    prefix: str = "",
+) -> List[str]:
     violations: List[str] = []
     for sec in DEP_SECTIONS:
         deps = table.get(sec)
         if not isinstance(deps, dict):
             continue
         for dep_name, spec in deps.items():
-            # Only pure local workspace path dependencies (with no registry/git/version) are allowed.
-            is_local_path = (
+            # Only pure local workspace path dependencies resolving inside CORE_ZERO_DEP_CRATES
+            # (with no registry/git/version/workspace inheritance) are allowed.
+            is_allowed_local = False
+            if (
                 isinstance(spec, dict)
                 and isinstance(spec.get("path"), str)
                 and "version" not in spec
                 and "git" not in spec
                 and "registry" not in spec
-            )
-            if not is_local_path:
+                and "workspace" not in spec
+            ):
+                target_dir = (crate_dir / spec["path"]).resolve()
+                is_allowed_local = target_dir in allowed_crate_dirs
+            if not is_allowed_local:
                 label = f"{crate_name}:{prefix}{sec}.{dep_name}"
                 violations.append(label)
     return violations
 
 
-def check_zero_crates_io(crates_dir: Path = REPO_ROOT / "rust/crates") -> CheckResult:
+def check_zero_crates_io(
+    crates_dir: Path = REPO_ROOT / "rust/crates",
+    *,
+    parser: Any = _parse_toml,
+) -> CheckResult:
     external_violations: List[str] = []
+    allowed_crate_dirs = {(crates_dir / c).resolve() for c in CORE_ZERO_DEP_CRATES}
     checked = 0
     for name in CORE_ZERO_DEP_CRATES:
-        toml_path = crates_dir / name / "Cargo.toml"
+        crate_dir = crates_dir / name
+        toml_path = crate_dir / "Cargo.toml"
         if not toml_path.is_file():
             return CheckResult("zero_crates_io_core", False, f"missing {toml_path}")
         try:
-            doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            doc = parser(toml_path.read_text(encoding="utf-8"))
         except Exception as exc:
             return CheckResult("zero_crates_io_core", False, f"invalid TOML in {toml_path}: {exc}")
         checked += 1
-        external_violations.extend(_collect_external_deps(name, doc))
+        external_violations.extend(
+            _collect_external_deps(name, crate_dir, allowed_crate_dirs, doc)
+        )
         targets = doc.get("target")
         if isinstance(targets, dict):
             for cfg_expr, target_tbl in targets.items():
                 if isinstance(target_tbl, dict):
                     external_violations.extend(
-                        _collect_external_deps(name, target_tbl, prefix=f"target[{cfg_expr}].")
+                        _collect_external_deps(
+                            name,
+                            crate_dir,
+                            allowed_crate_dirs,
+                            target_tbl,
+                            prefix=f"target[{cfg_expr}].",
+                        )
                     )
     if external_violations:
         return CheckResult(
