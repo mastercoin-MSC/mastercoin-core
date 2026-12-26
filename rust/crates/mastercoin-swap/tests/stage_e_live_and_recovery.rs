@@ -378,6 +378,10 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         btc_refund_dest_spk: Some(refund_dest_spk),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: Some("22".repeat(32)),
         xmr_restore_height: Some(2_271_340),
         xmr_claim_dest_address: Some("5TakerDestAddress".to_string()),
@@ -397,6 +401,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             btc_refund_sk_be: Some(refund_sk.to_be_bytes()),
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: Some(local_xmr_share),
+            extracted_maker_share_be: None,
         },
     };
     journal.save(&rec).unwrap();
@@ -410,6 +415,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         extract_secret_from_confirmed_taproot_tx(
             &btc_rpc,
             &claim_res.txid,
+            &leg.funding_outpoint,
             &desc.output_xonly,
             &claim_sighash,
             &presig,
@@ -451,10 +457,10 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     )
     .expect("resume after crash");
 
-    assert_eq!(resumed.phase, SwapPhase::XmrSwept);
+    assert_eq!(resumed.phase, SwapPhase::XmrSweepBroadcast);
     assert_eq!(resumed.btc_claim_txid.as_deref(), Some(claim_res.txid.as_str()));
     assert!(resumed.xmr_sweep_txid.is_some());
-    assert!(resumed.secrets.is_empty(), "secrets must be scrubbed after terminal sweep");
+    assert!(!resumed.secrets.is_empty(), "B3: secrets retained until the sweep confirms");
 
     let xmr_st = xmr_state.lock().unwrap();
     assert!(xmr_st.refreshed);
@@ -484,9 +490,9 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         Duration::from_secs(2),
     )
     .expect("csv refund resume");
-    assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
+    assert_eq!(refunded.phase, SwapPhase::BtcRefundBroadcast);
     assert!(refunded.btc_refund_txid.is_some());
-    assert!(refunded.secrets.is_empty());
+    assert!(!refunded.secrets.is_empty());
 
     // 7. Adversarial: tampered journal descriptor must be rejected
     let mut tampered = rec.clone();
@@ -773,8 +779,8 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     assert!(post_settle_fund.starts_with("HTTP/1.1 409"), "got: {post_settle_fund}");
 
     let persisted = journal.load(&proposal.swap_id).unwrap();
-    assert_eq!(persisted.phase, SwapPhase::XmrSwept);
-    assert!(persisted.secrets.is_empty(), "scrubbed secrets must not be re-persisted");
+    assert_eq!(persisted.phase, SwapPhase::XmrSweepBroadcast);
+    assert!(persisted.secrets.adaptor_secret_be.is_some(), "B3: adaptor secret retained until the sweep confirms");
 
     stop_xmr.store(true, Ordering::Relaxed);
     let _ = xmr_thread.join();
@@ -1005,6 +1011,10 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         btc_refund_dest_spk: Some(refund_dest_spk.clone()),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: xmr_funding.as_ref().map(|f| f.txid.clone()),
         xmr_restore_height: xmr_funding.as_ref().map(|f| f.restore_height),
         xmr_claim_dest_address: xmr_primary_addr.clone(),
@@ -1024,6 +1034,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
             btc_refund_sk_be: Some(refund_sk.to_be_bytes()),
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: Some(taker_xmr_share),
+            extracted_maker_share_be: None,
         },
     };
     journal.save(&taker_rec).expect("save live journal");
@@ -1059,7 +1070,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
 
     assert_eq!(resumed.btc_claim_txid.as_deref(), Some(claim_res.txid.as_str()));
     if xmr_funding.is_some() {
-        assert_eq!(resumed.phase, SwapPhase::XmrSwept);
+        assert_eq!(resumed.phase, SwapPhase::XmrSweepBroadcast);
         println!(
             "[LIVE-E2E] XMR Stagenet lock SWEPT using witness-extracted secret: sweep_txid={}",
             resumed.xmr_sweep_txid.as_deref().unwrap_or("")
@@ -1143,7 +1154,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         Duration::from_secs(10),
     )
     .expect("execute live CSV refund");
-    assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
+    assert_eq!(refunded.phase, SwapPhase::BtcRefundBroadcast);
     let refund_txid = refunded.btc_refund_txid.expect("refund txid");
     btc_rpc
         .generate_to_address(1, &miner_addr)
@@ -1308,10 +1319,10 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     );
     assert!(open_calls.load(Ordering::SeqCst) >= 1, "expected open_wallet fallback");
     let final_journal = journal.load(&proposal.swap_id).expect("journal saved post-sweep");
-    assert_eq!(final_journal.phase, SwapPhase::XmrSwept);
+    assert_eq!(final_journal.phase, SwapPhase::XmrSweepBroadcast);
     assert!(
-        final_journal.secrets.is_empty(),
-        "secrets must be scrubbed after XmrSwept"
+        final_journal.secrets.adaptor_secret_be.is_some(),
+        "B3: adaptor secret retained until the sweep confirms"
     );
 
     // 2. Test `-txindex=0` `bitcoind` compatibility + 1-RPC fast-fail when UTXO is unspent!
@@ -1447,6 +1458,10 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         btc_refund_dest_spk: Some(claim_dest_spk),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: Some("ee".repeat(32)),
         xmr_restore_height: Some(100),
         xmr_claim_dest_address: Some("5dest".to_string()),
@@ -1466,6 +1481,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             btc_refund_sk_be: Some(refund_sk.to_be_bytes()),
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: None,
+            extracted_maker_share_be: None,
         },
     };
     journal.save(&rec_no_txindex).unwrap();
@@ -1505,9 +1521,9 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         Duration::from_secs(2),
     )
     .expect("resume against -txindex=0 bitcoind");
-    assert_eq!(resumed.phase, SwapPhase::XmrSwept);
+    assert_eq!(resumed.phase, SwapPhase::XmrSweepBroadcast);
     assert_eq!(resumed.btc_claim_txid.as_deref(), Some(claim_txid.as_str()));
-    assert!(resumed.secrets.is_empty());
+    assert!(!resumed.secrets.is_empty());
 
     let _ = std::fs::remove_dir_all(&journal_dir);
 }

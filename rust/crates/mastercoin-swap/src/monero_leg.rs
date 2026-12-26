@@ -207,6 +207,42 @@ pub struct MoneroIncomingTransfer {
     pub amount_piconero: u64,
     pub confirmations: u64,
     pub address: String,
+    /// B2: raw `unlock_time` (block height or Unix timestamp). `None`
+    /// when the wallet RPC omitted it — acceptance must fail closed.
+    pub unlock_time: Option<u64>,
+    pub locked: bool,
+    pub double_spend_seen: bool,
+    /// True when the transfer came from the `pool` array (unconfirmed).
+    pub in_pool: bool,
+}
+
+impl MoneroIncomingTransfer {
+    /// B2 acceptance gate for a swap lock transfer: no timelock beyond
+    /// Monero's standard unlock (`unlock_time == 0`, present), no
+    /// double-spend flag, confirmed in a block (not pool), and — once
+    /// the caller requires the standard 10-conf unlock window — not
+    /// still reported `locked`.
+    pub fn acceptable_for_lock(&self, min_confs: u64) -> bool {
+        self.unlock_time == Some(0)
+            && !self.double_spend_seen
+            && !self.in_pool
+            && !(min_confs >= 10 && self.locked)
+    }
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!(r#""{}""#, key);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Zero-dependency HTTP/1.1 JSON-RPC 2.0 client targeting `monero-wallet-rpc` (`/json_rpc`).
@@ -547,6 +583,12 @@ fn parse_incoming_transfers(json: &str) -> Vec<MoneroIncomingTransfer> {
                     amount_piconero: amount,
                     confirmations: confs,
                     address,
+                    unlock_time: extract_json_u64(obj, "unlock_time"),
+                    // Fail closed when the wallet RPC omits these flags.
+                    locked: extract_json_bool(obj, "locked").unwrap_or(true),
+                    double_spend_seen: extract_json_bool(obj, "double_spend_seen")
+                        .unwrap_or(true),
+                    in_pool: default_zero_confs,
                 });
             }
         }
@@ -840,6 +882,7 @@ impl SwapLeg for MoneroAdapterLeg {
             .filter(|t| {
                 t.amount_piconero >= expected_amount
                     && (t.address.is_empty() || t.address == lock_addr)
+                    && t.acceptable_for_lock(self.min_confs)
             })
             .max_by_key(|t| t.confirmations)
             .ok_or_else(|| {

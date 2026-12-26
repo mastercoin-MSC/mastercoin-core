@@ -143,7 +143,7 @@ fn spawn_mock_monero_rpc_with_confs(
                         )
                     } else if req.contains(r#""method":"get_transfers""#) {
                         format!(
-                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{}}}]}}}}"#,
+                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{},"unlock_time":0,"locked":false,"double_spend_seen":false}}]}}}}"#,
                             "c".repeat(64),
                             expected_piconero,
                             confs
@@ -676,6 +676,7 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
     let extracted = extract_secret_from_confirmed_taproot_tx(
         &btc_rpc,
         &claim_tx.txid,
+        &omni_leg.funding_outpoint,
         &desc.output_xonly,
         &claim_sighash,
         &omni_leg.adaptor_presig,
@@ -1281,6 +1282,10 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         btc_refund_dest_spk: None,
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
         xmr_lock_txid: None,
         xmr_restore_height: Some(0),
         xmr_claim_dest_address: None,

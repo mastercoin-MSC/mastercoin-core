@@ -73,7 +73,7 @@ impl MockMoneroRpc {
                             r#"{"id":"0","jsonrpc":"2.0","result":{"height":1543210}}"#.to_string()
                         } else if req.contains(r#""get_transfers""#) {
                             format!(
-                                r#"{{"id":"0","jsonrpc":"2.0","result":{{"in":[{{"txid":"aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900","amount":{amount_piconero},"confirmations":{confirmations},"address":"{lock_addr}"}}]}}}}"#
+                                r#"{{"id":"0","jsonrpc":"2.0","result":{{"in":[{{"txid":"aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900","amount":{amount_piconero},"confirmations":{confirmations},"address":"{lock_addr}","unlock_time":0,"locked":false,"double_spend_seen":false}}]}}}}"#
                             )
                         } else if req.contains(r#""generate_from_keys""#) {
                             r#"{"id":"0","jsonrpc":"2.0","result":{"address":"","info":"Wallet has been generated successfully."}}"#.to_string()
@@ -558,6 +558,8 @@ fn xmr_funding_is_gated_on_confirmed_btc_lock() {
         &fx.btc_leg.descriptor.script_pubkey,
         100_000,
         DEFAULT_BTC_SWEEP_MIN_CONFS,
+        144,
+        10,
         Duration::from_millis(10),
         Duration::from_millis(300),
     );

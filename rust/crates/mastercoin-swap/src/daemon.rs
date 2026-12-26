@@ -58,14 +58,16 @@ use crate::journal::{
     SwapPhase, SwapRole,
 };
 use crate::live::{
-    effective_btc_sweep_min_confs, extract_secret_from_confirmed_taproot_tx,
-    poll_xmr_lock_confirmations, sweep_monero_lock_with_secret,
+    effective_btc_sweep_min_confs, poll_xmr_lock_confirmations, swap_sweep_wallet_name,
+    sweep_monero_lock_with_secret,
 };
 use crate::monero_leg::{
-    encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
-    MoneroWalletRpcClient,
+    encode_monero_standard_address, monero_public_from_secret_le, MoneroIncomingTransfer,
+    MoneroNetwork, MoneroWalletRpcClient,
 };
-use crate::omni_leg::{validate_omni_lock_form, validate_timeout_ordering, OmniPropertyLeg};
+use crate::omni_leg::{
+    validate_omni_lock_form, validate_timeout_ordering_elapsed, OmniPropertyLeg,
+};
 use crate::secp340::{
     agg_internal_xonly, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
     bip340_adaptor_extract_agg_internal, bip340_adaptor_presign_agg_internal,
@@ -850,6 +852,9 @@ struct MakerSwapRecord {
     btc_funding_txid: Option<String>,
     btc_funding_vout: Option<u32>,
     btc_funding_height: Option<u64>,
+    /// On-chain verified funding output value, once `POST /swap/fund`
+    /// checks it against the agreed amount.
+    btc_funding_sats: Option<u64>,
     btc_claim_txid: Option<String>,
     xmr_lock_txid: Option<String>,
     xmr_restore_height: Option<u64>,
@@ -1133,6 +1138,7 @@ impl MakerSwapState {
                 // Per-swap share (CP-10a): journal the share bound to this
                 // record, never the daemon-wide static share.
                 xmr_spend_share_le: Some(rec.maker_xmr_spend_share_le),
+                extracted_maker_share_be: None,
             }
         };
         let omni_property = match self.asset_mode {
@@ -1202,13 +1208,17 @@ impl MakerSwapState {
             presig: Some(rec.presig.clone()),
             btc_funding_txid: rec.btc_funding_txid.clone(),
             btc_funding_vout: rec.btc_funding_vout,
-            btc_funding_sats: Some(self.config.btc_amount_sats),
+            btc_funding_sats: rec.btc_funding_sats.or(Some(self.config.btc_amount_sats)),
             btc_funding_height: rec.btc_funding_height,
             btc_fee_sats: live.btc_fee_sats,
             btc_claim_dest_spk: None,
             btc_refund_dest_spk: Some(p2tr_spk_from_xonly(&self.config.refund_xonly)),
             btc_claim_txid: rec.btc_claim_txid.clone(),
             btc_refund_txid: None,
+            btc_refund_tx_hex: None,
+            btc_claim_tx_hex: None,
+            btc_refund_block_hash: None,
+            omni_funding_txid: None,
             xmr_lock_txid: rec.xmr_lock_txid.clone(),
             xmr_restore_height: rec.xmr_restore_height,
             xmr_claim_dest_address: live.xmr_claim_dest_address.clone(),
@@ -1239,6 +1249,85 @@ impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Strict XMR lock predicate: exact txid, exact per-swap lock
+/// address, full agreed amount, enough confirmations, and the B2
+/// timelock/double-spend/pool gate. Anything weaker (e.g. a
+/// 1-piconero or wrong-address transfer) must never release value.
+pub fn xmr_lock_transfer_verified(
+    transfers: &[MoneroIncomingTransfer],
+    txid: &str,
+    lock_address: &str,
+    expected_piconero: u64,
+    min_confs: u64,
+) -> bool {
+    transfers.iter().any(|t| {
+        t.txid == txid
+            && t.address == lock_address
+            && t.amount_piconero >= expected_piconero
+            && t.confirmations >= min_confs
+            && t.acceptable_for_lock(min_confs)
+    })
+}
+
+/// Strict BTC funding-output predicate: pays this swap's lock script
+/// and carries at least the full agreed amount (a dust output must
+/// never pin the write-once funding outpoint).
+pub fn btc_funding_output_verified(
+    value_sats: u64,
+    spk_hex: &str,
+    expected_spk_hex: &str,
+    expected_sats: u64,
+) -> bool {
+    spk_hex.eq_ignore_ascii_case(expected_spk_hex) && value_sats >= expected_sats
+}
+
+/// Verify an XMR lock transfer inside the swap's own per-swap
+/// view-only watch wallet (never whatever wallet happens to be open),
+/// serialized on `xmr_rpc_mutex` like `POST /swap/lock_shielded`.
+#[allow(clippy::too_many_arguments)]
+fn verify_xmr_lock_on_watch_wallet(
+    xmr_rpc: &MoneroWalletRpcClient,
+    xmr_rpc_mutex: &Arc<Mutex<()>>,
+    swap_id: &[u8; 32],
+    mut view_sk_le: [u8; 32],
+    lock_address: &str,
+    restore_height: u64,
+    txid: &str,
+    expected_piconero: u64,
+    min_confs: u64,
+) -> Result<bool, SwapError> {
+    let watch_wallet = format!("maker-watch-{}", &hex::encode(swap_id)[..16]);
+    let mut view_sk_hex = hex::encode(&view_sk_le);
+    zeroize_bytes(&mut view_sk_le);
+    let _xmr_guard = xmr_rpc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let gen_res = xmr_rpc.generate_from_keys(
+        &watch_wallet,
+        lock_address,
+        "",
+        &view_sk_hex,
+        "",
+        restore_height,
+    );
+    // SAFETY: scrubbing ASCII hex of the view secret before drop.
+    unsafe {
+        zeroize_bytes(view_sk_hex.as_bytes_mut());
+    }
+    gen_res?;
+    let res = (|| {
+        xmr_rpc.refresh()?;
+        let transfers = xmr_rpc.get_incoming_transfers()?;
+        Ok(xmr_lock_transfer_verified(
+            &transfers,
+            txid,
+            lock_address,
+            expected_piconero,
+            min_confs,
+        ))
+    })();
+    let _ = xmr_rpc.close_wallet();
+    res
 }
 
 /// Running Stage D Maker HTTP/1.1 swap coordination daemon.
@@ -1657,7 +1746,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             .as_ref()
             .map(|l| l.xmr_min_confs)
             .unwrap_or(crate::omni_leg::XMR_UNLOCK_CONFIRMATIONS);
-        if let Err(e) = validate_timeout_ordering(st.config.csv_refund_blocks, xmr_min_confs) {
+        let btc_min_confs = st.live.as_ref().map(|l| l.btc_min_confs).unwrap_or(0);
+        if let Err(e) = validate_timeout_ordering_elapsed(st.config.csv_refund_blocks, btc_min_confs, xmr_min_confs) {
             zeroize_bytes(&mut maker_share_le);
             write_error(stream, "503 Service Unavailable", &e.to_string());
             return;
@@ -1746,8 +1836,32 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let mut lock_view_hex = hex::encode(&lock_view_sk_le);
         zeroize_bytes(&mut lock_view_sk_le);
 
+        // B1: with a live backend the claim presig is never released at
+        // propose time; it is available only via POST /swap/claim_presig
+        // after the refund presig is registered and XMR funding verifies.
+        // Offline (no-live) negotiation keeps the legacy inline presig.
+        // Defer whenever a BTC chain backend is configured: with one,
+        // the maker funds/verifies the BTC lock on-chain, so releasing
+        // the claim presig at propose time (before XMR locks) would let
+        // a taker claim the lock without ever funding XMR. Journal-only
+        // / XMR-only backends keep the legacy offline-negotiation form.
+        let presig_fields = if st
+            .live
+            .as_ref()
+            .map(|l| l.btc_rpc.is_some())
+            .unwrap_or(false)
+        {
+            r#","claim_presig_deferred":true"#.to_string()
+        } else {
+            format!(
+                r#","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}"#,
+                hex::encode(&presig.r_compressed),
+                hex::encode(&presig.s_hat),
+                presig.negated_t
+            )
+        };
         let mut resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","maker_nonce":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","maker_share_secp":"{}","maker_share_dleq":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true,"presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            r#"{{"ok":true,"swap_id":"{}","maker_nonce":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","maker_share_secp":"{}","maker_share_dleq":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true{}}}"#,
             hex::encode(&swap_id),
             hex::encode(&maker_nonce),
             desc.address,
@@ -1758,9 +1872,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             xmr_lock_addr,
             hex::encode(&lock_view_pk),
             lock_view_hex,
-            hex::encode(&presig.r_compressed),
-            hex::encode(&presig.s_hat),
-            presig.negated_t
+            presig_fields
         );
         // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
         unsafe {
@@ -1796,6 +1908,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_funding_txid: None,
             btc_funding_vout: None,
             btc_funding_height: None,
+            btc_funding_sats: None,
             btc_claim_txid: None,
             xmr_lock_txid: None,
             xmr_restore_height: None,
@@ -1820,6 +1933,86 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         unsafe {
             zeroize_bytes(resp.as_bytes_mut());
         }
+        return;
+    }
+
+    if req_line.starts_with("POST /swap/claim_presig ") {
+        let Some(id_hex) = extract_json_str(&body, "swap_id") else {
+            write_error(stream, "400 Bad Request", "missing swap_id in claim_presig");
+            return;
+        };
+        let Ok(id_v) = hex::decode(&id_hex) else {
+            write_error(stream, "400 Bad Request", "invalid swap_id hex");
+            return;
+        };
+        if id_v.len() != 32 {
+            write_error(stream, "400 Bad Request", "swap_id must be 32 bytes");
+            return;
+        }
+        let swap_id: [u8; 32] = id_v.try_into().unwrap();
+        let (rec_snap, live_snap, xmr_mutex_snap, expected_xmr, view_keys_snap) = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                st.records.get(&swap_id).cloned(),
+                st.live.clone(),
+                st.xmr_rpc_mutex.clone(),
+                st.config.xmr_amount_piconero,
+                st.per_swap_view_keys(&swap_id),
+            )
+        };
+        let Some(rec) = rec_snap else {
+            write_error(stream, "404 Not Found", "unknown swap_id");
+            return;
+        };
+        if rec.refund_presig.is_none() {
+            write_error(stream, "409 Conflict", "refund presig required before claim presig release");
+            return;
+        }
+        let Some(xmr_txid) = rec.xmr_lock_txid.clone() else {
+            write_error(stream, "409 Conflict", "claim presig unavailable before XMR lock funding is recorded");
+            return;
+        };
+        if let Some(live) = &live_snap {
+            // Fail closed: a live maker that cannot verify the XMR lock
+            // on the per-swap watch wallet never releases the presig.
+            let (Some(xmr_rpc), Some((view_sk_le, _view_pk))) =
+                (&live.xmr_rpc, view_keys_snap)
+            else {
+                write_error(stream, "503 Service Unavailable", "claim presig verification unavailable: live Monero watch wallet not configured");
+                return;
+            };
+            let need_confs = live.xmr_min_confs.max(10);
+            match verify_xmr_lock_on_watch_wallet(
+                xmr_rpc,
+                &xmr_mutex_snap,
+                &swap_id,
+                view_sk_le,
+                &rec.xmr_lock_address,
+                rec.xmr_restore_height.unwrap_or(0),
+                &xmr_txid,
+                expected_xmr,
+                need_confs,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    write_error(stream, "409 Conflict", "claim presig unavailable before verified confirmed unlocked full-amount XMR lock at this swap address");
+                    return;
+                }
+                Err(e) => {
+                    write_error(stream, "502 Bad Gateway", &format!("XMR lock verification failed: {e}"));
+                    return;
+                }
+            }
+        }
+        let resp = format!(
+            r#"{{"ok":true,"swap_id":"{}","claim_sighash":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            hex::encode(&swap_id),
+            hex::encode(&rec.claim_sighash),
+            hex::encode(&rec.presig.r_compressed),
+            hex::encode(&rec.presig.s_hat),
+            rec.presig.negated_t
+        );
+        write_json(stream, "200 OK", &resp);
         return;
     }
 
@@ -2124,6 +2317,75 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             );
             return;
         }
+        // B1: with live RPCs configured, verify funding txids on-chain
+        // before any state mutation so bogus txids cannot poison the record.
+        let mut verified_btc_sats: Option<u64> = None;
+        {
+            let (live_snap, rec_snap, cfg_btc_sats, cfg_xmr_pico, xmr_mutex_snap, view_keys_snap) = {
+                let st0 = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    st0.live.clone(),
+                    st0.records.get(&swap_id).cloned(),
+                    st0.config.btc_amount_sats,
+                    st0.config.xmr_amount_piconero,
+                    st0.xmr_rpc_mutex.clone(),
+                    st0.per_swap_view_keys(&swap_id),
+                )
+            };
+            if let (Some(live), Some(rec0)) = (&live_snap, &rec_snap) {
+                if rec0.claimed {
+                    write_error(stream, "409 Conflict", "swap already settled; cannot update funding");
+                    return;
+                }
+                if let (Some(btc_rpc), Some(txid)) = (&live.btc_rpc, &btc_txid) {
+                    let vout = btc_vout.unwrap_or(0);
+                    let expected_spk_hex = hex::encode(&p2tr_spk_from_xonly(&rec0.btc_output_xonly));
+                    match btc_rpc.get_tx_out(txid, vout) {
+                        Ok(Some(info))
+                            if btc_funding_output_verified(
+                                info.value_sats,
+                                &info.script_pubkey_hex,
+                                &expected_spk_hex,
+                                cfg_btc_sats,
+                            ) =>
+                        {
+                            verified_btc_sats = Some(info.value_sats);
+                        }
+                        _ => {
+                            write_error(stream, "400 Bad Request", "btc_funding_txid does not verify on-chain as an unspent full-amount output paying this swap lock");
+                            return;
+                        }
+                    }
+                }
+                if let (Some(xmr_rpc), Some(txid)) = (&live.xmr_rpc, &xmr_txid) {
+                    let Some((view_sk_le, _view_pk)) = view_keys_snap else {
+                        write_error(stream, "503 Service Unavailable", "XMR funding verification unavailable: per-swap watch wallet not configured");
+                        return;
+                    };
+                    match verify_xmr_lock_on_watch_wallet(
+                        xmr_rpc,
+                        &xmr_mutex_snap,
+                        &swap_id,
+                        view_sk_le,
+                        &rec0.xmr_lock_address,
+                        rec0.xmr_restore_height.unwrap_or(0),
+                        txid,
+                        cfg_xmr_pico,
+                        live.xmr_min_confs,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            write_error(stream, "400 Bad Request", "xmr_lock_txid does not verify on-chain as a full-amount unlock_time=0 non-double-spend transfer to this swap lock address");
+                            return;
+                        }
+                        Err(e) => {
+                            write_error(stream, "502 Bad Gateway", &format!("XMR funding verification failed: {e}"));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref new_xmr_txid) = xmr_txid {
             if st
@@ -2194,6 +2456,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         if let Some(txid) = btc_txid {
             rec.btc_funding_txid = Some(txid);
+        }
+        if verified_btc_sats.is_some() {
+            rec.btc_funding_sats = verified_btc_sats;
         }
         if let Some(vout) = btc_vout {
             rec.btc_funding_vout = Some(vout);
@@ -2356,6 +2621,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
 
         // Optional Stage E live on-chain witness verification (supports `-txindex=0` via blockhash).
         if let Some(live) = &live_snapshot {
+            if live.btc_rpc.is_some() && claim_txid_opt.is_none() {
+                zeroize_bytes(&mut t_be);
+                zeroize_bytes(&mut maker_xmr_share_le);
+                write_error(stream, "400 Bad Request", "btc_claim_txid required when maker has a live Bitcoin RPC; F3 floor cannot be skipped");
+                return;
+            }
             if let (Some(claim_txid), Some(btc_rpc)) = (&claim_txid_opt, &live.btc_rpc) {
                 let mut resolved_bhash = claim_bhash_opt;
                 if resolved_bhash.is_none()
@@ -2375,10 +2646,23 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                         }
                     }
                 }
+                let funding_outpoint = match OutPoint::from_display_hex(
+                    rec_snapshot.btc_funding_txid.as_deref().unwrap_or_default(),
+                    rec_snapshot.btc_funding_vout.unwrap_or(0),
+                ) {
+                    Ok(op) => op,
+                    Err(e) => {
+                        zeroize_bytes(&mut t_be);
+                        zeroize_bytes(&mut maker_xmr_share_le);
+                        write_error(stream, "400 Bad Request", &format!("recorded BTC funding outpoint invalid: {e}"));
+                        return;
+                    }
+                };
                 if let Err(e) = crate::live::extract_secret_from_confirmed_taproot_tx_in_block(
                     btc_rpc,
                     claim_txid,
                     resolved_bhash.as_deref(),
+                    &funding_outpoint,
                     &rec_snapshot.btc_output_xonly,
                     &rec_snapshot.claim_sighash,
                     &rec_snapshot.presig,
@@ -2483,7 +2767,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             let view_sk_le = swap_view_sk_le.unwrap();
             let dest_addr = live.xmr_claim_dest_address.as_ref().unwrap();
             let view_pk = rec_snapshot.xmr_lock_view_pk;
-            let wallet_name = format!("maker-sweep-{}", &hex::encode(&swap_id)[..16]);
+            let wallet_name = swap_sweep_wallet_name(&swap_id);
             let sweep_res = sweep_monero_lock_with_secret(
                 xmr_rpc,
                 xmr_net,
@@ -2520,12 +2804,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
         rec.claimed = true;
         rec.xmr_sweep_txid = Some(sweep_txid.clone());
-        if let Some(sec) = rec.adaptor_secret_be.as_mut() {
-            zeroize_bytes(sec);
-        }
-        rec.adaptor_secret_be = None;
+        // B3: 0-conf sweep; keep adaptor_secret_be until >=10 XMR confs in resume.
         let rec_clone = rec.clone();
-        if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::XmrSwept) {
+        if let Err(e) = st.persist_record(&swap_id, &rec_clone, SwapPhase::XmrSweepBroadcast) {
             write_error(
                 stream,
                 "500 Internal Server Error",
@@ -2739,6 +3020,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_funding_txid: None,
             btc_funding_vout: None,
             btc_funding_height: None,
+            btc_funding_sats: None,
             btc_claim_txid: None,
             xmr_lock_txid: None,
             xmr_restore_height: None,
@@ -3477,16 +3759,25 @@ impl TakerSwapClient {
         // maker that does not convey it leaves the taker unable to sweep an
         // XMR refund after an abort), then scrub the raw body.
         let parsed = (|| -> Result<SwapProposalResponse, SwapError> {
-            let r_hex = extract_json_str(&body, "presig_r")
-                .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
-            let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
-            if r_v.len() != 33 {
-                return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
-            }
-            let s_hat = parse_json_hex32(&body, "presig_s_hat")?;
-            let negated_t = extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
-                SwapError::Rpc("missing or invalid presig_negated_t".to_string())
-            })?;
+            // B1: live makers defer the claim presig (claim_presig_deferred);
+            // the placeholder below is never completable and callers must
+            // use fetch_claim_presig after XMR funding verifies.
+            let deferred = extract_json_bool(&body, "claim_presig_deferred").unwrap_or(false);
+            let (r_v, s_hat, negated_t) = if deferred {
+                (vec![0x02u8; 33], [0u8; 32], false)
+            } else {
+                let r_hex = extract_json_str(&body, "presig_r")
+                    .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
+                let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
+                if r_v.len() != 33 {
+                    return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
+                }
+                let s_hat = parse_json_hex32(&body, "presig_s_hat")?;
+                let negated_t = extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
+                    SwapError::Rpc("missing or invalid presig_negated_t".to_string())
+                })?;
+                (r_v, s_hat, negated_t)
+            };
             // 742-F2/F3: the maker nonce and spend-share DLEQ conveyance
             // are required — a maker that omits them leaves the taker
             // unable to verify the authoritative swap_id or to build its
@@ -3599,6 +3890,37 @@ impl TakerSwapClient {
             return Err(SwapError::Rpc(format!("refund_presig HTTP {code}: {body}")));
         }
         Ok(())
+    }
+
+    /// B1: fetch the claim adaptor pre-signature via
+    /// `POST /swap/claim_presig`. Live makers release it only after the
+    /// refund presig is registered and the XMR lock verifies confirmed
+    /// and unlocked; earlier calls fail with HTTP 409.
+    pub fn fetch_claim_presig(
+        &self,
+        swap_id: &[u8; 32],
+    ) -> Result<([u8; 32], Bip340AdaptorPreSig), SwapError> {
+        let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
+        let (code, body) = self.http_call("POST", "/swap/claim_presig", Some(&req_body))?;
+        if code != 200 {
+            return Err(SwapError::Rpc(format!("claim_presig HTTP {code}: {body}")));
+        }
+        let r_hex = extract_json_str(&body, "presig_r")
+            .ok_or_else(|| SwapError::Rpc("missing presig_r".to_string()))?;
+        let r_v = hex::decode(&r_hex).map_err(|e| SwapError::Rpc(e.to_string()))?;
+        if r_v.len() != 33 {
+            return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
+        }
+        Ok((
+            parse_json_hex32(&body, "claim_sighash")?,
+            Bip340AdaptorPreSig {
+                r_compressed: r_v.try_into().unwrap(),
+                s_hat: parse_json_hex32(&body, "presig_s_hat")?,
+                negated_t: extract_json_bool(&body, "presig_negated_t").ok_or_else(|| {
+                    SwapError::Rpc("missing or invalid presig_negated_t".to_string())
+                })?,
+            },
+        ))
     }
 
     /// Submit completed 64-byte BIP-340 claim signature to `POST /swap/settle`.
