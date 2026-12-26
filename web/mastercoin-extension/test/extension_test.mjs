@@ -291,3 +291,78 @@ test("live mastercoin_wasm.wasm runs create, unlock, subaddress, and URI roundtr
     assert.match(sums, /manifest\.json/);
   }
 });
+
+test("mastercoin_verifyL1Anchor decodes MCPP1, MCPR1, and DCAN anchors and rejects violations", async () => {
+  const { verifyL1AnchorHex } = await import("../background.js");
+  assert.ok(ALLOWED_DAPP_METHODS.has("mastercoin_verifyL1Anchor"));
+  const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
+
+  // 1. MCPP1 (76B)
+  const mcpp = new Uint8Array(76);
+  mcpp.set([0x4d, 0x43, 0x50, 0x50, 0x31, 0x01], 0);
+  const mv = new DataView(mcpp.buffer);
+  mv.setBigUint64(6, 9n, false);
+  mcpp.fill(0xaa, 14, 46);
+  mv.setBigUint64(46, 95000000000n, false);
+  mv.setBigUint64(54, 18446744073709551000n, false);
+  mv.setBigUint64(62, 500000000n, false);
+  mv.setUint32(70, 55, false);
+  mv.setUint16(74, 0, false);
+
+  const r1 = await handleDappRequest(
+    "https://app.mastercoin.org",
+    "mastercoin_verifyL1Anchor",
+    { payload_hex: toHex(mcpp) },
+    { getStore: async () => ({}) }
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(r1.result.kind, "MCPP1");
+  assert.equal(r1.result.vault_reserves_atomic, "18446744073709551000");
+  assert.equal(r1.result.protocol_fee_bps, 0);
+
+  // Zero-tollman violation rejected
+  const badFee = new Uint8Array(mcpp);
+  badFee[75] = 2;
+  assert.equal(verifyL1AnchorHex(toHex(badFee)).ok, false);
+
+  // 2. MCPR1 (72B)
+  const mcpr = new Uint8Array(72);
+  mcpr.set([0x4d, 0x43, 0x50, 0x52, 0x31, 0x01], 0);
+  const pv = new DataView(mcpr.buffer);
+  pv.setUint32(6, 31, false);
+  pv.setBigUint64(10, 12n, false);
+  pv.setBigUint64(18, 1000000n, false);
+  pv.setBigUint64(26, 1050000n, false);
+  mcpr.set([0x00, 0x00, 0x69, 0x55, 0x00, 0x01], 34);
+  mcpr.fill(0xbb, 40, 72);
+
+  const r2 = verifyL1AnchorHex(`0x${toHex(mcpr)}`);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.result.kind, "MCPR1");
+  assert.equal(r2.result.property_id, 31);
+  assert.equal(r2.result.offchain_reserves_atomic, "1050000");
+
+  // Under-collateralized MCPR1 rejected
+  const badRes = new Uint8Array(mcpr);
+  new DataView(badRes.buffer).setBigUint64(26, 999999n, false);
+  assert.equal(verifyL1AnchorHex(toHex(badRes)).ok, false);
+
+  // 3. DCAN (65B)
+  const dcan = new Uint8Array(65);
+  dcan.set([0x44, 0x43, 0x41, 0x4e, 0x01], 0);
+  const dv = new DataView(dcan.buffer);
+  dv.setBigUint64(5, 7n, false);
+  dv.setUint32(13, 300, false);
+  dcan.fill(0xcc, 17, 49);
+  dcan.fill(0xdd, 49, 65);
+
+  const r3 = verifyL1AnchorHex(toHex(dcan));
+  assert.equal(r3.ok, true);
+  assert.equal(r3.result.kind, "DCAN");
+  assert.equal(r3.result.entry_count, 300);
+
+  // Unknown magic & NUL byte rejected fail-closed
+  assert.equal(verifyL1AnchorHex("deadbeef").ok, false);
+  assert.equal(verifyL1AnchorHex(`${toHex(dcan)}\0`).ok, false);
+});
+
