@@ -1,11 +1,56 @@
 //! Zero-dependency HTTP/1.1 JSON-RPC 2.0 client for `bitcoind` / `omnicored`
 //! with optional RFC 1928 SOCKS5 proxy support (e.g. Tor `127.0.0.1:9050`).
 
+use std::fmt;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::swap_leg::SwapError;
+
+/// Maximum accepted `bitcoind` HTTP response size. Mirrors the shielded
+/// wallet HTTP client's bound so a hostile or compromised endpoint cannot
+/// exhaust memory with an unbounded response body.
+pub const MAX_RPC_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Connect with an explicit timeout: bare `TcpStream::connect` can block
+/// for the OS SYN timeout (minutes) on a filtered host, long past the
+/// caller's read/write timeout budget.
+fn connect_with_timeout(target: &str, timeout: Duration) -> Result<TcpStream, SwapError> {
+    let timeout = if timeout.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        timeout
+    };
+    let addrs: Vec<std::net::SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|e| SwapError::Rpc(format!("connect {target}: {e}")))?
+        .collect();
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(SwapError::Rpc(format!(
+        "connect {target}: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no address resolved".to_string())
+    )))
+}
+
+/// Refuse CR/LF or control characters in values interpolated into HTTP
+/// request lines/headers (header injection / request smuggling).
+fn check_no_crlf(value: &str, what: &str) -> Result<(), SwapError> {
+    if value.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(SwapError::Rpc(format!(
+            "refusing {what} containing CRLF/control characters (HTTP header injection)"
+        )));
+    }
+    Ok(())
+}
 
 /// Minimal RFC 4648 Base64 encoder for HTTP Basic Auth.
 fn base64_encode(input: &[u8]) -> String {
@@ -70,8 +115,7 @@ pub fn connect_tcp_or_socks5_isolated(
                 "refusing .onion target '{target}' without a SOCKS5 proxy (clearnet DNS leak)"
             )));
         }
-        let stream = TcpStream::connect(target)
-            .map_err(|e| SwapError::Rpc(format!("connect {target}: {e}")))?;
+        let stream = connect_with_timeout(target, timeout)?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         return Ok(stream);
@@ -84,8 +128,7 @@ pub fn connect_tcp_or_socks5_isolated(
         .parse()
         .map_err(|_| SwapError::Rpc(format!("invalid port in '{target}'")))?;
 
-    let mut stream = TcpStream::connect(proxy_addr)
-        .map_err(|e| SwapError::Rpc(format!("connect SOCKS5 {proxy_addr}: {e}")))?;
+    let mut stream = connect_with_timeout(proxy_addr, timeout)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -234,8 +277,8 @@ pub struct Socks5Probe {
 /// method each selects. Never sends credentials.
 pub fn probe_socks5(proxy_addr: &str, timeout_ms: u64) -> Socks5Probe {
     fn probe_one(proxy_addr: &str, timeout: Duration, methods: &[u8]) -> Result<u8, String> {
-        let mut stream =
-            TcpStream::connect(proxy_addr).map_err(|e| format!("connect SOCKS5 {proxy_addr}: {e}"))?;
+        let mut stream = connect_with_timeout(proxy_addr, timeout)
+            .map_err(|e| format!("connect SOCKS5 {proxy_addr}: {e}"))?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let mut greet = vec![0x05, methods.len() as u8];
@@ -289,7 +332,7 @@ pub struct BitcoinTxOutInfo {
 }
 
 /// Zero-dependency HTTP/1.1 JSON-RPC 2.0 client for `bitcoind` / `omnicored`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BitcoinRpcClient {
     /// Host and port, e.g. `"127.0.0.1:38332"` (Signet) or `"127.0.0.1:18443"` (Regtest).
     pub endpoint: String,
@@ -298,6 +341,37 @@ pub struct BitcoinRpcClient {
     /// Per-session Tor stream-isolation token (RFC 1929 password), if any.
     pub isolation_token: Option<String>,
     pub timeout_ms: u64,
+}
+
+impl fmt::Debug for BitcoinRpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitcoinRpcClient")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "basic_auth",
+                &self.basic_auth.as_ref().map(|_| "[redacted]"),
+            )
+            .field("socks5_proxy", &self.socks5_proxy)
+            .field(
+                "isolation_token",
+                &self.isolation_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+impl Drop for BitcoinRpcClient {
+    fn drop(&mut self) {
+        // Zeroize credential material so it does not linger in freed memory.
+        if let Some((user, pass)) = &mut self.basic_auth {
+            crate::journal::zeroize_slice(unsafe { user.as_bytes_mut() });
+            crate::journal::zeroize_slice(unsafe { pass.as_bytes_mut() });
+        }
+        if let Some(token) = &mut self.isolation_token {
+            crate::journal::zeroize_slice(unsafe { token.as_bytes_mut() });
+        }
+    }
 }
 
 impl BitcoinRpcClient {
@@ -328,6 +402,8 @@ impl BitcoinRpcClient {
     }
 
     pub fn call_raw(&self, method: &str, params_json: &str) -> Result<String, SwapError> {
+        check_no_crlf(&self.endpoint, "RPC endpoint")?;
+        check_no_crlf(method, "RPC method")?;
         let body = format!(
             r#"{{"jsonrpc":"1.0","id":"mastercoin-swap","method":"{}","params":{}}}"#,
             method, params_json
@@ -355,9 +431,15 @@ impl BitcoinRpcClient {
             .map_err(|e| SwapError::Rpc(format!("bitcoind write: {e}")))?;
 
         let mut resp = Vec::new();
-        stream
+        std::io::Read::by_ref(&mut stream)
+            .take(MAX_RPC_RESPONSE_BYTES + 1)
             .read_to_end(&mut resp)
             .map_err(|e| SwapError::Rpc(format!("bitcoind read: {e}")))?;
+        if (resp.len() as u64) > MAX_RPC_RESPONSE_BYTES {
+            return Err(SwapError::Rpc(format!(
+                "bitcoind response exceeded maximum size limit ({MAX_RPC_RESPONSE_BYTES} bytes)"
+            )));
+        }
         let resp_str = String::from_utf8(resp)
             .map_err(|e| SwapError::Rpc(format!("bitcoind non-utf8: {e}")))?;
         let (headers, resp_body) = resp_str

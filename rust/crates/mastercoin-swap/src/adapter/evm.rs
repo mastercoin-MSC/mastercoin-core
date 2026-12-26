@@ -149,6 +149,11 @@ impl EvmAdapter {
     pub fn new(chain_id: u64, rpc_url: String, escrow: [u8; 20]) -> Result<Self, SwapError> {
         let chain = chain_by_id(chain_id)
             .ok_or_else(|| SwapError::InvalidState(format!("unsupported EVM chain_id {chain_id}")))?;
+        if escrow == [0u8; 20] {
+            return Err(SwapError::InvalidState(
+                "EVM escrow address must be non-zero".into(),
+            ));
+        }
         Ok(Self {
             chain,
             rpc_url,
@@ -270,6 +275,11 @@ impl EvmAdapter {
         }
         if p.refund_commitment == [0u8; 20] {
             return Err(SwapError::InvalidState("EVM refund_commitment must be non-zero".into()));
+        }
+        if p.claim_commitment == p.refund_commitment {
+            return Err(SwapError::InvalidState(
+                "EVM claim_commitment and refund_commitment must differ (one commitment controlling both reveals breaks atomicity)".into(),
+            ));
         }
         if p.t1 < p.t0.saturating_add(300) {
             return Err(SwapError::InvalidState(

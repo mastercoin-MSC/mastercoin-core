@@ -140,6 +140,11 @@ pub fn build_htlc_redeem_script(
 ) -> Result<Vec<u8>, SwapError> {
     validate_compressed_pubkey(taker_pubkey).map_err(SwapError::Crypto)?;
     validate_compressed_pubkey(maker_pubkey).map_err(SwapError::Crypto)?;
+    if taker_pubkey == maker_pubkey {
+        return Err(SwapError::InvalidProof(
+            "HTLC taker and maker pubkeys must differ (one key controlling both branches defeats the HTLC)".to_string(),
+        ));
+    }
     if refund_locktime < MIN_REFUND_LOCKTIME || refund_locktime > MAX_REFUND_LOCKTIME {
         return Err(SwapError::InvalidProof(format!(
             "refund_locktime {refund_locktime} out of range \

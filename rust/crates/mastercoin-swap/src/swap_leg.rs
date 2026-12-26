@@ -37,10 +37,22 @@ pub struct LockReceipt {
 }
 
 /// Claim artifact produced by a leg once the adaptor secret is available.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClaimArtifact {
     pub txid_or_hex: String,
     pub revealed_secret: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for ClaimArtifact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClaimArtifact")
+            .field("txid_or_hex", &self.txid_or_hex)
+            .field(
+                "revealed_secret",
+                &self.revealed_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// Refund artifact produced by a leg after its timelock expires.

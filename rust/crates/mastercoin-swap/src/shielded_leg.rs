@@ -137,12 +137,16 @@ impl ShieldedPoolLeg {
 
         let status = extract_json_str(&body, "status")
             .ok_or_else(|| SwapError::Rpc("missing status in /v2/swap".into()))?;
-        let current_epoch = extract_json_u64(&body, "current_epoch")
-            .ok_or_else(|| SwapError::Rpc("missing current_epoch".into()))?
-            as u32;
-        let refund_epoch = extract_json_u64(&body, "refund_epoch")
-            .ok_or_else(|| SwapError::Rpc("missing refund_epoch".into()))?
-            as u32;
+        let current_epoch = u32::try_from(
+            extract_json_u64(&body, "current_epoch")
+                .ok_or_else(|| SwapError::Rpc("missing current_epoch".into()))?,
+        )
+        .map_err(|_| SwapError::Rpc("current_epoch overflow (> u32::MAX)".into()))?;
+        let refund_epoch = u32::try_from(
+            extract_json_u64(&body, "refund_epoch")
+                .ok_or_else(|| SwapError::Rpc("missing refund_epoch".into()))?,
+        )
+        .map_err(|_| SwapError::Rpc("refund_epoch overflow (> u32::MAX)".into()))?;
         let t_secp = parse_hex_33(&body, "t_secp")?;
         let r_nonce = parse_hex_33(&body, "r_nonce")?;
         let r_total = parse_hex_33(&body, "r_total")?;

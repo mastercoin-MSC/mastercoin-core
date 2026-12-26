@@ -54,6 +54,7 @@
 //! reaches `refund_locktime`; before that height every node rejects the refund no
 //! matter which coin at the lock address it spends.
 
+use mastercoin_tx::crypto::validate_compressed_pubkey;
 use mastercoin_wire::address::{Address, AddressKind, Network as WireNetwork};
 use mastercoin_wire::hash::hash160;
 use mastercoin_wire::script::{p2sh_script_pubkey, push_data};
@@ -100,12 +101,10 @@ pub const MAX_REFUND_LOCKTIME: u32 = 499_999_999;
 const MAX_REDEEM_SCRIPT_BYTES: usize = 520;
 
 fn check_compressed_pubkey(role: &str, pubkey: &[u8; 33]) -> Result<(), SwapError> {
-    match pubkey[0] {
-        0x02 | 0x03 => Ok(()),
-        prefix => Err(SwapError::InvalidProof(format!(
-            "{role} pubkey must be compressed (0x02/0x03 prefix), got 0x{prefix:02x}"
-        ))),
-    }
+    // Full on-curve validation, not just the 0x02/0x03 prefix: an off-curve
+    // key would make its HTLC branch permanently unspendable.
+    validate_compressed_pubkey(pubkey)
+        .map_err(|e| SwapError::Crypto(format!("{role} pubkey off-curve: {e}")))
 }
 
 fn check_refund_locktime(refund_locktime: u32) -> Result<(), SwapError> {
@@ -136,6 +135,11 @@ pub fn build_htlc_redeem_script(
 ) -> Result<Vec<u8>, SwapError> {
     check_compressed_pubkey("taker", taker_pubkey)?;
     check_compressed_pubkey("maker", maker_pubkey)?;
+    if taker_pubkey == maker_pubkey {
+        return Err(SwapError::InvalidProof(
+            "HTLC taker and maker pubkeys must differ (one key controlling both branches defeats the HTLC)".to_string(),
+        ));
+    }
     check_refund_locktime(refund_locktime)?;
     let mut s = Vec::with_capacity(150);
     s.push(0x63); // OP_IF
@@ -255,10 +259,20 @@ mod tests {
         for (i, b) in hash.iter_mut().enumerate() {
             *b = (i + 1) as u8;
         }
-        let mut taker = [0x11u8; 33];
-        taker[0] = 0x02;
-        let mut maker = [0x22u8; 33];
-        maker[0] = 0x03;
+        // Real on-curve compressed keys (scalars 1 and 6): the builder
+        // fully validates pubkeys, so opaque fake keys no longer pass.
+        let taker: [u8; 33] = mastercoin_wire::hex::decode(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let maker: [u8; 33] = mastercoin_wire::hex::decode(
+            "03fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
         (hash, taker, maker, 900_000)
     }
 
@@ -465,13 +479,12 @@ mod tests {
         assert_eq!(desc.address, wire_addr);
         assert!(desc.address.starts_with('3'));
         // Known-answer values for the new CLTV redeem script (hash bytes 0x01..=0x20,
-        // taker 0x02+0x11*32, maker 0x03+0x22*32, refund_locktime 900000),
-        // independently verified with Python hashlib + base58check (the same
-        // script reproduces the pre-change known answers for the old script).
+        // taker = 1*G compressed, maker = 6*G compressed, refund_locktime 900000),
+        // independently verified with Python hashlib + base58check.
         let expected_hash =
-            mastercoin_wire::hex::decode("540b5c555f3a6cd48fa3e681f2a757368dfca99d").unwrap();
+            mastercoin_wire::hex::decode("a75fcdf09f8f257623e4a99698e8b7539af32320").unwrap();
         assert_eq!(desc.script_hash.as_slice(), expected_hash.as_slice());
-        assert_eq!(desc.address, "39MQJ1c3AxoyJUz9hv8Mna3PnQ4Fccge3N");
+        assert_eq!(desc.address, "3Gx1YBwno7YdCSUJ4jyyfdiTfvBGNxjGom");
         // Round-trip through the address parser.
         assert_eq!(Address::parse(&desc.address).unwrap().encode(), desc.address);
     }

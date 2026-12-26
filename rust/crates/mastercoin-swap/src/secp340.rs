@@ -261,8 +261,14 @@ impl Fe {
 }
 
 /// Scalar element mod n.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Scalar([u64; 4]);
+
+impl std::fmt::Debug for Scalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scalar([redacted])")
+    }
+}
 
 impl Scalar {
     pub const ZERO: Scalar = Scalar([0, 0, 0, 0]);
@@ -917,7 +923,7 @@ pub fn bip340_verify(pk_xonly: &[u8; 32], msg: &[u8; 32], sig: &[u8; 64]) -> boo
 }
 
 /// BIP-340 Schnorr adaptor pre-signature locked to adaptor point `T = t * G`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Bip340AdaptorPreSig {
     /// Nonce commitment `R = k * G` (33-byte compressed so verifier checks `R + T` parity).
     pub r_compressed: [u8; 33],
@@ -926,6 +932,16 @@ pub struct Bip340AdaptorPreSig {
     /// True iff `R + T` had odd y, so completion subtracts `t` (`s = s_hat - t mod n`)
     /// to yield `-(R + T)` with even y.
     pub negated_t: bool,
+}
+
+impl std::fmt::Debug for Bip340AdaptorPreSig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bip340AdaptorPreSig")
+            .field("r_compressed", &self.r_compressed)
+            .field("s_hat", &"[redacted]")
+            .field("negated_t", &self.negated_t)
+            .finish()
+    }
 }
 
 /// Produce a BIP-340 adaptor pre-signature for `msg` under even-y secret key `sk` locked to `t_pt`.
@@ -1059,11 +1075,15 @@ pub fn bip340_adaptor_extract(
     let s_hat = Scalar::from_be_bytes_exact(&pre.s_hat).ok_or("invalid s_hat")?;
     let s_bytes: [u8; 32] = completed_sig[32..64].try_into().unwrap();
     let s = Scalar::from_be_bytes_exact(&s_bytes).ok_or("invalid s in sig")?;
-    Ok(if pre.negated_t {
+    let t = if pre.negated_t {
         s_hat.sub(s)
     } else {
         s.sub(s_hat)
-    })
+    };
+    if t.is_zero() {
+        return Err("extracted adaptor secret is zero".to_string());
+    }
+    Ok(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,6 +1112,12 @@ pub fn agg_internal_xonly(maker_internal_xonly: &[u8; 32], t_pt: AffinePoint) ->
     let p_maker = AffinePoint::lift_x(maker_internal_xonly)?;
     let p_agg = point_add(p_maker, t_pt);
     if p_agg.infinity || !p_agg.is_on_curve() {
+        return None;
+    }
+    // Rogue-key guard: `P_agg == +/-P_maker` (same x-only key, e.g. via
+    // `T = -2*P_maker`) would make the tweaked output a maker-solo key
+    // path, spendable without ever revealing `t`.
+    if p_agg.x_only_bytes() == *maker_internal_xonly {
         return None;
     }
     Some(p_agg.x_only_bytes())
@@ -1287,7 +1313,11 @@ pub fn bip340_adaptor_extract_agg_internal(
     } else {
         s.sub(s_partial)
     };
-    Ok(diff.mul(e_inv))
+    let t = diff.mul(e_inv);
+    if t.is_zero() {
+        return Err("extracted adaptor secret is zero".to_string());
+    }
+    Ok(t)
 }
 
 // ---------------------------------------------------------------------------

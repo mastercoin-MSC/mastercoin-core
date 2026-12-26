@@ -20,6 +20,11 @@ use crate::taproot_leg::TaprootNetwork;
 /// Current on-disk journal schema version.
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum accepted journal file size. A legitimate record serializes to a
+/// few KiB; anything larger is corrupt or hostile and must not be buffered
+/// whole into memory.
+pub const MAX_JOURNAL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 #[inline(never)]
 pub(crate) fn zeroize_slice(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -374,9 +379,11 @@ impl SwapJournalRecord {
 
     /// Deserialize from canonical journal JSON.
     pub fn from_json(json: &str) -> Result<Self, SwapError> {
-        let version = extract_u64(json, "version")
-            .ok_or_else(|| SwapError::InvalidState("journal missing version".to_string()))?
-            as u32;
+        let version = u32::try_from(
+            extract_u64(json, "version")
+                .ok_or_else(|| SwapError::InvalidState("journal missing version".to_string()))?,
+        )
+        .map_err(|_| SwapError::InvalidState("journal version overflow".to_string()))?;
         if version != JOURNAL_SCHEMA_VERSION {
             return Err(SwapError::InvalidState(format!(
                 "unsupported journal schema version {version}"
@@ -756,6 +763,15 @@ impl SwapJournal {
 
     pub fn load(&self, swap_id: &[u8; 32]) -> Result<SwapJournalRecord, SwapError> {
         let path = self.record_path(swap_id);
+        let file_len = fs::metadata(&path)
+            .map_err(|e| SwapError::InvalidState(format!("stat journal {}: {e}", path.display())))?
+            .len();
+        if file_len > MAX_JOURNAL_FILE_BYTES {
+            return Err(SwapError::InvalidState(format!(
+                "journal file {} exceeds maximum size ({file_len} > {MAX_JOURNAL_FILE_BYTES} bytes)",
+                path.display()
+            )));
+        }
         let mut raw = fs::read(&path)
             .map_err(|e| SwapError::InvalidState(format!("read journal {}: {e}", path.display())))?;
         let text = String::from_utf8(raw.clone())
@@ -765,7 +781,18 @@ impl SwapJournal {
         let parsed = SwapJournalRecord::from_json(&text);
         // Zeroize the raw JSON buffer that may contain hex-encoded secrets.
         unsafe { zeroize_slice(text.as_bytes_mut()) };
-        parsed
+        let record = parsed?;
+        // The record's own identity must match the file it was loaded from:
+        // otherwise a planted record would be returned under another swap's
+        // id and a later save would overwrite that swap's journal.
+        if record.swap_id != *swap_id {
+            return Err(SwapError::InvalidState(format!(
+                "journal record swap_id {} does not match requested swap_id {}",
+                hex::encode(&record.swap_id),
+                hex::encode(swap_id)
+            )));
+        }
+        Ok(record)
     }
 
     /// List all valid swap records stored in this journal directory.
