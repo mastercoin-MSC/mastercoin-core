@@ -21,6 +21,7 @@ members = [
     "crates/mastercoin-wasm",
     "crates/mastercoin-hyperliquid",
     "crates/mastercoin-perps",
+    "crates/mastercoin-badge",
 ]
 
 [workspace.package]
