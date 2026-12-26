@@ -6,7 +6,9 @@
 
 use std::collections::BTreeSet;
 
-use mastercoin_tx::crypto::{tagged_hash, verify_bip340_schnorr, SecretKey};
+use mastercoin_tx::crypto::{
+    tagged_hash, validate_compressed_pubkey, verify_bip340_schnorr, SecretKey,
+};
 
 use crate::BPS_DENOM;
 
@@ -19,6 +21,12 @@ pub const MAX_ORACLE_QUORUM_SIZE: usize = 32;
 /// Maximum symbol length accepted in an attestation.
 pub const MAX_MARKET_SYMBOL_LEN: usize = 64;
 
+/// Maximum network tag length accepted for cross-network domain separation.
+pub const MAX_NETWORK_TAG_LEN: usize = 32;
+
+/// Default network tag when not overridden.
+pub const DEFAULT_NETWORK_TAG: &str = "mainnet";
+
 /// Default maximum age of an oracle attestation in seconds.
 pub const DEFAULT_MAX_STALENESS_SECS: u64 = 120;
 
@@ -28,12 +36,37 @@ pub const DEFAULT_MAX_FUTURE_DRIFT_SECS: u64 = 15;
 /// Default maximum spread across quorum prices in basis points (500 bps = 5.00%).
 pub const DEFAULT_MAX_PRICE_SPREAD_BPS: u32 = 500;
 
+/// Validate that a 32-byte BIP-340 x-only public key is non-zero, canonical (`< P`),
+/// and lifts to a valid secp256k1 point on-curve (`[0x02 || pk]`).
+pub fn validate_xonly_pubkey(pk: &[u8; 32]) -> Result<(), String> {
+    if *pk == [0u8; 32] {
+        return Err("x-only pubkey cannot be all-zero".to_string());
+    }
+    let mut comp = [0u8; 33];
+    comp[0] = 0x02;
+    comp[1..].copy_from_slice(pk);
+    validate_compressed_pubkey(&comp)
+        .map_err(|e| format!("invalid x-only secp256k1 pubkey: {e}"))
+}
+
+/// Validate a network/chain domain tag (`1..=32` visible ASCII bytes).
+pub fn validate_network_tag(network_tag: &str) -> Result<(), String> {
+    if network_tag.is_empty()
+        || network_tag.len() > MAX_NETWORK_TAG_LEN
+        || !network_tag.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("network_tag must be 1..=32 visible ASCII bytes".to_string());
+    }
+    Ok(())
+}
+
 /// Configuration for a `threshold`-of-`n` BIP-340 Schnorr oracle quorum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OracleQuorumConfig {
+    pub network_tag: String,
     pub market_symbol: String,
     pub threshold: usize,
-    /// Authorized 32-byte x-only BIP-340 public keys (must be unique and non-zero).
+    /// Authorized 32-byte x-only BIP-340 public keys (must be unique and on-curve).
     pub authorized_pubkeys: Vec<[u8; 32]>,
     pub max_staleness_secs: u64,
     pub max_future_drift_secs: u64,
@@ -46,7 +79,17 @@ impl OracleQuorumConfig {
         threshold: usize,
         authorized_pubkeys: Vec<[u8; 32]>,
     ) -> Result<Self, String> {
+        Self::new_for_network(DEFAULT_NETWORK_TAG, market_symbol, threshold, authorized_pubkeys)
+    }
+
+    pub fn new_for_network(
+        network_tag: impl Into<String>,
+        market_symbol: impl Into<String>,
+        threshold: usize,
+        authorized_pubkeys: Vec<[u8; 32]>,
+    ) -> Result<Self, String> {
         let cfg = Self {
+            network_tag: network_tag.into(),
             market_symbol: market_symbol.into(),
             threshold,
             authorized_pubkeys,
@@ -59,6 +102,7 @@ impl OracleQuorumConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        validate_network_tag(&self.network_tag)?;
         if self.market_symbol.is_empty() || self.market_symbol.len() > MAX_MARKET_SYMBOL_LEN {
             return Err("oracle market_symbol must be 1..=64 bytes".to_string());
         }
@@ -78,9 +122,7 @@ impl OracleQuorumConfig {
         }
         let mut seen = BTreeSet::new();
         for pk in &self.authorized_pubkeys {
-            if *pk == [0u8; 32] {
-                return Err("oracle pubkey cannot be all-zero".to_string());
-            }
+            validate_xonly_pubkey(pk)?;
             if !seen.insert(*pk) {
                 return Err("duplicate pubkey in oracle quorum config".to_string());
             }
@@ -105,14 +147,18 @@ pub struct OraclePriceAttestation {
 }
 
 /// Canonical domain-separated 32-byte digest signed by each oracle:
-/// `tagged_hash("mastercoin-perps-mark-v1", symbol_len_u32_be || symbol_bytes || mark_price_u64_be || timestamp_unix_u64_be)`.
+/// `tagged_hash("mastercoin-perps-mark-v1", net_len_u32_be || net_bytes || symbol_len_u32_be || symbol_bytes || mark_price_u64_be || timestamp_unix_u64_be)`.
 pub fn oracle_attestation_digest(
+    network_tag: &str,
     market_symbol: &str,
     mark_price: u64,
     timestamp_unix: u64,
 ) -> [u8; 32] {
+    let net = network_tag.as_bytes();
     let sym = market_symbol.as_bytes();
-    let mut pre = Vec::with_capacity(4 + sym.len() + 16);
+    let mut pre = Vec::with_capacity(4 + net.len() + 4 + sym.len() + 16);
+    pre.extend_from_slice(&(net.len() as u32).to_be_bytes());
+    pre.extend_from_slice(net);
     pre.extend_from_slice(&(sym.len() as u32).to_be_bytes());
     pre.extend_from_slice(sym);
     pre.extend_from_slice(&mark_price.to_be_bytes());
@@ -123,17 +169,22 @@ pub fn oracle_attestation_digest(
 /// Sign a mark-price attestation using a secp256k1 `SecretKey` (BIP-340 Schnorr).
 pub fn sign_oracle_attestation(
     sk: &SecretKey,
+    network_tag: &str,
     market_symbol: &str,
     mark_price: u64,
     timestamp_unix: u64,
 ) -> Result<OraclePriceAttestation, String> {
+    validate_network_tag(network_tag)?;
     if market_symbol.is_empty() || market_symbol.len() > MAX_MARKET_SYMBOL_LEN {
         return Err("market_symbol must be 1..=64 bytes".to_string());
     }
     if mark_price == 0 {
         return Err("mark_price must be > 0".to_string());
     }
-    let digest = oracle_attestation_digest(market_symbol, mark_price, timestamp_unix);
+    if timestamp_unix == 0 {
+        return Err("timestamp_unix must be > 0".to_string());
+    }
+    let digest = oracle_attestation_digest(network_tag, market_symbol, mark_price, timestamp_unix);
     let signature = sk.sign_bip340(&digest)?;
     Ok(OraclePriceAttestation {
         oracle_pubkey: sk.xonly_pubkey(),
@@ -185,11 +236,14 @@ impl OracleQuorumVerifier {
         attestations: &[OraclePriceAttestation],
         now_unix: u64,
     ) -> Result<VerifiedOracleUpdate, String> {
+        self.config.validate()?;
         if attestations.is_empty() {
             return Err("attestations batch cannot be empty".to_string());
         }
-        if attestations.len() > MAX_ORACLE_QUORUM_SIZE * 2 {
-            return Err("attestations batch exceeds maximum bound".to_string());
+        if attestations.len() > MAX_ORACLE_QUORUM_SIZE {
+            return Err(format!(
+                "attestations batch exceeds maximum bound ({MAX_ORACLE_QUORUM_SIZE})"
+            ));
         }
 
         let auth_set: BTreeSet<[u8; 32]> = self.config.authorized_pubkeys.iter().copied().collect();
@@ -208,7 +262,7 @@ impl OracleQuorumVerifier {
             if att.market_symbol != self.config.market_symbol {
                 continue;
             }
-            if att.mark_price == 0 {
+            if att.mark_price == 0 || att.timestamp_unix == 0 {
                 continue;
             }
             let min_ts = now_unix.saturating_sub(self.config.max_staleness_secs);
@@ -217,6 +271,7 @@ impl OracleQuorumVerifier {
                 continue;
             }
             let digest = oracle_attestation_digest(
+                &self.config.network_tag,
                 &att.market_symbol,
                 att.mark_price,
                 att.timestamp_unix,
@@ -262,9 +317,11 @@ impl OracleQuorumVerifier {
         let median_mark_price = median_u64(&valid_prices);
         let quorum_timestamp_unix = median_u64(&valid_timestamps);
 
-        if quorum_timestamp_unix < self.last_accepted_timestamp {
+        if self.last_accepted_timestamp > 0
+            && quorum_timestamp_unix <= self.last_accepted_timestamp
+        {
             return Err(format!(
-                "oracle quorum timestamp rollback rejected ({quorum_timestamp_unix} < {})",
+                "oracle quorum timestamp rollback/replay rejected ({quorum_timestamp_unix} <= {})",
                 self.last_accepted_timestamp
             ));
         }
@@ -318,12 +375,30 @@ mod tests {
         let mut verifier = OracleQuorumVerifier::new(cfg).expect("verifier");
 
         let now = 1_766_800_000u64;
-        let a1 = sign_oracle_attestation(&k1, "BTC-USD-PERP", 100_000 * 100_000_000, now - 5)
-            .expect("sign 1");
-        let a2 = sign_oracle_attestation(&k2, "BTC-USD-PERP", 100_200 * 100_000_000, now - 2)
-            .expect("sign 2");
-        let a3 = sign_oracle_attestation(&k3, "BTC-USD-PERP", 100_400 * 100_000_000, now - 1)
-            .expect("sign 3");
+        let a1 = sign_oracle_attestation(
+            &k1,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_000 * 100_000_000,
+            now - 5,
+        )
+        .expect("sign 1");
+        let a2 = sign_oracle_attestation(
+            &k2,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_200 * 100_000_000,
+            now - 2,
+        )
+        .expect("sign 2");
+        let a3 = sign_oracle_attestation(
+            &k3,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_400 * 100_000_000,
+            now - 1,
+        )
+        .expect("sign 3");
 
         // 1. Valid 3-of-3 quorum -> exact median 100_200 * 1e8.
         let upd = verifier
@@ -340,8 +415,14 @@ mod tests {
         assert!(dup_err.contains("duplicate"), "got: {dup_err}");
 
         // 3. Unauthorized rogue signer + 1 valid signer < threshold 2 MUST fail.
-        let a_rogue = sign_oracle_attestation(&rogue, "BTC-USD-PERP", 100_100 * 100_000_000, now)
-            .expect("sign rogue");
+        let a_rogue = sign_oracle_attestation(
+            &rogue,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_100 * 100_000_000,
+            now,
+        )
+        .expect("sign rogue");
         let rogue_err = verifier
             .verify_and_aggregate(&[a1.clone(), a_rogue], now)
             .unwrap_err();
@@ -363,34 +444,129 @@ mod tests {
 
         // 6. Excessive price spread (> 500 bps) MUST be rejected.
         let now2 = now + 10;
-        let b1 = sign_oracle_attestation(&k1, "BTC-USD-PERP", 100_000 * 100_000_000, now2)
-            .expect("b1");
-        let b2 = sign_oracle_attestation(&k2, "BTC-USD-PERP", 110_000 * 100_000_000, now2)
-            .expect("b2");
+        let b1 = sign_oracle_attestation(
+            &k1,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_000 * 100_000_000,
+            now2,
+        )
+        .expect("b1");
+        let b2 = sign_oracle_attestation(
+            &k2,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            110_000 * 100_000_000,
+            now2,
+        )
+        .expect("b2");
         let spread_err = verifier
             .verify_and_aggregate(&[b1, b2], now2)
             .unwrap_err();
         assert!(spread_err.contains("spread"), "got: {spread_err}");
 
-        // 7. Monotonic timestamp rollback MUST be rejected.
-        let old1 = sign_oracle_attestation(&k1, "BTC-USD-PERP", 100_100 * 100_000_000, now - 10)
-            .expect("old1");
-        let old2 = sign_oracle_attestation(&k2, "BTC-USD-PERP", 100_150 * 100_000_000, now - 10)
-            .expect("old2");
+        // 7. Monotonic timestamp rollback AND same-timestamp oscillation MUST be rejected (B3).
+        let old1 = sign_oracle_attestation(
+            &k1,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_100 * 100_000_000,
+            now - 10,
+        )
+        .expect("old1");
+        let old2 = sign_oracle_attestation(
+            &k2,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_150 * 100_000_000,
+            now - 10,
+        )
+        .expect("old2");
         let rollback_err = verifier
             .verify_and_aggregate(&[old1, old2], now)
             .unwrap_err();
         assert!(rollback_err.contains("rollback"), "got: {rollback_err}");
 
-        // 8. Even-count (2-of-3) valid quorum advances timestamp cleanly.
-        let c1 = sign_oracle_attestation(&k1, "BTC-USD-PERP", 101_000 * 100_000_000, now2)
-            .expect("c1");
-        let c2 = sign_oracle_attestation(&k2, "BTC-USD-PERP", 101_200 * 100_000_000, now2)
-            .expect("c2");
+        // Same-timestamp subset replay ({a1, a3} has median ts == now - 3? Pick exact ts == now - 2):
+        let same1 = sign_oracle_attestation(
+            &k1,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_000 * 100_000_000,
+            now - 2,
+        )
+        .unwrap();
+        let same2 = sign_oracle_attestation(
+            &k2,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            100_500 * 100_000_000,
+            now - 2,
+        )
+        .unwrap();
+        let same_err = verifier
+            .verify_and_aggregate(&[same1, same2], now)
+            .unwrap_err();
+        assert!(same_err.contains("rollback/replay"), "B3 same-ts: {same_err}");
+
+        // 8. Even-count (2-of-3) valid quorum advances timestamp strictly.
+        let c1 = sign_oracle_attestation(
+            &k1,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            101_000 * 100_000_000,
+            now2,
+        )
+        .expect("c1");
+        let c2 = sign_oracle_attestation(
+            &k2,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            101_200 * 100_000_000,
+            now2,
+        )
+        .expect("c2");
         let upd2 = verifier
             .verify_and_aggregate(&[c1, c2], now2)
             .expect("2-of-3 should pass");
         assert_eq!(upd2.median_mark_price, 101_100 * 100_000_000);
         assert_eq!(upd2.quorum_timestamp_unix, now2);
+
+        // 9. B3: Cross-network attestation replay (testnet sigs on mainnet verifier) MUST fail.
+        let tn1 = sign_oracle_attestation(
+            &k1,
+            "testnet",
+            "BTC-USD-PERP",
+            101_000 * 100_000_000,
+            now2 + 5,
+        )
+        .unwrap();
+        let tn2 = sign_oracle_attestation(
+            &k2,
+            "testnet",
+            "BTC-USD-PERP",
+            101_000 * 100_000_000,
+            now2 + 5,
+        )
+        .unwrap();
+        assert!(verifier
+            .verify_and_aggregate(&[tn1, tn2], now2 + 5)
+            .is_err());
+
+        // 10. B3: Off-curve / non-canonical x-only pubkey rejected by OracleQuorumConfig::validate.
+        let off_curve = [0xFFu8; 32]; // >= P
+        assert!(OracleQuorumConfig::new("BTC-USD-PERP", 1, vec![off_curve]).is_err());
+
+        // 11. B3: Mutated verifier.config (threshold=0) is re-validated and rejected.
+        verifier.config.threshold = 0;
+        let d1 = sign_oracle_attestation(
+            &k1,
+            DEFAULT_NETWORK_TAG,
+            "BTC-USD-PERP",
+            101_000 * 100_000_000,
+            now2 + 10,
+        )
+        .unwrap();
+        assert!(verifier.verify_and_aggregate(&[d1], now2 + 10).is_err());
     }
 }
