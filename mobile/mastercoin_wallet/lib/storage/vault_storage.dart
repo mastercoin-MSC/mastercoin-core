@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import '../models/wallet_models.dart';
 
 /// Encrypted-at-rest vault storage abstraction.
@@ -97,5 +99,66 @@ class LocalFileVaultStorage implements VaultStorage {
       flush: true,
     );
     await tmp.rename(_contactsFile.path);
+  }
+}
+
+/// Hardware-backed secure vault storage for iOS & Android via the native
+/// `org.mastercoin.wallet/secure_vault` MethodChannel:
+/// - **iOS:** Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, never iCloud-synced)
+/// - **Android:** `AndroidKeyStore` AES-256-GCM wrapping into app-private `SharedPreferences`
+///
+/// Uses zero external `pub.dev` dependencies.
+class PlatformSecureVaultStorage implements VaultStorage {
+  static const MethodChannel defaultChannel =
+      MethodChannel('org.mastercoin.wallet/secure_vault');
+  static const String mcwKey = 'mcw_base64';
+  static const String contactsKey = 'contacts_json';
+
+  final MethodChannel _channel;
+  const PlatformSecureVaultStorage({MethodChannel channel = defaultChannel})
+      : _channel = channel;
+
+  @override
+  Future<String?> loadEncryptedMcwBase64() async {
+    final raw = await _channel.invokeMethod<String>('read', {'key': mcwKey});
+    if (raw == null || raw.trim().isEmpty) return null;
+    return raw.trim();
+  }
+
+  @override
+  Future<void> saveEncryptedMcwBase64(String mcwBase64) async {
+    await _channel.invokeMethod<bool>(
+      'write',
+      {'key': mcwKey, 'value': mcwBase64.trim()},
+    );
+  }
+
+  @override
+  Future<void> clearEncryptedMcw() async {
+    await _channel.invokeMethod<bool>('delete', {'key': mcwKey});
+  }
+
+  @override
+  Future<List<ContactEntry>> loadContacts() async {
+    final raw =
+        await _channel.invokeMethod<String>('read', {'key': contactsKey});
+    if (raw == null || raw.trim().isEmpty) return [];
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return [];
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(ContactEntry.fromJson)
+        .toList();
+  }
+
+  @override
+  Future<void> saveContacts(List<ContactEntry> contacts) async {
+    await _channel.invokeMethod<bool>(
+      'write',
+      {
+        'key': contactsKey,
+        'value': jsonEncode(contacts.map((c) => c.toJson()).toList()),
+      },
+    );
   }
 }
