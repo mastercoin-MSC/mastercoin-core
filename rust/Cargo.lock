@@ -141,6 +141,7 @@ dependencies = [
  "mastercoin-consensus-ffi",
  "mastercoin-ledger-core",
  "mastercoin-private-sender",
+ "mastercoin-shielded",
  "mastercoin-stark",
  "mastercoin-tx",
  "mastercoin-wire",
