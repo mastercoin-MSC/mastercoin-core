@@ -119,10 +119,16 @@ $PQSB lock-info --create-lock-registry \
 #    Replace every <...> ; get <MTP> from the Signet node tip's
 #    mediantime (getblockheader <tip> .mediantime) immediately before,
 #    because the grind requires nLockTime < MTP at relay time.
+#    First export the raw confirmed funding transaction: exactly one
+#    of --prev-tx-file / --prev-tx-hex is REQUIRED on every network
+#    (the CLI verifies it against the prevout and lock scriptPubKey
+#    before burning the one-time lock):
+#      mastercoin-cli getrawtransaction <funding-txid> > prev-tx.hex
 $PQSB spend-class-c \
   --seed-hex 5151515151515151515151515151515151515151515151515151515151515151 \
   --network signet --profile rehearsal56 \
   --prev-txid <funding-txid> --prev-vout <vout> --prev-sats <funded-sats> \
+  --prev-tx-file ./prev-tx.hex \
   --recipient <classical-m/n/2...-address> --recipient-sats 546 \
   --change <fresh-classical-change-address> --change-sats <prev-546-fee> \
   --omni-payload-hex 00000000000000020000000098968000 \
@@ -313,7 +319,11 @@ CLI. Bypassing any STOP gate ad hoc voids the rehearsal.
       so `mastercoin-pqsb` cryptographically verifies **before burning**
       that `txid(prev_tx) == --prev-txid`, `outputs[prev_vout].value ==
       --prev-sats`, and `outputs[prev_vout].script_pubkey` matches the
-      lock derived from `--seed-file` + `--profile` + `--network`.
+      lock derived from `--seed-file` + `--profile`. (The P2SH
+      `script_pubkey` is byte-identical on every network, so that
+      comparison cannot verify `--network`; network binding comes
+      from recipient/change address validation against the active
+      chain.)
 - [ ] Build the spend offline (`spend-class-c` for Omni Class C or
       `spend-btc` for zero-`OP_RETURN` pure BTC) with the guarded opt-in
       on the command line (`--seed-file <path> --prev-tx-file ./prev-tx.hex

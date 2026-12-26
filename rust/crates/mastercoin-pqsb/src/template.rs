@@ -326,9 +326,13 @@ pub fn build_btc_template(
 /// (`--prev-tx-hex` / `--prev-tx-file`) and call this before burning the
 /// one-time lock, so a mis-typed `--prev-sats`, `--prev-vout`,
 /// RBF-replaced `--prev-txid`, or mismatched
-/// `--seed-file`/`--profile`/`--network` is refused while the lock is
-/// still unburned. Callers must invoke it pre-burn; this check alone
-/// does not burn or reserve anything.
+/// `--seed-file`/`--profile` is refused while the lock is
+/// still unburned. The P2SH `scriptPubKey` (`OP_HASH160 <hash>
+/// OP_EQUAL`) is byte-identical on every network, so this comparison
+/// binds the seed and profile but cannot detect a wrong `--network`;
+/// network binding comes from address validation against the active
+/// chain, not from this check. Callers must invoke it pre-burn; this
+/// check alone does not burn or reserve anything.
 pub fn validate_prevout_against_raw_tx(
     raw_prev_tx: &[u8],
     expected_prevout: &OutPoint,
@@ -373,7 +377,8 @@ pub fn validate_prevout_against_raw_tx(
         if out.script_pubkey != lock_spk {
             return Err(PqsbError::InvalidTemplate(format!(
                 "funding output {}:{} scriptPubKey ({}) does not match this lock's derived \
-                 P2SH-P2WSH scriptPubKey ({}); check --seed-file, --profile, and --network",
+                 P2SH-P2WSH scriptPubKey ({}); check --seed-file and --profile \
+                 (the scriptPubKey is network-independent and cannot verify --network)",
                 tx.txid_hex(),
                 expected_prevout.vout,
                 mastercoin_wire::hex::encode(&out.script_pubkey),
