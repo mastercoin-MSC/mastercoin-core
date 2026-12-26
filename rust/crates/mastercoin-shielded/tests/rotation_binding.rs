@@ -17,6 +17,27 @@
 //! - rotating twice in sequence works with only the latest live.
 
 use mastercoin_shielded::force_exit::*;
+use mastercoin_shielded::pool_server::ShieldedPoolState;
+use mastercoin_shielded::secp256k1::Scalar;
+use mastercoin_shielded::triptych::compute_triptych_nullifier;
+
+/// Register `commitment` under a synthetic note secret, at
+/// REGISTRY level (these rotation fixtures hold no pool note
+/// for the commitment, and production `register_bound_note`
+/// requires the stored pool note's `note_pk` — Gemini round 3
+/// B-1; the DLEQ-bound production path is attacked in
+/// `tests/canonical_spent_registry.rs`). Returns its key image.
+fn register_synthetic_lineage(
+    pool: &mut ShieldedPoolState,
+    commitment: &[u8; 33],
+) -> [u8; 33] {
+    let sk = Scalar::from_u64(777);
+    let key_image = compute_triptych_nullifier(sk).to_bytes();
+    pool.spent_registry
+        .register_lineage_for_key_image(commitment, &key_image)
+        .unwrap();
+    key_image
+}
 use mastercoin_shielded::sha256::sha256;
 
 fn ops() -> [[u8; 33]; 3] {
@@ -559,5 +580,124 @@ fn rotation_to_off_curve_new_holder_is_refused_and_moves_nothing() {
     assert_eq!(f.reg.root(), root_before);
     assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
     assert!(f.reg.superseded_bindings().is_empty());
+    assert!(f.reg.audit().is_ok());
+}
+
+/// #650 D3: rotation planning must consult the pool's canonical
+/// `SpentRegistry`, not only the exit-only `ExitLedger`. A note
+/// spent IN-POOL is invisible to a fresh `ExitLedger`, so the
+/// ledger-only oracle would happily rotate it; routing the same
+/// rotation through the pool entry point refuses it before the
+/// binding moves. Mutation check: passing the ledger instead of
+/// `&self.spent_registry` in `ShieldedPoolState::plan_note_rotation`
+/// makes the first assertion below fail.
+#[test]
+fn pool_spent_note_cannot_rotate_via_canonical_registry() {
+    let mut f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+    let root_before = f.reg.root();
+
+    // The note is spent in-pool: only the canonical registry
+    // knows (a fresh ExitLedger says unspent, pinned below).
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    let key_image = register_synthetic_lineage(&mut pool, &old_pkg.note_commitment);
+    pool.spent_registry.mark_pool_spent(&key_image);
+    assert!(pool.spent_registry.is_note_spent(&old_pkg.note_commitment));
+    assert!(
+        !ExitLedger::new().is_note_spent(&old_pkg.note_commitment),
+        "fixture drift: the exit ledger must NOT know about the pool spend"
+    );
+
+    // ATTACK: rotate the pool-spent note onto a fresh vault so it
+    // could be exited a second time under the new pair.
+    assert_eq!(
+        pool.plan_note_rotation(
+            &mut f.reg,
+            &old_pkg.note_commitment,
+            &(old_op, old_vault.clone()),
+            op(0xD1, 0),
+            holder_b(),
+            [53u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::DoubleClaim),
+        "ATTACK SUCCEEDED: pool-spent note rotated to a fresh vault"
+    );
+    // The same refusal through the free function with the
+    // canonical registry as the oracle directly.
+    assert_eq!(
+        plan_note_rotation(
+            &mut f.reg,
+            &pool.spent_registry,
+            &old_pkg.note_commitment,
+            &(old_op, old_vault),
+            op(0xD1, 0),
+            holder_b(),
+            [53u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::DoubleClaim)
+    );
+
+    // Nothing moved: live binding, root, and history untouched.
+    assert_eq!(f.reg.root(), root_before);
+    assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
+    assert!(f.reg.superseded_bindings().is_empty());
+    assert!(f.reg.audit().is_ok());
+}
+
+/// B-5 (#759 round 2): a note whose in-pool spend is QUEUED
+/// (reserved, not yet flushed) must count as spent for
+/// rotation. Before the fix, `SpentOracle for SpentRegistry`
+/// ignored `reserved_link_tokens`, so rotation succeeded and
+/// the recipient got a binding for a note the next epoch flush
+/// was about to spend. Mutation: reverting `note_is_spent` to
+/// `is_note_spent` makes this test fail. `reserve_key_image`
+/// is exactly the mutation `queue_transfer_m2` performs.
+#[test]
+fn queued_spend_blocks_rotation_b5() {
+    let mut f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+    let root_before = f.reg.root();
+
+    let mut pool = ShieldedPoolState::new([0x30; 32], vec![3], 4, None).unwrap();
+    let key_image = register_synthetic_lineage(&mut pool, &old_pkg.note_commitment);
+    // Queued (reserved) but NOT spent: the B-5 window.
+    pool.spent_registry.reserve_key_image(&key_image);
+    assert!(!pool.spent_registry.is_note_spent(&old_pkg.note_commitment));
+    assert!(pool
+        .spent_registry
+        .is_note_spent_or_reserved(&old_pkg.note_commitment));
+
+    assert_eq!(
+        pool.plan_note_rotation(
+            &mut f.reg,
+            &old_pkg.note_commitment,
+            &(old_op, old_vault.clone()),
+            op(0xD5, 0),
+            holder_b(),
+            [55u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::DoubleClaim),
+        "ATTACK SUCCEEDED (B-5): note with a queued spend rotated"
+    );
+    assert_eq!(
+        plan_note_rotation(
+            &mut f.reg,
+            &pool.spent_registry,
+            &old_pkg.note_commitment,
+            &(old_op, old_vault),
+            op(0xD5, 0),
+            holder_b(),
+            [55u8; 32],
+            &holder_a(),
+        ),
+        Err(ForceExitError::DoubleClaim)
+    );
+    assert_eq!(f.reg.root(), root_before);
+    assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
     assert!(f.reg.audit().is_ok());
 }
