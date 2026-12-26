@@ -16,8 +16,10 @@ use std::sync::{Mutex, OnceLock};
 
 use mastercoin_shielded::secp256k1::fill_os_random;
 use mastercoin_shielded::sha256::sha256;
-use mastercoin_shielded::subaddress::{ShieldedSubaddress, SubaddressIndex, SubaddressWallet};
-use mastercoin_shielded::wallet_daemon::{HybridShieldedAddress, ShieldedWallet};
+use mastercoin_shielded::subaddress::{ShieldedSubaddress, SubaddressIndex};
+use mastercoin_shielded::wallet_daemon::{
+    HybridShieldedAddress, ShieldedRecipient, ShieldedWallet,
+};
 use mastercoin_shielded::wallet_store::{
     decode_base64, decode_recovery_code, decrypt_wallet_bytes, encode_base64, encode_recovery_code,
     encrypt_wallet_bytes, seed_fingerprint_hex, DEFAULT_KDF_ROUNDS, MAX_WALLET_FILE_BYTES,
@@ -35,7 +37,6 @@ const MAX_FFI_INPUT_BYTES: usize = 256 * 1024;
 const MAX_OPEN_SESSIONS: usize = 16;
 
 struct MobileWalletSession {
-    root_seed: SecretBytes<32>,
     wallet: ShieldedWallet,
 }
 
@@ -321,9 +322,16 @@ pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
     let mut wallet = ShieldedWallet::from_seed(&seed, pool_addr.clone());
     if let Some(ref s5) = socks5_opt {
         wallet = wallet.with_socks5_proxy(s5.clone());
+        let iso = json_str(params_json, "isolation_token")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let mut rnd = [0u8; 8];
+                fill_os_random(&mut rnd);
+                format!("mobile-{}", hex::encode(&rnd))
+            });
+        wallet = wallet.with_isolation_token(iso);
     }
     let unified = wallet.address().encode_unified()?;
-    let root_seed = SecretBytes::new(seed);
     zeroize_bytes(&mut seed);
 
     let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
@@ -336,7 +344,7 @@ pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
     while guard.contains_key(&handle) {
         handle = handle.wrapping_add(1).max(1);
     }
-    guard.insert(handle, MobileWalletSession { root_seed, wallet });
+    guard.insert(handle, MobileWalletSession { wallet });
 
     Ok(format!(
         r#"{{"ok":true,"handle":{handle},"address":"{}","recovery_phrase":"{recovery_phrase}","recovery_code":"{recovery_code}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{},"pool_addr":"{}"}}"#,
@@ -412,6 +420,14 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
     let mut wallet = ShieldedWallet::from_seed(root_seed.as_bytes(), pool_addr.clone());
     if let Some(ref s5) = socks5_opt {
         wallet = wallet.with_socks5_proxy(s5.clone());
+        let iso = json_str(params_json, "isolation_token")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let mut rnd = [0u8; 8];
+                fill_os_random(&mut rnd);
+                format!("mobile-{}", hex::encode(&rnd))
+            });
+        wallet = wallet.with_isolation_token(iso);
     }
     let unified = wallet.address().encode_unified()?;
     let fp = seed_fingerprint_hex(root_seed.as_bytes());
@@ -426,7 +442,7 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
     while guard.contains_key(&handle) {
         handle = handle.wrapping_add(1).max(1);
     }
-    guard.insert(handle, MobileWalletSession { root_seed, wallet });
+    guard.insert(handle, MobileWalletSession { wallet });
 
     Ok(format!(
         r#"{{"ok":true,"handle":{handle},"address":"{}","seed_fingerprint":"{fp}","pool_addr":"{}"}}"#,
@@ -461,12 +477,14 @@ pub fn wallet_status_impl(handle: u64) -> Result<String, String> {
 }
 
 pub fn wallet_subaddress_impl(handle: u64, account: u32, index: u32) -> Result<String, String> {
-    let guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
     let sess = guard
-        .get(&handle)
+        .get_mut(&handle)
         .ok_or_else(|| "invalid or locked wallet handle".to_string())?;
     let idx = SubaddressIndex::new(account, index);
-    let sub = SubaddressWallet::derive_subaddress_from_seed(sess.root_seed.as_bytes(), idx)?;
+    // MSC-MED-09: derive through `sess.wallet.subaddress(idx)` so the subaddress is registered
+    // in the wallet's lookahead scanner table and incoming notes are detected during sync.
+    let sub = sess.wallet.subaddress(idx)?;
     let encoded = sub.encode_unified()?;
     Ok(format!(
         r#"{{"ok":true,"version":2,"account":{account},"index":{index},"address":"{}","spend_pk":"{}","view_pk":"{}"}}"#,
@@ -544,19 +562,16 @@ pub fn wallet_send_shielded_impl(handle: u64, params_json: &str) -> Result<Strin
     }
     let memo = json_str(params_json, "memo").unwrap_or_default();
     let batched = json_bool(params_json, "batched").unwrap_or(true);
-    let recipient = HybridShieldedAddress::decode_unified(&addr_str)?;
+    // MSC-MED-09: accept both v2 PQ-safe subaddresses and v1 primary unified addresses.
+    let recipient = ShieldedRecipient::decode_unified(&addr_str)?;
 
     let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
     let sess = guard
         .get_mut(&handle)
         .ok_or_else(|| "invalid or locked wallet handle".to_string())?;
-    let digest = if batched {
-        sess.wallet
-            .send_private_batched(&recipient, aid, amount, memo.as_bytes())?
-    } else {
-        sess.wallet
-            .send_private(&recipient, aid, amount, memo.as_bytes())?
-    };
+    let digest = sess
+        .wallet
+        .send_private_recipient(&recipient, aid, amount, memo.as_bytes(), batched)?;
     Ok(format!(
         r#"{{"ok":true,"tx_digest":"{}","batched":{batched}}}"#,
         json_escape(&digest)
@@ -1286,6 +1301,7 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
         Some(s) => Some(validate_host_port(&s, "socks5_proxy")?),
         None => None,
     };
+    let isolation_token = json_str(params_json, "isolation_token").filter(|s| !s.trim().is_empty());
     if is_onion_host_port(&pool_addr) && socks5_opt.is_none() {
         return Err("refusing .onion pool_addr without socks5_proxy (fail-closed RFC 7686)".into());
     }
@@ -1327,6 +1343,7 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
                 &pass,
                 effective_pool,
                 socks5_opt,
+                isolation_token,
                 Some(mcw_base64.clone()),
             )
         }
@@ -1338,7 +1355,15 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
                 .or_else(|| json_str(params_json, "passphrase"))
                 .ok_or_else(|| "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault".to_string())?;
             let root_seed = decode_recovery_code(recovery_code)?;
-            seal_imported_seed(root_seed, inspection, &vault_pass, pool_addr, socks5_opt, None)
+            seal_imported_seed(
+                root_seed,
+                inspection,
+                &vault_pass,
+                pool_addr,
+                socks5_opt,
+                isolation_token,
+                None,
+            )
         }
         mastercoin_wire::NormalizedWalletImport::Spendable {
             inspection,
@@ -1349,7 +1374,15 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
                 .or_else(|| json_str(params_json, "passphrase"))
                 .ok_or_else(|| "importing requires 'vault_passphrase' (min 8 chars) to seal MCW1 vault".to_string())?;
             let root_seed = SecretBytes::new(*root_seed_32);
-            seal_imported_seed(root_seed, inspection, &vault_pass, pool_addr, socks5_opt, None)
+            seal_imported_seed(
+                root_seed,
+                inspection,
+                &vault_pass,
+                pool_addr,
+                socks5_opt,
+                isolation_token,
+                None,
+            )
         }
     }
 }
@@ -1360,6 +1393,7 @@ fn seal_imported_seed(
     vault_passphrase: &str,
     pool_addr: String,
     socks5_opt: Option<String>,
+    isolation_token: Option<String>,
     existing_mcw_b64: Option<String>,
 ) -> Result<String, String> {
     if vault_passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN || vault_passphrase.len() > 512 {
@@ -1392,6 +1426,12 @@ fn seal_imported_seed(
     let mut wallet = ShieldedWallet::from_seed(root_seed.as_bytes(), pool_addr.clone());
     if let Some(ref s5) = socks5_opt {
         wallet = wallet.with_socks5_proxy(s5.clone());
+        let iso = isolation_token.unwrap_or_else(|| {
+            let mut rnd = [0u8; 8];
+            fill_os_random(&mut rnd);
+            format!("mobile-{}", hex::encode(&rnd))
+        });
+        wallet = wallet.with_isolation_token(iso);
     }
     let unified = wallet.address().encode_unified()?;
 
@@ -1405,7 +1445,7 @@ fn seal_imported_seed(
     while guard.contains_key(&handle) {
         handle = handle.wrapping_add(1).max(1);
     }
-    guard.insert(handle, MobileWalletSession { root_seed, wallet });
+    guard.insert(handle, MobileWalletSession { wallet });
 
     Ok(format!(
         r#"{{"ok":true,"watch_only":false,"handle":{handle},"format":"{}","network_hint":"{}","script_hint":"{}","address":"{}","seed_fingerprint":"{fp}","mcw_base64":"{mcw_b64}","mcw_sha256":"{mcw_sha}","mcw_bytes":{mcw_len},"pool_addr":"{}","summary":"{}"}}"#,
@@ -1733,5 +1773,73 @@ mod tests {
         let bad_req = CString::new(r#"{"input":"not-a-wallet"}"#).unwrap();
         assert!(take_c_str(mastercoin_mobile_wallet_detect_import(bad_req.as_ptr()))
             .contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn test_msc_med_09_subaddress_registration_tor_isolation_and_v2_send() {
+        // 1. Tor stream isolation token is automatically attached when socks5_proxy is set
+        let created = wallet_create_impl(
+            r#"{"passphrase":"strong-mobile-pass-123","pool_addr":"127.0.0.1:18700","socks5_proxy":"127.0.0.1:9050"}"#,
+        )
+        .expect("wallet_create with socks5");
+        let handle = json_u64(&created, "handle").expect("handle");
+        {
+            let guard = sessions().lock().unwrap();
+            let sess = guard.get(&handle).expect("session");
+            let tok = sess
+                .wallet
+                .isolation_token
+                .as_deref()
+                .expect("isolation_token must be set when socks5_proxy is configured");
+            assert!(tok.starts_with("mobile-"), "unexpected token: {tok}");
+        }
+
+        // 1b. Universal wallet_import_impl also attaches Tor stream isolation token with socks5_proxy
+        let imported = wallet_import_impl(
+            r#"{"input":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about","vault_passphrase":"strong-vault-pass","pool_addr":"127.0.0.1:18700","socks5_proxy":"127.0.0.1:9050"}"#,
+        )
+        .expect("wallet_import with socks5");
+        let imp_handle = json_u64(&imported, "handle").expect("imported handle");
+        {
+            let guard = sessions().lock().unwrap();
+            let sess = guard.get(&imp_handle).expect("imported session");
+            let tok = sess
+                .wallet
+                .isolation_token
+                .as_deref()
+                .expect("isolation_token must be set on imported session when socks5_proxy is configured");
+            assert!(tok.starts_with("mobile-"), "unexpected imported token: {tok}");
+        }
+        let _ = wallet_lock_impl(imp_handle);
+
+        // 2. wallet_subaddress_impl registers the subaddress in sess.wallet's scanner table
+        let sub_resp = wallet_subaddress_impl(handle, 0, 7).expect("derive subaddress (0,7)");
+        let sub_addr = json_str(&sub_resp, "address").expect("subaddress string");
+        let _sub_decoded = ShieldedSubaddress::decode_unified(&sub_addr).expect("valid v2 subaddr");
+        {
+            let guard = sessions().lock().unwrap();
+            let sess = guard.get(&handle).expect("session");
+            assert!(
+                sess.wallet
+                    .issued_subaddresses()
+                    .iter()
+                    .any(|(idx, addr)| *idx == SubaddressIndex::new(0, 7) && addr == &sub_addr),
+                "derived subaddress (0, 7) must be registered on ShieldedWallet"
+            );
+        }
+
+        // 3. wallet_send_shielded_impl accepts v2 subaddress recipients (fails on balance/pool,
+        //    NOT on address decoding)
+        let send_err = wallet_send_shielded_impl(
+            handle,
+            &format!(r#"{{"address":"{sub_addr}","asset_id":1,"amount":1000,"batched":true}}"#),
+        )
+        .unwrap_err();
+        assert!(
+            !send_err.contains("address") && !send_err.contains("decode"),
+            "v2 subaddress should decode cleanly; got: {send_err}"
+        );
+
+        let _ = wallet_lock_impl(handle);
     }
 }
