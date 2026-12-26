@@ -28,6 +28,56 @@
     if (el) el.textContent = val;
   }
 
+  function parseWilletsExact(rawStr) {
+    const s = String(rawStr || "").trim();
+    if (!/^\d+(?:\.\d{1,8})?$/.test(s)) {
+      throw new Error("Enter a positive decimal amount with up to 8 decimal places.");
+    }
+    const [whole, frac = ""] = s.split(".");
+    const padded = frac.padEnd(8, "0");
+    const bi = BigInt(whole) * 100000000n + BigInt(padded);
+    if (bi <= 0n) {
+      throw new Error("Amount must be greater than 0.");
+    }
+    if (bi > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error("Amount exceeds safe integer limit.");
+    }
+    return Number(bi);
+  }
+
+  function validateLoopbackWalletUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) {
+      throw new Error("Enter your local mastercoin-shielded-wallet URL.");
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch (_e) {
+      throw new Error("Invalid wallet daemon URL.");
+    }
+    if (parsed.protocol !== "http:") {
+      throw new Error("Refused: Wallet daemon URL must use http:// on loopback only.");
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+      throw new Error(
+        "Refused: Wallet daemon URL must target loopback (127.0.0.1, localhost, or [::1]) so Bearer tokens never leave this machine."
+      );
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      throw new Error(
+        "Refused: Wallet daemon URL must not include credentials, query parameters, or fragments."
+      );
+    }
+    if (parsed.pathname && parsed.pathname !== "/") {
+      throw new Error(
+        "Refused: Wallet daemon URL must be a clean loopback origin without a path."
+      );
+    }
+    return parsed.origin;
+  }
+
   async function refreshStatus() {
     const dot = document.getElementById("relay-status-dot");
     try {
@@ -263,10 +313,11 @@
               throw new Error("Invalid recipient line #" + (idx + 1) + " (expected address:amount)");
             }
             const addr = line.slice(0, sep).trim();
-            const amtFloat = parseFloat(line.slice(sep + 1).trim());
-            const willets = Math.round(amtFloat * 1e8);
-            if (!Number.isFinite(willets) || willets <= 0) {
-              throw new Error("Invalid amount on line #" + (idx + 1));
+            let willets;
+            try {
+              willets = parseWilletsExact(line.slice(sep + 1).trim());
+            } catch (_e) {
+              throw new Error("Invalid amount on line #" + (idx + 1) + " (expected positive decimal with <= 8 decimals)");
             }
             return { address: addr, amount: willets };
           });
@@ -280,8 +331,7 @@
             recipients,
           };
         } else {
-          const amountFloat = parseFloat(document.getElementById("gl-amount").value);
-          const willets = Math.round(amountFloat * 1e8);
+          const willets = parseWilletsExact(document.getElementById("gl-amount").value);
           const recipient = document.getElementById("gl-recipient").value.trim();
           payloadBody = {
             sender_address: sender,
@@ -342,21 +392,20 @@
     const errBox = document.getElementById("es-error");
     errBox.hidden = true;
 
-    const topology = document.getElementById("es-topology").value;
-    const amountFloat = parseFloat(document.getElementById("es-amount").value);
-    const willets = Math.round(amountFloat * 1e8);
-    const buyerPk = document.getElementById("es-buyer-pk").value.trim();
-    const sellerPk = document.getElementById("es-seller-pk").value.trim();
-    const agentPk = document.getElementById("es-agent-pk").value.trim();
-    const feeBps = parseInt(document.getElementById("es-fee-bps").value, 10);
-    const locktime = parseInt(document.getElementById("es-locktime").value, 10);
-    const sellerPct = parseInt(slider.value, 10);
-
-    const mode =
-      modeOverride ||
-      (sellerPct === 100 ? "release" : sellerPct === 0 ? "dispute_refund" : "split");
-
     try {
+      const topology = document.getElementById("es-topology").value;
+      const willets = parseWilletsExact(document.getElementById("es-amount").value);
+      const buyerPk = document.getElementById("es-buyer-pk").value.trim();
+      const sellerPk = document.getElementById("es-seller-pk").value.trim();
+      const agentPk = document.getElementById("es-agent-pk").value.trim();
+      const feeBps = parseInt(document.getElementById("es-fee-bps").value, 10);
+      const locktime = parseInt(document.getElementById("es-locktime").value, 10);
+      const sellerPct = parseInt(slider.value, 10);
+
+      const mode =
+        modeOverride ||
+        (sellerPct === 100 ? "release" : sellerPct === 0 ? "dispute_refund" : "split");
+
       const resp = await fetch("/api/v1/escrow/draft", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -422,25 +471,23 @@
   async function fetchSwapQuote() {
     const errBox = document.getElementById("sw-error");
     errBox.hidden = true;
-    const sellProp = parseInt(document.getElementById("sw-sell-prop").value, 10);
-    const buyProp = parseInt(document.getElementById("sw-buy-prop").value, 10);
-    const sellWillets = Math.round(
-      parseFloat(document.getElementById("sw-sell-amt").value || "0") * 1e8
-    );
-    const buyWillets = Math.round(
-      parseFloat(document.getElementById("sw-buy-amt").value || "0") * 1e8
-    );
-
     try {
+      const sellProp = parseInt(document.getElementById("sw-sell-prop").value, 10);
+      const buyProp = parseInt(document.getElementById("sw-buy-prop").value, 10);
+      if (!Number.isInteger(sellProp) || sellProp < 1 || !Number.isInteger(buyProp) || buyProp < 1) {
+        throw new Error("Enter valid positive property IDs.");
+      }
+      const sellWillets = parseWilletsExact(document.getElementById("sw-sell-amt").value);
+      const buyWillets = parseWilletsExact(document.getElementById("sw-buy-amt").value);
       const url =
         "/api/v1/dex/quote?sell_property=" +
-        sellProp +
+        encodeURIComponent(String(sellProp)) +
         "&buy_property=" +
-        buyProp +
+        encodeURIComponent(String(buyProp)) +
         "&sell_amount=" +
-        sellWillets +
+        encodeURIComponent(String(sellWillets)) +
         "&min_buy_amount=" +
-        buyWillets;
+        encodeURIComponent(String(buyWillets));
       const resp = await fetch(url);
       const q = await resp.json();
       if (!resp.ok || q.error) {
@@ -485,23 +532,22 @@
       await fetchSwapQuote();
     }
 
-    const sellProp = parseInt(document.getElementById("sw-sell-prop").value, 10);
-    const buyProp = parseInt(document.getElementById("sw-buy-prop").value, 10);
-    const sellWillets = Math.round(
-      parseFloat(document.getElementById("sw-sell-amt").value || "0") * 1e8
-    );
-    const buyWillets = Math.round(
-      parseFloat(document.getElementById("sw-buy-amt").value || "0") * 1e8
-    );
-    const sender = document.getElementById("sw-sender").value.trim();
-    const kindEl = document.getElementById("sw-sender-kind");
-    const senderKind = kindEl ? kindEl.value : "p2pkh";
-    const utxoParts = document.getElementById("sw-utxo").value.trim().split(":");
-    const txid = utxoParts[0] || "";
-    const vout = parseInt(utxoParts[1] || "2", 10);
-    const sats = parseInt(utxoParts[2] || "1638", 10);
-
     try {
+      const sellProp = parseInt(document.getElementById("sw-sell-prop").value, 10);
+      const buyProp = parseInt(document.getElementById("sw-buy-prop").value, 10);
+      if (!Number.isInteger(sellProp) || sellProp < 1 || !Number.isInteger(buyProp) || buyProp < 1) {
+        throw new Error("Enter valid positive property IDs.");
+      }
+      const sellWillets = cancelPair ? 0 : parseWilletsExact(document.getElementById("sw-sell-amt").value);
+      const buyWillets = cancelPair ? 0 : parseWilletsExact(document.getElementById("sw-buy-amt").value);
+      const sender = document.getElementById("sw-sender").value.trim();
+      const kindEl = document.getElementById("sw-sender-kind");
+      const senderKind = kindEl ? kindEl.value : "p2pkh";
+      const utxoParts = document.getElementById("sw-utxo").value.trim().split(":");
+      const txid = utxoParts[0] || "";
+      const vout = parseInt(utxoParts[1] || "2", 10);
+      const sats = parseInt(utxoParts[2] || "1638", 10);
+
       const resp = await fetch("/api/v1/sponsor/prepare-swap", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -559,30 +605,14 @@
 
   // Panel 5: Shielded Privacy (Local Hybrid PQ Wallet Daemon)
   function getShieldedConfig() {
-    const baseUrl = (document.getElementById("sh-wallet-url").value || "")
-      .trim()
-      .replace(/\/+$/, "");
+    const baseUrl = validateLoopbackWalletUrl(
+      document.getElementById("sh-wallet-url").value
+    );
     const token = (document.getElementById("sh-wallet-token").value || "").trim();
-    if (!baseUrl) throw new Error("Enter your local mastercoin-shielded-wallet URL.");
-    if (!token) throw new Error("Enter your 64-char hex Bearer auth token.");
+    if (!/^[0-9a-fA-F]{64}$/.test(token)) {
+      throw new Error("Enter a valid 64-character hex Bearer auth token.");
+    }
     return { baseUrl, token };
-  }
-
-  function parseWilletsExact(rawStr) {
-    const s = String(rawStr || "").trim();
-    if (!/^\d+(?:\.\d{1,8})?$/.test(s)) {
-      throw new Error("Enter a positive decimal amount with up to 8 decimal places.");
-    }
-    const [whole, frac = ""] = s.split(".");
-    const padded = frac.padEnd(8, "0");
-    const bi = BigInt(whole) * 100000000n + BigInt(padded);
-    if (bi <= 0n) {
-      throw new Error("Amount must be greater than 0.");
-    }
-    if (bi > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new Error("Amount exceeds safe integer limit.");
-    }
-    return Number(bi);
   }
 
   async function walletDaemonFetch(path, method, payload) {

@@ -15,11 +15,17 @@ ARCH="$(uname -m)"
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --tag) TAG="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --tag)
+      if [ $# -lt 2 ]; then echo "error: --tag requires a value" >&2; exit 1; fi
+      TAG="$2"; shift 2 ;;
+    --out-dir)
+      if [ $# -lt 2 ]; then echo "error: --out-dir requires a value" >&2; exit 1; fi
+      OUT_DIR="$2"; shift 2 ;;
     --dmg) BUILD_DMG=1; shift ;;
     --allow-missing-rust) ALLOW_MISSING_RUST=1; shift ;;
-    --arch) ARCH="$2"; shift 2 ;;
+    --arch)
+      if [ $# -lt 2 ]; then echo "error: --arch requires a value" >&2; exit 1; fi
+      ARCH="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,8p' "$0"
       exit 0
@@ -33,6 +39,19 @@ done
 
 if [ -z "${TAG}" ]; then
   TAG="dev-$(git rev-parse --short HEAD)"
+fi
+
+if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "${TAG}" == "." ]] || [[ "${TAG}" == ".." ]] || [[ "${TAG}" == *..* ]]; then
+  echo "error: invalid --tag '${TAG}' (must match ^[A-Za-z0-9._-]+$ without '..')" >&2
+  exit 1
+fi
+if [[ ! "${ARCH}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "error: invalid --arch '${ARCH}' (must match ^[A-Za-z0-9_-]+$)" >&2
+  exit 1
+fi
+if [ -z "${OUT_DIR}" ]; then
+  echo "error: --out-dir must not be empty" >&2
+  exit 1
 fi
 
 if [ -z "${QT5_PREFIX:-}" ]; then
@@ -65,6 +84,7 @@ rm -rf "${STAGE}"
 mkdir -p "${STAGE}/bin" "${STAGE}/lib"
 
 echo "==> Building Mastercoin-Qt.app bundle metadata"
+rm -rf Mastercoin-Qt.app
 make \
   Mastercoin-Qt.app/Contents/PkgInfo \
   Mastercoin-Qt.app/Contents/Resources/empty.lproj \
@@ -288,7 +308,9 @@ done
 
 echo "==> Ad-hoc code signing Mach-O binaries and Mastercoin-Qt.app (required on Apple Silicon)"
 for dylib in "${STAGE}/lib/"*.dylib; do
-  [ -f "${dylib}" ] && codesign --force --sign - "${dylib}"
+  if [ -f "${dylib}" ]; then
+    codesign --force --sign - "${dylib}"
+  fi
 done
 for f in "${STAGE}/bin/"*; do
   if is_macho "$f"; then
@@ -363,6 +385,11 @@ fi
 
 echo "==> Verifying Apple Silicon code signatures"
 codesign --verify --deep --strict "${APP}"
+for dylib in "${STAGE}/lib/"*.dylib; do
+  if [ -f "${dylib}" ]; then
+    codesign --verify --strict "${dylib}"
+  fi
+done
 for f in "${STAGE}/bin/"*; do
   if is_macho "$f"; then
     codesign --verify --strict "$f"
