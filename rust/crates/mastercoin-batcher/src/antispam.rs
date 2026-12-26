@@ -17,7 +17,8 @@ pub const MAX_POW_DIFFICULTY_BITS: u8 = 28;
 /// Maximum distinct sender tags tracked in memory before oldest-activity eviction.
 pub const MAX_TRACKED_SENDERS: usize = 16_384;
 
-/// Maximum byte length of a caller-supplied sender tag.
+/// Maximum byte length of a rate-limit key (the peer IP string at the HTTP
+/// boundary; never an attacker-supplied JSON field such as `sender_tag`).
 pub const MAX_SENDER_TAG_LEN: usize = 128;
 
 /// Compute the 32-byte micro-PoW hash for `(network_tag, transfer_digest, nonce)`.
@@ -101,12 +102,17 @@ impl ZeroFeeRateLimiter {
         }
     }
 
-    /// Check and record one zero-fee submission for `sender_tag` at `now_secs`.
-    pub fn check_and_record(&mut self, sender_tag: &str, now_secs: u64) -> Result<usize, String> {
-        let key = sender_tag.trim();
+    /// Check and record one zero-fee submission for `rate_limit_key` at `now_secs`.
+    ///
+    /// The key MUST be a server-observed identifier — at the HTTP boundary this
+    /// is the peer IP from `stream.peer_addr()`. It must never be a value taken
+    /// from the request body (e.g. a JSON `sender_tag`), or an attacker could
+    /// mint a fresh key per request and bypass the limiter entirely.
+    pub fn check_and_record(&mut self, rate_limit_key: &str, now_secs: u64) -> Result<usize, String> {
+        let key = rate_limit_key.trim();
         if key.is_empty() || key.len() > MAX_SENDER_TAG_LEN {
             return Err(format!(
-                "sender_tag must be 1..={MAX_SENDER_TAG_LEN} bytes"
+                "rate-limit key must be 1..={MAX_SENDER_TAG_LEN} bytes"
             ));
         }
         let cutoff = now_secs.saturating_sub(self.window_secs);
@@ -180,11 +186,13 @@ mod tests {
     #[test]
     fn rate_limiter_enforces_window_and_recovers_after_expiry() {
         let mut rl = ZeroFeeRateLimiter::new(60, 2);
-        assert_eq!(rl.check_and_record("alice", 1000).unwrap(), 1);
-        assert_eq!(rl.check_and_record("alice", 1010).unwrap(), 0);
-        assert!(rl.check_and_record("alice", 1020).is_err());
-        // After 60s window passes, alice can submit again
-        assert_eq!(rl.check_and_record("alice", 1061).unwrap(), 0);
-        assert_eq!(rl.check_and_record("alice", 1071).unwrap(), 0);
+        assert_eq!(rl.check_and_record("203.0.113.7", 1000).unwrap(), 1);
+        assert_eq!(rl.check_and_record("203.0.113.7", 1010).unwrap(), 0);
+        assert!(rl.check_and_record("203.0.113.7", 1020).is_err());
+        // A distinct peer IP has an independent budget in the same window.
+        assert_eq!(rl.check_and_record("203.0.113.8", 1020).unwrap(), 1);
+        // After 60s window passes, the first peer can submit again
+        assert_eq!(rl.check_and_record("203.0.113.7", 1061).unwrap(), 0);
+        assert_eq!(rl.check_and_record("203.0.113.7", 1071).unwrap(), 0);
     }
 }

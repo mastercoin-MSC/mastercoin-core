@@ -145,12 +145,14 @@ fn now_unix_secs() -> u64 {
 fn ct_eq_str(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
+    // Constant-time: fold the length difference into the accumulator and
+    // compare over the longer input, so a length mismatch never
+    // short-circuits the comparison and leaks the expected length via timing.
+    let mut diff: usize = ab.len() ^ bb.len();
+    for i in 0..ab.len().max(bb.len()) {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }
@@ -915,5 +917,15 @@ mod tests {
         );
         // Exact match -> Ok.
         assert!(require_admin_auth(Some("secret"), &headers).is_ok());
+    }
+
+    #[test]
+    fn ct_eq_str_handles_length_mismatch_without_matching() {
+        assert!(ct_eq_str("token", "token"));
+        assert!(!ct_eq_str("token", "toke"));
+        assert!(!ct_eq_str("toke", "token"));
+        assert!(!ct_eq_str("token", "tokem"));
+        assert!(!ct_eq_str("", "token"));
+        assert!(ct_eq_str("", ""));
     }
 }

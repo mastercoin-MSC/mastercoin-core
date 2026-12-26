@@ -431,11 +431,15 @@ impl ZeroFeeSequencer {
 
     /// Synchronous convenience wrapper for direct Rust callers: runs intake precheck,
     /// micro-PoW + wire + Plonky3 STARK verification, and atomic commit.
+    ///
+    /// `rate_limit_key` is the rate-limiter key: HTTP callers pass the peer IP
+    /// observed from `stream.peer_addr()` — never an attacker-supplied JSON
+    /// field such as `sender_tag`.
     pub fn submit_zero_fee(
         &mut self,
         wire_bytes: &[u8],
         funding_deposit_id: Option<[u8; 36]>,
-        sender_tag: &str,
+        rate_limit_key: &str,
         pow_nonce: u64,
         now_secs: u64,
     ) -> Result<ZeroFeeReceipt, String> {
@@ -444,7 +448,7 @@ impl ZeroFeeSequencer {
         }
         let transfer_digest = sha256(wire_bytes);
         let (net, pow_bits) =
-            self.precheck_submit_intake(&transfer_digest, sender_tag, now_secs)?;
+            self.precheck_submit_intake(&transfer_digest, rate_limit_key, now_secs)?;
         let preverified =
             verify_zero_fee_submission_offlock(net, pow_bits, wire_bytes, pow_nonce)?;
         self.commit_preverified_zero_fee(preverified, funding_deposit_id, now_secs)
