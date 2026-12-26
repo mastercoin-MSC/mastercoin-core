@@ -58,6 +58,7 @@ class OmniFastSyncSnapshotTest(BitcoinTestFramework):
 
     def run_test(self):
         self.log.info("Test MP_persist restart parity, reparse parity and tamper fallback")
+        self.skip_if_no_wallet()
         node = self.nodes[0]
         base_args = ["-txindex=1", "-omniactivationallowsender=any"]
 
@@ -65,31 +66,42 @@ class OmniFastSyncSnapshotTest(BitcoinTestFramework):
         coinbase = node.getnewaddress()
         issuer = node.getnewaddress()
         recipient = node.getnewaddress()
+        tampered_addr = node.getnewaddress()
         self.generatetoaddress(node, 110, coinbase)
-        node.sendtoaddress(issuer, 5)
+        # Fund both issuer and recipient with BTC so both can pay fees for Omni sends.
+        node.sendmany("", {issuer: 5, recipient: 5})
         self.generatetoaddress(node, 1, coinbase)
-        node.omni_sendissuancemanaged(issuer, 1, 1, 0, "ParityCat", "ParitySub", "ParityProp", "url", "data")
+        tx_issue = node.omni_sendissuancemanaged(
+            issuer, 1, 1, 0, "ParityCat", "ParitySub", "ParityProp", "url", "data"
+        )
         self.generatetoaddress(node, 1, coinbase)
         # First managed property after OMNI (1) and TOMNI (2) is 3,
         # as in omni_snapshot.py.
-        property_id = 3
-        node.omni_sendgrant(issuer, recipient, property_id, "1000")
+        property_id = node.omni_gettransaction(tx_issue)["propertyid"]
+        assert_equal(property_id, 3)
+        tx_grant = node.omni_sendgrant(issuer, recipient, property_id, "1000")
         self.generatetoaddress(node, 1, coinbase)
-        node.omni_send(recipient, issuer, property_id, "250")
+        assert_equal(node.omni_gettransaction(tx_grant)["valid"], True)
+        tx_send = node.omni_send(recipient, issuer, property_id, "250")
         self.generatetoaddress(node, 1, coinbase)
+        assert_equal(node.omni_gettransaction(tx_send)["valid"], True)
 
         tip = node.getblockcount()
+        tip_hash = node.getblockhash(tip)
         expected = state_hashes(node, property_id)
         self.log.info("Hashes at height %d: consensus=%s balances=%s metadex=%s",
                       tip, expected[0], expected[1], expected[2])
         balance_before = node.omni_getbalance(recipient, property_id)["balance"]
+        issuer_balance_before = node.omni_getbalance(issuer, property_id)["balance"]
+        assert_equal(balance_before, "750")
+        assert_equal(issuer_balance_before, "250")
         self.log.info("Recipient balance at height %d: %s", tip, balance_before)
 
-        # The persisted set for the tip must exist on disk while stopped.
+        # The persisted set for the tip block must exist on disk while stopped.
         self.stop_node(0)
         persist_dir = find_persist_dir(node.datadir)
-        balances_files = [f for f in os.listdir(persist_dir) if f.startswith("balances-")]
-        assert balances_files, "no balances-*.dat in %s" % persist_dir
+        tip_balances_path = os.path.join(persist_dir, f"balances-{tip_hash}.dat")
+        assert os.path.isfile(tip_balances_path), "missing %s in %s" % (tip_balances_path, persist_dir)
 
         # 1. Fast restart from persisted MP_persist state: the restored
         #    state must be bit-identical to the pre-stop state.
@@ -97,23 +109,24 @@ class OmniFastSyncSnapshotTest(BitcoinTestFramework):
         assert_equal(node.getblockcount(), tip)
         assert_equal(state_hashes(node, property_id), expected)
         assert_equal(node.omni_getbalance(recipient, property_id)["balance"], balance_before)
+        assert_equal(node.omni_getbalance(issuer, property_id)["balance"], issuer_balance_before)
         self.log.info("Restart from MP_persist reproduced all three hashes")
 
-        # 2. Tamper with a persisted balances file while stopped. The
+        # 2. Tamper with the active tip balances file while stopped. The
         #    loader must reject the set (fail-closed) and fall back to
         #    a full reparse; the tampered balance must never be served.
         self.stop_node(0)
         persist_dir = find_persist_dir(node.datadir)
-        balances_path = os.path.join(
-            persist_dir,
-            sorted(f for f in os.listdir(persist_dir) if f.startswith("balances-"))[0],
-        )
-        with open(balances_path, "a") as f:
-            f.write("1TamperedAddress1111111111111111=3:999999,0,0,0;\n")
+        tip_balances_path = os.path.join(persist_dir, f"balances-{tip_hash}.dat")
+        assert os.path.isfile(tip_balances_path), "missing %s" % tip_balances_path
+        with open(tip_balances_path, "a") as f:
+            f.write(f"{tampered_addr}={property_id}:999999,0,0,0;\n")
         self.start_node(0, extra_args=base_args)
         assert_equal(node.getblockcount(), tip)
         assert_equal(state_hashes(node, property_id), expected)
         assert_equal(node.omni_getbalance(recipient, property_id)["balance"], balance_before)
+        assert_equal(node.omni_getbalance(issuer, property_id)["balance"], issuer_balance_before)
+        assert_equal(node.omni_getbalance(tampered_addr, property_id)["balance"], "0")
         self.log.info("Tampered MP_persist set rejected; fallback reparse reproduced all three hashes")
 
         # 3. Explicit full reparse from genesis (-startclean wipes
@@ -123,6 +136,7 @@ class OmniFastSyncSnapshotTest(BitcoinTestFramework):
         assert_equal(node.getblockcount(), tip)
         assert_equal(state_hashes(node, property_id), expected)
         assert_equal(node.omni_getbalance(recipient, property_id)["balance"], balance_before)
+        assert_equal(node.omni_getbalance(issuer, property_id)["balance"], issuer_balance_before)
         self.log.info("Full reparse from genesis reproduced all three hashes")
 
 
