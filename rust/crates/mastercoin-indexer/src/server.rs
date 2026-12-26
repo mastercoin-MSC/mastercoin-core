@@ -6,6 +6,7 @@
 //! for readiness probes.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,11 +39,41 @@ const FORWARD_ALLOWLIST: &[&str] = &[
     "getmempoolinfo",
 ];
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub expected_auth: Option<String>,
     pub upstream: Option<BitcoinRpcClient>,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("listen", &self.listen)
+            .field(
+                "expected_auth",
+                &self.expected_auth.as_ref().map(|_| "<redacted>"),
+            )
+            .field("upstream", &self.upstream)
+            .finish()
+    }
+}
+
+impl Drop for ServerConfig {
+    fn drop(&mut self) {
+        if let Some(s) = self.expected_auth.take() {
+            let mut bytes = s.into_bytes();
+            zeroize_bytes(&mut bytes);
+        }
+    }
 }
 
 impl ServerConfig {
@@ -65,7 +96,13 @@ impl ServerConfig {
                     return Err("--serve-pass must not be empty".to_string());
                 }
                 let creds = format!("{}:{}", u, p);
-                Some(format!("Basic {}", base64_encode(creds.as_bytes())))
+                let b64 = base64_encode(creds.as_bytes());
+                let mut creds_bytes = creds.into_bytes();
+                zeroize_bytes(&mut creds_bytes);
+                let auth = format!("Basic {}", b64);
+                let mut b64_bytes = b64.into_bytes();
+                zeroize_bytes(&mut b64_bytes);
+                Some(auth)
             }
             _ => {
                 return Err("--serve-user and --serve-pass must both be provided together".to_string());
@@ -207,6 +244,96 @@ pub fn run_http_server(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedIndexerHttpHead<'a> {
+    http_method: &'a str,
+    path: &'a str,
+    content_length: Option<usize>,
+    auth_header: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IndexerHttpHeadErr {
+    BadRequest(&'static str),
+    PayloadTooLarge(&'static str),
+    NotImplemented(&'static str),
+}
+
+fn parse_indexer_http_head(head_bytes: &[u8]) -> Result<ParsedIndexerHttpHead<'_>, IndexerHttpHeadErr> {
+    let header_str = std::str::from_utf8(head_bytes)
+        .map_err(|_| IndexerHttpHeadErr::BadRequest("invalid utf-8 headers"))?;
+    // Strict CRLF splitting prevents bare-LF request smuggling.
+    let mut lines = header_str.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    if req_line.contains('\r') || req_line.contains('\n') {
+        return Err(IndexerHttpHeadErr::BadRequest("bare CR/LF in request line"));
+    }
+    let mut req_parts = req_line.split_whitespace();
+    let http_method = req_parts.next().unwrap_or("");
+    let path = req_parts.next().unwrap_or("/");
+
+    let mut content_length: Option<usize> = None;
+    let mut auth_header: Option<&str> = None;
+    for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err(IndexerHttpHeadErr::BadRequest("bare CR/LF in HTTP header"));
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(IndexerHttpHeadErr::BadRequest("malformed HTTP header"));
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(IndexerHttpHeadErr::NotImplemented(
+                "Transfer-Encoding is not supported",
+            ));
+        } else if k.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(IndexerHttpHeadErr::BadRequest(
+                    "duplicate Content-Length header",
+                ));
+            }
+            match v.parse::<usize>() {
+                Ok(len) if len <= MAX_HTTP_BODY_BYTES => content_length = Some(len),
+                Ok(_) => {
+                    return Err(IndexerHttpHeadErr::PayloadTooLarge(
+                        "request body exceeds 1 MiB",
+                    ))
+                }
+                Err(_) => {
+                    return Err(IndexerHttpHeadErr::BadRequest("invalid Content-Length"));
+                }
+            }
+        } else if k.eq_ignore_ascii_case("authorization") {
+            if auth_header.is_some() {
+                return Err(IndexerHttpHeadErr::BadRequest(
+                    "duplicate Authorization header",
+                ));
+            }
+            auth_header = Some(v);
+        }
+    }
+
+    Ok(ParsedIndexerHttpHead {
+        http_method,
+        path,
+        content_length,
+        auth_header,
+    })
+}
+
+fn validate_indexer_body_framing(
+    content_length: Option<usize>,
+    body_start_len: usize,
+) -> Result<usize, IndexerHttpHeadErr> {
+    if content_length.is_none() && body_start_len > 0 {
+        return Err(IndexerHttpHeadErr::BadRequest(
+            "unexpected request body without Content-Length",
+        ));
+    }
+    Ok(content_length.unwrap_or(0))
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     shared: &Arc<RwLock<ReorgSafeIndexer>>,
@@ -260,79 +387,40 @@ fn handle_connection(
         buf.extend_from_slice(&tmp[..n]);
     };
 
-    let header_str = match std::str::from_utf8(&buf[..header_end]) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = write_http_response(
-                &mut stream,
-                400,
-                "Bad Request",
-                "{\"error\":\"invalid utf-8 headers\"}",
-                None,
-            );
+    let parsed_head = match parse_indexer_http_head(&buf[..header_end]) {
+        Ok(h) => h,
+        Err(IndexerHttpHeadErr::BadRequest(msg)) => {
+            let body = format!("{{\"error\":\"{}\"}}", msg);
+            let _ = write_http_response(&mut stream, 400, "Bad Request", &body, None);
+            return Ok(());
+        }
+        Err(IndexerHttpHeadErr::PayloadTooLarge(msg)) => {
+            let body = format!("{{\"error\":\"{}\"}}", msg);
+            let _ = write_http_response(&mut stream, 413, "Payload Too Large", &body, None);
+            return Ok(());
+        }
+        Err(IndexerHttpHeadErr::NotImplemented(msg)) => {
+            let body = format!("{{\"error\":\"{}\"}}", msg);
+            let _ = write_http_response(&mut stream, 501, "Not Implemented", &body, None);
             return Ok(());
         }
     };
-    let mut lines = header_str.lines();
-    let req_line = lines.next().unwrap_or("");
-    let mut req_parts = req_line.split_whitespace();
-    let http_method = req_parts.next().unwrap_or("");
-    let path = req_parts.next().unwrap_or("/");
-
-    let mut content_length: usize = 0;
-    let mut seen_content_length = false;
-    let mut auth_header: Option<&str> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("transfer-encoding") {
-                let _ = write_http_response(
-                    &mut stream,
-                    501,
-                    "Not Implemented",
-                    "{\"error\":\"Transfer-Encoding is not supported\"}",
-                    None,
-                );
-                return Ok(());
-            } else if k.eq_ignore_ascii_case("content-length") {
-                if seen_content_length {
-                    let _ = write_http_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "{\"error\":\"duplicate Content-Length header\"}",
-                        None,
-                    );
-                    return Ok(());
-                }
-                seen_content_length = true;
-                match v.trim().parse::<usize>() {
-                    Ok(len) if len <= MAX_HTTP_BODY_BYTES => content_length = len,
-                    Ok(_) => {
-                        let _ = write_http_response(
-                            &mut stream,
-                            413,
-                            "Payload Too Large",
-                            "{\"error\":\"request body exceeds 1 MiB\"}",
-                            None,
-                        );
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        let _ = write_http_response(
-                            &mut stream,
-                            400,
-                            "Bad Request",
-                            "{\"error\":\"invalid Content-Length\"}",
-                            None,
-                        );
-                        return Ok(());
-                    }
-                }
-            } else if k.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.trim());
-            }
+    let http_method = parsed_head.http_method;
+    let path = parsed_head.path;
+    let auth_header = parsed_head.auth_header;
+    let body_start = header_end + 4;
+    let content_length = match validate_indexer_body_framing(
+        parsed_head.content_length,
+        buf.len().saturating_sub(body_start),
+    ) {
+        Ok(len) => len,
+        Err(IndexerHttpHeadErr::BadRequest(msg)) => {
+            let body = format!("{{\"error\":\"{}\"}}", msg);
+            let _ = write_http_response(&mut stream, 400, "Bad Request", &body, None);
+            return Ok(());
         }
-    }
+        Err(_) => unreachable!(),
+    };
 
     // GET /healthz does not require auth
     if http_method == "GET" && (path == "/healthz" || path.starts_with("/healthz?")) {
@@ -382,7 +470,6 @@ fn handle_connection(
         return Ok(());
     }
 
-    let body_start = header_end + 4;
     while buf.len() - body_start < content_length {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
             let _ = write_http_response(
@@ -1691,6 +1778,9 @@ fn dispatch_omni_method(
             if epoch_seq == 0 {
                 return (500, rpc_err(id_json, -8, "epoch_seq must be >= 1"));
             }
+            if epoch_seq == 0 {
+                return (500, rpc_err(id_json, -8, "epoch_seq must be >= 1"));
+            }
             let prof_opt = if params.len() == 3 {
                 let Some(p) = params[2].as_str() else {
                     return (
@@ -1793,6 +1883,9 @@ fn dispatch_omni_method(
             let Some(epoch_seq) = params[1].as_u64() else {
                 return (500, rpc_err(id_json, -32602, "epoch_seq must be a u64"));
             };
+            if epoch_seq == 0 {
+                return (500, rpc_err(id_json, -8, "epoch_seq must be >= 1"));
+            }
             let Some(index_u64) = params[2].as_u64() else {
                 return (500, rpc_err(id_json, -32602, "index must be a u64"));
             };
@@ -2148,14 +2241,17 @@ fn write_http_response(
     extra_headers: Option<&str>,
 ) -> std::io::Result<()> {
     let resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n{}",
         status,
         reason,
         body.len(),
         extra_headers.unwrap_or(""),
         body
     );
-    stream.write_all(resp.as_bytes())
+    stream.write_all(resp.as_bytes())?;
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -5203,5 +5299,67 @@ mod history_rpc_tests {
         assert_eq!(st, 200, "got: {body}");
         assert!(body.contains("\"valid\":true"), "got: {body}");
         assert!(body.contains("\"equivocated\":false"), "got: {body}");
+    }
+
+    #[test]
+    fn indexer_sec2_http_head_parser_blocks_smuggling_dup_auth_and_redacts_config_debug() {
+        // 1. Bare LF header smuggling is rejected.
+        let bare_lf = b"POST / HTTP/1.1\r\nHost: 127.0.0.1\nAuthorization: Basic abc\r\nContent-Length: 2";
+        assert_eq!(
+            parse_indexer_http_head(bare_lf),
+            Err(IndexerHttpHeadErr::BadRequest("bare CR/LF in HTTP header"))
+        );
+
+        // 2. Duplicate Authorization header is rejected (no last-wins bypass).
+        let dup_auth = b"POST / HTTP/1.1\r\nAuthorization: Basic a\r\nAuthorization: Basic b\r\nContent-Length: 2";
+        assert_eq!(
+            parse_indexer_http_head(dup_auth),
+            Err(IndexerHttpHeadErr::BadRequest("duplicate Authorization header"))
+        );
+
+        // 3. Malformed header without colon is rejected.
+        let bad_hdr = b"POST / HTTP/1.1\r\nNoColonHeader\r\nContent-Length: 2";
+        assert_eq!(
+            parse_indexer_http_head(bad_hdr),
+            Err(IndexerHttpHeadErr::BadRequest("malformed HTTP header"))
+        );
+
+        // 4. Body without Content-Length is rejected.
+        assert_eq!(
+            validate_indexer_body_framing(None, 2),
+            Err(IndexerHttpHeadErr::BadRequest(
+                "unexpected request body without Content-Length"
+            ))
+        );
+
+        // 5. ServerConfig Debug never prints Basic Auth credentials.
+        let cfg = ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("idxuser"),
+            Some("super-secret-serve-pass"),
+            None,
+        )
+        .unwrap();
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains("super-secret-serve-pass"));
+        assert!(!dbg.contains("aWR4dXNlcg"));
+        assert!(dbg.contains("<redacted>"));
+
+        // 6. omni_verifyductorinclusion rejects epoch_seq == 0.
+        let idx = ReorgSafeIndexer::new(Network::Regtest, 4);
+        let (st, body) = dispatch_omni_method(
+            "omni_verifyductorinclusion",
+            &[
+                JsonParam::Str("bcrt1qductorrpc00000000000000000000000001".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Str("00".repeat(32)),
+                JsonParam::Str(String::new()),
+            ],
+            "9",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("epoch_seq must be >= 1"), "got: {body}");
     }
 }
