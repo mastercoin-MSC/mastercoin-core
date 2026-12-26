@@ -11,6 +11,13 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::wallet_daemon::{ShieldedRecipient, ShieldedWallet};
+use mastercoin_swap::adapter::evm::{
+    chain_by_id, resolve_evm_asset_address, timelocks_for, EvmFinalityTag,
+};
+use mastercoin_swap::adapter::evm_rpc::{parse_eth_address, EvmRpcClient};
+use mastercoin_swap::btc_evm_swap::{
+    derive_btc_evm_lock_bundle, BtcEvmSwapTerms, DEFAULT_BTC_EVM_CSV_BLOCKS,
+};
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
     MakerConfig, MakerLiveBackend, MakerSwapServer, SwapAssetMode, TakerSwapClient,
@@ -72,7 +79,14 @@ USAGE:\n\
   mastercoin-swap btc-status --rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
       Check bitcoind/omnicored block height (optionally via SOCKS5/Tor proxy).\n\n\
   mastercoin-swap xmr-status --rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
-      Check monero-wallet-rpc height and primary address (optionally via SOCKS5/Tor proxy).\n"
+      Check monero-wallet-rpc height and primary address (optionally via SOCKS5/Tor proxy).\n\n\
+  mastercoin-swap evm-status --rpc <http://host:port> [--chain-id 42161] [--socks5 <host:port>]\n\
+      Check Arbitrum/EVM JSON-RPC chain_id and finalized/safe block height & timestamp.\n\n\
+  mastercoin-swap btc-evm-plan --chain-id <42161|421614|...> --asset <usdt|usdc|eth|0x...> --escrow <0x...>\n\
+                               --btc-sats <u64> --evm-amount <u128> --depositor <0x...> --recipient <0x...>\n\
+                               --btc-internal-xonly <64hex> --btc-refund-xonly <64hex>\n\
+                               [--csv-blocks 72] [--network mainnet|signet|regtest]\n\
+      Derive a verified 1-hop same-curve secp256k1 BTC Taproot <-> Arbitrum/EVM swap lock plan.\n"
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
@@ -285,6 +299,134 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "{{\"xmr_height\": {height}, \"xmr_address\": \"{}\"}}",
                 cli_json_escape(&addr)
+            );
+            Ok(())
+        }
+        "evm-status" => {
+            let rpc_url = flag_value(rest, "--rpc").ok_or("missing --rpc <http://host:port>")?;
+            let mut client = EvmRpcClient::new(rpc_url);
+            if let Some(proxy) = flag_value(rest, "--socks5") {
+                client = client.with_socks5_proxy(proxy);
+            }
+            let chain_id = client.eth_chain_id().map_err(|e| e.to_string())?;
+            if let Some(expected_s) = flag_value(rest, "--chain-id") {
+                let expected: u64 = expected_s
+                    .parse()
+                    .map_err(|_| "invalid --chain-id integer")?;
+                if chain_id != expected {
+                    return Err(format!(
+                        "RPC eth_chainId {chain_id} != expected --chain-id {expected}"
+                    ));
+                }
+            }
+            let tag = match chain_by_id(chain_id).map(|c| c.finality) {
+                Some(EvmFinalityTag::Finalized) => "finalized",
+                _ => "safe",
+            };
+            let blk = client
+                .eth_get_block_by_tag(tag)
+                .map_err(|e| e.to_string())?;
+            let chain_name = chain_by_id(chain_id).map(|c| c.name).unwrap_or("unknown");
+            println!(
+                "{{\"evm_chain_id\": {chain_id}, \"chain_name\": \"{chain_name}\", \"finality_tag\": \"{tag}\", \"block_number\": {}, \"block_timestamp\": {}}}",
+                blk.number, blk.timestamp
+            );
+            Ok(())
+        }
+        "btc-evm-plan" => {
+            let chain_id: u64 = flag_value(rest, "--chain-id")
+                .ok_or("missing --chain-id <42161|421614|...>")?
+                .parse()
+                .map_err(|_| "invalid --chain-id integer")?;
+            let chain = chain_by_id(chain_id)
+                .ok_or_else(|| format!("unsupported EVM chain_id {chain_id}"))?;
+            let asset_spec =
+                flag_value(rest, "--asset").ok_or("missing --asset <usdt|usdc|eth|0x...>")?;
+            let evm_asset =
+                resolve_evm_asset_address(chain_id, &asset_spec).map_err(|e| e.to_string())?;
+            let escrow = parse_eth_address(
+                &flag_value(rest, "--escrow").ok_or("missing --escrow <0x...>")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let depositor = parse_eth_address(
+                &flag_value(rest, "--depositor").ok_or("missing --depositor <0x...>")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let recipient = parse_eth_address(
+                &flag_value(rest, "--recipient").ok_or("missing --recipient <0x...>")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let btc_amount_sats: u64 = flag_value(rest, "--btc-sats")
+                .ok_or("missing --btc-sats <u64>")?
+                .parse()
+                .map_err(|_| "invalid --btc-sats integer")?;
+            let evm_amount_atomic: u128 = flag_value(rest, "--evm-amount")
+                .ok_or("missing --evm-amount <u128>")?
+                .parse()
+                .map_err(|_| "invalid --evm-amount integer")?;
+            let btc_internal_xonly = parse_hex32(
+                &flag_value(rest, "--btc-internal-xonly")
+                    .ok_or("missing --btc-internal-xonly <64hex>")?,
+                "--btc-internal-xonly",
+            )?;
+            let btc_refund_xonly = parse_hex32(
+                &flag_value(rest, "--btc-refund-xonly")
+                    .ok_or("missing --btc-refund-xonly <64hex>")?,
+                "--btc-refund-xonly",
+            )?;
+            let csv_btc_blocks: u32 = match flag_value(rest, "--csv-blocks") {
+                Some(s) => s.parse().map_err(|_| "invalid --csv-blocks integer")?,
+                None => DEFAULT_BTC_EVM_CSV_BLOCKS,
+            };
+            let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref());
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(1_700_000_000);
+            let (t0_unix, t1_unix) = timelocks_for(chain, now_unix);
+
+            let mut t_seed = [0u8; 32];
+            let mut r_seed = [0u8; 32];
+            let mut q_nonce = [0u8; 32];
+            fill_os_random(&mut t_seed);
+            fill_os_random(&mut r_seed);
+            fill_os_random(&mut q_nonce);
+            let mut t_sk = Scalar::from_be_bytes_mod_n(&t_seed);
+            let mut r_sk = Scalar::from_be_bytes_mod_n(&r_seed);
+            scrub_bytes(&mut t_seed);
+            scrub_bytes(&mut r_seed);
+            let t_pt = mul_g_ct(t_sk);
+            let r_pt = mul_g_ct(r_sk);
+            t_sk.zeroize();
+            r_sk.zeroize();
+
+            let terms = BtcEvmSwapTerms {
+                btc_network,
+                evm_chain_id: chain_id,
+                escrow,
+                evm_asset,
+                btc_amount_sats,
+                evm_amount_atomic,
+                csv_btc_blocks,
+                evm_depositor: depositor,
+                evm_recipient: recipient,
+                btc_locker_internal_xonly: btc_internal_xonly,
+                btc_locker_refund_xonly: btc_refund_xonly,
+                t0_unix,
+                t1_unix,
+                quote_nonce: q_nonce,
+            };
+            let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{{\n  \"mode\": \"direct_1hop_secp256k1\",\n  \"evm_chain_id\": {chain_id},\n  \"evm_chain_name\": \"{}\",\n  \"evm_asset\": \"0x{}\",\n  \"escrow\": \"0x{}\",\n  \"btc_amount_sats\": {btc_amount_sats},\n  \"evm_amount_atomic\": \"{evm_amount_atomic}\",\n  \"csv_btc_blocks\": {csv_btc_blocks},\n  \"evm_t0_unix\": {t0_unix},\n  \"evm_t1_unix\": {t1_unix},\n  \"btc_p2tr_address\": \"{}\",\n  \"btc_output_xonly\": \"{}\",\n  \"claim_commitment\": \"0x{}\",\n  \"refund_commitment\": \"0x{}\",\n  \"protocol_fee_msc\": 0\n}}",
+                chain.name,
+                hex::encode(&evm_asset),
+                hex::encode(&escrow),
+                cli_json_escape(&bundle.taproot_descriptor.address),
+                hex::encode(&bundle.taproot_descriptor.output_xonly),
+                hex::encode(&bundle.evm_params.claim_commitment),
+                hex::encode(&bundle.evm_params.refund_commitment),
             );
             Ok(())
         }
