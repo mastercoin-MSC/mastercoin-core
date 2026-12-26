@@ -191,6 +191,12 @@ def parse_sha256sums(path: Path, rep: Report) -> dict[str, str]:
     return entries
 
 
+def _is_bundle_root_dir(prefix: str, name: str) -> bool:
+    """True only for the archive's own top-level bundle directory entry (e.g. `zip -r` root)."""
+    cleaned = name[2:] if name.startswith("./") else name
+    return cleaned in (prefix, prefix + "/")
+
+
 def _rel_member(prefix: str, name: str) -> str | None:
     """Member path relative to the bundle root, or None if unsafe/foreign."""
     cleaned = name[2:] if name.startswith("./") else name
@@ -227,6 +233,8 @@ def check_tar_contents(path: Path, platform: str, rep: Report) -> None:
                     rep.error(f"contents: {path.name} exceeds "
                               f"{MAX_MEMBERS} members")
                     return
+                if member.isdir() and _is_bundle_root_dir(prefix, member.name):
+                    continue
                 rel = _rel_member(prefix, member.name)
                 if rel is None:
                     rep.error(f"contents: {path.name} has unsafe member "
@@ -266,6 +274,8 @@ def check_zip_contents(path: Path, platform: str, rep: Report) -> None:
                           f"members")
                 return
             for info in infos:
+                if info.is_dir() and _is_bundle_root_dir(prefix, info.filename):
+                    continue
                 rel = _rel_member(prefix, info.filename)
                 if rel is None:
                     rep.error(f"contents: {path.name} has unsafe member "

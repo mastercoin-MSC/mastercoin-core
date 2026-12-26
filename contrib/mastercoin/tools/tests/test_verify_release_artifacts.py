@@ -364,6 +364,26 @@ class TestBundleContents(ReleaseDirTestCase):
         rep = self.verify(platform="linux")
         self.assertErrorContains(rep, "unsafe member")
 
+    def test_windows_zip_root_dir_entry_is_accepted(self) -> None:
+        make_release_dir(self.dir, platforms=("windows",))
+        zip_path = self.dir / f"mastercoin-core-{VERSION}-win64.zip"
+        prefix = zip_path.name[:-len(".zip")]
+        with zipfile.ZipFile(zip_path, "a") as zf:
+            zf.writestr(f"{prefix}/", b"")
+            zf.writestr(f"{prefix}/bin/", b"")
+        digest = _sha256(zip_path.read_bytes())
+        sums_path = self.dir / "SHA256SUMS"
+        lines = [
+            f"{digest}  {zip_path.name}" if ln.endswith(zip_path.name) else ln
+            for ln in sums_path.read_text().splitlines()
+        ]
+        sums_path.write_text("\n".join(lines) + "\n")
+        per = self.dir / f"{zip_path.name}.sha256"
+        if per.exists():
+            per.write_text(f"{digest}  {zip_path.name}\n")
+        rep = self.verify(platform="windows")
+        self.assertTrue(rep.ok, rep.errors)
+
     def test_corrupt_bundle_fails_cleanly(self) -> None:
         name = make_bundle_file(self.dir, VERSION, "linux")
         (self.dir / name).write_bytes(b"not a gzip tarball at all\n")
