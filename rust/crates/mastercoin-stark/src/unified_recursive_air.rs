@@ -1,47 +1,40 @@
 //! Phase 2B-5 unified recursive STARK: all four Phase 2B-3/2B-4
-//! outer computations (`DuplexSpongeAir`, `Poseidon2MerkleAir`,
-//! `RecursiveOodAir`, `FriFoldAir`) collapsed into ONE single
-//! outer SHA-256-FRI Plonky3 STARK proof (`P3U3`).
+//! outer computations (`DuplexSpongeAir`, positional `Poseidon2MerkleAir`,
+//! `RecursiveOodAir`, hardened `FriFoldAir`) collapsed into ONE single
+//! outer SHA-256-FRI Plonky3 STARK proof (`P3U3` v2).
 //!
-//! # Column sharing
+//! # Column sharing & In-Circuit Hardening
 //!
 //! `DuplexSpongeAir` (width 144) and `Poseidon2MerkleAir`
 //! (width 138) share the exact same 120-column 5-row Poseidon2
 //! engine (`P_COLS = 120`). `RecursiveOodAir` (width 15) and
 //! `FriFoldAir` (width 156) share `F_{p^5}` algebra. This AIR
-//! therefore lays the four computations out as sequential,
-//! mutually-exclusive row blocks inside one trace of width
-//! [`UNIFIED_AIR_WIDTH`] = 156 (zero width blowup over
-//! `FriFoldAir` alone):
+//! lays the four computations out as sequential, mutually-exclusive
+//! row blocks inside one trace of width [`UNIFIED_AIR_WIDTH`] = 156:
 //!
 //! - Block 1 (sponge rows): 5 rows/step, `P_COLS` + `120..144`.
-//! - Block 2 (Merkle rows): 5 rows/step, `P_COLS` + `120..137`.
+//! - Block 2 (positional Merkle rows): 5 rows/step, `P_COLS` + `120..137`,
+//!   with `UP_MK_IS_RIGHT` pinning exact `(leaf_index >> step_idx) & 1`.
 //! - Block 3 (OOD rows): 1 row/step, columns `0..15`.
-//! - Block 4 (FRI rows): 1 row/step, columns `0..156`.
+//! - Block 4 (hardened FRI rows): 1 row/step, columns `0..156`, with
+//!   periodic columns pinning `F_BETA` (round `beta` / quotient `coeff`),
+//!   `F_XS` (coset points), `F_ONEHOT` (query position + explicit
+//!   arity-2 `F_ONEHOT[2..8] == 0`), and `F_LEAF` (sibling evals /
+//!   quotient `chunk`).
 //!
-//! Every block is gated by periodic mode/phase selectors that
-//! are zero outside the block, so a constraint belonging to one
-//! block is identically zero on rows of the other blocks. The
-//! only originally-ungated constraints (Merkle `is_right`
-//! boolean, FRI one-hot boolean/sum) are gated here by the
-//! block mode selector, adding one periodic factor to a
-//! degree-2 expression (degree 3 total). Every other constraint
-//! is copied with its original periodic gating, so the maximum
-//! constraint degree stays `<= 4` and
-//! `get_log_num_quotient_chunks_for_domain` stays pinned at
-//! `log_q <= 2` (8 hiding quotient chunks under `HidingFriPcs`).
+//! Every constraint stays `<= degree 4`, pinning `log_q <= 2` (**8 hiding
+//! quotient chunks** under `HidingFriPcs`).
 //!
-//! The five cross-component binding checks of
-//! `recursive_aggregator.rs` are kept verbatim (re-implemented
-//! here against the same extracted claim type, since that
-//! module's helpers are private), bound additionally under
-//! `SHA256("MCL1-STARK-v3-AGG-UNIFIED")`.
+//! # Soundness Model (`P3U3` v2)
 //!
-//! The single outer `StarkProof` is serialized with a compact
-//! `P3B2`-style zero-overhead serializer (see `batch_codec.rs`)
-//! instead of `bincode`, saving the 8-byte length prefixes of
-//! the nested openings, and carried inside magic `P3U3`
-//! together with the cross-bound claim set.
+//! `UnifiedRecursiveProof` carries the compact canonical `P3I3` inner
+//! proofs alongside `binding_digest` and the single compact `outer_proof`
+//! (never untrusted prover-supplied intermediate claim blobs). At verify
+//! time, [`verify_unified_recursive_batch`] deterministically re-derives
+//! every sponge, OOD, FRI, and positional depth-15 Merkle claim from
+//! `(network, statements[i], inner_proofs[i])`, enforces all strict
+//! invariants via [`verify_inner_cross_binding`], checks `binding_digest`,
+//! and verifies the single outer SHA-256-FRI proof inside a panic barrier.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -55,33 +48,30 @@ use crate::config::{
 };
 use crate::digest::StarkDigest;
 use crate::ext5_air::{
-    basis_to_challenge, challenge_to_basis, ext5_add, ext5_assert_eq_gated, ext5_mul,
-    ext5_scale_base, ext5_sub,
+    challenge_to_basis, ext5_add, ext5_assert_eq_gated, ext5_mul, ext5_scale_base, ext5_sub,
 };
-use crate::inner_config::{inner_verifier_config, InnerChallenger, InnerPcs};
-use crate::inner_stark::build_inner_public_inputs;
 use crate::params::{
-    private_transfers_activated, EXPECTED_INNER_PROOF_DEGREE_BITS, MAX_INNER_STARK_PROOF_BYTES,
-    NUM_RANDOM_CODEWORDS, PROTO_V3_AGG_0, PROTO_V3_AGG_1, ZK_DEGREE_BITS_OFFSET,
+    private_transfers_activated, MAX_INNER_STARK_PROOF_BYTES, NUM_RANDOM_CODEWORDS,
+    PROTO_V3_AGG_0, PROTO_V3_AGG_1, ZK_DEGREE_BITS_OFFSET,
 };
 use crate::poseidon2::Poseidon2State;
-use crate::poseidon2_merkle_air::{fold_truncated_merkle_path, Poseidon2MerkleOpening, MAX_MERKLE_PATH_DEPTH};
+use crate::poseidon2_merkle_air::MAX_MERKLE_PATH_DEPTH;
 use crate::public_inputs::validate_statement_shape;
-use crate::recursive_aggregator::{extract_real_inner_merkle_openings, RecursiveAggregateInnerClaim};
+use crate::recursive_aggregator::{
+    extract_real_inner_merkle_openings, verify_inner_cross_binding, RecursiveAggregateInnerClaim,
+};
 use crate::recursive_fri_air::{
     extract_real_inner_fri_fold_chains, fold_binary_native, verify_fri_fold_opening_native,
     verify_fri_quotient_opening_native, FriFoldBatchClaim, FriFoldChainClaim, FriFoldOpening,
-    FriQuotientOpening, F_BETA, F_BETA2, F_BETA4, F_CUR, F_INV_FIN, F_INV_L1, F_INV_L2, F_LEAF,
-    F_L1, F_L2, F_MID_FIN, F_MID_L1, F_MID_L2, F_ONEHOT, F_X2, F_X3, F_XS, F_YNEXT,
-    FRI_FOLD_AIR_WIDTH,
+    FriFoldRoundClaim, FriQuotientOpening, FriQuotientStep, F_BETA, F_BETA2, F_BETA4, F_CUR,
+    F_INV_FIN, F_INV_L1, F_INV_L2, F_L1, F_L2, F_LEAF, F_MID_FIN, F_MID_L1, F_MID_L2, F_ONEHOT,
+    F_X2, F_X3, F_XS, F_YNEXT, FRI_FOLD_AIR_WIDTH,
 };
 use crate::recursive_ood_air::{
-    extract_inner_ood_claim, verify_ood_claim_native, RecursiveOodClaim, O_ALPHA, O_C_ACC,
-    O_Q_ACC,
+    extract_inner_ood_claim, verify_ood_claim_native, O_ALPHA, O_C_ACC, O_Q_ACC,
 };
 use crate::recursive_sponge_air::{
-    execute_duplex_sponge_native, record_inner_proof_sponge_transcript, DuplexSpongeStep,
-    MAX_SPONGE_AIR_STEPS, SPONGE_RATE,
+    record_inner_proof_sponge_transcript, MAX_SPONGE_AIR_STEPS, SPONGE_RATE,
 };
 use crate::sha256::sha256;
 use mastercoin_ledger_core::{
@@ -91,7 +81,7 @@ use mastercoin_ledger_core::{
 use p3_air::symbolic::AirLayout;
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_baby_bear::BabyBear;
-use p3_commit::{Pcs, PolynomialSpace};
+use p3_commit::Pcs;
 use p3_field::{BasedVectorSpace, Dup, Field, PrimeCharacteristicRing, PrimeField32};
 use p3_fri::{BatchMultiOpening, CommitPhaseMultiStep, FriProof};
 use p3_matrix::dense::RowMajorMatrix;
@@ -116,48 +106,52 @@ pub const U_M_SIB: usize = U_M_CUR + 8; // [8] 128..136
 /// Merkle right-child flag column.
 pub const U_M_IS_RIGHT: usize = U_M_SIB + 8; // 136
 
-// Unified periodic columns (77).
-pub const UP_MODE_SPONGE: usize = 0;
-pub const UP_MODE_MERKLE: usize = 1;
-pub const UP_MODE_OOD: usize = 2;
-pub const UP_MODE_FRI: usize = 3;
-pub const UP_PH0: usize = 4;
-pub const UP_PH1: usize = 5;
-pub const UP_PH2: usize = 6;
-pub const UP_PH3: usize = 7;
-pub const UP_PH4: usize = 8;
-pub const UP_SP_IS_STEP0: usize = 9;
-pub const UP_SP_IS_INIT: usize = 10;
-pub const UP_SP_CHAIN_STATE: usize = 11;
-pub const UP_SP_IS_ABSORB: usize = 12;
-pub const UP_SP_LEN_TAG: usize = 13;
-pub const UP_SP_CHECK_OUT: usize = 14;
-pub const UP_SP_RATE: usize = 15; // [16] 15..31
-pub const UP_MK_IS_STEP0: usize = 31;
-pub const UP_MK_CHAIN_CUR: usize = 32;
-pub const UP_MK_CHECK_LEAF: usize = 33;
-pub const UP_MK_CHECK_ROOT: usize = 34;
-pub const UP_MK_DIGEST: usize = 35; // [8] 35..43
-pub const UP_OOD_Q_ZERO: usize = 43;
-pub const UP_OOD_Q_STEP: usize = 44;
-pub const UP_OOD_HOLD_Q: usize = 45;
-pub const UP_OOD_C_ZERO: usize = 46;
-pub const UP_OOD_C_STEP: usize = 47;
-pub const UP_OOD_PIN_ALPHA: usize = 48;
-pub const UP_OOD_HOLD_ALPHA: usize = 49;
-pub const UP_OOD_IS_FINAL: usize = 50;
-pub const UP_OOD_A: usize = 51; // [5] 51..56
-pub const UP_OOD_B: usize = 56; // [5] 56..61
-pub const UP_FRI_FOLD2: usize = 61;
-pub const UP_FRI_FOLD8: usize = 62;
-pub const UP_FRI_QUOT: usize = 63;
-pub const UP_FRI_CHAIN: usize = 64;
-pub const UP_FRI_CHECK_INIT: usize = 65;
-pub const UP_FRI_CHECK_FINAL: usize = 66;
-pub const UP_FRI_INIT: usize = 67; // [5] 67..72
-pub const UP_FRI_FINAL: usize = 72; // [5] 72..77
-pub const UNIFIED_NUM_PERIODIC: usize = 77;
-const _: () = assert!(UNIFIED_NUM_PERIODIC == UP_FRI_FINAL + 5);
+// Unified periodic columns (145, zero unused columns, zero committed trace overhead):
+pub const UP_MODE_MERKLE: usize = 0;
+pub const UP_MODE_FRI: usize = 1;
+pub const UP_PH0: usize = 2;
+pub const UP_PH1: usize = 3;
+pub const UP_PH2: usize = 4;
+pub const UP_PH3: usize = 5;
+pub const UP_PH4: usize = 6;
+pub const UP_SP_IS_STEP0: usize = 7;
+pub const UP_SP_IS_INIT: usize = 8;
+pub const UP_SP_CHAIN_STATE: usize = 9;
+pub const UP_SP_IS_ABSORB: usize = 10;
+pub const UP_SP_LEN_TAG: usize = 11;
+pub const UP_SP_CHECK_OUT: usize = 12;
+pub const UP_SP_RATE: usize = 13; // [16] 13..29
+pub const UP_MK_IS_STEP0: usize = 29;
+pub const UP_MK_IS_RIGHT: usize = 30; // [1] pinned `(leaf_index >> step_idx) & 1`
+pub const UP_MK_CHAIN_CUR: usize = 31;
+pub const UP_MK_CHECK_LEAF: usize = 32;
+pub const UP_MK_CHECK_ROOT: usize = 33;
+pub const UP_MK_DIGEST: usize = 34; // [8] 34..42
+pub const UP_OOD_Q_ZERO: usize = 42;
+pub const UP_OOD_Q_STEP: usize = 43;
+pub const UP_OOD_HOLD_Q: usize = 44;
+pub const UP_OOD_C_ZERO: usize = 45;
+pub const UP_OOD_C_STEP: usize = 46;
+pub const UP_OOD_PIN_ALPHA: usize = 47;
+pub const UP_OOD_HOLD_ALPHA: usize = 48;
+pub const UP_OOD_IS_FINAL: usize = 49;
+pub const UP_OOD_A: usize = 50; // [5] 50..55
+pub const UP_OOD_B: usize = 55; // [5] 55..60
+pub const UP_FRI_FOLD2: usize = 60;
+pub const UP_FRI_FOLD8: usize = 61;
+pub const UP_FRI_QUOT: usize = 62;
+pub const UP_FRI_CHAIN: usize = 63;
+pub const UP_FRI_CHECK_INIT: usize = 64;
+pub const UP_FRI_CHECK_FINAL: usize = 65;
+pub const UP_FRI_INIT: usize = 66; // [5] 66..71
+pub const UP_FRI_FINAL: usize = 71; // [5] 71..76
+pub const UP_FRI_BETA: usize = 76; // [5] 76..81 pinned round beta / quotient coeff
+pub const UP_FRI_XS: usize = 81; // [8] 81..89 pinned coset points
+pub const UP_FRI_ONEHOT: usize = 89; // [8] 89..97 pinned query position one-hot
+pub const UP_FRI_PIN_LEAF: usize = 97; // [8] 97..105 pinned sibling/chunk selectors
+pub const UP_FRI_LEAF: usize = 105; // [40] 105..145 pinned sibling evals / quotient chunk
+pub const UNIFIED_NUM_PERIODIC: usize = 145;
+const _: () = assert!(UNIFIED_NUM_PERIODIC == UP_FRI_LEAF + 40);
 
 /// Public inputs: `PROTO_V3_AGG_0/1` (2) + net (1) + num_inners
 /// (1) + total_used_rows (1) + 16 `u16` limbs of the unified
@@ -169,14 +163,17 @@ pub const UNIFIED_PROOF_MAGIC: [u8; 4] = *b"P3U3";
 /// Alias matching the magic bytes.
 pub const P3U3_MAGIC: [u8; 4] = UNIFIED_PROOF_MAGIC;
 /// Codec version byte stored after [`UNIFIED_PROOF_MAGIC`].
-pub const UNIFIED_PROOF_VERSION: u8 = 1;
+/// Version 2 carries compact canonical `P3I3` inner proofs (eliminating
+/// untrusted prover-supplied wire claim blobs) alongside the single
+/// compact outer SHA-256-FRI proof.
+pub const UNIFIED_PROOF_VERSION: u8 = 2;
 
 /// Maximum independent inner proofs in one unified batch.
 pub const MAX_UNIFIED_BATCH: usize = 16;
 /// Alias for [`MAX_UNIFIED_BATCH`].
 pub const MAX_UNIFIED_RECURSIVE_BATCH: usize = MAX_UNIFIED_BATCH;
 
-/// Maximum serialized `P3U3` byte length (claims + one proof).
+/// Maximum serialized `P3U3` byte length.
 pub const MAX_UNIFIED_PROOF_BYTES: usize = 8_388_608;
 /// Bitcoin Taproot standardness cap for a reveal transaction
 /// (`400_000` weight units), for size reporting in tests.
@@ -185,24 +182,33 @@ pub const BITCOIN_TAPROOT_STANDARDNESS_CAP_BYTES: usize = 397_235;
 /// Maximum used (non-padding) rows in one unified trace.
 pub const MAX_UNIFIED_USED_ROWS: usize = 32_768;
 
-const MAX_OOD_CONSTRAINTS_PER_CLAIM: usize = 8_192;
-const MAX_QUOTIENT_CHUNKS_PER_CLAIM: usize = 64;
-const MAX_FOLD_CHAINS_PER_INNER: usize = 256;
-const MAX_FOLD_ROUNDS_PER_CHAIN: usize = 16;
-const MAX_FRI_BETAS_PER_INNER: usize = 16;
-const MAX_FRI_COMMIT_CAPS_PER_INNER: usize = 16;
-const MAX_MERKLE_OPENINGS_PER_INNER: usize = 8;
 const EXT_DEG: usize = 5;
 const HIDING_SALT_LEN: usize = 4;
 
-/// One unified recursive proof: a single binding digest, the
-/// cross-checked claim set for every inner proof, and ONE
-/// single outer SHA-256-FRI proof over exactly those claims.
+// Strict pre-allocation caps for compact outer `StarkProof` decoding (closes OOM amplification).
+const MAX_OUTER_NUM_QUERIES: usize = 256;
+const MAX_OUTER_NUM_MATS: usize = 16;
+const MAX_OUTER_NUM_INPUT_BATCHES: usize = 8;
+const MAX_OUTER_NUM_COMMIT_STEPS: usize = 32;
+const MAX_OUTER_SIBLINGS_PER_QUERY: usize = 32;
+const MAX_OUTER_MAT_WIDTH: usize = 512;
+const MAX_OUTER_QUOTIENT_CHUNKS: usize = 32;
+const MAX_OUTER_QUOTIENT_COLS: usize = 16;
+const MAX_OUTER_RAND_ROUNDS: usize = 8;
+const MAX_OUTER_RAND_PTS: usize = 8;
+const MAX_OUTER_RAND_VALS: usize = 16;
+const MAX_OUTER_FINAL_POLY: usize = 64;
+const MAX_OUTER_MERKLE_SIBLINGS: usize = 4_096;
+
+/// One unified recursive proof (`P3U3` v2): a single binding digest,
+/// compact canonical `P3I3` inner proofs (from which all claims are
+/// deterministically re-derived at verify time), and ONE single
+/// compact outer SHA-256-FRI proof over those exact derived claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnifiedRecursiveProof {
     pub network: LedgerNetwork,
     pub binding_digest: [u8; 32],
-    pub inners: Vec<RecursiveAggregateInnerClaim>,
+    pub inner_proofs: Vec<Vec<u8>>,
     /// Compact (`P3B2`-style) encoding of the single outer proof.
     pub outer_proof: Vec<u8>,
 }
@@ -212,16 +218,9 @@ pub type UnifiedAggregateProof = UnifiedRecursiveProof;
 
 fn fri_aggregate_parts(
     inners: &[RecursiveAggregateInnerClaim],
-) -> Result<
-    (
-        Vec<FriFoldOpening>,
-        FriQuotientOpening,
-        FriFoldBatchClaim,
-    ),
-    LedgerError,
-> {
+) -> Result<(Vec<FriFoldOpening>, FriQuotientOpening, FriFoldBatchClaim), LedgerError> {
     let mut all_openings: Vec<FriFoldOpening> = Vec::new();
-    let mut agg_steps = Vec::new();
+    let mut agg_steps: Vec<FriQuotientStep> = Vec::new();
     let mut agg_recomposed = Challenge::ZERO;
     let mut chains = Vec::new();
     for inner in inners {
@@ -229,43 +228,56 @@ fn fri_aggregate_parts(
         agg_steps.extend(inner.fri.quotient_opening.steps.iter().cloned());
         agg_recomposed += inner.fri.quotient_opening.recomposed;
         for opening in &inner.fri.fold_openings {
-            let mut log_arities = Vec::with_capacity(opening.rounds.len());
+            let mut rounds = Vec::with_capacity(opening.rounds.len());
             for round in &opening.rounds {
-                log_arities.push(match round.evals.len() {
+                let log_arity = match round.evals.len() {
                     2 => 1usize,
                     8 => 3usize,
                     _ => return Err(LedgerError::InvalidStarkProof),
+                };
+                if round.position >= round.evals.len() || round.points.len() != round.evals.len() {
+                    return Err(LedgerError::InvalidStarkProof);
+                }
+                let mut siblings = Vec::with_capacity(round.evals.len() - 1);
+                for (slot, &eval) in round.evals.iter().enumerate() {
+                    if slot != round.position {
+                        siblings.push(eval);
+                    }
+                }
+                rounds.push(FriFoldRoundClaim {
+                    log_arity,
+                    beta: round.beta,
+                    points: round.points.clone(),
+                    position: round.position,
+                    siblings,
                 });
             }
             chains.push(FriFoldChainClaim {
                 initial: opening.initial,
                 final_value: opening.final_value,
-                log_arities,
+                rounds,
             });
         }
     }
     if chains.is_empty() || agg_steps.is_empty() {
         return Err(LedgerError::InvalidStarkProof);
     }
-    let quotient_chunks = agg_steps.len();
     Ok((
         all_openings,
         FriQuotientOpening {
-            steps: agg_steps,
+            steps: agg_steps.clone(),
             recomposed: agg_recomposed,
         },
         FriFoldBatchClaim {
             chains,
-            quotient_chunks,
+            quotient_steps: agg_steps,
             recomposed: agg_recomposed,
         },
     ))
 }
 
 /// Total used (non-padding) rows of the unified trace.
-pub fn unified_used_rows(
-    inners: &[RecursiveAggregateInnerClaim],
-) -> Option<usize> {
+pub fn unified_used_rows(inners: &[RecursiveAggregateInnerClaim]) -> Option<usize> {
     if inners.is_empty() {
         return None;
     }
@@ -321,9 +333,7 @@ pub fn unified_used_rows(
 /// Trace height for the unified trace: smallest power of two
 /// strictly above the used rows (so `when_transition` never
 /// wraps from the last used row), at least 512.
-pub fn unified_trace_height(
-    inners: &[RecursiveAggregateInnerClaim],
-) -> Option<usize> {
+pub fn unified_trace_height(inners: &[RecursiveAggregateInnerClaim]) -> Option<usize> {
     let used = unified_used_rows(inners)?;
     let mut height = (used + 1).max(512).next_power_of_two();
     if height <= used {
@@ -333,9 +343,7 @@ pub fn unified_trace_height(
 }
 
 /// Expected `degree_bits` of the single outer proof.
-pub fn unified_expected_degree_bits(
-    inners: &[RecursiveAggregateInnerClaim],
-) -> Option<usize> {
+pub fn unified_expected_degree_bits(inners: &[RecursiveAggregateInnerClaim]) -> Option<usize> {
     let height = unified_trace_height(inners)?;
     Some((height.trailing_zeros() as usize) + ZK_DEGREE_BITS_OFFSET)
 }
@@ -352,24 +360,31 @@ fn push_digest_bytes(dst: &mut Vec<u8>, d: &[Val; 8]) {
     }
 }
 
-/// Public inputs for the unified AIR. The digest preimage is
-/// domain-separated by `MCL1-STARK-v3-AGG-UNIFIED` and covers
-/// every claim field of every block, so the outer proof is
-/// bound to the exact claim set the verifier recomputes the
-/// periodic columns from.
+/// Public inputs for the unified AIR. Domain-separated by
+/// `MCL1-STARK-v3-AGG-UNIFIED-PI-v2`, hashing every claim field of
+/// every block so the outer proof is bound to the exact claim set
+/// the verifier recomputes the periodic columns from.
 pub fn build_unified_public_inputs(
     network: LedgerNetwork,
     inners: &[RecursiveAggregateInnerClaim],
 ) -> Result<[u32; UNIFIED_PUBLIC_INPUTS_LEN], LedgerError> {
     let total = unified_used_rows(inners).ok_or(LedgerError::InvalidPrivateStatement)?;
     let mut pre = Vec::new();
-    pre.extend_from_slice(b"MCL1-STARK-v3-AGG-UNIFIED-PI");
+    pre.extend_from_slice(b"MCL1-STARK-v3-AGG-UNIFIED-PI-v2");
     pre.push(network.tag_byte());
     pre.extend_from_slice(&(inners.len() as u32).to_be_bytes());
     pre.extend_from_slice(&(total as u32).to_be_bytes());
     for inner in inners {
         pre.extend_from_slice(&(inner.sponge.steps.len() as u32).to_be_bytes());
         for step in &inner.sponge.steps {
+            let k = usize::from(step.num_absorbed);
+            if k > SPONGE_RATE
+                || step.absorb_rate[k..SPONGE_RATE]
+                    .iter()
+                    .any(|&v| v != Val::ZERO)
+            {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
             pre.push(step.num_absorbed);
             for v in &step.absorb_rate {
                 pre.extend_from_slice(&v.as_canonical_u32().to_be_bytes());
@@ -457,6 +472,8 @@ pub fn build_unified_public_inputs(
         }
         pre.extend_from_slice(&(inner.merkle_openings.len() as u32).to_be_bytes());
         for op in &inner.merkle_openings {
+            let leaf_index = op.leaf_index().ok_or(LedgerError::InvalidPrivateStatement)?;
+            pre.extend_from_slice(&leaf_index.to_be_bytes());
             push_digest_bytes(&mut pre, &op.leaf);
             push_digest_bytes(&mut pre, &op.root);
             pre.extend_from_slice(&(op.steps.len() as u32).to_be_bytes());
@@ -479,7 +496,10 @@ pub fn build_unified_public_inputs(
     Ok(pi)
 }
 
-/// Build the unified periodic columns from the claim set.
+/// Build the unified periodic columns from the derived claim set
+/// (including positional `UP_MK_IS_RIGHT` in Block 2 and full
+/// `UP_FRI_BETA`/`UP_FRI_XS`/`UP_FRI_ONEHOT`/`UP_FRI_PIN_LEAF`/`UP_FRI_LEAF`
+/// pinning in Block 4).
 pub fn build_unified_periodic_columns(
     inners: &[RecursiveAggregateInnerClaim],
 ) -> Result<Vec<Vec<Val>>, LedgerError> {
@@ -487,13 +507,13 @@ pub fn build_unified_periodic_columns(
     let (_openings, agg_quotient, fri_claim) = fri_aggregate_parts(inners)?;
     let mut cols = vec![vec![Val::ZERO; height]; UNIFIED_NUM_PERIODIC];
     let mut r = 0usize;
-    // Block 1: sponge.
+
+    // Block 1: DuplexSpongeAir.
     for inner in inners {
         let t = &inner.sponge.steps;
         for (step_idx, step) in t.iter().enumerate() {
             for ph in 0..5usize {
                 cols[UP_PH0 + ph][r + ph] = Val::ONE;
-                cols[UP_MODE_SPONGE][r + ph] = Val::ONE;
             }
             cols[UP_SP_IS_STEP0][r] = Val::ONE;
             if step_idx == 0 {
@@ -518,15 +538,18 @@ pub fn build_unified_periodic_columns(
             r += 5;
         }
     }
-    // Block 2: Merkle.
+
+    // Block 2: Positional Poseidon2MerkleAir.
     for inner in inners {
         for op in &inner.merkle_openings {
+            let leaf_index = op.leaf_index().ok_or(LedgerError::InvalidPrivateStatement)?;
             for (step_idx, _step) in op.steps.iter().enumerate() {
                 for ph in 0..5usize {
                     cols[UP_PH0 + ph][r + ph] = Val::ONE;
                     cols[UP_MODE_MERKLE][r + ph] = Val::ONE;
                 }
                 cols[UP_MK_IS_STEP0][r] = Val::ONE;
+                cols[UP_MK_IS_RIGHT][r] = Val::new((leaf_index >> step_idx) & 1);
                 if step_idx == 0 {
                     cols[UP_MK_CHECK_LEAF][r] = Val::ONE;
                     for j in 0..8 {
@@ -545,14 +568,12 @@ pub fn build_unified_periodic_columns(
             }
         }
     }
-    // Block 3: OOD.
+
+    // Block 3: RecursiveOodAir.
     for inner in inners {
         let c = &inner.ood;
         let q_len = c.quotient_chunks.len();
         let m_len = c.constraints.len();
-        for row in r..r + q_len + m_len + 1 {
-            cols[UP_MODE_OOD][row] = Val::ONE;
-        }
         cols[UP_OOD_Q_ZERO][r] = Val::ONE;
         for j in 0..q_len {
             cols[UP_OOD_Q_STEP][r + j] = Val::ONE;
@@ -588,35 +609,64 @@ pub fn build_unified_periodic_columns(
         }
         r = final_row + 1;
     }
-    // Block 4: FRI (quotient segment first, then fold chains).
+
+    // Block 4: Hardened FriFoldAir (quotient segment first, then fold chains).
     let q_len = agg_quotient.steps.len();
-    for i in 0..q_len {
-        cols[UP_MODE_FRI][r + i] = Val::ONE;
-        cols[UP_FRI_QUOT][r + i] = Val::ONE;
+    for (i, step) in agg_quotient.steps.iter().enumerate() {
+        let row = r + i;
+        cols[UP_MODE_FRI][row] = Val::ONE;
+        cols[UP_FRI_QUOT][row] = Val::ONE;
+        cols[UP_FRI_PIN_LEAF][row] = Val::ONE;
+        let chunk_b = challenge_to_basis(&step.chunk);
+        let coeff_b = challenge_to_basis(&step.coeff);
+        for j in 0..5 {
+            cols[UP_FRI_LEAF + j][row] = chunk_b[j];
+            cols[UP_FRI_BETA + j][row] = coeff_b[j];
+        }
         if i + 1 < q_len {
-            cols[UP_FRI_CHAIN][r + i] = Val::ONE;
+            cols[UP_FRI_CHAIN][row] = Val::ONE;
         }
         if i == 0 {
-            cols[UP_FRI_CHECK_INIT][r + i] = Val::ONE;
+            cols[UP_FRI_CHECK_INIT][row] = Val::ONE;
         }
         if i + 1 == q_len {
-            cols[UP_FRI_CHECK_FINAL][r + i] = Val::ONE;
+            cols[UP_FRI_CHECK_FINAL][row] = Val::ONE;
             let fb = challenge_to_basis(&agg_quotient.recomposed);
             for j in 0..5 {
-                cols[UP_FRI_FINAL + j][r + i] = fb[j];
+                cols[UP_FRI_FINAL + j][row] = fb[j];
             }
         }
     }
     r += q_len;
     for chain in &fri_claim.chains {
-        for (idx, &log_arity) in chain.log_arities.iter().enumerate() {
+        for (idx, rd) in chain.rounds.iter().enumerate() {
+            let arity = 1usize << rd.log_arity;
             cols[UP_MODE_FRI][r] = Val::ONE;
-            if log_arity == 1 {
+            if rd.log_arity == 1 {
                 cols[UP_FRI_FOLD2][r] = Val::ONE;
             } else {
                 cols[UP_FRI_FOLD8][r] = Val::ONE;
             }
-            if idx + 1 < chain.log_arities.len() {
+            let beta_b = challenge_to_basis(&rd.beta);
+            for j in 0..5 {
+                cols[UP_FRI_BETA + j][r] = beta_b[j];
+            }
+            for k in 0..arity {
+                cols[UP_FRI_XS + k][r] = rd.points[k];
+            }
+            cols[UP_FRI_ONEHOT + rd.position][r] = Val::ONE;
+            let mut sib_iter = rd.siblings.iter();
+            for k in 0..arity {
+                if k != rd.position {
+                    let sib = sib_iter.next().ok_or(LedgerError::InvalidPrivateStatement)?;
+                    cols[UP_FRI_PIN_LEAF + k][r] = Val::ONE;
+                    let sib_b = challenge_to_basis(sib);
+                    for j in 0..5 {
+                        cols[UP_FRI_LEAF + k * 5 + j][r] = sib_b[j];
+                    }
+                }
+            }
+            if idx + 1 < chain.rounds.len() {
                 cols[UP_FRI_CHAIN][r] = Val::ONE;
             }
             if idx == 0 {
@@ -626,7 +676,7 @@ pub fn build_unified_periodic_columns(
                     cols[UP_FRI_INIT + j][r] = ib[j];
                 }
             }
-            if idx + 1 == chain.log_arities.len() {
+            if idx + 1 == chain.rounds.len() {
                 cols[UP_FRI_CHECK_FINAL][r] = Val::ONE;
                 let fb = challenge_to_basis(&chain.final_value);
                 for j in 0..5 {
@@ -636,14 +686,11 @@ pub fn build_unified_periodic_columns(
             r += 1;
         }
     }
-    debug_assert_eq!(
-        r,
-        unified_used_rows(inners).expect("checked above")
-    );
+    debug_assert_eq!(r, unified_used_rows(inners).expect("checked above"));
     Ok(cols)
 }
 
-/// Build the unified trace from the claim set.
+/// Build the unified trace from the derived claim set.
 pub fn build_unified_trace(
     inners: &[RecursiveAggregateInnerClaim],
 ) -> Result<RowMajorMatrix<Val>, LedgerError> {
@@ -651,16 +698,16 @@ pub fn build_unified_trace(
     let (all_openings, agg_quotient, _fri_claim) = fri_aggregate_parts(inners)?;
     let mut values = vec![Val::ZERO; height * UNIFIED_AIR_WIDTH];
     let mut r = 0usize;
+
     // Block 1: sponge.
     for inner in inners {
         let mut prev_state: Poseidon2State = [Val::ZERO; W];
         for step in &inner.sponge.steps {
             let k = usize::from(step.num_absorbed);
             if k > SPONGE_RATE
-                || (k > 0
-                    && step.absorb_rate[k..SPONGE_RATE]
-                        .iter()
-                        .any(|&v| v != Val::ZERO))
+                || step.absorb_rate[k..SPONGE_RATE]
+                    .iter()
+                    .any(|&v| v != Val::ZERO)
             {
                 return Err(LedgerError::InvalidPrivateStatement);
             }
@@ -685,7 +732,8 @@ pub fn build_unified_trace(
             r += 5;
         }
     }
-    // Block 2: Merkle.
+
+    // Block 2: positional Merkle.
     for inner in inners {
         for op in &inner.merkle_openings {
             if op.steps.is_empty() {
@@ -718,6 +766,7 @@ pub fn build_unified_trace(
             }
         }
     }
+
     // Block 3: OOD.
     for inner in inners {
         let c = &inner.ood;
@@ -725,8 +774,7 @@ pub fn build_unified_trace(
         let mut q_acc = Challenge::ZERO;
         for j in 0..c.quotient_chunks.len() {
             let off = (r + j) * UNIFIED_AIR_WIDTH;
-            values[off + O_Q_ACC..off + O_Q_ACC + 5]
-                .copy_from_slice(&challenge_to_basis(&q_acc));
+            values[off + O_Q_ACC..off + O_Q_ACC + 5].copy_from_slice(&challenge_to_basis(&q_acc));
             q_acc += c.quotient_zps[j] * c.quotient_chunks[j];
         }
         let c_start = r + c.quotient_chunks.len();
@@ -734,10 +782,8 @@ pub fn build_unified_trace(
         let mut c_acc = Challenge::ZERO;
         for i in 0..c.constraints.len() {
             let off = (c_start + i) * UNIFIED_AIR_WIDTH;
-            values[off + O_Q_ACC..off + O_Q_ACC + 5]
-                .copy_from_slice(&challenge_to_basis(&q_acc));
-            values[off + O_C_ACC..off + O_C_ACC + 5]
-                .copy_from_slice(&challenge_to_basis(&c_acc));
+            values[off + O_Q_ACC..off + O_Q_ACC + 5].copy_from_slice(&challenge_to_basis(&q_acc));
+            values[off + O_C_ACC..off + O_C_ACC + 5].copy_from_slice(&challenge_to_basis(&c_acc));
             values[off + O_ALPHA..off + O_ALPHA + 5].copy_from_slice(&alpha_b);
             c_acc = c_acc * c.alpha + c.constraints[i];
         }
@@ -749,6 +795,7 @@ pub fn build_unified_trace(
         values[final_off + O_ALPHA..final_off + O_ALPHA + 5].copy_from_slice(&alpha_b);
         r = c_start + c.constraints.len() + 1;
     }
+
     // Block 4: FRI.
     verify_fri_quotient_opening_native(&agg_quotient)?;
     let put_ext = |values: &mut Vec<Val>, row: usize, base: usize, x: &Challenge| {
@@ -836,24 +883,20 @@ pub fn build_unified_trace(
 }
 
 /// The single monolithic outer SHA-256-FRI AIR collapsing all
-/// four recursive verifier computations into one trace.
+/// four hardened recursive verifier computations into one trace.
 pub struct UnifiedRecursiveAir {
     pub constants: RoundConstants<BabyBear, W, HALF_FULL, PARTIAL>,
     pub periodic: Vec<Vec<Val>>,
 }
 
 impl UnifiedRecursiveAir {
-    pub fn new(
-        inners: &[RecursiveAggregateInnerClaim],
-    ) -> Result<Self, LedgerError> {
+    pub fn new(inners: &[RecursiveAggregateInnerClaim]) -> Result<Self, LedgerError> {
         Ok(Self {
             constants: round_constants(),
             periodic: build_unified_periodic_columns(inners)?,
         })
     }
 
-    /// Construct directly from periodic columns (for degree
-    /// measurement with an empty claim-shaped layout).
     pub fn from_periodic(periodic: Vec<Vec<Val>>) -> Self {
         Self {
             constants: round_constants(),
@@ -971,8 +1014,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
         let len_tag = per(UP_SP_LEN_TAG);
         let mut sp_in: [E<AB>; W] = core::array::from_fn(|j| {
             if j < SPONGE_RATE {
-                is_abs.clone() * per(UP_SP_RATE + j)
-                    + one_minus_abs.clone() * v(U_S_PREV + j)
+                is_abs.clone() * per(UP_SP_RATE + j) + one_minus_abs.clone() * v(U_S_PREV + j)
             } else if j == SPONGE_RATE {
                 v(U_S_PREV + j) + len_tag.clone()
             } else {
@@ -985,31 +1027,29 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
         }
         let chain_state = per(UP_SP_CHAIN_STATE);
         for j in 0..W {
-            builder.when_transition().assert_zero(
-                chain_state.clone() * (vn(U_S_PREV + j) - full_out[j].clone()),
-            );
+            builder
+                .when_transition()
+                .assert_zero(chain_state.clone() * (vn(U_S_PREV + j) - full_out[j].clone()));
         }
         let check_out = per(UP_SP_CHECK_OUT);
         for j in 0..SPONGE_RATE {
-            builder.assert_zero(
-                check_out.clone() * (full_out[j].clone() - per(UP_SP_RATE + j)),
-            );
+            builder.assert_zero(check_out.clone() * (full_out[j].clone() - per(UP_SP_RATE + j)));
         }
 
-        // ---- Block 2: Poseidon2MerkleAir constraints ----
+        // ---- Block 2: Positional Poseidon2MerkleAir constraints ----
         let is_right = v(U_M_IS_RIGHT);
-        builder.assert_zero(
-            mode_merkle.clone() * is_right.clone() * (E::<AB>::ONE - is_right.clone()),
-        );
+        builder
+            .assert_zero(mode_merkle.clone() * is_right.clone() * (E::<AB>::ONE - is_right.clone()));
         let one_minus_r = E::<AB>::ONE - is_right.clone();
         let mk_is_step0 = per(UP_MK_IS_STEP0);
+        // Pin positional path direction bit against `leaf_index` (degree 2).
+        builder.assert_zero(mk_is_step0.clone() * (is_right.clone() - per(UP_MK_IS_RIGHT)));
         let mut mk_in: [E<AB>; W] = core::array::from_fn(|j| {
             if j < 8 {
                 is_right.clone() * v(U_M_SIB + j) + one_minus_r.clone() * v(U_M_CUR + j)
             } else if j < 16 {
                 let jj = j - 8;
-                is_right.clone() * v(U_M_CUR + jj)
-                    + one_minus_r.clone() * v(U_M_SIB + jj)
+                is_right.clone() * v(U_M_CUR + jj) + one_minus_r.clone() * v(U_M_SIB + jj)
             } else {
                 E::<AB>::ZERO
             }
@@ -1024,9 +1064,9 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
         for j in 0..8 {
             let d = per(UP_MK_DIGEST + j);
             builder.assert_zero(check_leaf.clone() * (v(U_M_CUR + j) - d.clone()));
-            builder.when_transition().assert_zero(
-                chain_cur.clone() * (vn(U_M_CUR + j) - full_out[j].clone()),
-            );
+            builder
+                .when_transition()
+                .assert_zero(chain_cur.clone() * (vn(U_M_CUR + j) - full_out[j].clone()));
             builder.assert_zero(check_root.clone() * (full_out[j].clone() - d));
         }
 
@@ -1061,12 +1101,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
                 &q_expected_next,
             );
             ext5_assert_eq_gated(&mut tr, pv[UP_OOD_HOLD_Q].clone(), &q_acc_n, &q_acc);
-            ext5_assert_eq_gated(
-                &mut tr,
-                pv[UP_OOD_HOLD_ALPHA].clone(),
-                &alpha_n,
-                &alpha,
-            );
+            ext5_assert_eq_gated(&mut tr, pv[UP_OOD_HOLD_ALPHA].clone(), &alpha_n, &alpha);
             let c_mul = ext5_mul(&c_acc, &alpha);
             let c_expected_next = ext5_add(&c_mul, &op_a);
             ext5_assert_eq_gated(
@@ -1081,7 +1116,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
             ext5_assert_eq_gated(builder, pv[UP_OOD_IS_FINAL].clone(), &c_acc, &rhs);
         }
 
-        // ---- Block 4: FriFoldAir constraints ----
+        // ---- Block 4: Hardened FriFoldAir constraints ----
         {
             let pf_fold2 = per(UP_FRI_FOLD2);
             let pf_fold8 = per(UP_FRI_FOLD8);
@@ -1089,6 +1124,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
             let is_fold8 = pf_fold8.clone();
             let is_fold2 = pf_fold2.clone();
             let is_quot = per(UP_FRI_QUOT);
+            let is_active = is_fold.clone() + is_quot.clone();
             let chain = per(UP_FRI_CHAIN);
             let check_init = per(UP_FRI_CHECK_INIT);
             let check_final = per(UP_FRI_CHECK_FINAL);
@@ -1114,12 +1150,16 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
             let ynext: [E<AB>; 5] = core::array::from_fn(|j| v(F_YNEXT + j));
             let mid_fin: [E<AB>; 5] = core::array::from_fn(|j| v(F_MID_FIN + j));
             let inv_two = E::<AB>::from(Val::new(1_006_632_961));
-            // One-hot position (mode-gated; degree 3).
+
+            // One-hot position (mode-gated, pinned to `UP_FRI_ONEHOT`, plus explicit
+            // arity-2 domain closure `is_fold2 * F_ONEHOT[2..8] == 0`).
             for k in 0..8 {
                 let o = v(F_ONEHOT + k);
-                builder.assert_zero(
-                    mode_fri.clone() * o.clone() * (E::<AB>::ONE - o.clone()),
-                );
+                builder.assert_zero(mode_fri.clone() * o.clone() * (E::<AB>::ONE - o.clone()));
+                builder.assert_zero(is_fold.clone() * (o - per(UP_FRI_ONEHOT + k)));
+            }
+            for k in 2..8 {
+                builder.assert_zero(is_fold2.clone() * v(F_ONEHOT + k));
             }
             let mut sum_o = E::<AB>::ZERO;
             for k in 0..8 {
@@ -1135,6 +1175,29 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
                     );
                 }
             }
+
+            // Pin public `beta` / `coeff`, coset domain points `F_XS`, and sibling
+            // evals / quotient chunks `F_LEAF` (all degree 2).
+            for j in 0..5 {
+                builder
+                    .assert_zero(is_active.clone() * (beta[j].clone() - per(UP_FRI_BETA + j)));
+            }
+            for k in 0..2 {
+                builder.assert_zero(is_fold.clone() * (v(F_XS + k) - per(UP_FRI_XS + k)));
+            }
+            for k in 2..8 {
+                builder.assert_zero(is_fold8.clone() * (v(F_XS + k) - per(UP_FRI_XS + k)));
+            }
+            for k in 0..8 {
+                let pin = per(UP_FRI_PIN_LEAF + k);
+                let lf = leaf(k);
+                for j in 0..5 {
+                    builder.assert_zero(
+                        pin.clone() * (lf[j].clone() - per(UP_FRI_LEAF + k * 5 + j)),
+                    );
+                }
+            }
+
             let prod_b2 = ext5_mul(&beta, &beta);
             ext5_assert_eq_gated(builder, is_fold8.clone(), &prod_b2, &beta2);
             let prod_b4 = ext5_mul(&beta2, &beta2);
@@ -1158,28 +1221,17 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
                 let expected = ext5_add(&half_sum, &mid_scaled);
                 let out = l1(k);
                 ext5_assert_eq_gated(builder, enable.clone(), &expected, &out);
+                builder.assert_zero(enable.clone() * (v(F_XS + 2 * k + 1) + v(F_XS + 2 * k)));
                 builder.assert_zero(
-                    enable.clone() * (v(F_XS + 2 * k + 1) + v(F_XS + 2 * k)),
-                );
-                builder.assert_zero(
-                    enable.clone()
-                        * (inv * (v(F_XS + 2 * k) + v(F_XS + 2 * k)) - E::<AB>::ONE),
+                    enable.clone() * (inv * (v(F_XS + 2 * k) + v(F_XS + 2 * k)) - E::<AB>::ONE),
                 );
             }
             builder.assert_zero(is_fold8.clone() * (v(F_X2) - v(F_XS) * v(F_XS)));
-            builder.assert_zero(
-                is_fold8.clone() * (v(F_X2 + 1) - v(F_XS + 4) * v(F_XS + 4)),
-            );
-            builder.assert_zero(
-                is_fold8.clone() * (v(F_XS + 2) * v(F_XS + 2) + v(F_X2)),
-            );
-            builder.assert_zero(
-                is_fold8.clone() * (v(F_XS + 6) * v(F_XS + 6) + v(F_X2 + 1)),
-            );
+            builder.assert_zero(is_fold8.clone() * (v(F_X2 + 1) - v(F_XS + 4) * v(F_XS + 4)));
+            builder.assert_zero(is_fold8.clone() * (v(F_XS + 2) * v(F_XS + 2) + v(F_X2)));
+            builder.assert_zero(is_fold8.clone() * (v(F_XS + 6) * v(F_XS + 6) + v(F_X2 + 1)));
             builder.assert_zero(is_fold8.clone() * (v(F_X3) - v(F_X2) * v(F_X2)));
-            builder.assert_zero(
-                is_fold8.clone() * (v(F_X2 + 1) * v(F_X2 + 1) + v(F_X3)),
-            );
+            builder.assert_zero(is_fold8.clone() * (v(F_X2 + 1) * v(F_X2 + 1) + v(F_X3)));
             for k in 0..2 {
                 let lo = l1(2 * k);
                 let hi = l1(2 * k + 1);
@@ -1195,8 +1247,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
                 let out = l2(k);
                 ext5_assert_eq_gated(builder, is_fold8.clone(), &expected, &out);
                 builder.assert_zero(
-                    is_fold8.clone()
-                        * (inv * (v(F_X2 + k) + v(F_X2 + k)) - E::<AB>::ONE),
+                    is_fold8.clone() * (inv * (v(F_X2 + k) + v(F_X2 + k)) - E::<AB>::ONE),
                 );
             }
             {
@@ -1211,9 +1262,7 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
                 let mid_scaled = ext5_scale_base(&mid_fin, &inv);
                 let expected = ext5_add(&half_sum, &mid_scaled);
                 ext5_assert_eq_gated(builder, is_fold8.clone(), &expected, &ynext);
-                builder.assert_zero(
-                    is_fold8.clone() * (inv * (v(F_X3) + v(F_X3)) - E::<AB>::ONE),
-                );
+                builder.assert_zero(is_fold8.clone() * (inv * (v(F_X3) + v(F_X3)) - E::<AB>::ONE));
             }
             ext5_assert_eq_gated(builder, is_fold2.clone(), &l1(0), &ynext);
             {
@@ -1225,17 +1274,14 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for UnifiedRecursiveAir {
                 ext5_assert_eq_gated(builder, is_quot.clone(), &expected, &ynext);
             }
             for j in 0..5 {
-                builder.assert_zero(
-                    check_init.clone() * (cur[j].clone() - per(UP_FRI_INIT + j)),
-                );
-                builder.assert_zero(
-                    check_final.clone() * (ynext[j].clone() - per(UP_FRI_FINAL + j)),
-                );
+                builder.assert_zero(check_init.clone() * (cur[j].clone() - per(UP_FRI_INIT + j)));
+                builder
+                    .assert_zero(check_final.clone() * (ynext[j].clone() - per(UP_FRI_FINAL + j)));
             }
             for j in 0..5 {
-                builder.when_transition().assert_zero(
-                    chain.clone() * (vn(F_CUR + j) - v(F_YNEXT + j)),
-                );
+                builder
+                    .when_transition()
+                    .assert_zero(chain.clone() * (vn(F_CUR + j) - v(F_YNEXT + j)));
             }
         }
     }
@@ -1252,9 +1298,10 @@ pub fn unified_log_num_quotient_chunks(
     }
     let config = batch_verifier_config();
     let pcs = config.pcs();
-    let domain = <crate::config::Pcs as Pcs<Challenge, crate::config::Challenger>>::natural_domain_for_degree(
-        pcs, height,
-    );
+    let domain =
+        <crate::config::Pcs as Pcs<Challenge, crate::config::Challenger>>::natural_domain_for_degree(
+            pcs, height,
+        );
     let layout = AirLayout {
         main_width: <UnifiedRecursiveAir as BaseAir<Val>>::width(air),
         num_public_values: <UnifiedRecursiveAir as BaseAir<Val>>::num_public_values(air),
@@ -1299,9 +1346,9 @@ fn statement_binding_bytes(dst: &mut Vec<u8>, s: &PrivateTransferStatement) {
 }
 
 /// Canonical unified binding digest:
-/// `SHA256("MCL1-STARK-v3-AGG-UNIFIED" || network || N ||
-/// statements || commitment_caps || alphas || zetas ||
-/// fri_betas || recomposed_quotients)`.
+/// `SHA256("MCL1-STARK-v3-AGG-UNIFIED-v2" || network || N || statements ||
+/// commitment_caps || alphas || zetas || pcs_alphas || fri_betas ||
+/// query_indices || recomposed_quotients || merkle_openings)`.
 pub fn compute_unified_binding_digest(
     network: LedgerNetwork,
     statements: &[PrivateTransferStatement],
@@ -1311,7 +1358,7 @@ pub fn compute_unified_binding_digest(
         return Err(LedgerError::InvalidStarkProof);
     }
     let mut pre = Vec::new();
-    pre.extend_from_slice(b"MCL1-STARK-v3-AGG-UNIFIED");
+    pre.extend_from_slice(b"MCL1-STARK-v3-AGG-UNIFIED-v2");
     pre.push(network.tag_byte());
     pre.extend_from_slice(&(statements.len() as u32).to_be_bytes());
     for s in statements {
@@ -1328,11 +1375,24 @@ pub fn compute_unified_binding_digest(
         }
         push_challenge_bytes(&mut pre, &wit.alpha);
         push_challenge_bytes(&mut pre, &wit.zeta);
+        push_challenge_bytes(&mut pre, &inner.fri.pcs_alpha);
         pre.extend_from_slice(&(inner.fri.fri_betas.len() as u32).to_be_bytes());
         for beta in &inner.fri.fri_betas {
             push_challenge_bytes(&mut pre, beta);
         }
+        pre.extend_from_slice(&(inner.fri.query_indices.len() as u32).to_be_bytes());
+        for &idx in &inner.fri.query_indices {
+            pre.extend_from_slice(&(idx as u32).to_be_bytes());
+        }
         push_challenge_bytes(&mut pre, &wit.recomposed_quotient);
+        pre.extend_from_slice(&(inner.merkle_openings.len() as u32).to_be_bytes());
+        for op in &inner.merkle_openings {
+            let leaf_index = op.leaf_index().ok_or(LedgerError::InvalidStarkProof)?;
+            pre.extend_from_slice(&(op.steps.len() as u32).to_be_bytes());
+            pre.extend_from_slice(&leaf_index.to_be_bytes());
+            push_digest_bytes(&mut pre, &op.leaf);
+            push_digest_bytes(&mut pre, &op.root);
+        }
     }
     Ok(sha256(&pre))
 }
@@ -1346,9 +1406,7 @@ pub fn compute_aggregate_unified_binding_digest(
     compute_unified_binding_digest(network, statements, inners)
 }
 
-fn check_statement_batch(
-    statements: &[PrivateTransferStatement],
-) -> Result<(), LedgerError> {
+fn check_statement_batch(statements: &[PrivateTransferStatement]) -> Result<(), LedgerError> {
     if statements.is_empty() || statements.len() > MAX_UNIFIED_BATCH {
         return Err(LedgerError::InvalidPrivateStatement);
     }
@@ -1376,160 +1434,6 @@ fn check_statement_batch(
     Ok(())
 }
 
-fn flattened_absorb_stream(inner: &RecursiveAggregateInnerClaim) -> Vec<Val> {
-    let mut flat = Vec::new();
-    for step in &inner.sponge.steps {
-        flat.extend_from_slice(&step.absorb_rate[..usize::from(step.num_absorbed)]);
-    }
-    flat
-}
-
-fn contains_window(flat: &[Val], needle: &[Val]) -> bool {
-    !needle.is_empty()
-        && needle.len() <= flat.len()
-        && flat.windows(needle.len()).any(|w| w == needle)
-}
-
-fn vanishing_at(zeta: Challenge) -> Result<Challenge, LedgerError> {
-    let config = inner_verifier_config();
-    let pcs = config.pcs();
-    let base_degree = 1usize << (EXPECTED_INNER_PROOF_DEGREE_BITS - ZK_DEGREE_BITS_OFFSET);
-    let domain = <InnerPcs as Pcs<Challenge, InnerChallenger>>::natural_domain_for_degree(
-        pcs, base_degree,
-    );
-    Ok(domain.vanishing_poly_at_point(zeta))
-}
-
-/// The five cross-component invariants of Phase 2B-4, checked
-/// identically at prove and verify time (see
-/// `recursive_aggregator.rs` for the invariant list).
-fn verify_inner_cross_binding(
-    network: LedgerNetwork,
-    statement: &PrivateTransferStatement,
-    inner: &RecursiveAggregateInnerClaim,
-) -> Result<(), LedgerError> {
-    let sponge = &inner.sponge;
-    let ood = &inner.ood;
-    let fri = &inner.fri;
-    let wit = &fri.witness;
-    if wit.network != network || wit.degree_bits != EXPECTED_INNER_PROOF_DEGREE_BITS {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    let _ = execute_duplex_sponge_native(&sponge.steps)?;
-    if sponge.alpha != ood.alpha || sponge.alpha != wit.alpha {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    let checked: Vec<&[Val; SPONGE_RATE]> = sponge
-        .steps
-        .iter()
-        .filter_map(|s| s.check_output_rate.as_ref())
-        .collect();
-    if checked.len() < 2 {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    let alpha_from_rate = basis_to_challenge([
-        checked[0][15],
-        checked[0][14],
-        checked[0][13],
-        checked[0][12],
-        checked[0][11],
-    ]);
-    let zeta_from_rate = basis_to_challenge([
-        checked[1][15],
-        checked[1][14],
-        checked[1][13],
-        checked[1][12],
-        checked[1][11],
-    ]);
-    if alpha_from_rate != sponge.alpha || zeta_from_rate != sponge.zeta {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    if sponge.zeta != wit.zeta {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    if ood.z_h != vanishing_at(sponge.zeta)? {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    verify_ood_claim_native(ood)?;
-    verify_fri_quotient_opening_native(&fri.quotient_opening)?;
-    let fri_chunks: Vec<Challenge> =
-        fri.quotient_opening.steps.iter().map(|s| s.chunk).collect();
-    let fri_coeffs: Vec<Challenge> =
-        fri.quotient_opening.steps.iter().map(|s| s.coeff).collect();
-    if ood.quotient_chunks != fri_chunks || ood.quotient_zps != fri_coeffs {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    if fri.quotient_opening.recomposed != wit.recomposed_quotient {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    let flat = flattened_absorb_stream(inner);
-    let pi_u32 = build_inner_public_inputs(network, statement)?;
-    let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
-    if !contains_window(&flat, &pi) {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    let mut all_caps: Vec<[Val; 8]> = vec![wit.trace_cap, wit.quotient_cap, wit.random_cap];
-    all_caps.extend(wit.fri_commit_caps.iter().copied());
-    for cap in &all_caps {
-        if !contains_window(&flat, cap) {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-    }
-    let cap_set: HashSet<[Val; 8]> = all_caps.iter().copied().collect();
-    let mut covered: HashSet<[Val; 8]> = HashSet::new();
-    if inner.merkle_openings.is_empty() {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    for opening in &inner.merkle_openings {
-        if opening.steps.is_empty() || opening.steps.len() > MAX_MERKLE_PATH_DEPTH {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        if fold_truncated_merkle_path(&opening.leaf, &opening.steps) != opening.root {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        if !cap_set.contains(&opening.root) {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        covered.insert(opening.root);
-    }
-    for required in [wit.trace_cap, wit.quotient_cap, wit.random_cap] {
-        if !covered.contains(&required) {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-    }
-    if fri.query_indices.len() != wit.num_fri_queries
-        || fri.fold_openings.len() != wit.num_fri_queries
-        || fri.fri_betas.len() != fri.log_arities.len()
-        || fri.final_poly.len() != 1
-    {
-        return Err(LedgerError::InvalidStarkProof);
-    }
-    for opening in &fri.fold_openings {
-        verify_fri_fold_opening_native(opening)?;
-        if opening.rounds.len() != fri.log_arities.len() {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        for (round, (&arity, &beta)) in opening
-            .rounds
-            .iter()
-            .zip(fri.log_arities.iter().zip(fri.fri_betas.iter()))
-        {
-            let expected_arity = match round.evals.len() {
-                2 => 1usize,
-                8 => 3usize,
-                _ => return Err(LedgerError::InvalidStarkProof),
-            };
-            if expected_arity != arity || round.beta != beta {
-                return Err(LedgerError::InvalidStarkProof);
-            }
-        }
-        if opening.final_value != fri.final_poly[0] {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-    }
-    Ok(())
-}
-
 struct Writer {
     buf: Vec<u8>,
 }
@@ -1542,19 +1446,6 @@ impl Writer {
         let x = u32::try_from(v).map_err(|_| LedgerError::InvalidStarkProof)?;
         self.buf.extend_from_slice(&x.to_le_bytes());
         Ok(())
-    }
-    fn push_val(&mut self, x: Val) {
-        self.buf.extend_from_slice(&x.as_canonical_u32().to_le_bytes());
-    }
-    fn push_digest(&mut self, d: &[Val; 8]) {
-        for v in d {
-            self.push_val(*v);
-        }
-    }
-    fn push_challenge(&mut self, x: &Challenge) {
-        for c in challenge_to_basis(x) {
-            self.push_val(c);
-        }
     }
     fn push_bytes(&mut self, b: &[u8]) -> Result<(), LedgerError> {
         self.push_u32(b.len())?;
@@ -1572,15 +1463,6 @@ impl<'a> Reader<'a> {
     fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
-    fn ensure_bytes(&self, count: usize, item_size: usize) -> Result<(), LedgerError> {
-        let need = count
-            .checked_mul(item_size)
-            .ok_or(LedgerError::InvalidStarkProof)?;
-        if need > self.remaining() {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        Ok(())
-    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], LedgerError> {
         if n > self.remaining() {
             return Err(LedgerError::InvalidStarkProof);
@@ -1596,36 +1478,6 @@ impl<'a> Reader<'a> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
     }
-    fn read_val(&mut self) -> Result<Val, LedgerError> {
-        let b = self.take(4)?;
-        let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        if raw >= BABY_BEAR_P {
-            return Err(LedgerError::NonCanonicalFieldEncoding);
-        }
-        Ok(Val::new(raw))
-    }
-    fn read_digest(&mut self) -> Result<[Val; 8], LedgerError> {
-        let mut out = [Val::default(); 8];
-        for v in &mut out {
-            *v = self.read_val()?;
-        }
-        Ok(out)
-    }
-    fn read_challenge(&mut self) -> Result<Challenge, LedgerError> {
-        let mut coeffs = [Val::default(); 5];
-        for c in &mut coeffs {
-            *c = self.read_val()?;
-        }
-        Ok(basis_to_challenge(coeffs))
-    }
-    fn read_len(&mut self, max: usize, item_size: usize) -> Result<usize, LedgerError> {
-        let n = self.read_u32()?;
-        if n > max {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        self.ensure_bytes(n, item_size)?;
-        Ok(n)
-    }
     fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, LedgerError> {
         let n = self.read_u32()?;
         if n == 0 || n > max {
@@ -1635,16 +1487,14 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Encode a [`UnifiedRecursiveProof`] into compact `P3U3` bytes.
+/// Encode a [`UnifiedRecursiveProof`] into compact `P3U3` v2 bytes.
 pub fn encode_unified_recursive_proof(
     proof: &UnifiedRecursiveProof,
 ) -> Result<Vec<u8>, LedgerError> {
-    if proof.inners.is_empty() || proof.inners.len() > MAX_UNIFIED_BATCH {
+    if proof.inner_proofs.is_empty() || proof.inner_proofs.len() > MAX_UNIFIED_BATCH {
         return Err(LedgerError::InvalidStarkProof);
     }
-    if proof.outer_proof.is_empty()
-        || proof.outer_proof.len() > MAX_STARK_BATCH_PROOF_BYTES
-    {
+    if proof.outer_proof.is_empty() || proof.outer_proof.len() > MAX_STARK_BATCH_PROOF_BYTES {
         return Err(LedgerError::InvalidStarkProof);
     }
     let mut w = Writer {
@@ -1654,109 +1504,12 @@ pub fn encode_unified_recursive_proof(
     w.push_u8(UNIFIED_PROOF_VERSION);
     w.push_u8(proof.network.tag_byte());
     w.buf.extend_from_slice(&proof.binding_digest);
-    w.push_u32(proof.inners.len())?;
-    for inner in &proof.inners {
-        w.push_u32(inner.sponge.steps.len())?;
-        for step in &inner.sponge.steps {
-            w.push_u8(step.num_absorbed);
-            for v in &step.absorb_rate {
-                w.push_val(*v);
-            }
-            match &step.check_output_rate {
-                Some(rate) => {
-                    w.push_u8(1);
-                    for v in rate {
-                        w.push_val(*v);
-                    }
-                }
-                None => w.push_u8(0),
-            }
-        }
-        w.push_challenge(&inner.sponge.alpha);
-        w.push_challenge(&inner.sponge.zeta);
-        w.push_challenge(&inner.ood.alpha);
-        w.push_challenge(&inner.ood.z_h);
-        if inner.ood.quotient_zps.len() != inner.ood.quotient_chunks.len() {
+    w.push_u32(proof.inner_proofs.len())?;
+    for inner in &proof.inner_proofs {
+        if inner.is_empty() || inner.len() > MAX_INNER_STARK_PROOF_BYTES {
             return Err(LedgerError::InvalidStarkProof);
         }
-        w.push_u32(inner.ood.quotient_zps.len())?;
-        for x in &inner.ood.quotient_zps {
-            w.push_challenge(x);
-        }
-        for x in &inner.ood.quotient_chunks {
-            w.push_challenge(x);
-        }
-        w.push_u32(inner.ood.constraints.len())?;
-        for x in &inner.ood.constraints {
-            w.push_challenge(x);
-        }
-        let wit = &inner.fri.witness;
-        w.push_u8(u8::try_from(wit.degree_bits).map_err(|_| LedgerError::InvalidStarkProof)?);
-        w.push_digest(&wit.trace_cap);
-        w.push_digest(&wit.quotient_cap);
-        w.push_digest(&wit.random_cap);
-        w.push_u32(wit.fri_commit_caps.len())?;
-        for cap in &wit.fri_commit_caps {
-            w.push_digest(cap);
-        }
-        w.push_challenge(&wit.alpha);
-        w.push_challenge(&wit.zeta);
-        w.push_challenge(&wit.recomposed_quotient);
-        w.push_u32(wit.num_fri_queries)?;
-        w.push_challenge(&inner.fri.pcs_alpha);
-        w.push_u32(inner.fri.fri_betas.len())?;
-        for x in &inner.fri.fri_betas {
-            w.push_challenge(x);
-        }
-        w.push_u32(inner.fri.query_indices.len())?;
-        for idx in &inner.fri.query_indices {
-            w.push_u32(*idx)?;
-        }
-        w.push_u32(inner.fri.log_arities.len())?;
-        for a in &inner.fri.log_arities {
-            w.push_u8(u8::try_from(*a).map_err(|_| LedgerError::InvalidStarkProof)?);
-        }
-        w.push_u32(inner.fri.fold_openings.len())?;
-        for op in &inner.fri.fold_openings {
-            w.push_challenge(&op.initial);
-            w.push_u32(op.rounds.len())?;
-            for round in &op.rounds {
-                w.push_u32(round.evals.len())?;
-                for x in &round.evals {
-                    w.push_challenge(x);
-                }
-                w.push_challenge(&round.beta);
-                if round.points.len() != round.evals.len() {
-                    return Err(LedgerError::InvalidStarkProof);
-                }
-                for p in &round.points {
-                    w.push_val(*p);
-                }
-                w.push_u32(round.position)?;
-                w.push_challenge(&round.folded);
-            }
-            w.push_challenge(&op.final_value);
-        }
-        w.push_u32(inner.fri.quotient_opening.steps.len())?;
-        for step in &inner.fri.quotient_opening.steps {
-            w.push_challenge(&step.chunk);
-            w.push_challenge(&step.coeff);
-        }
-        w.push_challenge(&inner.fri.quotient_opening.recomposed);
-        w.push_u32(inner.fri.final_poly.len())?;
-        for x in &inner.fri.final_poly {
-            w.push_challenge(x);
-        }
-        w.push_u32(inner.merkle_openings.len())?;
-        for op in &inner.merkle_openings {
-            w.push_digest(&op.leaf);
-            w.push_digest(&op.root);
-            w.push_u32(op.steps.len())?;
-            for (sib, is_right) in &op.steps {
-                w.push_digest(sib);
-                w.push_u8(u8::from(*is_right));
-            }
-        }
+        w.push_bytes(inner)?;
     }
     w.push_bytes(&proof.outer_proof)?;
     if w.buf.len() > MAX_UNIFIED_PROOF_BYTES {
@@ -1765,12 +1518,9 @@ pub fn encode_unified_recursive_proof(
     Ok(w.buf)
 }
 
-/// Decode compact `P3U3` bytes, failing closed on oversize,
-/// bad magic/version, non-canonical limbs, truncation, or
-/// trailing bytes.
-pub fn decode_unified_recursive_proof(
-    bytes: &[u8],
-) -> Result<UnifiedRecursiveProof, LedgerError> {
+/// Decode compact `P3U3` v2 bytes, failing closed on oversize, bad
+/// magic/version, out-of-bound lengths, truncation, or trailing bytes.
+pub fn decode_unified_recursive_proof(bytes: &[u8]) -> Result<UnifiedRecursiveProof, LedgerError> {
     if bytes.len() > MAX_UNIFIED_PROOF_BYTES {
         return Err(LedgerError::ProofTooLarge);
     }
@@ -1781,223 +1531,20 @@ pub fn decode_unified_recursive_proof(
     if r.read_u8()? != UNIFIED_PROOF_VERSION {
         return Err(LedgerError::InvalidStarkProof);
     }
-    let network = LedgerNetwork::from_tag_byte(r.read_u8()?)
-        .ok_or(LedgerError::InvalidStarkProof)?;
+    let network =
+        LedgerNetwork::from_tag_byte(r.read_u8()?).ok_or(LedgerError::InvalidStarkProof)?;
     let mut binding_digest = [0u8; 32];
     binding_digest.copy_from_slice(r.take(32)?);
-    let n_inners = r.read_len(MAX_UNIFIED_BATCH, 64)?;
-    if n_inners == 0 {
+    let n_inners = r.read_u32()?;
+    if n_inners == 0 || n_inners > MAX_UNIFIED_BATCH {
         return Err(LedgerError::InvalidStarkProof);
     }
-    let mut inners = Vec::with_capacity(n_inners);
+    if n_inners.saturating_mul(8) > r.remaining() {
+        return Err(LedgerError::InvalidStarkProof);
+    }
+    let mut inner_proofs = Vec::with_capacity(n_inners);
     for _ in 0..n_inners {
-        let n_steps = r.read_len(MAX_SPONGE_AIR_STEPS, 66)?;
-        let mut steps = Vec::with_capacity(n_steps);
-        for _ in 0..n_steps {
-            let num_absorbed = r.read_u8()?;
-            if usize::from(num_absorbed) > SPONGE_RATE {
-                return Err(LedgerError::InvalidStarkProof);
-            }
-            let mut absorb_rate = [Val::default(); SPONGE_RATE];
-            for v in &mut absorb_rate {
-                *v = r.read_val()?;
-            }
-            let check_output_rate = match r.read_u8()? {
-                0 => None,
-                1 => {
-                    let mut rate = [Val::default(); SPONGE_RATE];
-                    for v in &mut rate {
-                        *v = r.read_val()?;
-                    }
-                    Some(rate)
-                }
-                _ => return Err(LedgerError::InvalidStarkProof),
-            };
-            steps.push(DuplexSpongeStep {
-                num_absorbed,
-                absorb_rate,
-                check_output_rate,
-            });
-        }
-        let sponge = crate::recursive_sponge_air::DuplexSpongeTranscript {
-            steps,
-            alpha: r.read_challenge()?,
-            zeta: r.read_challenge()?,
-        };
-        let ood_alpha = r.read_challenge()?;
-        let z_h = r.read_challenge()?;
-        let n_q = r.read_len(MAX_QUOTIENT_CHUNKS_PER_CLAIM, 20)?;
-        if n_q == 0 {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        r.ensure_bytes(n_q, 40)?;
-        let mut quotient_zps = Vec::with_capacity(n_q);
-        for _ in 0..n_q {
-            quotient_zps.push(r.read_challenge()?);
-        }
-        let mut quotient_chunks = Vec::with_capacity(n_q);
-        for _ in 0..n_q {
-            quotient_chunks.push(r.read_challenge()?);
-        }
-        let n_c = r.read_len(MAX_OOD_CONSTRAINTS_PER_CLAIM, 20)?;
-        if n_c == 0 {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        let mut constraints = Vec::with_capacity(n_c);
-        for _ in 0..n_c {
-            constraints.push(r.read_challenge()?);
-        }
-        let ood = RecursiveOodClaim {
-            alpha: ood_alpha,
-            z_h,
-            quotient_zps,
-            quotient_chunks,
-            constraints,
-        };
-        let degree_bits = usize::from(r.read_u8()?);
-        let trace_cap = r.read_digest()?;
-        let quotient_cap = r.read_digest()?;
-        let random_cap = r.read_digest()?;
-        let n_caps = r.read_len(MAX_FRI_COMMIT_CAPS_PER_INNER, 32)?;
-        let mut fri_commit_caps = Vec::with_capacity(n_caps);
-        for _ in 0..n_caps {
-            fri_commit_caps.push(r.read_digest()?);
-        }
-        let witness = crate::inner_transcript::RecursiveInnerWitness {
-            network,
-            degree_bits,
-            trace_cap,
-            quotient_cap,
-            random_cap,
-            fri_commit_caps,
-            alpha: r.read_challenge()?,
-            zeta: r.read_challenge()?,
-            recomposed_quotient: r.read_challenge()?,
-            num_fri_queries: r.read_u32()?,
-        };
-        let pcs_alpha = r.read_challenge()?;
-        let n_betas = r.read_len(MAX_FRI_BETAS_PER_INNER, 20)?;
-        let mut fri_betas = Vec::with_capacity(n_betas);
-        for _ in 0..n_betas {
-            fri_betas.push(r.read_challenge()?);
-        }
-        let n_idx = r.read_len(MAX_FOLD_CHAINS_PER_INNER, 4)?;
-        let mut query_indices = Vec::with_capacity(n_idx);
-        for _ in 0..n_idx {
-            query_indices.push(r.read_u32()?);
-        }
-        let n_ar = r.read_len(MAX_FRI_BETAS_PER_INNER, 1)?;
-        let mut log_arities = Vec::with_capacity(n_ar);
-        for _ in 0..n_ar {
-            log_arities.push(usize::from(r.read_u8()?));
-        }
-        let n_ops = r.read_len(MAX_FOLD_CHAINS_PER_INNER, 48)?;
-        let mut fold_openings = Vec::with_capacity(n_ops);
-        for _ in 0..n_ops {
-            let initial = r.read_challenge()?;
-            let n_rounds = r.read_len(MAX_FOLD_ROUNDS_PER_CHAIN, 48)?;
-            if n_rounds == 0 {
-                return Err(LedgerError::InvalidStarkProof);
-            }
-            let mut rounds = Vec::with_capacity(n_rounds);
-            for _ in 0..n_rounds {
-                let n_evals = r.read_u32()?;
-                if n_evals != 2 && n_evals != 8 {
-                    return Err(LedgerError::InvalidStarkProof);
-                }
-                r.ensure_bytes(n_evals, 24)?;
-                let mut evals = Vec::with_capacity(n_evals);
-                for _ in 0..n_evals {
-                    evals.push(r.read_challenge()?);
-                }
-                let beta = r.read_challenge()?;
-                let mut points = Vec::with_capacity(n_evals);
-                for _ in 0..n_evals {
-                    points.push(r.read_val()?);
-                }
-                let position = r.read_u32()?;
-                if position >= n_evals {
-                    return Err(LedgerError::InvalidStarkProof);
-                }
-                let folded = r.read_challenge()?;
-                rounds.push(crate::recursive_fri_air::FriFoldRound {
-                    evals,
-                    beta,
-                    points,
-                    position,
-                    folded,
-                });
-            }
-            fold_openings.push(FriFoldOpening {
-                initial,
-                rounds,
-                final_value: r.read_challenge()?,
-            });
-        }
-        let n_qsteps = r.read_len(MAX_QUOTIENT_CHUNKS_PER_CLAIM, 40)?;
-        if n_qsteps == 0 {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        let mut qsteps = Vec::with_capacity(n_qsteps);
-        for _ in 0..n_qsteps {
-            qsteps.push(crate::recursive_fri_air::FriQuotientStep {
-                chunk: r.read_challenge()?,
-                coeff: r.read_challenge()?,
-            });
-        }
-        let quotient_opening = FriQuotientOpening {
-            steps: qsteps,
-            recomposed: r.read_challenge()?,
-        };
-        let n_final = r.read_len(MAX_FRI_BETAS_PER_INNER, 20)?;
-        let mut final_poly = Vec::with_capacity(n_final);
-        for _ in 0..n_final {
-            final_poly.push(r.read_challenge()?);
-        }
-        let fri = crate::recursive_fri_air::FriFoldExtraction {
-            witness,
-            pcs_alpha,
-            fri_betas,
-            query_indices,
-            log_arities,
-            fold_openings,
-            quotient_opening,
-            final_poly,
-        };
-        let n_merk = r.read_len(MAX_MERKLE_OPENINGS_PER_INNER, 65)?;
-        if n_merk == 0 {
-            return Err(LedgerError::InvalidStarkProof);
-        }
-        let mut merkle_openings = Vec::with_capacity(n_merk);
-        for _ in 0..n_merk {
-            let leaf = r.read_digest()?;
-            let root = r.read_digest()?;
-            let n_msteps = r.read_len(MAX_MERKLE_PATH_DEPTH, 33)?;
-            if n_msteps == 0 {
-                return Err(LedgerError::InvalidStarkProof);
-            }
-            let mut msteps = Vec::with_capacity(n_msteps);
-            for _ in 0..n_msteps {
-                let sib = r.read_digest()?;
-                let is_right = match r.read_u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(LedgerError::InvalidStarkProof),
-                };
-                msteps.push((sib, is_right));
-            }
-            merkle_openings.push(Poseidon2MerkleOpening {
-                leaf,
-                root,
-                steps: msteps,
-            });
-        }
-        inners.push(RecursiveAggregateInnerClaim {
-            sponge,
-            ood,
-            fri,
-            merkle_openings,
-        });
+        inner_proofs.push(r.read_bytes(MAX_INNER_STARK_PROOF_BYTES)?);
     }
     let outer_proof = r.read_bytes(MAX_STARK_BATCH_PROOF_BYTES)?;
     if r.pos != r.data.len() {
@@ -2006,7 +1553,7 @@ pub fn decode_unified_recursive_proof(
     Ok(UnifiedRecursiveProof {
         network,
         binding_digest,
-        inners,
+        inner_proofs,
         outer_proof,
     })
 }
@@ -2132,6 +1679,15 @@ impl<'a> CompactReader<'a> {
     fn read_hiding(&mut self) -> Result<OuterHidingMultiProof, LedgerError> {
         let num_queries = self.read_u16()?;
         let num_mats = self.read_u8()?;
+        // Reject zero-width amplification (`num_queries = 65535, num_mats = 0`) and
+        // enforce strict protocol caps BEFORE any allocation!
+        if num_queries == 0
+            || num_queries > MAX_OUTER_NUM_QUERIES
+            || num_mats == 0
+            || num_mats > MAX_OUTER_NUM_MATS
+        {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         let total_salts = num_queries
             .checked_mul(num_mats)
             .and_then(|x| x.checked_mul(HIDING_SALT_LEN))
@@ -2150,6 +1706,9 @@ impl<'a> CompactReader<'a> {
             salts.push(q_salts);
         }
         let num_siblings = self.read_u16()?;
+        if num_siblings > MAX_OUTER_MERKLE_SIBLINGS {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         self.ensure_bytes(num_siblings, 32)?;
         let mut sibling_hashes = Vec::with_capacity(num_siblings);
         for _ in 0..num_siblings {
@@ -2159,9 +1718,8 @@ impl<'a> CompactReader<'a> {
     }
 }
 
-/// Compact `P3B2`-style encoding of the single outer
-/// `StarkProof` (width [`UNIFIED_AIR_WIDTH`], no `bincode`
-/// 8-byte length prefixes).
+/// Compact `P3B2`-style encoding of the single outer `StarkProof`
+/// (width [`UNIFIED_AIR_WIDTH`], zero `bincode` 8-byte length prefixes).
 pub fn encode_unified_outer_proof(proof: &StarkProof) -> Result<Vec<u8>, LedgerError> {
     let mut w = CompactWriter {
         buf: Vec::with_capacity(65_536),
@@ -2294,8 +1852,10 @@ pub fn encode_unified_outer_proof(proof: &StarkProof) -> Result<Vec<u8>, LedgerE
     Ok(w.buf)
 }
 
-/// Decode the compact outer proof, failing closed on
-/// truncation, non-canonical limbs, or trailing bytes.
+/// Decode the compact outer proof, failing closed on truncation,
+/// non-canonical limbs, trailing bytes, or any OOM amplification
+/// (`num_queries`, `num_mats`, `sib_per_q`, `num_input_batches`,
+/// `num_commit_steps` strictly capped and non-zero before allocation).
 pub fn decode_unified_outer_proof(bytes: &[u8]) -> Result<StarkProof, LedgerError> {
     if bytes.len() > MAX_STARK_BATCH_PROOF_BYTES {
         return Err(LedgerError::ProofTooLarge);
@@ -2319,6 +1879,13 @@ pub fn decode_unified_outer_proof(bytes: &[u8]) -> Result<StarkProof, LedgerErro
     }
     let num_chunks = r.read_u8()?;
     let chunk_cols = r.read_u8()?;
+    if num_chunks == 0
+        || num_chunks > MAX_OUTER_QUOTIENT_CHUNKS
+        || chunk_cols == 0
+        || chunk_cols > MAX_OUTER_QUOTIENT_COLS
+    {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     let total_q = num_chunks
         .checked_mul(chunk_cols)
         .ok_or(LedgerError::InvalidStarkProof)?;
@@ -2344,18 +1911,30 @@ pub fn decode_unified_outer_proof(bytes: &[u8]) -> Result<StarkProof, LedgerErro
         random: Some(random_evals),
     };
     let num_rand_rounds = r.read_u8()?;
+    if num_rand_rounds == 0 || num_rand_rounds > MAX_OUTER_RAND_ROUNDS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_rand_rounds, 1)?;
     let mut rand_openings = Vec::with_capacity(num_rand_rounds);
     for _ in 0..num_rand_rounds {
         let num_mats = r.read_u8()?;
+        if num_mats == 0 || num_mats > MAX_OUTER_NUM_MATS {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         r.ensure_bytes(num_mats, 1)?;
         let mut round = Vec::with_capacity(num_mats);
         for _ in 0..num_mats {
             let num_pts = r.read_u8()?;
+            if num_pts == 0 || num_pts > MAX_OUTER_RAND_PTS {
+                return Err(LedgerError::InvalidStarkProof);
+            }
             r.ensure_bytes(num_pts, 1)?;
             let mut mat = Vec::with_capacity(num_pts);
             for _ in 0..num_pts {
                 let num_vals = r.read_u8()?;
+                if num_vals == 0 || num_vals > MAX_OUTER_RAND_VALS {
+                    return Err(LedgerError::InvalidStarkProof);
+                }
                 r.ensure_bytes(num_vals, EXT_DEG * 4)?;
                 let mut pt = Vec::with_capacity(num_vals);
                 for _ in 0..num_vals {
@@ -2369,29 +1948,48 @@ pub fn decode_unified_outer_proof(bytes: &[u8]) -> Result<StarkProof, LedgerErro
     }
     let batch_pow_witness = r.read_val()?;
     let num_commits = r.read_u8()?;
+    if num_commits == 0 || num_commits > MAX_OUTER_NUM_COMMIT_STEPS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_commits, 32)?;
     let mut commit_phase_commits = Vec::with_capacity(num_commits);
     for _ in 0..num_commits {
         commit_phase_commits.push(r.read_cap()?);
     }
     let num_pows = r.read_u8()?;
+    if num_pows > MAX_OUTER_NUM_COMMIT_STEPS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_pows, 4)?;
     let mut commit_pow_witnesses = Vec::with_capacity(num_pows);
     for _ in 0..num_pows {
         commit_pow_witnesses.push(r.read_val()?);
     }
     let num_input_batches = r.read_u8()?;
+    if num_input_batches == 0 || num_input_batches > MAX_OUTER_NUM_INPUT_BATCHES {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_input_batches, 3)?;
     let mut input_openings: Vec<BatchMultiOpening<Val, ValMmcs>> =
         Vec::with_capacity(num_input_batches);
     for _ in 0..num_input_batches {
         let num_queries = r.read_u16()?;
         let num_mats = r.read_u8()?;
+        if num_queries == 0
+            || num_queries > MAX_OUTER_NUM_QUERIES
+            || num_mats == 0
+            || num_mats > MAX_OUTER_NUM_MATS
+        {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         r.ensure_bytes(num_mats, 2)?;
         let mut mat_widths = Vec::with_capacity(num_mats);
         let mut row_vals_sum: usize = 0;
         for _ in 0..num_mats {
             let mw = r.read_u16()?;
+            if mw == 0 || mw > MAX_OUTER_MAT_WIDTH {
+                return Err(LedgerError::InvalidStarkProof);
+            }
             row_vals_sum = row_vals_sum
                 .checked_add(mw)
                 .ok_or(LedgerError::InvalidStarkProof)?;
@@ -2420,12 +2018,22 @@ pub fn decode_unified_outer_proof(bytes: &[u8]) -> Result<StarkProof, LedgerErro
         });
     }
     let num_commit_steps = r.read_u8()?;
+    if num_commit_steps == 0 || num_commit_steps > MAX_OUTER_NUM_COMMIT_STEPS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_commit_steps, 3)?;
     let mut commit_phase_openings: Vec<CommitPhaseMultiStep<Challenge, ChallengeMmcs>> =
         Vec::with_capacity(num_commit_steps);
     for _ in 0..num_commit_steps {
         let num_queries = r.read_u16()?;
         let sib_per_q = r.read_u8()?;
+        if num_queries == 0
+            || num_queries > MAX_OUTER_NUM_QUERIES
+            || sib_per_q == 0
+            || sib_per_q > MAX_OUTER_SIBLINGS_PER_QUERY
+        {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         let total_sibs = num_queries
             .checked_mul(sib_per_q)
             .ok_or(LedgerError::InvalidStarkProof)?;
@@ -2445,6 +2053,9 @@ pub fn decode_unified_outer_proof(bytes: &[u8]) -> Result<StarkProof, LedgerErro
         });
     }
     let final_poly_len = r.read_u16()?;
+    if final_poly_len == 0 || final_poly_len > MAX_OUTER_FINAL_POLY {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(final_poly_len, EXT_DEG * 4)?;
     let mut final_poly = Vec::with_capacity(final_poly_len);
     for _ in 0..final_poly_len {
@@ -2484,8 +2095,37 @@ pub fn with_unified_outer_degree_bits(bytes: &[u8], degree_bits: usize) -> Optio
     encode_unified_outer_proof(&proof).ok()
 }
 
+fn verify_outer<T>(f: impl FnOnce() -> Result<T, LedgerError>) -> Result<T, LedgerError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => Err(LedgerError::InvalidStarkProof),
+    }
+}
+
+fn derive_and_verify_inner_claim(
+    network: LedgerNetwork,
+    statement: &PrivateTransferStatement,
+    inner_proof_bytes: &[u8],
+) -> Result<RecursiveAggregateInnerClaim, LedgerError> {
+    if inner_proof_bytes.len() > MAX_INNER_STARK_PROOF_BYTES {
+        return Err(LedgerError::ProofTooLarge);
+    }
+    let sponge = record_inner_proof_sponge_transcript(network, statement, inner_proof_bytes)?;
+    let ood = extract_inner_ood_claim(network, statement, inner_proof_bytes)?;
+    let fri = extract_real_inner_fri_fold_chains(network, statement, inner_proof_bytes)?;
+    let merkle_openings = extract_real_inner_merkle_openings(inner_proof_bytes, &fri.query_indices)?;
+    let inner = RecursiveAggregateInnerClaim {
+        sponge,
+        ood,
+        fri,
+        merkle_openings,
+    };
+    verify_inner_cross_binding(network, statement, &inner)?;
+    Ok(inner)
+}
+
 /// Aggregate a batch of independent users' `P3I3` inner proofs
-/// into ONE single unified outer proof (`P3U3`).
+/// into ONE single cryptographically sound unified outer proof (`P3U3` v2).
 pub fn prove_unified_recursive_batch(
     network: LedgerNetwork,
     inner_entries: &[(PrivateTransferStatement, Vec<u8>)],
@@ -2499,35 +2139,15 @@ pub fn prove_unified_recursive_batch(
     let statements: Vec<PrivateTransferStatement> =
         inner_entries.iter().map(|(s, _)| s.clone()).collect();
     check_statement_batch(&statements)?;
-    for (_, proof_bytes) in inner_entries {
-        if proof_bytes.len() > MAX_INNER_STARK_PROOF_BYTES {
-            return Err(LedgerError::ProofTooLarge);
-        }
-    }
-    let mut inners: Vec<RecursiveAggregateInnerClaim> =
-        Vec::with_capacity(inner_entries.len());
+
+    let mut inners: Vec<RecursiveAggregateInnerClaim> = Vec::with_capacity(inner_entries.len());
+    let mut inner_proofs: Vec<Vec<u8>> = Vec::with_capacity(inner_entries.len());
     for (statement, inner_proof_bytes) in inner_entries {
-        let sponge = record_inner_proof_sponge_transcript(
-            network,
-            statement,
-            inner_proof_bytes,
-        )?;
-        let ood = extract_inner_ood_claim(network, statement, inner_proof_bytes)?;
-        let fri = extract_real_inner_fri_fold_chains(
-            network,
-            statement,
-            inner_proof_bytes,
-        )?;
-        let merkle_openings =
-            extract_real_inner_merkle_openings(inner_proof_bytes, &fri.query_indices)?;
-        let inner = RecursiveAggregateInnerClaim {
-            sponge,
-            ood,
-            fri,
-            merkle_openings,
-        };
-        verify_inner_cross_binding(network, statement, &inner)?;
+        let inner = verify_outer(|| {
+            derive_and_verify_inner_claim(network, statement, inner_proof_bytes)
+        })?;
         inners.push(inner);
+        inner_proofs.push(inner_proof_bytes.clone());
     }
     let binding_digest = compute_unified_binding_digest(network, &statements, &inners)?;
     let height = unified_trace_height(&inners).ok_or(LedgerError::InvalidPrivateStatement)?;
@@ -2549,7 +2169,7 @@ pub fn prove_unified_recursive_batch(
     let unified = UnifiedRecursiveProof {
         network,
         binding_digest,
-        inners,
+        inner_proofs,
         outer_proof,
     };
     encode_unified_recursive_proof(&unified)
@@ -2563,18 +2183,15 @@ pub fn prove_unified_recursive_inner_batch(
     prove_unified_recursive_batch(network, inner_entries)
 }
 
-fn verify_outer(
-    f: impl FnOnce() -> Result<(), LedgerError>,
-) -> Result<(), LedgerError> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(res) => res,
-        Err(_) => Err(LedgerError::InvalidStarkProof),
-    }
-}
-
-/// Fail-closed verifier for a `P3U3` unified proof against
-/// only `(network, statements, proof_bytes)`. Verifies `N`
-/// independent `P3I3` users using ONE single outer proof.
+/// Fail-closed verifier for a `P3U3` v2 unified proof against only
+/// `(network, statements, proof_bytes)`.
+///
+/// Deterministically re-derives every OOD, Fiat-Shamir transcript, FRI,
+/// and positional depth-15 Merkle claim from `(network, statements[i],
+/// inner_proofs[i])`, enforces all strict cross-binding invariants,
+/// verifies `binding_digest`, decodes the compact outer proof with
+/// strict pre-allocation anti-OOM caps, and verifies the single unified
+/// outer SHA-256-FRI proof inside a panic barrier.
 pub fn verify_unified_recursive_batch(
     network: LedgerNetwork,
     statements: &[PrivateTransferStatement],
@@ -2591,28 +2208,32 @@ pub fn verify_unified_recursive_batch(
     if proof.network != network {
         return Err(LedgerError::InvalidStarkProof);
     }
-    if proof.inners.len() != statements.len() {
+    if proof.inner_proofs.len() != statements.len() {
         return Err(LedgerError::InvalidStarkProof);
     }
-    for (statement, inner) in statements.iter().zip(proof.inners.iter()) {
-        verify_inner_cross_binding(network, statement, inner)?;
+
+    let mut inners: Vec<RecursiveAggregateInnerClaim> = Vec::with_capacity(statements.len());
+    for (statement, inner_proof_bytes) in statements.iter().zip(proof.inner_proofs.iter()) {
+        let inner = verify_outer(|| {
+            derive_and_verify_inner_claim(network, statement, inner_proof_bytes)
+        })?;
+        inners.push(inner);
     }
-    let expected_digest =
-        compute_unified_binding_digest(network, statements, &proof.inners)?;
+
+    let expected_digest = compute_unified_binding_digest(network, statements, &inners)?;
     if expected_digest != proof.binding_digest {
         return Err(LedgerError::InvalidStarkProof);
     }
-    let height =
-        unified_trace_height(&proof.inners).ok_or(LedgerError::InvalidStarkProof)?;
+    let height = unified_trace_height(&inners).ok_or(LedgerError::InvalidStarkProof)?;
     let expected_degree_bits =
-        unified_expected_degree_bits(&proof.inners).ok_or(LedgerError::InvalidStarkProof)?;
-    let pi_u32 = build_unified_public_inputs(network, &proof.inners)?;
+        unified_expected_degree_bits(&inners).ok_or(LedgerError::InvalidStarkProof)?;
+    let pi_u32 = build_unified_public_inputs(network, &inners)?;
     let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
     let outer = decode_unified_outer_proof(&proof.outer_proof)?;
     if outer.degree_bits != expected_degree_bits {
         return Err(LedgerError::InvalidStarkProof);
     }
-    let air = UnifiedRecursiveAir::new(&proof.inners)?;
+    let air = UnifiedRecursiveAir::new(&inners)?;
     let log_q = unified_log_num_quotient_chunks(&air, height)?;
     if log_q > 2 {
         return Err(LedgerError::InvalidStarkProof);
@@ -2622,12 +2243,7 @@ pub fn verify_unified_recursive_batch(
     }
     let config = batch_verifier_config();
     verify_outer(|| {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            p3_uni_stark::verify(&config, &air, &outer, &pi)
-        })) {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(LedgerError::InvalidStarkProof),
-        }
+        p3_uni_stark::verify(&config, &air, &outer, &pi).map_err(|_| LedgerError::InvalidStarkProof)
     })
 }
 
@@ -2639,11 +2255,3 @@ pub fn verify_unified_recursive_inner_batch(
 ) -> Result<(), LedgerError> {
     verify_unified_recursive_batch(network, statements, proof_bytes)
 }
-
-
-
-
-
-
-
-
