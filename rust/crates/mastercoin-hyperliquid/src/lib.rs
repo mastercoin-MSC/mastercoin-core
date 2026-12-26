@@ -11,6 +11,9 @@
 //! 3. **Testnet by Default:** `TradeRiskPolicy::default()` pins `allow_mainnet = false`
 //!    (`https://api.hyperliquid-testnet.xyz`) until explicitly opted in.
 
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use mastercoin_swap::monero_leg::keccak256;
 use mastercoin_wire::hex;
 
@@ -275,6 +278,45 @@ pub struct BuiltOrderIntent {
     pub action_json: String,
 }
 
+/// secp256k1 group order `n`: valid agent signing keys satisfy `1 <= key < n`.
+const SECP256K1_ORDER: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
+];
+
+fn is_valid_secp256k1_key(key: &[u8; 32]) -> bool {
+    // Branch-accumulating (no per-byte early exit) check for `1 <= key < n`.
+    let mut any_nonzero = 0u8;
+    let mut less = 0u8;
+    let mut greater = 0u8;
+    for i in 0..32 {
+        any_nonzero |= key[i];
+        let undecided = (less ^ 1) & (greater ^ 1);
+        less |= undecided & u8::from(key[i] < SECP256K1_ORDER[i]);
+        greater |= undecided & u8::from(key[i] > SECP256K1_ORDER[i]);
+    }
+    std::hint::black_box(less == 1 && any_nonzero != 0)
+}
+
+/// A ticker/asset token must never carry whitespace, CRLF, quotes, angle
+/// brackets or path separators into logs, hops text or downstream UIs.
+fn validate_symbol_token(sym: &str, label: &str, max_len: usize) -> Result<(), String> {
+    let bytes = sym.as_bytes();
+    if sym.is_empty()
+        || sym.len() > max_len
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !bytes.first().map(|b| b.is_ascii_alphanumeric()).unwrap_or(false)
+        || !bytes.last().map(|b| b.is_ascii_alphanumeric()).unwrap_or(false)
+    {
+        return Err(format!(
+            "{label} must be 1..={max_len} ASCII letters/digits (with interior '-', '_' or '.')"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_decimal_positive(s: &str, label: &str) -> Result<f64, String> {
     let trimmed = s.trim();
     if trimmed.is_empty()
@@ -312,6 +354,18 @@ pub fn build_order_intent(
     order: &OrderIntent,
     policy: &TradeRiskPolicy,
 ) -> Result<BuiltOrderIntent, String> {
+    // Fail closed on a degenerate policy: a NaN cap makes every
+    // `notional > cap` comparison false and would silently disable the
+    // notional fence, and an infinite cap is no cap at all.
+    if !policy.max_notional_usd.is_finite() || policy.max_notional_usd <= 0.0 {
+        return Err(
+            "TradeRiskPolicy.max_notional_usd must be finite and > 0 (refusing to trade under a disabled notional cap)"
+                .to_string(),
+        );
+    }
+    if policy.max_leverage == 0 {
+        return Err("TradeRiskPolicy.max_leverage must be > 0".to_string());
+    }
     if order.is_mainnet && !policy.allow_mainnet {
         return Err(
             "mainnet Hyperliquid order refused: policy.allow_mainnet is false (default is testnet)"
@@ -322,6 +376,7 @@ pub fn build_order_intent(
     if sym.is_empty() {
         return Err("missing order symbol".to_string());
     }
+    validate_symbol_token(&sym, "symbol", 16)?;
     if !policy.allowed_symbols.is_empty()
         && !policy
             .allowed_symbols
@@ -416,6 +471,16 @@ pub fn build_order_intent(
 pub struct HyperliquidAgentWallet {
     agent_key: [u8; 32],
     policy: TradeRiskPolicy,
+    /// Highest `nonce_ms` successfully prepared by this wallet. Hyperliquid
+    /// nonces are replay tokens: reusing one replays (or collides with) the
+    /// earlier signed action, so preparation must be strictly increasing.
+    last_nonce_ms: AtomicU64,
+}
+
+impl fmt::Debug for HyperliquidAgentWallet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HyperliquidAgentWallet {{ agent_key: [redacted] }}")
+    }
 }
 
 impl Drop for HyperliquidAgentWallet {
@@ -425,11 +490,22 @@ impl Drop for HyperliquidAgentWallet {
 }
 
 impl HyperliquidAgentWallet {
-    pub fn from_key_bytes(agent_key: [u8; 32], policy: TradeRiskPolicy) -> Result<Self, String> {
-        if agent_key.iter().all(|&b| b == 0) {
-            return Err("agent_key must be non-zero".to_string());
+    pub fn from_key_bytes(mut agent_key: [u8; 32], policy: TradeRiskPolicy) -> Result<Self, String> {
+        if !is_valid_secp256k1_key(&agent_key) {
+            zeroize_slice(&mut agent_key);
+            return Err(
+                "agent_key must be a valid secp256k1 private key (1 <= key < curve order)"
+                    .to_string(),
+            );
         }
-        Ok(Self { agent_key, policy })
+        let wallet = Self {
+            agent_key,
+            policy,
+            last_nonce_ms: AtomicU64::new(0),
+        };
+        // Wipe the caller's by-value copy now that the wallet owns its copy.
+        zeroize_slice(&mut agent_key);
+        Ok(wallet)
     }
 
     pub fn policy(&self) -> &TradeRiskPolicy {
@@ -437,7 +513,27 @@ impl HyperliquidAgentWallet {
     }
 
     pub fn prepare_order(&self, order: &OrderIntent) -> Result<BuiltOrderIntent, String> {
-        build_order_intent(order, &self.policy)
+        let built = build_order_intent(order, &self.policy)?;
+        // Claim the nonce only for a successfully built order, and only once:
+        // a nonce at or below the last claimed one is a replay.
+        let mut current = self.last_nonce_ms.load(Ordering::SeqCst);
+        loop {
+            if order.nonce_ms <= current {
+                return Err(format!(
+                    "nonce_ms {} is not greater than the last nonce used by this agent wallet ({current}); refusing to prepare a replayable action",
+                    order.nonce_ms
+                ));
+            }
+            match self.last_nonce_ms.compare_exchange(
+                current,
+                order.nonce_ms,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(built),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Explicitly refuses any withdrawal action on a trade-only Agent Wallet.
@@ -475,6 +571,7 @@ pub fn plan_private_funding(
     if sym.is_empty() {
         return Err("asset must be non-empty".to_string());
     }
+    validate_symbol_token(&sym, "asset", 24)?;
     match dir.as_str() {
         "deposit" => Ok(PrivateFundingPlan {
             direction: "deposit".to_string(),
@@ -584,5 +681,133 @@ mod tests {
 
         assert!(plan_private_funding("invalid", "BTC", 100.0).is_err());
         assert!(plan_private_funding("deposit", "BTC", -10.0).is_err());
+    }
+
+    fn sample_order() -> OrderIntent {
+        OrderIntent {
+            asset_index: 0,
+            symbol: "BTC".to_string(),
+            is_buy: true,
+            limit_px: "95000.00".to_string(),
+            size: "0.0100".to_string(),
+            reduce_only: false,
+            tif: TimeInForce::Gtc,
+            leverage: 3,
+            nonce_ms: 1_766_700_000_000,
+            is_mainnet: false,
+        }
+    }
+
+    #[test]
+    fn adversarial_nan_or_infinite_policy_must_not_disable_notional_cap() {
+        for cap in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let mut policy = TradeRiskPolicy::default();
+            policy.max_notional_usd = cap;
+            assert!(
+                build_order_intent(&sample_order(), &policy).is_err(),
+                "max_notional_usd={cap} must fail closed, not disable the cap"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_agent_wallet_rejects_nonce_replay() {
+        let wallet =
+            HyperliquidAgentWallet::from_key_bytes([0x22u8; 32], TradeRiskPolicy::default())
+                .unwrap();
+        let order = sample_order();
+        wallet.prepare_order(&order).unwrap();
+        assert!(
+            wallet.prepare_order(&order).is_err(),
+            "re-preparing the same nonce must be refused (replay)"
+        );
+        let mut next = sample_order();
+        next.nonce_ms += 1;
+        wallet.prepare_order(&next).unwrap();
+        let mut stale = sample_order();
+        stale.nonce_ms = next.nonce_ms - 1;
+        assert!(
+            wallet.prepare_order(&stale).is_err(),
+            "a nonce at or below the last used nonce must be refused"
+        );
+    }
+
+    #[test]
+    fn adversarial_agent_wallet_rejects_out_of_range_secp256k1_keys() {
+        let decode = |s: &str| -> [u8; 32] {
+            let v = hex::decode(s).unwrap();
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&v);
+            a
+        };
+        // secp256k1 group order n, n+... and 2^256-1 are not valid signing keys.
+        let n = decode("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141");
+        assert!(HyperliquidAgentWallet::from_key_bytes(n, TradeRiskPolicy::default()).is_err());
+        assert!(
+            HyperliquidAgentWallet::from_key_bytes([0xffu8; 32], TradeRiskPolicy::default())
+                .is_err()
+        );
+        assert!(
+            HyperliquidAgentWallet::from_key_bytes([0u8; 32], TradeRiskPolicy::default())
+                .is_err()
+        );
+        // n-1 is the largest valid key and must still be accepted.
+        let n_minus_1 =
+            decode("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140");
+        assert!(
+            HyperliquidAgentWallet::from_key_bytes(n_minus_1, TradeRiskPolicy::default()).is_ok()
+        );
+    }
+
+    #[test]
+    fn adversarial_symbol_and_asset_injection_rejected() {
+        let mut policy = TradeRiskPolicy::default();
+        policy.allowed_symbols = Vec::new();
+        for sym in ["BTC\r\nInjected: 1", "BTC\nInjected", "<BTC>", "BTC/USD", "BTC USD"] {
+            let mut order = sample_order();
+            order.symbol = sym.to_string();
+            assert!(
+                build_order_intent(&order, &policy).is_err(),
+                "symbol {sym:?} must be refused"
+            );
+        }
+        for asset in ["BTC\r\nInjected: 1", "BTC<script>", "BTC/USD", "BTC USD", ""] {
+            assert!(
+                plan_private_funding("deposit", asset, 100.0).is_err(),
+                "funding asset {asset:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_agent_wallet_debug_never_prints_key() {
+        let wallet =
+            HyperliquidAgentWallet::from_key_bytes([0xabu8; 32], TradeRiskPolicy::default())
+                .unwrap();
+        let dbg = format!("{wallet:?}");
+        assert!(dbg.contains("[redacted]"), "debug: {dbg}");
+        assert!(!dbg.contains("abab") && !dbg.contains("171"), "debug leaked key: {dbg}");
+    }
+
+    #[test]
+    fn adversarial_decimal_strings_rejected() {
+        let policy = TradeRiskPolicy::default();
+        for bad in [
+            "0", "0.0", "-1", "+1", "1e5", "1E5", "NaN", "inf", "Infinity", "1.2.3", ".", "",
+            "  ", "9,500", "0x10",
+        ] {
+            let mut by_px = sample_order();
+            by_px.limit_px = bad.to_string();
+            assert!(
+                build_order_intent(&by_px, &policy).is_err(),
+                "limit_px {bad:?} must be refused"
+            );
+            let mut by_sz = sample_order();
+            by_sz.size = bad.to_string();
+            assert!(
+                build_order_intent(&by_sz, &policy).is_err(),
+                "size {bad:?} must be refused"
+            );
+        }
     }
 }
