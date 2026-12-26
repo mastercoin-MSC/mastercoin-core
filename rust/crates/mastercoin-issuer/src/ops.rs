@@ -347,6 +347,36 @@ pub fn anchor_shielded_checkpoint(
     )
 }
 
+/// Type 200 (`MCPR1` v1 `AnyData`): Anchor a dual-signed Proof-of-Reserve [`ReserveAttestation`]
+/// on Bitcoin L1 as a compact 72-byte `MCPR1` commitment (`80 B` Class C push, `83 B` `OP_RETURN`).
+///
+/// Fails closed before building or signing the Bitcoin transaction if the reserve attestation
+/// is under-collateralized, self-audited, expired, or has any invalid BIP-340 signature.
+pub fn anchor_reserve_attestation(
+    attestation: &crate::proof_of_reserve::ReserveAttestation,
+    now_unix: u64,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    attestation.verify_at_unix(now_unix)?;
+    let anchor = attestation.to_l1_anchor()?;
+    let mcpr1_bytes = anchor.encode()?;
+    build_class_c_tx_with_hygiene(
+        &BuildClassCRequest {
+            payload: OmniPayload::AnyData {
+                data: mcpr1_bytes.to_vec(),
+            },
+            sender_inputs: funding.issuer_inputs.clone(),
+            fee_inputs: funding.fee_inputs.clone(),
+            recipient: None,
+            reference_amount_sats: None,
+            change_address: funding.change_address.clone(),
+            fee_rate_sat_vb: funding.fee_rate_sat_vb,
+            min_relay_fee_sat_kvb: funding.min_relay_fee_sat_kvb,
+        },
+        funding.quantum_hygiene,
+    )
+}
+
 /// Type 200 (`MCQR` v1 `AnyData`): Bind the issuer or federated reserve address (`issuer_inputs[0]`)
 /// on Bitcoin L1 to a 32-byte pure-hash (`HashMerkle` / `SLH-DSA` / `QSB`) quantum-emergency
 /// recovery root (`HASH-ONLY-CRYPTO-RESILIENCE.md` §3.3).
