@@ -7,6 +7,7 @@
 
 pub mod ductor_witness;
 pub mod parse;
+pub mod perps_checkpoint;
 pub mod pq_recovery;
 pub mod rpc;
 pub mod server;
@@ -19,6 +20,12 @@ pub use ductor_witness::{
     DuctorInclusionVerdict, DuctorWitnessState, IndexedDuctorAnchor, ReceiptBatchConflict,
     ReceiptBatchEntry, SealedReceiptBatch, SealedReceiptProof, MAX_INDEXED_DUCTOR_ANCHORS,
     MAX_LIST_DUCTOR_ANCHORS, RECEIPT_BATCH_V1_LEAF_DOMAIN,
+};
+pub use perps_checkpoint::{
+    DecodedMcpp1Checkpoint, IndexedPerpsCheckpoint, PerpsCheckpointEquivocation,
+    PerpsCheckpointKey, PerpsCheckpointState, PerpsHaltStatus, DEFAULT_PERPS_HALT_BLOCKS,
+    MAX_INDEXED_PERPS_CHECKPOINTS, MAX_LIST_PERPS_CHECKPOINTS, MCPP1_MAGIC, MCPP1_VERSION,
+    MCPP1_WIRE_BYTES,
 };
 pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 pub use pq_recovery::{
