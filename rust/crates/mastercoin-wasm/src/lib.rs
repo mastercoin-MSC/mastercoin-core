@@ -970,9 +970,202 @@ pub extern "C" fn wasm_build_payment_uri(params_json: *const c_char) -> *mut c_c
     wasm_guard(|| build_payment_uri_impl(read_c_str(params_json, "params_json")?))
 }
 
+fn unwrap_omni_anydata_script(script_bytes: &[u8]) -> Result<&[u8], String> {
+    if script_bytes.len() > 83 {
+        return Err(format!(
+            "OP_RETURN script length {} exceeds 83-byte MAX_OP_RETURN_RELAY",
+            script_bytes.len()
+        ));
+    }
+    if script_bytes.len() < 2 || script_bytes[0] != 0x6a {
+        return Err("scriptPubKey must start with OP_RETURN (0x6a)".to_string());
+    }
+    let (push_len, offset) = match script_bytes[1] {
+        op @ 1..=75 => (op as usize, 2usize),
+        0x4c => {
+            if script_bytes.len() < 3 {
+                return Err("truncated OP_PUSHDATA1 in OP_RETURN".to_string());
+            }
+            let len = script_bytes[2] as usize;
+            if len <= 75 {
+                return Err("non-minimal OP_PUSHDATA1 encoding".to_string());
+            }
+            (len, 3usize)
+        }
+        op => {
+            return Err(format!("unsupported OP_RETURN push opcode 0x{op:02x}"));
+        }
+    };
+    if offset + push_len != script_bytes.len() {
+        return Err("OP_RETURN push length mismatch".to_string());
+    }
+    let pushed = &script_bytes[offset..];
+    if pushed.len() < 8 || &pushed[0..4] != b"omni" {
+        return Err("OP_RETURN push missing 'omni' Class C prefix".to_string());
+    }
+    if &pushed[4..8] != &[0x00, 0x00, 0x00, 0xc8] {
+        return Err("expected Omni AnyData header (ver=0, type=200)".to_string());
+    }
+    Ok(&pushed[8..])
+}
+
+/// Decode and verify an `MCPP1` (76B), `MCPR1` (72B), or `DCAN` (65B) Bitcoin L1
+/// `OP_RETURN` anchor (or full Class C `OP_RETURN` AnyData `scriptPubKey`) from hex.
+///
+/// Accepts either a bare hex string or a JSON object `{"payload_hex":"...","now_unix":...}`.
+pub fn verify_l1_anchor_impl(raw_input: &str) -> Result<String, String> {
+    let trimmed = raw_input.trim();
+    let (payload_hex, now_unix) = if trimmed.starts_with('{') {
+        let hex_str = json_opt_str(trimmed, "payload_hex")?
+            .ok_or_else(|| "missing required 'payload_hex'".to_string())?;
+        let now = json_opt_u64(trimmed, "now_unix")?;
+        (hex_str, now)
+    } else {
+        (trimmed.to_string(), None)
+    };
+
+    let clean = payload_hex
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| payload_hex.trim().strip_prefix("0X"))
+        .unwrap_or(payload_hex.trim());
+    if clean.is_empty() || clean.len() > 512 || clean.len() % 2 != 0 {
+        return Err("payload_hex must be non-empty even-length hex <= 256 bytes".to_string());
+    }
+    let decoded = hex::decode(clean).map_err(|e| format!("invalid payload_hex: {e}"))?;
+    let (body, unwrapped_class_c) = if decoded.len() >= 10 && decoded[0] == 0x6a {
+        (unwrap_omni_anydata_script(&decoded)?, true)
+    } else {
+        (decoded.as_slice(), false)
+    };
+
+    // 1. MCPP1 (76 bytes): Mastercoin Private Perps Solvency Checkpoint
+    if body.len() == 76 && &body[0..5] == b"MCPP1" {
+        let version = body[5];
+        if version != 1 {
+            return Err(format!("unsupported MCPP1 version {version}"));
+        }
+        let epoch = u64::from_be_bytes(body[6..14].try_into().unwrap());
+        let state_root = &body[14..46];
+        let mark_price = u64::from_be_bytes(body[46..54].try_into().unwrap());
+        let vault_reserves = u64::from_be_bytes(body[54..62].try_into().unwrap());
+        let insurance_fund = u64::from_be_bytes(body[62..70].try_into().unwrap());
+        let account_count = u32::from_be_bytes(body[70..74].try_into().unwrap());
+        let protocol_fee_bps = u16::from_be_bytes(body[74..76].try_into().unwrap());
+
+        if epoch == 0 {
+            return Err("MCPP1 epoch must be >= 1".to_string());
+        }
+        if state_root.iter().all(|&b| b == 0) {
+            return Err("MCPP1 state_root must be non-zero".to_string());
+        }
+        if mark_price == 0 {
+            return Err("MCPP1 mark_price must be > 0".to_string());
+        }
+        if protocol_fee_bps != 0 {
+            return Err(format!(
+                "MCPP1 zero-tollman violation: protocol_fee_bps={protocol_fee_bps} != 0"
+            ));
+        }
+        if insurance_fund > vault_reserves {
+            return Err("MCPP1 insurance_fund exceeds vault_reserves".to_string());
+        }
+        return Ok(format!(
+            r#"{{"ok":true,"kind":"MCPP1","version":1,"unwrapped_class_c":{unwrapped_class_c},"epoch":"{epoch}","state_root_hex":"{}","mark_price":"{mark_price}","vault_reserves_atomic":"{vault_reserves}","insurance_fund_atomic":"{insurance_fund}","account_count":{account_count},"protocol_fee_bps":0}}"#,
+            hex::encode(state_root)
+        ));
+    }
+
+    // 2. MCPR1 (72 bytes): Mastercoin Issuer Proof-of-Reserve Anchor
+    if body.len() == 72 && &body[0..5] == b"MCPR1" {
+        let version = body[5];
+        if version != 1 {
+            return Err(format!("unsupported MCPR1 version {version}"));
+        }
+        let property_id = u32::from_be_bytes(body[6..10].try_into().unwrap());
+        let epoch = u64::from_be_bytes(body[10..18].try_into().unwrap());
+        let l1_circulating = u64::from_be_bytes(body[18..26].try_into().unwrap());
+        let offchain_reserves = u64::from_be_bytes(body[26..34].try_into().unwrap());
+        let mut exp_bytes = [0u8; 8];
+        exp_bytes[2..8].copy_from_slice(&body[34..40]);
+        let expiry_unix = u64::from_be_bytes(exp_bytes);
+        let digest = &body[40..72];
+
+        if property_id == 0 {
+            return Err("MCPR1 property_id must be >= 1".to_string());
+        }
+        if epoch == 0 {
+            return Err("MCPR1 epoch must be >= 1".to_string());
+        }
+        if offchain_reserves < l1_circulating {
+            return Err(
+                "MCPR1 under-collateralized: offchain_reserves < l1_circulating".to_string(),
+            );
+        }
+        if expiry_unix == 0 {
+            return Err("MCPR1 expiry_unix must be >= 1".to_string());
+        }
+        if digest.iter().all(|&b| b == 0) {
+            return Err("MCPR1 attestation_digest must be non-zero".to_string());
+        }
+        if let Some(now) = now_unix {
+            if now > expiry_unix {
+                return Err(format!(
+                    "MCPR1 attestation expired: now_unix ({now}) > expiry_unix ({expiry_unix})"
+                ));
+            }
+        }
+        let surplus = offchain_reserves - l1_circulating;
+        return Ok(format!(
+            r#"{{"ok":true,"kind":"MCPR1","version":1,"unwrapped_class_c":{unwrapped_class_c},"property_id":{property_id},"epoch":"{epoch}","l1_circulating_atomic":"{l1_circulating}","offchain_reserves_atomic":"{offchain_reserves}","reserve_surplus_atomic":"{surplus}","expiry_unix":"{expiry_unix}","attestation_digest_hex":"{}"}}"#,
+            hex::encode(digest)
+        ));
+    }
+
+    // 3. DCAN (65 bytes): Ductor RFC 9162 STH Witness Anchor
+    if body.len() == 65 && &body[0..4] == b"DCAN" {
+        let version = body[4];
+        if version != 1 {
+            return Err(format!("unsupported DCAN version {version}"));
+        }
+        let epoch_seq = u64::from_be_bytes(body[5..13].try_into().unwrap());
+        let entry_count = u32::from_be_bytes(body[13..17].try_into().unwrap());
+        let merkle_root = &body[17..49];
+        let profile_digest = &body[49..65];
+
+        if epoch_seq == 0 {
+            return Err("DCAN epoch_seq must be >= 1".to_string());
+        }
+        if entry_count == 0 || entry_count > 50_000 {
+            return Err(format!("DCAN entry_count {entry_count} outside 1..=50000"));
+        }
+        if merkle_root.iter().all(|&b| b == 0) {
+            return Err("DCAN merkle_root must be non-zero".to_string());
+        }
+        if profile_digest.iter().all(|&b| b == 0) {
+            return Err("DCAN profile_digest must be non-zero".to_string());
+        }
+        return Ok(format!(
+            r#"{{"ok":true,"kind":"DCAN","version":1,"unwrapped_class_c":{unwrapped_class_c},"epoch_seq":"{epoch_seq}","entry_count":{entry_count},"merkle_root_hex":"{}","profile_digest_hex":"{}"}}"#,
+            hex::encode(merkle_root),
+            hex::encode(profile_digest)
+        ));
+    }
+
+    Err(
+        "unrecognized or malformed Bitcoin L1 anchor payload (expected MCPP1 76B, MCPR1 72B, or DCAN 65B)"
+            .to_string(),
+    )
+}
+
 #[no_mangle]
 pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char {
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_l1_anchor(input: *const c_char) -> *mut c_char {
+    wasm_guard(|| verify_l1_anchor_impl(read_c_str(input, "input")?))
 }
 
 #[cfg(test)]
@@ -1278,5 +1471,120 @@ mod tests {
         )
         .is_err());
         assert!(estimate_send_impl(r#"{"rail":"public_l1","fee_rate_sat_vb":0}"#).is_err());
+    }
+
+    #[test]
+    fn wasm_verify_l1_anchor_mcpp1_mcpr1_dcan_and_adversarial() {
+        let wrap_class_c = |body: &[u8]| -> Vec<u8> {
+            let mut pushed = Vec::with_capacity(8 + body.len());
+            pushed.extend_from_slice(b"omni");
+            pushed.extend_from_slice(&[0x00, 0x00, 0x00, 0xc8]);
+            pushed.extend_from_slice(body);
+            let mut script = Vec::with_capacity(3 + pushed.len());
+            script.push(0x6a);
+            if pushed.len() <= 75 {
+                script.push(pushed.len() as u8);
+            } else {
+                script.push(0x4c);
+                script.push(pushed.len() as u8);
+            }
+            script.extend_from_slice(&pushed);
+            script
+        };
+
+        // 1. Valid MCPP1 (76B)
+        let mut mcpp = Vec::with_capacity(76);
+        mcpp.extend_from_slice(b"MCPP1");
+        mcpp.push(1);
+        mcpp.extend_from_slice(&42u64.to_be_bytes());
+        mcpp.extend_from_slice(&[0xaa; 32]);
+        mcpp.extend_from_slice(&95_000_000_000u64.to_be_bytes());
+        mcpp.extend_from_slice(&500_000_000u64.to_be_bytes());
+        mcpp.extend_from_slice(&25_000_000u64.to_be_bytes());
+        mcpp.extend_from_slice(&128u32.to_be_bytes());
+        mcpp.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(mcpp.len(), 76);
+
+        let mcpp_out = take(wasm_verify_l1_anchor(
+            CString::new(format!("0x{}", hex::encode(&mcpp))).unwrap().as_ptr(),
+        ));
+        assert!(mcpp_out.contains("\"ok\":true"), "mcpp_out: {mcpp_out}");
+        assert!(mcpp_out.contains("\"kind\":\"MCPP1\""));
+        assert!(mcpp_out.contains("\"protocol_fee_bps\":0"));
+
+        // Zero-tollman violation rejected
+        let mut bad_toll = mcpp.clone();
+        bad_toll[75] = 1;
+        let bad_toll_out = take(wasm_verify_l1_anchor(
+            CString::new(hex::encode(&bad_toll)).unwrap().as_ptr(),
+        ));
+        assert!(bad_toll_out.contains("\"ok\":false"));
+        assert!(bad_toll_out.contains("zero-tollman"));
+
+        // 2. Valid MCPR1 (72B) wrapped in exact 83B Class C OP_RETURN + expiry check via JSON input
+        let mut mcpr = Vec::with_capacity(72);
+        mcpr.extend_from_slice(b"MCPR1");
+        mcpr.push(1);
+        mcpr.extend_from_slice(&31u32.to_be_bytes());
+        mcpr.extend_from_slice(&7u64.to_be_bytes());
+        mcpr.extend_from_slice(&1_000_000_000u64.to_be_bytes());
+        mcpr.extend_from_slice(&1_050_000_000u64.to_be_bytes());
+        mcpr.extend_from_slice(&1_800_000_000u64.to_be_bytes()[2..8]);
+        mcpr.extend_from_slice(&[0xbb; 32]);
+        assert_eq!(mcpr.len(), 72);
+        let mcpr_script = wrap_class_c(&mcpr);
+        assert_eq!(mcpr_script.len(), 83);
+
+        let mcpr_json_ok = format!(
+            r#"{{"payload_hex":"{}","now_unix":1799999999}}"#,
+            hex::encode(&mcpr_script)
+        );
+        let mcpr_out = take(wasm_verify_l1_anchor(
+            CString::new(mcpr_json_ok).unwrap().as_ptr(),
+        ));
+        assert!(mcpr_out.contains("\"ok\":true"), "mcpr_out: {mcpr_out}");
+        assert!(mcpr_out.contains("\"kind\":\"MCPR1\""));
+        assert!(mcpr_out.contains("\"unwrapped_class_c\":true"));
+        assert!(mcpr_out.contains("\"reserve_surplus_atomic\":\"50000000\""));
+
+        // Expired MCPR1 fails closed
+        let mcpr_json_exp = format!(
+            r#"{{"payload_hex":"{}","now_unix":1800000001}}"#,
+            hex::encode(&mcpr_script)
+        );
+        let exp_out = take(wasm_verify_l1_anchor(
+            CString::new(mcpr_json_exp).unwrap().as_ptr(),
+        ));
+        assert!(exp_out.contains("\"ok\":false"));
+        assert!(exp_out.contains("expired"));
+
+        // 3. Valid DCAN (65B) wrapped in 75B Class C OP_RETURN
+        let mut dcan = Vec::with_capacity(65);
+        dcan.extend_from_slice(b"DCAN");
+        dcan.push(1);
+        dcan.extend_from_slice(&9u64.to_be_bytes());
+        dcan.extend_from_slice(&1024u32.to_be_bytes());
+        dcan.extend_from_slice(&[0xcc; 32]);
+        dcan.extend_from_slice(&[0xdd; 16]);
+        assert_eq!(dcan.len(), 65);
+        let dcan_script = wrap_class_c(&dcan);
+        assert_eq!(dcan_script.len(), 75);
+        let dcan_out = take(wasm_verify_l1_anchor(
+            CString::new(hex::encode(&dcan_script)).unwrap().as_ptr(),
+        ));
+        assert!(dcan_out.contains("\"ok\":true"), "dcan_out: {dcan_out}");
+        assert!(dcan_out.contains("\"kind\":\"DCAN\""));
+        assert!(dcan_out.contains("\"unwrapped_class_c\":true"));
+
+        // Non-minimal OP_PUSHDATA1 rejected
+        let mut non_min = vec![0x6a, 0x4c, 73];
+        non_min.extend_from_slice(b"omni");
+        non_min.extend_from_slice(&[0, 0, 0, 0xc8]);
+        non_min.extend_from_slice(&dcan);
+        let non_min_out = take(wasm_verify_l1_anchor(
+            CString::new(hex::encode(&non_min)).unwrap().as_ptr(),
+        ));
+        assert!(non_min_out.contains("\"ok\":false"));
+        assert!(non_min_out.contains("non-minimal"));
     }
 }
