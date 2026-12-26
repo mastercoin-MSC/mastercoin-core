@@ -69,33 +69,24 @@ treasurers enforce selective compliance through rule-gated, revocable,
 time-boxed programmable disclosure capabilities (superseding permanent
 static view keys; `PRIVACY-FOUNDATION.md` §2.4, issue #307) and anchor
 solvency, Guix-backed operator attestation receipts, and bonded-redemption
-reserves on Bitcoin L1. MSC itself is not a toll on any of this:
-nobody needs MSC to send, issue, run a crowdsale, trade on the
-MetaDEx, shield, or swap Mastercoin assets, and every transaction pays
-ordinary Bitcoin miner fees. MSC has three specific uses, each with its
-status stated plainly:
+reserves on Bitcoin L1. MSC itself is strictly **opt-in, like any other Mastercoin-layer asset**,
+and is never a toll on any of this: nobody needs MSC to send, issue, run
+a crowdsale, trade on the MetaDEx, shield, or swap Mastercoin assets, and
+every transaction pays ordinary Bitcoin miner fees. As an undilutable
+fixed-supply asset (~619k units), MSC is not meant to be burned — if
+finer denominations are ever needed, they come from decimal divisibility,
+never supply changes. MSC's optional roles (and the one legacy burn
+being retired) are stated plainly:
 
-1. **An undilutable bond option for consensus pegs.** An issuer of a
-   pegged asset posts a bond in any eligible property
+1. **An undilutable bond option for consensus pegs (opt-in).** An issuer
+   of a pegged asset posts a bond in any eligible property
    (`doc/mastercoin/PEG-DESIGN.md` §4.2: "no bond asset is blessed"): a
    fixed-supply property, MSC and TMSC included, or a managed property
    whose issuer and delegate are not the peg's issuer. MSC is a natural
    choice because its supply is fixed and an issuer cannot print more
-   of it, but it is not required. Status: merged in PR #79 (15 Dec
+   of it, but it is strictly optional. Status: merged in PR #79 (15 Dec
    2026), built and parked at `NEVER_ACTIVATED_BLOCK` on mainnet.
-2. **The Send-To-Owners burn.** Send-To-Owners distributions burn
-   MSC: one transaction that pays every holder of a property their
-   pro-rata share, charging the sender 0.00000001 MSC per recipient
-   (priced per recipient, because that one transaction makes the
-   network update that many balances), a fee the live v0 rules credit
-   to no one. Status: live on mainnet since block 342650. It is the
-   one remaining case where a sender must hold MSC. Discussion #315
-   proposes replacing the burn with a Bitcoin
-   miner-fee floor, and the maintainer ruled on 18 Dec 2026 that the
-   change ships with the STOV1 activation; until that consensus
-   change ships and activates, the v0 burn remains a live MSC
-   requirement.
-3. **Opt-in operator and escrow-agent bonds.** Escrow agents, gasless
+2. **Opt-in operator and escrow-agent bonds.** Escrow agents, gasless
    sponsors and oracles of the commerce layer may post MSC bonds as a
    reputational signal, and wallets size a recommended maximum trade
    as a fraction of the bond. Bonds are opt-in and never a gate:
@@ -103,6 +94,13 @@ status stated plainly:
    in `mastercoin-escrow` and `mastercoin-sponsor`; there is no on-chain
    slashing yet; bonds for the Phase 4 shielded-pool operators are
    documented design only.
+3. **Deprecated legacy rule — Send-To-Owners anti-spam moves to BTC
+   miner fees.** Under Discussion #315 (maintainer ruling, 18 Dec 2026),
+   Send-To-Owners anti-spam is handled by a **Bitcoin miner-fee floor**
+   shipping with `STOV1` activation, retiring the legacy `v0`
+   `0.00000001 MSC` per-recipient burn (live since block 342650 solely
+   for `v0.12.0.1` mainnet consensus compatibility until `STOV1`
+   activates) so the protocol never burns an undilutable currency.
 The legacy BTC-for-asset DEx (Type 20) is not an MSC use: any
 Mastercoin asset can be offered for BTC on it. `FEATURE_FREEDEX` (15) was
 activated on mainnet by an on-chain feature activation and has been
