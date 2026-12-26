@@ -189,6 +189,103 @@ fn zeroize_string(s: &mut String) {
     s.clear();
 }
 
+/// RAII wrapper that scrubs sensitive UTF-8 buffers on drop (including early `?` returns
+/// and panic unwinds).
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn into_inner_unchecked(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for ZeroizingString {
+    type Target = str;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+/// MSC-MED-08: RAII atomic backup guard for overwriting an existing wallet file.
+/// Moves an existing wallet aside to a `0600` sibling `.bak` via atomic `fs::rename`,
+/// restores it automatically on `Drop` unless `commit()` is called, and deletes `.bak`
+/// only after the replacement wallet is confirmed ready.
+struct WalletBackupGuard {
+    wallet_path: PathBuf,
+    backup_path: Option<PathBuf>,
+    committed: bool,
+}
+
+impl WalletBackupGuard {
+    fn stage(wallet_path: &std::path::Path) -> Result<Self, String> {
+        if wallet_path.is_file() {
+            let mut os = wallet_path.as_os_str().to_os_string();
+            os.push(".bak");
+            let bak = PathBuf::from(os);
+            std::fs::rename(wallet_path, &bak)
+                .map_err(|e| format!("failed to back up existing wallet: {}", e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) =
+                    std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600))
+                {
+                    let _ = std::fs::rename(&bak, wallet_path);
+                    return Err(format!("failed to secure wallet backup permissions: {}", e));
+                }
+            }
+            Ok(Self {
+                wallet_path: wallet_path.to_path_buf(),
+                backup_path: Some(bak),
+                committed: false,
+            })
+        } else {
+            Ok(Self {
+                wallet_path: wallet_path.to_path_buf(),
+                backup_path: None,
+                committed: false,
+            })
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+        if let Some(ref bak) = self.backup_path {
+            let _ = std::fs::remove_file(bak);
+        }
+    }
+}
+
+impl Drop for WalletBackupGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(ref bak) = self.backup_path {
+            if bak.exists() {
+                let _ = std::fs::remove_file(&self.wallet_path);
+                let _ = std::fs::rename(bak, &self.wallet_path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&self.wallet_path);
+        }
+    }
+}
+
 struct WalletRuntime {
     child: Option<Child>,
     child_using_tor: bool,
@@ -253,17 +350,46 @@ impl Drop for WalletRuntime {
 /// Handle to a running `mastercoin-desktop` HTTP server.
 pub struct RunningDesktopServer {
     pub listen_addr: SocketAddr,
+    session_token: String,
+    bootstrap_token: String,
+    bootstrap_state: Arc<Mutex<Option<String>>>,
     shutdown: Arc<AtomicBool>,
     wallet_runtime: Arc<Mutex<WalletRuntime>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RunningDesktopServer {
+    /// Per-launch 256-bit session token (MSC-HIGH-06). Browser clients obtain
+    /// it as an HttpOnly cookie only by redeeming the single-use `bootstrap_url()`;
+    /// tests and CLI tooling can present it via `X-Mastercoin-Session` or
+    /// `Authorization: Bearer`.
+    pub fn session_token(&self) -> &str {
+        &self.session_token
+    }
+
+    /// Single-use 256-bit bootstrap token (distinct from `session_token`) that
+    /// may be redeemed exactly once via `GET /?bootstrap=<token>` to mint the
+    /// HttpOnly `mastercoin_session` cookie.
+    pub fn bootstrap_token(&self) -> &str {
+        &self.bootstrap_token
+    }
+
+    /// One-time loopback launcher URL that exchanges the single-use bootstrap
+    /// token for an HttpOnly `SameSite=Strict` session cookie and redirects to `/`.
+    pub fn bootstrap_url(&self) -> String {
+        format!("http://{}/?bootstrap={}", self.listen_addr, self.bootstrap_token)
+    }
+
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.listen_addr);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        if let Ok(mut guard) = self.bootstrap_state.lock() {
+            if let Some(mut tok) = guard.take() {
+                zeroize_string(&mut tok);
+            }
         }
         if let Ok(mut rt) = self.wallet_runtime.lock() {
             rt.stop_all();
@@ -274,6 +400,8 @@ impl RunningDesktopServer {
 impl Drop for RunningDesktopServer {
     fn drop(&mut self) {
         self.stop();
+        zeroize_string(&mut self.session_token);
+        zeroize_string(&mut self.bootstrap_token);
     }
 }
 
@@ -299,6 +427,13 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
             .map_err(|e| format!("failed to load WOT cursors {}: {}", path.display(), e))?,
         None => MirrorCursorBook::new(),
     };
+    // MSC-HIGH-06: per-launch 256-bit session token + distinct single-use
+    // 256-bit bootstrap token required to mint the browser session cookie.
+    let session_token = crate::supervisor::generate_random_hex_32()?;
+    let bootstrap_token = crate::supervisor::generate_random_hex_32()?;
+    let session_token_bg = Arc::new(session_token.clone());
+    let bootstrap_state = Arc::new(Mutex::new(Some(bootstrap_token.clone())));
+    let bootstrap_bg = Arc::clone(&bootstrap_state);
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
     let shared_cfg = Arc::new(cfg);
@@ -322,6 +457,8 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                     if shutdown_bg.load(Ordering::SeqCst) {
                         break;
                     }
+                    let token_conn = Arc::clone(&session_token_bg);
+                    let bootstrap_conn = Arc::clone(&bootstrap_bg);
                     let cfg_conn = Arc::clone(&shared_cfg);
                     let contacts_conn = Arc::clone(&shared_contacts);
                     let wot_conn = Arc::clone(&shared_wot);
@@ -330,6 +467,9 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                     thread::spawn(move || {
                         let _ = handle_connection(
                             stream,
+                            actual_addr,
+                            &token_conn,
+                            &bootstrap_conn,
                             &cfg_conn,
                             &contacts_conn,
                             &wot_conn,
@@ -350,6 +490,9 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
 
     Ok(RunningDesktopServer {
         listen_addr: actual_addr,
+        session_token,
+        bootstrap_token,
+        bootstrap_state,
         shutdown,
         wallet_runtime: shared_wallet,
         handle: Some(handle),
@@ -358,6 +501,9 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
 
 fn handle_connection(
     mut stream: TcpStream,
+    listen_addr: SocketAddr,
+    session_token: &str,
+    bootstrap_token: &Mutex<Option<String>>,
     base_cfg: &DesktopConfig,
     contacts: &ContactBook,
     wot_state: &WotSharedState,
@@ -385,7 +531,18 @@ fn handle_connection(
         }
     }
 
-    let (method, target, content_length, host_hdr, origin_hdr, fetch_site_hdr, content_type_hdr) = {
+    let (
+        method,
+        target,
+        content_length,
+        host_hdr,
+        origin_hdr,
+        fetch_site_hdr,
+        content_type_hdr,
+        cookie_hdr,
+        authorization_hdr,
+        session_hdr,
+    ) = {
         let header_str = std::str::from_utf8(&buf[..header_end])
             .map_err(|_| "non-UTF8 HTTP headers".to_string())?;
         let mut lines = header_str.lines();
@@ -399,6 +556,9 @@ fn handle_connection(
         let mut origin_hdr: Option<String> = None;
         let mut fetch_site_hdr: Option<String> = None;
         let mut content_type_hdr: Option<String> = None;
+        let mut cookie_hdr: Option<String> = None;
+        let mut authorization_hdr: Option<String> = None;
+        let mut session_hdr: Option<String> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim();
@@ -413,6 +573,12 @@ fn handle_connection(
                     fetch_site_hdr = Some(val.to_string());
                 } else if key.eq_ignore_ascii_case("content-type") {
                     content_type_hdr = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("cookie") {
+                    cookie_hdr = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("authorization") {
+                    authorization_hdr = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("x-mastercoin-session") {
+                    session_hdr = Some(val.to_string());
                 }
             }
         }
@@ -424,6 +590,9 @@ fn handle_connection(
             origin_hdr,
             fetch_site_hdr,
             content_type_hdr,
+            cookie_hdr,
+            authorization_hdr,
+            session_hdr,
         )
     };
     if content_length > MAX_HTTP_BODY_BYTES {
@@ -449,14 +618,22 @@ fn handle_connection(
     if method == "OPTIONS" {
         return write_json_error(&mut stream, 403, "cross-origin preflight not permitted");
     }
-    if let Some(ref host) = host_hdr {
-        if !is_loopback_host_header(host) {
-            return write_json_error(&mut stream, 403, "non-loopback Host header rejected");
+    // MSC-HIGH-06: Host is mandatory and pinned to the exact bound address
+    // (loopback host AND the bound port) to defeat DNS-rebinding; a wildcard
+    // localhost:* match is not sufficient.
+    match host_hdr {
+        Some(ref host) => {
+            if !host_header_matches_listen(host, &listen_addr) {
+                return write_json_error(&mut stream, 403, "Host header does not match listen address");
+            }
+        }
+        None => {
+            return write_json_error(&mut stream, 403, "missing Host header rejected");
         }
     }
     if path.starts_with("/api/") {
         if let Some(ref origin) = origin_hdr {
-            if !is_loopback_origin(origin) {
+            if !origin_matches_listen(origin, &listen_addr) {
                 return write_json_error(&mut stream, 403, "cross-origin request rejected");
             }
         }
@@ -486,6 +663,25 @@ fn handle_connection(
         }
     }
 
+    // MSC-HIGH-06: every /api/v1/* route requires the per-launch session
+    // token (cookie, X-Mastercoin-Session, or Bearer), except the liveness
+    // probe GET /api/v1/health.
+    if path.starts_with("/api/v1/")
+        && !(method == "GET" && path == "/api/v1/health")
+        && !request_has_valid_session(
+            cookie_hdr.as_deref(),
+            authorization_hdr.as_deref(),
+            session_hdr.as_deref(),
+            session_token,
+        )
+    {
+        return write_json_error(
+            &mut stream,
+            401,
+            "missing or invalid desktop session token",
+        );
+    }
+
     let mut eff_cfg = base_cfg.clone();
     if let Ok(mut rt) = wallet_rt.lock() {
         let _ = rt.is_child_alive();
@@ -503,7 +699,67 @@ fn handle_connection(
 
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            write_http(&mut stream, 200, "text/html; charset=utf-8", UI_INDEX_HTML.as_bytes())
+            // MSC-HIGH-06: never mint Set-Cookie unconditionally on GET /.
+            // Only a valid, single-use `?bootstrap=<token>` exchange mints the
+            // HttpOnly SameSite=Strict cookie (and immediately redirects to /
+            // with Referrer-Policy: no-referrer so the one-time token leaves
+            // the URL bar).
+            match extract_bootstrap_param(query) {
+                Err(_) => write_json_error(&mut stream, 401, "invalid desktop bootstrap parameter"),
+                Ok(Some(candidate)) => {
+                    if let Some(ref origin) = origin_hdr {
+                        if !origin_matches_listen(origin, &listen_addr) {
+                            return write_json_error(
+                                &mut stream,
+                                403,
+                                "cross-origin bootstrap request rejected",
+                            );
+                        }
+                    }
+                    if let Some(ref site) = fetch_site_hdr {
+                        if !site.eq_ignore_ascii_case("same-origin")
+                            && !site.eq_ignore_ascii_case("none")
+                        {
+                            return write_json_error(
+                                &mut stream,
+                                403,
+                                "cross-site bootstrap request rejected",
+                            );
+                        }
+                    }
+                    match consume_bootstrap_token(bootstrap_token, candidate) {
+                        Ok(true) => {
+                            let cookie = ZeroizingString::new(format!(
+                                "mastercoin_session={}; HttpOnly; SameSite=Strict; Path=/",
+                                session_token
+                            ));
+                            write_http_with_headers(
+                                &mut stream,
+                                303,
+                                "text/plain; charset=utf-8",
+                                b"Redirecting to Mastercoin Desktop...",
+                                &[
+                                    ("Location", "/"),
+                                    ("Referrer-Policy", "no-referrer"),
+                                    ("Set-Cookie", cookie.as_str()),
+                                ],
+                            )
+                        }
+                        Ok(false) => write_json_error(
+                            &mut stream,
+                            401,
+                            "invalid or already-used desktop bootstrap token",
+                        ),
+                        Err(e) => write_json_error(&mut stream, 500, e),
+                    }
+                }
+                Ok(None) => write_http(
+                    &mut stream,
+                    200,
+                    "text/html; charset=utf-8",
+                    UI_INDEX_HTML.as_bytes(),
+                ),
+            }
         }
         ("GET", "/styles.css") => {
             write_http(&mut stream, 200, "text/css; charset=utf-8", UI_STYLES_CSS.as_bytes())
@@ -918,8 +1174,8 @@ fn handle_wallet_create(
         Ok(f) => f,
         Err(e) => return write_json_error(stream, 400, &e),
     };
-    let mut pass = match take_unique_str(&fields, "passphrase") {
-        Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => p.to_string(),
+    let pass = match take_unique_str(&fields, "passphrase") {
+        Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => ZeroizingString::new(p.to_string()),
         Ok(Some(_)) => {
             return write_json_error(stream, 400, "Password must be at least 8 characters.");
         }
@@ -954,13 +1210,18 @@ fn handle_wallet_create(
             "Another shielded wallet daemon is already listening on this port.",
         );
     }
+    // Generate the daemon Bearer token before stopping any running wallet or touching disk.
+    let token_hex = match crate::supervisor::generate_random_hex_32() {
+        Ok(tok) => ZeroizingString::new(tok),
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
     rt.stop_wallet();
-    if wallet_path.is_file() && confirm_overwrite {
-        let _ = std::fs::remove_file(&wallet_path);
-    }
+    let mut backup_guard = match WalletBackupGuard::stage(&wallet_path) {
+        Ok(g) => g,
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
 
     let effective_socks = rt.socks5_override.or(cfg.socks5_proxy);
-    let token_hex = crate::supervisor::generate_random_hex_32()?;
     let mut child = match crate::supervisor::spawn_shielded_wallet_child(
         cfg.shielded_addr,
         &cfg.pool_addr,
@@ -971,21 +1232,24 @@ fn handle_wallet_create(
         effective_socks,
     ) {
         Ok(c) => {
-            zeroize_string(&mut pass);
+            drop(pass);
             c
         }
         Err(e) => {
-            zeroize_string(&mut pass);
+            drop(pass);
             return write_json_error(stream, 500, &e);
         }
     };
     if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
     {
+        let _ = child.kill();
+        let _ = child.wait();
         return write_json_error(stream, 500, &e);
     }
+    backup_guard.commit();
 
     // Export 24-word BIP-39 recovery phrase + recovery code once for onboarding backup.
-    let auth_val = format!("Bearer {}", token_hex);
+    let auth_val = ZeroizingString::new(format!("Bearer {}", token_hex.as_str()));
     let headers = [("Authorization", auth_val.as_str())];
     let mut recovery_phrase = String::new();
     let mut recovery_code = String::new();
@@ -1015,7 +1279,7 @@ fn handle_wallet_create(
 
     rt.child = Some(child);
     rt.child_using_tor = effective_socks.is_some();
-    rt.token_hex = Some(token_hex);
+    rt.token_hex = Some(token_hex.into_inner_unchecked());
     rt.wallet_file = Some(wallet_path.clone());
     drop(rt);
 
@@ -1133,8 +1397,8 @@ fn handle_wallet_import(
         Ok(f) => f,
         Err(e) => return write_json_error(stream, 400, &e),
     };
-    let mut local_pass = match take_unique_str(&fields, "passphrase") {
-        Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => p.to_string(),
+    let local_pass = match take_unique_str(&fields, "passphrase") {
+        Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => ZeroizingString::new(p.to_string()),
         Ok(Some(_)) => {
             return write_json_error(
                 stream,
@@ -1149,43 +1413,33 @@ fn handle_wallet_import(
         .find(|f| f.key == "confirm_overwrite")
         .map(|f| matches!(f.value, JsonValue::Bool(true)))
         .unwrap_or(false);
-    let mut rec_phrase = match take_unique_str(&fields, "recovery_phrase") {
-        Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) => {
-            zeroize_string(&mut local_pass);
-            return write_json_error(stream, 400, &e);
-        }
+    let rec_phrase = match take_unique_str(&fields, "recovery_phrase") {
+        Ok(v) => v
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(ZeroizingString::new),
+        Err(e) => return write_json_error(stream, 400, &e),
     };
-    let mut rec_code = match take_unique_str(&fields, "recovery_code") {
-        Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) => {
-            zeroize_string(&mut local_pass);
-            if let Some(ref mut p) = rec_phrase { zeroize_string(p); }
-            return write_json_error(stream, 400, &e);
-        }
+    let rec_code = match take_unique_str(&fields, "recovery_code") {
+        Ok(v) => v
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(ZeroizingString::new),
+        Err(e) => return write_json_error(stream, 400, &e),
     };
     let mcw_b64 = match take_unique_str(&fields, "mcw_base64") {
         Ok(v) => v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) => {
-            zeroize_string(&mut local_pass);
-            if let Some(ref mut p) = rec_phrase { zeroize_string(p); }
-            if let Some(ref mut c) = rec_code { zeroize_string(c); }
-            return write_json_error(stream, 400, &e);
-        }
+        Err(e) => return write_json_error(stream, 400, &e),
     };
-    let mut mcw_pass = match take_unique_str(&fields, "mcw_passphrase") {
-        Ok(Some(p)) if !p.is_empty() && p.len() <= 512 => p.to_string(),
-        _ => local_pass.clone(),
+    let mcw_pass = match take_unique_str(&fields, "mcw_passphrase") {
+        Ok(Some(p)) if !p.is_empty() && p.len() <= 512 => ZeroizingString::new(p.to_string()),
+        _ => ZeroizingString::new(local_pass.as_str().to_string()),
     };
     let sources = [rec_phrase.is_some(), rec_code.is_some(), mcw_b64.is_some()]
         .iter()
         .filter(|&&b| b)
         .count();
     if sources != 1 {
-        zeroize_string(&mut local_pass);
-        zeroize_string(&mut mcw_pass);
-        if let Some(ref mut p) = rec_phrase { zeroize_string(p); }
-        if let Some(ref mut c) = rec_code { zeroize_string(c); }
         return write_json_error(
             stream,
             400,
@@ -1193,23 +1447,19 @@ fn handle_wallet_import(
         );
     }
     // Validate BIP-39 phrase checksum upfront before touching disk or spawning a child.
-    let mut phrase_seed_hex = if let Some(ref mut phrase) = rec_phrase {
-        let res = mastercoin_wire::bip39::mnemonic_to_seed32(phrase);
-        zeroize_string(phrase);
+    let phrase_seed_hex = if let Some(phrase) = rec_phrase {
+        let res = mastercoin_wire::bip39::mnemonic_to_seed32(&phrase);
+        drop(phrase);
         match res {
             Ok(mut seed) => {
-                let encoded = hex::encode(&seed);
+                let encoded = ZeroizingString::new(hex::encode(&seed));
                 for b in seed.iter_mut() {
                     unsafe { std::ptr::write_volatile(b, 0) };
                 }
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 Some(encoded)
             }
-            Err(e) => {
-                zeroize_string(&mut local_pass);
-                zeroize_string(&mut mcw_pass);
-                return write_json_error(stream, 400, &e);
-            }
+            Err(e) => return write_json_error(stream, 400, &e),
         }
     } else {
         None
@@ -1217,20 +1467,10 @@ fn handle_wallet_import(
 
     let wallet_path = match resolve_desktop_wallet_path(cfg) {
         Ok(p) => p,
-        Err(e) => {
-            zeroize_string(&mut local_pass);
-            zeroize_string(&mut mcw_pass);
-            if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
-            if let Some(ref mut c) = rec_code { zeroize_string(c); }
-            return write_json_error(stream, 500, &e);
-        }
+        Err(e) => return write_json_error(stream, 500, &e),
     };
     let existed_before = wallet_path.is_file();
     if existed_before && !confirm_overwrite {
-        zeroize_string(&mut local_pass);
-        zeroize_string(&mut mcw_pass);
-        if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
-        if let Some(ref mut c) = rec_code { zeroize_string(c); }
         return write_json_error(
             stream,
             409,
@@ -1243,29 +1483,34 @@ fn handle_wallet_import(
         .map_err(|_| "wallet runtime lock poisoned".to_string())?;
     let ui_alive = rt.is_child_alive();
     if probe_tcp(cfg.shielded_addr) && !ui_alive {
-        zeroize_string(&mut local_pass);
-        zeroize_string(&mut mcw_pass);
-        if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
-        if let Some(ref mut c) = rec_code { zeroize_string(c); }
         return write_json_error(
             stream,
             409,
             "Another shielded wallet daemon is already listening on this port.",
         );
     }
+
+    // MSC-MED-08: generate the per-daemon Bearer token BEFORE stopping the active
+    // wallet or moving the existing wallet file aside, so an RNG failure leaves
+    // both the running wallet and on-disk wallet untouched (and all ZeroizingString
+    // secrets are scrubbed automatically on drop).
+    let effective_socks = rt.socks5_override.or(cfg.socks5_proxy);
+    let token_hex = match crate::supervisor::generate_random_hex_32() {
+        Ok(tok) => ZeroizingString::new(tok),
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
+
     rt.stop_wallet();
 
-    let backup_existing = if existed_before {
-        std::fs::read(&wallet_path).ok()
-    } else {
-        None
+    // MSC-MED-08: move the existing wallet aside to a 0600 sibling `.bak`
+    // via an atomic rename instead of deleting it up front; WalletBackupGuard
+    // restores it by atomic rename on any failure or panic unwind and only
+    // deletes `.bak` once `commit()` is called after the new wallet is ready.
+    let mut backup_guard = match WalletBackupGuard::stage(&wallet_path) {
+        Ok(g) => g,
+        Err(e) => return write_json_error(stream, 500, &e),
     };
-    if existed_before {
-        let _ = std::fs::remove_file(&wallet_path);
-    }
 
-    let effective_socks = rt.socks5_override.or(cfg.socks5_proxy);
-    let token_hex = crate::supervisor::generate_random_hex_32()?;
     let mut child = match crate::supervisor::spawn_shielded_wallet_child(
         cfg.shielded_addr,
         &cfg.pool_addr,
@@ -1276,58 +1521,43 @@ fn handle_wallet_import(
         effective_socks,
     ) {
         Ok(c) => c,
-        Err(e) => {
-            zeroize_string(&mut local_pass);
-            zeroize_string(&mut mcw_pass);
-            if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
-            if let Some(ref mut c) = rec_code { zeroize_string(c); }
-            if let Some(prev) = backup_existing {
-                let _ = std::fs::write(&wallet_path, prev);
-            }
-            return write_json_error(stream, 500, &e);
-        }
+        Err(e) => return write_json_error(stream, 500, &e),
     };
     if let Err(e) = wait_for_shielded_child(&mut child, cfg.shielded_addr, Duration::from_secs(10))
     {
-        zeroize_string(&mut local_pass);
-        zeroize_string(&mut mcw_pass);
-        if let Some(ref mut s) = phrase_seed_hex { zeroize_string(s); }
-        if let Some(ref mut c) = rec_code { zeroize_string(c); }
-        let _ = std::fs::remove_file(&wallet_path);
-        if let Some(prev) = backup_existing {
-            let _ = std::fs::write(&wallet_path, prev);
-        }
+        let _ = child.kill();
+        let _ = child.wait();
         return write_json_error(stream, 500, &e);
     }
 
-    let mut restore_body = if let Some(ref mut sh) = phrase_seed_hex {
-        let body = format!(
+    let restore_body = if let Some(sh) = phrase_seed_hex {
+        let body = ZeroizingString::new(format!(
             "{{\"confirm_overwrite\":true,\"seed_hex\":\"{}\",\"save_passphrase\":\"{}\"}}",
-            crate::ux::escape_json(sh),
+            crate::ux::escape_json(&sh),
             crate::ux::escape_json(&local_pass),
-        );
-        zeroize_string(sh);
+        ));
+        drop(sh);
         body
-    } else if let Some(ref mut rc) = rec_code {
-        let body = format!(
+    } else if let Some(rc) = rec_code {
+        let body = ZeroizingString::new(format!(
             "{{\"confirm_overwrite\":true,\"recovery_code\":\"{}\",\"save_passphrase\":\"{}\"}}",
-            crate::ux::escape_json(rc),
+            crate::ux::escape_json(&rc),
             crate::ux::escape_json(&local_pass),
-        );
-        zeroize_string(rc);
+        ));
+        drop(rc);
         body
     } else {
         let b64 = mcw_b64.unwrap();
-        format!(
+        ZeroizingString::new(format!(
             "{{\"confirm_overwrite\":true,\"mcw_base64\":\"{}\",\"passphrase\":\"{}\",\"save_passphrase\":\"{}\"}}",
             crate::ux::escape_json(&b64),
             crate::ux::escape_json(&mcw_pass),
             crate::ux::escape_json(&local_pass),
-        )
+        ))
     };
-    zeroize_string(&mut local_pass);
-    zeroize_string(&mut mcw_pass);
-    let auth_val = format!("Bearer {}", token_hex);
+    drop(local_pass);
+    drop(mcw_pass);
+    let auth_val = ZeroizingString::new(format!("Bearer {}", token_hex.as_str()));
     let headers = [("Authorization", auth_val.as_str())];
     let forward_res = http_forward(
         cfg.shielded_addr,
@@ -1336,12 +1566,14 @@ fn handle_wallet_import(
         &headers,
         Some(&restore_body),
     );
-    zeroize_string(&mut restore_body);
+    drop(restore_body);
+    drop(auth_val);
     match forward_res {
         Ok((200, _resp)) => {
+            backup_guard.commit();
             rt.child = Some(child);
             rt.child_using_tor = effective_socks.is_some();
-            rt.token_hex = Some(token_hex);
+            rt.token_hex = Some(token_hex.into_inner_unchecked());
             rt.wallet_file = Some(wallet_path.clone());
             drop(rt);
             let json = format!(
@@ -1353,10 +1585,6 @@ fn handle_wallet_import(
         Ok((st, resp)) => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&wallet_path);
-            if let Some(prev) = backup_existing {
-                let _ = std::fs::write(&wallet_path, prev);
-            }
             let err_msg = extract_json_str(&resp, "error").unwrap_or_else(|| {
                 "Import failed — check your recovery code or backup password.".to_string()
             });
@@ -1365,10 +1593,6 @@ fn handle_wallet_import(
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&wallet_path);
-            if let Some(prev) = backup_existing {
-                let _ = std::fs::write(&wallet_path, prev);
-            }
             write_json_error(stream, 502, &format!("wallet import failed: {}", e))
         }
     }
@@ -3676,23 +3900,41 @@ fn write_http(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), String> {
+    write_http_with_headers(stream, status, content_type, body, &[])
+}
+
+fn write_http_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
+        303 => "See Other",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+    let mut header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\nConnection: close\r\n",
         status,
         reason,
         content_type,
         body.len()
     );
+    for (k, v) in extra_headers {
+        header.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    header.push_str("\r\n");
     stream
         .write_all(header.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -3711,38 +3953,144 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn is_loopback_host_header(host: &str) -> bool {
-    let trimmed = host.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= b' ' || b == b'/' || b == b'@') {
+/// Constant-time string equality for session-token comparison.
+fn session_token_eq(candidate: &str, expected: &str) -> bool {
+    let a = candidate.trim().as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
         return false;
     }
-    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((v6, after)) if after.is_empty() || after.starts_with(':') => v6,
-            _ => return false,
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Extracts a single `bootstrap=<token>` query parameter, rejecting duplicates.
+fn extract_bootstrap_param(query: &str) -> Result<Option<&str>, &'static str> {
+    let mut found: Option<&str> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
         }
-    } else {
-        trimmed.split_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if k == "bootstrap" {
+            if found.is_some() {
+                return Err("duplicate bootstrap parameter");
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+
+/// MSC-HIGH-06: atomically validates and invalidates the single-use bootstrap token.
+/// Wrong guesses do not consume a still-active token; valid redemption consumes and
+/// zeroizes it immediately so replays fail closed.
+fn consume_bootstrap_token(
+    state: &Mutex<Option<String>>,
+    candidate: &str,
+) -> Result<bool, &'static str> {
+    if candidate.is_empty() {
+        return Ok(false);
+    }
+    let mut guard = state.lock().map_err(|_| "bootstrap lock poisoned")?;
+    let matches = match guard.as_deref() {
+        Some(expected) => session_token_eq(candidate, expected),
+        None => false,
     };
-    if host_only.eq_ignore_ascii_case("localhost") {
+    if matches {
+        if let Some(mut tok) = guard.take() {
+            zeroize_string(&mut tok);
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// MSC-HIGH-06: true iff the request carries the per-launch session token via
+/// the `mastercoin_session` cookie, `X-Mastercoin-Session`, or Bearer auth.
+fn request_has_valid_session(
+    cookie_hdr: Option<&str>,
+    authorization_hdr: Option<&str>,
+    session_hdr: Option<&str>,
+    session_token: &str,
+) -> bool {
+    if let Some(h) = session_hdr {
+        if session_token_eq(h, session_token) {
+            return true;
+        }
+    }
+    if let Some(h) = authorization_hdr {
+        if let Some(tok) = h.trim().strip_prefix("Bearer ") {
+            if session_token_eq(tok, session_token) {
+                return true;
+            }
+        }
+    }
+    if let Some(h) = cookie_hdr {
+        for pair in h.split(';') {
+            if let Some((k, v)) = pair.trim().split_once('=') {
+                if k.trim() == "mastercoin_session" && session_token_eq(v, session_token) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Splits a Host/authority value into (host, port); port must be explicit.
+fn split_host_port(authority: &str) -> Option<(&str, u16)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= b' ' || b == b'/' || b == b'@') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']')?;
+        let port: u16 = after.strip_prefix(':')?.parse().ok()?;
+        Some((v6, port))
+    } else {
+        let (h, p) = trimmed.rsplit_once(':')?;
+        Some((h, p.parse().ok()?))
+    }
+}
+
+fn host_part_is_loopback(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    match host_only.parse::<IpAddr>() {
+    match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => v4.is_loopback(),
         Ok(IpAddr::V6(v6)) => v6.is_loopback(),
         Err(_) => false,
     }
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    let trimmed = origin.trim();
-    if let Some(rest) = trimmed.strip_prefix("http://") {
-        is_loopback_host_header(rest)
-    } else if let Some(rest) = trimmed.strip_prefix("HTTP://") {
-        is_loopback_host_header(rest)
-    } else {
-        false
+/// MSC-HIGH-06: Host must be a loopback name/IP on the exact bound port.
+fn host_header_matches_listen(host: &str, listen: &SocketAddr) -> bool {
+    match split_host_port(host) {
+        Some((h, port)) => port == listen.port() && host_part_is_loopback(h),
+        None => false,
     }
+}
+
+/// MSC-HIGH-06: Origin must be http://<loopback>:<exact bound port>.
+fn origin_matches_listen(origin: &str, listen: &SocketAddr) -> bool {
+    let trimmed = origin.trim();
+    let rest = match trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    host_header_matches_listen(rest, listen)
 }
 
 const MAX_JSON_NESTING_DEPTH: usize = 16;
@@ -4280,6 +4628,48 @@ pub fn handle_easy_exchange_quote(body: &str, cfg: &DesktopConfig) -> Result<Str
 mod tests {
     use super::*;
 
+    // MSC-HIGH-06 test shims: shadow `spawn_desktop_server` / `http_forward`
+    // so existing tests transparently authenticate to the desktop server
+    // (addresses of mock backends are not in the registry and pass through
+    // unauthenticated, exactly as before).
+    fn desktop_token_registry()
+    -> &'static std::sync::Mutex<std::collections::HashMap<SocketAddr, String>> {
+        static REG: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<SocketAddr, String>>,
+        > = std::sync::OnceLock::new();
+        REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, String> {
+        let srv = super::spawn_desktop_server(cfg)?;
+        if let Ok(mut reg) = desktop_token_registry().lock() {
+            reg.insert(srv.listen_addr, srv.session_token().to_string());
+        }
+        Ok(srv)
+    }
+
+    fn http_forward(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<(u16, String), String> {
+        let token = desktop_token_registry()
+            .lock()
+            .ok()
+            .and_then(|reg| reg.get(&addr).cloned());
+        match token {
+            Some(tok) => {
+                let auth = format!("Bearer {}", tok);
+                let mut headers: Vec<(&str, &str)> = extra_headers.to_vec();
+                headers.push(("Authorization", auth.as_str()));
+                super::http_forward(addr, method, path, &headers, body)
+            }
+            None => super::http_forward(addr, method, path, extra_headers, body),
+        }
+    }
+
     fn spawn_mock_http(expected_auth: Option<&'static str>, resp_body: &'static str) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4354,13 +4744,349 @@ mod tests {
         let mut s = TcpStream::connect(srv.listen_addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         // Let the server accept and start reading before each piece arrives.
-        for piece in ["GET /styles.css HTTP/1.1\r\n", "Host: 127.0.0.1\r\n\r\n"] {
+        let host_line = format!("Host: {}\r\n\r\n", srv.listen_addr);
+        for piece in ["GET /styles.css HTTP/1.1\r\n", host_line.as_str()] {
             thread::sleep(Duration::from_millis(200));
             s.write_all(piece.as_bytes()).unwrap();
         }
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 "), "got: {resp}");
+    }
+
+    #[test]
+    fn desktop_api_requires_session_token_and_pinned_host() {
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..DesktopConfig::default()
+        };
+        let srv = spawn_desktop_server(cfg).unwrap();
+        assert_eq!(srv.session_token().len(), 64);
+        assert_eq!(srv.bootstrap_token().len(), 64);
+        assert_ne!(srv.bootstrap_token(), srv.session_token());
+        assert_eq!(
+            srv.bootstrap_url(),
+            format!("http://{}/?bootstrap={}", srv.listen_addr, srv.bootstrap_token())
+        );
+
+        let send_raw = |raw: &str| -> String {
+            let mut s = TcpStream::connect(srv.listen_addr).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // Health is exempt (liveness).
+        let (st, _) = super::http_forward(srv.listen_addr, "GET", "/api/v1/health", &[], None).unwrap();
+        assert_eq!(st, 200);
+
+        // No token -> 401.
+        let (st, _) =
+            super::http_forward(srv.listen_addr, "GET", "/api/v1/wallet/setup", &[], None).unwrap();
+        assert_eq!(st, 401);
+
+        // Wrong token -> 401.
+        let (st, _) = super::http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/wallet/setup",
+            &[("Authorization", "Bearer 0000000000000000000000000000000000000000000000000000000000000000")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 401);
+
+        // Bootstrap token is NOT a session token and must not authenticate /api/v1/*.
+        let boot_bearer = format!("Bearer {}", srv.bootstrap_token());
+        let (st, _) = super::http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/wallet/setup",
+            &[("Authorization", boot_bearer.as_str())],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 401);
+        let (st, _) = super::http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/wallet/setup",
+            &[("X-Mastercoin-Session", srv.bootstrap_token())],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 401);
+
+        // Correct session token via Bearer and via X-Mastercoin-Session -> not 401.
+        let auth = format!("Bearer {}", srv.session_token());
+        let (st, _) = super::http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/wallet/setup",
+            &[("Authorization", auth.as_str())],
+            None,
+        )
+        .unwrap();
+        assert_ne!(st, 401);
+        let (st, _) = super::http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/wallet/setup",
+            &[("X-Mastercoin-Session", srv.session_token())],
+            None,
+        )
+        .unwrap();
+        assert_ne!(st, 401);
+
+        // MSC-HIGH-06: unauthenticated GET / and GET /index.html MUST NOT mint Set-Cookie.
+        for path in ["/", "/index.html"] {
+            let resp = send_raw(&format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                path, srv.listen_addr
+            ));
+            assert!(resp.starts_with("HTTP/1.1 200"), "path {path} got: {resp}");
+            assert!(
+                !resp.to_ascii_lowercase().contains("set-cookie:"),
+                "unauthenticated GET {path} must never mint Set-Cookie: {resp}"
+            );
+        }
+
+        // Invalid / empty / duplicate / session-as-bootstrap attempts fail with 401,
+        // emit no Set-Cookie, and do not consume the valid bootstrap token.
+        for bad_target in [
+            "/?bootstrap=".to_string(),
+            "/?bootstrap=0000000000000000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            format!("/?bootstrap={}", srv.session_token()),
+            format!(
+                "/?bootstrap={}&bootstrap={}",
+                srv.bootstrap_token(),
+                srv.bootstrap_token()
+            ),
+            "/index.html?bootstrap=wrong".to_string(),
+        ] {
+            let resp = send_raw(&format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                bad_target, srv.listen_addr
+            ));
+            assert!(resp.starts_with("HTTP/1.1 401"), "target {bad_target} got: {resp}");
+            assert!(
+                !resp.to_ascii_lowercase().contains("set-cookie:"),
+                "failed bootstrap must never mint Set-Cookie: {resp}"
+            );
+        }
+
+        // Cross-site / cross-origin bootstrap request is rejected with 403 and does not consume token.
+        let cross_site = send_raw(&format!(
+            "GET /?bootstrap={} HTTP/1.1\r\nHost: {}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+            srv.bootstrap_token(),
+            srv.listen_addr
+        ));
+        assert!(cross_site.starts_with("HTTP/1.1 403"), "got: {cross_site}");
+        assert!(!cross_site.to_ascii_lowercase().contains("set-cookie:"));
+
+        // Valid one-time bootstrap exchange returns 303 -> / with HttpOnly SameSite=Strict cookie.
+        let boot_resp = send_raw(&format!(
+            "GET /?bootstrap={} HTTP/1.1\r\nHost: {}\r\nSec-Fetch-Site: none\r\nConnection: close\r\n\r\n",
+            srv.bootstrap_token(),
+            srv.listen_addr
+        ));
+        assert!(boot_resp.starts_with("HTTP/1.1 303"), "got: {boot_resp}");
+        assert!(boot_resp.contains("Location: /\r\n"), "got: {boot_resp}");
+        assert!(
+            boot_resp.contains("Referrer-Policy: no-referrer\r\n"),
+            "got: {boot_resp}"
+        );
+        assert!(
+            boot_resp.contains("Set-Cookie: mastercoin_session="),
+            "got: {boot_resp}"
+        );
+        assert!(boot_resp.contains("HttpOnly"), "got: {boot_resp}");
+        assert!(boot_resp.contains("SameSite=Strict"), "got: {boot_resp}");
+
+        // Cookie minted by bootstrap authenticates API calls.
+        let cookie_pair = boot_resp
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: "))
+            .and_then(|v| v.split(';').next())
+            .unwrap()
+            .to_string();
+        let (st, _) = super::http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/wallet/setup",
+            &[("Cookie", cookie_pair.as_str())],
+            None,
+        )
+        .unwrap();
+        assert_ne!(st, 401);
+
+        // Replaying the same bootstrap token on / or /index.html MUST fail closed (401, no cookie).
+        for replay_path in ["/", "/index.html"] {
+            let replay = send_raw(&format!(
+                "GET {}?bootstrap={} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                replay_path,
+                srv.bootstrap_token(),
+                srv.listen_addr
+            ));
+            assert!(
+                replay.starts_with("HTTP/1.1 401"),
+                "replayed bootstrap on {replay_path} must fail with 401, got: {replay}"
+            );
+            assert!(
+                !replay.to_ascii_lowercase().contains("set-cookie:"),
+                "replayed bootstrap must never mint Set-Cookie: {replay}"
+            );
+        }
+
+        // Missing Host -> 403; loopback Host on the wrong port -> 403.
+        for raw in [
+            "GET /api/v1/health HTTP/1.1\r\nConnection: close\r\n\r\n".to_string(),
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n"
+                .to_string(),
+            "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        ] {
+            let resp = send_raw(&raw);
+            assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+        }
+    }
+
+    #[test]
+    fn wallet_backup_guard_sets_0600_and_rolls_back_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin-desktop-bak-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("signet-shielded.mcw");
+        let bak_path = dir.join("signet-shielded.mcw.bak");
+
+        // Start with loose 0644 permissions on Unix to verify backup staging tightens to 0600.
+        std::fs::write(&wallet_path, b"original-encrypted-mcw-payload").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wallet_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // 1. Uncommitted guard rolls back atomically on Drop (even over a partial replacement file).
+        {
+            let _guard = WalletBackupGuard::stage(&wallet_path).unwrap();
+            assert!(!wallet_path.exists(), "wallet should be moved aside to .bak");
+            assert!(bak_path.is_file(), ".bak should exist after stage");
+            assert_eq!(
+                std::fs::read(&bak_path).unwrap(),
+                b"original-encrypted-mcw-payload"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, ".bak must have 0600 permissions, got {:o}", mode);
+            }
+            // Simulate a half-written new wallet created before import failure.
+            std::fs::write(&wallet_path, b"corrupt-partial-import").unwrap();
+        }
+        assert!(
+            !bak_path.exists(),
+            ".bak must be renamed back to wallet_path on rollback"
+        );
+        assert_eq!(
+            std::fs::read(&wallet_path).unwrap(),
+            b"original-encrypted-mcw-payload"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&wallet_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "restored wallet must retain 0600 permissions, got {:o}",
+                mode
+            );
+        }
+
+        // 2. Committed guard removes .bak and preserves the newly imported wallet.
+        {
+            let mut guard = WalletBackupGuard::stage(&wallet_path).unwrap();
+            assert!(bak_path.is_file());
+            std::fs::write(&wallet_path, b"new-imported-mcw-payload").unwrap();
+            guard.commit();
+            assert!(!bak_path.exists(), ".bak must be removed on commit");
+        }
+        assert_eq!(
+            std::fs::read(&wallet_path).unwrap(),
+            b"new-imported-mcw-payload"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallet_import_restores_0600_backup_on_spawn_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin-desktop-import-rollback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("signet-shielded.mcw");
+        let bak_path = dir.join("signet-shielded.mcw.bak");
+        std::fs::write(&wallet_path, b"existing-encrypted-mcw1-wallet-bytes").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wallet_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Force deterministic failure inside spawn_shielded_wallet_child (.onion pool without SOCKS5)
+        // AFTER atomic backup staging, verifying rollback restores the original wallet with 0600 mode.
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network: "signet".to_string(),
+            shielded_addr: "127.0.0.1:1".parse().unwrap(),
+            shielded_wallet_file: Some(wallet_path.clone()),
+            pool_addr: "invalid.onion:18700".to_string(),
+            socks5_proxy: None,
+            ..DesktopConfig::default()
+        };
+        let srv = spawn_desktop_server(cfg).unwrap();
+
+        let body = r#"{
+            "passphrase": "strong-local-passphrase",
+            "confirm_overwrite": true,
+            "recovery_phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        }"#;
+        let (st, resp) =
+            http_forward(srv.listen_addr, "POST", "/api/v1/wallet/import", &[], Some(body)).unwrap();
+        assert_eq!(st, 500, "expected spawn failure 500, got {st}: {resp}");
+
+        assert!(
+            !bak_path.exists(),
+            ".bak must not be left behind after import failure rollback"
+        );
+        assert_eq!(
+            std::fs::read(&wallet_path).unwrap(),
+            b"existing-encrypted-mcw1-wallet-bytes",
+            "original wallet bytes must be preserved on import failure"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&wallet_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "rolled-back wallet must have 0600 permissions, got {:o}",
+                mode
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
