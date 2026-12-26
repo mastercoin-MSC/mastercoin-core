@@ -81,7 +81,9 @@ pub const FRI_FOLD_AIR_WIDTH: usize = F_MID_FIN + 5;
 
 const _: () = assert!(FRI_FOLD_AIR_WIDTH == 156);
 
-// Periodic columns.
+// Periodic columns: schedule flags + pinned per-round & per-quotient public inputs
+// so a malicious prover cannot forge beta, coset points, query position, sibling
+// evaluations, or quotient chunks/coefficients.
 pub const PF_FOLD2: usize = 0;
 pub const PF_FOLD8: usize = 1;
 pub const PF_QUOT: usize = 2;
@@ -90,9 +92,14 @@ pub const PF_CHECK_INIT: usize = 4;
 pub const PF_CHECK_FINAL: usize = 5;
 pub const PF_INIT: usize = 6; // [5]
 pub const PF_FINAL: usize = PF_INIT + 5; // [5]
-pub const FRI_FOLD_NUM_PERIODIC: usize = PF_FINAL + 5;
+pub const PF_BETA: usize = PF_FINAL + 5; // [5] round beta (fold) or coeff (quotient)
+pub const PF_XS: usize = PF_BETA + 5; // [8] pinned coset points on fold rows
+pub const PF_ONEHOT: usize = PF_XS + 8; // [8] pinned one-hot query position on fold rows
+pub const PF_PIN_LEAF: usize = PF_ONEHOT + 8; // [8] 1 on pinned sibling slots (or slot 0 on quot)
+pub const PF_LEAF: usize = PF_PIN_LEAF + 8; // [40] pinned sibling evals (or chunk at slot 0)
+pub const FRI_FOLD_NUM_PERIODIC: usize = PF_LEAF + 40;
 
-const _: () = assert!(FRI_FOLD_NUM_PERIODIC == 16);
+const _: () = assert!(FRI_FOLD_NUM_PERIODIC == 85);
 
 /// Public inputs: `PROTO_V3_AGG_0/1` (2) + net (1) + num_chains (1) +
 /// total_steps (1) + 16 `u16` limbs of the SHA-256 claim digest = 21.
@@ -156,19 +163,32 @@ pub struct FriQuotientOpening {
     pub recomposed: Challenge,
 }
 
+/// Public claim for one FRI fold round: everything the verifier binds
+/// from Fiat-Shamir and MMCS openings (`log_arity`, `beta`, coset
+/// `points`, `position`, and the `arity - 1` `siblings` in slot order
+/// excluding `position`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FriFoldRoundClaim {
+    pub log_arity: usize,
+    pub beta: Challenge,
+    pub points: Vec<Val>,
+    pub position: usize,
+    pub siblings: Vec<Challenge>,
+}
+
 /// Public claim for one fold chain inside [`FriFoldBatchClaim`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FriFoldChainClaim {
     pub initial: Challenge,
     pub final_value: Challenge,
-    pub log_arities: Vec<usize>,
+    pub rounds: Vec<FriFoldRoundClaim>,
 }
 
 /// Public claim for one outer `FriFoldAir` proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FriFoldBatchClaim {
     pub chains: Vec<FriFoldChainClaim>,
-    pub quotient_chunks: usize,
+    pub quotient_steps: Vec<FriQuotientStep>,
     pub recomposed: Challenge,
 }
 
@@ -310,18 +330,53 @@ pub fn verify_fri_quotient_opening_native(
     Ok(())
 }
 
-fn fri_fold_total_steps(claim: &FriFoldBatchClaim) -> Option<usize> {
-    if claim.chains.is_empty() || claim.quotient_chunks == 0 {
+fn validate_round_claim(r: &FriFoldRoundClaim) -> Option<usize> {
+    if r.log_arity != 1 && r.log_arity != 3 {
         return None;
     }
-    let mut total = claim.quotient_chunks;
-    for c in &claim.chains {
-        if c.log_arities.is_empty()
-            || c.log_arities.iter().any(|&a| a != 1 && a != 3)
+    let arity = 1usize << r.log_arity;
+    if r.points.len() != arity
+        || r.position >= arity
+        || r.siblings.len() + 1 != arity
+    {
+        return None;
+    }
+    for k in (0..arity).step_by(2) {
+        if r.points[k] == Val::ZERO || r.points[k + 1] != -r.points[k] {
+            return None;
+        }
+    }
+    if arity == 8 {
+        let x2_0 = r.points[0] * r.points[0];
+        let x2_1 = r.points[4] * r.points[4];
+        if x2_0 == Val::ZERO
+            || x2_1 == Val::ZERO
+            || r.points[2] * r.points[2] != -x2_0
+            || r.points[6] * r.points[6] != -x2_1
+            || x2_1 * x2_1 != -(x2_0 * x2_0)
         {
             return None;
         }
-        total = total.checked_add(c.log_arities.len())?;
+    }
+    Some(arity)
+}
+
+fn fri_fold_total_steps(claim: &FriFoldBatchClaim) -> Option<usize> {
+    if claim.chains.is_empty() || claim.quotient_steps.is_empty() {
+        return None;
+    }
+    let mut total = claim.quotient_steps.len();
+    if total > MAX_FRI_FOLD_STEPS {
+        return None;
+    }
+    for c in &claim.chains {
+        if c.rounds.is_empty() {
+            return None;
+        }
+        for round in &c.rounds {
+            validate_round_claim(round)?;
+        }
+        total = total.checked_add(c.rounds.len())?;
         if total > MAX_FRI_FOLD_STEPS {
             return None;
         }
@@ -349,18 +404,38 @@ pub fn build_fri_fold_public_inputs(
     pre.extend_from_slice(&(claim.chains.len() as u32).to_be_bytes());
     pre.extend_from_slice(&(total as u32).to_be_bytes());
     for c in &claim.chains {
-        pre.extend_from_slice(&(c.log_arities.len() as u32).to_be_bytes());
-        for &a in &c.log_arities {
-            pre.extend_from_slice(&(a as u32).to_be_bytes());
-        }
+        pre.extend_from_slice(&(c.rounds.len() as u32).to_be_bytes());
         for w in challenge_to_basis(&c.initial) {
             pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
         }
         for w in challenge_to_basis(&c.final_value) {
             pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
         }
+        for rd in &c.rounds {
+            pre.extend_from_slice(&(rd.log_arity as u32).to_be_bytes());
+            pre.extend_from_slice(&(rd.position as u32).to_be_bytes());
+            for w in challenge_to_basis(&rd.beta) {
+                pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
+            }
+            for &p in &rd.points {
+                pre.extend_from_slice(&p.as_canonical_u32().to_be_bytes());
+            }
+            for sib in &rd.siblings {
+                for w in challenge_to_basis(sib) {
+                    pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
+                }
+            }
+        }
     }
-    pre.extend_from_slice(&(claim.quotient_chunks as u32).to_be_bytes());
+    pre.extend_from_slice(&(claim.quotient_steps.len() as u32).to_be_bytes());
+    for step in &claim.quotient_steps {
+        for w in challenge_to_basis(&step.chunk) {
+            pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
+        }
+        for w in challenge_to_basis(&step.coeff) {
+            pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
+        }
+    }
     for w in challenge_to_basis(&claim.recomposed) {
         pre.extend_from_slice(&w.as_canonical_u32().to_be_bytes());
     }
@@ -384,43 +459,74 @@ pub fn build_fri_fold_periodic_columns(
     let mut cols = vec![vec![Val::ZERO; height]; FRI_FOLD_NUM_PERIODIC];
     let mut r = 0usize;
     // Quotient recomposition segment first.
-    for i in 0..claim.quotient_chunks {
+    let q_len = claim.quotient_steps.len();
+    for (i, step) in claim.quotient_steps.iter().enumerate() {
         cols[PF_QUOT][r] = Val::ONE;
-        if i + 1 < claim.quotient_chunks {
+        cols[PF_PIN_LEAF][r] = Val::ONE;
+        let chunk_b = challenge_to_basis(&step.chunk);
+        let coeff_b = challenge_to_basis(&step.coeff);
+        for j in 0..5 {
+            cols[PF_LEAF + j][r] = chunk_b[j];
+            cols[PF_BETA + j][r] = coeff_b[j];
+        }
+        if i + 1 < q_len {
             cols[PF_CHAIN][r] = Val::ONE;
         }
         if i == 0 {
             cols[PF_CHECK_INIT][r] = Val::ONE;
         }
-        if i + 1 == claim.quotient_chunks {
+        if i + 1 == q_len {
             cols[PF_CHECK_FINAL][r] = Val::ONE;
+            let rec_b = challenge_to_basis(&claim.recomposed);
             for j in 0..5 {
-                cols[PF_FINAL + j][r] = challenge_to_basis(&claim.recomposed)[j];
+                cols[PF_FINAL + j][r] = rec_b[j];
             }
         }
         r += 1;
     }
     // One contiguous segment per fold chain.
     for c in &claim.chains {
-        for (idx, &log_arity) in c.log_arities.iter().enumerate() {
-            if log_arity == 1 {
+        for (idx, rd) in c.rounds.iter().enumerate() {
+            let arity = 1usize << rd.log_arity;
+            if rd.log_arity == 1 {
                 cols[PF_FOLD2][r] = Val::ONE;
             } else {
                 cols[PF_FOLD8][r] = Val::ONE;
             }
-            if idx + 1 < c.log_arities.len() {
+            let beta_b = challenge_to_basis(&rd.beta);
+            for j in 0..5 {
+                cols[PF_BETA + j][r] = beta_b[j];
+            }
+            for k in 0..arity {
+                cols[PF_XS + k][r] = rd.points[k];
+            }
+            cols[PF_ONEHOT + rd.position][r] = Val::ONE;
+            let mut sib_iter = rd.siblings.iter();
+            for k in 0..arity {
+                if k != rd.position {
+                    let sib = sib_iter.next().ok_or(LedgerError::InvalidPrivateStatement)?;
+                    cols[PF_PIN_LEAF + k][r] = Val::ONE;
+                    let sib_b = challenge_to_basis(sib);
+                    for j in 0..5 {
+                        cols[PF_LEAF + k * 5 + j][r] = sib_b[j];
+                    }
+                }
+            }
+            if idx + 1 < c.rounds.len() {
                 cols[PF_CHAIN][r] = Val::ONE;
             }
             if idx == 0 {
                 cols[PF_CHECK_INIT][r] = Val::ONE;
+                let init_b = challenge_to_basis(&c.initial);
                 for j in 0..5 {
-                    cols[PF_INIT + j][r] = challenge_to_basis(&c.initial)[j];
+                    cols[PF_INIT + j][r] = init_b[j];
                 }
             }
-            if idx + 1 == c.log_arities.len() {
+            if idx + 1 == c.rounds.len() {
                 cols[PF_CHECK_FINAL][r] = Val::ONE;
+                let fin_b = challenge_to_basis(&c.final_value);
                 for j in 0..5 {
-                    cols[PF_FINAL + j][r] = challenge_to_basis(&c.final_value)[j];
+                    cols[PF_FINAL + j][r] = fin_b[j];
                 }
             }
             r += 1;
@@ -512,10 +618,16 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for FriFoldAir {
         let mid_fin: [E<AB>; 5] = core::array::from_fn(|j| v(F_MID_FIN + j));
         let inv_two = E::<AB>::from(Val::new(1_006_632_961));
 
-        // One-hot position of `cur` inside the leaves (fold rows only).
+        // One-hot position of `cur` inside the leaves (fold rows only),
+        // pinned to the public query position `PF_ONEHOT` and closing the
+        // arity-2 domain escape (`PF_FOLD2` forces slots 2..8 == 0).
         for k in 0..8 {
             let o = v(F_ONEHOT + k);
             builder.assert_zero(o.clone() * (E::<AB>::ONE - o.clone()));
+            builder.assert_zero(is_fold.clone() * (o.clone() - per(PF_ONEHOT + k)));
+        }
+        for k in 2..8 {
+            builder.assert_zero(is_fold2.clone() * v(F_ONEHOT + k));
         }
         let mut sum_o = E::<AB>::ZERO;
         for k in 0..8 {
@@ -529,6 +641,27 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for FriFoldAir {
                 builder.assert_zero(
                     is_fold.clone() * o.clone() * (lf[j].clone() - cur[j].clone()),
                 );
+            }
+        }
+
+        // Pin public `beta` (fold rows) / `coeff` (quotient rows), coset domain
+        // points `F_XS`, and sibling evaluations / quotient chunks `F_LEAF` via
+        // periodic columns (all strictly degree 2).
+        let is_active = is_fold.clone() + is_quot.clone();
+        for j in 0..5 {
+            builder.assert_zero(is_active.clone() * (beta[j].clone() - per(PF_BETA + j)));
+        }
+        for k in 0..2 {
+            builder.assert_zero(is_fold.clone() * (v(F_XS + k) - per(PF_XS + k)));
+        }
+        for k in 2..8 {
+            builder.assert_zero(is_fold8.clone() * (v(F_XS + k) - per(PF_XS + k)));
+        }
+        for k in 0..8 {
+            let pin = per(PF_PIN_LEAF + k);
+            let lf = leaf(k);
+            for j in 0..5 {
+                builder.assert_zero(pin.clone() * (lf[j].clone() - per(PF_LEAF + k * 5 + j)));
             }
         }
 
@@ -668,23 +801,36 @@ pub fn build_fri_fold_air_trace(
     let mut chains = Vec::with_capacity(fold_openings.len());
     for op in fold_openings {
         verify_fri_fold_opening_native(op)?;
-        let mut log_arities = Vec::with_capacity(op.rounds.len());
+        let mut rounds = Vec::with_capacity(op.rounds.len());
         for round in &op.rounds {
-            log_arities.push(match round.evals.len() {
+            let log_arity = match round.evals.len() {
                 2 => 1usize,
                 8 => 3usize,
                 _ => return Err(LedgerError::InvalidStarkProof),
+            };
+            let mut siblings = Vec::with_capacity(round.evals.len() - 1);
+            for (slot, &eval) in round.evals.iter().enumerate() {
+                if slot != round.position {
+                    siblings.push(eval);
+                }
+            }
+            rounds.push(FriFoldRoundClaim {
+                log_arity,
+                beta: round.beta,
+                points: round.points.clone(),
+                position: round.position,
+                siblings,
             });
         }
         chains.push(FriFoldChainClaim {
             initial: op.initial,
             final_value: op.final_value,
-            log_arities,
+            rounds,
         });
     }
     let claim = FriFoldBatchClaim {
         chains,
-        quotient_chunks: quotient_opening.steps.len(),
+        quotient_steps: quotient_opening.steps.clone(),
         recomposed: quotient_opening.recomposed,
     };
     let height = fri_fold_trace_height(&claim).ok_or(LedgerError::InvalidPrivateStatement)?;

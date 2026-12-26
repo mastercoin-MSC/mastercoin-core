@@ -193,4 +193,35 @@ fn duplex_sponge_air_verifies_real_multi_user_p3i3_transcripts_and_rejects_tampe
         verify_duplex_sponge_batch(net, &[&huge], &agg_proof).unwrap_err(),
         LedgerError::InvalidPrivateStatement
     );
+
+    // 6. Non-canonical pure squeeze (`num_absorbed == 0` with non-zero `absorb_rate`) is rejected.
+    let mut non_canon_squeeze = t1.steps.clone();
+    if let Some(sq) = non_canon_squeeze.iter_mut().find(|s| s.num_absorbed == 0) {
+        sq.absorb_rate[0] = Val::ONE;
+        assert_eq!(
+            execute_duplex_sponge_native(&non_canon_squeeze).unwrap_err(),
+            LedgerError::InvalidPrivateStatement
+        );
+        assert_eq!(
+            verify_duplex_sponge_batch(net, &[&non_canon_squeeze, &t2.steps], &agg_proof)
+                .unwrap_err(),
+            LedgerError::InvalidPrivateStatement
+        );
+    } else {
+        let mut fake = [Val::ZERO; 16];
+        fake[0] = Val::ONE;
+        let bad_step = [DuplexSpongeStep {
+            num_absorbed: 0,
+            absorb_rate: fake,
+            check_output_rate: None,
+        }];
+        assert_eq!(
+            execute_duplex_sponge_native(&bad_step).unwrap_err(),
+            LedgerError::InvalidPrivateStatement
+        );
+        assert_eq!(
+            verify_duplex_sponge_batch(net, &[&bad_step], &agg_proof).unwrap_err(),
+            LedgerError::InvalidPrivateStatement
+        );
+    }
 }

@@ -79,8 +79,9 @@ pub use recursive_fri_air::{
     prove_fri_fold_batch, tree_fold_native, verify_fri_fold_batch,
     verify_fri_fold_opening_native, verify_fri_fold_round_native,
     verify_fri_quotient_opening_native, FriFoldAir, FriFoldBatchClaim, FriFoldChainClaim,
-    FriFoldExtraction, FriFoldOpening, FriFoldRound, FriQuotientOpening, FriQuotientStep,
-    FRI_FOLD_AIR_WIDTH, FRI_FOLD_NUM_PERIODIC, FRI_FOLD_PUBLIC_INPUTS_LEN, MAX_FRI_FOLD_STEPS,
+    FriFoldExtraction, FriFoldOpening, FriFoldRound, FriFoldRoundClaim, FriQuotientOpening,
+    FriQuotientStep, FRI_FOLD_AIR_WIDTH, FRI_FOLD_NUM_PERIODIC, FRI_FOLD_PUBLIC_INPUTS_LEN,
+    MAX_FRI_FOLD_STEPS,
 };
 pub use recursive_ood_air::{
     extract_inner_ood_claim, prove_recursive_ood_batch, verify_ood_claim_native,

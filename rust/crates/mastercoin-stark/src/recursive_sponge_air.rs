@@ -130,6 +130,44 @@ impl Permutation<Poseidon2State> for RecordingPoseidon2 {
 
 impl CryptographicPermutation<Poseidon2State> for RecordingPoseidon2 {}
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+impl Permutation<[p3_baby_bear::PackedBabyBearNeon; W]> for RecordingPoseidon2 {
+    fn permute_mut(&self, input: &mut [p3_baby_bear::PackedBabyBearNeon; W]) {
+        self.inner.permute_mut(input);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+impl CryptographicPermutation<[p3_baby_bear::PackedBabyBearNeon; W]> for RecordingPoseidon2 {}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512f")
+))]
+impl Permutation<[p3_baby_bear::PackedBabyBearAVX2; W]> for RecordingPoseidon2 {
+    fn permute_mut(&self, input: &mut [p3_baby_bear::PackedBabyBearAVX2; W]) {
+        self.inner.permute_mut(input);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512f")
+))]
+impl CryptographicPermutation<[p3_baby_bear::PackedBabyBearAVX2; W]> for RecordingPoseidon2 {}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+impl Permutation<[p3_baby_bear::PackedBabyBearAVX512; W]> for RecordingPoseidon2 {
+    fn permute_mut(&self, input: &mut [p3_baby_bear::PackedBabyBearAVX512; W]) {
+        self.inner.permute_mut(input);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+impl CryptographicPermutation<[p3_baby_bear::PackedBabyBearAVX512; W]> for RecordingPoseidon2 {}
+
 /// Replay the **entire** `p3-uni-stark = "=0.8.0"` + `HidingFriPcs` verification
 /// of a real `P3I3` inner proof over a recording `DuplexChallenger`, capturing
 /// every single `Poseidon2BabyBear<24>` duplexing step from initial `[0; 24]`
@@ -355,16 +393,14 @@ pub fn execute_duplex_sponge_native(
     let mut state: Poseidon2State = [Val::ZERO; W];
     for step in steps {
         let k = usize::from(step.num_absorbed);
-        if k > SPONGE_RATE {
+        if k > SPONGE_RATE
+            || step.absorb_rate[k..SPONGE_RATE]
+                .iter()
+                .any(|&v| v != Val::ZERO)
+        {
             return Err(LedgerError::InvalidPrivateStatement);
         }
         if k > 0 {
-            if step.absorb_rate[k..SPONGE_RATE]
-                .iter()
-                .any(|&v| v != Val::ZERO)
-            {
-                return Err(LedgerError::InvalidPrivateStatement);
-            }
             state[..SPONGE_RATE].copy_from_slice(&step.absorb_rate);
             state[SPONGE_RATE] += Val::from_u8(step.num_absorbed);
         }
@@ -425,10 +461,9 @@ pub fn build_sponge_public_inputs(
         for s in *t {
             let k = usize::from(s.num_absorbed);
             if k > SPONGE_RATE
-                || (k > 0
-                    && s.absorb_rate[k..SPONGE_RATE]
-                        .iter()
-                        .any(|&v| v != Val::ZERO))
+                || s.absorb_rate[k..SPONGE_RATE]
+                    .iter()
+                    .any(|&v| v != Val::ZERO)
             {
                 return Err(LedgerError::InvalidPrivateStatement);
             }
@@ -673,10 +708,9 @@ pub fn build_sponge_air_trace(
         for step in *t {
             let k = usize::from(step.num_absorbed);
             if k > SPONGE_RATE
-                || (k > 0
-                    && step.absorb_rate[k..SPONGE_RATE]
-                        .iter()
-                        .any(|&v| v != Val::ZERO))
+                || step.absorb_rate[k..SPONGE_RATE]
+                    .iter()
+                    .any(|&v| v != Val::ZERO)
             {
                 return Err(LedgerError::InvalidPrivateStatement);
             }

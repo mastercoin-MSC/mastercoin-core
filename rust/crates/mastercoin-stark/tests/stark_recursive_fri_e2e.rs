@@ -13,22 +13,26 @@ use std::time::Instant;
 use mastercoin_ledger_core::{
     LedgerError, LedgerNetwork, PrivateDeltaMode, BABY_BEAR_P, MAX_STARK_BATCH_PROOF_BYTES,
 };
-use mastercoin_stark::config::{Challenge, Val};
-use mastercoin_stark::ext5_air::basis_to_challenge;
+use mastercoin_stark::config::{batch_prover_config, Challenge, Val};
+use mastercoin_stark::ext5_air::{basis_to_challenge, challenge_to_basis};
 use mastercoin_stark::poseidon2::empty_root;
 use mastercoin_stark::recursive_fri_air::{
-    FRI_FOLD_AIR_WIDTH, FRI_FOLD_NUM_PERIODIC, FRI_FOLD_PUBLIC_INPUTS_LEN,
+    build_fri_fold_air_trace, build_fri_fold_public_inputs, F_BETA, F_BETA2, F_BETA4, F_CUR,
+    F_INV_L1, F_L1, F_LEAF, F_MID_L1, F_ONEHOT, F_XS, F_YNEXT, FRI_FOLD_AIR_WIDTH,
+    FRI_FOLD_NUM_PERIODIC, FRI_FOLD_PUBLIC_INPUTS_LEN,
 };
 use mastercoin_stark::{
     extract_real_inner_fri_fold_chains, fold_binary_native, fri_fold_trace_height,
     keypair_from_seed, prove_fri_fold_batch, prove_inner_private_transfer,
     tree_fold_native, verify_fri_fold_batch, verify_fri_fold_opening_native,
     FriFoldAir, FriFoldBatchClaim, FriFoldChainClaim, FriFoldOpening, FriFoldRound,
-    FriQuotientOpening, FriQuotientStep, InputNoteWitness, OutputNoteWitness, StarkDigest,
-    TransferWitness, MAX_FRI_FOLD_STEPS,
+    FriFoldRoundClaim, FriQuotientOpening, FriQuotientStep, InputNoteWitness, OutputNoteWitness,
+    StarkDigest, TransferWitness, MAX_FRI_FOLD_STEPS,
 };
+use bincode::Options;
 use p3_air::symbolic::AirLayout;
-use p3_field::{PrimeCharacteristicRing, TwoAdicField};
+use p3_field::{Field, PrimeCharacteristicRing, TwoAdicField};
+use p3_matrix::dense::RowMajorMatrix;
 use p3_uni_stark::get_log_num_quotient_chunks;
 
 fn ch(v: [u32; 5]) -> Challenge {
@@ -213,6 +217,179 @@ fn fri_fold_air_synthetic_binary_arity8_and_quotient_prove_verify_and_tamper() {
         verify_fri_fold_batch(net, &bad_q, &proof_bytes).unwrap_err(),
         LedgerError::InvalidStarkProof
     );
+
+    // Verifier-side claim tampering on pinned round/quotient inputs is rejected!
+    let mut bad_claim_beta = claim.clone();
+    bad_claim_beta.chains[0].rounds[0].beta += Challenge::ONE;
+    assert_eq!(
+        verify_fri_fold_batch(net, &bad_claim_beta, &proof_bytes).unwrap_err(),
+        LedgerError::InvalidStarkProof
+    );
+    let mut bad_claim_sib = claim.clone();
+    bad_claim_sib.chains[0].rounds[0].siblings[0] += Challenge::ONE;
+    assert_eq!(
+        verify_fri_fold_batch(net, &bad_claim_sib, &proof_bytes).unwrap_err(),
+        LedgerError::InvalidStarkProof
+    );
+    let mut bad_claim_pos = claim.clone();
+    bad_claim_pos.chains[0].rounds[0].position = 1;
+    assert_eq!(
+        verify_fri_fold_batch(net, &bad_claim_pos, &proof_bytes).unwrap_err(),
+        LedgerError::InvalidStarkProof
+    );
+    let mut bad_claim_qchunk = claim.clone();
+    bad_claim_qchunk.quotient_steps[0].chunk += Challenge::ONE;
+    assert_eq!(
+        verify_fri_fold_batch(net, &bad_claim_qchunk, &proof_bytes).unwrap_err(),
+        LedgerError::InvalidStarkProof
+    );
+}
+
+fn put_ext(values: &mut [Val], row: usize, col: usize, x: &Challenge) {
+    let coeffs = challenge_to_basis(x);
+    for j in 0..5 {
+        values[row * FRI_FOLD_AIR_WIDTH + col + j] = coeffs[j];
+    }
+}
+
+fn raw_prove_forged_trace(
+    net: LedgerNetwork,
+    claim: &FriFoldBatchClaim,
+    trace: RowMajorMatrix<Val>,
+) -> Vec<u8> {
+    let pi_u32 = build_fri_fold_public_inputs(net, claim).unwrap();
+    let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
+    let air = FriFoldAir::new(claim).unwrap();
+    let config = batch_prover_config();
+    let proof = p3_uni_stark::prove(&config, &air, trace, &pi).unwrap();
+    bincode::options()
+        .with_fixint_encoding()
+        .serialize(&proof)
+        .unwrap()
+}
+
+#[test]
+fn fri_fold_air_rejects_all_three_direct_prover_forgery_vectors() {
+    let net = LedgerNetwork::Signet;
+    let (openings, quotient) = synthetic_openings();
+    let (honest_claim, honest_trace) = build_fri_fold_air_trace(&openings, &quotient).unwrap();
+
+    // Forgery Vector 1: Arbitrary `recomposed` forged via `F_LEAF[0] = forged_recomposed, F_BETA = 1`
+    // directly bypassing `prove_fri_fold_batch`.
+    {
+        let mut forged_claim = honest_claim.clone();
+        forged_claim.recomposed += Challenge::ONE;
+        let mut vals = honest_trace.values.clone();
+        // Quotient rows are 0 and 1. Overwrite row 0 to jump straight to forged_claim.recomposed.
+        put_ext(&mut vals, 0, F_LEAF, &forged_claim.recomposed);
+        put_ext(&mut vals, 0, F_BETA, &Challenge::ONE);
+        put_ext(&mut vals, 0, F_CUR, &Challenge::ZERO);
+        put_ext(&mut vals, 0, F_MID_L1, &forged_claim.recomposed);
+        put_ext(&mut vals, 0, F_YNEXT, &forged_claim.recomposed);
+        // Row 1 adds 0 * 0 = 0.
+        put_ext(&mut vals, 1, F_LEAF, &Challenge::ZERO);
+        put_ext(&mut vals, 1, F_BETA, &Challenge::ZERO);
+        put_ext(&mut vals, 1, F_CUR, &forged_claim.recomposed);
+        put_ext(&mut vals, 1, F_MID_L1, &Challenge::ZERO);
+        put_ext(&mut vals, 1, F_YNEXT, &forged_claim.recomposed);
+
+        let forged_proof = raw_prove_forged_trace(
+            net,
+            &forged_claim,
+            RowMajorMatrix::new(vals, FRI_FOLD_AIR_WIDTH),
+        );
+        assert_eq!(
+            verify_fri_fold_batch(net, &forged_claim, &forged_proof).unwrap_err(),
+            LedgerError::InvalidStarkProof,
+            "Forgery Vector 1 (fabricated quotient chunk/coeff) MUST be rejected by FriFoldAir"
+        );
+    }
+
+    // Forgery Vector 2: Arbitrary `initial -> final_value` forged with `F_BETA = 0` and fake siblings.
+    {
+        let mut forged_claim = honest_claim.clone();
+        forged_claim.chains[0].final_value += Challenge::ONE;
+        let target = forged_claim.chains[0].final_value;
+        let mut vals = honest_trace.values.clone();
+        // Chain 0 occupies rows 2 (round 0, arity 2) and 3 (round 1, arity 2).
+        // Round 0: cur = initial, beta = 0, leaf0 = cur, leaf1 = -cur => ynext = 0.
+        let init = forged_claim.chains[0].initial;
+        let neg_init = Challenge::ZERO - init;
+        put_ext(&mut vals, 2, F_BETA, &Challenge::ZERO);
+        put_ext(&mut vals, 2, F_BETA2, &Challenge::ZERO);
+        put_ext(&mut vals, 2, F_BETA4, &Challenge::ZERO);
+        put_ext(&mut vals, 2, F_CUR, &init);
+        put_ext(&mut vals, 2, F_LEAF, &init);
+        put_ext(&mut vals, 2, F_LEAF + 5, &neg_init);
+        put_ext(&mut vals, 2, F_MID_L1, &Challenge::ZERO);
+        put_ext(&mut vals, 2, F_L1, &Challenge::ZERO);
+        put_ext(&mut vals, 2, F_YNEXT, &Challenge::ZERO);
+        for k in 0..8 {
+            vals[2 * FRI_FOLD_AIR_WIDTH + F_ONEHOT + k] = if k == 0 { Val::ONE } else { Val::ZERO };
+        }
+        // Round 1: cur = 0, beta = 0, leaf0 = 0, leaf1 = 2 * target => ynext = target.
+        let two_target = target + target;
+        put_ext(&mut vals, 3, F_BETA, &Challenge::ZERO);
+        put_ext(&mut vals, 3, F_CUR, &Challenge::ZERO);
+        put_ext(&mut vals, 3, F_LEAF, &Challenge::ZERO);
+        put_ext(&mut vals, 3, F_LEAF + 5, &two_target);
+        put_ext(&mut vals, 3, F_MID_L1, &Challenge::ZERO);
+        put_ext(&mut vals, 3, F_L1, &target);
+        put_ext(&mut vals, 3, F_YNEXT, &target);
+        for k in 0..8 {
+            vals[3 * FRI_FOLD_AIR_WIDTH + F_ONEHOT + k] = if k == 0 { Val::ONE } else { Val::ZERO };
+        }
+
+        let forged_proof = raw_prove_forged_trace(
+            net,
+            &forged_claim,
+            RowMajorMatrix::new(vals, FRI_FOLD_AIR_WIDTH),
+        );
+        assert_eq!(
+            verify_fri_fold_batch(net, &forged_claim, &forged_proof).unwrap_err(),
+            LedgerError::InvalidStarkProof,
+            "Forgery Vector 2 (F_BETA=0 + fabricated siblings) MUST be rejected by FriFoldAir"
+        );
+    }
+
+    // Forgery Vector 3: Arity-2 `F_ONEHOT[2] = 1` escape decoupling `cur` from `leaf(0..2)`.
+    {
+        let mut forged_claim = honest_claim.clone();
+        forged_claim.chains[0].final_value += Challenge::ONE;
+        let target = forged_claim.chains[0].final_value;
+        let mut vals = honest_trace.values.clone();
+        // On row 3 (PF_FOLD2 == 1), bind cur to unused leaf(2) via F_ONEHOT[2] = 1,
+        // keep real beta & real xs, and set leaf(0) = leaf(1) = target so fold(target, target) == target!
+        let cur_r1 = openings[0].rounds[0].folded;
+        let r1 = &openings[0].rounds[1];
+        let x_lo = r1.points[0];
+        let inv = (x_lo + x_lo).inverse();
+        for k in 0..8 {
+            vals[3 * FRI_FOLD_AIR_WIDTH + F_ONEHOT + k] = if k == 2 { Val::ONE } else { Val::ZERO };
+        }
+        put_ext(&mut vals, 3, F_CUR, &cur_r1);
+        put_ext(&mut vals, 3, F_LEAF + 2 * 5, &cur_r1);
+        put_ext(&mut vals, 3, F_LEAF, &target);
+        put_ext(&mut vals, 3, F_LEAF + 5, &target);
+        put_ext(&mut vals, 3, F_BETA, &r1.beta);
+        vals[3 * FRI_FOLD_AIR_WIDTH + F_XS] = x_lo;
+        vals[3 * FRI_FOLD_AIR_WIDTH + F_XS + 1] = -x_lo;
+        vals[3 * FRI_FOLD_AIR_WIDTH + F_INV_L1] = inv;
+        put_ext(&mut vals, 3, F_MID_L1, &Challenge::ZERO);
+        put_ext(&mut vals, 3, F_L1, &target);
+        put_ext(&mut vals, 3, F_YNEXT, &target);
+
+        let forged_proof = raw_prove_forged_trace(
+            net,
+            &forged_claim,
+            RowMajorMatrix::new(vals, FRI_FOLD_AIR_WIDTH),
+        );
+        assert_eq!(
+            verify_fri_fold_batch(net, &forged_claim, &forged_proof).unwrap_err(),
+            LedgerError::InvalidStarkProof,
+            "Forgery Vector 3 (arity-2 F_ONEHOT[2]=1 escape) MUST be rejected by FriFoldAir"
+        );
+    }
 }
 
 #[test]
@@ -277,7 +454,7 @@ fn real_inner_fri_fold_chains_extracted_proven_and_verified_in_fri_fold_air() {
         prove_fri_fold_batch(net, &ext.fold_openings, &ext.quotient_opening).unwrap();
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(claim.chains.len(), 26);
-    assert_eq!(claim.quotient_chunks, 8);
+    assert_eq!(claim.quotient_steps.len(), 8);
     assert_log_q_le_2(&claim);
     let t1 = Instant::now();
     verify_fri_fold_batch(net, &claim, &proof_bytes).unwrap();
@@ -350,10 +527,17 @@ fn real_inner_fri_fold_chains_extracted_proven_and_verified_in_fri_fold_air() {
 
     // Oversized folding steps are rejected (DoS cap).
     let mut big_claim = claim.clone();
+    let sample_round = FriFoldRoundClaim {
+        log_arity: 1,
+        beta: Challenge::ONE,
+        points: vec![Val::ONE, -Val::ONE],
+        position: 0,
+        siblings: vec![Challenge::ZERO],
+    };
     big_claim.chains = vec![FriFoldChainClaim {
         initial: claim.chains[0].initial,
         final_value: claim.chains[0].final_value,
-        log_arities: vec![1; MAX_FRI_FOLD_STEPS + 1],
+        rounds: vec![sample_round; MAX_FRI_FOLD_STEPS + 1],
     }];
     assert_eq!(
         verify_fri_fold_batch(net, &big_claim, &proof_bytes).unwrap_err(),
