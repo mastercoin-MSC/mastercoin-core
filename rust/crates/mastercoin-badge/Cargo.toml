@@ -1,0 +1,12 @@
+[package]
+name = "mastercoin-badge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency opt-in MSC ownership badges (L1 signed & L2 ZK Bulletproofs+ring), anti-Sybil nullifiers, and E2EE private Mastercoin discussion rooms"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }
+mastercoin-shielded = { path = "../mastercoin-shielded" }
