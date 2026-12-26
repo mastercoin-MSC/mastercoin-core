@@ -102,3 +102,54 @@ export class MastercoinSdk {
     sourceIsShielded?: boolean;
   }): SendEstimate;
 }
+
+export const MCPP1_WIRE_BYTES: 76;
+export const DEFAULT_PERPS_HALT_BLOCKS: bigint;
+export const DCAN_WIRE_BYTES: 65;
+export const MAX_DUCTOR_WITNESS_WINDOW: 50000;
+
+export interface Mcpp1Checkpoint {
+  version: number;
+  epoch: bigint;
+  stateRootHex: string;
+  markPrice: bigint;
+  vaultReservesAtomic: bigint;
+  insuranceFundAtomic: bigint;
+  accountCount: number;
+  protocolFeeBps: number;
+}
+
+export interface PerpsHaltEvaluation {
+  blocksSinceCheckpoint: bigint;
+  haltBlocks: bigint;
+  equivocated: boolean;
+  forceExitArmed: boolean;
+  reason: string;
+}
+
+export interface DcanAnchor {
+  version: number;
+  epochSeq: bigint;
+  entryCount: number;
+  merkleRootHex: string;
+  profileDigestHex: string;
+}
+
+export function decodeMcpp1Checkpoint(input: Uint8Array | string): Mcpp1Checkpoint;
+export function encodeMcpp1Checkpoint(cp: {
+  epoch: number | bigint | string;
+  stateRootHex: string;
+  markPrice: number | bigint | string;
+  vaultReservesAtomic: number | bigint | string;
+  insuranceFundAtomic: number | bigint | string;
+  accountCount: number;
+  protocolFeeBps?: number;
+}): Uint8Array;
+export function evaluatePerpsHaltStatus(opts: {
+  checkpointBlockHeight: number | bigint | string;
+  tipHeight: number | bigint | string;
+  haltBlocks?: number | bigint | string;
+  equivocated?: boolean;
+}): PerpsHaltEvaluation;
+export function decodeDcanAnchor(input: Uint8Array | string): DcanAnchor;
+

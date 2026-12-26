@@ -296,3 +296,262 @@ export class MastercoinSdk {
     );
   }
 }
+
+// ---------------------------------------------------------------------------
+// Zero-Dependency Bitcoin L1 Anchor Codecs (MCPP1 Private Perps & DCAN Ductor)
+// ---------------------------------------------------------------------------
+
+export const MCPP1_WIRE_BYTES = 76;
+export const DEFAULT_PERPS_HALT_BLOCKS = 144n;
+export const DCAN_WIRE_BYTES = 65;
+export const MAX_DUCTOR_WITNESS_WINDOW = 50_000;
+
+function toBytes(input, expectedLen, label) {
+  let bytes;
+  if (input instanceof Uint8Array) {
+    bytes = input;
+  } else if (typeof input === "string") {
+    const clean = input.trim().toLowerCase().replace(/^0x/, "");
+    if (!/^[0-9a-f]*$/.test(clean) || clean.length % 2 !== 0) {
+      throw new MastercoinSdkError(`${label} must be valid hex or Uint8Array`);
+    }
+    bytes = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+  } else {
+    throw new MastercoinSdkError(`${label} must be a Uint8Array or hex string`);
+  }
+  if (bytes.length !== expectedLen) {
+    throw new MastercoinSdkError(
+      `${label} must be exactly ${expectedLen} bytes, got ${bytes.length}`
+    );
+  }
+  return bytes;
+}
+
+function bytesToHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToFixedBytes(hexStr, expectedLen, name) {
+  if (typeof hexStr !== "string") {
+    throw new MastercoinSdkError(`${name} must be a hex string`);
+  }
+  const clean = hexStr.trim().toLowerCase().replace(/^0x/, "");
+  if (clean.length !== expectedLen * 2 || !/^[0-9a-f]+$/.test(clean)) {
+    throw new MastercoinSdkError(
+      `${name} must be exactly ${expectedLen * 2} hex characters`
+    );
+  }
+  const out = new Uint8Array(expectedLen);
+  for (let i = 0; i < expectedLen; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function isAllZero(bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function toBigIntU64(value, name) {
+  return BigInt(parseU64Decimal(value, name));
+}
+
+/**
+ * Decode and strictly validate a 76-byte Bitcoin L1 `MCPP1` Private Perps solvency checkpoint.
+ * Enforces the Zero-Tollman invariant (`protocolFeeBps === 0`) and full-reserve insurance bound.
+ */
+export function decodeMcpp1Checkpoint(input) {
+  const bytes = toBytes(input, MCPP1_WIRE_BYTES, "MCPP1 checkpoint");
+  if (
+    bytes[0] !== 0x4d || // 'M'
+    bytes[1] !== 0x43 || // 'C'
+    bytes[2] !== 0x50 || // 'P'
+    bytes[3] !== 0x50 || // 'P'
+    bytes[4] !== 0x31    // '1'
+  ) {
+    throw new MastercoinSdkError("Invalid MCPP1 checkpoint magic");
+  }
+  const version = bytes[5];
+  if (version !== 1) {
+    throw new MastercoinSdkError(`Unsupported MCPP1 checkpoint version ${version}`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const epoch = view.getBigUint64(6, false);
+  const stateRoot = bytes.subarray(14, 46);
+  const markPrice = view.getBigUint64(46, false);
+  const vaultReservesAtomic = view.getBigUint64(54, false);
+  const insuranceFundAtomic = view.getBigUint64(62, false);
+  const accountCount = view.getUint32(70, false);
+  const protocolFeeBps = view.getUint16(74, false);
+
+  if (epoch === 0n) {
+    throw new MastercoinSdkError("MCPP1 checkpoint epoch must be >= 1");
+  }
+  if (isAllZero(stateRoot)) {
+    throw new MastercoinSdkError("MCPP1 checkpoint stateRoot must be non-zero");
+  }
+  if (markPrice === 0n) {
+    throw new MastercoinSdkError("MCPP1 checkpoint markPrice must be > 0");
+  }
+  if (protocolFeeBps !== 0) {
+    throw new MastercoinSdkError(
+      `Zero-tollman violation: MCPP1 protocolFeeBps=${protocolFeeBps} != 0`
+    );
+  }
+  if (insuranceFundAtomic > vaultReservesAtomic) {
+    throw new MastercoinSdkError(
+      "MCPP1 checkpoint insuranceFundAtomic exceeds vaultReservesAtomic"
+    );
+  }
+
+  return {
+    version,
+    epoch,
+    stateRootHex: bytesToHex(stateRoot),
+    markPrice,
+    vaultReservesAtomic,
+    insuranceFundAtomic,
+    accountCount,
+    protocolFeeBps,
+  };
+}
+
+/**
+ * Encode a validated `MCPP1` Private Perps solvency checkpoint into its canonical 76-byte payload.
+ */
+export function encodeMcpp1Checkpoint({
+  epoch,
+  stateRootHex,
+  markPrice,
+  vaultReservesAtomic,
+  insuranceFundAtomic,
+  accountCount,
+  protocolFeeBps = 0,
+}) {
+  const epochBi = toBigIntU64(epoch, "epoch");
+  const markBi = toBigIntU64(markPrice, "markPrice");
+  const vaultBi = toBigIntU64(vaultReservesAtomic, "vaultReservesAtomic");
+  const insBi = toBigIntU64(insuranceFundAtomic, "insuranceFundAtomic");
+  const countU32 = assertU32(accountCount, "accountCount", { min: 0 });
+  if (!Number.isInteger(protocolFeeBps) || protocolFeeBps !== 0) {
+    throw new MastercoinSdkError("Zero-tollman violation: protocolFeeBps must be 0");
+  }
+  if (epochBi === 0n) {
+    throw new MastercoinSdkError("MCPP1 checkpoint epoch must be >= 1");
+  }
+  if (markBi === 0n) {
+    throw new MastercoinSdkError("MCPP1 checkpoint markPrice must be > 0");
+  }
+  if (insBi > vaultBi) {
+    throw new MastercoinSdkError("insuranceFundAtomic exceeds vaultReservesAtomic");
+  }
+  const rootBytes = hexToFixedBytes(stateRootHex, 32, "stateRootHex");
+  if (isAllZero(rootBytes)) {
+    throw new MastercoinSdkError("stateRootHex must be non-zero");
+  }
+
+  const out = new Uint8Array(MCPP1_WIRE_BYTES);
+  out.set([0x4d, 0x43, 0x50, 0x50, 0x31, 0x01], 0);
+  const view = new DataView(out.buffer);
+  view.setBigUint64(6, epochBi, false);
+  out.set(rootBytes, 14);
+  view.setBigUint64(46, markBi, false);
+  view.setBigUint64(54, vaultBi, false);
+  view.setBigUint64(62, insBi, false);
+  view.setUint32(70, countU32, false);
+  view.setUint16(74, 0, false);
+  return out;
+}
+
+/**
+ * Trustlessly evaluate whether a Private Perps operator has triggered unilateral L1 force-exit
+ * due to a missed checkpoint halt window (>= haltBlocks) or epoch equivocation.
+ */
+export function evaluatePerpsHaltStatus({
+  checkpointBlockHeight,
+  tipHeight,
+  haltBlocks = DEFAULT_PERPS_HALT_BLOCKS,
+  equivocated = false,
+}) {
+  const cpH = toBigIntU64(checkpointBlockHeight, "checkpointBlockHeight");
+  const tipH = toBigIntU64(tipHeight, "tipHeight");
+  const haltB = toBigIntU64(haltBlocks, "haltBlocks");
+  if (haltB === 0n) {
+    throw new MastercoinSdkError("haltBlocks must be >= 1");
+  }
+  const blocksSinceCheckpoint = tipH > cpH ? tipH - cpH : 0n;
+  const halted = blocksSinceCheckpoint >= haltB;
+  const eq = Boolean(equivocated);
+  const forceExitArmed = halted || eq;
+  let reason;
+  if (eq && halted) {
+    reason = `FORCE-EXIT ARMED: operator equivocated and halted (${blocksSinceCheckpoint} >= ${haltB} blocks)`;
+  } else if (eq) {
+    reason = "FORCE-EXIT ARMED: operator equivocated on L1 checkpoint epoch";
+  } else if (halted) {
+    reason = `FORCE-EXIT ARMED: ${blocksSinceCheckpoint} blocks since checkpoint (>= ${haltB})`;
+  } else {
+    reason = `healthy: ${blocksSinceCheckpoint} blocks since checkpoint (< ${haltB})`;
+  }
+  return {
+    blocksSinceCheckpoint,
+    haltBlocks: haltB,
+    equivocated: eq,
+    forceExitArmed,
+    reason,
+  };
+}
+
+/**
+ * Decode and strictly validate a 65-byte Bitcoin L1 `DCAN` v1 Ductor witness anchor payload.
+ */
+export function decodeDcanAnchor(input) {
+  const bytes = toBytes(input, DCAN_WIRE_BYTES, "DCAN anchor");
+  if (
+    bytes[0] !== 0x44 || // 'D'
+    bytes[1] !== 0x43 || // 'C'
+    bytes[2] !== 0x41 || // 'A'
+    bytes[3] !== 0x4e    // 'N'
+  ) {
+    throw new MastercoinSdkError("Invalid DCAN anchor magic");
+  }
+  const version = bytes[4];
+  if (version !== 1) {
+    throw new MastercoinSdkError(`Unsupported DCAN anchor version ${version}`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const epochSeq = view.getBigUint64(5, false);
+  const entryCount = view.getUint32(13, false);
+  const merkleRoot = bytes.subarray(17, 49);
+  const profileDigest = bytes.subarray(49, 65);
+
+  if (epochSeq === 0n) {
+    throw new MastercoinSdkError("DCAN anchor epochSeq must be >= 1");
+  }
+  if (entryCount === 0 || entryCount > MAX_DUCTOR_WITNESS_WINDOW) {
+    throw new MastercoinSdkError(
+      `DCAN anchor entryCount ${entryCount} outside 1..=${MAX_DUCTOR_WITNESS_WINDOW}`
+    );
+  }
+  if (isAllZero(merkleRoot)) {
+    throw new MastercoinSdkError("DCAN anchor merkleRoot must be non-zero");
+  }
+  if (isAllZero(profileDigest)) {
+    throw new MastercoinSdkError("DCAN anchor profileDigest must be non-zero");
+  }
+
+  return {
+    version,
+    epochSeq,
+    entryCount,
+    merkleRootHex: bytesToHex(merkleRoot),
+    profileDigestHex: bytesToHex(profileDigest),
+  };
+}
+
