@@ -422,8 +422,8 @@ pub fn verify_bulletproof_64_with_base(
         return false;
     }
     // The value base must be a nothing-up-my-sleeve generator independent of
-    // G; with base == G the discrete log is public and the proof is vacuous.
-    if h_val == AffinePoint::G {
+    // G; with base == G or -G the discrete log is public (+/-1) and the proof is vacuous.
+    if h_val == AffinePoint::G || h_val == AffinePoint::G.neg() {
         return false;
     }
     if !proof.tau_x.is_canonical()

@@ -16,8 +16,11 @@ use mastercoin_shielded::secp256k1::{
     scalar_mul, AffinePoint, Fe, Scalar, N, P,
 };
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::shielded::{
+    prove_schnorr, verify_ring_spend, verify_schnorr, RingProof, SchnorrProof,
+};
 use mastercoin_shielded::shielded_m2::{
-    prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
+    prove_transfer_m2, verify_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use mastercoin_shielded::subaddress::{
     encrypt_subaddress_note_envelope, SubaddressIndex, SubaddressWallet,
@@ -237,6 +240,14 @@ fn bulletproof_verifier_rejects_generator_as_value_base() {
         !verify_bulletproof_64_with_base(commit_g, AffinePoint::G, &proof_g, ctx),
         "range proof with value base G (known DL) must be rejected"
     );
+    // B3: -G also has trivial known discrete log (N - 1) and must be rejected.
+    let neg_g = AffinePoint::G.neg();
+    let commit_neg_g = point_add(scalar_mul(Scalar::from_u64(5), neg_g), mul_g(gamma));
+    let proof_neg_g = prove_bulletproof_64_with_base(5, gamma, neg_g, ctx);
+    assert!(
+        !verify_bulletproof_64_with_base(commit_neg_g, neg_g, &proof_neg_g, ctx),
+        "B3: range proof with value base -G (known DL N-1) must be rejected"
+    );
     // Honest Pedersen-H base still verifies.
     let commit_h = {
         let p = prove_bulletproof_64(5, gamma, ctx);
@@ -356,4 +367,90 @@ fn swap_lock_rejects_duplicate_output_note_pk() {
     let err = verify_shielded_adaptor_lock(&notes, &pool_id, &assets, 8, &lock)
         .expect_err("duplicate note_pk outputs must be rejected");
     assert!(err.contains("duplicate"), "got: {err}");
+}
+
+#[test]
+fn verify_transfer_m2_and_refund_branch_reject_duplicate_output_note_pk() {
+    let (notes, witness, pool_id, assets, amt) = build_pool();
+    let dup_pk = mul_g_ct(Scalar::from_u64(0xE0_004)).to_bytes();
+    let dup_specs = vec![out_spec(amt / 2, dup_pk), out_spec(amt / 2, dup_pk)];
+    let (dup_tx, _bl) = prove_transfer_m2(
+        &notes,
+        pool_id,
+        &assets,
+        std::slice::from_ref(&witness),
+        &dup_specs,
+        &[],
+    )
+    .expect("prove dup tx");
+    let err = verify_transfer_m2(&notes, &pool_id, &assets, &dup_tx)
+        .expect_err("B1: verify_transfer_m2 must reject duplicate output note_pk");
+    assert!(err.contains("duplicate"), "got: {err}");
+
+    // Also verify refund_tx with duplicate note_pk is rejected by verify_shielded_adaptor_lock.
+    let t = Scalar::from_u64(888);
+    let t_pt = mul_g_ct(t);
+    let claim_specs = vec![out_spec(amt, mul_g_ct(Scalar::from_u64(0xE0_005)).to_bytes())];
+    let (claim_tx, presig, _blc) = prove_transfer_m2_adaptor(
+        &notes,
+        pool_id,
+        &assets,
+        std::slice::from_ref(&witness),
+        &claim_specs,
+        &[],
+        t_pt,
+    )
+    .expect("claim adaptor prove");
+    let lock = ShieldedAdaptorLockM2::new(&notes, t_pt.to_bytes(), 10, presig, claim_tx, dup_tx)
+        .expect("lock new");
+    let lock_err = verify_shielded_adaptor_lock(&notes, &pool_id, &assets, 8, &lock)
+        .expect_err("B1: refund_tx duplicate note_pk must be rejected");
+    assert!(lock_err.contains("duplicate"), "got: {lock_err}");
+}
+
+#[test]
+fn schnorr_and_ring_verifiers_reject_noncanonical_aliased_scalars() {
+    // B2: verify_schnorr must reject non-canonical s = N + 5 even if algebraically matching R.
+    let ctx = b"schnorr-canonical-b2";
+    // For pub_pt = INFINITY (dr = 0), R = s * G, so R = 5 * G = (N + 5) * G!
+    let r_pt = mul_g(Scalar::from_u64(5)).to_bytes();
+    let honest = SchnorrProof {
+        r_point: r_pt,
+        s: Scalar::from_u64(5),
+    };
+    assert!(verify_schnorr(AffinePoint::INFINITY, &honest, ctx));
+    let aliased = SchnorrProof {
+        r_point: r_pt,
+        s: Scalar([N[0] + 5, N[1], N[2], N[3]]),
+    };
+    assert!(
+        !verify_schnorr(AffinePoint::INFINITY, &aliased, ctx),
+        "B2: verify_schnorr must reject aliased scalar N + 5"
+    );
+    // Honest non-infinity Schnorr proof still verifies.
+    let sk = Scalar::from_u64(0x12345);
+    let p = prove_schnorr(sk, ctx);
+    assert!(verify_schnorr(mul_g_ct(sk), &p, ctx));
+
+    // B2: verify_ring_spend must reject non-canonical c0 and response scalar N + 5.
+    let c_in = pedersen_commit_asset(100, Scalar::from_u64(1), 1);
+    let p0 = mul_g_ct(Scalar::from_u64(2));
+    let nf = mul_g_ct(Scalar::from_u64(3));
+    let ring = vec![(c_in, p0)];
+    let bad_ring_proof = RingProof {
+        c0: Scalar([N[0] + 1, N[1], N[2], N[3]]),
+        responses: vec![(Scalar::from_u64(1), Scalar::from_u64(1))],
+    };
+    assert!(
+        !verify_ring_spend(&ring, c_in, nf, ctx, &bad_ring_proof),
+        "B2: verify_ring_spend must reject non-canonical c0"
+    );
+    let bad_ring_resp = RingProof {
+        c0: Scalar::from_u64(1),
+        responses: vec![(Scalar([N[0] + 5, N[1], N[2], N[3]]), Scalar::from_u64(1))],
+    };
+    assert!(
+        !verify_ring_spend(&ring, c_in, nf, ctx, &bad_ring_resp),
+        "B2: verify_ring_spend must reject non-canonical response scalar"
+    );
 }

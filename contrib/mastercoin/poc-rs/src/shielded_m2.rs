@@ -664,8 +664,12 @@ pub fn verify_transfer_m2(
 
     let first_nf = tx.inputs[0].nullifier;
     let mut sum_out = AffinePoint::INFINITY;
+    let mut seen_note_pks: BTreeSet<[u8; 33]> = BTreeSet::new();
 
     for (idx, out) in tx.outputs.iter().enumerate() {
+        if !seen_note_pks.insert(out.note_pk) {
+            return Err(format!("output {} duplicate note_pk", idx));
+        }
         let c_out = AffinePoint::from_bytes(&out.commitment)?;
         let a_out = AffinePoint::from_bytes(&out.blinded_asset_tag)?;
         let p_out = AffinePoint::from_bytes(&out.note_pk)?;

@@ -879,7 +879,7 @@ fn prove_dex_balance_pok(
 }
 
 fn verify_dex_balance_pok(pub_pt: AffinePoint, proof: &SchnorrProof, context: &[u8]) -> bool {
-    if pub_pt.infinity || !pub_pt.is_on_curve() {
+    if pub_pt.infinity || !pub_pt.is_on_curve() || !proof.s.is_canonical() {
         return false;
     }
     let r_pt = match AffinePoint::from_bytes(&proof.r_point) {
@@ -1271,6 +1271,14 @@ pub fn dex_party_round2_sign(
     let mut outputs = Vec::with_capacity(maker_half.outputs.len() + taker_half.outputs.len());
     outputs.extend_from_slice(&maker_half.outputs);
     outputs.extend_from_slice(&taker_half.outputs);
+    {
+        let mut seen_pks: BTreeSet<[u8; 33]> = BTreeSet::new();
+        for out in &outputs {
+            if !seen_pks.insert(out.note_pk) {
+                return Err("2-party DEX swap contains duplicate output note_pk".into());
+            }
+        }
+    }
     let shell_tx = ShieldedTransferM2 {
         version: WIRE_VERSION_M2,
         pool_id,
@@ -1501,5 +1509,82 @@ mod tests {
             maker_state,
         );
         assert!(res.is_err(), "mismatched ring must return Err, got Ok");
+    }
+
+    #[test]
+    fn dex_round2_rejects_cross_half_duplicate_note_pk_before_signing() {
+        let (notes, pool_id, assets, maker_half, maker_state, _taker_half) = dex_fixture();
+        // Build a valid taker half whose output reuses maker's output note_pk.
+        let dup_pk = maker_half.outputs[0].note_pk;
+        let taker_sk = Scalar::from_u64(0xA2_001);
+        let taker_bl = Scalar::from_u64(0xB2_001);
+        let taker_w = DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            secret_pos_in_ring: 5,
+            amount: 2000,
+            asset_id: 1,
+            blinding: taker_bl,
+            note_sk: taker_sk,
+        };
+        let first_nf = maker_half.input_shell.nullifier;
+        let taker_specs = vec![BlindedOutputSpecM2 {
+            amount: 2000,
+            asset_id: 1,
+            note_pk: dup_pk,
+            envelope_bytes: vec![2u8; 16],
+            r_a: None,
+            r_v: None,
+        }];
+        let (dup_taker_half, _dup_taker_state) = dex_party_round1_prepare(
+            &notes,
+            pool_id,
+            &assets,
+            &taker_w,
+            &taker_specs,
+            &first_nf,
+            maker_half.outputs.len(),
+        )
+        .expect("taker round1");
+        let token = DexCounterpartyPayoutVerified {
+            counterparty_nullifier: dup_taker_half.input_shell.nullifier,
+            counterparty_outputs_hash: hash_dex_party_outputs(&dup_taker_half.outputs),
+            verified_asset_id: 1,
+            verified_amount: 2000,
+        };
+        let err = dex_party_round2_sign(
+            &notes,
+            pool_id,
+            &assets,
+            &maker_half,
+            &dup_taker_half,
+            0,
+            &token,
+            maker_state,
+        )
+        .expect_err("B1: cross-half duplicate note_pk must be rejected before Round 2 signing");
+        assert!(err.contains("duplicate"), "got: {err}");
+    }
+
+    #[test]
+    fn dex_balance_pok_rejects_noncanonical_aliased_scalar() {
+        let sk = Scalar::from_u64(0x5555);
+        let pub_pt = mul_g_ct(sk);
+        let pub_bytes = pub_pt.to_bytes();
+        let sk_sec = SecretScalar::new(sk);
+        let ctx = b"dex-pok-canonical-test";
+        let proof = prove_dex_balance_pok(&sk_sec, &pub_bytes, ctx).expect("prove pok");
+        assert!(verify_dex_balance_pok(pub_pt, &proof, ctx));
+        let mut aliased = proof.clone();
+        aliased.s = Scalar([
+            crate::secp256k1::N[0] + 1,
+            crate::secp256k1::N[1],
+            crate::secp256k1::N[2],
+            crate::secp256k1::N[3],
+        ]);
+        assert!(!aliased.s.is_canonical());
+        assert!(
+            !verify_dex_balance_pok(pub_pt, &aliased, ctx),
+            "B2: non-canonical scalar in verify_dex_balance_pok must be rejected"
+        );
     }
 }
