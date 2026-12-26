@@ -20,6 +20,7 @@ members = [
     "crates/mastercoin-private-sender",
     "crates/mastercoin-wasm",
     "crates/mastercoin-hyperliquid",
+    "crates/mastercoin-perps",
 ]
 
 [workspace.package]

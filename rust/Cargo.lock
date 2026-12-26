@@ -210,6 +210,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-perps"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-pqsb"
 version = "0.1.0"
 dependencies = [
