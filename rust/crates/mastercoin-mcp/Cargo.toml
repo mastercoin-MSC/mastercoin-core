@@ -8,6 +8,7 @@ description = "Zero-dependency Model Context Protocol (MCP) stdio server for AI-
 
 [dependencies]
 mastercoin-escrow = { path = "../mastercoin-escrow" }
+mastercoin-hyperliquid = { path = "../mastercoin-hyperliquid" }
 mastercoin-wire = { path = "../mastercoin-wire" }
 
 [dev-dependencies]
