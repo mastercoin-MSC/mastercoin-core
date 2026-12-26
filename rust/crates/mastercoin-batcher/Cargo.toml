@@ -1,0 +1,21 @@
+[package]
+name = "mastercoin-batcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-fee off-chain Mastercoin sequencer, micro-PoW anti-spam, STARK batch aggregator, and sponsored Bitcoin L1 settlement engine (issue #381)"
+
+[[bin]]
+name = "mastercoin-batcher"
+path = "src/main.rs"
+
+[dependencies]
+mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
+mastercoin-stark = { path = "../mastercoin-stark" }
+mastercoin-consensus-ffi = { path = "../mastercoin-consensus-ffi" }
+mastercoin-tx = { path = "../mastercoin-tx" }
+mastercoin-wire = { path = "../mastercoin-wire" }
+
+[dev-dependencies]
+mastercoin-private-sender = { path = "../mastercoin-private-sender" }
