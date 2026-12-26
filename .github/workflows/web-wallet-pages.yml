@@ -1,0 +1,75 @@
+name: Web Wallet (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/mastercoin-wallet/**'
+      - 'rust/crates/mastercoin-wasm/**'
+      - '.github/workflows/web-wallet-pages.yml'
+  workflow_dispatch:
+    inputs:
+      custom_domain:
+        description: 'Custom domain to write into dist/CNAME (leave empty to omit CNAME)'
+        required: false
+        default: 'wallet.mastercoin.org'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & verify Rust WASM PWA
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Run mastercoin-wasm Rust tests
+        run: cargo test --release -p mastercoin-wasm --manifest-path rust/Cargo.toml
+
+      - name: Build Mastercoin Web Wallet dist/
+        env:
+          WALLET_CUSTOM_DOMAIN: ${{ github.event_name == 'workflow_dispatch' && inputs.custom_domain || 'wallet.mastercoin.org' }}
+        run: bash web/mastercoin-wallet/build.sh
+
+      - name: Run Node.js WASM smoke test against built dist/
+        run: node web/mastercoin-wallet/test/wasm_smoke.mjs
+
+      - name: Publish artifact checksums to workflow summary
+        run: |
+          {
+            echo "### Mastercoin Web Wallet Artifact SHA-256 Checksums"
+            echo '```'
+            cat web/mastercoin-wallet/dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/mastercoin-wallet/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

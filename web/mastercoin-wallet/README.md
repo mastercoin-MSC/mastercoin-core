@@ -18,7 +18,25 @@ bash web/mastercoin-wallet/build.sh
 node web/mastercoin-wallet/test/wasm_smoke.mjs
 ```
 
-## Deploy to Cloudflare Workers
+## Deploy to GitHub Pages (`wallet.mastercoin.org`)
+
+`.github/workflows/web-wallet-pages.yml` builds `mastercoin_wasm.wasm` directly from `main`, runs both the Rust test suite and Node.js WASM smoke test, generates `SHA256SUMS.txt`, and publishes `dist/` to GitHub Pages with public CI provenance.
+
+One-time setup for `wallet.mastercoin.org`:
+1. In **Repository Settings → Pages → Build and deployment**, set **Source** to **GitHub Actions**, set **Custom domain** to `wallet.mastercoin.org`, and enable **Enforce HTTPS**.
+2. In `mastercoin.org` DNS, add one `CNAME` record:
+   - **Name:** `wallet`
+   - **Target:** `mastercoin-msc.github.io`
+
+### Verify the Live Bundle
+```sh
+curl -fsSL https://wallet.mastercoin.org/SHA256SUMS.txt
+```
+Compare `mastercoin_wasm.wasm` against a local `bash web/mastercoin-wallet/build.sh` build.
+
+> **Security note:** Any hosted web wallet is trust-on-first-load for the served `index.html`/`app.js`. Use `wallet.mastercoin.org` for onboarding, Signet/Testnet, small balances, and instant demos; use signed **Mastercoin Desktop** or **Mastercoin Mobile** binaries for serious balances.
+
+## Deploy to Cloudflare Workers (Alternative)
 
 ```sh
 cd web/mastercoin-wallet
