@@ -110,8 +110,12 @@ pub fn evaluate_record(
                     }
                 }
                 let remaining = maturity.saturating_sub(current_btc_height);
-                // If claim txid is already recorded or XMR is funded and we want to check claim confirmation:
-                if rec.btc_claim_txid.is_some() && policy.auto_claim_sweep {
+                // When XMR is funded (swap is live) or a claim txid is already recorded,
+                // run the O(1) UTXO check via resume_swap_from_journal so on-chain BTC claims
+                // (or Maker CSV refunds for Taker) are detected immediately (MSC-HIGH-01).
+                if policy.auto_claim_sweep
+                    && (rec.btc_claim_txid.is_some() || rec.phase == SwapPhase::XmrFunded)
+                {
                     return WatchtowerDecision::AttemptClaimSweep { phase: rec.phase };
                 }
                 if remaining <= policy.warning_lead_blocks {
@@ -124,7 +128,11 @@ pub fn evaluate_record(
                 };
             }
 
-            if rec.btc_claim_txid.is_some() && policy.auto_claim_sweep {
+            if policy.auto_claim_sweep
+                && (rec.btc_claim_txid.is_some()
+                    || rec.phase == SwapPhase::XmrFunded
+                    || rec.btc_funding_txid.is_some())
+            {
                 WatchtowerDecision::AttemptClaimSweep { phase: rec.phase }
             } else {
                 WatchtowerDecision::MonitorHealthy {
@@ -189,7 +197,7 @@ impl WatchtowerActionBackend for LiveWatchtowerBackend {
         force_refund: bool,
         timeout: Duration,
     ) -> Result<SwapPhase, SwapError> {
-        let updated = resume_swap_from_journal(
+        match resume_swap_from_journal(
             journal,
             swap_id,
             &self.btc_rpc,
@@ -197,8 +205,15 @@ impl WatchtowerActionBackend for LiveWatchtowerBackend {
             force_refund,
             Duration::from_secs(2),
             timeout,
-        )?;
-        Ok(updated.phase)
+        ) {
+            Ok(updated) => Ok(updated.phase),
+            Err(SwapError::InvalidState(ref msg))
+                if !force_refund && msg.contains("still unspent") =>
+            {
+                Ok(journal.load(swap_id)?.phase)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
