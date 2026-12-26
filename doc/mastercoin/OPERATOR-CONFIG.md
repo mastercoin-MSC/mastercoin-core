@@ -46,32 +46,32 @@ production mainnet nodes outside explicitly coordinated emergency or test runs.
 
 ## 3. Rust Service Configuration Structs
 
-### `mastercoin-mcp` — `McpConfig` (`rust/crates/mastercoin-mcp/src/lib.rs:168`)
+### `mastercoin-mcp` — `McpConfig` (`rust/crates/mastercoin-mcp/src/lib.rs:173`)
 
 Configuration for the local `mastercoin-mcp` stdio server.
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `network` | `String` | `"signet"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:169` |
-| `allow_mainnet` | `bool` | `false` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:170` |
-| `rpc_addr` | `SocketAddr` | `"127.0.0.1:38332"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:171` |
-| `rpc_wallet` | `Option<String>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:172` |
-| `rpc_user` | `Option<String>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:173` |
-| `rpc_pass` | `Option<String>` | `<REDACTED>` | `static/startup/restart-required` | **SECRET** | COVERED (`rpc_pass`) | — | `rust/crates/mastercoin-mcp/src/lib.rs:174` |
-| `proxy_api_key` | `Option<String>` | `<REDACTED>` | `static/startup/restart-required` | **SECRET** | COVERED (`api_key`) | — | `rust/crates/mastercoin-mcp/src/lib.rs:175` |
-| `shielded_addr` | `SocketAddr` | `"127.0.0.1:18710"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:176` |
-| `shielded_token_hex` | `Option<String>` | `<REDACTED>` | `static/startup/restart-required` | **SECRET** | COVERED (`token_hex`) | — | `rust/crates/mastercoin-mcp/src/lib.rs:177` |
-| `shielded_pad_ms` | `u64` | `50` | `static/startup/restart-required` | public | — | Minimum response duration (ms) for `shielded_get_wallet` relay calls (0 = disabled). | `rust/crates/mastercoin-mcp/src/lib.rs:179` |
-| `shielded_sync_pad_ms` | `u64` | `100` | `static/startup/restart-required` | public | — | Minimum response duration (ms) for `shielded_sync_pool` relay calls (0 = disabled). | `rust/crates/mastercoin-mcp/src/lib.rs:181` |
-| `shielded_send_pad_ms` | `u64` | `1_200` | `static/startup/restart-required` | public | — | Minimum response duration (ms) for confirmed `shielded_send_private` relay calls (0 = disabled). | `rust/crates/mastercoin-mcp/src/lib.rs:183` |
-| `shielded_tick_ms` | `u64` | `0` | `static/startup/restart-required` | public | — | Optional fixed-tick release grid (ms) for shielded MCP relay calls (0 = fixed-minimum only). | `rust/crates/mastercoin-mcp/src/lib.rs:185` |
-| `sponsor_addr` | `SocketAddr` | `"127.0.0.1:8090"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:186` |
-| `wot_store` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:187` |
-| `socks5_proxy` | `Option<SocketAddr>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:188` |
-| `wot_mirrors` | `Vec<String>` | `[]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:189` |
-| `approval_audit_log` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:190` |
-| `actor_id` | `String` | `"local-mcp-operator"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:191` |
-| `actor_roles` | `Vec<String>` | `vec!["operator"]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:192` |
+| `network` | `String` | `"signet"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:174` |
+| `allow_mainnet` | `bool` | `false` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:175` |
+| `rpc_addr` | `SocketAddr` | `"127.0.0.1:38332"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:176` |
+| `rpc_wallet` | `Option<String>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:177` |
+| `rpc_user` | `Option<String>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:178` |
+| `rpc_pass` | `Option<String>` | `<REDACTED>` | `static/startup/restart-required` | **SECRET** | COVERED (`rpc_pass`) | — | `rust/crates/mastercoin-mcp/src/lib.rs:179` |
+| `proxy_api_key` | `Option<String>` | `<REDACTED>` | `static/startup/restart-required` | **SECRET** | COVERED (`api_key`) | — | `rust/crates/mastercoin-mcp/src/lib.rs:180` |
+| `shielded_addr` | `SocketAddr` | `"127.0.0.1:18710"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:181` |
+| `shielded_token_hex` | `Option<String>` | `<REDACTED>` | `static/startup/restart-required` | **SECRET** | COVERED (`token_hex`) | — | `rust/crates/mastercoin-mcp/src/lib.rs:182` |
+| `shielded_pad_ms` | `u64` | `50` | `static/startup/restart-required` | public | — | Minimum response duration (ms) for `shielded_get_wallet` relay calls (0 = disabled). | `rust/crates/mastercoin-mcp/src/lib.rs:184` |
+| `shielded_sync_pad_ms` | `u64` | `100` | `static/startup/restart-required` | public | — | Minimum response duration (ms) for `shielded_sync_pool` relay calls (0 = disabled). | `rust/crates/mastercoin-mcp/src/lib.rs:186` |
+| `shielded_send_pad_ms` | `u64` | `1_200` | `static/startup/restart-required` | public | — | Minimum response duration (ms) for confirmed `shielded_send_private` relay calls (0 = disabled). | `rust/crates/mastercoin-mcp/src/lib.rs:188` |
+| `shielded_tick_ms` | `u64` | `0` | `static/startup/restart-required` | public | — | Optional fixed-tick release grid (ms) for shielded MCP relay calls (0 = fixed-minimum only). | `rust/crates/mastercoin-mcp/src/lib.rs:190` |
+| `sponsor_addr` | `SocketAddr` | `"127.0.0.1:8090"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:191` |
+| `wot_store` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:192` |
+| `socks5_proxy` | `Option<SocketAddr>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:193` |
+| `wot_mirrors` | `Vec<String>` | `[]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:194` |
+| `approval_audit_log` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:195` |
+| `actor_id` | `String` | `"local-mcp-operator"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:196` |
+| `actor_roles` | `Vec<String>` | `vec!["operator"]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:197` |
 
 ### `mastercoin-sponsor` — `SponsorPolicy` (`rust/crates/mastercoin-sponsor/src/policy.rs:27`)
 
@@ -192,7 +192,7 @@ Zero-dependency HTTP/1.1 JSON-RPC client for `omnicored` (with optional SOCKS5/T
 
 ## 4. MCP Secret-Redaction Parity (`FORBIDDEN_SECRET_SUBSTRINGS`)
 
-- Guard source: `rust/crates/mastercoin-mcp/src/lib.rs:46`
+- Guard source: `rust/crates/mastercoin-mcp/src/lib.rs:51`
 - `FORBIDDEN_SECRET_SUBSTRINGS`: `preimage`, `privkey`, `private_key`, `secret`, `mnemonic`, `seed`, `wif`, `xprv`, `passphrase`, `password`, `hors_sk`, `spend_sk`, `rpc_pass`, `api_key`, `token_hex`, `rpc_auth`, `basic_auth`, `expected_auth`
 - `ALLOWED_PUBLIC_PREIMAGE_KEYS`: `txin0_preimage_hex`, `contains_preimages`
 
