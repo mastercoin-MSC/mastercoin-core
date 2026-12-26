@@ -3,7 +3,12 @@ name = "mastercoin-perps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-tollman, std-only deterministic CLOB orderbook, cross-margin perpetuals, funding, liquidation, and solvency state machine for Mastercoin Private Perps (Phase 2A)"
+description = "Zero-tollman, std-only deterministic CLOB orderbook, cross-margin perpetuals, t-of-n Schnorr oracle quorum, and loopback HTTP matching server for Mastercoin Private Perps (Phase 2A + 2B)"
+
+[[bin]]
+name = "mastercoin-perps-server"
+path = "src/bin/mastercoin-perps-server.rs"
 
 [dependencies]
+mastercoin-tx = { path = "../mastercoin-tx" }
 mastercoin-wire = { path = "../mastercoin-wire" }
