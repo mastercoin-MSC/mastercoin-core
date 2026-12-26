@@ -1337,6 +1337,48 @@ pub fn compute_unified_binding_digest(
     Ok(sha256(&pre))
 }
 
+/// Canonical `P3U4` unified binding digest:
+/// `SHA256("MCL1-STARK-v3-AGG-UNIFIED-V4" || network || N ||
+/// statements || commitment_caps || alphas || zetas ||
+/// fri_betas || recomposed_quotients)`. Identical preimage
+/// layout to [`compute_unified_binding_digest`] under the
+/// V4 domain separator, so a `P3U4` payload can never be
+/// replayed as `P3U3` (or vice versa).
+pub fn compute_unified_binding_digest_v4(
+    network: LedgerNetwork,
+    statements: &[PrivateTransferStatement],
+    inners: &[RecursiveAggregateInnerClaim],
+) -> Result<[u8; 32], LedgerError> {
+    if statements.len() != inners.len() {
+        return Err(LedgerError::InvalidStarkProof);
+    }
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"MCL1-STARK-v3-AGG-UNIFIED-V4");
+    pre.push(network.tag_byte());
+    pre.extend_from_slice(&(statements.len() as u32).to_be_bytes());
+    for s in statements {
+        statement_binding_bytes(&mut pre, s);
+    }
+    for inner in inners {
+        let wit = &inner.fri.witness;
+        push_digest_bytes(&mut pre, &wit.trace_cap);
+        push_digest_bytes(&mut pre, &wit.quotient_cap);
+        push_digest_bytes(&mut pre, &wit.random_cap);
+        pre.extend_from_slice(&(wit.fri_commit_caps.len() as u32).to_be_bytes());
+        for cap in &wit.fri_commit_caps {
+            push_digest_bytes(&mut pre, cap);
+        }
+        push_challenge_bytes(&mut pre, &wit.alpha);
+        push_challenge_bytes(&mut pre, &wit.zeta);
+        pre.extend_from_slice(&(inner.fri.fri_betas.len() as u32).to_be_bytes());
+        for beta in &inner.fri.fri_betas {
+            push_challenge_bytes(&mut pre, beta);
+        }
+        push_challenge_bytes(&mut pre, &wit.recomposed_quotient);
+    }
+    Ok(sha256(&pre))
+}
+
 /// Alias for [`compute_unified_binding_digest`].
 pub fn compute_aggregate_unified_binding_digest(
     network: LedgerNetwork,
@@ -1403,7 +1445,7 @@ fn vanishing_at(zeta: Challenge) -> Result<Challenge, LedgerError> {
 /// The five cross-component invariants of Phase 2B-4, checked
 /// identically at prove and verify time (see
 /// `recursive_aggregator.rs` for the invariant list).
-fn verify_inner_cross_binding(
+pub(crate) fn verify_inner_cross_binding(
     network: LedgerNetwork,
     statement: &PrivateTransferStatement,
     inner: &RecursiveAggregateInnerClaim,
