@@ -59,6 +59,7 @@ public:
     std::set<int> GetSeedBlocks(int startHeight, int endHeight);
     std::map<uint256, int> LoadValidTxs(int blockHeight, const std::set<int>& txtypes = {});
     bool CheckForFreezeTxs(int blockHeight);
+    bool CheckForActivationTxs(int blockHeight);
 
     void printStats();
     void printAll();
