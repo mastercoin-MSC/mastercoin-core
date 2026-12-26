@@ -34,7 +34,7 @@ curl -fsSL https://wallet.mastercoin.org/SHA256SUMS.txt
 ```
 Compare `mastercoin_wasm.wasm` against a local `bash web/mastercoin-wallet/build.sh` build.
 
-> **Security note:** Any hosted web wallet is trust-on-first-load for the served `index.html`/`app.js`. Use `wallet.mastercoin.org` for onboarding, Signet/Testnet, small balances, and instant demos; use signed **Mastercoin Desktop** or **Mastercoin Mobile** binaries for serious balances.
+> **Security note:** Any hosted web wallet is trust-on-first-load for the served `index.html`/`app.js`. GitHub Pages does not serve Cloudflare `_headers`, so `index.html` enforces CSP via `<meta http-equiv="Content-Security-Policy">` (note that browsers ignore HTTP-only directives such as `frame-ancestors 'none'` inside `<meta>` tags; place Cloudflare/reverse-proxy headers in front of Pages if clickjacking header enforcement is required). Use `wallet.mastercoin.org` for onboarding, Signet/Testnet, small balances, and instant demos; use signed **Mastercoin Desktop** or **Mastercoin Mobile** binaries for serious balances.
 
 ## Deploy to Cloudflare Workers (Alternative)
 
