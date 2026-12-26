@@ -7,6 +7,7 @@
 //! working through `swap_leg::SwapLeg` until `BitcoinAdapter` wraps them.
 
 pub mod evm;
+pub mod evm_rpc;
 
 use crate::swap_leg::SwapError;
 

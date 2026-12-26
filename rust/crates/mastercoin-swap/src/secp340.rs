@@ -336,6 +336,43 @@ impl Scalar {
         Self::reduce_wide(&w)
     }
 
+    /// True if `self > N / 2` (EIP-2 / BIP-62 high-S check).
+    pub fn is_high(self) -> bool {
+        // N / 2 = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+        const HALF_N: [u64; 4] = [
+            0xDFE9_2F46_681B_20A0,
+            0x5D57_6E73_57A4_501D,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x7FFF_FFFF_FFFF_FFFF,
+        ];
+        cmp_u256(&self.0, &HALF_N) == std::cmp::Ordering::Greater
+    }
+
+    /// Multiplicative inverse modulo `N` via Fermat's Little Theorem (`self^(N-2) mod N`).
+    pub fn invert(self) -> Option<Scalar> {
+        if self.is_zero() {
+            return None;
+        }
+        // N - 2 in little-endian u64 limbs
+        const N_MINUS_2: [u64; 4] = [
+            0xBFD2_5E8C_D036_413F,
+            0xBAAE_DCE6_AF48_A03B,
+            0xFFFF_FFFF_FFFF_FFFE,
+            0xFFFF_FFFF_FFFF_FFFF,
+        ];
+        let mut res = Scalar::ONE;
+        let mut base = self;
+        for &limb in &N_MINUS_2 {
+            for bit in 0..64 {
+                if ((limb >> bit) & 1) == 1 {
+                    res = res.mul(base);
+                }
+                base = base.mul(base);
+            }
+        }
+        Some(res)
+    }
+
     fn reduce_wide(w: &[u64; 8]) -> Scalar {
         // Reduce 512-bit product mod N using 2^256 ≡ N_COMPLEMENT (mod N)
         let mut acc = [0u64; 7];
@@ -1279,6 +1316,102 @@ fn hrp_expand(hrp: &str) -> Vec<u8> {
         v.push(b & 31);
     }
     v
+}
+
+/// Deterministic recoverable secp256k1 ECDSA signature (EIP-2 / BIP-62 low-S normalized)
+/// returning `(r_be, s_be, y_parity)` where `y_parity` is `0` or `1` (EIP-1559).
+pub fn ecdsa_sign_recoverable(
+    sk: Scalar,
+    msg_hash: &[u8; 32],
+) -> Result<([u8; 32], [u8; 32], u8), String> {
+    if sk.is_zero() {
+        return Err("zero secret key".to_string());
+    }
+    let z = Scalar::from_be_bytes_mod_n(msg_hash);
+    let mut sk_bytes = sk.to_be_bytes();
+    for counter in 0u32..64 {
+        let mut k_hash = tagged_hash(
+            b"Mastercoin:ECDSA:Nonce:v1",
+            &[&sk_bytes, msg_hash, &counter.to_be_bytes()],
+        );
+        let mut k = Scalar::from_be_bytes_mod_n(&k_hash);
+        for b in k_hash.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        if k.is_zero() {
+            continue;
+        }
+        let r_pt = mul_g_ct(k);
+        if r_pt.infinity {
+            k.zeroize();
+            continue;
+        }
+        let rx_bytes = r_pt.x_only_bytes();
+        let r = Scalar::from_be_bytes_mod_n(&rx_bytes);
+        // Defensive hygiene: retry if r == 0 or if r_pt.x >= N (wrapped mod N).
+        if r.is_zero() || r.to_be_bytes() != rx_bytes {
+            k.zeroize();
+            continue;
+        }
+        let Some(mut k_inv) = k.invert() else {
+            k.zeroize();
+            continue;
+        };
+        k.zeroize();
+        let mut s = k_inv.mul(z.add(r.mul(sk)));
+        k_inv.zeroize();
+        if s.is_zero() {
+            continue;
+        }
+        let mut y_parity: u8 = if r_pt.is_odd_y() { 1 } else { 0 };
+        if s.is_high() {
+            s = s.neg();
+            y_parity ^= 1;
+        }
+        for b in sk_bytes.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        return Ok((r.to_be_bytes(), s.to_be_bytes(), y_parity));
+    }
+    for b in sk_bytes.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    Err("failed to derive valid ECDSA nonce".to_string())
+}
+
+/// Verify a secp256k1 ECDSA signature `(r_be, s_be)` against `pk` and `msg_hash`.
+pub fn ecdsa_verify_secp256k1(
+    pk: AffinePoint,
+    msg_hash: &[u8; 32],
+    r_be: &[u8; 32],
+    s_be: &[u8; 32],
+) -> bool {
+    if pk.infinity {
+        return false;
+    }
+    let Some(r) = Scalar::from_be_bytes_exact(r_be) else {
+        return false;
+    };
+    let Some(s) = Scalar::from_be_bytes_exact(s_be) else {
+        return false;
+    };
+    if r.is_zero() || s.is_zero() {
+        return false;
+    }
+    let Some(s_inv) = s.invert() else {
+        return false;
+    };
+    let z = Scalar::from_be_bytes_mod_n(msg_hash);
+    let u1 = z.mul(s_inv);
+    let u2 = r.mul(s_inv);
+    let pt = point_add(mul_g_ct(u1), scalar_mul_public(u2, pk));
+    if pt.infinity {
+        return false;
+    }
+    Scalar::from_be_bytes_mod_n(&pt.x_only_bytes()) == r
 }
 
 /// Encode a 32-byte x-only Taproot output key as a BIP-350 Bech32m P2TR address.

@@ -1,0 +1,528 @@
+//! Issue #779 / MULTICHAIN-XMR-SWAP-SPEC Slice 3 — EvmAdapter end-to-end & adversarial tests.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use mastercoin_swap::adapter::evm::{
+    commitment_from_secp_point, timelocks_for, chain_by_id, EvmAdapter, EvmLockParams,
+};
+use mastercoin_swap::adapter::evm_rpc::{
+    abi_selector, compute_evm_swap_id, read_bounded_evm_response, Eip1559Tx, EvmRpcClient,
+    EvmSwapStage, EvmSwapTuple,
+};
+use mastercoin_swap::adapter::{CounterpartySettlementAdapter, CounterpartySettlementStatus};
+use mastercoin_swap::dleq::generate_adaptor_secret;
+use mastercoin_swap::monero_leg::{
+    combine_monero_spend_keys, monero_public_from_secret_le, MoneroNetwork,
+};
+use mastercoin_swap::secp340::{
+    ecdsa_sign_recoverable, ecdsa_verify_secp256k1, mul_g_ct, Scalar,
+};
+use mastercoin_swap::swap_leg::SwapError;
+use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
+
+struct MockEvmState {
+    chain_id: u64,
+    block_number: u64,
+    block_timestamp: u64,
+    escrow_next_nonce: u64,
+    stage: u8, // 0=Invalid, 1=Pending, 2=Ready, 3=Claimed, 4=Refunded
+    revealed_secret: [u8; 32],
+    sent_txs: Vec<String>,
+}
+
+struct MockEvmServer {
+    url: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockEvmServer {
+    fn start(state: Arc<Mutex<MockEvmState>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock evm");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 65536];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let resp_body = handle_evm_rpc(body, &state);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockEvmServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
+    let mut st = state.lock().unwrap();
+    if body.contains(r#""method":"eth_chainId""#) {
+        return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:x}"}}"#, st.chain_id);
+    }
+    if body.contains(r#""method":"eth_getBlockByNumber""#) {
+        return format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x{:x}","timestamp":"0x{:x}"}}}}"#,
+            st.block_number, st.block_timestamp
+        );
+    }
+    if body.contains(r#""method":"eth_getTransactionCount""#) {
+        return format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:x}"}}"#,
+            st.sent_txs.len()
+        );
+    }
+    if body.contains(r#""method":"eth_gasPrice""#) {
+        return r#"{"jsonrpc":"2.0","id":1,"result":"0x3b9aca00"}"#.to_string();
+    }
+    if body.contains(r#""method":"eth_sendRawTransaction""#) {
+        let tx_hash = format!("0x{}", hex::encode(&sha256(body.as_bytes())));
+        st.sent_txs.push(body.to_string());
+        return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{tx_hash}"}}"#);
+    }
+    if body.contains(r#""method":"eth_call""#) {
+        let next_nonce_sel = hex::encode(&abi_selector("nextNonce()"));
+        let swaps_sel = hex::encode(&abi_selector("swaps(bytes32)"));
+        let revealed_sel = hex::encode(&abi_selector("revealedSecret(bytes32)"));
+        if body.contains(&next_nonce_sel) {
+            return format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                st.escrow_next_nonce
+            );
+        }
+        if body.contains(&swaps_sel) {
+            return format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
+                st.stage
+            );
+        }
+        if body.contains(&revealed_sel) {
+            return format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#,
+                hex::encode(&st.revealed_secret)
+            );
+        }
+    }
+    r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}"#.to_string()
+}
+
+#[test]
+fn test_ecdsa_sign_verify_and_eip1559_raw_tx() {
+    let sk = Scalar::from_be_bytes_mod_n(&sha256(b"evm-slice3-signer-key"));
+    let pk = mul_g_ct(sk);
+    let msg = sha256(b"eip1559-digest");
+    let (r, s, y_parity) = ecdsa_sign_recoverable(sk, &msg).expect("sign");
+    assert!(y_parity <= 1);
+    assert!(ecdsa_verify_secp256k1(pk, &msg, &r, &s));
+    let mut bad_msg = msg;
+    bad_msg[0] ^= 1;
+    assert!(!ecdsa_verify_secp256k1(pk, &bad_msg, &r, &s));
+
+    let tx = Eip1559Tx {
+        chain_id: 42161,
+        nonce: 7,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 2_000_000_000,
+        gas_limit: 200_000,
+        to: [0xEE; 20],
+        value: 0,
+        data: vec![0xaa, 0xbb, 0xcc, 0xdd],
+    };
+    let raw = tx.sign(sk).expect("sign eip1559");
+    assert_eq!(raw[0], 0x02, "EIP-1559 type prefix must be 0x02");
+    assert!(raw.len() > 90);
+}
+
+#[test]
+fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() {
+    let depositor_sk = Scalar::from_be_bytes_mod_n(&sha256(b"alice-arbitrum-sk"));
+    let depositor_addr = commitment_from_secp_point(mul_g_ct(depositor_sk)).unwrap();
+    let recipient_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-arbitrum-sk"));
+    let recipient_addr = commitment_from_secp_point(mul_g_ct(recipient_sk)).unwrap();
+    let escrow = [0xEE; 20];
+    let usdt = [0xFD; 20];
+
+    let (secret_a, sa_secp, sa_ed) = generate_adaptor_secret();
+    let (secret_b, sb_secp, sb_ed) = generate_adaptor_secret();
+    let sa_be = secret_a.to_secp_scalar().to_be_bytes();
+    let sb_be = secret_b.to_secp_scalar().to_be_bytes();
+
+    let refund_commitment = commitment_from_secp_point(mul_g_ct(secret_a.to_secp_scalar())).unwrap();
+    let claim_commitment = commitment_from_secp_point(mul_g_ct(secret_b.to_secp_scalar())).unwrap();
+
+    let arb = chain_by_id(42161).unwrap();
+    let lock_unix = 1_750_000_000u64;
+    let (t0, t1) = timelocks_for(arb, lock_unix);
+
+    let params = EvmLockParams {
+        chain_id: 42161,
+        escrow,
+        asset: usdt,
+        amount_atomic: 1_000_000_000, // 1,000 USDT (6 decimals)
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 500_000_000_000,
+        depositor: depositor_addr,
+        recipient: recipient_addr,
+        claim_commitment,
+        refund_commitment,
+        t0,
+        t1,
+        quote_nonce: sha256(b"arb-usdt-xmr-quote"),
+    };
+
+    let st = Arc::new(Mutex::new(MockEvmState {
+        chain_id: 42161,
+        block_number: 300_000_000,
+        block_timestamp: lock_unix + 60,
+        escrow_next_nonce: 42,
+        stage: 1, // Pending
+        revealed_secret: [0u8; 32],
+        sent_txs: Vec::new(),
+    }));
+    let srv = MockEvmServer::start(st.clone());
+
+    let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(depositor_sk);
+    let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(recipient_sk);
+
+    // 1. Alice locks USDT on Arbitrum
+    let (handle, env) = alice.fund_counterparty_lock(&params).expect("fund lock");
+    assert_eq!(handle.nonce, 42);
+    let expected_id = compute_evm_swap_id(
+        42161,
+        &escrow,
+        &EvmSwapTuple {
+            depositor: depositor_addr,
+            recipient: recipient_addr,
+            asset: usdt,
+            amount: params.amount_atomic,
+            claim_commitment,
+            refund_commitment,
+            t0,
+            t1,
+            nonce: 42,
+        },
+    );
+    assert_eq!(handle.swap_id, expected_id);
+    assert_eq!(alice.rebuild_from_journal(&env).unwrap().1, handle);
+
+    // 2. Bob verifies finalized lock before funding Monero
+    let verified = bob
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect("verify lock finalized");
+    assert_eq!(verified.chain_domain_id, "eip155:42161");
+    assert_eq!(verified.amount_atomic, 1_000_000_000);
+
+    // Adversarial: insufficient lead time before t0 MUST be rejected
+    st.lock().unwrap().block_timestamp = t0 - 1_000;
+    assert!(bob
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .is_err());
+    st.lock().unwrap().block_timestamp = lock_unix + 120;
+
+    // Adversarial: wrong DLEQ point MUST be rejected
+    assert!(matches!(
+        bob.verify_lock_finalized(&params, &handle, Some(&sb_secp), &sa_ed, Some(&sb_secp), &sb_ed),
+        Err(SwapError::InvalidProof(_))
+    ));
+
+    // 3. Alice signals fast-path ready after 10 XMR confs
+    let ready_tx = alice.signal_xmr_locked_ready(&params, &handle).expect("setReady");
+    assert!(ready_tx.is_some());
+    st.lock().unwrap().stage = 2; // Ready
+    assert!(matches!(
+        alice.inspect_settlement(&params, &handle).unwrap(),
+        CounterpartySettlementStatus::ClaimWindowOpen { .. }
+    ));
+
+    // 4. Adversarial: Bob cannot claim with wrong secret
+    let mut bad_sb = sb_be;
+    bad_sb[31] ^= 1;
+    assert!(matches!(
+        bob.claim_with_secret_s_b(&params, &handle, &bad_sb, None),
+        Err(SwapError::InvalidProof(_))
+    ));
+
+    // 5. Bob claims USDT by revealing s_b on-chain
+    let _claim_tx = bob
+        .claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .expect("claim");
+    {
+        let mut s = st.lock().unwrap();
+        s.stage = 3; // Claimed
+        s.revealed_secret = sb_be;
+    }
+
+    // 6. Alice inspects settlement via O(1) eth_call, recovers s_b, and derives 2-of-2 XMR spend key
+    let status = alice.inspect_settlement(&params, &handle).expect("inspect claimed");
+    let CounterpartySettlementStatus::Claimed { revealed_s_b_be, .. } = status else {
+        panic!("expected Claimed, got {status:?}");
+    };
+    assert_eq!(revealed_s_b_be, sb_be);
+    let sa_ed_le = mastercoin_swap::dleq::ed_reduce_mod_l(
+        mastercoin_swap::dleq::U256::from_be_bytes(&sa_be),
+    )
+    .to_le_bytes();
+    let combined_xmr_sk =
+        combine_monero_spend_keys(Some(&sa_ed_le), &revealed_s_b_be)
+            .expect("combine 2-of-2 xmr spend key");
+    assert_ne!(monero_public_from_secret_le(&combined_xmr_sk), [0u8; 32]);
+
+    // 7. Refund path: Alice reveals s_a, Bob inspects and recovers s_a
+    let _refund_tx = alice
+        .refund_with_secret_s_a(&params, &handle, &sa_be, None)
+        .expect("refund");
+    {
+        let mut s = st.lock().unwrap();
+        s.stage = 4; // Refunded
+        s.revealed_secret = sa_be;
+    }
+    let refund_status = bob.inspect_settlement(&params, &handle).expect("inspect refunded");
+    assert!(matches!(
+        refund_status,
+        CounterpartySettlementStatus::Refunded { revealed_s_a_be, .. } if revealed_s_a_be == sa_be
+    ));
+}
+
+/// Live end-to-end proof running our zero-dependency Rust `EvmAdapter` (RLP + EIP-1559 ECDSA +
+/// Solidity ABI + HTTP/1.1 JSON-RPC) against the REAL compiled `contracts/evm/MastercoinXmrEvmSwap.sol`
+/// deployed on a real EVM (`anvil --chain-id 421614 --port 18545` or Arbitrum Sepolia RPC).
+///
+/// Run with:
+/// `ANVIL_RPC=http://127.0.0.1:18545 ANVIL_ESCROW=0x... cargo test --release -p mastercoin-swap --test evm_adapter_slice3_e2e -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn test_evm_adapter_live_anvil_real_solidity_escrow() {
+    use mastercoin_swap::adapter::evm_rpc::{parse_eth_address, EvmRpcClient};
+    use mastercoin_swap::dleq::{
+        ed_reduce_mod_l, prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
+    };
+
+    let rpc_url = std::env::var("ANVIL_RPC").unwrap_or_else(|_| "http://127.0.0.1:18545".into());
+    let escrow_hex = std::env::var("ANVIL_ESCROW").expect("ANVIL_ESCROW=0x... required");
+    let escrow = parse_eth_address(&escrow_hex).expect("parse ANVIL_ESCROW");
+
+    // Standard Anvil test accounts #0 (Alice) and #1 (Bob)
+    let alice_sk_bytes: [u8; 32] =
+        hex::decode("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let bob_sk_bytes: [u8; 32] =
+        hex::decode("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let alice_sk = Scalar::from_be_bytes_exact(&alice_sk_bytes).unwrap();
+    let bob_sk = Scalar::from_be_bytes_exact(&bob_sk_bytes).unwrap();
+    let alice_addr = commitment_from_secp_point(mul_g_ct(alice_sk)).unwrap();
+    let bob_addr = commitment_from_secp_point(mul_g_ct(bob_sk)).unwrap();
+
+    let rpc = EvmRpcClient::new(rpc_url.clone());
+    let latest_blk = rpc.eth_get_block_by_tag("latest").expect("latest block");
+    let arb_sep = chain_by_id(421614).unwrap();
+    let (t0, t1) = timelocks_for(arb_sep, latest_blk.timestamp);
+
+    let alice = EvmAdapter::new(421614, rpc_url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(alice_sk);
+    let bob = EvmAdapter::new(421614, rpc_url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(bob_sk);
+
+    // -----------------------------------------------------------------------
+    // SWAP 1: HAPPY PATH (Native ETH lock -> verify -> setReady -> claim s_b -> O(1) extract)
+    // -----------------------------------------------------------------------
+    let (secret_a, sa_secp, sa_ed) = generate_adaptor_secret();
+    let (secret_b, sb_secp, sb_ed) = generate_adaptor_secret();
+    let sa_be = secret_a.to_secp_scalar().to_be_bytes();
+    let sb_be = secret_b.to_secp_scalar().to_be_bytes();
+
+    let refund_commitment = commitment_from_secp_point(mul_g_ct(secret_a.to_secp_scalar())).unwrap();
+    let claim_commitment = commitment_from_secp_point(mul_g_ct(secret_b.to_secp_scalar())).unwrap();
+
+    let params = EvmLockParams {
+        chain_id: 421614,
+        escrow,
+        asset: [0u8; 20], // Native ETH
+        amount_atomic: 100_000_000_000_000_000, // 0.1 ETH
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 50_000_000_000,
+        depositor: alice_addr,
+        recipient: bob_addr,
+        claim_commitment,
+        refund_commitment,
+        t0,
+        t1,
+        quote_nonce: sha256(b"live-anvil-happy-swap-v1"),
+    };
+
+    // Prove & verify 128-round cross-curve DLEQ bound to EvmAdapter domain context
+    let ctx_b = bob.dleq_domain_context(&params, b"recipient");
+    let (p_secp, p_ed, dleq_b) =
+        prove_cross_curve_dleq(&secret_b, &ctx_b, DEFAULT_DLEQ_ROUNDS).expect("prove DLEQ");
+    assert_eq!(p_secp, sb_secp);
+    assert_eq!(p_ed, sb_ed);
+    assert!(verify_cross_curve_dleq(&sb_secp, &sb_ed, &dleq_b, &ctx_b));
+
+    let (handle, _env) = alice.fund_counterparty_lock(&params).expect("live anvil lock()");
+    println!(
+        "[LIVE-ANVIL-EVM] Swap 1 locked: tx={} swap_id=0x{} nonce={}",
+        handle.lock_tx_hash,
+        hex::encode(&handle.swap_id),
+        handle.nonce
+    );
+
+    // Advance Anvil blocks so the "safe" finality head includes lock_block
+    let _ = rpc.call_raw("anvil_mine", "[32]");
+
+    let verified = bob
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect("live anvil verify_lock_finalized");
+    println!(
+        "[LIVE-ANVIL-EVM] Swap 1 verified finalized at block={}",
+        verified.finalized_at_height_or_slot
+    );
+
+    let ready_tx = alice
+        .signal_xmr_locked_ready(&params, &handle)
+        .expect("live anvil setReady()")
+        .unwrap();
+    println!("[LIVE-ANVIL-EVM] Swap 1 setReady tx={ready_tx}");
+
+    let claim_tx = bob
+        .claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .expect("live anvil claim() with real EVM ecrecover!");
+    println!("[LIVE-ANVIL-EVM] Swap 1 claim tx={claim_tx}");
+    let _ = rpc.call_raw("anvil_mine", "[32]");
+
+    let status = alice
+        .inspect_settlement(&params, &handle)
+        .expect("live anvil inspect_settlement");
+    let CounterpartySettlementStatus::Claimed { revealed_s_b_be, .. } = status else {
+        panic!("expected Claimed on real anvil, got {status:?}");
+    };
+    assert_eq!(revealed_s_b_be, sb_be);
+    let sa_ed_le = ed_reduce_mod_l(U256::from_be_bytes(&sa_be)).to_le_bytes();
+    let combined_xmr = combine_monero_spend_keys(Some(&sa_ed_le), &revealed_s_b_be).unwrap();
+    println!(
+        "[LIVE-ANVIL-EVM] Swap 1 O(1) revealedSecret verified -> 2-of-2 Monero spend pk={}",
+        hex::encode(&monero_public_from_secret_le(&combined_xmr))
+    );
+
+    // -----------------------------------------------------------------------
+    // SWAP 2: EARLY-ABORT REFUND PATH (lock -> refund with s_a -> Bob recovers s_a)
+    // -----------------------------------------------------------------------
+    let mut params2 = params.clone();
+    params2.quote_nonce = sha256(b"live-anvil-refund-swap-v1");
+    let (handle2, _) = alice
+        .fund_counterparty_lock(&params2)
+        .expect("live anvil lock() swap 2");
+    let refund_tx = alice
+        .refund_with_secret_s_a(&params2, &handle2, &sa_be, None)
+        .expect("live anvil refund() with real EVM ecrecover!");
+    println!("[LIVE-ANVIL-EVM] Swap 2 early-abort refund tx={refund_tx}");
+    let _ = rpc.call_raw("anvil_mine", "[32]");
+
+    let refund_status = bob
+        .inspect_settlement(&params2, &handle2)
+        .expect("live anvil inspect refund");
+    assert!(matches!(
+        refund_status,
+        CounterpartySettlementStatus::Refunded { revealed_s_a_be, .. } if revealed_s_a_be == sa_be
+    ));
+    println!("[LIVE-ANVIL-EVM] Swap 2 O(1) revealedSecret s_a recovered by Bob! ALL PASS!");
+}
+
+#[test]
+fn test_evm_rpc_security_bounds_abi_strictness_chunked_reject_and_tor_isolation() {
+    // 1. B-1 regression: bounded response reader accepts <= cap and fails closed above cap
+    let ok_data = vec![b'x'; 256];
+    assert_eq!(
+        read_bounded_evm_response(&ok_data[..], 256).unwrap().len(),
+        256
+    );
+    let oversized = vec![b'x'; 257];
+    assert!(
+        read_bounded_evm_response(&oversized[..], 256).is_err(),
+        "oversized EVM RPC response must fail closed"
+    );
+
+    // 2. Strict ABI uint8 Stage word decoding (must be exactly 32 bytes with zero upper 31 bytes)
+    let mut valid_word = [0u8; 32];
+    valid_word[31] = 2;
+    assert_eq!(
+        EvmSwapStage::from_abi_word(&valid_word).unwrap(),
+        EvmSwapStage::Ready
+    );
+    let mut dirty_upper = [0u8; 32];
+    dirty_upper[0] = 1;
+    dirty_upper[31] = 2;
+    assert!(EvmSwapStage::from_abi_word(&dirty_upper).is_err());
+    let mut trailing = vec![0u8; 33];
+    trailing[31] = 2;
+    assert!(EvmSwapStage::from_abi_word(&trailing).is_err());
+
+    // 3. Reject HTTP Transfer-Encoding: chunked responses fail-closed
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut req = [0u8; 4096];
+            let _ = s.read(&mut req);
+            let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let rpc = EvmRpcClient::new(format!("http://{addr}"));
+    let err = rpc.eth_chain_id().expect_err("chunked response must fail closed");
+    assert!(err.to_string().contains("chunked"));
+    let _ = srv.join();
+
+    // 4. Unique per-session Tor stream isolation tokens + explicit override
+    let c1 = EvmRpcClient::new("http://127.0.0.1:8545");
+    let c2 = EvmRpcClient::new("http://127.0.0.1:8545");
+    assert_ne!(c1.isolation_token, c2.isolation_token);
+    let c3 = c1.with_isolation_token("custom-swap-42");
+    assert_eq!(c3.isolation_token, "custom-swap-42");
+}
