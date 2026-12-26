@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; connect-src 'self'" />
+  <meta name="referrer" content="no-referrer" />
   <title>Mastercoin Desktop</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -82,7 +84,7 @@
             <div class="row">
               <label class="field grow">
                 <span>Wallet Password</span>
-                <input id="onb-unlock-pass" type="password" autocomplete="current-password" placeholder="Enter your wallet password" />
+                <input id="onb-unlock-pass" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your wallet password" />
               </label>
               <button class="btn" id="btn-onb-unlock" type="button">Unlock Wallet</button>
             </div>
@@ -96,11 +98,11 @@
             <div class="row">
               <label class="field grow">
                 <span>Create Password (min 8 chars)</span>
-                <input id="onb-create-pass" type="password" autocomplete="new-password" placeholder="Choose a strong local password" />
+                <input id="onb-create-pass" type="password" autocomplete="off" spellcheck="false" placeholder="Choose a strong local password" />
               </label>
               <label class="field grow">
                 <span>Confirm Password</span>
-                <input id="onb-create-pass2" type="password" autocomplete="new-password" placeholder="Re-enter password" />
+                <input id="onb-create-pass2" type="password" autocomplete="off" spellcheck="false" placeholder="Re-enter password" />
               </label>
             </div>
             <div class="row" id="onb-create-overwrite-row" style="display:none; margin-top:6px;">
@@ -118,7 +120,7 @@
           <div id="onb-panel-import" style="display:none;">
             <label class="field">
               <span>24-Word (or 12-Word) Recovery Phrase — or <code>mscseed1...</code> Code</span>
-              <textarea id="onb-import-code" rows="3" autocomplete="off" placeholder="Enter your 24-word or 12-word BIP-39 recovery phrase separated by spaces (or paste a mscseed1... code)"></textarea>
+              <textarea id="onb-import-code" rows="3" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="Enter your 24-word or 12-word BIP-39 recovery phrase separated by spaces (or paste a mscseed1... code)"></textarea>
             </label>
             <div class="row" style="margin-top:6px;">
               <label class="field grow">
@@ -127,13 +129,13 @@
               </label>
               <label class="field grow">
                 <span>Backup File Password (if different)</span>
-                <input id="onb-import-mcw-pass" type="password" autocomplete="current-password" placeholder="Leave blank if same as local password" />
+                <input id="onb-import-mcw-pass" type="password" autocomplete="off" spellcheck="false" placeholder="Leave blank if same as local password" />
               </label>
             </div>
             <div class="row" style="margin-top:6px;">
               <label class="field grow">
                 <span>Set Local Unlock Password (min 8 chars)</span>
-                <input id="onb-import-pass" type="password" autocomplete="new-password" placeholder="Password to unlock on this device" />
+                <input id="onb-import-pass" type="password" autocomplete="off" spellcheck="false" placeholder="Password to unlock on this device" />
               </label>
             </div>
             <div class="row" id="onb-import-overwrite-row" style="display:none; margin-top:6px;">
@@ -904,11 +906,11 @@
             <div class="row">
               <label class="field grow">
                 <span>Backup Passphrase (min 8 chars)</span>
-                <input id="sh-bak-pass" type="password" autocomplete="new-password" placeholder="Strong passphrase for .mcw file" />
+                <input id="sh-bak-pass" type="password" autocomplete="off" spellcheck="false" placeholder="Strong passphrase for .mcw file" />
               </label>
               <label class="field grow">
                 <span>Confirm Passphrase</span>
-                <input id="sh-bak-pass2" type="password" autocomplete="new-password" placeholder="Re-enter passphrase" />
+                <input id="sh-bak-pass2" type="password" autocomplete="off" spellcheck="false" placeholder="Re-enter passphrase" />
               </label>
             </div>
             <div class="row">
@@ -940,12 +942,12 @@
               </label>
               <label class="field grow">
                 <span>Backup Passphrase (for <code>.mcw</code>)</span>
-                <input id="sh-restore-pass" type="password" autocomplete="current-password" placeholder="Passphrase used to encrypt .mcw" />
+                <input id="sh-restore-pass" type="password" autocomplete="off" spellcheck="false" placeholder="Passphrase used to encrypt .mcw" />
               </label>
             </div>
             <label class="field">
               <span>Or Paste Checksummed Recovery Code (<code>mscseed1...</code>)</span>
-              <input id="sh-restore-code" type="password" autocomplete="off" placeholder="mscseed1..." />
+              <input id="sh-restore-code" type="password" autocomplete="off" spellcheck="false" placeholder="mscseed1..." />
             </label>
             <div class="row">
               <label class="toggle">
@@ -1238,11 +1240,11 @@
           <div class="row">
             <label class="field grow">
               <span>Encrypted Backup File Password (min 8 chars)</span>
-              <input id="bak-modal-pass" type="password" autocomplete="new-password" placeholder="Password to encrypt .mcw file" />
+              <input id="bak-modal-pass" type="password" autocomplete="off" spellcheck="false" placeholder="Password to encrypt .mcw file" />
             </label>
             <label class="field grow">
               <span>Confirm Password</span>
-              <input id="bak-modal-pass2" type="password" autocomplete="new-password" placeholder="Re-enter password" />
+              <input id="bak-modal-pass2" type="password" autocomplete="off" spellcheck="false" placeholder="Re-enter password" />
             </label>
           </div>
           <div class="row" style="margin-top:10px;">

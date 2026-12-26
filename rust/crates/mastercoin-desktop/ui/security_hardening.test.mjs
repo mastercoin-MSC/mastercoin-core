@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+const appJs = fs.readFileSync(path.join(dir, "app.js"), "utf8");
+
+// 1. Strict CSP + Referrer-Policy + secret input hygiene in index.html
+assert.match(html, /http-equiv="Content-Security-Policy"/, "missing CSP meta tag");
+assert.match(html, /script-src 'self'/, "CSP must restrict script-src to 'self'");
+assert.match(html, /object-src 'none'/, "CSP must forbid plugins/objects");
+assert.match(html, /connect-src 'self'/, "CSP must restrict connect-src to 'self'");
+assert.match(html, /name="referrer"\s+content="no-referrer"/, "missing no-referrer meta");
+assert.doesNotMatch(html, /autocomplete="(?:current|new)-password"/, "passphrase inputs must use autocomplete=off");
+assert.match(
+  html,
+  /id="onb-import-code"[^>]*autocomplete="off"[^>]*spellcheck="false"/,
+  "mnemonic import textarea must disable autocomplete and spellcheck"
+);
+
+// 2. Zero XSS sinks and zero floating-point parseFloat() amount parsing in app.js
+for (const forbidden of [
+  "innerHTML",
+  "outerHTML",
+  "insertAdjacentHTML",
+  "document.write",
+  "eval(",
+  "new Function",
+  "parseFloat(",
+]) {
+  assert.ok(!appJs.includes(forbidden), `forbidden pattern found in app.js: ${forbidden}`);
+}
+
+// 3. Recovery-secret clipboard auto-clear & full secret scrub on modal close / wallet lock
+assert.ok(appJs.includes("SECRET_CLIPBOARD_CLEAR_MS = 60000"), "missing 60s secret clipboard clear timeout");
+assert.ok(appJs.includes("copySecretWithAutoClear(modalSeedCache)"), "modal seed copy must auto-clear clipboard");
+assert.ok(appJs.includes("copySecretWithAutoClear(freshRecoveryCode)"), "onboarding seed copy must auto-clear clipboard");
+assert.ok(appJs.includes("copySecretWithAutoClear(revealedRecoveryCode)"), "shielded backup seed copy must auto-clear clipboard");
+assert.ok(appJs.includes("clearAllRevealedSecrets()"), "wallet lock must scrub all revealed secrets and DOM nodes");
+assert.match(
+  appJs,
+  /function closeBackupModal\(\)\s*\{\s*modalSeedCache = "";/,
+  "closeBackupModal must wipe modalSeedCache"
+);
+
+// 4. Verify no localStorage secret persistence
+const lsKeys = [...appJs.matchAll(/localStorage\.setItem\(\s*"([^"]+)"/g)].map((m) => m[1]);
+assert.deepEqual(
+  lsKeys.sort(),
+  ["mastercoin-desktop-backup-banner-dismissed", "mastercoin-desktop-mode"],
+  `unexpected localStorage keys: ${lsKeys.join(", ")}`
+);
+
+console.log("mastercoin-desktop UI security hardening checks: PASS");
