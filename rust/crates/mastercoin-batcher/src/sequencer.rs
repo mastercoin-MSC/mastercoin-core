@@ -1,0 +1,808 @@
+//! Zero-Fee Off-Chain Sequencer, Instant Receipt Engine, and On-Demand Escape Hatch.
+//!
+//! Users submit Plonky3-proved `PrivateTransfer`s with **0 satoshi fee** and a lightweight
+//! client micro-PoW nonce. The sequencer verifies the real Plonky3 STARK proof (off-lock
+//! on HTTP intake), stages the state transition on the consensus `Pool`, issues an instant
+//! off-chain receipt, preserves bounded escape carriers, and rolls pending transfers into
+//! one sponsored Bitcoin L1 settlement anchor.
+//!
+//! Security hardening:
+//! - Fail-closed L1 Shield funding: `PrivateDeltaMode::Shield` transfers require an L1
+//!   deposit pre-approved via [`ZeroFeeSequencer::approve_l1_shield_deposit`] (consumed
+//!   once) so unauthenticated callers cannot mint unbacked shielded tokens off-chain.
+//! - Bounded memory: settled `receipts` and `escape_carriers` evict oldest settled entries
+//!   above their caps while NEVER evicting still-pending escape carriers.
+//! - Crash-safe atomic persistence: [`ZeroFeeSequencer::save_snapshot_atomic`] and
+//!   [`ZeroFeeSequencer::load_snapshot`] persist `Pool` WAL, `next_batch_id`,
+//!   `sponsor_pot_sats`, approved deposits, and pending escape carriers via temp-file +
+//!   atomic rename so restarts never lose escape hatches or reuse `batch_id`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::Path;
+
+use mastercoin_consensus_ffi::{wire, Pool, MCPT_OK};
+use mastercoin_ledger_core::{
+    LedgerNetwork, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
+};
+use mastercoin_stark::Plonky3PrivateVerifier;
+use mastercoin_wire::hash::sha256;
+use mastercoin_wire::tx::OutPoint;
+
+use crate::aggregator::{
+    build_batch_merkle_tree, build_sponsored_l1_anchor_tx, compute_l1_anchor_commitment,
+    BatchInclusionProof, BatchProofBackend, SponsoredL1AnchorTx,
+};
+use crate::antispam::{verify_pow, ZeroFeeRateLimiter, MAX_POW_DIFFICULTY_BITS};
+
+/// Hard cap on pending transfers per un-settled batch to bound memory and proving work.
+pub const MAX_PENDING_BATCH_SIZE: usize = 1024;
+
+/// Hard cap on retained settled batch history in memory.
+pub const MAX_SETTLED_BATCH_HISTORY: usize = 256;
+
+/// Hard cap on retained receipts in memory (settled receipts evicted FIFO once exceeded).
+pub const MAX_RETAINED_RECEIPTS: usize = 4_096;
+
+/// Hard cap on retained escape carriers in memory (only settled carriers are evicted FIFO;
+/// pending carriers are NEVER evicted).
+pub const MAX_RETAINED_ESCAPE_CARRIERS: usize = 1_024;
+
+/// Hard cap on queued L1-approved Shield deposit IDs waiting for submission.
+pub const MAX_APPROVED_SHIELD_DEPOSITS: usize = 4_096;
+
+const SNAPSHOT_MAGIC: [u8; 4] = *b"MCBJ";
+const SNAPSHOT_VERSION: u8 = 1;
+
+/// Policy configuration for [`ZeroFeeSequencer`].
+#[derive(Clone, Debug)]
+pub struct BatcherConfig {
+    pub network: LedgerNetwork,
+    /// Client micro-PoW leading-zero-bit requirement (0 = disabled for tests; 12–16 typical).
+    pub pow_difficulty_bits: u8,
+    /// Per-peer sliding-window duration in seconds.
+    pub rate_limit_window_secs: u64,
+    /// Maximum zero-fee transfers per peer per window.
+    pub max_txs_per_window: usize,
+    /// Target batch size that signals automatic L1 settlement readiness.
+    pub target_batch_size: usize,
+    /// Maximum pending transfers buffered before forcing a settlement flush.
+    pub max_pending_batch: usize,
+    /// Target L1 Bitcoin fee (in satoshis) paid by the sponsor pot for one batch anchor tx.
+    pub target_l1_fee_sats: u64,
+}
+
+impl Default for BatcherConfig {
+    fn default() -> Self {
+        Self {
+            network: LedgerNetwork::Signet,
+            pow_difficulty_bits: 12,
+            rate_limit_window_secs: 60,
+            max_txs_per_window: 20,
+            target_batch_size: 64,
+            max_pending_batch: 256,
+            target_l1_fee_sats: 500,
+        }
+    }
+}
+
+/// Lifecycle state of a zero-fee Mastercoin transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiptStatus {
+    /// Verified by Plonky3 STARK and sequenced off-chain at 0 satoshis; awaiting Bitcoin anchor.
+    SequencedOffChain,
+    /// Rolled into a STARK batch and anchored in a sponsored Bitcoin L1 transaction.
+    SettledOnBitcoin {
+        batch_id: u64,
+        anchor_txid_hex: String,
+        l1_anchor_commitment: [u8; 32],
+    },
+}
+
+/// Instant receipt returned to a zero-fee user upon submission (and upgraded on L1 settlement).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroFeeReceipt {
+    pub transfer_digest: [u8; 32],
+    pub batch_id: u64,
+    pub seq_index: usize,
+    pub asset: u32,
+    pub new_commitments: [[u8; 32]; 2],
+    /// Always 0 — transacting users pay zero BTC fees.
+    pub user_fee_sats: u64,
+    pub sequenced_at_secs: u64,
+    pub status: ReceiptStatus,
+    pub inclusion_proof: Option<BatchInclusionProof>,
+}
+
+/// Summary of a settled STARK batch anchored on Bitcoin L1.
+#[derive(Clone, Debug)]
+pub struct SettledBatch {
+    pub batch_id: u64,
+    pub tx_count: usize,
+    pub backend_name: &'static str,
+    pub batch_root: [u8; 32],
+    pub post_wal_digest: [u8; 32],
+    pub aggregate_proof_bytes: Vec<u8>,
+    pub anchor_tx: SponsoredL1AnchorTx,
+    pub settled_at_secs: u64,
+}
+
+/// Live status snapshot of the zero-fee sequencer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequencerStatus {
+    pub network_tag: u8,
+    pub current_batch_id: u64,
+    pub pending_count: usize,
+    pub target_batch_size: usize,
+    pub ready_to_settle: bool,
+    pub settled_batches: usize,
+    pub total_zero_fee_txs: u64,
+    pub user_fee_sats: u64,
+    pub pow_difficulty_bits: u8,
+    pub sponsor_pot_sats: u64,
+    pub target_l1_fee_sats: u64,
+    pub wal_checkpoint: u64,
+}
+
+/// Immutable snapshot of pending batch data taken under a brief lock so
+/// `BatchProofBackend::aggregate_and_verify` can run completely **off-lock**.
+pub struct PendingSettlementSnapshot {
+    pub network: LedgerNetwork,
+    pub batch_id: u64,
+    pub digests: Vec<[u8; 32]>,
+    pub transfers: Vec<PrivateTransfer>,
+    pub batch_root: [u8; 32],
+    pub inclusion_proofs: Vec<BatchInclusionProof>,
+    pub post_wal_digest: [u8; 32],
+}
+
+/// Result of off-lock micro-PoW + wire decode + Plonky3 STARK verification.
+pub struct PreVerifiedSubmission {
+    pub transfer_digest: [u8; 32],
+    pub wire_bytes: Vec<u8>,
+    pub pt: PrivateTransfer,
+}
+
+struct PendingZeroFeeTx {
+    transfer_digest: [u8; 32],
+    wire_bytes: Vec<u8>,
+    pt: PrivateTransfer,
+}
+
+/// Verify micro-PoW, decode `PrivateTransfer`, check network tag, and verify the real
+/// Plonky3 STARK proof **without holding any sequencer lock**.
+pub fn verify_zero_fee_submission_offlock(
+    expected_network: LedgerNetwork,
+    pow_difficulty_bits: u8,
+    wire_bytes: &[u8],
+    pow_nonce: u64,
+) -> Result<PreVerifiedSubmission, String> {
+    if wire_bytes.is_empty() {
+        return Err("empty wire_bytes".into());
+    }
+    let transfer_digest = sha256(wire_bytes);
+
+    // Anti-spam check 1: O(1) micro-PoW verification (before expensive STARK verify!).
+    if !verify_pow(
+        expected_network.tag_byte(),
+        &transfer_digest,
+        pow_nonce,
+        pow_difficulty_bits,
+    ) {
+        return Err(format!(
+            "invalid micro-PoW nonce (requires {pow_difficulty_bits} leading zero bits)"
+        ));
+    }
+
+    // Decode and verify network match.
+    let (decoded_net, pt) = wire::decode(wire_bytes)
+        .map_err(|e| format!("invalid PrivateTransfer wire encoding: {e:?}"))?;
+    if decoded_net != expected_network {
+        return Err(format!(
+            "network mismatch: transfer is {:?}, sequencer is {:?}",
+            decoded_net, expected_network
+        ));
+    }
+
+    // Expensive Plonky3 STARK verification runs completely off-lock.
+    Plonky3PrivateVerifier
+        .verify_private_transfer(expected_network, &pt.statement, &pt.stark_proof)
+        .map_err(|e| format!("Plonky3 STARK verification failed: {e:?}"))?;
+
+    Ok(PreVerifiedSubmission {
+        transfer_digest,
+        wire_bytes: wire_bytes.to_vec(),
+        pt,
+    })
+}
+
+/// Stateful zero-fee Mastercoin sequencer + sponsored STARK batch aggregator.
+pub struct ZeroFeeSequencer {
+    config: BatcherConfig,
+    pool: Pool,
+    rate_limiter: ZeroFeeRateLimiter,
+    pending: Vec<PendingZeroFeeTx>,
+    receipts: BTreeMap<[u8; 32], ZeroFeeReceipt>,
+    settled_receipt_order: VecDeque<[u8; 32]>,
+    /// Preserved wire bytes per transfer digest so any user can ALWAYS export their
+    /// unilateral Bitcoin L1 escape-hatch carrier without operator cooperation.
+    escape_carriers: BTreeMap<[u8; 32], Vec<u8>>,
+    settled_escape_order: VecDeque<[u8; 32]>,
+    settled_batches: BTreeMap<u64, SettledBatch>,
+    /// Fail-closed Shield funding allowlist: only L1-verified deposit IDs pre-approved
+    /// by the trusted L1 watcher/admin may mint shielded supply via `Shield` mode.
+    require_approved_shield_deposits: bool,
+    approved_shield_deposits: BTreeSet<[u8; 36]>,
+    sponsor_pot_sats: u64,
+    next_batch_id: u64,
+    total_zero_fee_txs: u64,
+}
+
+impl ZeroFeeSequencer {
+    pub fn new(config: BatcherConfig) -> Result<Self, String> {
+        if config.pow_difficulty_bits > MAX_POW_DIFFICULTY_BITS {
+            return Err(format!(
+                "pow_difficulty_bits ({}) exceeds MAX_POW_DIFFICULTY_BITS ({MAX_POW_DIFFICULTY_BITS})",
+                config.pow_difficulty_bits
+            ));
+        }
+        if config.max_pending_batch == 0 || config.max_pending_batch > MAX_PENDING_BATCH_SIZE {
+            return Err(format!(
+                "max_pending_batch must be 1..={MAX_PENDING_BATCH_SIZE}"
+            ));
+        }
+        let pool = Pool::new(config.network);
+        let rate_limiter =
+            ZeroFeeRateLimiter::new(config.rate_limit_window_secs, config.max_txs_per_window);
+        Ok(Self {
+            config,
+            pool,
+            rate_limiter,
+            pending: Vec::new(),
+            receipts: BTreeMap::new(),
+            settled_receipt_order: VecDeque::new(),
+            escape_carriers: BTreeMap::new(),
+            settled_escape_order: VecDeque::new(),
+            settled_batches: BTreeMap::new(),
+            require_approved_shield_deposits: true,
+            approved_shield_deposits: BTreeSet::new(),
+            sponsor_pot_sats: 0,
+            next_batch_id: 1,
+            total_zero_fee_txs: 0,
+        })
+    }
+
+    pub fn config(&self) -> &BatcherConfig {
+        &self.config
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// Pre-approve a confirmed L1 Shield funding deposit ID (`txid || vout_le`) verified by
+    /// the trusted L1 watcher/node so a matching `Shield` transfer can enter the sequencer.
+    pub fn approve_l1_shield_deposit(&mut self, deposit_id: [u8; 36]) -> Result<(), String> {
+        if self.approved_shield_deposits.len() >= MAX_APPROVED_SHIELD_DEPOSITS
+            && !self.approved_shield_deposits.contains(&deposit_id)
+        {
+            return Err(format!(
+                "approved shield deposit registry full ({MAX_APPROVED_SHIELD_DEPOSITS})"
+            ));
+        }
+        self.approved_shield_deposits.insert(deposit_id);
+        Ok(())
+    }
+
+    /// Configure whether `Shield` transfers require prior L1 deposit approval (defaults to `true`).
+    pub fn set_require_approved_shield_deposits(&mut self, require: bool) {
+        self.require_approved_shield_deposits = require;
+    }
+
+    pub fn status(&self) -> SequencerStatus {
+        SequencerStatus {
+            network_tag: self.config.network.tag_byte(),
+            current_batch_id: self.next_batch_id,
+            pending_count: self.pending.len(),
+            target_batch_size: self.config.target_batch_size,
+            ready_to_settle: self.pending.len() >= self.config.target_batch_size
+                && self.sponsor_pot_sats >= self.config.target_l1_fee_sats,
+            settled_batches: self.settled_batches.len(),
+            total_zero_fee_txs: self.total_zero_fee_txs,
+            user_fee_sats: 0,
+            pow_difficulty_bits: self.config.pow_difficulty_bits,
+            sponsor_pot_sats: self.sponsor_pot_sats,
+            target_l1_fee_sats: self.config.target_l1_fee_sats,
+            wal_checkpoint: self.pool.checkpoint(),
+        }
+    }
+
+    /// Top up the sponsor fee pot that pays the single Bitcoin L1 settlement fee
+    /// so transacting Mastercoin users pay 0 satoshis.
+    pub fn fund_sponsor_pot(&mut self, sats: u64) -> Result<u64, String> {
+        if sats == 0 {
+            return Err("sponsor funding amount must be > 0".into());
+        }
+        self.sponsor_pot_sats = self
+            .sponsor_pot_sats
+            .checked_add(sats)
+            .ok_or_else(|| "sponsor_pot_sats overflow".to_string())?;
+        Ok(self.sponsor_pot_sats)
+    }
+
+    /// Phase 1 (brief lock) of 3-phase lock-free HTTP intake: checks batch capacity,
+    /// duplicate digest, and peer-keyed sliding-window rate limit, returning
+    /// `(network, pow_difficulty_bits)` so Phase 2 can verify micro-PoW + Plonky3 STARK
+    /// completely off-lock.
+    pub fn precheck_submit_intake(
+        &mut self,
+        transfer_digest: &[u8; 32],
+        rate_limit_key: &str,
+        now_secs: u64,
+    ) -> Result<(LedgerNetwork, u8), String> {
+        if self.pending.len() >= self.config.max_pending_batch {
+            return Err(format!(
+                "pending batch full ({}); settle batch before submitting more transfers",
+                self.config.max_pending_batch
+            ));
+        }
+        if self.receipts.contains_key(transfer_digest) {
+            return Err("duplicate transfer already sequenced".into());
+        }
+        self.rate_limiter.check_and_record(rate_limit_key, now_secs)?;
+        Ok((self.config.network, self.config.pow_difficulty_bits))
+    }
+
+    /// Phase 3 (brief lock) of 3-phase lock-free intake: re-checks TOCTOU bounds and
+    /// Shield L1 funding authorization, commits the pre-verified transfer into `Pool`,
+    /// records receipt & escape carrier, and enforces memory eviction bounds.
+    pub fn commit_preverified_zero_fee(
+        &mut self,
+        preverified: PreVerifiedSubmission,
+        funding_deposit_id: Option<[u8; 36]>,
+        now_secs: u64,
+    ) -> Result<ZeroFeeReceipt, String> {
+        let PreVerifiedSubmission {
+            transfer_digest,
+            wire_bytes,
+            pt,
+        } = preverified;
+
+        if self.pending.len() >= self.config.max_pending_batch {
+            return Err(format!(
+                "pending batch full ({}); settle batch before submitting more transfers",
+                self.config.max_pending_batch
+            ));
+        }
+        if self.receipts.contains_key(&transfer_digest) {
+            return Err("duplicate transfer already sequenced".into());
+        }
+
+        // Fail-closed Shield funding authorization: prevent unbacked off-chain shielded minting.
+        let mut consumed_deposit: Option<[u8; 36]> = None;
+        if pt.statement.mode == PrivateDeltaMode::Shield && self.require_approved_shield_deposits {
+            let dep_id = funding_deposit_id.ok_or_else(|| {
+                "Shield transfer requires an L1-approved funding_deposit_id".to_string()
+            })?;
+            if !self.approved_shield_deposits.contains(&dep_id) {
+                return Err(
+                    "unverified Shield funding_deposit_id rejected: deposit must be pre-approved from confirmed L1 carrier"
+                        .to_string(),
+                );
+            }
+            consumed_deposit = Some(dep_id);
+        }
+
+        // Apply state transition into consensus Pool (checks nullifiers, root, turnstile, sig).
+        let code = self.pool.apply_wire(&wire_bytes, funding_deposit_id);
+        if code != MCPT_OK {
+            return Err(format!("consensus pool rejected transfer (code={code})"));
+        }
+
+        // Consume approved Shield deposit only after Pool accepts the transfer.
+        if let Some(dep_id) = consumed_deposit {
+            self.approved_shield_deposits.remove(&dep_id);
+        }
+
+        let seq_index = self.pending.len();
+        let receipt = ZeroFeeReceipt {
+            transfer_digest,
+            batch_id: self.next_batch_id,
+            seq_index,
+            asset: pt.statement.asset,
+            new_commitments: pt.statement.new_commitments,
+            user_fee_sats: 0,
+            sequenced_at_secs: now_secs,
+            status: ReceiptStatus::SequencedOffChain,
+            inclusion_proof: None,
+        };
+
+        self.pending.push(PendingZeroFeeTx {
+            transfer_digest,
+            wire_bytes: wire_bytes.clone(),
+            pt,
+        });
+        self.escape_carriers.insert(transfer_digest, wire_bytes);
+        self.receipts.insert(transfer_digest, receipt.clone());
+        self.total_zero_fee_txs = self.total_zero_fee_txs.saturating_add(1);
+        self.enforce_memory_bounds();
+        Ok(receipt)
+    }
+
+    /// Synchronous convenience wrapper for direct Rust callers: runs intake precheck,
+    /// micro-PoW + wire + Plonky3 STARK verification, and atomic commit.
+    ///
+    /// `rate_limit_key` is the rate-limiter key: HTTP callers pass the peer IP
+    /// observed from `stream.peer_addr()` — never an attacker-supplied JSON
+    /// field such as `sender_tag`.
+    pub fn submit_zero_fee(
+        &mut self,
+        wire_bytes: &[u8],
+        funding_deposit_id: Option<[u8; 36]>,
+        rate_limit_key: &str,
+        pow_nonce: u64,
+        now_secs: u64,
+    ) -> Result<ZeroFeeReceipt, String> {
+        if wire_bytes.is_empty() {
+            return Err("empty wire_bytes".into());
+        }
+        let transfer_digest = sha256(wire_bytes);
+        let (net, pow_bits) =
+            self.precheck_submit_intake(&transfer_digest, rate_limit_key, now_secs)?;
+        let preverified =
+            verify_zero_fee_submission_offlock(net, pow_bits, wire_bytes, pow_nonce)?;
+        self.commit_preverified_zero_fee(preverified, funding_deposit_id, now_secs)
+    }
+
+    fn enforce_memory_bounds(&mut self) {
+        while self.receipts.len() > MAX_RETAINED_RECEIPTS {
+            let Some(oldest) = self.settled_receipt_order.pop_front() else {
+                break;
+            };
+            self.receipts.remove(&oldest);
+        }
+        while self.escape_carriers.len() > MAX_RETAINED_ESCAPE_CARRIERS {
+            let Some(oldest) = self.settled_escape_order.pop_front() else {
+                break;
+            };
+            self.escape_carriers.remove(&oldest);
+        }
+    }
+
+    pub fn receipt(&self, transfer_digest: &[u8; 32]) -> Option<&ZeroFeeReceipt> {
+        self.receipts.get(transfer_digest)
+    }
+
+    /// On-demand unilateral escape hatch: export the exact `PrivateTransfer` wire bytes
+    /// so any user can broadcast directly to Bitcoin L1 without sequencer cooperation.
+    pub fn export_unilateral_escape_carrier(&self, transfer_digest: &[u8; 32]) -> Option<&[u8]> {
+        self.escape_carriers.get(transfer_digest).map(Vec::as_slice)
+    }
+
+    pub fn settled_batch(&self, batch_id: u64) -> Option<&SettledBatch> {
+        self.settled_batches.get(&batch_id)
+    }
+
+    /// Phase 1 (brief lock) of off-lock settlement: validates pot & pending state and
+    /// returns a snapshot so `backend.aggregate_and_verify(...)` runs outside the mutex.
+    pub fn prepare_settlement_snapshot(
+        &self,
+        fee_sats: u64,
+    ) -> Result<PendingSettlementSnapshot, String> {
+        if self.pending.is_empty() {
+            return Err("no pending zero-fee transfers to settle".into());
+        }
+        if fee_sats == 0 {
+            return Err("L1 settlement fee_sats must be > 0".into());
+        }
+        if self.sponsor_pot_sats < fee_sats {
+            return Err(format!(
+                "insufficient sponsor pot ({} sats) for L1 settlement fee ({fee_sats} sats)",
+                self.sponsor_pot_sats
+            ));
+        }
+
+        let batch_id = self.next_batch_id;
+        let digests: Vec<[u8; 32]> = self.pending.iter().map(|p| p.transfer_digest).collect();
+        let (batch_root, inclusion_proofs) = build_batch_merkle_tree(batch_id, &digests)?;
+        let transfers: Vec<PrivateTransfer> = self.pending.iter().map(|p| p.pt.clone()).collect();
+        let post_wal_digest = sha256(&self.pool.snapshot());
+
+        Ok(PendingSettlementSnapshot {
+            network: self.config.network,
+            batch_id,
+            digests,
+            transfers,
+            batch_root,
+            inclusion_proofs,
+            post_wal_digest,
+        })
+    }
+
+    /// Phase 3 (brief lock) of off-lock settlement: re-checks TOCTOU invariants (batch_id,
+    /// exact pending digest sequence, sponsor pot), builds the sponsored L1 anchor tx,
+    /// upgrades receipts, and queues settled entries for bounded FIFO eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_prepared_settlement(
+        &mut self,
+        snap: PendingSettlementSnapshot,
+        backend_name: &'static str,
+        aggregate_proof_bytes: Vec<u8>,
+        sponsor_utxo: OutPoint,
+        sponsor_utxo_value_sats: u64,
+        sponsor_change_spk: Vec<u8>,
+        fee_sats: u64,
+        now_secs: u64,
+    ) -> Result<SettledBatch, String> {
+        if self.next_batch_id != snap.batch_id {
+            return Err("concurrent settlement modified batch_id; retry settlement".into());
+        }
+        if self.pending.len() != snap.digests.len()
+            || !self
+                .pending
+                .iter()
+                .zip(snap.digests.iter())
+                .all(|(p, d)| &p.transfer_digest == d)
+        {
+            return Err("pending batch changed during off-lock verification; retry settlement".into());
+        }
+        if fee_sats == 0 {
+            return Err("L1 settlement fee_sats must be > 0".into());
+        }
+        if self.sponsor_pot_sats < fee_sats {
+            return Err(format!(
+                "insufficient sponsor pot ({} sats) for L1 settlement fee ({fee_sats} sats)",
+                self.sponsor_pot_sats
+            ));
+        }
+
+        let tx_count_u32 = u32::try_from(snap.digests.len())
+            .map_err(|_| "batch tx_count exceeds u32::MAX".to_string())?;
+        let l1_anchor_commitment = compute_l1_anchor_commitment(
+            self.config.network.tag_byte(),
+            snap.batch_id,
+            &snap.batch_root,
+            &snap.post_wal_digest,
+            tx_count_u32,
+        );
+
+        let anchor_tx = build_sponsored_l1_anchor_tx(
+            snap.batch_id,
+            snap.digests.len(),
+            snap.batch_root,
+            l1_anchor_commitment,
+            sponsor_utxo,
+            sponsor_utxo_value_sats,
+            sponsor_change_spk,
+            fee_sats,
+        )?;
+
+        self.sponsor_pot_sats -= fee_sats;
+        let tx_count = self.pending.len();
+        let anchor_txid_hex = anchor_tx.anchor_txid_hex.clone();
+
+        for (pending_tx, proof) in self.pending.drain(..).zip(snap.inclusion_proofs.into_iter()) {
+            if let Some(rec) = self.receipts.get_mut(&pending_tx.transfer_digest) {
+                rec.status = ReceiptStatus::SettledOnBitcoin {
+                    batch_id: snap.batch_id,
+                    anchor_txid_hex: anchor_txid_hex.clone(),
+                    l1_anchor_commitment,
+                };
+                rec.inclusion_proof = Some(proof);
+            }
+            self.settled_receipt_order
+                .push_back(pending_tx.transfer_digest);
+            self.settled_escape_order
+                .push_back(pending_tx.transfer_digest);
+            let _ = pending_tx.wire_bytes;
+        }
+        self.enforce_memory_bounds();
+
+        let settled = SettledBatch {
+            batch_id: snap.batch_id,
+            tx_count,
+            backend_name,
+            batch_root: snap.batch_root,
+            post_wal_digest: snap.post_wal_digest,
+            aggregate_proof_bytes,
+            anchor_tx,
+            settled_at_secs: now_secs,
+        };
+
+        if self.settled_batches.len() >= MAX_SETTLED_BATCH_HISTORY {
+            if let Some(&oldest_id) = self.settled_batches.keys().next() {
+                self.settled_batches.remove(&oldest_id);
+            }
+        }
+        self.settled_batches.insert(snap.batch_id, settled.clone());
+        self.next_batch_id = self.next_batch_id.saturating_add(1);
+        Ok(settled)
+    }
+
+    /// Aggregate all pending zero-fee transfers into one STARK-verified batch and build
+    /// the single sponsored Bitcoin L1 settlement anchor transaction.
+    pub fn settle_batch(
+        &mut self,
+        backend: &dyn BatchProofBackend,
+        sponsor_utxo: OutPoint,
+        sponsor_utxo_value_sats: u64,
+        sponsor_change_spk: Vec<u8>,
+        fee_sats: u64,
+        now_secs: u64,
+    ) -> Result<SettledBatch, String> {
+        let snap = self.prepare_settlement_snapshot(fee_sats)?;
+        let pt_refs: Vec<&PrivateTransfer> = snap.transfers.iter().collect();
+        let aggregate_proof_bytes =
+            backend.aggregate_and_verify(snap.network, &pt_refs, &snap.batch_root)?;
+        self.commit_prepared_settlement(
+            snap,
+            backend.backend_name(),
+            aggregate_proof_bytes,
+            sponsor_utxo,
+            sponsor_utxo_value_sats,
+            sponsor_change_spk,
+            fee_sats,
+            now_secs,
+        )
+    }
+
+    /// Persist crash-safe durable state (`Pool` WAL, `next_batch_id`, `sponsor_pot_sats`,
+    /// `total_zero_fee_txs`, approved Shield deposits, and pending escape carriers) via
+    /// temp-file write + atomic rename so a crash or restart never loses pending escape
+    /// hatches or collides prior `batch_id`s.
+    pub fn save_snapshot_atomic(&self, path: &Path) -> Result<(), String> {
+        let wal = self.pool.snapshot();
+        let mut buf = Vec::with_capacity(64 + wal.len());
+        buf.extend_from_slice(&SNAPSHOT_MAGIC);
+        buf.push(SNAPSHOT_VERSION);
+        buf.push(self.config.network.tag_byte());
+        buf.extend_from_slice(&self.next_batch_id.to_le_bytes());
+        buf.extend_from_slice(&self.sponsor_pot_sats.to_le_bytes());
+        buf.extend_from_slice(&self.total_zero_fee_txs.to_le_bytes());
+
+        let wal_len = u32::try_from(wal.len()).map_err(|_| "WAL exceeds u32::MAX".to_string())?;
+        buf.extend_from_slice(&wal_len.to_le_bytes());
+        buf.extend_from_slice(&wal);
+
+        let dep_count = u32::try_from(self.approved_shield_deposits.len())
+            .map_err(|_| "approved deposits exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&dep_count.to_le_bytes());
+        for dep in &self.approved_shield_deposits {
+            buf.extend_from_slice(dep);
+        }
+
+        let pend_count = u32::try_from(self.pending.len())
+            .map_err(|_| "pending batch exceeds u32::MAX".to_string())?;
+        buf.extend_from_slice(&pend_count.to_le_bytes());
+        for p in &self.pending {
+            let seq_at = self
+                .receipts
+                .get(&p.transfer_digest)
+                .map(|r| r.sequenced_at_secs)
+                .unwrap_or(0);
+            buf.extend_from_slice(&seq_at.to_le_bytes());
+            let wlen = u32::try_from(p.wire_bytes.len())
+                .map_err(|_| "wire_bytes exceeds u32::MAX".to_string())?;
+            buf.extend_from_slice(&wlen.to_le_bytes());
+            buf.extend_from_slice(&p.wire_bytes);
+        }
+
+        let checksum = sha256(&buf);
+        buf.extend_from_slice(&checksum);
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create snapshot dir: {e}"))?;
+            }
+        }
+        let tmp_path = path.with_extension("tmp");
+        fs::write(&tmp_path, &buf).map_err(|e| format!("failed to write temp snapshot: {e}"))?;
+        // Windows fs::rename fails if target exists; remove old snapshot after tmp is flushed.
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit snapshot: {e}"))?;
+        Ok(())
+    }
+
+    /// Reload a persisted sequencer snapshot, verifying SHA-256 integrity, network match,
+    /// WAL replay into `Pool`, and decoding every pending escape carrier.
+    pub fn load_snapshot(path: &Path, config: BatcherConfig) -> Result<Self, String> {
+        let raw = fs::read(path).map_err(|e| format!("failed to read snapshot: {e}"))?;
+        if raw.len() < 4 + 1 + 1 + 24 + 12 + 32 {
+            return Err("snapshot truncated".into());
+        }
+        let body = &raw[..raw.len() - 32];
+        let expected_sum = &raw[raw.len() - 32..];
+        if sha256(body) != expected_sum {
+            return Err("snapshot checksum mismatch (corrupted or torn write)".into());
+        }
+
+        let mut pos = 0usize;
+        fn take<'a>(b: &'a [u8], p: &mut usize, n: usize) -> Result<&'a [u8], String> {
+            let end = p
+                .checked_add(n)
+                .ok_or_else(|| "snapshot overflow".to_string())?;
+            let s = b
+                .get(*p..end)
+                .ok_or_else(|| "snapshot truncated".to_string())?;
+            *p = end;
+            Ok(s)
+        }
+
+        if take(body, &mut pos, 4)? != SNAPSHOT_MAGIC {
+            return Err("bad snapshot magic".into());
+        }
+        if take(body, &mut pos, 1)?[0] != SNAPSHOT_VERSION {
+            return Err("unsupported snapshot version".into());
+        }
+        let net_tag = take(body, &mut pos, 1)?[0];
+        if net_tag != config.network.tag_byte() {
+            return Err("snapshot network mismatch".into());
+        }
+
+        let next_batch_id = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+        let sponsor_pot_sats = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+        let total_zero_fee_txs = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+
+        let wal_len = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+        let wal_bytes = take(body, &mut pos, wal_len)?;
+
+        let mut seq = Self::new(config)?;
+        seq.pool
+            .restore(wal_bytes)
+            .map_err(|e| format!("failed to replay Pool WAL from snapshot: {e:?}"))?;
+        seq.next_batch_id = next_batch_id.max(1);
+        seq.sponsor_pot_sats = sponsor_pot_sats;
+        seq.total_zero_fee_txs = total_zero_fee_txs;
+
+        let dep_count = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+        if dep_count > MAX_APPROVED_SHIELD_DEPOSITS {
+            return Err("snapshot approved_shield_deposits exceeds cap".into());
+        }
+        for _ in 0..dep_count {
+            let dep: [u8; 36] = take(body, &mut pos, 36)?.try_into().unwrap();
+            seq.approved_shield_deposits.insert(dep);
+        }
+
+        let pend_count = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+        if pend_count > seq.config.max_pending_batch {
+            return Err("snapshot pending count exceeds max_pending_batch".into());
+        }
+        for idx in 0..pend_count {
+            let seq_at = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+            let wlen = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            let wbytes = take(body, &mut pos, wlen)?;
+            let (dnet, pt) = wire::decode(wbytes)
+                .map_err(|e| format!("corrupt pending wire_bytes in snapshot: {e:?}"))?;
+            if dnet != seq.config.network {
+                return Err("pending tx network mismatch in snapshot".into());
+            }
+            let transfer_digest = sha256(wbytes);
+            let receipt = ZeroFeeReceipt {
+                transfer_digest,
+                batch_id: seq.next_batch_id,
+                seq_index: idx,
+                asset: pt.statement.asset,
+                new_commitments: pt.statement.new_commitments,
+                user_fee_sats: 0,
+                sequenced_at_secs: seq_at,
+                status: ReceiptStatus::SequencedOffChain,
+                inclusion_proof: None,
+            };
+            seq.pending.push(PendingZeroFeeTx {
+                transfer_digest,
+                wire_bytes: wbytes.to_vec(),
+                pt,
+            });
+            seq.escape_carriers.insert(transfer_digest, wbytes.to_vec());
+            seq.receipts.insert(transfer_digest, receipt);
+        }
+
+        if pos != body.len() {
+            return Err("trailing bytes in snapshot".into());
+        }
+        Ok(seq)
+    }
+}
