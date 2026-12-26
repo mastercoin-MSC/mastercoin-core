@@ -5,6 +5,7 @@
 //! deterministic L1 state transitions with reorg rollback, and supports willet-for-willet
 //! differential parity verification against `omnicored`.
 
+pub mod ductor_witness;
 pub mod parse;
 pub mod pq_recovery;
 pub mod rpc;
@@ -12,6 +13,13 @@ pub mod server;
 pub mod state;
 pub mod voting;
 
+pub use ductor_witness::{
+    receipt_batch_v1_salted_chain_hash, resolve_profile_digest, seal_receipt_batch_v1,
+    verify_salted_receipt_batch_inclusion, DuctorAnchorKey, DuctorEquivocation,
+    DuctorInclusionVerdict, DuctorWitnessState, IndexedDuctorAnchor, ReceiptBatchConflict,
+    ReceiptBatchEntry, SealedReceiptBatch, SealedReceiptProof, MAX_INDEXED_DUCTOR_ANCHORS,
+    MAX_LIST_DUCTOR_ANCHORS, RECEIPT_BATCH_V1_LEAF_DOMAIN,
+};
 pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 pub use pq_recovery::{
     mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,

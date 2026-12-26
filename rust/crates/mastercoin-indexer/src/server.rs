@@ -1668,11 +1668,229 @@ fn dispatch_omni_method(
                 Err(msg) => (500, rpc_err(id_json, -8, &msg)),
             }
         }
+        "omni_getductoranchor" => {
+            if params.len() < 2 || params.len() > 3 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getductoranchor requires [sender_address, epoch_seq] (and optional [profile_or_digest])",
+                    ),
+                );
+            }
+            let Some(sender) = params[0].as_str() else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "sender_address must be a string"),
+                );
+            };
+            let Some(epoch_seq) = params[1].as_u64() else {
+                return (500, rpc_err(id_json, -32602, "epoch_seq must be a u64"));
+            };
+            if epoch_seq == 0 {
+                return (500, rpc_err(id_json, -8, "epoch_seq must be >= 1"));
+            }
+            let prof_opt = if params.len() == 3 {
+                let Some(p) = params[2].as_str() else {
+                    return (
+                        500,
+                        rpc_err(id_json, -32602, "profile_or_digest must be a string"),
+                    );
+                };
+                Some(p)
+            } else {
+                None
+            };
+            let profile_digest = match crate::ductor_witness::resolve_profile_digest(prof_opt) {
+                Ok(d) => d,
+                Err(msg) => return (500, rpc_err(id_json, -8, &msg)),
+            };
+            let anchor_json = match state
+                .ductor_witness
+                .anchor_for(sender, profile_digest, epoch_seq)
+            {
+                Some(a) => format_ductor_anchor_json(state, a),
+                None => "null".to_string(),
+            };
+            let eqs = state
+                .ductor_witness
+                .equivocations_for(sender, profile_digest, epoch_seq);
+            let eq_items: Vec<String> = eqs
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"txid\":\"{}\",\"block\":{},\"positioninblock\":{},\"entrycount\":{},\"merkleroot\":\"{}\"}}",
+                        json_escape(&e.txid),
+                        e.block_height,
+                        e.position_in_block,
+                        e.conflicting_entry_count,
+                        mastercoin_wire::hex::encode(&e.conflicting_merkle_root)
+                    )
+                })
+                .collect();
+            let obj = format!(
+                "{{\"sender\":\"{}\",\"epochseq\":{},\"profiledigest\":\"{}\",\"tipheight\":{},\"minindexedheight\":{},\"found\":{},\"equivocated\":{},\"anchor\":{},\"equivocations\":[{}]}}",
+                json_escape(sender.trim()),
+                epoch_seq,
+                mastercoin_wire::hex::encode(&profile_digest),
+                state.tip_height,
+                state.ductor_witness.min_indexed_height,
+                anchor_json != "null",
+                !eqs.is_empty(),
+                anchor_json,
+                eq_items.join(","),
+            );
+            (200, rpc_ok(id_json, &obj))
+        }
+        "omni_listductoranchors" => {
+            if params.len() > 1 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_listductoranchors takes at most [sender_address]",
+                    ),
+                );
+            }
+            let sender_opt = if params.len() == 1 {
+                let Some(s) = params[0].as_str() else {
+                    return (
+                        500,
+                        rpc_err(id_json, -32602, "sender_address must be a string"),
+                    );
+                };
+                Some(s)
+            } else {
+                None
+            };
+            let items: Vec<String> = state
+                .ductor_witness
+                .anchors_for_sender(sender_opt)
+                .into_iter()
+                .map(|a| format_ductor_anchor_json(state, a))
+                .collect();
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_verifyductorinclusion" => {
+            if params.len() < 5 || params.len() > 6 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_verifyductorinclusion requires [sender_address, epoch_seq, index, chain_hash, path_csv] (and optional [profile_or_digest])",
+                    ),
+                );
+            }
+            let Some(sender) = params[0].as_str() else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "sender_address must be a string"),
+                );
+            };
+            let Some(epoch_seq) = params[1].as_u64() else {
+                return (500, rpc_err(id_json, -32602, "epoch_seq must be a u64"));
+            };
+            let Some(index_u64) = params[2].as_u64() else {
+                return (500, rpc_err(id_json, -32602, "index must be a u64"));
+            };
+            let Ok(index) = usize::try_from(index_u64) else {
+                return (500, rpc_err(id_json, -8, "index out of range"));
+            };
+            let Some(chain_hash) = params[3].as_str() else {
+                return (500, rpc_err(id_json, -32602, "chain_hash must be a string"));
+            };
+            let Some(path_csv) = params[4].as_str() else {
+                return (500, rpc_err(id_json, -32602, "path_csv must be a string"));
+            };
+            if path_csv.len() > 2_560 {
+                return (
+                    500,
+                    rpc_err(id_json, -8, "path_csv exceeds maximum allowed length"),
+                );
+            }
+            let prof_opt = if params.len() == 6 {
+                let Some(p) = params[5].as_str() else {
+                    return (
+                        500,
+                        rpc_err(id_json, -32602, "profile_or_digest must be a string"),
+                    );
+                };
+                Some(p)
+            } else {
+                None
+            };
+            let profile_digest = match crate::ductor_witness::resolve_profile_digest(prof_opt) {
+                Ok(d) => d,
+                Err(msg) => return (500, rpc_err(id_json, -8, &msg)),
+            };
+            let path_parts: Vec<&str> = if path_csv.is_empty() {
+                Vec::new()
+            } else {
+                path_csv.split(',').collect()
+            };
+            let verdict = state.ductor_witness.verify_inclusion(
+                sender,
+                profile_digest,
+                epoch_seq,
+                index,
+                chain_hash,
+                &path_parts,
+            );
+            let reason_json = match verdict.reason {
+                Some(ref r) => format!("\"{}\"", json_escape(r)),
+                None => "null".to_string(),
+            };
+            let anchor_json = match verdict.anchor {
+                Some(ref a) => format_ductor_anchor_json(state, a),
+                None => "null".to_string(),
+            };
+            let obj = format!(
+                "{{\"valid\":{},\"equivocated\":{},\"equivocationcount\":{},\"reason\":{},\"anchor\":{}}}",
+                verdict.valid,
+                verdict.equivocated,
+                verdict.equivocation_count,
+                reason_json,
+                anchor_json,
+            );
+            (200, rpc_ok(id_json, &obj))
+        }
         other => (
             404,
             rpc_err(id_json, -32601, &format!("Method not found: {}", other)),
         ),
     }
+}
+
+fn format_ductor_anchor_json(
+    state: &OmniState,
+    a: &crate::ductor_witness::IndexedDuctorAnchor,
+) -> String {
+    let confirmations: u64 = if state.tip_height >= a.block_height {
+        u64::from(state.tip_height - a.block_height) + 1
+    } else {
+        0
+    };
+    let eq_count = state
+        .ductor_witness
+        .equivocations_for(&a.sender, a.profile_digest, a.epoch_seq)
+        .len();
+    format!(
+        "{{\"sender\":\"{}\",\"epochseq\":{},\"entrycount\":{},\"merkleroot\":\"{}\",\"profiledigest\":\"{}\",\"block\":{},\"positioninblock\":{},\"confirmations\":{},\"txid\":\"{}\",\"duplicatedeliveries\":{},\"equivocationcount\":{}}}",
+        json_escape(&a.sender),
+        a.epoch_seq,
+        a.entry_count,
+        mastercoin_wire::hex::encode(&a.merkle_root),
+        mastercoin_wire::hex::encode(&a.profile_digest),
+        a.block_height,
+        a.position_in_block,
+        confirmations,
+        json_escape(&a.txid),
+        a.duplicate_deliveries,
+        eq_count,
+    )
 }
 
 /// Serialize one indexed Omni transaction exactly like `omni_gettransaction`
@@ -4828,5 +5046,162 @@ mod history_rpc_tests {
         let (st, body) = dispatch_omni_method("omni_getinfo", &[], "8", &genesis_restored);
         assert_eq!(st, 200, "got: {body}");
         assert!(body.contains("\"historyfromheight\":0"), "got: {body}");
+    }
+
+    #[test]
+    fn test_ductor_witness_rpcs_verify_v13_detect_equivocation_and_handle_reorgs() {
+        use mastercoin_wire::ductor_anchor::{
+            ductor_profile_digest, DuctorL1Anchor, DUCTOR_SELECTIVE_PROFILE_V1,
+        };
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        let pub_addr = "bcrt1qductorrpc00000000000000000000000001";
+        let v13_root_vec = mastercoin_wire::hex::decode(
+            "0d7be24cc222790f9c2a6dc1ee4d1a2991fdab65a52f7e43421dbfa6b26f93cf",
+        )
+        .unwrap();
+        let mut v13_root = [0u8; 32];
+        v13_root.copy_from_slice(&v13_root_vec);
+
+        let anchor = DuctorL1Anchor {
+            epoch_seq: 1,
+            entry_count: 5,
+            merkle_root: v13_root,
+            profile_digest: ductor_profile_digest(DUCTOR_SELECTIVE_PROFILE_V1),
+        };
+        let payload = anchor.to_anydata_payload().unwrap();
+        let raw_payload = payload.encode();
+        let tx = ParsedOmniTx {
+            txid: "aa".repeat(32),
+            sender: pub_addr.to_string(),
+            reference: None,
+            payload,
+            raw_payload,
+            stm_outputs: BTreeMap::new(),
+        };
+        idx.connect_block(200, "h200".to_string(), std::slice::from_ref(&tx));
+
+        // 1. omni_getductoranchor returns confirmed canonical anchor
+        let (st, body) = dispatch_omni_method(
+            "omni_getductoranchor",
+            &[
+                JsonParam::Str(pub_addr.to_string()),
+                JsonParam::Num("1".to_string()),
+                JsonParam::Str(DUCTOR_SELECTIVE_PROFILE_V1.to_string()),
+            ],
+            "1",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"found\":true"), "got: {body}");
+        assert!(body.contains("\"equivocated\":false"), "got: {body}");
+        assert!(body.contains("\"entrycount\":5"), "got: {body}");
+
+        // 2. omni_listductoranchors returns 1 anchor for sender
+        let (st, body) = dispatch_omni_method(
+            "omni_listductoranchors",
+            &[JsonParam::Str(pub_addr.to_string())],
+            "2",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("0d7be24cc222790f9c2a6dc1ee4d1a2991fdab65a52f7e43421dbfa6b26f93cf"));
+
+        // 3. omni_verifyductorinclusion verifies real Ductor V13 receipt_path (seq 4 -> index 3)
+        let v13_path_csv = concat!(
+            "04dfbe64e97ccf940c7d5a8c7e4531c4bd3efc6ccf92fd25c73f63e32399a518,",
+            "c6c43145e8367abba42557e14baf799dc170da75e73e116fea2828d7048c9c9d,",
+            "083e1f3571f5976e1031fe22de557c138df1fbf40a34e36f3b990418543e9736"
+        );
+        let (st, body) = dispatch_omni_method(
+            "omni_verifyductorinclusion",
+            &[
+                JsonParam::Str(pub_addr.to_string()),
+                JsonParam::Num("1".to_string()),
+                JsonParam::Num("3".to_string()),
+                JsonParam::Str(
+                    "75407d112c9c3499f1d0f98e61356e719baf4fe4c032fdd70120752f2bfb2ab2".to_string(),
+                ),
+                JsonParam::Str(v13_path_csv.to_string()),
+                JsonParam::Str(DUCTOR_SELECTIVE_PROFILE_V1.to_string()),
+            ],
+            "3",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"valid\":true"), "got: {body}");
+        assert!(body.contains("\"equivocated\":false"), "got: {body}");
+
+        // 4. Oversized path_csv rejected with RPC -8
+        let (st, body) = dispatch_omni_method(
+            "omni_verifyductorinclusion",
+            &[
+                JsonParam::Str(pub_addr.to_string()),
+                JsonParam::Num("1".to_string()),
+                JsonParam::Num("3".to_string()),
+                JsonParam::Str(
+                    "75407d112c9c3499f1d0f98e61356e719baf4fe4c032fdd70120752f2bfb2ab2".to_string(),
+                ),
+                JsonParam::Str("a".repeat(3_000)),
+            ],
+            "4",
+            &idx.state,
+        );
+        assert_eq!(st, 500, "got: {body}");
+
+        // 5. Conflicting anchor on block 201 triggers equivocation fail-closed!
+        let mut eq_anchor = anchor;
+        eq_anchor.merkle_root = [0x99; 32];
+        let eq_payload = eq_anchor.to_anydata_payload().unwrap();
+        let eq_raw = eq_payload.encode();
+        let eq_tx = ParsedOmniTx {
+            txid: "bb".repeat(32),
+            sender: pub_addr.to_string(),
+            reference: None,
+            payload: eq_payload,
+            raw_payload: eq_raw,
+            stm_outputs: BTreeMap::new(),
+        };
+        idx.connect_block(201, "h201".to_string(), std::slice::from_ref(&eq_tx));
+
+        let (st, body) = dispatch_omni_method(
+            "omni_verifyductorinclusion",
+            &[
+                JsonParam::Str(pub_addr.to_string()),
+                JsonParam::Num("1".to_string()),
+                JsonParam::Num("3".to_string()),
+                JsonParam::Str(
+                    "75407d112c9c3499f1d0f98e61356e719baf4fe4c032fdd70120752f2bfb2ab2".to_string(),
+                ),
+                JsonParam::Str(v13_path_csv.to_string()),
+                JsonParam::Str(DUCTOR_SELECTIVE_PROFILE_V1.to_string()),
+            ],
+            "5",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"valid\":false"), "got: {body}");
+        assert!(body.contains("\"equivocated\":true"), "got: {body}");
+
+        // 6. Reorg rollback before block 201 restores clean canonical verification
+        idx.rollback_to_before(201).expect("rollback 201");
+        let (st, body) = dispatch_omni_method(
+            "omni_verifyductorinclusion",
+            &[
+                JsonParam::Str(pub_addr.to_string()),
+                JsonParam::Num("1".to_string()),
+                JsonParam::Num("3".to_string()),
+                JsonParam::Str(
+                    "75407d112c9c3499f1d0f98e61356e719baf4fe4c032fdd70120752f2bfb2ab2".to_string(),
+                ),
+                JsonParam::Str(v13_path_csv.to_string()),
+                JsonParam::Str(DUCTOR_SELECTIVE_PROFILE_V1.to_string()),
+            ],
+            "6",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"valid\":true"), "got: {body}");
+        assert!(body.contains("\"equivocated\":false"), "got: {body}");
     }
 }
