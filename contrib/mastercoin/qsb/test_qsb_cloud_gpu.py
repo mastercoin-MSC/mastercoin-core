@@ -622,6 +622,108 @@ class TestQsbCloudGpu(unittest.TestCase):
             for alias in ("nLockTime", "qsb_sequence", "r1", "r2"):
                 self.assertNotIn(alias, sol)
 
+    def test_adversarial_zlib_bomb_and_normalized_secret_bypass_rejected(self):
+        import base64
+        import zlib
+
+        # 1. Tiny zlib bomb expanding past MAX_BUNDLE_JSON_BYTES must be rejected
+        bomb_raw = b" " * (qcg.MAX_BUNDLE_JSON_BYTES + 4096)
+        bomb_token = "QSB1:" + base64.urlsafe_b64encode(zlib.compress(bomb_raw, level=9)).decode("ascii")
+        self.assertLess(len(bomb_token), 16_384)
+        with self.assertRaises(ValueError):
+            qcg.decode_bundle_token(bomb_token)
+
+        # 2. camelCase / hyphenated secret keys must be rejected by both bundle and checkpoint audits
+        for bad_key in ("privateKey", "private-key", "horsSk", "spend-sk", "apiPassword"):
+            mutated = dict(SAMPLE_PUBLIC_BUNDLE)
+            mutated[bad_key] = "leaked"
+            ok, errs = qcg.audit_public_bundle(mutated)
+            self.assertFalse(ok, f"expected {bad_key} to be refused")
+            self.assertTrue(any("REFUSED" in e for e in errs))
+            with self.assertRaises(ValueError):
+                qcg._audit_no_secrets({bad_key: "leaked"}, context="test")
+
+        # 3. Nested contains_preimages=true or non-string txin0_preimage_hex must be rejected
+        nested_pre = dict(SAMPLE_PUBLIC_BUNDLE)
+        nested_pre["meta"] = {"contains_preimages": True}
+        ok, _ = qcg.audit_public_bundle(nested_pre)
+        self.assertFalse(ok)
+        with self.assertRaises(ValueError):
+            qcg._audit_no_secrets({"meta": {"contains_preimages": True}}, context="test")
+
+        bad_txin = dict(SAMPLE_PUBLIC_BUNDLE)
+        bad_txin["txin0_preimage_hex"] = {"hidden": "val"}
+        ok, _ = qcg.audit_public_bundle(bad_txin)
+        self.assertFalse(ok)
+
+    def test_adversarial_coordinator_bounds_nan_and_pinning_wrap_guards(self):
+        import tempfile
+
+        # 1. Pinning domain rejects seq_base < 0x80000000 and u32 locktime wrap
+        with self.assertRaises(ValueError):
+            qcg.pinning_cursor_domain(seq_base=0x7FFFFFFF, lt_span=100)
+        with self.assertRaises(ValueError):
+            qcg.pinning_cursor_domain(seq_base=0x80000000, lt_span=100, lt_min=0xFFFFFFFF)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            tok = "a" * 32
+
+            # 2. FleetCoordinator rejects NaN / Inf lease_secs and verify_hits=True without full_script_hex
+            for bad_lease in (float("nan"), float("inf"), 0.0, -5.0, True):
+                with self.assertRaises(ValueError):
+                    qcg.FleetCoordinator(
+                        SAMPLE_PUBLIC_BUNDLE,
+                        tdp / "c1.json",
+                        token=tok,
+                        lease_secs=bad_lease,  # type: ignore[arg-type]
+                        verify_hits=False,
+                    )
+            with self.assertRaises(ValueError):
+                qcg.FleetCoordinator(
+                    SAMPLE_PUBLIC_BUNDLE,
+                    tdp / "c2.json",
+                    token=tok,
+                    verify_hits=True,
+                )
+
+            # 3. Valid coordinator rejects non-integer/negative requested_size and NaN wall_secs/cost_usd
+            coord = qcg.FleetCoordinator(
+                SAMPLE_PUBLIC_BUNDLE,
+                tdp / "c3.json",
+                token=tok,
+                verify_hits=False,
+            )
+            for bad_sz in (-1, 0, 1.5, "100", True):
+                with self.assertRaises(ValueError):
+                    coord.lease_work("worker-1", requested_size=bad_sz)  # type: ignore[arg-type]
+
+            with self.assertRaises(ValueError):
+                coord.submit_hit({
+                    "stage": "pinning",
+                    "sequence": 0x80000001,
+                    "locktime": 500_000_001,
+                    "wall_secs": float("nan"),
+                })
+            with self.assertRaises(ValueError):
+                coord.submit_hit({
+                    "stage": "pinning",
+                    "sequence": 0x80000001,
+                    "locktime": 500_000_001,
+                    "cost_usd": float("inf"),
+                })
+
+            # 4. Round cursor domain respects C(round_n - 2, 7) exhaustion
+            ckpt = qcg.init_checkpoint(SAMPLE_PUBLIC_BUNDLE, tdp / "c4.json")
+            qcg.record_stage_hit(ckpt, "pinning", sequence=0x80000001, locktime=500_000_001)
+            # For round_n = 9, C(7, 7) = 1 rank total ([0, 1))
+            self.assertEqual(
+                qcg.claim_non_overlapping_range(ckpt, "round1", 10, worker="w1", round_n=9),
+                (0, 1),
+            )
+            with self.assertRaises(ValueError):
+                qcg.claim_non_overlapping_range(ckpt, "round1", 10, worker="w2", round_n=9)
+
 
 if __name__ == "__main__":
     unittest.main()
