@@ -13,3 +13,10 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-tx = { path = "../mastercoin-tx" }
 mastercoin-shielded = { path = "../mastercoin-shielded" }
+mastercoin-batcher = { path = "../mastercoin-batcher" }
+mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
+mastercoin-stark = { path = "../mastercoin-stark" }
+
+[dev-dependencies]
+mastercoin-private-sender = { path = "../mastercoin-private-sender" }
+mastercoin-consensus-ffi = { path = "../mastercoin-consensus-ffi" }
