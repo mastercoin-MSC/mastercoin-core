@@ -1,0 +1,100 @@
+name: Release Wallet Bundles (Extension & Web PWA)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for packaged archives (e.g. v0.1.0-preview)'
+        required: false
+        default: 'v0.1.0-preview'
+
+permissions:
+  contents: read
+
+jobs:
+  build-bundles:
+    name: Build & verify Chrome Extension + Web PWA bundles
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Test mastercoin-wasm (--locked --release)
+        run: cargo test --locked --release -p mastercoin-wasm --manifest-path rust/Cargo.toml
+
+      - name: Build & smoke-test Web Wallet PWA
+        run: |
+          bash web/mastercoin-wallet/build.sh
+          node web/mastercoin-wallet/test/wasm_smoke.mjs
+
+      - name: Build & test Chrome/Brave/Edge MV3 Extension
+        run: |
+          bash web/mastercoin-extension/build.sh
+          node --test web/mastercoin-extension/test/extension_test.mjs
+
+      - name: Package release archives & SHA256SUMS
+        env:
+          INPUT_VER: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${INPUT_VER:-$REF_NAME}"
+          if ! [[ "$VER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid version label: $VER" >&2
+            exit 1
+          fi
+          mkdir -p release-bundles
+          (cd web/mastercoin-extension/dist && zip -r -X "$GITHUB_WORKSPACE/release-bundles/mastercoin-extension-mv3-${VER}.zip" .)
+          (cd web/mastercoin-wallet/dist && zip -r -X "$GITHUB_WORKSPACE/release-bundles/mastercoin-web-wallet-${VER}.zip" .)
+          (cd release-bundles && sha256sum *.zip > "mastercoin-wallet-bundles-${VER}.sha256")
+          {
+            echo "### Mastercoin Wallet Release Bundles (${VER})"
+            echo '```'
+            cat "release-bundles/mastercoin-wallet-bundles-${VER}.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload wallet release bundles artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mastercoin-wallet-bundles
+          path: |
+            release-bundles/*.zip
+            release-bundles/*.sha256
+
+  attach-to-release:
+    name: Attach bundles to Draft GitHub Release (v* tags)
+    needs: [build-bundles]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download wallet release bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: mastercoin-wallet-bundles
+          path: release-bundles
+
+      - name: Attach to existing release or create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(release-bundles/*.zip release-bundles/*.sha256)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --draft \
+              --title "Mastercoin Wallet Bundles ${TAG}" \
+              --generate-notes
+          fi
