@@ -16,6 +16,8 @@
 //! there).
 #![forbid(unsafe_code)]
 
+pub mod exit_recovery;
+
 use std::fs;
 use std::path::Path;
 
@@ -167,6 +169,15 @@ impl Wallet {
     pub fn generate(network: LedgerNetwork) -> Wallet {
         let mut seed = [0u8; 32]; fill_os_random(&mut seed);
         Wallet { network, seed, shield_nonce: 0, leaves: Vec::new(), notes: Vec::new() }
+    }
+    /// Construct a fresh wallet from an existing 32-byte master seed (used by
+    /// seed-only chain recovery in [`exit_recovery::recover_wallet_from_seed_and_wires`]).
+    pub fn from_seed(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
+        Wallet { network, seed, shield_nonce: 0, leaves: Vec::new(), notes: Vec::new() }
+    }
+    pub fn seed_bytes(&self) -> &[u8; 32] { &self.seed }
+    pub fn unspent_balance(&self, asset: u32) -> u64 {
+        self.notes.iter().filter(|n| !n.spent && n.asset == asset).fold(0u64, |acc, n| acc.saturating_add(n.amount))
     }
     pub fn stark_keypair(&self) -> (StarkDigest, StarkDigest) { keypair_from_seed(self.network, &self.seed) }
     pub fn private_address(&self) -> String { encode_private_address(self.network, &self.stark_keypair().1) }
@@ -361,16 +372,41 @@ pub struct Prepared {
 
 impl Wallet {
     fn select(&self, asset: u32, need: u64) -> SResult<Vec<usize>> {
-        let mut picked = Vec::new(); let mut total = 0u64;
-        for (i, n) in self.notes.iter().enumerate() {
-            if !n.spent && n.asset == asset && n.amount > 0 { picked.push(i); total += n.amount; if total >= need { break; } }
-            if picked.len() == 2 { break; }
+        // Pick largest unspent notes first so early dust notes never block
+        // a 2-input transfer or unshield.
+        let mut candidates: Vec<(usize, u64)> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.spent && n.asset == asset && n.amount > 0)
+            .map(|(i, n)| (i, n.amount))
+            .collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut picked = Vec::new();
+        let mut total = 0u64;
+        for (i, amt) in candidates {
+            picked.push(i);
+            total = total.checked_add(amt).ok_or("note selection overflow")?;
+            if total >= need || picked.len() == 2 {
+                break;
+            }
         }
-        if total < need { return Err(format!("insufficient private balance for asset {asset}: have {total}, need {need}")); }
+        if total < need {
+            return Err(format!(
+                "insufficient 2-note private balance for asset {asset}: best 2 notes hold {total}, need {need} (use full-drain exit for 3+ fragmented notes)"
+            ));
+        }
         Ok(picked)
     }
-    fn prepare(&self, mode: PrivateDeltaMode, asset: u32, amount: u64,
-               to_pk: Option<StarkDigest>, unshield_to: Option<[u8; 33]>) -> SResult<Prepared> {
+    fn prepare_with_inputs(
+        &self,
+        mode: PrivateDeltaMode,
+        asset: u32,
+        amount: u64,
+        to_pk: Option<StarkDigest>,
+        unshield_to: Option<[u8; 33]>,
+        explicit_inputs: Option<&[usize]>,
+    ) -> SResult<Prepared> {
         if self.network == LedgerNetwork::Mainnet { return Err("mainnet refused".into()); }
         if amount == 0 { return Err("amount must be positive".into()); }
         let net = self.network;
@@ -380,57 +416,137 @@ impl Wallet {
         let dummy = |w: &Wallet| InputNoteWitness::dummy(random_digest(w.network), random_digest(w.network));
         let (inputs, spent, in_total): ([InputNoteWitness; 2], Vec<usize>, u64) = match mode {
             PrivateDeltaMode::Shield => ([dummy(self), dummy(self)], Vec::new(), 0),
-            _ => { let idx = self.select(asset, amount)?;
-                let mut ins = Vec::new(); let mut tot = 0u64;
-                for &i in &idx { let n = &self.notes[i]; tot += n.amount;
+            _ => {
+                let idx: Vec<usize> = match explicit_inputs {
+                    Some(slice) => {
+                        if slice.is_empty() || slice.len() > 2 {
+                            return Err("explicit input selection must contain 1 or 2 notes".into());
+                        }
+                        if slice.len() == 2 && slice[0] == slice[1] {
+                            return Err("duplicate note index in explicit selection".into());
+                        }
+                        slice.to_vec()
+                    }
+                    None => self.select(asset, amount)?,
+                };
+                let mut ins = Vec::new();
+                let mut tot = 0u64;
+                for &i in &idx {
+                    let n = self.notes.get(i).ok_or("note index out of bounds")?;
+                    if n.spent || n.asset != asset || n.amount == 0 {
+                        return Err(format!("note {i} is not an unspent positive note for asset {asset}"));
+                    }
+                    tot = tot.checked_add(n.amount).ok_or("input sum overflow")?;
                     let (bits, sibs) = tree.path(n.leaf);
-                    ins.push(InputNoteWitness { is_dummy: false, amount: n.amount, secret_key: sk, salt: n.salt, path_bits: bits, siblings: sibs }); }
+                    ins.push(InputNoteWitness { is_dummy: false, amount: n.amount, secret_key: sk, salt: n.salt, path_bits: bits, siblings: sibs });
+                }
+                if tot < amount {
+                    return Err(format!("selected notes hold {tot}, need {amount}"));
+                }
                 while ins.len() < 2 { ins.push(dummy(self)); }
-                ([ins[0].clone(), ins[1].clone()], idx, tot) }
+                ([ins[0].clone(), ins[1].clone()], idx, tot)
+            }
         };
         let salt0 = random_digest(net); let salt1 = random_digest(net);
-        let (outputs, own, recipient_salt, bound, delta): ([OutputNoteWitness; 2], Vec<(u64, StarkDigest)>, Option<StarkDigest>, Option<[u8; 33]>, u64) = match mode {
+        let (outputs, own, recipient_salt, bound, delta, self_recovery): (
+            [OutputNoteWitness; 2],
+            Vec<(u64, StarkDigest)>,
+            Option<StarkDigest>,
+            Option<[u8; 33]>,
+            u64,
+            Vec<(u8, u64, StarkDigest)>,
+        ) = match mode {
             PrivateDeltaMode::Shield => {
                 let pk = to_pk.unwrap_or(my_pk); let mine = pk == my_pk;
                 ([OutputNoteWitness { amount, pk_hash: pk, salt: salt0 },
                   OutputNoteWitness { amount: 0, pk_hash: my_pk, salt: salt1 }],
                  if mine { vec![(amount, salt0), (0, salt1)] } else { vec![(0, salt1)] },
                  if mine { None } else { Some(salt0) },
-                 Some(self.btc_key()?.compressed_pubkey()), amount) }
+                 Some(self.btc_key()?.compressed_pubkey()), amount,
+                 if mine { vec![(0, amount, salt0)] } else { Vec::new() }) }
             PrivateDeltaMode::Transfer => {
                 let pk = to_pk.ok_or("transfer needs a recipient")?; let mine = pk == my_pk;
                 let change = in_total - amount;
+                let mut self_rec = Vec::new();
+                if mine {
+                    self_rec.push((0, amount, salt0));
+                }
+                if change > 0 {
+                    self_rec.push((1, change, salt1));
+                }
                 ([OutputNoteWitness { amount, pk_hash: pk, salt: salt0 },
                   OutputNoteWitness { amount: change, pk_hash: my_pk, salt: salt1 }],
                  if mine { vec![(amount, salt0), (change, salt1)] } else { vec![(change, salt1)] },
-                 if mine { None } else { Some(salt0) }, None, 0) }
+                 if mine { None } else { Some(salt0) }, None, 0, self_rec) }
             PrivateDeltaMode::Unshield => {
                 let change = in_total - amount;
+                let self_rec = if change > 0 { vec![(0, change, salt0)] } else { Vec::new() };
                 ([OutputNoteWitness { amount: change, pk_hash: my_pk, salt: salt0 },
                   OutputNoteWitness { amount: 0, pk_hash: my_pk, salt: salt1 }],
                  vec![(change, salt0), (0, salt1)], None,
-                 Some(unshield_to.ok_or("unshield needs a bound account pubkey")?), amount) }
+                 Some(unshield_to.ok_or("unshield needs a bound account pubkey")?), amount, self_rec) }
         };
         let witness = TransferWitness { inputs, outputs };
         let (stmt, proof) = prove_private_transfer(net, asset, mode, delta, bound, root, &witness)
             .map_err(|e| format!("proving failed: {e:?}"))?;
+        let mut encrypted_memos = Vec::with_capacity(self_recovery.len() * exit_recovery::SELF_RECOVERY_MEMO_LEN);
+        for (slot, note_amt, note_salt) in self_recovery {
+            encrypted_memos.extend_from_slice(&exit_recovery::encrypt_self_recovery_memo(
+                net,
+                &self.seed,
+                slot,
+                asset,
+                note_amt,
+                &note_salt,
+                &stmt.new_commitments[slot as usize],
+            ));
+        }
         let shield_auth = if mode == PrivateDeltaMode::Shield {
             let key = self.btc_key()?; let from = key.compressed_pubkey();
             let msg = shield_signing_bytes(net, &from, asset, delta, self.shield_nonce, &stmt.new_commitments);
             let der = key.sign_ecdsa_der(&sha256(&msg));
             Some(ShieldAuth { from, nonce: self.shield_nonce, signature: der_to_compact(&der)? })
         } else { None };
-        Ok(Prepared { pt: PrivateTransfer { statement: stmt, shield_auth, stark_proof: proof, encrypted_memos: Vec::new() },
+        Ok(Prepared { pt: PrivateTransfer { statement: stmt, shield_auth, stark_proof: proof, encrypted_memos },
                       spent, own_notes: own, recipient_amount: amount, recipient_salt, shield: mode == PrivateDeltaMode::Shield })
     }
     pub fn prepare_shield(&self, asset: u32, amount: u64, to: Option<StarkDigest>) -> SResult<Prepared> {
-        self.prepare(PrivateDeltaMode::Shield, asset, amount, to, None)
+        self.prepare_with_inputs(PrivateDeltaMode::Shield, asset, amount, to, None, None)
     }
     pub fn prepare_transfer(&self, asset: u32, amount: u64, to: StarkDigest) -> SResult<Prepared> {
-        self.prepare(PrivateDeltaMode::Transfer, asset, amount, Some(to), None)
+        self.prepare_with_inputs(PrivateDeltaMode::Transfer, asset, amount, Some(to), None, None)
     }
     pub fn prepare_unshield(&self, asset: u32, amount: u64, to: [u8; 33]) -> SResult<Prepared> {
-        self.prepare(PrivateDeltaMode::Unshield, asset, amount, None, Some(to))
+        self.prepare_with_inputs(PrivateDeltaMode::Unshield, asset, amount, None, Some(to), None)
+    }
+    pub fn prepare_unshield_exact_notes(
+        &self,
+        asset: u32,
+        note_indices: &[usize],
+        amount: u64,
+        to: [u8; 33],
+    ) -> SResult<Prepared> {
+        self.prepare_with_inputs(
+            PrivateDeltaMode::Unshield,
+            asset,
+            amount,
+            None,
+            Some(to),
+            Some(note_indices),
+        )
+    }
+    pub fn sync_from_wal(&mut self, wal_bytes: &[u8]) -> SResult<exit_recovery::WalSyncSummary> {
+        exit_recovery::sync_wallet_from_wal(self, wal_bytes)
+    }
+    pub fn recover_from_seed_and_wires(
+        network: LedgerNetwork,
+        seed: [u8; 32],
+        onchain_wires: &[Vec<u8>],
+    ) -> SResult<Wallet> {
+        exit_recovery::recover_wallet_from_seed_and_wires(network, seed, onchain_wires)
+    }
+    pub fn prepare_full_drain_unshields(&self, asset: u32, to: [u8; 33]) -> SResult<Vec<Prepared>> {
+        exit_recovery::prepare_full_drain_unshields(self, asset, to)
     }
     /// Advance wallet state for a prepared transfer. Call only when
     /// the built transaction will be submitted; there is no reorg
@@ -688,5 +804,155 @@ mod tests {
         assert!(extract_carrier_wire(&bad4).is_err(), "trailing byte must refuse");
         // Truncated envelope (no OP_ENDIF).
         assert!(extract_carrier_wire(&good[..good.len() - 34]).is_err(), "truncated must refuse");
+    }
+
+    #[test]
+    fn seed_only_recovery_and_full_drain_exit_across_fragmented_notes_and_other_users() {
+        let net = LedgerNetwork::Regtest;
+        let mut pool = mastercoin_consensus_ffi::Pool::new(net);
+        let mut onchain_wires: Vec<Vec<u8>> = Vec::new();
+
+        let mut alice = Wallet::generate(net);
+        let alice_seed = *alice.seed_bytes();
+        let mut bob = Wallet::generate(net);
+
+        // Alice shields 3 separate notes (10, 20, 30 MSC = 60 MSC total), with Bob
+        // shielding in between so Alice's local tree and indices are interleaved.
+        let mut dep_seq = 1u8;
+        let next_dep = |seq: &mut u8| {
+            let mut id = [0u8; 36];
+            id[0] = *seq;
+            *seq += 1;
+            Some(id)
+        };
+
+        // 1) Alice shields 10
+        let a1 = alice.prepare_shield(ASSET_MSC, 10, None).expect("a1");
+        let w = wire_of(net, &a1.pt);
+        assert_eq!(pool.apply_wire(&w, next_dep(&mut dep_seq)), 0);
+        alice.apply_prepared(&a1);
+        onchain_wires.push(w);
+
+        // 2) Bob syncs from WAL and shields 50
+        bob.sync_from_wal(&pool.snapshot()).expect("bob sync 1");
+        let b1 = bob.prepare_shield(ASSET_MSC, 50, None).expect("b1");
+        let w = wire_of(net, &b1.pt);
+        assert_eq!(pool.apply_wire(&w, next_dep(&mut dep_seq)), 0);
+        bob.apply_prepared(&b1);
+        onchain_wires.push(w);
+
+        // 3) Alice syncs from WAL, shields 20, then shields 30
+        alice.sync_from_wal(&pool.snapshot()).expect("alice sync");
+        let a2 = alice.prepare_shield(ASSET_MSC, 20, None).expect("a2");
+        let w = wire_of(net, &a2.pt);
+        assert_eq!(pool.apply_wire(&w, next_dep(&mut dep_seq)), 0);
+        alice.apply_prepared(&a2);
+        onchain_wires.push(w);
+
+        let a3 = alice.prepare_shield(ASSET_MSC, 30, None).expect("a3");
+        let w = wire_of(net, &a3.pt);
+        assert_eq!(pool.apply_wire(&w, next_dep(&mut dep_seq)), 0);
+        alice.apply_prepared(&a3);
+        onchain_wires.push(w);
+
+        // 4) Alice does a self-transfer of 15 from her largest note (30 -> 15 + 15 change),
+        // leaving 4 unspent notes (10, 20, 15, 15 = 60 total) so both MCSR1 slots are exercised.
+        let a4 = alice
+            .prepare_transfer(ASSET_MSC, 15, alice.stark_keypair().1)
+            .expect("alice self-transfer");
+        let w = wire_of(net, &a4.pt);
+        assert_eq!(pool.apply_wire(&w, None), 0);
+        alice.apply_prepared(&a4);
+        onchain_wires.push(w);
+
+        assert_eq!(pool.shielded_supply(ASSET_MSC), 110);
+
+        // 5) Simulate total local wallet loss: recover Alice strictly from her 32-byte seed
+        // + public on-chain MCPT wires!
+        let recovered =
+            Wallet::recover_from_seed_and_wires(net, alice_seed, &onchain_wires).expect("recover");
+        assert_eq!(recovered.unspent_balance(ASSET_MSC), 60);
+        assert_eq!(recovered.shield_nonce, 3);
+        assert_eq!(recovered.leaves.as_slice(), pool.note_leaves());
+
+        // 6) Full-drain exit: drains ALL 4 fragmented notes in 2 zero-change batches (60 total).
+        let exit_pk = recovered.btc_key().expect("btc key").compressed_pubkey();
+        let batches = recovered
+            .prepare_full_drain_unshields(ASSET_MSC, exit_pk)
+            .expect("full drain plan");
+        assert_eq!(batches.len(), 2, "4 notes must drain in 2 zero-change 2-in batches");
+        let mut exited_total = 0u64;
+        for b in &batches {
+            let w = wire_of(net, &b.pt);
+            assert_eq!(pool.apply_wire(&w, None), 0, "pool must accept every drain batch");
+            exited_total += b.pt.statement.delta_amount;
+        }
+        assert_eq!(exited_total, 60);
+        assert_eq!(pool.shielded_supply(ASSET_MSC), 50, "only Bob's 50 remains shielded");
+
+        // 7) Bob syncs from the updated WAL and cleanly exits his 50 too.
+        let summary = bob.sync_from_wal(&pool.snapshot()).expect("bob final sync");
+        assert_eq!(summary.unspent_notes, 1);
+        let bob_exit = bob
+            .prepare_unshield(ASSET_MSC, 50, bob.btc_key().unwrap().compressed_pubkey())
+            .expect("bob unshield");
+        assert_eq!(pool.apply_wire(&wire_of(net, &bob_exit.pt), None), 0);
+        assert_eq!(pool.shielded_supply(ASSET_MSC), 0, "100% of shielded coins exited cleanly");
+    }
+
+    #[test]
+    fn descending_note_selection_prevents_early_dust_from_blocking_unshield() {
+        let net = LedgerNetwork::Regtest;
+        let mut pool = mastercoin_consensus_ffi::Pool::new(net);
+        let mut w = Wallet::generate(net);
+        for (i, amt) in [1u64, 1, 50].into_iter().enumerate() {
+            let p = w.prepare_shield(ASSET_MSC, amt, None).expect("shield");
+            let mut dep = [0u8; 36];
+            dep[0] = (i + 1) as u8;
+            assert_eq!(pool.apply_wire(&wire_of(net, &p.pt), Some(dep)), 0);
+            w.apply_prepared(&p);
+        }
+        // Previously failed because select() only checked the first two notes [1, 1].
+        let un = w
+            .prepare_unshield(ASSET_MSC, 50, w.btc_key().unwrap().compressed_pubkey())
+            .expect("must pick the 50-unit note");
+        assert_eq!(pool.apply_wire(&wire_of(net, &un.pt), None), 0);
+        assert_eq!(pool.shielded_supply(ASSET_MSC), 2);
+    }
+
+    #[test]
+    fn self_recovery_memo_rejects_wrong_seed_and_bit_flips() {
+        let net = LedgerNetwork::Regtest;
+        let alice_seed = [0x11u8; 32];
+        let bob_seed = [0x22u8; 32];
+        let salt = StarkDigest::from_bytes(&[0u8; 32]).unwrap();
+        let cm = [0x33u8; 32];
+        let memo = exit_recovery::encrypt_self_recovery_memo(net, &alice_seed, 0, 1, 42, &salt, &cm);
+        assert_eq!(memo.len(), exit_recovery::SELF_RECOVERY_MEMO_LEN);
+
+        // Correct seed + commitment decrypts.
+        let rec = exit_recovery::decrypt_self_recovery_memo(net, &alice_seed, &memo, &cm)
+            .expect("alice decrypts");
+        assert_eq!(rec.amount, 42);
+        assert_eq!(rec.asset, 1);
+
+        // Wrong seed fails.
+        assert!(exit_recovery::decrypt_self_recovery_memo(net, &bob_seed, &memo, &cm).is_none());
+        // Wrong network fails.
+        assert!(exit_recovery::decrypt_self_recovery_memo(
+            LedgerNetwork::Signet,
+            &alice_seed,
+            &memo,
+            &cm
+        )
+        .is_none());
+        // Wrong commitment fails (prevents memo transplant).
+        let mut wrong_cm = cm;
+        wrong_cm[0] ^= 1;
+        assert!(exit_recovery::decrypt_self_recovery_memo(net, &alice_seed, &memo, &wrong_cm).is_none());
+        // Flipped ciphertext byte fails MAC.
+        let mut tampered = memo.clone();
+        tampered[25] ^= 0x80;
+        assert!(exit_recovery::decrypt_self_recovery_memo(net, &alice_seed, &tampered, &cm).is_none());
     }
 }

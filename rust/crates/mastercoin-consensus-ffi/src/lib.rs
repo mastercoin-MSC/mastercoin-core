@@ -189,6 +189,30 @@ impl Pool {
         self.state.balance_of(account, asset)
     }
 
+    pub fn note_count(&self) -> u64 {
+        self.state.note_count()
+    }
+
+    pub fn note_leaves(&self) -> &[[u8; 32]] {
+        self.state.note_leaves()
+    }
+
+    pub fn current_note_root(&self) -> Option<[u8; 32]> {
+        self.state.current_note_root()
+    }
+
+    pub fn is_exit_only_mode(&self) -> bool {
+        self.state.is_exit_only_mode()
+    }
+
+    pub fn is_terminal_drain_mode(&self) -> bool {
+        self.state.is_terminal_drain_mode()
+    }
+
+    pub fn is_known_merkle_root(&self, root: &[u8; 32]) -> bool {
+        self.state.is_known_merkle_root(root)
+    }
+
     /// Decode + apply one transfer. Pure Rust twin of the C entry
     /// point so tests need no FFI. Refusals change nothing: decode
     /// and full read-only pre-validation (proof included, B-12) run
@@ -330,6 +354,9 @@ impl Pool {
             || state.note_commitment_exists(&st.new_commitments[1])
         {
             return map_error(&LedgerError::DuplicateNoteCommitment);
+        }
+        if st.mode != PrivateDeltaMode::Unshield && state.is_exit_only_mode() {
+            return map_error(&LedgerError::InvalidPrivateStatement);
         }
         // Root freshness once the tree exists (at genesis the ledger
         // derives the empty root itself, so there is nothing to

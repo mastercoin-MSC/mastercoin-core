@@ -23,7 +23,7 @@ pub mod wal;
 pub const NEVER_ACTIVATED_BLOCK: i32 = i32::MAX;
 
 pub use error::LedgerError;
-pub use state::LedgerState;
+pub use state::{extract_private_pool_sync_from_wal, LedgerState, PrivatePoolWalSync};
 pub use types::{
     batch_funding_id, shield_signing_bytes, validate_canonical_digest, AccountId, Amount,
     AssetId, DepositId, DepositProof, DepositVerifier, EpochId, ExitId, ExitPrecommitment,
@@ -36,6 +36,6 @@ pub use types::{
     MAX_BATCH_TRANSFERS, MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS,
     MAX_STARK_BATCH_PROOF_BYTES, MAX_STARK_PROOF_BYTES, MESSAGE_DOMAIN, MESSAGE_TAG_EXIT,
     MESSAGE_TAG_PEGOUT, MESSAGE_TAG_SHIELD, MESSAGE_TAG_TRANSFER, MIN_L1_CONFIRMATIONS,
-    NOTE_TREE_DEPTH,
+    NOTE_TREE_CAPACITY, NOTE_TREE_DEPTH, NOTE_TREE_ENTRY_CAP,
 };
 pub use wal::{WalBatchEntry, WalRecord};
