@@ -6,6 +6,7 @@
 pub mod address;
 pub mod base58;
 pub mod bip39;
+pub mod ductor_anchor;
 pub mod dust;
 pub mod error;
 pub mod hash;
@@ -23,6 +24,13 @@ pub mod vsize;
 pub mod wallet_import;
 
 pub use address::{Address, AddressKind, Network};
+pub use ductor_anchor::{
+    ductor_merkle_leaf, ductor_merkle_node, ductor_merkle_path, ductor_merkle_path_root,
+    ductor_merkle_root, ductor_merkle_split, ductor_profile_digest, is_canonical_chain_hash,
+    verify_ductor_merkle_path, DuctorL1Anchor, DUCTOR_ANCHOR_LEN, DUCTOR_ANCHOR_MAGIC,
+    DUCTOR_ANCHOR_VERSION, DUCTOR_BATCH_PROFILE_V1, DUCTOR_MERKLE_LEAF_PREFIX,
+    DUCTOR_MERKLE_NODE_PREFIX, DUCTOR_SELECTIVE_PROFILE_V1, MAX_DUCTOR_WITNESS_WINDOW,
+};
 pub use wallet_import::{
     bip39_mnemonic_to_seed64, hmac_sha512, inspect_wallet_import, normalize_wallet_import, sha512,
     ImportedWalletFormat, NormalizedWalletImport, WalletImportInspection, MAX_WALLET_IMPORT_BYTES,
