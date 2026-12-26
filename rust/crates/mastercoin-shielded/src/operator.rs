@@ -352,12 +352,17 @@ impl OperatorAccountingLedger {
     }
 
     /// Highest recorded height whose hash still matches `canonical`, if any.
-    fn find_common_ancestor(&self, canonical: &dyn Fn(u64) -> Option<[u8; 32]>) -> Option<u64> {
-        self.block_hashes
-            .iter()
-            .rev()
-            .find(|(&h, recorded)| canonical(h).as_ref() == Some(*recorded))
-            .map(|(&h, _)| h)
+    /// A `canonical` error propagates (fail closed) instead of guessing.
+    fn find_common_ancestor(
+        &self,
+        canonical: &dyn Fn(u64) -> Result<Option<[u8; 32]>, OperatorSignError>,
+    ) -> Result<Option<u64>, OperatorSignError> {
+        for (&height, recorded) in self.block_hashes.iter().rev() {
+            if canonical(height)?.as_ref() == Some(recorded) {
+                return Ok(Some(height));
+            }
+        }
+        Ok(None)
     }
 
     /// With an RPC client set, detect a reorg at or below the confirmed tip
@@ -371,19 +376,14 @@ impl OperatorAccountingLedger {
         let Some(rpc) = self.rpc.clone() else {
             return Ok(());
         };
-        let mut ancestor = None;
-        for (&h, recorded) in self.block_hashes.iter().rev() {
-            let hex_hash = rpc.get_block_hash(h).map_err(OperatorSignError::RpcError)?;
+        let ancestor = self.find_common_ancestor(&|height| {
+            let hex_hash = rpc
+                .get_block_hash(height)
+                .map_err(OperatorSignError::RpcError)?;
             let bytes = hex::decode(hex_hash.trim())
                 .map_err(|e| OperatorSignError::RpcError(format!("invalid block hash hex: {e}")))?;
-            if bytes.as_slice() == recorded {
-                ancestor = Some(h);
-                break;
-            }
-            if h == last {
-                continue; // tip orphaned; keep walking down
-            }
-        }
+            Ok(<[u8; 32]>::try_from(bytes.as_slice()).ok())
+        })?;
         if ancestor != Some(last) {
             self.rollback_reorg(ancestor);
         }
@@ -2163,12 +2163,12 @@ mod tests {
         }
         // Canonical chain now differs at 301+ (reorg depth 2).
         let canonical = |h: u64| match h {
-            300 => Some([0xc1u8; 32]),
-            301 => Some([0xd2u8; 32]),
-            302 => Some([0xd3u8; 32]),
-            _ => None,
+            300 => Ok(Some([0xc1u8; 32])),
+            301 => Ok(Some([0xd2u8; 32])),
+            302 => Ok(Some([0xd3u8; 32])),
+            _ => Ok(None),
         };
-        let ancestor = ledger.find_common_ancestor(&canonical);
+        let ancestor = ledger.find_common_ancestor(&canonical).unwrap();
         assert_eq!(ancestor, Some(300));
         ledger.rollback_reorg(ancestor);
         assert_eq!(ledger.last_confirmed_height, Some(300));
@@ -2177,7 +2177,15 @@ mod tests {
         r.insert(0u32, 50u64);
         assert!(ledger.record_confirmed_block(301, [0xd2; 32], r).is_ok());
         // No common ancestor at all -> full rollback signal.
-        assert_eq!(ledger.find_common_ancestor(&|_| Some([0xff; 32])), None);
+        assert_eq!(
+            ledger.find_common_ancestor(&|_| Ok(Some([0xff; 32]))),
+            Ok(None)
+        );
+        // A canonical-source error must propagate (fail closed), not guess.
+        assert_eq!(
+            ledger.find_common_ancestor(&|_| Err(OperatorSignError::RpcError("down".to_string()))),
+            Err(OperatorSignError::RpcError("down".to_string()))
+        );
     }
 
     #[test]
@@ -2277,5 +2285,311 @@ mod tests {
             json_escape("x\"},{\"injected\":1")
         ))
         .is_ok());
+    }
+
+    // --- PR #795 QA-1/B-12: mock-RPC regression for `auto_rollback_reorg_rpc`
+    // and `verify_rpc_block`, driven through `with_l1_rpc` (std-only TCP stub).
+
+    struct MockRpcState {
+        tip: u64,
+        hashes: BTreeMap<u64, [u8; 32]>,
+        fail: bool,
+    }
+
+    struct MockRpc {
+        addr: String,
+        state: Arc<Mutex<MockRpcState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    fn mock_rpc_read_request(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(pos) = text.find("\r\n\r\n") {
+                        let want = text[..pos]
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if text.len() - (pos + 4) >= want {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn mock_rpc_respond(req: &str, state: &MockRpcState) -> String {
+        let err = r#"{"result":null,"error":{"code":-1,"message":"mock rpc failure"},"id":"mc-bridge"}"#;
+        if state.fail {
+            return err.to_string();
+        }
+        if req.contains("\"method\":\"getblockcount\"") {
+            return format!(r#"{{"result":{},"error":null,"id":"mc-bridge"}}"#, state.tip);
+        }
+        if req.contains("\"method\":\"getblockhash\"") {
+            let height = req
+                .split_once("\"params\":[")
+                .map(|(_, rest)| rest.trim_start())
+                .map(|rest| {
+                    rest.chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                })
+                .and_then(|digits| digits.parse::<u64>().ok());
+            return match height.and_then(|h| state.hashes.get(&h)) {
+                Some(hash) => format!(
+                    r#"{{"result":"{}","error":null,"id":"mc-bridge"}}"#,
+                    hex::encode(hash)
+                ),
+                None => err.to_string(),
+            };
+        }
+        err.to_string()
+    }
+
+    impl MockRpc {
+        fn start(tip: u64, hashes: BTreeMap<u64, [u8; 32]>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("mock rpc bind");
+            let addr = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let state = Arc::new(Mutex::new(MockRpcState {
+                tip,
+                hashes,
+                fail: false,
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (state_bg, stop_bg) = (state.clone(), stop.clone());
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let req = mock_rpc_read_request(&mut stream);
+                            if req.is_empty() {
+                                continue;
+                            }
+                            let body = mock_rpc_respond(&req, &state_bg.lock().unwrap());
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                state,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn client(&self) -> OmniRpcClient {
+            let mut client = OmniRpcClient::new(self.addr.clone());
+            client.timeout_secs = 5;
+            client
+        }
+
+        fn set_hash(&self, height: u64, hash: [u8; 32]) {
+            self.state.lock().unwrap().hashes.insert(height, hash);
+        }
+
+        fn set_tip(&self, tip: u64) {
+            self.state.lock().unwrap().tip = tip;
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.state.lock().unwrap().fail = fail;
+        }
+    }
+
+    impl Drop for MockRpc {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(&self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn rpc_signer(
+        sk_byte: u8,
+        pool: [u8; 32],
+        mock: &MockRpc,
+        min_confirmations: u64,
+    ) -> OperatorSigner {
+        test_signer("op-rpc", sk_byte)
+            .with_pinned_pool_id(pool)
+            .with_require_accounting(true)
+            .with_l1_rpc(mock.client(), min_confirmations)
+    }
+
+    fn reserve_map(amount: u64) -> BTreeMap<u32, u64> {
+        let mut map = BTreeMap::new();
+        map.insert(0u32, amount);
+        map
+    }
+
+    #[test]
+    fn redteam795_qa1_rpc_reorg_auto_rollback_drops_orphaned_reserves() {
+        let pool = [0x81u8; 32];
+        let (h100, h101) = (100u64, 101u64);
+        let mut hashes = BTreeMap::new();
+        hashes.insert(h100, [0xa1u8; 32]);
+        hashes.insert(h101, [0xa2u8; 32]);
+        let mock = MockRpc::start(105, hashes);
+        let signer = rpc_signer(41, pool, &mock, 1);
+
+        signer
+            .record_confirmed_block(h100, [0xa1; 32], reserve_map(100))
+            .expect("canonical block 100 must record via RPC");
+        signer
+            .record_confirmed_block(h101, [0xa2; 32], reserve_map(200))
+            .expect("canonical block 101 must record via RPC");
+        assert_eq!(signer.last_confirmed_height(), Some(h101));
+
+        // 1-block reorg: canonical 101 changes a2 -> a3; 100 is the ancestor.
+        mock.set_hash(h101, [0xa3u8; 32]);
+        // Recording the new canonical block must auto-rollback to 100 first
+        // (without auto-rollback this is BlockHashMismatch: the wedge).
+        signer
+            .record_confirmed_block(h101, [0xa3; 32], reserve_map(100))
+            .expect("reorged block 101 must unwedge automatically via RPC");
+        assert_eq!(signer.last_confirmed_height(), Some(h101));
+
+        // The orphaned 200 reserve must not back supply 150 at the new 101.
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 1, h101, &[0xa3; 32], &[0x77; 32], &reserve_map(150)),
+            Err(OperatorSignError::InsolventSupply {
+                asset_id: 0,
+                shielded_supply: 150,
+                l1_reserve: 100,
+            })
+        );
+        // Supply solvent against the surviving reserve still signs.
+        assert!(signer
+            .sign_block_checkpoint(&pool, 1, h101, &[0xa3; 32], &[0x77; 32], &reserve_map(100))
+            .is_ok());
+
+        // The sign path auto-rolls back too: reorg 101 again (a3 -> a4), then
+        // signing the new canonical hash rolls back to 100 and reports 101
+        // unconfirmed instead of signing against the orphan's reserves.
+        mock.set_hash(h101, [0xa4u8; 32]);
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 2, h101, &[0xa4; 32], &[0x77; 32], &reserve_map(100)),
+            Err(OperatorSignError::UnconfirmedBlock { block_height: h101 })
+        );
+        assert_eq!(signer.last_confirmed_height(), Some(h100));
+    }
+
+    #[test]
+    fn redteam795_qa1_rpc_forged_noncanonical_hash_refused() {
+        let pool = [0x82u8; 32];
+        let mut hashes = BTreeMap::new();
+        hashes.insert(100u64, [0xa1u8; 32]);
+        let mock = MockRpc::start(105, hashes);
+        let signer = rpc_signer(42, pool, &mock, 1);
+
+        // A forged hash the L1 node does not serve must never be recorded.
+        // (Without `verify_rpc_block` this first record would succeed.)
+        assert_eq!(
+            signer.record_confirmed_block(100, [0xffu8; 32], reserve_map(100)),
+            Err(OperatorSignError::BlockHashMismatch { block_height: 100 })
+        );
+        assert_eq!(signer.last_confirmed_height(), None);
+
+        signer
+            .record_confirmed_block(100, [0xa1; 32], reserve_map(100))
+            .expect("canonical hash must record");
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 1, 100, &[0xff; 32], &[0x77; 32], &reserve_map(1)),
+            Err(OperatorSignError::BlockHashMismatch { block_height: 100 })
+        );
+    }
+
+    #[test]
+    fn redteam795_qa1_rpc_error_fails_closed_without_state_change() {
+        let pool = [0x83u8; 32];
+        let mut hashes = BTreeMap::new();
+        hashes.insert(100u64, [0xa1u8; 32]);
+        hashes.insert(101u64, [0xa2u8; 32]);
+        let mock = MockRpc::start(105, hashes);
+        let signer = rpc_signer(43, pool, &mock, 1);
+
+        mock.set_fail(true);
+        let err = signer
+            .record_confirmed_block(100, [0xa1; 32], reserve_map(100))
+            .expect_err("RPC failure must fail closed on record");
+        assert!(matches!(err, OperatorSignError::RpcError(_)), "got {err:?}");
+        assert_eq!(signer.last_confirmed_height(), None);
+
+        mock.set_fail(false);
+        signer
+            .record_confirmed_block(100, [0xa1; 32], reserve_map(100))
+            .expect("record must succeed once RPC recovers");
+
+        mock.set_fail(true);
+        let err = signer
+            .record_confirmed_block(101, [0xa2; 32], reserve_map(200))
+            .expect_err("RPC failure must fail closed in auto-rollback walk");
+        assert!(matches!(err, OperatorSignError::RpcError(_)), "got {err:?}");
+        assert_eq!(signer.last_confirmed_height(), Some(100));
+        let err = signer
+            .sign_block_checkpoint(&pool, 1, 100, &[0xa1; 32], &[0x77; 32], &reserve_map(100))
+            .expect_err("RPC failure must fail closed on sign");
+        assert!(matches!(err, OperatorSignError::RpcError(_)), "got {err:?}");
+        assert_eq!(signer.last_confirmed_height(), Some(100));
+
+        // State survived intact: the solvent checkpoint signs after recovery.
+        mock.set_fail(false);
+        assert!(signer
+            .sign_block_checkpoint(&pool, 1, 100, &[0xa1; 32], &[0x77; 32], &reserve_map(100))
+            .is_ok());
+    }
+
+    #[test]
+    fn redteam795_qa1_rpc_below_min_confirmations_refused() {
+        let pool = [0x84u8; 32];
+        let mut hashes = BTreeMap::new();
+        hashes.insert(100u64, [0xa1u8; 32]);
+        // Tip 101 gives height 100 only 2 confirmations; minimum is 3.
+        let mock = MockRpc::start(101, hashes);
+        let signer = rpc_signer(44, pool, &mock, 3);
+
+        assert_eq!(
+            signer.record_confirmed_block(100, [0xa1; 32], reserve_map(100)),
+            Err(OperatorSignError::UnconfirmedBlock { block_height: 100 })
+        );
+        assert_eq!(signer.last_confirmed_height(), None);
+
+        mock.set_tip(102);
+        signer
+            .record_confirmed_block(100, [0xa1; 32], reserve_map(100))
+            .expect("3 confirmations must record");
+        // A tip regression drops the block below the minimum again on sign.
+        mock.set_tip(101);
+        assert_eq!(
+            signer.sign_block_checkpoint(&pool, 1, 100, &[0xa1; 32], &[0x77; 32], &reserve_map(1)),
+            Err(OperatorSignError::UnconfirmedBlock { block_height: 100 })
+        );
     }
 }
