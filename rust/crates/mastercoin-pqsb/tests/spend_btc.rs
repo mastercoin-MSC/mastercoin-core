@@ -876,6 +876,47 @@ fn cli_prev_tx_utxo_guard_and_multithread_spend_pre_burn_refusals_and_e2e() {
     );
     assert_refused(&class_c_mismatch, "50000 sats");
 
+    // (9b) spend-class-c Phase-2 scriptPubKey binding: pointing at
+    // vout 0 (P2PKH change paying someone else, with its correct
+    // value so the Phase-1 txid/value check passes) is refused
+    // pre-burn because the output does not pay this lock. Deleting
+    // the Phase-2 `validate_prevout_against_raw_tx(.., Some(spk))`
+    // call in `try_cmd_spend_class_c` lets this spend burn and
+    // grind, so this case fails under that mutation.
+    let class_c_wrong_script = run(
+        &home,
+        &[
+            "spend-class-c".into(),
+            "--seed-hex".into(),
+            seed_hex.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+            "--prev-txid".into(),
+            funding_txid_hex.clone(),
+            "--prev-vout".into(),
+            "0".into(),
+            "--prev-sats".into(),
+            "25000".into(),
+            "--prev-tx-file".into(),
+            prev_tx_file.display().to_string(),
+            "--recipient".into(),
+            REGTEST_CHANGE_P2PKH.into(),
+            "--recipient-sats".into(),
+            "546".into(),
+            "--omni-payload-hex".into(),
+            "00000000000000020000000005f5e100".into(),
+            "--mtp".into(),
+            "1796000000".into(),
+            "--max-trials".into(),
+            "100000".into(),
+            "--hit-out".into(),
+            hit_path.display().to_string(),
+        ],
+    );
+    assert_refused(&class_c_wrong_script, "scriptPubKey");
+
     // (10) Omitting the prev-tx guard entirely is refused pre-burn on
     // the BTC path (mandatory-guard regression).
     let mut a = base_args();
