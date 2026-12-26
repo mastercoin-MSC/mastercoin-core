@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
+use crate::force_exit::{
+    wallet_verify_vault, BindingRegistry, ConfirmedExitEvidence, ExitLedger, Outpoint,
+    VaultDescriptor, EXIT_MARKER,
+};
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
 use crate::secp256k1::{AffinePoint, Scalar};
@@ -46,6 +50,9 @@ const WAL_REC_EPOCH: u8 = 0x03;
 const WAL_REC_SWAP_LOCK: u8 = 0x04;
 const WAL_REC_SWAP_CLAIM: u8 = 0x05;
 const WAL_REC_SWAP_REFUND: u8 = 0x06;
+const WAL_REC_VAULT_BIND: u8 = 0x07;
+const WAL_REC_VAULT_ROTATE: u8 = 0x08;
+const WAL_REC_L1_EXIT_IMPORT: u8 = 0x09;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -204,6 +211,13 @@ pub struct ShieldedPoolState {
     pending_nullifiers: BTreeSet<[u8; 33]>,
     /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
     pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
+    /// Unified #306 canonical vault-to-note binding registry (ONE state machine).
+    pub exit_registry: BindingRegistry,
+    /// Unified #306 canonical L1 force-exit spent-note ledger (ONE spent fact).
+    pub exit_ledger: ExitLedger,
+    /// Pinned canonical vault descriptors keyed by `(tx_hash, vout)` so rotation
+    /// can never substitute a forged `old_vault` descriptor.
+    pub vault_descriptors: BTreeMap<([u8; 32], u32), VaultDescriptor>,
 }
 
 impl ShieldedPoolState {
@@ -235,12 +249,16 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: BTreeMap::new(),
+            exit_registry: BindingRegistry::new(0),
+            exit_ledger: ExitLedger::new(),
+            vault_descriptors: BTreeMap::new(),
         })
     }
 
     /// Compute the deterministic pool state root committing to `pool_id`,
-    /// incremental note Merkle root, sorted nullifier set, and (when present)
-    /// active/settled zero-knowledge swap locks.
+    /// incremental note Merkle root, sorted nullifier set, active/settled
+    /// zero-knowledge swap locks, and (when vault-backed notes or exits exist)
+    /// the unified #306 binding registry root and exit-spent note set.
     pub fn state_root(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"Mastercoin:PoolRoot:M2:Rust");
@@ -279,7 +297,53 @@ impl ShieldedPoolState {
                 }
             }
         }
+        if self.exit_registry.leaf_count() > 0 || !self.exit_ledger.spent_notes().is_empty() {
+            h.update(b"Mastercoin:VaultExitRoot:v1");
+            h.update(&[self.exit_registry.network_tag()]);
+            h.update(&(self.exit_registry.leaf_count() as u64).to_be_bytes());
+            h.update(&self.exit_registry.root());
+            h.update(&(self.exit_ledger.spent_notes().len() as u64).to_be_bytes());
+            for note_cm in self.exit_ledger.spent_notes() {
+                h.update(note_cm);
+            }
+        }
         h.finalize()
+    }
+
+    /// Canonical #306 spent-note exclusion check: refuse any Triptych input
+    /// whose decoy ring includes a note already confirmed force-exited on L1.
+    /// Because Triptych soundness requires the real spent note to appear in
+    /// `ring_indices`, an L1-exited note can NEVER be double-spent in-pool.
+    fn ensure_ring_not_exited(
+        &self,
+        input_idx: usize,
+        ring_indices: &[u32],
+    ) -> Result<(), String> {
+        if self.exit_ledger.spent_notes().is_empty() {
+            return Ok(());
+        }
+        for &idx_u32 in ring_indices {
+            let idx = idx_u32 as usize;
+            let note = self.notes.get(idx).ok_or_else(|| {
+                format!("input {input_idx} ring index {idx} out of bounds")
+            })?;
+            if self.exit_ledger.spent_notes().contains(&note.commitment) {
+                return Err(format!(
+                    "input {input_idx} ring member {idx} was force-exited on L1 (double-spend rejected)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return all pool note indices not marked force-exited on L1 (for decoy selection).
+    pub fn unexited_note_indices(&self) -> Vec<usize> {
+        self.notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !self.exit_ledger.spent_notes().contains(&n.commitment))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Return `(commitment, note_pk)` affine pairs for M2 verification.
@@ -355,6 +419,7 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
             if self.nullifiers.contains(&inp.nullifier)
                 || self.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -386,6 +451,7 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
             if self.nullifiers.contains(&inp.nullifier)
                 || self.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -461,6 +527,9 @@ impl ShieldedPoolState {
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
             swaps: self.swaps.clone(),
+            exit_registry: self.exit_registry.clone(),
+            exit_ledger: self.exit_ledger.clone(),
+            vault_descriptors: self.vault_descriptors.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -541,6 +610,7 @@ impl ShieldedPoolState {
             ));
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
             if self.nullifiers.contains(&inp.nullifier)
                 || self.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -549,6 +619,9 @@ impl ShieldedPoolState {
                     i
                 ));
             }
+        }
+        for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
         }
         let ring_pts = self.ring_points()?;
         let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
@@ -712,6 +785,275 @@ impl ShieldedPoolState {
         Ok(refund_digest)
     }
 
+    /// Atomically admit a vault-backed peg-in note and bind it to its verified
+    /// canonical P2WSH force-exit vault inside the ONE pool state + WAL.
+    ///
+    /// Guarantees:
+    /// - Vault script is verified byte-for-byte via [`wallet_verify_vault`] (T4).
+    /// - Both `(note_commitment, note_pk)` must lie on secp256k1.
+    /// - One-to-one binding: duplicate note or duplicate/superseded vault is refused
+    ///   before any state or WAL mutation.
+    /// - The exact `VaultDescriptor` is pinned by outpoint so future rotations can
+    ///   never substitute a forged `old_vault`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peg_in_vault_backed(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        vault_outpoint: Outpoint,
+        vault: VaultDescriptor,
+        network_tag: u8,
+    ) -> Result<(usize, u64), String> {
+        self.apply_vault_pegin_inner(
+            commitment,
+            note_pk,
+            envelope_bytes,
+            vault_outpoint,
+            vault,
+            network_tag,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_vault_pegin_inner(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        vault_outpoint: Outpoint,
+        vault: VaultDescriptor,
+        network_tag: u8,
+        write_wal: bool,
+    ) -> Result<(usize, u64), String> {
+        let c = AffinePoint::from_bytes(&commitment).map_err(|e| format!("pegin commitment: {e}"))?;
+        let p = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
+        if !c.is_on_curve() || !p.is_on_curve() {
+            return Err("pegin points must be on secp256k1".to_string());
+        }
+        let spk = vault.script_pubkey().map_err(|e| e.to_string())?;
+        let ws = vault.witness_script();
+        wallet_verify_vault(&vault, &spk, &ws).map_err(|e| format!("vault verify: {e}"))?;
+
+        if self.exit_registry.leaf_count() == 0 {
+            self.exit_registry = BindingRegistry::new(network_tag);
+        } else if self.exit_registry.network_tag() != network_tag {
+            return Err(format!(
+                "vault network_tag {} != pool exit_registry network_tag {}",
+                network_tag,
+                self.exit_registry.network_tag()
+            ));
+        }
+
+        // Pre-validate binding on a staged copy before touching WAL or live state.
+        let mut staged_reg = self.exit_registry.clone();
+        let bind_idx = staged_reg
+            .bind(&commitment, &vault_outpoint, vault.denomination_sats())
+            .map_err(|e| format!("vault bind refused: {e}"))?;
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let ev_len = u32::try_from(envelope_bytes.len())
+                    .map_err(|_| "envelope too large for WAL".to_string())?;
+                let mut rec = Vec::with_capacity(
+                    1 + 1 + 33 + 33 + 32 + 4 + 8 + 33 + 99 + 4 + 32 + 4 + envelope_bytes.len(),
+                );
+                rec.push(WAL_REC_VAULT_BIND);
+                rec.push(network_tag);
+                rec.extend_from_slice(&commitment);
+                rec.extend_from_slice(&note_pk);
+                rec.extend_from_slice(&vault_outpoint.tx_hash);
+                rec.extend_from_slice(&vault_outpoint.vout.to_be_bytes());
+                rec.extend_from_slice(&vault.denomination_sats().to_be_bytes());
+                rec.extend_from_slice(vault.holder_pubkey());
+                for op in vault.operator_pubkeys() {
+                    rec.extend_from_slice(op);
+                }
+                rec.extend_from_slice(&vault.funding_height().to_be_bytes());
+                rec.extend_from_slice(vault.exit_preimage_hash());
+                rec.extend_from_slice(&ev_len.to_be_bytes());
+                rec.extend_from_slice(&envelope_bytes);
+                append_wal_record(path, &rec)?;
+            }
+        }
+
+        let note_idx = self.notes.len();
+        self.note_tree.append(hash_note_leaf(&commitment, &note_pk));
+        self.notes.push(PoolNoteRecord {
+            commitment,
+            note_pk,
+            envelope_bytes,
+        });
+        self.exit_registry = staged_reg;
+        self.vault_descriptors
+            .insert((vault_outpoint.tx_hash, vault_outpoint.vout), vault);
+        Ok((note_idx, bind_idx))
+    }
+
+    /// Atomically rotate a bound note from `old_outpoint` to `new_outpoint`
+    /// under `new_holder_pubkey` + `new_preimage_hash`, verifying against the
+    /// pinned `old_vault` descriptor and refusing if the note was already
+    /// force-exited on L1 (`exit_ledger`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_bound_vault(
+        &mut self,
+        note_commitment: [u8; 33],
+        old_outpoint: Outpoint,
+        new_outpoint: Outpoint,
+        new_holder_pubkey: [u8; 33],
+        new_preimage_hash: [u8; 32],
+        authorizing_holder_pubkey: [u8; 33],
+    ) -> Result<u64, String> {
+        self.apply_vault_rotate_inner(
+            note_commitment,
+            old_outpoint,
+            new_outpoint,
+            new_holder_pubkey,
+            new_preimage_hash,
+            authorizing_holder_pubkey,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_vault_rotate_inner(
+        &mut self,
+        note_commitment: [u8; 33],
+        old_outpoint: Outpoint,
+        new_outpoint: Outpoint,
+        new_holder_pubkey: [u8; 33],
+        new_preimage_hash: [u8; 32],
+        authorizing_holder_pubkey: [u8; 33],
+        write_wal: bool,
+    ) -> Result<u64, String> {
+        let old_key = (old_outpoint.tx_hash, old_outpoint.vout);
+        let old_vault = self
+            .vault_descriptors
+            .get(&old_key)
+            .ok_or_else(|| "unknown or unpinned old vault outpoint".to_string())?
+            .clone();
+        let new_vault = old_vault
+            .rebind(new_holder_pubkey, new_preimage_hash)
+            .map_err(|e| format!("vault rebind failed: {e}"))?;
+        let new_spk = new_vault.script_pubkey().map_err(|e| e.to_string())?;
+        let new_ws = new_vault.witness_script();
+        wallet_verify_vault(&new_vault, &new_spk, &new_ws)
+            .map_err(|e| format!("rotated vault verify: {e}"))?;
+
+        let mut staged_reg = self.exit_registry.clone();
+        let leaf_idx = staged_reg
+            .rotate(
+                &note_commitment,
+                &old_outpoint,
+                &old_vault,
+                &new_outpoint,
+                &new_vault,
+                &new_holder_pubkey,
+                &authorizing_holder_pubkey,
+                &self.exit_ledger,
+            )
+            .map_err(|e| format!("vault rotate refused: {e}"))?;
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + 33 + 36 + 36 + 33 + 32 + 33);
+                rec.push(WAL_REC_VAULT_ROTATE);
+                rec.extend_from_slice(&note_commitment);
+                rec.extend_from_slice(&old_outpoint.tx_hash);
+                rec.extend_from_slice(&old_outpoint.vout.to_be_bytes());
+                rec.extend_from_slice(&new_outpoint.tx_hash);
+                rec.extend_from_slice(&new_outpoint.vout.to_be_bytes());
+                rec.extend_from_slice(&new_holder_pubkey);
+                rec.extend_from_slice(&new_preimage_hash);
+                rec.extend_from_slice(&authorizing_holder_pubkey);
+                append_wal_record(path, &rec)?;
+            }
+        }
+
+        self.exit_registry = staged_reg;
+        self.vault_descriptors
+            .insert((new_outpoint.tx_hash, new_outpoint.vout), new_vault);
+        Ok(leaf_idx)
+    }
+
+    /// Import a confirmed L1 unilateral force-exit into the ONE pool state + WAL.
+    ///
+    /// Atomicity & race closure (#306):
+    /// 1. Validates `evidence` against `exit_registry` (pair-bound note & nullifier,
+    ///    never caller-supplied note substitution) before WAL write.
+    /// 2. Persists `WAL_REC_L1_EXIT_IMPORT` and marks the note exit-spent in
+    ///    `exit_ledger`, permanently banning it from all future transfers, swaps,
+    ///    and rotations.
+    /// 3. Immediately purges any pending queued transfer in `pending_epoch_txs`
+    ///    whose Triptych ring includes the newly exited note and rebuilds
+    ///    `pending_nullifiers`, closing the in-flight batch-queue double-spend race.
+    pub fn import_confirmed_l1_exit(
+        &mut self,
+        evidence: &ConfirmedExitEvidence,
+    ) -> Result<bool, String> {
+        self.apply_l1_exit_import_inner(evidence, true)
+    }
+
+    fn apply_l1_exit_import_inner(
+        &mut self,
+        evidence: &ConfirmedExitEvidence,
+        write_wal: bool,
+    ) -> Result<bool, String> {
+        let mut staged_ledger = self.exit_ledger.clone();
+        let imported = staged_ledger
+            .import_confirmed_exit(&self.exit_registry, Some(evidence))
+            .map_err(|e| format!("L1 exit import refused: {e}"))?;
+        if !imported {
+            return Ok(false);
+        }
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + 32 + 4 + 32);
+                rec.push(WAL_REC_L1_EXIT_IMPORT);
+                rec.extend_from_slice(&evidence.vault_outpoint.tx_hash);
+                rec.extend_from_slice(&evidence.vault_outpoint.vout.to_be_bytes());
+                rec.extend_from_slice(&evidence.nullifier);
+                append_wal_record(path, &rec)?;
+            }
+        }
+
+        self.exit_ledger = staged_ledger;
+
+        // Evict any pending queued epoch transfers referencing an exited note so
+        // `flush_epoch` can never commit a stale queued double-spend.
+        if !self.pending_epoch_txs.is_empty() {
+            let mut surviving = Vec::with_capacity(self.pending_epoch_txs.len());
+            let mut rebuilt_pending_nfs = BTreeSet::new();
+            for tx_bytes in std::mem::take(&mut self.pending_epoch_txs) {
+                let keep = match ShieldedTransferM2::deserialize(&tx_bytes) {
+                    Ok(tx) => {
+                        let clean = tx
+                            .inputs
+                            .iter()
+                            .enumerate()
+                            .all(|(i, inp)| self.ensure_ring_not_exited(i, &inp.ring_indices).is_ok());
+                        if clean {
+                            for inp in &tx.inputs {
+                                rebuilt_pending_nfs.insert(inp.nullifier);
+                            }
+                        }
+                        clean
+                    }
+                    Err(_) => false,
+                };
+                if keep {
+                    surviving.push(tx_bytes);
+                }
+            }
+            self.pending_epoch_txs = surviving;
+            self.pending_nullifiers = rebuilt_pending_nfs;
+        }
+
+        Ok(true)
+    }
+
     /// Reconstruct pool state deterministically from a WAL file (truncating any torn crash tail).
     pub fn replay_from_wal(
         pool_id: [u8; 32],
@@ -766,6 +1108,92 @@ impl ShieldedPoolState {
                     }
                     let swap_id: [u8; 32] = rec[1..33].try_into().unwrap();
                     state.apply_swap_refund_inner(&swap_id, false)?;
+                }
+                WAL_REC_VAULT_BIND => {
+                    const HDR: usize = 1 + 1 + 33 + 33 + 32 + 4 + 8 + 33 + 99 + 4 + 32 + 4;
+                    if rec.len() < HDR {
+                        return Err("truncated WAL vault bind record".to_string());
+                    }
+                    let network_tag = rec[1];
+                    let commitment: [u8; 33] = rec[2..35].try_into().unwrap();
+                    let note_pk: [u8; 33] = rec[35..68].try_into().unwrap();
+                    let tx_hash: [u8; 32] = rec[68..100].try_into().unwrap();
+                    let vout = u32::from_be_bytes(rec[100..104].try_into().unwrap());
+                    let denom = u64::from_be_bytes(rec[104..112].try_into().unwrap());
+                    let holder: [u8; 33] = rec[112..145].try_into().unwrap();
+                    let op0: [u8; 33] = rec[145..178].try_into().unwrap();
+                    let op1: [u8; 33] = rec[178..211].try_into().unwrap();
+                    let op2: [u8; 33] = rec[211..244].try_into().unwrap();
+                    let funding_height = u32::from_be_bytes(rec[244..248].try_into().unwrap());
+                    let preimage_hash: [u8; 32] = rec[248..280].try_into().unwrap();
+                    let ev_len = u32::from_be_bytes(rec[280..284].try_into().unwrap()) as usize;
+                    if rec.len() != HDR + ev_len {
+                        return Err("WAL vault bind length mismatch".to_string());
+                    }
+                    let vault = VaultDescriptor::new(
+                        crate::force_exit::VaultOuterForm::default_form(),
+                        denom,
+                        holder,
+                        [op0, op1, op2],
+                        funding_height,
+                        preimage_hash,
+                    )
+                    .map_err(|e| format!("WAL vault descriptor invalid: {e}"))?;
+                    state.apply_vault_pegin_inner(
+                        commitment,
+                        note_pk,
+                        rec[HDR..].to_vec(),
+                        Outpoint { tx_hash, vout },
+                        vault,
+                        network_tag,
+                        false,
+                    )?;
+                }
+                WAL_REC_VAULT_ROTATE => {
+                    const LEN: usize = 1 + 33 + 36 + 36 + 33 + 32 + 33;
+                    if rec.len() != LEN {
+                        return Err("WAL vault rotate length mismatch".to_string());
+                    }
+                    let note_commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let old_tx: [u8; 32] = rec[34..66].try_into().unwrap();
+                    let old_vout = u32::from_be_bytes(rec[66..70].try_into().unwrap());
+                    let new_tx: [u8; 32] = rec[70..102].try_into().unwrap();
+                    let new_vout = u32::from_be_bytes(rec[102..106].try_into().unwrap());
+                    let new_holder: [u8; 33] = rec[106..139].try_into().unwrap();
+                    let new_preimage_hash: [u8; 32] = rec[139..171].try_into().unwrap();
+                    let auth_holder: [u8; 33] = rec[171..204].try_into().unwrap();
+                    state.apply_vault_rotate_inner(
+                        note_commitment,
+                        Outpoint {
+                            tx_hash: old_tx,
+                            vout: old_vout,
+                        },
+                        Outpoint {
+                            tx_hash: new_tx,
+                            vout: new_vout,
+                        },
+                        new_holder,
+                        new_preimage_hash,
+                        auth_holder,
+                        false,
+                    )?;
+                }
+                WAL_REC_L1_EXIT_IMPORT => {
+                    if rec.len() != 1 + 32 + 4 + 32 {
+                        return Err("WAL L1 exit import length mismatch".to_string());
+                    }
+                    let tx_hash: [u8; 32] = rec[1..33].try_into().unwrap();
+                    let vout = u32::from_be_bytes(rec[33..37].try_into().unwrap());
+                    let nullifier: [u8; 32] = rec[37..69].try_into().unwrap();
+                    let mut opret = Vec::with_capacity(EXIT_MARKER.len() + 32);
+                    opret.extend_from_slice(EXIT_MARKER);
+                    opret.extend_from_slice(&nullifier);
+                    let ev = ConfirmedExitEvidence {
+                        vault_outpoint: Outpoint { tx_hash, vout },
+                        nullifier,
+                        nullifier_opreturn: opret,
+                    };
+                    state.apply_l1_exit_import_inner(&ev, false)?;
                 }
                 WAL_REC_EPOCH => {
                     let (batch, cp) = decode_wal_epoch_record(&rec, state.pool_id)?;
