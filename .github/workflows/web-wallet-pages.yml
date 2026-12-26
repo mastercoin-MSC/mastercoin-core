@@ -6,6 +6,11 @@ on:
     paths:
       - 'web/mastercoin-wallet/**'
       - 'rust/crates/mastercoin-wasm/**'
+      - 'rust/crates/mastercoin-wire/**'
+      - 'rust/crates/mastercoin-tx/**'
+      - 'rust/crates/mastercoin-shielded/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
       - '.github/workflows/web-wallet-pages.yml'
   workflow_dispatch:
     inputs:
@@ -14,10 +19,9 @@ on:
         required: false
         default: 'wallet.mastercoin.org'
 
+# Least-privilege workflow default; pages/id-token write are scoped strictly to deploy.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -35,12 +39,19 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
 
       - name: Run mastercoin-wasm Rust tests
-        run: cargo test --release -p mastercoin-wasm --manifest-path rust/Cargo.toml
+        run: cargo test --release --locked -p mastercoin-wasm --manifest-path rust/Cargo.toml
 
       - name: Build Mastercoin Web Wallet dist/
         env:
-          WALLET_CUSTOM_DOMAIN: ${{ github.event_name == 'workflow_dispatch' && inputs.custom_domain || 'wallet.mastercoin.org' }}
-        run: bash web/mastercoin-wallet/build.sh
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CUSTOM_DOMAIN: ${{ inputs.custom_domain }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            export WALLET_CUSTOM_DOMAIN="$INPUT_CUSTOM_DOMAIN"
+          else
+            export WALLET_CUSTOM_DOMAIN="wallet.mastercoin.org"
+          fi
+          bash web/mastercoin-wallet/build.sh
 
       - name: Run Node.js WASM smoke test against built dist/
         run: node web/mastercoin-wallet/test/wasm_smoke.mjs
@@ -66,6 +77,9 @@ jobs:
     name: Deploy to GitHub Pages
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

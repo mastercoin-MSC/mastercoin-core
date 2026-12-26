@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WEB="$ROOT/web/mastercoin-wallet"
 DIST="$WEB/dist"
 
-cargo build --release --target wasm32-unknown-unknown -p mastercoin-wasm \
+cargo build --release --locked --target wasm32-unknown-unknown -p mastercoin-wasm \
   --manifest-path "$ROOT/rust/Cargo.toml"
 
 rm -rf "$DIST"
@@ -15,6 +15,10 @@ cp "$ROOT/rust/target/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" "$DIS
 : > "$DIST/.nojekyll"
 
 if [ -n "${WALLET_CUSTOM_DOMAIN:-}" ]; then
+  if [ "${#WALLET_CUSTOM_DOMAIN}" -gt 253 ] || ! [[ "$WALLET_CUSTOM_DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
+    echo "ERROR: invalid WALLET_CUSTOM_DOMAIN (must be a valid DNS hostname)" >&2
+    exit 1
+  fi
   printf '%s\n' "$WALLET_CUSTOM_DOMAIN" > "$DIST/CNAME"
 fi
 
