@@ -34,7 +34,7 @@ use mastercoin_wire::tx::Transaction;
 
 use crate::adapter::evm::{
     chain_by_id, commitment_from_secp_point, EvmAdapter, EvmChain, EvmLockHandle, EvmLockParams,
-    MAINNET_CLAIM_WINDOW_SECS,
+    MAINNET_CLAIM_WINDOW_SECS, TESTNET_CLAIM_WINDOW_SECS, T0_OFFSET_SECS,
 };
 use crate::adapter::{CounterpartyJournalEnvelope, CounterpartySettlementAdapter};
 use crate::btc_rpc::BitcoinRpcClient;
@@ -61,9 +61,11 @@ pub const TESTNET_MIN_BTC_CSV_BLOCKS: u32 = 6;
 /// Blocks before CSV expiry at which Alice MUST refuse to broadcast her BTC claim
 /// to prevent the mempool-reveal + CSV-refund double-theft race (~2 hours on mainnet).
 pub const DEFAULT_BTC_CLAIM_SAFETY_BLOCKS: u32 = 12;
-/// Minimum post-BTC-CSV claim margin on EVM mainnet (12 hours, covering Arbitrum's
-/// settlement latency + Bitcoin 6-block reorg margin).
-pub const MAINNET_POST_BTC_EVM_MARGIN_SECS: u64 = 43_200;
+/// Minimum post-BTC-CSV claim margin on EVM mainnet (26 hours = 93,600s), strictly
+/// exceeding Arbitrum One's 24-hour (86,400s) L1 delayed-inbox force-inclusion delay
+/// plus Bitcoin's 6-block confirmation / reorg buffer so a censoring L2 sequencer cannot
+/// stall Bob past `t1` after Alice claims BTC near CSV expiry.
+pub const MAINNET_POST_BTC_EVM_MARGIN_SECS: u64 = 93_600;
 /// Minimum post-BTC-CSV claim margin on testnets (10 minutes).
 pub const TESTNET_POST_BTC_EVM_MARGIN_SECS: u64 = 600;
 /// Nominal Bitcoin block time in seconds used for conservative CSV duration bounds.
@@ -128,11 +130,33 @@ pub fn required_evm_remaining_secs(evm_chain: EvmChain, csv_btc_blocks: u32) -> 
     btc_csv_secs.saturating_add(margin)
 }
 
+/// Derive safe `(t0_unix, t1_unix)` timelocks for a direct 1-hop `BTC Taproot <-> EVM` swap:
+/// - `t0 = lock_unix + T0_OFFSET_SECS` (45 min setup window; skippable immediately via `setReady`)
+/// - `t1 = t0 + max(chain_base_window, csv_btc_blocks * 600s + post_btc_margin)`
+/// On Arbitrum One with default `csv_btc_blocks = 72` (~12h), this yields `t1 - t0 = 38h`
+/// so Bob always retains > 24h (Arbitrum L1 force-inclusion delay) even if Alice claims BTC
+/// right before the CSV safety cutoff.
+pub fn btc_evm_timelocks_for(
+    evm_chain: EvmChain,
+    csv_btc_blocks: u32,
+    lock_unix: u64,
+) -> (u64, u64) {
+    let t0 = lock_unix.saturating_add(T0_OFFSET_SECS);
+    let base_window = if evm_chain.mainnet {
+        MAINNET_CLAIM_WINDOW_SECS
+    } else {
+        TESTNET_CLAIM_WINDOW_SECS
+    };
+    let required = required_evm_remaining_secs(evm_chain, csv_btc_blocks);
+    let t1 = t0.saturating_add(base_window.max(required));
+    (t0, t1)
+}
+
 /// Validate strict cross-chain timelock ordering for a 1-hop `BTC Taproot <-> EVM` swap:
 /// - Mainnet BTC CSV >= 24 blocks; testnet/regtest >= 6 blocks.
 /// - `t1 >= t0 + 300` (and `>= 26h` on EVM mainnet to clear Arbitrum's 24h force-inclusion delay).
-/// - `t1 - now_unix >= csv_btc_blocks * 600s + post_btc_margin` so the BTC locker always has
-///   an ample, race-free window to extract `t` and claim on Arbitrum after BTC locks.
+/// - `t1 - now_unix >= csv_btc_blocks * 600s + post_btc_margin` (`26h` on mainnet) so the BTC
+///   locker always has > 24h to force-include `claim()` on Arbitrum L1 after BTC locks/confirms.
 pub fn validate_btc_evm_timelocks(
     btc_network: TaprootNetwork,
     evm_chain: EvmChain,
@@ -167,7 +191,7 @@ pub fn validate_btc_evm_timelocks(
     let remaining = t1_unix.saturating_sub(now_unix);
     if remaining < min_remaining {
         return Err(SwapError::InvalidState(format!(
-            "EVM t1 remaining ({remaining}s) < required {min_remaining}s (csv_btc={csv_btc_blocks} blocks + safety margin)"
+            "EVM t1 remaining ({remaining}s) < required {min_remaining}s (csv_btc={csv_btc_blocks} blocks + post-BTC Arbitrum force-inclusion safety margin)"
         )));
     }
     Ok(min_remaining)
@@ -199,6 +223,21 @@ pub fn derive_btc_evm_lock_bundle(
     evm_refund_point_r: AffinePoint,
     now_unix: u64,
 ) -> Result<BtcEvmLockBundle, SwapError> {
+    if terms.escrow == [0u8; 20] {
+        return Err(SwapError::InvalidState(
+            "EVM escrow address must not be zero".into(),
+        ));
+    }
+    if terms.evm_depositor == [0u8; 20] || terms.evm_recipient == [0u8; 20] {
+        return Err(SwapError::InvalidState(
+            "EVM depositor and recipient addresses must not be zero".into(),
+        ));
+    }
+    if terms.evm_depositor == terms.evm_recipient {
+        return Err(SwapError::InvalidState(
+            "EVM depositor and recipient addresses must be distinct".into(),
+        ));
+    }
     if terms.btc_amount_sats < 1_000 {
         return Err(SwapError::InvalidState(
             "btc_amount_sats must be >= 1000 sats".into(),

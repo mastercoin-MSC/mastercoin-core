@@ -20,20 +20,21 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_swap::adapter::evm::{
-    chain_by_id, commitment_from_secp_point, resolve_evm_asset_address, timelocks_for, EvmAdapter,
+    chain_by_id, commitment_from_secp_point, resolve_evm_asset_address, EvmAdapter,
     ARBITRUM_ONE_USDT,
 };
 use mastercoin_swap::adapter::evm_rpc::{
-    abi_selector, compute_evm_swap_id, EvmRpcClient, EvmSwapTuple,
+    abi_selector, compute_evm_swap_id, swap_locked_event_topic, EvmRpcClient, EvmSwapTuple,
 };
 use mastercoin_swap::btc_evm_swap::{
-    btc_locker_extract_and_claim_evm, btc_locker_presign_claim, btc_locker_refund_btc,
-    btc_locker_verify_evm_and_fund_btc, derive_btc_evm_lock_bundle, ensure_safe_btc_claim_window,
-    evm_depositor_lock_asset, evm_depositor_mark_ready, evm_depositor_refund_asset,
-    evm_depositor_verify_and_claim_btc, validate_btc_evm_timelocks, BtcEvmSwapTerms,
-    DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
+    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_presign_claim,
+    btc_locker_refund_btc, btc_locker_verify_evm_and_fund_btc, derive_btc_evm_lock_bundle,
+    ensure_safe_btc_claim_window, evm_depositor_lock_asset, evm_depositor_mark_ready,
+    evm_depositor_refund_asset, evm_depositor_verify_and_claim_btc, validate_btc_evm_timelocks,
+    BtcEvmSwapTerms, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
+use mastercoin_swap::monero_leg::keccak256;
 use mastercoin_swap::secp340::{mul_g_ct, point_add, AffinePoint, Scalar};
 use mastercoin_swap::taproot_leg::{BitcoinTaprootLeg, TaprootNetwork};
 use mastercoin_wire::address::{Address, AddressKind, Network};
@@ -143,6 +144,10 @@ struct MockArbitrumState {
     stage: u8, // 0=Invalid, 1=Pending, 2=Ready, 3=Claimed, 4=Refunded
     raw_txs: Vec<Vec<u8>>,
     raw_tx_nonces_seen: Vec<u64>,
+    /// Runtime bytecode returned by `eth_getCode` for the escrow contract.
+    escrow_code: Vec<u8>,
+    /// Optional canned receipt JSON for `eth_getTransactionReceipt`.
+    canned_receipt_json: Option<String>,
 }
 
 /// Minimal EIP-1559 (type 0x02) RLP decoder extracting the 2nd list element (`nonce`).
@@ -215,6 +220,7 @@ fn spawn_mock_arbitrum_and_btc(
         block_timestamp: now_unix,
         next_nonce: 7,
         usdt_allowance: initial_usdt_allowance,
+        escrow_code: b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:runtime".to_vec(),
         ..Default::default()
     }));
     let btc_state = Arc::new(Mutex::new(MockBtcState::default()));
@@ -245,6 +251,18 @@ fn spawn_mock_arbitrum_and_btc(
         if body.contains(r#""method":"eth_gasPrice""#) {
             // Typical Arbitrum One L2 gas price: 0.02 gwei (20_000_000 wei)
             return r#"{"jsonrpc":"2.0","id":1,"result":"0x1312d00"}"#.to_string();
+        }
+        if body.contains(r#""method":"eth_getCode""#) {
+            return format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#,
+                hex::encode(&st.escrow_code)
+            );
+        }
+        if body.contains(r#""method":"eth_getTransactionReceipt""#) {
+            if let Some(ref canned) = st.canned_receipt_json {
+                return canned.clone();
+            }
+            return r#"{"jsonrpc":"2.0","id":1,"result":null}"#.to_string();
         }
         if body.contains(r#""method":"eth_getTransactionCount""#) {
             let addr = json_str_arg(body, 0).unwrap_or_default().to_ascii_lowercase();
@@ -437,7 +455,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     let r_pt = mul_g_ct(alice_refund_r);
 
     let chain = chain_by_id(42161).unwrap();
-    let (t0_unix, t1_unix) = timelocks_for(chain, now_unix);
+    let (t0_unix, t1_unix) = btc_evm_timelocks_for(chain, DEFAULT_BTC_EVM_CSV_BLOCKS, now_unix);
     let terms = BtcEvmSwapTerms {
         btc_network: TaprootNetwork::Mainnet,
         evm_chain_id: 42161,
@@ -445,7 +463,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         evm_asset: usdt_addr,
         btc_amount_sats,
         evm_amount_atomic: usdt_amount_atomic,
-        csv_btc_blocks: DEFAULT_BTC_EVM_CSV_BLOCKS, // 72 blocks (~12h) < 26h Arbitrum window
+        csv_btc_blocks: DEFAULT_BTC_EVM_CSV_BLOCKS, // 72 blocks (~12h) + 26h Arbitrum force-inclusion margin = 38h
         evm_depositor: alice_evm_addr,
         evm_recipient: bob_evm_addr,
         btc_locker_internal_xonly: bob_btc_internal_x,
@@ -458,12 +476,15 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         .expect("derive BTC <-> Arbitrum USDT lock bundle");
     assert!(bundle.taproot_descriptor.address.starts_with("bc1p"));
 
+    let expected_code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
     let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
-        .with_signer_sk(alice_evm_sk);
+        .with_signer_sk(alice_evm_sk)
+        .with_expected_escrow_code_hash(expected_code_hash);
     let bob_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
-        .with_signer_sk(bob_evm_sk);
+        .with_signer_sk(bob_evm_sk)
+        .with_expected_escrow_code_hash(expected_code_hash);
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
     // Step 1: Alice approves USDT (with zero-reset!) and locks 100 USDT on Arbitrum One
@@ -657,13 +678,13 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         validate_btc_evm_timelocks(
             TaprootNetwork::Mainnet,
             arb_one,
-            144, // 24h BTC CSV + 12h margin = 36h > 26.75h Arbitrum window
+            72, // 12h BTC CSV + 26h Arbitrum force-inclusion margin = 38h > 26.75h Monero window
             now_unix,
             now_unix + 2700,
             now_unix + 2700 + 93_600
         )
         .is_err(),
-        "csv_btc leaving insufficient post-BTC EVM claim margin must be rejected"
+        "72-block BTC CSV with only a 26h Arbitrum window leaves <24h post-BTC force-inclusion margin and must be rejected"
     );
 
     // 2. Mempool-reveal + CSV-refund double-theft race guard
@@ -681,7 +702,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     let p_bob_even = AffinePoint::lift_x(&bob_x).unwrap();
     let t_evil_maker_solo = point_add(p_bob_even, p_bob_even).neg();
     let r_pt = mul_g_ct(Scalar::from_u64(9999));
-    let (t0, t1) = timelocks_for(arb_one, now_unix);
+    let (t0, t1) = btc_evm_timelocks_for(arb_one, 72, now_unix);
     let terms = BtcEvmSwapTerms {
         btc_network: TaprootNetwork::Mainnet,
         evm_chain_id: 42161,
@@ -703,27 +724,26 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         "maker-solo rogue-key collapse must be refused"
     );
 
+    // 3a. Zero / equal EVM address validation in derive_btc_evm_lock_bundle
+    let good_t = mul_g_ct(Scalar::from_u64(4242));
+    let mut zero_escrow = terms.clone();
+    zero_escrow.escrow = [0u8; 20];
+    assert!(derive_btc_evm_lock_bundle(&zero_escrow, good_t, r_pt, now_unix).is_err());
+    let mut same_party = terms.clone();
+    same_party.evm_recipient = same_party.evm_depositor;
+    assert!(derive_btc_evm_lock_bundle(&same_party, good_t, r_pt, now_unix).is_err());
+
     // 3b. Cross-network pairing guard (Mainnet BTC + Testnet EVM, or Testnet BTC + Mainnet EVM)
     let mut mixed_btc_main_evm_test = terms.clone();
     mixed_btc_main_evm_test.evm_chain_id = 421614; // Arbitrum Sepolia (testnet) with Mainnet BTC
-    let mix1 = derive_btc_evm_lock_bundle(
-        &mixed_btc_main_evm_test,
-        mul_g_ct(Scalar::from_u64(4242)),
-        r_pt,
-        now_unix,
-    )
-    .expect_err("Mainnet BTC + Arbitrum Sepolia must be refused");
+    let mix1 = derive_btc_evm_lock_bundle(&mixed_btc_main_evm_test, good_t, r_pt, now_unix)
+        .expect_err("Mainnet BTC + Arbitrum Sepolia must be refused");
     assert!(mix1.to_string().contains("cross-network"), "got: {mix1}");
 
     let mut mixed_btc_test_evm_main = terms.clone();
     mixed_btc_test_evm_main.btc_network = TaprootNetwork::Signet; // Signet BTC with Arbitrum One
-    let mix2 = derive_btc_evm_lock_bundle(
-        &mixed_btc_test_evm_main,
-        mul_g_ct(Scalar::from_u64(4242)),
-        r_pt,
-        now_unix,
-    )
-    .expect_err("Signet BTC + Arbitrum One mainnet must be refused");
+    let mix2 = derive_btc_evm_lock_bundle(&mixed_btc_test_evm_main, good_t, r_pt, now_unix)
+        .expect_err("Signet BTC + Arbitrum One mainnet must be refused");
     assert!(mix2.to_string().contains("cross-network"), "got: {mix2}");
 
     // 4. EVM RPC CRLF & method injection guards
@@ -872,8 +892,143 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     let plan_stdout = String::from_utf8_lossy(&plan_out.stdout);
     assert!(plan_stdout.contains(r#""mode": "direct_1hop_secp256k1""#), "got: {plan_stdout}");
     assert!(
+        plan_stdout.contains(r#""dry_run_ephemeral_secrets_discarded": true"#),
+        "expected dry-run ephemeral secret warning, got: {plan_stdout}"
+    );
+    assert!(
         plan_stdout.contains("0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9"),
         "expected Arbitrum One USDT address, got: {plan_stdout}"
     );
     assert!(plan_stdout.contains(r#""protocol_fee_msc": 0"#), "got: {plan_stdout}");
+}
+
+#[test]
+fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
+    let now_unix = 1_800_000_000u64;
+    let arb_one = chain_by_id(42161).unwrap();
+    let escrow = [0xEEu8; 20];
+    let (arb_mock, btc_mock, arb_state, btc_state) =
+        spawn_mock_arbitrum_and_btc(42161, now_unix, 100_000, 100_000_000);
+
+    let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pin-alice"));
+    let bob_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pin-bob"));
+    let alice_addr = commitment_from_secp_point(mul_g_ct(alice_sk)).unwrap();
+    let bob_addr = commitment_from_secp_point(mul_g_ct(bob_sk)).unwrap();
+    let t_pt = mul_g_ct(Scalar::from_u64(7777));
+    let r_pt = mul_g_ct(Scalar::from_u64(8888));
+    let (t0, t1) = btc_evm_timelocks_for(arb_one, 72, now_unix);
+
+    let terms = BtcEvmSwapTerms {
+        btc_network: TaprootNetwork::Mainnet,
+        evm_chain_id: 42161,
+        escrow,
+        evm_asset: ARBITRUM_ONE_USDT,
+        btc_amount_sats: 100_000,
+        evm_amount_atomic: 100_000_000,
+        csv_btc_blocks: 72,
+        evm_depositor: alice_addr,
+        evm_recipient: bob_addr,
+        btc_locker_internal_xonly: mul_g_ct(Scalar::from_u64(1111)).x_only_bytes(),
+        btc_locker_refund_xonly: mul_g_ct(Scalar::from_u64(2222)).x_only_bytes(),
+        t0_unix: t0,
+        t1_unix: t1,
+        quote_nonce: [9u8; 32],
+    };
+    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix).unwrap();
+    let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
+
+    let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+        .unwrap()
+        .with_signer_sk(alice_sk);
+    let lock_rcpt = evm_depositor_lock_asset(&alice_arb, &bundle).unwrap();
+    evm_depositor_mark_ready(&alice_arb, &bundle, &lock_rcpt.evm_handle).unwrap();
+
+    // 1. Pinned wrong runtime bytecode hash MUST fail closed (blocks fake/proxy escrow contracts).
+    let wrong_pin = [0xAAu8; 32];
+    let bob_wrong_pin = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+        .unwrap()
+        .with_expected_escrow_code_hash(wrong_pin);
+    let pin_err = btc_locker_verify_evm_and_fund_btc(
+        &bob_wrong_pin,
+        &btc_rpc,
+        &bundle,
+        &lock_rcpt.evm_handle,
+        t_pt,
+        r_pt,
+        100_000,
+    )
+    .expect_err("mismatched escrow runtime bytecode hash must refuse to fund BTC");
+    assert!(pin_err.to_string().contains("bytecode hash"), "got: {pin_err}");
+    assert_eq!(btc_state.lock().unwrap().send_count, 0);
+
+    // 2. Empty runtime bytecode (EOA / undeployed address) MUST fail closed even without explicit pin.
+    let saved_code = arb_state.lock().unwrap().escrow_code.clone();
+    arb_state.lock().unwrap().escrow_code.clear();
+    let bob_unpinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow).unwrap();
+    let empty_err = btc_locker_verify_evm_and_fund_btc(
+        &bob_unpinned,
+        &btc_rpc,
+        &bundle,
+        &lock_rcpt.evm_handle,
+        t_pt,
+        r_pt,
+        100_000,
+    )
+    .expect_err("empty eth_getCode at escrow must refuse to fund BTC");
+    assert!(empty_err.to_string().contains("empty runtime bytecode"), "got: {empty_err}");
+    assert_eq!(btc_state.lock().unwrap().send_count, 0);
+    arb_state.lock().unwrap().escrow_code = saved_code;
+
+    // 3. Concurrent nextNonce() race recovery: simulate another user taking nonces 7..9 so Alice's
+    //    lock tx actually received on-chain nonce = 10 in the mined SwapLocked event!
+    let actual_nonce = 10u64;
+    let actual_tuple = EvmSwapTuple {
+        depositor: alice_addr,
+        recipient: bob_addr,
+        asset: ARBITRUM_ONE_USDT,
+        amount: 100_000_000,
+        claim_commitment: bundle.evm_params.claim_commitment,
+        refund_commitment: bundle.evm_params.refund_commitment,
+        t0,
+        t1,
+        nonce: actual_nonce,
+    };
+    let actual_swap_id = compute_evm_swap_id(42161, &escrow, &actual_tuple);
+    let mut event_data = vec![0u8; 9 * 32];
+    event_data[8 * 32 + 24..9 * 32].copy_from_slice(&actual_nonce.to_be_bytes());
+    let topic0 = hex::encode(&swap_locked_event_topic());
+    let receipt_json = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"blockNumber":"0x11491205","status":"0x1","logs":[{{"address":"0x{}","topics":["0x{}","0x{}"],"data":"0x{}"}}]}}}}"#,
+        hex::encode(&escrow),
+        topic0,
+        hex::encode(&actual_swap_id),
+        hex::encode(&event_data),
+    );
+    arb_state.lock().unwrap().canned_receipt_json = Some(receipt_json);
+
+    let recovered = alice_arb
+        .resolve_locked_swap_from_receipt(&bundle.evm_params, &lock_rcpt.evm_handle.lock_tx_hash)
+        .expect("resolve_locked_swap_from_receipt")
+        .expect("mined receipt must produce authoritative handle");
+    assert_eq!(recovered.nonce, actual_nonce);
+    assert_eq!(recovered.swap_id, actual_swap_id);
+    assert_eq!(recovered.lock_block, 0x1149_1205);
+
+    // 4. Forged SwapLocked event with mismatched swapId MUST fail closed!
+    let forged_swap_id = [0x42u8; 32];
+    let forged_receipt = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"blockNumber":"0x11491205","status":"0x1","logs":[{{"address":"0x{}","topics":["0x{}","0x{}"],"data":"0x{}"}}]}}}}"#,
+        hex::encode(&escrow),
+        topic0,
+        hex::encode(&forged_swap_id),
+        hex::encode(&event_data),
+    );
+    arb_state.lock().unwrap().canned_receipt_json = Some(forged_receipt);
+    let forge_err = alice_arb
+        .resolve_locked_swap_from_receipt(&bundle.evm_params, &lock_rcpt.evm_handle.lock_tx_hash)
+        .expect_err("mismatched SwapLocked swapId must fail closed");
+    assert!(forge_err.to_string().contains("recomputed canonical swap_id"), "got: {forge_err}");
+
+    // 5. Zero escrow address MUST be refused by EvmAdapter::new
+    assert!(EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), [0u8; 20]).is_err());
 }

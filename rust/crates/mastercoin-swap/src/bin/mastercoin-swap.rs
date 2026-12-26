@@ -12,12 +12,10 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::wallet_daemon::{ShieldedRecipient, ShieldedWallet};
-use mastercoin_swap::adapter::evm::{
-    chain_by_id, resolve_evm_asset_address, timelocks_for, EvmFinalityTag,
-};
+use mastercoin_swap::adapter::evm::{chain_by_id, resolve_evm_asset_address, EvmFinalityTag};
 use mastercoin_swap::adapter::evm_rpc::{parse_eth_address, EvmRpcClient};
 use mastercoin_swap::btc_evm_swap::{
-    derive_btc_evm_lock_bundle, BtcEvmSwapTerms, DEFAULT_BTC_EVM_CSV_BLOCKS,
+    btc_evm_timelocks_for, derive_btc_evm_lock_bundle, BtcEvmSwapTerms, DEFAULT_BTC_EVM_CSV_BLOCKS,
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
@@ -404,7 +402,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(1_700_000_000);
-            let (t0_unix, t1_unix) = timelocks_for(chain, now_unix);
+            let (t0_unix, t1_unix) = btc_evm_timelocks_for(chain, csv_btc_blocks, now_unix);
 
             let mut t_seed = [0u8; 32];
             let mut r_seed = [0u8; 32];
@@ -440,10 +438,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
                 .map_err(|e| e.to_string())?;
             println!(
-                "{{\n  \"mode\": \"direct_1hop_secp256k1\",\n  \"evm_chain_id\": {chain_id},\n  \"evm_chain_name\": \"{}\",\n  \"evm_asset\": \"0x{}\",\n  \"escrow\": \"0x{}\",\n  \"btc_amount_sats\": {btc_amount_sats},\n  \"evm_amount_atomic\": \"{evm_amount_atomic}\",\n  \"csv_btc_blocks\": {csv_btc_blocks},\n  \"evm_t0_unix\": {t0_unix},\n  \"evm_t1_unix\": {t1_unix},\n  \"btc_p2tr_address\": \"{}\",\n  \"btc_output_xonly\": \"{}\",\n  \"claim_commitment\": \"0x{}\",\n  \"refund_commitment\": \"0x{}\",\n  \"protocol_fee_msc\": 0\n}}",
+                "{{\n  \"mode\": \"direct_1hop_secp256k1\",\n  \"dry_run_ephemeral_secrets_discarded\": true,\n  \"evm_chain_id\": {chain_id},\n  \"evm_chain_name\": \"{}\",\n  \"evm_asset\": \"0x{}\",\n  \"escrow\": \"0x{}\",\n  \"btc_amount_sats\": {btc_amount_sats},\n  \"evm_amount_atomic\": \"{evm_amount_atomic}\",\n  \"csv_btc_blocks\": {csv_btc_blocks},\n  \"evm_t0_unix\": {t0_unix},\n  \"evm_t1_unix\": {t1_unix},\n  \"min_remaining_to_t1_secs\": {},\n  \"btc_p2tr_address\": \"{}\",\n  \"btc_output_xonly\": \"{}\",\n  \"claim_commitment\": \"0x{}\",\n  \"refund_commitment\": \"0x{}\",\n  \"protocol_fee_msc\": 0\n}}",
                 chain.name,
                 hex::encode(&evm_asset),
                 hex::encode(&escrow),
+                bundle.min_remaining_to_t1_secs,
                 cli_json_escape(&bundle.taproot_descriptor.address),
                 hex::encode(&bundle.taproot_descriptor.output_xonly),
                 hex::encode(&bundle.evm_params.claim_commitment),

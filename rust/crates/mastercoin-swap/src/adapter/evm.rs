@@ -10,14 +10,14 @@ use super::evm_rpc::{
     abi_encode_claim, abi_encode_erc20_allowance, abi_encode_erc20_approve,
     abi_encode_erc20_balance_of, abi_encode_lock, abi_encode_next_nonce_query, abi_encode_refund,
     abi_encode_revealed_secret_query, abi_encode_set_ready, abi_encode_swaps_query,
-    compute_evm_swap_id, decode_abi_u128, parse_eth_address, Eip1559Tx, EvmRpcClient,
-    EvmSwapStage, EvmSwapTuple,
+    compute_evm_swap_id, decode_abi_u128, decode_abi_u64, parse_eth_address, Eip1559Tx,
+    EvmRpcClient, EvmSwapStage, EvmSwapTuple,
 };
 use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
     CounterpartySettlementStatus, VerifiedCounterpartyLock,
 };
-use crate::monero_leg::MoneroNetwork;
+use crate::monero_leg::{keccak256, MoneroNetwork};
 use crate::secp340::{mul_g_ct, AffinePoint, Scalar};
 use crate::swap_leg::SwapError;
 use mastercoin_wire::hex;
@@ -181,6 +181,9 @@ pub struct EvmAdapter {
     signer_sk: Option<Scalar>,
     pub socks5_proxy: Option<String>,
     pub gas_limit: u64,
+    /// Optional pinned `keccak256(runtime_bytecode)` for `MastercoinXmrEvmSwap.sol`.
+    /// When set, `verify_escrow_bytecode` fails closed if on-chain code differs.
+    pub expected_escrow_code_hash: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for EvmAdapter {
@@ -192,6 +195,10 @@ impl std::fmt::Debug for EvmAdapter {
             .field("signer_sk", &self.signer_sk.as_ref().map(|_| "[redacted]"))
             .field("socks5_proxy", &self.socks5_proxy)
             .field("gas_limit", &self.gas_limit)
+            .field(
+                "expected_escrow_code_hash",
+                &self.expected_escrow_code_hash.map(|h| hex::encode(&h)),
+            )
             .finish()
     }
 }
@@ -206,6 +213,11 @@ impl Drop for EvmAdapter {
 
 impl EvmAdapter {
     pub fn new(chain_id: u64, rpc_url: String, escrow: [u8; 20]) -> Result<Self, SwapError> {
+        if escrow == [0u8; 20] {
+            return Err(SwapError::InvalidState(
+                "EvmAdapter escrow contract address must not be zero".into(),
+            ));
+        }
         let chain = chain_by_id(chain_id)
             .ok_or_else(|| SwapError::InvalidState(format!("unsupported EVM chain_id {chain_id}")))?;
         Ok(Self {
@@ -215,6 +227,7 @@ impl EvmAdapter {
             signer_sk: None,
             socks5_proxy: None,
             gas_limit: 250_000,
+            expected_escrow_code_hash: None,
         })
     }
 
@@ -230,6 +243,11 @@ impl EvmAdapter {
 
     pub fn with_gas_limit(mut self, gas_limit: u64) -> Self {
         self.gas_limit = gas_limit;
+        self
+    }
+
+    pub fn with_expected_escrow_code_hash(mut self, code_hash: [u8; 32]) -> Self {
+        self.expected_escrow_code_hash = Some(code_hash);
         self
     }
 
@@ -412,10 +430,7 @@ impl EvmAdapter {
         }
         let rpc = self.rpc_client();
         let nonce_raw = rpc.eth_call(&self.escrow, &abi_encode_next_nonce_query(), "latest")?;
-        if nonce_raw.len() < 32 {
-            return Err(SwapError::Rpc("short ABI response for nextNonce()".into()));
-        }
-        let escrow_nonce = u64::from_be_bytes(nonce_raw[24..32].try_into().unwrap());
+        let escrow_nonce = decode_abi_u64(&nonce_raw)?;
         let tuple = Self::swap_tuple(p, escrow_nonce);
         let swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
 
@@ -449,6 +464,66 @@ impl EvmAdapter {
         Ok((handle, env))
     }
 
+    /// Verify deployed runtime bytecode at `self.escrow` via `eth_getCode`:
+    /// - Always fails closed if `self.escrow` has empty bytecode (EOA / undeployed / self-destructed).
+    /// - Computes `keccak256(runtime_code)` and, when `self.expected_escrow_code_hash` is pinned,
+    ///   fails closed if the on-chain runtime bytecode differs (blocks fake/proxy escrow contracts).
+    pub fn verify_escrow_bytecode(&self, block_tag: &str) -> Result<[u8; 32], SwapError> {
+        let rpc = self.rpc_client();
+        let code = rpc.eth_get_code(&self.escrow, block_tag)?;
+        if code.is_empty() {
+            return Err(SwapError::InvalidProof(format!(
+                "escrow address 0x{} has empty runtime bytecode at '{block_tag}' (not a deployed contract)",
+                hex::encode(&self.escrow)
+            )));
+        }
+        let code_hash = keccak256(&code);
+        if let Some(expected) = self.expected_escrow_code_hash {
+            if code_hash != expected {
+                return Err(SwapError::InvalidProof(format!(
+                    "escrow 0x{} runtime bytecode hash 0x{} != pinned expected 0x{} (possible fake or proxy contract)",
+                    hex::encode(&self.escrow),
+                    hex::encode(&code_hash),
+                    hex::encode(&expected),
+                )));
+            }
+        }
+        Ok(code_hash)
+    }
+
+    /// Recover the authoritative on-chain [`EvmLockHandle`] (`swap_id`, `nonce`, `lock_block`)
+    /// from the mined `SwapLocked` event in `lock_tx_hash`'s receipt, verifying that
+    /// `compute_evm_swap_id(chain_id, escrow, tuple(p, logged_nonce)) == logged_swap_id`.
+    /// Eliminates concurrent-user `nextNonce()` drift when multiple swaps lock into the shared escrow.
+    pub fn resolve_locked_swap_from_receipt(
+        &self,
+        p: &EvmLockParams,
+        lock_tx_hash: &str,
+    ) -> Result<Option<EvmLockHandle>, SwapError> {
+        self.validate_params(p)?;
+        let rpc = self.rpc_client();
+        let Some((block_number, logged_swap_id, logged_nonce)) =
+            rpc.eth_get_swap_locked_receipt(lock_tx_hash, &self.escrow)?
+        else {
+            return Ok(None);
+        };
+        let tuple = Self::swap_tuple(p, logged_nonce);
+        let recomputed = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+        if recomputed != logged_swap_id {
+            return Err(SwapError::InvalidProof(format!(
+                "receipt SwapLocked swap_id 0x{} != recomputed canonical swap_id 0x{} for nonce {logged_nonce}",
+                hex::encode(&logged_swap_id),
+                hex::encode(&recomputed),
+            )));
+        }
+        Ok(Some(EvmLockHandle {
+            swap_id: logged_swap_id,
+            nonce: logged_nonce,
+            lock_tx_hash: lock_tx_hash.to_string(),
+            lock_block: block_number,
+        }))
+    }
+
     /// Approve ERC-20 allowance if needed (USDT-safe, monotonic sequential nonces)
     /// and lock into `MastercoinXmrEvmSwap`.
     pub fn fund_erc20_lock_with_approve(
@@ -471,6 +546,7 @@ impl EvmAdapter {
     /// - `ethAddr(expected_claim_pt) == p.claim_commitment`
     /// - `ethAddr(expected_refund_pt) == p.refund_commitment`
     /// - canonical `computeSwapId` parity and `eth_chainId` match
+    /// - non-empty deployed escrow bytecode (and pinned `keccak256(runtime_code)` when configured)
     /// - finalized (`safe` / `finalized`) block inclusion
     /// - **irrevocable claim window (closes `Stage.Pending && now < t0` early-abort theft)**:
     ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0`)
@@ -510,6 +586,7 @@ impl EvmAdapter {
         }
 
         let tag = self.finality_tag();
+        self.verify_escrow_bytecode(tag)?;
         let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
         if finalized_blk.number < h.lock_block {
             return Err(SwapError::InsufficientConfirmations {
