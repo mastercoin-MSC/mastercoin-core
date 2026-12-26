@@ -14,6 +14,7 @@
 #include <qt/bitcoinunits.h>
 #include <qt/guiutil.h>
 #include <qt/walletmodel.h>
+#include <support/cleanse.h>
 #include <univalue.h>
 
 #include <QApplication>
@@ -53,6 +54,22 @@ constexpr int MAX_HORS_INDEX_VALUE = 10000;
 constexpr qint64 MAX_SOLUTION_FILE_BYTES = 64 * 1024;
 constexpr int MAX_INSPECT_DISPLAY_VOUTS = 50;
 constexpr int SPEND_CLIPBOARD_CLEAR_MS = 60 * 1000;
+
+void cleanseQString(QString& s)
+{
+    if (!s.isEmpty()) {
+        memory_cleanse(s.data(), static_cast<size_t>(s.size()) * sizeof(QChar));
+    }
+    s.clear();
+}
+
+void cleanseStdString(std::string& s)
+{
+    if (!s.empty()) {
+        memory_cleanse(&s[0], s.size());
+    }
+    s.clear();
+}
 
 bool isValidEvenHex(const std::string& s, bool allowEmpty = false)
 {
@@ -522,6 +539,7 @@ QsbDialog::QsbDialog(QWidget* parent)
     mainLayout->addWidget(titleLabel);
 
     m_statusLabel = new QLabel(tr("Ready — uses your currently loaded Mastercoin Core wallet in-process."), content);
+    m_statusLabel->setTextFormat(Qt::PlainText);
     m_statusLabel->setWordWrap(true);
     mainLayout->addWidget(m_statusLabel);
 
@@ -785,6 +803,11 @@ QsbDialog::QsbDialog(QWidget* parent)
     connect(m_round2Edit, &QLineEdit::textChanged, this, [this]() { invalidateSpendCache(); });
 }
 
+QsbDialog::~QsbDialog()
+{
+    invalidateSpendCache();
+}
+
 void QsbDialog::clearAllState()
 {
     m_lastCreatedAddress.clear();
@@ -834,7 +857,7 @@ void QsbDialog::invalidateGrindCache()
 
 void QsbDialog::invalidateSpendCache()
 {
-    m_lastSpendRawTx.clear();
+    cleanseQString(m_lastSpendRawTx);
     m_lastSpendTxid.clear();
     m_lastSpendDestAddr.clear();
     m_lastSpendDestIsQsb = false;
@@ -1084,14 +1107,16 @@ void QsbDialog::onFundAddressClicked()
         ? tr("%1...%2 (%3-char QSB payment code)").arg(addr.left(24), addr.right(12)).arg(addr.size())
         : addr;
 
-    const auto confirm = QMessageBox::question(
-        this,
-        tr("Confirm QSB Funding"),
+    QMessageBox confirmBox(this);
+    confirmBox.setIcon(QMessageBox::Question);
+    confirmBox.setTextFormat(Qt::PlainText);
+    confirmBox.setWindowTitle(tr("Confirm QSB Funding"));
+    confirmBox.setText(
         tr("Fund QSB target:\n%1\n\nAmount: %2 BTC\n\nThis broadcasts a real funding transaction from your wallet. Continue?")
-            .arg(displayTarget, formattedAmt),
-        QMessageBox::Yes | QMessageBox::No,
-        QMessageBox::No);
-    if (confirm != QMessageBox::Yes) return;
+            .arg(displayTarget, formattedAmt));
+    confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    confirmBox.setDefaultButton(QMessageBox::No);
+    if (confirmBox.exec() != QMessageBox::Yes) return;
 
     WalletModel::UnlockContext ctx(m_walletModel->requestUnlock());
     if (!ctx.isValid()) {
@@ -1607,9 +1632,9 @@ void QsbDialog::onCopySpendHexClicked()
         setStatus(tr("No signed spend transaction hex available yet."), true);
         return;
     }
-    const QString copied = m_lastSpendRawTx;
+    QString copied = m_lastSpendRawTx;
     GUIUtil::setClipboard(copied);
-    QTimer::singleShot(SPEND_CLIPBOARD_CLEAR_MS, this, [copied]() {
+    QTimer::singleShot(SPEND_CLIPBOARD_CLEAR_MS, this, [copied]() mutable {
         if (QClipboard* cb = QApplication::clipboard()) {
             if (cb->text(QClipboard::Clipboard) == copied) {
                 cb->clear(QClipboard::Clipboard);
@@ -1618,6 +1643,7 @@ void QsbDialog::onCopySpendHexClicked()
                 cb->clear(QClipboard::Selection);
             }
         }
+        cleanseQString(copied);
     });
     setStatus(tr("Signed quantum-safe spend rawtx hex copied to clipboard (will auto-clear in 60 seconds)."));
 }
@@ -1629,14 +1655,19 @@ void QsbDialog::onTestMempoolAcceptClicked()
         return;
     }
 
+    std::string rawTxStd = m_lastSpendRawTx.toStdString();
     UniValue rawTxArr(UniValue::VARR);
-    rawTxArr.push_back(m_lastSpendRawTx.toStdString());
+    rawTxArr.push_back(rawTxStd);
+    cleanseStdString(rawTxStd);
     UniValue params(UniValue::VARR);
     params.push_back(rawTxArr);
+    rawTxArr.clear();
 
     UniValue result;
     QString err;
-    if (!runWalletRpc("testmempoolaccept", params, result, err)) {
+    const bool ok = runWalletRpc("testmempoolaccept", params, result, err);
+    params.clear();
+    if (!ok) {
         setStatus(tr("testmempoolaccept failed: %1").arg(err), true);
         return;
     }
@@ -1677,21 +1708,27 @@ void QsbDialog::onBroadcastSpendClicked()
         detail = tr("Destination: %1").arg(m_lastSpendDestAddr);
     }
 
-    const auto confirm = QMessageBox::question(
-        this,
-        tr("Broadcast Quantum-Safe Spend"),
+    QMessageBox confirmBox(this);
+    confirmBox.setIcon(QMessageBox::Question);
+    confirmBox.setTextFormat(Qt::PlainText);
+    confirmBox.setWindowTitle(tr("Broadcast Quantum-Safe Spend"));
+    confirmBox.setText(
         tr("Broadcast signed QSB spend transaction?\n\nTXID: %1\n%2\n\nThis transmits the transaction to the Bitcoin/Mastercoin network. Continue?")
-            .arg(m_lastSpendTxid, detail),
-        QMessageBox::Yes | QMessageBox::No,
-        QMessageBox::No);
-    if (confirm != QMessageBox::Yes) return;
+            .arg(m_lastSpendTxid, detail));
+    confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    confirmBox.setDefaultButton(QMessageBox::No);
+    if (confirmBox.exec() != QMessageBox::Yes) return;
 
+    std::string rawTxStd = m_lastSpendRawTx.toStdString();
     UniValue params(UniValue::VARR);
-    params.push_back(m_lastSpendRawTx.toStdString());
+    params.push_back(rawTxStd);
+    cleanseStdString(rawTxStd);
 
     UniValue result;
     QString err;
-    if (!runWalletRpc("sendrawtransaction", params, result, err)) {
+    const bool ok = runWalletRpc("sendrawtransaction", params, result, err);
+    params.clear();
+    if (!ok) {
         setStatus(tr("sendrawtransaction failed: %1").arg(err), true);
         return;
     }
@@ -1717,17 +1754,19 @@ void QsbDialog::onBroadcastSpendClicked()
     setStatus(tr("Quantum-safe spend broadcast successfully: %1").arg(broadcastTxid));
 
     if (rotatedOwnQsb && !rotatedAddr.isEmpty() && broadcastTxid.size() == 64 && m_walletModel) {
-        const auto regConfirm = QMessageBox::question(
-            this,
-            tr("Register Rotated QSB UTXO"),
+        QMessageBox regBox(this);
+        regBox.setIcon(QMessageBox::Question);
+        regBox.setTextFormat(Qt::PlainText);
+        regBox.setWindowTitle(tr("Register Rotated QSB UTXO"));
+        regBox.setText(
             tr("Your spend paid a pending QSB address (%1) at vout %2.\n\n"
                "Register %3:%2 in your wallet now so you can spend it later?")
                 .arg(rotatedAddr)
                 .arg(rotatedVout)
-                .arg(broadcastTxid),
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::Yes);
-        if (regConfirm == QMessageBox::Yes) {
+                .arg(broadcastTxid));
+        regBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+        regBox.setDefaultButton(QMessageBox::Yes);
+        if (regBox.exec() == QMessageBox::Yes) {
             WalletModel::UnlockContext ctx(m_walletModel->requestUnlock());
             if (!ctx.isValid()) {
                 setStatus(tr("Broadcast succeeded (%1), but wallet unlock for auto-registration was cancelled.").arg(broadcastTxid), true);

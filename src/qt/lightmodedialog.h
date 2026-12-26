@@ -15,6 +15,7 @@ class ArgsManager;
 class QCheckBox;
 class QJsonArray;
 class QJsonObject;
+class QJsonValue;
 class QLabel;
 class QLineEdit;
 class QNetworkAccessManager;
@@ -41,6 +42,7 @@ public:
     static constexpr const char* DEFAULT_PROXY_URL = "http://127.0.0.1:8338";
 
     explicit LightModeDialog(QWidget* parent = nullptr);
+    ~LightModeDialog() override;
 
     /** Returns true when Light Mode (`-light`) is active for this session. */
     static bool isLightModeActive();
@@ -57,9 +59,16 @@ public:
      * Enforces transport security for the Light Proxy URL:
      *  - `http://` is permitted ONLY on loopback (`127.0.0.1`, `localhost`, `::1`).
      *  - `https://` is permitted for any valid non-empty host (remote TLS proxy).
+     *  - Embedded credentials (`userInfo`) and fragments are rejected.
      *  - Any other scheme or cleartext remote `http://` is rejected.
      */
     static bool isAllowedProxyUrl(const QUrl& url);
+
+    /** Returns true iff an optional X-API-Key header value contains no CR/LF or ASCII control chars. */
+    static bool isValidApiKey(const QString& apiKey);
+
+    /** Parses an unsigned 32-bit Omni/Mastercoin property ID (supporting test ecosystem >= 2^31). */
+    static bool parsePropertyIdU32(const QJsonValue& val, quint32& out);
 
     /** Validates a raw hex transaction string before broadcasting via sendrawtransaction. */
     static bool isValidRawTxHex(const QString& hex);

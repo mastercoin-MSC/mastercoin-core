@@ -65,6 +65,10 @@ MetaDExDialog::MetaDExDialog(QWidget *parent) :
     global_metadex_market(3)
 {
     ui->setupUi(this);
+    ui->lblBalance->setTextFormat(Qt::PlainText);
+    ui->lblATSToken->setTextFormat(Qt::PlainText);
+    ui->lblADToken->setTextFormat(Qt::PlainText);
+    ui->lblFeeWarning->setTextFormat(Qt::PlainText);
 
     ui->sellList->setColumnCount(5);
     ui->sellList->verticalHeader()->setVisible(false);
@@ -544,9 +548,13 @@ void MetaDExDialog::sendTrade()
     strMsgText += " for " + FormatMP(GetPropDesired(), amountDesired) + ' ' + getTokenLabel(GetPropDesired());
     strMsgText += "\n\nAre you sure you wish to send this transaction?";
     QString msgText = QString::fromStdString(strMsgText);
-    QMessageBox::StandardButton responseClick;
-    responseClick = QMessageBox::question(this, "Confirm MetaDEx transaction", msgText, QMessageBox::Yes|QMessageBox::No);
-    if (responseClick == QMessageBox::No)
+    QMessageBox confirmBox(this);
+    confirmBox.setIcon(QMessageBox::Question);
+    confirmBox.setTextFormat(Qt::PlainText);
+    confirmBox.setWindowTitle("Confirm MetaDEx transaction");
+    confirmBox.setText(msgText);
+    confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    if (confirmBox.exec() == QMessageBox::No)
     {
         QMessageBox::critical( this, "MetaDEx transaction cancelled",
         "The transaction has been cancelled.\n\nPlease double-check the transction details thoroughly before retrying your transaction." );
@@ -574,8 +582,12 @@ void MetaDExDialog::sendTrade()
     // check error and return the txid (or raw hex depending on autocommit)
     if (result != 0) {
         std::string strError = error_str(result);
-        QMessageBox::critical( this, "MetaDEx transaction failed",
-        "The MetaDEx transaction has failed.\n\nThe error code was: " + QString::number(result) + "\nThe error message was:\n" + QString::fromStdString(strError));
+        QMessageBox errBox(this);
+        errBox.setIcon(QMessageBox::Critical);
+        errBox.setTextFormat(Qt::PlainText);
+        errBox.setWindowTitle("MetaDEx transaction failed");
+        errBox.setText("The MetaDEx transaction has failed.\n\nThe error code was: " + QString::number(result) + "\nThe error message was:\n" + QString::fromStdString(strError));
+        errBox.exec();
         return;
     } else {
         if (!autoCommit) {

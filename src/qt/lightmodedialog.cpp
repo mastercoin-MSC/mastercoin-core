@@ -4,6 +4,7 @@
 
 #include <qt/lightmodedialog.h>
 
+#include <support/cleanse.h>
 #include <util/system.h>
 
 #include <QCheckBox>
@@ -30,12 +31,30 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 
 namespace {
 constexpr int kProxyTimeoutMs = 12000;
 constexpr int kMaxRawTxHexChars = 200000; // 100 KB raw tx cap (matches mastercoin-proxy)
+
+void cleanseQString(QString& s)
+{
+    if (!s.isEmpty()) {
+        memory_cleanse(s.data(), static_cast<size_t>(s.size()) * sizeof(QChar));
+    }
+    s.clear();
+}
+
+void cleanseQByteArray(QByteArray& b)
+{
+    if (!b.isEmpty()) {
+        memory_cleanse(b.data(), static_cast<size_t>(b.size()));
+    }
+    b.clear();
+}
 
 void attachTimeout(QNetworkReply* reply, int timeoutMs)
 {
@@ -71,6 +90,7 @@ bool LightModeDialog::applyLightModeArgs(ArgsManager& args, bool settingsEnabled
 bool LightModeDialog::isAllowedProxyUrl(const QUrl& url)
 {
     if (!url.isValid() || url.isRelative()) return false;
+    if (!url.userInfo().isEmpty() || !url.fragment().isEmpty()) return false;
     const QString scheme = url.scheme().toLower();
     const QString host = url.host().toLower();
     if (host.isEmpty()) return false;
@@ -81,6 +101,42 @@ bool LightModeDialog::isAllowedProxyUrl(const QUrl& url)
         return host == QStringLiteral("127.0.0.1") ||
                host == QStringLiteral("localhost") ||
                host == QStringLiteral("::1");
+    }
+    return false;
+}
+
+bool LightModeDialog::isValidApiKey(const QString& apiKey)
+{
+    for (const QChar c : apiKey) {
+        const ushort u = c.unicode();
+        if (u < 0x20 || u == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LightModeDialog::parsePropertyIdU32(const QJsonValue& val, quint32& out)
+{
+    if (val.isDouble()) {
+        const double d = val.toDouble();
+        if (!std::isfinite(d) || d < 0.0 || d > static_cast<double>(std::numeric_limits<quint32>::max())) {
+            return false;
+        }
+        if (std::floor(d) != d) {
+            return false;
+        }
+        out = static_cast<quint32>(d);
+        return true;
+    }
+    if (val.isString()) {
+        bool ok = false;
+        const qulonglong parsed = val.toString().trimmed().toULongLong(&ok, 10);
+        if (!ok || parsed > static_cast<qulonglong>(std::numeric_limits<quint32>::max())) {
+            return false;
+        }
+        out = static_cast<quint32>(parsed);
+        return true;
     }
     return false;
 }
@@ -278,6 +334,15 @@ LightModeDialog::LightModeDialog(QWidget* parent)
     connect(m_broadcastBtn, &QPushButton::clicked, this, &LightModeDialog::onBroadcastRawTxClicked);
 }
 
+LightModeDialog::~LightModeDialog()
+{
+    if (m_apiKeyEdit) {
+        QString key = m_apiKeyEdit->text();
+        cleanseQString(key);
+        m_apiKeyEdit->clear();
+    }
+}
+
 void LightModeDialog::onLightToggleChanged(int state)
 {
     const bool enable = (state == Qt::Checked);
@@ -294,16 +359,30 @@ bool LightModeDialog::validateProxyConfig(QUrl& urlOut, QString& apiKeyOut)
     const QString rawUrl = m_proxyUrlEdit->text().trimmed();
     const QUrl url(rawUrl);
     if (!isAllowedProxyUrl(url)) {
-        QMessageBox::warning(
-            this,
-            tr("Refused Unsafe Proxy URL"),
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setTextFormat(Qt::PlainText);
+        box.setWindowTitle(tr("Refused Unsafe Proxy URL"));
+        box.setText(
             tr("Light Proxy URL must use http:// on loopback (127.0.0.1, localhost, ::1) "
-               "or https:// for remote TLS proxies.\n\nCleartext http:// to a remote host is refused "
-               "to protect your API key and privacy."));
+               "or https:// for remote TLS proxies, without embedded credentials.\n\n"
+               "Cleartext http:// to a remote host is refused to protect your API key and privacy."));
+        box.exec();
+        return false;
+    }
+    QString key = m_apiKeyEdit->text().trimmed();
+    if (!isValidApiKey(key)) {
+        cleanseQString(key);
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setTextFormat(Qt::PlainText);
+        box.setWindowTitle(tr("Refused Invalid API Key"));
+        box.setText(tr("Proxy X-API-Key must not contain newlines or control characters."));
+        box.exec();
         return false;
     }
     urlOut = url;
-    apiKeyOut = m_apiKeyEdit->text().trimmed();
+    apiKeyOut = std::move(key);
     return true;
 }
 
@@ -312,6 +391,7 @@ void LightModeDialog::onSaveProxyClicked()
     QUrl url;
     QString key;
     if (!validateProxyConfig(url, key)) return;
+    cleanseQString(key);
     QSettings settings;
     settings.setValue(SETTINGS_KEY_PROXY_URL, url.toString());
     m_outputLog->appendPlainText(tr("[Light Mode] Saved proxy URL: %1").arg(url.toString()));
@@ -329,10 +409,14 @@ void LightModeDialog::sendProxyRpc(const QString& method,
     }
 
     QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!apiKey.isEmpty()) {
-        req.setRawHeader("X-API-Key", apiKey.toUtf8());
+        QByteArray keyBytes = apiKey.toUtf8();
+        req.setRawHeader("X-API-Key", keyBytes);
+        cleanseQByteArray(keyBytes);
     }
+    cleanseQString(apiKey);
 
     const QByteArray payload = buildRpcRequest(method, params, m_nextRpcId++);
     auto timer = std::make_shared<QElapsedTimer>();
@@ -411,7 +495,11 @@ void LightModeDialog::onLookupAddressClicked()
                 const QJsonObject item = v.toObject();
                 const int row = m_balanceTable->rowCount();
                 m_balanceTable->insertRow(row);
-                m_balanceTable->setItem(row, 0, new QTableWidgetItem(QString::number(item.value(QStringLiteral("propertyid")).toInt())));
+                quint32 propId = 0;
+                const QString propStr = parsePropertyIdU32(item.value(QStringLiteral("propertyid")), propId)
+                    ? QString::number(propId)
+                    : QStringLiteral("?");
+                m_balanceTable->setItem(row, 0, new QTableWidgetItem(propStr));
                 m_balanceTable->setItem(row, 1, new QTableWidgetItem(item.value(QStringLiteral("balance")).toString()));
                 m_balanceTable->setItem(row, 2, new QTableWidgetItem(item.value(QStringLiteral("reserved")).toString()));
                 m_balanceTable->setItem(row, 3, new QTableWidgetItem(item.value(QStringLiteral("frozen")).toString()));
@@ -472,15 +560,24 @@ void LightModeDialog::onBroadcastRawTxClicked()
         return;
     }
 
-    const auto reply = QMessageBox::question(
-        this,
-        tr("Confirm Broadcast via Light Proxy"),
+    QUrl validatedUrl;
+    QString validatedKey;
+    if (!validateProxyConfig(validatedUrl, validatedKey)) {
+        return;
+    }
+    cleanseQString(validatedKey);
+
+    QMessageBox confirmBox(this);
+    confirmBox.setIcon(QMessageBox::Question);
+    confirmBox.setTextFormat(Qt::PlainText);
+    confirmBox.setWindowTitle(tr("Confirm Broadcast via Light Proxy"));
+    confirmBox.setText(
         tr("Broadcast this signed transaction (%1 bytes) via %2?")
             .arg(rawHex.size() / 2)
-            .arg(m_proxyUrlEdit->text().trimmed()),
-        QMessageBox::Yes | QMessageBox::No,
-        QMessageBox::No);
-    if (reply != QMessageBox::Yes) {
+            .arg(validatedUrl.toString()));
+    confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    confirmBox.setDefaultButton(QMessageBox::No);
+    if (confirmBox.exec() != QMessageBox::Yes) {
         return;
     }
 

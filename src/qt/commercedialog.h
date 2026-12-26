@@ -30,8 +30,20 @@ public:
     explicit CommerceDialog(QWidget* parent = nullptr);
     ~CommerceDialog() override = default;
 
-    /** Returns true iff url uses http:// on a strict loopback host (127.0.0.1, localhost, ::1). */
+    /** Returns true iff url uses http:// on a strict loopback host (127.0.0.1, localhost, ::1)
+     *  with no userInfo, query, fragment, or non-root path. */
     static bool isLocalhostUrl(const QUrl& url);
+
+    /**
+     * Serializes a `/api/v1/escrow/draft` request body using exact 64-bit integer
+     * JSON serialization (avoiding Qt5 IEEE-754 double truncation above 2^53).
+     */
+    static QByteArray buildEscrowDraftPayload(int propertyId,
+                                              qulonglong amount,
+                                              const QString& buyerPk,
+                                              const QString& sellerPk,
+                                              const QString& agentPk,
+                                              const QString& mode);
 
 private Q_SLOTS:
     void onRefreshStatusClicked();

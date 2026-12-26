@@ -20,6 +20,7 @@ private Q_SLOTS:
     void lightModeDialogLiveMockProxyCheck();
     void shieldedDecimalToAtomicExact();
     void shieldedBackupReminderAndCopyBadge();
+    void qtSecurityAuditHardening();
 };
 
 #endif // BITCOIN_QT_TEST_LIGHTMODETESTS_H

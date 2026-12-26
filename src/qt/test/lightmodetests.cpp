@@ -4,7 +4,9 @@
 
 #include <qt/test/lightmodetests.h>
 
+#include <qt/commercedialog.h>
 #include <qt/lightmodedialog.h>
+#include <qt/qsbdialog.h>
 #include <qt/shieldeddialog.h>
 #include <util/system.h>
 
@@ -43,7 +45,10 @@ void LightModeTests::proxyUrlSecurityPolicy()
     QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("http://example.com:8338"))));
     QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("http://0.0.0.0:8338"))));
 
-    // Disallowed schemes & malformed URLs refused
+    // Disallowed schemes, embedded credentials, fragments & malformed URLs refused
+    QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("https://user:pass@proxy.mastercoin.example"))));
+    QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("http://user:pass@127.0.0.1:8338"))));
+    QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("https://proxy.mastercoin.example#frag"))));
     QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("file:///etc/passwd"))));
     QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("ftp://127.0.0.1:8338"))));
     QVERIFY(!LightModeDialog::isAllowedProxyUrl(QUrl(QStringLiteral("not-a-url"))));
@@ -253,4 +258,122 @@ void LightModeTests::lightModeDialogLiveMockProxyCheck()
         }
     }
     QVERIFY(foundHeight);
+}
+
+void LightModeTests::qtSecurityAuditHardening()
+{
+    // M7: Reject CR/LF and control characters in X-API-Key & Shielded Bearer headers
+    QVERIFY(LightModeDialog::isValidApiKey(QString()));
+    QVERIFY(LightModeDialog::isValidApiKey(QStringLiteral("valid-api-key_123456")));
+    QVERIFY(!LightModeDialog::isValidApiKey(QStringLiteral("bad\r\nX-Injected: 1")));
+    QVERIFY(!LightModeDialog::isValidApiKey(QStringLiteral("bad\nline")));
+
+    QVERIFY(ShieldedDialog::isValidBearerToken(QStringLiteral("0123456789abcdef")));
+    QVERIFY(!ShieldedDialog::isValidBearerToken(QString()));
+    QVERIFY(!ShieldedDialog::isValidBearerToken(QStringLiteral("tok\r\nHost: evil")));
+    QVERIFY(!ShieldedDialog::isLocalhostUrl(QUrl(QStringLiteral("http://user:pass@127.0.0.1:18710"))));
+    QVERIFY(!ShieldedDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:18710/?a=1"))));
+    QVERIFY(!ShieldedDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:18710/#frag"))));
+    QVERIFY(ShieldedDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:18710"))));
+
+    // M8: Light Mode propertyid unsigned 32-bit parsing (test ecosystem >= 2^31)
+    quint32 propId = 0;
+    QVERIFY(LightModeDialog::parsePropertyIdU32(QJsonValue(2147483649.0), propId));
+    QCOMPARE(propId, quint32(2147483649U));
+    QVERIFY(LightModeDialog::parsePropertyIdU32(QJsonValue(4294967295.0), propId));
+    QCOMPARE(propId, quint32(4294967295U));
+    QVERIFY(!LightModeDialog::parsePropertyIdU32(QJsonValue(-1.0), propId));
+    QVERIFY(!LightModeDialog::parsePropertyIdU32(QJsonValue(1.5), propId));
+    QVERIFY(!LightModeDialog::parsePropertyIdU32(QJsonValue(4294967296.0), propId));
+
+    // H4: Commerce escrow draft JSON preserves exact 64-bit integer > 2^53 (no double truncation)
+    const QByteArray escrowJson = CommerceDialog::buildEscrowDraftPayload(
+        3,
+        9007199254740993ULL,
+        QStringLiteral("02a1"),
+        QStringLiteral("02b2"),
+        QStringLiteral("02c3"),
+        QStringLiteral("release"));
+    QVERIFY(escrowJson.contains("\"amount\":9007199254740993"));
+    QVERIFY(!escrowJson.contains("e+"));
+    const QByteArray escrowMaxJson = CommerceDialog::buildEscrowDraftPayload(
+        3,
+        9223372036854775807ULL,
+        QStringLiteral("02a1"),
+        QStringLiteral("02b2"),
+        QStringLiteral("02c3"),
+        QStringLiteral("release"));
+    QVERIFY(escrowMaxJson.contains("\"amount\":9223372036854775807"));
+
+    // M9: Commerce loopback URL rejects userInfo, query, fragment, and non-root paths
+    QVERIFY(CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:8090"))));
+    QVERIFY(CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://localhost:8090/"))));
+    QVERIFY(CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://[::1]:8090"))));
+    QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://user:pass@127.0.0.1:8090"))));
+    QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:8090/evil"))));
+    QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:8090/?q=1"))));
+    QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl(QStringLiteral("http://127.0.0.1:8090/#x"))));
+
+    // M6: Shielded balance JSON parsing preserves exact u64 > 2^53 and rejects negative/float values
+    QList<QPair<QString, quint64>> bals;
+    int noteCount = 0;
+    QVERIFY(ShieldedDialog::parseBalancesJson(
+        QByteArray(R"({"owned_note_count":4,"balances":{"1":9007199254740993,"3":9223372036854775807}})"),
+        bals,
+        noteCount));
+    QCOMPARE(noteCount, 4);
+    QCOMPARE(bals.size(), 2);
+    QCOMPARE(bals[0].first, QStringLiteral("1"));
+    QCOMPARE(bals[0].second, quint64(9007199254740993ULL));
+    QCOMPARE(bals[1].first, QStringLiteral("3"));
+    QCOMPARE(bals[1].second, quint64(9223372036854775807ULL));
+    QVERIFY(!ShieldedDialog::parseBalancesJson(
+        QByteArray(R"({"owned_note_count":1,"balances":{"1":-5}})"),
+        bals,
+        noteCount));
+    QVERIFY(!ShieldedDialog::parseBalancesJson(
+        QByteArray(R"({"owned_note_count":1,"balances":{"1":12.34}})"),
+        bals,
+        noteCount));
+
+    // Shielded send payload preserves exact 64-bit integer amount > 2^53
+    const QByteArray sendJson = ShieldedDialog::buildSendRequestPayload(
+        QStringLiteral("02aa"),
+        QStringLiteral("11"),
+        QStringLiteral("22"),
+        1,
+        9007199254740993ULL,
+        QStringLiteral("hi"));
+    QVERIFY(sendJson.contains("\"amount\":9007199254740993"));
+
+    // M5: Untrusted status labels enforce Qt::PlainText (no Qt::AutoText rich-text injection)
+    ShieldedDialog shieldedDlg;
+    bool sawShieldedPlainStatus = false;
+    for (QLabel* lbl : shieldedDlg.findChildren<QLabel*>()) {
+        if (lbl->text().contains(QStringLiteral("Start Local Daemon"))) {
+            QCOMPARE(lbl->textFormat(), Qt::PlainText);
+            sawShieldedPlainStatus = true;
+        }
+    }
+    QVERIFY(sawShieldedPlainStatus);
+
+    CommerceDialog commerceDlg;
+    bool sawCommercePlainStatus = false;
+    for (QLabel* lbl : commerceDlg.findChildren<QLabel*>()) {
+        if (lbl->text().contains(QStringLiteral("mastercoin-sponsor"))) {
+            QCOMPARE(lbl->textFormat(), Qt::PlainText);
+            sawCommercePlainStatus = true;
+        }
+    }
+    QVERIFY(sawCommercePlainStatus);
+
+    QsbDialog qsbDlg;
+    bool sawQsbPlainStatus = false;
+    for (QLabel* lbl : qsbDlg.findChildren<QLabel*>()) {
+        if (lbl->text().contains(QStringLiteral("Mastercoin Core wallet in-process"))) {
+            QCOMPARE(lbl->textFormat(), Qt::PlainText);
+            sawQsbPlainStatus = true;
+        }
+    }
+    QVERIFY(sawQsbPlainStatus);
 }

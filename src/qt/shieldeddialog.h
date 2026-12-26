@@ -5,6 +5,8 @@
 #ifndef BITCOIN_QT_SHIELDEDDIALOG_H
 #define BITCOIN_QT_SHIELDEDDIALOG_H
 
+#include <QList>
+#include <QPair>
 #include <QUrl>
 #include <QWidget>
 
@@ -35,8 +37,31 @@ public:
     explicit ShieldedDialog(QWidget* parent = nullptr);
     ~ShieldedDialog() override;
 
-    /** Returns true iff url uses http:// on a strict loopback host (127.0.0.1, localhost, ::1). */
+    /** Returns true iff url uses http:// on a strict loopback host (127.0.0.1, localhost, ::1)
+     *  without embedded userInfo, query, or fragment. */
     static bool isLocalhostUrl(const QUrl& url);
+
+    /** Returns true iff bearer token is non-empty and free of CR/LF or ASCII control chars. */
+    static bool isValidBearerToken(const QString& token);
+
+    /**
+     * Parses a `/wallet/balance` JSON response using exact 64-bit unsigned integer
+     * parsing (avoiding IEEE-754 double precision loss above 2^53).
+     */
+    static bool parseBalancesJson(const QByteArray& data,
+                                  QList<QPair<QString, quint64>>& balancesOut,
+                                  int& noteCountOut);
+
+    /**
+     * Serializes a `/wallet/send` request body with exact 64-bit integer amount
+     * (no Qt5 double conversion).
+     */
+    static QByteArray buildSendRequestPayload(const QString& spendPkHex,
+                                              const QString& x25519PkHex,
+                                              const QString& mlkem768EkHex,
+                                              int assetId,
+                                              quint64 amount,
+                                              const QString& memo);
 
     /** Generates a cryptographically secure 256-bit (64 lowercase hex chars) loopback Bearer token. */
     static QString generateLoopbackTokenHex();
@@ -100,7 +125,7 @@ private:
     void fetchStatus(const QUrl& base, const QString& token);
     void fetchAddress(const QUrl& base, const QString& token);
     void fetchBalances(const QUrl& base, const QString& token);
-    void populateBalancesTable(const QJsonObject& balancesObj, int noteCount);
+    void populateBalancesTable(const QList<QPair<QString, quint64>>& balances, int noteCount);
 
     QNetworkAccessManager* m_nam{nullptr};
     QProcess* m_daemonProc{nullptr};

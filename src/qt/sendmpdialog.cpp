@@ -92,6 +92,9 @@ SendMPDialog::SendMPDialog(const PlatformStyle *platformStyle, QWidget *parent) 
     platformStyle(platformStyle)
 {
     ui->setupUi(this);
+    ui->balanceLabel->setTextFormat(Qt::PlainText);
+    ui->globalBalanceLabel->setTextFormat(Qt::PlainText);
+    ui->feeWarningLabel->setTextFormat(Qt::PlainText);
 
     // Use platformStyle instead of ifdef Q_OS_MAC to hide icons on Mac
     if (!platformStyle->getImagesOnButtons()) {
@@ -332,9 +335,13 @@ void SendMPDialog::sendMPTransaction()
             strMsgText += "Original amount entered: " + strAmount + "\nAmount that will be sent: " + tmpStrAmount + "\n\n";
             strMsgText += "Do you still wish to proceed with the transaction?";
             QString msgText = QString::fromStdString(strMsgText);
-            QMessageBox::StandardButton responseClick;
-            responseClick = QMessageBox::question(this, "Amount truncation warning", msgText, QMessageBox::Yes|QMessageBox::No);
-            if (responseClick == QMessageBox::No) {
+            QMessageBox truncBox(this);
+            truncBox.setIcon(QMessageBox::Question);
+            truncBox.setTextFormat(Qt::PlainText);
+            truncBox.setWindowTitle("Amount truncation warning");
+            truncBox.setText(msgText);
+            truncBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+            if (truncBox.exec() == QMessageBox::No) {
                 QMessageBox::critical( this, "Send transaction cancelled",
                 "The send transaction has been cancelled.\n\nPlease double-check the transction details thoroughly before retrying your send transaction." );
                 return;
@@ -382,9 +389,13 @@ void SendMPDialog::sendMPTransaction()
     if (divisible) { strMsgText += FormatDivisibleMP(sendAmount); } else { strMsgText += FormatIndivisibleMP(sendAmount); }
     strMsgText += "\n\nAre you sure you wish to send this transaction?";
     QString msgText = QString::fromStdString(strMsgText);
-    QMessageBox::StandardButton responseClick;
-    responseClick = QMessageBox::question(this, "Confirm send transaction", msgText, QMessageBox::Yes|QMessageBox::No);
-    if (responseClick == QMessageBox::No) {
+    QMessageBox confirmBox(this);
+    confirmBox.setIcon(QMessageBox::Question);
+    confirmBox.setTextFormat(Qt::PlainText);
+    confirmBox.setWindowTitle("Confirm send transaction");
+    confirmBox.setText(msgText);
+    confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    if (confirmBox.exec() == QMessageBox::No) {
         QMessageBox::critical( this, "Send transaction cancelled",
         "The send transaction has been cancelled.\n\nPlease double-check the transction details thoroughly before retrying your send transaction." );
         return;
@@ -408,8 +419,12 @@ void SendMPDialog::sendMPTransaction()
 
     // check error and return the txid (or raw hex depending on autocommit)
     if (result != 0) {
-        QMessageBox::critical( this, "Send transaction failed",
-        "The send transaction has failed.\n\nThe error code was: " + QString::number(result) + "\nThe error message was:\n" + QString::fromStdString(error_str(result)));
+        QMessageBox errBox(this);
+        errBox.setIcon(QMessageBox::Critical);
+        errBox.setTextFormat(Qt::PlainText);
+        errBox.setWindowTitle("Send transaction failed");
+        errBox.setText("The send transaction has failed.\n\nThe error code was: " + QString::number(result) + "\nThe error message was:\n" + QString::fromStdString(error_str(result)));
+        errBox.exec();
         return;
     } else {
         if (!autoCommit) {
