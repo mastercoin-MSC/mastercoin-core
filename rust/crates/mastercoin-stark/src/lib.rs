@@ -25,6 +25,7 @@ pub mod poseidon2;
 pub mod proof_inspect;
 pub mod prover;
 pub mod public_inputs;
+pub mod rehearsal;
 pub mod sha256;
 pub mod verifier;
 pub mod witness;
