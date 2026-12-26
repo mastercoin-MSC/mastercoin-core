@@ -72,6 +72,14 @@ pub const DEFAULT_WALLET_SEND_PAD_MS: u64 = 1_500;
 /// Default block-scan equalization floor (ms) for the `mastercoin-shielded-bridge watch` CLI daemon.
 pub const DEFAULT_BRIDGE_CLI_SCAN_PAD_MS: u64 = 50;
 
+/// Add a duration to an instant without panicking on overflow (falls back to
+/// a far-future deadline one year out, which outlives any real request).
+fn instant_saturating_add(start: Instant, dur: Duration) -> Instant {
+    start
+        .checked_add(dur)
+        .unwrap_or_else(|| start + Duration::from_secs(31_536_000))
+}
+
 /// Convert nanoseconds (`u128`) into a `Duration`, saturating on overflow.
 fn nanos_to_duration(nanos: u128) -> Duration {
     let secs = (nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
@@ -389,7 +397,7 @@ pub fn read_http_request_with_deadline(
 ) -> HttpReadOutcome {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
-    let header_deadline = Instant::now() + header_timeout;
+    let header_deadline = instant_saturating_add(Instant::now(), header_timeout);
     let header_end;
     loop {
         let now = Instant::now();
@@ -429,7 +437,7 @@ pub fn read_http_request_with_deadline(
     if content_len > max_body_bytes {
         // Best-effort bounded drain (up to 64 KiB within 50ms) so typical oversized requests
         // receive a clean HTTP 413 FIN rather than a kernel TCP RST on unread socket data.
-        let drain_deadline = Instant::now() + Duration::from_millis(50);
+        let drain_deadline = instant_saturating_add(Instant::now(), Duration::from_millis(50));
         let mut drained = raw.len().saturating_sub(body_start);
         while drained < content_len.min(65_536) && Instant::now() < drain_deadline {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
@@ -441,7 +449,7 @@ pub fn read_http_request_with_deadline(
         return HttpReadOutcome::PayloadTooLarge;
     }
 
-    let body_deadline = Instant::now() + body_timeout;
+    let body_deadline = instant_saturating_add(Instant::now(), body_timeout);
     while raw.len() - body_start < content_len {
         let now = Instant::now();
         if now >= body_deadline {
@@ -533,7 +541,8 @@ pub fn drain_and_shed_overload(
     let mut scratch = [0u8; 4096];
     let _ = stream.read(&mut scratch);
     if pad_ms > 0 {
-        sleep_until_deadline_or_stop(started_at + Duration::from_millis(pad_ms), stop);
+        let deadline = instant_saturating_add(started_at, Duration::from_millis(pad_ms));
+        sleep_until_deadline_or_stop(deadline, stop);
     }
     let headers = format!("Retry-After: 1\r\n{extra_headers}");
     write_http_json_graceful(
@@ -1020,7 +1029,8 @@ pub fn jitter_delay_ms(max_jitter_ms: u64, seed: u64) -> u64 {
         return 0;
     }
     let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    crate::denom::xorshift64star(&mut state) % (max_jitter_ms + 1)
+    // u128 modulus so max_jitter_ms == u64::MAX cannot overflow or divide by zero.
+    (crate::denom::xorshift64star(&mut state) as u128 % ((max_jitter_ms as u128) + 1)) as u64
 }
 
 /// Sleep for a time-seeded jitter delay bounded by `max_jitter_ms`.
