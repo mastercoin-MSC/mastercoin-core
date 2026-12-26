@@ -836,6 +836,34 @@ pub fn build_pq_recovery_bind_tx(
     )
 }
 
+/// Assemble (and optionally offline-sign) a `DCAN` v1 Type 200 `AnyData` transaction
+/// anchoring a Ductor RFC 9162 §2.1 receipt batch Merkle root onto Bitcoin L1 (`75 B` Class C
+/// `OP_RETURN`, zero private metadata on-chain).
+pub fn build_ductor_anchor_tx(
+    anchor: &mastercoin_wire::DuctorL1Anchor,
+    sender_inputs: Vec<UtxoInput>,
+    fee_inputs: Vec<UtxoInput>,
+    change_address: Address,
+    fee_rate_sat_vb: u64,
+    min_relay_fee_sat_kvb: u64,
+    quantum_hygiene: crate::quantum_hygiene::QuantumHygienePolicy,
+) -> Result<BuiltTransaction, String> {
+    let payload = anchor.to_anydata_payload().map_err(|e| e.to_string())?;
+    build_class_c_tx_with_hygiene(
+        &BuildClassCRequest {
+            payload,
+            recipient: None,
+            sender_inputs,
+            fee_inputs,
+            change_address,
+            fee_rate_sat_vb,
+            min_relay_fee_sat_kvb,
+            reference_amount_sats: None,
+        },
+        quantum_hygiene,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
