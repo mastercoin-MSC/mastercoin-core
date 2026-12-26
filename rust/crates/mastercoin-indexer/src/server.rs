@@ -1685,6 +1685,12 @@ fn dispatch_omni_method(
                     rpc_err(id_json, -32602, "sender_address must be a string"),
                 );
             };
+            if sender.trim().len() > 256 {
+                return (
+                    500,
+                    rpc_err(id_json, -8, "sender_address exceeds maximum allowed length"),
+                );
+            }
             let Some(epoch_seq) = params[1].as_u64() else {
                 return (500, rpc_err(id_json, -32602, "epoch_seq must be a u64"));
             };
@@ -1761,6 +1767,12 @@ fn dispatch_omni_method(
                         rpc_err(id_json, -32602, "sender_address must be a string"),
                     );
                 };
+                if s.trim().len() > 256 {
+                    return (
+                        500,
+                        rpc_err(id_json, -8, "sender_address exceeds maximum allowed length"),
+                    );
+                }
                 Some(s)
             } else {
                 None
@@ -1790,9 +1802,18 @@ fn dispatch_omni_method(
                     rpc_err(id_json, -32602, "sender_address must be a string"),
                 );
             };
+            if sender.trim().len() > 256 {
+                return (
+                    500,
+                    rpc_err(id_json, -8, "sender_address exceeds maximum allowed length"),
+                );
+            }
             let Some(epoch_seq) = params[1].as_u64() else {
                 return (500, rpc_err(id_json, -32602, "epoch_seq must be a u64"));
             };
+            if epoch_seq == 0 {
+                return (500, rpc_err(id_json, -8, "epoch_seq must be >= 1"));
+            }
             let Some(index_u64) = params[2].as_u64() else {
                 return (500, rpc_err(id_json, -32602, "index must be a u64"));
             };
@@ -1831,6 +1852,12 @@ fn dispatch_omni_method(
             } else {
                 path_csv.split(',').collect()
             };
+            if path_parts.len() > 32 {
+                return (
+                    500,
+                    rpc_err(id_json, -8, "path_csv exceeds maximum Merkle depth"),
+                );
+            }
             let verdict = state.ductor_witness.verify_inclusion(
                 sender,
                 profile_digest,
@@ -5203,5 +5230,42 @@ mod history_rpc_tests {
         assert_eq!(st, 200, "got: {body}");
         assert!(body.contains("\"valid\":true"), "got: {body}");
         assert!(body.contains("\"equivocated\":false"), "got: {body}");
+
+        // 7. Adversarial RPC bounds: epoch_seq == 0, oversized sender, and >32 path parts fail closed
+        let (st, _) = dispatch_omni_method(
+            "omni_verifyductorinclusion",
+            &[
+                JsonParam::Str(pub_addr.to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Str("00".repeat(32)),
+                JsonParam::Str(String::new()),
+            ],
+            "7a",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+
+        let (st, _) = dispatch_omni_method(
+            "omni_getductoranchor",
+            &[JsonParam::Str("a".repeat(257)), JsonParam::Num("1".to_string())],
+            "7b",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+
+        let (st, _) = dispatch_omni_method(
+            "omni_verifyductorinclusion",
+            &[
+                JsonParam::Str(pub_addr.to_string()),
+                JsonParam::Num("1".to_string()),
+                JsonParam::Num("0".to_string()),
+                JsonParam::Str("00".repeat(32)),
+                JsonParam::Str(",".repeat(33)),
+            ],
+            "7c",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
     }
 }

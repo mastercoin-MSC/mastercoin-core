@@ -20,6 +20,34 @@ pub const BUILDER_FEE_BPS: u32 = 0;
 pub const HYPERLIQUID_MAINNET_API: &str = "https://api.hyperliquid.xyz";
 pub const HYPERLIQUID_TESTNET_API: &str = "https://api.hyperliquid-testnet.xyz";
 
+/// secp256k1 group order `n` (big-endian); valid private scalars satisfy `1 <= key < n`.
+const SECP256K1_N: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
+];
+
+const MAX_DECIMAL_FRAC_DIGITS: usize = 18;
+const MAX_TICKER_LEN: usize = 32;
+
+fn is_valid_secp256k1_scalar(key: &[u8; 32]) -> bool {
+    *key != [0u8; 32] && *key < SECP256K1_N
+}
+
+fn validate_ticker(raw: &str, label: &str) -> Result<String, String> {
+    let sym = raw.trim().to_ascii_uppercase();
+    if sym.is_empty()
+        || sym.len() > MAX_TICKER_LEN
+        || !sym
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "{label} must be 1..={MAX_TICKER_LEN} ASCII alphanumeric/'-'/'_' characters"
+        ));
+    }
+    Ok(sym)
+}
+
 fn zeroize_slice(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
@@ -262,6 +290,18 @@ impl Default for TradeRiskPolicy {
     }
 }
 
+impl TradeRiskPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.max_notional_usd.is_finite() || self.max_notional_usd <= 0.0 {
+            return Err("TradeRiskPolicy.max_notional_usd must be finite and > 0".to_string());
+        }
+        if self.max_leverage == 0 {
+            return Err("TradeRiskPolicy.max_leverage must be >= 1".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Canonical formatted Hyperliquid order digest & wire payload (zero builder fee).
 #[derive(Debug, Clone)]
 pub struct BuiltOrderIntent {
@@ -275,7 +315,10 @@ pub struct BuiltOrderIntent {
     pub action_json: String,
 }
 
-fn validate_decimal_positive(s: &str, label: &str) -> Result<f64, String> {
+/// Parse a positive decimal string into exact `(scaled_u128, scale, f64)` with
+/// `scale <= 18`, rejecting malformed strings, multiple dots, non-positive values,
+/// and integer overflow.
+fn parse_positive_decimal_exact(s: &str, label: &str) -> Result<(u128, u32, f64), String> {
     let trimmed = s.trim();
     if trimmed.is_empty()
         || trimmed.len() > 32
@@ -283,26 +326,122 @@ fn validate_decimal_positive(s: &str, label: &str) -> Result<f64, String> {
     {
         return Err(format!("{label} must be a positive decimal string"));
     }
+    let (raw_int, raw_frac) = match trimmed.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return Err(format!("{label} must contain at most one decimal point"));
+            }
+            (i, f)
+        }
+        None => (trimmed, ""),
+    };
+    if raw_int.is_empty() && raw_frac.is_empty() {
+        return Err(format!("{label} must be a positive decimal string"));
+    }
+    let int_part = raw_int.trim_start_matches('0');
+    let frac_part = raw_frac.trim_end_matches('0');
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(format!("{label} must be > 0"));
+    }
+    if frac_part.len() > MAX_DECIMAL_FRAC_DIGITS {
+        return Err(format!(
+            "{label} exceeds maximum {MAX_DECIMAL_FRAC_DIGITS} fractional digits"
+        ));
+    }
+    let mut scaled = 0u128;
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        let digit = (b - b'0') as u128;
+        scaled = scaled
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or_else(|| format!("{label} overflows exact decimal precision"))?;
+    }
     let v: f64 = trimmed
         .parse()
         .map_err(|_| format!("invalid decimal {label}"))?;
     if !v.is_finite() || v <= 0.0 {
         return Err(format!("{label} must be > 0"));
     }
-    Ok(v)
+    Ok((scaled, frac_part.len() as u32, v))
 }
 
-/// Normalize decimal string per Hyperliquid canonical wire rules (strip trailing zeros).
+/// Exact mathematical comparison of `prod / 10^total_scale > limit` against any
+/// finite positive `f64`, immune to `f64` rounding down near the cap boundary.
+fn exact_scaled_exceeds_f64(prod: u128, total_scale: u32, limit: f64) -> bool {
+    debug_assert!(limit.is_finite() && limit > 0.0);
+    debug_assert!(total_scale <= (MAX_DECIMAL_FRAC_DIGITS * 2) as u32);
+    let denom = 10u128.pow(total_scale);
+    let quot = prod / denom;
+    let rem = prod % denom;
+
+    let limit_trunc = limit.trunc();
+    if limit_trunc >= (u128::MAX as f64) {
+        return false;
+    }
+    let limit_floor = limit_trunc as u128;
+    if quot > limit_floor {
+        return true;
+    }
+    if quot < limit_floor {
+        return false;
+    }
+    let limit_frac = limit - limit_trunc;
+    if limit_frac == 0.0 {
+        return rem > 0;
+    }
+    let bits = limit_frac.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let (mantissa, exp) = if raw_exp == 0 {
+        (bits & ((1u64 << 52) - 1), -1074i32)
+    } else {
+        (
+            (bits & ((1u64 << 52) - 1)) | (1u64 << 52),
+            raw_exp - 1023 - 52,
+        )
+    };
+    let max_k = (-exp) as u32;
+    let mut r = rem;
+    for k in 1..=max_k {
+        // `r < denom <= 10^36 < 2^120`, so `r * 2` cannot overflow `u128`.
+        r <<= 1;
+        let prod_bit = if r >= denom {
+            r -= denom;
+            1u64
+        } else {
+            0u64
+        };
+        let shift = max_k - k;
+        let lim_bit = if shift >= 64 {
+            0u64
+        } else {
+            (mantissa >> shift) & 1
+        };
+        if prod_bit > lim_bit {
+            return true;
+        }
+        if prod_bit < lim_bit {
+            return false;
+        }
+    }
+    r > 0
+}
+
+/// Normalize decimal string per Hyperliquid canonical wire rules
+/// (strip leading integer zeros and trailing fractional zeros; e.g. `".50"` -> `"0.5"`,
+/// `"0095000.50"` -> `"95000.5"`, `"000"` -> `"0"`).
 pub fn canonical_decimal(s: &str) -> String {
     let trimmed = s.trim();
-    if !trimmed.contains('.') {
-        return trimmed.to_string();
-    }
-    let stripped = trimmed.trim_end_matches('0').trim_end_matches('.');
-    if stripped.is_empty() {
-        "0".to_string()
+    let (raw_int, raw_frac) = match trimmed.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (trimmed, ""),
+    };
+    let int_part = raw_int.trim_start_matches('0');
+    let int_canon = if int_part.is_empty() { "0" } else { int_part };
+    let frac_part = raw_frac.trim_end_matches('0');
+    if frac_part.is_empty() {
+        int_canon.to_string()
     } else {
-        stripped.to_string()
+        format!("{int_canon}.{frac_part}")
     }
 }
 
@@ -312,16 +451,14 @@ pub fn build_order_intent(
     order: &OrderIntent,
     policy: &TradeRiskPolicy,
 ) -> Result<BuiltOrderIntent, String> {
+    policy.validate()?;
     if order.is_mainnet && !policy.allow_mainnet {
         return Err(
             "mainnet Hyperliquid order refused: policy.allow_mainnet is false (default is testnet)"
                 .to_string(),
         );
     }
-    let sym = order.symbol.trim().to_ascii_uppercase();
-    if sym.is_empty() {
-        return Err("missing order symbol".to_string());
-    }
+    let sym = validate_ticker(&order.symbol, "symbol")?;
     if !policy.allowed_symbols.is_empty()
         && !policy
             .allowed_symbols
@@ -342,10 +479,16 @@ pub fn build_order_intent(
         return Err("nonce_ms must be > 0".to_string());
     }
 
-    let px = validate_decimal_positive(&order.limit_px, "limit_px")?;
-    let sz = validate_decimal_positive(&order.size, "size")?;
-    let notional_usd = px * sz;
-    if !notional_usd.is_finite() || notional_usd > policy.max_notional_usd {
+    let (px_scaled, px_scale, px_f64) = parse_positive_decimal_exact(&order.limit_px, "limit_px")?;
+    let (sz_scaled, sz_scale, sz_f64) = parse_positive_decimal_exact(&order.size, "size")?;
+    let notional_scaled = px_scaled
+        .checked_mul(sz_scaled)
+        .ok_or_else(|| "order notional overflows exact u128 decimal precision".to_string())?;
+    let total_scale = px_scale + sz_scale;
+    let notional_usd = px_f64 * sz_f64;
+    if !notional_usd.is_finite()
+        || exact_scaled_exceeds_f64(notional_scaled, total_scale, policy.max_notional_usd)
+    {
         return Err(format!(
             "order notional ${:.2} exceeds policy max_notional_usd (${:.2})",
             notional_usd, policy.max_notional_usd
@@ -425,9 +568,14 @@ impl Drop for HyperliquidAgentWallet {
 }
 
 impl HyperliquidAgentWallet {
-    pub fn from_key_bytes(agent_key: [u8; 32], policy: TradeRiskPolicy) -> Result<Self, String> {
-        if agent_key.iter().all(|&b| b == 0) {
-            return Err("agent_key must be non-zero".to_string());
+    pub fn from_key_bytes(mut agent_key: [u8; 32], policy: TradeRiskPolicy) -> Result<Self, String> {
+        if !is_valid_secp256k1_scalar(&agent_key) {
+            zeroize_slice(&mut agent_key);
+            return Err("agent_key must be a valid secp256k1 scalar in 1..n".to_string());
+        }
+        if let Err(e) = policy.validate() {
+            zeroize_slice(&mut agent_key);
+            return Err(e);
         }
         Ok(Self { agent_key, policy })
     }
@@ -471,10 +619,7 @@ pub fn plan_private_funding(
         return Err("amount_usd must be positive".to_string());
     }
     let dir = direction.trim().to_ascii_lowercase();
-    let sym = asset.trim().to_ascii_uppercase();
-    if sym.is_empty() {
-        return Err("asset must be non-empty".to_string());
-    }
+    let sym = validate_ticker(asset, "asset")?;
     match dir.as_str() {
         "deposit" => Ok(PrivateFundingPlan {
             direction: "deposit".to_string(),
@@ -584,5 +729,96 @@ mod tests {
 
         assert!(plan_private_funding("invalid", "BTC", 100.0).is_err());
         assert!(plan_private_funding("deposit", "BTC", -10.0).is_err());
+    }
+
+    #[test]
+    fn test_adversarial_policy_nan_precision_canonical_decimal_and_secp256k1_key_bounds() {
+        // 1. canonical_decimal normalizes leading zeros and leading dots cleanly
+        assert_eq!(canonical_decimal("0095000.5000"), "95000.5");
+        assert_eq!(canonical_decimal(".50"), "0.5");
+        assert_eq!(canonical_decimal("00.50"), "0.5");
+        assert_eq!(canonical_decimal("000"), "0");
+        assert_eq!(canonical_decimal("100."), "100");
+
+        let base_order = OrderIntent {
+            asset_index: 0,
+            symbol: "BTC".to_string(),
+            is_buy: true,
+            limit_px: "0095000.00".to_string(),
+            size: ".0100".to_string(),
+            reduce_only: false,
+            tif: TimeInForce::Gtc,
+            leverage: 2,
+            nonce_ms: 1_766_700_000_000,
+            is_mainnet: false,
+        };
+        let built = build_order_intent(&base_order, &TradeRiskPolicy::default()).unwrap();
+        assert!(built.action_json.contains("\"p\":\"95000\""));
+        assert!(built.action_json.contains("\"s\":\"0.01\""));
+
+        // 2. NaN / Infinity / <= 0 max_notional_usd MUST fail closed (no IEEE-754 NaN bypass!)
+        for bad_cap in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -100.0] {
+            let pol = TradeRiskPolicy {
+                max_notional_usd: bad_cap,
+                ..TradeRiskPolicy::default()
+            };
+            assert!(
+                build_order_intent(&base_order, &pol).is_err(),
+                "max_notional_usd={bad_cap} must fail closed"
+            );
+            assert!(HyperliquidAgentWallet::from_key_bytes([0x11u8; 32], pol).is_err());
+        }
+
+        // 3. Exact fixed-point notional check defeats f64 rounding bypass at boundary
+        let boundary_bypass = OrderIntent {
+            limit_px: "1000.00000000000001".to_string(),
+            size: "1".to_string(),
+            ..base_order.clone()
+        };
+        assert!(
+            build_order_intent(&boundary_bypass, &TradeRiskPolicy::default()).is_err(),
+            "1000.00000000000001 * 1 must exceed $1000.00 cap even though f64 rounds down"
+        );
+        let exact_at_cap = OrderIntent {
+            limit_px: "1000.00".to_string(),
+            size: "1.00".to_string(),
+            ..base_order.clone()
+        };
+        assert!(build_order_intent(&exact_at_cap, &TradeRiskPolicy::default()).is_ok());
+
+        // 4. Fractional max_notional_usd exact boundary check
+        let frac_pol = TradeRiskPolicy {
+            max_notional_usd: 100.5,
+            ..TradeRiskPolicy::default()
+        };
+        let frac_over = OrderIntent {
+            limit_px: "100.5000000000000001".to_string(),
+            size: "1".to_string(),
+            ..base_order.clone()
+        };
+        assert!(build_order_intent(&frac_over, &frac_pol).is_err());
+        let frac_ok = OrderIntent {
+            limit_px: "100.5".to_string(),
+            size: "1".to_string(),
+            ..base_order.clone()
+        };
+        assert!(build_order_intent(&frac_ok, &frac_pol).is_ok());
+
+        // 5. Invalid secp256k1 private scalars (0, n, > n) rejected fail-closed
+        assert!(HyperliquidAgentWallet::from_key_bytes([0u8; 32], TradeRiskPolicy::default()).is_err());
+        assert!(HyperliquidAgentWallet::from_key_bytes(SECP256K1_N, TradeRiskPolicy::default()).is_err());
+        assert!(HyperliquidAgentWallet::from_key_bytes([0xFFu8; 32], TradeRiskPolicy::default()).is_err());
+
+        // 6. Malformed ticker / symbol injection rejected even if allowed_symbols is empty
+        let open_pol = TradeRiskPolicy {
+            allowed_symbols: Vec::new(),
+            ..TradeRiskPolicy::default()
+        };
+        let bad_sym = OrderIntent {
+            symbol: "BTC\",\"evil\":1".to_string(),
+            ..base_order
+        };
+        assert!(build_order_intent(&bad_sym, &open_pol).is_err());
+        assert!(plan_private_funding("deposit", "BTC\nINJECT", 100.0).is_err());
     }
 }
