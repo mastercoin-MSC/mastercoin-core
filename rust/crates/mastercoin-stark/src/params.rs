@@ -22,6 +22,142 @@ pub fn proto_constants() -> (u32, u32) {
     (w0, w1)
 }
 
+// --- STARK self-batching v2 (STARK-BATCHING-DESIGN §1.1, §3.1, slice 2A-2) ---
+
+/// Domain-separation string for the v2 batch proof system. The
+/// `Poseidon2BabyBear<24>` note/nullifier/Merkle hashes keep the v1
+/// SAFE headers (`PROTO_0/1`) so v2 proofs spend the exact same
+/// notes as v1; `PROTO_V2_0/1` separate the v2 AIR's public-input
+/// transcript so a v1 proof can never verify as a batch proof (or
+/// the reverse), per the version domain separation of spec §3.1.
+pub const PROTOCOL_DOMAIN_V2: &[u8] = b"MCL1-STARK-v2";
+
+/// `u32_be(SHA256("MCL1-STARK-v2")[0..4]) & 0x3fff_ffff`, recomputed
+/// and pinned by frozen vector V1 (spec §4) in the test below.
+pub const PROTO_V2_0: u32 = 0x0d4d_fed3;
+/// `u32_be(SHA256("MCL1-STARK-v2")[4..8]) & 0x3fff_ffff`.
+pub const PROTO_V2_1: u32 = 0x1bd5_bec4;
+
+/// Recompute `(PROTO_V2_0, PROTO_V2_1)` from the v2 domain string.
+pub fn proto_v2_constants() -> (u32, u32) {
+    let h = sha256(PROTOCOL_DOMAIN_V2);
+    let w0 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x3fff_ffff;
+    let w1 = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) & 0x3fff_ffff;
+    (w0, w1)
+}
+
+// --- Phase 2B-1: Poseidon2-FRI zero-trust multi-user inner STARK (MCPT v3) ---
+
+/// Domain-separation string for the v3 Poseidon2-FRI inner STARK
+/// (`STARK-BATCHING-DESIGN` §0 & §3.1). Users prove locally on their
+/// own device with this inner proof system so spending keys never
+/// leave the device; untrusted L2 batchers verify and aggregate the
+/// inner proofs in Phase 2B.
+pub const PROTOCOL_DOMAIN_V3_INNER: &[u8] = b"MCL1-STARK-v3-INNER";
+
+/// `u32_be(SHA256("MCL1-STARK-v3-INNER")[0..4]) & 0x3fff_ffff`.
+pub const PROTO_V3_INNER_0: u32 = 0x23b0_4b7f;
+/// `u32_be(SHA256("MCL1-STARK-v3-INNER")[4..8]) & 0x3fff_ffff`.
+pub const PROTO_V3_INNER_1: u32 = 0x3a5e_6835;
+
+/// Recompute `(PROTO_V3_INNER_0, PROTO_V3_INNER_1)` from the v3 inner domain string.
+pub fn proto_v3_inner_constants() -> (u32, u32) {
+    let h = sha256(PROTOCOL_DOMAIN_V3_INNER);
+    let w0 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x3fff_ffff;
+    let w1 = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) & 0x3fff_ffff;
+    (w0, w1)
+}
+
+/// Domain-separation string for the v3 outer recursive aggregation STARK
+/// (`STARK-BATCHING-DESIGN` §3.1).
+pub const PROTOCOL_DOMAIN_V3_AGG: &[u8] = b"MCL1-STARK-v3-AGG";
+
+/// `u32_be(SHA256("MCL1-STARK-v3-AGG")[0..4]) & 0x3fff_ffff`.
+pub const PROTO_V3_AGG_0: u32 = 0x232d_d049;
+/// `u32_be(SHA256("MCL1-STARK-v3-AGG")[4..8]) & 0x3fff_ffff`.
+pub const PROTO_V3_AGG_1: u32 = 0x34bf_a8d6;
+
+/// Recompute `(PROTO_V3_AGG_0, PROTO_V3_AGG_1)` from the v3 outer aggregate domain string.
+pub fn proto_v3_agg_constants() -> (u32, u32) {
+    let h = sha256(PROTOCOL_DOMAIN_V3_AGG);
+    let w0 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x3fff_ffff;
+    let w1 = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) & 0x3fff_ffff;
+    (w0, w1)
+}
+
+/// Exact `degree_bits` for every v3 inner single-transfer proof (`N = 1`,
+/// base trace height 512 + `ZK_DEGREE_BITS_OFFSET = 1` = `10`).
+pub const EXPECTED_INNER_PROOF_DEGREE_BITS: usize = 10;
+
+/// Maximum serialized byte length for a compact `P3I3` inner proof.
+pub const MAX_INNER_STARK_PROOF_BYTES: usize = 262_144;
+
+/// Maximum independent user inner proofs verified/folded in one Phase 2B
+/// recursive batch (`STARK-BATCHING-DESIGN` §2 & §3.1).
+pub const MAX_RECURSIVE_BATCH_TRANSFERS: usize = 256;
+
+/// Batch FRI parameters (spec §1.1 `phase2a_compact`): blowup
+/// `2^5 = 32`, 26 queries, 16 query-PoW bits, which the spec
+/// accounts as 138-bit conjectured PQ soundness, above the
+/// 128-bit floor. Query soundness alone is `26 * 5 = 130` bits
+/// before grinding.
+/// Batch proofs are rejected under the v1 parameters and vice
+/// versa because the FRI verifier parameters differ.
+pub const BATCH_FRI_LOG_BLOWUP: usize = 5;
+pub const BATCH_FRI_NUM_QUERIES: usize = 26;
+pub const BATCH_FRI_QUERY_POW_BITS: usize = 16;
+pub const BATCH_FRI_MAX_LOG_ARITY: usize = 3;
+pub const BATCH_FRI_LOG_FINAL_POLY_LEN: usize = 0;
+
+/// Narrow batch trace geometry (spec §1.1): 5 rows per Poseidon2
+/// permutation (2 + 2 initial full rounds, the 21 partial rounds,
+/// 2 + 2 ending full rounds), 52 permutations per 2-in/2-out
+/// transfer, plus 16 limb range-check rows (one per amount limb of
+/// the four notes). Transfers stack vertically in wire order.
+pub const BATCH_ROWS_PER_PERMUTATION: usize = 5;
+pub const BATCH_PERMUTATIONS_PER_TRANSFER: usize = 52;
+pub const BATCH_RANGE_ROWS_PER_TRANSFER: usize = 16;
+pub const BATCH_ROWS_PER_TRANSFER: usize =
+    BATCH_ROWS_PER_PERMUTATION * BATCH_PERMUTATIONS_PER_TRANSFER
+        + BATCH_RANGE_ROWS_PER_TRANSFER;
+pub const BATCH_MIN_TRACE_HEIGHT: usize = 512;
+
+const _: () = assert!(BATCH_ROWS_PER_TRANSFER == 276);
+
+/// Trace height for a batch of `n` transfers:
+/// `next_pow2(max(512, 276 * n))` (spec §1.1). `None` for an empty
+/// batch (refused everywhere; `MAX_BATCH_TRANSFERS` caps the top
+/// end, so `n` here is already known `1..=100` when it matters).
+pub fn batch_trace_height(n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let used = BATCH_ROWS_PER_TRANSFER.checked_mul(n)?;
+    let want = used.max(BATCH_MIN_TRACE_HEIGHT);
+    Some(want.next_power_of_two())
+}
+
+/// `log2(batch_trace_height(n))`.
+pub fn batch_log_trace_height(n: usize) -> Option<usize> {
+    let h = batch_trace_height(n)?;
+    Some(h.trailing_zeros() as usize)
+}
+
+/// The only `degree_bits` a valid batch proof for `n` transfers may
+/// carry (same `is_zk` offset as [`EXPECTED_PROOF_DEGREE_BITS`]).
+/// `verify_batch_stark_proof` rejects any other value before
+/// Plonky3 sees the proof, pinning the trace height per batch size
+/// (B-2 analogue).
+pub fn expected_batch_proof_degree_bits(n: usize) -> Option<usize> {
+    Some(batch_log_trace_height(n)? + ZK_DEGREE_BITS_OFFSET)
+}
+
+/// Number of BabyBear public inputs of the batch AIR: the two v2
+/// protocol words, the network tag, the two `chain_id` limbs, the
+/// batch count `N`, and the 16 `u16` limbs (big-endian byte order)
+/// of `pi_batch_digest` (see `batch_air::pi_batch_digest_limbs`).
+pub const BATCH_PUBLIC_INPUTS_LEN: usize = 22;
+
 /// SAFE sponge operation tags, capacity lane `state[18]` (§1.2).
 pub const OP_TAG_PK: u32 = 0x01;
 pub const OP_TAG_NOTE: u32 = 0x02;
@@ -134,6 +270,62 @@ mod tests {
         // Both words are masked below 2^30, hence canonical BabyBear.
         assert!(PROTO_0 < mastercoin_ledger_core::BABY_BEAR_P);
         assert!(PROTO_1 < mastercoin_ledger_core::BABY_BEAR_P);
+    }
+
+    #[test]
+    fn proto_v2_constants_pinned_by_recomputation() {
+        // Frozen vector V1 (STARK-BATCHING-DESIGN §4).
+        let (w0, w1) = proto_v2_constants();
+        assert_eq!(w0, PROTO_V2_0, "PROTO_V2_0 must equal SHA256-derived word 0");
+        assert_eq!(w1, PROTO_V2_1, "PROTO_V2_1 must equal SHA256-derived word 1");
+        assert!(PROTO_V2_0 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert!(PROTO_V2_1 < mastercoin_ledger_core::BABY_BEAR_P);
+        // Version separation: v2 words must not collide with v1.
+        assert_ne!((PROTO_V2_0, PROTO_V2_1), (PROTO_0, PROTO_1));
+    }
+
+    #[test]
+    fn proto_v3_inner_constants_pinned_by_recomputation() {
+        let (w0, w1) = proto_v3_inner_constants();
+        assert_eq!(w0, PROTO_V3_INNER_0);
+        assert_eq!(w1, PROTO_V3_INNER_1);
+        assert!(PROTO_V3_INNER_0 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert!(PROTO_V3_INNER_1 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert_ne!((PROTO_V3_INNER_0, PROTO_V3_INNER_1), (PROTO_0, PROTO_1));
+        assert_ne!((PROTO_V3_INNER_0, PROTO_V3_INNER_1), (PROTO_V2_0, PROTO_V2_1));
+        assert_eq!(
+            Some(EXPECTED_INNER_PROOF_DEGREE_BITS),
+            expected_batch_proof_degree_bits(1)
+        );
+    }
+
+    #[test]
+    fn proto_v3_agg_constants_pinned_by_recomputation() {
+        let (w0, w1) = proto_v3_agg_constants();
+        assert_eq!(w0, PROTO_V3_AGG_0);
+        assert_eq!(w1, PROTO_V3_AGG_1);
+        assert!(PROTO_V3_AGG_0 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert!(PROTO_V3_AGG_1 < mastercoin_ledger_core::BABY_BEAR_P);
+        assert_ne!((PROTO_V3_AGG_0, PROTO_V3_AGG_1), (PROTO_0, PROTO_1));
+        assert_ne!((PROTO_V3_AGG_0, PROTO_V3_AGG_1), (PROTO_V2_0, PROTO_V2_1));
+        assert_ne!(
+            (PROTO_V3_AGG_0, PROTO_V3_AGG_1),
+            (PROTO_V3_INNER_0, PROTO_V3_INNER_1)
+        );
+    }
+
+    #[test]
+    fn batch_trace_heights_follow_frozen_formula() {
+        assert_eq!(batch_trace_height(0), None);
+        assert_eq!(batch_trace_height(1), Some(512));
+        assert_eq!(batch_trace_height(2), Some(1024)); // 552 -> 1024
+        assert_eq!(batch_trace_height(5), Some(2048)); // 1380 -> 2048
+        assert_eq!(batch_trace_height(25), Some(8192)); // 6900 -> 8192
+        assert_eq!(batch_trace_height(100), Some(32768)); // 27600 -> 32768
+        assert_eq!(expected_batch_proof_degree_bits(1), Some(9 + 1));
+        assert_eq!(expected_batch_proof_degree_bits(100), Some(15 + 1));
+        // Batch FRI query soundness alone clears the 128-bit floor.
+        assert!(BATCH_FRI_NUM_QUERIES * BATCH_FRI_LOG_BLOWUP >= 128);
     }
 
     #[test]
