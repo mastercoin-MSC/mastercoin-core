@@ -80,6 +80,14 @@ impl Sha256 {
         for (i, &w) in self.state.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
+        // Scrub internal block buffer and hash state so secret preimages
+        // (HMAC key pads, seeds, RFC 6979 nonces) do not linger on the stack.
+        crate::pq_hash::zeroize_bytes(&mut self.buf);
+        for w in &mut self.state {
+            // SAFETY: `w` is a valid aligned mutable reference to `u32`.
+            unsafe { std::ptr::write_volatile(w, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         out
     }
 
@@ -155,8 +163,9 @@ pub fn sha256d(data: &[u8]) -> [u8; 32] {
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let kh = sha256(key);
+        let mut kh = sha256(key);
         k_block[..32].copy_from_slice(&kh);
+        crate::pq_hash::zeroize_bytes(&mut kh);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -167,16 +176,21 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         i_pad[i] ^= k_block[i];
         o_pad[i] ^= k_block[i];
     }
+    crate::pq_hash::zeroize_bytes(&mut k_block);
 
     let mut inner = Sha256::new();
     inner.update(&i_pad);
     inner.update(data);
-    let inner_hash = inner.finalize();
+    let mut inner_hash = inner.finalize();
+    crate::pq_hash::zeroize_bytes(&mut i_pad);
 
     let mut outer = Sha256::new();
     outer.update(&o_pad);
     outer.update(&inner_hash);
-    outer.finalize()
+    let out = outer.finalize();
+    crate::pq_hash::zeroize_bytes(&mut o_pad);
+    crate::pq_hash::zeroize_bytes(&mut inner_hash);
+    out
 }
 
 /// Pure-Rust RIPEMD-160 (per Dobbertin, Bosselaers, Preneel 1996).

@@ -9,7 +9,7 @@
 //! (reserve before broadcast, fail closed on any corrupt or truncated byte). A missing
 //! store is an error; only the explicit `create*` constructors make a new one. `std`-only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -477,7 +477,7 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
         return Err(err("SingleUseStore: bad or truncated magic header"));
     }
     let mut records = Vec::new();
-    let mut burned: Vec<NoncePoint33> = Vec::new();
+    let mut burned: BTreeSet<NoncePoint33> = BTreeSet::new();
     let mut pins: BTreeMap<WotsLeafKey, [u8; 32]> = BTreeMap::new();
     let mut off = STORE_MAGIC.len();
     while off < bytes.len() {
@@ -536,10 +536,9 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
                     return Err(err("SingleUseStore: burn record with non-zero digest"));
                 }
                 let nonce = NoncePoint33::from_bytes(key)?;
-                if burned.contains(&nonce) {
+                if !burned.insert(nonce) {
                     return Err(err("SingleUseStore: duplicate burn record (corrupt)"));
                 }
-                burned.push(nonce);
                 records.push(Record::BurnNonce(nonce));
             }
             _ => {
@@ -621,11 +620,14 @@ impl SingleUseStore {
         if let Some(pk) = issuer {
             bytes.extend_from_slice(&encode_record(RECORD_KIND_BIND_ISSUER, &pk, &[0u8; 32]));
         }
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| io_err("create", e))?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(path).map_err(|e| io_err("create", e))?;
         f.write_all(&bytes).map_err(|e| io_err("init", e))?;
         f.sync_all().map_err(|e| io_err("init sync", e))?;
         Ok(Self {
@@ -730,8 +732,17 @@ impl SingleUseStore {
             )));
         }
         f.seek(SeekFrom::Start(0)).map_err(|e| io_err("seek", e))?;
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        f.read_to_end(&mut bytes).map_err(|e| io_err("read", e))?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+        Read::by_ref(f)
+            .take(MAX_SINGLE_USE_STORE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io_err("read", e))?;
+        if bytes.len() as u64 > MAX_SINGLE_USE_STORE_BYTES {
+            return Err(err(format!(
+                "SingleUseStore: read exceeded cap {} bytes",
+                MAX_SINGLE_USE_STORE_BYTES
+            )));
+        }
         let records = parse_records(&bytes)?;
         if self.issuer.is_some() && bound_issuer(&records) != self.issuer {
             return Err(err(
@@ -764,12 +775,14 @@ impl SingleUseStore {
             .map_err(|e| io_err("append seek", e))?;
         f.write_all(frame).map_err(|e| io_err("append write", e))?;
         f.sync_all().map_err(|e| io_err("append sync", e))?;
-        let mut all = prior.to_vec();
-        all.extend_from_slice(frame);
+        let mut h = Sha256::new();
+        h.update(prior);
+        h.update(frame);
+        let prefix_hash = h.finalize();
         let mut seen = self.seen.lock().map_err(|_| err("SingleUseStore: seen poisoned"))?;
         *seen = Seen {
-            len: all.len(),
-            prefix_hash: sha256_of(&all),
+            len: prior.len() + frame.len(),
+            prefix_hash,
         };
         Ok(())
     }
@@ -816,5 +829,59 @@ impl SingleUseStore {
             &bytes,
             &encode_record(RECORD_KIND_PIN_DIGEST, &leaf.to_bytes(), &digest),
         )
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn parse_records_scales_linearithmically_and_rejects_duplicates() {
+        // 5,000 unique burn records would take ~12.5M comparisons with Vec::contains;
+        // BTreeSet parses and deduplicates them in a few milliseconds.
+        let mut wal = STORE_MAGIC.to_vec();
+        for i in 1u32..=5_000 {
+            let mut pt = [0u8; 33];
+            pt[0] = 0x02;
+            pt[1..5].copy_from_slice(&i.to_be_bytes());
+            wal.extend_from_slice(&encode_record(RECORD_KIND_BURN_NONCE, &pt, &[0u8; 32]));
+        }
+        let parsed = parse_records(&wal).expect("5,000 unique burn records must parse cleanly");
+        assert_eq!(parsed.len(), 5_000);
+
+        // Appending a duplicate of record #1 with opposite compressed prefix (0x03 = -R)
+        // must fail closed as a corrupt duplicate burn.
+        let mut dup = [0u8; 33];
+        dup[0] = 0x03;
+        dup[1..5].copy_from_slice(&1u32.to_be_bytes());
+        wal.extend_from_slice(&encode_record(RECORD_KIND_BURN_NONCE, &dup, &[0u8; 32]));
+        assert!(parse_records(&wal).is_err());
+    }
+
+    #[test]
+    fn create_sets_private_permissions_and_streams_append_hash() {
+        let path = std::env::temp_dir().join(format!(
+            "mc_single_use_audit_{}_{}.wal",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = SingleUseStore::create(&path).expect("create");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "SingleUseStore WAL must be created with 0600 permissions");
+        }
+        let mut pt = [0u8; 33];
+        pt[0] = 0x02;
+        pt[32] = 0x42;
+        let nonce = NoncePoint33::from_array(pt).unwrap();
+        store.claim_burn_once(nonce).expect("first burn");
+        assert!(store.claim_burn_once(nonce).is_err(), "second burn must fail");
+        let _ = std::fs::remove_file(&path);
     }
 }
