@@ -47,6 +47,7 @@
 #include <consensus/amount.h>
 #include <base58.h>
 #include <chainparams.h>
+#include <fs.h>
 #include <init.h>
 #include <interfaces/wallet.h>
 #include <node/context.h>
@@ -70,9 +71,12 @@ using namespace wallet;
 #include <univalue.h>
 
 #include <stdint.h>
+#include <algorithm>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <tuple>
 
 #include <boost/algorithm/string.hpp> // boost::split
@@ -329,11 +333,12 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
     }
 
     // Get token range
+    const int64_t maxTokenId = std::prev(range.end())->second.second;
     int64_t start{1};
-    int64_t end = std::prev(range.end())->second.second;
+    int64_t end = maxTokenId;
 
     if (!request.params[1].isNull()) {
-        start = request.params[1].getInt<int>();
+        start = request.params[1].getInt<int64_t>();
 
         // Make sure start sane.
         if (start < 1) {
@@ -349,14 +354,23 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
     }
 
     if (!request.params[2].isNull()) {
-        end = request.params[2].getInt<int>();
+        end = request.params[2].getInt<int64_t>();
 
         // Make sure end sane.
         if (end < start) {
             end = start;
-        } else if (end > std::prev(range.end())->second.second) {
-            end = std::prev(range.end())->second.second;
+        } else if (end > maxTokenId) {
+            end = maxTokenId;
         }
+    }
+
+    // Bound per-call token expansion so a single RPC call against a large
+    // NFT range cannot exhaust node memory or stall the RPC thread.
+    static constexpr int64_t MAX_NFT_DATA_RANGE = 10000;
+    if ((end - start) >= MAX_NFT_DATA_RANGE) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+            strprintf("Requested token range exceeds maximum of %d tokens per call; specify tokenidstart and tokenidend",
+                      MAX_NFT_DATA_RANGE));
     }
 
     UniValue result(UniValue::VARR);
@@ -1001,6 +1015,9 @@ static UniValue mscrpc(const JSONRPCRequest& request)
 #ifdef ENABLE_WALLET
         case 11:
         {
+            if (!pwallet) {
+                throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet not found");
+            }
             PrintToConsole("Locking pwallet->cs_wallet for %d milliseconds..\n", extra2);
             LOCK(pwallet->cs_wallet);
             UninterruptibleSleep(std::chrono::milliseconds{extra2});
@@ -1220,6 +1237,9 @@ static std::set<std::string> getWalletAddresses(const JSONRPCRequest& request, b
     std::set<std::string> result;
 
 #ifdef ENABLE_WALLET
+    if (!pwallet) {
+        return result;
+    }
     LOCK(pwallet->cs_wallet);
 
     for(const auto& item : pwallet->m_address_book) {
@@ -2162,12 +2182,21 @@ static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     std::string address = ParseAddress(request.params[0]);
-    uint64_t count = (request.params.size() > 1) ? request.params[1].getInt<int64_t>() : 10;
+    int64_t countParam = (request.params.size() > 1 && !request.params[1].isNull()) ? request.params[1].getInt<int64_t>() : 10;
+    if (countParam < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative count");
+    }
+    uint64_t count = static_cast<uint64_t>(countParam);
     uint32_t propertyId = 0;
 
-    if (request.params.size() > 2) {
+    if (request.params.size() > 2 && !request.params[2].isNull()) {
         propertyId = ParsePropertyId(request.params[2]);
         RequireExistingProperty(propertyId);
+    }
+
+    UniValue response(UniValue::VARR);
+    if (count == 0) {
+        return response;
     }
 
     // Obtain a sorted vector of txids for the address trade history
@@ -2181,8 +2210,7 @@ static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
 #endif
 
     // Populate the address trade history into JSON objects until we have processed count transactions
-    UniValue response(UniValue::VARR);
-    uint32_t processed = 0;
+    uint64_t processed = 0;
     for(std::vector<uint256>::reverse_iterator it = vecTransactions.rbegin(); it != vecTransactions.rend(); ++it) {
         UniValue txobj(UniValue::VOBJ);
         int populateResult = populateRPCTransactionObject(*it, txobj, "", true, "", pWallet.get());
@@ -2234,7 +2262,11 @@ static UniValue omni_gettradehistoryforpair(const JSONRPCRequest& request)
     // obtain property identifiers for pair & check valid parameters
     uint32_t propertyIdSideA = ParsePropertyId(request.params[0]);
     uint32_t propertyIdSideB = ParsePropertyId(request.params[1]);
-    uint64_t count = (request.params.size() > 2) ? request.params[2].getInt<int64_t>() : 10;
+    int64_t countParam = (request.params.size() > 2 && !request.params[2].isNull()) ? request.params[2].getInt<int64_t>() : 10;
+    if (countParam < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative count");
+    }
+    uint64_t count = static_cast<uint64_t>(countParam);
 
     RequireExistingProperty(propertyIdSideA);
     RequireExistingProperty(propertyIdSideB);
@@ -2243,6 +2275,9 @@ static UniValue omni_gettradehistoryforpair(const JSONRPCRequest& request)
 
     // request pair trade history from trade db
     UniValue response(UniValue::VARR);
+    if (count == 0) {
+        return response;
+    }
     pDbTradeList->getTradesForPair(propertyIdSideA, propertyIdSideB, response, count);
     return response;
 }
@@ -2449,7 +2484,7 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
 
 static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
 {
-    RPCHelpMan{"omni_listblocktransactions",
+    RPCHelpMan{"omni_listblockstransactions",
        "\nLists all Omni transactions in a given range of blocks.\n",
        {
            {"firstblock", RPCArg::Type::NUM, RPCArg::Optional::NO, "the index of the first block to consider"},
@@ -2462,8 +2497,8 @@ static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
                    }
        },
        RPCExamples{
-           HelpExampleCli("omni_listblocktransactions", "279007 300000")
-           + HelpExampleRpc("omni_listblocktransactions", "279007, 300000")
+           HelpExampleCli("omni_listblockstransactions", "279007 300000")
+           + HelpExampleRpc("omni_listblockstransactions", "279007, 300000")
        }
     }.Check(request);
 
@@ -2471,9 +2506,16 @@ static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
 
     int blockFirst = request.params[0].getInt<int>();
     int blockLast = request.params[1].getInt<int>();
+    if (blockFirst < 0 || blockLast < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Block height must not be negative");
+    }
+
+    UniValue response(UniValue::VARR);
+    if (blockFirst > blockLast) {
+        return response;
+    }
 
     std::set<uint256> txs;
-    UniValue response(UniValue::VARR);
     pDbTransactionList->GetOmniTxsInBlockRange(blockFirst, blockLast, txs);
 
     for(const uint256& tx : txs) {
@@ -2685,7 +2727,14 @@ static UniValue omni_listtransactions(const JSONRPCRequest& request)
     }
 
     // obtain a sorted list of Omni layer wallet transactions (including STO receipts and pending)
-    std::map<std::string,uint256> walletTransactions = FetchWalletOmniTransactions(*pWallet, nFrom+nCount, nStartBlock, nEndBlock);
+    const uint64_t totalNeeded = static_cast<uint64_t>(nFrom) + static_cast<uint64_t>(nCount);
+    const unsigned int fetchCount = static_cast<unsigned int>(
+        std::min<uint64_t>(totalNeeded, std::numeric_limits<unsigned int>::max()));
+    const int startBlockClamped = static_cast<int>(
+        std::min<int64_t>(nStartBlock, std::numeric_limits<int>::max()));
+    const int endBlockClamped = static_cast<int>(
+        std::min<int64_t>(nEndBlock, std::numeric_limits<int>::max()));
+    std::map<std::string,uint256> walletTransactions = FetchWalletOmniTransactions(*pWallet, fetchCount, startBlockClamped, endBlockClamped);
 
     // reverse iterate over (now ordered) transactions and populate RPC objects for each one
     UniValue response(UniValue::VARR);
@@ -3213,7 +3262,11 @@ static UniValue omni_getcurrentconsensushash(const JSONRPCRequest& request)
 
     EnsureNotProcessingBlock();
 
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
+    if (pblockindex == nullptr) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    }
     uint256 blockHash = pblockindex->GetBlockHash();
     uint256 consensusHash = GetConsensusHash();
 
@@ -3250,12 +3303,16 @@ static UniValue omni_getmetadexhash(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     uint32_t propertyId = 0;
-    if (request.params.size() > 0) {
+    if (request.params.size() > 0 && !request.params[0].isNull()) {
         propertyId = ParsePropertyId(request.params[0]);
         RequireExistingProperty(propertyId);
     }
 
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
+    if (pblockindex == nullptr) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    }
     uint256 blockHash = pblockindex->GetBlockHash();
     uint256 metadexHash = GetMetaDExHash(propertyId);
 
@@ -3295,7 +3352,11 @@ static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     RequireExistingProperty(propertyId);
 
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
+    if (pblockindex == nullptr) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    }
     uint256 blockHash = pblockindex->GetBlockHash();
     uint256 balancesHash = GetBalancesHash(propertyId);
 
@@ -3333,10 +3394,38 @@ static UniValue omni_exportsnapshot(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     const std::string dir = request.params[0].get_str();
+    if (dir.empty() || dir.find('\0') != std::string::npos) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must be a non-empty path without NUL bytes");
+    }
+    const fs::path targetPath = fs::u8path(dir);
+    std::error_code ec;
+    const std::filesystem::file_status symStatus = std::filesystem::symlink_status(targetPath, ec);
+    if (!ec && std::filesystem::exists(symStatus)) {
+        if (std::filesystem::is_symlink(symStatus)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must not be a symlink");
+        }
+        if (!std::filesystem::is_directory(symStatus)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory path exists and is not a directory");
+        }
+    }
+    extern fs::path pathStateFiles;
+    if (!pathStateFiles.empty()) {
+        std::error_code ecTarget, ecPersist;
+        const fs::path canonTarget = std::filesystem::weakly_canonical(targetPath, ecTarget);
+        const fs::path canonPersist = std::filesystem::weakly_canonical(pathStateFiles, ecPersist);
+        if (!ecTarget && !ecPersist && canonTarget == canonPersist) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must not be the live MP_persist directory");
+        }
+    }
+
+    // Hold cs_tally across tip lookup, export, and response hashing so a
+    // concurrently connecting block cannot skew the exported files against
+    // the reported cutover_height/blockhash/consensushash/statehash.
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
     if (pblockindex == nullptr) throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
     std::string error;
-    if (!ExportSnapshot(fs::u8path(dir), pblockindex, error)) {
+    if (!ExportSnapshot(targetPath, pblockindex, error)) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Snapshot export failed: " + error);
     }
     UniValue response(UniValue::VOBJ);
@@ -3374,7 +3463,10 @@ static UniValue omni_verifysnapshot(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     const std::string dir = request.params[0].get_str();
-    const bool hasOracle = request.params.size() > 1;
+    if (dir.empty() || dir.find('\0') != std::string::npos) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must be a non-empty path without NUL bytes");
+    }
+    const bool hasOracle = request.params.size() > 1 && !request.params[1].isNull();
     const uint256 oracleHash = hasOracle ? ParseHashV(request.params[1], "oracleconsensushash") : uint256();
     SnapshotManifest manifest;
     std::string error;
