@@ -20,7 +20,7 @@ use mastercoin_wire::script::{
 };
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, output_size_for_script, InputType};
-use mastercoin_wire::{Address, AddressKind, OmniPayload};
+use mastercoin_wire::{Address, AddressKind, Network, OmniPayload};
 
 use crate::crypto::SecretKey;
 use crate::sighash::{
@@ -47,6 +47,58 @@ fn is_exodus_address(addr: &Address) -> bool {
         | AddressKind::P2wsh(_)
         | AddressKind::P2tr(_) => false,
     }
+}
+
+fn is_mainnet_witness_address(addr: &Address) -> bool {
+    addr.network == Network::Mainnet && addr.is_witness()
+}
+
+fn networks_compatible(a: Network, b: Network) -> bool {
+    (a == Network::Mainnet) == (b == Network::Mainnet)
+}
+
+fn derive_input_script_pubkey(u: &UtxoInput) -> Result<Option<Vec<u8>>, String> {
+    let Some(ref sk) = u.secret_key else {
+        return Ok(None);
+    };
+    let spk = match u.kind {
+        SpendingKind::P2pkh => p2pkh_script_pubkey(&hash160(&sk.sec1_pubkey_bytes())),
+        SpendingKind::P2shP2wpkh => {
+            if !sk.compressed {
+                return Err("P2SH-P2WPKH requires compressed secret key".to_string());
+            }
+            let redeem = p2sh_p2wpkh_redeem_script(&hash160(&sk.compressed_pubkey()));
+            p2sh_script_pubkey(&hash160(&redeem))
+        }
+        SpendingKind::P2wpkh => {
+            if !sk.compressed {
+                return Err("P2WPKH requires compressed secret key".to_string());
+            }
+            p2wpkh_script_pubkey(&hash160(&sk.compressed_pubkey()))
+        }
+        SpendingKind::P2tr => {
+            if !sk.compressed {
+                return Err("P2TR requires compressed secret key".to_string());
+            }
+            p2tr_script_pubkey(&sk.taproot_output_xonly())
+        }
+    };
+    Ok(Some(spk))
+}
+
+fn check_no_duplicate_outpoints(all_inputs: &[&UtxoInput]) -> Result<(), String> {
+    for (i, a) in all_inputs.iter().enumerate() {
+        for b in &all_inputs[..i] {
+            if a.outpoint == b.outpoint {
+                return Err(format!(
+                    "duplicate input outpoint {}:{} across transaction inputs",
+                    mastercoin_wire::hex::encode(&a.outpoint.txid),
+                    a.outpoint.vout
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +289,12 @@ fn build_op_return_tx(
     for u in fee_inputs {
         all_inputs.push(u);
     }
+    check_no_duplicate_outpoints(&all_inputs)?;
+    if let Some(rcpt) = recipient {
+        if !networks_compatible(rcpt.network, change_address.network) {
+            return Err("cross-network mismatch between recipient and change_address".to_string());
+        }
+    }
 
     let total_in: u64 = all_inputs
         .iter()
@@ -386,6 +444,15 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
                 "ExodusAddress cannot be used as a Class C reference recipient (omnicored skips Exodus outputs during reference identification)".to_string(),
             );
         }
+        if is_mainnet_witness_address(rcpt) {
+            return Err(format!(
+                "witness recipient {} cannot be used as a Class C reference on mainnet (WITNESS_V0/V1_BLOCK = NEVER_ACTIVATED_BLOCK; omnicored ignores witness outputs and would misroute tokens to change)",
+                rcpt.encode()
+            ));
+        }
+        if !networks_compatible(rcpt.network, req.change_address.network) {
+            return Err("cross-network mismatch between recipient and change_address".to_string());
+        }
     }
 
     match &req.payload {
@@ -410,11 +477,23 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
             }
         }
         OmniPayload::Grant { .. } => {
-            if req.recipient.is_none() && !req.fee_inputs.is_empty() {
-                return Err(
-                    "Grant (Type 55) with fee_inputs requires an explicit recipient address so fee-sponsor change is not selected as strReference"
-                        .to_string(),
-                );
+            if req.recipient.is_none() {
+                if !req.fee_inputs.is_empty() {
+                    return Err(
+                        "Grant (Type 55) with fee_inputs requires an explicit recipient address so fee-sponsor change is not selected as strReference"
+                            .to_string(),
+                    );
+                }
+                if let Some(first_sender) = req.sender_inputs.first() {
+                    if let Some(sender_spk) = derive_input_script_pubkey(first_sender)? {
+                        if req.change_address.script_pubkey() != sender_spk {
+                            return Err(
+                                "Grant (Type 55) without recipient requires change_address to match sender_inputs[0] (otherwise omnicored selects change_address as strReference and mints tokens to change)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -516,6 +595,19 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
                 idx
             ));
         }
+        if is_mainnet_witness_address(&r.address) {
+            return Err(format!(
+                "recipient[{}] witness address {} cannot be used in Class C SendToMany on mainnet (WITNESS_V0/V1_BLOCK = NEVER_ACTIVATED_BLOCK)",
+                idx,
+                r.address.encode()
+            ));
+        }
+        if !networks_compatible(r.address.network, req.change_address.network) {
+            return Err(format!(
+                "recipient[{}] network does not match change_address network",
+                idx
+            ));
+        }
         if r.amount == 0 || r.amount > MAX_INT_8_BYTES {
             return Err(format!(
                 "recipient[{}] token amount {} out of FEATURE_AMOUNTBOUNDS range (1..={})",
@@ -582,6 +674,7 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
     for u in &req.fee_inputs {
         all_inputs.push(u);
     }
+    check_no_duplicate_outpoints(&all_inputs)?;
 
     let total_in: u64 = all_inputs
         .iter()
@@ -1685,5 +1778,128 @@ mod tests {
             clean_report.mcqr_binding,
             Some((McqrScheme::HashMerkleWotsSha256, hex::encode(&kp.root())))
         );
+    }
+
+    #[test]
+    fn test_audit_mainnet_witness_refusal_grant_change_misroute_dup_outpoint_and_cross_net() {
+        let sender_sk = test_key(101, Network::Mainnet);
+        let other_sk = test_key(102, Network::Mainnet);
+        let sender_p2sh =
+            Address::p2sh_p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Mainnet);
+        let other_p2sh =
+            Address::p2sh_p2wpkh_from_pubkey(&other_sk.compressed_pubkey(), Network::Mainnet);
+        let mainnet_bech32 =
+            Address::p2wpkh_from_pubkey(&other_sk.compressed_pubkey(), Network::Mainnet);
+        let mainnet_taproot =
+            Address::p2tr_from_xonly(&other_sk.taproot_output_xonly(), Network::Mainnet);
+        let testnet_p2sh =
+            Address::p2sh_p2wpkh_from_pubkey(&other_sk.compressed_pubkey(), Network::Testnet);
+
+        let utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0xa1u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2shP2wpkh,
+            secret_key: Some(sender_sk.clone()),
+        };
+
+        // 1. Mainnet witness recipients (bc1q / bc1p) must be rejected in SimpleSend and SendToMany
+        for witness_rcpt in [&mainnet_bech32, &mainnet_taproot] {
+            let err = build_simple_send(&BuildSimpleSendRequest {
+                property_id: 1,
+                amount: 100_000,
+                recipient: witness_rcpt.clone(),
+                sender_inputs: vec![utxo.clone()],
+                fee_inputs: vec![],
+                change_address: sender_p2sh.clone(),
+                fee_rate_sat_vb: 10,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            })
+            .unwrap_err();
+            assert!(err.contains("witness recipient"), "got: {err}");
+
+            let err_stm = build_send_to_many(&BuildSendToManyRequest {
+                property_id: 1,
+                recipients: vec![SendToManyRecipient {
+                    address: witness_rcpt.clone(),
+                    amount: 100_000,
+                    reference_amount_sats: None,
+                }],
+                sender_inputs: vec![utxo.clone()],
+                fee_inputs: vec![],
+                change_address: sender_p2sh.clone(),
+                fee_rate_sat_vb: 10,
+                min_relay_fee_sat_kvb: 3_000,
+                allow_large_op_return: false,
+            })
+            .unwrap_err();
+            assert!(err_stm.contains("witness address"), "got: {err_stm}");
+        }
+
+        // 2. Grant without recipient must fail closed when change_address != sender_inputs[0]
+        //    (even with zero fee_inputs, e.g. rotated change address!)
+        let err_grant = build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::Grant {
+                property_id: 42,
+                amount: 1_000_000,
+                info: "self-mint".into(),
+            },
+            recipient: None,
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: other_p2sh.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .unwrap_err();
+        assert!(err_grant.contains("strReference"), "got: {err_grant}");
+
+        // Self-grant with change_address == sender_inputs[0] still succeeds cleanly
+        assert!(build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::Grant {
+                property_id: 42,
+                amount: 1_000_000,
+                info: "self-mint".into(),
+            },
+            recipient: None,
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_p2sh.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .is_ok());
+
+        // 3. Duplicate OutPoint across sender_inputs and fee_inputs must fail closed
+        let err_dup = build_simple_send(&BuildSimpleSendRequest {
+            property_id: 1,
+            amount: 100_000,
+            recipient: other_p2sh.clone(),
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![utxo.clone()],
+            change_address: sender_p2sh.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .unwrap_err();
+        assert!(err_dup.contains("duplicate input outpoint"), "got: {err_dup}");
+
+        // 4. Cross-network recipient vs change_address must fail closed
+        let err_net = build_simple_send(&BuildSimpleSendRequest {
+            property_id: 1,
+            amount: 100_000,
+            recipient: testnet_p2sh,
+            sender_inputs: vec![utxo],
+            fee_inputs: vec![],
+            change_address: sender_p2sh,
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .unwrap_err();
+        assert!(err_net.contains("cross-network"), "got: {err_net}");
     }
 }

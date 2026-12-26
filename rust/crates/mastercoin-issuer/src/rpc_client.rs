@@ -297,8 +297,63 @@ fn is_exact_json_null(rest: &[u8]) -> bool {
     }
 }
 
-/// Returns `true` if a JSON-RPC response object has a non-null top-level `"error"` field.
+/// Returns `true` iff `body` is a structurally balanced top-level JSON object (`{...}`).
+pub fn is_valid_json_object(body: &str) -> bool {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            } else if b < 0x20 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+                if depth == 0 && i + 1 != bytes.len() {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    !in_str && depth == 0
+}
+
+/// Returns `true` if a JSON-RPC response object has a non-null top-level `"error"` field
+/// or is not a valid top-level JSON object (fail-closed).
 pub fn jsonrpc_has_error(body: &str) -> bool {
+    if !is_valid_json_object(body) {
+        return true;
+    }
     let bytes = body.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
@@ -328,7 +383,10 @@ pub fn jsonrpc_has_error(body: &str) -> bool {
                         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                             i += 1;
                         }
-                        return !is_exact_json_null(&bytes[i..]);
+                        if is_exact_json_null(&bytes[i..]) {
+                            continue;
+                        }
+                        return true;
                     }
                 }
             }
@@ -371,6 +429,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_rpc_client_redacts_debug_and_rejects_non_json_or_malformed_error() {
+        let client = ProxyRpcClient::new("127.0.0.1:8338".parse().unwrap(), "top-secret-bearer");
+        let dbg = format!("{:?}", client);
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("top-secret-bearer"));
+
+        assert!(!jsonrpc_has_error(r#"{"result":{},"error":null,"id":1}"#));
+        assert!(jsonrpc_has_error(r#"{"result":null,"error":{"code":-1},"id":1}"#));
+        assert!(jsonrpc_has_error(r#"{"result":null,"error":null_bogus,"id":1}"#));
+        assert!(jsonrpc_has_error("502 Bad Gateway"));
+        assert!(jsonrpc_has_error(r#"{"result":{}}{"injected":1}"#));
+    }
+
+    #[test]
     fn issuer_sec1_debug_redacts_api_key() {
         let client = ProxyRpcClient::new("127.0.0.1:8332".parse().unwrap(), "super-secret-api-key");
         let dbg = format!("{:?}", client);
@@ -407,6 +479,7 @@ mod tests {
         assert!(jsonrpc_has_error(r#"{"result":null,"error":{"code":-1},"id":1}"#));
         assert!(jsonrpc_has_error(r#"{"result":"ok","error":nullify,"id":1}"#));
         assert!(jsonrpc_has_error(r#"{"result":"ok","error":null1,"id":1}"#));
-        assert!(!jsonrpc_has_error(r#"{"result":"trailing-escape\"#));
+        // Unterminated trailing-escape JSON must fail closed (and never panic).
+        assert!(jsonrpc_has_error(r#"{"result":"trailing-escape\"#));
     }
 }

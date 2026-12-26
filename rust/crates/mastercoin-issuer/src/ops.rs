@@ -536,19 +536,23 @@ pub fn update_oracle_set(
             oracle_threshold, n
         ));
     }
-    for (i, addr) in oracles.iter().enumerate() {
-        if addr.trim().is_empty() || addr.contains('\0') {
-            return Err("oracle address must be non-empty and contain no NUL".to_string());
+    let mut normalized_oracles = Vec::with_capacity(n);
+    for addr in &oracles {
+        if addr.contains('\0') || addr != addr.trim() || addr.is_empty() {
+            return Err("oracle address must be a trimmed non-empty Bitcoin address with no NUL bytes".to_string());
         }
-        if oracles[..i].iter().any(|prev| prev == addr) {
+        Address::parse(addr)
+            .map_err(|e| format!("invalid oracle address '{}': {}", addr, e))?;
+        if normalized_oracles.iter().any(|prev: &String| prev == addr) {
             return Err("duplicate oracle address in update_oracle_set".to_string());
         }
+        normalized_oracles.push(addr.clone());
     }
     build_with_funding(
         OmniPayload::OracleSetUpdate {
             property_id,
             oracle_threshold,
-            oracles,
+            oracles: normalized_oracles,
         },
         None,
         funding,
@@ -735,6 +739,26 @@ mod tests {
                 oracles: vec!["mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string()]
             }
         );
+
+        // Adversarial: invalid, whitespace-padded, or duplicate oracle addresses must fail closed
+        assert!(update_oracle_set(5, 1, vec!["not-a-valid-address".to_string()], &funding).is_err());
+        assert!(update_oracle_set(
+            5,
+            1,
+            vec![" mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string()],
+            &funding
+        )
+        .is_err());
+        assert!(update_oracle_set(
+            5,
+            1,
+            vec![
+                "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string(),
+                "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string(),
+            ],
+            &funding
+        )
+        .is_err());
     }
 
     #[test]
