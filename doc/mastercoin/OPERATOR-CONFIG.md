@@ -9,7 +9,7 @@ by hand: regenerate with `--markdown`, and verify with
 >
 > Architecture reference: `doc/mastercoin/DUCTOR-ADOPTION.md` §1.4.
 
-Inventory summary: **17** C++ `-omni*` daemon flags (4 consensus-authority overrides, 13 general daemon flags) and **75** public fields across **13** Rust service configuration structs (**7** `SECRET`, **85** `public`).
+Inventory summary: **17** C++ `-omni*` daemon flags (4 consensus-authority overrides, 13 general daemon flags) and **76** public fields across **13** Rust service configuration structs (**7** `SECRET`, **86** `public`).
 
 ## 1. C++ Consensus-Authority Override Flags (`-omni*`)
 
@@ -66,12 +66,13 @@ Configuration for the local `mastercoin-mcp` stdio server.
 | `shielded_send_pad_ms` | `u64` | `1_200` | `static/startup/restart-required` | public | — | Minimum response duration (ms) for confirmed `shielded_send_private` relay calls (0 = disabled). | `rust/crates/mastercoin-mcp/src/lib.rs:188` |
 | `shielded_tick_ms` | `u64` | `0` | `static/startup/restart-required` | public | — | Optional fixed-tick release grid (ms) for shielded MCP relay calls (0 = fixed-minimum only). | `rust/crates/mastercoin-mcp/src/lib.rs:190` |
 | `sponsor_addr` | `SocketAddr` | `"127.0.0.1:8090"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:191` |
-| `wot_store` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:192` |
-| `socks5_proxy` | `Option<SocketAddr>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:193` |
-| `wot_mirrors` | `Vec<String>` | `[]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:194` |
-| `approval_audit_log` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:195` |
-| `actor_id` | `String` | `"local-mcp-operator"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:196` |
-| `actor_roles` | `Vec<String>` | `vec!["operator"]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:197` |
+| `perps_addr` | `SocketAddr` | `"127.0.0.1:8890"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:192` |
+| `wot_store` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:193` |
+| `socks5_proxy` | `Option<SocketAddr>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:194` |
+| `wot_mirrors` | `Vec<String>` | `[]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:195` |
+| `approval_audit_log` | `Option<PathBuf>` | `None` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:196` |
+| `actor_id` | `String` | `"local-mcp-operator"` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:197` |
+| `actor_roles` | `Vec<String>` | `vec!["operator"]` | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-mcp/src/lib.rs:198` |
 
 ### `mastercoin-sponsor` — `SponsorPolicy` (`rust/crates/mastercoin-sponsor/src/policy.rs:27`)
 
