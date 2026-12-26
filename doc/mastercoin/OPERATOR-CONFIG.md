@@ -149,27 +149,27 @@ Privacy-hardening policy governing shuffled epoch batching on [`ShieldedPoolServ
 | `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:812` |
 | `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:815` |
 
-### `mastercoin-shielded` — `OperatorEndpoint` (`rust/crates/mastercoin-shielded/src/operator.rs:355`)
+### `mastercoin-shielded` — `OperatorEndpoint` (`rust/crates/mastercoin-shielded/src/operator.rs:1160`)
 
 Endpoint descriptor used by [`QuorumCoordinator`].
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `operator_id` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:356` |
-| `addr` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:357` |
-| `pubkey_bytes` | `[u8; 33]` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:358` |
-| `bearer_token_hex` | `String` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`token_hex`) | — | `rust/crates/mastercoin-shielded/src/operator.rs:359` |
+| `operator_id` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1161` |
+| `addr` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1162` |
+| `pubkey_bytes` | `[u8; 33]` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1163` |
+| `bearer_token_hex` | `String` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`token_hex`) | — | `rust/crates/mastercoin-shielded/src/operator.rs:1164` |
 
-### `mastercoin-shielded` — `QuorumCoordinator` (`rust/crates/mastercoin-shielded/src/operator.rs:364`)
+### `mastercoin-shielded` — `QuorumCoordinator` (`rust/crates/mastercoin-shielded/src/operator.rs:1169`)
 
 Collects and verifies M-of-N checkpoint signatures from isolated Rust operator daemons (optionally routed over an RFC 1928 SOCKS5/Tor proxy for `.onion` hidden operators).
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `endpoints` | `Vec<OperatorEndpoint>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:365` |
-| `quorum` | `usize` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:366` |
-| `timeout_ms` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:367` |
-| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:368` |
+| `endpoints` | `Vec<OperatorEndpoint>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1170` |
+| `quorum` | `usize` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1171` |
+| `timeout_ms` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1172` |
+| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1173` |
 
 ### `mastercoin-shielded` — `OmniRpcClient` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:86`)
 
