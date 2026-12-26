@@ -298,6 +298,43 @@ pub fn abi_encode_next_nonce_query() -> Vec<u8> {
     abi_selector("nextNonce()").to_vec()
 }
 
+/// ERC-20 `allowance(address owner, address spender)` calldata (`0xdd62ed3e`).
+pub fn abi_encode_erc20_allowance(owner: &[u8; 20], spender: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&abi_selector("allowance(address,address)"));
+    out.extend_from_slice(&abi_word_address(owner));
+    out.extend_from_slice(&abi_word_address(spender));
+    out
+}
+
+/// ERC-20 `approve(address spender, uint256 value)` calldata (`0x095ea7b3`).
+pub fn abi_encode_erc20_approve(spender: &[u8; 20], amount: u128) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&abi_selector("approve(address,uint256)"));
+    out.extend_from_slice(&abi_word_address(spender));
+    out.extend_from_slice(&abi_word_u128(amount));
+    out
+}
+
+/// ERC-20 `balanceOf(address account)` calldata (`0x70a08231`).
+pub fn abi_encode_erc20_balance_of(owner: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&abi_selector("balanceOf(address)"));
+    out.extend_from_slice(&abi_word_address(owner));
+    out
+}
+
+/// Decode a 32-byte big-endian ABI `uint256` into `u128` (fails closed on overflow).
+pub fn decode_abi_u128(word: &[u8]) -> Result<u128, SwapError> {
+    if word.len() < 32 {
+        return Err(SwapError::Rpc("short ABI uint256 word".into()));
+    }
+    if word[..16].iter().any(|&b| b != 0) {
+        return Err(SwapError::Rpc("ABI uint256 value overflows u128".into()));
+    }
+    Ok(u128::from_be_bytes(word[16..32].try_into().unwrap()))
+}
+
 /// On-chain `MastercoinXmrEvmSwap.Stage` enum decoded from `swaps(bytes32)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvmSwapStage {
@@ -389,7 +426,28 @@ impl EvmRpcClient {
     }
 
     pub fn call_raw(&self, method: &str, params_json: &str) -> Result<String, SwapError> {
+        if self.url.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(SwapError::Rpc(
+                "EVM RPC URL contains forbidden CR/LF or NUL byte".into(),
+            ));
+        }
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        {
+            return Err(SwapError::Rpc(
+                "EVM RPC method contains invalid characters".into(),
+            ));
+        }
         let (host_port, path) = self.parse_host_path()?;
+        if host_port.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+            || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        {
+            return Err(SwapError::Rpc(
+                "EVM RPC host/path contains forbidden control or whitespace characters".into(),
+            ));
+        }
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params_json}}}"#
         );
@@ -489,6 +547,32 @@ impl EvmRpcClient {
         let resp = self.call_raw("eth_sendRawTransaction", &params)?;
         extract_json_str(&resp, "result")
             .ok_or_else(|| SwapError::Rpc(format!("missing tx hash in eth_sendRawTransaction: {resp}")))
+    }
+
+    /// Query `eth_getTransactionReceipt`: returns `Ok(None)` while pending, or
+    /// `Ok(Some((block_number, status_ok)))` once mined.
+    pub fn eth_get_transaction_receipt_status(
+        &self,
+        tx_hash: &str,
+    ) -> Result<Option<(u64, bool)>, SwapError> {
+        let clean = tx_hash.strip_prefix("0x").or_else(|| tx_hash.strip_prefix("0X")).unwrap_or(tx_hash);
+        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SwapError::InvalidProof("invalid EVM tx_hash hex".into()));
+        }
+        let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
+        let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
+        if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+            return Ok(None);
+        }
+        let blk_hex = extract_json_str(&resp, "blockNumber").ok_or_else(|| {
+            SwapError::Rpc(format!("missing blockNumber in receipt: {resp}"))
+        })?;
+        let status_hex = extract_json_str(&resp, "status").ok_or_else(|| {
+            SwapError::Rpc(format!("missing status in receipt: {resp}"))
+        })?;
+        let block_number = parse_hex_u64(&blk_hex)?;
+        let status = parse_hex_u64(&status_hex)?;
+        Ok(Some((block_number, status == 1)))
     }
 }
 
