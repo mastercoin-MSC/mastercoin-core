@@ -307,3 +307,20 @@ This specification strictly preserves Mastercoin's core layering invariant:
 - **Traps hit:**
   - **Degree-9 Quotient Cliff in `p3-uni-stark = "=0.8.0"`:** Under `HidingFriPcs` (`is_zk = 1`), `symbolic.rs` adds `+1` to constraint degree before `log2_ceil(deg - 1)` and `prover.rs` shifts by `+is_zk` again, so degree 9 jumps from 16 to **32 quotient chunks** (`160` base cols). Keeping `BatchTransferAir` strictly `<= degree 3` (`8` chunks) is essential.
   - **Standardness Wire Boundary:** Exact maximum wire length strictly below `400,000 WU` is `397,235` B (not `397,236` B, due to the 3-byte `OP_PUSHDATA2` prefix on the final 475-byte slice + 5-byte `CompactSize` for `leaf_len >= 65,536`).
+
+---
+
+## 7. Measured `--release` Benchmarks (Slice 2A-2, `BatchTransferAir` + `P3B2` Compact Codec)
+
+Measured on `mastercoin-stark` (`p3-uni-stark = "=0.8.0"`, `HidingFriPcs` mandatory ZK, 32× blowup, 26 queries, 16-bit PoW, `WIDTH = 148`, `8` quotient chunks verified via `get_log_num_quotient_chunks == 2`) using `cargo test --release --locked -p mastercoin-stark --test stark_batch_e2e_and_attacks -- --include-ignored --nocapture` (16-core x86_64 Windows host, `rustc 1.100.1`):
+
+| `N` | Trace `H` | `P3B2` Proof (B) | `bincode` (B) | Codec Saved (B) | Pure-Xfer Reveal vB | vB / tx | Reduction vs v1 (`60,203 vB`) | Prove (ms) | Verify (ms) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 512 | 84,730 | 93,093 | 8,363 | 21,551 | 21,550.8 | 2.8× | 608.1 | 55.25 |
+| 5 | 2,048 | 94,314 | 102,677 | 8,363 | 24,103 | 4,820.6 | 12.5× | 2,251.8 | 45.68 |
+| 10 | 4,096 | 104,094 | 113,105 | 9,011 | 26,739 | 2,673.9 | 22.5× | 4,452.4 | 48.38 |
+| 25 | 8,192 | 110,158 | 119,169 | 9,011 | 28,781 | 1,151.2 | 52.3× | 9,023.3 | 55.51 |
+| 50 | 16,384 | 120,526 | 129,537 | 9,011 | 32,251 | 645.0 | 93.3× | 16,804.9 | 49.07 |
+| 100 | 32,768 | 124,930 | 134,589 | 9,659 | 35,074 | 350.7 | 171.6× | 35,376.7 | 78.38 |
+
+*Notes:* Proof bytes vary slightly (~±500 B) across runs due to randomized query positions changing pruned Merkle sibling overlap under `HidingFriPcs`. Every row clears the `<= MAX_STARK_BATCH_PROOF_BYTES` (262,144 B) cap and sits well below the 100,000 vB Bitcoin mainnet standardness cap (35.1% at `N = 100`).
