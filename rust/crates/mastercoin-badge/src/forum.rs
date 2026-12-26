@@ -10,15 +10,16 @@
 //!   suitable for optional 75-byte Bitcoin L1 `OP_RETURN` tamper-evident anchoring
 //!   (zero post text or handles ever touch Bitcoin L1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mastercoin_shielded::keccak::{sha3_256, shake256};
 use mastercoin_shielded::secp256k1::{fill_os_random, zeroize_bytes};
 use mastercoin_shielded::zeroize::ct_eq_bytes;
 use mastercoin_tx::{verify_bip340_schnorr, SecretKey};
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::Network;
 
-use crate::tiers::{validate_handle, validate_scope_id, MscTier};
+use crate::tiers::{validate_handle, validate_scope_id, validate_xonly_pubkey, MscTier};
 use crate::zk_badge::{
     verify_zk_msc_badge, BadgeNullifierRegistry, ShieldedMscNotePublic, ZkMscBadgeProof,
 };
@@ -29,6 +30,10 @@ pub const MAX_FORUM_BODY_BYTES: usize = 16_384;
 /// Maximum envelopes retained in one in-memory [`ForumRoomLog`] window.
 pub const MAX_ROOM_LOG_POSTS: usize = 50_000;
 
+/// Maximum admitted members retained in one [`ForumRoomLog`] epoch window (bounds relay memory).
+pub const MAX_ROOM_MEMBERS: usize = 10_000;
+
+const FORUM_AEAD_SUBKEY_DOMAIN: &[u8] = b"MCFM-E2EE-SUBKEY-V1\x00";
 const FORUM_AEAD_KEYSTREAM_DOMAIN: &[u8] = b"MCFM-E2EE-STREAM-V1\x00";
 const FORUM_AEAD_MAC_DOMAIN: &[u8] = b"MCFM-E2EE-MAC-V1\x00";
 const FORUM_POST_SIG_DOMAIN: &[u8] = b"MCFM-POST-SIG-V1\x00";
@@ -126,6 +131,19 @@ fn envelope_aad(
     aad.extend_from_slice(author_handle.as_bytes());
     aad.extend_from_slice(posting_pubkey_xonly);
     aad
+}
+
+fn derive_epoch_subkey(room_key: &[u8; 32], forum_id: &str, epoch: u64) -> [u8; 32] {
+    let mut kdf_in =
+        Vec::with_capacity(FORUM_AEAD_SUBKEY_DOMAIN.len() + 32 + 2 + forum_id.len() + 8);
+    kdf_in.extend_from_slice(FORUM_AEAD_SUBKEY_DOMAIN);
+    kdf_in.extend_from_slice(room_key);
+    kdf_in.extend_from_slice(&(forum_id.len() as u16).to_be_bytes());
+    kdf_in.extend_from_slice(forum_id.as_bytes());
+    kdf_in.extend_from_slice(&epoch.to_be_bytes());
+    let subkey = sha3_256(&kdf_in);
+    zeroize_bytes(&mut kdf_in);
+    subkey
 }
 
 fn aead_encrypt(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], plaintext: &[u8]) -> (Vec<u8>, [u8; 32]) {
@@ -259,7 +277,9 @@ pub fn seal_forum_post(
     );
     let mut nonce = [0u8; 24];
     fill_os_random(&mut nonce);
-    let (ciphertext, auth_tag) = aead_encrypt(room_key.as_bytes(), &nonce, &aad, body.as_bytes());
+    let mut subkey = derive_epoch_subkey(room_key.as_bytes(), &badge.scope.scope_id, badge.scope.epoch);
+    let (ciphertext, auth_tag) = aead_encrypt(&subkey, &nonce, &aad, body.as_bytes());
+    zeroize_bytes(&mut subkey);
     let sig_digest = post_sig_digest(&aad, &nonce, &ciphertext, &auth_tag);
     let author_sig = posting_sk.sign_bip340(&sig_digest)?;
 
@@ -268,7 +288,7 @@ pub fn seal_forum_post(
         epoch: badge.scope.epoch,
         post_seq,
         author_nullifier: badge.scoped_nullifier,
-        author_tier: badge.scope.tier,
+        author_tier: badge.scope.tier.canonical(),
         author_handle: badge.scope.handle.clone(),
         posting_pubkey_xonly: badge.scope.posting_pubkey_xonly,
         nonce,
@@ -278,18 +298,20 @@ pub fn seal_forum_post(
     })
 }
 
-/// Verify the author's BIP-340 signature and decrypt an [`EncryptedForumEnvelope`] against a
-/// room member's registered badge identity.
+/// Verify the author's BIP-340 signature, badge-bound metadata (`scoped_nullifier`, `tier`,
+/// `handle`, `posting_pubkey_xonly`), and decrypt an [`EncryptedForumEnvelope`] against a
+/// room member's registered [`AdmittedMember`] identity.
 pub fn open_and_verify_forum_post(
     room_key: &ForumRoomKey,
     expected_forum_id: &str,
     expected_epoch: u64,
-    expected_posting_pubkey: &[u8; 32],
+    expected_member: &AdmittedMember,
     envelope: &EncryptedForumEnvelope,
 ) -> Result<OpenedForumPost, String> {
     validate_scope_id(&envelope.forum_id)?;
     validate_handle(&envelope.author_handle)?;
     envelope.author_tier.validate()?;
+    validate_xonly_pubkey(&expected_member.posting_pubkey_xonly, "expected_member.posting_pubkey_xonly")?;
     if envelope.forum_id != expected_forum_id || envelope.epoch != expected_epoch {
         return Err("envelope forum_id/epoch mismatch".to_string());
     }
@@ -299,8 +321,17 @@ pub fn open_and_verify_forum_post(
     if envelope.ciphertext.is_empty() || envelope.ciphertext.len() > MAX_FORUM_BODY_BYTES {
         return Err("envelope ciphertext length out of bounds".to_string());
     }
-    if &envelope.posting_pubkey_xonly != expected_posting_pubkey {
+    if envelope.posting_pubkey_xonly != expected_member.posting_pubkey_xonly {
         return Err("envelope posting_pubkey does not match registered badge member".to_string());
+    }
+    if envelope.author_nullifier != expected_member.scoped_nullifier {
+        return Err("envelope author_nullifier does not match registered badge member".to_string());
+    }
+    if envelope.author_tier != expected_member.tier {
+        return Err("envelope author_tier does not match registered badge member".to_string());
+    }
+    if envelope.author_handle != expected_member.handle {
+        return Err("envelope author_handle does not match registered badge member".to_string());
     }
 
     let aad = envelope_aad(
@@ -317,13 +348,16 @@ pub fn open_and_verify_forum_post(
         return Err("invalid author BIP-340 signature on forum envelope".to_string());
     }
 
-    let pt = aead_decrypt(
-        room_key.as_bytes(),
+    let mut subkey = derive_epoch_subkey(room_key.as_bytes(), &envelope.forum_id, envelope.epoch);
+    let pt_res = aead_decrypt(
+        &subkey,
         &envelope.nonce,
         &aad,
         &envelope.ciphertext,
         &envelope.auth_tag,
-    )?;
+    );
+    zeroize_bytes(&mut subkey);
+    let pt = pt_res?;
     let body = String::from_utf8(pt).map_err(|_| "decrypted post body is not valid UTF-8".to_string())?;
 
     Ok(OpenedForumPost {
@@ -331,7 +365,7 @@ pub fn open_and_verify_forum_post(
         epoch: envelope.epoch,
         post_seq: envelope.post_seq,
         author_nullifier: envelope.author_nullifier,
-        author_tier: envelope.author_tier,
+        author_tier: envelope.author_tier.canonical(),
         author_handle: envelope.author_handle.clone(),
         body,
     })
@@ -346,28 +380,37 @@ pub struct AdmittedMember {
     pub posting_pubkey_xonly: [u8; 32],
 }
 
-/// Stateful relay/room admission & tamper-evident append-only envelope log for one `(forum_id, epoch)`.
+/// Stateful relay/room admission & tamper-evident append-only envelope log for one `(network, forum_id, epoch)`.
 #[derive(Debug, Clone)]
 pub struct ForumRoomLog {
+    pub network: Network,
     pub forum_id: String,
     pub epoch: u64,
     pub min_tier: MscTier,
     nullifiers: BadgeNullifierRegistry,
     members: BTreeMap<[u8; 33], AdmittedMember>,
+    posting_keys: BTreeSet<[u8; 32]>,
     envelope_digests: Vec<[u8; 32]>,
 }
 
 impl ForumRoomLog {
-    pub fn new(forum_id: impl Into<String>, epoch: u64, min_tier: MscTier) -> Result<Self, String> {
+    pub fn new(
+        network: Network,
+        forum_id: impl Into<String>,
+        epoch: u64,
+        min_tier: MscTier,
+    ) -> Result<Self, String> {
         let forum_id = forum_id.into();
         validate_scope_id(&forum_id)?;
         min_tier.validate()?;
         Ok(Self {
+            network,
             forum_id,
             epoch,
-            min_tier,
+            min_tier: min_tier.canonical(),
             nullifiers: BadgeNullifierRegistry::new(),
             members: BTreeMap::new(),
+            posting_keys: BTreeSet::new(),
             envelope_digests: Vec::new(),
         })
     }
@@ -378,11 +421,25 @@ impl ForumRoomLog {
         ring: &[ShieldedMscNotePublic],
         badge: &ZkMscBadgeProof,
     ) -> Result<AdmittedMember, String> {
-        verify_zk_msc_badge(ring, badge, &self.forum_id, self.epoch, self.min_tier)?;
+        if self.members.len() >= MAX_ROOM_MEMBERS {
+            return Err("room member capacity reached; rotate epoch".to_string());
+        }
+        verify_zk_msc_badge(
+            ring,
+            badge,
+            self.network,
+            &self.forum_id,
+            self.epoch,
+            self.min_tier,
+        )?;
+        if self.posting_keys.contains(&badge.scope.posting_pubkey_xonly) {
+            return Err("duplicate posting_pubkey_xonly already registered in this forum epoch".to_string());
+        }
         self.nullifiers.claim(badge.scoped_nullifier)?;
+        self.posting_keys.insert(badge.scope.posting_pubkey_xonly);
         let member = AdmittedMember {
             scoped_nullifier: badge.scoped_nullifier,
-            tier: badge.scope.tier,
+            tier: badge.scope.tier.canonical(),
             handle: badge.scope.handle.clone(),
             posting_pubkey_xonly: badge.scope.posting_pubkey_xonly,
         };

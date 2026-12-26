@@ -112,6 +112,7 @@ fn cmd_demo_zk_badge(args: &[String]) -> Result<(), String> {
     let secret = secret_opt.expect("secret");
     let posting_sk = SecretKey::from_bytes([0x42; 32], Network::Mainnet)?;
     let scope = ZkBadgeScope {
+        network: Network::Mainnet,
         scope_id: forum.clone(),
         epoch: 1,
         tier,
@@ -120,10 +121,10 @@ fn cmd_demo_zk_badge(args: &[String]) -> Result<(), String> {
     };
 
     let badge = prove_zk_msc_badge(&ring, secret_idx, &secret, scope)?;
-    verify_zk_msc_badge(&ring, &badge, &forum, 1, tier)?;
+    verify_zk_msc_badge(&ring, &badge, Network::Mainnet, &forum, 1, tier)?;
 
     let room_key = ForumRoomKey::generate();
-    let mut room = ForumRoomLog::new(&forum, 1, tier)?;
+    let mut room = ForumRoomLog::new(Network::Mainnet, &forum, 1, tier)?;
     let admitted = room.admit_zk_member(&ring, &badge)?;
     let env = seal_forum_post(
         &room_key,
@@ -133,13 +134,7 @@ fn cmd_demo_zk_badge(args: &[String]) -> Result<(), String> {
         "Hello from an opt-in ZK-verified MSC holder!",
     )?;
     room.append_encrypted_envelope(&env)?;
-    let opened = open_and_verify_forum_post(
-        &room_key,
-        &forum,
-        1,
-        &admitted.posting_pubkey_xonly,
-        &env,
-    )?;
+    let opened = open_and_verify_forum_post(&room_key, &forum, 1, &admitted, &env)?;
     let history_root = room.history_merkle_root()?;
 
     println!(

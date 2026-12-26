@@ -4,6 +4,11 @@
 //! is purely voluntary; these tiers let a holder opt in to proving they control at least
 //! a chosen threshold (e.g. `[1+ MSC]`) without revealing their exact balance.
 
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+
+use mastercoin_shielded::secp256k1::AffinePoint;
+
 /// Mastercoin L1 Property ID (`1` = `MSC`).
 pub const MSC_PROPERTY_ID: u32 = 1;
 
@@ -20,7 +25,11 @@ pub const MAX_SCOPE_ID_BYTES: usize = 64;
 pub const MAX_HANDLE_BYTES: usize = 32;
 
 /// Opt-in `MSC` ownership tiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// Equality, hashing, and total ordering are defined strictly by [`MscTier::min_willets`]
+/// so `MscTier::Custom(w)` always orders monotonically with standard tiers (e.g.
+/// `Custom(1) < Spark < Holder == Custom(100_000_000) < Whale`).
+#[derive(Debug, Clone, Copy)]
 pub enum MscTier {
     /// `>= 0.01 MSC` (`1,000,000` willets)
     Spark,
@@ -36,6 +45,32 @@ pub enum MscTier {
     Custom(u64),
 }
 
+impl PartialEq for MscTier {
+    fn eq(&self, other: &Self) -> bool {
+        self.min_willets() == other.min_willets()
+    }
+}
+
+impl Eq for MscTier {}
+
+impl PartialOrd for MscTier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MscTier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.min_willets().cmp(&other.min_willets())
+    }
+}
+
+impl Hash for MscTier {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.min_willets().hash(state);
+    }
+}
+
 impl MscTier {
     /// Threshold in willets (`10^-8 MSC`).
     pub fn min_willets(self) -> u64 {
@@ -46,6 +81,18 @@ impl MscTier {
             MscTier::Patron => 100 * WILLETS_PER_MSC,
             MscTier::Whale => 1_000 * WILLETS_PER_MSC,
             MscTier::Custom(w) => w,
+        }
+    }
+
+    /// Normalize standard willet thresholds to their canonical named variant.
+    pub fn canonical(self) -> Self {
+        match self.min_willets() {
+            1_000_000 => MscTier::Spark,
+            100_000_000 => MscTier::Holder,
+            1_000_000_000 => MscTier::Steward,
+            10_000_000_000 => MscTier::Patron,
+            100_000_000_000 => MscTier::Whale,
+            w => MscTier::Custom(w),
         }
     }
 
@@ -62,7 +109,7 @@ impl MscTier {
 
     /// Human-readable display badge label (e.g. `[1+ MSC]`).
     pub fn label(self) -> String {
-        match self {
+        match self.canonical() {
             MscTier::Spark => "[0.01+ MSC]".to_string(),
             MscTier::Holder => "[1+ MSC]".to_string(),
             MscTier::Steward => "[10+ MSC]".to_string(),
@@ -112,7 +159,7 @@ impl MscTier {
             }
         };
         tier.validate()?;
-        Ok(tier)
+        Ok(tier.canonical())
     }
 }
 
@@ -161,6 +208,24 @@ pub fn validate_handle(handle: &str) -> Result<(), String> {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err("handle must contain only ASCII alphanumerics or '-', '_', '.'".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a 32-byte BIP-340 x-only secp256k1 public key (`x < P` and lift_x on curve).
+pub fn validate_xonly_pubkey(pubkey_xonly: &[u8; 32], field_name: &str) -> Result<(), String> {
+    if pubkey_xonly == &[0u8; 32] {
+        return Err(format!("{field_name} must not be all zeros"));
+    }
+    let mut compressed = [0u8; 33];
+    compressed[0] = 0x02;
+    compressed[1..].copy_from_slice(pubkey_xonly);
+    let pt = AffinePoint::from_bytes(&compressed)
+        .map_err(|e| format!("{field_name} is not a valid BIP-340 x-only secp256k1 key: {e}"))?;
+    if pt.infinity || !pt.is_on_curve() {
+        return Err(format!(
+            "{field_name} is infinity or not on secp256k1 curve"
+        ));
     }
     Ok(())
 }
