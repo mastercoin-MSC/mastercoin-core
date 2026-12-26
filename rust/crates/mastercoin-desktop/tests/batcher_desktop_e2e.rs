@@ -106,15 +106,24 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     assert_eq!(code, 200, "fund: {fund}");
     assert!(fund.contains("\"sponsor_pot_sats\":5000"), "fund: {fund}");
 
-    // 6. Submit real Plonky3 PrivateTransfer at 0 satoshis WITHOUT pow_nonce -> Desktop auto-solves PoW!
+    // 6. Approve confirmed L1 Shield deposit via server-side Desktop admin proxy, then
+    //    submit real Plonky3 PrivateTransfer at 0 satoshis WITHOUT pow_nonce -> Desktop auto-solves PoW!
+    let dep_hex = "33".repeat(36);
+    let (code, approved) = http_req(
+        desktop_srv.listen_addr,
+        "POST",
+        "/api/v1/batcher/l1-deposit/approve",
+        Some(&format!(r#"{{"funding_deposit_id_hex":"{dep_hex}"}}"#)),
+    );
+    assert_eq!(code, 200, "approve: {approved}");
+
     let alice = Wallet::generate(net);
     let shield = alice
         .prepare_shield(ASSET_MSC, 50_000_000, None)
         .expect("prepare shield");
     let wire_hex = hex::encode(&wire::encode(net, &shield.pt));
     let submit_body = format!(
-        r#"{{"wire_hex":"{wire_hex}","sender_tag":"alice-desktop","funding_deposit_id_hex":"{}"}}"#,
-        "33".repeat(36)
+        r#"{{"wire_hex":"{wire_hex}","sender_tag":"alice-desktop","funding_deposit_id_hex":"{dep_hex}"}}"#,
     );
     let (code, submitted) = http_req(
         desktop_srv.listen_addr,
@@ -209,11 +218,12 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     let cm_hex = json_str(&sealed, "commitment_hex").unwrap();
     let tvk_hex = json_str(&sealed, "tvk_hex").unwrap();
 
-    // Bob scans -> matched
+    // Bob scans with verified Poseidon2 commitment opening -> matched
     let bob_scan = format!(
-        r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
+        r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","recipient_pk_hash_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
         hex::encode(&bob_vsk),
         hex::encode(&bob_vpk),
+        hex::encode(&bob_pk_hash.to_bytes()),
         cm_hex,
         env_hex
     );
@@ -226,6 +236,27 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     assert_eq!(code, 200, "scan_ok: {scan_ok}");
     assert!(scan_ok.contains("\"matched\":true"), "scan_ok: {scan_ok}");
     assert!(scan_ok.contains("\"amount\":42000000"), "scan_ok: {scan_ok}");
+
+    // Verified scan rejects wrong recipient_pk_hash even when view_sk + MAC match!
+    let wrong_pk_scan = format!(
+        r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","recipient_pk_hash_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
+        hex::encode(&bob_vsk),
+        hex::encode(&bob_vpk),
+        hex::encode(&StarkDigest([9, 9, 9, 9, 9, 9, 9, 9]).to_bytes()),
+        cm_hex,
+        env_hex
+    );
+    let (code, scan_spoof) = http_req(
+        desktop_srv.listen_addr,
+        "POST",
+        "/api/v1/batcher/envelope/scan",
+        Some(&wrong_pk_scan),
+    );
+    assert_eq!(code, 200, "scan_spoof: {scan_spoof}");
+    assert!(
+        scan_spoof.contains("\"matched\":false"),
+        "verified scan must reject mismatched commitment opening: {scan_spoof}"
+    );
 
     // Carol scans -> rejected at view tag
     let carol_scan = format!(

@@ -13,8 +13,8 @@
 use std::net::TcpStream;
 
 use mastercoin_batcher::{
-    encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2, solve_pow, verify_tx_view_key,
-    TxViewKey, ENVELOPE_V2_LEN,
+    encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2, scan_envelope_v2_verified,
+    solve_pow, verify_tx_view_key, TxViewKey, ENVELOPE_V2_LEN,
 };
 use mastercoin_ledger_core::LedgerNetwork;
 use mastercoin_shielded::zeroize::zeroize_bytes;
@@ -25,9 +25,9 @@ use mastercoin_wire::hex;
 use crate::ux::{escape_json, extract_json_str};
 use crate::{http_forward, write_http, write_json_error, DesktopConfig};
 
-/// Maximum HTTP body accepted on `/api/v1/batcher/*` (matches `mastercoin-batcher` 512 KiB cap
-/// so full Plonky3 STARK `wire_hex` transfers pass through cleanly).
-pub const MAX_BATCHER_BODY_BYTES: usize = 512 * 1024;
+/// Maximum HTTP body accepted on `/api/v1/batcher/*` (matches `mastercoin-batcher` 768 KiB cap
+/// so max-cap 262,144 B Plonky3 STARK `wire_hex` transfers pass through cleanly).
+pub const MAX_BATCHER_BODY_BYTES: usize = 768 * 1024;
 
 /// Maximum micro-PoW iterations performed synchronously on Desktop submit (covers up to ~18 bits).
 const DESKTOP_POW_MAX_ITERS: u64 = 16_000_000;
@@ -49,7 +49,28 @@ pub(crate) fn handle_batcher_route(
                 return write_json_error(stream, 400, "missing integer sats");
             };
             let payload = format!(r#"{{"sats":{sats}}}"#);
-            proxy_batcher(stream, cfg, "POST", "/v1/sponsor/fund", &[], Some(&payload))
+            proxy_batcher_admin(stream, cfg, "POST", "/v1/sponsor/fund", Some(&payload))
+        }
+        ("POST", "/api/v1/batcher/l1-deposit/approve") => {
+            let Some(dep_raw) = extract_json_str(body, "funding_deposit_id_hex") else {
+                return write_json_error(stream, 400, "missing funding_deposit_id_hex");
+            };
+            let dep_hex = dep_raw.trim();
+            match hex::decode(dep_hex) {
+                Ok(v) if v.len() == 36 => {}
+                _ => {
+                    return write_json_error(
+                        stream,
+                        400,
+                        "funding_deposit_id_hex must be 72 hex chars (36 bytes)",
+                    );
+                }
+            }
+            let payload = format!(
+                r#"{{"funding_deposit_id_hex":"{}"}}"#,
+                escape_json(dep_hex)
+            );
+            proxy_batcher_admin(stream, cfg, "POST", "/v1/l1-deposit/approve", Some(&payload))
         }
         ("POST", "/api/v1/batcher/submit-zero-fee") => handle_submit_zero_fee(stream, cfg, body),
         ("POST", "/api/v1/batcher/settle-now") => handle_settle_now(stream, cfg, body),
@@ -90,6 +111,21 @@ fn proxy_batcher(
             write_http(stream, status, "application/json", resp_body.as_bytes())
         }
         Err(e) => write_json_error(stream, 502, &format!("zero-fee batcher unavailable: {e}")),
+    }
+}
+
+fn proxy_batcher_admin(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(), String> {
+    if let Some(ref tok) = cfg.batcher_admin_token {
+        let headers = [("X-Batcher-Admin", tok.as_str())];
+        proxy_batcher(stream, cfg, method, path, &headers, body)
+    } else {
+        proxy_batcher(stream, cfg, method, path, &[], body)
     }
 }
 
@@ -381,7 +417,34 @@ fn handle_envelope_scan(stream: &mut TcpStream, body: &str) -> Result<(), String
         return write_json_error(stream, 400, "invalid envelope_hex");
     };
 
-    let res = scan_envelope_v2(&view_sk, &recipient_vpk, &env_bytes, &commitment);
+    let pk_hash_opt = if extract_json_str(body, "recipient_pk_hash_hex").is_some() {
+        let pk_bytes = match parse_hex_32(body, "recipient_pk_hash_hex") {
+            Ok(v) => v,
+            Err(e) => {
+                zeroize_bytes(&mut view_sk);
+                return write_json_error(stream, 400, &e);
+            }
+        };
+        match StarkDigest::from_bytes(&pk_bytes) {
+            Ok(d) => Some(d),
+            Err(_) => {
+                zeroize_bytes(&mut view_sk);
+                return write_json_error(
+                    stream,
+                    400,
+                    "recipient_pk_hash_hex must be canonical BabyBear field elements",
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let res = if let Some(ref pk_hash) = pk_hash_opt {
+        scan_envelope_v2_verified(&view_sk, &recipient_vpk, pk_hash, &env_bytes, &commitment)
+    } else {
+        scan_envelope_v2(&view_sk, &recipient_vpk, &env_bytes, &commitment)
+    };
     zeroize_bytes(&mut view_sk);
 
     match res {
