@@ -153,7 +153,13 @@ pub fn call_omnicore_rpc(
 ) -> Result<String, String> {
     let path = match wallet {
         Some(w) if !w.trim().is_empty() => {
-            if !w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+            if w == "."
+                || w == ".."
+                || w.contains("..")
+                || !w
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
                 return Err("invalid wallet name characters".to_string());
             }
             format!("/wallet/{}", w)
@@ -178,4 +184,32 @@ pub fn call_omnicore_rpc(
         return Err(format!("HTTP {} from {}", status, addr));
     }
     Ok(resp_body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_rejects_crlf_header_injection_and_wallet_path_traversal() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(http_request(
+            addr,
+            "GET",
+            "/ok",
+            &[("X-API-Key", "tok\r\nX-Injected: evil")],
+            None
+        )
+        .unwrap_err()
+        .contains("invalid HTTP header value"));
+        assert!(http_request(addr, "GET", "/bad\r\npath", &[], None)
+            .unwrap_err()
+            .contains("invalid HTTP path"));
+        assert!(call_omnicore_rpc(addr, Some(".."), None, None, "getinfo", "[]")
+            .unwrap_err()
+            .contains("invalid wallet name"));
+        assert!(call_omnicore_rpc(addr, Some("a..b"), None, None, "getinfo", "[]")
+            .unwrap_err()
+            .contains("invalid wallet name"));
+    }
 }

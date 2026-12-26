@@ -371,4 +371,16 @@ mod tests {
         let reparsed = parse_json(&parsed.to_json_string()).unwrap();
         assert_eq!(parsed, reparsed);
     }
+
+    #[test]
+    fn json_rejects_non_finite_numbers_and_parses_large_string_linearly() {
+        assert!(parse_json("1e999").is_err());
+        assert!(parse_json("-1e999").is_err());
+        assert!(parse_json("\"bad\nnewline\"").is_err());
+
+        // 256 KiB string (e.g., dumpwallet) must parse linearly in milliseconds (not O(N^2))
+        let big = format!("\"{}\"", "a".repeat(256 * 1024));
+        let parsed = parse_json(&big).unwrap();
+        assert_eq!(parsed.as_str().unwrap().len(), 256 * 1024);
+    }
 }
