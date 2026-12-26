@@ -241,6 +241,33 @@ pub fn scan_envelope_v2(
     decrypt_with_shared_secret(shared.as_bytes(), recipient_vpk, envelope, commitment)
 }
 
+/// Recommended wallet-side scanner: performs [`scan_envelope_v2`] AND cryptographically
+/// verifies that the decrypted `(network, asset, amount, recipient_pk_hash, salt)` opens
+/// the on-chain Poseidon2 `commitment`. Rejects envelopes with spoofed amounts or salts
+/// even when the sender holds the valid view key and MAC key.
+pub fn scan_envelope_v2_verified(
+    view_sk: &[u8; 32],
+    recipient_vpk: &[u8; 32],
+    recipient_pk_hash: &StarkDigest,
+    envelope: &[u8],
+    commitment: &[u8; 32],
+) -> Result<Option<DisclosedPayment>, String> {
+    let Some(payment) = scan_envelope_v2(view_sk, recipient_vpk, envelope, commitment)? else {
+        return Ok(None);
+    };
+    let recomputed = OutputNoteWitness {
+        amount: payment.amount,
+        pk_hash: *recipient_pk_hash,
+        salt: payment.salt,
+    }
+    .commitment(payment.network, payment.asset)
+    .to_bytes();
+    if !ct_eq_bytes(&recomputed, commitment) {
+        return Ok(None);
+    }
+    Ok(Some(payment))
+}
+
 /// Verify a per-transaction selective disclosure key ([`TxViewKey`]) against an on-chain
 /// `MCPM2` envelope, `on_chain_commitment`, and `expected_recipient_pk_hash` — proving
 /// exact payment details for THIS transaction alone without exposing the account view key.
@@ -314,6 +341,11 @@ fn decrypt_with_shared_secret(
         zeroize_bytes(&mut plain);
         return Ok(None);
     };
+    // Enforce zero reserved padding bytes (plain[45..50] == 0).
+    if plain[45..50].iter().any(|&b| b != 0) {
+        zeroize_bytes(&mut plain);
+        return Ok(None);
+    }
     let asset = u32::from_le_bytes(plain[1..5].try_into().unwrap());
     let amount = u64::from_le_bytes(plain[5..13].try_into().unwrap());
     let mut salt_bytes = [0u8; 32];
@@ -394,5 +426,27 @@ mod tests {
         // Wrong recipient pk_hash fails commitment opening check
         let wrong_pk = StarkDigest([9, 9, 9, 9, 9, 9, 9, 9]);
         assert!(verify_tx_view_key(&env, &tvk_roundtrip, &cm, &wrong_pk).is_err());
+
+        // Verified scanner accepts genuine note opening and rejects spoofed amount/salt envelopes
+        let verified = scan_envelope_v2_verified(&bob_vsk, &bob_vpk, &bob_pk_hash, &env, &cm)
+            .unwrap()
+            .expect("genuine opening must pass verified scan");
+        assert_eq!(verified.amount, 42_000_000);
+
+        let (spoofed_env, _) = encrypt_envelope_v2(
+            LedgerNetwork::Signet,
+            &bob_vpk,
+            1,
+            999_999_999, // fake amount that does NOT open `cm`
+            &salt,
+            &cm,
+        )
+        .unwrap();
+        assert!(
+            scan_envelope_v2_verified(&bob_vsk, &bob_vpk, &bob_pk_hash, &spoofed_env, &cm)
+                .unwrap()
+                .is_none(),
+            "scan_envelope_v2_verified must reject spoofed amount that fails commitment opening"
+        );
     }
 }

@@ -2,27 +2,45 @@
 //!
 //! Endpoints:
 //! - `GET  /v1/status`             — live batcher metrics (`user_fee_sats: 0`, pot balance, pending count)
-//! - `POST /v1/submit`             — submit zero-fee `PrivateTransfer` (`wire_hex`, `sender_tag`, `pow_nonce`)
+//! - `POST /v1/submit`             — submit zero-fee `PrivateTransfer` (`wire_hex`, `pow_nonce`)
 //! - `GET  /v1/receipt/<digest>`   — fetch instant receipt + Merkle inclusion proof + Bitcoin anchor txid
 //! - `GET  /v1/escape/<digest>`    — export raw `wire_hex` for unilateral Bitcoin L1 escape-hatch broadcast
-//! - `POST /v1/sponsor/fund`       — top up sponsor fee pot (`sats`)
-//! - `POST /v1/settle-now`         — flush pending zero-fee batch into 1 sponsored Bitcoin L1 anchor tx
+//! - `POST /v1/sponsor/fund`       — [ADMIN] top up sponsor fee pot (`sats`)
+//! - `POST /v1/l1-deposit/approve` — [ADMIN] register confirmed L1 Shield deposit ID (`funding_deposit_id_hex`)
+//! - `POST /v1/settle-now`         — [ADMIN] flush pending zero-fee batch into 1 sponsored Bitcoin L1 anchor tx
+//!
+//! Security hardening:
+//! - Fail-closed admin auth: `/v1/sponsor/fund`, `/v1/settle-now`, and `/v1/l1-deposit/approve`
+//!   require constant-time `x-batcher-admin` match and return `403 Forbidden` when no admin
+//!   token is configured.
+//! - Peer-IP keyed rate limiting on `/v1/submit` (never keyed by attacker-supplied JSON tags).
+//! - Off-lock Plonky3 STARK verification on BOTH `/v1/submit` and `/v1/settle-now`.
+//! - Single total read deadline (slowloris-resistant), strict premature-EOF rejection,
+//!   768 KiB body cap (holds max-cap hex STARK proofs), and strict top-level JSON parsing.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mastercoin_ledger_core::PrivateTransfer;
+use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
 use crate::aggregator::{BatchProofBackend, Plonky3IndividualBackend};
-use crate::sequencer::{ReceiptStatus, ZeroFeeSequencer};
+use crate::sequencer::{
+    verify_zero_fee_submission_offlock, ReceiptStatus, ZeroFeeSequencer,
+};
 
-const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+/// 768 KiB body cap: comfortably holds a max-cap 262,144 B STARK proof hex-encoded (~524 KiB)
+/// plus JSON framing while bounding attacker memory.
+const MAX_HTTP_BODY_BYTES: usize = 768 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
+const TOTAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const POISONED_JSON: &str = r#"{"error":"internal sequencer state lock poisoned"}"#;
 
 pub struct RunningBatcherServer {
@@ -47,6 +65,9 @@ impl Drop for RunningBatcherServer {
 }
 
 /// Spawn the zero-fee batcher HTTP server on `bind_addr` (e.g. `"127.0.0.1:0"`).
+///
+/// When `admin_token` is `None` (or empty), all admin endpoints (`/v1/sponsor/fund`,
+/// `/v1/settle-now`, `/v1/l1-deposit/approve`) fail closed with `403 Forbidden`.
 pub fn spawn_batcher_server(
     bind_addr: &str,
     sequencer: Arc<Mutex<ZeroFeeSequencer>>,
@@ -64,13 +85,13 @@ pub fn spawn_batcher_server(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let admin = Arc::new(admin_token);
+    let admin = Arc::new(admin_token.filter(|t| !t.is_empty()));
     let backend: Arc<dyn BatchProofBackend> = Arc::new(Plonky3IndividualBackend);
 
     let handle = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((stream, peer_addr)) => {
                     let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                     if prev >= MAX_CONCURRENT_CONNS {
                         active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -87,8 +108,15 @@ pub fn spawn_batcher_server(
                     let admin_c = admin.clone();
                     let backend_c = backend.clone();
                     let conns_c = active_conns.clone();
+                    let peer_ip = peer_addr.ip().to_string();
                     thread::spawn(move || {
-                        handle_connection(stream, &seq_c, admin_c.as_deref(), backend_c.as_ref());
+                        handle_connection(
+                            stream,
+                            &peer_ip,
+                            &seq_c,
+                            admin_c.as_deref(),
+                            backend_c.as_ref(),
+                        );
                         conns_c.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
@@ -127,21 +155,40 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Fail-closed admin authentication check used by every admin route.
+fn require_admin_auth(
+    admin_token: Option<&str>,
+    headers: &[(String, String)],
+) -> Result<(), (&'static str, &'static str)> {
+    let Some(expected) = admin_token else {
+        return Err((
+            "403 Forbidden",
+            r#"{"error":"admin routes disabled: batcher started without admin token"}"#,
+        ));
+    };
+    let supplied = header_value(headers, "x-batcher-admin").unwrap_or("");
+    if !ct_eq_str(supplied, expected) {
+        return Err(("401 Unauthorized", r#"{"error":"invalid admin token"}"#));
+    }
+    Ok(())
+}
+
 fn handle_connection(
     mut stream: TcpStream,
+    peer_ip: &str,
     sequencer: &Arc<Mutex<ZeroFeeSequencer>>,
     admin_token: Option<&str>,
     backend: &dyn BatchProofBackend,
 ) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(TOTAL_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let Some((req_line, headers, body)) = read_http_request(&mut stream) else {
         write_json(
             &mut stream,
             "400 Bad Request",
-            r#"{"error":"malformed or oversized HTTP request"}"#,
+            r#"{"error":"malformed, truncated, timed-out, or oversized HTTP request"}"#,
         );
         return;
     };
@@ -183,9 +230,13 @@ fn handle_connection(
                 write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid wire_hex"}"#);
                 return;
             };
-            let sender_tag = extract_json_str(&body, "sender_tag")
-                .unwrap_or_else(|| "anonymous".to_string());
-            let pow_nonce = extract_json_u64(&body, "pow_nonce").unwrap_or(0);
+            let pow_nonce = match extract_json_u64_optional(&body, "pow_nonce") {
+                Ok(v) => v.unwrap_or(0),
+                Err(_) => {
+                    write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid pow_nonce"}"#);
+                    return;
+                }
+            };
             let funding_id = match extract_json_str(&body, "funding_deposit_id_hex") {
                 Some(h) if !h.is_empty() => match hex::decode(&h) {
                     Ok(v) if v.len() == 36 => {
@@ -205,11 +256,53 @@ fn handle_connection(
                 _ => None,
             };
 
+            let transfer_digest = sha256(&wire_bytes);
+            let now = now_unix_secs();
+
+            // Phase 1 (brief lock): rate-limit strictly by `peer_ip` (never attacker JSON),
+            // check capacity & duplicate, then RELEASE lock before STARK verification!
+            let (expected_net, pow_bits) = {
+                let Ok(mut seq) = sequencer.lock() else {
+                    write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
+                    return;
+                };
+                match seq.precheck_submit_intake(&transfer_digest, peer_ip, now) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                        );
+                        return;
+                    }
+                }
+            };
+
+            // Phase 2 (OFF-LOCK): micro-PoW + wire decode + Plonky3 STARK verification!
+            let preverified = match verify_zero_fee_submission_offlock(
+                expected_net,
+                pow_bits,
+                &wire_bytes,
+                pow_nonce,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                    );
+                    return;
+                }
+            };
+
+            // Phase 3 (brief lock): re-verify TOCTOU & Shield funding allowlist, commit to Pool.
             let Ok(mut seq) = sequencer.lock() else {
                 write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
                 return;
             };
-            match seq.submit_zero_fee(&wire_bytes, funding_id, &sender_tag, pow_nonce, now_unix_secs()) {
+            match seq.commit_preverified_zero_fee(preverified, funding_id, now) {
                 Ok(rec) => {
                     let resp = format!(
                         r#"{{"ok":true,"transfer_digest":"{}","batch_id":{},"seq_index":{},"asset":{},"user_fee_sats":{},"status":"sequenced_off_chain"}}"#,
@@ -229,8 +322,12 @@ fn handle_connection(
             }
         }
         ("POST", "/v1/sponsor/fund") => {
+            if let Err((status, msg)) = require_admin_auth(admin_token, &headers) {
+                write_json(&mut stream, status, msg);
+                return;
+            }
             let Some(sats) = extract_json_u64(&body, "sats") else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"missing sats"}"#);
+                write_json(&mut stream, "400 Bad Request", r#"{"error":"missing or invalid sats"}"#);
                 return;
             };
             let Ok(mut seq) = sequencer.lock() else {
@@ -250,28 +347,96 @@ fn handle_connection(
                 ),
             }
         }
+        ("POST", "/v1/l1-deposit/approve") => {
+            if let Err((status, msg)) = require_admin_auth(admin_token, &headers) {
+                write_json(&mut stream, status, msg);
+                return;
+            }
+            let Some(dep_hex) = extract_json_str(&body, "funding_deposit_id_hex") else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"missing funding_deposit_id_hex"}"#,
+                );
+                return;
+            };
+            let Ok(dep_raw) = hex::decode(&dep_hex) else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"invalid funding_deposit_id_hex"}"#,
+                );
+                return;
+            };
+            if dep_raw.len() != 36 {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"funding_deposit_id_hex must be 36 bytes hex"}"#,
+                );
+                return;
+            }
+            let mut dep_id = [0u8; 36];
+            dep_id.copy_from_slice(&dep_raw);
+            let Ok(mut seq) = sequencer.lock() else {
+                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
+                return;
+            };
+            match seq.approve_l1_shield_deposit(dep_id) {
+                Ok(()) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"approved_deposit_id":"{}"}}"#,
+                        hex::encode(&dep_id)
+                    ),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                ),
+            }
+        }
         ("POST", "/v1/settle-now") => {
-            if let Some(expected) = admin_token {
-                let supplied = header_value(&headers, "x-batcher-admin").unwrap_or("");
-                if !ct_eq_str(supplied, expected) {
-                    write_json(&mut stream, "401 Unauthorized", r#"{"error":"invalid admin token"}"#);
-                    return;
-                }
+            if let Err((status, msg)) = require_admin_auth(admin_token, &headers) {
+                write_json(&mut stream, status, msg);
+                return;
             }
             let Some(txid_hex) = extract_json_str(&body, "sponsor_txid") else {
                 write_json(&mut stream, "400 Bad Request", r#"{"error":"missing sponsor_txid"}"#);
                 return;
             };
-            let vout = extract_json_u64(&body, "sponsor_vout").unwrap_or(0) as u32;
+            let vout_u64 = match extract_json_u64_optional(&body, "sponsor_vout") {
+                Ok(v) => v.unwrap_or(0),
+                Err(_) => {
+                    write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid sponsor_vout"}"#);
+                    return;
+                }
+            };
+            let Ok(vout) = u32::try_from(vout_u64) else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"sponsor_vout exceeds u32::MAX"}"#,
+                );
+                return;
+            };
             let Some(val_sats) = extract_json_u64(&body, "sponsor_value_sats") else {
                 write_json(
                     &mut stream,
                     "400 Bad Request",
-                    r#"{"error":"missing sponsor_value_sats"}"#,
+                    r#"{"error":"missing or invalid sponsor_value_sats"}"#,
                 );
                 return;
             };
-            let fee_sats = extract_json_u64(&body, "fee_sats").unwrap_or(500);
+            let fee_sats = match extract_json_u64_optional(&body, "fee_sats") {
+                Ok(v) => v.unwrap_or(500),
+                Err(_) => {
+                    write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid fee_sats"}"#);
+                    return;
+                }
+            };
             let change_spk = match extract_json_str(&body, "sponsor_change_spk_hex") {
                 Some(h) => match hex::decode(&h) {
                     Ok(b) => b,
@@ -291,11 +456,58 @@ fn handle_connection(
                 return;
             };
 
+            // Phase 1 (brief lock): snapshot pending batch & release mutex!
+            let snap = {
+                let Ok(seq) = sequencer.lock() else {
+                    write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
+                    return;
+                };
+                match seq.prepare_settlement_snapshot(fee_sats) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                        );
+                        return;
+                    }
+                }
+            };
+
+            // Phase 2 (OFF-LOCK): run backend STARK batch verification/aggregation!
+            let pt_refs: Vec<&PrivateTransfer> = snap.transfers.iter().collect();
+            let agg_proof = match backend.aggregate_and_verify(
+                snap.network,
+                &pt_refs,
+                &snap.batch_root,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                    );
+                    return;
+                }
+            };
+
+            // Phase 3 (brief lock): re-verify TOCTOU & commit sponsored anchor atomically.
             let Ok(mut seq) = sequencer.lock() else {
                 write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
                 return;
             };
-            match seq.settle_batch(backend, outpoint, val_sats, change_spk, fee_sats, now_unix_secs()) {
+            match seq.commit_prepared_settlement(
+                snap,
+                backend.backend_name(),
+                agg_proof,
+                outpoint,
+                val_sats,
+                change_spk,
+                fee_sats,
+                now_unix_secs(),
+            ) {
                 Ok(batch) => {
                     let resp = format!(
                         r#"{{"ok":true,"batch_id":{},"tx_count":{},"backend":"{}","batch_root":"{}","l1_anchor_commitment":"{}","anchor_txid":"{}","sponsor_fee_sats":{},"user_fee_sats":0,"unsigned_anchor_tx_hex":"{}"}}"#,
@@ -391,22 +603,36 @@ fn handle_connection(
     }
 }
 
+/// Read an HTTP/1.1 request with a single total deadline (slowloris-resistant) and strict
+/// premature-EOF rejection (never forwards truncated bodies).
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<(String, String)>, String)> {
+    let deadline = Instant::now() + TOTAL_READ_TIMEOUT;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end;
     loop {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        if rem.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             return None;
         }
-        if buf.len() + n > MAX_HTTP_BODY_BYTES + 16 * 1024 {
+        if buf.len() + n > MAX_HTTP_BODY_BYTES + MAX_HTTP_HEADER_BYTES {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos + 4 > MAX_HTTP_HEADER_BYTES {
+                return None;
+            }
             header_end = pos + 4;
             break;
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            return None;
         }
     }
 
@@ -415,6 +641,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<(String, Str
     let req_line = lines.next()?.to_string();
     let mut headers = Vec::new();
     let mut content_len = 0usize;
+    let mut saw_content_len = false;
     for line in lines {
         if line.is_empty() {
             break;
@@ -423,6 +650,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<(String, Str
             let k_trim = k.trim().to_string();
             let v_trim = v.trim().to_string();
             if k_trim.eq_ignore_ascii_case("content-length") {
+                if saw_content_len {
+                    // Refuse duplicate Content-Length headers (HTTP smuggling defense).
+                    return None;
+                }
+                saw_content_len = true;
                 content_len = v_trim.parse::<usize>().ok()?;
                 if content_len > MAX_HTTP_BODY_BYTES {
                     return None;
@@ -432,18 +664,24 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<(String, Str
         }
     }
 
-    while buf.len() < header_end + content_len {
+    let target_len = header_end.checked_add(content_len)?;
+    while buf.len() < target_len {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        if rem.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
-            break;
+            // Strict premature-EOF rejection: never process a truncated request body!
+            return None;
         }
-        if buf.len() + n > header_end + content_len + 1024 {
+        if buf.len() + n > target_len + 1024 {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    let body_end = (header_end + content_len).min(buf.len());
-    let body = String::from_utf8(buf[header_end..body_end].to_vec()).ok()?;
+    let body = String::from_utf8(buf[header_end..target_len].to_vec()).ok()?;
     Some((req_line, headers, body))
 }
 
@@ -479,26 +717,203 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{}""#, key);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
+/// Minimal zero-dep strict top-level JSON object scanner: skips string literals with escapes
+/// and nested `{}`/`[]` values cleanly, preventing key-spoofing inside string values and
+/// rejecting trailing garbage on numbers (e.g. `123abc`).
+enum JsonVal {
+    Str(String),
+    U64(u64),
+    Other,
+}
+
+fn parse_top_level_json_field(json: &str, target_key: &str) -> Result<Option<JsonVal>, ()> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |b: &[u8], idx: &mut usize| {
+        while *idx < b.len() && matches!(b[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    skip_ws(bytes, &mut i);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return Err(());
     }
-    let inner = &after[1..];
-    let end = inner.find('"')?;
-    Some(inner[..end].to_string())
+    i += 1;
+    skip_ws(bytes, &mut i);
+    if i < bytes.len() && bytes[i] == b'}' {
+        return Ok(None);
+    }
+
+    loop {
+        skip_ws(bytes, &mut i);
+        let key = parse_json_string(bytes, &mut i)?;
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            return Err(());
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            return Err(());
+        }
+
+        let val = if bytes[i] == b'"' {
+            JsonVal::Str(parse_json_string(bytes, &mut i)?)
+        } else if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            // Reject trailing non-delimiter garbage like `123abc` or `12.34`.
+            if i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                return Err(());
+            }
+            let s = std::str::from_utf8(&bytes[start..i]).map_err(|_| ())?;
+            let n = s.parse::<u64>().map_err(|_| ())?;
+            JsonVal::U64(n)
+        } else {
+            skip_json_value(bytes, &mut i)?;
+            JsonVal::Other
+        };
+
+        if key == target_key {
+            return Ok(Some(val));
+        }
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            return Err(());
+        }
+        match bytes[i] {
+            b',' => i += 1,
+            b'}' => return Ok(None),
+            _ => return Err(()),
+        }
+    }
+}
+
+fn parse_json_string(bytes: &[u8], i: &mut usize) -> Result<String, ()> {
+    if *i >= bytes.len() || bytes[*i] != b'"' {
+        return Err(());
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        *i += 1;
+        match b {
+            b'"' => return Ok(out),
+            b'\\' => {
+                if *i >= bytes.len() {
+                    return Err(());
+                }
+                let esc = bytes[*i];
+                *i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => return Err(()),
+                }
+            }
+            c if c < 0x20 => return Err(()),
+            c => out.push(c as char),
+        }
+    }
+    Err(())
+}
+
+fn skip_json_value(bytes: &[u8], i: &mut usize) -> Result<(), ()> {
+    let mut depth = 0usize;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'"' => {
+                let _ = parse_json_string(bytes, i)?;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                *i += 1;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return Ok(());
+                }
+                depth -= 1;
+                *i += 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            b',' if depth == 0 => return Ok(()),
+            _ => *i += 1,
+        }
+    }
+    if depth == 0 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    match parse_top_level_json_field(json, key).ok()? {
+        Some(JsonVal::Str(s)) => Some(s),
+        _ => None,
+    }
 }
 
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!(r#""{}""#, key);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
+    match parse_top_level_json_field(json, key).ok()? {
+        Some(JsonVal::U64(n)) => Some(n),
+        _ => None,
+    }
+}
+
+/// Returns `Ok(None)` if field is absent, `Ok(Some(n))` if valid u64, `Err(())` if present
+/// with malformed value (e.g. `"123abc"` or non-number).
+fn extract_json_u64_optional(json: &str, key: &str) -> Result<Option<u64>, ()> {
+    match parse_top_level_json_field(json, key)? {
+        None => Ok(None),
+        Some(JsonVal::U64(n)) => Ok(Some(n)),
+        Some(_) => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_json_parser_defeats_key_spoofing_and_malformed_numbers() {
+        // Key name embedded inside another string value must NOT spoof `sats`.
+        let spoof = r#"{"sender_tag":"\"sats\":999999","sats":42}"#;
+        assert_eq!(extract_json_u64(spoof, "sats"), Some(42));
+
+        // Malformed numeric suffix `123abc` must be rejected (not silently parsed as 123).
+        let bad_num = r#"{"pow_nonce":123abc}"#;
+        assert!(extract_json_u64_optional(bad_num, "pow_nonce").is_err());
+
+        // Missing optional field returns Ok(None).
+        let missing = r#"{"wire_hex":"abcd"}"#;
+        assert_eq!(extract_json_u64_optional(missing, "pow_nonce"), Ok(None));
+    }
+
+    #[test]
+    fn require_admin_auth_fails_closed_when_unset_and_enforces_exact_token() {
+        let headers = vec![("X-Batcher-Admin".to_string(), "secret".to_string())];
+        // Admin token None -> 403 Forbidden even if header supplied.
+        assert_eq!(require_admin_auth(None, &headers).unwrap_err().0, "403 Forbidden");
+        // Wrong or missing token -> 401 Unauthorized.
+        assert_eq!(require_admin_auth(Some("secret"), &[]).unwrap_err().0, "401 Unauthorized");
+        assert_eq!(
+            require_admin_auth(Some("other"), &headers).unwrap_err().0,
+            "401 Unauthorized"
+        );
+        // Exact match -> Ok.
+        assert!(require_admin_auth(Some("secret"), &headers).is_ok());
+    }
 }
