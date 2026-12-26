@@ -36,10 +36,14 @@
 #include <util/strencodings.h>
 #include <util/system.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace mastercore;
@@ -131,6 +135,79 @@ static void ClearRestoredState()
     if (pDbSpInfo) pDbSpInfo->Clear();
 }
 
+static bool ParseStrictInt32(std::string_view value, int& out)
+{
+    const auto parsed = ToIntegral<int32_t>(value);
+    if (!parsed) return false;
+    out = static_cast<int>(*parsed);
+    return true;
+}
+
+static bool ParseStrictUInt32(std::string_view value, uint32_t& out)
+{
+    const auto parsed = ToIntegral<uint32_t>(value);
+    if (!parsed) return false;
+    out = *parsed;
+    return true;
+}
+
+static bool ParseStrictUint256(std::string_view value, uint256& out)
+{
+    if (value.size() != 64 || !IsHex(value)) {
+        return false;
+    }
+    out = uint256S(std::string(value));
+    return true;
+}
+
+static bool ParseSpInfoFile(const fs::path& path,
+        std::vector<std::pair<uint32_t, CMPSPInfo::Entry>>& entries,
+        std::string& error)
+{
+    entries.clear();
+    std::ifstream file(path);
+    if (!file) {
+        error = "cannot open snapshot spinfo.dat";
+        return false;
+    }
+    std::string line;
+    while (std::getline(file, line)) {
+        line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+        if (line.empty() || line[0] == '!' || line[0] == '#') continue;
+        const size_t sp = line.find(' ');
+        if (sp == std::string::npos || sp == 0 || sp + 1 >= line.size()) {
+            error = "malformed spinfo.dat line";
+            return false;
+        }
+        uint32_t propertyId = 0;
+        if (!ParseStrictUInt32(std::string_view(line).substr(0, sp), propertyId) || propertyId == 0) {
+            error = "invalid property id in spinfo.dat";
+            return false;
+        }
+        const std::string_view hexPart = std::string_view(line).substr(sp + 1);
+        if (!IsHex(hexPart)) {
+            error = "invalid hex payload in spinfo.dat";
+            return false;
+        }
+        const std::vector<unsigned char> bytes = ParseHex(hexPart);
+        if (bytes.size() * 2 != hexPart.size()) {
+            error = "invalid hex payload length in spinfo.dat";
+            return false;
+        }
+        CMPSPInfo::Entry entry;
+        if (!StringToValue(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), entry)) {
+            error = "failed to decode smart property entry in spinfo.dat";
+            return false;
+        }
+        entries.emplace_back(propertyId, std::move(entry));
+    }
+    if (file.bad()) {
+        error = "I/O error while reading spinfo.dat";
+        return false;
+    }
+    return true;
+}
+
 bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::string& error)
 {
     std::ifstream file(dir / SNAPSHOT_MANIFEST_FILE);
@@ -151,21 +228,36 @@ bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::
         }
         const std::string key = line.substr(0, eq);
         const std::string value = line.substr(eq + 1);
-        try {
-            if (key == "format_version") manifest.format_version = std::stoi(value);
-            else if (key == "network") manifest.network = value;
-            else if (key == "cutover_height") manifest.cutover_height = std::stoi(value);
-            else if (key == "block_hash") manifest.block_hash = uint256S(value);
-            else if (key == "consensus_hash") manifest.consensus_hash = uint256S(value);
-            else if (key == "state_hash") manifest.state_hash = uint256S(value);
-            else if (key == "metadex_hash") manifest.metadex_hash = uint256S(value);
-            else if (key == "build_version") manifest.build_version = value;
-            else if (key == "genesis_block") manifest.genesis_block = std::stoi(value);
-            else if (key.rfind("file.", 0) == 0) manifest.file_sha256[key.substr(5)] = value;
-            else if (key.rfind("balances_hash.", 0) == 0) {
-                manifest.balances_hashes[static_cast<uint32_t>(std::stoul(key.substr(14)))] = uint256S(value);
-            }
-        } catch (const std::exception&) {
+        bool fieldOk = true;
+        if (key == "format_version") {
+            fieldOk = ParseStrictInt32(value, manifest.format_version);
+        } else if (key == "network") {
+            manifest.network = value;
+        } else if (key == "cutover_height") {
+            fieldOk = ParseStrictInt32(value, manifest.cutover_height);
+        } else if (key == "block_hash") {
+            fieldOk = ParseStrictUint256(value, manifest.block_hash);
+        } else if (key == "consensus_hash") {
+            fieldOk = ParseStrictUint256(value, manifest.consensus_hash);
+        } else if (key == "state_hash") {
+            fieldOk = ParseStrictUint256(value, manifest.state_hash);
+        } else if (key == "metadex_hash") {
+            fieldOk = ParseStrictUint256(value, manifest.metadex_hash);
+        } else if (key == "build_version") {
+            manifest.build_version = value;
+        } else if (key == "genesis_block") {
+            fieldOk = ParseStrictInt32(value, manifest.genesis_block);
+        } else if (key.rfind("file.", 0) == 0) {
+            fieldOk = (value.size() == 64 && IsHex(value));
+            if (fieldOk) manifest.file_sha256[key.substr(5)] = value;
+        } else if (key.rfind("balances_hash.", 0) == 0) {
+            uint32_t propId = 0;
+            uint256 balHash;
+            fieldOk = ParseStrictUInt32(std::string_view(key).substr(14), propId) &&
+                    ParseStrictUint256(value, balHash);
+            if (fieldOk) manifest.balances_hashes[propId] = balHash;
+        }
+        if (!fieldOk) {
             error = "malformed snapshot manifest value for " + key;
             return false;
         }
@@ -449,6 +541,13 @@ bool ImportSnapshot(const fs::path& dir, const uint256& oracleStateHash,
         error = "smart property database is not open";
         return false;
     }
+    // Parse and validate spinfo.dat completely in memory BEFORE clearing
+    // pDbSpInfo or mutating any in-memory state, so a malformed spinfo.dat
+    // fails closed without destroying existing live state.
+    std::vector<std::pair<uint32_t, CMPSPInfo::Entry>> spEntries;
+    if (!ParseSpInfoFile(dir / SNAPSHOT_SPINFO_FILE, spEntries, error)) {
+        return false;
+    }
     pDbSpInfo->Clear();
     for (int i = 0; i < NUM_FILETYPES; ++i) {
         const std::string name = PersistFileName(SNAPSHOT_FILE_PREFIX[i], manifest.block_hash);
@@ -458,29 +557,8 @@ bool ImportSnapshot(const fs::path& dir, const uint256& oracleStateHash,
             return false;
         }
     }
-    {
-        std::ifstream file(dir / SNAPSHOT_SPINFO_FILE);
-        std::string line;
-        bool ok = true;
-        while (std::getline(file, line)) {
-            if (line.empty() || line[0] == '!' || line[0] == '#') continue;
-            const size_t sp = line.find(' ');
-            if (sp == std::string::npos) { ok = false; break; }
-            try {
-                const uint32_t propertyId = static_cast<uint32_t>(std::stoul(line.substr(0, sp)));
-                const std::vector<unsigned char> bytes = ParseHex(line.substr(sp + 1));
-                CMPSPInfo::Entry entry;
-                if (!StringToValue(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), entry) ||
-                        !pDbSpInfo->RestoreSP(propertyId, entry, manifest.cutover_height)) {
-                    ok = false;
-                    break;
-                }
-            } catch (const std::exception&) {
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
+    for (const auto& [propertyId, entry] : spEntries) {
+        if (!pDbSpInfo->RestoreSP(propertyId, entry, manifest.cutover_height)) {
             error = "failed to restore smart property entries";
             ClearRestoredState();
             return false;
