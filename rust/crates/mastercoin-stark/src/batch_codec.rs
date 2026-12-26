@@ -16,7 +16,10 @@
 
 use crate::batch_air::WIDTH;
 use crate::config::{Challenge, ChallengeMmcs, StarkProof, Val, ValMmcs};
-use crate::params::NUM_RANDOM_CODEWORDS;
+use crate::params::{
+    BATCH_FRI_LOG_FINAL_POLY_LEN, BATCH_FRI_MAX_LOG_ARITY, BATCH_FRI_NUM_QUERIES,
+    NUM_RANDOM_CODEWORDS,
+};
 use mastercoin_ledger_core::{LedgerError, BABY_BEAR_P, MAX_STARK_BATCH_PROOF_BYTES};
 use p3_field::{BasedVectorSpace, PrimeField32};
 use p3_fri::{BatchMultiOpening, CommitPhaseMultiStep, FriProof};
@@ -32,6 +35,21 @@ const EXT_DEG: usize = 5;
 
 /// Salt elements per leaf in `ValMmcs` (`MerkleTreeHidingMmcs<..., 4>`).
 const HIDING_SALT_LEN: usize = 4;
+
+/// Strict structural decoder caps matching `BatchTransferAir` / `BATCH_FRI_*`
+/// so zero-width or oversized outer dimensions can never amplify heap allocations.
+const MAX_QUOTIENT_CHUNKS: usize = 16;
+const MAX_CHUNK_COLS: usize = 32;
+const MAX_RAND_ROUNDS: usize = 8;
+const MAX_RAND_MATS: usize = 16;
+const MAX_RAND_PTS: usize = 16;
+const MAX_RAND_VALS: usize = 256;
+const MAX_FRI_COMMIT_STEPS: usize = 32;
+const MAX_INPUT_BATCHES: usize = 16;
+const MAX_MATS_PER_BATCH: usize = 16;
+const MAX_MAT_WIDTH: usize = 256;
+const MAX_SIBLINGS_PER_QUERY: usize = 1 << BATCH_FRI_MAX_LOG_ARITY;
+const MAX_FINAL_POLY_LEN: usize = 1 << (BATCH_FRI_LOG_FINAL_POLY_LEN + 4);
 
 type Cap = MerkleCap<Val, [u8; 32]>;
 type HidingMultiProof = (Vec<Vec<Vec<Val>>>, PrunedMerklePaths<u8, 32>);
@@ -181,6 +199,12 @@ impl<'a> Reader<'a> {
     fn read_hiding_multiproof(&mut self) -> Result<HidingMultiProof, LedgerError> {
         let num_queries = self.read_u16()?;
         let num_mats = self.read_u8()?;
+        if num_queries > BATCH_FRI_NUM_QUERIES || num_mats > MAX_MATS_PER_BATCH {
+            return Err(LedgerError::InvalidStarkProof);
+        }
+        if num_queries > 0 && num_mats == 0 {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         let total_salts = num_queries
             .checked_mul(num_mats)
             .and_then(|x| x.checked_mul(HIDING_SALT_LEN))
@@ -400,6 +424,12 @@ pub fn decode_batch_proof(bytes: &[u8]) -> Result<StarkProof, LedgerError> {
 
     let num_chunks = r.read_u8()?;
     let chunk_cols = r.read_u8()?;
+    if num_chunks > MAX_QUOTIENT_CHUNKS
+        || chunk_cols > MAX_CHUNK_COLS
+        || (num_chunks > 0 && chunk_cols == 0)
+    {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     let total_q_evals = num_chunks
         .checked_mul(chunk_cols)
         .ok_or(LedgerError::InvalidStarkProof)?;
@@ -428,18 +458,30 @@ pub fn decode_batch_proof(bytes: &[u8]) -> Result<StarkProof, LedgerError> {
     };
 
     let num_rand_rounds = r.read_u8()?;
+    if num_rand_rounds > MAX_RAND_ROUNDS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_rand_rounds, 1)?;
     let mut rand_openings = Vec::with_capacity(num_rand_rounds);
     for _ in 0..num_rand_rounds {
         let num_mats = r.read_u8()?;
+        if num_mats > MAX_RAND_MATS {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         r.ensure_bytes(num_mats, 1)?;
         let mut round = Vec::with_capacity(num_mats);
         for _ in 0..num_mats {
             let num_pts = r.read_u8()?;
+            if num_pts > MAX_RAND_PTS {
+                return Err(LedgerError::InvalidStarkProof);
+            }
             r.ensure_bytes(num_pts, 1)?;
             let mut mat = Vec::with_capacity(num_pts);
             for _ in 0..num_pts {
                 let num_vals = r.read_u8()?;
+                if num_vals > MAX_RAND_VALS {
+                    return Err(LedgerError::InvalidStarkProof);
+                }
                 r.ensure_bytes(num_vals, EXT_DEG * 4)?;
                 let mut pt = Vec::with_capacity(num_vals);
                 for _ in 0..num_vals {
@@ -454,12 +496,18 @@ pub fn decode_batch_proof(bytes: &[u8]) -> Result<StarkProof, LedgerError> {
 
     let batch_pow_witness = r.read_val()?;
     let num_commits = r.read_u8()?;
+    if num_commits > MAX_FRI_COMMIT_STEPS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_commits, 32)?;
     let mut commit_phase_commits = Vec::with_capacity(num_commits);
     for _ in 0..num_commits {
         commit_phase_commits.push(r.read_cap()?);
     }
     let num_pows = r.read_u8()?;
+    if num_pows > MAX_FRI_COMMIT_STEPS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_pows, 4)?;
     let mut commit_pow_witnesses = Vec::with_capacity(num_pows);
     for _ in 0..num_pows {
@@ -467,17 +515,29 @@ pub fn decode_batch_proof(bytes: &[u8]) -> Result<StarkProof, LedgerError> {
     }
 
     let num_input_batches = r.read_u8()?;
+    if num_input_batches > MAX_INPUT_BATCHES {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_input_batches, 3)?;
     let mut input_openings: Vec<BatchMultiOpening<Val, ValMmcs>> =
         Vec::with_capacity(num_input_batches);
     for _ in 0..num_input_batches {
         let num_queries = r.read_u16()?;
         let num_mats = r.read_u8()?;
+        if num_queries > BATCH_FRI_NUM_QUERIES
+            || num_mats > MAX_MATS_PER_BATCH
+            || (num_queries > 0 && num_mats == 0)
+        {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         r.ensure_bytes(num_mats, 2)?;
         let mut mat_widths = Vec::with_capacity(num_mats);
         let mut row_vals_sum: usize = 0;
         for _ in 0..num_mats {
             let mw = r.read_u16()?;
+            if mw > MAX_MAT_WIDTH || (num_queries > 0 && mw == 0) {
+                return Err(LedgerError::InvalidStarkProof);
+            }
             row_vals_sum = row_vals_sum
                 .checked_add(mw)
                 .ok_or(LedgerError::InvalidStarkProof)?;
@@ -507,12 +567,21 @@ pub fn decode_batch_proof(bytes: &[u8]) -> Result<StarkProof, LedgerError> {
     }
 
     let num_commit_steps = r.read_u8()?;
+    if num_commit_steps > MAX_FRI_COMMIT_STEPS {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(num_commit_steps, 3)?;
     let mut commit_phase_openings: Vec<CommitPhaseMultiStep<Challenge, ChallengeMmcs>> =
         Vec::with_capacity(num_commit_steps);
     for _ in 0..num_commit_steps {
         let num_queries = r.read_u16()?;
         let sib_per_q = r.read_u8()?;
+        if num_queries > BATCH_FRI_NUM_QUERIES
+            || sib_per_q > MAX_SIBLINGS_PER_QUERY
+            || (num_queries > 0 && sib_per_q == 0)
+        {
+            return Err(LedgerError::InvalidStarkProof);
+        }
         let total_sibs = num_queries
             .checked_mul(sib_per_q)
             .ok_or(LedgerError::InvalidStarkProof)?;
@@ -533,6 +602,9 @@ pub fn decode_batch_proof(bytes: &[u8]) -> Result<StarkProof, LedgerError> {
     }
 
     let final_poly_len = r.read_u16()?;
+    if final_poly_len > MAX_FINAL_POLY_LEN {
+        return Err(LedgerError::InvalidStarkProof);
+    }
     r.ensure_bytes(final_poly_len, EXT_DEG * 4)?;
     let mut final_poly = Vec::with_capacity(final_poly_len);
     for _ in 0..final_poly_len {

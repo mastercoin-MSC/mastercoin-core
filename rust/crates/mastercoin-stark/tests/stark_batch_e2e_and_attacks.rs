@@ -637,6 +637,79 @@ fn attack_codec_fuzz_truncation_trailing_noncanonical_oversize_and_oom_refused()
     let mid = flipped.len() / 2;
     flipped[mid] ^= 0x01;
     assert!(verify_batch_stark_proof(net, &[root], &stmts, &flipped).is_err());
+
+    // Valid-header P3B2 zero-width OOM bombs (bypassing multiplicative ensure_bytes)
+    // must be rejected immediately without allocating huge nested Vecs.
+    let valid_prefix = || {
+        // magic(4) + degree_bits(1) + ood_pow(4) + 3 caps(96) + trace_local/next(2*WIDTH*20)
+        // + num_chunks=0(1) + chunk_cols=0(1) + random_evals(NUM_RANDOM_CODEWORDS*20)
+        // + num_rand_rounds=0(1) + batch_pow(4) + num_commits=0(1) + num_pows=0(1)
+        let mut b = Vec::new();
+        b.extend_from_slice(b"P3B2");
+        b.push(10); // degree_bits
+        b.extend_from_slice(&0u32.to_le_bytes()); // ood_pow
+        b.extend_from_slice(&[0u8; 32 * 3]); // 3 caps
+        // trace_local + trace_next: use the exact prefix bytes from a real proof up to num_chunks
+        let trace_evals_end = 4 + 1 + 4 + 96 + (mastercoin_stark::batch_air::WIDTH * 2 * 20);
+        b.extend_from_slice(&proof[4 + 1 + 4 + 96..trace_evals_end]);
+        b.push(0); // num_chunks = 0
+        b.push(0); // chunk_cols = 0
+        b.extend_from_slice(&vec![0u8; mastercoin_stark::params::NUM_RANDOM_CODEWORDS * 20]);
+        b.push(0); // num_rand_rounds = 0
+        b.extend_from_slice(&0u32.to_le_bytes()); // batch_pow_witness
+        b.push(0); // num_commits = 0
+        b.push(0); // num_pows = 0
+        b
+    };
+
+    // Bomb 1: input_openings zero-width bomb (num_queries=65535, num_mats=255, mat_widths=[0; 255]).
+    let mut bomb_input = valid_prefix();
+    bomb_input.push(1); // num_input_batches = 1
+    bomb_input.extend_from_slice(&u16::MAX.to_le_bytes()); // num_queries = 65535
+    bomb_input.push(255); // num_mats = 255
+    bomb_input.extend_from_slice(&[0u8; 255 * 2]); // mat_widths = [0u16; 255]
+    bomb_input.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_batch_proof(&bomb_input).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
+
+    // Bomb 2: input_openings with valid num_queries=26, num_mats=1, mat_widths=[0] (zero inner width).
+    let mut bomb_input_zero_w = valid_prefix();
+    bomb_input_zero_w.push(1); // num_input_batches = 1
+    bomb_input_zero_w.extend_from_slice(&26u16.to_le_bytes()); // num_queries = 26
+    bomb_input_zero_w.push(1); // num_mats = 1
+    bomb_input_zero_w.extend_from_slice(&0u16.to_le_bytes()); // mat_widths = [0]
+    bomb_input_zero_w.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_batch_proof(&bomb_input_zero_w).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
+
+    // Bomb 3: commit_phase_openings zero-sibling bomb (num_queries=65535, sib_per_q=0).
+    let mut bomb_commit = valid_prefix();
+    bomb_commit.push(0); // num_input_batches = 0
+    bomb_commit.push(1); // num_commit_steps = 1
+    bomb_commit.extend_from_slice(&u16::MAX.to_le_bytes()); // num_queries = 65535
+    bomb_commit.push(0); // sib_per_q = 0
+    bomb_commit.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_batch_proof(&bomb_commit).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
+
+    // Bomb 4: read_hiding_multiproof zero-mats bomb (num_queries=65535, num_mats=0).
+    let mut bomb_hiding = valid_prefix();
+    bomb_hiding.push(1); // num_input_batches = 1
+    bomb_hiding.extend_from_slice(&0u16.to_le_bytes()); // input num_queries = 0
+    bomb_hiding.push(0); // input num_mats = 0
+    bomb_hiding.extend_from_slice(&u16::MAX.to_le_bytes()); // hiding num_queries = 65535
+    bomb_hiding.push(0); // hiding num_mats = 0
+    bomb_hiding.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        decode_batch_proof(&bomb_hiding).err(),
+        Some(LedgerError::InvalidStarkProof)
+    );
 }
 
 #[test]
