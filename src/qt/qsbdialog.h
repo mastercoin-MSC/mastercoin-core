@@ -33,7 +33,7 @@ class QsbDialog : public QWidget
 
 public:
     explicit QsbDialog(QWidget* parent = nullptr);
-    ~QsbDialog() override = default;
+    ~QsbDialog() override;
 
     void setWalletModel(WalletModel* model);
 

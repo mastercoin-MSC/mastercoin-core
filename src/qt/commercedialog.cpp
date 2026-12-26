@@ -4,6 +4,8 @@
 
 #include <qt/commercedialog.h>
 
+#include <univalue.h>
+
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QFormLayout>
@@ -25,6 +27,9 @@
 #include <QUrlQuery>
 #include <QVBoxLayout>
 
+#include <cstdint>
+#include <limits>
+
 namespace {
 constexpr int kSponsorTimeoutMs = 15000;
 
@@ -38,13 +43,39 @@ void attachTimeout(QNetworkReply* reply, int timeoutMs)
 
 bool CommerceDialog::isLocalhostUrl(const QUrl& url)
 {
-    if (!url.isValid()) return false;
+    if (!url.isValid() || url.isRelative()) return false;
+    if (!url.userInfo().isEmpty() || !url.query().isEmpty() || !url.fragment().isEmpty()) {
+        return false;
+    }
+    const QString path = url.path();
+    if (!path.isEmpty() && path != QStringLiteral("/")) {
+        return false;
+    }
     const QString scheme = url.scheme().toLower();
     if (scheme != QStringLiteral("http")) return false;
     const QString host = url.host().toLower();
     return host == QStringLiteral("127.0.0.1") ||
            host == QStringLiteral("localhost") ||
            host == QStringLiteral("::1");
+}
+
+QByteArray CommerceDialog::buildEscrowDraftPayload(int propertyId,
+                                                   qulonglong amount,
+                                                   const QString& buyerPk,
+                                                   const QString& sellerPk,
+                                                   const QString& agentPk,
+                                                   const QString& mode)
+{
+    UniValue payload(UniValue::VOBJ);
+    payload.pushKV("topology", "2of3");
+    payload.pushKV("property_id", propertyId);
+    payload.pushKV("amount", static_cast<uint64_t>(amount));
+    payload.pushKV("buyer_pubkey", buyerPk.trimmed().toStdString());
+    payload.pushKV("seller_pubkey", sellerPk.trimmed().toStdString());
+    payload.pushKV("agent_pubkey", agentPk.trimmed().toStdString());
+    payload.pushKV("mode", mode.toStdString());
+    const std::string json = payload.write();
+    return QByteArray(json.data(), static_cast<int>(json.size()));
 }
 
 CommerceDialog::CommerceDialog(QWidget* parent)
@@ -85,6 +116,7 @@ CommerceDialog::CommerceDialog(QWidget* parent)
     connLayout->addRow(QString(), btnRow);
 
     m_statusLabel = new QLabel(tr("Idle — start `mastercoin-sponsor` locally and click Refresh Status."), connGroup);
+    m_statusLabel->setTextFormat(Qt::PlainText);
     m_statusLabel->setWordWrap(true);
     connLayout->addRow(tr("Status:"), m_statusLabel);
 
@@ -194,6 +226,7 @@ void CommerceDialog::onRefreshStatusClicked()
     QUrl url = base;
     url.setPath(QStringLiteral("/api/v1/status"));
     QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     setStatus(tr("Querying %1...").arg(url.toString()));
     QNetworkReply* reply = m_nam->get(req);
     attachTimeout(reply, kSponsorTimeoutMs);
@@ -239,6 +272,7 @@ void CommerceDialog::onSimulateQuoteClicked()
     url.setQuery(q);
 
     QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
 
     setStatus(tr("Simulating 128-bit MetaDEx quote..."));
     QNetworkReply* reply = m_nam->get(req);
@@ -264,27 +298,27 @@ void CommerceDialog::onDraftEscrowClicked()
 
     bool okAmt = false;
     const qulonglong amt = m_escrowAmtEdit->text().trimmed().toULongLong(&okAmt);
-    if (!okAmt || amt == 0) {
-        setStatus(tr("Enter a positive integer escrow amount."), true);
+    if (!okAmt || amt == 0 || amt > static_cast<qulonglong>(std::numeric_limits<qint64>::max())) {
+        setStatus(tr("Enter a positive integer escrow amount (<= 9223372036854775807 base units)."), true);
         return;
     }
 
-    QJsonObject payload;
-    payload.insert(QStringLiteral("topology"), QStringLiteral("2of3"));
-    payload.insert(QStringLiteral("property_id"), m_escrowPropSpin->value());
-    payload.insert(QStringLiteral("amount"), static_cast<double>(amt));
-    payload.insert(QStringLiteral("buyer_pubkey"), m_buyerPkEdit->text().trimmed());
-    payload.insert(QStringLiteral("seller_pubkey"), m_sellerPkEdit->text().trimmed());
-    payload.insert(QStringLiteral("agent_pubkey"), m_agentPkEdit->text().trimmed());
-    payload.insert(QStringLiteral("mode"), m_escrowModeCombo->currentText());
+    const QByteArray body = buildEscrowDraftPayload(
+        m_escrowPropSpin->value(),
+        amt,
+        m_buyerPkEdit->text(),
+        m_sellerPkEdit->text(),
+        m_agentPkEdit->text(),
+        m_escrowModeCombo->currentText());
 
     QUrl url = base;
     url.setPath(QStringLiteral("/api/v1/escrow/draft"));
     QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
 
     setStatus(tr("Building unsigned 2-of-3 escrow draft..."));
-    QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QNetworkReply* reply = m_nam->post(req, body);
     attachTimeout(reply, kSponsorTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();

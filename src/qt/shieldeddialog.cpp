@@ -8,6 +8,8 @@
 #include <hash.h>
 #include <qt/guiutil.h>
 #include <qt/qrimagewidget.h>
+#include <support/cleanse.h>
+#include <univalue.h>
 #include <util/strencodings.h>
 
 #include <QApplication>
@@ -48,12 +50,77 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
 namespace {
 constexpr int kRequestTimeoutMs = 15000;
+constexpr int kRecoveryClipboardClearMs = 60 * 1000;
 constexpr char kShieldedBech32Alphabet[] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+void cleanseQString(QString& s)
+{
+    if (!s.isEmpty()) {
+        memory_cleanse(s.data(), static_cast<size_t>(s.size()) * sizeof(QChar));
+    }
+    s.clear();
+}
+
+void cleanseQByteArray(QByteArray& b)
+{
+    if (!b.isEmpty()) {
+        memory_cleanse(b.data(), static_cast<size_t>(b.size()));
+    }
+    b.clear();
+}
+
+void cleanseStdString(std::string& s)
+{
+    if (!s.empty()) {
+        memory_cleanse(&s[0], s.size());
+    }
+    s.clear();
+}
+
+bool parseStrictUint64FromUniValue(const UniValue& v, quint64& out)
+{
+    std::string raw;
+    if (v.isNum()) {
+        raw = v.getValStr();
+    } else if (v.isStr()) {
+        raw = v.get_str();
+    } else {
+        return false;
+    }
+    if (raw.empty()) return false;
+    for (unsigned char c : raw) {
+        if (!std::isdigit(c)) return false;
+    }
+    uint64_t parsed = 0;
+    const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+    if (ec != std::errc{} || ptr != raw.data() + raw.size()) {
+        return false;
+    }
+    out = static_cast<quint64>(parsed);
+    return true;
+}
+
+QNetworkRequest prepareLocalRequest(const QUrl& url, const QString& token, bool isJson = false)
+{
+    QNetworkRequest req(url);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    if (isJson) {
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    }
+    QString authStr = QStringLiteral("Bearer %1").arg(token);
+    QByteArray authBytes = authStr.toUtf8();
+    req.setRawHeader("Authorization", authBytes);
+    cleanseQByteArray(authBytes);
+    cleanseQString(authStr);
+    return req;
+}
 constexpr uint8_t kShieldedAddrVersion = 1;
 constexpr size_t kSpendPkBytes = 33;
 constexpr size_t kX25519PkBytes = 32;
@@ -139,13 +206,77 @@ QString findSiblingBinary(const QString& baseName)
 
 bool ShieldedDialog::isLocalhostUrl(const QUrl& url)
 {
-    if (!url.isValid()) return false;
+    if (!url.isValid() || url.isRelative()) return false;
+    if (!url.userInfo().isEmpty() || !url.query().isEmpty() || !url.fragment().isEmpty()) {
+        return false;
+    }
     const QString scheme = url.scheme().toLower();
     if (scheme != QStringLiteral("http")) return false;
     const QString host = url.host().toLower();
     return host == QStringLiteral("127.0.0.1") ||
            host == QStringLiteral("localhost") ||
            host == QStringLiteral("::1");
+}
+
+bool ShieldedDialog::isValidBearerToken(const QString& token)
+{
+    if (token.isEmpty()) return false;
+    for (const QChar c : token) {
+        const ushort u = c.unicode();
+        if (u < 0x20 || u == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ShieldedDialog::parseBalancesJson(const QByteArray& data,
+                                       QList<QPair<QString, quint64>>& balancesOut,
+                                       int& noteCountOut)
+{
+    balancesOut.clear();
+    noteCountOut = 0;
+    UniValue doc;
+    if (!doc.read(data.constData(), static_cast<size_t>(data.size())) || !doc.isObject()) {
+        return false;
+    }
+    const UniValue& countVal = find_value(doc, "owned_note_count");
+    quint64 parsedCount = 0;
+    if (parseStrictUint64FromUniValue(countVal, parsedCount) &&
+        parsedCount <= static_cast<quint64>(std::numeric_limits<int>::max())) {
+        noteCountOut = static_cast<int>(parsedCount);
+    }
+    const UniValue& balances = find_value(doc, "balances");
+    if (balances.isObject()) {
+        const std::vector<std::string>& keys = balances.getKeys();
+        const std::vector<UniValue>& vals = balances.getValues();
+        for (size_t i = 0; i < keys.size() && i < vals.size(); ++i) {
+            quint64 amt = 0;
+            if (!parseStrictUint64FromUniValue(vals[i], amt)) {
+                return false;
+            }
+            balancesOut.append(qMakePair(QString::fromStdString(keys[i]), amt));
+        }
+    }
+    return true;
+}
+
+QByteArray ShieldedDialog::buildSendRequestPayload(const QString& spendPkHex,
+                                                   const QString& x25519PkHex,
+                                                   const QString& mlkem768EkHex,
+                                                   int assetId,
+                                                   quint64 amount,
+                                                   const QString& memo)
+{
+    UniValue payload(UniValue::VOBJ);
+    payload.pushKV("spend_pk", spendPkHex.toStdString());
+    payload.pushKV("x25519_pk", x25519PkHex.toStdString());
+    payload.pushKV("mlkem768_ek", mlkem768EkHex.toStdString());
+    payload.pushKV("asset_id", assetId);
+    payload.pushKV("amount", static_cast<uint64_t>(amount));
+    payload.pushKV("memo", memo.toStdString());
+    const std::string json = payload.write();
+    return QByteArray(json.data(), static_cast<int>(json.size()));
 }
 
 QString ShieldedDialog::generateLoopbackTokenHex()
@@ -159,7 +290,11 @@ QString ShieldedDialog::generateLoopbackTokenHex()
         raw[i * 4 + 2] = static_cast<char>((w >> 8) & 0xff);
         raw[i * 4 + 3] = static_cast<char>(w & 0xff);
     }
-    return QString::fromLatin1(raw.toHex());
+    QByteArray hexBytes = raw.toHex();
+    QString token = QString::fromLatin1(hexBytes);
+    cleanseQByteArray(raw);
+    cleanseQByteArray(hexBytes);
+    return token;
 }
 
 bool ShieldedDialog::encodeUnifiedAddress(const QString& spendPkHex,
@@ -404,11 +539,27 @@ void ShieldedDialog::setUnifiedAddressForDisplay(const QString& unifiedAddr)
 
 ShieldedDialog::~ShieldedDialog()
 {
-    if (m_daemonProc && m_daemonProc->state() != QProcess::NotRunning) {
-        m_daemonProc->terminate();
-        if (!m_daemonProc->waitForFinished(1500)) {
-            m_daemonProc->kill();
-            m_daemonProc->waitForFinished(1000);
+    if (m_tokenEdit) {
+        QString tok = m_tokenEdit->text();
+        cleanseQString(tok);
+        m_tokenEdit->clear();
+    }
+    if (m_auditKeyDisplay) {
+        QString ak = m_auditKeyDisplay->toPlainText();
+        cleanseQString(ak);
+        m_auditKeyDisplay->clear();
+    }
+    if (m_daemonProc) {
+        QProcessEnvironment cleanEnv = m_daemonProc->processEnvironment();
+        cleanEnv.remove(QStringLiteral("MASTERCOIN_SHIELDED_TOKEN_HEX"));
+        cleanEnv.remove(QStringLiteral("MASTERCOIN_SHIELDED_PASSPHRASE"));
+        m_daemonProc->setProcessEnvironment(cleanEnv);
+        if (m_daemonProc->state() != QProcess::NotRunning) {
+            m_daemonProc->terminate();
+            if (!m_daemonProc->waitForFinished(1500)) {
+                m_daemonProc->kill();
+                m_daemonProc->waitForFinished(1000);
+            }
         }
     }
 }
@@ -485,10 +636,12 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     connLayout->addRow(QString(), connBtnRow);
 
     m_statusLabel = new QLabel(tr("Idle — click Start Local Daemon (zero-config) or connect to an existing local wallet."), connGroup);
+    m_statusLabel->setTextFormat(Qt::PlainText);
     m_statusLabel->setWordWrap(true);
     connLayout->addRow(tr("Status:"), m_statusLabel);
 
     m_backupStatusLabel = new QLabel(tr("Backup status: not yet checked — click Refresh after connecting."), connGroup);
+    m_backupStatusLabel->setTextFormat(Qt::PlainText);
     m_backupStatusLabel->setWordWrap(true);
     connLayout->addRow(tr("Persistence:"), m_backupStatusLabel);
     mainLayout->addWidget(connGroup);
@@ -535,6 +688,7 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     auto* balGroup = new QGroupBox(tr("Shielded Balances"), content);
     auto* balLayout = new QVBoxLayout(balGroup);
     m_noteCountLabel = new QLabel(tr("Owned shielded notes: 0"), balGroup);
+    m_noteCountLabel->setTextFormat(Qt::PlainText);
     balLayout->addWidget(m_noteCountLabel);
 
     m_balancesTable = new QTableWidget(0, 2, balGroup);
@@ -566,6 +720,7 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     sendLayout->addRow(tr("Amount:"), m_amountEdit);
     m_amountHintLabel = new QLabel(tr("Enter an amount with up to 8 decimal places (e.g. 1.25 = 125000000 base units)."), sendGroup);
     m_amountHintLabel->setObjectName(QStringLiteral("shieldedAmountHint"));
+    m_amountHintLabel->setTextFormat(Qt::PlainText);
     m_amountHintLabel->setWordWrap(true);
     sendLayout->addRow(QString(), m_amountHintLabel);
     connect(m_amountEdit, &QLineEdit::textChanged, this, &ShieldedDialog::onAmountTextChanged);
@@ -578,6 +733,7 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     sendLayout->addRow(QString(), m_sendBtn);
 
     m_sendResultLabel = new QLabel(sendGroup);
+    m_sendResultLabel->setTextFormat(Qt::PlainText);
     m_sendResultLabel->setWordWrap(true);
     m_sendResultLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     sendLayout->addRow(tr("Transfer Digest:"), m_sendResultLabel);
@@ -692,29 +848,39 @@ void ShieldedDialog::onToggleDaemonClicked()
     if (token.isEmpty()) {
         token = generateLoopbackTokenHex();
         m_tokenEdit->setText(token);
+    } else if (!isValidBearerToken(token)) {
+        cleanseQString(token);
+        setStatus(tr("Refused: Bearer token must not contain newlines or control characters."), true);
+        return;
     }
 
     const QString bindAddr = QStringLiteral("%1:%2").arg(base.host()).arg(base.port(18710));
     QStringList args{
         QStringLiteral("--bind"), bindAddr,
         QStringLiteral("--pool"), QStringLiteral("127.0.0.1:18700"),
-        QStringLiteral("--token-hex"), token,
         QStringLiteral("--network"), activeShieldedNetworkName()
     };
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    // Pass Bearer token via process environment (never in CLI argv / ps table).
+    env.insert(QStringLiteral("MASTERCOIN_SHIELDED_TOKEN_HEX"), token);
+    QString pass;
     const QString walletFile = m_walletFileEdit->text().trimmed();
     if (!walletFile.isEmpty()) {
         bool okPass = false;
         const QString prompt = QFileInfo::exists(walletFile)
             ? tr("Enter passphrase to unlock existing encrypted wallet:\n%1").arg(walletFile)
             : tr("Choose a strong passphrase (min 8 chars) to encrypt new wallet:\n%1").arg(walletFile);
-        const QString pass = QInputDialog::getText(
+        pass = QInputDialog::getText(
             this, tr("Shielded Wallet Passphrase"), prompt, QLineEdit::Password, QString(), &okPass);
         if (!okPass || pass.isEmpty()) {
+            cleanseQString(pass);
+            cleanseQString(token);
             setStatus(tr("Cancelled starting local daemon (passphrase required for encrypted .mcw file)."), true);
             return;
         }
         if (!QFileInfo::exists(walletFile) && pass.size() < 8) {
+            cleanseQString(pass);
+            cleanseQString(token);
             setStatus(tr("New encrypted wallet passphrase must be at least 8 characters."), true);
             return;
         }
@@ -727,6 +893,13 @@ void ShieldedDialog::onToggleDaemonClicked()
 
     m_daemonProc->setProcessEnvironment(env);
     m_daemonProc->start(bin, args);
+    // Immediately scrub secrets from QProcess's stored environment and local buffers
+    // (already-spawned child received its own envp).
+    env.remove(QStringLiteral("MASTERCOIN_SHIELDED_TOKEN_HEX"));
+    env.remove(QStringLiteral("MASTERCOIN_SHIELDED_PASSPHRASE"));
+    m_daemonProc->setProcessEnvironment(env);
+    cleanseQString(pass);
+    cleanseQString(token);
     if (!m_daemonProc->waitForStarted(3000)) {
         setStatus(tr("Failed to start %1: %2").arg(bin, m_daemonProc->errorString()), true);
         return;
@@ -749,6 +922,11 @@ bool ShieldedDialog::validateEndpoint(QUrl& baseOut, QString& tokenOut)
         setStatus(tr("Enter the Bearer token (--token-hex) or click Start Local Daemon."), true);
         return false;
     }
+    if (!isValidBearerToken(tokenOut)) {
+        cleanseQString(tokenOut);
+        setStatus(tr("Refused: Bearer token must not contain newlines or control characters."), true);
+        return false;
+    }
     return true;
 }
 
@@ -767,6 +945,7 @@ void ShieldedDialog::onRefreshClicked()
     fetchStatus(base, token);
     fetchAddress(base, token);
     fetchBalances(base, token);
+    cleanseQString(token);
 }
 
 void ShieldedDialog::onSyncClicked()
@@ -777,18 +956,17 @@ void ShieldedDialog::onSyncClicked()
 
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/sync"));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token, /*isJson=*/true);
 
     setStatus(tr("Syncing shielded notes from pool..."));
     QNetworkReply* reply = m_nam->post(req, QByteArray("{}"));
     attachTimeout(reply, kRequestTimeoutMs);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() mutable {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
         reply->deleteLater();
         if (err != QNetworkReply::NoError) {
+            cleanseQString(token);
             setStatus(tr("Sync failed: %1").arg(QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data)), true);
             return;
         }
@@ -797,15 +975,16 @@ void ShieldedDialog::onSyncClicked()
         setStatus(tr("Pool synced cleanly (+%1 new notes).").arg(newNotes));
         fetchAddress(base, token);
         fetchBalances(base, token);
+        cleanseQString(token);
     });
+    cleanseQString(token);
 }
 
 void ShieldedDialog::fetchAddress(const QUrl& base, const QString& token)
 {
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/address"));
-    QNetworkRequest req(url);
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token);
 
     QNetworkReply* reply = m_nam->get(req);
     attachTimeout(reply, kRequestTimeoutMs);
@@ -837,8 +1016,7 @@ void ShieldedDialog::fetchBalances(const QUrl& base, const QString& token)
 {
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/balance"));
-    QNetworkRequest req(url);
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token);
 
     QNetworkReply* reply = m_nam->get(req);
     attachTimeout(reply, kRequestTimeoutMs);
@@ -850,24 +1028,26 @@ void ShieldedDialog::fetchBalances(const QUrl& base, const QString& token)
             setStatus(tr("Balance fetch failed: %1").arg(QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data)), true);
             return;
         }
-        const QJsonObject obj = QJsonDocument::fromJson(data).object();
-        const QJsonObject balances = obj.value(QStringLiteral("balances")).toObject();
-        const int noteCount = obj.value(QStringLiteral("owned_note_count")).toInt(0);
+        QList<QPair<QString, quint64>> balances;
+        int noteCount = 0;
+        if (!parseBalancesJson(data, balances, noteCount)) {
+            setStatus(tr("Balance response contained invalid JSON or out-of-range integer."), true);
+            return;
+        }
         populateBalancesTable(balances, noteCount);
         setStatus(tr("Connected — %1 owned shielded notes.").arg(noteCount));
     });
 }
 
-void ShieldedDialog::populateBalancesTable(const QJsonObject& balancesObj, int noteCount)
+void ShieldedDialog::populateBalancesTable(const QList<QPair<QString, quint64>>& balances, int noteCount)
 {
     m_noteCountLabel->setText(tr("Owned shielded notes: %1").arg(noteCount));
     m_balancesTable->setRowCount(0);
     int row = 0;
-    for (auto it = balancesObj.constBegin(); it != balancesObj.constEnd(); ++it) {
+    for (const auto& entry : balances) {
         m_balancesTable->insertRow(row);
-        m_balancesTable->setItem(row, 0, new QTableWidgetItem(it.key()));
-        const QString balStr = QString::number(static_cast<qulonglong>(it.value().toDouble()));
-        m_balancesTable->setItem(row, 1, new QTableWidgetItem(balStr));
+        m_balancesTable->setItem(row, 0, new QTableWidgetItem(entry.first));
+        m_balancesTable->setItem(row, 1, new QTableWidgetItem(QString::number(entry.second)));
         ++row;
     }
 }
@@ -925,51 +1105,54 @@ void ShieldedDialog::onSendClicked()
             mlkem768EkHex,
             addrErr,
             activeShieldedHrp())) {
+        cleanseQString(token);
         setStatus(addrErr, true);
         return;
     }
     quint64 amount = 0;
     QString amtErr;
     if (!parseDecimalToAtomic(m_amountEdit->text(), amount, amtErr)) {
+        cleanseQString(token);
         if (m_amountHintLabel) { m_amountHintLabel->setText(amtErr); m_amountHintLabel->setStyleSheet(QStringLiteral("color: #c62828;")); }
         setStatus(amtErr, true);
         return;
     }
     if (amount == 0) {
+        cleanseQString(token);
         const QString msg = tr("Amount must be greater than zero (e.g. 1.25).");
         if (m_amountHintLabel) { m_amountHintLabel->setText(msg); m_amountHintLabel->setStyleSheet(QStringLiteral("color: #c62828;")); }
         setStatus(msg, true);
         return;
     }
     if (amount > static_cast<quint64>(std::numeric_limits<qint64>::max())) {
+        cleanseQString(token);
         const QString msg = tr("Amount is too large.");
         if (m_amountHintLabel) { m_amountHintLabel->setText(msg); m_amountHintLabel->setStyleSheet(QStringLiteral("color: #c62828;")); }
         setStatus(msg, true);
         return;
     }
 
-    QJsonObject payload;
-    payload.insert(QStringLiteral("spend_pk"), spendPkHex);
-    payload.insert(QStringLiteral("x25519_pk"), x25519PkHex);
-    payload.insert(QStringLiteral("mlkem768_ek"), mlkem768EkHex);
-    payload.insert(QStringLiteral("asset_id"), m_assetIdSpin->value());
-    payload.insert(QStringLiteral("amount"), static_cast<qint64>(amount));
-    payload.insert(QStringLiteral("memo"), m_memoEdit->text());
+    const QByteArray body = buildSendRequestPayload(
+        spendPkHex,
+        x25519PkHex,
+        mlkem768EkHex,
+        m_assetIdSpin->value(),
+        amount,
+        m_memoEdit->text());
 
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/send"));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token, /*isJson=*/true);
 
     setStatus(tr("Generating 64-bit Bulletproof + Triptych proof and submitting to pool..."));
-    QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QNetworkReply* reply = m_nam->post(req, body);
     attachTimeout(reply, 60000);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() mutable {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
         reply->deleteLater();
         if (err != QNetworkReply::NoError) {
+            cleanseQString(token);
             setStatus(tr("Private send failed: %1").arg(QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data)), true);
             return;
         }
@@ -978,7 +1161,9 @@ void ShieldedDialog::onSendClicked()
         m_sendResultLabel->setText(digest.isEmpty() ? QString::fromUtf8(data) : digest);
         setStatus(tr("Private transfer accepted by shielded pool."));
         fetchBalances(base, token);
+        cleanseQString(token);
     });
+    cleanseQString(token);
 }
 
 void ShieldedDialog::onExportAuditKeyClicked()
@@ -995,24 +1180,30 @@ void ShieldedDialog::onExportAuditKeyClicked()
            "Continue?"),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
-    if (confirm != QMessageBox::Yes) return;
+    if (confirm != QMessageBox::Yes) {
+        cleanseQString(token);
+        return;
+    }
 
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/audit-key"));
-    QNetworkRequest req(url);
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token);
+    cleanseQString(token);
 
     QNetworkReply* reply = m_nam->get(req);
     attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        const QByteArray data = reply->readAll();
+        QByteArray data = reply->readAll();
         const auto err = reply->error();
         reply->deleteLater();
         if (err != QNetworkReply::NoError) {
-            setStatus(tr("Audit key export failed: %1").arg(QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data)), true);
+            const QString errMsg = QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data);
+            cleanseQByteArray(data);
+            setStatus(tr("Audit key export failed: %1").arg(errMsg), true);
             return;
         }
         m_auditKeyDisplay->setPlainText(QString::fromUtf8(data));
+        cleanseQByteArray(data);
         setStatus(tr("Read-only auditor view key exported."));
     });
 }
@@ -1021,8 +1212,7 @@ void ShieldedDialog::fetchStatus(const QUrl& base, const QString& token)
 {
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/status"));
-    QNetworkRequest req(url);
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token);
 
     QNetworkReply* reply = m_nam->get(req);
     attachTimeout(reply, kRequestTimeoutMs);
@@ -1060,45 +1250,67 @@ void ShieldedDialog::onBackupWalletClicked()
     if (!validateEndpoint(base, token)) return;
 
     bool ok1 = false;
-    const QString pass1 = QInputDialog::getText(
+    QString pass1 = QInputDialog::getText(
         this,
         tr("Encrypt Shielded Wallet Backup (.mcw)"),
         tr("Enter a strong passphrase (min 8 characters) to encrypt your MCW1 backup file:"),
         QLineEdit::Password,
         QString(),
         &ok1);
-    if (!ok1) return;
+    if (!ok1) {
+        cleanseQString(pass1);
+        cleanseQString(token);
+        return;
+    }
     if (pass1.size() < 8) {
+        cleanseQString(pass1);
+        cleanseQString(token);
         setStatus(tr("Backup passphrase must be at least 8 characters."), true);
         return;
     }
 
     bool ok2 = false;
-    const QString pass2 = QInputDialog::getText(
+    QString pass2 = QInputDialog::getText(
         this,
         tr("Confirm Backup Passphrase"),
         tr("Re-enter the backup passphrase to confirm:"),
         QLineEdit::Password,
         QString(),
         &ok2);
-    if (!ok2) return;
+    if (!ok2) {
+        cleanseQString(pass1);
+        cleanseQString(pass2);
+        cleanseQString(token);
+        return;
+    }
     if (pass1 != pass2) {
+        cleanseQString(pass1);
+        cleanseQString(pass2);
+        cleanseQString(token);
         setStatus(tr("Backup passphrases do not match."), true);
         return;
     }
+    cleanseQString(pass2);
 
-    QJsonObject payload;
-    payload.insert(QStringLiteral("passphrase"), pass1);
-    payload.insert(QStringLiteral("confirm"), true);
+    UniValue payload(UniValue::VOBJ);
+    std::string passStd = pass1.toStdString();
+    cleanseQString(pass1);
+    payload.pushKV("passphrase", passStd);
+    payload.pushKV("confirm", true);
+    cleanseStdString(passStd);
+    std::string payloadJson = payload.write();
+    payload.clear();
+    QByteArray body(payloadJson.data(), static_cast<int>(payloadJson.size()));
+    cleanseStdString(payloadJson);
 
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/backup"));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token, /*isJson=*/true);
+    cleanseQString(token);
 
     setStatus(tr("Encrypting MCW1 shielded wallet backup (100,000-round SHA3-256 KDF)..."));
-    QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QNetworkReply* reply = m_nam->post(req, body);
+    cleanseQByteArray(body);
     attachTimeout(reply, 30000);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
@@ -1142,11 +1354,14 @@ void ShieldedDialog::onBackupWalletClicked()
         setStatus(tr("Saved encrypted MCW1 backup (%1 bytes, fingerprint %2) to %3.")
                       .arg(rawMcw.size())
                       .arg(fp, savePath));
-        QMessageBox::information(
-            this,
-            tr("Shielded Backup Saved"),
+        QMessageBox savedBox(this);
+        savedBox.setIcon(QMessageBox::Information);
+        savedBox.setTextFormat(Qt::PlainText);
+        savedBox.setWindowTitle(tr("Shielded Backup Saved"));
+        savedBox.setText(
             tr("Encrypted MCW1 backup saved to:\n%1\n\nSeed Fingerprint: %2\nSHA-256: %3\n\nStore this file and remember your passphrase offline.")
                 .arg(savePath, fp, sha));
+        savedBox.exec();
     });
 }
 
@@ -1163,37 +1378,44 @@ void ShieldedDialog::onShowRecoveryCodeClicked()
            "Make sure nobody is looking at your screen and store it offline.\n\nReveal now?"),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
-    if (confirm != QMessageBox::Yes) return;
+    if (confirm != QMessageBox::Yes) {
+        cleanseQString(token);
+        return;
+    }
 
     QJsonObject payload;
     payload.insert(QStringLiteral("confirm_reveal_secret"), true);
 
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/export-seed"));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token, /*isJson=*/true);
+    cleanseQString(token);
 
     QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
     attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        const QByteArray data = reply->readAll();
+        QByteArray data = reply->readAll();
         const auto err = reply->error();
         reply->deleteLater();
         if (err != QNetworkReply::NoError) {
-            setStatus(tr("Export recovery code failed: %1").arg(QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data)), true);
+            const QString errMsg = QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data);
+            cleanseQByteArray(data);
+            setStatus(tr("Export recovery code failed: %1").arg(errMsg), true);
             return;
         }
         const QJsonObject obj = QJsonDocument::fromJson(data).object();
-        const QString code = obj.value(QStringLiteral("recovery_code")).toString();
-        const QString seedHex = obj.value(QStringLiteral("seed_hex")).toString();
+        cleanseQByteArray(data);
+        QString code = obj.value(QStringLiteral("recovery_code")).toString();
+        QString seedHex = obj.value(QStringLiteral("seed_hex")).toString();
         const QString fp = obj.value(QStringLiteral("seed_fingerprint")).toString();
         if (code.isEmpty()) {
+            cleanseQString(seedHex);
             setStatus(tr("Daemon did not return a recovery code."), true);
             return;
         }
         QMessageBox box(this);
         box.setIcon(QMessageBox::Warning);
+        box.setTextFormat(Qt::PlainText);
         box.setWindowTitle(tr("Private Shielded Recovery Code (Keep Offline!)"));
         box.setText(tr("Write down this checksummed Recovery Code and store it offline (Seed Fingerprint: %1):").arg(fp));
         box.setInformativeText(tr("Recovery Code:\n%1\n\n256-bit Hex Seed:\n%2").arg(code, seedHex));
@@ -1202,9 +1424,23 @@ void ShieldedDialog::onShowRecoveryCodeClicked()
         box.addButton(QMessageBox::Close);
         box.exec();
         if (box.clickedButton() == copyBtn) {
-            GUIUtil::setClipboard(code);
-            setStatus(tr("Copied mscseed1... recovery code to clipboard — clear clipboard after saving offline!"));
+            QString copied = code;
+            GUIUtil::setClipboard(copied);
+            QTimer::singleShot(kRecoveryClipboardClearMs, this, [copied]() mutable {
+                if (QClipboard* cb = QApplication::clipboard()) {
+                    if (cb->text(QClipboard::Clipboard) == copied) {
+                        cb->clear(QClipboard::Clipboard);
+                    }
+                    if (cb->supportsSelection() && cb->text(QClipboard::Selection) == copied) {
+                        cb->clear(QClipboard::Selection);
+                    }
+                }
+                cleanseQString(copied);
+            });
+            setStatus(tr("Copied mscseed1... recovery code to clipboard (will auto-clear in 60 seconds)."));
         }
+        cleanseQString(code);
+        cleanseQString(seedHex);
     });
 }
 
@@ -1219,52 +1455,79 @@ void ShieldedDialog::onRestoreFromFileClicked()
         tr("Select Encrypted Shielded Backup (.mcw)"),
         QDir::homePath(),
         tr("Mastercoin Shielded Wallet (*.mcw);;All Files (*)"));
-    if (openPath.isEmpty()) return;
+    if (openPath.isEmpty()) {
+        cleanseQString(token);
+        return;
+    }
 
     QFile f(openPath);
     if (f.size() <= 0 || f.size() > 65536) {
+        cleanseQString(token);
         setStatus(tr("Invalid .mcw backup file size (must be 1..65536 bytes)."), true);
         return;
     }
     if (!f.open(QIODevice::ReadOnly)) {
+        cleanseQString(token);
         setStatus(tr("Failed to read %1: %2").arg(openPath, f.errorString()), true);
         return;
     }
-    const QByteArray raw = f.readAll();
+    QByteArray raw = f.readAll();
     f.close();
 
     bool okPass = false;
-    const QString pass = QInputDialog::getText(
+    QString pass = QInputDialog::getText(
         this,
         tr("Decrypt Shielded Backup"),
         tr("Enter the passphrase used to encrypt %1:").arg(QFileInfo(openPath).fileName()),
         QLineEdit::Password,
         QString(),
         &okPass);
-    if (!okPass || pass.isEmpty()) return;
+    if (!okPass || pass.isEmpty()) {
+        cleanseQString(pass);
+        cleanseQByteArray(raw);
+        cleanseQString(token);
+        return;
+    }
 
-    const auto confirm = QMessageBox::warning(
-        this,
-        tr("Confirm Shielded Wallet Restore"),
+    QMessageBox confirmBox(this);
+    confirmBox.setIcon(QMessageBox::Warning);
+    confirmBox.setTextFormat(Qt::PlainText);
+    confirmBox.setWindowTitle(tr("Confirm Shielded Wallet Restore"));
+    confirmBox.setText(
         tr("This will overwrite the active shielded keys in your local daemon with the keys from %1.\n\nContinue?")
-            .arg(QFileInfo(openPath).fileName()),
-        QMessageBox::Yes | QMessageBox::No,
-        QMessageBox::No);
-    if (confirm != QMessageBox::Yes) return;
+            .arg(QFileInfo(openPath).fileName()));
+    confirmBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    confirmBox.setDefaultButton(QMessageBox::No);
+    if (confirmBox.exec() != QMessageBox::Yes) {
+        cleanseQString(pass);
+        cleanseQByteArray(raw);
+        cleanseQString(token);
+        return;
+    }
 
-    QJsonObject payload;
-    payload.insert(QStringLiteral("mcw_base64"), QString::fromLatin1(raw.toBase64()));
-    payload.insert(QStringLiteral("passphrase"), pass);
-    payload.insert(QStringLiteral("confirm_overwrite"), true);
+    UniValue payload(UniValue::VOBJ);
+    QByteArray b64 = raw.toBase64();
+    cleanseQByteArray(raw);
+    payload.pushKV("mcw_base64", std::string(b64.constData(), static_cast<size_t>(b64.size())));
+    cleanseQByteArray(b64);
+    std::string passStd = pass.toStdString();
+    cleanseQString(pass);
+    payload.pushKV("passphrase", passStd);
+    payload.pushKV("confirm_overwrite", true);
+    cleanseStdString(passStd);
+    std::string payloadJson = payload.write();
+    payload.clear();
+    QByteArray body(payloadJson.data(), static_cast<int>(payloadJson.size()));
+    cleanseStdString(payloadJson);
 
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/restore"));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token, /*isJson=*/true);
+    cleanseQString(token);
 
     setStatus(tr("Decrypting and restoring shielded wallet from .mcw..."));
-    QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QNetworkReply* reply = m_nam->post(req, body);
+    cleanseQByteArray(body);
     attachTimeout(reply, 30000);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
@@ -1289,14 +1552,18 @@ void ShieldedDialog::onRestoreFromCodeClicked()
     if (!validateEndpoint(base, token)) return;
 
     bool okCode = false;
-    const QString input = QInputDialog::getText(
+    QString input = QInputDialog::getText(
         this,
         tr("Restore Shielded Wallet from Recovery Code"),
         tr("Paste your checksummed Recovery Code (mscseed1...) or 64-hex seed:"),
         QLineEdit::Password,
         QString(),
         &okCode).trimmed();
-    if (!okCode || input.isEmpty()) return;
+    if (!okCode || input.isEmpty()) {
+        cleanseQString(input);
+        cleanseQString(token);
+        return;
+    }
 
     const auto confirm = QMessageBox::warning(
         this,
@@ -1304,24 +1571,36 @@ void ShieldedDialog::onRestoreFromCodeClicked()
         tr("This will overwrite the active shielded keys in your local daemon with the keys derived from this Recovery Code.\n\nContinue?"),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
-    if (confirm != QMessageBox::Yes) return;
-
-    QJsonObject payload;
-    if (input.toLower().startsWith(QStringLiteral("mscseed1"))) {
-        payload.insert(QStringLiteral("recovery_code"), input);
-    } else {
-        payload.insert(QStringLiteral("seed_hex"), input);
+    if (confirm != QMessageBox::Yes) {
+        cleanseQString(input);
+        cleanseQString(token);
+        return;
     }
-    payload.insert(QStringLiteral("confirm_overwrite"), true);
+
+    UniValue payload(UniValue::VOBJ);
+    const bool isRecoveryCode = input.toLower().startsWith(QStringLiteral("mscseed1"));
+    std::string inputStd = input.toStdString();
+    cleanseQString(input);
+    if (isRecoveryCode) {
+        payload.pushKV("recovery_code", inputStd);
+    } else {
+        payload.pushKV("seed_hex", inputStd);
+    }
+    cleanseStdString(inputStd);
+    payload.pushKV("confirm_overwrite", true);
+    std::string payloadJson = payload.write();
+    payload.clear();
+    QByteArray body(payloadJson.data(), static_cast<int>(payloadJson.size()));
+    cleanseStdString(payloadJson);
 
     QUrl url = base;
     url.setPath(QStringLiteral("/wallet/restore"));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
+    QNetworkRequest req = prepareLocalRequest(url, token, /*isJson=*/true);
+    cleanseQString(token);
 
     setStatus(tr("Restoring shielded wallet from recovery code..."));
-    QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QNetworkReply* reply = m_nam->post(req, body);
+    cleanseQByteArray(body);
     attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();

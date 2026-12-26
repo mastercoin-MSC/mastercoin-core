@@ -23,6 +23,7 @@ void PopulateTXSentDialog(const std::string& txidStr)
     std::string strSentText = "Your Mastercoin transaction has been sent.\n\nThe transaction ID is:\n\n" + txidStr + "\n\n";
     QMessageBox sentDialog;
     sentDialog.setIcon(QMessageBox::Information);
+    sentDialog.setTextFormat(Qt::PlainText);
     sentDialog.setWindowTitle("Transaction broadcast successfully");
     sentDialog.setText(QString::fromStdString(strSentText));
     sentDialog.setStandardButtons(QMessageBox::Yes|QMessageBox::Ok);
@@ -43,7 +44,7 @@ void PopulateSimpleDialog(const std::string& content, const std::string& title, 
     dlgLayout->setSpacing(12);
     dlgLayout->setMargin(12);
     QTextEdit *dlgTextEdit = new QTextEdit;
-    dlgTextEdit->setText(QString::fromStdString(content));
+    dlgTextEdit->setPlainText(QString::fromStdString(content));
     dlgTextEdit->setStatusTip(QString::fromStdString(tooltip));
     dlgTextEdit->setReadOnly(true);
     dlgTextEdit->setTextInteractionFlags(dlgTextEdit->textInteractionFlags() | Qt::TextSelectableByKeyboard);
