@@ -1,13 +1,16 @@
 import { MastercoinWasm } from "./wasm_client.js";
+import { isValidOrigin } from "./background.js";
 
-const STORAGE_VAULT = "mcw_encrypted_vault_b64";
-const STORAGE_APPROVED = "approved_origins";
-const STORAGE_PENDING = "pending_connect_requests";
+export const STORAGE_VAULT = "mcw_encrypted_vault_b64";
+export const STORAGE_APPROVED = "approved_origins";
+export const STORAGE_PENDING = "pending_connect_requests";
+export const STORAGE_NEXT_SUBINDEX = "next_subaddress_index";
+const CLIPBOARD_CLEAR_MS = 60_000;
 
 const $ = (id) => document.getElementById(id);
 let wasm = null;
 let session = null;
-let subIndex = 1;
+let clipboardTimer = null;
 
 function showBanner(msg, isErr = false) {
   const b = $("banner");
@@ -21,9 +24,69 @@ async function getStore(key, fallback) {
   return res[key] ?? fallback;
 }
 
+/**
+ * Allocate the next monotonic subaddress index persisted in storage so distinct
+ * popup sessions and approved origins NEVER reuse the same subaddress index.
+ */
+export async function allocateNextSubaddressIndex(storageApi = chrome.storage.local) {
+  const res = await storageApi.get(STORAGE_NEXT_SUBINDEX);
+  const raw = res[STORAGE_NEXT_SUBINDEX];
+  const idx = typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1 ? raw : 1;
+  await storageApi.set({ [STORAGE_NEXT_SUBINDEX]: idx + 1 });
+  return idx;
+}
+
+function scrubDomSecrets() {
+  const mBox = $("mnemonic-once");
+  if (mBox) {
+    mBox.textContent = "";
+    mBox.classList.add("hidden");
+  }
+  const pAddr = $("primary-addr");
+  if (pAddr) pAddr.textContent = "";
+  const sList = $("subaddr-list");
+  if (sList) sList.textContent = "";
+  for (const id of [
+    "create-pass",
+    "create-pass2",
+    "unlock-pass",
+    "restore-secret",
+    "restore-pass",
+  ]) {
+    const el = $(id);
+    if (el) el.value = "";
+  }
+}
+
+function lockAndScrub(showUi = false) {
+  if (session && wasm) {
+    try {
+      wasm.lockWallet(session.handle);
+    } catch {
+      // Best-effort zeroization on lock/unload.
+    }
+  }
+  session = null;
+  scrubDomSecrets();
+  if (showUi) {
+    $("view-unlocked").classList.add("hidden");
+    $("view-locked").classList.remove("hidden");
+    switchTab("unlock");
+    showBanner("Vault locked.");
+  }
+}
+
+async function confirmVaultOverwriteIfExists() {
+  const existing = await getStore(STORAGE_VAULT, null);
+  if (!existing) return true;
+  return window.confirm(
+    "An encrypted Mastercoin MCW1 vault already exists in this browser. Overwriting it will permanently erase the previous vault unless you have backed up its 24-word seed or MCW1 file. Continue?"
+  );
+}
+
 async function renderPendingAndConnected() {
   const pending = await getStore(STORAGE_PENDING, {});
-  const pendingKeys = Object.keys(pending);
+  const pendingKeys = Object.keys(pending).filter(isValidOrigin);
   const pSec = $("pending-section");
   const pList = $("pending-list");
   pList.textContent = "";
@@ -45,28 +108,47 @@ async function renderPendingAndConnected() {
       approveBtn.textContent = "Approve";
       approveBtn.addEventListener("click", async () => {
         if (!session) {
-          showBanner("Unlock your vault first to assign an unlinkable msc1... address to this site.", true);
+          showBanner(
+            "Unlock your vault first to assign an unlinkable msc1... address to this site.",
+            true
+          );
           return;
         }
-        // Derive a dedicated unlinkable subaddress per approved origin for privacy.
-        const sub = wasm.deriveSubaddress(session.handle, 0, subIndex++);
-        const approved = await getStore(STORAGE_APPROVED, {});
-        approved[origin] = { address: sub.address, approvedAt: Date.now() };
-        delete pending[origin];
-        await chrome.storage.local.set({
-          [STORAGE_APPROVED]: approved,
-          [STORAGE_PENDING]: pending,
-        });
-        showBanner(`Approved ${origin} with dedicated unlinkable subaddress.`);
-        renderPendingAndConnected();
+        try {
+          // Re-read fresh storage so concurrent connect/disconnect events are never clobbered.
+          const [freshPending, freshApproved] = await Promise.all([
+            getStore(STORAGE_PENDING, {}),
+            getStore(STORAGE_APPROVED, {}),
+          ]);
+          let assignedAddr =
+            Object.hasOwn(freshApproved, origin) && freshApproved[origin]?.address
+              ? freshApproved[origin].address
+              : null;
+          if (!assignedAddr) {
+            const idx = await allocateNextSubaddressIndex();
+            const sub = wasm.deriveSubaddress(session.handle, 0, idx);
+            assignedAddr = sub.address;
+          }
+          freshApproved[origin] = { address: assignedAddr, approvedAt: Date.now() };
+          delete freshPending[origin];
+          await chrome.storage.local.set({
+            [STORAGE_APPROVED]: freshApproved,
+            [STORAGE_PENDING]: freshPending,
+          });
+          showBanner(`Approved ${origin} with dedicated unlinkable subaddress.`);
+          renderPendingAndConnected();
+        } catch (err) {
+          showBanner(err.message || String(err), true);
+        }
       });
 
       const rejectBtn = document.createElement("button");
       rejectBtn.className = "btn sm danger";
       rejectBtn.textContent = "Reject";
       rejectBtn.addEventListener("click", async () => {
-        delete pending[origin];
-        await chrome.storage.local.set({ [STORAGE_PENDING]: pending });
+        const freshPending = await getStore(STORAGE_PENDING, {});
+        delete freshPending[origin];
+        await chrome.storage.local.set({ [STORAGE_PENDING]: freshPending });
         renderPendingAndConnected();
       });
 
@@ -81,7 +163,7 @@ async function renderPendingAndConnected() {
   const connected = await getStore(STORAGE_APPROVED, {});
   const cList = $("connected-list");
   cList.textContent = "";
-  const origins = Object.keys(connected);
+  const origins = Object.keys(connected).filter(isValidOrigin);
   if (origins.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted";
@@ -100,8 +182,9 @@ async function renderPendingAndConnected() {
     revoke.className = "btn sm danger";
     revoke.textContent = "Revoke";
     revoke.addEventListener("click", async () => {
-      delete connected[origin];
-      await chrome.storage.local.set({ [STORAGE_APPROVED]: connected });
+      const freshConnected = await getStore(STORAGE_APPROVED, {});
+      delete freshConnected[origin];
+      await chrome.storage.local.set({ [STORAGE_APPROVED]: freshConnected });
       renderPendingAndConnected();
     });
     row.append(label, revoke);
@@ -111,7 +194,6 @@ async function renderPendingAndConnected() {
 
 function showUnlocked(sess, mnemonicOnce = null) {
   session = sess;
-  subIndex = 1;
   $("view-locked").classList.add("hidden");
   $("view-unlocked").classList.remove("hidden");
   $("primary-addr").textContent = sess.address;
@@ -136,6 +218,8 @@ function switchTab(name) {
 }
 
 async function init() {
+  window.addEventListener("pagehide", () => lockAndScrub(false));
+
   document.querySelectorAll(".tab").forEach((el) => {
     el.addEventListener("click", () => switchTab(el.dataset.tab));
   });
@@ -161,9 +245,16 @@ async function init() {
     const p1 = $("create-pass").value;
     const p2 = $("create-pass2").value;
     if (p1 !== p2) return showBanner("Passphrases do not match.", true);
+    if (!(await confirmVaultOverwriteIfExists())) {
+      return showBanner("Cancelled — existing encrypted vault preserved.");
+    }
     try {
       const created = wasm.createWallet(p1);
-      await chrome.storage.local.set({ [STORAGE_VAULT]: created.mcw_base64 });
+      await chrome.storage.local.set({
+        [STORAGE_VAULT]: created.mcw_base64,
+        [STORAGE_APPROVED]: {},
+        [STORAGE_NEXT_SUBINDEX]: 1,
+      });
       $("create-pass").value = "";
       $("create-pass2").value = "";
       showUnlocked(created, created.mnemonic);
@@ -189,9 +280,16 @@ async function init() {
 
   $("form-restore").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!(await confirmVaultOverwriteIfExists())) {
+      return showBanner("Cancelled — existing encrypted vault preserved.");
+    }
     try {
       const restored = wasm.restoreWallet($("restore-secret").value, $("restore-pass").value);
-      await chrome.storage.local.set({ [STORAGE_VAULT]: restored.mcw_base64 });
+      await chrome.storage.local.set({
+        [STORAGE_VAULT]: restored.mcw_base64,
+        [STORAGE_APPROVED]: {},
+        [STORAGE_NEXT_SUBINDEX]: 1,
+      });
       $("restore-secret").value = "";
       $("restore-pass").value = "";
       showUnlocked(restored);
@@ -201,29 +299,35 @@ async function init() {
     }
   });
 
-  $("btn-lock").addEventListener("click", () => {
-    if (session) wasm.lockWallet(session.handle);
-    session = null;
-    $("subaddr-list").textContent = "";
-    $("view-unlocked").classList.add("hidden");
-    $("view-locked").classList.remove("hidden");
-    switchTab("unlock");
-    showBanner("Vault locked.");
-  });
+  $("btn-lock").addEventListener("click", () => lockAndScrub(true));
 
   $("btn-copy-addr").addEventListener("click", async () => {
     if (!session) return;
-    await navigator.clipboard.writeText(session.address);
-    showBanner("Copied primary msc1... address.");
+    try {
+      await navigator.clipboard.writeText(session.address);
+      if (clipboardTimer) clearTimeout(clipboardTimer);
+      clipboardTimer = setTimeout(() => {
+        navigator.clipboard.writeText("").catch(() => {});
+        clipboardTimer = null;
+      }, CLIPBOARD_CLEAR_MS);
+      showBanner("Copied primary msc1... address (auto-clears in 60s).");
+    } catch (err) {
+      showBanner(`Clipboard write failed: ${err.message || String(err)}`, true);
+    }
   });
 
-  $("btn-subaddr").addEventListener("click", () => {
+  $("btn-subaddr").addEventListener("click", async () => {
     if (!session) return;
-    const sub = wasm.deriveSubaddress(session.handle, 0, subIndex++);
-    const box = document.createElement("div");
-    box.className = "mono-box";
-    box.textContent = `#${sub.index}: ${sub.address}`;
-    $("subaddr-list").prepend(box);
+    try {
+      const idx = await allocateNextSubaddressIndex();
+      const sub = wasm.deriveSubaddress(session.handle, 0, idx);
+      const box = document.createElement("div");
+      box.className = "mono-box";
+      box.textContent = `#${sub.index}: ${sub.address}`;
+      $("subaddr-list").prepend(box);
+    } catch (err) {
+      showBanner(err.message || String(err), true);
+    }
   });
 
   $("btn-export-mcw").addEventListener("click", async () => {
@@ -239,4 +343,6 @@ async function init() {
   });
 }
 
-init();
+if (typeof document !== "undefined") {
+  init();
+}

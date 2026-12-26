@@ -9,9 +9,33 @@ export function randomHex(byteLen) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const REQUIRED_EXPORTS = [
+  "memory",
+  "wasm_alloc",
+  "wasm_free",
+  "wasm_free_string",
+  "wasm_version",
+  "wasm_wallet_create",
+  "wasm_wallet_unlock_mcw",
+  "wasm_wallet_restore",
+  "wasm_wallet_lock",
+  "wasm_wallet_subaddress",
+  "wasm_validate_address",
+  "wasm_build_payment_uri",
+];
+
 export class MastercoinWasm {
   constructor(instance) {
-    this.e = instance.exports;
+    const exportsObj = instance && instance.exports;
+    if (!exportsObj) {
+      throw new Error("Invalid WebAssembly instance: missing exports");
+    }
+    for (const name of REQUIRED_EXPORTS) {
+      if (!(name in exportsObj)) {
+        throw new Error(`Invalid mastercoin_wasm module: missing export '${name}'`);
+      }
+    }
+    this.e = exportsObj;
   }
 
   static async loadFromBytes(bytes) {
@@ -27,11 +51,19 @@ export class MastercoinWasm {
   }
 
   _readAndFree(ptr) {
-    if (!ptr) throw new Error("WASM returned null pointer");
+    if (!Number.isInteger(ptr) || ptr <= 0) {
+      throw new Error("WASM returned null pointer");
+    }
     try {
       const mem = new Uint8Array(this.e.memory.buffer);
+      if (ptr >= mem.length) {
+        throw new Error("WASM string pointer out of bounds");
+      }
       let end = ptr;
-      while (mem[end] !== 0) end++;
+      while (end < mem.length && mem[end] !== 0) end++;
+      if (end >= mem.length) {
+        throw new Error("Unterminated string in WASM linear memory");
+      }
       const text = decoder.decode(mem.subarray(ptr, end));
       const parsed = JSON.parse(text);
       if (!parsed.ok) throw new Error(parsed.error || "WASM call failed");
@@ -42,12 +74,21 @@ export class MastercoinWasm {
   }
 
   _callStr(fn, input) {
+    if (typeof input !== "string") {
+      throw new Error("WASM string input must be a string");
+    }
+    if (input.includes("\0")) {
+      throw new Error("WASM input must not contain NUL bytes");
+    }
     const encoded = encoder.encode(input);
     const total = encoded.length + 1;
     const ptr = this.e.wasm_alloc(total);
-    if (!ptr) throw new Error("WASM allocation failed");
+    if (!Number.isInteger(ptr) || ptr <= 0) throw new Error("WASM allocation failed");
     try {
       const mem = new Uint8Array(this.e.memory.buffer);
+      if (ptr + total > mem.length) {
+        throw new Error("WASM allocation exceeds linear memory bounds");
+      }
       mem.set(encoded, ptr);
       mem[ptr + encoded.length] = 0;
       return this._readAndFree(fn(ptr));
