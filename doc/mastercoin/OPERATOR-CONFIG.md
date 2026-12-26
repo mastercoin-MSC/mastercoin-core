@@ -9,7 +9,7 @@ by hand: regenerate with `--markdown`, and verify with
 >
 > Architecture reference: `doc/mastercoin/DUCTOR-ADOPTION.md` §1.4.
 
-Inventory summary: **17** C++ `-omni*` daemon flags (4 consensus-authority overrides, 13 general daemon flags) and **72** public fields across **12** Rust service configuration structs (**7** `SECRET`, **82** `public`).
+Inventory summary: **17** C++ `-omni*` daemon flags (4 consensus-authority overrides, 13 general daemon flags) and **75** public fields across **13** Rust service configuration structs (**7** `SECRET`, **85** `public`).
 
 ## 1. C++ Consensus-Authority Override Flags (`-omni*`)
 
@@ -171,16 +171,26 @@ Collects and verifies M-of-N checkpoint signatures from isolated Rust operator d
 | `timeout_ms` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1172` |
 | `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1173` |
 
-### `mastercoin-shielded` — `OmniRpcClient` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:86`)
+### `mastercoin-shielded` — `OmniRpcClient` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:88`)
 
 Zero-dependency HTTP/1.1 JSON-RPC client for `omnicored` (with optional SOCKS5/Tor).
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `endpoint` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:87` |
-| `basic_auth` | `Option<(String, String)>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`basic_auth`) | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:88` |
-| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:89` |
-| `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:90` |
+| `endpoint` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:89` |
+| `basic_auth` | `Option<(String, String)>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`basic_auth`) | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:90` |
+| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:91` |
+| `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:92` |
+
+### `mastercoin-shielded` — `BtcMultisigVaultConfig` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:2181`)
+
+Canonical BIP-67 `m-of-n` (`2 <= m <= n <= 15`) P2WSH multisig vault holding native Bitcoin (`BTC_ASSET_ID = 0`) L2 reserves on L1.
+
+| Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
+|---|---|---|---|---|---|---|---|
+| `threshold` | `u8` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2182` |
+| `pubkeys` | `Vec<[u8; 33]>` | — (required) | `static/startup/restart-required` | public | — | Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys. | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2184` |
+| `network` | `Network` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2185` |
 
 ### `mastercoin-indexer` — `ServerConfig` (`rust/crates/mastercoin-indexer/src/server.rs:42`)
 
