@@ -417,3 +417,109 @@ test("@mastercoin/sdk live WASM integration: wallet lifecycle, subaddress, URI, 
   assert.equal(restored.address, created.address);
   sdk.lockWallet(restored.handle);
 });
+
+test("MCPP1 Private Perps L1 checkpoint codec & halt evaluator enforce zero-tollman and bounds", async () => {
+  const {
+    MCPP1_WIRE_BYTES,
+    DEFAULT_PERPS_HALT_BLOCKS,
+    decodeMcpp1Checkpoint,
+    encodeMcpp1Checkpoint,
+    evaluatePerpsHaltStatus,
+    DCAN_WIRE_BYTES,
+    decodeDcanAnchor,
+  } = await import("../index.mjs");
+
+  assert.equal(MCPP1_WIRE_BYTES, 76);
+  assert.equal(DEFAULT_PERPS_HALT_BLOCKS, 144n);
+  assert.equal(DCAN_WIRE_BYTES, 65);
+
+  const stateRootHex = "ab".repeat(32);
+  const raw = encodeMcpp1Checkpoint({
+    epoch: 7n,
+    stateRootHex,
+    markPrice: 95_000_000_000n,
+    vaultReservesAtomic: 18446744073709551000n, // > 2^53 proves exact BigInt preservation
+    insuranceFundAtomic: 500_000_000n,
+    accountCount: 128,
+    protocolFeeBps: 0,
+  });
+  assert.equal(raw.length, 76);
+
+  const decoded = decodeMcpp1Checkpoint(raw);
+  assert.equal(decoded.version, 1);
+  assert.equal(decoded.epoch, 7n);
+  assert.equal(decoded.stateRootHex, stateRootHex);
+  assert.equal(decoded.markPrice, 95_000_000_000n);
+  assert.equal(decoded.vaultReservesAtomic, 18446744073709551000n);
+  assert.equal(decoded.insuranceFundAtomic, 500_000_000n);
+  assert.equal(decoded.accountCount, 128);
+  assert.equal(decoded.protocolFeeBps, 0);
+
+  // Hex string decode matches byte-for-byte
+  const rawHex = Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("");
+  assert.deepEqual(decodeMcpp1Checkpoint(`0x${rawHex}`), decoded);
+
+  // Zero-tollman enforcement: nonzero protocol_fee_bps MUST fail closed
+  const badFee = new Uint8Array(raw);
+  badFee[75] = 1;
+  assert.throws(() => decodeMcpp1Checkpoint(badFee), /Zero-tollman/);
+  assert.throws(
+    () =>
+      encodeMcpp1Checkpoint({
+        epoch: 1,
+        stateRootHex,
+        markPrice: 100,
+        vaultReservesAtomic: 100,
+        insuranceFundAtomic: 10,
+        accountCount: 1,
+        protocolFeeBps: 5,
+      }),
+    /Zero-tollman/
+  );
+
+  // Insolvency (insurance > vault) and zero root / epoch / length MUST fail closed
+  const badIns = new Uint8Array(raw);
+  const v = new DataView(badIns.buffer);
+  v.setBigUint64(54, 100n, false);
+  v.setBigUint64(62, 200n, false);
+  assert.throws(() => decodeMcpp1Checkpoint(badIns), /insuranceFundAtomic/);
+  assert.throws(() => decodeMcpp1Checkpoint(raw.subarray(0, 75)), /76 bytes/);
+
+  // Halt evaluator
+  const ok = evaluatePerpsHaltStatus({ checkpointBlockHeight: 800_000, tipHeight: 800_143 });
+  assert.equal(ok.forceExitArmed, false);
+  assert.equal(ok.blocksSinceCheckpoint, 143n);
+
+  const halted = evaluatePerpsHaltStatus({ checkpointBlockHeight: 800_000, tipHeight: 800_144 });
+  assert.equal(halted.forceExitArmed, true);
+  assert.equal(halted.blocksSinceCheckpoint, 144n);
+
+  const eq = evaluatePerpsHaltStatus({
+    checkpointBlockHeight: 800_000,
+    tipHeight: 800_001,
+    equivocated: true,
+  });
+  assert.equal(eq.forceExitArmed, true);
+
+  // DCAN v1 65-byte Bitcoin L1 anchor decode & negative cases
+  const dcan = new Uint8Array(65);
+  dcan.set([0x44, 0x43, 0x41, 0x4e, 0x01], 0); // "DCAN" v1
+  const dv = new DataView(dcan.buffer);
+  dv.setBigUint64(5, 42n, false);
+  dv.setUint32(13, 1250, false);
+  dcan.fill(0xcd, 17, 49);
+  dcan.fill(0xef, 49, 65);
+
+  const parsedDcan = decodeDcanAnchor(dcan);
+  assert.equal(parsedDcan.version, 1);
+  assert.equal(parsedDcan.epochSeq, 42n);
+  assert.equal(parsedDcan.entryCount, 1250);
+  assert.equal(parsedDcan.merkleRootHex, "cd".repeat(32));
+  assert.equal(parsedDcan.profileDigestHex, "ef".repeat(16));
+
+  const badCount = new Uint8Array(dcan);
+  new DataView(badCount.buffer).setUint32(13, 50_001, false);
+  assert.throws(() => decodeDcanAnchor(badCount), /entryCount/);
+  assert.throws(() => decodeDcanAnchor(dcan.subarray(0, 64)), /65 bytes/);
+});
+
