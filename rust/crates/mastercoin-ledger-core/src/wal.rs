@@ -22,7 +22,7 @@
 use crate::error::LedgerError;
 use crate::types::{
     AccountId, Amount, AssetId, DepositId, EpochId, ExitId, ExitPrecommitment, L1Destination,
-    Nonce, PrivateDeltaMode,
+    Nonce, PrivateDeltaMode, MAX_BATCH_ROOTS, MAX_BATCH_TRANSFERS,
 };
 
 pub const TAG_PEG_IN_CREDITED: u8 = 0x01;
@@ -48,6 +48,26 @@ pub const TAG_PRIVATE_TRANSFER_APPLIED: u8 = 0x09;
 /// monotonically. Only the FFI emits this; generic users that keep
 /// the Unshield credit simply never write it.
 pub const TAG_PRIVATE_UNSHIELD_SETTLED: u8 = 0x0a;
+/// STARK self-batch applied (STARK-BATCHING-DESIGN §3.2, slice
+/// 2A-1): ONE record per accepted batch, storing the snapshot root
+/// table, all validated entry summaries, the single post-batch
+/// root, and `proof_sha256` — never the STARK proof bytes.
+pub const TAG_PRIVATE_BATCH_APPLIED: u8 = 0x0b;
+
+/// One validated batch entry as stored in `PrivateBatchApplied`
+/// (spec §3.2): the compact effect only, no proof or memo bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalBatchEntry {
+    pub asset: AssetId,
+    pub mode: PrivateDeltaMode,
+    pub delta_amount: Amount,
+    pub bound_account: Option<AccountId>,
+    pub root_idx: u8,
+    pub nullifiers: [[u8; 32]; 2],
+    pub new_commitments: [[u8; 32]; 2],
+    /// Present iff `mode == Shield` (the consumed holder nonce).
+    pub shield_nonce: Option<Nonce>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalRecord {
@@ -116,6 +136,17 @@ pub enum WalRecord {
         asset: AssetId,
         amount: Amount,
     },
+    PrivateBatchApplied {
+        /// Snapshot root table (`1..=MAX_BATCH_ROOTS`), all valid
+        /// before the batch.
+        roots: Vec<[u8; 32]>,
+        /// Entry summaries in wire order (`1..=MAX_BATCH_TRANSFERS`).
+        entries: Vec<WalBatchEntry>,
+        /// The single post-batch root, after all `2N` output
+        /// commitments were inserted in wire order.
+        new_merkle_root: [u8; 32],
+        proof_sha256: [u8; 32],
+    },
 }
 
 impl WalRecord {
@@ -131,13 +162,14 @@ impl WalRecord {
             WalRecord::L1ExitImported { .. } => TAG_L1_EXIT_IMPORTED,
             WalRecord::PrivateTransferApplied { .. } => TAG_PRIVATE_TRANSFER_APPLIED,
             WalRecord::PrivateUnshieldSettled { .. } => TAG_PRIVATE_UNSHIELD_SETTLED,
+            WalRecord::PrivateBatchApplied { .. } => TAG_PRIVATE_BATCH_APPLIED,
         }
     }
 
     /// Every tag an encoder may emit, frozen by the spec. Excludes the
     /// reserved `0x07`. Tests assert these are pairwise distinct and that
     /// no record cross-decodes as another kind.
-    pub fn all_tags() -> [u8; 9] {
+    pub fn all_tags() -> [u8; 10] {
         [
             TAG_PEG_IN_CREDITED,
             TAG_TRANSFER_APPLIED,
@@ -148,6 +180,7 @@ impl WalRecord {
             TAG_L1_EXIT_IMPORTED,
             TAG_PRIVATE_TRANSFER_APPLIED,
             TAG_PRIVATE_UNSHIELD_SETTLED,
+            TAG_PRIVATE_BATCH_APPLIED,
         ]
     }
 
@@ -290,6 +323,57 @@ impl WalRecord {
                 payload.extend_from_slice(account);
                 payload.extend_from_slice(&asset.to_be_bytes());
                 payload.extend_from_slice(&amount.to_be_bytes());
+            }
+            WalRecord::PrivateBatchApplied { roots, entries, new_merkle_root, proof_sha256 } => {
+                // Never emit a record `decode` must refuse: the caps
+                // bound every count `decode` allocates from.
+                if roots.is_empty()
+                    || roots.len() > MAX_BATCH_ROOTS
+                    || entries.is_empty()
+                    || entries.len() > MAX_BATCH_TRANSFERS
+                {
+                    return Err(LedgerError::InvalidPrivateStatement);
+                }
+                payload.push(roots.len() as u8);
+                for root in roots {
+                    payload.extend_from_slice(root);
+                }
+                payload.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+                for e in entries {
+                    if usize::from(e.root_idx) >= roots.len() {
+                        return Err(LedgerError::InvalidPrivateStatement);
+                    }
+                    payload.extend_from_slice(&e.asset.to_be_bytes());
+                    payload.push(e.mode.tag_byte());
+                    payload.extend_from_slice(&e.delta_amount.to_be_bytes());
+                    match e.bound_account {
+                        None => {
+                            payload.push(0);
+                            payload.extend_from_slice(&[0u8; 33]);
+                        }
+                        Some(account) => {
+                            payload.push(1);
+                            payload.extend_from_slice(&account);
+                        }
+                    }
+                    payload.push(e.root_idx);
+                    payload.extend_from_slice(&e.nullifiers[0]);
+                    payload.extend_from_slice(&e.nullifiers[1]);
+                    payload.extend_from_slice(&e.new_commitments[0]);
+                    payload.extend_from_slice(&e.new_commitments[1]);
+                    match e.shield_nonce {
+                        None => {
+                            payload.push(0);
+                            payload.extend_from_slice(&0u64.to_be_bytes());
+                        }
+                        Some(nonce) => {
+                            payload.push(1);
+                            payload.extend_from_slice(&nonce.to_be_bytes());
+                        }
+                    }
+                }
+                payload.extend_from_slice(new_merkle_root);
+                payload.extend_from_slice(proof_sha256);
             }
         }
         let len = u32::try_from(1 + payload.len()).map_err(|_| LedgerError::WalTruncated)?;
@@ -450,6 +534,65 @@ impl WalRecord {
                 asset: cur.u32be()?,
                 amount: cur.u64be()?,
             },
+            TAG_PRIVATE_BATCH_APPLIED => {
+                // Cap every count taken from the payload BEFORE it
+                // drives an allocation (untrusted WAL bytes).
+                let root_count = usize::from(cur.byte()?);
+                if root_count == 0 || root_count > MAX_BATCH_ROOTS {
+                    return Err(LedgerError::WalChecksumMismatch);
+                }
+                let mut roots = Vec::with_capacity(root_count);
+                for _ in 0..root_count {
+                    roots.push(cur.take32()?);
+                }
+                let entry_count = usize::from(cur.u16be()?);
+                if entry_count == 0 || entry_count > MAX_BATCH_TRANSFERS {
+                    return Err(LedgerError::WalChecksumMismatch);
+                }
+                let mut entries = Vec::with_capacity(entry_count);
+                for _ in 0..entry_count {
+                    let asset = cur.u32be()?;
+                    let mode = PrivateDeltaMode::from_tag_byte(cur.byte()?)
+                        .ok_or(LedgerError::WalChecksumMismatch)?;
+                    let delta_amount = cur.u64be()?;
+                    let bound_flag = cur.byte()?;
+                    let bound_bytes = cur.take33()?;
+                    let bound_account = match bound_flag {
+                        0 => None,
+                        1 => Some(bound_bytes),
+                        _ => return Err(LedgerError::WalChecksumMismatch),
+                    };
+                    let root_idx = cur.byte()?;
+                    if usize::from(root_idx) >= root_count {
+                        return Err(LedgerError::WalChecksumMismatch);
+                    }
+                    let nullifiers = [cur.take32()?, cur.take32()?];
+                    let new_commitments = [cur.take32()?, cur.take32()?];
+                    let nonce_flag = cur.byte()?;
+                    let nonce_value = cur.u64be()?;
+                    let shield_nonce = match nonce_flag {
+                        0 => None,
+                        1 => Some(nonce_value),
+                        _ => return Err(LedgerError::WalChecksumMismatch),
+                    };
+                    entries.push(WalBatchEntry {
+                        asset,
+                        mode,
+                        delta_amount,
+                        bound_account,
+                        root_idx,
+                        nullifiers,
+                        new_commitments,
+                        shield_nonce,
+                    });
+                }
+                WalRecord::PrivateBatchApplied {
+                    roots,
+                    entries,
+                    new_merkle_root: cur.take32()?,
+                    proof_sha256: cur.take32()?,
+                }
+            }
             _ => return Err(LedgerError::WalUnknownTag(tag)),
         };
         if cur.pos != cur.buf.len() {
@@ -485,6 +628,10 @@ impl Cursor<'_> {
     }
     fn byte(&mut self) -> Result<u8, LedgerError> {
         Ok(self.take(1)?[0])
+    }
+    fn u16be(&mut self) -> Result<u16, LedgerError> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
     }
     fn u32be(&mut self) -> Result<u32, LedgerError> {
         let b = self.take(4)?;

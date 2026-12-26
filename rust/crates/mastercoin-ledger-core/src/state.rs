@@ -6,6 +6,9 @@
 //! verifies that statement's effects are present and refuses any
 //! other burn), because the L1 consensus host settles that release
 //! on transparent tallies instead of in this ledger (issue #751).
+//! Slice 2A-1 adds a second fenced entry, `apply_private_batch`,
+//! with the same WAL-first atomicity discipline; no `Transition`
+//! variant reaches it while the batch gate is parked.
 //!
 //! Atomicity discipline (I4): every transition is fully validated and its
 //! post-values computed *before* the single WAL append; state is mutated
@@ -19,17 +22,54 @@ use crate::error::LedgerError;
 use crate::types::{
     shield_signing_bytes, validate_canonical_digest, AccountId, Amount, AssetId, DepositVerifier,
     EpochId, ExitId, ExitPrecommitment, L1ExitVerifier, LedgerNetwork, Nonce, PayloadAvailability,
-    PayloadStatus, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
-    PrivateTransferStatement, RejectPrivateProofs,
+    PayloadStatus, PrivateBatchVerifier, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
+    PrivateTransferBatch, PrivateTransferStatement, RejectPrivateProofs,
     SignatureVerifier, SignedExit, Transition, TransitionKind, TransitionReceipt, WalSink,
-    EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_PROOF_BYTES,
+    EMPTY_LEAF, MAX_BATCH_ROOTS, MAX_BATCH_TRANSFERS, MAX_ENCRYPTED_MEMO_BYTES,
+    MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_BATCH_PROOF_BYTES, MAX_STARK_PROOF_BYTES,
     MIN_L1_CONFIRMATIONS, NOTE_TREE_DEPTH,
 };
-use crate::wal::WalRecord;
+use crate::wal::{WalBatchEntry, WalRecord};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Binary canonical key for a balance entry: account(33) || asset(u32 BE).
 type BalanceKey = ([u8; 33], u32);
+
+/// Normalized batch entry for `validate_private_batch`: the statement
+/// (root already resolved) plus the consumed Shield nonce, so the
+/// live path (from `ShieldAuth`) and WAL replay (from the stored
+/// summary) share one validation core.
+struct BatchEntryInput {
+    statement: PrivateTransferStatement,
+    root_idx: u8,
+    shield_nonce: Option<Nonce>,
+}
+
+/// Post-values of a batch that passed `validate_private_batch`:
+/// everything except the Merkle frontier update, which is deferred
+/// until after signature and STARK proof verification so an
+/// unauthenticated batch never pays (or forces) `2*N` note
+/// insertions.
+struct BatchValidation {
+    final_balances: BTreeMap<BalanceKey, Amount>,
+    final_supply: BTreeMap<AssetId, Amount>,
+    final_nonces: BTreeMap<AccountId, Nonce>,
+    statements: Vec<PrivateTransferStatement>,
+}
+
+/// Every post-value of a validated batch, computed before the WAL
+/// append and applied infallibly afterwards.
+struct BatchPlan {
+    frontier: [[u8; 32]; NOTE_TREE_DEPTH],
+    empties: [[u8; 32]; NOTE_TREE_DEPTH + 1],
+    current_root: [u8; 32],
+    tree_was_uninitialized: bool,
+    new_root: [u8; 32],
+    final_balances: BTreeMap<BalanceKey, Amount>,
+    final_supply: BTreeMap<AssetId, Amount>,
+    final_nonces: BTreeMap<AccountId, Nonce>,
+    statements: Vec<PrivateTransferStatement>,
+}
 
 #[derive(Clone)]
 pub struct LedgerState {
@@ -687,6 +727,353 @@ impl LedgerState {
         })
     }
 
+    /// Pure batch validation shared by the live apply and WAL
+    /// replay: validates a normalized batch (statements + consumed
+    /// Shield nonces) against committed state and precomputes the
+    /// balance/supply/nonce post-values. Performs ZERO
+    /// `hash_merkle_node` calls (the snapshot-root check reads the
+    /// stored current root, or the verifier's empty root before the
+    /// tree exists), so it is safe to run before signature and
+    /// STARK proof verification. Mutates nothing, so any refusal
+    /// leaves zero pool state changed. Check order follows
+    /// STARK-BATCHING-DESIGN §3.3: caps, canonicality, snapshot
+    /// roots, nullifier/commitment uniqueness, then sequential
+    /// nonce/turnstile accounting.
+    fn validate_private_batch(
+        &self,
+        private: &dyn PrivateProofVerifier,
+        roots: &[[u8; 32]],
+        inputs: &[BatchEntryInput],
+    ) -> Result<BatchValidation, LedgerError> {
+        if roots.is_empty()
+            || roots.len() > MAX_BATCH_ROOTS
+            || inputs.is_empty()
+            || inputs.len() > MAX_BATCH_TRANSFERS
+        {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        for root in roots {
+            validate_canonical_digest(root)?;
+        }
+        for input in inputs {
+            let st = &input.statement;
+            if usize::from(input.root_idx) >= roots.len()
+                || st.merkle_root != roots[usize::from(input.root_idx)]
+            {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
+            validate_canonical_digest(&st.nullifiers[0])?;
+            validate_canonical_digest(&st.nullifiers[1])?;
+            validate_canonical_digest(&st.new_commitments[0])?;
+            validate_canonical_digest(&st.new_commitments[1])?;
+        }
+        // No tree_snapshot here: computing the empty-subtree hashes
+        // for an uninitialized tree would spend hash_merkle_node
+        // calls before authentication. The stored root (or the
+        // verifier's empty root, cross-checked against its own
+        // hashes later in finish_batch_plan) is all the
+        // snapshot-root rule needs.
+        let current_root = match self.current_note_root {
+            Some(root) => root,
+            None => private.empty_merkle_root(self.network),
+        };
+        let mut distinct_roots = BTreeSet::new();
+        for root in roots {
+            if !distinct_roots.insert(*root) {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
+            // Snapshot-root rule: only roots valid BEFORE the batch.
+            // A chained spend needs a root this batch itself would
+            // create, which is by construction absent here.
+            if *root != current_root && !self.valid_merkle_roots.contains(root) {
+                return Err(LedgerError::UnknownMerkleRoot);
+            }
+        }
+        let mut batch_nfs = BTreeSet::new();
+        for input in inputs {
+            for nf in &input.statement.nullifiers {
+                if batch_nfs.contains(nf) {
+                    return Err(LedgerError::DuplicateNullifierInTx);
+                }
+                if self.nullifiers.contains(nf) {
+                    return Err(LedgerError::NullifierAlreadySpent);
+                }
+                batch_nfs.insert(*nf);
+            }
+        }
+        let mut batch_cms = BTreeSet::new();
+        for input in inputs {
+            for cm in &input.statement.new_commitments {
+                if *cm == EMPTY_LEAF {
+                    return Err(LedgerError::InvalidNoteCommitment);
+                }
+                if batch_cms.contains(cm) || self.note_commitments.contains(cm) {
+                    return Err(LedgerError::DuplicateNoteCommitment);
+                }
+                batch_cms.insert(*cm);
+            }
+        }
+        if self.note_count > (1u64 << NOTE_TREE_DEPTH) - 2 * inputs.len() as u64 {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        let mut final_balances: BTreeMap<BalanceKey, Amount> = BTreeMap::new();
+        let mut final_supply: BTreeMap<AssetId, Amount> = BTreeMap::new();
+        let mut final_nonces: BTreeMap<AccountId, Nonce> = BTreeMap::new();
+        let balance_now = |map: &BTreeMap<BalanceKey, Amount>, acct: &AccountId, asset: AssetId| {
+            map.get(&(*acct, asset)).copied().unwrap_or_else(|| self.balance_of(acct, asset))
+        };
+        let supply_now = |map: &BTreeMap<AssetId, Amount>, asset: AssetId| {
+            map.get(&asset).copied().unwrap_or_else(|| self.shielded_supply(asset))
+        };
+        for input in inputs {
+            let st = &input.statement;
+            match st.mode {
+                PrivateDeltaMode::Transfer => {
+                    if st.delta_amount != 0
+                        || st.bound_account.is_some()
+                        || input.shield_nonce.is_some()
+                    {
+                        return Err(LedgerError::InvalidPrivateStatement);
+                    }
+                }
+                PrivateDeltaMode::Shield => {
+                    let from = st.bound_account.ok_or(LedgerError::InvalidPrivateStatement)?;
+                    let nonce = input.shield_nonce.ok_or(LedgerError::InvalidPrivateStatement)?;
+                    if st.delta_amount == 0 {
+                        return Err(LedgerError::ZeroAmount);
+                    }
+                    let expected = final_nonces
+                        .get(&from)
+                        .copied()
+                        .unwrap_or_else(|| self.nonce_of(&from));
+                    if nonce < expected {
+                        return Err(LedgerError::NonceReplay { expected, got: nonce });
+                    }
+                    if nonce > expected {
+                        return Err(LedgerError::NonceGap { expected, got: nonce });
+                    }
+                    let next = expected.checked_add(1).ok_or(LedgerError::NonceExhausted)?;
+                    final_nonces.insert(from, next);
+                    let balance = balance_now(&final_balances, &from, st.asset);
+                    if balance < st.delta_amount {
+                        return Err(LedgerError::InsufficientBalance);
+                    }
+                    final_balances.insert((from, st.asset), balance - st.delta_amount);
+                    let supply = supply_now(&final_supply, st.asset)
+                        .checked_add(st.delta_amount)
+                        .ok_or(LedgerError::AmountOverflow)?;
+                    final_supply.insert(st.asset, supply);
+                }
+                PrivateDeltaMode::Unshield => {
+                    let to = st.bound_account.ok_or(LedgerError::InvalidPrivateStatement)?;
+                    if input.shield_nonce.is_some() {
+                        return Err(LedgerError::InvalidPrivateStatement);
+                    }
+                    if st.delta_amount == 0 {
+                        return Err(LedgerError::ZeroAmount);
+                    }
+                    // Sequential turnstile: the running supply must
+                    // never dip below zero at any wire-order step,
+                    // even if a later Shield would replenish it.
+                    let supply = supply_now(&final_supply, st.asset)
+                        .checked_sub(st.delta_amount)
+                        .ok_or(LedgerError::ShieldedTurnstileExceeded)?;
+                    final_supply.insert(st.asset, supply);
+                    let balance = balance_now(&final_balances, &to, st.asset)
+                        .checked_add(st.delta_amount)
+                        .ok_or(LedgerError::AmountOverflow)?;
+                    final_balances.insert((to, st.asset), balance);
+                }
+            }
+        }
+        Ok(BatchValidation {
+            final_balances,
+            final_supply,
+            final_nonces,
+            statements: inputs.iter().map(|i| i.statement.clone()).collect(),
+        })
+    }
+
+    /// Merkle frontier update for an already-validated batch: the
+    /// `2 * N * NOTE_TREE_DEPTH` `hash_merkle_node` calls. Runs
+    /// ONLY after Shield signatures and the batch STARK proof have
+    /// verified (live path), or as part of WAL replay of a record
+    /// the live path already authenticated. Mutates nothing.
+    fn finish_batch_plan(
+        &self,
+        private: &dyn PrivateProofVerifier,
+        validation: BatchValidation,
+        inputs: &[BatchEntryInput],
+    ) -> Result<BatchPlan, LedgerError> {
+        let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
+        let tree_was_uninitialized = self.note_frontier.is_none();
+        let mut new_root = current_root;
+        for (i, input) in inputs.iter().enumerate() {
+            let base = self.note_count + 2 * i as u64;
+            self.insert_note(private, &mut frontier, &empties, base, &input.statement.new_commitments[0])?;
+            new_root = self.insert_note(
+                private,
+                &mut frontier,
+                &empties,
+                base + 1,
+                &input.statement.new_commitments[1],
+            )?;
+        }
+        Ok(BatchPlan {
+            frontier,
+            empties,
+            current_root,
+            tree_was_uninitialized,
+            new_root,
+            final_balances: validation.final_balances,
+            final_supply: validation.final_supply,
+            final_nonces: validation.final_nonces,
+            statements: validation.statements,
+        })
+    }
+
+    /// Infallible mutation of a validated batch plan. Pushes exactly
+    /// ONE new post-batch root, so an `N = 100` batch cannot evict
+    /// the 128-root window the way `N` single applies would.
+    fn commit_private_batch(&mut self, plan: BatchPlan) {
+        if plan.tree_was_uninitialized {
+            self.empty_subtree_hashes = Some(plan.empties);
+            self.valid_merkle_roots.push_back(plan.current_root);
+        }
+        self.note_frontier = Some(plan.frontier);
+        self.current_note_root = Some(plan.new_root);
+        self.valid_merkle_roots.push_back(plan.new_root);
+        while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
+            self.valid_merkle_roots.pop_front();
+        }
+        for st in &plan.statements {
+            self.nullifiers.insert(st.nullifiers[0]);
+            self.nullifiers.insert(st.nullifiers[1]);
+            self.note_commitments.insert(st.new_commitments[0]);
+            self.note_commitments.insert(st.new_commitments[1]);
+            if st.mode == PrivateDeltaMode::Unshield {
+                if let Some(to) = st.bound_account {
+                    self.unsettled_unshields.push_back((
+                        to,
+                        st.asset,
+                        st.delta_amount,
+                        st.nullifiers[0],
+                        st.nullifiers[1],
+                    ));
+                }
+            }
+        }
+        self.note_count += 2 * plan.statements.len() as u64;
+        for (asset, supply) in plan.final_supply {
+            self.shielded_pool_supply.insert(asset, supply);
+        }
+        for (key, balance) in plan.final_balances {
+            self.balances.insert(key, balance);
+        }
+        for (account, next) in plan.final_nonces {
+            self.next_nonce.insert(account, next);
+        }
+        self.transitions_in_current_epoch = self.transitions_in_current_epoch.saturating_add(1);
+    }
+
+    /// STARK self-batching apply (STARK-BATCHING-DESIGN §3, slice
+    /// 2A-1): ONE atomic batch under ONE proof. On success exactly
+    /// one WAL record (`0x0b`, proof bytes never stored) is appended
+    /// and exactly one post-batch root is pushed; if ANY entry fails
+    /// any check, zero WAL records are appended and zero pool state
+    /// mutates. Reached only through this explicit entry point —
+    /// `Transition` and v1 Shield acceptance are unchanged, and no
+    /// C++ consensus gate for `FEATURE_PRIVATE_BATCH` exists until
+    /// slice 2A-3, so no consensus path calls this yet.
+    pub fn apply_private_batch(
+        &mut self,
+        batch: &PrivateTransferBatch,
+        sig: &dyn SignatureVerifier,
+        batch_verifier: &dyn PrivateBatchVerifier,
+        wal: &mut dyn WalSink,
+    ) -> Result<TransitionReceipt, LedgerError> {
+        if batch.stark_proof.len() > MAX_STARK_BATCH_PROOF_BYTES {
+            return Err(LedgerError::ProofTooLarge);
+        }
+        if batch.entries.is_empty()
+            || batch.entries.len() > MAX_BATCH_TRANSFERS
+            || batch.roots.is_empty()
+            || batch.roots.len() > MAX_BATCH_ROOTS
+        {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        for entry in &batch.entries {
+            if entry.encrypted_memos.len() > MAX_ENCRYPTED_MEMO_BYTES {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
+            if entry.mode == PrivateDeltaMode::Shield {
+                let auth = entry.shield_auth.as_ref().ok_or(LedgerError::InvalidPrivateStatement)?;
+                if entry.bound_account != Some(auth.from) {
+                    return Err(LedgerError::InvalidPrivateStatement);
+                }
+            }
+        }
+        let statements = batch.statements().ok_or(LedgerError::InvalidPrivateStatement)?;
+        let inputs: Vec<BatchEntryInput> = batch
+            .entries
+            .iter()
+            .zip(statements.iter())
+            .map(|(entry, statement)| BatchEntryInput {
+                statement: statement.clone(),
+                root_idx: entry.root_idx,
+                shield_nonce: entry.shield_auth.as_ref().map(|a| a.nonce),
+            })
+            .collect();
+        // Authentication before any expensive work (§3.3, matching
+        // the v1 order and error precedence): Shield signatures
+        // first, then the zero-hash state validation, then the
+        // STARK proof; the 2*N Merkle insertions run only after
+        // all three succeed, so a forged signature or garbage
+        // proof forces zero hash_merkle_node calls.
+        for entry in &batch.entries {
+            if entry.mode == PrivateDeltaMode::Shield {
+                let auth = entry.shield_auth.as_ref().expect("checked above");
+                let message = shield_signing_bytes(
+                    self.network,
+                    &auth.from,
+                    entry.asset,
+                    entry.delta_amount,
+                    auth.nonce,
+                    &entry.new_commitments,
+                );
+                if !sig.verify(&auth.from, &message, &auth.signature) {
+                    return Err(LedgerError::BadSignature);
+                }
+            }
+        }
+        let private: &dyn PrivateProofVerifier = batch_verifier;
+        let validation = self.validate_private_batch(private, &batch.roots, &inputs)?;
+        batch_verifier.verify_private_batch(self.network, &batch.roots, &statements, &batch.stark_proof)?;
+        let plan = self.finish_batch_plan(private, validation, &inputs)?;
+        let record = WalRecord::PrivateBatchApplied {
+            roots: batch.roots.clone(),
+            entries: batch
+                .entries
+                .iter()
+                .map(|e| WalBatchEntry {
+                    asset: e.asset,
+                    mode: e.mode,
+                    delta_amount: e.delta_amount,
+                    bound_account: e.bound_account,
+                    root_idx: e.root_idx,
+                    nullifiers: e.nullifiers,
+                    new_commitments: e.new_commitments,
+                    shield_nonce: e.shield_auth.as_ref().map(|a| a.nonce),
+                })
+                .collect(),
+            new_merkle_root: plan.new_root,
+            proof_sha256: commitment::sha256(&batch.stark_proof),
+        };
+        append_wal(wal, &record)?;
+        self.commit_private_batch(plan);
+        Ok(TransitionReceipt { epoch: self.current_epoch, kind: TransitionKind::PrivateBatch })
+    }
+
     /// Shared accounting for `Exit` (pre-committed force-exit, tag 0x02)
     /// and `PegOut` (cooperative release, tag 0x03); the two paths verify
     /// distinct signing bytes and only `Exit` requires a pre-commitment.
@@ -1071,6 +1458,39 @@ impl LedgerState {
                     self.transitions_in_current_epoch.saturating_add(1);
                 Ok(())
             }
+            WalRecord::PrivateBatchApplied { roots, entries, new_merkle_root, .. } => {
+                let private = private.ok_or(LedgerError::PrivateVerifierRequired)?;
+                validate_canonical_digest(new_merkle_root)?;
+                let mut inputs = Vec::with_capacity(entries.len());
+                for e in entries {
+                    let merkle_root = *roots
+                        .get(usize::from(e.root_idx))
+                        .ok_or(LedgerError::InvalidPrivateStatement)?;
+                    inputs.push(BatchEntryInput {
+                        statement: PrivateTransferStatement {
+                            asset: e.asset,
+                            mode: e.mode,
+                            delta_amount: e.delta_amount,
+                            bound_account: e.bound_account,
+                            merkle_root,
+                            nullifiers: e.nullifiers,
+                            new_commitments: e.new_commitments,
+                        },
+                        root_idx: e.root_idx,
+                        shield_nonce: e.shield_nonce,
+                    });
+                }
+                // Same validation core as the live path: a batch WAL
+                // record that could not have been produced by
+                // `apply_private_batch` refuses replay.
+                let validation = self.validate_private_batch(private, roots, &inputs)?;
+                let plan = self.finish_batch_plan(private, validation, &inputs)?;
+                if plan.new_root != *new_merkle_root {
+                    return Err(LedgerError::InvalidStarkProof);
+                }
+                self.commit_private_batch(plan);
+                Ok(())
+            }
             WalRecord::PrivateUnshieldSettled { account, asset, amount } => {
                 // Live settle only writes this record against an
                 // applied, unsettled Unshield with exactly these
@@ -1273,6 +1693,13 @@ impl LedgerState {
 
     pub fn is_known_merkle_root(&self, root: &[u8; 32]) -> bool {
         self.current_note_root == Some(*root) || self.valid_merkle_roots.contains(root)
+    }
+
+    /// Number of roots in the historical window (capped at
+    /// `MAX_HISTORICAL_MERKLE_ROOTS`). A batch apply grows this by
+    /// exactly one (the single post-batch root), never by `N`.
+    pub fn valid_merkle_root_count(&self) -> usize {
+        self.valid_merkle_roots.len()
     }
 
     /// Hash-by-default DA status (spec §8, I8).
