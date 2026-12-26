@@ -7,7 +7,8 @@ Bitcoin, represented as a property on this protocol — and records the
 maintainer's adopted posture: **spec the profile now, build a
 watcher/challenger service first when building starts, do not build a
 BitVM verifier.** Candidate amendments to `PEG-DESIGN.md` are listed as
-maintainer questions in §8; this document does not edit the peg spec.
+maintainer questions in §9 (subsequently decided on 12 Dec 2026 and folded
+into `PEG-DESIGN.md`); this document itself does not edit the peg spec.
 
 The governing axiom (Antony Vo, 11 Dec 2026) applies to every section: *we
 have to make it more costly to be dishonest than it is to be honest.* A
@@ -56,7 +57,7 @@ Two economic facts from the paper's own evaluation (full challenge
 sequence executed on Bitcoin mainnet, 3 June 2025): a dispute took 42
 blocks and cost **~14.9M satoshis (~US$14,000)** in fees; the happy path
 cost ~50,000 sats. The dispute cost is the economic floor under every
-"anyone can challenge" claim — see §5.
+"anyone can challenge" claim — see §6.
 
 ### 1.2 BitVM3 (garbled circuits, 2025–26)
 
@@ -83,7 +84,7 @@ Nothing BitVM3 is in production as of December 2026.
 | **Fiamma** Bridge | BitVM2, per-user vaults | Mainnet since 6 Aug 2025; no reliable minted-volume figure | Not verified | Operated as a service; design reference |
 | **GOAT Network** | BitVM2 → BitVM3 | Bridge **testnet** (V3, 29 Jan 2026); chain live, bridge not carrying mainnet BTC (GOAT newsletter, Nov 2026) | MIT | Most licence-compatible code; untested with real BTC |
 | **BitVMX** / Union (Fairgate, RootstockLabs) | Virtual-CPU disputable computing (sibling design) | Testnet V1.5, May 2026 — **dispute game not yet implemented** in the live build | Mostly MIT | Best framework ergonomics; the trust-minimizing part doesn't exist yet |
-| **Bitlayer** YBTC | BitVM2, broker model | Mainnet Jul 2025 → **discontinued May 2026** | Not public | No — and see §4.3 |
+| **Bitlayer** YBTC | BitVM2, broker model | Mainnet Jul 2025 → **discontinued May 2026** | Not public | No — and see §5 |
 | BOB, Strata (Alpen) | BitVM2/3 variants | Testnet | — | BOB's operator/LP role split is a design worth borrowing |
 
 Clementine as *deployed* adds a 3-of-5 security council with a spend path
@@ -152,7 +153,7 @@ property with a specific operational profile:
    property must never have freezing enabled. A bridge property has no
    legitimate freeze use; any freeze capability in its management surface
    disqualifies it.
-6. *Bond-supply dilution freezes issuance.* **Conflict — see §8, question
+6. *Bond-supply dilution freezes issuance.* **Conflict — see §9, question
    1.** As written, rule 6 freezes the peg's issuance on *any* increase
    in the bond property's total supply. A wrapped-BTC bond's supply
    increases on every peg-in, by design and fully backed. Read literally,
@@ -170,7 +171,7 @@ independent of the peg issuer and its delegates; (ii) freezing never
 enabled; (iii) mint/burn mechanically bound to bridge events, with the
 binding verifiable from Bitcoin-side data (vault balances vs property
 supply is a public equality anyone can check); (iv) the rule 6 amendment
-in §8 question 1 adopted, so mechanical supply changes are handled by
+in §9 question 1 adopted, so mechanical supply changes are handled by
 attestation of backing rather than by the dilution freeze.
 
 ## 5. Interaction with the peg
@@ -190,15 +191,15 @@ attestation of backing rather than by the dilution freeze.
   peg-outs queued), coverage is overstated exactly when it matters.
   Oracles must attest the wrapped property's own market price against the
   peg's numéraire; a bridge halt is *also* a staleness event for pricing
-  purposes. See §8, question 2.
+  purposes. See §9, question 2.
 - **Challenge window vs epoch length.** With `epoch_blocks` = 6 (~1
   hour) and a peg-out challenge window of ~1.5 days, roughly 36 epochs
   can settle against a bond whose BTC leg has not moved. This is sound
   *if* the bond units themselves remain liquid and honestly priced — the
   peg never waits on the bridge. It fails if the market treats a halted
   bridge's units as BTC-equivalent; §11 of the peg spec already refuses
-  to guarantee the bond's worth, and §4.3 below adds the bridge-specific
-  case.
+  to guarantee the bond's worth, and the next bullet below adds the
+  bridge-specific case.
 - **Bridge failure is not §11.5.** Peg §11.5 covers the bond asset going
   to zero (issuer failure, market vanishing). A bridge failure is
   different in kind: the BTC still exists, locked in the vault graph;
@@ -208,7 +209,7 @@ attestation of backing rather than by the dilution freeze.
   BitVM claim process, because the native process was too slow for an
   orderly shutdown. A bridge-backed bond therefore needs its own
   disclosed residual — recovery depends on the bridge's unwind path,
-  which in every deployment to date includes a council. See §8,
+  which in every deployment to date includes a council. See §9,
   question 3.
 
 ## 6. Failure modes, priced against the axiom
@@ -272,19 +273,21 @@ model presupposes. Scope, when the maintainer green-lights building:
   filed. The watcher's existence and track record are part of the
   bond's credibility; secrecy would defeat the purpose.
 
-This is also where the QSB kinship lands (§8 of the survey questions
-aside): the watcher's own keys, and the bridge property's management
-surface, are long-lived high-value targets — exactly the class of key
-QSB-style hash-based authorization exists to protect.
+This is also where the QSB kinship lands (§8 below): the watcher's own
+keys, and the bridge property's management surface, are long-lived
+high-value targets — exactly the class of key QSB-style hash-based
+authorization exists to protect.
 
 ## 8. Hash-signature kinship: BitVM and QSB
 
 BitVM's circuits are built on hash-based one-time signatures (Lamport
-commitments in v1; hash commitments throughout v2/v3). QSB (issue #41,
-PR sequence in progress) authorizes spends with HORS — a hash-based
-few-time signature scheme. Same family, different jobs: BitVM uses hash
-commitments to make *computation* disputable; QSB uses them to make
-*authorization* quantum-safe. Consequences for the bridge profile:
+commitments in v1; hash commitments throughout v2/v3). QSB (issue #41;
+`QSB_BLOCK` / `QSB_ID_V2_BLOCK` and PQSB-SegWit have since landed on
+`main`, parked at `NEVER_ACTIVATED_BLOCK` on mainnet) authorizes spends
+with HORS — a hash-based few-time signature scheme. Same family, different
+jobs: BitVM uses hash commitments to make *computation* disputable; QSB
+uses them to make *authorization* quantum-safe. Consequences for the bridge
+profile:
 
 - The bridge's Bitcoin-side machinery is already hash-based and
   therefore comparatively post-quantum-friendly in structure; the
@@ -293,7 +296,7 @@ commitments to make *computation* disputable; QSB uses them to make
 - QSB-style authorization has a concrete role on *our* side: the
   wrapped property's issuer-of-record operations, bond deposits by the
   peg issuer, and the watcher service's dispute keys are all candidates
-  for QSB-authorized addresses once the QSB sequence lands.
+  for QSB-authorized addresses once QSB activates.
 - QSB's ~9.65 KB bare spends do not fit inside a BitVM pre-signed graph
   (which is Taproot-shaped); QSB does not carry the bridge itself. The
   composition is at the property layer, not the bridge layer.
@@ -322,8 +325,9 @@ outsources challenge-data storage or proving?
    all; the Phase 5 pilot's own bond remains the pilot order. The bridge
    is the long-horizon collateral answer, not the first one.
 
-**Maintainer questions carried to `PEG-DESIGN.md`** (asked here, decided
-there, not edited by this document):
+**Maintainer questions carried to `PEG-DESIGN.md`** (asked here on
+12 Dec 2026; decided the same day and folded into `PEG-DESIGN.md` §4.2
+rule 8, §8.5, and §11.11):
 
 1. §4.2 rule 6: distinguish mechanical, fully-backed supply changes of a
    bridge property from discretionary grants, with backing attested
@@ -336,6 +340,13 @@ there, not edited by this document):
    exists but recovery runs through the bridge's unwind path, which in
    every current deployment includes a council acting outside the claim
    process (Bitlayer, May 2026).
+
+**Follow-up status (26 Dec 2026):** the §7 watcher/challenger service is
+specified in `doc/mastercoin/BITVM-WATCHER-DESIGN.md` (issue #59).
+Separately, BitVM was evaluated as a claim track for the shielded BTC /
+federation pool's force-exit (issue #306) with verdict **DEFER**
+(`doc/mastercoin/design/FORCE-EXIT.md` §10.8); that verdict does not
+change the long-horizon wrapped-BTC bond profile here.
 
 **The user-facing trust statement** (the honest paragraph, for any
 future user documentation):
