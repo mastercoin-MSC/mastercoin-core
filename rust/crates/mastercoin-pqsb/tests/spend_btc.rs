@@ -13,7 +13,7 @@ use mastercoin_pqsb::{
 };
 use mastercoin_wire::hex;
 use mastercoin_wire::script::p2pkh_script_pubkey;
-use mastercoin_wire::tx::{OutPoint, Transaction, MAX_MONEY_SATS};
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, MAX_MONEY_SATS};
 use mastercoin_wire::Network;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mastercoin-pqsb");
@@ -97,6 +97,41 @@ fn remove_flag_with_value(args: &mut Vec<String>, flag: &str) {
 
 fn remove_switch(args: &mut Vec<String>, flag: &str) {
     args.retain(|a| a != flag);
+}
+
+/// Build a fictional funding transaction whose vout 0 pays `sats` to the
+/// lock derived from `seed`/`network`/`schedule`. Returns the display
+/// txid and raw hex for `--prev-txid` / `--prev-tx-hex`, which both CLI
+/// spend paths now require before burning the lock.
+fn funding_tx_hex(
+    seed: &[u8; 32],
+    network: Network,
+    schedule: ThresholdSchedule,
+    sats: u64,
+) -> (String, String) {
+    let keys = SegwitKeyMaterial::from_seed_105(seed, network).unwrap();
+    let pub_lock = keys.public_lock(schedule).unwrap();
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: OutPoint {
+                txid: [0xCD; 32],
+                vout: 0,
+            },
+            script_sig: vec![],
+            sequence: 0xFFFF_FFFD,
+            witness: vec![vec![0x30, 0x44, 0x01], vec![0x03; 33]],
+        }],
+        outputs: vec![TxOut {
+            value: sats,
+            script_pubkey: pub_lock.wrapper.script_pubkey,
+        }],
+        lock_time: 0,
+    };
+    let raw = hex::encode(&tx.serialize());
+    let mut le = tx.txid_bytes();
+    le.reverse();
+    (hex::encode(&le), raw)
 }
 
 #[test]
@@ -285,6 +320,12 @@ fn cli_spend_btc_mainnet_and_cross_network_refusals_never_burn_then_burn_and_rej
     let end = lock_text[start..].find('"').unwrap() + start;
     let lock_addr = lock_text[start..end].to_string();
 
+    let (funding_txid, funding_raw) = funding_tx_hex(
+        &[0x71; 32],
+        Network::Mainnet,
+        ThresholdSchedule::from_profile(SecurityProfile::Bits80),
+        50_000,
+    );
     let base_args = || -> Vec<String> {
         vec![
             "spend-btc".into(),
@@ -295,11 +336,13 @@ fn cli_spend_btc_mainnet_and_cross_network_refusals_never_burn_then_burn_and_rej
             "--profile".into(),
             "bits80".into(),
             "--prev-txid".into(),
-            "22".repeat(32),
+            funding_txid.clone(),
             "--prev-vout".into(),
             "0".into(),
             "--prev-sats".into(),
             "50000".into(),
+            "--prev-tx-hex".into(),
+            funding_raw.clone(),
             "--recipient".into(),
             MAINNET_P2TR.into(),
             "--recipient-sats".into(),
@@ -320,6 +363,15 @@ fn cli_spend_btc_mainnet_and_cross_network_refusals_never_burn_then_burn_and_rej
             MAINNET_CONFIRMATION_PHRASE.into(),
         ]
     };
+
+    // (0) Missing prev-tx guard on mainnet: refused before burn even
+    // with the full mainnet opt-in present.
+    let mut a = base_args();
+    remove_flag_with_value(&mut a, "--prev-tx-hex");
+    assert_refused(
+        &run(&home, &a),
+        "missing required --prev-tx-hex or --prev-tx-file",
+    );
 
     // (1) Missing --enable-mainnet
     let mut a = base_args();
@@ -384,6 +436,14 @@ fn cli_spend_btc_mainnet_and_cross_network_refusals_never_burn_then_burn_and_rej
 
     let mut a = base_args();
     set_flag(&mut a, "--prev-sats", &(MAX_MONEY_SATS + 1).to_string());
+    let (big_txid, big_raw) = funding_tx_hex(
+        &[0x71; 32],
+        Network::Mainnet,
+        ThresholdSchedule::from_profile(SecurityProfile::Bits80),
+        MAX_MONEY_SATS + 1,
+    );
+    set_flag(&mut a, "--prev-txid", &big_txid);
+    set_flag(&mut a, "--prev-tx-hex", &big_raw);
     assert_refused(&run(&home, &a), "MAX_MONEY");
 
     // (10) --hit-out aliasing --seed-file or character device refused pre-burn
@@ -440,6 +500,12 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
     );
     assert!(lock_out.status.success(), "{}", stderr(&lock_out));
 
+    let (funding_txid, funding_raw) = funding_tx_hex(
+        &[0x72; 32],
+        Network::Testnet,
+        ThresholdSchedule::rehearsal_56(),
+        50_000,
+    );
     let hit_path = home.join("signet-btc-hit.json");
 
     // Regression ([BLOCKER-1]): Regtest `bcrt1...` under `--network signet` MUST fail pre-burn!
@@ -454,11 +520,13 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
             "--profile".into(),
             "rehearsal56".into(),
             "--prev-txid".into(),
-            "33".repeat(32),
+            funding_txid.clone(),
             "--prev-vout".into(),
             "0".into(),
             "--prev-sats".into(),
             "50000".into(),
+            "--prev-tx-hex".into(),
+            funding_raw.clone(),
             "--recipient".into(),
             REGTEST_P2WPKH.into(),
             "--recipient-sats".into(),
@@ -485,11 +553,13 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
             "--profile".into(),
             "rehearsal56".into(),
             "--prev-txid".into(),
-            "33".repeat(32),
+            funding_txid.clone(),
             "--prev-vout".into(),
             "0".into(),
             "--prev-sats".into(),
             "50000".into(),
+            "--prev-tx-hex".into(),
+            funding_raw.clone(),
             "--recipient".into(),
             SIGNET_P2WPKH.into(),
             "--recipient-sats".into(),
@@ -515,11 +585,13 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
             "--profile".into(),
             "rehearsal56".into(),
             "--prev-txid".into(),
-            "33".repeat(32),
+            funding_txid.clone(),
             "--prev-vout".into(),
             "0".into(),
             "--prev-sats".into(),
             "50000".into(),
+            "--prev-tx-hex".into(),
+            funding_raw.clone(),
             "--recipient".into(),
             TESTNET_EXODUS.into(),
             "--recipient-sats".into(),
@@ -546,11 +618,13 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
             "--profile".into(),
             "rehearsal56".into(),
             "--prev-txid".into(),
-            "33".repeat(32),
+            funding_txid.clone(),
             "--prev-vout".into(),
             "0".into(),
             "--prev-sats".into(),
             "50000".into(),
+            "--prev-tx-hex".into(),
+            funding_raw.clone(),
             "--recipient".into(),
             SIGNET_P2TR.into(),
             "--recipient-sats".into(),
@@ -574,6 +648,10 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
     assert!(out_json.contains("\"witness_script_len\": 2526"), "{out_json}");
     assert!(out_json.contains("\"witness_script_ops\": 201"), "{out_json}");
     assert!(out_json.contains("\"hit_out_persisted\": true"), "{out_json}");
+    assert!(
+        out_json.contains("\"prevout_verified_against_raw_tx\": true"),
+        "{out_json}"
+    );
 
     // Decode emitted tx_hex and verify wire transaction shape.
     let tx_marker = "\"tx_hex\": \"";
@@ -602,11 +680,13 @@ fn cli_spend_btc_signet_and_regtest_end_to_end_and_hrp_cross_wire_refusal() {
             "--profile".into(),
             "rehearsal56".into(),
             "--prev-txid".into(),
-            "33".repeat(32),
+            funding_txid.clone(),
             "--prev-vout".into(),
             "0".into(),
             "--prev-sats".into(),
             "50000".into(),
+            "--prev-tx-hex".into(),
+            funding_raw.clone(),
             "--recipient".into(),
             SIGNET_P2WPKH.into(),
             "--recipient-sats".into(),
@@ -796,7 +876,52 @@ fn cli_prev_tx_utxo_guard_and_multithread_spend_pre_burn_refusals_and_e2e() {
     );
     assert_refused(&class_c_mismatch, "50000 sats");
 
-    // Lock is STILL unburned after all 9 pre-burn refusals! Now run the valid multi-thread spend:
+    // (10) Omitting the prev-tx guard entirely is refused pre-burn on
+    // the BTC path (mandatory-guard regression).
+    let mut a = base_args();
+    remove_flag_with_value(&mut a, "--prev-tx-file");
+    assert_refused(
+        &run(&home, &a),
+        "missing required --prev-tx-hex or --prev-tx-file",
+    );
+
+    // (11) Same omission on the class-C path is refused pre-burn.
+    let class_c_missing = run(
+        &home,
+        &[
+            "spend-class-c".into(),
+            "--seed-hex".into(),
+            seed_hex.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+            "--prev-txid".into(),
+            funding_txid_hex.clone(),
+            "--prev-vout".into(),
+            "1".into(),
+            "--prev-sats".into(),
+            "50000".into(),
+            "--recipient".into(),
+            REGTEST_CHANGE_P2PKH.into(),
+            "--recipient-sats".into(),
+            "546".into(),
+            "--omni-payload-hex".into(),
+            "00000000000000020000000005f5e100".into(),
+            "--mtp".into(),
+            "1796000000".into(),
+            "--max-trials".into(),
+            "100000".into(),
+            "--hit-out".into(),
+            hit_path.display().to_string(),
+        ],
+    );
+    assert_refused(
+        &class_c_missing,
+        "missing required --prev-tx-hex or --prev-tx-file",
+    );
+
+    // Lock is STILL unburned after all pre-burn refusals! Now run the valid multi-thread spend:
     let ok_out = run(&home, &base_args());
     assert!(
         ok_out.status.success(),
@@ -833,6 +958,165 @@ fn cli_prev_tx_utxo_guard_and_multithread_spend_pre_burn_refusals_and_e2e() {
     // Subsequent replay MUST fail as already used or burned.
     assert_refused(&run(&home, &base_args()), "already used or burned");
 
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_missing_prev_tx_refused_before_burn_then_valid_class_c_and_mainnet_spends() {
+    // (b) Class-C: omission refused, lock unburned, valid class-C
+    // spend with the prev-tx afterwards succeeds. Reverting the
+    // mandatory requirement makes the omission reach the burn/grind
+    // and this test fail.
+    let home = uniq_home("missing-prevtx-class-c");
+    let seed_bytes = [0x85u8; 32];
+    let seed_hex = hex::encode(&seed_bytes);
+    let lock_out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-hex".into(),
+            seed_hex.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--profile".into(),
+            "rehearsal56".into(),
+        ],
+    );
+    assert!(lock_out.status.success(), "{}", stderr(&lock_out));
+    let (funding_txid, funding_raw) = funding_tx_hex(
+        &seed_bytes,
+        Network::Testnet,
+        ThresholdSchedule::rehearsal_56(),
+        50_000,
+    );
+    let hit_path = home.join("class-c-hit.json");
+    let class_c_args = |with_prev_tx: bool| -> Vec<String> {
+        let mut v = vec![
+            "spend-class-c".to_string(),
+            "--seed-hex".to_string(),
+            seed_hex.clone(),
+            "--network".to_string(),
+            "signet".to_string(),
+            "--profile".to_string(),
+            "rehearsal56".to_string(),
+            "--prev-txid".to_string(),
+            funding_txid.clone(),
+            "--prev-vout".to_string(),
+            "0".to_string(),
+            "--prev-sats".to_string(),
+            "50000".to_string(),
+        ];
+        if with_prev_tx {
+            v.push("--prev-tx-hex".to_string());
+            v.push(funding_raw.clone());
+        }
+        v.extend([
+            "--recipient".to_string(),
+            REGTEST_CHANGE_P2PKH.to_string(),
+            "--recipient-sats".to_string(),
+            "46000".to_string(),
+            "--omni-payload-hex".to_string(),
+            "00000000000000020000000005f5e100".to_string(),
+            "--mtp".to_string(),
+            "1796000000".to_string(),
+            "--max-trials".to_string(),
+            "100000".to_string(),
+            "--hit-out".to_string(),
+            hit_path.display().to_string(),
+        ]);
+        v
+    };
+    assert_refused(
+        &run(&home, &class_c_args(false)),
+        "missing required --prev-tx-hex or --prev-tx-file",
+    );
+    let ok_out = run(&home, &class_c_args(true));
+    assert!(
+        ok_out.status.success(),
+        "valid class-C spend after omission refusal failed: {}",
+        stderr(&ok_out)
+    );
+    let out_json = stdout(&ok_out);
+    assert!(
+        out_json.contains("\"prevout_verified_against_raw_tx\": true"),
+        "{out_json}"
+    );
+    assert_refused(&run(&home, &class_c_args(true)), "already used or burned");
+    let _ = std::fs::remove_dir_all(&home);
+
+    // (c) Mainnet-flagged BTC invocation omitting both prev-tx flags
+    // is refused before burn; the same invocation with the prev-tx
+    // then reaches the grind (burning on --max-trials 0).
+    let home = uniq_home("missing-prevtx-mainnet");
+    let seed_file = write_seed_file(&home, "86");
+    let lock_out = run(
+        &home,
+        &[
+            "lock-info".into(),
+            "--create-lock-registry".into(),
+            "--seed-file".into(),
+            seed_file.clone(),
+            "--network".into(),
+            "mainnet".into(),
+            "--profile".into(),
+            "bits80".into(),
+        ],
+    );
+    assert!(lock_out.status.success(), "{}", stderr(&lock_out));
+    let (funding_txid, funding_raw) = funding_tx_hex(
+        &[0x86; 32],
+        Network::Mainnet,
+        ThresholdSchedule::from_profile(SecurityProfile::Bits80),
+        50_000,
+    );
+    let mainnet_args = |with_prev_tx: bool| -> Vec<String> {
+        let mut v = vec![
+            "spend-btc".to_string(),
+            "--seed-file".to_string(),
+            seed_file.clone(),
+            "--network".to_string(),
+            "mainnet".to_string(),
+            "--profile".to_string(),
+            "bits80".to_string(),
+            "--prev-txid".to_string(),
+            funding_txid.clone(),
+            "--prev-vout".to_string(),
+            "0".to_string(),
+            "--prev-sats".to_string(),
+            "50000".to_string(),
+        ];
+        if with_prev_tx {
+            v.push("--prev-tx-hex".to_string());
+            v.push(funding_raw.clone());
+        }
+        v.extend([
+            "--recipient".to_string(),
+            MAINNET_P2WPKH.to_string(),
+            "--recipient-sats".to_string(),
+            "45000".to_string(),
+            "--mtp".to_string(),
+            "1796000000".to_string(),
+            "--max-trials".to_string(),
+            "0".to_string(),
+            "--hit-out".to_string(),
+            home.join("mainnet-hit.json").display().to_string(),
+            "--enable-mainnet".to_string(),
+            "--accept-undersized-max-trials".to_string(),
+            "--mainnet-confirmation".to_string(),
+            MAINNET_CONFIRMATION_PHRASE.to_string(),
+        ]);
+        v
+    };
+    assert_refused(
+        &run(&home, &mainnet_args(false)),
+        "missing required --prev-tx-hex or --prev-tx-file",
+    );
+    assert_refused(
+        &run(&home, &mainnet_args(true)),
+        "grind failed (lock remains burned)",
+    );
+    assert_refused(&run(&home, &mainnet_args(true)), "already used or burned");
     let _ = std::fs::remove_dir_all(&home);
 }
 
