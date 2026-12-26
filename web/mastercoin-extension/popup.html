@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mastercoin Wallet</title>
+  <link rel="stylesheet" href="./popup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot">M</span>
+      <div>
+        <h1>Mastercoin</h1>
+        <p class="subtitle">Zero-Custody Rust WASM</p>
+      </div>
+    </div>
+    <span id="wasm-pill" class="pill">Loading…</span>
+  </header>
+
+  <main class="wrap">
+    <div id="banner" class="banner hidden"></div>
+
+    <!-- Pending dApp connection approvals -->
+    <section id="pending-section" class="card hidden">
+      <h2>Pending Site Requests</h2>
+      <div id="pending-list" class="stack"></div>
+    </section>
+
+    <!-- Locked / onboarding -->
+    <section id="view-locked" class="card">
+      <div class="tabs">
+        <button class="tab active" data-tab="create">Create</button>
+        <button class="tab" data-tab="unlock" id="tab-unlock">Unlock</button>
+        <button class="tab" data-tab="restore">Restore</button>
+      </div>
+
+      <form id="form-create" class="stack">
+        <input type="password" id="create-pass" minlength="8" required placeholder="Vault passphrase (min 8 chars)" />
+        <input type="password" id="create-pass2" minlength="8" required placeholder="Confirm passphrase" />
+        <button type="submit" class="btn primary">Create Encrypted MCW1 Vault</button>
+      </form>
+
+      <form id="form-unlock" class="stack hidden">
+        <input type="password" id="unlock-pass" required placeholder="Enter vault passphrase" />
+        <button type="submit" class="btn primary">Unlock Vault</button>
+      </form>
+
+      <form id="form-restore" class="stack hidden">
+        <textarea id="restore-secret" rows="3" required placeholder="24-word BIP-39 mnemonic or mscseed1..."></textarea>
+        <input type="password" id="restore-pass" minlength="8" required placeholder="New vault passphrase (min 8 chars)" />
+        <button type="submit" class="btn primary">Restore &amp; Seal Vault</button>
+      </form>
+    </section>
+
+    <!-- Unlocked -->
+    <section id="view-unlocked" class="stack hidden">
+      <section class="card">
+        <div class="row-between">
+          <span class="badge">HYBRID-PQ SHIELDED</span>
+          <button id="btn-lock" class="btn sm">Lock</button>
+        </div>
+        <div id="primary-addr" class="mono-box"></div>
+        <div class="row">
+          <button id="btn-copy-addr" class="btn sm primary">Copy Address</button>
+          <button id="btn-subaddr" class="btn sm">+ Unlinkable Subaddress</button>
+          <button id="btn-export-mcw" class="btn sm">Export MCW1</button>
+        </div>
+        <div id="mnemonic-once" class="alert hidden"></div>
+        <div id="subaddr-list" class="stack"></div>
+      </section>
+
+      <section class="card">
+        <h2>Connected Sites (<code>window.mastercoin</code>)</h2>
+        <div id="connected-list" class="stack"></div>
+      </section>
+    </section>
+  </main>
+
+  <script type="module" src="./popup.js"></script>
+</body>
+</html>
