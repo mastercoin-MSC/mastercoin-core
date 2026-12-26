@@ -1,0 +1,1453 @@
+//! Zero-Trust Pre-Flight Safety Receipt Verifier (`safety_receipt`).
+//!
+//! Allows any user, CLI, or wallet UI to independently verify **every** cryptographic,
+//! timelock, address, bytecode, and unilateral-refund invariant **before signing or
+//! funding** a swap or shielded vault deposit:
+//!
+//! 1. **BTC Taproot <-> Omni/MSC P2SH HTLC (`verify_btc_msc_preflight`)**:
+//!    verifies on-curve distinct keys, symmetric rogue-key rejection, network parity,
+//!    absolute CLTV (never gameable CSV on Omni), no-Exodus / no-mainnet-witness
+//!    destinations, cross-chain timelock ordering, and both unilateral refund templates.
+//! 2. **BTC Taproot <-> Arbitrum One USDT / EVM (`verify_btc_usdt_arb_preflight`)**:
+//!    verifies network parity, canonical Arbitrum One USDT/USDC/ETH asset, exact ERC-20
+//!    `approve` cap (refusing unlimited allowances), Arbitrum 24h L1 force-inclusion +
+//!    2h BTC reorg margin (`>= 26h` post-BTC-CSV), `Stage.Pending` early-abort closure,
+//!    immutable `MastercoinXmrEvmSwap.sol` runtime bytecode pin (offline or live RPC),
+//!    canonical domain-separated `swapId`, and BTC unilateral CSV refund template.
+//! 3. **Shielded BTC Vault Deposit (`verify_shielded_vault_preflight`)**:
+//!    runs `wallet_verify_vault` (proving zero operator-only spend path), verifies
+//!    pre-broadcast `ExitPackage` preimage + `(note, vault)` nullifier binding, and
+//!    builds/verifies the unilateral CLTV `ExitTx` with CPFP anchor before depositing.
+//!
+//! Zero external `crates.io` dependencies (`std`-only). Fails closed on every invariant
+//! and prints explicit non-eliminable external risk disclosures.
+
+use mastercoin_shielded::force_exit::{
+    build_unilateral_exit, derive_nullifier, wallet_verify_vault, ExitPackage, Outpoint as VaultOutpoint,
+    VaultDescriptor, VaultOuterForm, CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
+};
+use mastercoin_tx::crypto::validate_compressed_pubkey;
+use mastercoin_wire::address::{Address, AddressKind, Network as WireNetwork};
+use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
+use mastercoin_wire::tx::OutPoint;
+
+use crate::adapter::evm::{
+    chain_by_id, commitment_from_secp_point, EvmFinalityTag, MAINNET_CLAIM_WINDOW_SECS,
+};
+use crate::adapter::evm_rpc::{
+    abi_encode_swaps_query, compute_evm_swap_id, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
+};
+use crate::monero_leg::keccak256;
+use crate::omni_p2sh_spend::{
+    OmniP2shSpend, OmniP2shSpendLockDescriptor, MAX_REFUND_LOCKTIME, MIN_REFUND_LOCKTIME,
+    REFUND_SEQUENCE,
+};
+use crate::secp340::{agg_internal_xonly, AffinePoint, Bip340AdaptorPreSig};
+use crate::swap_leg::SwapError;
+use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
+
+/// Canonical Tether USD (USDT0 / USDT, 6 decimals) on Arbitrum One (`0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9`).
+pub const CANONICAL_ARBITRUM_ONE_USDT: [u8; 20] = [
+    0xfd, 0x08, 0x6b, 0xc7, 0xcd, 0x5c, 0x48, 0x1d, 0xcc, 0x9c, 0x85, 0xeb, 0xe4, 0x78, 0xa1,
+    0xc0, 0xb6, 0x9f, 0xcb, 0xb9,
+];
+/// Canonical Native USDC (6 decimals) on Arbitrum One (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`).
+pub const CANONICAL_ARBITRUM_ONE_USDC: [u8; 20] = [
+    0xaf, 0x88, 0xd0, 0x65, 0xe7, 0x7c, 0x8c, 0xc2, 0x23, 0x93, 0x27, 0xc5, 0xed, 0xb3, 0xa4,
+    0x32, 0x26, 0x8e, 0x58, 0x31,
+];
+/// Canonical USDT on Ethereum Mainnet (`0xdAC17F958D2ee523a2206206994597C13D831ec7`).
+pub const CANONICAL_ETHEREUM_USDT: [u8; 20] = [
+    0xda, 0xc1, 0x7f, 0x95, 0x8d, 0x2e, 0xe5, 0x23, 0xa2, 0x20, 0x62, 0x06, 0x99, 0x45, 0x97,
+    0xc1, 0x3d, 0x83, 0x1e, 0xc7,
+];
+/// Canonical USDC on Ethereum Mainnet (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`).
+pub const CANONICAL_ETHEREUM_USDC: [u8; 20] = [
+    0xa0, 0xb8, 0x69, 0x91, 0xc6, 0x21, 0x8b, 0x36, 0xc1, 0xd1, 0x9d, 0x4a, 0x2e, 0x9e, 0xb0,
+    0xce, 0x36, 0x06, 0xeb, 0x48,
+];
+
+/// Minimum Bitcoin dust payout threshold for unilateral refund outputs (sats).
+pub const MIN_REFUND_DUST_SATS: u64 = 546;
+/// Minimum BTC CSV blocks on mainnet (~4h) and testnet/signet/regtest.
+pub const PREFLIGHT_MAINNET_MIN_BTC_CSV_BLOCKS: u32 = 24;
+pub const PREFLIGHT_TESTNET_MIN_BTC_CSV_BLOCKS: u32 = 6;
+/// Minimum cross-leg block safety separation between BTC CSV and Omni CLTV.
+pub const PREFLIGHT_MAINNET_TIMELOCK_MARGIN_BLOCKS: u32 = 12;
+pub const PREFLIGHT_TESTNET_TIMELOCK_MARGIN_BLOCKS: u32 = 3;
+/// Post-BTC-CSV EVM mainnet claim margin: 26 hours (93,600s) > Arbitrum One's 24h L1
+/// delayed-inbox force-inclusion delay + 2h BTC 6-conf/reorg buffer.
+pub const PREFLIGHT_MAINNET_POST_BTC_EVM_MARGIN_SECS: u64 = 93_600;
+/// Post-BTC-CSV EVM testnet claim margin (10 minutes).
+pub const PREFLIGHT_TESTNET_POST_BTC_EVM_MARGIN_SECS: u64 = 600;
+/// Nominal Bitcoin block interval (seconds) for conservative cross-chain bounds.
+pub const PREFLIGHT_BTC_BLOCK_SECS: u64 = 600;
+
+/// Single auditable check inside a [`SafetyReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafetyCheck {
+    pub id: &'static str,
+    pub passed: bool,
+    pub detail: String,
+}
+
+impl SafetyCheck {
+    pub fn pass(id: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            id,
+            passed: true,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn fail(id: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            id,
+            passed: false,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Complete, self-contained pre-flight safety receipt produced BEFORE signing or funding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafetyReceipt {
+    pub flow: &'static str,
+    pub verdict_safe_to_sign: bool,
+    pub network_summary: String,
+    pub lock_address_or_id: String,
+    pub unilateral_exit_summary: String,
+    pub checks: Vec<SafetyCheck>,
+    pub external_risks: Vec<String>,
+}
+
+impl SafetyReceipt {
+    fn from_parts(
+        flow: &'static str,
+        network_summary: String,
+        lock_address_or_id: String,
+        unilateral_exit_summary: String,
+        checks: Vec<SafetyCheck>,
+        external_risks: Vec<String>,
+    ) -> Self {
+        let verdict_safe_to_sign = !checks.is_empty() && checks.iter().all(|c| c.passed);
+        Self {
+            flow,
+            verdict_safe_to_sign,
+            network_summary,
+            lock_address_or_id,
+            unilateral_exit_summary,
+            checks,
+            external_risks,
+        }
+    }
+
+    pub fn failed_checks(&self) -> Vec<&SafetyCheck> {
+        self.checks.iter().filter(|c| !c.passed).collect()
+    }
+
+    /// Render a human-readable terminal safety receipt.
+    pub fn render_human(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("=== Mastercoin Pre-Flight Safety Receipt ({}) ===\n", self.flow));
+        out.push_str(&format!("Network:          {}\n", self.network_summary));
+        out.push_str(&format!("Lock / Target:    {}\n", self.lock_address_or_id));
+        out.push_str(&format!("Unilateral Exit:  {}\n\n", self.unilateral_exit_summary));
+        out.push_str("Invariants:\n");
+        for c in &self.checks {
+            let tag = if c.passed { "PASS" } else { "FAIL" };
+            out.push_str(&format!("  [{tag}] {}: {}\n", c.id, c.detail));
+        }
+        out.push_str("\nNon-Eliminable External Risks (Disclosed Honestly):\n");
+        for r in &self.external_risks {
+            out.push_str(&format!("  ! {r}\n"));
+        }
+        let verdict = if self.verdict_safe_to_sign {
+            "SAFE TO SIGN (all pre-flight invariants verified)"
+        } else {
+            "REFUSE TO SIGN (one or more safety invariants FAILED)"
+        };
+        out.push_str(&format!("\nVERDICT: {verdict}\n"));
+        out
+    }
+
+    /// Render a deterministic, zero-dependency JSON safety receipt for wallet/UI gating.
+    pub fn render_json(&self) -> String {
+        let mut out = String::from("{\n");
+        out.push_str(&format!("  \"flow\": \"{}\",\n", json_escape(self.flow)));
+        out.push_str(&format!(
+            "  \"verdict_safe_to_sign\": {},\n",
+            self.verdict_safe_to_sign
+        ));
+        out.push_str(&format!(
+            "  \"verdict\": \"{}\",\n",
+            if self.verdict_safe_to_sign {
+                "SAFE_TO_SIGN"
+            } else {
+                "REFUSE_TO_SIGN"
+            }
+        ));
+        out.push_str(&format!(
+            "  \"network_summary\": \"{}\",\n",
+            json_escape(&self.network_summary)
+        ));
+        out.push_str(&format!(
+            "  \"lock_address_or_id\": \"{}\",\n",
+            json_escape(&self.lock_address_or_id)
+        ));
+        out.push_str(&format!(
+            "  \"unilateral_exit_summary\": \"{}\",\n",
+            json_escape(&self.unilateral_exit_summary)
+        ));
+        out.push_str("  \"checks\": [\n");
+        for (i, c) in self.checks.iter().enumerate() {
+            let comma = if i + 1 < self.checks.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    {{\"id\": \"{}\", \"passed\": {}, \"detail\": \"{}\"}}{comma}\n",
+                json_escape(c.id),
+                c.passed,
+                json_escape(&c.detail)
+            ));
+        }
+        out.push_str("  ],\n");
+        out.push_str("  \"external_risks\": [\n");
+        for (i, r) in self.external_risks.iter().enumerate() {
+            let comma = if i + 1 < self.external_risks.len() { "," } else { "" };
+            out.push_str(&format!("    \"{}\"{comma}\n", json_escape(r)));
+        }
+        out.push_str("  ]\n}");
+        out
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn taproot_to_wire_network(net: TaprootNetwork) -> WireNetwork {
+    match net {
+        TaprootNetwork::Mainnet => WireNetwork::Mainnet,
+        TaprootNetwork::Testnet | TaprootNetwork::Signet => WireNetwork::Testnet,
+        TaprootNetwork::Regtest => WireNetwork::Regtest,
+    }
+}
+
+// ===========================================================================
+// Flow 1: BTC Taproot <-> Omni / MSC P2SH HTLC Pre-Flight Verifier
+// ===========================================================================
+
+/// Which chain locks first (determines which leg MUST carry the strictly longer refund timeout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtcMscFundingOrder {
+    /// BTC Taproot locks first -> BTC CSV window MUST exceed Omni CLTV remaining window by safety margin.
+    BtcLocksFirst,
+    /// Omni/MSC P2SH HTLC locks first -> Omni CLTV remaining window MUST exceed BTC CSV by safety margin.
+    OmniLocksFirst,
+}
+
+/// Complete pre-flight verification input for a **BTC Taproot <-> Omni/MSC P2SH HTLC** atomic swap.
+#[derive(Clone, Debug)]
+pub struct BtcMscPreflightInput {
+    pub btc_network: TaprootNetwork,
+    pub omni_network: WireNetwork,
+    pub funding_order: BtcMscFundingOrder,
+    pub current_btc_height: u32,
+    pub btc_amount_sats: u64,
+    pub btc_fee_sats: u64,
+    pub btc_csv_blocks: u32,
+    pub btc_maker_internal_xonly: [u8; 32],
+    pub btc_maker_refund_xonly: [u8; 32],
+    pub adaptor_point_t: AffinePoint,
+    pub btc_refund_dest_address: String,
+    pub expected_btc_p2tr_address: Option<String>,
+    pub omni_property_id: u32,
+    pub omni_property_amount: u64,
+    pub omni_funding_btc_sats: u64,
+    pub omni_fee_sats: u64,
+    pub omni_taker_pubkey: [u8; 33],
+    pub omni_maker_pubkey: [u8; 33],
+    pub omni_preimage_hash: [u8; 32],
+    pub omni_refund_locktime: u32,
+    pub omni_claim_dest_address: String,
+    pub omni_refund_dest_address: String,
+    pub expected_omni_p2sh_address: Option<String>,
+}
+
+/// Run all pre-flight safety checks for a **BTC Taproot <-> Omni/MSC P2SH HTLC** atomic swap.
+pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
+    let mut checks = Vec::new();
+    let is_mainnet = input.btc_network == TaprootNetwork::Mainnet;
+
+    // 1. Cross-network parity (never mix mainnet BTC with testnet/regtest Omni)
+    let omni_is_mainnet = input.omni_network == WireNetwork::Mainnet;
+    if is_mainnet == omni_is_mainnet {
+        checks.push(SafetyCheck::pass(
+            "network_parity",
+            format!("BTC {:?} <-> Omni {:?} networks match", input.btc_network, input.omni_network),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "network_parity",
+            format!(
+                "cross-network mismatch: BTC {:?} cannot pair with Omni {:?}",
+                input.btc_network, input.omni_network
+            ),
+        ));
+    }
+
+    // 2. Amounts & non-dust refund headroom
+    let btc_refund_net = input.btc_amount_sats.saturating_sub(input.btc_fee_sats);
+    let omni_refund_net = input.omni_funding_btc_sats.saturating_sub(input.omni_fee_sats);
+    if input.btc_amount_sats >= 1_000
+        && input.btc_fee_sats > 0
+        && btc_refund_net >= MIN_REFUND_DUST_SATS
+        && input.omni_property_id > 0
+        && input.omni_property_amount > 0
+        && input.omni_fee_sats > 0
+        && omni_refund_net >= MIN_REFUND_DUST_SATS
+    {
+        checks.push(SafetyCheck::pass(
+            "amounts_and_fees",
+            format!(
+                "BTC {} sats (refund net {} sats) <-> Omni property #{} amount {} (carrier net {} sats)",
+                input.btc_amount_sats,
+                btc_refund_net,
+                input.omni_property_id,
+                input.omni_property_amount,
+                omni_refund_net
+            ),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "amounts_and_fees",
+            format!(
+                "invalid amount/fee bounds: btc_sats={}, btc_fee={}, omni_prop={}, omni_amt={}, omni_carrier={}, omni_fee={}",
+                input.btc_amount_sats,
+                input.btc_fee_sats,
+                input.omni_property_id,
+                input.omni_property_amount,
+                input.omni_funding_btc_sats,
+                input.omni_fee_sats
+            ),
+        ));
+    }
+
+    // 3. On-curve pubkey validation & distinctness
+    let mut key_errs: Vec<String> = Vec::new();
+    if AffinePoint::lift_x(&input.btc_maker_internal_xonly).is_none() {
+        key_errs.push("btc_maker_internal_xonly is not a valid secp256k1 x-only key".into());
+    }
+    if AffinePoint::lift_x(&input.btc_maker_refund_xonly).is_none() {
+        key_errs.push("btc_maker_refund_xonly is not a valid secp256k1 x-only key".into());
+    }
+    if !input.adaptor_point_t.is_on_curve() || input.adaptor_point_t.infinity {
+        key_errs.push("adaptor_point_t is off-curve or at infinity".into());
+    }
+    if let Err(e) = validate_compressed_pubkey(&input.omni_taker_pubkey) {
+        key_errs.push(format!("omni_taker_pubkey invalid: {e}"));
+    }
+    if let Err(e) = validate_compressed_pubkey(&input.omni_maker_pubkey) {
+        key_errs.push(format!("omni_maker_pubkey invalid: {e}"));
+    }
+    if input.omni_taker_pubkey == input.omni_maker_pubkey {
+        key_errs.push("omni_taker_pubkey and omni_maker_pubkey must be distinct".into());
+    }
+    if input.omni_preimage_hash == [0u8; 32] {
+        key_errs.push("omni_preimage_hash must not be all-zero".into());
+    }
+    if key_errs.is_empty() {
+        checks.push(SafetyCheck::pass(
+            "pubkeys_on_curve_and_distinct",
+            "all Taproot x-only keys, adaptor point T, and Omni compressed pubkeys verified on secp256k1 and distinct",
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "pubkeys_on_curve_and_distinct",
+            key_errs.join("; "),
+        ));
+    }
+
+    // 4. Symmetric Taproot rogue-key collapse guard
+    let agg_x_opt = agg_internal_xonly(&input.btc_maker_internal_xonly, input.adaptor_point_t);
+    let agg_x_safe = match agg_x_opt {
+        Some(ax) if ax != input.btc_maker_internal_xonly && ax != input.adaptor_point_t.x_only_bytes() => {
+            checks.push(SafetyCheck::pass(
+                "rogue_key_collapse_guard",
+                format!("aggregate Taproot internal key {} is non-degenerate (neither maker-solo nor taker-solo)", hex::encode(&ax[..8])),
+            ));
+            Some(ax)
+        }
+        _ => {
+            checks.push(SafetyCheck::fail(
+                "rogue_key_collapse_guard",
+                "aggregate Taproot internal key collapsed to a single-party key or infinity",
+            ));
+            None
+        }
+    };
+
+    // 5. BTC Taproot descriptor & CSV minimum
+    let min_csv = if is_mainnet {
+        PREFLIGHT_MAINNET_MIN_BTC_CSV_BLOCKS
+    } else {
+        PREFLIGHT_TESTNET_MIN_BTC_CSV_BLOCKS
+    };
+    let taproot_desc = if let Some(ax) = agg_x_safe {
+        if input.btc_csv_blocks < min_csv {
+            checks.push(SafetyCheck::fail(
+                "taproot_descriptor_and_csv",
+                format!("btc_csv_blocks={} below minimum {} for {:?}", input.btc_csv_blocks, min_csv, input.btc_network),
+            ));
+            None
+        } else {
+            match TaprootLockDescriptor::derive(
+                input.btc_network,
+                ax,
+                input.btc_maker_refund_xonly,
+                input.btc_csv_blocks,
+            ) {
+                Ok(desc) => {
+                    if let Some(ref exp) = input.expected_btc_p2tr_address {
+                        if exp.trim() != desc.address {
+                            checks.push(SafetyCheck::fail(
+                                "taproot_descriptor_and_csv",
+                                format!("presented BTC P2TR address '{}' != derived '{}'", exp.trim(), desc.address),
+                            ));
+                            None
+                        } else {
+                            checks.push(SafetyCheck::pass(
+                                "taproot_descriptor_and_csv",
+                                format!("verified P2TR lock {} (CSV {} blocks)", desc.address, desc.refund_blocks),
+                            ));
+                            Some(desc)
+                        }
+                    } else {
+                        checks.push(SafetyCheck::pass(
+                            "taproot_descriptor_and_csv",
+                            format!("derived P2TR lock {} (CSV {} blocks)", desc.address, desc.refund_blocks),
+                        ));
+                        Some(desc)
+                    }
+                }
+                Err(e) => {
+                    checks.push(SafetyCheck::fail(
+                        "taproot_descriptor_and_csv",
+                        format!("Taproot descriptor derivation failed: {e}"),
+                    ));
+                    None
+                }
+            }
+        }
+    } else {
+        checks.push(SafetyCheck::fail(
+            "taproot_descriptor_and_csv",
+            "skipped due to failed aggregate key check",
+        ));
+        None
+    };
+
+    // 6. Omni P2SH HTLC lock (absolute CLTV block-height, never gameable CSV)
+    let mut omni_p2sh_addr_str = String::from("<invalid>");
+    let omni_lock = if input.omni_refund_locktime < MIN_REFUND_LOCKTIME
+        || input.omni_refund_locktime > MAX_REFUND_LOCKTIME
+    {
+        checks.push(SafetyCheck::fail(
+            "omni_p2sh_htlc_absolute_cltv",
+            format!(
+                "omni_refund_locktime {} outside block-height CLTV range {}..={} (timestamps rejected)",
+                input.omni_refund_locktime, MIN_REFUND_LOCKTIME, MAX_REFUND_LOCKTIME
+            ),
+        ));
+        None
+    } else {
+        match OmniP2shSpendLockDescriptor::new(
+            input.omni_taker_pubkey,
+            input.omni_maker_pubkey,
+            input.omni_preimage_hash,
+            input.omni_refund_locktime,
+        ) {
+            Ok(desc) => {
+                let addr = Address {
+                    network: input.omni_network,
+                    kind: AddressKind::P2sh(desc.script_hash),
+                }
+                .encode();
+                omni_p2sh_addr_str = addr.clone();
+                if let Some(ref exp) = input.expected_omni_p2sh_address {
+                    if exp.trim() != addr {
+                        checks.push(SafetyCheck::fail(
+                            "omni_p2sh_htlc_absolute_cltv",
+                            format!("presented Omni P2SH address '{}' != derived '{addr}'", exp.trim()),
+                        ));
+                        None
+                    } else {
+                        checks.push(SafetyCheck::pass(
+                            "omni_p2sh_htlc_absolute_cltv",
+                            format!("verified P2SH HTLC {addr} (absolute CLTV height {})", desc.refund_locktime),
+                        ));
+                        Some(desc)
+                    }
+                } else {
+                    checks.push(SafetyCheck::pass(
+                        "omni_p2sh_htlc_absolute_cltv",
+                        format!("derived P2SH HTLC {addr} (absolute CLTV height {})", desc.refund_locktime),
+                    ));
+                    Some(desc)
+                }
+            }
+            Err(e) => {
+                checks.push(SafetyCheck::fail(
+                    "omni_p2sh_htlc_absolute_cltv",
+                    format!("Omni P2SH HTLC derivation failed: {e}"),
+                ));
+                None
+            }
+        }
+    };
+
+    // 7. Strict cross-chain timelock ordering margin
+    let margin_blocks = if is_mainnet {
+        PREFLIGHT_MAINNET_TIMELOCK_MARGIN_BLOCKS
+    } else {
+        PREFLIGHT_TESTNET_TIMELOCK_MARGIN_BLOCKS
+    };
+    if input.omni_refund_locktime <= input.current_btc_height {
+        checks.push(SafetyCheck::fail(
+            "timelock_ordering_safety_margin",
+            format!(
+                "omni_refund_locktime ({}) is already expired or <= current height ({})",
+                input.omni_refund_locktime, input.current_btc_height
+            ),
+        ));
+    } else {
+        let omni_remaining = input.omni_refund_locktime - input.current_btc_height;
+        let ok = match input.funding_order {
+            BtcMscFundingOrder::BtcLocksFirst => {
+                input.btc_csv_blocks >= omni_remaining.saturating_add(margin_blocks)
+                    && omni_remaining >= min_csv
+            }
+            BtcMscFundingOrder::OmniLocksFirst => {
+                omni_remaining >= input.btc_csv_blocks.saturating_add(margin_blocks)
+            }
+        };
+        if ok {
+            checks.push(SafetyCheck::pass(
+                "timelock_ordering_safety_margin",
+                format!(
+                    "{:?}: btc_csv={} blocks, omni_remaining={} blocks (safety margin >= {} blocks)",
+                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                ),
+            ));
+        } else {
+            checks.push(SafetyCheck::fail(
+                "timelock_ordering_safety_margin",
+                format!(
+                    "unsafe timelock ordering for {:?}: btc_csv={} blocks vs omni_remaining={} blocks (need >= {} blocks separation)",
+                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                ),
+            ));
+        }
+    }
+
+    // 8. Destination safety (no Exodus, no mainnet witness for Omni tokens, valid BTC refund dest)
+    let mut dest_ok = true;
+    let mut dest_notes = Vec::new();
+    let btc_refund_spk = match Address::parse(input.btc_refund_dest_address.trim()) {
+        Ok(addr) => {
+            let expected_wire = taproot_to_wire_network(input.btc_network);
+            if (addr.network == WireNetwork::Mainnet) != (expected_wire == WireNetwork::Mainnet) {
+                dest_ok = false;
+                dest_notes.push(format!(
+                    "BTC refund destination '{}' network mismatch ({:?} vs {:?})",
+                    input.btc_refund_dest_address, addr.network, expected_wire
+                ));
+                Vec::new()
+            } else {
+                addr.script_pubkey()
+            }
+        }
+        Err(e) => {
+            dest_ok = false;
+            dest_notes.push(format!("invalid BTC refund destination: {e}"));
+            Vec::new()
+        }
+    };
+
+    let omni_spend_opt = omni_lock.as_ref().map(|lock| OmniP2shSpend {
+        lock: lock.clone(),
+        funding_outpoint: OutPoint {
+            txid: sha256(b"preflight-placeholder-omni-outpoint"),
+            vout: 0,
+        },
+        funding_btc_sats: input.omni_funding_btc_sats,
+        property_id: input.omni_property_id,
+        property_amount: input.omni_property_amount,
+        fee_sats: input.omni_fee_sats,
+        network: input.omni_network,
+        claim_dest_address: input.omni_claim_dest_address.clone(),
+        refund_dest_address: input.omni_refund_dest_address.clone(),
+    });
+    if let Some(ref spend) = omni_spend_opt {
+        if let Err(e) = spend.claim_dest_script() {
+            dest_ok = false;
+            dest_notes.push(format!("Omni claim dest rejected: {e}"));
+        }
+        if let Err(e) = spend.refund_dest_script() {
+            dest_ok = false;
+            dest_notes.push(format!("Omni refund dest rejected: {e}"));
+        }
+    } else {
+        dest_ok = false;
+        dest_notes.push("Omni P2SH lock unavailable to check destinations".into());
+    }
+
+    if dest_ok {
+        checks.push(SafetyCheck::pass(
+            "omni_and_btc_destinations_safe",
+            "claim/refund destinations verified: non-Exodus, non-lock, network-matched, and legacy P2PKH/P2SH on Omni mainnet",
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "omni_and_btc_destinations_safe",
+            dest_notes.join("; "),
+        ));
+    }
+
+    // 9. Unilateral refund transaction templates & sighash pre-verification (both legs)
+    let mut refund_errs = Vec::new();
+    let mut btc_refund_sighash_hex = String::new();
+    if let Some(ref desc) = taproot_desc {
+        if btc_refund_spk.is_empty() {
+            refund_errs.push("missing valid BTC refund scriptPubKey".into());
+        } else {
+            let leg = BitcoinTaprootLeg {
+                descriptor: desc.clone(),
+                funding_outpoint: OutPoint {
+                    txid: sha256(b"preflight-placeholder-btc-outpoint"),
+                    vout: 0,
+                },
+                funding_amount_sats: input.btc_amount_sats,
+                funding_confirmations: input.btc_csv_blocks as u64,
+                min_confs: 1,
+                claim_dest_script_pubkey: Vec::new(),
+                refund_dest_script_pubkey: btc_refund_spk,
+                fee_sats: input.btc_fee_sats,
+                adaptor_point: input.adaptor_point_t,
+                adaptor_presig: Bip340AdaptorPreSig {
+                    r_compressed: [0x02; 33],
+                    s_hat: [0u8; 32],
+                    negated_t: false,
+                },
+                maker_refund_sk: None,
+                agg_internal_claim: true,
+            };
+            match (leg.refund_tx_template(), leg.refund_sighash()) {
+                (Ok(tx), Ok(sh)) => {
+                    if tx.inputs[0].sequence != desc.refund_blocks || tx.outputs[0].value < MIN_REFUND_DUST_SATS {
+                        refund_errs.push("BTC CSV refund template failed sequence or dust check".into());
+                    } else {
+                        btc_refund_sighash_hex = hex::encode(&sh[..8]);
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    refund_errs.push(format!("BTC CSV refund template failed: {e}"));
+                }
+            }
+        }
+    } else {
+        refund_errs.push("Taproot descriptor unavailable for BTC refund verification".into());
+    }
+
+    let mut omni_refund_sighash_hex = String::new();
+    if let Some(ref spend) = omni_spend_opt {
+        match (spend.refund_tx_template(), spend.refund_sighash()) {
+            (Ok(tx), Ok(sh)) => {
+                let locktime_ok = tx.lock_time == input.omni_refund_locktime;
+                let seq_ok = tx.inputs[0].sequence == REFUND_SEQUENCE && tx.inputs[0].sequence != 0xffff_ffff;
+                let class_c_ok = tx.outputs.len() == 2 && tx.outputs[0].value == 0 && tx.outputs[1].value >= MIN_REFUND_DUST_SATS;
+                if !locktime_ok || !seq_ok || !class_c_ok {
+                    refund_errs.push("Omni CLTV refund template violated nLockTime/nSequence/Class-C layout".into());
+                } else {
+                    omni_refund_sighash_hex = hex::encode(&sh[..8]);
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                refund_errs.push(format!("Omni CLTV refund template failed: {e}"));
+            }
+        }
+    } else {
+        refund_errs.push("Omni P2SH descriptor unavailable for refund verification".into());
+    }
+
+    if refund_errs.is_empty() {
+        checks.push(SafetyCheck::pass(
+            "unilateral_refund_templates_verified",
+            format!(
+                "BTC CSV refund sighash {}.. & Omni CLTV refund sighash {}.. verified (nSequence=0xfffffffe, Class-C reference output pinned)",
+                btc_refund_sighash_hex, omni_refund_sighash_hex
+            ),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "unilateral_refund_templates_verified",
+            refund_errs.join("; "),
+        ));
+    }
+
+    let btc_addr = taproot_desc
+        .as_ref()
+        .map(|d| d.address.as_str())
+        .unwrap_or("<invalid>");
+    let external_risks = vec![
+        "Liveness / Watchtower: you (or your watchtower) must remain online before the opposite leg's timeout to broadcast a claim or refund.".into(),
+        "Bitcoin Fee Market: severe fee spikes require sufficient fee reserves (CPFP/RBF) to confirm before timelock deadlines.".into(),
+        "Market Risk: converting BTC into MSC changes your asset exposure to MSC on Omni L1.".into(),
+        "Audit Status: do not commit high-value mainnet funds until pending swap hardening PRs (#873/#810) merge and an independent external security audit completes.".into(),
+    ];
+
+    SafetyReceipt::from_parts(
+        "btc-msc-atomic-swap",
+        format!("BTC {:?} <-> Omni {:?}", input.btc_network, input.omni_network),
+        format!("BTC P2TR={btc_addr} | Omni P2SH={omni_p2sh_addr_str}"),
+        format!(
+            "BTC CSV after {} blocks (~{:.1}h) | Omni CLTV at block {}",
+            input.btc_csv_blocks,
+            (input.btc_csv_blocks as f64) / 6.0,
+            input.omni_refund_locktime
+        ),
+        checks,
+        external_risks,
+    )
+}
+
+// ===========================================================================
+// Flow 2: BTC Taproot <-> Arbitrum One USDT / EVM Pre-Flight Verifier
+// ===========================================================================
+
+/// Observed on-chain EVM escrow snapshot (either supplied offline or fetched live via JSON-RPC).
+#[derive(Clone, Debug)]
+pub struct ObservedEvmEscrowState {
+    pub chain_id: u64,
+    pub finalized_block_number: u64,
+    pub finalized_block_timestamp: u64,
+    pub stage: EvmSwapStage,
+    pub escrow_runtime_code_hash: [u8; 32],
+    pub escrow_code_non_empty: bool,
+}
+
+/// Complete pre-flight verification input for a **BTC Taproot <-> Arbitrum One USDT / EVM** swap.
+#[derive(Clone, Debug)]
+pub struct BtcUsdtArbPreflightInput {
+    pub btc_network: TaprootNetwork,
+    pub evm_chain_id: u64,
+    pub escrow: [u8; 20],
+    /// `[0; 20]` for native ETH, else ERC-20 token address (e.g. `CANONICAL_ARBITRUM_ONE_USDT`).
+    pub evm_asset: [u8; 20],
+    /// Set `false` (recommended default) to fail closed on unknown non-canonical mainnet ERC-20 addresses.
+    pub allow_custom_erc20: bool,
+    pub btc_amount_sats: u64,
+    pub btc_fee_sats: u64,
+    pub evm_amount_atomic: u128,
+    /// Exact ERC-20 `approve()` amount planned (for ERC-20 swaps, MUST equal `evm_amount_atomic`).
+    pub planned_erc20_approve_amount: u128,
+    pub csv_btc_blocks: u32,
+    pub evm_depositor: [u8; 20],
+    pub evm_recipient: [u8; 20],
+    pub btc_locker_internal_xonly: [u8; 32],
+    pub btc_locker_refund_xonly: [u8; 32],
+    pub btc_refund_dest_address: String,
+    pub adaptor_point_t: AffinePoint,
+    pub evm_refund_point_r: AffinePoint,
+    pub now_unix: u64,
+    pub t0_unix: u64,
+    pub t1_unix: u64,
+    pub escrow_nonce: u64,
+    /// Optional pinned `keccak256(runtime_bytecode)` for immutable `MastercoinXmrEvmSwap.sol`.
+    pub expected_escrow_code_hash: Option<[u8; 32]>,
+    /// Observed EVM state when verifying an already-locked escrow before funding BTC.
+    pub observed_evm_state: Option<ObservedEvmEscrowState>,
+}
+
+/// Fetch [`ObservedEvmEscrowState`] live from an Arbitrum/EVM JSON-RPC endpoint (supports SOCKS5/Tor).
+pub fn fetch_live_evm_escrow_state(
+    rpc_url: &str,
+    socks5_proxy: Option<&str>,
+    evm_chain_id: u64,
+    escrow: &[u8; 20],
+    swap_id: &[u8; 32],
+) -> Result<ObservedEvmEscrowState, SwapError> {
+    let chain = chain_by_id(evm_chain_id)
+        .ok_or_else(|| SwapError::InvalidState(format!("unsupported EVM chain_id {evm_chain_id}")))?;
+    let mut rpc = EvmRpcClient::new(rpc_url.to_string());
+    if let Some(px) = socks5_proxy {
+        rpc = rpc.with_socks5_proxy(px.to_string());
+    }
+    let observed_chain_id = rpc.eth_chain_id()?;
+    let tag = match chain.finality {
+        EvmFinalityTag::Safe => "safe",
+        EvmFinalityTag::Finalized => "finalized",
+    };
+    let blk = rpc.eth_get_block_by_tag(tag)?;
+
+    // Fetch deployed runtime bytecode via `eth_getCode`
+    let code_params = format!(r#"["0x{}","{tag}"]"#, hex::encode(escrow));
+    let code_resp = rpc.call_raw("eth_getCode", &code_params)?;
+    let code_hex = extract_json_str_local(&code_resp, "result")
+        .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_getCode: {code_resp}")))?;
+    let stripped = code_hex
+        .strip_prefix("0x")
+        .or_else(|| code_hex.strip_prefix("0X"))
+        .unwrap_or(&code_hex);
+    let code_bytes = if stripped.is_empty() {
+        Vec::new()
+    } else {
+        hex::decode(stripped).map_err(|e| SwapError::Rpc(format!("invalid eth_getCode hex: {e}")))?
+    };
+    let code_hash = keccak256(&code_bytes);
+
+    let stage_raw = rpc.eth_call(escrow, &abi_encode_swaps_query(swap_id), tag)?;
+    let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+    Ok(ObservedEvmEscrowState {
+        chain_id: observed_chain_id,
+        finalized_block_number: blk.number,
+        finalized_block_timestamp: blk.timestamp,
+        stage,
+        escrow_runtime_code_hash: code_hash,
+        escrow_code_non_empty: !code_bytes.is_empty(),
+    })
+}
+
+fn extract_json_str_local(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let bytes = after.as_bytes();
+    let mut i = 1usize;
+    let mut out = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return Some(out);
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    None
+}
+
+fn canonical_asset_label(chain_id: u64, asset: &[u8; 20]) -> Option<&'static str> {
+    if *asset == [0u8; 20] {
+        return Some("Native ETH");
+    }
+    match (chain_id, *asset) {
+        (42161, CANONICAL_ARBITRUM_ONE_USDT) => Some("Canonical Arbitrum One USDT (USDT0)"),
+        (42161, CANONICAL_ARBITRUM_ONE_USDC) => Some("Canonical Arbitrum One USDC"),
+        (1, CANONICAL_ETHEREUM_USDT) => Some("Canonical Ethereum Mainnet USDT"),
+        (1, CANONICAL_ETHEREUM_USDC) => Some("Canonical Ethereum Mainnet USDC"),
+        _ => None,
+    }
+}
+
+/// Run all pre-flight safety checks for a **BTC Taproot <-> Arbitrum One USDT / EVM** swap.
+pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> SafetyReceipt {
+    let mut checks = Vec::new();
+    let btc_is_mainnet = input.btc_network == TaprootNetwork::Mainnet;
+
+    // 1. Chain support & strict cross-network parity (Mainnet BTC <-> Mainnet EVM only!)
+    let evm_chain = chain_by_id(input.evm_chain_id);
+    let chain_name = evm_chain.map(|c| c.name).unwrap_or("unsupported");
+    match evm_chain {
+        Some(c) if c.mainnet == btc_is_mainnet => {
+            checks.push(SafetyCheck::pass(
+                "network_parity",
+                format!(
+                    "BTC {:?} <-> {} (chain_id={}, mainnet={}) networks match",
+                    input.btc_network, c.name, c.chain_id, c.mainnet
+                ),
+            ));
+        }
+        Some(c) => {
+            checks.push(SafetyCheck::fail(
+                "network_parity",
+                format!(
+                    "refusing cross-network mixing: BTC {:?} (mainnet={btc_is_mainnet}) paired with {} (chain_id={}, mainnet={})",
+                    input.btc_network, c.name, c.chain_id, c.mainnet
+                ),
+            ));
+        }
+        None => {
+            checks.push(SafetyCheck::fail(
+                "network_parity",
+                format!("unsupported EVM chain_id {}", input.evm_chain_id),
+            ));
+        }
+    }
+
+    // 2. Escrow, depositor, recipient & canonical asset verification
+    let mut addr_errs = Vec::new();
+    if input.escrow == [0u8; 20] {
+        addr_errs.push("escrow address must not be zero".into());
+    }
+    if input.evm_depositor == [0u8; 20] || input.evm_recipient == [0u8; 20] {
+        addr_errs.push("depositor and recipient addresses must not be zero".into());
+    }
+    if input.evm_depositor == input.evm_recipient {
+        addr_errs.push("depositor and recipient addresses must be distinct".into());
+    }
+    let asset_label = canonical_asset_label(input.evm_chain_id, &input.evm_asset);
+    let evm_is_mainnet = evm_chain.map(|c| c.mainnet).unwrap_or(false);
+    if evm_is_mainnet && asset_label.is_none() && !input.allow_custom_erc20 {
+        addr_errs.push(format!(
+            "asset 0x{} is not a pinned canonical mainnet stablecoin/ETH on chain_id {} (pass allow_custom_erc20 only after manual contract audit)",
+            hex::encode(&input.evm_asset),
+            input.evm_chain_id
+        ));
+    }
+    if addr_errs.is_empty() {
+        checks.push(SafetyCheck::pass(
+            "canonical_asset_and_addresses",
+            format!(
+                "{} (0x{}) | escrow 0x{} | depositor != recipient",
+                asset_label.unwrap_or("Custom/Testnet ERC-20"),
+                hex::encode(&input.evm_asset),
+                hex::encode(&input.escrow)
+            ),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "canonical_asset_and_addresses",
+            addr_errs.join("; "),
+        ));
+    }
+
+    // 3. Amounts & exact ERC-20 approve cap (refuse unlimited allowances!)
+    let btc_net = input.btc_amount_sats.saturating_sub(input.btc_fee_sats);
+    if input.btc_amount_sats < 1_000
+        || input.btc_fee_sats == 0
+        || btc_net < MIN_REFUND_DUST_SATS
+        || input.evm_amount_atomic == 0
+    {
+        checks.push(SafetyCheck::fail(
+            "amounts_and_exact_approve_cap",
+            format!(
+                "invalid amounts/fees: btc_sats={}, btc_fee={}, evm_amount={}",
+                input.btc_amount_sats, input.btc_fee_sats, input.evm_amount_atomic
+            ),
+        ));
+    } else if input.evm_asset != [0u8; 20]
+        && input.planned_erc20_approve_amount != input.evm_amount_atomic
+    {
+        checks.push(SafetyCheck::fail(
+            "amounts_and_exact_approve_cap",
+            format!(
+                "ERC-20 approve cap {} != exact swap amount {} (refusing unlimited or over-scoped allowance)",
+                input.planned_erc20_approve_amount, input.evm_amount_atomic
+            ),
+        ));
+    } else {
+        checks.push(SafetyCheck::pass(
+            "amounts_and_exact_approve_cap",
+            format!(
+                "BTC {} sats (refund net {} sats) <-> EVM atomic {} with exact ERC-20 approve cap",
+                input.btc_amount_sats, btc_net, input.evm_amount_atomic
+            ),
+        ));
+    }
+
+    // 4. Keys, secp256k1 commitments & symmetric rogue-key guard
+    let mut crypto_errs: Vec<String> = Vec::new();
+    if AffinePoint::lift_x(&input.btc_locker_internal_xonly).is_none() {
+        crypto_errs.push("btc_locker_internal_xonly off-curve".into());
+    }
+    if AffinePoint::lift_x(&input.btc_locker_refund_xonly).is_none() {
+        crypto_errs.push("btc_locker_refund_xonly off-curve".into());
+    }
+    let claim_comm = commitment_from_secp_point(input.adaptor_point_t);
+    let refund_comm = commitment_from_secp_point(input.evm_refund_point_r);
+    if claim_comm.is_err() {
+        crypto_errs.push("adaptor_point_t invalid".into());
+    }
+    if refund_comm.is_err() {
+        crypto_errs.push("evm_refund_point_r invalid".into());
+    }
+    if let (Ok(c), Ok(r)) = (&claim_comm, &refund_comm) {
+        if c == r {
+            crypto_errs.push("claimCommitment and refundCommitment must be distinct".into());
+        }
+    }
+    let agg_x_opt = agg_internal_xonly(&input.btc_locker_internal_xonly, input.adaptor_point_t);
+    let agg_x_ok = match agg_x_opt {
+        Some(ax)
+            if ax != input.btc_locker_internal_xonly
+                && ax != input.adaptor_point_t.x_only_bytes() =>
+        {
+            Some(ax)
+        }
+        _ => {
+            crypto_errs.push("Taproot aggregate internal key collapsed to a single-party key".into());
+            None
+        }
+    };
+    if crypto_errs.is_empty() {
+        checks.push(SafetyCheck::pass(
+            "commitments_and_rogue_key_guard",
+            format!(
+                "distinct claim/refund secp256k1 commitments verified; aggregate P2TR key {}.. non-degenerate",
+                hex::encode(&agg_x_ok.unwrap()[..8])
+            ),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "commitments_and_rogue_key_guard",
+            crypto_errs.join("; "),
+        ));
+    }
+
+    // 5. Arbitrum 24h L1 force-inclusion + BTC CSV timelock margin
+    let min_csv = if btc_is_mainnet {
+        PREFLIGHT_MAINNET_MIN_BTC_CSV_BLOCKS
+    } else {
+        PREFLIGHT_TESTNET_MIN_BTC_CSV_BLOCKS
+    };
+    let post_btc_margin = if evm_is_mainnet {
+        PREFLIGHT_MAINNET_POST_BTC_EVM_MARGIN_SECS
+    } else {
+        PREFLIGHT_TESTNET_POST_BTC_EVM_MARGIN_SECS
+    };
+    let required_remaining = (input.csv_btc_blocks as u64)
+        .saturating_mul(PREFLIGHT_BTC_BLOCK_SECS)
+        .saturating_add(post_btc_margin);
+    let remaining_now = input.t1_unix.saturating_sub(input.now_unix);
+    let mut tl_errs = Vec::new();
+    if input.csv_btc_blocks < min_csv {
+        tl_errs.push(format!("csv_btc_blocks={} < min {}", input.csv_btc_blocks, min_csv));
+    }
+    if input.t1_unix < input.t0_unix.saturating_add(300) {
+        tl_errs.push("t1_unix < t0_unix + 300s".into());
+    }
+    if evm_is_mainnet && input.t1_unix < input.t0_unix.saturating_add(MAINNET_CLAIM_WINDOW_SECS) {
+        tl_errs.push(format!(
+            "mainnet EVM claim window t1-t0={}s < required 26h ({MAINNET_CLAIM_WINDOW_SECS}s)",
+            input.t1_unix.saturating_sub(input.t0_unix)
+        ));
+    }
+    if remaining_now < required_remaining {
+        tl_errs.push(format!(
+            "remaining EVM claim window ({remaining_now}s) < required {required_remaining}s (BTC CSV {} blocks + {}s post-BTC Arbitrum force-inclusion margin)",
+            input.csv_btc_blocks, post_btc_margin
+        ));
+    }
+    if tl_errs.is_empty() {
+        checks.push(SafetyCheck::pass(
+            "arbitrum_force_inclusion_timelock_margin",
+            format!(
+                "BTC CSV={} blocks (~{:.1}h); EVM t1 remaining={:.1}h >= required {:.1}h (clears Arbitrum 24h L1 force-inclusion delay)",
+                input.csv_btc_blocks,
+                (input.csv_btc_blocks as f64) / 6.0,
+                (remaining_now as f64) / 3600.0,
+                (required_remaining as f64) / 3600.0
+            ),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "arbitrum_force_inclusion_timelock_margin",
+            tl_errs.join("; "),
+        ));
+    }
+
+    // 6. Canonical swapId + optional live/observed escrow state (early-abort closure & bytecode pin!)
+    let swap_id = match (claim_comm, refund_comm) {
+        (Ok(c), Ok(r)) => {
+            let tuple = EvmSwapTuple {
+                depositor: input.evm_depositor,
+                recipient: input.evm_recipient,
+                asset: input.evm_asset,
+                amount: input.evm_amount_atomic,
+                claim_commitment: c,
+                refund_commitment: r,
+                t0: input.t0_unix,
+                t1: input.t1_unix,
+                nonce: input.escrow_nonce,
+            };
+            Some(compute_evm_swap_id(input.evm_chain_id, &input.escrow, &tuple))
+        }
+        _ => None,
+    };
+
+    if let Some(ref obs) = input.observed_evm_state {
+        // 6a. RPC chainId parity
+        if obs.chain_id != input.evm_chain_id {
+            checks.push(SafetyCheck::fail(
+                "observed_evm_chain_id",
+                format!("observed RPC chain_id {} != expected {}", obs.chain_id, input.evm_chain_id),
+            ));
+        } else {
+            checks.push(SafetyCheck::pass(
+                "observed_evm_chain_id",
+                format!("on-chain eth_chainId {} confirmed at finalized block #{}", obs.chain_id, obs.finalized_block_number),
+            ));
+        }
+
+        // 6b. Deployed escrow bytecode check (non-empty + pinned hash if provided)
+        if !obs.escrow_code_non_empty {
+            checks.push(SafetyCheck::fail(
+                "immutable_escrow_bytecode_pin",
+                format!("escrow 0x{} has empty runtime bytecode (EOA / undeployed)", hex::encode(&input.escrow)),
+            ));
+        } else if let Some(expected_hash) = input.expected_escrow_code_hash {
+            if obs.escrow_runtime_code_hash != expected_hash {
+                checks.push(SafetyCheck::fail(
+                    "immutable_escrow_bytecode_pin",
+                    format!(
+                        "escrow runtime bytecode hash 0x{} != pinned expected 0x{} (possible fake or proxy contract)",
+                        hex::encode(&obs.escrow_runtime_code_hash),
+                        hex::encode(&expected_hash)
+                    ),
+                ));
+            } else {
+                checks.push(SafetyCheck::pass(
+                    "immutable_escrow_bytecode_pin",
+                    format!("on-chain escrow runtime bytecode hash matches pinned 0x{}", hex::encode(&expected_hash[..8])),
+                ));
+            }
+        } else {
+            checks.push(SafetyCheck::fail(
+                "immutable_escrow_bytecode_pin",
+                format!(
+                    "on-chain code hash is 0x{}, but no --expected-code-hash pin was provided; pin audited MastercoinXmrEvmSwap.sol runtime bytecode hash before funding",
+                    hex::encode(&obs.escrow_runtime_code_hash)
+                ),
+            ));
+        }
+
+        // 6c. Early-abort `Stage.Pending && finalized_timestamp < t0` closure!
+        let irrevocable = match obs.stage {
+            EvmSwapStage::Ready => true,
+            EvmSwapStage::Pending => obs.finalized_block_timestamp >= input.t0_unix,
+            _ => false,
+        };
+        let remaining_at_finalized = input.t1_unix.saturating_sub(obs.finalized_block_timestamp);
+        if !irrevocable {
+            checks.push(SafetyCheck::fail(
+                "early_abort_pending_closure",
+                format!(
+                    "CRITICAL: EVM escrow stage={:?} at finalized_ts={} < t0={} allows depositor early-abort refund! Require Stage::Ready or finalized_ts >= t0 before funding BTC",
+                    obs.stage, obs.finalized_block_timestamp, input.t0_unix
+                ),
+            ));
+        } else if remaining_at_finalized < required_remaining {
+            checks.push(SafetyCheck::fail(
+                "early_abort_pending_closure",
+                format!(
+                    "EVM escrow is irrevocable ({:?}), but remaining time from finalized_ts ({}s) < required {}s",
+                    obs.stage, remaining_at_finalized, required_remaining
+                ),
+            ));
+        } else {
+            checks.push(SafetyCheck::pass(
+                "early_abort_pending_closure",
+                format!(
+                    "EVM escrow is irrevocable (stage={:?}, finalized_ts={}, t0={}) with {:.1}h remaining before t1",
+                    obs.stage,
+                    obs.finalized_block_timestamp,
+                    input.t0_unix,
+                    (remaining_at_finalized as f64) / 3600.0
+                ),
+            ));
+        }
+    } else if input.expected_escrow_code_hash.is_none() && evm_is_mainnet {
+        checks.push(SafetyCheck::fail(
+            "immutable_escrow_bytecode_pin",
+            "mainnet pre-flight requires a pinned --expected-code-hash matching audited MastercoinXmrEvmSwap.sol runtime bytecode",
+        ));
+    } else {
+        checks.push(SafetyCheck::pass(
+            "immutable_escrow_bytecode_pin",
+            match input.expected_escrow_code_hash {
+                Some(h) => format!("pinned escrow runtime bytecode hash 0x{}.. ready for live eth_getCode check", hex::encode(&h[..8])),
+                None => "testnet dry-run plan (no on-chain escrow queried yet)".into(),
+            },
+        ));
+    }
+
+    // 7. BTC Taproot descriptor & unilateral CSV refund template verification
+    let mut btc_addr = String::from("<invalid>");
+    let btc_refund_res = (|| -> Result<String, String> {
+        let ax = agg_x_ok.ok_or_else(|| "aggregate key failed".to_string())?;
+        let desc = TaprootLockDescriptor::derive(
+            input.btc_network,
+            ax,
+            input.btc_locker_refund_xonly,
+            input.csv_btc_blocks,
+        )
+        .map_err(|e| e.to_string())?;
+        btc_addr = desc.address.clone();
+        let dest = Address::parse(input.btc_refund_dest_address.trim())
+            .map_err(|e| format!("invalid BTC refund dest: {e}"))?;
+        let expected_wire = taproot_to_wire_network(input.btc_network);
+        if (dest.network == WireNetwork::Mainnet) != (expected_wire == WireNetwork::Mainnet) {
+            return Err(format!(
+                "BTC refund dest network {:?} != {:?}",
+                dest.network, expected_wire
+            ));
+        }
+        let leg = BitcoinTaprootLeg {
+            descriptor: desc.clone(),
+            funding_outpoint: OutPoint {
+                txid: sha256(b"preflight-btc-evm-placeholder"),
+                vout: 0,
+            },
+            funding_amount_sats: input.btc_amount_sats,
+            funding_confirmations: input.csv_btc_blocks as u64,
+            min_confs: 1,
+            claim_dest_script_pubkey: Vec::new(),
+            refund_dest_script_pubkey: dest.script_pubkey(),
+            fee_sats: input.btc_fee_sats,
+            adaptor_point: input.adaptor_point_t,
+            adaptor_presig: Bip340AdaptorPreSig {
+                r_compressed: [0x02; 33],
+                s_hat: [0u8; 32],
+                negated_t: false,
+            },
+            maker_refund_sk: None,
+            agg_internal_claim: true,
+        };
+        let tx = leg.refund_tx_template().map_err(|e| e.to_string())?;
+        let sh = leg.refund_sighash().map_err(|e| e.to_string())?;
+        if tx.inputs[0].sequence != input.csv_btc_blocks || tx.outputs[0].value < MIN_REFUND_DUST_SATS {
+            return Err("BTC CSV refund tx sequence or dust check failed".into());
+        }
+        Ok(hex::encode(&sh[..8]))
+    })();
+
+    match btc_refund_res {
+        Ok(sh) => checks.push(SafetyCheck::pass(
+            "btc_unilateral_csv_refund_verified",
+            format!("BTC Taproot P2TR {btc_addr} unilateral CSV refund verified (sighash {sh}.., {} blocks)", input.csv_btc_blocks),
+        )),
+        Err(e) => checks.push(SafetyCheck::fail("btc_unilateral_csv_refund_verified", e)),
+    }
+
+    let swap_id_str = swap_id
+        .map(|s| format!("0x{}", hex::encode(&s[..8])))
+        .unwrap_or_else(|| "<invalid>".into());
+    let external_risks = vec![
+        "Tether Admin Keys (USDT): Tether can freeze/blacklist an Arbitrum USDT address or escrow contract; payout override `to` mitigates recipient blacklisting but cannot unfreeze a blacklisted escrow contract.".into(),
+        "Arbitrum L2 Assumptions: Arbitrum relies on sequencer liveness (with 24h Ethereum L1 forced-inclusion fallback) and an Arbitrum Security Council upgrade path.".into(),
+        "Audit & Deployment Status: MastercoinXmrEvmSwap.sol and mastercoin-swap have NOT yet completed an independent third-party mainnet audit; verify exact Arbiscan/Sourcify bytecode before real funds.".into(),
+    ];
+
+    SafetyReceipt::from_parts(
+        "btc-usdt-arbitrum-atomic-swap",
+        format!("BTC {:?} <-> {} (chain_id={})", input.btc_network, chain_name, input.evm_chain_id),
+        format!("BTC P2TR={btc_addr} | EVM swapId={swap_id_str}.. @ 0x{}", hex::encode(&input.escrow)),
+        format!(
+            "BTC CSV refund after {} blocks (~{:.1}h) | EVM refund after t1={} (t0={})",
+            input.csv_btc_blocks,
+            (input.csv_btc_blocks as f64) / 6.0,
+            input.t1_unix,
+            input.t0_unix
+        ),
+        checks,
+        external_risks,
+    )
+}
+
+// ===========================================================================
+// Flow 3: Shielded BTC Vault Deposit (#306) Pre-Flight Verifier
+// ===========================================================================
+
+/// Pre-flight input for verifying a segregated **#306 Shielded BTC Vault** before funding.
+#[derive(Clone, Debug)]
+pub struct ShieldedVaultPreflightInput {
+    pub denomination_sats: u64,
+    pub holder_pubkey: [u8; 33],
+    pub operator_pubkeys: [[u8; 33]; 3],
+    pub funding_height: u32,
+    pub vault_outpoint: VaultOutpoint,
+    pub note_commitment: [u8; 33],
+    pub exit_preimage: [u8; 32],
+    pub presented_script_pubkey: Vec<u8>,
+    pub revealed_witness_script: Vec<u8>,
+    pub exit_fee_rate_sat_per_vb: u64,
+}
+
+/// Run all pre-flight safety checks for a **#306 Shielded BTC Vault** deposit BEFORE funding.
+pub fn verify_shielded_vault_preflight(input: &ShieldedVaultPreflightInput) -> SafetyReceipt {
+    let mut checks = Vec::new();
+    let exit_preimage_hash = sha256(&input.exit_preimage);
+
+    // 1. Canonical VaultDescriptor validation (denomination, distinct on-curve quorum, CLTV)
+    let vault_opt = match VaultDescriptor::new(
+        VaultOuterForm::P2wsh,
+        input.denomination_sats,
+        input.holder_pubkey,
+        input.operator_pubkeys,
+        input.funding_height,
+        exit_preimage_hash,
+    ) {
+        Ok(v) => {
+            checks.push(SafetyCheck::pass(
+                "canonical_vault_descriptor",
+                format!(
+                    "P2WSH hash-hidden vault ({} sats, CLTV height {}, 3 distinct on-curve operators != holder)",
+                    v.denomination_sats(), v.cltv_height()
+                ),
+            ));
+            Some(v)
+        }
+        Err(e) => {
+            checks.push(SafetyCheck::fail(
+                "canonical_vault_descriptor",
+                format!("VaultDescriptor validation failed: {e:?}"),
+            ));
+            None
+        }
+    };
+
+    // 2. wallet_verify_vault: proves ZERO operator-only spend path!
+    if let Some(ref vault) = vault_opt {
+        match wallet_verify_vault(
+            vault,
+            &input.presented_script_pubkey,
+            &input.revealed_witness_script,
+        ) {
+            Ok(()) => checks.push(SafetyCheck::pass(
+                "wallet_verify_vault_no_operator_only_path",
+                "scriptPubKey and witnessScript match canonical P2WSH vault; holder signature mandatory on BOTH spend branches (0 operator-only paths)",
+            )),
+            Err(e) => checks.push(SafetyCheck::fail(
+                "wallet_verify_vault_no_operator_only_path",
+                format!("CRITICAL: presented vault script failed wallet_verify_vault ({e:?}); DO NOT DEPOSIT"),
+            )),
+        }
+    } else {
+        checks.push(SafetyCheck::fail(
+            "wallet_verify_vault_no_operator_only_path",
+            "skipped due to invalid vault descriptor",
+        ));
+    }
+
+    // 3. Pre-broadcast ExitPackage & unilateral CLTV ExitTx verification (with CPFP anchor)
+    let mut exit_summary = String::from("<unverified>");
+    if let Some(ref vault) = vault_opt {
+        let nullifier = derive_nullifier(&input.note_commitment, &input.vault_outpoint);
+        match ExitPackage::new(
+            input.vault_outpoint,
+            vault.clone(),
+            input.exit_preimage,
+            nullifier,
+            input.note_commitment,
+        ) {
+            Ok(pkg) => {
+                checks.push(SafetyCheck::pass(
+                    "pre_broadcast_exit_package",
+                    format!(
+                        "ExitPackage verified: sha256(preimage)==hash and nullifier {}.. bound to (note, vault)",
+                        hex::encode(&nullifier[..8])
+                    ),
+                ));
+                match build_unilateral_exit(&pkg, input.exit_fee_rate_sat_per_vb, vault.cltv_height()) {
+                    Ok(exit_tx) => {
+                        let op_ok = exit_tx.nullifier_opreturn.len() == 36
+                            && &exit_tx.nullifier_opreturn[..4] == EXIT_MARKER
+                            && &exit_tx.nullifier_opreturn[4..] == nullifier;
+                        if exit_tx.locktime == vault.cltv_height()
+                            && exit_tx.sequence == EXIT_SEQUENCE
+                            && exit_tx.anchor_sats == CPFP_ANCHOR_SATS
+                            && exit_tx.payout_sats >= MIN_REFUND_DUST_SATS
+                            && op_ok
+                        {
+                            exit_summary = format!(
+                                "Unilateral CLTV exit at block {} (payout {} sats + {} sat CPFP anchor, fee {} sats @ {} sat/vB)",
+                                exit_tx.locktime,
+                                exit_tx.payout_sats,
+                                exit_tx.anchor_sats,
+                                exit_tx.fee_sats,
+                                input.exit_fee_rate_sat_per_vb.max(1)
+                            );
+                            checks.push(SafetyCheck::pass(
+                                "unilateral_cltv_exit_tx_verified",
+                                exit_summary.clone(),
+                            ));
+                        } else {
+                            checks.push(SafetyCheck::fail(
+                                "unilateral_cltv_exit_tx_verified",
+                                format!(
+                                    "ExitTx invariant failure: locktime={}, seq=0x{:x}, payout={}, anchor={}",
+                                    exit_tx.locktime, exit_tx.sequence, exit_tx.payout_sats, exit_tx.anchor_sats
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        checks.push(SafetyCheck::fail(
+                            "unilateral_cltv_exit_tx_verified",
+                            format!("unilateral ExitTx failed to build at {} sat/vB: {e:?}", input.exit_fee_rate_sat_per_vb),
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                checks.push(SafetyCheck::fail(
+                    "pre_broadcast_exit_package",
+                    format!("ExitPackage validation failed: {e:?}"),
+                ));
+                checks.push(SafetyCheck::fail(
+                    "unilateral_cltv_exit_tx_verified",
+                    "skipped due to invalid ExitPackage",
+                ));
+            }
+        }
+    } else {
+        checks.push(SafetyCheck::fail(
+            "pre_broadcast_exit_package",
+            "skipped due to invalid vault descriptor",
+        ));
+        checks.push(SafetyCheck::fail(
+            "unilateral_cltv_exit_tx_verified",
+            "skipped due to invalid vault descriptor",
+        ));
+    }
+
+    let spk_hex = if input.presented_script_pubkey.is_empty() {
+        "<empty>".into()
+    } else {
+        format!("p2wsh:{}", hex::encode(&input.presented_script_pubkey))
+    };
+    let external_risks = vec![
+        "Prototype / Non-Mainnet Status: #306 segregated BTC vaults are NOT yet wired into live mainnet pool daemons or externally audited; test on Signet/Regtest only.".into(),
+        "Quorum Liveness vs Unilateral Delay: if all operators go offline, your funds remain safe but you must wait until CLTV height to broadcast the unilateral exit.".into(),
+        "Intra-Epoch Exposure (FORCE-EXIT.md §11.3): received shielded notes carry previous-holder collusion exposure until an L1 vault rotation confirms.".into(),
+    ];
+
+    SafetyReceipt::from_parts(
+        "shielded-btc-vault-deposit",
+        "Bitcoin L1 P2WSH Segregated Vault (#306)".into(),
+        spk_hex,
+        exit_summary,
+        checks,
+        external_risks,
+    )
+}
