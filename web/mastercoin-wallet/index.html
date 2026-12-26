@@ -138,6 +138,70 @@
         </div>
       </section>
     </section>
+
+    <!-- NATIVE DESKTOP & MOBILE BUILD AVAILABILITY -->
+    <section id="view-downloads" class="card">
+      <div class="row-between">
+        <div>
+          <span class="badge">CROSS-PLATFORM · PORTABLE MCW1 VAULTS</span>
+          <h2 class="section-title">Mastercoin Desktop &amp; Mobile Availability</h2>
+        </div>
+        <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">All GitHub Releases ↗</a>
+      </div>
+      <p class="muted">
+        Use this Web PWA for fast onboarding, Signet/Testnet, and small balances. For serious holdings, run signed native binaries — all clients share the exact same encrypted <code>MCW1</code> vault format.
+      </p>
+
+      <div class="downloads-grid">
+        <article class="platform-card">
+          <div class="row-between">
+            <h3>Mastercoin Desktop</h3>
+            <span class="pill-live">Releases &amp; Source</span>
+          </div>
+          <p class="muted">Full node + Qt GUI (<code>mastercoin-qt</code>, <code>mastercoind</code>, <code>mastercoin-cli</code>) and Rust desktop tools.</p>
+          <ul class="platform-list">
+            <li><strong>macOS (Apple Silicon)</strong> — <code>Mastercoin-Qt.app</code></li>
+            <li><strong>Linux (x86_64)</strong> — portable tarball</li>
+            <li><strong>Windows (x86_64)</strong> — portable <code>.zip</code></li>
+          </ul>
+          <div class="row">
+            <a class="btn primary" href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">Download from Releases ↗</a>
+          </div>
+        </article>
+
+        <article class="platform-card">
+          <div class="row-between">
+            <h3>Mastercoin Mobile</h3>
+            <span class="pill-soon">Source Ready · Store Builds Soon</span>
+          </div>
+          <p class="muted">Flutter + zero-dep Rust FFI with hardware-backed vault storage on Android and iOS.</p>
+          <ul class="platform-list">
+            <li><strong>Android</strong> — AndroidKeyStore AES-256-GCM (<code>build_android_ffi.sh</code>)</li>
+            <li><strong>iOS</strong> — iOS Keychain + XCFramework (<code>build_ios_xcframework.sh</code>)</li>
+            <li><strong>Available today:</strong> Add this PWA to your Home Screen in iOS Safari or Android Chrome.</li>
+          </ul>
+          <div class="row">
+            <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/mobile/mastercoin_wallet" target="_blank" rel="noopener noreferrer">Mobile Source &amp; Build ↗</a>
+          </div>
+        </article>
+
+        <article class="platform-card">
+          <div class="row-between">
+            <h3>Verifiable Web PWA</h3>
+            <span class="pill-live">Live · 288 KiB WASM</span>
+          </div>
+          <p class="muted">Zero-npm, zero-<code>crates.io</code> pure-Rust WebAssembly compiled directly from <code>main</code> in GitHub Actions.</p>
+          <ul class="platform-list">
+            <li><strong>Offline-first:</strong> Service Worker caches the entire bundle locally.</li>
+            <li><strong>Reproducible:</strong> Compare live hashes against <code>bash web/mastercoin-wallet/build.sh</code>.</li>
+          </ul>
+          <div class="row">
+            <a class="btn" href="./SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+            <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/web/mastercoin-wallet" target="_blank" rel="noopener noreferrer">Audit Source ↗</a>
+          </div>
+        </article>
+      </div>
+    </section>
   </main>
 
   <script type="module" src="./app.js"></script>
