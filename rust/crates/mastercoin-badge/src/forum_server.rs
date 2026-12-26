@@ -19,10 +19,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_shielded::secp256k1::zeroize_bytes;
 use mastercoin_shielded::zeroize::ct_eq_bytes;
@@ -46,10 +46,26 @@ pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_ROOMS: usize = 256;
 /// Maximum posts returned in a single `GET /v1/rooms/<id>/posts` page.
 pub const MAX_POSTS_PAGE_LIMIT: usize = 200;
+/// Maximum concurrent in-flight HTTP client handler threads (bounds Slowloris memory/threads).
+pub const MAX_CONCURRENT_CONNS: usize = 32;
 
 const WAL_FILENAME: &str = "forum_relay.wal";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const TOTAL_READ_DEADLINE: Duration = Duration::from_secs(5);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Constant-time byte-slice comparison that does NOT short-circuit on length mismatch,
+/// preventing response timing from leaking `admin_token.len()`.
+fn ct_eq_no_len_leak(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ab = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(ab ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
 
 /// Configuration for [`ForumRelayServer`].
 ///
@@ -117,7 +133,7 @@ impl ForumRelayConfig {
         let Some(got) = supplied else {
             return Err((401, "missing X-Forum-Admin bearer token"));
         };
-        if got.len() != expected.len() || !ct_eq_bytes(got.as_bytes(), expected.as_bytes()) {
+        if !ct_eq_no_len_leak(got.as_bytes(), expected.as_bytes()) {
             return Err((401, "invalid X-Forum-Admin bearer token"));
         }
         Ok(())
@@ -502,6 +518,33 @@ impl ForumRelayStore {
     }
 }
 
+struct ActiveConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_conn_slot(active: &Arc<AtomicUsize>, max: usize) -> Option<ActiveConnGuard> {
+    let mut cur = active.load(Ordering::SeqCst);
+    loop {
+        if cur >= max {
+            return None;
+        }
+        match active.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                return Some(ActiveConnGuard {
+                    active: Arc::clone(active),
+                })
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Live blind E2EE HTTP/1.1 forum relay server handle.
 pub struct ForumRelayServer {
     addr: SocketAddr,
@@ -526,15 +569,38 @@ impl ForumRelayServer {
         let stop_bg = Arc::clone(&stop);
         let shared = Arc::new(Mutex::new(store));
         let cfg = Arc::new(cfg);
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _peer)) => {
+                    Ok((mut stream, _peer)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                        handle_connection(stream, &shared, &cfg);
+                        let Some(slot_guard) =
+                            try_acquire_conn_slot(&active_conns, MAX_CONCURRENT_CONNS)
+                        else {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                            let _ = write_json_response(
+                                &mut stream,
+                                503,
+                                &err_json("server busy: max concurrent connections reached"),
+                            );
+                            continue;
+                        };
+                        let shared_c = Arc::clone(&shared);
+                        let cfg_c = Arc::clone(&cfg);
+                        if thread::Builder::new()
+                            .name("forum-relay-conn".to_string())
+                            .spawn(move || {
+                                let _guard = slot_guard;
+                                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                                handle_connection(stream, &shared_c, &cfg_c);
+                            })
+                            .is_err()
+                        {
+                            // `slot_guard` drops automatically if OS thread spawn fails.
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -579,7 +645,7 @@ fn handle_connection(
     store: &Arc<Mutex<ForumRelayStore>>,
     cfg: &ForumRelayConfig,
 ) {
-    let req = match read_http_request(&mut stream) {
+    let req = match read_http_request(&mut stream, TOTAL_READ_DEADLINE) {
         Ok(r) => r,
         Err((code, msg)) => {
             let _ = write_json_response(&mut stream, code, &err_json(msg));
@@ -598,13 +664,41 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, (u16, &'static str)> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err((408, "request read deadline exceeded"));
+    }
+    let _ = stream.set_read_timeout(Some(remaining));
+    match stream.read(buf) {
+        Ok(n) => Ok(n),
+        Err(ref e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Err((408, "request read deadline exceeded"))
+        }
+        Err(_) => Err((400, "I/O error reading HTTP request")),
+    }
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    total_deadline: Duration,
+) -> Result<HttpRequest, (u16, &'static str)> {
+    let deadline = Instant::now() + total_deadline;
     let mut head = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     let header_end = loop {
-        match stream.read(&mut byte) {
-            Ok(0) => return Err((400, "unexpected EOF before HTTP headers completed")),
-            Ok(_) => {
+        match read_with_deadline(stream, &mut byte, deadline)? {
+            0 => return Err((400, "unexpected EOF before HTTP headers completed")),
+            _ => {
                 head.push(byte[0]);
                 if head.len() > MAX_HTTP_HEADER_BYTES {
                     return Err((431, "HTTP request headers exceed 8 KiB limit"));
@@ -613,7 +707,6 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
                     break head.len() - 4;
                 }
             }
-            Err(_) => return Err((408, "request header read timeout")),
         }
     };
     let head_str = std::str::from_utf8(&head[..header_end])
@@ -689,10 +782,13 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
 
     let body_len = content_len.unwrap_or(0);
     let mut body = vec![0u8; body_len];
-    if body_len > 0 {
-        stream
-            .read_exact(&mut body)
-            .map_err(|_| (400u16, "truncated HTTP request body"))?;
+    let mut read_so_far = 0usize;
+    while read_so_far < body_len {
+        let n = read_with_deadline(stream, &mut body[read_so_far..], deadline)?;
+        if n == 0 {
+            return Err((400, "truncated HTTP request body"));
+        }
+        read_so_far += n;
     }
 
     let (path, query) = match target.split_once('?') {
@@ -722,6 +818,7 @@ fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) -> std::
         409 => "Conflict",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let resp = format!(
@@ -1413,5 +1510,89 @@ fn parse_flat_json_object(body: &[u8]) -> Result<BTreeMap<String, JsonVal>, Stri
         return Err("trailing characters after JSON object".to_string());
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_no_len_leak_handles_equal_and_mismatched_lengths() {
+        assert!(ct_eq_no_len_leak(b"secret-token-123", b"secret-token-123"));
+        assert!(ct_eq_no_len_leak(b"", b""));
+        assert!(!ct_eq_no_len_leak(b"secret-token-123", b"secret-token-124"));
+        assert!(!ct_eq_no_len_leak(b"secret", b"secret-token-123"));
+        assert!(!ct_eq_no_len_leak(b"secret-token-123", b"secret"));
+        assert!(!ct_eq_no_len_leak(b"", b"x"));
+    }
+
+    #[test]
+    fn slowloris_stalled_client_cannot_block_health_and_total_deadline_fires() {
+        let srv = ForumRelayServer::spawn(ForumRelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            allow_non_loopback: false,
+            data_dir: None,
+            admin_token: Some("test-admin-token".to_string()),
+            max_rooms: 16,
+            min_l1_age_blocks: 0,
+        })
+        .expect("spawn forum relay");
+
+        // 1. Open a stalled Slowloris client that sends partial headers and holds the socket open.
+        let mut slow = TcpStream::connect(srv.addr()).expect("connect slow");
+        slow.write_all(b"GET /health HTTP/1.1\r\nHost: slowloris")
+            .expect("write partial");
+        slow.flush().expect("flush partial");
+
+        // 2. Concurrent legitimate /health request MUST return 200 OK immediately (< 1s).
+        let started = Instant::now();
+        let mut fast = TcpStream::connect(srv.addr()).expect("connect fast");
+        fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        fast.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write fast");
+        let mut resp = String::new();
+        fast.read_to_string(&mut resp).expect("read fast resp");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK while slow client stalled, got: {resp}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "concurrent /health was delayed by Slowloris client: {:?}",
+            started.elapsed()
+        );
+        drop(slow);
+        srv.shutdown();
+
+        // 3. Direct total-deadline enforcement test: trickling 1 byte every 50ms MUST still
+        //    expire under a 200ms total read deadline (no per-syscall reset bypass).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let trickle_thread = thread::spawn(move || {
+            if let Ok(mut client) = TcpStream::connect(addr) {
+                for _ in 0..20 {
+                    if client.write_all(b"X").is_err() {
+                        break;
+                    }
+                    let _ = client.flush();
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        let err = match read_http_request(&mut server_stream, Duration::from_millis(200)) {
+            Ok(_) => panic!("trickling client must hit total read deadline"),
+            Err(e) => e,
+        };
+        assert_eq!(err.0, 408, "expected 408 Request Timeout, got: {err:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "total read deadline took too long: {:?}",
+            t0.elapsed()
+        );
+        drop(server_stream);
+        let _ = trickle_thread.join();
+    }
 }
 
