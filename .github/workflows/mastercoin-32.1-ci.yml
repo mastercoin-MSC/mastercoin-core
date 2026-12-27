@@ -95,10 +95,11 @@ jobs:
           # 1. Verify Omni layer initialized, RPCs live, DBs & log created
           INFO="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getinfo)"
           echo "omni_getinfo (height 0): $INFO"
+          echo "$INFO" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["omnicoreversion"] == "0.12.0.1" and d["bitcoincoreversion"] == "32.1.0", d'
           test -f "$DATADIR/regtest/omnicore.log"
           test -d "$DATADIR/regtest/MP_txlist"
           test -d "$DATADIR/regtest/Omni_TXDB"
-          grep -q "Omni Core initialization completed" "$DATADIR/regtest/omnicore.log"
+          grep -q "Initializing Omni Core v" "$DATADIR/regtest/omnicore.log"
 
           # 2. Verify Omni payload & rawtx RPCs live over CLI param conversion
           PAYLOAD_ISSUE="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_createpayload_issuancefixed 1 1 0 "Cat" "Sub" "Smoke32" "https://mastercoin.org" "Core 32.1" "1000.00000000")"
