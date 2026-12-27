@@ -193,6 +193,86 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     out
 }
 
+const KECCAK_RC: [u64; 24] = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+];
+const KECCAK_RHO: [u32; 24] = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+];
+const KECCAK_PI: [usize; 24] = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+];
+
+fn keccak_f1600(state: &mut [u64; 25]) {
+    for &rc in &KECCAK_RC {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+        }
+        for x in 0..5 {
+            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                state[x + 5 * y] ^= d;
+            }
+        }
+        let mut cur = state[1];
+        for i in 0..24 {
+            let j = KECCAK_PI[i];
+            let tmp = state[j];
+            state[j] = cur.rotate_left(KECCAK_RHO[i]);
+            cur = tmp;
+        }
+        for y in 0..5 {
+            let base = 5 * y;
+            let t = [
+                state[base],
+                state[base + 1],
+                state[base + 2],
+                state[base + 3],
+                state[base + 4],
+            ];
+            for x in 0..5 {
+                state[base + x] = t[x] ^ ((!t[(x + 1) % 5]) & t[(x + 2) % 5]);
+            }
+        }
+        state[0] ^= rc;
+    }
+}
+
+/// Pure-Rust NIST FIPS 202 SHA3-256 (Keccak-f[1600], rate 136, pad 0x06).
+pub fn sha3_256(input: &[u8]) -> [u8; 32] {
+    const RATE: usize = 136;
+    let mut state = [0u64; 25];
+    let mut chunks = input.chunks_exact(RATE);
+    for block in &mut chunks {
+        for i in 0..RATE / 8 {
+            let off = i * 8;
+            state[i] ^= u64::from_le_bytes(block[off..off + 8].try_into().expect("8 bytes"));
+        }
+        keccak_f1600(&mut state);
+    }
+    let rem = chunks.remainder();
+    let mut block = [0u8; RATE];
+    block[..rem.len()].copy_from_slice(rem);
+    block[rem.len()] ^= 0x06;
+    block[RATE - 1] ^= 0x80;
+    for i in 0..RATE / 8 {
+        let off = i * 8;
+        state[i] ^= u64::from_le_bytes(block[off..off + 8].try_into().expect("8 bytes"));
+    }
+    keccak_f1600(&mut state);
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&state[i].to_le_bytes());
+    }
+    out
+}
+
 /// Pure-Rust RIPEMD-160 (per Dobbertin, Bosselaers, Preneel 1996).
 pub fn ripemd160(data: &[u8]) -> [u8; 20] {
     const RL: [usize; 80] = [
@@ -322,6 +402,26 @@ mod tests {
         assert_eq!(
             hex::encode(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn test_sha3_256_vectors() {
+        assert_eq!(
+            hex::encode(&sha3_256(b"")),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            hex::encode(&sha3_256(b"abc")),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        assert_eq!(
+            hex::encode(&sha3_256(&[b'a'; 135])),
+            "8094bb53c44cfb1e67b7c30447f9a1c33696d2463ecc1d9c92538913392843c9"
+        );
+        assert_eq!(
+            hex::encode(&sha3_256(&[b'a'; 136])),
+            "3fc5559f14db8e453a0a3091edbd2bc25e11528d81c66fa570a4efdcc2695ee1"
         );
     }
 

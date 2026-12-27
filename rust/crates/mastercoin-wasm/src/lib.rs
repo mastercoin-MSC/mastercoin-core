@@ -1040,6 +1040,38 @@ mod tests {
     }
 
     #[test]
+    fn payment_uri_accepts_own_shielded_v1_and_v2_addresses() {
+        let req = format!(
+            r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
+            "42".repeat(32),
+            "11".repeat(16)
+        );
+        let created = wallet_create_impl(&req).expect("create wallet");
+        let addr = json_str(&created, "address").unwrap();
+        let handle = json_u64(&created, "handle").unwrap() as u32;
+        let uri = build_payment_uri_impl(&format!(
+            r#"{{"recipient":"{addr}","asset_id":31,"amount_atomic":100000000,"rails":"btc,xmr,arb-usdt"}}"#
+        ))
+        .expect("payment URI for own v1 address");
+        assert!(uri.contains("\"uri\":\"mastercoin:msc1"), "uri: {uri}");
+        let sub = wallet_subaddress_impl(handle, 0, 1).expect("subaddress");
+        let sub_addr = json_str(&sub, "address").unwrap();
+        let sub_uri = build_payment_uri_impl(&format!(
+            r#"{{"recipient":"{sub_addr}","asset_id":31,"amount_atomic":100000000}}"#
+        ))
+        .expect("payment URI for own v2 subaddress");
+        assert!(sub_uri.contains("\"uri\":\"mastercoin:msc1"), "uri: {sub_uri}");
+        let mut bad = addr.clone();
+        let last = bad.pop().unwrap();
+        bad.push(if last == 'q' { 'p' } else { 'q' });
+        assert!(
+            build_payment_uri_impl(&format!(r#"{{"recipient":"{bad}"}}"#)).is_err(),
+            "tampered shielded address must be rejected"
+        );
+        let _ = wallet_lock_impl(handle);
+    }
+
+    #[test]
     fn adversarial_json_value_as_key_spoof_and_duplicates() {
         // A top-level string *value* equal to the key name, followed by a
         // colon (malformed JSON), must not shadow the real key.
