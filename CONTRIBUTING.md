@@ -239,14 +239,23 @@ Pull request flow & review classes
 4. **Focused commits with DCO sign-off:** Keep each PR scoped to one logical
    change, explain *why* in commit messages, and sign off every commit with
    `git commit -s`.
-5. **Two merge paths:**
-   - **Fast lane (`rust/`, `contrib/mastercoin/`, tests, docs):** Non-consensus
-     pull requests with green CI suites and independent adversarial QA follow a
-     faster review and merge path.
-   - **Consensus & core (`src/`, activation rules, `.github/workflows/`,
-     release config):** Always requires thorough peer review plus explicit
-     maintainer review and approval. Bug fixes should include a regression test
-     that fails before the fix and passes after it.
+5. **Tiered merge classes:**
+   - **Fast lane (docs, `contrib/`, `web/`, `mobile/`, `sdk/`, tests,
+     non-crypto `rust/`):** Auto-merges on **green CI + 1 independent
+     non-author QA PASS**.
+   - **2-of-2 distinct-lineage lane (crypto/fund-safety Rust, non-consensus
+     `src/` such as Qt UI / read-only RPCs / RPC bounds / snapshot parser,
+     `depends/`, and `.github/` CI):** Auto-merges on **green CI + 2-of-2
+     distinct-lineage QA PASS** (zero routine maintainer click required). Bug
+     fixes should include a regression test that fails before the fix and
+     passes after it.
+   - **Superseded / stale PR hygiene:** Provably superseded or stale PRs may
+     be closed automatically with the exact replacing PR/commit on `main`
+     cited.
+   - **Maintainer-only (`@voantony` alone):** L1 consensus parsing,
+     validation, or state rules; activation height changes
+     (`NEVER_ACTIVATED_BLOCK` → live height); GPG-signed `v*` tags and
+     GitHub Releases; mainnet funds/transactions; and direct `main` pushes.
 
 AI-assisted contributions
 -------------------------

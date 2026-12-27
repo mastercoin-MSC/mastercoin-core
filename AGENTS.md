@@ -32,10 +32,10 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    GitHub thread is the shared state.
    Started on something? You're welcome to say so in the issue thread. It helps others coordinate, but it isn't a reservation, and the same goes for any maintainer or automated work you see on an issue: it stays open to everyone until a PR lands.
 3. **Pull requests target `main`.** Never push directly to `main`,
-   tags, or releases. `rust/`, `contrib/`, docs, and test
-   PRs merge on green suites + independent QA; anything touching `src/`,
-   consensus, or CI/release configuration needs maintainer review and
-   approval.
+   tags, or releases. Merges follow the tiered autonomy classes in
+   *PR lifecycle* rule 4 below: only L1 consensus rules/activation
+   heights, GPG-signed tags/releases, and mainnet fund actions wait
+   on `@voantony`.
 4. **Rust-first (`std`-only) for new layers.** The L1 stays C++ (see
    `doc/mastercoin/REVIVAL-ROADMAP.md`). New components — indexers,
    relays, swap/escrow/issuer tooling, desktop & services — are written
@@ -53,16 +53,35 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
 3. **Independent QA** verifies the head in a fresh context (adversarial
    diff review for untrusted-input bounds, consensus parity, and
    negative cases — not just re-reading green CI) and posts its suite
-   counts on the PR. Consensus-touching and cryptographic changes need
-   **two** such verdicts from different lineages (not the author, not
-   one another's workers, not the same model family) — see the
-   two-verdict rule in `CONTRIBUTING.md`. Either verdict can block.
-4. **Rebase & merge by class, as soon as ready:** `rust/`, `contrib/`,
-   docs, and tests merge on green CI + QA (if `main` advanced in
-   the same crate or directory while your PR was open, rebase onto
-   `origin/main` and re-verify before merging so semantic merge
-   breaks never land); `src/`, consensus, and CI/release changes wait
-   for maintainer approval.
+   counts on the PR. Consensus-touching, cryptographic/fund-safety, and
+   non-consensus `src/` / `depends/` / CI changes need **two** such
+   verdicts from different lineages (not the author, not one another's
+   workers, not the same model family) — see the two-verdict rule in
+   `CONTRIBUTING.md`. Either verdict can block.
+4. **Tiered autonomous rebase & merge by class (zero routine human tap):**
+   - **Stale / superseded PR cleanup & branch rebases:** Agents may
+     auto-close provably superseded/stale PRs (citing the replacing PR or
+     commit on `main`) and rebase stacked PRs onto `origin/main` without
+     waiting for maintainer approval.
+   - **Docs, `contrib/`, `web/`, `mobile/`, `sdk/`, tests, and non-crypto
+     `rust/`:** Auto-merge on **green CI + 1 independent non-author QA
+     PASS**.
+   - **Crypto / fund-safety Rust (`mastercoin-shielded`, `mastercoin-stark`,
+     `mastercoin-swap`, `mastercoin-perps`, `mastercoin-pqsb`,
+     `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
+     `mastercoin-badge`):** Auto-merge on **green CI + 2-of-2
+     distinct-lineage QA PASS**.
+   - **Non-consensus `src/` (Qt UI, read-only RPCs, RPC bounds, snapshot
+     parser), `depends/`, and `.github/` CI:** Auto-merge on **green CI +
+     2-of-2 distinct-lineage QA PASS**.
+   - **Maintainer-only (`@voantony` alone):** L1 consensus parsing,
+     validation, or state rules; activation height changes
+     (`NEVER_ACTIVATED_BLOCK` → live height); GPG-signed `v*` tags and
+     GitHub Releases; mainnet funds/transactions; and direct pushes to
+     `main`.
+   *(If `main` advanced in the same crate or directory while a PR was open,
+   rebase onto `origin/main` and re-verify before merging so semantic merge
+   breaks never land.)*
 5. One motion to close: merge into `main`, sync the mirror, delete the
    feature branch, close the issue.
 6. **An open PR must carry its blocker on its face** — a comment naming
