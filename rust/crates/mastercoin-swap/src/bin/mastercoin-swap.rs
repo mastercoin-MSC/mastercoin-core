@@ -35,8 +35,33 @@ use mastercoin_swap::taproot_leg::{TaprootLockDescriptor, TaprootNetwork};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
+const EXPERIMENTAL_DISCLAIMER: &str =
+    "EXPERIMENTAL / UNAUDITED SOFTWARE: Atomic swaps have NOT undergone an external third-party\n\
+     security audit yet. Test on Signet/Stagenet/Sepolia/Devnet first, never risk funds you cannot\n\
+     afford to lose, and please report test results or bugs at:\n\
+     https://github.com/mastercoin-MSC/mastercoin-core/issues";
+
+fn print_experimental_swap_notice(cmd: &str) {
+    if matches!(
+        cmd,
+        "maker-serve"
+            | "taker-swap"
+            | "shielded-dex-swap"
+            | "resume"
+            | "refund"
+            | "watchtower"
+            | "btc-evm-plan"
+    ) {
+        eprintln!("warning: {}", EXPERIMENTAL_DISCLAIMER.replace('\n', " "));
+    }
+}
+
 fn usage() -> &'static str {
     "mastercoin-swap — Pair-agnostic Atomic Swap CLI (L1 BTC, L1 Omni/MSC, Shielded sBTC/sMSC/sUSDT <-> XMR & Shielded DEX)\n\n\
+WARNING (EXPERIMENTAL / UNAUDITED — TESTERS WANTED):\n\
+  Atomic swaps are experimental and have NOT received an external third-party audit yet.\n\
+  Test on Signet / Stagenet / Arbitrum Sepolia / Devnet first and never risk funds you cannot\n\
+  afford to lose. Please report test runs & bugs at https://github.com/mastercoin-MSC/mastercoin-core/issues\n\n\
 USAGE:\n\
   mastercoin-swap privacy-check --socks5 <host:port>\n\
       Probe a SOCKS5 proxy for NO-AUTH + RFC 1929 (Tor stream isolation) support and verify\n\
@@ -204,6 +229,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     let rest = &args[2..];
+    print_experimental_swap_notice(cmd);
 
     match cmd {
         "-h" | "--help" | "help" => {
