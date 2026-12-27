@@ -522,6 +522,16 @@ impl OracleAttestation {
         if oracle_sk.compressed_pubkey() != announcement.oracle_pubkey {
             return Err("oracle_sk does not match announcement.oracle_pubkey".to_string());
         }
+        // The burn registry must be bound to this oracle (#932 B-4): burning
+        // into an unbound or foreign registry leaves R_O reusable elsewhere.
+        if store.issuer() != Some(announcement.oracle_pubkey) {
+            return Err(
+                "SingleUseStore: nonce registry is not bound to this oracle key".to_string(),
+            );
+        }
+        // Validate the outcome against the announcement before burning R_O
+        // (#932 B-3): a typo must not permanently brick attestation.
+        let _ = announcement.outcome_challenge(outcome)?;
         let derived_r = secp_point_from_scalar(nonce_sk_r)?;
         if derived_r != announcement.nonce_pubkey {
             return Err("nonce_sk_r does not match announcement.nonce_pubkey".to_string());

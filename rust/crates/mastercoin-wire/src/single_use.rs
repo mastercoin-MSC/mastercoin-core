@@ -862,6 +862,17 @@ impl SingleUseStore {
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;
     /// refuses if `leaf` is pinned to any other digest. Synced under the lock before `Ok`.
     pub fn claim_pin_digest(&self, leaf: WotsLeafKey, digest: [u8; 32]) -> Result<(), WireError> {
+        // A bound store may only pin leaves of the PQ root it is bound to; pinning
+        // another key's leaf into this registry would leave that leaf spendable
+        // through its own registry (#932 B-4). Unbound stores stay generic here;
+        // guarded signing APIs additionally require a bound store.
+        if let Some(bound) = self.issuer {
+            if bound != Self::pq_root_binding(&leaf.pq_root) {
+                return Err(err(
+                    "SingleUseStore: leaf registry is bound to a different PQ root",
+                ));
+            }
+        }
         let mut f = self.lock_store_file()?;
         let (records, bytes) = self.read_and_verify_locked(&mut f)?;
         for r in &records {
