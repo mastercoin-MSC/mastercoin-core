@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for Apple packaging: privacy manifest, LaunchAgent plist, bundle script, guide."""
 import plistlib
+import shutil
 import subprocess
 import sys
 import unittest
@@ -33,6 +34,7 @@ class TestPrivacyInfo(unittest.TestCase):
         self.assertIn("NSPrivacyAccessedAPICategoryFileTimestamp", types)
         self.assertTrue(types["NSPrivacyAccessedAPICategoryFileTimestamp"])
 
+    @unittest.skipUnless(shutil.which("plutil"), "plutil is only available on macOS")
     def test_plutil_lint(self):
         self.assertEqual(subprocess.run(["plutil", "-lint", str(PRIVACY)]).returncode, 0)
 
@@ -48,6 +50,7 @@ class TestLaunchAgent(unittest.TestCase):
         for key in ("StandardOutPath", "StandardErrorPath"):
             self.assertIn("Library/Logs/Mastercoin", data[key])
 
+    @unittest.skipUnless(shutil.which("plutil"), "plutil is only available on macOS")
     def test_plutil_lint(self):
         self.assertEqual(subprocess.run(["plutil", "-lint", str(LAUNCH_AGENT)]).returncode, 0)
 
