@@ -196,6 +196,19 @@ improvements, Core 32.1 CMake port), **cryptography & security review**
 Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. You do not need
 permission to start:
 
+**Join the official Mastercoin Discord:**
+[https://discord.gg/MDj3gHpMA9](https://discord.gg/MDj3gHpMA9) — a permanent
+invite (never expires, unlimited uses) that lands in `#general`:
+
+- **`#announcements`** — releases, live Signet/mainnet milestones, security advisories (read-only)
+- **`#general`** — introductions, protocol discussion, community Q&A
+- **`#engineering`** — Mastercoin Core, Plonky3 STARK shielded transfers, MCQR post-quantum signatures, trustless swaps, MCP & wallet tooling
+- **`#contributors`** — onboarding, `good first issue` help, PR reviews
+
+GitHub Issues and Discussions remain the searchable record for proposals,
+decisions, and rationale. Report security vulnerabilities privately as
+described in [Security](#security) below, not on Discord.
+
 1. **Review or critique the v2 spec:** Post feedback in
    **[GitHub Discussions](https://github.com/mastercoin-MSC/mastercoin-core/discussions)**
    or on open design threads — pegged currencies
