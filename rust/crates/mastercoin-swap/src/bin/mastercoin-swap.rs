@@ -383,11 +383,26 @@ fn run(args: &[String]) -> Result<(), String> {
                 .ok_or("missing --evm-amount <u128>")?
                 .parse()
                 .map_err(|_| "invalid --evm-amount integer")?;
-            let btc_internal_xonly = parse_hex32(
-                &flag_value(rest, "--btc-internal-xonly")
-                    .ok_or("missing --btc-internal-xonly <64hex>")?,
-                "--btc-internal-xonly",
-            )?;
+            let btc_locker_internal_pubkey = if let Some(pk_hex) = flag_value(rest, "--btc-internal-pubkey") {
+                let raw = hex::decode(pk_hex.strip_prefix("0x").unwrap_or(&pk_hex))
+                    .map_err(|e| format!("invalid --btc-internal-pubkey hex: {e}"))?;
+                if raw.len() != 33 {
+                    return Err("--btc-internal-pubkey must be 33 bytes (66 hex chars)".into());
+                }
+                let mut out = [0u8; 33];
+                out.copy_from_slice(&raw);
+                out
+            } else {
+                let x = parse_hex32(
+                    &flag_value(rest, "--btc-internal-xonly")
+                        .ok_or("missing --btc-internal-pubkey <66hex> or --btc-internal-xonly <64hex>")?,
+                    "--btc-internal-xonly",
+                )?;
+                let mut out = [0u8; 33];
+                out[0] = 0x02;
+                out[1..33].copy_from_slice(&x);
+                out
+            };
             let btc_refund_xonly = parse_hex32(
                 &flag_value(rest, "--btc-refund-xonly")
                     .ok_or("missing --btc-refund-xonly <64hex>")?,
@@ -406,18 +421,37 @@ fn run(args: &[String]) -> Result<(), String> {
 
             let mut t_seed = [0u8; 32];
             let mut r_seed = [0u8; 32];
+            let mut a_seed = [0u8; 32];
             let mut q_nonce = [0u8; 32];
             fill_os_random(&mut t_seed);
             fill_os_random(&mut r_seed);
+            fill_os_random(&mut a_seed);
             fill_os_random(&mut q_nonce);
             let mut t_sk = Scalar::from_be_bytes_mod_n(&t_seed);
             let mut r_sk = Scalar::from_be_bytes_mod_n(&r_seed);
+            let mut a_sk = Scalar::from_be_bytes_mod_n(&a_seed);
             scrub_bytes(&mut t_seed);
             scrub_bytes(&mut r_seed);
+            scrub_bytes(&mut a_seed);
             let t_pt = mul_g_ct(t_sk);
             let r_pt = mul_g_ct(r_sk);
+            let default_taker_pk = mul_g_ct(a_sk).to_compressed_bytes();
             t_sk.zeroize();
             r_sk.zeroize();
+            a_sk.zeroize();
+
+            let btc_taker_claim_pubkey = if let Some(pk_hex) = flag_value(rest, "--btc-taker-pubkey") {
+                let raw = hex::decode(pk_hex.strip_prefix("0x").unwrap_or(&pk_hex))
+                    .map_err(|e| format!("invalid --btc-taker-pubkey hex: {e}"))?;
+                if raw.len() != 33 {
+                    return Err("--btc-taker-pubkey must be 33 bytes (66 hex chars)".into());
+                }
+                let mut out = [0u8; 33];
+                out.copy_from_slice(&raw);
+                out
+            } else {
+                default_taker_pk
+            };
 
             let terms = BtcEvmSwapTerms {
                 btc_network,
@@ -429,7 +463,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 csv_btc_blocks,
                 evm_depositor: depositor,
                 evm_recipient: recipient,
-                btc_locker_internal_xonly: btc_internal_xonly,
+                btc_locker_internal_pubkey,
+                btc_taker_claim_pubkey,
                 btc_locker_refund_xonly: btc_refund_xonly,
                 t0_unix,
                 t1_unix,
@@ -438,7 +473,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
                 .map_err(|e| e.to_string())?;
             println!(
-                "{{\n  \"mode\": \"direct_1hop_secp256k1\",\n  \"dry_run_ephemeral_secrets_discarded\": true,\n  \"evm_chain_id\": {chain_id},\n  \"evm_chain_name\": \"{}\",\n  \"evm_asset\": \"0x{}\",\n  \"escrow\": \"0x{}\",\n  \"btc_amount_sats\": {btc_amount_sats},\n  \"evm_amount_atomic\": \"{evm_amount_atomic}\",\n  \"csv_btc_blocks\": {csv_btc_blocks},\n  \"evm_t0_unix\": {t0_unix},\n  \"evm_t1_unix\": {t1_unix},\n  \"min_remaining_to_t1_secs\": {},\n  \"btc_p2tr_address\": \"{}\",\n  \"btc_output_xonly\": \"{}\",\n  \"claim_commitment\": \"0x{}\",\n  \"refund_commitment\": \"0x{}\",\n  \"protocol_fee_msc\": 0\n}}",
+                "{{\n  \"mode\": \"direct_1hop_secp256k1_musig2\",\n  \"dry_run_ephemeral_secrets_discarded\": true,\n  \"evm_chain_id\": {chain_id},\n  \"evm_chain_name\": \"{}\",\n  \"evm_asset\": \"0x{}\",\n  \"escrow\": \"0x{}\",\n  \"btc_amount_sats\": {btc_amount_sats},\n  \"evm_amount_atomic\": \"{evm_amount_atomic}\",\n  \"csv_btc_blocks\": {csv_btc_blocks},\n  \"evm_t0_unix\": {t0_unix},\n  \"evm_t1_unix\": {t1_unix},\n  \"min_remaining_to_t1_secs\": {},\n  \"btc_p2tr_address\": \"{}\",\n  \"btc_output_xonly\": \"{}\",\n  \"claim_commitment\": \"0x{}\",\n  \"refund_commitment\": \"0x{}\",\n  \"protocol_fee_msc\": 0\n}}",
                 chain.name,
                 hex::encode(&evm_asset),
                 hex::encode(&escrow),

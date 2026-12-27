@@ -371,6 +371,14 @@ impl EvmAdapter {
         let (_, sender) = self.require_signer()?;
         let rpc = self.rpc_client();
         let raw = rpc.eth_call(token, &abi_encode_erc20_allowance(&sender, &self.escrow), "latest")?;
+        if raw.len() < 32 {
+            return Err(SwapError::Rpc("short ABI uint256 word for allowance".into()));
+        }
+        // Any pre-existing allowance > u128::MAX (e.g. type(uint256).max) already satisfies
+        // any u128 required_amount; do not fail closed on decode_abi_u128 overflow.
+        if raw[..16].iter().any(|&b| b != 0) {
+            return Ok(Vec::new());
+        }
         let current = decode_abi_u128(&raw)?;
         if current >= required_amount {
             return Ok(Vec::new());
@@ -825,49 +833,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         &self,
         p: &EvmLockParams,
     ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
-        self.validate_params(p)?;
-        let (_sk, sender) = self.require_signer()?;
-        if sender != p.depositor {
-            return Err(SwapError::InvalidState(
-                "EvmAdapter signer address does not match params.depositor".into(),
-            ));
-        }
-        let rpc = self.rpc_client();
-        let nonce_raw = rpc.eth_call(&self.escrow, &abi_encode_next_nonce_query(), "latest")?;
-        if nonce_raw.len() < 32 {
-            return Err(SwapError::Rpc("short ABI response for nextNonce()".into()));
-        }
-        let escrow_nonce = u64::from_be_bytes(nonce_raw[24..32].try_into().unwrap());
-        let tuple = Self::swap_tuple(p, escrow_nonce);
-        let swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
-
-        let calldata = abi_encode_lock(
-            &p.recipient,
-            &p.asset,
-            p.amount_atomic,
-            &p.claim_commitment,
-            &p.refund_commitment,
-            p.t0,
-            p.t1,
-        );
-        let value_wei = if p.asset == [0u8; 20] {
-            p.amount_atomic
-        } else {
-            0
-        };
-        let tx_hash = self.sign_and_send(calldata, value_wei)?;
-        let latest = rpc.eth_get_block_by_tag("latest")?;
-        let handle = EvmLockHandle {
-            swap_id,
-            nonce: escrow_nonce,
-            lock_tx_hash: tx_hash,
-            lock_block: latest.number,
-        };
-        let env = CounterpartyJournalEnvelope::Evm(EvmJournalState {
-            params: p.clone(),
-            handle: Some(handle.clone()),
-        });
-        Ok((handle, env))
+        self.fund_counterparty_lock_with_nonce(p, None)
     }
 
     fn signal_xmr_locked_ready(

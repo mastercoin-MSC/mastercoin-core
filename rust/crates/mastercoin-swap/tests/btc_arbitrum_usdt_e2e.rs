@@ -27,15 +27,16 @@ use mastercoin_swap::adapter::evm_rpc::{
     abi_selector, compute_evm_swap_id, swap_locked_event_topic, EvmRpcClient, EvmSwapTuple,
 };
 use mastercoin_swap::btc_evm_swap::{
-    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_presign_claim,
-    btc_locker_refund_btc, btc_locker_verify_evm_and_fund_btc, derive_btc_evm_lock_bundle,
-    ensure_safe_btc_claim_window, evm_depositor_lock_asset, evm_depositor_mark_ready,
-    evm_depositor_refund_asset, evm_depositor_verify_and_claim_btc, validate_btc_evm_timelocks,
+    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_refund_btc,
+    btc_locker_verify_and_presign_claim, btc_locker_verify_evm_and_fund_btc,
+    derive_btc_evm_lock_bundle, ensure_safe_btc_claim_window, evm_depositor_lock_asset,
+    evm_depositor_mark_ready, evm_depositor_partial_sign_claim, evm_depositor_refund_asset,
+    evm_depositor_verify_and_claim_btc, musig2_generate_nonce, validate_btc_evm_timelocks,
     BtcEvmSwapTerms, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::monero_leg::keccak256;
-use mastercoin_swap::secp340::{mul_g_ct, point_add, AffinePoint, Scalar};
+use mastercoin_swap::secp340::{bip340_sign, bip340_verify, mul_g_ct, taproot_tweak_seckey, Scalar};
 use mastercoin_swap::taproot_leg::{BitcoinTaprootLeg, TaprootNetwork};
 use mastercoin_wire::address::{Address, AddressKind, Network};
 use mastercoin_wire::hash::sha256;
@@ -445,8 +446,10 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     let bob_evm_addr = commitment_from_secp_point(mul_g_ct(bob_evm_sk)).unwrap();
 
     let bob_btc_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-btc-internal"));
+    let alice_btc_claim_sk = Scalar::from_be_bytes_mod_n(&sha256(b"alice-btc-claim-independent"));
     let bob_btc_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-btc-refund"));
-    let bob_btc_internal_x = mul_g_ct(bob_btc_internal_sk).x_only_bytes();
+    let bob_btc_internal_pk = mul_g_ct(bob_btc_internal_sk).to_compressed_bytes();
+    let alice_btc_claim_pk = mul_g_ct(alice_btc_claim_sk).to_compressed_bytes();
     let bob_btc_refund_x = mul_g_ct(bob_btc_refund_sk).x_only_bytes();
 
     let alice_secret_t = Scalar::from_be_bytes_mod_n(&sha256(b"alice-claim-secret-t"));
@@ -466,14 +469,15 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         csv_btc_blocks: DEFAULT_BTC_EVM_CSV_BLOCKS, // 72 blocks (~12h) + 26h Arbitrum force-inclusion margin = 38h
         evm_depositor: alice_evm_addr,
         evm_recipient: bob_evm_addr,
-        btc_locker_internal_xonly: bob_btc_internal_x,
+        btc_locker_internal_pubkey: bob_btc_internal_pk,
+        btc_taker_claim_pubkey: alice_btc_claim_pk,
         btc_locker_refund_xonly: bob_btc_refund_x,
         t0_unix,
         t1_unix,
         quote_nonce: sha256(b"arb-usdt-btc-quote-1"),
     };
     let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
-        .expect("derive BTC <-> Arbitrum USDT lock bundle");
+        .expect("derive BTC <-> Arbitrum USDT 2-of-2 MuSig2 lock bundle");
     assert!(bundle.taproot_descriptor.address.starts_with("bc1p"));
 
     let expected_code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
@@ -592,42 +596,142 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
             negated_t: false,
         },
         maker_refund_sk: Some(bob_btc_refund_sk),
-        agg_internal_claim: true,
+        agg_internal_claim: false, // 2-of-2 BIP-327 MuSig2 key path (separate P_alice and T)
     };
+    let expected_sighash = leg.claim_sighash().unwrap();
 
-    // Step 2b: Bob signs BIP-340 aggregate adaptor pre-signature over Alice's claim sighash
-    let (claim_sighash, presig) = btc_locker_presign_claim(
-        bob_btc_internal_sk,
+    // Step 2a: BIP-327 MuSig2 Round 1 — Alice and Bob generate fresh 2-nonce pairs
+    let alice_nonce = musig2_generate_nonce(
+        alice_btc_claim_sk,
+        &bundle.taproot_descriptor.output_xonly,
+        &expected_sighash,
         t_pt,
-        &leg,
-        &sha256(b"bob-presig-nonce"),
+        &sha256(b"alice-musig2-nonce-1"),
     )
-    .expect("Bob signs BTC claim adaptor presig");
+    .expect("Alice MuSig2 nonce");
+    let bob_nonce = musig2_generate_nonce(
+        bob_btc_internal_sk,
+        &bundle.taproot_descriptor.output_xonly,
+        &expected_sighash,
+        t_pt,
+        &sha256(b"bob-musig2-nonce-1"),
+    )
+    .expect("Bob MuSig2 nonce");
+    let alice_pub_nonce = alice_nonce.public;
+    let bob_pub_nonce = bob_nonce.public;
+
+    // Step 2b: Alice signs her partial MuSig2 share bound strictly to her claim tx (NEVER reveals d_alice)
+    let (sh_a, alice_partial_sig) = evm_depositor_partial_sign_claim(
+        alice_btc_claim_sk,
+        &bundle,
+        &leg,
+        t_pt,
+        alice_nonce,
+        bob_pub_nonce,
+    )
+    .expect("Alice MuSig2 partial sig");
+    assert_eq!(sh_a, expected_sighash);
+
+    // Forged Alice partial sig MUST be rejected by Bob!
+    let bob_bad_nonce = musig2_generate_nonce(
+        bob_btc_internal_sk,
+        &bundle.taproot_descriptor.output_xonly,
+        &expected_sighash,
+        t_pt,
+        &sha256(b"bob-musig2-nonce-1"),
+    )
+    .unwrap();
+    assert!(
+        btc_locker_verify_and_presign_claim(
+            bob_btc_internal_sk,
+            &bundle,
+            &leg,
+            t_pt,
+            bob_bad_nonce,
+            alice_pub_nonce,
+            alice_partial_sig.add(Scalar::from_u64(1)),
+        )
+        .is_err(),
+        "Bob MUST reject forged Alice MuSig2 partial signature"
+    );
+
+    // Step 2c: Bob verifies Alice's partial sig and returns combined BIP-340 adaptor pre-signature
+    let (claim_sighash, presig) = btc_locker_verify_and_presign_claim(
+        bob_btc_internal_sk,
+        &bundle,
+        &leg,
+        t_pt,
+        bob_nonce,
+        alice_pub_nonce,
+        alice_partial_sig,
+    )
+    .expect("Bob verifies Alice partial sig & produces combined MuSig2 adaptor presig");
+    assert_eq!(claim_sighash, expected_sighash);
     leg.adaptor_presig = presig.clone();
 
-    // Step 3: Alice refuses 0-conf (RBF theft) and < 6-conf mainnet funding UTXOs before claiming!
+    // Step 3: Live `gettxout` UTXO verification transitions — never trust caller-cached confs!
     let t_be = alice_secret_t.to_be_bytes();
+    // 3a. 0 confs on live Bitcoin RPC -> FAIL CLOSED
+    btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().3 = 0;
     assert!(
-        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, 0, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
-        "0-conf BTC claim broadcast must fail closed"
+        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
+        "live 0-conf UTXO MUST fail closed"
     );
+    // 3b. 2 confs (< 6 mainnet floor) on live Bitcoin RPC -> FAIL CLOSED
+    btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().3 = 2;
     assert!(
-        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, 2, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
-        "sub-6-conf mainnet BTC claim broadcast must fail closed"
+        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
+        "live 2-conf mainnet UTXO MUST fail closed"
     );
+    // 3c. 60 confs (60 + 12 >= 72 CSV danger zone) on live Bitcoin RPC -> FAIL CLOSED
+    btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().3 = 60;
+    assert!(
+        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
+        "live 60-conf UTXO in CSV danger zone MUST fail closed"
+    );
+    // 3d. Mismatched scriptPubKey or underfunded UTXO on live Bitcoin RPC -> FAIL CLOSED
+    btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().3 = 6;
+    let orig_sats = btc_state.lock().unwrap().utxos[&btc_fund.txid].1;
+    btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().1 = orig_sats - 1;
+    assert!(
+        evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
+        "underfunded live UTXO MUST fail closed"
+    );
+    btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().1 = orig_sats;
     assert!(!btc_state.lock().unwrap().utxos[&btc_fund.txid].2);
 
-    // Once Bob's BTC funding reaches 6 confirmations, Alice verifies pre-signature and broadcasts claim!
+    // 3e. Live 6 confs with matching scriptPubKey and full value -> Alice broadcasts claim!
     let btc_claim = evm_depositor_verify_and_claim_btc(
         &btc_rpc,
         &leg,
         &t_be,
-        6,
         DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
     )
-    .expect("Alice broadcasts BTC Taproot claim at 6 confs");
+    .expect("Alice broadcasts MuSig2 BTC Taproot claim at live 6 confs");
     assert_eq!(btc_claim.txid.len(), 64);
     assert!(btc_state.lock().unwrap().utxos[&btc_fund.txid].2);
+
+    // CRITICAL MEMPOOL RBF THEFT IMPOSSIBILITY PROOF:
+    // Even after Bob learns `t` (from the mempool witness!) alongside `bob_btc_internal_sk`,
+    // Bob still lacks `alice_btc_claim_sk` and CANNOT derive a Taproot key for a conflicting RBF spend!
+    let conflicting_rbf_sighash = sha256(b"bob-evil-rbf-steal-btc-to-bob");
+    let evil_candidates = [
+        bob_btc_internal_sk,
+        bob_btc_internal_sk.add(alice_secret_t),
+        bob_btc_internal_sk.sub(alice_secret_t),
+        bundle.musig2_key_agg.a_bob.mul(bob_btc_internal_sk).add(alice_secret_t),
+        bundle.musig2_key_agg.a_bob.mul(bob_btc_internal_sk).sub(alice_secret_t),
+    ];
+    for cand in evil_candidates {
+        if let Ok((tweaked_sk, _)) = taproot_tweak_seckey(cand, Some(&bundle.taproot_descriptor.merkle_root)) {
+            if let Ok(sig) = bip340_sign(tweaked_sk, &conflicting_rbf_sighash, &sha256(b"rbf-aux")) {
+                assert!(
+                    !bip340_verify(&bundle.taproot_descriptor.output_xonly, &conflicting_rbf_sighash, &sig),
+                    "Bob MUST NOT be able to sign a conflicting RBF spend after learning t!"
+                );
+            }
+        }
+    }
 
     // Step 4: Bob extracts `t` from confirmed Bitcoin witness (>= 6 confs) and claims Arbitrum USDT!
     let evm_claim = btc_locker_extract_and_claim_evm(
@@ -708,10 +812,11 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         "confs(59) + safety(12) < csv(72) must be allowed"
     );
 
-    // 3. Symmetric rogue-key collapse guard (both T = -2*P_bob AND P_bob = -2*T)
-    let bob_x = mul_g_ct(Scalar::from_u64(0xA11CE)).x_only_bytes();
-    let p_bob_even = AffinePoint::lift_x(&bob_x).unwrap();
-    let t_evil_maker_solo = point_add(p_bob_even, p_bob_even).neg();
+    // 3. MuSig2 key-independence & anti-rogue-key guards (forbid P_bob == P_alice and T == P_bob/P_alice)
+    let bob_pk = mul_g_ct(Scalar::from_u64(0xA11CE)).to_compressed_bytes();
+    let alice_pk = mul_g_ct(Scalar::from_u64(0xCAFE)).to_compressed_bytes();
+    let t_reuse_bob = mul_g_ct(Scalar::from_u64(0xA11CE));
+    let t_reuse_alice = mul_g_ct(Scalar::from_u64(0xCAFE));
     let r_pt = mul_g_ct(Scalar::from_u64(9999));
     let (t0, t1) = btc_evm_timelocks_for(arb_one, 72, now_unix);
     let terms = BtcEvmSwapTerms {
@@ -724,15 +829,26 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         csv_btc_blocks: 72,
         evm_depositor: [0x11; 20],
         evm_recipient: [0x22; 20],
-        btc_locker_internal_xonly: bob_x,
+        btc_locker_internal_pubkey: bob_pk,
+        btc_taker_claim_pubkey: alice_pk,
         btc_locker_refund_xonly: mul_g_ct(Scalar::from_u64(0xBEEF)).x_only_bytes(),
         t0_unix: t0,
         t1_unix: t1,
         quote_nonce: [7u8; 32],
     };
     assert!(
-        derive_btc_evm_lock_bundle(&terms, t_evil_maker_solo, r_pt, now_unix).is_err(),
-        "maker-solo rogue-key collapse must be refused"
+        derive_btc_evm_lock_bundle(&terms, t_reuse_bob, r_pt, now_unix).is_err(),
+        "reusing Bob's Taproot key as adaptor point T must be refused"
+    );
+    assert!(
+        derive_btc_evm_lock_bundle(&terms, t_reuse_alice, r_pt, now_unix).is_err(),
+        "reusing Alice's Taproot key as adaptor point T must be refused (prevents RBF theft)"
+    );
+    let mut dup_musig = terms.clone();
+    dup_musig.btc_taker_claim_pubkey = dup_musig.btc_locker_internal_pubkey;
+    assert!(
+        derive_btc_evm_lock_bundle(&dup_musig, mul_g_ct(Scalar::from_u64(4242)), r_pt, now_unix).is_err(),
+        "duplicate Bob/Alice MuSig2 keys must be refused"
     );
 
     // 3a. Zero / equal EVM address validation in derive_btc_evm_lock_bundle
@@ -771,6 +887,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         spawn_mock_arbitrum_and_btc(42161, now_unix, 100_000, 100_000_000);
     let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"abort-alice-sk"));
     let bob_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"abort-bob-internal"));
+    let alice_claim_sk = Scalar::from_be_bytes_mod_n(&sha256(b"abort-alice-claim"));
     let bob_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"abort-bob-refund"));
     let alice_addr = commitment_from_secp_point(mul_g_ct(alice_sk)).unwrap();
     let t_pt = mul_g_ct(Scalar::from_u64(12345));
@@ -778,7 +895,8 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     let r_pt = mul_g_ct(r_sk);
     let abort_terms = BtcEvmSwapTerms {
         evm_depositor: alice_addr,
-        btc_locker_internal_xonly: mul_g_ct(bob_internal_sk).x_only_bytes(),
+        btc_locker_internal_pubkey: mul_g_ct(bob_internal_sk).to_compressed_bytes(),
+        btc_taker_claim_pubkey: mul_g_ct(alice_claim_sk).to_compressed_bytes(),
         btc_locker_refund_xonly: mul_g_ct(bob_refund_sk).x_only_bytes(),
         ..terms
     };
@@ -825,7 +943,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
             negated_t: false,
         },
         maker_refund_sk: Some(bob_refund_sk),
-        agg_internal_claim: true,
+        agg_internal_claim: false,
     };
     let btc_ref = btc_locker_refund_btc(
         &btc_rpc,
@@ -886,8 +1004,10 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
             &format!("0x{}", hex::encode(&alice_addr)),
             "--recipient",
             "0x2222222222222222222222222222222222222222",
-            "--btc-internal-xonly",
-            &hex::encode(&mul_g_ct(bob_internal_sk).x_only_bytes()),
+            "--btc-internal-pubkey",
+            &hex::encode(&mul_g_ct(bob_internal_sk).to_compressed_bytes()),
+            "--btc-taker-pubkey",
+            &hex::encode(&mul_g_ct(alice_claim_sk).to_compressed_bytes()),
             "--btc-refund-xonly",
             &hex::encode(&mul_g_ct(bob_refund_sk).x_only_bytes()),
             "--network",
@@ -901,7 +1021,10 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         String::from_utf8_lossy(&plan_out.stderr)
     );
     let plan_stdout = String::from_utf8_lossy(&plan_out.stdout);
-    assert!(plan_stdout.contains(r#""mode": "direct_1hop_secp256k1""#), "got: {plan_stdout}");
+    assert!(
+        plan_stdout.contains(r#""mode": "direct_1hop_secp256k1_musig2""#),
+        "got: {plan_stdout}"
+    );
     assert!(
         plan_stdout.contains(r#""dry_run_ephemeral_secrets_discarded": true"#),
         "expected dry-run ephemeral secret warning, got: {plan_stdout}"
@@ -939,7 +1062,8 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         csv_btc_blocks: 72,
         evm_depositor: alice_addr,
         evm_recipient: bob_addr,
-        btc_locker_internal_xonly: mul_g_ct(Scalar::from_u64(1111)).x_only_bytes(),
+        btc_locker_internal_pubkey: mul_g_ct(Scalar::from_u64(1111)).to_compressed_bytes(),
+        btc_taker_claim_pubkey: mul_g_ct(Scalar::from_u64(3333)).to_compressed_bytes(),
         btc_locker_refund_xonly: mul_g_ct(Scalar::from_u64(2222)).x_only_bytes(),
         t0_unix: t0,
         t1_unix: t1,

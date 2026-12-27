@@ -7,24 +7,44 @@
 //! cross-curve DLEQ proof**, **zero custodians**, **zero bridge multisig**, and **zero
 //! protocol fees** (~3,000 gas on Arbitrum):
 //!
-//! 1. **EVM Depositor (Alice — Arbitrum USDT -> BTC)** generates secret `t` (`T = t*G_secp`,
-//!    `claimCommitment = ethAddr(T)`) and refund secret `r` (`refundCommitment = ethAddr(r*G)`),
-//!    approves USDT (with USDT-safe zero-reset), and locks USDT into `MastercoinXmrEvmSwap.sol`
-//!    with timelocks `(t0, t1)` (`t1 - t0 >= 26h` on Arbitrum One).
+//! ## Mempool-Safe BIP-327 2-of-2 MuSig2 Taproot Key-Path Adaptor Construction
+//!
+//! The Bitcoin Taproot internal key is a **2-of-2 BIP-327 MuSig2 aggregate**
+//! `P_agg = a_bob * P_bob + a_alice * P_alice` of two **independent** secp256k1 keys
+//! (`P_bob` held by Bob, `P_alice` held by Alice — `sk_alice` is NEVER revealed!), completely
+//! decoupled from the Arbitrum adaptor secret `t` (`T = t * G_secp`,
+//! `claimCommitment = ethAddr(T)`):
+//!
+//! 1. **EVM Depositor (Alice — Arbitrum USDT -> BTC)** generates independent BTC Taproot key
+//!    `d_alice` (`P_alice`), Arbitrum claim secret `t` (`claimCommitment = ethAddr(t*G)`),
+//!    and refund secret `r` (`refundCommitment = ethAddr(r*G)`), verifies the pinned escrow
+//!    bytecode, approves USDT (USDT-safe zero-reset), locks USDT into `MastercoinXmrEvmSwap.sol`,
+//!    and calls `setReady(swap)` so early-abort refund is permanently closed.
 //! 2. **BTC Locker (Bob — BTC -> Arbitrum USDT)** verifies Alice's Arbitrum USDT lock at the
-//!    `safe` finality tag, checks `remaining_window >= csv_btc + safety_margin`, and locks BTC
-//!    into an aggregate Taproot P2TR address `agg_internal_xonly(P_bob, T)` with a BIP-68 CSV
-//!    script-path refund to Bob after `csv_btc_blocks` (default `72` blocks ~12h < `26h`).
-//!    Bob signs the BIP-340 aggregate adaptor pre-signature over Alice's Taproot claim sighash.
-//! 3. **Atomic Settlement:** Alice verifies Bob's pre-signature, enforces the race-free BTC
-//!    claim safety window (`current_confs + safety_blocks < csv_btc_blocks`), and broadcasts
-//!    her Taproot key-path claim tx, revealing `t` in the Bitcoin witness.
-//! 4. **EVM Claim:** Bob waits for `>= 6` Bitcoin confirmations (F3 reorg floor), extracts `t`
-//!    from the confirmed witness, verifies `ethAddr(t*G) == claimCommitment`, and calls
-//!    `MastercoinXmrEvmSwap.claim(swap, t)` on Arbitrum (~3k gas) to receive USDT.
-//! 5. **Abort / Refund:** If Alice never claims BTC, Bob reclaims BTC via BIP-68 CSV after
+//!    `safe` finality tag (`Stage.Ready` or `finalized_ts >= t0`), verifies pinned escrow
+//!    bytecode and `>= csv_btc + 26h` Arbitrum L1 force-inclusion margin, and locks BTC into
+//!    the Taproot P2TR address `tweak(MuSig2(P_bob, P_alice), csv_refund_leaf)`.
+//! 3. **2-Round MuSig2 Adaptor Handshake (for Alice's claim tx `m_alice`):**
+//!    - Alice and Bob exchange 2-nonce BIP-327 public nonces `(R1, R2)` and derive
+//!      `R_pub = R1_agg + b * R2_agg` and `R_eff = R_pub + T`.
+//!    - Alice signs her partial Schnorr share `s_alice` bound strictly to `m_alice` (paying
+//!      Alice's destination) without revealing `d_alice`.
+//!    - Bob verifies `s_alice`, adds his partial share `s_bob`, and returns the combined
+//!      `Bip340AdaptorPreSig { r_compressed: R_pub, s_hat: s_bob + s_alice, negated_t }`.
+//! 4. **Atomic Settlement (Zero Mempool RBF Theft):**
+//!    - Alice queries **live `btc_rpc.get_tx_out(...)`** to verify the funding UTXO exists,
+//!      matches `scriptPubKey`, has `value_sats >= funding_amount_sats`, meets the 6-conf
+//!      mainnet floor, and satisfies `live_confs + safety_blocks < csv_btc_blocks`.
+//!    - Alice verifies `bip340_adaptor_preverify`, completes `sig = (R_eff.x, s_hat ± t)`,
+//!      and broadcasts her 64-byte Taproot key-path claim.
+//!    - **Even if Bob observes `sig` in the mempool and extracts `t` before confirmation,
+//!      Bob still does NOT know `d_alice` and CANNOT sign any conflicting RBF double-spend!**
+//! 5. **EVM Claim:** Bob waits for `>= 6` Bitcoin confirmations (F3 reorg floor), extracts `t`
+//!    via `bip340_adaptor_extract`, verifies `ethAddr(t*G) == claimCommitment`, and calls
+//!    `MastercoinXmrEvmSwap.claim(swap, t)` on Arbitrum (~3k gas).
+//! 6. **Abort / Refund:** If Alice never claims BTC, Bob reclaims BTC via BIP-68 CSV after
 //!    `csv_btc_blocks` (~12h) and Alice reclaims Arbitrum USDT via `refund(swap, r)` after `t1`
-//!    (~26h). Neither party can steal or strand funds.
+//!    (~38h). Neither party can steal or strand funds.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,9 +65,8 @@ use crate::live::{
 };
 use crate::monero_leg::MoneroNetwork;
 use crate::secp340::{
-    agg_internal_xonly, bip340_adaptor_extract_agg_internal, bip340_adaptor_presign_agg_internal,
-    bip340_adaptor_preverify_agg_internal, bip340_verify, mul_g_ct, AffinePoint,
-    Bip340AdaptorPreSig, Scalar,
+    bip340_adaptor_extract, bip340_adaptor_preverify, bip340_verify, mul_g_ct, point_add,
+    tagged_hash, taproot_tweak_pubkey, AffinePoint, Bip340AdaptorPreSig, Scalar,
 };
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
@@ -71,6 +90,235 @@ pub const TESTNET_POST_BTC_EVM_MARGIN_SECS: u64 = 600;
 /// Nominal Bitcoin block time in seconds used for conservative CSV duration bounds.
 pub const BTC_BLOCK_SECS: u64 = 600;
 
+// ---------------------------------------------------------------------------
+// BIP-327 2-of-2 MuSig2 Taproot Key Aggregation & 2-Nonce Adaptor Primitives
+// ---------------------------------------------------------------------------
+
+fn parse_compressed_secp_point(bytes: &[u8; 33], role: &str) -> Result<AffinePoint, SwapError> {
+    let prefix = bytes[0];
+    if prefix != 0x02 && prefix != 0x03 {
+        return Err(SwapError::InvalidProof(format!(
+            "{role} must be a 33-byte compressed secp256k1 pubkey (0x02/0x03), got 0x{prefix:02x}"
+        )));
+    }
+    let x: [u8; 32] = bytes[1..33].try_into().unwrap();
+    let even_pt = AffinePoint::lift_x(&x)
+        .ok_or_else(|| SwapError::InvalidProof(format!("{role} is not a valid secp256k1 curve point")))?;
+    let pt = if prefix == 0x03 { even_pt.neg() } else { even_pt };
+    if !pt.is_on_curve() || pt.infinity {
+        return Err(SwapError::InvalidProof(format!("{role} is off-curve or infinity")));
+    }
+    Ok(pt)
+}
+
+/// Scalar multiplication `k * P` for public curve points (double-and-add over `point_add`).
+fn point_mul_public(k: Scalar, p: AffinePoint) -> AffinePoint {
+    if k.is_zero() || p.infinity {
+        return AffinePoint::INFINITY;
+    }
+    let bytes = k.to_be_bytes();
+    let mut acc = AffinePoint::INFINITY;
+    for byte in bytes {
+        for bit in (0..8).rev() {
+            acc = point_add(acc, acc);
+            if ((byte >> bit) & 1) == 1 {
+                acc = point_add(acc, p);
+            }
+        }
+    }
+    acc
+}
+
+/// Deterministic BIP-327 2-of-2 MuSig2 key aggregation context for `(P_bob, P_alice)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Musig2KeyAggContext {
+    pub bob_pubkey: [u8; 33],
+    pub alice_pubkey: [u8; 33],
+    pub a_bob: Scalar,
+    pub a_alice: Scalar,
+    pub agg_internal_xonly: [u8; 32],
+    /// True iff raw `a_bob * P_bob + a_alice * P_alice` had odd y (negated for BIP-341 even-y internal key).
+    pub agg_internal_negated: bool,
+}
+
+/// Compute BIP-327 2-of-2 MuSig2 `KeyAgg` over Bob's and Alice's independent secp256k1 pubkeys.
+/// Rejects off-curve keys, identical keys (`pk_bob == pk_alice` or `x(P_bob) == x(P_alice)`),
+/// and any degenerate infinity sum.
+pub fn musig2_key_agg(
+    bob_pubkey: [u8; 33],
+    alice_pubkey: [u8; 33],
+) -> Result<Musig2KeyAggContext, SwapError> {
+    let p_bob = parse_compressed_secp_point(&bob_pubkey, "btc_locker_internal_pubkey")?;
+    let p_alice = parse_compressed_secp_point(&alice_pubkey, "btc_taker_claim_pubkey")?;
+    if bob_pubkey == alice_pubkey || p_bob.x_only_bytes() == p_alice.x_only_bytes() {
+        return Err(SwapError::Crypto(
+            "MuSig2 2-of-2 pubkeys (Bob and Alice) must be distinct and non-negated".into(),
+        ));
+    }
+    let (k0, k1) = if bob_pubkey < alice_pubkey {
+        (&bob_pubkey, &alice_pubkey)
+    } else {
+        (&alice_pubkey, &bob_pubkey)
+    };
+    let l_hash = tagged_hash(b"KeyAgg list", &[k0, k1]);
+    let a_bob = Scalar::from_be_bytes_mod_n(&tagged_hash(
+        b"KeyAgg coefficient",
+        &[&l_hash, &bob_pubkey],
+    ));
+    let a_alice = Scalar::from_be_bytes_mod_n(&tagged_hash(
+        b"KeyAgg coefficient",
+        &[&l_hash, &alice_pubkey],
+    ));
+    if a_bob.is_zero() || a_alice.is_zero() {
+        return Err(SwapError::Crypto("zero MuSig2 KeyAgg coefficient".into()));
+    }
+    let p_agg = point_add(point_mul_public(a_bob, p_bob), point_mul_public(a_alice, p_alice));
+    if p_agg.infinity || !p_agg.is_on_curve() {
+        return Err(SwapError::Crypto("degenerate MuSig2 aggregate key".into()));
+    }
+    let agg_x = p_agg.x_only_bytes();
+    if agg_x == p_bob.x_only_bytes() || agg_x == p_alice.x_only_bytes() {
+        return Err(SwapError::Crypto(
+            "MuSig2 aggregate key collapsed to a single-party key".into(),
+        ));
+    }
+    Ok(Musig2KeyAggContext {
+        bob_pubkey,
+        alice_pubkey,
+        a_bob,
+        a_alice,
+        agg_internal_xonly: agg_x,
+        agg_internal_negated: p_agg.is_odd_y(),
+    })
+}
+
+/// Public 2-nonce commitment exchanged in Round 1 of BIP-327 MuSig2 signing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Musig2PubNonce {
+    pub r1: [u8; 33],
+    pub r2: [u8; 33],
+}
+
+/// Secret 2-nonce pair held privately by a signer during a single MuSig2 session (zeroized on Drop).
+pub struct Musig2SecNonce {
+    k1: Scalar,
+    k2: Scalar,
+    pub public: Musig2PubNonce,
+}
+
+impl Drop for Musig2SecNonce {
+    fn drop(&mut self) {
+        self.k1.zeroize();
+        self.k2.zeroize();
+    }
+}
+
+/// Generate a fresh BIP-327 2-nonce pair `(Musig2SecNonce, Musig2PubNonce)` bound to
+/// `(signer_sk, output_xonly, msg, adaptor_point_t, nonce_seed)`.
+pub fn musig2_generate_nonce(
+    signer_sk: Scalar,
+    output_xonly: &[u8; 32],
+    msg: &[u8; 32],
+    adaptor_point_t: AffinePoint,
+    nonce_seed: &[u8; 32],
+) -> Result<Musig2SecNonce, SwapError> {
+    if signer_sk.is_zero() || !adaptor_point_t.is_on_curve() || adaptor_point_t.infinity {
+        return Err(SwapError::Crypto(
+            "invalid signer secret or adaptor point for MuSig2 nonce".into(),
+        ));
+    }
+    let mut sk_bytes = signer_sk.to_be_bytes();
+    let t_bytes = adaptor_point_t.to_compressed_bytes();
+    let k1_h = tagged_hash(
+        b"MuSig/nonce/1",
+        &[nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
+    );
+    let k2_h = tagged_hash(
+        b"MuSig/nonce/2",
+        &[nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
+    );
+    zeroize_slice(&mut sk_bytes);
+    let k1 = Scalar::from_be_bytes_mod_n(&k1_h);
+    let k2 = Scalar::from_be_bytes_mod_n(&k2_h);
+    if k1.is_zero() || k2.is_zero() {
+        return Err(SwapError::Crypto("degenerate zero MuSig2 nonce".into()));
+    }
+    let public = Musig2PubNonce {
+        r1: mul_g_ct(k1).to_compressed_bytes(),
+        r2: mul_g_ct(k2).to_compressed_bytes(),
+    };
+    Ok(Musig2SecNonce { k1, k2, public })
+}
+
+struct Musig2SessionParams {
+    b: Scalar,
+    e: Scalar,
+    r_pub: AffinePoint,
+    negated_t: bool,
+    tweak: Scalar,
+    q_odd: bool,
+    g_agg_neg: bool,
+}
+
+fn musig2_session_params(
+    key_agg: &Musig2KeyAggContext,
+    merkle_root: &[u8; 32],
+    claim_sighash: &[u8; 32],
+    adaptor_point_t: AffinePoint,
+    bob_pub_nonce: Musig2PubNonce,
+    alice_pub_nonce: Musig2PubNonce,
+) -> Result<Musig2SessionParams, SwapError> {
+    if !adaptor_point_t.is_on_curve() || adaptor_point_t.infinity {
+        return Err(SwapError::InvalidProof("invalid adaptor point T".into()));
+    }
+    let (q_pt, tweak, q_odd) = taproot_tweak_pubkey(&key_agg.agg_internal_xonly, Some(merkle_root))
+        .map_err(SwapError::Crypto)?;
+    let q_x = q_pt.x_only_bytes();
+
+    let r1_bob = parse_compressed_secp_point(&bob_pub_nonce.r1, "bob_pub_nonce.r1")?;
+    let r2_bob = parse_compressed_secp_point(&bob_pub_nonce.r2, "bob_pub_nonce.r2")?;
+    let r1_alice = parse_compressed_secp_point(&alice_pub_nonce.r1, "alice_pub_nonce.r1")?;
+    let r2_alice = parse_compressed_secp_point(&alice_pub_nonce.r2, "alice_pub_nonce.r2")?;
+
+    let r1_agg = point_add(r1_bob, r1_alice);
+    let r2_agg = point_add(r2_bob, r2_alice);
+    if r1_agg.infinity || r2_agg.infinity {
+        return Err(SwapError::Crypto("degenerate aggregate MuSig2 nonce".into()));
+    }
+    let b = Scalar::from_be_bytes_mod_n(&tagged_hash(
+        b"MuSig/noncecoef",
+        &[
+            &r1_agg.to_compressed_bytes(),
+            &r2_agg.to_compressed_bytes(),
+            &q_x,
+            claim_sighash,
+            &adaptor_point_t.to_compressed_bytes(),
+        ],
+    ));
+    let r_pub = point_add(r1_agg, point_mul_public(b, r2_agg));
+    if r_pub.infinity || !r_pub.is_on_curve() {
+        return Err(SwapError::Crypto("aggregate MuSig2 R_pub is infinity".into()));
+    }
+    let r_eff = point_add(r_pub, adaptor_point_t);
+    if r_eff.infinity || !r_eff.is_on_curve() {
+        return Err(SwapError::Crypto("R_pub + T is infinity".into()));
+    }
+    let negated_t = r_eff.is_odd_y();
+    let e = Scalar::from_be_bytes_mod_n(&tagged_hash(
+        b"BIP0340/challenge",
+        &[&r_eff.x_only_bytes(), &q_x, claim_sighash],
+    ));
+    Ok(Musig2SessionParams {
+        b,
+        e,
+        r_pub,
+        negated_t,
+        tweak,
+        q_odd,
+        g_agg_neg: key_agg.agg_internal_negated ^ q_odd,
+    })
+}
+
 /// Validated terms for a direct 1-hop `BTC Taproot <-> Arbitrum / EVM` atomic swap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BtcEvmSwapTerms {
@@ -84,7 +332,12 @@ pub struct BtcEvmSwapTerms {
     pub csv_btc_blocks: u32,
     pub evm_depositor: [u8; 20],
     pub evm_recipient: [u8; 20],
-    pub btc_locker_internal_xonly: [u8; 32],
+    /// Bob's 33-byte compressed secp256k1 pubkey for the 2-of-2 MuSig2 Taproot key path.
+    pub btc_locker_internal_pubkey: [u8; 33],
+    /// Alice's independent 33-byte compressed secp256k1 pubkey for the 2-of-2 MuSig2 Taproot key
+    /// path (`sk_alice` is NEVER revealed, eliminating mempool RBF key-path double-spend theft).
+    pub btc_taker_claim_pubkey: [u8; 33],
+    /// Bob's x-only pubkey for the unilateral BIP-68 CSV Tapscript refund leaf.
     pub btc_locker_refund_xonly: [u8; 32],
     pub t0_unix: u64,
     pub t1_unix: u64,
@@ -95,6 +348,7 @@ pub struct BtcEvmSwapTerms {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BtcEvmLockBundle {
     pub taproot_descriptor: TaprootLockDescriptor,
+    pub musig2_key_agg: Musig2KeyAggContext,
     pub agg_internal_xonly: [u8; 32],
     pub evm_params: EvmLockParams,
     pub adaptor_point_compressed: [u8; 33],
@@ -152,11 +406,7 @@ pub fn btc_evm_timelocks_for(
     (t0, t1)
 }
 
-/// Validate strict cross-chain timelock ordering for a 1-hop `BTC Taproot <-> EVM` swap:
-/// - Mainnet BTC CSV >= 24 blocks; testnet/regtest >= 6 blocks.
-/// - `t1 >= t0 + 300` (and `>= 26h` on EVM mainnet to clear Arbitrum's 24h force-inclusion delay).
-/// - `t1 - now_unix >= csv_btc_blocks * 600s + post_btc_margin` (`26h` on mainnet) so the BTC
-///   locker always has > 24h to force-include `claim()` on Arbitrum L1 after BTC locks/confirms.
+/// Validate strict cross-chain timelock ordering for a 1-hop `BTC Taproot <-> EVM` swap.
 pub fn validate_btc_evm_timelocks(
     btc_network: TaprootNetwork,
     evm_chain: EvmChain,
@@ -198,8 +448,7 @@ pub fn validate_btc_evm_timelocks(
 }
 
 /// Fail closed before broadcasting Alice's BTC Taproot claim if the Bitcoin funding UTXO
-/// is too close to `csv_btc_blocks` expiry. Broadcasting near CSV maturity risks leaking `t`
-/// in the mempool while Bob sweeps the BTC refund AND claims Alice's Arbitrum USDT.
+/// is unconfirmed or too close to `csv_btc_blocks` expiry.
 pub fn ensure_safe_btc_claim_window(
     current_btc_confs: u64,
     csv_btc_blocks: u32,
@@ -218,7 +467,7 @@ pub fn ensure_safe_btc_claim_window(
     Ok(())
 }
 
-/// Derive the paired Bitcoin Taproot aggregate lock descriptor and Arbitrum/EVM
+/// Derive the paired Bitcoin Taproot 2-of-2 MuSig2 lock descriptor and Arbitrum/EVM
 /// `MastercoinXmrEvmSwap` lock parameters from `terms`, `adaptor_point_t`, and `evm_refund_point_r`.
 pub fn derive_btc_evm_lock_bundle(
     terms: &BtcEvmSwapTerms,
@@ -276,18 +525,29 @@ pub fn derive_btc_evm_lock_bundle(
     if !evm_refund_point_r.is_on_curve() || evm_refund_point_r.infinity {
         return Err(SwapError::InvalidProof("invalid EVM refund point R".into()));
     }
-
-    // Symmetric rogue-key collapse guard (blocks both P_agg == +/-P_bob AND P_agg == +/-T).
-    let agg_x = agg_internal_xonly(&terms.btc_locker_internal_xonly, adaptor_point_t)
-        .ok_or_else(|| {
-            SwapError::Crypto("degenerate aggregate Taproot internal key".into())
-        })?;
-    if agg_x == terms.btc_locker_internal_xonly || agg_x == adaptor_point_t.x_only_bytes() {
-        return Err(SwapError::Crypto(
-            "aggregate Taproot internal key collapsed to a single-party key; refusing".into(),
+    if AffinePoint::lift_x(&terms.btc_locker_refund_xonly).is_none() {
+        return Err(SwapError::InvalidProof(
+            "btc_locker_refund_xonly is not a valid secp256k1 x-only key".into(),
         ));
     }
 
+    // 2-of-2 BIP-327 MuSig2 key aggregation over independent (P_bob, P_alice).
+    // Strictly forbid reusing adaptor point T as either party's Taproot signing key!
+    let musig2_key_agg = musig2_key_agg(
+        terms.btc_locker_internal_pubkey,
+        terms.btc_taker_claim_pubkey,
+    )?;
+    let t_x = adaptor_point_t.x_only_bytes();
+    if t_x == terms.btc_locker_internal_pubkey[1..33]
+        || t_x == terms.btc_taker_claim_pubkey[1..33]
+        || t_x == musig2_key_agg.agg_internal_xonly
+    {
+        return Err(SwapError::Crypto(
+            "adaptor point T must be cryptographically independent of Taproot MuSig2 signing keys (prevents mempool RBF key-path theft)".into(),
+        ));
+    }
+
+    let agg_x = musig2_key_agg.agg_internal_xonly;
     let taproot_descriptor = TaprootLockDescriptor::derive(
         terms.btc_network,
         agg_x,
@@ -308,7 +568,6 @@ pub fn derive_btc_evm_lock_bundle(
         escrow: terms.escrow,
         asset: terms.evm_asset,
         amount_atomic: terms.evm_amount_atomic,
-        // Direct 1-hop BTC <-> EVM has no Monero leg; set non-zero sentinel for struct validation.
         monero_network: if evm_chain.mainnet {
             MoneroNetwork::Mainnet
         } else {
@@ -326,6 +585,7 @@ pub fn derive_btc_evm_lock_bundle(
 
     Ok(BtcEvmLockBundle {
         taproot_descriptor,
+        musig2_key_agg,
         agg_internal_xonly: agg_x,
         evm_params,
         adaptor_point_compressed: adaptor_point_t.to_compressed_bytes(),
@@ -364,8 +624,8 @@ pub fn evm_depositor_mark_ready(
 
 /// Step 2 (BTC Locker / Bob): verify Alice's Arbitrum/EVM escrow lock is finalized (`safe`)
 /// and irrevocable (`Stage.Ready`, or `Stage.Pending` with `finalized_block.timestamp >= t0`),
-/// with matching `secp256k1` commitments and sufficient remaining claim window BEFORE funding
-/// Bitcoin into the aggregate Taproot lock.
+/// with matching `secp256k1` commitments, verified escrow bytecode, and sufficient remaining
+/// claim window BEFORE funding Bitcoin into the 2-of-2 MuSig2 Taproot lock.
 #[allow(clippy::too_many_arguments)]
 pub fn btc_locker_verify_evm_and_fund_btc(
     evm_adapter: &EvmAdapter,
@@ -386,74 +646,210 @@ pub fn btc_locker_verify_evm_and_fund_btc(
     fund_taproot_lock(btc_rpc, &bundle.taproot_descriptor, btc_amount_sats)
 }
 
-/// Step 2b (BTC Locker / Bob): produce the BIP-340 aggregate-internal adaptor pre-signature
-/// over Alice's Taproot key-path claim sighash.
-pub fn btc_locker_presign_claim(
-    btc_locker_internal_sk: Scalar,
-    adaptor_point_t: AffinePoint,
+/// Step 2a (EVM Depositor / Alice — MuSig2 Round 2): compute Alice's partial BIP-327 Schnorr
+/// signature over `leg.claim_sighash()` (paying Alice's destination address) using her
+/// independent Taproot secret key `alice_claim_sk` (`d_alice` is NEVER revealed!).
+///
+/// Consumes `alice_nonce` so the secret nonce can never be reused across sessions.
+pub fn evm_depositor_partial_sign_claim(
+    alice_claim_sk: Scalar,
+    bundle: &BtcEvmLockBundle,
     leg: &BitcoinTaprootLeg,
-    nonce_seed: &[u8; 32],
-) -> Result<([u8; 32], Bip340AdaptorPreSig), SwapError> {
-    if !leg.agg_internal_claim {
+    adaptor_point_t: AffinePoint,
+    alice_nonce: Musig2SecNonce,
+    bob_pub_nonce: Musig2PubNonce,
+) -> Result<([u8; 32], Scalar), SwapError> {
+    if leg.agg_internal_claim {
         return Err(SwapError::InvalidState(
-            "BTC <-> EVM Taproot claim MUST use aggregate internal key".into(),
+            "BTC <-> EVM MuSig2 Taproot claim MUST set agg_internal_claim = false (separate P_alice and T)".into(),
+        ));
+    }
+    if mul_g_ct(alice_claim_sk).to_compressed_bytes() != bundle.musig2_key_agg.alice_pubkey {
+        return Err(SwapError::InvalidProof(
+            "alice_claim_sk does not match bundle.musig2_key_agg.alice_pubkey".into(),
         ));
     }
     let claim_sighash = leg.claim_sighash()?;
-    let presig = bip340_adaptor_presign_agg_internal(
-        btc_locker_internal_sk,
-        adaptor_point_t,
-        Some(&leg.descriptor.merkle_root),
+    let sess = musig2_session_params(
+        &bundle.musig2_key_agg,
+        &leg.descriptor.merkle_root,
         &claim_sighash,
-        nonce_seed,
-    )
-    .map_err(SwapError::Crypto)?;
+        adaptor_point_t,
+        bob_pub_nonce,
+        alice_nonce.public,
+    )?;
+
+    let mut d_alice_eff = bundle.musig2_key_agg.a_alice.mul(alice_claim_sk);
+    if sess.g_agg_neg {
+        d_alice_eff = d_alice_eff.neg();
+    }
+    let mut k_alice_eff = alice_nonce.k1.add(sess.b.mul(alice_nonce.k2));
+    if sess.negated_t {
+        k_alice_eff = k_alice_eff.neg();
+    }
+    let s_alice = k_alice_eff.add(sess.e.mul(d_alice_eff));
+    d_alice_eff.zeroize();
+    k_alice_eff.zeroize();
+    Ok((claim_sighash, s_alice))
+}
+
+/// Step 2b (BTC Locker / Bob — MuSig2 Round 2): verify Alice's partial signature `alice_partial_sig`
+/// against `R_alice_eff + e * P_alice_eff`, compute Bob's partial share (including the Taproot
+/// tweak), and return the combined `Bip340AdaptorPreSig` locked to `adaptor_point_t`.
+///
+/// Consumes `bob_nonce` so the secret nonce can never be reused across sessions.
+#[allow(clippy::too_many_arguments)]
+pub fn btc_locker_verify_and_presign_claim(
+    bob_internal_sk: Scalar,
+    bundle: &BtcEvmLockBundle,
+    leg: &BitcoinTaprootLeg,
+    adaptor_point_t: AffinePoint,
+    bob_nonce: Musig2SecNonce,
+    alice_pub_nonce: Musig2PubNonce,
+    alice_partial_sig: Scalar,
+) -> Result<([u8; 32], Bip340AdaptorPreSig), SwapError> {
+    if leg.agg_internal_claim {
+        return Err(SwapError::InvalidState(
+            "BTC <-> EVM MuSig2 Taproot claim MUST set agg_internal_claim = false".into(),
+        ));
+    }
+    if mul_g_ct(bob_internal_sk).to_compressed_bytes() != bundle.musig2_key_agg.bob_pubkey {
+        return Err(SwapError::InvalidProof(
+            "bob_internal_sk does not match bundle.musig2_key_agg.bob_pubkey".into(),
+        ));
+    }
+    let claim_sighash = leg.claim_sighash()?;
+    let sess = musig2_session_params(
+        &bundle.musig2_key_agg,
+        &leg.descriptor.merkle_root,
+        &claim_sighash,
+        adaptor_point_t,
+        bob_nonce.public,
+        alice_pub_nonce,
+    )?;
+
+    // Verify Alice's partial Schnorr signature before contributing Bob's share!
+    let r1_alice = parse_compressed_secp_point(&alice_pub_nonce.r1, "alice_pub_nonce.r1")?;
+    let r2_alice = parse_compressed_secp_point(&alice_pub_nonce.r2, "alice_pub_nonce.r2")?;
+    let mut r_alice_eff = point_add(r1_alice, point_mul_public(sess.b, r2_alice));
+    if sess.negated_t {
+        r_alice_eff = r_alice_eff.neg();
+    }
+    let p_alice = parse_compressed_secp_point(&bundle.musig2_key_agg.alice_pubkey, "alice_pubkey")?;
+    let mut p_alice_eff = point_mul_public(bundle.musig2_key_agg.a_alice, p_alice);
+    if sess.g_agg_neg {
+        p_alice_eff = p_alice_eff.neg();
+    }
+    let expected_alice_lhs = point_add(r_alice_eff, point_mul_public(sess.e, p_alice_eff));
+    if mul_g_ct(alice_partial_sig) != expected_alice_lhs {
+        return Err(SwapError::InvalidProof(
+            "Alice's MuSig2 partial signature failed verification".into(),
+        ));
+    }
+
+    // Bob's effective secret share = g_agg * a_bob * d_bob + g_q * tweak
+    let mut d_bob_eff = bundle.musig2_key_agg.a_bob.mul(bob_internal_sk);
+    if sess.g_agg_neg {
+        d_bob_eff = d_bob_eff.neg();
+    }
+    let tweak_eff = if sess.q_odd { sess.tweak.neg() } else { sess.tweak };
+    d_bob_eff = d_bob_eff.add(tweak_eff);
+
+    let mut k_bob_eff = bob_nonce.k1.add(sess.b.mul(bob_nonce.k2));
+    if sess.negated_t {
+        k_bob_eff = k_bob_eff.neg();
+    }
+    let s_bob = k_bob_eff.add(sess.e.mul(d_bob_eff));
+    d_bob_eff.zeroize();
+    k_bob_eff.zeroize();
+
+    let s_hat = s_bob.add(alice_partial_sig);
+    let presig = Bip340AdaptorPreSig {
+        r_compressed: sess.r_pub.to_compressed_bytes(),
+        s_hat: s_hat.to_be_bytes(),
+        negated_t: sess.negated_t,
+    };
+    if !bip340_adaptor_preverify(
+        &leg.descriptor.output_xonly,
+        adaptor_point_t,
+        &claim_sighash,
+        &presig,
+    ) {
+        return Err(SwapError::Crypto(
+            "internal self-check failed on combined MuSig2 adaptor pre-signature".into(),
+        ));
+    }
     Ok((claim_sighash, presig))
 }
 
-/// Step 3 (EVM Depositor / Alice): verify Bob's adaptor pre-signature, enforce the race-free
-/// BTC claim safety window, complete the BIP-340 Taproot signature with `adaptor_secret_be`,
-/// and broadcast the Bitcoin claim transaction (revealing `t` on Bitcoin).
+/// Step 3 (EVM Depositor / Alice): query **live `btc_rpc.get_tx_out(...)`** to verify the
+/// Taproot funding UTXO is unspent, matches `descriptor.script_pubkey`, meets `funding_amount_sats`,
+/// satisfies the confirmation floor (6 confs on mainnet) AND the race-free CSV safety window,
+/// verify the combined MuSig2 adaptor pre-signature, complete with `adaptor_secret_be`, and
+/// broadcast the Bitcoin Taproot key-path claim (revealing `t` without revealing `d_alice`!).
 pub fn evm_depositor_verify_and_claim_btc(
     btc_rpc: &BitcoinRpcClient,
     leg: &BitcoinTaprootLeg,
     adaptor_secret_be: &[u8; 32],
-    current_btc_confs: u64,
     claim_safety_blocks: u32,
 ) -> Result<BroadcastTxResult, SwapError> {
-    if !leg.agg_internal_claim {
+    if leg.agg_internal_claim {
         return Err(SwapError::InvalidState(
-            "refusing non-aggregate Taproot claim".into(),
+            "refusing vulnerable agg_internal_claim (P_bob + T); use 2-of-2 MuSig2 Taproot claim".into(),
         ));
     }
-    // Enforce reorg-safety floor before revealing adaptor secret `t` on Bitcoin:
-    // mainnet enforces the 6-conf floor via effective_btc_sweep_min_confs; test
-    // networks enforce leg.min_confs.max(1). Never allow 0-conf RBF double-spends!
+
+    // Live on-chain UTXO verification — never trust caller-cached confirmations!
+    let txout = btc_rpc
+        .get_tx_out(&leg.funding_outpoint.display_txid(), leg.funding_outpoint.vout)?
+        .ok_or_else(|| {
+            SwapError::InvalidState(format!(
+                "refusing BTC claim: funding UTXO {}:{} is missing or already spent on-chain",
+                leg.funding_outpoint.display_txid(),
+                leg.funding_outpoint.vout
+            ))
+        })?;
+    let expected_spk_hex = hex::encode(&leg.descriptor.script_pubkey);
+    if !txout.script_pubkey_hex.eq_ignore_ascii_case(&expected_spk_hex) {
+        return Err(SwapError::InvalidProof(format!(
+            "BTC funding UTXO scriptPubKey {} != expected {}",
+            txout.script_pubkey_hex, expected_spk_hex
+        )));
+    }
+    if txout.value_sats < leg.funding_amount_sats {
+        return Err(SwapError::InvalidProof(format!(
+            "BTC funding UTXO value {} sats < expected {} sats",
+            txout.value_sats, leg.funding_amount_sats
+        )));
+    }
+
+    let live_confs = txout.confirmations;
     let required_min_confs = if leg.descriptor.network == TaprootNetwork::Mainnet {
         effective_btc_sweep_min_confs(leg.min_confs)
     } else {
         leg.min_confs.max(1)
     };
-    if current_btc_confs < required_min_confs {
+    if live_confs < required_min_confs {
         return Err(SwapError::InsufficientConfirmations {
-            have: current_btc_confs,
+            have: live_confs,
             need: required_min_confs,
         });
     }
     ensure_safe_btc_claim_window(
-        current_btc_confs,
+        live_confs,
         leg.descriptor.refund_blocks,
         claim_safety_blocks,
     )?;
+
     let claim_sighash = leg.claim_sighash()?;
-    if !bip340_adaptor_preverify_agg_internal(
+    if !bip340_adaptor_preverify(
         &leg.descriptor.output_xonly,
         leg.adaptor_point,
         &claim_sighash,
         &leg.adaptor_presig,
     ) {
         return Err(SwapError::InvalidProof(
-            "BTC locker BIP-340 adaptor pre-signature failed verification".into(),
+            "BTC Taproot MuSig2 adaptor pre-signature failed verification".into(),
         ));
     }
     broadcast_taproot_claim(btc_rpc, leg, adaptor_secret_be)
@@ -519,8 +915,7 @@ pub fn extract_secp_secret_from_confirmed_btc_claim(
         )));
     }
 
-    let mut t_scalar = bip340_adaptor_extract_agg_internal(presig, &sig64, output_xonly, claim_sighash)
-        .map_err(SwapError::Crypto)?;
+    let mut t_scalar = bip340_adaptor_extract(presig, &sig64).map_err(SwapError::Crypto)?;
     if t_scalar.is_zero() {
         return Err(SwapError::Crypto("extracted zero adaptor scalar".into()));
     }

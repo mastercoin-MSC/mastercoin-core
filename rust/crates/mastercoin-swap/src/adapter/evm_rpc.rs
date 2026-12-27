@@ -647,7 +647,43 @@ impl EvmRpcClient {
         let logs_key = resp
             .find(r#""logs""#)
             .ok_or_else(|| SwapError::Rpc("receipt missing logs array".into()))?;
-        let logs_slice = &resp[logs_key..];
+        let after_logs = &resp[logs_key + 6..];
+        let arr_start = after_logs
+            .find('[')
+            .ok_or_else(|| SwapError::Rpc("receipt logs missing opening '['".into()))?;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut arr_end_opt = None;
+        for (idx, b) in after_logs[arr_start..].bytes().enumerate() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if in_str {
+                if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        arr_end_opt = Some(arr_start + idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let arr_end = arr_end_opt
+            .ok_or_else(|| SwapError::Rpc("receipt logs missing closing ']'".into()))?;
+        let logs_slice = &after_logs[arr_start + 1..arr_end];
         let mut cursor = 0usize;
         while let Some(obj_rel) = logs_slice[cursor..].find('{') {
             let start = cursor + obj_rel;
