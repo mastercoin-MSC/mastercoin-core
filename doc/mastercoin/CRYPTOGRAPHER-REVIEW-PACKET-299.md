@@ -1,6 +1,6 @@
 # Mastercoin Core — Independent Cryptographer Review Packet (#299)
 
-**Pinned `origin/main` commit:** `7bc93bb2da8410dceded7f0387e8fc46119e0678` (2026-12-27)
+**Pinned `origin/main` commit:** `ebc2925` (2026-12-27; active hardening waves `#944`, `#947`, `#956`)
 **Repository:** `mastercoin-MSC/mastercoin-core`
 **Review posture:** Adversarial, bounded, code-first. We want concrete breaks, soundness gaps, side-channel regressions, and flawed spec assumptions — not a polite read-through.
 
@@ -31,16 +31,16 @@ If you have limited time, attack these three failure classes first — they repr
 
 ---
 
-## 2. Formal Cryptographic Parameters & Assumptions Summary (`7bc93bb2da`)
+## 2. Formal Cryptographic Parameters & Assumptions Summary (`ebc2925` + Open Hardening Waves)
 
-| Construction | Parameters Pinned on `7bc93bb2da` | Hardness / Security Claim | Known Weaknesses / Caveats |
+| Construction | Parameters Pinned on `main` (`ebc2925`) | Hardness / Security Claim (Exact 10x Audit Bounds) | Known Weaknesses / Caveats |
 | --- | --- | --- | --- |
-| **Plonky3 STARK (`mastercoin-stark`)** | `BabyBear` ($p = 2^{31}-2^{27}+1$), degree-5 binomial extension (~154.5 bits), `Poseidon2-24` (8 ext + 21 int rounds, $x^7$, SAFE headers), SHA-256 `HidingFriPcs`; v1 `log_blowup=4`, `34` queries, `16` PoW bits, `degree_bits=8`; v2/v3 batch `log_blowup=5`, `26` queries | Conjectured ≥128-bit PQ soundness in ROM (depends on FRI proximity gap conjecture); transparent (no trusted setup) | Mainnet parked (`NEVER_ACTIVATED_BLOCK`); `P3A3` recursive verifier is custom Rust over `Plonky3 =0.8.0` and has no external human audit yet |
-| **Cross-Curve Adaptor & DLEQ (`mastercoin-swap`)** | BIP-340 Schnorr adaptors (`secp256k1`); `Mastercoin:CrossCurveDLEQ:v2` 128-round binary Chaum-Pedersen (`secp256k1 ↔ Ed25519`, 192-bit adaptor scalar, small-order point rejection) | $2^{-128}$ DLEQ soundness; classical ECDLP | 192-bit scalar chosen for Ed25519/secp256k1 range fit — verify no statistical bias or key-recovery leak across repeated swaps |
-| **BTC ↔ Arbitrum USDT/USDC Adaptor (`btc_evm_swap.rs`)** | BIP-327 2-of-2 MuSig2 Taproot key-path adaptor (`P_agg = a_bob·P_bob + a_alice·P_alice`, decoupled from `T = t·G`); mainnet 26h post-BTC-CSV margin (>24h Arbitrum L1 delayed-inbox force-inclusion) | Classical ECDLP + MuSig2 nonce uniqueness (zeroized on `Drop`) | Single-session nonce reuse leaks Taproot key; relies on Arbitrum L1 delayed-inbox ≤24h inclusion and live `gettxout` ≥6 confs |
-| **L2 Shielded Pool (`mastercoin-shielded`)** | Pure-Rust `secp256k1`, Triptych ring sigs, 64-bit Bulletproofs, asset surjection proofs, FIPS 203 `ML-KEM-768` + `X25519` hybrid KEM (`subaddress.rs`) | Unconditional Pedersen hiding; classical soundness (DL); PQ confidentiality against HNDL (`ML-KEM-768`) | `surjection.rs::prove_asset_surjection` indexes memory by secret position (`secp256k1.rs:L39-L43`); `C_i = view_sk·D_i` O(1) scan tag breaks metadata privacy under a future CRQC; superseded for PQ soundness by `mastercoin-stark` |
-| **PQSB-SegWit (`mastercoin-pqsb`)** | `N=105` `HASH160` commitments, `h=8` Distance Puzzle diffs across `OP_CODESEPARATOR`, 2,526-byte P2SH-P2WSH script | `153.29`-bit at-rest preimage; **`bits80` = ~80-bit classical (~40-bit Grover) in-flight** during mempool window | Strictly one-time-use; in-flight margin is NOT 128-bit (Config A QSB is the higher-assurance treasury line) |
-| **Hash-Only `WOTS+` / `HashMerkle` (`mastercoin-wire`)** | `WOTS+-SHA256` ($w=16, n=32, \ell=67$), XMSS-style binary Merkle ($h \in 1..=10$), OS-locked WAL `SingleUseStore` | 128-bit PQ (SHA-256 second-preimage / PRF; zero ECC or lattice assumptions) | Stateful one-time leaves: any rollback/restore of `SingleUseStore` after broadcast causes catastrophic forgery (`#482` tracks remaining bundle pin gate) |
+| **Plonky3 STARK (`mastercoin-stark`)** | `BabyBear` ($p = 2^{31}-2^{27}+1$), degree-5 binomial extension (~154.5 bits), `Poseidon2-24` (8 ext + 21 int rounds, $x^7$, SAFE headers), SHA-256 `HidingFriPcs`; v1 `log_blowup=4`, `34` queries, `16` PoW bits, `degree_bits=8`; v2/v3 batch `log_blowup=5`, `26` queries, `batch_proof_of_work_bits=0` | Transparent (no trusted setup); **exact `p3-security-0.8.0` bounds:** v2/v3 conjectured batching RLC at $N=100$ is **124.85–124.91 bits** (`< 128`, due to `batch_proof_of_work_bits=0`); `P3I3` 8-limb BabyBear digest collision = **123.63 bits**; proven Johnson-bound (LDR) = **80.96–83.81 bits**; Grover-adjusted PQ query bound = **72.23–75.15 bits conjectured / 40.48–41.90 bits proven** *(correcting the stale `138`-bit comment in `params.rs:100`)* | Mainnet parked (`NEVER_ACTIVATED_BLOCK`); **recursive `P3A3`/`P3U3` verifier (`#853`/`#878`) has 4 known soundness decoupling breaks** (blocked on `main` because `verify_recursive_inner_batch` still verifies all raw `P3I3` proofs natively); parameter bump (`batch_proof_of_work_bits`, query count, digest width) required before activation |
+| **Cross-Curve Adaptor & DLEQ (`mastercoin-swap`)** | BIP-340 Schnorr adaptors (`secp256k1`); `Mastercoin:CrossCurveDLEQ:v2` 128-round binary Chaum-Pedersen (`secp256k1 ↔ Ed25519`, 192-bit adaptor scalar, small-order point rejection) | $2^{-128}$ DLEQ soundness; **~96-bit classical Pollard Kangaroo DLP margin** on the 192-bit adaptor scalar and **58-bit** per-round statistical ZK gap (NOT 128-bit DLP) | **Live `BTC ↔ XMR` in `daemon.rs` currently uses `agg_internal_xonly` (`P_maker + T`)** rather than BIP-327 MuSig2 over `(P_maker, P_taker)` — carries a 0-conf mempool RBF both-legs theft risk if counterparties act before Bitcoin finality until migrated to MuSig2; Wave 3B (`#947`) and Wave 4A (`#956`) harden nonce hedging, confirmation-gated secret scrub, and DLEQ/BIP-340 guards |
+| **BTC ↔ Arbitrum USDT/USDC Adaptor (`btc_evm_swap.rs`)** | BIP-327 2-of-2 MuSig2 Taproot key-path adaptor (`P_agg = a_bob·P_bob + a_alice·P_alice`, decoupled from `T = t·G`); mainnet 26h post-BTC-CSV margin (>24h Arbitrum L1 delayed-inbox force-inclusion) | Classical ECDLP + MuSig2 nonce uniqueness (OS CSPRNG hedged in `#947`, zeroized on `Drop`) | Single-session nonce reuse leaks Taproot key; relies on Arbitrum L1 delayed-inbox ≤24h inclusion and live `gettxout` ≥6 confs; preflight/adapter hardening tracked in `#919` (`SWAP-C1`/`C2`/`H2`/`H3` advisory posted) |
+| **L2 Shielded Pool (`mastercoin-shielded`)** | Pure-Rust `secp256k1`, Triptych ring sigs, 64-bit Bulletproofs, asset surjection proofs (`v3` in `#956`), FIPS 203 `ML-KEM-768` + `X25519` hybrid KEM (`subaddress.rs`) | Unconditional Pedersen hiding; classical soundness (DL); PQ confidentiality against HNDL (`ML-KEM-768`) | `surjection.rs::prove_asset_surjection` write order still starts at `secret_pos + 1` (cache-access pattern); `C_i = view_sk·D_i` O(1) scan tag breaks metadata privacy under a future CRQC; Wave 3A (`#944`) closes the Janus subaddress linking oracle + L1-exit/swap races, and Wave 4A (`#956`) closes AssetSurjection Frozen Heart (`v3`) + try-and-increment `hash_to_curve_ct` timing leaks; superseded for PQ soundness by `mastercoin-stark` |
+| **PQSB-SegWit (`mastercoin-pqsb`)** | `N=105` `HASH160` commitments, `h=8` Distance Puzzle diffs across `OP_CODESEPARATOR`, 2,526-byte P2SH-P2WSH script | `153.29`-bit at-rest preimage; **`bits80` = ~80-bit classical (~39.7-bit Grover) in-flight** during the 10–60 min mempool window | Strictly one-time-use; in-flight margin is NOT 128-bit (Config A QSB is the higher-assurance treasury line); Wave 4A (`#956`) adds `SegwitKeyMaterial::tags` Drop zeroization, `verify_segwit_spend` script/wrapper binding, `OP_PUSHDATA4` `checked_add`, and `0o700` lock-dir hardening |
+| **Hash-Only `WOTS+` / `HashMerkle` (`mastercoin-wire`)** | `WOTS+-SHA256` ($w=16, n=32, \ell=67$), XMSS-style binary Merkle ($h \in 1..=10$), OS-locked WAL `SingleUseStore` | 128-bit PQ (SHA-256 second-preimage / PRF; zero ECC or lattice assumptions); note `pq_hash.rs` uses unrandomized message hashing (relies on SHA-256 collision resistance for message digest) | Stateful one-time leaves: any rollback/restore of `SingleUseStore` after broadcast causes catastrophic forgery (`#482` / `#932` tracks remaining bundle pin gate + 5 `SingleUseStore` `flock`/WAL hardening fixes) |
 
 ---
 
@@ -122,17 +122,22 @@ If you have limited time, attack these three failure classes first — they repr
 
 ## 4. Known Parked / In-Flight Items (Already Tracked — Critiques of Existing Code/Specs Still Welcome)
 
-To save reviewers from re-reporting work already in flight, the items below are known open gates (all new mainnet consensus features remain parked at `NEVER_ACTIVATED_BLOCK`). **Adversarial critiques of the existing specs and primitives behind them are still welcome:**
+To save reviewers from re-reporting work already in flight, the items below are known open gates and pre-publication hardening PRs (all new mainnet consensus features remain parked at `NEVER_ACTIVATED_BLOCK`). **Adversarial critiques of the existing specs, primitives, and open hardening PRs below are still welcome:**
 
+- **Active `#299` pre-publication hardening PRs (in review / awaiting 2-of-2 distinct-lineage QA):**
+  - **#944 (Wave 3A — Redemption/Exit & Privacy):** Closes 9 Critical/High/Medium findings (`PreVerifiedProof` terminal drain, `ensure_ring_not_exited` across transfer/epoch/swap phases, L1-exit swap nullifier release, decoy-ring parity across claim/refund, Envelope v3 Janus subaddress linking oracle fix, sub-dust peg-out & SOCKS5 peg-in fix, mempool-shifted WAL leaf relocation, canonical batcher fill ordering).
+  - **#947 (Wave 3B — Atomic Swaps):** Closes 5 fund-safety findings (confirmation-gated secret scrubbing, OS CSPRNG MuSig2 nonce hedging, exact `txout.value_sats` guard, 65-byte explicit `SIGHASH_ALL` witness recovery, `-txindex=0` spending-tx fallback).
+  - **#956 (Wave 4A — 10x Cryptographer Hardening):** Closes AssetSurjection Frozen Heart (`v3`), constant-time `hash_to_curve_ct` & `Scalar::from_be_bytes_exact`, SHA-3/ML-KEM/PQSB/wire secret zeroization, PQSB `verify_segwit_spend` script/wrapper binding & `OP_PUSHDATA4` overflow guard, DLEQ/BIP-340/ECDSA helper guards, and hardened `check_ct_disasm.py` (`__udivti3` + SIMD FP div checks).
+  - **#919 / #932 / #853:** Open advisories posted for `BTC ↔ Arbitrum USDT/USDC` preflight/HTLC bindings (`#919`), `SingleUseStore` `flock`/WAL rollback hardening (`#932`), and `P3A3`/`P3U3` recursive STARK decoupling breaks (`#853`).
 - **#751** — Live Signet shielded tx milestone closure (Signet rehearsal is live for testing; mainnet shielded activation remains parked at `NEVER_ACTIVATED_BLOCK`).
-- **#482** — Settlement R1 / SR-2 WOTS+ post-rollback leaf-pin enforcement across bundles (documented, enforcement gate open).
+- **#482** — Settlement R1 / SR-2 WOTS+ post-rollback leaf-pin enforcement across bundles (documented, enforcement gate open in `#932`).
 - **#483** — Settlement R2 L1 deposit value binding to the L1 output.
-- **#306** — Production daemon/consensus wiring for quorum-death exit beyond the design spec and prototype/test primitives (`FORCE-EXIT.md`, `force_exit.rs`, `exit_l1.rs`, `vault_tx.rs`, and open gate-spec PR #913).
-- **#59** — BitVM2 watcher/challenger service & wrapped-BTC (`mBTC`) bridge (spec in `BITVM-BRIDGE.md` / `BITVM-WATCHER-DESIGN.md`, initial watcher crate in open PR #925).
+- **#306** — Production daemon/consensus wiring for quorum-death exit beyond the design spec and prototype/test primitives (`FORCE-EXIT.md`, `force_exit.rs`, `exit_l1.rs`, `vault_tx.rs`, and open gate-spec PR `#913`).
+- **#59** — BitVM2 watcher/challenger service & wrapped-BTC (`mBTC`) bridge (spec in `BITVM-BRIDGE.md` / `BITVM-WATCHER-DESIGN.md`, initial watcher crate in open PR `#925`).
 
 ---
 
-## 5. Local Repro Commands (Verified on `7bc93bb2da`)
+## 5. Local Repro Commands (Verified on `ebc2925`)
 
 ```sh
 # 1. Read-only live verification of #30 (Signet/Stagenet), #65 (Mainnet block 981,797 & Signet), and #751 (Signet rehearsal):

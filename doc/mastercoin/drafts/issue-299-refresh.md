@@ -1,7 +1,7 @@
 <!--
 DRAFT REPLACEMENT BODY FOR GITHUB ISSUE #299 (mastercoin-MSC/mastercoin-core#299).
 Do NOT apply to GitHub issue #299 until Antony reviews and approves.
-Prepared against origin/main commit 7bc93bb2da8410dceded7f0387e8fc46119e0678 (2026-12-27).
+Prepared against origin/main commit ebc2925 (2026-12-27; active hardening waves #944, #947, #956).
 -->
 
 Mastercoin Core is a revival of the 2013 Bitcoin token layer with post-quantum signatures, Plonky3 STARK shielded transfers, trustless cross-chain atomic swaps, and L1 quantum-safe vaults.
@@ -10,12 +10,12 @@ We are asking independent cryptographers and security researchers for **hostile,
 
 ### Start Here: Pinned Cryptographer Review Packet
 
-**[doc/mastercoin/CRYPTOGRAPHER-REVIEW-PACKET-299.md](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CRYPTOGRAPHER-REVIEW-PACKET-299.md)** (pinned to `origin/main` commit `7bc93bb2da8410dceded7f0387e8fc46119e0678`) gives exact file paths, line ranges, security assumptions, concrete "try to break this" questions, and 2-minute local repro commands.
+**[doc/mastercoin/CRYPTOGRAPHER-REVIEW-PACKET-299.md](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/CRYPTOGRAPHER-REVIEW-PACKET-299.md)** (pinned to `origin/main` commit `ebc2925`, with exact 10x mathematical security bounds and our active pre-publication hardening ledger `#944`/`#947`/`#956`) gives exact file paths, line ranges, honest caveats (including 96-bit Pollard Kangaroo DLP margin on 192-bit cross-curve DLEQ scalars, exact Plonky3 FRI Johnson/Grover bounds, and live `BTC ↔ XMR` `agg_internal_xonly` 0-conf RBF disclosure), concrete "try to break this" questions, and 2-minute local repro commands.
 
 ### Shipped Live Milestones & Architecture Boundary
 
 - **#30 (`CLOSED`) — BTC ↔ XMR Atomic Swap:** Confirmed on public Bitcoin Signet ↔ Monero Stagenet (Taproot BIP-340 Schnorr adaptor key-path claim + 128-round `secp256k1 ↔ Ed25519` DLEQ + BIP-68 CSV refund).
-- **#65 (`CLOSED`) — Mainnet BTC-Only QSB Spend:** Confirmed in Bitcoin mainnet block `981,797` (`4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a`, `PQSB-SegWit` `bits80`, `0` `OP_RETURN`, plus public Signet `rehearsal56` in block `336,864`). *Caveat:* `bits80` provides ~80-bit classical in-flight mempool resistance (~40-bit Grover query bound) and `153.29` bits at rest; Config A QSB remains the higher-assurance treasury line.
+- **#65 (`CLOSED`) — Mainnet BTC-Only QSB Spend:** Confirmed in Bitcoin mainnet block `981,797` (`4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a`, `PQSB-SegWit` `bits80`, `0` `OP_RETURN`, plus public Signet `rehearsal56` in block `336,864`). *Caveat:* `bits80` provides ~80-bit classical in-flight mempool resistance (~39.7-bit Grover query bound) and `153.29` bits at rest; Config A QSB remains the higher-assurance treasury line.
 - **Everyday workhorse vs. L1 vault:** Native Mastercoin layer-level PQ (`MCQR` / `WOTS+-SHA256` hash-based signatures + Plonky3 STARK shielded transfers) is the fast, zero-grinding everyday asset workhorse; QSB / PQSB-SegWit / PQB (#65) is the narrower Bitcoin L1 UTXO vault complement where hash-grinding applies only at the L1 vault boundary.
 - **Reproduce all live milestones in one read-only command:**
   ```sh
