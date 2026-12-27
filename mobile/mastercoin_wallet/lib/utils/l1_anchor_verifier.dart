@@ -112,9 +112,12 @@ Uint8List _parseHex(String rawHex) {
   if (clean.startsWith('0x')) {
     clean = clean.substring(2);
   }
-  if (clean.isEmpty || clean.length > 512 || clean.length.isOdd) {
+  if (clean.isEmpty ||
+      clean.length > 512 ||
+      clean.length.isOdd ||
+      !RegExp(r'^[0-9a-f]+$').hasMatch(clean)) {
     throw const L1AnchorException(
-      'payload_hex must be non-empty even-length hex <= 256 bytes',
+      'payload_hex must be non-empty even-length ASCII hex <= 256 bytes',
     );
   }
   final out = Uint8List(clean.length ~/ 2);
@@ -313,10 +316,15 @@ VerifiedL1Anchor verifyL1AnchorHex(
     if (_isAllZero(digest)) {
       throw const L1AnchorException('MCPR1 attestation_digest must be non-zero');
     }
-    if (nowUnix != null && nowUnix > expiryUnix) {
-      throw L1AnchorException(
-        'MCPR1 attestation expired: now_unix ($nowUnix) > expiry_unix ($expiryUnix)',
-      );
+    if (nowUnix != null) {
+      if (nowUnix < BigInt.zero) {
+        throw L1AnchorException('now_unix must be non-negative, got $nowUnix');
+      }
+      if (nowUnix > expiryUnix) {
+        throw L1AnchorException(
+          'MCPR1 attestation expired: now_unix ($nowUnix) > expiry_unix ($expiryUnix)',
+        );
+      }
     }
     return VerifiedL1Anchor(
       kind: L1AnchorKind.mcpr1,
