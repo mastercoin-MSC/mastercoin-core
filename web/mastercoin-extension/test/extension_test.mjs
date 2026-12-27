@@ -364,5 +364,12 @@ test("mastercoin_verifyL1Anchor decodes MCPP1, MCPR1, and DCAN anchors and rejec
   // Unknown magic & NUL byte rejected fail-closed
   assert.equal(verifyL1AnchorHex("deadbeef").ok, false);
   assert.equal(verifyL1AnchorHex(`${toHex(dcan)}\0`).ok, false);
+
+  // Content script allowlist parity: mastercoin_verifyL1Anchor must be bridged
+  const contentSrc = fs.readFileSync(path.join(EXT_DIR, "content.js"), "utf8");
+  assert.ok(
+    contentSrc.includes('"mastercoin_verifyL1Anchor"'),
+    "content.js ALLOWED_METHODS must allowlist mastercoin_verifyL1Anchor"
+  );
 });
 
