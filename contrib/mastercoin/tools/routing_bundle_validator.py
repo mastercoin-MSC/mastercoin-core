@@ -122,6 +122,10 @@ MAX_CEL_EXPR_LEN = 4_096
 MAX_CEL_TOKENS = 512
 MAX_CEL_DEPTH = 64
 MAX_ATTR_PATH_SEGMENTS = 16
+# Ductor #310 static CEL & text-pattern cost budget (checked before evaluation).
+MAX_CEL_EXPR_COST = 256
+MAX_CEL_STRING_LITERAL_LEN = 512
+MAX_PATTERN_COST = 64
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)\Z")
@@ -637,10 +641,80 @@ def _validate_cel_comparison(op: str, left: CelNode, right: CelNode) -> None:
         )
 
 
+def estimate_text_pattern_cost(pattern: str) -> int:
+    """Estimate static complexity cost of a text/glob/regex pattern (Ductor #310).
+
+    Bounded O(n) scan that penalizes nested quantifiers, alternations,
+    character classes, and repeated wildcards so pathological patterns fail
+    closed before reaching any matching engine.
+    """
+    if not isinstance(pattern, str):
+        raise CelValidationError("Pattern must be a string")
+    if len(pattern) > MAX_CEL_STRING_LITERAL_LEN:
+        raise CelValidationError(
+            f"Text pattern length {len(pattern)} exceeds maximum {MAX_CEL_STRING_LITERAL_LEN}"
+        )
+    cost = max(1, len(pattern) // 8)
+    group_depth = 0
+    quantifiers_in_group = 0
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            escaped = False
+            cost += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "(":
+            group_depth += 1
+            cost += 4 * group_depth
+        elif ch == ")":
+            group_depth = max(0, group_depth - 1)
+            if group_depth == 0:
+                quantifiers_in_group = 0
+        elif ch in ("*", "+", "?", "{"):
+            quantifiers_in_group += 1
+            # Nested/stacked quantifiers grow exponentially in backtracking engines.
+            cost += 6 * (1 + group_depth) * quantifiers_in_group
+        elif ch in ("|", "[", "]"):
+            cost += 3 * (1 + group_depth)
+    return cost
+
+
+def estimate_cel_expression_cost(node: CelNode) -> int:
+    """Compute a deterministic static evaluation cost for a CEL AST (Ductor #310)."""
+    if isinstance(node, (BoolLiteral, IntLiteral)):
+        return 1
+    if isinstance(node, StrLiteral):
+        if len(node.value) > MAX_CEL_STRING_LITERAL_LEN:
+            raise CelValidationError(
+                f"CEL string literal length {len(node.value)} exceeds maximum {MAX_CEL_STRING_LITERAL_LEN}"
+            )
+        return 1 + (len(node.value) // 32)
+    if isinstance(node, AttrPath):
+        return 1 + len(node.parts)
+    if isinstance(node, HasExpr):
+        return 2 + len(node.target.parts)
+    if isinstance(node, UnaryNot):
+        return 1 + estimate_cel_expression_cost(node.operand)
+    if isinstance(node, BinaryBool):
+        return 2 + estimate_cel_expression_cost(node.left) + estimate_cel_expression_cost(node.right)
+    if isinstance(node, CompareExpr):
+        return 2 + estimate_cel_expression_cost(node.left) + estimate_cel_expression_cost(node.right)
+    return 1
+
+
 def parse_cel_expression(source: str) -> CelNode:
     """Parse and statically validate a CEL-subset predicate expression."""
     tokens = tokenize_cel(source)
-    return _CelParser(tokens, source).parse()
+    ast = _CelParser(tokens, source).parse()
+    cost = estimate_cel_expression_cost(ast)
+    if cost > MAX_CEL_EXPR_COST:
+        raise CelValidationError(
+            f"CEL expression static cost {cost} exceeds maximum {MAX_CEL_EXPR_COST}"
+        )
+    return ast
 
 
 def cel_uses_namespace(node: CelNode, namespace: str) -> bool:

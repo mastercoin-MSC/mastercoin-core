@@ -780,6 +780,28 @@ rules:
             with self.assertRaises(rbv.BundleValidationError):
                 rbv.validate_bundle(rbv.parse_literal_json(json.dumps(nl_raw)))
 
+    def test_ductor_310_static_cel_and_pattern_cost_limiter(self) -> None:
+        # Normal rule expressions stay well under MAX_CEL_EXPR_COST (256)
+        ok_ast = rbv.parse_cel_expression(
+            "routable.kind == 'qsb_grind' && recipient.cuda == true && recipient.cpu_pct <= 85"
+        )
+        self.assertLessEqual(rbv.estimate_cel_expression_cost(ok_ast), rbv.MAX_CEL_EXPR_COST)
+
+        # Oversized string literal rejected statically before evaluation
+        huge_str = "routable.kind == '" + ("a" * (rbv.MAX_CEL_STRING_LITERAL_LEN + 1)) + "'"
+        with self.assertRaisesRegex(rbv.CelValidationError, r"string literal length"):
+            rbv.parse_cel_expression(huge_str)
+
+        # High-cost conjunction chain (exceeds MAX_CEL_EXPR_COST while under token cap) rejected
+        heavy_expr = " && ".join(f"routable.a.b.c == {i}" for i in range(40))
+        with self.assertRaisesRegex(rbv.CelValidationError, r"static cost"):
+            rbv.parse_cel_expression(heavy_expr)
+
+        # Pathological nested-quantifier regex pattern scores far above MAX_PATTERN_COST
+        redos_pat = "((a+)+)+((b*)*)*((c+)+)+"
+        self.assertGreater(rbv.estimate_text_pattern_cost(redos_pat), rbv.MAX_PATTERN_COST)
+        self.assertLessEqual(rbv.estimate_text_pattern_cost("eu-west-1"), rbv.MAX_PATTERN_COST)
+
 
 if __name__ == "__main__":
     unittest.main()
