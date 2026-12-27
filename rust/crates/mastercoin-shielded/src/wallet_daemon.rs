@@ -1312,7 +1312,7 @@ impl ShieldedWallet {
                 build_out(&claim_change_target, in_amount - amount, b"swap:change")?,
             ];
             let mut claim_witness = [DecoyInputWitnessM2 {
-                ring_indices: claim_ring,
+                ring_indices: claim_ring.clone(),
                 secret_pos_in_ring: claim_pos,
                 amount: in_amount,
                 asset_id,
@@ -1336,9 +1336,11 @@ impl ShieldedWallet {
                 zeroize_u64s(&mut b.0);
             }
 
-            // 2. Refund branch: independent decoy ring + uniform 2 outputs back to Maker
-            let (refund_ring, refund_pos) =
-                select_decoy_ring_recency_weighted(pool_len, real_idx, decoy_ring_size)?;
+            // 2. Refund branch: MUST reuse the exact same decoy ring as claim_tx_unsigned
+            // (drawing an independent ring for the same real note would collapse
+            // `claim_ring ∩ refund_ring` to `{real_idx}` in public `GET /v2/swap/<id>`).
+            let refund_ring = claim_ring;
+            let refund_pos = claim_pos;
             let maker_refund_target = if let Some(sub_idx) = note_subaddr {
                 let sub = self
                     .subaddresses

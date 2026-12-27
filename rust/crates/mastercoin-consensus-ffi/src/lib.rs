@@ -462,6 +462,15 @@ impl PrivateProofVerifier for PreVerifiedProof<'_> {
             Err(LedgerError::InvalidStarkProof)
         }
     }
+
+    fn terminal_drain_zero_commitment(
+        &self,
+        network: LedgerNetwork,
+        asset: mastercoin_ledger_core::AssetId,
+        nullifier: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        Plonky3PrivateVerifier.terminal_drain_zero_commitment(network, asset, nullifier)
+    }
 }
 
 /// RAII rollback guard (MSC-MED-02): restores `Pool.state` and truncates
@@ -908,6 +917,17 @@ mod tests {
             pv.verify_private_transfer(LedgerNetwork::Regtest, &st, b"tampered-proof"),
             Err(LedgerError::InvalidStarkProof)
         );
+        // EXIT-C1 regression: PreVerifiedProof MUST delegate terminal_drain_zero_commitment
+        // to Plonky3PrivateVerifier rather than inheriting the fail-closed trait default,
+        // otherwise full-tree terminal-drain Unshield exits fail in Pool::apply_wire.
+        let nf = [0x42u8; 32];
+        let expected = Plonky3PrivateVerifier
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, 1, &nf)
+            .expect("Plonky3PrivateVerifier terminal drain commitment");
+        let got = pv
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, 1, &nf)
+            .expect("PreVerifiedProof must delegate terminal_drain_zero_commitment");
+        assert_eq!(got, expected);
     }
 
     #[test]
