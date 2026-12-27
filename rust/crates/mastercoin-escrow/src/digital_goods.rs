@@ -45,7 +45,8 @@ use mastercoin_wire::payload::OmniPayload;
 use mastercoin_wire::pq_hash::ct_eq_32;
 use mastercoin_wire::script::{
     omni_class_c_script, p2pkh_script_pubkey, p2sh_p2wpkh_redeem_script, p2sh_p2wpkh_script_sig,
-    p2sh_script_pubkey, p2tr_script_pubkey, p2wpkh_script_pubkey, parse_omni_class_c_script,
+    p2sh_script_pubkey, p2tr_script_pubkey, p2wpkh_script_pubkey, parse_omni_class_c_script, OP_0,
+    OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4, OP_RETURN,
 };
 use mastercoin_wire::tx::{Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS};
 use mastercoin_wire::vsize::{estimate_vsize, output_size_for_script};
@@ -78,6 +79,9 @@ pub const MAX_LICENSE_TIER_BYTES: usize = 128;
 
 /// Maximum number of auxiliary fee-payer UTXOs (`vin[1..]`) accepted per purchase transaction.
 pub const MAX_EXTRA_FEE_INPUTS: usize = 64;
+
+/// Bitcoin consensus maximum script byte length (`MAX_SCRIPT_SIZE` in `src/script/script.h`).
+pub const MAX_SCRIPT_SIZE: usize = 10_000;
 
 /// Omni consensus signed 64-bit token amount ceiling (`MAX_INT_8_BYTES`).
 const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
@@ -645,10 +649,10 @@ impl DigitalGoodsOffer {
         Ok(())
     }
 
-    /// Optional buyer pre-payment check for [`DigitalGoodKind::KeyCommittedPayload`]: verifies
-    /// [`Self::verify_before_payment`] AND confirms the downloaded [`DigitalGoodCiphertext`]
-    /// matches `offer.ciphertext_sha256` and carries well-formed header fields before the buyer
-    /// signs an adaptor payment.
+    /// Buyer pre-payment check for [`DigitalGoodKind::KeyCommittedPayload`] (enforced automatically
+    /// by [`build_digital_good_purchase_tx`]): verifies [`Self::verify_before_payment`] AND confirms
+    /// the downloaded [`DigitalGoodCiphertext`] matches `offer.ciphertext_sha256` and carries
+    /// well-formed bounded header/payload fields before the buyer signs an adaptor payment.
     pub fn verify_ciphertext_before_payment(
         &self,
         ciphertext: &DigitalGoodCiphertext,
@@ -776,6 +780,26 @@ pub struct DigitalGoodPurchaseDraft {
     pub modeled_vsize: usize,
 }
 
+fn validate_vin0_kind_for_network(kind: SpendingKind, network: Network) -> Result<(), String> {
+    match kind {
+        SpendingKind::P2shP2wpkh | SpendingKind::P2pkh => Ok(()),
+        SpendingKind::P2wpkh => {
+            if network == Network::Mainnet {
+                Err(
+                    "SpendingKind::P2wpkh on vin[0] is rejected on Network::Mainnet (Omni Core v0.12.0.1 WITNESS_V0_BLOCK is unactivated on Mainnet and rejects native witness vin[0] with -109 while Bitcoin L1 would still reveal t; require P2shP2wpkh or P2pkh)"
+                        .to_string(),
+                )
+            } else {
+                Ok(())
+            }
+        }
+        SpendingKind::P2tr => Err(
+            "SpendingKind::P2tr is not supported on vin[0] for ECDSA adaptor digital-good purchases (use P2shP2wpkh, P2wpkh on Testnet/Regtest, or P2pkh)"
+                .to_string(),
+        ),
+    }
+}
+
 fn derive_vin0_script_pubkey(
     kind: SpendingKind,
     buyer_pubkey: &[u8; 33],
@@ -856,8 +880,10 @@ fn compute_vin0_sighash(
 }
 
 impl DigitalGoodPurchaseDraft {
-    /// Verifies internal structural, Class-C output-layout, and `vin0_sighash` consistency so a
-    /// seller can never be tricked by a spoofed `draft.vin0_sighash` or misrouted Class C output.
+    /// Verifies internal structural, finality (`tx.version == 2`, `tx.lock_time == 0`,
+    /// `DEFAULT_SEQUENCE`), Class-C output-layout, conservation, and `vin0_sighash` consistency so
+    /// a seller can never be tricked by a spoofed `draft.vin0_sighash`, a non-final future
+    /// `lock_time`, a Mainnet `-109` native-witness `vin[0]`, or a misrouted Class C output.
     pub fn validate_integrity(&self) -> Result<(), String> {
         if is_all_zero(&self.listing_id) {
             return Err("draft listing_id must be non-zero".to_string());
@@ -866,6 +892,7 @@ impl DigitalGoodPurchaseDraft {
             .map_err(|e| format!("invalid draft buyer_pubkey: {}", e))?;
         validate_compressed_pubkey(&self.adaptor_point_t)
             .map_err(|e| format!("invalid draft adaptor_point_t: {}", e))?;
+        validate_vin0_kind_for_network(self.vin0_kind, self.network)?;
         validate_class_c_recipient_address(
             &self.seller_receive_address,
             self.network,
@@ -883,12 +910,39 @@ impl DigitalGoodPurchaseDraft {
         if self.vin0_value_sats == 0 || self.vin0_value_sats > MAX_MONEY_SATS {
             return Err("draft vin0_value_sats out of range 1..=MAX_MONEY_SATS".to_string());
         }
+        if self.fee_sats == 0 || self.fee_sats > MAX_MONEY_SATS {
+            return Err(format!(
+                "draft fee_sats {} out of range 1..={}",
+                self.fee_sats, MAX_MONEY_SATS
+            ));
+        }
+        if self.modeled_vsize == 0 {
+            return Err("draft modeled_vsize must be > 0".to_string());
+        }
+        if self.tx.version != 2 {
+            return Err(format!(
+                "draft tx.version must be 2 (got {})",
+                self.tx.version
+            ));
+        }
+        if self.tx.lock_time != 0 {
+            return Err(format!(
+                "draft tx.lock_time must be 0 to prevent non-final future-locktime secret-leak attacks (got {})",
+                self.tx.lock_time
+            ));
+        }
         if self.tx.inputs.is_empty() || self.tx.inputs.len() > 1 + MAX_EXTRA_FEE_INPUTS {
             return Err(format!(
                 "draft input count {} out of range 1..={}",
                 self.tx.inputs.len(),
                 1 + MAX_EXTRA_FEE_INPUTS
             ));
+        }
+        if !self.tx.inputs.iter().all(|i| i.sequence == DEFAULT_SEQUENCE) {
+            return Err(
+                "all draft tx inputs must use DEFAULT_SEQUENCE (0xfffffffe) for immediate finality"
+                    .to_string(),
+            );
         }
 
         let mut seen = HashSet::with_capacity(self.tx.inputs.len());
@@ -947,6 +1001,20 @@ impl DigitalGoodPurchaseDraft {
         }
         let raw_payload = parse_omni_class_c_script(&self.tx.outputs[0].script_pubkey)
             .ok_or_else(|| "draft vout[0] is not a valid Omni Class C OP_RETURN".to_string())?;
+        let canonical_op_ret =
+            omni_class_c_script(raw_payload, true).map_err(|e| e.to_string())?;
+        if self.tx.outputs[0].script_pubkey != canonical_op_ret {
+            return Err(
+                "draft vout[0] OP_RETURN scriptPubKey is not canonically push-encoded".to_string(),
+            );
+        }
+        let expected_payload_hex = hex::encode(raw_payload);
+        if self.payload_hex != expected_payload_hex {
+            return Err(format!(
+                "draft payload_hex ({}) does not match canonical lowercase Class C payload hex ({})",
+                self.payload_hex, expected_payload_hex
+            ));
+        }
         let decoded = OmniPayload::decode(raw_payload)
             .map_err(|e| format!("invalid Omni payload in draft vout[0]: {}", e))?;
         if decoded
@@ -973,9 +1041,24 @@ impl DigitalGoodPurchaseDraft {
                 last_out.value, min_ref_dust
             ));
         }
+        if self.reference_sats != last_out.value {
+            return Err(format!(
+                "draft reference_sats ({}) does not match highest vout value ({})",
+                self.reference_sats, last_out.value
+            ));
+        }
 
         if self.tx.outputs.len() == 3 {
             let change_out = &self.tx.outputs[1];
+            if change_out.script_pubkey.is_empty()
+                || change_out.script_pubkey[0] == OP_RETURN
+                || change_out.script_pubkey.len() > MAX_SCRIPT_SIZE
+            {
+                return Err(
+                    "buyer change output vout[1] must be a spendable non-OP_RETURN scriptPubKey"
+                        .to_string(),
+                );
+            }
             if change_out.script_pubkey == seller_spk {
                 return Err(
                     "buyer change output vout[1] must not equal seller_receive_address".to_string(),
@@ -991,6 +1074,17 @@ impl DigitalGoodPurchaseDraft {
                     change_out.value, min_change_dust
                 ));
             }
+            if self.change_sats != change_out.value {
+                return Err(format!(
+                    "draft change_sats ({}) does not match vout[1] value ({})",
+                    self.change_sats, change_out.value
+                ));
+            }
+        } else if self.change_sats != 0 {
+            return Err(format!(
+                "draft change_sats must be 0 when draft has 2 outputs (got {})",
+                self.change_sats
+            ));
         }
 
         let total_out: u64 = self
@@ -1001,6 +1095,25 @@ impl DigitalGoodPurchaseDraft {
             .ok_or_else(|| "draft output satoshi total overflow".to_string())?;
         if total_out > MAX_MONEY_SATS {
             return Err("draft output satoshi total exceeds MAX_MONEY_SATS".to_string());
+        }
+        let total_out_plus_fee = total_out
+            .checked_add(self.fee_sats)
+            .ok_or_else(|| "draft output + fee satoshi total overflow".to_string())?;
+        if total_out_plus_fee > MAX_MONEY_SATS {
+            return Err("draft output + fee satoshi total exceeds MAX_MONEY_SATS".to_string());
+        }
+        if self.tx.inputs.len() == 1 {
+            if total_out_plus_fee != self.vin0_value_sats {
+                return Err(format!(
+                    "draft 1-input satoshi conservation mismatch: outputs ({}) + fee_sats ({}) != vin0_value_sats ({})",
+                    total_out, self.fee_sats, self.vin0_value_sats
+                ));
+            }
+        } else if total_out_plus_fee <= self.vin0_value_sats {
+            return Err(format!(
+                "draft multi-input satoshi total ({}) must exceed vin0_value_sats ({})",
+                total_out_plus_fee, self.vin0_value_sats
+            ));
         }
 
         let expected_sighash = compute_vin0_sighash(
@@ -1043,10 +1156,16 @@ impl DigitalGoodPurchaseDraft {
 
 /// Constructs a 1-transaction Omni Class C Type-0 `SimpleSend` purchase draft for `offer`.
 ///
-/// - Validates `offer.verify_before_payment(now_unix)` (`now_unix < offer.expires_at_unix`).
-/// - Supports `SpendingKind::P2shP2wpkh`, `SpendingKind::P2wpkh`, and `SpendingKind::P2pkh` on
-///   `vin[0]` (`buyer_input`). Note that `P2shP2wpkh` and `P2wpkh` keep witness signatures out of
-///   `txid` (non-malleable `txid`).
+/// - Enforces pre-payment offer & ciphertext commitment verification (`now_unix < offer.expires_at_unix`):
+///   - When `offer.kind` is [`DigitalGoodKind::KeyCommittedPayload`], requires `ciphertext_opt = Some(ct)`
+///     and verifies `offer.verify_ciphertext_before_payment(ct, now_unix)` (preventing seller
+///     ciphertext-withholding or oversized ciphertext griefing before the buyer locks funds).
+///   - When `offer.kind` is [`DigitalGoodKind::VerifiableScalarLicense`], requires `ciphertext_opt = None`
+///     and verifies `offer.verify_before_payment(now_unix)`.
+/// - Supports `SpendingKind::P2shP2wpkh` and `SpendingKind::P2pkh` on `vin[0]` on all networks, plus
+///   `SpendingKind::P2wpkh` on `Network::Testnet` / `Network::Regtest` (explicitly rejecting
+///   `SpendingKind::P2wpkh` on `Network::Mainnet` where Omni v0.12.0.1 rejects native witness `vin[0]`
+///   with `-109`).
 /// - Places `offer.seller_receive_address` at the **highest `vout`** (`vout[0] = OP_RETURN`,
 ///   optional `vout[1] = buyer_change_address`, `vout[last] = offer.seller_receive_address` with
 ///   `omni_dust_threshold`), rejects `ExodusAddress`, rejects native witness recipients on
@@ -1056,15 +1175,30 @@ impl DigitalGoodPurchaseDraft {
 ///   and computes `vin0_sighash`.
 pub fn build_digital_good_purchase_tx(
     offer: &DigitalGoodsOffer,
+    ciphertext_opt: Option<&DigitalGoodCiphertext>,
     buyer_input: UtxoInput,
     extra_fee_inputs: Vec<UtxoInput>,
     buyer_change_address: Address,
     fee_rate_sat_vb: u64,
     now_unix: u64,
 ) -> Result<DigitalGoodPurchaseDraft, String> {
-    offer.verify_before_payment(now_unix)?;
-    if now_unix >= offer.expires_at_unix {
-        return Err("offer has expired".to_string());
+    match offer.kind {
+        DigitalGoodKind::VerifiableScalarLicense(_) => {
+            if ciphertext_opt.is_some() {
+                return Err(
+                    "VerifiableScalarLicense purchase must be called with ciphertext_opt = None"
+                        .to_string(),
+                );
+            }
+            offer.verify_before_payment(now_unix)?;
+        }
+        DigitalGoodKind::KeyCommittedPayload { .. } => {
+            let ct = ciphertext_opt.ok_or_else(|| {
+                "KeyCommittedPayload purchase requires ciphertext_opt = Some(&DigitalGoodCiphertext) before payment"
+                    .to_string()
+            })?;
+            offer.verify_ciphertext_before_payment(ct, now_unix)?;
+        }
     }
     if fee_rate_sat_vb == 0 {
         return Err("fee_rate_sat_vb must be >= 1".to_string());
@@ -1077,6 +1211,7 @@ pub fn build_digital_good_purchase_tx(
         ));
     }
 
+    validate_vin0_kind_for_network(buyer_input.kind, offer.network)?;
     validate_address_for_network(&buyer_change_address, offer.network, "buyer_change_address")?;
 
     let buyer_sk = buyer_input.secret_key.as_ref().ok_or_else(|| {
@@ -1361,19 +1496,23 @@ pub fn buyer_sign_purchase_adaptor(
     ecdsa_adaptor_sign(buyer_sk, &draft.vin0_sighash, &draft.adaptor_point_t)
 }
 
-/// Seller settlement step: validates `draft` integrity, verifies the buyer's [`EcdsaAdaptorSig`]
-/// + Chaum-Pedersen DLEQ proof, decrypts it with `adaptor_secret_t` into a strict BIP-66 low-S
-/// DER signature + `SIGHASH_ALL`, attaches `vin[0]` witness/`script_sig`, and returns the
+/// Seller settlement step: verifies `offer.verify_before_payment(now_unix)` and
+/// `draft.verify_matches_offer(offer)`, verifies the buyer's [`EcdsaAdaptorSig`] + Chaum-Pedersen
+/// DLEQ proof, decrypts it with `adaptor_secret_t` into a strict BIP-66 low-S DER signature +
+/// `SIGHASH_ALL`, attaches `vin[0]` witness/`script_sig`, and returns the immediately-final
 /// broadcast-ready [`Transaction`].
 ///
 /// Broadcasting this transaction on Bitcoin L1 atomically pays the seller AND reveals `t` to the
 /// buyer via [`buyer_extract_secret_from_settled_tx`].
 pub fn seller_verify_and_settle_purchase(
+    offer: &DigitalGoodsOffer,
     draft: &DigitalGoodPurchaseDraft,
     adaptor_sig: &EcdsaAdaptorSig,
     adaptor_secret_t: &[u8; 32],
+    now_unix: u64,
 ) -> Result<Transaction, String> {
-    draft.validate_integrity()?;
+    offer.verify_before_payment(now_unix)?;
+    draft.verify_matches_offer(offer)?;
     if !ecdsa_adaptor_verify(
         &draft.buyer_pubkey,
         &draft.vin0_sighash,
@@ -1426,9 +1565,107 @@ pub fn seller_verify_and_settle_purchase(
     Ok(settled_tx)
 }
 
+/// Parses all data push operands from a legacy Bitcoin `scriptSig` (`<= MAX_SCRIPT_SIZE`),
+/// tolerating non-minimal `OP_PUSHDATA1/2/4` encodings and interspersed single-byte non-push
+/// opcodes (`0x4f..=0xff`, e.g. `<dummy> OP_DROP` or `OP_NOP`) that are valid under Bitcoin
+/// block consensus on legacy `P2PKH` inputs.
+fn parse_script_pushes_allow_opcodes(script: &[u8]) -> Result<Vec<&[u8]>, String> {
+    if script.len() > MAX_SCRIPT_SIZE {
+        return Err(format!(
+            "settled_tx vin[0] script_sig length {} exceeds MAX_SCRIPT_SIZE ({})",
+            script.len(),
+            MAX_SCRIPT_SIZE
+        ));
+    }
+    let mut pos = 0usize;
+    let mut pushes = Vec::new();
+    while pos < script.len() {
+        let op = script[pos];
+        pos += 1;
+        match op {
+            OP_0 => {
+                pushes.push(&[][..]);
+            }
+            0x01..=0x4b => {
+                let len = op as usize;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or_else(|| "script_sig direct push length overflow".to_string())?;
+                if end > script.len() {
+                    return Err("script_sig direct push truncated past end of script".to_string());
+                }
+                pushes.push(&script[pos..end]);
+                pos = end;
+            }
+            OP_PUSHDATA1 => {
+                if pos + 1 > script.len() {
+                    return Err("script_sig OP_PUSHDATA1 missing 1-byte length".to_string());
+                }
+                let len = script[pos] as usize;
+                pos += 1;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or_else(|| "script_sig OP_PUSHDATA1 length overflow".to_string())?;
+                if end > script.len() {
+                    return Err("script_sig OP_PUSHDATA1 payload truncated".to_string());
+                }
+                pushes.push(&script[pos..end]);
+                pos = end;
+            }
+            OP_PUSHDATA2 => {
+                if pos + 2 > script.len() {
+                    return Err("script_sig OP_PUSHDATA2 missing 2-byte length".to_string());
+                }
+                let len = u16::from_le_bytes([script[pos], script[pos + 1]]) as usize;
+                pos += 2;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or_else(|| "script_sig OP_PUSHDATA2 length overflow".to_string())?;
+                if end > script.len() {
+                    return Err("script_sig OP_PUSHDATA2 payload truncated".to_string());
+                }
+                pushes.push(&script[pos..end]);
+                pos = end;
+            }
+            OP_PUSHDATA4 => {
+                if pos + 4 > script.len() {
+                    return Err("script_sig OP_PUSHDATA4 missing 4-byte length".to_string());
+                }
+                let len = u32::from_le_bytes([
+                    script[pos],
+                    script[pos + 1],
+                    script[pos + 2],
+                    script[pos + 3],
+                ]) as usize;
+                pos += 4;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or_else(|| "script_sig OP_PUSHDATA4 length overflow".to_string())?;
+                if end > script.len() {
+                    return Err("script_sig OP_PUSHDATA4 payload truncated".to_string());
+                }
+                pushes.push(&script[pos..end]);
+                pos = end;
+            }
+            0x4f..=0xff => {
+                // Single-byte non-data opcodes (OP_1NEGATE, OP_1..OP_16, OP_NOP, OP_DROP, ...).
+            }
+        }
+    }
+    Ok(pushes)
+}
+
 /// Extracts the seller's discrete-log secret `t` (`T = t * G`) from a settled on-chain/mempool
 /// purchase transaction by matching `settled_tx` against `draft`, parsing the published `vin[0]`
 /// BIP-66 DER signature (`SIGHASH_ALL`), and running [`ecdsa_adaptor_extract`].
+///
+/// Survives both:
+/// - **High-S `(r, n - s)` ECDSA block-consensus malleability** on witness and legacy inputs
+///   (extracting directly via [`ecdsa_adaptor_extract`], which decodes strict BIP-66 DER, checks
+///   `r == expected_r` and `0 < s < n`, tests both `±t_cand mod n`, and verifies
+///   `extracted_t * G == draft.adaptor_point_t`), and
+/// - **Legacy `P2PKH` `scriptSig` block-consensus malleability** (non-minimal `OP_PUSHDATA1/2/4`
+///   pushes and extra opcodes such as `<dummy> OP_DROP`).
 pub fn buyer_extract_secret_from_settled_tx(
     draft: &DigitalGoodPurchaseDraft,
     adaptor_sig: &EcdsaAdaptorSig,
@@ -1467,71 +1704,68 @@ pub fn buyer_extract_secret_from_settled_tx(
     }
 
     let vin0 = &settled_tx.inputs[0];
-    let sig_with_hashtype: &[u8] = match draft.vin0_kind {
-        SpendingKind::P2shP2wpkh => {
-            let expected_ss = p2sh_p2wpkh_script_sig(&hash160(&draft.buyer_pubkey));
-            if vin0.script_sig != expected_ss {
-                return Err("settled_tx P2SH-P2WPKH vin[0] script_sig mismatch".to_string());
-            }
-            if vin0.witness.len() != 2 || vin0.witness[1].as_slice() != draft.buyer_pubkey {
-                return Err("settled_tx P2SH-P2WPKH vin[0] witness stack malformed".to_string());
-            }
-            &vin0.witness[0]
-        }
-        SpendingKind::P2wpkh => {
-            if !vin0.script_sig.is_empty() {
+    match draft.vin0_kind {
+        SpendingKind::P2shP2wpkh | SpendingKind::P2wpkh => {
+            if draft.vin0_kind == SpendingKind::P2shP2wpkh {
+                let expected_ss = p2sh_p2wpkh_script_sig(&hash160(&draft.buyer_pubkey));
+                if vin0.script_sig != expected_ss {
+                    return Err("settled_tx P2SH-P2WPKH vin[0] script_sig mismatch".to_string());
+                }
+            } else if !vin0.script_sig.is_empty() {
                 return Err("settled_tx P2WPKH vin[0] script_sig must be empty".to_string());
             }
             if vin0.witness.len() != 2 || vin0.witness[1].as_slice() != draft.buyer_pubkey {
-                return Err("settled_tx P2WPKH vin[0] witness stack malformed".to_string());
+                return Err("settled_tx witness vin[0] stack malformed".to_string());
             }
-            &vin0.witness[0]
+            let sig_with_hashtype = &vin0.witness[0];
+            if !(9..=73).contains(&sig_with_hashtype.len()) {
+                return Err(format!(
+                    "vin[0] witness signature length {} out of BIP-66 + hashtype range 9..=73",
+                    sig_with_hashtype.len()
+                ));
+            }
+            if sig_with_hashtype.last() != Some(&(SIGHASH_ALL as u8)) {
+                return Err(format!(
+                    "unexpected vin[0] witness sighash byte 0x{:02x} (expected SIGHASH_ALL 0x01)",
+                    sig_with_hashtype[sig_with_hashtype.len() - 1]
+                ));
+            }
+            let der_sig = &sig_with_hashtype[..sig_with_hashtype.len() - 1];
+            ecdsa_adaptor_extract(adaptor_sig, der_sig, &draft.adaptor_point_t)
         }
         SpendingKind::P2pkh => {
             if !vin0.witness.is_empty() {
                 return Err("settled_tx P2PKH vin[0] witness must be empty".to_string());
             }
-            let ss = &vin0.script_sig;
-            if ss.len() < 2 {
-                return Err("settled_tx P2PKH vin[0] script_sig too short".to_string());
+            let pushes = parse_script_pushes_allow_opcodes(&vin0.script_sig)?;
+            if !pushes.contains(&draft.buyer_pubkey.as_slice()) {
+                return Err(
+                    "settled_tx P2PKH vin[0] script_sig does not push draft.buyer_pubkey"
+                        .to_string(),
+                );
             }
-            let sig_len = ss[0] as usize;
-            if !(9..=73).contains(&sig_len) || ss.len() != 1 + sig_len + 1 + 33 {
-                return Err("settled_tx P2PKH vin[0] script_sig push layout invalid".to_string());
+            let mut last_err: Option<String> = None;
+            for push in pushes {
+                if (9..=73).contains(&push.len()) && push.last() == Some(&(SIGHASH_ALL as u8)) {
+                    match ecdsa_adaptor_extract(
+                        adaptor_sig,
+                        &push[..push.len() - 1],
+                        &draft.adaptor_point_t,
+                    ) {
+                        Ok(secret_t) => return Ok(secret_t),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
             }
-            if ss[1 + sig_len] != 33 || &ss[2 + sig_len..2 + sig_len + 33] != draft.buyer_pubkey {
-                return Err("settled_tx P2PKH vin[0] pubkey push mismatch".to_string());
-            }
-            &ss[1..1 + sig_len]
+            Err(last_err.unwrap_or_else(|| {
+                "settled_tx P2PKH vin[0] script_sig contained no SIGHASH_ALL DER signature matching adaptor_point_t"
+                    .to_string()
+            }))
         }
         SpendingKind::P2tr => {
-            return Err("SpendingKind::P2tr is not supported on vin[0]".to_string());
+            Err("SpendingKind::P2tr is not supported on vin[0]".to_string())
         }
-    };
-
-    if !(9..=73).contains(&sig_with_hashtype.len()) {
-        return Err(format!(
-            "vin[0] signature length {} out of BIP-66 + hashtype range 9..=73",
-            sig_with_hashtype.len()
-        ));
     }
-    let (&hashtype, der_sig) = sig_with_hashtype
-        .split_last()
-        .ok_or_else(|| "empty vin[0] signature".to_string())?;
-    if hashtype != (SIGHASH_ALL as u8) {
-        return Err(format!(
-            "unexpected vin[0] sighash byte 0x{:02x} (expected SIGHASH_ALL 0x01)",
-            hashtype
-        ));
-    }
-    if !verify_ecdsa_der(&draft.buyer_pubkey, &draft.vin0_sighash, der_sig)? {
-        return Err(
-            "vin[0] DER signature does not verify against draft.buyer_pubkey and vin0_sighash"
-                .to_string(),
-        );
-    }
-
-    ecdsa_adaptor_extract(adaptor_sig, der_sig, &draft.adaptor_point_t)
 }
 
 /// Non-interactive, third-party-verifiable proof that a seller settled a
@@ -1766,7 +2000,14 @@ pub fn verify_digital_good_fraud_proof(proof: &DigitalGoodFraudProof) -> Result<
 mod tests {
     use super::*;
     use crate::flow::txid_of;
+    use mastercoin_tx::crypto::encode_der_sig;
     use mastercoin_wire::tx::OutPoint;
+
+    const SECP256K1_N_BE: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
+        0x41, 0x41,
+    ];
 
     fn test_sk(seed: u8, net: Network) -> SecretKey {
         let mut bytes = [0u8; 32];
@@ -1781,6 +2022,42 @@ mod tests {
         s[15] = seed;
         s[31] = seed.wrapping_add(1).max(1);
         s
+    }
+
+    fn malleate_der_to_high_s(low_s_der: &[u8]) -> Vec<u8> {
+        assert_eq!(low_s_der[0], 0x30);
+        assert_eq!((low_s_der[1] as usize) + 2, low_s_der.len());
+        let mut pos = 2usize;
+        let read_32 = |pos: &mut usize| -> [u8; 32] {
+            assert_eq!(low_s_der[*pos], 0x02);
+            let len = low_s_der[*pos + 1] as usize;
+            *pos += 2;
+            let raw = &low_s_der[*pos..*pos + len];
+            *pos += len;
+            let trimmed = if raw[0] == 0x00 { &raw[1..] } else { raw };
+            let mut out = [0u8; 32];
+            out[32 - trimmed.len()..].copy_from_slice(trimmed);
+            out
+        };
+        let r_be = read_32(&mut pos);
+        let s_be = read_32(&mut pos);
+        assert_eq!(pos, low_s_der.len());
+
+        // Compute high_s = N - s in 256-bit big-endian arithmetic
+        let mut high_s = [0u8; 32];
+        let mut borrow = 0i16;
+        for i in (0..32).rev() {
+            let diff = (SECP256K1_N_BE[i] as i16) - (s_be[i] as i16) - borrow;
+            if diff < 0 {
+                high_s[i] = (diff + 256) as u8;
+                borrow = 1;
+            } else {
+                high_s[i] = diff as u8;
+                borrow = 0;
+            }
+        }
+        assert_eq!(borrow, 0);
+        encode_der_sig(&r_be, &high_s)
     }
 
     fn run_verifiable_scalar_license_e2e_for_kind(vin0_kind: SpendingKind, net: Network) {
@@ -1838,6 +2115,7 @@ mod tests {
         };
         let draft = build_digital_good_purchase_tx(
             &offer,
+            None,
             buyer_utxo,
             vec![],
             buyer_change.clone(),
@@ -1860,10 +2138,11 @@ mod tests {
         let adaptor_sig =
             buyer_sign_purchase_adaptor(&draft, &buyer_sk).expect("buyer adaptor signature");
 
-        // 4. Seller verifies adaptor sig, decrypts with t, and finalizes broadcast-ready tx
+        // 4. Seller verifies offer + draft + adaptor sig, decrypts with t, and finalizes broadcast-ready tx
         let draft_txid = txid_of(&draft.tx);
-        let settled_tx = seller_verify_and_settle_purchase(&draft, &adaptor_sig, &secret_t)
-            .expect("seller settle tx");
+        let settled_tx =
+            seller_verify_and_settle_purchase(&offer, &draft, &adaptor_sig, &secret_t, now_unix)
+                .expect("seller settle tx");
 
         if matches!(vin0_kind, SpendingKind::P2shP2wpkh | SpendingKind::P2wpkh) {
             // SegWit / wrapped-SegWit keeps witness out of txid -> zero txid malleability!
@@ -1969,6 +2248,7 @@ mod tests {
 
         let draft = build_digital_good_purchase_tx(
             &offer,
+            Some(&ciphertext_env),
             buyer_input,
             vec![extra_fee],
             fee_change_addr.clone(),
@@ -2010,7 +2290,8 @@ mod tests {
 
         let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
         let settled_tx =
-            seller_verify_and_settle_purchase(&draft, &adaptor_sig, &secret_t).unwrap();
+            seller_verify_and_settle_purchase(&offer, &draft, &adaptor_sig, &secret_t, now_unix)
+                .unwrap();
         assert_eq!(txid_of(&settled_tx), txid_of(&draft.tx));
 
         let extracted_t =
@@ -2059,6 +2340,7 @@ mod tests {
 
         let draft_1 = build_digital_good_purchase_tx(
             &dishonest_offer_1,
+            Some(&garbage_ct),
             UtxoInput {
                 outpoint: OutPoint {
                     txid: [0xc1; 32],
@@ -2075,8 +2357,14 @@ mod tests {
         )
         .unwrap();
         let ad_sig_1 = buyer_sign_purchase_adaptor(&draft_1, &buyer_sk).unwrap();
-        let settled_1 =
-            seller_verify_and_settle_purchase(&draft_1, &ad_sig_1, &secret_t1).unwrap();
+        let settled_1 = seller_verify_and_settle_purchase(
+            &dishonest_offer_1,
+            &draft_1,
+            &ad_sig_1,
+            &secret_t1,
+            now_unix,
+        )
+        .unwrap();
         let extracted_1 =
             buyer_extract_secret_from_settled_tx(&draft_1, &ad_sig_1, &settled_1).unwrap();
 
@@ -2216,6 +2504,7 @@ mod tests {
         assert!(valid_offer.verify_before_payment(now + 601).is_err());
         assert!(build_digital_good_purchase_tx(
             &valid_offer,
+            Some(&ct),
             UtxoInput {
                 outpoint: OutPoint {
                     txid: [0xd1; 32],
@@ -2351,6 +2640,7 @@ mod tests {
         // 7. Wrong adaptor secret / wrong adaptor point rejected during settlement & unlock
         let draft = build_digital_good_purchase_tx(
             &valid_offer,
+            Some(&ct),
             UtxoInput {
                 outpoint: OutPoint {
                     txid: [0xd2; 32],
@@ -2368,13 +2658,23 @@ mod tests {
         .unwrap();
         let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
         let wrong_t = test_scalar(0x74);
-        assert!(seller_verify_and_settle_purchase(&draft, &adaptor_sig, &wrong_t).is_err());
+        assert!(
+            seller_verify_and_settle_purchase(&valid_offer, &draft, &adaptor_sig, &wrong_t, now)
+                .is_err()
+        );
         assert!(unlock_digital_good(&valid_offer, &wrong_t, Some(&ct)).is_err());
 
         // Spoofed draft.vin0_sighash rejected by seller_verify_and_settle_purchase
         let mut spoofed_draft = draft.clone();
         spoofed_draft.vin0_sighash = [0xfe; 32];
-        assert!(seller_verify_and_settle_purchase(&spoofed_draft, &adaptor_sig, &secret_t).is_err());
+        assert!(seller_verify_and_settle_purchase(
+            &valid_offer,
+            &spoofed_draft,
+            &adaptor_sig,
+            &secret_t,
+            now,
+        )
+        .is_err());
 
         // 8. Wrong ciphertext blob handed to unlock_digital_good returns Err (NOT a false SellerFraudProof!)
         let (other_ct, _) =
@@ -2385,6 +2685,7 @@ mod tests {
         // 9. Self-send where buyer_change_address == seller_receive_address rejected
         assert!(build_digital_good_purchase_tx(
             &valid_offer,
+            Some(&ct),
             UtxoInput {
                 outpoint: OutPoint {
                     txid: [0xd3; 32],
@@ -2451,6 +2752,7 @@ mod tests {
         // 1638 sat Omni P2PKH dust + ~600 sat fee = ~2238 sat; 2400 sat leaves < 294 sat change dust -> 2 outputs!
         let draft = build_digital_good_purchase_tx(
             &offer,
+            None,
             UtxoInput {
                 outpoint: OutPoint {
                     txid: [0xe1; 32],
@@ -2474,7 +2776,9 @@ mod tests {
         );
 
         let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
-        let settled = seller_verify_and_settle_purchase(&draft, &adaptor_sig, &secret_t).unwrap();
+        let settled =
+            seller_verify_and_settle_purchase(&offer, &draft, &adaptor_sig, &secret_t, now)
+                .unwrap();
         let extracted =
             buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &settled).unwrap();
         assert_eq!(extracted, secret_t);
@@ -2534,6 +2838,7 @@ mod tests {
         // P2TR on vin[0] is rejected (requires ECDSA input), whereas P2TR as extra_fee_inputs[0] works
         assert!(build_digital_good_purchase_tx(
             &offer_ab_c,
+            None,
             UtxoInput {
                 outpoint: OutPoint {
                     txid: [0xf0; 32],
@@ -2552,6 +2857,7 @@ mod tests {
 
         let draft = build_digital_good_purchase_tx(
             &offer_ab_c,
+            None,
             UtxoInput {
                 outpoint: OutPoint {
                     txid: [0xf1; 32],
@@ -2577,7 +2883,9 @@ mod tests {
         .unwrap();
 
         let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
-        let settled = seller_verify_and_settle_purchase(&draft, &adaptor_sig, &secret_t).unwrap();
+        let settled =
+            seller_verify_and_settle_purchase(&offer_ab_c, &draft, &adaptor_sig, &secret_t, now)
+                .unwrap();
 
         // Settled tx tamper checks: wrong SIGHASH byte, mutated output value, wrong outpoint, bad adaptor_sig
         let mut bad_hashtype_tx = settled.clone();
@@ -2622,5 +2930,688 @@ mod tests {
             buyer_binding_pubkey: None,
         });
         assert!(!verify_activated_license(&tampered_tier_lic, now).unwrap());
+    }
+
+    #[test]
+    fn regression_mainnet_p2wpkh_vin0_rejected_while_p2sh_p2wpkh_and_p2pkh_succeed() {
+        let net = Network::Mainnet;
+        let seller_sk = test_sk(0xa1, net);
+        let buyer_sk = test_sk(0xa2, net);
+        let secret_t = test_scalar(0xa3);
+        let point_t = secp_point_from_scalar(&secret_t).unwrap();
+        let seller_addr = Address::p2sh_p2wpkh_from_pubkey(&seller_sk.compressed_pubkey(), net);
+        let buyer_change = Address::p2sh_p2wpkh_from_pubkey(&buyer_sk.compressed_pubkey(), net);
+        let now = 2_300_000_000u64;
+
+        let offer = DigitalGoodsOffer::create_signed(
+            &seller_sk,
+            [0xa4; 32],
+            seller_addr,
+            net,
+            1,
+            25_000_000,
+            point_t,
+            DigitalGoodKind::VerifiableScalarLicense(LicenseGrantTerms {
+                product_id: "mainnet-guard".to_string(),
+                tier: "pro".to_string(),
+                valid_until_unix: now + 86_400,
+                buyer_binding_pubkey: None,
+            }),
+            now + 600,
+        )
+        .unwrap();
+
+        // 1. Mainnet native P2wpkh vin[0] MUST be rejected by build_digital_good_purchase_tx (-109 guard)
+        let err = build_digital_good_purchase_tx(
+            &offer,
+            None,
+            UtxoInput {
+                outpoint: OutPoint {
+                    txid: [0xa5; 32],
+                    vout: 0,
+                },
+                value_sats: 30_000,
+                kind: SpendingKind::P2wpkh,
+                secret_key: Some(buyer_sk.clone()),
+            },
+            vec![],
+            buyer_change.clone(),
+            5,
+            now,
+        )
+        .expect_err("Mainnet P2WPKH vin[0] must be rejected");
+        assert!(err.contains("P2wpkh") && err.contains("Mainnet"));
+
+        // 2. Mainnet P2shP2wpkh & P2pkh vin[0] both succeed end-to-end
+        for kind in [SpendingKind::P2shP2wpkh, SpendingKind::P2pkh] {
+            let draft = build_digital_good_purchase_tx(
+                &offer,
+                None,
+                UtxoInput {
+                    outpoint: OutPoint {
+                        txid: [0xa6; 32],
+                        vout: 0,
+                    },
+                    value_sats: 30_000,
+                    kind,
+                    secret_key: Some(buyer_sk.clone()),
+                },
+                vec![],
+                buyer_change.clone(),
+                5,
+                now,
+            )
+            .expect("Mainnet P2shP2wpkh / P2pkh vin[0] must succeed");
+            let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
+            let settled =
+                seller_verify_and_settle_purchase(&offer, &draft, &adaptor_sig, &secret_t, now)
+                    .unwrap();
+            let extracted =
+                buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &settled).unwrap();
+            assert_eq!(extracted, secret_t);
+
+            // Forging a Mainnet draft into vin0_kind = P2wpkh is also rejected by validate_integrity & seller settle
+            if kind == SpendingKind::P2shP2wpkh {
+                let mut forged = draft.clone();
+                forged.vin0_kind = SpendingKind::P2wpkh;
+                forged.tx.inputs[0].script_sig.clear();
+                forged.vin0_sighash = compute_vin0_sighash(
+                    &forged.tx,
+                    SpendingKind::P2wpkh,
+                    &forged.buyer_pubkey,
+                    forged.vin0_value_sats,
+                )
+                .unwrap();
+                let forged_sig =
+                    ecdsa_adaptor_sign(&buyer_sk, &forged.vin0_sighash, &forged.adaptor_point_t)
+                        .unwrap();
+                assert!(forged.validate_integrity().is_err());
+                assert!(seller_verify_and_settle_purchase(
+                    &offer,
+                    &forged,
+                    &forged_sig,
+                    &secret_t,
+                    now,
+                )
+                .is_err());
+            }
+        }
+
+        // 3. Testnet P2wpkh vin[0] remains allowed
+        run_verifiable_scalar_license_e2e_for_kind(SpendingKind::P2wpkh, Network::Testnet);
+    }
+
+    #[test]
+    fn regression_high_s_malleated_der_signature_extracts_secret_across_all_vin0_kinds() {
+        let cases = [
+            (SpendingKind::P2shP2wpkh, Network::Mainnet),
+            (SpendingKind::P2wpkh, Network::Regtest),
+            (SpendingKind::P2pkh, Network::Mainnet),
+        ];
+
+        for (idx, (vin0_kind, net)) in cases.into_iter().enumerate() {
+            let seller_sk = test_sk(0xb0 + (idx as u8) * 3, net);
+            let buyer_sk = test_sk(0xb1 + (idx as u8) * 3, net);
+            let secret_t = test_scalar(0xb2 + (idx as u8) * 3);
+            let point_t = secp_point_from_scalar(&secret_t).unwrap();
+            let seller_addr = Address::p2pkh_from_pubkey(&seller_sk.compressed_pubkey(), net);
+            let buyer_change =
+                Address::p2sh_p2wpkh_from_pubkey(&buyer_sk.compressed_pubkey(), net);
+            let now = 2_400_000_000u64;
+
+            let offer = DigitalGoodsOffer::create_signed(
+                &seller_sk,
+                [0xb9 + (idx as u8); 32],
+                seller_addr,
+                net,
+                1,
+                12_000_000,
+                point_t,
+                DigitalGoodKind::VerifiableScalarLicense(LicenseGrantTerms {
+                    product_id: "high-s-test".to_string(),
+                    tier: "std".to_string(),
+                    valid_until_unix: now + 86_400,
+                    buyer_binding_pubkey: None,
+                }),
+                now + 600,
+            )
+            .unwrap();
+
+            let draft = build_digital_good_purchase_tx(
+                &offer,
+                None,
+                UtxoInput {
+                    outpoint: OutPoint {
+                        txid: [0xba + (idx as u8); 32],
+                        vout: 0,
+                    },
+                    value_sats: 30_000,
+                    kind: vin0_kind,
+                    secret_key: Some(buyer_sk.clone()),
+                },
+                vec![],
+                buyer_change,
+                5,
+                now,
+            )
+            .unwrap();
+            let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
+            let mut settled =
+                seller_verify_and_settle_purchase(&offer, &draft, &adaptor_sig, &secret_t, now)
+                    .unwrap();
+
+            // Malleate the low-S DER signature in settled_tx into its consensus-valid High-S (r, n - s) twin
+            match vin0_kind {
+                SpendingKind::P2shP2wpkh | SpendingKind::P2wpkh => {
+                    let orig = &settled.inputs[0].witness[0];
+                    let high_s_der = malleate_der_to_high_s(&orig[..orig.len() - 1]);
+                    // Prove low-S-only verify_ecdsa_der rejects high_s_der!
+                    assert!(
+                        !verify_ecdsa_der(&draft.buyer_pubkey, &draft.vin0_sighash, &high_s_der)
+                            .unwrap()
+                    );
+                    let mut high_sig = high_s_der;
+                    high_sig.push(SIGHASH_ALL as u8);
+                    settled.inputs[0].witness[0] = high_sig;
+                }
+                SpendingKind::P2pkh => {
+                    let ss = &settled.inputs[0].script_sig;
+                    let sig_len = ss[0] as usize;
+                    let orig_sig = &ss[1..1 + sig_len];
+                    let high_s_der = malleate_der_to_high_s(&orig_sig[..orig_sig.len() - 1]);
+                    assert!(
+                        !verify_ecdsa_der(&draft.buyer_pubkey, &draft.vin0_sighash, &high_s_der)
+                            .unwrap()
+                    );
+                    let mut new_ss = Vec::new();
+                    new_ss.push((high_s_der.len() + 1) as u8);
+                    new_ss.extend_from_slice(&high_s_der);
+                    new_ss.push(SIGHASH_ALL as u8);
+                    new_ss.push(33u8);
+                    new_ss.extend_from_slice(&draft.buyer_pubkey);
+                    settled.inputs[0].script_sig = new_ss;
+                }
+                SpendingKind::P2tr => unreachable!(),
+            }
+
+            let extracted =
+                buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &settled)
+                    .expect("High-S malleated settled_tx must still extract secret_t");
+            assert_eq!(extracted, secret_t);
+        }
+    }
+
+    #[test]
+    fn regression_malleated_p2pkh_scriptsig_nonminimal_pushdata_and_extra_opcodes() {
+        let net = Network::Mainnet;
+        let seller_sk = test_sk(0xc1, net);
+        let buyer_sk = test_sk(0xc2, net);
+        let secret_t = test_scalar(0xc3);
+        let point_t = secp_point_from_scalar(&secret_t).unwrap();
+        let seller_addr = Address::p2pkh_from_pubkey(&seller_sk.compressed_pubkey(), net);
+        let buyer_change = Address::p2pkh_from_pubkey(&buyer_sk.compressed_pubkey(), net);
+        let now = 2_500_000_000u64;
+
+        let offer = DigitalGoodsOffer::create_signed(
+            &seller_sk,
+            [0xc4; 32],
+            seller_addr,
+            net,
+            1,
+            30_000_000,
+            point_t,
+            DigitalGoodKind::VerifiableScalarLicense(LicenseGrantTerms {
+                product_id: "legacy-malleability".to_string(),
+                tier: "pro".to_string(),
+                valid_until_unix: now + 86_400,
+                buyer_binding_pubkey: None,
+            }),
+            now + 600,
+        )
+        .unwrap();
+
+        let draft = build_digital_good_purchase_tx(
+            &offer,
+            None,
+            UtxoInput {
+                outpoint: OutPoint {
+                    txid: [0xc5; 32],
+                    vout: 0,
+                },
+                value_sats: 35_000,
+                kind: SpendingKind::P2pkh,
+                secret_key: Some(buyer_sk.clone()),
+            },
+            vec![],
+            buyer_change,
+            5,
+            now,
+        )
+        .unwrap();
+        let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
+        let settled =
+            seller_verify_and_settle_purchase(&offer, &draft, &adaptor_sig, &secret_t, now)
+                .unwrap();
+
+        let orig_ss = &settled.inputs[0].script_sig;
+        let orig_sig_len = orig_ss[0] as usize;
+        let orig_sig_with_ht = &orig_ss[1..1 + orig_sig_len];
+        let high_s_der = malleate_der_to_high_s(&orig_sig_with_ht[..orig_sig_with_ht.len() - 1]);
+        let mut high_s_with_ht = high_s_der;
+        high_s_with_ht.push(SIGHASH_ALL as u8);
+
+        // Build block-consensus-valid malleated scriptSig:
+        // OP_0 OP_DROP <4B dummy> OP_DROP <35B decoy ending in 0x01> OP_DROP OP_NOP
+        // OP_PUSHDATA1 <len> <high_s_sig||0x01> OP_PUSHDATA2 <33 LE> <33B buyer_pubkey>
+        const OP_DROP: u8 = 0x75;
+        const OP_NOP: u8 = 0x61;
+        let mut malleated_ss = Vec::new();
+        malleated_ss.push(OP_0);
+        malleated_ss.push(OP_DROP);
+        malleated_ss.extend_from_slice(&[0x04, 0xde, 0xad, 0xbe, 0xef, OP_DROP]);
+        let mut decoy_sig = vec![0x30u8; 35];
+        *decoy_sig.last_mut().unwrap() = SIGHASH_ALL as u8;
+        malleated_ss.push(decoy_sig.len() as u8);
+        malleated_ss.extend_from_slice(&decoy_sig);
+        malleated_ss.push(OP_DROP);
+        malleated_ss.push(OP_NOP);
+
+        // Non-minimal OP_PUSHDATA1 for signature
+        malleated_ss.push(OP_PUSHDATA1);
+        malleated_ss.push(high_s_with_ht.len() as u8);
+        malleated_ss.extend_from_slice(&high_s_with_ht);
+
+        // Non-minimal OP_PUSHDATA2 for 33-byte buyer_pubkey
+        malleated_ss.push(OP_PUSHDATA2);
+        malleated_ss.extend_from_slice(&(33u16).to_le_bytes());
+        malleated_ss.extend_from_slice(&draft.buyer_pubkey);
+
+        let mut malleated_tx = settled.clone();
+        malleated_tx.inputs[0].script_sig = malleated_ss;
+        let extracted =
+            buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &malleated_tx)
+                .expect("OP_PUSHDATA1/2 + <dummy> OP_DROP malleated P2PKH scriptSig must extract t");
+        assert_eq!(extracted, secret_t);
+
+        // Also test non-minimal OP_PUSHDATA4 for buyer_pubkey
+        let mut pd4_ss = Vec::new();
+        pd4_ss.push(OP_PUSHDATA1);
+        pd4_ss.push(orig_sig_with_ht.len() as u8);
+        pd4_ss.extend_from_slice(orig_sig_with_ht);
+        pd4_ss.push(OP_PUSHDATA4);
+        pd4_ss.extend_from_slice(&(33u32).to_le_bytes());
+        pd4_ss.extend_from_slice(&draft.buyer_pubkey);
+        let mut pd4_tx = settled.clone();
+        pd4_tx.inputs[0].script_sig = pd4_ss;
+        assert_eq!(
+            buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &pd4_tx).unwrap(),
+            secret_t
+        );
+
+        // Negative: > MAX_SCRIPT_SIZE (10_001 NOPs + valid scriptSig) rejected
+        let mut oversized_tx = settled.clone();
+        let mut huge_ss = vec![OP_NOP; MAX_SCRIPT_SIZE];
+        huge_ss.extend_from_slice(orig_ss);
+        oversized_tx.inputs[0].script_sig = huge_ss;
+        assert!(buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &oversized_tx).is_err());
+
+        // Negative: missing buyer_pubkey push rejected
+        let mut no_pk_tx = settled.clone();
+        let mut only_sig_ss = Vec::new();
+        only_sig_ss.push(orig_sig_with_ht.len() as u8);
+        only_sig_ss.extend_from_slice(orig_sig_with_ht);
+        no_pk_tx.inputs[0].script_sig = only_sig_ss;
+        assert!(buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &no_pk_tx).is_err());
+
+        // Negative: truncated OP_PUSHDATA1 / OP_PUSHDATA2 / OP_PUSHDATA4 rejected cleanly
+        for bad_ss in [
+            vec![OP_PUSHDATA1],
+            vec![OP_PUSHDATA1, 5, 1, 2],
+            vec![OP_PUSHDATA2, 0x05],
+            vec![OP_PUSHDATA2, 0x05, 0x00, 1],
+            vec![OP_PUSHDATA4, 0x01, 0x00],
+            vec![OP_PUSHDATA4, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            let mut trunc_tx = settled.clone();
+            trunc_tx.inputs[0].script_sig = bad_ss;
+            assert!(buyer_extract_secret_from_settled_tx(&draft, &adaptor_sig, &trunc_tx).is_err());
+        }
+    }
+
+    #[test]
+    fn regression_nonfinal_locktime_sequence_conservation_and_mismatched_offer_rejected() {
+        let net = Network::Mainnet;
+        let seller_sk = test_sk(0xd1, net);
+        let buyer_sk = test_sk(0xd2, net);
+        let secret_t = test_scalar(0xd3);
+        let point_t = secp_point_from_scalar(&secret_t).unwrap();
+        let seller_addr = Address::p2sh_p2wpkh_from_pubkey(&seller_sk.compressed_pubkey(), net);
+        let buyer_change = Address::p2sh_p2wpkh_from_pubkey(&buyer_sk.compressed_pubkey(), net);
+        let now = 2_600_000_000u64;
+
+        let offer = DigitalGoodsOffer::create_signed(
+            &seller_sk,
+            [0xd4; 32],
+            seller_addr.clone(),
+            net,
+            1,
+            100_000_000, // 1.00000000 MSC
+            point_t,
+            DigitalGoodKind::VerifiableScalarLicense(LicenseGrantTerms {
+                product_id: "finality-guard".to_string(),
+                tier: "enterprise".to_string(),
+                valid_until_unix: now + 86_400,
+                buyer_binding_pubkey: None,
+            }),
+            now + 600,
+        )
+        .unwrap();
+
+        let draft = build_digital_good_purchase_tx(
+            &offer,
+            None,
+            UtxoInput {
+                outpoint: OutPoint {
+                    txid: [0xd5; 32],
+                    vout: 0,
+                },
+                value_sats: 30_000,
+                kind: SpendingKind::P2shP2wpkh,
+                secret_key: Some(buyer_sk.clone()),
+            },
+            vec![],
+            buyer_change.clone(),
+            5,
+            now,
+        )
+        .unwrap();
+        let adaptor_sig = buyer_sign_purchase_adaptor(&draft, &buyer_sk).unwrap();
+
+        // 1. Future tx.lock_time != 0 trap (even with recomputed sighash + valid adaptor_sig!) rejected
+        let mut locktime_draft = draft.clone();
+        locktime_draft.tx.lock_time = 900_000;
+        locktime_draft.vin0_sighash = compute_vin0_sighash(
+            &locktime_draft.tx,
+            locktime_draft.vin0_kind,
+            &locktime_draft.buyer_pubkey,
+            locktime_draft.vin0_value_sats,
+        )
+        .unwrap();
+        let locktime_sig = ecdsa_adaptor_sign(
+            &buyer_sk,
+            &locktime_draft.vin0_sighash,
+            &locktime_draft.adaptor_point_t,
+        )
+        .unwrap();
+        assert!(locktime_draft.validate_integrity().is_err());
+        assert!(seller_verify_and_settle_purchase(
+            &offer,
+            &locktime_draft,
+            &locktime_sig,
+            &secret_t,
+            now,
+        )
+        .is_err());
+
+        // 2. Non-DEFAULT_SEQUENCE (both BIP-125 RBF 0xfffffffd and BIP-68 relative locktime 0x00000010) rejected
+        for bad_seq in [0xffff_fffdu32, 0x0000_0010u32, 0xffff_ffffu32] {
+            let mut seq_draft = draft.clone();
+            seq_draft.tx.inputs[0].sequence = bad_seq;
+            seq_draft.vin0_sighash = compute_vin0_sighash(
+                &seq_draft.tx,
+                seq_draft.vin0_kind,
+                &seq_draft.buyer_pubkey,
+                seq_draft.vin0_value_sats,
+            )
+            .unwrap();
+            let seq_sig = ecdsa_adaptor_sign(
+                &buyer_sk,
+                &seq_draft.vin0_sighash,
+                &seq_draft.adaptor_point_t,
+            )
+            .unwrap();
+            assert!(seq_draft.validate_integrity().is_err());
+            assert!(seller_verify_and_settle_purchase(
+                &offer,
+                &seq_draft,
+                &seq_sig,
+                &secret_t,
+                now,
+            )
+            .is_err());
+        }
+
+        // 3. tx.version != 2, conservation mismatch, reference_sats/change_sats/payload_hex mismatch rejected
+        let mut ver_draft = draft.clone();
+        ver_draft.tx.version = 1;
+        assert!(ver_draft.validate_integrity().is_err());
+
+        let mut fee_zero_draft = draft.clone();
+        fee_zero_draft.fee_sats = 0;
+        assert!(fee_zero_draft.validate_integrity().is_err());
+
+        let mut conservation_draft = draft.clone();
+        conservation_draft.fee_sats += 1;
+        assert!(conservation_draft.validate_integrity().is_err());
+
+        let mut ref_mismatch_draft = draft.clone();
+        ref_mismatch_draft.reference_sats += 1;
+        assert!(ref_mismatch_draft.validate_integrity().is_err());
+
+        let mut change_mismatch_draft = draft.clone();
+        change_mismatch_draft.change_sats += 1;
+        assert!(change_mismatch_draft.validate_integrity().is_err());
+
+        let mut hex_mismatch_draft = draft.clone();
+        hex_mismatch_draft.payload_hex = "00000000000000010000000000000001".to_string();
+        assert!(hex_mismatch_draft.validate_integrity().is_err());
+
+        // 4. Mismatched offer (underpayment draft paying 1 atomic unit under same adaptor_point_t) rejected by seller_verify_and_settle_purchase!
+        let cheap_offer = DigitalGoodsOffer::create_signed(
+            &seller_sk,
+            [0xd4; 32],
+            seller_addr,
+            net,
+            1,
+            1, // 0.00000001 MSC instead of 1.00000000 MSC!
+            point_t,
+            DigitalGoodKind::VerifiableScalarLicense(LicenseGrantTerms {
+                product_id: "finality-guard".to_string(),
+                tier: "enterprise".to_string(),
+                valid_until_unix: now + 86_400,
+                buyer_binding_pubkey: None,
+            }),
+            now + 600,
+        )
+        .unwrap();
+        let underpaid_draft = build_digital_good_purchase_tx(
+            &cheap_offer,
+            None,
+            UtxoInput {
+                outpoint: OutPoint {
+                    txid: [0xd6; 32],
+                    vout: 0,
+                },
+                value_sats: 30_000,
+                kind: SpendingKind::P2shP2wpkh,
+                secret_key: Some(buyer_sk.clone()),
+            },
+            vec![],
+            buyer_change,
+            5,
+            now,
+        )
+        .unwrap();
+        let underpaid_sig = buyer_sign_purchase_adaptor(&underpaid_draft, &buyer_sk).unwrap();
+        assert!(seller_verify_and_settle_purchase(
+            &offer,
+            &underpaid_draft,
+            &underpaid_sig,
+            &secret_t,
+            now,
+        )
+        .is_err());
+
+        // 5. Expired offer at settlement time rejected by seller_verify_and_settle_purchase
+        assert!(seller_verify_and_settle_purchase(
+            &offer,
+            &draft,
+            &adaptor_sig,
+            &secret_t,
+            now + 600,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn regression_key_committed_payload_requires_verified_ciphertext_before_payment() {
+        let net = Network::Mainnet;
+        let seller_sk = test_sk(0xe1, net);
+        let buyer_sk = test_sk(0xe2, net);
+        let secret_t = test_scalar(0xe3);
+        let listing_id = [0xe4; 32];
+        let seller_addr = Address::p2pkh_from_pubkey(&seller_sk.compressed_pubkey(), net);
+        let buyer_change = Address::p2sh_p2wpkh_from_pubkey(&buyer_sk.compressed_pubkey(), net);
+        let now = 2_700_000_000u64;
+
+        let (valid_ct, point_t) = encrypt_digital_good_payload(
+            &secret_t,
+            &listing_id,
+            &[0x45; 16],
+            b"VERIFIED_PAYLOAD_DATA",
+        )
+        .unwrap();
+
+        let payload_offer = DigitalGoodsOffer::create_signed(
+            &seller_sk,
+            listing_id,
+            seller_addr.clone(),
+            net,
+            1,
+            15_000_000,
+            point_t,
+            DigitalGoodKind::KeyCommittedPayload {
+                ciphertext_sha256: valid_ct.sha256(),
+                plaintext_sha256: sha256(b"VERIFIED_PAYLOAD_DATA"),
+            },
+            now + 600,
+        )
+        .unwrap();
+
+        let make_utxo = || UtxoInput {
+            outpoint: OutPoint {
+                txid: [0xe5; 32],
+                vout: 0,
+            },
+            value_sats: 30_000,
+            kind: SpendingKind::P2shP2wpkh,
+            secret_key: Some(buyer_sk.clone()),
+        };
+
+        // 1. Missing ciphertext_opt (None) on KeyCommittedPayload MUST be rejected (prevents ciphertext withholding!)
+        assert!(build_digital_good_purchase_tx(
+            &payload_offer,
+            None,
+            make_utxo(),
+            vec![],
+            buyer_change.clone(),
+            5,
+            now,
+        )
+        .is_err());
+
+        // 2. Wrong / tampered ciphertext_opt on KeyCommittedPayload MUST be rejected
+        let mut wrong_ct = valid_ct.clone();
+        wrong_ct.ciphertext[0] ^= 0x01;
+        assert!(build_digital_good_purchase_tx(
+            &payload_offer,
+            Some(&wrong_ct),
+            make_utxo(),
+            vec![],
+            buyer_change.clone(),
+            5,
+            now,
+        )
+        .is_err());
+
+        // 3. Seller-signed oversized ciphertext (> MAX_DIGITAL_GOOD_PLAINTEXT_BYTES) rejected BEFORE payment
+        let mut oversized_ct = valid_ct.clone();
+        oversized_ct.ciphertext = vec![0xaa; MAX_DIGITAL_GOOD_PLAINTEXT_BYTES + 1];
+        let oversized_offer = DigitalGoodsOffer::create_signed(
+            &seller_sk,
+            listing_id,
+            seller_addr.clone(),
+            net,
+            1,
+            15_000_000,
+            point_t,
+            DigitalGoodKind::KeyCommittedPayload {
+                ciphertext_sha256: oversized_ct.sha256(),
+                plaintext_sha256: sha256(b"OVERSIZED"),
+            },
+            now + 600,
+        )
+        .unwrap();
+        assert!(build_digital_good_purchase_tx(
+            &oversized_offer,
+            Some(&oversized_ct),
+            make_utxo(),
+            vec![],
+            buyer_change.clone(),
+            5,
+            now,
+        )
+        .is_err());
+
+        // 4. Matching valid_ct on KeyCommittedPayload succeeds
+        assert!(build_digital_good_purchase_tx(
+            &payload_offer,
+            Some(&valid_ct),
+            make_utxo(),
+            vec![],
+            buyer_change.clone(),
+            5,
+            now,
+        )
+        .is_ok());
+
+        // 5. Passing Some(&valid_ct) on VerifiableScalarLicense MUST be rejected; None succeeds
+        let license_offer = DigitalGoodsOffer::create_signed(
+            &seller_sk,
+            listing_id,
+            seller_addr,
+            net,
+            1,
+            15_000_000,
+            point_t,
+            DigitalGoodKind::VerifiableScalarLicense(LicenseGrantTerms {
+                product_id: "scalar-only".to_string(),
+                tier: "pro".to_string(),
+                valid_until_unix: now + 86_400,
+                buyer_binding_pubkey: None,
+            }),
+            now + 600,
+        )
+        .unwrap();
+        assert!(build_digital_good_purchase_tx(
+            &license_offer,
+            Some(&valid_ct),
+            make_utxo(),
+            vec![],
+            buyer_change.clone(),
+            5,
+            now,
+        )
+        .is_err());
+        assert!(build_digital_good_purchase_tx(
+            &license_offer,
+            None,
+            make_utxo(),
+            vec![],
+            buyer_change,
+            5,
+            now,
+        )
+        .is_ok());
     }
 }
