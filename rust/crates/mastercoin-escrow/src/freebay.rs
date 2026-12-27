@@ -64,6 +64,10 @@ pub const MAX_SEARCH_KEYWORD_LEN: usize = 128;
 pub const MIN_AUCTION_SETTLEMENT_GRACE_SECS: u64 = 3_600;
 pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 pub const MAX_LISTING_TTL_SECS: u64 = 90 * 86_400;
+pub const MAX_BID_TTL_SECS: u64 = MAX_LISTING_TTL_SECS
+    + (MAX_AUCTION_EXTENSIONS as u64) * (MAX_ANTI_SNIPE_EXTEND_SECS as u64)
+    + MIN_AUCTION_SETTLEMENT_GRACE_SECS
+    + MAX_CLOCK_SKEW_SECS;
 
 pub const BADGE_TRUSTED_DIRECT_ZERO_FEE: &str = "Trusted in Network · Direct 0% OK";
 pub const BADGE_ESCROW_RECOMMENDED: &str = "Protected Escrow Recommended (+0.5%)";
@@ -887,9 +891,15 @@ impl SignedFreebayListing {
         Ok(())
     }
 
-    /// Verify field invariants, strict BIP-66 low-S DER signature, and non-expiry at `now_unix`.
+    /// Verify field invariants, strict BIP-66 low-S DER signature, clock-skew bound, and non-expiry at `now_unix`.
     pub fn verify(&self, now_unix: u64) -> Result<(), String> {
         self.verify_signature_only()?;
+        if self.created_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(format!(
+                "FreebayListing created_at_unix ({}) exceeds now_unix ({now_unix}) + MAX_CLOCK_SKEW_SECS ({MAX_CLOCK_SKEW_SECS})",
+                self.created_at_unix
+            ));
+        }
         if now_unix >= self.expires_at_unix {
             return Err(format!(
                 "FreebayListing expired (now={now_unix} >= expires_at={})",
@@ -1373,8 +1383,14 @@ impl SignedBidOrOffer {
         if self.submitted_at_unix == 0 {
             return Err("submitted_at_unix must be > 0".to_string());
         }
-        if self.expires_at_unix <= self.submitted_at_unix {
-            return Err("expires_at_unix must be > submitted_at_unix".to_string());
+        let bid_ttl = self
+            .expires_at_unix
+            .checked_sub(self.submitted_at_unix)
+            .ok_or_else(|| "expires_at_unix must be > submitted_at_unix".to_string())?;
+        if bid_ttl == 0 || bid_ttl > MAX_BID_TTL_SECS {
+            return Err(format!(
+                "SignedBidOrOffer TTL ({bid_ttl}s) must be in 1..={MAX_BID_TTL_SECS}"
+            ));
         }
         Ok(())
     }
@@ -1452,6 +1468,12 @@ impl SignedBidOrOffer {
 
     pub fn verify_at(&self, now_unix: u64) -> Result<(), String> {
         self.verify_signature_only()?;
+        if self.submitted_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(format!(
+                "SignedBidOrOffer submitted_at_unix ({}) exceeds now_unix ({now_unix}) + MAX_CLOCK_SKEW_SECS ({MAX_CLOCK_SKEW_SECS})",
+                self.submitted_at_unix
+            ));
+        }
         if now_unix >= self.expires_at_unix {
             return Err(format!(
                 "SignedBidOrOffer expired (now={now_unix} >= expires_at={})",
@@ -1847,6 +1869,12 @@ impl SignedOfferAcceptance {
 
     pub fn verify_at(&self, now_unix: u64) -> Result<(), String> {
         self.verify_signature_only()?;
+        if self.accepted_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(format!(
+                "SignedOfferAcceptance accepted_at_unix ({}) exceeds now_unix ({now_unix}) + MAX_CLOCK_SKEW_SECS ({MAX_CLOCK_SKEW_SECS})",
+                self.accepted_at_unix
+            ));
+        }
         if now_unix >= self.checkout_expires_at_unix {
             return Err(format!(
                 "SignedOfferAcceptance expired (now={now_unix} >= checkout_expires_at={})",
@@ -2132,6 +2160,13 @@ impl SignedOfferAcceptance {
         }
         self.verify_at(now_unix)?;
         self.verify_against_listing(listing)?;
+        if let FreebayListingKind::EnglishAuction { ends_at_unix, .. } = &listing.kind {
+            if now_unix < *ends_at_unix {
+                return Err(format!(
+                    "cannot generate EnglishAuction checkout link before auction close (now={now_unix} < ends_at={ends_at_unix})"
+                ));
+            }
+        }
 
         let kind = if self.escrow_terms.is_some() {
             CommerceLinkKind::EscrowTermsAdvertisement
@@ -2166,6 +2201,7 @@ impl SignedOfferAcceptance {
         now_unix: u64,
     ) -> Result<CommercePaymentLink, String> {
         self.verify_against_bid_and_listing(listing, bid)?;
+        bid.verify_at(now_unix)?;
         self.to_checkout_payment_link(seller_sk, listing, now_unix)
     }
 
@@ -2182,6 +2218,19 @@ impl SignedOfferAcceptance {
     ) -> Result<(), String> {
         self.verify_at(now_unix)?;
         self.verify_against_bid_and_listing(listing, bid)?;
+        if listing.created_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err("listing.created_at_unix exceeds clock-skew bound".to_string());
+        }
+        if bid.submitted_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err("bid.submitted_at_unix exceeds clock-skew bound".to_string());
+        }
+        if let FreebayListingKind::EnglishAuction { ends_at_unix, .. } = &listing.kind {
+            if now_unix < *ends_at_unix {
+                return Err(format!(
+                    "cannot settle EnglishAuction checkout link before auction close (now={now_unix} < ends_at={ends_at_unix})"
+                ));
+            }
+        }
         link.verify_at(now_unix)?;
         if now_unix >= link.expires_at_unix {
             return Err(format!(
@@ -2504,6 +2553,14 @@ impl FreebayDirectory {
         }
         if update.updated_at_unix < listing.created_at_unix {
             return Err("update updated_at_unix precedes listing.created_at_unix".to_string());
+        }
+        if let ListingLifecycleState::Active { remaining_qty } = update.new_state {
+            let max_qty = listing.initial_quantity();
+            if remaining_qty > max_qty {
+                return Err(format!(
+                    "update remaining_qty ({remaining_qty}) exceeds listing.initial_quantity ({max_qty})"
+                ));
+            }
         }
 
         if let Some(existing) = self.updates.get(&update.listing_id) {
@@ -4553,5 +4610,131 @@ mod tests {
             farmer_listing.listing_id
         );
         assert!(ranked_trusted[0].ranking_score > ranked_trusted[1].ranking_score);
+    }
+
+    #[test]
+    fn regression_r2_preclose_postdated_auction_acceptance_bid_ttl_and_qty_cap() {
+        let net = Network::Mainnet;
+        let seller_sk = sk(91, net);
+        let arbiter_sk = sk(92, net);
+        let bidder_sk = sk(93, net);
+        let now = 1_800_200_000;
+
+        // 1. Out-of-band future-dated listing (> now + MAX_CLOCK_SKEW_SECS) rejected by verify(now) & direct checkout
+        let mut future_listing = base_buy_it_now_listing(&seller_sk, Some(&arbiter_sk), net, 199);
+        future_listing.created_at_unix = now + MAX_CLOCK_SKEW_SECS + 10;
+        future_listing.expires_at_unix = future_listing.created_at_unix + 3_600;
+        future_listing.sign(&seller_sk).unwrap();
+        assert!(future_listing.verify(now).is_err());
+        assert!(future_listing
+            .to_direct_checkout_link(&seller_sk, 1, false, now, now + 1_800)
+            .is_err());
+
+        // 2. Oversized SignedBidOrOffer TTL (> MAX_BID_TTL_SECS) & future submitted_at_unix rejected
+        let mut valid_listing = base_buy_it_now_listing(&seller_sk, Some(&arbiter_sk), net, 200);
+        valid_listing.created_at_unix = now;
+        valid_listing.expires_at_unix = now + 86_400;
+        valid_listing.sign(&seller_sk).unwrap();
+        assert!(SignedBidOrOffer::create_signed(
+            &bidder_sk,
+            &valid_listing,
+            BidOrOfferKind::BestOffer,
+            9_000_000,
+            None,
+            now,
+            now + MAX_BID_TTL_SECS + 1,
+        )
+        .is_err());
+        let future_bid = SignedBidOrOffer::create_signed(
+            &bidder_sk,
+            &valid_listing,
+            BidOrOfferKind::BestOffer,
+            9_000_000,
+            None,
+            now + MAX_CLOCK_SKEW_SECS + 5,
+            now + MAX_CLOCK_SKEW_SECS + 3_600,
+        )
+        .unwrap();
+        assert!(future_bid.verify_at(now).is_err());
+
+        // 3. Pre-close post-dated EnglishAuction acceptance MUST fail before ends_at_unix!
+        let ends_at = now + 3_600;
+        let mut auc_listing = base_buy_it_now_listing(&seller_sk, Some(&arbiter_sk), net, 201);
+        auc_listing.created_at_unix = now;
+        auc_listing.expires_at_unix = now + 86_400;
+        auc_listing.kind = FreebayListingKind::EnglishAuction {
+            starting_bid_atomic: 10_000_000,
+            reserve_atomic: Some(10_000_000),
+            buy_it_now_atomic: None,
+            min_increment_bps: 500,
+            ends_at_unix: ends_at,
+            anti_snipe_window_secs: 60,
+            anti_snipe_extend_secs: 60,
+            optional_arbiter: None,
+        };
+        auc_listing.sign(&seller_sk).unwrap();
+        let auc_book = AuctionBook::new(auc_listing.clone(), false).unwrap();
+        let min_exp = auc_book.min_bid_expires_at_unix().unwrap();
+        let early_bid = SignedBidOrOffer::create_signed(
+            &bidder_sk,
+            &auc_listing,
+            BidOrOfferKind::AuctionBid,
+            12_000_000,
+            None,
+            now + 10,
+            min_exp + 600,
+        )
+        .unwrap();
+
+        let mut postdated_acc = SignedOfferAcceptance {
+            listing_id: auc_listing.listing_id,
+            bid_digest: early_bid.signing_digest(),
+            bid_kind: BidOrOfferKind::AuctionBid,
+            seller_pubkey: seller_sk.compressed_pubkey(),
+            buyer_pubkey: bidder_sk.compressed_pubkey(),
+            agreed_amount_atomic: early_bid.amount_atomic,
+            settle_asset: auc_listing.settle_asset.clone(),
+            property_id: auc_listing.property_id,
+            escrow_terms: None,
+            accepted_at_unix: ends_at, // post-dated 1 hour into the future!
+            checkout_expires_at_unix: ends_at + 3_600,
+            signature: Vec::new(),
+        };
+        postdated_acc.sign(&seller_sk).unwrap();
+        // While auction is still open (`now + 20 < ends_at`), verify_at & checkout link generation/verification MUST fail!
+        assert!(postdated_acc.verify_at(now + 20).is_err());
+        assert!(postdated_acc
+            .to_checkout_payment_link(&seller_sk, &auc_listing, now + 20)
+            .is_err());
+        // Even within 300s clock skew of ends_at (`ends_at - 100`), authoritative `now < ends_at` blocks pre-close checkout!
+        assert!(postdated_acc
+            .to_checkout_payment_link(&seller_sk, &auc_listing, ends_at - 100)
+            .is_err());
+        // Once auction actually closes (`ends_at`), checkout link succeeds and verifies!
+        let valid_link = postdated_acc
+            .to_verified_checkout_payment_link(&seller_sk, &auc_listing, &early_bid, ends_at)
+            .unwrap();
+        assert!(postdated_acc
+            .verify_checkout_payment_link(&valid_link, &auc_listing, &early_bid, false, ends_at - 10)
+            .is_err());
+        postdated_acc
+            .verify_checkout_payment_link(&valid_link, &auc_listing, &early_bid, false, ends_at)
+            .unwrap();
+
+        // 4. apply_state_update rejects remaining_qty > listing.initial_quantity()
+        let wot = WotGraph::new();
+        let mut dir = FreebayDirectory::new();
+        dir.ingest_listing(valid_listing.clone(), &wot, now).unwrap();
+        let inflated_qty_update = SignedListingStateUpdate::create_signed(
+            &seller_sk,
+            valid_listing.listing_id,
+            1,
+            ListingLifecycleState::Active {
+                remaining_qty: valid_listing.initial_quantity() + 1,
+            },
+            now + 5,
+        )
+        .unwrap();
+        assert!(dir.apply_state_update(inflated_qty_update).is_err());
     }
 }
