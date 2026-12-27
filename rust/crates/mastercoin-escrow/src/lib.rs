@@ -21,6 +21,7 @@ pub mod funding_policy;
 pub mod multisig;
 pub mod privacy;
 pub mod receipt_merkle;
+pub mod record_contract;
 pub mod reputation;
 pub mod subscriptions;
 pub mod wot;
@@ -72,6 +73,15 @@ pub use receipt_merkle::{
     SettlementJournal, SignedSettlementReceipt, SignedWitnessCheckpoint, TrustManifest,
     WitnessCheckpointScheme, WitnessKeyGeneration, GENESIS_CHAIN_HASH, LEAF_CHAIN_HASH_LABEL,
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
+};
+pub use record_contract::{
+    assert_no_private_leak, evaluate_grant, verify_record_selective_proof, DecisionEvidence,
+    GrantEvaluation, GrantKind, LegalHold, PaymentLane, ProjectStatus, PropertyVault,
+    RecordContractError, RecordProject, RecordSelectiveProof, SignedGrantRequest,
+    SignedPaymentCallback, SignedProjectQuote, SubmittedPayment, VaultStatus,
+    WarrantyManufacturerReply, KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT,
+    MAX_PRIVATE_FIELDS_SCAN, MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN,
+    RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION,
 };
 pub use reputation::{
     AgentCard, DirectTradeReceipt, ReceiptOutcome, TradeReceipt, TradeSettlementMode,
