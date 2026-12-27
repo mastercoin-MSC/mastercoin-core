@@ -245,6 +245,21 @@ fn taproot_to_wire_network(net: TaprootNetwork) -> WireNetwork {
     }
 }
 
+/// Strict Bitcoin address-to-network check:
+/// - Mainnet only matches Mainnet.
+/// - Bech32(m) addresses (`tb1...` vs `bcrt1...`) must match Testnet/Signet vs Regtest exactly.
+/// - Base58 P2PKH/P2SH share version bytes between Testnet and Regtest, so accept either test net.
+fn address_matches_wire_network(addr: &Address, expected: WireNetwork) -> bool {
+    if addr.network == expected {
+        return true;
+    }
+    matches!(
+        (addr.network, expected),
+        (WireNetwork::Testnet, WireNetwork::Regtest)
+            | (WireNetwork::Regtest, WireNetwork::Testnet)
+    ) && matches!(addr.kind, AddressKind::P2pkh(_) | AddressKind::P2sh(_))
+}
+
 // ===========================================================================
 // Flow 1: BTC Taproot <-> Omni / MSC P2SH HTLC Pre-Flight Verifier
 // ===========================================================================
@@ -291,9 +306,9 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
     let mut checks = Vec::new();
     let is_mainnet = input.btc_network == TaprootNetwork::Mainnet;
 
-    // 1. Cross-network parity (never mix mainnet BTC with testnet/regtest Omni)
-    let omni_is_mainnet = input.omni_network == WireNetwork::Mainnet;
-    if is_mainnet == omni_is_mainnet {
+    // 1. Cross-network parity (never mix mainnet/testnet/regtest across BTC and Omni)
+    let expected_omni_wire = taproot_to_wire_network(input.btc_network);
+    if input.omni_network == expected_omni_wire {
         checks.push(SafetyCheck::pass(
             "network_parity",
             format!("BTC {:?} <-> Omni {:?} networks match", input.btc_network, input.omni_network),
@@ -302,8 +317,8 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         checks.push(SafetyCheck::fail(
             "network_parity",
             format!(
-                "cross-network mismatch: BTC {:?} cannot pair with Omni {:?}",
-                input.btc_network, input.omni_network
+                "cross-network mismatch: BTC {:?} (expected {:?}) cannot pair with Omni {:?}",
+                input.btc_network, expected_omni_wire, input.omni_network
             ),
         ));
     }
@@ -380,20 +395,26 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         ));
     }
 
-    // 4. Symmetric Taproot rogue-key collapse guard
-    let agg_x_opt = agg_internal_xonly(&input.btc_maker_internal_xonly, input.adaptor_point_t);
+    // 4. Symmetric Taproot rogue-key collapse & key-doubling guard
+    // Rejects P_agg == P_maker, P_agg == T, infinity, AND single-party key doubling (P_maker.x == T.x).
+    let t_xonly = input.adaptor_point_t.x_only_bytes();
+    let agg_x_opt = if input.btc_maker_internal_xonly == t_xonly {
+        None
+    } else {
+        agg_internal_xonly(&input.btc_maker_internal_xonly, input.adaptor_point_t)
+    };
     let agg_x_safe = match agg_x_opt {
-        Some(ax) if ax != input.btc_maker_internal_xonly && ax != input.adaptor_point_t.x_only_bytes() => {
+        Some(ax) if ax != input.btc_maker_internal_xonly && ax != t_xonly => {
             checks.push(SafetyCheck::pass(
                 "rogue_key_collapse_guard",
-                format!("aggregate Taproot internal key {} is non-degenerate (neither maker-solo nor taker-solo)", hex::encode(&ax[..8])),
+                format!("aggregate Taproot internal key {} is non-degenerate (distinct from P_maker, T, and 2*P)", hex::encode(&ax[..8])),
             ));
             Some(ax)
         }
         _ => {
             checks.push(SafetyCheck::fail(
                 "rogue_key_collapse_guard",
-                "aggregate Taproot internal key collapsed to a single-party key or infinity",
+                "aggregate Taproot internal key collapsed or doubled (P_maker == T, P_agg == P_maker, P_agg == T, or infinity)",
             ));
             None
         }
@@ -568,7 +589,7 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
     let btc_refund_spk = match Address::parse(input.btc_refund_dest_address.trim()) {
         Ok(addr) => {
             let expected_wire = taproot_to_wire_network(input.btc_network);
-            if (addr.network == WireNetwork::Mainnet) != (expected_wire == WireNetwork::Mainnet) {
+            if !address_matches_wire_network(&addr, expected_wire) {
                 dest_ok = false;
                 dest_notes.push(format!(
                     "BTC refund destination '{}' network mismatch ({:?} vs {:?})",
@@ -805,6 +826,9 @@ pub fn fetch_live_evm_escrow_state(
     // Fetch deployed runtime bytecode via `eth_getCode`
     let code_params = format!(r#"["0x{}","{tag}"]"#, hex::encode(escrow));
     let code_resp = rpc.call_raw("eth_getCode", &code_params)?;
+    if code_resp.contains(r#""error""#) && !code_resp.contains(r#""error":null"#) && !code_resp.contains(r#""error": null"#) {
+        return Err(SwapError::Rpc(format!("eth_getCode RPC error: {code_resp}")));
+    }
     let code_hex = extract_json_str_local(&code_resp, "result")
         .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_getCode: {code_resp}")))?;
     let stripped = code_hex
@@ -996,16 +1020,19 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             crypto_errs.push("claimCommitment and refundCommitment must be distinct".into());
         }
     }
-    let agg_x_opt = agg_internal_xonly(&input.btc_locker_internal_xonly, input.adaptor_point_t);
+    let t_xonly = input.adaptor_point_t.x_only_bytes();
+    let agg_x_opt = if input.btc_locker_internal_xonly == t_xonly {
+        None
+    } else {
+        agg_internal_xonly(&input.btc_locker_internal_xonly, input.adaptor_point_t)
+    };
     let agg_x_ok = match agg_x_opt {
-        Some(ax)
-            if ax != input.btc_locker_internal_xonly
-                && ax != input.adaptor_point_t.x_only_bytes() =>
-        {
-            Some(ax)
-        }
+        Some(ax) if ax != input.btc_locker_internal_xonly && ax != t_xonly => Some(ax),
         _ => {
-            crypto_errs.push("Taproot aggregate internal key collapsed to a single-party key".into());
+            crypto_errs.push(
+                "Taproot aggregate internal key collapsed or doubled (P_locker == T, P_agg == P_locker, P_agg == T, or infinity)"
+                    .into(),
+            );
             None
         }
     };
@@ -1176,18 +1203,10 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
                 ),
             ));
         }
-    } else if input.expected_escrow_code_hash.is_none() && evm_is_mainnet {
-        checks.push(SafetyCheck::fail(
-            "immutable_escrow_bytecode_pin",
-            "mainnet pre-flight requires a pinned --expected-code-hash matching audited MastercoinXmrEvmSwap.sol runtime bytecode",
-        ));
     } else {
-        checks.push(SafetyCheck::pass(
-            "immutable_escrow_bytecode_pin",
-            match input.expected_escrow_code_hash {
-                Some(h) => format!("pinned escrow runtime bytecode hash 0x{}.. ready for live eth_getCode check", hex::encode(&h[..8])),
-                None => "testnet dry-run plan (no on-chain escrow queried yet)".into(),
-            },
+        checks.push(SafetyCheck::fail(
+            "observed_evm_escrow_required",
+            "missing live/observed on-chain EVM escrow state (--evm-rpc or --observed-stage + --observed-code-hash): refusing SAFE_TO_SIGN without verifying contract deployment, bytecode pin, and Stage.Pending early-abort closure",
         ));
     }
 
@@ -1206,7 +1225,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         let dest = Address::parse(input.btc_refund_dest_address.trim())
             .map_err(|e| format!("invalid BTC refund dest: {e}"))?;
         let expected_wire = taproot_to_wire_network(input.btc_network);
-        if (dest.network == WireNetwork::Mainnet) != (expected_wire == WireNetwork::Mainnet) {
+        if !address_matches_wire_network(&dest, expected_wire) {
             return Err(format!(
                 "BTC refund dest network {:?} != {:?}",
                 dest.network, expected_wire

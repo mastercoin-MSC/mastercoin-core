@@ -327,9 +327,16 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
             .unwrap_or_else(|| now_unix.to_string())
             .parse()
             .map_err(|_| "invalid --observed-timestamp")?;
+        let empty_code = has_flag(args, "--observed-empty-code");
         let code_hash = match flag_value(args, "--observed-code-hash") {
             Some(h) => parse_hex_fixed::<32>(&h, "--observed-code-hash")?,
-            None => expected_escrow_code_hash.unwrap_or([0u8; 32]),
+            None if empty_code => [0u8; 32],
+            None => {
+                return Err(
+                    "missing --observed-code-hash <64hex> when using --observed-stage (never auto-copying --expected-code-hash)"
+                        .into(),
+                )
+            }
         };
         Some(ObservedEvmEscrowState {
             chain_id: evm_chain_id,
@@ -337,7 +344,7 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
             finalized_block_timestamp: ts,
             stage,
             escrow_runtime_code_hash: code_hash,
-            escrow_code_non_empty: !has_flag(args, "--observed-empty-code"),
+            escrow_code_non_empty: !empty_code,
         })
     } else {
         None

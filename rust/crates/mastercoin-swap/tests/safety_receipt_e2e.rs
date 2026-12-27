@@ -204,6 +204,26 @@ fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "rogue_key_collapse_guard"));
 
+    // 3b. Single-party key-doubling rogue key (P_maker.x == T.x => 2*P != P) -> REFUSE
+    let mut doubled = good.clone();
+    doubled.adaptor_point_t = p_maker;
+    let r = verify_btc_msc_preflight(&doubled);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r.failed_checks().iter().any(|c| c.id == "rogue_key_collapse_guard"));
+
+    // 3c. Non-mainnet Bech32m mixing (Signet BTC with Regtest bcrt1p... refund address) -> REFUSE
+    let mut signet_regtest = good.clone();
+    signet_regtest.btc_network = TaprootNetwork::Signet;
+    signet_regtest.omni_network = WireNetwork::Testnet;
+    signet_regtest.btc_refund_dest_address = Address {
+        network: WireNetwork::Regtest,
+        kind: AddressKind::P2tr(good.btc_maker_refund_xonly),
+    }
+    .encode();
+    let r = verify_btc_msc_preflight(&signet_regtest);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r.failed_checks().iter().any(|c| c.id == "omni_and_btc_destinations_safe"));
+
     // 4. Duplicate Omni keys (taker == maker) -> REFUSE
     let mut dup = good.clone();
     dup.omni_taker_pubkey = dup.omni_maker_pubkey;
@@ -321,6 +341,20 @@ fn test_btc_usdt_arbitrum_preflight_happy_and_adversarial_matrix() {
     let r = verify_btc_usdt_arb_preflight(&fake_token);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "canonical_asset_and_addresses"));
+
+    // 9. P1: Missing observed on-chain EVM state -> REFUSE_TO_SIGN (never silent SAFE_TO_SIGN!)
+    let mut no_obs = good.clone();
+    no_obs.observed_evm_state = None;
+    let r = verify_btc_usdt_arb_preflight(&no_obs);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r.failed_checks().iter().any(|c| c.id == "observed_evm_escrow_required"));
+
+    // 10. P1: Single-party key-doubling (P_locker.x == T.x) -> REFUSE
+    let mut doubled = good.clone();
+    doubled.adaptor_point_t = AffinePoint::lift_x(&good.btc_locker_internal_xonly).unwrap();
+    let r = verify_btc_usdt_arb_preflight(&doubled);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r.failed_checks().iter().any(|c| c.id == "commitments_and_rogue_key_guard"));
 }
 
 #[test]
@@ -567,6 +601,112 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
     assert!(fail_stdout.contains(r#""verdict": "REFUSE_TO_SIGN""#));
     assert!(fail_stdout.contains("early_abort_pending_closure"));
+
+    // 2b. P1: Offline CLI `--observed-stage ready` WITHOUT `--observed-code-hash` MUST fail closed (exit 1)!
+    let taut_out = Command::new(bin)
+        .args([
+            "btc-usdt-arb",
+            "--btc-network",
+            "mainnet",
+            "--chain-id",
+            "42161",
+            "--asset",
+            "usdt",
+            "--escrow",
+            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "--btc-sats",
+            "150000",
+            "--evm-amount",
+            "150000000",
+            "--approve-amount",
+            "150000000",
+            "--csv-blocks",
+            "72",
+            "--depositor",
+            &format!("0x{}", hex::encode(&depositor)),
+            "--recipient",
+            &format!("0x{}", hex::encode(&recipient)),
+            "--btc-internal-xonly",
+            &hex::encode(&bob_internal_x),
+            "--btc-refund-xonly",
+            &hex::encode(&bob_refund_x),
+            "--btc-refund-dest",
+            &btc_refund_addr,
+            "--adaptor-point",
+            &hex::encode(&t_pt.to_compressed_bytes()),
+            "--evm-refund-point",
+            &hex::encode(&r_pt.to_compressed_bytes()),
+            "--now-unix",
+            &now_unix.to_string(),
+            "--t0-unix",
+            &t0_unix.to_string(),
+            "--t1-unix",
+            &t1_unix.to_string(),
+            "--expected-code-hash",
+            &hex::encode(&code_hash),
+            "--observed-stage",
+            "ready",
+            "--json",
+        ])
+        .output()
+        .expect("run mastercoin-preflight tautology check");
+    assert_eq!(
+        taut_out.status.code(),
+        Some(1),
+        "omitting --observed-code-hash with --observed-stage must error, got stdout={}, stderr={}",
+        String::from_utf8_lossy(&taut_out.stdout),
+        String::from_utf8_lossy(&taut_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&taut_out.stderr).contains("--observed-code-hash"));
+
+    // 2c. P1: Mainnet CLI with `--expected-code-hash` and NO `--evm-rpc` / `--observed-stage` MUST exit 2!
+    let no_rpc_out = Command::new(bin)
+        .args([
+            "btc-usdt-arb",
+            "--btc-network",
+            "mainnet",
+            "--chain-id",
+            "42161",
+            "--asset",
+            "usdt",
+            "--escrow",
+            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "--btc-sats",
+            "150000",
+            "--evm-amount",
+            "150000000",
+            "--approve-amount",
+            "150000000",
+            "--csv-blocks",
+            "72",
+            "--depositor",
+            &format!("0x{}", hex::encode(&depositor)),
+            "--recipient",
+            &format!("0x{}", hex::encode(&recipient)),
+            "--btc-internal-xonly",
+            &hex::encode(&bob_internal_x),
+            "--btc-refund-xonly",
+            &hex::encode(&bob_refund_x),
+            "--btc-refund-dest",
+            &btc_refund_addr,
+            "--adaptor-point",
+            &hex::encode(&t_pt.to_compressed_bytes()),
+            "--evm-refund-point",
+            &hex::encode(&r_pt.to_compressed_bytes()),
+            "--now-unix",
+            &now_unix.to_string(),
+            "--t0-unix",
+            &t0_unix.to_string(),
+            "--t1-unix",
+            &t1_unix.to_string(),
+            "--expected-code-hash",
+            &hex::encode(&code_hash),
+            "--json",
+        ])
+        .output()
+        .expect("run mastercoin-preflight without observed state");
+    assert_eq!(no_rpc_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&no_rpc_out.stdout).contains("observed_evm_escrow_required"));
 
     // 3. CLI `btc-msc` happy path (EXIT 0) and Exodus trap (EXIT 2)
     let msc = valid_btc_msc_input();
