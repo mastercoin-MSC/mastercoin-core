@@ -2,6 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <bitcoin-build-config.h> // IWYU pragma: keep
+
 #include <rpc/util.h>
 
 #include <arith_uint256.h>
@@ -1177,6 +1179,9 @@ UniValue RPCResult::MatchesType(const UniValue& result) const
     if (UniValue::VOBJ == result.getType()) {
         UniValue errors(UniValue::VOBJ);
         if (m_type == Type::OBJ_DYN) {
+#ifdef ENABLE_OMNI
+            if (m_inner.empty()) return true;
+#endif
             const RPCResult& doc_inner{m_inner.at(0)}; // Assume all types are the same, randomly pick the first
             for (size_t i{0}; i < result.get_obj().size(); ++i) {
                 UniValue match{doc_inner.MatchesType(result.get_obj()[i])};
@@ -1221,6 +1226,13 @@ void RPCResult::CheckInnerDoc() const
         // May or may not be empty
         return;
     }
+#ifdef ENABLE_OMNI
+    if (m_type == Type::OBJ_DYN && m_inner.empty()) {
+        // Frozen Omni Core RPC docs (src/omnicore/rpc.cpp:2404,2466,2551) use
+        // empty OBJ_DYN placeholders for open-ended transaction-specific fields.
+        return;
+    }
+#endif
     // Everything else must either be empty or not
     const bool inner_needed{m_type == Type::ARR || m_type == Type::ARR_FIXED || m_type == Type::OBJ_DYN};
     CHECK_NONFATAL(inner_needed != m_inner.empty());
