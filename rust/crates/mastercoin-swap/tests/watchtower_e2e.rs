@@ -181,3 +181,431 @@ fn test_watchtower_decision_matrix_auto_claim_auto_refund_warning_and_fault_isol
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_msc_high_01_xmr_funded_and_unindexed_btc_funded_trigger_claim_sweep() {
+    let policy = WatchtowerPolicy::default();
+
+    // XmrFunded before CSV maturity with btc_claim_txid == None MUST poll via AttemptClaimSweep
+    // so an on-chain Taker BTC claim is detected immediately.
+    let xmr_funded_maker =
+        sample_record(b"xmr-funded-maker", SwapRole::Maker, SwapPhase::XmrFunded, Some(150), 144);
+    assert_eq!(
+        evaluate_record(&xmr_funded_maker, 200, &policy),
+        WatchtowerDecision::AttemptClaimSweep {
+            phase: SwapPhase::XmrFunded
+        }
+    );
+
+    // BtcFunded with missing btc_funding_height MUST trigger AttemptClaimSweep to backfill height.
+    let unindexed_maker =
+        sample_record(b"unindexed-maker", SwapRole::Maker, SwapPhase::BtcFunded, None, 144);
+    assert_eq!(
+        evaluate_record(&unindexed_maker, 200, &policy),
+        WatchtowerDecision::AttemptClaimSweep {
+            phase: SwapPhase::BtcFunded
+        }
+    );
+}
+
+#[test]
+fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02_taker_csv_recovery()
+{
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use mastercoin_swap::btc_rpc::BitcoinRpcClient;
+    use mastercoin_swap::daemon::derive_2of2_monero_lock_spend_pk;
+    use mastercoin_swap::dleq::generate_adaptor_secret;
+    use mastercoin_swap::live::resume_swap_from_journal;
+    use mastercoin_swap::monero_leg::{
+        combine_monero_spend_keys_from_shares_be, encode_monero_standard_address,
+        monero_public_from_secret_le, MoneroWalletRpcClient,
+    };
+    use mastercoin_swap::secp340::{bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey, Scalar};
+    use mastercoin_swap::swap_leg::SwapLeg;
+    use mastercoin_swap::taproot_leg::{
+        complete_refund_adaptor, presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor,
+    };
+    use mastercoin_swap::watchtower::LiveWatchtowerBackend;
+    use mastercoin_wire::hex;
+    use mastercoin_wire::tx::OutPoint;
+
+    // 1. Build a real 2-of-2 Monero lock + dual-key CSV Taproot lock
+    let (t_secret, t_secp, t_ed) = generate_adaptor_secret();
+    let t_be = t_secret.to_secp_scalar().to_be_bytes();
+    let (maker_secret, maker_share_secp, maker_share_ed) = generate_adaptor_secret();
+    let maker_share_be = maker_secret.to_secp_scalar().to_be_bytes();
+    let maker_share_le = maker_secret.to_u256().to_le_bytes();
+
+    let lock_spend_pk = derive_2of2_monero_lock_spend_pk(&maker_share_ed, &t_ed).unwrap();
+    let expected_combined_sk_le =
+        combine_monero_spend_keys_from_shares_be(&t_be, &maker_share_be).unwrap();
+    assert_eq!(monero_public_from_secret_le(&expected_combined_sk_le), lock_spend_pk);
+
+    let view_secret = generate_adaptor_secret().0;
+    let view_sk_le = view_secret.to_u256().to_le_bytes();
+    let view_pk = monero_public_from_secret_le(&view_sk_le);
+    let lock_addr =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &lock_spend_pk, &view_pk);
+
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"wave1a-internal-sk"));
+    let maker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"wave1a-maker-refund-sk"));
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"wave1a-taker-refund-sk"));
+    let internal_xonly = mul_g_ct(internal_sk).x_only_bytes();
+    let maker_refund_xonly = mul_g_ct(maker_refund_sk).x_only_bytes();
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        TaprootNetwork::Signet,
+        internal_xonly,
+        maker_refund_xonly,
+        taker_refund_xonly,
+        144,
+    )
+    .unwrap();
+    let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
+    let adaptor_point = mul_g_ct(t_secret.to_secp_scalar());
+
+    let funding_txid = "11".repeat(32);
+    let funding_outpoint = OutPoint::from_display_hex(&funding_txid, 0).unwrap();
+    let claim_dest_spk = [vec![0x51, 0x20], sha256(b"wave1a-claim-dest").to_vec()].concat();
+    let refund_dest_spk = [vec![0x51, 0x20], sha256(b"wave1a-refund-dest").to_vec()].concat();
+
+    let dummy_presig =
+        bip340_adaptor_presign(tweaked_sk, adaptor_point, &[0u8; 32], &sha256(b"dummy")).unwrap();
+    let mut leg = BitcoinTaprootLeg {
+        descriptor: desc.clone(),
+        funding_outpoint,
+        funding_amount_sats: 100_000,
+        funding_confirmations: 150,
+        min_confs: 6,
+        claim_dest_script_pubkey: claim_dest_spk.clone(),
+        refund_dest_script_pubkey: refund_dest_spk.clone(),
+        fee_sats: 500,
+        adaptor_point,
+        adaptor_presig: dummy_presig,
+        maker_refund_sk: Some(maker_refund_sk),
+        agg_internal_claim: false,
+    };
+    let claim_sighash = leg.claim_sighash().unwrap();
+    let claim_presig = bip340_adaptor_presign(
+        tweaked_sk,
+        adaptor_point,
+        &claim_sighash,
+        &sha256(b"wave1a-claim-nonce"),
+    )
+    .unwrap();
+    leg.adaptor_presig = claim_presig.clone();
+
+    let refund_sighash = leg.refund_sighash().unwrap();
+    let maker_share_point = mul_g_ct(maker_secret.to_secp_scalar());
+    let refund_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        maker_share_point,
+        &refund_sighash,
+        &sha256(b"wave1a-refund-nonce"),
+    )
+    .unwrap();
+
+    // Real on-chain Taproot key-path claim tx (Taker claimed BTC)
+    let claim_artifact = leg.claim_with_secret(&t_be).unwrap();
+    let claim_tx_hex = claim_artifact.txid_or_hex;
+    let claim_txid = "22".repeat(32);
+
+    // Real on-chain dual-key CSV Tapscript refund tx (Maker refunded BTC, revealing maker_share)
+    let taker_completed_refund_sig = complete_refund_adaptor(
+        &refund_presig,
+        maker_secret.to_secp_scalar(),
+        maker_share_point,
+    )
+    .unwrap();
+    let refund_artifact = leg
+        .build_refund_dual(&taker_refund_xonly, &taker_completed_refund_sig)
+        .unwrap();
+    let refund_tx_hex = refund_artifact.txid_or_hex;
+    let refund_txid = "33".repeat(32);
+
+    // Helper to spawn a minimal mock Bitcoin RPC serving a single confirmed spending tx
+    let spawn_mock_btc = |spend_txid: String, spend_hex: String, tip_height: u64| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let block_hash = "aa".repeat(32);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let body = if req.contains(r#""getblockcount""#) {
+                            format!(r#"{{"result":{tip_height},"error":null,"id":"1"}}"#)
+                        } else if req.contains(r#""gettxout""#) {
+                            // UTXO is already spent!
+                            r#"{"result":null,"error":null,"id":"1"}"#.to_string()
+                        } else if req.contains(r#""getblockhash""#) {
+                            format!(r#"{{"result":"{block_hash}","error":null,"id":"1"}}"#)
+                        } else if req.contains(r#""getblock""#) {
+                            format!(
+                                r#"{{"result":{{"hash":"{block_hash}","height":{tip_height},"tx":["{spend_txid}"]}},"error":null,"id":"1"}}"#
+                            )
+                        } else if req.contains(r#""getrawtransaction""#) {
+                            if req.contains("true") {
+                                format!(
+                                    r#"{{"result":{{"txid":"{spend_txid}","hex":"{spend_hex}","confirmations":6}},"error":null,"id":"1"}}"#
+                                )
+                            } else {
+                                format!(r#"{{"result":"{spend_hex}","error":null,"id":"1"}}"#)
+                            }
+                        } else {
+                            r#"{"result":null,"error":{"code":-32601,"message":"unexpected method"},"id":"1"}"#.to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (endpoint, stop, handle)
+    };
+
+    // Helper to spawn a minimal mock Monero RPC recording generated spend key & sweep destination
+    let spawn_mock_xmr = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_bg = reqs.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        reqs_bg.lock().unwrap().push(req.clone());
+                        let body = if req.contains(r#""generate_from_keys""#) {
+                            r#"{"id":"0","jsonrpc":"2.0","result":{"address":"","info":"ok"}}"#
+                        } else if req.contains(r#""refresh""#) {
+                            r#"{"id":"0","jsonrpc":"2.0","result":{"blocks_fetched":1,"received_money":true}}"#
+                        } else if req.contains(r#""get_balance""#) {
+                            r#"{"id":"0","jsonrpc":"2.0","result":{"balance":500000000000,"unlocked_balance":500000000000}}"#
+                        } else if req.contains(r#""sweep_all""#) {
+                            r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]}}"#
+                        } else {
+                            r#"{"id":"0","jsonrpc":"2.0","result":{}}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (endpoint, reqs, stop, handle)
+    };
+
+    // --- PART A (MSC-HIGH-01): Maker offline past CSV maturity while Taker already claimed BTC ---
+    let (btc_claim_ep, btc_claim_stop, btc_claim_h) =
+        spawn_mock_btc(claim_txid.clone(), claim_tx_hex, 260);
+    let (xmr_ep_a, xmr_reqs_a, xmr_stop_a, xmr_h_a) = spawn_mock_xmr();
+
+    let dir_a = std::env::temp_dir().join(format!("mc_wave1a_maker_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let journal_a = SwapJournal::open(&dir_a).unwrap();
+    let maker_swap_id = sha256(b"wave1a-maker-post-maturity-claimed");
+    let maker_rec = SwapJournalRecord {
+        version: JOURNAL_SCHEMA_VERSION,
+        role: SwapRole::Maker,
+        swap_id: maker_swap_id,
+        phase: SwapPhase::XmrFunded,
+        btc_network: TaprootNetwork::Signet,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        xmr_amount_piconero: 500_000_000_000,
+        csv_refund_blocks: 144,
+        btc_min_confs: 6,
+        xmr_min_confs: 10,
+        btc_internal_xonly: internal_xonly,
+        btc_refund_xonly: maker_refund_xonly,
+        btc_p2tr_address: desc.address.clone(),
+        btc_output_xonly: desc.output_xonly,
+        xmr_lock_spend_pk: lock_spend_pk,
+        xmr_lock_view_pk: view_pk,
+        xmr_lock_address: lock_addr.clone(),
+        t_secp,
+        t_ed,
+        claim_sighash,
+        presig: Some(claim_presig),
+        btc_funding_txid: Some(funding_txid.clone()),
+        btc_funding_vout: Some(0),
+        btc_funding_sats: Some(100_000),
+        btc_funding_height: Some(100), // maturity = 244, tip = 260 (post-maturity!)
+        btc_fee_sats: 500,
+        btc_claim_dest_spk: Some(claim_dest_spk.clone()),
+        btc_refund_dest_spk: Some(refund_dest_spk.clone()),
+        btc_claim_txid: None, // Watchtower doesn't know claim txid yet!
+        btc_refund_txid: None,
+        xmr_lock_txid: Some("44".repeat(32)),
+        xmr_restore_height: Some(1000),
+        xmr_claim_dest_address: Some("5MakerClaimDestAddress".into()),
+        xmr_sweep_txid: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
+        refund_presig: Some(refund_presig.clone()),
+        maker_share_secp: Some(maker_share_secp),
+        maker_xmr_spend_pk: Some(maker_share_ed),
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
+        omni_property: None,
+        shielded_swap: None,
+        secrets: SwapJournalSecrets {
+            xmr_spend_share_le: Some(maker_share_le),
+            xmr_view_sk_le: Some(view_sk_le),
+            btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
+            ..Default::default()
+        },
+    };
+    journal_a.save(&maker_rec).unwrap();
+
+    // Even under `force_refund = true` (what Watchtower calls post-maturity), Maker detects the
+    // funding UTXO is already spent, extracts `t` from Taker's claim witness, and sweeps XMR!
+    let maker_resumed = resume_swap_from_journal(
+        &journal_a,
+        &maker_swap_id,
+        &BitcoinRpcClient::new(&btc_claim_ep),
+        Some(&MoneroWalletRpcClient::new(&xmr_ep_a)),
+        true,
+        Duration::from_millis(5),
+        Duration::from_secs(2),
+    )
+    .expect("maker post-maturity fallback to claim sweep must succeed");
+    assert_eq!(maker_resumed.phase, SwapPhase::XmrSwept);
+    assert_eq!(maker_resumed.btc_claim_txid.as_deref(), Some(claim_txid.as_str()));
+    assert!(maker_resumed.xmr_sweep_txid.is_some());
+    assert!(maker_resumed.secrets.is_empty());
+    let xmr_log_a = xmr_reqs_a.lock().unwrap().join("\n");
+    assert!(xmr_log_a.contains(&hex::encode(&expected_combined_sk_le)));
+    assert!(xmr_log_a.contains("5MakerClaimDestAddress"));
+
+    btc_claim_stop.store(true, Ordering::Relaxed);
+    xmr_stop_a.store(true, Ordering::Relaxed);
+    let _ = btc_claim_h.join();
+    let _ = xmr_h_a.join();
+    let _ = std::fs::remove_dir_all(&dir_a);
+
+    // --- PART B (MSC-HIGH-02): Taker recovers XMR via Watchtower after Maker's CSV refund ---
+    let (btc_ref_ep, btc_ref_stop, btc_ref_h) =
+        spawn_mock_btc(refund_txid.clone(), refund_tx_hex, 260);
+    let (xmr_ep_b, xmr_reqs_b, xmr_stop_b, xmr_h_b) = spawn_mock_xmr();
+
+    let dir_b = std::env::temp_dir().join(format!("mc_wave1a_taker_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let journal_b = SwapJournal::open(&dir_b).unwrap();
+    let taker_swap_id = sha256(b"wave1a-taker-csv-refund-recovery");
+    let taker_rec = SwapJournalRecord {
+        version: JOURNAL_SCHEMA_VERSION,
+        role: SwapRole::Taker,
+        swap_id: taker_swap_id,
+        phase: SwapPhase::XmrFunded,
+        btc_network: TaprootNetwork::Signet,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        xmr_amount_piconero: 500_000_000_000,
+        csv_refund_blocks: 144,
+        btc_min_confs: 6,
+        xmr_min_confs: 10,
+        btc_internal_xonly: internal_xonly,
+        btc_refund_xonly: maker_refund_xonly,
+        btc_p2tr_address: desc.address.clone(),
+        btc_output_xonly: desc.output_xonly,
+        xmr_lock_spend_pk: lock_spend_pk,
+        xmr_lock_view_pk: view_pk,
+        xmr_lock_address: lock_addr,
+        t_secp,
+        t_ed,
+        claim_sighash,
+        presig: None,
+        btc_funding_txid: Some(funding_txid),
+        btc_funding_vout: Some(0),
+        btc_funding_sats: Some(100_000),
+        btc_funding_height: Some(100),
+        btc_fee_sats: 500,
+        btc_claim_dest_spk: Some(claim_dest_spk),
+        btc_refund_dest_spk: Some(refund_dest_spk),
+        btc_claim_txid: None,
+        btc_refund_txid: None,
+        xmr_lock_txid: Some("55".repeat(32)),
+        xmr_restore_height: Some(1000),
+        xmr_claim_dest_address: None,
+        xmr_sweep_txid: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
+        refund_presig: Some(refund_presig),
+        maker_share_secp: Some(maker_share_secp),
+        maker_xmr_spend_pk: Some(maker_share_ed),
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: Some("5TakerRefundDestAddress".into()),
+        omni_property: None,
+        shielded_swap: None,
+        secrets: SwapJournalSecrets {
+            adaptor_secret_be: Some(t_be),
+            xmr_view_sk_le: Some(view_sk_le),
+            ..Default::default()
+        },
+    };
+    journal_b.save(&taker_rec).unwrap();
+
+    let tower = SwapWatchtower::new(
+        SwapJournal::open(&dir_b).unwrap(),
+        LiveWatchtowerBackend {
+            btc_rpc: BitcoinRpcClient::new(&btc_ref_ep),
+            xmr_rpc: Some(MoneroWalletRpcClient::new(&xmr_ep_b)),
+        },
+        WatchtowerPolicy::default(),
+    );
+    let rep = tower.sweep_once().expect("taker watchtower sweep");
+    assert_eq!(rep.errors, 0, "events: {:?}", rep.events);
+    assert_eq!(rep.claims_attempted, 1);
+
+    let taker_after = journal_b.load(&taker_swap_id).unwrap();
+    assert_eq!(taker_after.phase, SwapPhase::XmrRefunded);
+    assert_eq!(taker_after.btc_refund_txid.as_deref(), Some(refund_txid.as_str()));
+    assert!(taker_after.xmr_refund_sweep_txid.is_some());
+    assert!(taker_after.secrets.is_empty());
+
+    let xmr_log_b = xmr_reqs_b.lock().unwrap().join("\n");
+    assert!(xmr_log_b.contains(&hex::encode(&expected_combined_sk_le)));
+    assert!(xmr_log_b.contains("5TakerRefundDestAddress"));
+
+    btc_ref_stop.store(true, Ordering::Relaxed);
+    xmr_stop_b.store(true, Ordering::Relaxed);
+    let _ = btc_ref_h.join();
+    let _ = xmr_h_b.join();
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
