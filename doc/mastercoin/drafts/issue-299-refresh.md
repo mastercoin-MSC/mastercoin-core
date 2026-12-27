@@ -22,12 +22,13 @@ We are asking independent cryptographers and security researchers for **hostile,
   python3 contrib/mastercoin/tools/verify_milestones.py --live --json
   ```
 
-### Four Bounded Attack Targets
+### Five Bounded Attack Targets (Ordered by Maintainer Risk Priority)
 
-1. **Plonky3 STARK Shielded Transfer Soundness** (`rust/crates/mastercoin-stark/`, `rust/crates/mastercoin-ledger-core/`, `rust/crates/mastercoin-shielded/`): AIR constraints, SAFE Poseidon2 & Fiat-Shamir domain separation, `HidingFriPcs` / `P3A3` recursive verifier parameters, `< p` canonical encoding, nullifier & commitment conservation.
-2. **MCQR / WOTS+ Hash-Based PQ Signatures & `SingleUseStore`** (`rust/crates/mastercoin-wire/`): non-normalizing canonical replay keys, WOTS+ / `HashMerkle` leaf-reuse guards, OS-locked WAL integrity, and network/key-rotation domain separation.
-3. **Constant-Time & Side-Channel Surface** (`rust/crates/mastercoin-shielded/`, `contrib/mastercoin/tools/check_ct_disasm.py`): `secp256k1` / `X25519` / `ML-KEM-768` secret-bearing paths, `ResponsePacer` slot equalization, and automated ELF `objdump` disassembly checks.
-4. **Trustless Atomic Swaps & Quorum-Death Exit (`#306` / `#913` / `#919`)** (`rust/crates/mastercoin-swap/`, `rust/crates/mastercoin-shielded/`, `doc/mastercoin/design/FORCE-EXIT.md`): BIP-340 adaptor / BIP-327 MuSig2 / HTLC timelock ordering and race conditions, plus `#306` unilateral exit assumptions.
+1. **Priority 1 — Breakage During Cross-Chain Swaps** (`rust/crates/mastercoin-swap/`): BIP-327 MuSig2 Taproot adaptors (`BTC ↔ Arbitrum USDT/USDC`), 128-round `secp256k1 ↔ Ed25519` DLEQ (`BTC ↔ XMR`), Omni Class C / P2SH CLTV legs, `mastercoin-preflight` false-green bypasses, ERC-20/Arbitrum delayed-inbox races, and crash-recovery journal stranding.
+2. **Priority 2 — Breakage When Redeeming L2 Tokens / Exiting Shielding** (`rust/crates/mastercoin-ledger-core/`, `mastercoin-consensus-ffi/`, `mastercoin-private-sender/`, `mastercoin-shielded/`, `src/omnicore/privatetransfer.cpp`): L1 Plonky3 `Unshield` 2/3 exit reserve & terminal full-tree drain, `MCSR1` seed-only recovery, C++↔Rust `mcpt_rollback` / `isAddressFrozen` edges, `#306` segregated vault rotation/CPFP exit at high fees, L1-exit vs in-pool swap double-spend races, and BIP-67 `m-of-n` peg-out flushing.
+3. **Priority 3 — Privacy Breakages (Protocol, Network & Side-Channel)** (`rust/crates/mastercoin-shielded/`, `mastercoin-batcher/`, `mastercoin-badge/`, `contrib/mastercoin/tools/check_ct_disasm.py`): Triptych/surjection ring anonymity, `subaddress.rs` (`ML-KEM-768 + X25519` + classical `C_i` scan tag), `MCPM2`/`MCSR1`/witness-size/batcher metadata correlation, `denom.rs` + `ResponsePacer` timing, Tor/SOCKS5 isolation, `mastercoin-badge` ZK scope unlinkability, and constant-time `objdump` disassembly checks.
+4. **Plonky3 STARK Soundness & Recursive Batching** (`rust/crates/mastercoin-stark/`): `TransferAir` / `BatchTransferAir` constraints, SAFE Poseidon2 & Fiat-Shamir domain separation, `HidingFriPcs` / `P3A3` recursive verifier cross-binding, and `< p` canonical encoding.
+5. **MCQR / WOTS+ Hash-Based PQ Signatures & `SingleUseStore`** (`rust/crates/mastercoin-wire/`): non-normalizing canonical replay keys, WOTS+ / `HashMerkle` leaf-reuse guards, OS-locked WAL integrity, and network/key-rotation domain separation.
 
 ### Known Open Gates (Out-of-Scope to Re-Report)
 
