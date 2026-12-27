@@ -228,15 +228,18 @@ pub fn musig2_generate_nonce(
         ));
     }
     let mut sk_bytes = signer_sk.to_be_bytes();
+    let mut os_rand = [0u8; 32];
+    crate::dleq::fill_os_random(&mut os_rand);
     let t_bytes = adaptor_point_t.to_compressed_bytes();
     let k1_h = tagged_hash(
         b"MuSig/nonce/1",
-        &[nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
+        &[&os_rand, nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
     );
     let k2_h = tagged_hash(
         b"MuSig/nonce/2",
-        &[nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
+        &[&os_rand, nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
     );
+    zeroize_slice(&mut os_rand);
     zeroize_slice(&mut sk_bytes);
     let k1 = Scalar::from_be_bytes_mod_n(&k1_h);
     let k2 = Scalar::from_be_bytes_mod_n(&k2_h);
@@ -816,9 +819,9 @@ pub fn evm_depositor_verify_and_claim_btc(
             txout.script_pubkey_hex, expected_spk_hex
         )));
     }
-    if txout.value_sats < leg.funding_amount_sats {
+    if txout.value_sats != leg.funding_amount_sats {
         return Err(SwapError::InvalidProof(format!(
-            "BTC funding UTXO value {} sats < expected {} sats",
+            "BTC funding UTXO value {} sats != expected {} sats (exact BIP-341 sighash match required)",
             txout.value_sats, leg.funding_amount_sats
         )));
     }

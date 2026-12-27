@@ -4881,7 +4881,18 @@ impl TakerSwapClient {
 
         journal_rec.btc_claim_txid = Some(claim_broadcast.txid.clone());
         journal_rec.phase = SwapPhase::BtcClaimed;
-        journal_rec.secrets.zeroize_all();
+        // SWAP-C3: NEVER scrub recovery secrets (`adaptor_secret_be`, `xmr_view_sk_le`)
+        // at 0-conf! If the unconfirmed claim is evicted or raced by Maker's CSV refund,
+        // Taker needs `t` and `xmr_view_sk_le` to recover locked XMR. Only scrub once
+        // the claim is observed with >= 1 confirmation on-chain.
+        if params
+            .btc_rpc
+            .get_raw_transaction_confirmations_in_block(&claim_broadcast.txid, None)
+            .unwrap_or(0)
+            >= 1
+        {
+            journal_rec.secrets.zeroize_all();
+        }
         params.journal.save(&journal_rec)?;
 
         // Notify Maker of the broadcast claim txid (Maker verifies confs on-chain & sweeps XMR).
