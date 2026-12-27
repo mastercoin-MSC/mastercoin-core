@@ -345,6 +345,7 @@ fn dlc_cli_full_quorum_split_refund_and_equivocation_flow() {
     // 7. Oracles 0 and 2 attest "SPLIT"; combine into quorum scalar s
     let att0 = run_ok(&[
         "oracle-attest",
+        "--create-nonce-registry",
         "--wif",
         o0_wif,
         "--nonce-file",
@@ -356,6 +357,7 @@ fn dlc_cli_full_quorum_split_refund_and_equivocation_flow() {
     ]);
     let att2 = run_ok(&[
         "oracle-attest",
+        "--create-nonce-registry",
         "--wif",
         o2_wif,
         "--nonce-file",
@@ -559,8 +561,26 @@ fn dlc_cli_full_quorum_split_refund_and_equivocation_flow() {
     assert!(ref_final.contains("\"verified\":true"));
 
     // 10. Oracle equivocation slashing: o0 signs a conflicting outcome "BOB" -> extracts o0_secret!
+    // The guarded registry refuses the second outcome for the burned nonce (#482 SR-2);
+    // a rogue oracle bypassing its own registry (fresh explicit registry) still leaks.
+    let err_replay = run_err(&[
+        "oracle-attest",
+        "--wif",
+        o0_wif,
+        "--nonce-file",
+        o0_nonce_file.to_str().unwrap(),
+        "--announcement-file",
+        ann0_path.to_str().unwrap(),
+        "--outcome",
+        "BOB",
+    ]);
+    assert!(err_replay.contains("already burned"), "replay: {err_replay}");
+    let rogue_registry = dir.join("rogue-nonce-registry.wal");
     let att0_bad = run_ok(&[
         "oracle-attest",
+        "--create-nonce-registry",
+        "--nonce-registry",
+        rogue_registry.to_str().unwrap(),
         "--wif",
         o0_wif,
         "--nonce-file",
