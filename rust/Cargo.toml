@@ -23,6 +23,9 @@ members = [
     "crates/mastercoin-perps",
     "crates/mastercoin-badge",
 ]
+exclude = [
+    "crates/mastercoin-shielded/fuzz",
+]
 
 [workspace.package]
 version = "0.1.0"
