@@ -116,18 +116,26 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: phrase));
-                // Auto-clear clipboard after 60s if the secret phrase is still on it.
-                Timer(const Duration(seconds: 60), () async {
-                  try {
-                    final cur = await Clipboard.getData(Clipboard.kTextPlain);
-                    if (cur?.text == phrase) {
-                      await Clipboard.setData(const ClipboardData(text: ''));
-                    }
-                  } catch (_) {}
-                });
-                _showMsg('Copied recovery phrase (clipboard auto-clears in 60s).');
+              onPressed: () async {
+                HapticFeedback.mediumImpact();
+                final bridge = widget.controller.appleBridge;
+                if (bridge != null) {
+                  await bridge.copySecure(phrase, ttlSeconds: 60);
+                } else {
+                  await Clipboard.setData(ClipboardData(text: phrase));
+                  Timer(const Duration(seconds: 60), () async {
+                    try {
+                      final cur = await Clipboard.getData(Clipboard.kTextPlain);
+                      if (cur?.text == phrase) {
+                        await Clipboard.setData(const ClipboardData(text: ''));
+                      }
+                    } catch (_) {}
+                  });
+                }
+                if (mounted) {
+                  _showMsg(
+                      'Copied recovery phrase (local-only, auto-clears in 60s).');
+                }
               },
               child: const Text('Copy 24-Word Phrase'),
             ),
@@ -146,6 +154,14 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _passCtrl.clear();
     await widget.controller.unlockSavedVault(
       passphrase: pass,
+      poolAddr: _poolCtrl.text.trim(),
+      socks5Proxy: _socksCtrl.text.trim(),
+    );
+  }
+
+  Future<void> _handleBiometricUnlock() async {
+    HapticFeedback.lightImpact();
+    await widget.controller.unlockWithBiometrics(
       poolAddr: _poolCtrl.text.trim(),
       socks5Proxy: _socksCtrl.text.trim(),
     );
@@ -205,7 +221,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     final ctrl = widget.controller;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Mastercoin Mobile'),
+        title: const Text('Mastercoin'),
         actions: [
           IconButton(
             tooltip: 'Toggle Dark/Light Theme',
@@ -346,6 +362,17 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 ],
               ),
               const SizedBox(height: 16),
+              if (_mode == 0 && ctrl.biometricUnlockEnabled) ...[
+                FilledButton.icon(
+                  key: const Key('onboarding-biometric-unlock'),
+                  icon: Icon(ctrl.biometricsInfo.biometryType == 'faceId'
+                      ? Icons.face
+                      : Icons.fingerprint),
+                  label: Text('Unlock with ${ctrl.biometricsInfo.displayLabel}'),
+                  onPressed: _handleBiometricUnlock,
+                ),
+                const SizedBox(height: 10),
+              ],
               FilledButton.icon(
                 key: const Key('onboarding-submit'),
                 icon: Icon(_mode == 0
@@ -363,6 +390,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     : _mode == 1
                         ? _handleCreate
                         : _handleRestore,
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Experimental software — test on Signet/Stagenet first and back up your 24-word recovery phrase offline.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 11, color: Colors.grey),
               ),
             ],
           ),

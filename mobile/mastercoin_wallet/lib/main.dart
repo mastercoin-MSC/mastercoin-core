@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import 'ffi/mastercoin_ffi.dart';
+import 'platform/apple_native_bridge.dart';
 import 'screens/home_shell.dart';
 import 'screens/onboarding_screen.dart';
 import 'state/wallet_controller.dart';
@@ -13,13 +14,18 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final ffi = MastercoinFfi.open();
   final VaultStorage storage;
-  if (Platform.isIOS || Platform.isAndroid) {
+  if (Platform.isIOS || Platform.isAndroid || Platform.isMacOS) {
     storage = const PlatformSecureVaultStorage();
   } else {
     final homeDir = Platform.environment['HOME'] ?? Directory.systemTemp.path;
     storage = LocalFileVaultStorage(Directory('$homeDir/.mastercoin-mobile'));
   }
-  final controller = WalletController(ffi: ffi, storage: storage);
+  final appleBridge = AppleNativeBridge();
+  final controller = WalletController(
+    ffi: ffi,
+    storage: storage,
+    appleBridge: appleBridge,
+  );
   runApp(MastercoinMobileApp(controller: controller));
 }
 
@@ -45,7 +51,7 @@ class _MastercoinMobileAppState extends State<MastercoinMobileApp> {
       builder: (context, _) {
         final ctrl = widget.controller;
         return MaterialApp(
-          title: 'Mastercoin Mobile',
+          title: 'Mastercoin',
           debugShowCheckedModeBanner: false,
           theme: MastercoinTheme.light(),
           darkTheme: MastercoinTheme.dark(),

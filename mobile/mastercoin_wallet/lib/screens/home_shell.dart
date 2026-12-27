@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/wallet_models.dart';
 import '../state/wallet_controller.dart';
 import '../theme/mastercoin_theme.dart';
+import '../utils/msc_uri_parser.dart';
 import '../utils/qr_code.dart';
 import '../utils/wallet_format.dart';
 
@@ -46,12 +47,23 @@ class _HomeShellState extends State<HomeShell> {
   final _batcherSponsorValCtrl = TextEditingController(text: '50000');
   String? _batcherOutput;
 
-  // Backup controllers
+  // Backup & Biometric controllers
   final _bakPassCtrl = TextEditingController();
+  final _bioPassCtrl = TextEditingController();
   String? _backupOutput;
 
   @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_handleControllerUpdates);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _consumePendingUri();
+    });
+  }
+
+  @override
   void dispose() {
+    widget.controller.removeListener(_handleControllerUpdates);
     _sendDestCtrl.dispose();
     _sendAssetCtrl.dispose();
     _sendAmountCtrl.dispose();
@@ -66,10 +78,102 @@ class _HomeShellState extends State<HomeShell> {
     _batcherSponsorTxidCtrl.dispose();
     _batcherSponsorValCtrl.dispose();
     _bakPassCtrl.dispose();
+    _bioPassCtrl.dispose();
     super.dispose();
   }
 
-  void _copy(String text, String label) {
+  void _handleControllerUpdates() {
+    if (!mounted) return;
+    if (widget.controller.pendingPaymentUri != null) {
+      _consumePendingUri();
+    }
+  }
+
+  void _consumePendingUri() {
+    final raw = widget.controller.consumePendingPaymentUri();
+    if (raw == null || raw.isEmpty) return;
+    _applyScannedOrDeepLinkPayload(raw, source: 'payment link');
+  }
+
+  void _applyScannedOrDeepLinkPayload(String raw, {required String source}) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return;
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('mastercoin:') || lower.startsWith('bitcoin:')) {
+      try {
+        final parsed = parseMastercoinUri(trimmed);
+        if (parsed.address.isNotEmpty) {
+          _sendDestCtrl.text = parsed.address;
+          if (parsed.propertyId != null) {
+            _sendAssetCtrl.text = parsed.propertyId.toString();
+          }
+          if (parsed.amountAtomic != null) {
+            _sendAmountCtrl.text =
+                formatAtomicHuman(parsed.amountAtomic!.toInt());
+          }
+          if (parsed.message != null && parsed.message!.isNotEmpty) {
+            _sendMemoCtrl.text = parsed.message!;
+          } else if (parsed.label != null && parsed.label!.isNotEmpty) {
+            _sendMemoCtrl.text = parsed.label!;
+          }
+          _onDestChanged(parsed.address);
+          setState(() => _tab = 2);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Loaded $source into Send Studio.')),
+          );
+          return;
+        }
+      } on FormatException catch (e) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Rejected unsafe $source: ${e.message}'),
+            backgroundColor: MastercoinColors.dangerRed,
+          ),
+        );
+        return;
+      }
+    }
+    _sendDestCtrl.text = trimmed;
+    _onDestChanged(trimmed);
+    setState(() => _tab = 2);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Loaded address from $source into Send Studio.')),
+    );
+  }
+
+  Future<void> _handleScanQr() async {
+    HapticFeedback.lightImpact();
+    final bridge = widget.controller.appleBridge;
+    if (bridge == null) return;
+    try {
+      final scanned = await bridge.scanQrCode();
+      if (scanned != null && scanned.isNotEmpty && mounted) {
+        _applyScannedOrDeepLinkPayload(scanned, source: 'QR code');
+      }
+    } on PlatformException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.message ?? 'Camera QR scan unavailable.'),
+            backgroundColor: MastercoinColors.dangerRed,
+          ),
+        );
+      }
+    }
+  }
+
+  void _copy(String text, String label, {bool sensitive = false}) {
+    HapticFeedback.lightImpact();
+    final bridge = widget.controller.appleBridge;
+    if (sensitive && bridge != null) {
+      bridge.copySecure(text, ttlSeconds: 60);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content:
+                Text('Copied $label (local-only, auto-clears in 60s).')),
+      );
+      return;
+    }
     Clipboard.setData(ClipboardData(text: text));
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('Copied $label to clipboard.')),
@@ -118,73 +222,148 @@ class _HomeShellState extends State<HomeShell> {
       _buildSecurityAndContactsTab(ctrl, sess),
     ];
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Mastercoin Mobile'),
-        actions: [
-          IconButton(
-            tooltip: 'Toggle Theme',
-            icon: Icon(ctrl.darkMode ? Icons.light_mode : Icons.dark_mode),
-            onPressed: ctrl.toggleTheme,
-          ),
-          IconButton(
-            key: const Key('btn-lock-vault'),
-            tooltip: 'Lock Vault & Zeroize Keys',
-            icon: const Icon(Icons.lock),
-            onPressed: () {
-              setState(() => _backupOutput = null);
-              _bakPassCtrl.clear();
-              ctrl.lockVault();
-            },
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          if (ctrl.lastError != null)
-            MaterialBanner(
-              backgroundColor:
-                  MastercoinColors.dangerRed.withValues(alpha: 0.16),
-              content: Text(ctrl.lastError!),
-              actions: [
-                TextButton(
-                  onPressed: ctrl.clearMessages,
-                  child: const Text('Dismiss'),
-                ),
-              ],
-            )
-          else if (ctrl.lastNotice != null)
-            MaterialBanner(
-              backgroundColor:
-                  MastercoinColors.shieldedEmerald.withValues(alpha: 0.16),
-              content: Text(ctrl.lastNotice!),
-              actions: [
-                TextButton(
-                  onPressed: ctrl.clearMessages,
-                  child: const Text('OK'),
-                ),
-              ],
+    void selectTab(int idx) {
+      HapticFeedback.selectionClick();
+      setState(() {
+        if (_tab == 4 && idx != 4) {
+          _backupOutput = null;
+        }
+        _tab = idx;
+      });
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 840;
+        final isExtended = constraints.maxWidth >= 1060;
+
+        final mainColumn = Column(
+          children: [
+            if (ctrl.lastError != null)
+              MaterialBanner(
+                backgroundColor:
+                    MastercoinColors.dangerRed.withValues(alpha: 0.16),
+                content: Text(ctrl.lastError!),
+                actions: [
+                  TextButton(
+                    onPressed: ctrl.clearMessages,
+                    child: const Text('Dismiss'),
+                  ),
+                ],
+              )
+            else if (ctrl.lastNotice != null)
+              MaterialBanner(
+                backgroundColor:
+                    MastercoinColors.shieldedEmerald.withValues(alpha: 0.16),
+                content: Text(ctrl.lastNotice!),
+                actions: [
+                  TextButton(
+                    onPressed: ctrl.clearMessages,
+                    child: const Text('OK'),
+                  ),
+                ],
+              ),
+            Expanded(
+              child: isWide
+                  ? Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 880),
+                        child: pages[_tab],
+                      ),
+                    )
+                  : pages[_tab],
             ),
-          Expanded(child: pages[_tab]),
-        ],
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (idx) => setState(() {
-          if (_tab == 4 && idx != 4) {
-            _backupOutput = null;
-          }
-          _tab = idx;
-        }),
-        destinations: const [
-          NavigationDestination(
-              icon: Icon(Icons.account_balance_wallet), label: 'Home'),
-          NavigationDestination(icon: Icon(Icons.qr_code_2), label: 'Receive'),
-          NavigationDestination(icon: Icon(Icons.send), label: 'Send'),
-          NavigationDestination(icon: Icon(Icons.memory), label: 'QSB GPU'),
-          NavigationDestination(icon: Icon(Icons.security), label: 'Security'),
-        ],
-      ),
+          ],
+        );
+
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text('Mastercoin'),
+            actions: [
+              IconButton(
+                tooltip: 'Toggle Theme',
+                icon: Icon(ctrl.darkMode ? Icons.light_mode : Icons.dark_mode),
+                onPressed: ctrl.toggleTheme,
+              ),
+              IconButton(
+                key: const Key('btn-lock-vault'),
+                tooltip: 'Lock Vault & Zeroize Keys',
+                icon: const Icon(Icons.lock),
+                onPressed: () {
+                  HapticFeedback.mediumImpact();
+                  setState(() => _backupOutput = null);
+                  _bakPassCtrl.clear();
+                  _bioPassCtrl.clear();
+                  ctrl.lockVault();
+                },
+              ),
+            ],
+          ),
+          body: isWide
+              ? Row(
+                  children: [
+                    NavigationRail(
+                      key: const Key('desktop-nav-rail'),
+                      extended: isExtended,
+                      selectedIndex: _tab,
+                      onDestinationSelected: selectTab,
+                      leading: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Chip(
+                          avatar: const Icon(Icons.shield, size: 16),
+                          label: Text(isExtended ? 'PQ Vault' : 'PQ'),
+                        ),
+                      ),
+                      destinations: const [
+                        NavigationRailDestination(
+                          icon: Icon(Icons.account_balance_wallet),
+                          label: Text('Home'),
+                        ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.qr_code_2),
+                          label: Text('Receive'),
+                        ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.send),
+                          label: Text('Send'),
+                        ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.memory),
+                          label: Text('QSB GPU'),
+                        ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.security),
+                          label: Text('Security'),
+                        ),
+                      ],
+                    ),
+                    const VerticalDivider(width: 1),
+                    Expanded(child: mainColumn),
+                  ],
+                )
+              : mainColumn,
+          bottomNavigationBar: isWide
+              ? null
+              : NavigationBar(
+                  key: const Key('mobile-nav-bar'),
+                  selectedIndex: _tab,
+                  onDestinationSelected: selectTab,
+                  destinations: const [
+                    NavigationDestination(
+                        icon: Icon(Icons.account_balance_wallet),
+                        label: 'Home'),
+                    NavigationDestination(
+                        icon: Icon(Icons.qr_code_2), label: 'Receive'),
+                    NavigationDestination(
+                        icon: Icon(Icons.send), label: 'Send'),
+                    NavigationDestination(
+                        icon: Icon(Icons.memory), label: 'QSB GPU'),
+                    NavigationDestination(
+                        icon: Icon(Icons.security), label: 'Security'),
+                  ],
+                ),
+        );
+      },
     );
   }
 
@@ -534,9 +713,17 @@ class _HomeShellState extends State<HomeShell> {
                   controller: _sendDestCtrl,
                   onChanged: _onDestChanged,
                   maxLines: 2,
-                  decoration: const InputDecoration(
-                    labelText: 'Recipient (msc1…, qs1…, or bc1…)',
+                  decoration: InputDecoration(
+                    labelText: 'Recipient (msc1…, qs1…, bc1…, or mastercoin: URI)',
                     hintText: 'Auto-detects rail & quantum safety',
+                    suffixIcon: ctrl.biometricsInfo.hasCameraQr
+                        ? IconButton(
+                            key: const Key('btn-scan-qr'),
+                            tooltip: 'Scan Payment QR Code',
+                            icon: const Icon(Icons.qr_code_scanner),
+                            onPressed: _handleScanQr,
+                          )
+                        : null,
                   ),
                 ),
                 if (_destClassification != null) ...[
@@ -927,6 +1114,69 @@ class _HomeShellState extends State<HomeShell> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (ctrl.biometricsInfo.available)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(ctrl.biometricsInfo.biometryType == 'faceId'
+                          ? Icons.face
+                          : Icons.fingerprint),
+                      const SizedBox(width: 8),
+                      Text(
+                        '${ctrl.biometricsInfo.displayLabel} Quick Unlock',
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    ctrl.biometricUnlockEnabled
+                        ? 'Enabled: vault unlock credential is hardware-sealed in Apple Keychain (never synced to iCloud).'
+                        : 'Optional: seal your vault passphrase in Apple Keychain behind ${ctrl.biometricsInfo.displayLabel} (ThisDeviceOnly, never iCloud-synced).',
+                  ),
+                  const SizedBox(height: 10),
+                  if (!ctrl.biometricUnlockEnabled) ...[
+                    TextField(
+                      key: const Key('biometric-passphrase-input'),
+                      controller: _bioPassCtrl,
+                      obscureText: true,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      decoration: const InputDecoration(
+                        labelText: 'Confirm Vault Passphrase',
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      key: const Key('btn-enable-biometrics'),
+                      icon: Icon(ctrl.biometricsInfo.biometryType == 'faceId'
+                          ? Icons.face
+                          : Icons.fingerprint),
+                      label: Text('Enable ${ctrl.biometricsInfo.displayLabel}'),
+                      onPressed: () async {
+                        final p = _bioPassCtrl.text;
+                        _bioPassCtrl.clear();
+                        await ctrl.enableBiometricUnlock(p);
+                      },
+                    ),
+                  ] else
+                    OutlinedButton.icon(
+                      key: const Key('btn-disable-biometrics'),
+                      icon: const Icon(Icons.no_encryption_gmailerrorred),
+                      label:
+                          Text('Disable ${ctrl.biometricsInfo.displayLabel}'),
+                      onPressed: ctrl.disableBiometricUnlock,
+                    ),
+                ],
+              ),
+            ),
+          ),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -1005,9 +1255,19 @@ class _HomeShellState extends State<HomeShell> {
                     _backupOutput!,
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
-                  TextButton(
-                    onPressed: () => setState(() => _backupOutput = null),
-                    child: const Text('Clear Secret Display'),
+                  Row(
+                    children: [
+                      TextButton.icon(
+                        onPressed: () => _copy(_backupOutput!, 'secret backup',
+                            sensitive: true),
+                        icon: const Icon(Icons.copy, size: 16),
+                        label: const Text('Copy (60s local-only)'),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() => _backupOutput = null),
+                        child: const Text('Clear Secret Display'),
+                      ),
+                    ],
                   ),
                 ],
               ],

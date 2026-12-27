@@ -6,3 +6,8 @@ pubspec.lock
 .idea/
 .flutter-plugins
 .flutter-plugins-dependencies
+
+# Keep required Apple bundle manifests tracked despite root `*.plist` ignore.
+!ios/Runner/Info.plist
+!ios/Flutter/AppFrameworkInfo.plist
+!macos/Runner/Info.plist

@@ -178,6 +178,15 @@ class MastercoinFfi {
             ? 'mastercoin_mobile.dll'
             : 'libmastercoin_mobile.so';
 
+    if (Platform.isMacOS) {
+      // Inside a standalone Mastercoin.app bundle, load from Contents/Frameworks/.
+      final appFrameworks =
+          '${File(Platform.resolvedExecutable).parent.parent.path}/Frameworks/$libName';
+      if (File(appFrameworks).existsSync()) {
+        return MastercoinFfi(DynamicLibrary.open(appFrameworks));
+      }
+    }
+
     for (final candidate in [
       libName,
       '../../rust/target/release/$libName',
