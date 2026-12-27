@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mastercoin</string>
+    <string name="shortcut_send_short_label">Send Payment</string>
+    <string name="shortcut_send_long_label">Send Payment</string>
+    <string name="shortcut_send_disabled_message">Finish setting up your Mastercoin wallet first</string>
+    <string name="shortcut_receive_short_label">Receive Shielded</string>
+    <string name="shortcut_receive_long_label">Receive Shielded</string>
+    <string name="shortcut_receive_disabled_message">Finish setting up your Mastercoin wallet first</string>
+</resources>
