@@ -1,11 +1,17 @@
+import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from contrib.mastercoin.tools import signet_pq_try_it as tool
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import signet_pq_try_it as tool  # noqa: E402
 
 
 def _cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
@@ -266,6 +272,24 @@ class TestRepoAndCli(unittest.TestCase):
         self.assertTrue(res.ok, res.detail)
         self.assertEqual(seen_cmds[0][0], "/custom/bin/cargo.cmd")
         self.assertEqual(res.metrics["passed"], 1)
+
+    def test_default_http_fetch_rejects_non_https_and_oversized_response(self) -> None:
+        for bad_url in ("file:///etc/passwd", "http://faucet.mastercoin.org/", "ftp://example.com/a"):
+            with self.assertRaises(ValueError):
+                tool.default_http_fetch(bad_url)
+
+        class _OversizedResp:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, n=-1):
+                return b"x" * (tool.MAX_HTTP_RESPONSE_BYTES + 1)
+
+        with mock.patch.object(tool.urllib.request, "urlopen", return_value=_OversizedResp()):
+            with self.assertRaises(ValueError):
+                tool.default_http_fetch("https://faucet.mastercoin.org/")
 
 
 if __name__ == "__main__":

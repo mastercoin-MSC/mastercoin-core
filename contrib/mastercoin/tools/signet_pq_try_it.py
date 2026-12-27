@@ -52,6 +52,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -120,16 +121,26 @@ HttpFetchFn = Callable[[str, float], Tuple[int, str]]
 SubprocessRunFn = Callable[..., subprocess.CompletedProcess]
 
 
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB cap against unbounded response OOM
+
+
 def default_http_fetch(url: str, timeout_sec: float = 12.0) -> Tuple[int, str]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"refusing non-HTTPS URL: {url!r}")
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "mastercoin-signet-pq-try-it/1"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+            raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+                raise ValueError(f"HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit")
+            return int(resp.status), raw.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        raw = exc.read(MAX_HTTP_RESPONSE_BYTES + 1)[:MAX_HTTP_RESPONSE_BYTES]
+        body = raw.decode("utf-8", errors="replace")
         return int(exc.code), body
 
 
