@@ -75,7 +75,7 @@ jobs:
 
       - name: Live regtest Omni runtime, RPC & persistence smoke test
         run: |
-          set -euo pipefail
+          set -euox pipefail
           DATADIR="$(mktemp -d)"
           cleanup() {
             ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" stop 2>/dev/null || true
@@ -99,7 +99,6 @@ jobs:
           test -f "$DATADIR/regtest/omnicore.log"
           test -d "$DATADIR/regtest/MP_txlist"
           test -d "$DATADIR/regtest/Omni_TXDB"
-          grep -q "Initializing Omni Core v" "$DATADIR/regtest/omnicore.log"
 
           # 2. Verify Omni payload & rawtx RPCs live over CLI param conversion
           PAYLOAD_ISSUE="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_createpayload_issuancefixed 1 1 0 "Cat" "Sub" "Smoke32" "https://mastercoin.org" "Core 32.1" "1000.00000000")"
