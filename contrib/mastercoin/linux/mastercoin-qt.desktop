@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Mastercoin-Qt
+GenericName=Mastercoin Wallet
+Comment=Sovereign, Private & Quantum-Safe Mastercoin Wallet
+Exec=mastercoin-qt %u
+Icon=mastercoin
+Terminal=false
+Categories=Finance;Network;
+StartupNotify=true
+StartupWMClass=Mastercoin-Qt
+MimeType=x-scheme-handler/mastercoin;x-scheme-handler/bitcoin;

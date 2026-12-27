@@ -1,0 +1,33 @@
+[Unit]
+Description=Mastercoin Desktop (loopback-only managed wallet service)
+Documentation=https://github.com/mastercoin-MSC/mastercoin-core
+After=network.target
+
+[Service]
+ExecStart=%h/.local/bin/mastercoin-desktop --managed --listen 127.0.0.1:8080
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/share/mastercoin
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+
+[Install]
+WantedBy=default.target

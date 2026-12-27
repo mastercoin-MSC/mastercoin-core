@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Mastercoin Desktop
+GenericName=Mastercoin Wallet
+Comment=Sovereign, Private & Quantum-Safe Mastercoin Wallet
+Exec=mastercoin-desktop --managed --app-window --uri %u
+Icon=mastercoin
+Terminal=false
+Categories=Finance;Network;
+StartupNotify=true
+StartupWMClass=Mastercoin Desktop
+MimeType=x-scheme-handler/mastercoin;x-scheme-handler/bitcoin;
+Actions=SendUri;BrowserMode;
+
+[Desktop Action SendUri]
+Name=Open Payment URI
+Exec=mastercoin-desktop --managed --app-window --uri %u
+Icon=mastercoin
+
+[Desktop Action BrowserMode]
+Name=Open in Browser Mode
+Exec=mastercoin-desktop --managed --open
+Icon=mastercoin
