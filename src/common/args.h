@@ -56,6 +56,7 @@ enum class OptionsCategory {
     WALLET,
     WALLET_DEBUG_TEST,
     ZMQ,
+    OMNI,
     DEBUG_TEST,
     CHAINPARAMS,
     NODE_RELAY,

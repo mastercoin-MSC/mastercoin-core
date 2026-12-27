@@ -1,0 +1,142 @@
+name: Mastercoin Core 32.1 CMake CI
+
+on:
+  pull_request:
+    branches:
+      - port/core-v32.1
+  push:
+    branches:
+      - port/core-v32.1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mastercoin-32-1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    name: Linux CMake build + Freeze check + Omni unit & regtest smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify FREEZE-MANIFEST.md integrity
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor f0de87f040621468b956f01f526a43a010310501 HEAD
+          git diff --exit-code f160441ede13da4829ba1e32953bdd7f50f83e65 -- \
+            src/CMakeLists.txt src/omnicore/ \
+            ":(exclude)src/omnicore/test/**" ":(exclude)src/omnicore/doc/**" \
+            ":(exclude)src/omnicore/README.md" ":(exclude)src/omnicore/COPYING.md"
+          sed -n 's/^| `\(src[^`]*\)` | `\([0-9a-f]*\)` |.*/\2  \1/p' FREEZE-MANIFEST.md | sha256sum -c -
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache \
+            libboost-dev libevent-dev
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-32.1-nowallet-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/CMakeLists.txt', 'src/omnicore/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-32.1-nowallet-${{ runner.os }}-
+
+      - name: Configure & build bitcoind, bitcoin-cli, test_bitcoin (ENABLE_OMNI=ON, ENABLE_WALLET=OFF, ENABLE_IPC=OFF)
+        run: |
+          set -euo pipefail
+          ccache --max-size=2G
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DENABLE_IPC=OFF \
+            -DENABLE_OMNI=ON \
+            -DENABLE_WALLET=OFF \
+            -DBUILD_GUI=OFF \
+            -DBUILD_TESTS=ON \
+            -DBUILD_BENCH=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --target bitcoind bitcoin-cli test_bitcoin -j"$(nproc)"
+          ccache -s
+
+      - name: Run Omni Core unit test suites
+        run: |
+          set -euo pipefail
+          ./build/bin/test_bitcoin --run_test='omnicore_*' --report_level=short
+
+      - name: Live regtest Omni runtime, RPC & persistence smoke test
+        run: |
+          set -euox pipefail
+          DATADIR="$(mktemp -d)"
+          cleanup() {
+            ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" stop 2>/dev/null || true
+            sleep 1
+            rm -rf "$DATADIR"
+          }
+          trap cleanup EXIT
+
+          ./build/bin/bitcoind -regtest -datadir="$DATADIR" -daemon -server=1
+          for _ in $(seq 1 30); do
+            if ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getinfo >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          # 1. Verify Omni layer initialized, RPCs live, DBs & log created
+          INFO="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getinfo)"
+          echo "omni_getinfo (height 0): $INFO"
+          echo "$INFO" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["omnicoreversion"] == "0.12.0.1" and d["bitcoincoreversion"] == "32.1.0", d'
+          test -f "$DATADIR/regtest/omnicore.log"
+          test -d "$DATADIR/regtest/MP_txlist"
+          test -d "$DATADIR/regtest/Omni_TXDB"
+
+          # 2. Verify Omni payload & rawtx RPCs live over CLI param conversion
+          PAYLOAD_ISSUE="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_createpayload_issuancefixed 1 1 0 "Cat" "Sub" "Smoke32" "https://mastercoin.org" "Core 32.1" "1000.00000000")"
+          test -n "$PAYLOAD_ISSUE"
+          PAYLOAD_SEND="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_createpayload_simplesend 1 "1.25000000")"
+          test "$PAYLOAD_SEND" = "00000000000000010000000007735940"
+          echo "Simple send payload verified: $PAYLOAD_SEND"
+
+          # 3. Mine 105 regtest blocks and verify Omni block-connect hook tracks chain tip
+          MINER_ADDR="bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generatetoaddress 105 "$MINER_ADDR" >/dev/null
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
+
+          OMNI_BLOCK="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getinfo | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["block"])')"
+          echo "omni_getinfo.block after mining 105 blocks: $OMNI_BLOCK"
+          test "$OMNI_BLOCK" = "105"
+
+          HASH1="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
+          echo "Consensus hash @ 105: $HASH1"
+          echo "$HASH1" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["block"] == 105 and len(d["consensushash"]) == 64, d'
+
+          # 4. Verify clean shutdown & persistence reload across restart
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" stop
+          for _ in $(seq 1 30); do
+            if ! pgrep -f "$DATADIR" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          grep -q "Omni Core shutdown completed" "$DATADIR/regtest/omnicore.log"
+
+          ./build/bin/bitcoind -regtest -datadir="$DATADIR" -daemon -server=1
+          for _ in $(seq 1 30); do
+            if ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getinfo >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          HASH2="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
+          test "$HASH1" = "$HASH2"
+          echo "Core 32.1 Stage 2B unit + regtest Omni smoke & restart persistence PASSED!"

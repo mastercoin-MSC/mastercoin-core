@@ -746,6 +746,9 @@ std::string ArgsManager::GetHelpMessage() const
             case OptionsCategory::ZMQ:
                 usage += HelpMessageGroup("ZeroMQ notification options:");
                 break;
+            case OptionsCategory::OMNI:
+                usage += HelpMessageGroup("Omni Core options:");
+                break;
             case OptionsCategory::DEBUG_TEST:
                 usage += HelpMessageGroup("Debugging/Testing options:");
                 break;

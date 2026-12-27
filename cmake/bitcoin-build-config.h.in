@@ -36,6 +36,9 @@
    */
 #cmakedefine ENABLE_TRACING 1
 
+/* Define to 1 to enable Omni (Mastercoin) layer. */
+#cmakedefine ENABLE_OMNI 1
+
 /* Define to 1 to enable wallet functions. */
 #cmakedefine ENABLE_WALLET 1
 

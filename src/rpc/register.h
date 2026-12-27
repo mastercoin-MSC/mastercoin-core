@@ -22,6 +22,15 @@ void RegisterRawTransactionRPCCommands(CRPCTable &tableRPC);
 void RegisterSignMessageRPCCommands(CRPCTable&);
 void RegisterSignerRPCCommands(CRPCTable &tableRPC);
 void RegisterTxoutProofRPCCommands(CRPCTable&);
+#ifdef ENABLE_OMNI
+void RegisterOmniDataRetrievalRPCCommands(CRPCTable &tableRPC);
+#ifdef ENABLE_WALLET
+void RegisterOmniTransactionCreationRPCCommands(CRPCTable &tableRPC);
+#endif // ENABLE_WALLET
+void RegisterOmniPayloadCreationRPCCommands(CRPCTable &tableRPC);
+void RegisterOmniRawTransactionRPCCommands(CRPCTable &tableRPC);
+void RegisterOmniMiscRPCCommands(CRPCTable &tableRPC);
+#endif // ENABLE_OMNI
 
 static inline void RegisterAllCoreRPCCommands(CRPCTable &t)
 {
@@ -38,6 +47,15 @@ static inline void RegisterAllCoreRPCCommands(CRPCTable &t)
     RegisterSignerRPCCommands(t);
 #endif // ENABLE_EXTERNAL_SIGNER
     RegisterTxoutProofRPCCommands(t);
+#ifdef ENABLE_OMNI
+    RegisterOmniMiscRPCCommands(t);
+    RegisterOmniDataRetrievalRPCCommands(t);
+#ifdef ENABLE_WALLET
+    RegisterOmniTransactionCreationRPCCommands(t);
+#endif // ENABLE_WALLET
+    RegisterOmniPayloadCreationRPCCommands(t);
+    RegisterOmniRawTransactionRPCCommands(t);
+#endif // ENABLE_OMNI
 }
 
 #endif // BITCOIN_RPC_REGISTER_H

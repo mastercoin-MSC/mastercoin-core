@@ -139,6 +139,12 @@
 #include <zmq/zmqrpc.h>
 #endif
 
+#ifdef ENABLE_OMNI
+#include <omnicore/version.h>
+extern int mastercore_init(node::NodeContext&);
+extern int mastercore_shutdown();
+#endif
+
 #ifdef ENABLE_EMBEDDED_ASMAP
 #include <node/data/ip_asn.dat.h>
 #endif
@@ -392,6 +398,11 @@ void Shutdown(NodeContext& node)
     if (g_coin_stats_index) g_coin_stats_index.reset();
     DestroyAllBlockFilterIndexes();
     node.indexes.clear(); // all instances are nullptr now
+
+#ifdef ENABLE_OMNI
+    //! Omni Core shutdown (must run after FlushBackgroundCallbacks and before ResetCoinsViews)
+    mastercore_shutdown();
+#endif
 
     // Callbacks queued by this final chainstate flush will not run during shutdown
     if (node.chainman) {
@@ -659,6 +670,48 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     hidden_args.emplace_back("-zmqpubrawblockhwm=<n>");
     hidden_args.emplace_back("-zmqpubrawtxhwm=<n>");
     hidden_args.emplace_back("-zmqpubsequencehwm=<n>");
+#endif
+
+#ifdef ENABLE_OMNI
+    argsman.AddArg("-startclean", "Clear all persistence files on startup; triggers reparsing of Omni transactions (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omniprogressfrequency=<n>", "Time in seconds after which the initial scanning progress is reported (default: 30)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omniseedblockfilter", "Set skipping of blocks without Omni transactions during initial scan (default: 1)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omniskipstoringstate=<n>", "Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown) (default: 770000)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omnilogfile=<file>", "The path of the Omni log file (default: omnicore.log)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omnidebug=<category>", "Enable an Omni log category in addition to the compiled defaults, or \"all\" / \"none\"", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-autocommit", "Enable or disable broadcasting of transactions when creating Omni transactions (default: 1)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-overrideforcedshutdown", "Overwrite shutdown triggered by an Omni alert (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omnialertallowsender=<addr>", "Whitelist senders of Omni alerts (can be \"any\")", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omnialertignoresender=<addr>", "Ignore senders of Omni alerts", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omniactivationignoresender=<addr>", "Ignore senders of Omni feature activations", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omniactivationallowsender=<addr>", "Whitelist senders of Omni feature activations", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omnishowblockconsensushash=<n>", "Calculate and log the Omni consensus hash for the specified block", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omniuseragent", "Show Omni and Omni version in user agent string (default: 1)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omnisafeaddresses", "Enforce using Omni safe addresses over segwit and taproot (default: 1 on mainnet)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-experimental-btc-balances", "Enable experimental Omni BTC address balance indexing (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-disabledevmsc", "Disable Dev MSC credit calculation (default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OMNI);
+    argsman.AddArg("-disclaimer", "Explicitly show Qt disclaimer on startup (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+    argsman.AddArg("-omniuiwalletscope=<n>", "Max. transactions to show in trade and transaction history (default: 65535)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
+#else
+    hidden_args.emplace_back("-startclean");
+    hidden_args.emplace_back("-omniprogressfrequency=<n>");
+    hidden_args.emplace_back("-omniseedblockfilter");
+    hidden_args.emplace_back("-omniskipstoringstate=<n>");
+    hidden_args.emplace_back("-omnilogfile=<file>");
+    hidden_args.emplace_back("-omnidebug=<category>");
+    hidden_args.emplace_back("-autocommit");
+    hidden_args.emplace_back("-overrideforcedshutdown");
+    hidden_args.emplace_back("-omnialertallowsender=<addr>");
+    hidden_args.emplace_back("-omnialertignoresender=<addr>");
+    hidden_args.emplace_back("-omniactivationignoresender=<addr>");
+    hidden_args.emplace_back("-omniactivationallowsender=<addr>");
+    hidden_args.emplace_back("-omnishowblockconsensushash=<n>");
+    hidden_args.emplace_back("-omniuseragent");
+    hidden_args.emplace_back("-omnisafeaddresses");
+    hidden_args.emplace_back("-experimental-btc-balances");
+    hidden_args.emplace_back("-disabledevmsc");
+    hidden_args.emplace_back("-disclaimer");
+    hidden_args.emplace_back("-omniuiwalletscope=<n>");
 #endif
 
     argsman.AddArg("-checkblocks=<n>", strprintf("How many blocks to check at startup (default: %u, 0 = all)", DEFAULT_CHECKBLOCKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
@@ -1735,6 +1788,14 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return InitError(strprintf(_("User Agent comment (%s) contains unsafe characters."), cmt));
         uacomments.push_back(cmt);
     }
+#ifdef ENABLE_OMNI
+    if (args.GetBoolArg("-omniuseragent", true)) {
+        uacomments.emplace(uacomments.begin(), OMNI_CLIENT_NAME + ":" + OmniCoreVersion());
+        if (args.GetBoolArg("-experimental-btc-balances", false)) {
+            uacomments.push_back("bitcore");
+        }
+    }
+#endif
     strSubVersion = FormatSubVersion(UA_NAME, CLIENT_VERSION, uacomments);
     if (strSubVersion.size() > MAX_SUBVERSION_LENGTH) {
         return InitError(strprintf(_("Total length of network version string (%i) exceeds maximum length (%i). Reduce the number or size of uacomments."),
@@ -2006,6 +2067,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return false;
         }
     }
+
+#ifdef ENABLE_OMNI
+    if (mastercore_init(node) != 0) {
+        // mastercore_init() reports the reason via InitError()
+        return false;
+    }
+#endif
 
     // ********************************************************* Step 10: data directory maintenance
 
