@@ -28,6 +28,7 @@ pub mod private_link;
 pub mod omni_p2sh_leg;
 pub mod omni_p2sh_spend;
 pub mod pay_intent;
+pub mod rfq;
 pub mod safety_receipt;
 pub mod secp340;
 pub mod shielded_leg;
