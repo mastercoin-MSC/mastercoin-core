@@ -42,7 +42,8 @@ reviewed. You're welcome to say in the issue thread that you're working on
 something; it helps others coordinate, but it isn't a reservation — and the
 same goes for any maintainer or automated work you see on an issue: it stays
 open to everyone until a PR lands. Want to team up? Coordinate in the issue
-thread or Discussions before submitting.
+thread, in Discussions, or in `#contributors` on the official Mastercoin
+Discord (see *Where to ask* below) before submitting.
 
 Every PR gets CI on its exact head and an independent QA verdict with test
 counts, posted on the PR — the author doesn't grade their own work, and
@@ -335,14 +336,27 @@ Review club & dev calls
 - **Monthly PR review club:** a monthly thread in GitHub Discussions where
   contributors review open PRs together and learn the review process.
 - **Dev calls:** short developer calls will start once there are regular
-  outside contributors; they will be announced in Discussions.
+  outside contributors; they will be announced in Discussions and in
+  `#announcements` on the official Mastercoin Discord.
 
 Where to ask
 ------------
 
-All project communication happens in the open on GitHub so decisions and
-rationale stay searchable for future contributors (there is no separate IRC,
-Discord, or mailing list for this repository):
+Project decisions and rationale stay in the open on GitHub so they remain
+searchable for future contributors. The official Mastercoin Discord is the
+project's community and real-time coordination space; GitHub Issues and
+Discussions remain the searchable record for proposals, decisions, and
+rationale:
+
+- **Official Mastercoin Discord:**
+  [https://discord.gg/MDj3gHpMA9](https://discord.gg/MDj3gHpMA9) — a permanent
+  invite (never expires, unlimited uses) that lands in `#general`:
+  - **`#announcements`** — releases, live Signet/mainnet milestones,
+    security advisories (read-only)
+  - **`#general`** — introductions, protocol discussion, community Q&A
+  - **`#engineering`** — Mastercoin Core, Plonky3 STARK shielded transfers,
+    MCQR post-quantum signatures, trustless swaps, MCP & wallet tooling
+  - **`#contributors`** — onboarding, `good first issue` help, PR reviews
 
 - **Protocol review, v2 spec RFC critique, architecture Q&A & newcomer help:**
   [GitHub Discussions](https://github.com/mastercoin-MSC/mastercoin-core/discussions)
