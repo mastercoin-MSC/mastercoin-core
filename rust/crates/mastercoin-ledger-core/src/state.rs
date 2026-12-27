@@ -27,7 +27,7 @@ use crate::types::{
     SignatureVerifier, SignedExit, Transition, TransitionKind, TransitionReceipt, WalSink,
     EMPTY_LEAF, MAX_BATCH_ROOTS, MAX_BATCH_TRANSFERS, MAX_ENCRYPTED_MEMO_BYTES,
     MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_BATCH_PROOF_BYTES, MAX_STARK_PROOF_BYTES,
-    MIN_L1_CONFIRMATIONS, NOTE_TREE_DEPTH,
+    MIN_L1_CONFIRMATIONS, NOTE_TREE_CAPACITY, NOTE_TREE_DEPTH, NOTE_TREE_ENTRY_CAP,
 };
 use crate::wal::{WalBatchEntry, WalRecord};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -620,8 +620,38 @@ impl LedgerState {
         {
             return Err(LedgerError::DuplicateNoteCommitment);
         }
-        if self.note_count > (1u64 << NOTE_TREE_DEPTH) - 2 {
+        // Exit-guarantee capacity invariant:
+        // 1. Stop new Shield/Transfer entries once the tree reaches
+        //    `NOTE_TREE_ENTRY_CAP` so two-thirds of the tree remains
+        //    reserved for Unshields (strictly more than one exit per
+        //    live note even under worst-case fragmentation).
+        // 2. If repeated partial Unshields ever fill the entire tree
+        //    (`note_count > NOTE_TREE_CAPACITY - 2`), Unshield enters
+        //    terminal drain mode: it still verifies the STARK proof,
+        //    spends the nullifiers, and releases funds without inserting
+        //    new leaves, so shielded coins can NEVER be trapped.
+        if st.mode != PrivateDeltaMode::Unshield && self.note_count > NOTE_TREE_ENTRY_CAP - 2 {
             return Err(LedgerError::InvalidPrivateStatement);
+        }
+        let terminal_drain =
+            st.mode == PrivateDeltaMode::Unshield && self.note_count > NOTE_TREE_CAPACITY - 2;
+        if terminal_drain {
+            // Consensus zero-change enforcement: because terminal drain does
+            // not insert new leaves into the full tree, both outputs MUST be
+            // the canonical zero-value commitments bound to the spent
+            // nullifiers (`amount == 0`, `pk_hash == EMPTY_LEAF`, `salt == nf`).
+            // Combined with the STARK conservation & commitment constraints,
+            // this mathematically prevents partial Unshields from silently
+            // burning change.
+            let expected_cm0 =
+                private.terminal_drain_zero_commitment(self.network, st.asset, &st.nullifiers[0])?;
+            let expected_cm1 =
+                private.terminal_drain_zero_commitment(self.network, st.asset, &st.nullifiers[1])?;
+            validate_canonical_digest(&expected_cm0)?;
+            validate_canonical_digest(&expected_cm1)?;
+            if st.new_commitments[0] != expected_cm0 || st.new_commitments[1] != expected_cm1 {
+                return Err(LedgerError::InvalidPrivateStatement);
+            }
         }
         let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
         let tree_was_uninitialized = self.note_frontier.is_none();
@@ -658,20 +688,24 @@ impl LedgerState {
             }
         };
         private.verify_private_transfer(self.network, st, &pt.stark_proof)?;
-        self.insert_note(
-            private,
-            &mut frontier,
-            &empties,
-            self.note_count,
-            &st.new_commitments[0],
-        )?;
-        let new_root = self.insert_note(
-            private,
-            &mut frontier,
-            &empties,
-            self.note_count + 1,
-            &st.new_commitments[1],
-        )?;
+        let new_root = if terminal_drain {
+            current_root
+        } else {
+            self.insert_note(
+                private,
+                &mut frontier,
+                &empties,
+                self.note_count,
+                &st.new_commitments[0],
+            )?;
+            self.insert_note(
+                private,
+                &mut frontier,
+                &empties,
+                self.note_count + 1,
+                &st.new_commitments[1],
+            )?
+        };
         let record = WalRecord::PrivateTransferApplied {
             asset: st.asset,
             mode: st.mode,
@@ -690,17 +724,19 @@ impl LedgerState {
             self.empty_subtree_hashes = Some(empties);
             self.valid_merkle_roots.push_back(current_root);
         }
-        self.note_frontier = Some(frontier);
-        self.current_note_root = Some(new_root);
-        self.valid_merkle_roots.push_back(new_root);
-        while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
-            self.valid_merkle_roots.pop_front();
+        if !terminal_drain {
+            self.note_frontier = Some(frontier);
+            self.current_note_root = Some(new_root);
+            self.valid_merkle_roots.push_back(new_root);
+            while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
+                self.valid_merkle_roots.pop_front();
+            }
+            self.note_count += 2;
         }
         self.nullifiers.insert(st.nullifiers[0]);
         self.nullifiers.insert(st.nullifiers[1]);
         self.note_commitments.insert(st.new_commitments[0]);
         self.note_commitments.insert(st.new_commitments[1]);
-        self.note_count += 2;
         self.shielded_pool_supply.insert(st.asset, new_supply);
         if let Some((from, balance)) = debit {
             self.balances.insert((from, st.asset), balance);
@@ -813,7 +849,14 @@ impl LedgerState {
                 batch_cms.insert(*cm);
             }
         }
-        if self.note_count > (1u64 << NOTE_TREE_DEPTH) - 2 * inputs.len() as u64 {
+        let batch_leaves = 2u64.saturating_mul(inputs.len() as u64);
+        let has_non_unshield = inputs
+            .iter()
+            .any(|i| i.statement.mode != PrivateDeltaMode::Unshield);
+        if has_non_unshield && self.note_count > NOTE_TREE_ENTRY_CAP.saturating_sub(batch_leaves) {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
+        if self.note_count > NOTE_TREE_CAPACITY.saturating_sub(batch_leaves) {
             return Err(LedgerError::InvalidPrivateStatement);
         }
         let mut final_balances: BTreeMap<BalanceKey, Amount> = BTreeMap::new();
@@ -1365,8 +1408,29 @@ impl LedgerState {
                 {
                     return Err(LedgerError::DuplicateNoteCommitment);
                 }
-                if self.note_count > (1u64 << NOTE_TREE_DEPTH) - 2 {
+                if *mode != PrivateDeltaMode::Unshield
+                    && self.note_count > NOTE_TREE_ENTRY_CAP - 2
+                {
                     return Err(LedgerError::InvalidPrivateStatement);
+                }
+                let terminal_drain = *mode == PrivateDeltaMode::Unshield
+                    && self.note_count > NOTE_TREE_CAPACITY - 2;
+                if terminal_drain {
+                    let expected_cm0 = private.terminal_drain_zero_commitment(
+                        self.network,
+                        *asset,
+                        &nullifiers[0],
+                    )?;
+                    let expected_cm1 = private.terminal_drain_zero_commitment(
+                        self.network,
+                        *asset,
+                        &nullifiers[1],
+                    )?;
+                    validate_canonical_digest(&expected_cm0)?;
+                    validate_canonical_digest(&expected_cm1)?;
+                    if new_commitments[0] != expected_cm0 || new_commitments[1] != expected_cm1 {
+                        return Err(LedgerError::InvalidPrivateStatement);
+                    }
                 }
                 let (mut frontier, empties, current_root) = self.tree_snapshot(private)?;
                 let tree_was_uninitialized = self.note_frontier.is_none();
@@ -1401,20 +1465,24 @@ impl LedgerState {
                         (None, Some((to, new_balance)), new_supply)
                     }
                 };
-                self.insert_note(
-                    private,
-                    &mut frontier,
-                    &empties,
-                    self.note_count,
-                    &new_commitments[0],
-                )?;
-                let computed_root = self.insert_note(
-                    private,
-                    &mut frontier,
-                    &empties,
-                    self.note_count + 1,
-                    &new_commitments[1],
-                )?;
+                let computed_root = if terminal_drain {
+                    current_root
+                } else {
+                    self.insert_note(
+                        private,
+                        &mut frontier,
+                        &empties,
+                        self.note_count,
+                        &new_commitments[0],
+                    )?;
+                    self.insert_note(
+                        private,
+                        &mut frontier,
+                        &empties,
+                        self.note_count + 1,
+                        &new_commitments[1],
+                    )?
+                };
                 // A WAL whose stored root the verifier cannot reproduce
                 // could not have been produced by apply_transition.
                 if computed_root != *new_merkle_root {
@@ -1424,17 +1492,19 @@ impl LedgerState {
                     self.empty_subtree_hashes = Some(empties);
                     self.valid_merkle_roots.push_back(current_root);
                 }
-                self.note_frontier = Some(frontier);
-                self.current_note_root = Some(computed_root);
-                self.valid_merkle_roots.push_back(computed_root);
-                while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
-                    self.valid_merkle_roots.pop_front();
+                if !terminal_drain {
+                    self.note_frontier = Some(frontier);
+                    self.current_note_root = Some(computed_root);
+                    self.valid_merkle_roots.push_back(computed_root);
+                    while self.valid_merkle_roots.len() > MAX_HISTORICAL_MERKLE_ROOTS {
+                        self.valid_merkle_roots.pop_front();
+                    }
+                    self.note_count += 2;
                 }
                 self.nullifiers.insert(nullifiers[0]);
                 self.nullifiers.insert(nullifiers[1]);
                 self.note_commitments.insert(new_commitments[0]);
                 self.note_commitments.insert(new_commitments[1]);
-                self.note_count += 2;
                 self.shielded_pool_supply.insert(*asset, new_supply);
                 if let Some((from, balance)) = debit {
                     self.balances.insert((from, *asset), balance);
@@ -1685,6 +1755,25 @@ impl LedgerState {
         self.note_count
     }
 
+    /// True once `note_count` has reached `NOTE_TREE_ENTRY_CAP`: new `Shield`
+    /// and `Transfer` transitions are refused while `Unshield` exits remain
+    /// unconditionally open.
+    pub fn is_exit_only_mode(&self) -> bool {
+        self.note_count > NOTE_TREE_ENTRY_CAP - 2
+    }
+
+    /// True once the entire `2^NOTE_TREE_DEPTH` Merkle tree is full: `Unshield`
+    /// still executes in terminal drain mode without inserting new leaves.
+    pub fn is_terminal_drain_mode(&self) -> bool {
+        self.note_count > NOTE_TREE_CAPACITY - 2
+    }
+
+    /// Number of 2-leaf `Shield`/`Transfer` transactions remaining before the
+    /// pool enters exit-only mode.
+    pub fn remaining_entry_slots(&self) -> u64 {
+        NOTE_TREE_ENTRY_CAP.saturating_sub(self.note_count) / 2
+    }
+
     /// Current note-tree root; `None` until the first private transfer
     /// initializes the tree through a verifier.
     pub fn current_note_root(&self) -> Option<[u8; 32]> {
@@ -1719,6 +1808,94 @@ impl LedgerState {
             }
         }
     }
+}
+
+/// Pure, verifier-free wallet sync view extracted from a private-pool WAL
+/// snapshot (`privatepool-<blockhash>.dat`). Gives any wallet everything it
+/// needs to rebuild Merkle authentication paths and detect spent nullifiers
+/// before building an `Unshield` exit proof.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrivatePoolWalSync {
+    pub leaves: Vec<[u8; 32]>,
+    pub spent_nullifiers: BTreeSet<[u8; 32]>,
+    pub next_nonces: BTreeMap<AccountId, Nonce>,
+    pub latest_root: Option<[u8; 32]>,
+    pub exit_only_mode: bool,
+    pub terminal_drain_mode: bool,
+}
+
+/// Decode a framed ledger WAL (validating every record's framing, tag, and
+/// FNV-1a checksum; failing closed on truncation or corruption) and extract
+/// the ordered Merkle leaves, spent nullifier set, account nonces, and pool
+/// capacity mode for wallet exit synchronization.
+pub fn extract_private_pool_sync_from_wal(
+    wal_bytes: &[u8],
+) -> Result<PrivatePoolWalSync, LedgerError> {
+    let mut sync = PrivatePoolWalSync::default();
+    let mut offset = 0usize;
+    let mut note_count: u64 = 0;
+    while offset < wal_bytes.len() {
+        let (record, used) = WalRecord::decode(&wal_bytes[offset..])?;
+        if used == 0 {
+            return Err(LedgerError::WalTruncated);
+        }
+        match record {
+            WalRecord::TransferApplied { from, nonce, .. }
+            | WalRecord::ExitApplied { from, nonce, .. }
+            | WalRecord::PegOutApplied { from, nonce, .. } => {
+                sync.next_nonces.insert(from, nonce.saturating_add(1));
+            }
+            WalRecord::PrivateTransferApplied {
+                mode,
+                bound_account,
+                nullifiers,
+                new_commitments,
+                shield_nonce,
+                new_merkle_root,
+                ..
+            } => {
+                sync.spent_nullifiers.insert(nullifiers[0]);
+                sync.spent_nullifiers.insert(nullifiers[1]);
+                let terminal_drain =
+                    mode == PrivateDeltaMode::Unshield && note_count > NOTE_TREE_CAPACITY - 2;
+                if !terminal_drain {
+                    sync.leaves.push(new_commitments[0]);
+                    sync.leaves.push(new_commitments[1]);
+                    note_count = note_count.saturating_add(2);
+                }
+                sync.latest_root = Some(new_merkle_root);
+                if let (Some(from), Some(nonce)) = (bound_account, shield_nonce) {
+                    if mode == PrivateDeltaMode::Shield {
+                        sync.next_nonces.insert(from, nonce.saturating_add(1));
+                    }
+                }
+            }
+            WalRecord::PrivateBatchApplied {
+                entries,
+                new_merkle_root,
+                ..
+            } => {
+                for e in entries {
+                    sync.spent_nullifiers.insert(e.nullifiers[0]);
+                    sync.spent_nullifiers.insert(e.nullifiers[1]);
+                    sync.leaves.push(e.new_commitments[0]);
+                    sync.leaves.push(e.new_commitments[1]);
+                    note_count = note_count.saturating_add(2);
+                    if let (Some(from), Some(nonce)) = (e.bound_account, e.shield_nonce) {
+                        if e.mode == PrivateDeltaMode::Shield {
+                            sync.next_nonces.insert(from, nonce.saturating_add(1));
+                        }
+                    }
+                }
+                sync.latest_root = Some(new_merkle_root);
+            }
+            _ => {}
+        }
+        offset += used;
+    }
+    sync.exit_only_mode = note_count > NOTE_TREE_ENTRY_CAP - 2;
+    sync.terminal_drain_mode = note_count > NOTE_TREE_CAPACITY - 2;
+    Ok(sync)
 }
 #[cfg(test)]
 mod tests {
@@ -1915,5 +2092,564 @@ mod tests {
             LedgerState::replay(&forged),
             Err(LedgerError::AnchorStateMismatch)
         ));
+    }
+
+    struct AcceptPrivate;
+    impl PrivateProofVerifier for AcceptPrivate {
+        fn empty_merkle_root(&self, network: LedgerNetwork) -> [u8; 32] {
+            let mut cur = EMPTY_LEAF;
+            for lvl in 0..NOTE_TREE_DEPTH {
+                cur = self.hash_merkle_node(network, lvl as u8, &cur, &cur).unwrap();
+            }
+            cur
+        }
+        fn hash_merkle_node(
+            &self,
+            _network: LedgerNetwork,
+            level: u8,
+            left: &[u8; 32],
+            right: &[u8; 32],
+        ) -> Result<[u8; 32], LedgerError> {
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                // Keep every 4-byte word strictly < BABY_BEAR_P (top byte < 0x78).
+                out[i] = (left[i].wrapping_add(right[i]) ^ level.wrapping_add(i as u8)) & 0x3f;
+            }
+            if out == EMPTY_LEAF {
+                out[31] = 1;
+            }
+            Ok(out)
+        }
+        fn verify_private_transfer(
+            &self,
+            _network: LedgerNetwork,
+            _statement: &PrivateTransferStatement,
+            _proof_bytes: &[u8],
+        ) -> Result<(), LedgerError> {
+            Ok(())
+        }
+        fn terminal_drain_zero_commitment(
+            &self,
+            _network: LedgerNetwork,
+            asset: AssetId,
+            nullifier: &[u8; 32],
+        ) -> Result<[u8; 32], LedgerError> {
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                out[i] = (nullifier[i] ^ (asset as u8).wrapping_add(0x55).wrapping_add(i as u8)) & 0x3f;
+            }
+            if out == EMPTY_LEAF {
+                out[31] = 1;
+            }
+            Ok(out)
+        }
+    }
+
+    fn canonical_digest(seed: u8) -> [u8; 32] {
+        let mut d = [0u8; 32];
+        d[31] = seed.max(1);
+        d
+    }
+
+    /// Exit-guarantee invariant: once `note_count` reaches `NOTE_TREE_ENTRY_CAP`,
+    /// new Shield and Transfer entries are refused while Unshield exits remain
+    /// unconditionally open. Even if the full `2^NOTE_TREE_DEPTH` tree fills up,
+    /// Unshield enters terminal drain mode (no leaf insertion) and still exits
+    /// safely with full conservation, nullifier replay protection, settlement,
+    /// and deterministic WAL replay.
+    #[test]
+    fn exit_reserve_and_terminal_full_tree_unshield_never_trap_coins() {
+        let alice = [0x11u8; 33];
+        let asset = 1u32;
+        let mut state = LedgerState::with_network(LedgerNetwork::Regtest);
+        let mut wal = VecWal::default();
+
+        // Seed alice with 1_000 units and shield 500 units via normal path.
+        let dep = DepositProof {
+            deposit_id: [0x21; 36],
+            account: alice,
+            asset,
+            amount: 1_000,
+            l1_height: 100,
+            l1_confirmations: MIN_L1_CONFIRMATIONS,
+        };
+        struct AcceptDep;
+        impl DepositVerifier for AcceptDep {
+            fn verify_deposit(&self, _: &DepositProof) -> Result<(), LedgerError> {
+                Ok(())
+            }
+        }
+        state
+            .apply_transition_with_private(
+                &Transition::PegInCredit { proof: dep, exit_precommitment: None },
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            )
+            .expect("peg-in");
+
+        let (_, _, genesis_root) = state.tree_snapshot(&AcceptPrivate).expect("genesis root");
+        let shield_pt = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: 500,
+                bound_account: Some(alice),
+                merkle_root: genesis_root,
+                nullifiers: [canonical_digest(1), canonical_digest(2)],
+                new_commitments: [canonical_digest(3), canonical_digest(4)],
+            },
+            shield_auth: Some(crate::types::ShieldAuth {
+                from: alice,
+                nonce: 0,
+                signature: [0u8; 64],
+            }),
+            stark_proof: vec![0xAA; 16],
+            encrypted_memos: Vec::new(),
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PrivateTransfer(shield_pt),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            )
+            .expect("initial shield");
+        assert_eq!(state.shielded_supply(asset), 500);
+        assert_eq!(state.note_count(), 2);
+        assert!(!state.is_exit_only_mode());
+
+        // 1. Simulate reaching NOTE_TREE_ENTRY_CAP (exit-only reserve zone).
+        state.note_count = NOTE_TREE_ENTRY_CAP;
+        assert!(state.is_exit_only_mode());
+        assert!(!state.is_terminal_drain_mode());
+        let root_at_cap = state.current_note_root().expect("root");
+
+        // Shield must be refused without mutating state or WAL.
+        let wal_len_before = wal.records.len();
+        let blocked_shield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: 100,
+                bound_account: Some(alice),
+                merkle_root: root_at_cap,
+                nullifiers: [canonical_digest(10), canonical_digest(11)],
+                new_commitments: [canonical_digest(12), canonical_digest(13)],
+            },
+            shield_auth: Some(crate::types::ShieldAuth {
+                from: alice,
+                nonce: 1,
+                signature: [0u8; 64],
+            }),
+            stark_proof: vec![0xBB; 16],
+            encrypted_memos: Vec::new(),
+        };
+        assert_eq!(
+            state.apply_transition_with_private(
+                &Transition::PrivateTransfer(blocked_shield),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            ),
+            Err(LedgerError::InvalidPrivateStatement)
+        );
+        assert_eq!(wal.records.len(), wal_len_before);
+
+        // Transfer must also be refused in exit-only mode.
+        let blocked_transfer = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Transfer,
+                delta_amount: 0,
+                bound_account: None,
+                merkle_root: root_at_cap,
+                nullifiers: [canonical_digest(14), canonical_digest(15)],
+                new_commitments: [canonical_digest(16), canonical_digest(17)],
+            },
+            shield_auth: None,
+            stark_proof: vec![0xCC; 16],
+            encrypted_memos: Vec::new(),
+        };
+        assert_eq!(
+            state.apply_transition_with_private(
+                &Transition::PrivateTransfer(blocked_transfer),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            ),
+            Err(LedgerError::InvalidPrivateStatement)
+        );
+
+        // Unshield MUST still succeed in the exit-reserve zone!
+        let reserve_unshield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Unshield,
+                delta_amount: 200,
+                bound_account: Some(alice),
+                merkle_root: root_at_cap,
+                nullifiers: [canonical_digest(20), canonical_digest(21)],
+                new_commitments: [canonical_digest(22), canonical_digest(23)],
+            },
+            shield_auth: None,
+            stark_proof: vec![0xDD; 16],
+            encrypted_memos: Vec::new(),
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PrivateTransfer(reserve_unshield),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            )
+            .expect("unshield in exit-reserve zone must succeed");
+        assert_eq!(state.shielded_supply(asset), 300);
+        assert_eq!(state.note_count(), NOTE_TREE_ENTRY_CAP + 2);
+        assert_eq!(state.total_balances(asset) + state.shielded_supply(asset), state.reserve(asset));
+
+        // 2. Simulate completely full tree (NOTE_TREE_CAPACITY): terminal drain mode.
+        state.note_count = NOTE_TREE_CAPACITY;
+        assert!(state.is_terminal_drain_mode());
+        let root_full = state.current_note_root().expect("root at full capacity");
+
+        // Partial / non-canonical-commitment Unshield MUST be refused in terminal
+        // drain mode so change can NEVER be silently burned!
+        let partial_terminal_unshield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Unshield,
+                delta_amount: 100,
+                bound_account: Some(alice),
+                merkle_root: root_full,
+                nullifiers: [canonical_digest(30), canonical_digest(31)],
+                new_commitments: [canonical_digest(32), canonical_digest(33)],
+            },
+            shield_auth: None,
+            stark_proof: vec![0xEE; 16],
+            encrypted_memos: Vec::new(),
+        };
+        let wal_len_before_partial = wal.records.len();
+        assert_eq!(
+            state.apply_transition_with_private(
+                &Transition::PrivateTransfer(partial_terminal_unshield),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            ),
+            Err(LedgerError::InvalidPrivateStatement),
+            "partial / non-zero-output Unshield in terminal drain mode must be refused"
+        );
+        assert_eq!(wal.records.len(), wal_len_before_partial);
+        assert_eq!(state.shielded_supply(asset), 300);
+
+        // Full-note zero-output Unshield with canonical terminal_drain_zero_commitment
+        // outputs MUST succeed!
+        let nf0 = canonical_digest(30);
+        let nf1 = canonical_digest(31);
+        let cm0 = AcceptPrivate
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, asset, &nf0)
+            .expect("cm0");
+        let cm1 = AcceptPrivate
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, asset, &nf1)
+            .expect("cm1");
+        let terminal_unshield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Unshield,
+                delta_amount: 300,
+                bound_account: Some(alice),
+                merkle_root: root_full,
+                nullifiers: [nf0, nf1],
+                new_commitments: [cm0, cm1],
+            },
+            shield_auth: None,
+            stark_proof: vec![0xEE; 16],
+            encrypted_memos: Vec::new(),
+        };
+        let mut replay_state = state.clone();
+        state
+            .apply_transition_with_private(
+                &Transition::PrivateTransfer(terminal_unshield.clone()),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            )
+            .expect("terminal full-tree unshield must NEVER lock out");
+        assert_eq!(state.shielded_supply(asset), 0);
+        assert_eq!(state.note_count(), NOTE_TREE_CAPACITY);
+        assert_eq!(state.current_note_root(), Some(root_full));
+        assert_eq!(state.total_balances(asset) + state.shielded_supply(asset), state.reserve(asset));
+
+        // Replay of the exact terminal Unshield WAL record must reproduce state byte-for-byte.
+        let last_record = wal.records.last().expect("terminal record");
+        replay_state
+            .apply_record(last_record, Some(&AcceptPrivate))
+            .expect("replay of terminal unshield record must succeed");
+        assert_eq!(
+            replay_state.state_commitment().expect("c1"),
+            state.state_commitment().expect("c2")
+        );
+
+        // Replaying the same nullifiers in terminal drain mode must be refused.
+        assert_eq!(
+            state.apply_transition_with_private(
+                &Transition::PrivateTransfer(terminal_unshield.clone()),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut wal,
+            ),
+            Err(LedgerError::NullifierAlreadySpent)
+        );
+
+        // L1 settlement of the terminal Unshield must also succeed and preserve conservation.
+        state
+            .settle_private_unshield(&terminal_unshield.statement, &mut wal)
+            .expect("settle terminal unshield");
+        assert_eq!(state.total_balances(asset) + state.shielded_supply(asset), state.reserve(asset));
+    }
+
+    #[test]
+    fn wal_sync_extractor_matches_state_and_fails_closed_on_corruption() {
+        let alice = [0x11u8; 33];
+        let asset = 1u32;
+        let mut state = LedgerState::with_network(LedgerNetwork::Regtest);
+        let mut wal_bytes = Vec::new();
+        struct ByteWal<'a>(&'a mut Vec<u8>);
+        impl WalSink for ByteWal<'_> {
+            fn append(&mut self, record: &WalRecord) -> Result<(), LedgerError> {
+                self.0.extend_from_slice(&record.encode()?);
+                Ok(())
+            }
+        }
+        struct AcceptDep;
+        impl DepositVerifier for AcceptDep {
+            fn verify_deposit(&self, _: &DepositProof) -> Result<(), LedgerError> {
+                Ok(())
+            }
+        }
+        let dep = DepositProof {
+            deposit_id: [0x44; 36],
+            account: alice,
+            asset,
+            amount: 500,
+            l1_height: 10,
+            l1_confirmations: MIN_L1_CONFIRMATIONS,
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PegInCredit { proof: dep, exit_precommitment: None },
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            )
+            .expect("peg-in");
+        let (_, _, root0) = state.tree_snapshot(&AcceptPrivate).expect("root0");
+        let shield_pt = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: 500,
+                bound_account: Some(alice),
+                merkle_root: root0,
+                nullifiers: [canonical_digest(41), canonical_digest(42)],
+                new_commitments: [canonical_digest(43), canonical_digest(44)],
+            },
+            shield_auth: Some(crate::types::ShieldAuth {
+                from: alice,
+                nonce: 0,
+                signature: [0u8; 64],
+            }),
+            stark_proof: vec![1u8; 8],
+            encrypted_memos: Vec::new(),
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PrivateTransfer(shield_pt),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            )
+            .expect("shield");
+
+        let sync = extract_private_pool_sync_from_wal(&wal_bytes).expect("extract sync");
+        assert_eq!(sync.leaves, vec![canonical_digest(43), canonical_digest(44)]);
+        assert_eq!(sync.leaves.len() as u64, state.note_count());
+        assert_eq!(sync.latest_root, state.current_note_root());
+        assert!(sync.spent_nullifiers.contains(&canonical_digest(41)));
+        assert!(sync.spent_nullifiers.contains(&canonical_digest(42)));
+        assert_eq!(sync.next_nonces.get(&alice), Some(&1));
+        assert!(!sync.exit_only_mode);
+        assert!(!sync.terminal_drain_mode);
+
+        // Truncated WAL must fail closed.
+        let truncated = &wal_bytes[..wal_bytes.len() - 1];
+        assert!(extract_private_pool_sync_from_wal(truncated).is_err());
+
+        // Corrupted checksum byte must fail closed.
+        let mut corrupted = wal_bytes.clone();
+        *corrupted.last_mut().unwrap() ^= 0x01;
+        assert!(extract_private_pool_sync_from_wal(&corrupted).is_err());
+    }
+
+    #[test]
+    fn private_batch_respects_exit_reserve_and_wal_sync_tracks_batch_records() {
+        impl PrivateBatchVerifier for AcceptPrivate {
+            fn verify_private_batch(
+                &self,
+                _network: LedgerNetwork,
+                _roots: &[[u8; 32]],
+                _statements: &[PrivateTransferStatement],
+                _stark_proof: &[u8],
+            ) -> Result<(), LedgerError> {
+                Ok(())
+            }
+        }
+        struct ByteWal<'a>(&'a mut Vec<u8>);
+        impl WalSink for ByteWal<'_> {
+            fn append(&mut self, record: &WalRecord) -> Result<(), LedgerError> {
+                self.0.extend_from_slice(&record.encode()?);
+                Ok(())
+            }
+        }
+        struct AcceptDep;
+        impl DepositVerifier for AcceptDep {
+            fn verify_deposit(&self, _: &DepositProof) -> Result<(), LedgerError> {
+                Ok(())
+            }
+        }
+
+        let alice = [0x22u8; 33];
+        let asset = 1u32;
+        let mut state = LedgerState::with_network(LedgerNetwork::Regtest);
+        let mut wal_bytes = Vec::new();
+        let dep = DepositProof {
+            deposit_id: [0x55; 36],
+            account: alice,
+            asset,
+            amount: 1_000,
+            l1_height: 10,
+            l1_confirmations: MIN_L1_CONFIRMATIONS,
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PegInCredit { proof: dep, exit_precommitment: None },
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            )
+            .expect("peg-in");
+
+        // Apply a valid Shield batch and verify WAL sync tracks batch leaves/nullifiers/nonce/root.
+        let (_, _, root0) = state.tree_snapshot(&AcceptPrivate).expect("root0");
+        let shield_batch = PrivateTransferBatch {
+            roots: vec![root0],
+            entries: vec![crate::PrivateBatchEntry {
+                asset,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: 600,
+                bound_account: Some(alice),
+                root_idx: 0,
+                nullifiers: [canonical_digest(51), canonical_digest(52)],
+                new_commitments: [canonical_digest(53), canonical_digest(54)],
+                shield_auth: Some(crate::types::ShieldAuth {
+                    from: alice,
+                    nonce: 0,
+                    signature: [0u8; 64],
+                }),
+                encrypted_memos: Vec::new(),
+            }],
+            stark_proof: vec![0xAA; 16],
+        };
+        state
+            .apply_private_batch(&shield_batch, &AcceptSigs, &AcceptPrivate, &mut ByteWal(&mut wal_bytes))
+            .expect("initial shield batch");
+
+        let sync = extract_private_pool_sync_from_wal(&wal_bytes).expect("extract sync");
+        assert_eq!(sync.leaves, vec![canonical_digest(53), canonical_digest(54)]);
+        assert!(sync.spent_nullifiers.contains(&canonical_digest(51)));
+        assert!(sync.spent_nullifiers.contains(&canonical_digest(52)));
+        assert_eq!(sync.next_nonces.get(&alice), Some(&1));
+        assert_eq!(sync.latest_root, state.current_note_root());
+
+        // Move note_count to NOTE_TREE_ENTRY_CAP: non-Unshield batch MUST be refused,
+        // while a pure Unshield batch in the exit-only reserve zone MUST still succeed.
+        state.note_count = NOTE_TREE_ENTRY_CAP;
+        let root_cap = state.current_note_root().expect("root_cap");
+
+        let blocked_shield_batch = PrivateTransferBatch {
+            roots: vec![root_cap],
+            entries: vec![crate::PrivateBatchEntry {
+                asset,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: 100,
+                bound_account: Some(alice),
+                root_idx: 0,
+                nullifiers: [canonical_digest(61), canonical_digest(62)],
+                new_commitments: [canonical_digest(63), canonical_digest(64)],
+                shield_auth: Some(crate::types::ShieldAuth {
+                    from: alice,
+                    nonce: 1,
+                    signature: [0u8; 64],
+                }),
+                encrypted_memos: Vec::new(),
+            }],
+            stark_proof: vec![0xBB; 16],
+        };
+        assert_eq!(
+            state.apply_private_batch(
+                &blocked_shield_batch,
+                &AcceptSigs,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            ),
+            Err(LedgerError::InvalidPrivateStatement)
+        );
+
+        let allowed_unshield_batch = PrivateTransferBatch {
+            roots: vec![root_cap],
+            entries: vec![crate::PrivateBatchEntry {
+                asset,
+                mode: PrivateDeltaMode::Unshield,
+                delta_amount: 200,
+                bound_account: Some(alice),
+                root_idx: 0,
+                nullifiers: [canonical_digest(71), canonical_digest(72)],
+                new_commitments: [canonical_digest(73), canonical_digest(74)],
+                shield_auth: None,
+                encrypted_memos: Vec::new(),
+            }],
+            stark_proof: vec![0xCC; 16],
+        };
+        state
+            .apply_private_batch(
+                &allowed_unshield_batch,
+                &AcceptSigs,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            )
+            .expect("pure Unshield batch must succeed in exit-only reserve zone");
     }
 }

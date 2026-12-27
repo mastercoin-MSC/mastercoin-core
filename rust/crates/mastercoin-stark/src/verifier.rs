@@ -7,11 +7,11 @@ use crate::air::TransferAir;
 use crate::config::{verifier_config, StarkProof, Val};
 use crate::digest::StarkDigest;
 use crate::params::{private_transfers_activated, EXPECTED_PROOF_DEGREE_BITS};
-use crate::poseidon2::{empty_root, hash_merkle_digest};
+use crate::poseidon2::{empty_root, hash_merkle_digest, hash_note};
 use crate::public_inputs::{build_public_inputs, validate_statement_shape};
 use bincode::Options;
 use mastercoin_ledger_core::{
-    LedgerError, LedgerNetwork, PrivateProofVerifier, PrivateTransferStatement,
+    AssetId, LedgerError, LedgerNetwork, PrivateProofVerifier, PrivateTransferStatement,
     MAX_STARK_PROOF_BYTES,
 };
 
@@ -116,5 +116,15 @@ impl PrivateProofVerifier for Plonky3PrivateVerifier {
         stark_proof: &[u8],
     ) -> Result<(), LedgerError> {
         verify_stark_proof(network, statement, stark_proof)
+    }
+
+    fn terminal_drain_zero_commitment(
+        &self,
+        network: LedgerNetwork,
+        asset: AssetId,
+        nullifier: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        let salt = StarkDigest::from_bytes(nullifier)?;
+        Ok(hash_note(network, asset, 0, &StarkDigest::zero(), &salt).to_bytes())
     }
 }

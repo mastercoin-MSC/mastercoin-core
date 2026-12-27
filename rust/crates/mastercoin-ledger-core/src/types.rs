@@ -46,6 +46,17 @@ pub const MESSAGE_TAG_SHIELD: u8 = 0x04;
 pub const BABY_BEAR_P: u32 = 0x7800_0001;
 /// Depth of the note-commitment Merkle tree (`2^20` leaves, spec §1.2).
 pub const NOTE_TREE_DEPTH: usize = 20;
+/// Total leaf capacity of the note-commitment Merkle tree (`1_048_576`).
+pub const NOTE_TREE_CAPACITY: u64 = 1u64 << NOTE_TREE_DEPTH;
+/// Entry cap for `Shield` and `Transfer` transitions (`349_524` leaves, even).
+///
+/// Reserving the remaining two-thirds of the tree (`699_052` leaves =
+/// `349_526` 2-leaf `Unshield` transitions) guarantees that even if every
+/// single leaf ever inserted were a distinct live note, every holder still
+/// has room to exit with change. Beyond `NOTE_TREE_CAPACITY`, `Unshield`
+/// enters terminal drain mode (skipping leaf insertion) so exiting can
+/// never be locked out under any sequence of operations.
+pub const NOTE_TREE_ENTRY_CAP: u64 = (NOTE_TREE_CAPACITY / 3) & !1;
 /// Historical Merkle roots a proof may reference (spec §2.1).
 pub const MAX_HISTORICAL_MERKLE_ROOTS: usize = 128;
 /// Intake cap for one STARK proof blob: 256 KiB (spec §2.3; raised
@@ -542,6 +553,24 @@ pub trait PrivateProofVerifier {
         statement: &PrivateTransferStatement,
         stark_proof: &[u8],
     ) -> Result<(), LedgerError>;
+    /// Canonical zero-value note commitment bound to `nullifier` for
+    /// terminal full-tree `Unshield` drain mode (`amount == 0`,
+    /// `pk_hash == EMPTY_LEAF`, `salt == nullifier`). Consensus requires
+    /// `new_commitments[i] == terminal_drain_zero_commitment(network, asset, &nullifiers[i])`
+    /// whenever `note_count > NOTE_TREE_CAPACITY - 2`, mathematically
+    /// guaranteeing that both outputs carry zero value so change can
+    /// never be silently burned when the tree stops inserting leaves.
+    ///
+    /// Fails closed by default so verifiers that do not implement note
+    /// commitment hashing cannot admit terminal drains.
+    fn terminal_drain_zero_commitment(
+        &self,
+        _network: LedgerNetwork,
+        _asset: AssetId,
+        _nullifier: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        Err(LedgerError::InvalidPrivateStatement)
+    }
 }
 
 /// Batch STARK evidence (slice 2A-1): one proof attesting every
