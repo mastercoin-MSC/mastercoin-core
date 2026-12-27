@@ -46,6 +46,7 @@ pub mod surjection;
 pub mod swap_lock;
 pub mod timing;
 pub mod triptych;
+pub mod vault_tx;
 pub mod wal;
 pub mod wallet_daemon;
 pub mod wallet_store;
