@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Offline Mastercoin / Omni Class C Transaction & Payload Decoder CLI.
+
+Zero-dependency stdlib Python 3.9+ tool that decodes:
+  1. Raw Mastercoin/Omni payloads (`ver || type || ...`), with or without `"omni"` prefix.
+  2. Bitcoin Class C `OP_RETURN` `scriptPubKey`s (`6a <minimal push> "omni" ...`),
+     enforcing Bitcoin Core <= 83-byte standardness and minimal push rules.
+  3. Full serialized Bitcoin transactions (legacy or SegWit BIP-144), extracting
+     the Class C `OP_RETURN` payload AND computing `omnicored`'s exact Class C
+     recipient reference output (`highest-vout` spendable non-OP_RETURN output,
+     explicitly skipping `ExodusAddress` mainnet/testnet P2PKH scripts) so
+     wallet builders immediately spot misrouted change outputs.
+
+Supported Mastercoin/Omni message types:
+  - Type 0  (SimpleSend; v0 standard + v1 reversible)
+  - Type 3  (SendToOwners; v0 & v1)
+  - Type 4  (SendAll)
+  - Type 7  (SendToMany — with Class C <= 7 receiver / 80-byte check)
+  - Type 20 (DEx Sell Offer), Type 22 (DEx Accept)
+  - Type 25 (MetaDEx Trade), Type 26/27/28 (MetaDEx Cancel)
+  - Type 55 (Grant Tokens), Type 56 (Revoke Tokens)
+  - Type 200 (AnyData — auto-identifies MCPP1, MCPR1, DCAN, MCQR, MCVT)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+MAX_CLASS_C_SCRIPT_BYTES = 83
+MAX_CLASS_C_DATA_BYTES = 80
+
+EXODUS_MAINNET_SPK = bytes.fromhex("76a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac")
+EXODUS_TESTNET_SPK = bytes.fromhex("76a914643ce12b1590633077b8620316f43a9362ef18e588ac")
+EXODUS_SPKS = {EXODUS_MAINNET_SPK, EXODUS_TESTNET_SPK}
+
+
+def _parse_hex(raw: str) -> bytes:
+    s = raw.strip()
+    if s.lower().startswith("0x"):
+        s = s[2:]
+    if not s or len(s) % 2 != 0:
+        raise ValueError("expected non-empty even-length hex string")
+    try:
+        return bytes.fromhex(s)
+    except ValueError as exc:
+        raise ValueError(f"invalid hex: {exc}") from exc
+
+
+def unwrap_class_c_script(script: bytes) -> Tuple[bytes, bool]:
+    """Unwrap a Bitcoin OP_RETURN Class C scriptPubKey -> (payload_after_omni, is_standard)."""
+    if len(script) < 2 or script[0] != 0x6A:
+        raise ValueError("scriptPubKey does not start with OP_RETURN (0x6a)")
+    is_standard = len(script) <= MAX_CLASS_C_SCRIPT_BYTES
+    push = script[1]
+    if 1 <= push <= 75:
+        data_start = 2
+        push_len = push
+    elif push == 0x4C:
+        if len(script) < 3:
+            raise ValueError("truncated OP_PUSHDATA1")
+        push_len = script[2]
+        if push_len < 76:
+            raise ValueError("non-minimal OP_PUSHDATA1 in Class C scriptPubKey")
+        data_start = 3
+    elif push == 0x4D:
+        if len(script) < 4:
+            raise ValueError("truncated OP_PUSHDATA2")
+        push_len = struct.unpack_from("<H", script, 2)[0]
+        if push_len < 256:
+            raise ValueError("non-minimal OP_PUSHDATA2 in Class C scriptPubKey")
+        data_start = 4
+    else:
+        raise ValueError(f"unsupported OP_RETURN push opcode: 0x{push:02x}")
+
+    if data_start + push_len != len(script):
+        raise ValueError("trailing or truncated bytes in OP_RETURN push")
+
+    data = script[data_start:]
+    if not data.startswith(b"omni"):
+        raise ValueError("OP_RETURN data does not begin with 'omni' magic")
+    return data[4:], is_standard
+
+
+def _classify_anydata(body: bytes) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"anydata_bytes": len(body), "anydata_hex": body.hex()}
+    if body.startswith(b"MCPP1") and len(body) == 76:
+        ver = body[5]
+        epoch, = struct.unpack_from(">Q", body, 6)
+        state_root = body[14:46].hex()
+        mark_price, vault_res, ins_fund, acct_cnt, fee_bps = struct.unpack_from(">QQQIH", body, 46)
+        out["subprotocol"] = "MCPP1"
+        out["decoded"] = {
+            "version": ver,
+            "epoch": epoch,
+            "state_root_hex": state_root,
+            "mark_price_e8": mark_price,
+            "vault_reserves_atomic": vault_res,
+            "insurance_fund_atomic": ins_fund,
+            "account_count": acct_cnt,
+            "protocol_fee_bps": fee_bps,
+        }
+    elif body.startswith(b"MCPR1") and len(body) == 72:
+        ver = body[5]
+        prop_id, epoch, l1_circ, offchain = struct.unpack_from(">IQQQ", body, 6)
+        expiry = int.from_bytes(body[34:40], "big")
+        digest = body[40:72].hex()
+        out["subprotocol"] = "MCPR1"
+        out["decoded"] = {
+            "version": ver,
+            "property_id": prop_id,
+            "epoch": epoch,
+            "l1_circulating_atomic": l1_circ,
+            "offchain_reserves_atomic": offchain,
+            "expiry_unix": expiry,
+            "attestation_digest_hex": digest,
+        }
+    elif body.startswith(b"DCAN") and len(body) == 65:
+        ver = body[4]
+        epoch_seq, entry_cnt = struct.unpack_from(">QI", body, 5)
+        out["subprotocol"] = "DCAN"
+        out["decoded"] = {
+            "version": ver,
+            "epoch_seq": epoch_seq,
+            "entry_count": entry_cnt,
+            "merkle_root_hex": body[17:49].hex(),
+            "profile_digest_hex": body[49:65].hex(),
+        }
+    elif body.startswith(b"MCQR") and len(body) == 38:
+        out["subprotocol"] = "MCQR"
+        out["decoded"] = {
+            "version": body[4],
+            "scheme": body[5],
+            "pq_root_hex": body[6:38].hex(),
+        }
+    elif body.startswith(b"MCVT") and len(body) >= 6:
+        out["subprotocol"] = "MCVT"
+        out["decoded"] = {
+            "version": body[4],
+            "opcode": body[5],
+        }
+    return out
+
+
+def decode_omni_payload(payload: bytes) -> Dict[str, Any]:
+    """Decode a raw Mastercoin/Omni payload (without leading 'omni' prefix)."""
+    if len(payload) < 4:
+        raise ValueError(f"payload too short ({len(payload)} bytes; need >= 4)")
+    ver, tx_type = struct.unpack_from(">HH", payload, 0)
+    body = payload[4:]
+    res: Dict[str, Any] = {
+        "version": ver,
+        "type_id": tx_type,
+        "payload_bytes": len(payload),
+        "fits_class_c_80b": (len(payload) + 4) <= MAX_CLASS_C_DATA_BYTES,
+    }
+
+    if tx_type == 0:
+        if ver == 0:
+            if len(body) != 12:
+                raise ValueError(f"SimpleSend v0 expects 12 body bytes, got {len(body)}")
+            prop_id, amount = struct.unpack(">IQ", body)
+            res.update({"type_name": "SimpleSend", "property_id": prop_id, "amount": amount})
+        elif ver == 1:
+            if len(body) != 16:
+                raise ValueError(f"SimpleSendReversible v1 expects 16 body bytes, got {len(body)}")
+            prop_id, amount, window = struct.unpack(">IQI", body)
+            res.update(
+                {
+                    "type_name": "SimpleSendReversible",
+                    "property_id": prop_id,
+                    "amount": amount,
+                    "window_blocks": window,
+                }
+            )
+        else:
+            raise ValueError(f"unsupported SimpleSend version {ver}")
+    elif tx_type == 3:
+        if ver == 0 and len(body) == 12:
+            prop_id, amount = struct.unpack(">IQ", body)
+            res.update({"type_name": "SendToOwners", "property_id": prop_id, "amount": amount})
+        elif ver == 1 and len(body) == 16:
+            prop_id, amount, dist_prop = struct.unpack(">IQI", body)
+            res.update(
+                {
+                    "type_name": "SendToOwners",
+                    "property_id": prop_id,
+                    "amount": amount,
+                    "distribution_property": dist_prop,
+                }
+            )
+        else:
+            raise ValueError(f"invalid SendToOwners (ver={ver}, body={len(body)} B)")
+    elif tx_type == 4:
+        if ver != 0 or len(body) != 1:
+            raise ValueError("SendAll expects ver=0 and 1-byte ecosystem")
+        res.update({"type_name": "SendAll", "ecosystem": body[0]})
+    elif tx_type == 7:
+        if ver != 0 or len(body) < 5:
+            raise ValueError("SendToMany expects ver=0 and >= 5 body bytes")
+        prop_id, count = struct.unpack_from(">IB", body, 0)
+        expected_len = 5 + count * 9
+        if len(body) != expected_len:
+            raise ValueError(f"SendToMany count={count} expects {expected_len} body bytes, got {len(body)}")
+        outputs = []
+        off = 5
+        for _ in range(count):
+            vout, amt = struct.unpack_from(">BQ", body, off)
+            outputs.append({"vout": vout, "amount": amt})
+            off += 9
+        res.update(
+            {
+                "type_name": "SendToMany",
+                "property_id": prop_id,
+                "receiver_count": count,
+                "outputs": outputs,
+                "exceeds_class_c_7_receiver_limit": count > 7,
+            }
+        )
+    elif tx_type == 20:
+        if ver == 1 and len(body) == 30:
+            prop, amt_sale, amt_des, time_lim, min_fee, sub = struct.unpack(">IQQBQB", body)
+            res.update(
+                {
+                    "type_name": "DexSell",
+                    "property_id": prop,
+                    "amount_for_sale": amt_sale,
+                    "amount_desired": amt_des,
+                    "time_limit": time_lim,
+                    "min_fee": min_fee,
+                    "sub_action": sub,
+                }
+            )
+        elif ver == 0 and len(body) == 29:
+            prop, amt_sale, amt_des, time_lim, min_fee = struct.unpack(">IQQBQ", body)
+            res.update(
+                {
+                    "type_name": "DexSell",
+                    "property_id": prop,
+                    "amount_for_sale": amt_sale,
+                    "amount_desired": amt_des,
+                    "time_limit": time_lim,
+                    "min_fee": min_fee,
+                }
+            )
+        else:
+            raise ValueError(f"invalid DexSell (ver={ver}, body={len(body)} B)")
+    elif tx_type == 22:
+        if ver != 0 or len(body) != 12:
+            raise ValueError("DexAccept expects ver=0 and 12 body bytes")
+        prop, amt = struct.unpack(">IQ", body)
+        res.update({"type_name": "DexAccept", "property_id": prop, "amount": amt})
+    elif tx_type in (25, 26):
+        if ver != 0 or len(body) != 24:
+            raise ValueError(f"MetaDEx type {tx_type} expects ver=0 and 24 body bytes")
+        p_sale, a_sale, p_des, a_des = struct.unpack(">IQIQ", body)
+        res.update(
+            {
+                "type_name": "MetaDexTrade" if tx_type == 25 else "MetaDexCancelPrice",
+                "property_for_sale": p_sale,
+                "amount_for_sale": a_sale,
+                "property_desired": p_des,
+                "amount_desired": a_des,
+            }
+        )
+    elif tx_type == 27:
+        if ver != 0 or len(body) != 8:
+            raise ValueError("MetaDexCancelPair expects ver=0 and 8 body bytes")
+        p_sale, p_des = struct.unpack(">II", body)
+        res.update(
+            {
+                "type_name": "MetaDexCancelPair",
+                "property_for_sale": p_sale,
+                "property_desired": p_des,
+            }
+        )
+    elif tx_type == 28:
+        if ver != 0 or len(body) != 1:
+            raise ValueError("MetaDexCancelEcosystem expects ver=0 and 1 body byte")
+        res.update({"type_name": "MetaDexCancelEcosystem", "ecosystem": body[0]})
+    elif tx_type in (55, 56):
+        if ver != 0 or len(body) < 12:
+            raise ValueError(f"type {tx_type} expects ver=0 and >= 12 body bytes")
+        prop, amt = struct.unpack_from(">IQ", body, 0)
+        memo = body[12:].split(b"\x00", 1)[0].decode("utf-8", errors="replace") if len(body) > 12 else ""
+        res.update(
+            {
+                "type_name": "GrantTokens" if tx_type == 55 else "RevokeTokens",
+                "property_id": prop,
+                "amount": amt,
+                "memo": memo,
+            }
+        )
+    elif tx_type == 200:
+        if ver != 0:
+            raise ValueError(f"AnyData expects ver=0, got {ver}")
+        res["type_name"] = "AnyData"
+        res.update(_classify_anydata(body))
+    else:
+        res["type_name"] = f"Unknown(type={tx_type})"
+        res["body_hex"] = body.hex()
+
+    return res
+
+
+def _read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
+    if pos >= len(buf):
+        raise ValueError("unexpected EOF reading varint")
+    first = buf[pos]
+    pos += 1
+    if first < 0xFD:
+        return first, pos
+    if first == 0xFD:
+        if pos + 2 > len(buf):
+            raise ValueError("truncated varint16")
+        return struct.unpack_from("<H", buf, pos)[0], pos + 2
+    if first == 0xFE:
+        if pos + 4 > len(buf):
+            raise ValueError("truncated varint32")
+        return struct.unpack_from("<I", buf, pos)[0], pos + 4
+    if pos + 8 > len(buf):
+        raise ValueError("truncated varint64")
+    return struct.unpack_from("<Q", buf, pos)[0], pos + 8
+
+
+def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
+    """Parse a serialized Bitcoin tx (legacy or SegWit) and extract Mastercoin Class C data."""
+    if len(raw_tx) < 10:
+        raise ValueError("raw Bitcoin transaction too short")
+    pos = 0
+    tx_version = struct.unpack_from("<i", raw_tx, pos)[0]
+    pos += 4
+
+    is_segwit = False
+    if pos + 2 <= len(raw_tx) and raw_tx[pos] == 0x00 and raw_tx[pos + 1] == 0x01:
+        is_segwit = True
+        pos += 2
+
+    vin_count, pos = _read_varint(raw_tx, pos)
+    if vin_count == 0 or vin_count > 10_000:
+        raise ValueError(f"unreasonable vin_count={vin_count}")
+    for _ in range(vin_count):
+        if pos + 36 > len(raw_tx):
+            raise ValueError("truncated txin outpoint")
+        pos += 36
+        script_len, pos = _read_varint(raw_tx, pos)
+        if pos + script_len + 4 > len(raw_tx):
+            raise ValueError("truncated txin script/sequence")
+        pos += script_len + 4
+
+    vout_count, pos = _read_varint(raw_tx, pos)
+    if vout_count == 0 or vout_count > 10_000:
+        raise ValueError(f"unreasonable vout_count={vout_count}")
+
+    outputs: List[Dict[str, Any]] = []
+    class_c_payloads: List[Dict[str, Any]] = []
+    reference_vout: Optional[int] = None
+    reference_spk_hex: Optional[str] = None
+    exodus_skipped_vouts: List[int] = []
+
+    for vout in range(vout_count):
+        if pos + 8 > len(raw_tx):
+            raise ValueError("truncated txout value")
+        value_sats = struct.unpack_from("<Q", raw_tx, pos)[0]
+        pos += 8
+        spk_len, pos = _read_varint(raw_tx, pos)
+        if pos + spk_len > len(raw_tx):
+            raise ValueError("truncated txout scriptPubKey")
+        spk = raw_tx[pos : pos + spk_len]
+        pos += spk_len
+
+        is_op_return = len(spk) > 0 and spk[0] == 0x6A
+        is_exodus = spk in EXODUS_SPKS
+
+        outputs.append(
+            {
+                "vout": vout,
+                "value_sats": value_sats,
+                "script_pubkey_hex": spk.hex(),
+                "is_op_return": is_op_return,
+                "is_exodus": is_exodus,
+            }
+        )
+
+        if is_op_return:
+            try:
+                omni_body, is_std = unwrap_class_c_script(spk)
+                decoded = decode_omni_payload(omni_body)
+                decoded["vout"] = vout
+                decoded["script_bytes"] = len(spk)
+                decoded["standard_op_return_le_83b"] = is_std
+                class_c_payloads.append(decoded)
+            except ValueError:
+                pass
+        elif is_exodus:
+            exodus_skipped_vouts.append(vout)
+        else:
+            # omnicored Class C rule: highest-vout spendable non-Exodus output is recipient reference
+            reference_vout = vout
+            reference_spk_hex = spk.hex()
+
+    if is_segwit:
+        for _ in range(vin_count):
+            wit_items, pos = _read_varint(raw_tx, pos)
+            for _ in range(wit_items):
+                item_len, pos = _read_varint(raw_tx, pos)
+                if pos + item_len > len(raw_tx):
+                    raise ValueError("truncated witness item")
+                pos += item_len
+
+    if pos + 4 != len(raw_tx):
+        raise ValueError(f"trailing or truncated bytes at locktime (pos={pos}, len={len(raw_tx)})")
+    locktime = struct.unpack_from("<I", raw_tx, pos)[0]
+
+    return {
+        "mode": "bitcoin_tx",
+        "tx_version": tx_version,
+        "segwit": is_segwit,
+        "vin_count": vin_count,
+        "vout_count": vout_count,
+        "locktime": locktime,
+        "class_c_reference_vout": reference_vout,
+        "class_c_reference_script_pubkey_hex": reference_spk_hex,
+        "exodus_skipped_vouts": exodus_skipped_vouts,
+        "class_c_payloads": class_c_payloads,
+        "outputs": outputs,
+    }
+
+
+def inspect_hex(raw_hex: str, mode: str = "auto") -> Dict[str, Any]:
+    raw = _parse_hex(raw_hex)
+    if mode == "tx":
+        return decode_bitcoin_tx(raw)
+    if mode == "script":
+        body, is_std = unwrap_class_c_script(raw)
+        dec = decode_omni_payload(body)
+        dec.update({"mode": "class_c_script", "script_bytes": len(raw), "standard_op_return_le_83b": is_std})
+        return dec
+    if mode == "payload":
+        body = raw[4:] if raw.startswith(b"omni") else raw
+        dec = decode_omni_payload(body)
+        dec["mode"] = "raw_payload"
+        return dec
+
+    # Auto-detect: Class C scriptPubKey -> "omni"-prefixed payload -> full Bitcoin tx -> bare payload
+    if len(raw) >= 2 and raw[0] == 0x6A:
+        body, is_std = unwrap_class_c_script(raw)
+        dec = decode_omni_payload(body)
+        dec.update({"mode": "class_c_script", "script_bytes": len(raw), "standard_op_return_le_83b": is_std})
+        return dec
+    if raw.startswith(b"omni"):
+        dec = decode_omni_payload(raw[4:])
+        dec["mode"] = "omni_prefixed_payload"
+        return dec
+    try:
+        return decode_bitcoin_tx(raw)
+    except ValueError:
+        dec = decode_omni_payload(raw)
+        dec["mode"] = "raw_payload"
+        return dec
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Decode Mastercoin Class C OP_RETURN scripts, raw payloads, or full Bitcoin transactions offline."
+    )
+    parser.add_argument("hex_input", help="Hex string to decode (or '-' to read from stdin).")
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "tx", "script", "payload"),
+        default="auto",
+        help="Input interpretation mode (default: auto).",
+    )
+    args = parser.parse_args(argv)
+    raw_hex = sys.stdin.read() if args.hex_input == "-" else args.hex_input
+    try:
+        result = inspect_hex(raw_hex, mode=args.mode)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 1
+    print(json.dumps({"ok": True, "result": result}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
