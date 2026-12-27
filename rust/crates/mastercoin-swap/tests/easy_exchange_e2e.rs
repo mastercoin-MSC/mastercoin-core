@@ -107,6 +107,13 @@ fn test_candidate_ranking_zero_protocol_fee_guard_and_small_user_fee_aware_priva
     let small_plan = plan_easy_exchange(&small_stealth, &[]).unwrap();
     assert_eq!(small_plan.recommended_split_tranches, 1);
     assert!(small_plan.warnings.iter().any(|w| w.contains("fee budget")));
+    assert!(
+        small_plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("EXPERIMENTAL / UNAUDITED")),
+        "every exchange plan must include the experimental unaudited disclaimer"
+    );
 
     // 4. MaxStealth fails closed if Tor is NOT ready!
     small_stealth.tor_socks5_ready = false;

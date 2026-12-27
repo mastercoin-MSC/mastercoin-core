@@ -443,6 +443,10 @@ pub fn plan_easy_exchange(
                 .into(),
         );
     }
+    warnings.push(
+        "EXPERIMENTAL / UNAUDITED: Atomic swaps have not yet had an external third-party audit. Test small amounts on testnets (Signet/Stagenet/Sepolia) first and report issues at https://github.com/mastercoin-MSC/mastercoin-core/issues."
+            .into(),
+    );
 
     // Naive baseline = 1 solo L1 tx per hop (or 2x solo L1 for a naive 2-leg swap)
     let naive_solo_l1_fee_sats = solo_l1_sats.saturating_mul(intent.estimated_hops.max(1) as u64);
