@@ -53,6 +53,7 @@ import argparse
 import json
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -79,6 +80,20 @@ except ModuleNotFoundError:  # Python 3.9 / 3.10 fallback
 MEMPOOL_MAINNET_API_BASE = "https://mempool.space/api"
 MEMPOOL_SIGNET_API_BASE = "https://mempool.space/signet/api"
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap
+
+# macOS system Python (/usr/bin/python3, Python 3.9) links against LibreSSL
+# 2.8.3, which cannot negotiate modern TLS 1.3-only hosts and fails with
+# TLSv1_ALERT_PROTOCOL_VERSION. The fetch below falls back to system curl
+# (Apple SecureTransport) in that case; this hint is surfaced if both fail.
+MACOS_LIBRESSL_HINT = (
+    "hint: macOS system Python (/usr/bin/python3, Python 3.9 + LibreSSL 2.8.3) "
+    "has an old TLS stack that cannot negotiate TLS 1.3 and fails with "
+    "TLSv1_ALERT_PROTOCOL_VERSION against faucet.mastercoin.org / "
+    "signet.mastercoin.org and other modern hosts. This script already "
+    "retries via system /usr/bin/curl (Apple SecureTransport). If that also "
+    "fails, install a modern Python with OpenSSL, e.g. Homebrew Python: "
+    "`brew install python`, then rerun with that `python3`."
+)
 
 VALID_MILESTONES = ("30", "65", "751")
 HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -208,26 +223,186 @@ def strict_json_loads(raw: str) -> Any:
     return json.loads(raw, parse_constant=_reject_nonstandard_json_constant)
 
 
-def default_http_fetch(url: str, timeout_sec: float = 15.0) -> Tuple[int, str]:
-    """Read-only HTTPS GET with strict scheme check and 2 MiB body cap."""
+def is_libressl_legacy(openssl_version: Optional[str] = None) -> bool:
+    """True when this Python's `ssl` is LibreSSL with major version < 3.
+
+    macOS system Python 3.9 ships `LibreSSL 2.8.3`, which cannot negotiate
+    TLS 1.3. Accepts an explicit version string for testing.
+    """
+    version = openssl_version if openssl_version is not None else ssl.OPENSSL_VERSION
+    text = str(version).lower()
+    if "libressl" not in text:
+        return False
+    match = re.search(r"libressl\s+(\d+)", text)
+    if match is None:
+        return False
+    return int(match.group(1)) < 3
+
+
+def is_ssl_tls_error(exc: BaseException) -> bool:
+    """True when a fetch exception looks like an SSL/TLS handshake failure."""
+    if isinstance(exc, (ssl.SSLCertVerificationError, ssl.SSLError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if reason is not None and is_ssl_tls_error(reason):
+            return True
+    if isinstance(exc, (urllib.error.URLError, OSError)):
+        text = str(exc).lower()
+        markers = (
+            "tlsv1_alert",
+            "protocol_version",
+            "protocol version",
+            "ssl",
+            "tls",
+            "handshake",
+            "certificate",
+            "x509",
+        )
+        return any(marker in text for marker in markers)
+    return False
+
+
+def find_curl() -> Optional[str]:
+    """Locate a curl binary, preferring macOS system `/usr/bin/curl`."""
+    system_curl = Path("/usr/bin/curl")
+    try:
+        if system_curl.is_file():
+            return str(system_curl)
+    except OSError:
+        pass
+    return shutil.which("curl")
+
+
+def _curl_timeout_arg(timeout_sec: float) -> int:
+    """Convert a float timeout to an integer `--max-time` seconds value (>= 1)."""
+    try:
+        return max(1, int(timeout_sec))
+    except (TypeError, ValueError):
+        return 15
+
+
+def curl_http_fetch(
+    url: str,
+    timeout_sec: float = 15.0,
+    *,
+    run_cmd: SubprocessRunFn = subprocess.run,
+    curl_path: Optional[str] = None,
+) -> Tuple[int, str]:
+    """Read-only HTTPS GET via `curl -fsSL --max-time <timeout>` (2 MiB cap).
+
+    Used as the LibreSSL fallback: macOS system curl uses Apple
+    SecureTransport with modern TLS even when Python's LibreSSL cannot.
+    """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError(f"refusing non-HTTPS URL: {url!r}")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "mastercoin-verify-milestones/1"},
-    )
+    curl = curl_path if curl_path is not None else find_curl()
+    if curl is None:
+        raise FileNotFoundError("curl not found on this system for TLS fallback")
+    max_time = _curl_timeout_arg(timeout_sec)
+    cmd = [curl, "-fsSL", "--max-time", str(max_time), url]
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_HTTP_RESPONSE_BYTES:
-                raise ValueError(
-                    f"HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte safety cap"
+        proc = run_cmd(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max_time + 10,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise urllib.error.URLError(f"curl fallback timed out after {max_time}s: {exc}") from exc
+    except (FileNotFoundError, OSError) as exc:
+        raise urllib.error.URLError(f"curl fallback could not execute {curl!r}: {exc}") from exc
+    if proc.returncode != 0:
+        stderr_tail = (proc.stderr or "").strip().replace("\n", " ")[:240]
+        raise urllib.error.URLError(
+            f"curl fallback failed (exit {proc.returncode}) for {url}: {stderr_tail or 'no stderr output'}"
+        )
+    stdout = proc.stdout or ""
+    if len(stdout.encode("utf-8", errors="replace")) > MAX_HTTP_RESPONSE_BYTES:
+        raise ValueError(
+            f"HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte safety cap"
+        )
+    return 200, stdout
+
+
+def default_http_fetch(
+    url: str,
+    timeout_sec: float = 15.0,
+    *,
+    run_cmd: SubprocessRunFn = subprocess.run,
+) -> Tuple[int, str]:
+    """Read-only HTTPS GET with strict scheme check and 2 MiB body cap.
+
+    Tries `urllib` first, but on macOS system Python (LibreSSL < 3.x) — or
+    whenever `urllib` fails with an SSL/TLS error — automatically falls back
+    to system `/usr/bin/curl` (Apple SecureTransport) so `--live` works
+    without requiring Homebrew Python. If both fail, raises with an
+    actionable LibreSSL / Homebrew hint.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"refusing non-HTTPS URL: {url!r}")
+
+    def _urllib_fetch() -> Tuple[int, str]:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "mastercoin-verify-milestones/1"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte safety cap"
+                    )
+                return int(resp.status), raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(MAX_HTTP_RESPONSE_BYTES + 1)[:MAX_HTTP_RESPONSE_BYTES]
+            return int(exc.code), raw.decode("utf-8", errors="replace")
+
+    curl_path = find_curl()
+
+    # Legacy LibreSSL (macOS system Python 3.9 / LibreSSL 2.8.3): prefer curl
+    # first because stdlib TLS will fail against TLS 1.3-only hosts.
+    if is_libressl_legacy() and curl_path is not None:
+        try:
+            return curl_http_fetch(url, timeout_sec, run_cmd=run_cmd, curl_path=curl_path)
+        except Exception as curl_exc:  # noqa: BLE001 — fall through to urllib below
+            try:
+                return _urllib_fetch()
+            except Exception as urllib_exc:  # noqa: BLE001
+                msg = (
+                    f"HTTPS fetch failed via both curl ({curl_exc}) and urllib "
+                    f"({urllib_exc}) under {ssl.OPENSSL_VERSION}; {MACOS_LIBRESSL_HINT}"
                 )
-            return int(resp.status), raw.decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        raw = exc.read(MAX_HTTP_RESPONSE_BYTES + 1)[:MAX_HTTP_RESPONSE_BYTES]
-        return int(exc.code), raw.decode("utf-8", errors="replace")
+                print(f"warning: {msg}", file=sys.stderr)
+                raise urllib.error.URLError(msg) from urllib_exc
+
+    try:
+        return _urllib_fetch()
+    except ValueError:
+        # Request validation / 2 MiB cap — never a TLS issue, no fallback.
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if not is_ssl_tls_error(exc):
+            raise
+        if curl_path is None:
+            msg = (
+                f"HTTPS fetch failed with TLS error ({exc}) under {ssl.OPENSSL_VERSION} "
+                f"and no curl fallback is available; {MACOS_LIBRESSL_HINT}"
+            )
+            print(f"warning: {msg}", file=sys.stderr)
+            raise urllib.error.URLError(msg) from exc
+        try:
+            return curl_http_fetch(url, timeout_sec, run_cmd=run_cmd, curl_path=curl_path)
+        except Exception as curl_exc:  # noqa: BLE001
+            msg = (
+                f"HTTPS fetch failed via both urllib ({exc}) and curl ({curl_exc}) "
+                f"under {ssl.OPENSSL_VERSION}; {MACOS_LIBRESSL_HINT}"
+            )
+            print(f"warning: {msg}", file=sys.stderr)
+            raise urllib.error.URLError(msg) from exc
 
 
 def resolve_cargo() -> str:

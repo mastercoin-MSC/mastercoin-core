@@ -33,6 +33,14 @@ python3 contrib/mastercoin/tools/verify_milestones.py --live --with-cargo
 
 ---
 
+## macOS Prerequisites (System Python vs Homebrew Python)
+
+macOS system Python (`/usr/bin/python3`, Python 3.9) links against **LibreSSL 2.8.3**, whose TLS stack predates modern TLS 1.3 and fails with `TLSv1_ALERT_PROTOCOL_VERSION` against `https://faucet.mastercoin.org/` and `https://signet.mastercoin.org/`. Homebrew Python (OpenSSL) works fine.
+
+`verify_milestones.py` handles this automatically: when `urllib` fails with an SSL/TLS error — or when `ssl.OPENSSL_VERSION` is LibreSSL < 3.x — it retries via system `/usr/bin/curl` (Apple SecureTransport, modern TLS), so `--live` works out-of-the-box with no extra setup. If both paths fail it prints an actionable hint. As an alternative you can install Homebrew Python (`brew install python`) and rerun with that `python3`.
+
+---
+
 ## Honest Framing (Read First)
 
 | Architecture Layer | Role | Security / Cost Profile | Live Status |

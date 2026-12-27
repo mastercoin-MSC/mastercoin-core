@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import io
 import json
+import ssl
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -442,6 +444,19 @@ class TestSecurityAndCli(unittest.TestCase):
                     vm.main(bad_argv)
             self.assertEqual(ctx.exception.code, 2, f"expected exit 2 for {bad_argv}")
 
+    def test_doc_documents_macos_libressl_fallback(self) -> None:
+        doc = vm.REPO_ROOT / "doc/mastercoin/VERIFY-MILESTONES.md"
+        self.assertTrue(doc.is_file(), f"missing {doc}")
+        text = doc.read_text(encoding="utf-8")
+        for needle in (
+            "LibreSSL 2.8.3",
+            "TLSv1_ALERT_PROTOCOL_VERSION",
+            "/usr/bin/curl",
+            "brew install python",
+            "macOS",
+        ):
+            self.assertIn(needle, text, f"VERIFY-MILESTONES.md missing {needle!r}")
+
     def test_verify_milestones_doc_exists_with_required_framing_and_txids(self) -> None:
         doc = vm.REPO_ROOT / "doc/mastercoin/VERIFY-MILESTONES.md"
         self.assertTrue(doc.is_file(), f"missing {doc}")
@@ -461,6 +476,184 @@ class TestSecurityAndCli(unittest.TestCase):
             "#306",
         ):
             self.assertIn(needle, text, f"VERIFY-MILESTONES.md missing {needle!r}")
+
+
+class TestCurlFallback(unittest.TestCase):
+    """LibreSSL (macOS system Python) TLS fallback tests for default_http_fetch."""
+
+    def test_is_libressl_legacy_detects_2x_not_3x_or_openssl(self) -> None:
+        self.assertTrue(vm.is_libressl_legacy("LibreSSL 2.8.3"))
+        self.assertTrue(vm.is_libressl_legacy("LibreSSL 2.8.3 (macOS system Python)"))
+        self.assertFalse(vm.is_libressl_legacy("LibreSSL 3.5.0"))
+        self.assertFalse(vm.is_libressl_legacy("LibreSSL 4.3.0"))
+        self.assertFalse(vm.is_libressl_legacy("OpenSSL 3.0.16 11 Feb 2025"))
+        self.assertFalse(vm.is_libressl_legacy("OpenSSL 1.1.1w  11 Sep 2023"))
+
+    def test_is_ssl_tls_error_detects_protocol_version_and_rejects_non_tls(self) -> None:
+        self.assertTrue(
+            vm.is_ssl_tls_error(
+                urllib.error.URLError(ssl.SSLError("TLSv1_ALERT_PROTOCOL_VERSION"))
+            )
+        )
+        self.assertTrue(
+            vm.is_ssl_tls_error(
+                urllib.error.URLError("TLSv1_ALERT_PROTOCOL_VERSION")
+            )
+        )
+        self.assertTrue(vm.is_ssl_tls_error(ssl.SSLError("handshake failure")))
+        self.assertTrue(vm.is_ssl_tls_error(ssl.SSLError("SSL: CERTIFICATE_VERIFY_FAILED")))
+        self.assertFalse(vm.is_ssl_tls_error(urllib.error.URLError("Connection refused")))
+        self.assertFalse(vm.is_ssl_tls_error(ValueError("bad request")))
+
+    def test_urllib_ssl_error_falls_back_to_curl(self) -> None:
+        seen: dict = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return _cp(0, stdout='{"tip_height": 336981}')
+
+        ssl_error = urllib.error.URLError(ssl.SSLError("TLSv1_ALERT_PROTOCOL_VERSION"))
+        with mock.patch.object(vm.urllib.request, "urlopen", side_effect=ssl_error):
+            with mock.patch.object(vm, "find_curl", return_value="/usr/bin/curl"):
+                with mock.patch.object(vm, "is_libressl_legacy", return_value=False):
+                    status, body = vm.default_http_fetch(
+                        "https://faucet.mastercoin.org/", 15.0, run_cmd=fake_run
+                    )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, '{"tip_height": 336981}')
+        assert_in = self.assertIn
+        assert_in("/usr/bin/curl", seen["cmd"])
+        assert_in("-fsSL", seen["cmd"])
+        assert_in("--max-time", seen["cmd"])
+        self.assertEqual(seen["cmd"][seen["cmd"].index("--max-time") + 1], "15")
+        self.assertEqual(seen["cmd"][-1], "https://faucet.mastercoin.org/")
+
+    def test_urllib_non_tls_error_does_not_fallback(self) -> None:
+        def fake_run(cmd, **kwargs):  # pragma: no cover — must not run
+            raise AssertionError("curl fallback must not run for non-TLS errors")
+
+        conn_error = urllib.error.URLError("Connection refused")
+        with mock.patch.object(vm.urllib.request, "urlopen", side_effect=conn_error):
+            with mock.patch.object(vm, "find_curl", return_value="/usr/bin/curl"):
+                with mock.patch.object(vm, "is_libressl_legacy", return_value=False):
+                    with self.assertRaises(urllib.error.URLError) as ctx:
+                        vm.default_http_fetch(
+                            "https://mempool.space/api/tx/test", 15.0, run_cmd=fake_run
+                        )
+        self.assertIn("Connection refused", str(ctx.exception))
+        self.assertNotIn("brew install python", str(ctx.exception))
+
+    def test_both_fail_raises_actionable_libressl_hint(self) -> None:
+        def fake_run(cmd, **kwargs):
+            return _cp(35, stderr="curl: (35) error:1408F10F:SSL routines:ssl3_get_record:wrong version number")
+
+        ssl_error = urllib.error.URLError(ssl.SSLError("TLSv1_ALERT_PROTOCOL_VERSION"))
+        err_buf = io.StringIO()
+        with mock.patch.object(vm.urllib.request, "urlopen", side_effect=ssl_error):
+            with mock.patch.object(vm, "find_curl", return_value="/usr/bin/curl"):
+                with mock.patch.object(vm, "is_libressl_legacy", return_value=False):
+                    with redirect_stderr(err_buf):
+                        with self.assertRaises(urllib.error.URLError) as ctx:
+                            vm.default_http_fetch(
+                                "https://faucet.mastercoin.org/", 15.0, run_cmd=fake_run
+                            )
+        msg = str(ctx.exception)
+        self.assertIn("LibreSSL", msg)
+        self.assertIn("2.8.3", msg)
+        self.assertIn("brew install python", msg)
+        self.assertIn("curl", msg)
+        self.assertIn("brew install python", err_buf.getvalue())
+
+    def test_libressl_legacy_prefers_curl_without_calling_urllib(self) -> None:
+        def fake_run(cmd, **kwargs):
+            return _cp(0, stdout="legacy-libressl-ok")
+
+        def _exploding_urlopen(*args, **kwargs):  # pragma: no cover — must not run
+            raise AssertionError("urllib must not be tried first under legacy LibreSSL")
+
+        with mock.patch.object(vm.urllib.request, "urlopen", _exploding_urlopen):
+            with mock.patch.object(vm, "find_curl", return_value="/usr/bin/curl"):
+                with mock.patch.object(vm, "is_libressl_legacy", return_value=True):
+                    status, body = vm.default_http_fetch(
+                        "https://signet.mastercoin.org/", 10.0, run_cmd=fake_run
+                    )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, "legacy-libressl-ok")
+
+    def test_libressl_legacy_curl_failure_falls_through_to_urllib_success(self) -> None:
+        class _OkResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                return b"urllib-second-chance"
+
+        def fake_run(cmd, **kwargs):
+            return _cp(1, stderr="curl: (6) Could not resolve host")
+
+        with mock.patch.object(vm.urllib.request, "urlopen", return_value=_OkResp()):
+            with mock.patch.object(vm, "find_curl", return_value="/usr/bin/curl"):
+                with mock.patch.object(vm, "is_libressl_legacy", return_value=True):
+                    status, body = vm.default_http_fetch(
+                        "https://mempool.space/api/tx/test", 15.0, run_cmd=fake_run
+                    )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, "urllib-second-chance")
+
+    def test_no_curl_available_raises_hint(self) -> None:
+        ssl_error = urllib.error.URLError(ssl.SSLError("TLSv1_ALERT_PROTOCOL_VERSION"))
+        err_buf = io.StringIO()
+        with mock.patch.object(vm.urllib.request, "urlopen", side_effect=ssl_error):
+            with mock.patch.object(vm, "find_curl", return_value=None):
+                with mock.patch.object(vm, "is_libressl_legacy", return_value=False):
+                    with redirect_stderr(err_buf):
+                        with self.assertRaises(urllib.error.URLError) as ctx:
+                            vm.default_http_fetch("https://faucet.mastercoin.org/", 15.0)
+        msg = str(ctx.exception)
+        self.assertIn("LibreSSL", msg)
+        self.assertIn("brew install python", msg)
+        self.assertIn("no curl fallback", msg)
+
+    def test_curl_http_fetch_rejects_non_https_without_spawning(self) -> None:
+        def fake_run(cmd, **kwargs):  # pragma: no cover — must not run
+            raise AssertionError("non-HTTPS must never reach curl")
+
+        with self.assertRaises(ValueError):
+            vm.curl_http_fetch("http://mempool.space/api/tx/1", 15.0, run_cmd=fake_run)
+        with self.assertRaises(ValueError):
+            vm.curl_http_fetch("file:///etc/passwd", 15.0, run_cmd=fake_run)
+
+    def test_curl_http_fetch_rejects_oversized_body(self) -> None:
+        def fake_run(cmd, **kwargs):
+            return _cp(0, stdout="z" * (vm.MAX_HTTP_RESPONSE_BYTES + 1))
+
+        with self.assertRaises(ValueError):
+            vm.curl_http_fetch(
+                "https://mempool.space/api/tx/test",
+                15.0,
+                run_cmd=fake_run,
+                curl_path="/usr/bin/curl",
+            )
+
+    def test_curl_http_fetch_nonzero_exit_becomes_url_error(self) -> None:
+        def fake_run(cmd, **kwargs):
+            return _cp(22, stderr="curl: (22) The requested URL returned error: 404")
+
+        with self.assertRaises(urllib.error.URLError):
+            vm.curl_http_fetch(
+                "https://mempool.space/api/tx/missing", 15.0, run_cmd=fake_run,
+                curl_path="/usr/bin/curl",
+            )
+
+    def test_curl_timeout_arg_floors_at_one(self) -> None:
+        self.assertEqual(vm._curl_timeout_arg(15.0), 15)
+        self.assertEqual(vm._curl_timeout_arg(0.2), 1)
+        self.assertEqual(vm._curl_timeout_arg(10.9), 10)
 
 
 if __name__ == "__main__":
