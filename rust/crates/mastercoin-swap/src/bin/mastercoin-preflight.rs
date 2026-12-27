@@ -14,11 +14,11 @@ use mastercoin_swap::adapter::evm_rpc::{
     compute_evm_swap_id, parse_eth_address, EvmSwapStage, EvmSwapTuple,
 };
 use mastercoin_swap::safety_receipt::{
-    fetch_live_evm_escrow_state, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
+    fetch_live_evm_escrow_state_for_swap, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
     verify_shielded_vault_preflight, BtcMscFundingOrder, BtcMscPreflightInput,
     BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt, ShieldedVaultPreflightInput,
-    CANONICAL_ARBITRUM_ONE_USDC, CANONICAL_ARBITRUM_ONE_USDT, CANONICAL_ETHEREUM_USDC,
-    CANONICAL_ETHEREUM_USDT,
+    CANONICAL_ARBITRUM_ONE_USDC, CANONICAL_ARBITRUM_ONE_USDT, CANONICAL_BASE_USDC,
+    CANONICAL_BASE_USDT, CANONICAL_ETHEREUM_USDC, CANONICAL_ETHEREUM_USDT,
 };
 use mastercoin_swap::secp340::AffinePoint;
 use mastercoin_swap::taproot_leg::TaprootNetwork;
@@ -106,11 +106,13 @@ fn resolve_asset_cli(chain_id: u64, spec: &str) -> Result<[u8; 20], String> {
         "eth" | "native" => Ok([0u8; 20]),
         "usdt" | "usdt0" => match chain_id {
             42161 => Ok(CANONICAL_ARBITRUM_ONE_USDT),
+            8453 => Ok(CANONICAL_BASE_USDT),
             1 => Ok(CANONICAL_ETHEREUM_USDT),
             _ => Err(format!("no canonical USDT shortcut for chain_id {chain_id}; pass explicit 0x address")),
         },
         "usdc" => match chain_id {
             42161 => Ok(CANONICAL_ARBITRUM_ONE_USDC),
+            8453 => Ok(CANONICAL_BASE_USDC),
             1 => Ok(CANONICAL_ETHEREUM_USDC),
             _ => Err(format!("no canonical USDC shortcut for chain_id {chain_id}; pass explicit 0x address")),
         },
@@ -318,8 +320,17 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         };
         let swap_id = compute_evm_swap_id(evm_chain_id, &escrow, &tuple);
         Some(
-            fetch_live_evm_escrow_state(&rpc_url, socks5.as_deref(), evm_chain_id, &escrow, &swap_id)
-                .map_err(|e| e.to_string())?,
+            fetch_live_evm_escrow_state_for_swap(
+                &rpc_url,
+                socks5.as_deref(),
+                evm_chain_id,
+                &escrow,
+                &evm_asset,
+                &evm_depositor,
+                &evm_recipient,
+                &swap_id,
+            )
+            .map_err(|e| e.to_string())?,
         )
     } else if let Some(stage_str) = flag_value(args, "--observed-stage") {
         let stage = parse_evm_stage(&stage_str)?;
@@ -338,14 +349,14 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
                 )
             }
         };
-        Some(ObservedEvmEscrowState {
-            chain_id: evm_chain_id,
-            finalized_block_number: 1,
-            finalized_block_timestamp: ts,
+        Some(ObservedEvmEscrowState::clean_immutable(
+            evm_chain_id,
+            1,
+            ts,
             stage,
-            escrow_runtime_code_hash: code_hash,
-            escrow_code_non_empty: !empty_code,
-        })
+            code_hash,
+            !empty_code,
+        ))
     } else {
         None
     };

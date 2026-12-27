@@ -33,7 +33,9 @@ use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
 use crate::adapter::evm::{
-    chain_by_id, commitment_from_secp_point, EvmFinalityTag, MAINNET_CLAIM_WINDOW_SECS,
+    canonical_evm_asset, chain_by_id, commitment_from_secp_point, detect_proxy_or_mutable_opcodes,
+    EvmAdapter, EvmFinalityTag, ARBITRUM_ONE_USDC, ARBITRUM_ONE_USDT, BASE_USDC, BASE_USDT,
+    ETHEREUM_USDC, ETHEREUM_USDT, MAINNET_CLAIM_WINDOW_SECS, MAX_EVM_SEQUENCER_STALL_SECS,
 };
 use crate::adapter::evm_rpc::{
     abi_encode_swaps_query, compute_evm_swap_id, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
@@ -48,25 +50,17 @@ use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
 
 /// Canonical Tether USD (USDT0 / USDT, 6 decimals) on Arbitrum One (`0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9`).
-pub const CANONICAL_ARBITRUM_ONE_USDT: [u8; 20] = [
-    0xfd, 0x08, 0x6b, 0xc7, 0xcd, 0x5c, 0x48, 0x1d, 0xcc, 0x9c, 0x85, 0xeb, 0xe4, 0x78, 0xa1,
-    0xc0, 0xb6, 0x9f, 0xcb, 0xb9,
-];
+pub const CANONICAL_ARBITRUM_ONE_USDT: [u8; 20] = ARBITRUM_ONE_USDT;
 /// Canonical Native USDC (6 decimals) on Arbitrum One (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`).
-pub const CANONICAL_ARBITRUM_ONE_USDC: [u8; 20] = [
-    0xaf, 0x88, 0xd0, 0x65, 0xe7, 0x7c, 0x8c, 0xc2, 0x23, 0x93, 0x27, 0xc5, 0xed, 0xb3, 0xa4,
-    0x32, 0x26, 0x8e, 0x58, 0x31,
-];
-/// Canonical USDT on Ethereum Mainnet (`0xdAC17F958D2ee523a2206206994597C13D831ec7`).
-pub const CANONICAL_ETHEREUM_USDT: [u8; 20] = [
-    0xda, 0xc1, 0x7f, 0x95, 0x8d, 0x2e, 0xe5, 0x23, 0xa2, 0x20, 0x62, 0x06, 0x99, 0x45, 0x97,
-    0xc1, 0x3d, 0x83, 0x1e, 0xc7,
-];
-/// Canonical USDC on Ethereum Mainnet (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`).
-pub const CANONICAL_ETHEREUM_USDC: [u8; 20] = [
-    0xa0, 0xb8, 0x69, 0x91, 0xc6, 0x21, 0x8b, 0x36, 0xc1, 0xd1, 0x9d, 0x4a, 0x2e, 0x9e, 0xb0,
-    0xce, 0x36, 0x06, 0xeb, 0x48,
-];
+pub const CANONICAL_ARBITRUM_ONE_USDC: [u8; 20] = ARBITRUM_ONE_USDC;
+/// Canonical L2 Standard Bridged USDT (6 decimals) on Base (`0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2`).
+pub const CANONICAL_BASE_USDT: [u8; 20] = BASE_USDT;
+/// Canonical Native USDC (6 decimals) on Base (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
+pub const CANONICAL_BASE_USDC: [u8; 20] = BASE_USDC;
+/// Canonical USDT (6 decimals) on Ethereum Mainnet (`0xdAC17F958D2ee523a2206206994597C13D831ec7`).
+pub const CANONICAL_ETHEREUM_USDT: [u8; 20] = ETHEREUM_USDT;
+/// Canonical USDC (6 decimals) on Ethereum Mainnet (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`).
+pub const CANONICAL_ETHEREUM_USDC: [u8; 20] = ETHEREUM_USDC;
 
 /// Minimum Bitcoin dust payout threshold for unilateral refund outputs (sats).
 pub const MIN_REFUND_DUST_SATS: u64 = 546;
@@ -110,6 +104,108 @@ impl SafetyCheck {
     }
 }
 
+/// Mandatory fail-closed pre-flight gate for a live Taproot BTC <-> XMR swap daemon/CLI
+/// BEFORE funding or signing: enforces network parity (Mainnet BTC <-> Mainnet XMR only),
+/// non-dust claim output, minimum CSV refund blocks, on-curve distinct keys, and symmetric
+/// rogue-key collapse + key-doubling rejection.
+pub fn verify_btc_xmr_preflight(
+    btc_network: TaprootNetwork,
+    xmr_network: crate::monero_leg::MoneroNetwork,
+    btc_amount_sats: u64,
+    btc_fee_sats: u64,
+    csv_refund_blocks: u32,
+    maker_internal_xonly: &[u8; 32],
+    maker_refund_xonly: &[u8; 32],
+    adaptor_point_t: AffinePoint,
+) -> SafetyReceipt {
+    let mut checks = Vec::new();
+    let btc_is_mainnet = btc_network == TaprootNetwork::Mainnet;
+    let xmr_is_mainnet = xmr_network == crate::monero_leg::MoneroNetwork::Mainnet;
+    if btc_is_mainnet == xmr_is_mainnet {
+        checks.push(SafetyCheck::pass(
+            "network_parity",
+            format!("BTC {btc_network:?} <-> XMR {xmr_network:?} networks match"),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "network_parity",
+            format!("cross-network mismatch: BTC {btc_network:?} cannot pair with XMR {xmr_network:?}"),
+        ));
+    }
+
+    let net = btc_amount_sats.saturating_sub(btc_fee_sats);
+    if btc_amount_sats >= 1_000 && btc_fee_sats >= 141 && net >= MIN_REFUND_DUST_SATS {
+        checks.push(SafetyCheck::pass(
+            "amounts_and_fees",
+            format!("BTC {btc_amount_sats} sats (net {net} sats after {btc_fee_sats} sat fee)"),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "amounts_and_fees",
+            format!("invalid BTC amount/fee bounds: amount={btc_amount_sats}, fee={btc_fee_sats}"),
+        ));
+    }
+
+    let min_csv = if btc_is_mainnet {
+        PREFLIGHT_MAINNET_MIN_BTC_CSV_BLOCKS
+    } else {
+        PREFLIGHT_TESTNET_MIN_BTC_CSV_BLOCKS
+    };
+    if csv_refund_blocks >= min_csv {
+        checks.push(SafetyCheck::pass(
+            "csv_timelock_floor",
+            format!("csv_refund_blocks={csv_refund_blocks} >= min {min_csv}"),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "csv_timelock_floor",
+            format!("csv_refund_blocks={csv_refund_blocks} < min {min_csv} for {btc_network:?}"),
+        ));
+    }
+
+    let mut key_ok = AffinePoint::lift_x(maker_internal_xonly).is_some()
+        && AffinePoint::lift_x(maker_refund_xonly).is_some()
+        && adaptor_point_t.is_on_curve()
+        && !adaptor_point_t.infinity;
+    let t_x = adaptor_point_t.x_only_bytes();
+    if *maker_internal_xonly == t_x {
+        key_ok = false;
+    }
+    if key_ok {
+        match agg_internal_xonly(maker_internal_xonly, adaptor_point_t) {
+            Some(ax) if ax != *maker_internal_xonly && ax != t_x => {
+                checks.push(SafetyCheck::pass(
+                    "rogue_key_collapse_guard",
+                    format!(
+                        "aggregate Taproot key {}.. non-degenerate (distinct from P_maker, T, 2*P)",
+                        hex::encode(&ax[..8])
+                    ),
+                ));
+            }
+            _ => checks.push(SafetyCheck::fail(
+                "rogue_key_collapse_guard",
+                "aggregate Taproot key collapsed or doubled",
+            )),
+        }
+    } else {
+        checks.push(SafetyCheck::fail(
+            "rogue_key_collapse_guard",
+            "off-curve Taproot/adaptor key or single-party key doubling (P_maker == T)",
+        ));
+    }
+
+    SafetyReceipt::from_parts(
+        "btc-xmr-atomic-swap",
+        format!("BTC {btc_network:?} <-> XMR {xmr_network:?}"),
+        format!("P_maker={}..", hex::encode(&maker_internal_xonly[..8])),
+        format!("BTC CSV refund after {csv_refund_blocks} blocks"),
+        checks,
+        vec![
+            "Liveness / Watchtower: monitor the BTC Taproot lock before CSV expiry.".into(),
+        ],
+    )
+}
+
 /// Complete, self-contained pre-flight safety receipt produced BEFORE signing or funding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetyReceipt {
@@ -145,6 +241,24 @@ impl SafetyReceipt {
 
     pub fn failed_checks(&self) -> Vec<&SafetyCheck> {
         self.checks.iter().filter(|c| !c.passed).collect()
+    }
+
+    /// Fail-closed pre-flight gate: returns `Ok(())` ONLY when `verdict_safe_to_sign` is true,
+    /// otherwise returns `SwapError::InvalidState` enumerating every failed invariant.
+    pub fn enforce_safe_to_sign(&self) -> Result<(), SwapError> {
+        if self.verdict_safe_to_sign {
+            return Ok(());
+        }
+        let failed: Vec<String> = self
+            .failed_checks()
+            .into_iter()
+            .map(|c| format!("{}: {}", c.id, c.detail))
+            .collect();
+        Err(SwapError::InvalidState(format!(
+            "mastercoin-preflight REFUSE_TO_SIGN ({}): {}",
+            self.flow,
+            failed.join(" | ")
+        )))
     }
 
     /// Render a human-readable terminal safety receipt.
@@ -767,6 +881,49 @@ pub struct ObservedEvmEscrowState {
     pub stage: EvmSwapStage,
     pub escrow_runtime_code_hash: [u8; 32],
     pub escrow_code_non_empty: bool,
+    /// True if deployed escrow runtime bytecode contains EIP-1167 proxy prefix or
+    /// `DELEGATECALL`/`CALLCODE`/`SELFDESTRUCT` (upgradeable/mutable proxy trap).
+    pub escrow_has_proxy_or_mutable_opcodes: bool,
+    /// True if the ERC-20 stablecoin contract reports `paused() == true`.
+    pub token_paused: bool,
+    /// True if `evm_depositor` is blacklisted (`isBlackListed` / `isBlacklisted`).
+    pub depositor_blacklisted: bool,
+    /// True if `evm_recipient` is blacklisted (`isBlackListed` / `isBlacklisted`).
+    pub recipient_blacklisted: bool,
+    /// True if the escrow contract itself is blacklisted (`isBlackListed` / `isBlacklisted`).
+    pub escrow_blacklisted: bool,
+    /// Optional on-chain ERC-20 `decimals()` reading (verified against pinned decimals when present).
+    pub observed_token_decimals: Option<u8>,
+    /// Optional on-chain ERC-20 `balanceOf(escrow)` reading (verified `>= evm_amount_atomic` when present).
+    pub observed_escrow_token_balance: Option<u128>,
+}
+
+impl ObservedEvmEscrowState {
+    /// Construct a clean non-proxy, non-paused, non-blacklisted snapshot for offline verification/tests.
+    pub fn clean_immutable(
+        chain_id: u64,
+        finalized_block_number: u64,
+        finalized_block_timestamp: u64,
+        stage: EvmSwapStage,
+        escrow_runtime_code_hash: [u8; 32],
+        escrow_code_non_empty: bool,
+    ) -> Self {
+        Self {
+            chain_id,
+            finalized_block_number,
+            finalized_block_timestamp,
+            stage,
+            escrow_runtime_code_hash,
+            escrow_code_non_empty,
+            escrow_has_proxy_or_mutable_opcodes: false,
+            token_paused: false,
+            depositor_blacklisted: false,
+            recipient_blacklisted: false,
+            escrow_blacklisted: false,
+            observed_token_decimals: None,
+            observed_escrow_token_balance: None,
+        }
+    }
 }
 
 /// Complete pre-flight verification input for a **BTC Taproot <-> Arbitrum One USDT / EVM** swap.
@@ -802,12 +959,18 @@ pub struct BtcUsdtArbPreflightInput {
     pub observed_evm_state: Option<ObservedEvmEscrowState>,
 }
 
-/// Fetch [`ObservedEvmEscrowState`] live from an Arbitrum/EVM JSON-RPC endpoint (supports SOCKS5/Tor).
-pub fn fetch_live_evm_escrow_state(
+/// Fetch [`ObservedEvmEscrowState`] live from an Arbitrum/Base/Ethereum JSON-RPC endpoint
+/// (supports SOCKS5/Tor), including immutable bytecode proxy scan, stage, and optional
+/// ERC-20 freeze/blacklist/pause/decimals/balance checks when `asset != [0; 20]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_live_evm_escrow_state_for_swap(
     rpc_url: &str,
     socks5_proxy: Option<&str>,
     evm_chain_id: u64,
     escrow: &[u8; 20],
+    asset: &[u8; 20],
+    depositor: &[u8; 20],
+    recipient: &[u8; 20],
     swap_id: &[u8; 32],
 ) -> Result<ObservedEvmEscrowState, SwapError> {
     let chain = chain_by_id(evm_chain_id)
@@ -823,27 +986,62 @@ pub fn fetch_live_evm_escrow_state(
     };
     let blk = rpc.eth_get_block_by_tag(tag)?;
 
-    // Fetch deployed runtime bytecode via `eth_getCode`
-    let code_params = format!(r#"["0x{}","{tag}"]"#, hex::encode(escrow));
-    let code_resp = rpc.call_raw("eth_getCode", &code_params)?;
-    if code_resp.contains(r#""error""#) && !code_resp.contains(r#""error":null"#) && !code_resp.contains(r#""error": null"#) {
-        return Err(SwapError::Rpc(format!("eth_getCode RPC error: {code_resp}")));
-    }
-    let code_hex = extract_json_str_local(&code_resp, "result")
-        .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_getCode: {code_resp}")))?;
-    let stripped = code_hex
-        .strip_prefix("0x")
-        .or_else(|| code_hex.strip_prefix("0X"))
-        .unwrap_or(&code_hex);
-    let code_bytes = if stripped.is_empty() {
-        Vec::new()
-    } else {
-        hex::decode(stripped).map_err(|e| SwapError::Rpc(format!("invalid eth_getCode hex: {e}")))?
-    };
+    let code_bytes = rpc.eth_get_code(escrow, tag)?;
     let code_hash = keccak256(&code_bytes);
+    let escrow_has_proxy_or_mutable_opcodes =
+        !code_bytes.is_empty() && detect_proxy_or_mutable_opcodes(&code_bytes).is_err();
 
     let stage_raw = rpc.eth_call(escrow, &abi_encode_swaps_query(swap_id), tag)?;
     let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+
+    let mut token_paused = false;
+    let mut depositor_blacklisted = false;
+    let mut recipient_blacklisted = false;
+    let mut escrow_blacklisted = false;
+    let mut observed_token_decimals = None;
+    let mut observed_escrow_token_balance = None;
+
+    if *asset != [0u8; 20] {
+        let mut adapter = EvmAdapter::new(evm_chain_id, rpc_url.to_string(), *escrow)?;
+        if let Some(px) = socks5_proxy {
+            adapter = adapter.with_socks5_proxy(px.to_string());
+        }
+        match adapter.check_token_freeze_and_pause(asset, depositor, recipient, escrow, tag) {
+            Ok(health) => {
+                observed_token_decimals = health.decimals;
+            }
+            Err(SwapError::InvalidState(msg)) => {
+                if msg.contains("PAUSED") {
+                    token_paused = true;
+                } else if msg.contains("depositor") {
+                    depositor_blacklisted = true;
+                } else if msg.contains("recipient") {
+                    recipient_blacklisted = true;
+                } else if msg.contains("escrow") {
+                    escrow_blacklisted = true;
+                } else {
+                    return Err(SwapError::InvalidState(msg));
+                }
+            }
+            Err(SwapError::InvalidProof(msg)) if msg.contains("decimals()") => {
+                // Capture actual decimals so preflight emits a clean FAIL invariant rather than transport error.
+                if let Ok(raw) = rpc.eth_call(
+                    asset,
+                    &crate::adapter::evm_rpc::abi_encode_erc20_decimals(),
+                    tag,
+                ) {
+                    if let Ok(d) = crate::adapter::evm_rpc::decode_abi_u64(&raw) {
+                        observed_token_decimals = Some(d.min(u8::MAX as u64) as u8);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        if let Ok(bal) = adapter.query_erc20_balance_at(asset, escrow, tag) {
+            observed_escrow_token_balance = Some(bal);
+        }
+    }
+
     Ok(ObservedEvmEscrowState {
         chain_id: observed_chain_id,
         finalized_block_number: blk.number,
@@ -851,46 +1049,41 @@ pub fn fetch_live_evm_escrow_state(
         stage,
         escrow_runtime_code_hash: code_hash,
         escrow_code_non_empty: !code_bytes.is_empty(),
+        escrow_has_proxy_or_mutable_opcodes,
+        token_paused,
+        depositor_blacklisted,
+        recipient_blacklisted,
+        escrow_blacklisted,
+        observed_token_decimals,
+        observed_escrow_token_balance,
     })
 }
 
-fn extract_json_str_local(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let bytes = after.as_bytes();
-    let mut i = 1usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(bytes[i + 1] as char);
-            i += 2;
-        } else if bytes[i] == b'"' {
-            return Some(out);
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    None
+/// Fetch [`ObservedEvmEscrowState`] live from an Arbitrum/EVM JSON-RPC endpoint (supports SOCKS5/Tor).
+pub fn fetch_live_evm_escrow_state(
+    rpc_url: &str,
+    socks5_proxy: Option<&str>,
+    evm_chain_id: u64,
+    escrow: &[u8; 20],
+    swap_id: &[u8; 32],
+) -> Result<ObservedEvmEscrowState, SwapError> {
+    fetch_live_evm_escrow_state_for_swap(
+        rpc_url,
+        socks5_proxy,
+        evm_chain_id,
+        escrow,
+        &[0u8; 20],
+        &[0u8; 20],
+        &[0u8; 20],
+        swap_id,
+    )
 }
 
 fn canonical_asset_label(chain_id: u64, asset: &[u8; 20]) -> Option<&'static str> {
     if *asset == [0u8; 20] {
         return Some("Native ETH");
     }
-    match (chain_id, *asset) {
-        (42161, CANONICAL_ARBITRUM_ONE_USDT) => Some("Canonical Arbitrum One USDT (USDT0)"),
-        (42161, CANONICAL_ARBITRUM_ONE_USDC) => Some("Canonical Arbitrum One USDC"),
-        (1, CANONICAL_ETHEREUM_USDT) => Some("Canonical Ethereum Mainnet USDT"),
-        (1, CANONICAL_ETHEREUM_USDC) => Some("Canonical Ethereum Mainnet USDC"),
-        _ => None,
-    }
+    canonical_evm_asset(chain_id, asset).map(|a| a.label)
 }
 
 /// Run all pre-flight safety checks for a **BTC Taproot <-> Arbitrum One USDT / EVM** swap.
@@ -1136,11 +1329,19 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             ));
         }
 
-        // 6b. Deployed escrow bytecode check (non-empty + pinned hash if provided)
+        // 6b. Deployed escrow bytecode check (non-empty + non-proxy + pinned hash)
         if !obs.escrow_code_non_empty {
             checks.push(SafetyCheck::fail(
                 "immutable_escrow_bytecode_pin",
                 format!("escrow 0x{} has empty runtime bytecode (EOA / undeployed)", hex::encode(&input.escrow)),
+            ));
+        } else if obs.escrow_has_proxy_or_mutable_opcodes {
+            checks.push(SafetyCheck::fail(
+                "immutable_escrow_bytecode_pin",
+                format!(
+                    "CRITICAL: escrow 0x{} contains upgradeable proxy or mutable opcodes (EIP-1167/DELEGATECALL/CALLCODE/SELFDESTRUCT); refusing proxy escrow fail-closed",
+                    hex::encode(&input.escrow)
+                ),
             ));
         } else if let Some(expected_hash) = input.expected_escrow_code_hash {
             if obs.escrow_runtime_code_hash != expected_hash {
@@ -1155,7 +1356,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             } else {
                 checks.push(SafetyCheck::pass(
                     "immutable_escrow_bytecode_pin",
-                    format!("on-chain escrow runtime bytecode hash matches pinned 0x{}", hex::encode(&expected_hash[..8])),
+                    format!("on-chain immutable escrow runtime bytecode hash matches pinned 0x{}", hex::encode(&expected_hash[..8])),
                 ));
             }
         } else {
@@ -1168,13 +1369,81 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             ));
         }
 
+        // 6b2. Stablecoin blacklist / pause / decimals / escrow balanceOf checks
+        if input.evm_asset != [0u8; 20] {
+            let mut token_errs = Vec::new();
+            if obs.token_paused {
+                token_errs.push("ERC-20 token contract is PAUSED".into());
+            }
+            if obs.depositor_blacklisted {
+                token_errs.push("evm_depositor is BLACKLISTED/frozen on token contract".into());
+            }
+            if obs.recipient_blacklisted {
+                token_errs.push("evm_recipient is BLACKLISTED/frozen on token contract".into());
+            }
+            if obs.escrow_blacklisted {
+                token_errs.push("escrow contract is BLACKLISTED/frozen on token contract".into());
+            }
+            if let (Some(pinned), Some(obs_dec)) = (
+                canonical_evm_asset(input.evm_chain_id, &input.evm_asset),
+                obs.observed_token_decimals,
+            ) {
+                if obs_dec != pinned.decimals {
+                    token_errs.push(format!(
+                        "on-chain decimals()={obs_dec} != pinned {} decimals={}",
+                        pinned.symbol, pinned.decimals
+                    ));
+                }
+            }
+            if let Some(escrow_bal) = obs.observed_escrow_token_balance {
+                if escrow_bal < input.evm_amount_atomic {
+                    token_errs.push(format!(
+                        "escrow balanceOf ({escrow_bal}) < swap amount ({}) — fee-on-transfer or rebasing short deposit",
+                        input.evm_amount_atomic
+                    ));
+                }
+            }
+            if token_errs.is_empty() {
+                checks.push(SafetyCheck::pass(
+                    "stablecoin_blacklist_pause_and_balance",
+                    "ERC-20 token not paused; depositor, recipient, and escrow not blacklisted; pinned decimals and escrow balance verified",
+                ));
+            } else {
+                checks.push(SafetyCheck::fail(
+                    "stablecoin_blacklist_pause_and_balance",
+                    token_errs.join("; "),
+                ));
+            }
+        }
+
+        // 6b3. L2 sequencer freshness check (refuse stale finalized head during sequencer outage)
+        let stall_age = input.now_unix.saturating_sub(obs.finalized_block_timestamp);
+        if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
+            checks.push(SafetyCheck::fail(
+                "l2_sequencer_freshness",
+                format!(
+                    "L2 sequencer stall detected: finalized block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s)",
+                    obs.finalized_block_timestamp, input.now_unix, MAX_EVM_SEQUENCER_STALL_SECS
+                ),
+            ));
+        } else {
+            checks.push(SafetyCheck::pass(
+                "l2_sequencer_freshness",
+                format!(
+                    "finalized block timestamp {} is fresh relative to local wall-clock {} (lag {stall_age}s <= {}s)",
+                    obs.finalized_block_timestamp, input.now_unix, MAX_EVM_SEQUENCER_STALL_SECS
+                ),
+            ));
+        }
+
         // 6c. Early-abort `Stage.Pending && finalized_timestamp < t0` closure!
         let irrevocable = match obs.stage {
             EvmSwapStage::Ready => true,
             EvmSwapStage::Pending => obs.finalized_block_timestamp >= input.t0_unix,
             _ => false,
         };
-        let remaining_at_finalized = input.t1_unix.saturating_sub(obs.finalized_block_timestamp);
+        let effective_now = input.now_unix.max(obs.finalized_block_timestamp);
+        let remaining_at_finalized = input.t1_unix.saturating_sub(effective_now);
         if !irrevocable {
             checks.push(SafetyCheck::fail(
                 "early_abort_pending_closure",

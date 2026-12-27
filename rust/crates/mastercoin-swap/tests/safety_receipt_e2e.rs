@@ -129,14 +129,14 @@ fn valid_btc_usdt_arb_input(code_hash: [u8; 32]) -> BtcUsdtArbPreflightInput {
         t1_unix,
         escrow_nonce: 7,
         expected_escrow_code_hash: Some(code_hash),
-        observed_evm_state: Some(ObservedEvmEscrowState {
-            chain_id: 42161,
-            finalized_block_number: 290_000_001,
-            finalized_block_timestamp: now_unix + 60,
-            stage: EvmSwapStage::Ready,
-            escrow_runtime_code_hash: code_hash,
-            escrow_code_non_empty: true,
-        }),
+        observed_evm_state: Some(ObservedEvmEscrowState::clean_immutable(
+            42161,
+            290_000_001,
+            now_unix + 60,
+            EvmSwapStage::Ready,
+            code_hash,
+            true,
+        )),
     }
 }
 
@@ -418,6 +418,8 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     let stage_byte = Arc::new(std::sync::atomic::AtomicU8::new(2)); // 2 = Ready
     let stage_bg = stage_byte.clone();
     let sel_swaps = hex::encode(&abi_selector("swaps(bytes32)"));
+    let sel_decimals = hex::encode(&abi_selector("decimals()"));
+    let sel_balance_of = hex::encode(&abi_selector("balanceOf(address)"));
     let code_hex = hex::encode(code);
 
     let handle = thread::spawn(move || {
@@ -426,9 +428,35 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 32768];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut data = Vec::with_capacity(1024);
+                    let mut buf = [0u8; 8192];
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                data.extend_from_slice(&buf[..n]);
+                                if let Some(hdr_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdrs = String::from_utf8_lossy(&data[..hdr_end]);
+                                    let content_len = hdrs
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                                        })
+                                        .unwrap_or(0);
+                                    if data.len() >= hdr_end + 4 + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&data).to_string();
                     let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                     let resp_body = if body.contains(r#""method":"eth_chainId""#) {
                         r#"{"jsonrpc":"2.0","id":1,"result":"0xa4b1"}"#.to_string()
@@ -443,8 +471,17 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
                         let mut w = [0u8; 32];
                         w[31] = stage_bg.load(Ordering::Relaxed);
                         format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w))
+                    } else if body.contains(r#""method":"eth_call""#) && body.contains(&sel_decimals) {
+                        let mut w = [0u8; 32];
+                        w[31] = 6;
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w))
+                    } else if body.contains(r#""method":"eth_call""#) && body.contains(&sel_balance_of) {
+                        let mut w = [0u8; 32];
+                        w[16..32].copy_from_slice(&150_000_000u128.to_be_bytes());
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w))
                     } else {
-                        r#"{"jsonrpc":"2.0","id":1,"result":"0x0"}"#.to_string()
+                        let w = [0u8; 32];
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w))
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
