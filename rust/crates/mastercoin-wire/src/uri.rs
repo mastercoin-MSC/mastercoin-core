@@ -423,7 +423,10 @@ impl MastercoinPaymentUri {
             })
             .map(|(host, _)| {
                 let lower = host.to_ascii_lowercase();
-                lower.len() > ".onion".len() && lower.ends_with(".onion")
+                lower.len() > ".onion".len()
+                    && lower.ends_with(".onion")
+                    && !lower.starts_with('.')
+                    && !lower.contains("..")
             })
             .unwrap_or(false)
     }
@@ -675,7 +678,10 @@ fn validate_stark_bech32m_address(addr: &str) -> Result<UriNetwork, PaymentUriEr
     Ok(net)
 }
 
-/// Structural check for Hybrid-PQ shielded pool addresses (`msc1...` / `tmsc1...` / `rmsc1...`).
+/// Bech32m check for Hybrid-PQ shielded pool addresses
+/// (`msc1...` / `tmsc1...` / `rmsc1...`): HRP selects the network, the
+/// polymod checksum must verify, and the payload must 5->8 decode
+/// (strict padding) to at least a version byte plus 32 bytes.
 fn validate_hybrid_shielded_address(addr: &str) -> Result<UriNetwork, PaymentUriError> {
     if addr.len() < 40 || addr.len() > 2600 {
         return Err(PaymentUriError::InvalidRecipient(
@@ -688,18 +694,69 @@ fn validate_hybrid_shielded_address(addr: &str) -> Result<UriNetwork, PaymentUri
         return Err(PaymentUriError::InvalidRecipient("mixed-case shielded address".into()));
     }
     let lower = addr.to_ascii_lowercase();
-    let (net, payload) = if let Some(p) = lower.strip_prefix("msc1") {
-        (UriNetwork::Mainnet, p)
+    let (net, hrp, payload) = if let Some(p) = lower.strip_prefix("rmsc1") {
+        (UriNetwork::Regtest, "rmsc", p)
     } else if let Some(p) = lower.strip_prefix("tmsc1") {
-        (UriNetwork::Testnet, p)
-    } else if let Some(p) = lower.strip_prefix("rmsc1") {
-        (UriNetwork::Regtest, p)
+        (UriNetwork::Testnet, "tmsc", p)
+    } else if let Some(p) = lower.strip_prefix("msc1") {
+        (UriNetwork::Mainnet, "msc", p)
     } else {
         return Err(PaymentUriError::InvalidRecipient("invalid shielded HRP".into()));
     };
-    if !payload.bytes().all(|b| BECH32_CHARSET.contains(&b)) {
+    if payload.len() < 6 {
         return Err(PaymentUriError::InvalidRecipient(
-            "invalid Bech32 character in shielded address".into(),
+            "shielded address missing checksum".into(),
+        ));
+    }
+    let mut data: Vec<u32> = Vec::with_capacity(payload.len());
+    for b in payload.bytes() {
+        let idx = BECH32_CHARSET
+            .iter()
+            .position(|&c| c == b)
+            .ok_or_else(|| {
+                PaymentUriError::InvalidRecipient("invalid Bech32 character in shielded address".into())
+            })?;
+        data.push(u32::from(idx as u8));
+    }
+    let mut values = Vec::with_capacity(hrp.len() * 2 + 1 + data.len());
+    for b in hrp.bytes() {
+        values.push(u32::from(b >> 5));
+    }
+    values.push(0);
+    for b in hrp.bytes() {
+        values.push(u32::from(b & 31));
+    }
+    values.extend_from_slice(&data);
+    if bech32_polymod(&values) != BECH32M_CONST {
+        return Err(PaymentUriError::InvalidRecipient(
+            "invalid Bech32m checksum in shielded address".into(),
+        ));
+    }
+    let words = &data[..data.len() - 6];
+    if words.first() != Some(&0) {
+        return Err(PaymentUriError::InvalidRecipient(
+            "shielded payload must start with version word 0".into(),
+        ));
+    }
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut decoded: Vec<u8> = Vec::with_capacity(words.len() * 5 / 8);
+    for &w in &words[1..] {
+        acc = (acc << 5) | w;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || (bits > 0 && ((acc << (8 - bits)) & 0xff) != 0) {
+        return Err(PaymentUriError::InvalidRecipient(
+            "invalid Bech32m padding in shielded address".into(),
+        ));
+    }
+    if decoded.len() < 32 {
+        return Err(PaymentUriError::InvalidRecipient(
+            "shielded payload too short".into(),
         ));
     }
     Ok(net)
@@ -777,6 +834,9 @@ fn validate_host_port(hp: &str) -> Result<(), String> {
     if label_count == 0 {
         return Err("empty clearinghouse host".into());
     }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err("clearinghouse host has an empty label".into());
+    }
     Ok(())
 }
 
@@ -794,6 +854,16 @@ fn validate_text_field(s: &str, max_bytes: usize) -> Result<(), String> {
             )
     }) {
         return Err("contains forbidden control or bidirectional override characters".into());
+    }
+    // Unicode bidi/format controls (U+202A-202E, U+2066-2069, U+200E/F,
+    // U+FEFF, ...) can visually reorder a displayed label/memo and spoof
+    // payment details; they have no legitimate place in these fields.
+    if s.chars().any(|c| {
+        matches!(c, '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{feff}')
+    }) {
+        return Err("contains forbidden Unicode bidi/format control characters".into());
     }
     Ok(())
 }
@@ -982,8 +1052,8 @@ mod tests {
         assert!(l1.network.matches_wire_network(Network::Mainnet));
 
         let hybrid = MastercoinPaymentUri::parse(&format!(
-            "mastercoin:msc1{}?rails=shielded,xmr,arb-usdt",
-            "q".repeat(60)
+            "mastercoin:{}?rails=shielded,xmr,arb-usdt",
+            hybrid_addr("msc", &[0x42; 40])
         ))
         .expect("hybrid mainnet");
         assert_eq!(hybrid.recipient_kind, RecipientKind::ShieldedHybridPq);
@@ -997,6 +1067,43 @@ mod tests {
             MastercoinPaymentUri::parse(&format!("mastercoin:{bad_stark}")),
             Err(PaymentUriError::InvalidRecipient(_))
         ));
+    }
+
+    fn hybrid_addr(hrp: &str, payload: &[u8]) -> String {
+        // Bech32m over version(0x00) || payload, 5-bit encoded.
+        let mut data: Vec<u32> = vec![0];
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &b in payload {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                data.push((acc >> bits) & 31);
+            }
+        }
+        if bits > 0 {
+            data.push((acc << (5 - bits)) & 31);
+        }
+        let mut values = Vec::new();
+        for b in hrp.bytes() {
+            values.push(u32::from(b >> 5));
+        }
+        values.push(0);
+        for b in hrp.bytes() {
+            values.push(u32::from(b & 31));
+        }
+        values.extend_from_slice(&data);
+        values.extend_from_slice(&[0; 6]);
+        let pm = bech32_polymod(&values) ^ BECH32M_CONST;
+        let mut out = format!("{hrp}1");
+        for d in &data {
+            out.push(BECH32_CHARSET[*d as usize] as char);
+        }
+        for i in 0..6 {
+            out.push(BECH32_CHARSET[((pm >> (5 * (5 - i))) & 31) as usize] as char);
+        }
+        out
     }
 
     #[test]
@@ -1121,13 +1228,74 @@ mod tests {
         assert!(MastercoinPaymentUri::parse(&format!("mastercoin:{addr}?memo=pay%E2%80%AE100")).is_err());
         assert!(MastercoinPaymentUri::parse(&format!("mastercoin:{addr}?label=hi%C2%85bob")).is_err());
 
-        // Regtest hybrid shielded address rmsc1... recognized cleanly
+        // Regtest hybrid shielded address rmsc1... recognized cleanly (valid Bech32m checksum)
+        let reg_addr = hybrid_addr("rmsc", &[0x42; 40]);
         let reg_hybrid = MastercoinPaymentUri::parse(&format!(
-            "mastercoin:rmsc1{}?rails=shielded",
-            "q".repeat(60)
+            "mastercoin:{reg_addr}?rails=shielded"
         ))
         .expect("rmsc1 regtest");
         assert_eq!(reg_hybrid.recipient_kind, RecipientKind::ShieldedHybridPq);
         assert_eq!(reg_hybrid.network, UriNetwork::Regtest);
+    }
+
+    #[test]
+    fn rejects_forged_hybrid_bidi_onion_and_stark_version() {
+        // Forged hybrid shielded strings (no valid checksum) must refuse.
+        assert!(MastercoinPaymentUri::parse(&format!(
+            "mastercoin:msc1{}?asset=1&amount=100",
+            "q".repeat(60)
+        ))
+        .is_err());
+        let valid = hybrid_addr("msc", &[0x42; 40]);
+        let ok = MastercoinPaymentUri::parse(&format!("mastercoin:{valid}")).unwrap();
+        assert_eq!(ok.network, UriNetwork::Mainnet);
+        let mut bad = valid.clone();
+        let last = bad.pop().unwrap();
+        bad.push(if last == 'q' { 'p' } else { 'q' });
+        assert!(MastercoinPaymentUri::parse(&format!("mastercoin:{bad}")).is_err());
+        // Regtest hybrid form classifies as Regtest, not a base58 failure.
+        let rt = hybrid_addr("rmsc", &[0x42; 40]);
+        let ok_rt = MastercoinPaymentUri::parse(&format!("mastercoin:{rt}")).unwrap();
+        assert_eq!(ok_rt.network, UriNetwork::Regtest);
+
+        // STARK address with a non-zero version word must refuse.
+        let mut values = Vec::new();
+        for b in "smscp".bytes() {
+            values.push(u32::from(b >> 5));
+        }
+        values.push(0);
+        for b in "smscp".bytes() {
+            values.push(u32::from(b & 31));
+        }
+        let mut data = vec![0u32; 53];
+        data[0] = 31;
+        values.extend_from_slice(&data);
+        values.extend_from_slice(&[0; 6]);
+        let pm = bech32_polymod(&values) ^ BECH32M_CONST;
+        let mut bad_stark = "smscp1".to_string();
+        for d in &data {
+            bad_stark.push(BECH32_CHARSET[*d as usize] as char);
+        }
+        for i in 0..6 {
+            bad_stark.push(BECH32_CHARSET[((pm >> (5 * (5 - i))) & 31) as usize] as char);
+        }
+        assert!(MastercoinPaymentUri::parse(&format!("mastercoin:{bad_stark}")).is_err());
+
+        // Bidi override in a decoded label must refuse.
+        let l1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        assert!(MastercoinPaymentUri::parse(&format!(
+            "mastercoin:{l1}?label=%E2%80%AEevil"
+        ))
+        .is_err());
+        // A bare ".onion" host is not a Tor hidden service: refused at
+        // parse time, and never classified as onion if constructed.
+        assert!(MastercoinPaymentUri::parse(&format!(
+            "mastercoin:{l1}?clearing=.onion:1234"
+        ))
+        .is_err());
+        let mut bare = MastercoinPaymentUri::parse(&format!("mastercoin:{l1}")).unwrap();
+        bare.clearinghouse = Some(".onion:1234".to_string());
+        assert!(!bare.clearing_is_onion());
+        assert!(bare.require_tor_clearing().is_err());
     }
 }

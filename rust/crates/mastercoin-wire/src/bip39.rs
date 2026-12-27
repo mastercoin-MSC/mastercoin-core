@@ -308,11 +308,26 @@ pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, String> {
 }
 
 /// Decodes and checksum-verifies a 12/15/18/21/24-word BIP-39 English phrase into raw entropy.
+///
+/// Only the canonical form is accepted: lowercase ASCII words joined by
+/// single spaces. Uppercase, tabs/newlines, repeated or non-ASCII spaces
+/// (NBSP, ideographic space, ...) must not silently canonicalise to the
+/// same entropy, and no NFKD folding is applied to secret material.
 pub fn mnemonic_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
-    let mut words: Vec<String> = phrase
-        .split_whitespace()
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
+    if phrase.is_empty()
+        || !phrase.is_ascii()
+        || phrase != phrase.to_ascii_lowercase()
+        || phrase.starts_with(' ')
+        || phrase.ends_with(' ')
+        || phrase.contains("  ")
+        || phrase.bytes().any(|b| b != b' ' && b.is_ascii_whitespace())
+    {
+        return Err(
+            "non-canonical recovery phrase (expected lowercase words separated by single spaces)"
+                .to_string(),
+        );
+    }
+    let mut words: Vec<String> = phrase.split(' ').map(|w| w.to_string()).collect();
     let (ent_bytes, checksum_bits) = match words.len() {
         12 => (16usize, 4usize),
         15 => (20usize, 5usize),
@@ -361,7 +376,6 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
         }
     }
     zeroize_u16s(&mut indices);
-
     let expected_digest = sha256(&entropy);
     let expected_checksum = expected_digest[0] >> (8 - checksum_bits);
     if checksum != expected_checksum {
@@ -419,8 +433,17 @@ pub fn mnemonic24_to_seed32(phrase: &str) -> Result<[u8; 32], String> {
 
 /// Converts a 24-word (exact bijective) OR 12-word (domain-separated SHA-256 expansion)
 /// BIP-39 recovery phrase into a 32-byte Mastercoin shielded seed.
+/// Other word counts (15/18/21) are refused: expanding weaker entropy
+/// into an apparent 32-byte seed would overstate its security margin.
 pub fn mnemonic_to_seed32(phrase: &str) -> Result<[u8; 32], String> {
     let mut ent = mnemonic_to_entropy(phrase)?;
+    if ent.len() != 32 && ent.len() != 16 {
+        let n = ent.len();
+        zeroize_slice(&mut ent);
+        return Err(format!(
+            "expected a 12- or 24-word recovery phrase (got {n}-byte entropy)"
+        ));
+    }
     if ent.len() == 32 {
         let mut out = [0u8; 32];
         out.copy_from_slice(&ent);
@@ -497,8 +520,8 @@ mod tests {
         let bad_cs = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon zoo";
         assert!(mnemonic24_to_seed32(bad_cs).unwrap_err().contains("checksum"));
 
-        // Unknown word — must NOT echo secret/unknown token text into error string
-        let bad_w = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon SuperSecretToken999";
+        // Unknown word (lowercase canonical form) — must NOT echo secret/unknown token text into error string
+        let bad_w = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon supersecrettoken999";
         let bad_err = mnemonic_to_entropy(bad_w).unwrap_err();
         assert!(bad_err.contains("not in the BIP-39"));
         assert!(bad_err.contains("word #12"));
@@ -514,6 +537,23 @@ mod tests {
         let s2 = mnemonic_to_seed32(m12).unwrap();
         assert_eq!(s1, s2);
         assert_ne!(s1, [0u8; 32]);
+    }
+
+    #[test]
+    fn rejects_noncanonical_phrase_forms_and_weak_seed32_word_counts() {
+        // 15/18/21-word phrases are valid BIP-39 entropy but must not mint a seed32.
+        for n in [20usize, 24, 28] {
+            let m = entropy_to_mnemonic(&vec![0u8; n]).unwrap();
+            assert!(mnemonic_to_seed32(&m).is_err(), "{n}-byte entropy phrase must not seed32");
+            assert!(mnemonic_to_entropy(&m).is_ok(), "entropy decoding stays BIP-39 general");
+        }
+        let m12 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        // Uppercase, tabs/newlines, repeated/ideographic spaces must not silently canonicalise.
+        assert!(mnemonic_to_entropy(&m12.to_ascii_uppercase()).is_err());
+        assert!(mnemonic_to_entropy(&m12.replace(' ', "\t")).is_err());
+        assert!(mnemonic_to_entropy(&m12.replace(' ', "  ")).is_err());
+        assert!(mnemonic_to_entropy(&m12.replace(' ', "\u{3000}")).is_err());
+        assert!(mnemonic_to_entropy(&format!(" {m12}")).is_err());
     }
 }
 

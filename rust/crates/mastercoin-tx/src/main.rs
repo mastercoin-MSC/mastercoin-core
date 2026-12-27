@@ -85,10 +85,10 @@ Usage:
 fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     if parts.len() != 4 && parts.len() != 5 {
-        return Err(format!(
-            "invalid --utxo '{}' (expected txid:vout:sats:kind[:wif])",
-            spec
-        ));
+        // Never echo the spec: the optional 5th field is a WIF secret.
+        return Err(
+            "invalid --utxo (expected txid:vout:sats:kind[:wif])".to_string(),
+        );
     }
     let outpoint = OutPoint::from_display_hex(
         parts[0],
@@ -258,7 +258,14 @@ fn cmd_estimate_fee(args: &[String]) -> Result<(), String> {
     } else {
         OutputType::P2shP2wpkh
     };
-    let op_ret_size = op_return_output_size(4 + payload_bytes);
+    if payload_bytes > 1_000_000 {
+        return Err("invalid --payload-bytes (exceeds 1000000)".to_string());
+    }
+    let op_ret_size = op_return_output_size(
+        4usize
+            .checked_add(payload_bytes)
+            .ok_or("invalid --payload-bytes (size overflow)")?,
+    );
     let vsize = estimate_vsize(
         &inputs,
         &[op_ret_size, out_type.serialized_size(), out_type.serialized_size()],
@@ -358,6 +365,26 @@ fn cmd_build_send(args: &[String]) -> Result<(), String> {
 
     let recipient = recipient.ok_or("--to is required")?;
     let change_address = change_address.ok_or("--change is required")?;
+    // Recipient, change, and every signing key must agree on the network
+    // family; scripts are network-free, so without this check a mainnet
+    // WIF would happily sign a testnet-encoded payment (and vice versa).
+    if recipient.network != change_address.network {
+        return Err(format!(
+            "network mismatch: --to is {:?} but --change is {:?}",
+            recipient.network, change_address.network
+        ));
+    }
+    let want_mainnet = recipient.network == Network::Mainnet;
+    for u in sender_inputs.iter().chain(fee_inputs.iter()) {
+        if let Some(sk) = &u.secret_key {
+            if (sk.network == Network::Mainnet) != want_mainnet {
+                return Err(
+                    "network mismatch: a --utxo/--fee-utxo WIF belongs to a different network family than --to/--change"
+                        .to_string(),
+                );
+            }
+        }
+    }
     let req = BuildSimpleSendRequest {
         property_id: property_id.ok_or("--property is required")?,
         amount: amount.ok_or("--amount is required")?,
@@ -2537,6 +2564,24 @@ fn cmd_audit_quantum(args: &[String]) -> Result<(), String> {
 }
 
 
+const MAX_WALLET_IMPORT_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_wallet_import_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {}", path, e))?;
+    let mut raw = Vec::new();
+    file.take(MAX_WALLET_IMPORT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {}: {}", path, e))?;
+    if (raw.len() as u64) > MAX_WALLET_IMPORT_BYTES {
+        return Err(format!(
+            "wallet import {} exceeds {} bytes",
+            path, MAX_WALLET_IMPORT_BYTES
+        ));
+    }
+    String::from_utf8(raw).map_err(|e| format!("read {}: invalid UTF-8 ({})", path, e))
+}
+
 fn cmd_audit_wallet_quantum(args: &[String]) -> Result<(), String> {
     let mut import_path: Option<String> = None;
     let mut format = "json".to_string();
@@ -2556,7 +2601,7 @@ fn cmd_audit_wallet_quantum(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let path = import_path.ok_or("--import <file> is required")?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
+    let text = read_wallet_import_file(&path)?;
     let rep = mastercoin_tx::scan_wallet_import(&text)?;
     match format.as_str() {
         "json" => println!("{}", rep.to_json()),
@@ -2592,7 +2637,7 @@ fn cmd_plan_wallet_migration(args: &[String]) -> Result<(), String> {
     }
     let path = import_path.ok_or("--import <file> is required")?;
     let dest = destination.ok_or("--destination <address> is required (user-supplied, hashed-at-rest)")?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
+    let text = read_wallet_import_file(&path)?;
     let plan = mastercoin_tx::plan_wallet_migration_import(&text, &dest)?;
     match format.as_str() {
         "json" => println!("{}", plan.to_json()),
@@ -3016,6 +3061,35 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attack_utxo_error_redacts_wif_fee_overflow_and_network_confusion() {
+        let sk = SecretKey::from_bytes([0x22; 32], Network::Regtest).unwrap();
+        let wif = sk.to_wif();
+        // A 6-field spec must be refused without echoing the WIF into logs.
+        let spec = format!("{}:0:100:p2wpkh:{}:extra", "33".repeat(32), wif);
+        let err = parse_utxo_spec(&spec).unwrap_err();
+        assert!(!err.contains(&wif), "error leaked the WIF: {err}");
+        // Absurd payload sizes must error, not wrap the size arithmetic.
+        let args: Vec<String> = ["--payload-bytes", "18446744073709551615", "--rate", "10"]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        assert!(cmd_estimate_fee(&args).is_err());
+        // Cross-network recipient/change/WIF mixing must refuse in build-send.
+        let main_sk = SecretKey::from_bytes([0x23; 32], Network::Mainnet).unwrap();
+        let main_addr = Address::p2wpkh_from_pubkey(&main_sk.compressed_pubkey(), Network::Mainnet);
+        let test_addr = Address::p2wpkh_from_pubkey(&main_sk.compressed_pubkey(), Network::Testnet);
+        let utxo = format!("{}:0:100000:p2wpkh:{}", "44".repeat(32), main_sk.to_wif());
+        let args: Vec<String> = [
+            "--property", "1", "--amount", "5", "--to", &test_addr.encode(), "--change",
+            &main_addr.encode(), "--utxo", &utxo, "--rate", "10",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        assert!(cmd_build_send(&args).is_err(), "testnet recipient with mainnet change/WIF must refuse");
+    }
 
     #[test]
     fn test_managed_ops_cli_roundtrip_and_refusals() {

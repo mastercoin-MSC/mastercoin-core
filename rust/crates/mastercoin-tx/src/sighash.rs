@@ -75,19 +75,21 @@ pub fn bip143_p2wsh_sighash(
     Ok(sha256d(&preimage))
 }
 
-/// Compute BIP 143 `SIGHASH_ALL` digest for a P2SH-P2WPKH input (`input_index`).
-pub fn bip143_p2wpkh_sighash(
+/// Compute BIP 143 `SIGHASH_ALL` digest for a P2SH-P2WPKH input (`input_index`),
+/// returning `Err` on an out-of-bounds index instead of panicking.
+pub fn try_bip143_p2wpkh_sighash(
     tx: &Transaction,
     input_index: usize,
     pubkey_hash: &[u8; 20],
     amount_sats: u64,
-) -> [u8; 32] {
-    assert!(
-        input_index < tx.inputs.len(),
-        "input_index {} out of bounds (len {})",
-        input_index,
-        tx.inputs.len()
-    );
+) -> Result<[u8; 32], String> {
+    if input_index >= tx.inputs.len() {
+        return Err(format!(
+            "input_index {} out of bounds (len {})",
+            input_index,
+            tx.inputs.len()
+        ));
+    }
     let mut prevouts = Vec::with_capacity(tx.inputs.len() * 36);
     let mut sequences = Vec::with_capacity(tx.inputs.len() * 4);
     for inp in &tx.inputs {
@@ -123,21 +125,36 @@ pub fn bip143_p2wpkh_sighash(
     preimage.extend_from_slice(&tx.lock_time.to_le_bytes());
     preimage.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
 
-    sha256d(&preimage)
+    Ok(sha256d(&preimage))
 }
 
-/// Compute legacy `SIGHASH_ALL` digest for a P2PKH input (`input_index`).
-pub fn legacy_p2pkh_sighash(
+/// Backwards-compatible wrapper over [`try_bip143_p2wpkh_sighash`]; kept
+/// for existing callers that pass a checked in-bounds index. New code
+/// should use the `try_` form so bad indices fail as errors, not panics.
+pub fn bip143_p2wpkh_sighash(
     tx: &Transaction,
     input_index: usize,
     pubkey_hash: &[u8; 20],
+    amount_sats: u64,
 ) -> [u8; 32] {
-    assert!(
-        input_index < tx.inputs.len(),
-        "input_index {} out of bounds (len {})",
-        input_index,
-        tx.inputs.len()
-    );
+    try_bip143_p2wpkh_sighash(tx, input_index, pubkey_hash, amount_sats)
+        .expect("bip143_p2wpkh_sighash: input_index out of bounds")
+}
+
+/// Compute legacy `SIGHASH_ALL` digest for a P2PKH input (`input_index`),
+/// returning `Err` on an out-of-bounds index instead of panicking.
+pub fn try_legacy_p2pkh_sighash(
+    tx: &Transaction,
+    input_index: usize,
+    pubkey_hash: &[u8; 20],
+) -> Result<[u8; 32], String> {
+    if input_index >= tx.inputs.len() {
+        return Err(format!(
+            "input_index {} out of bounds (len {})",
+            input_index,
+            tx.inputs.len()
+        ));
+    }
     let mut tx_copy = tx.clone();
     let script_code = p2pkh_script_pubkey(pubkey_hash);
     for (idx, inp) in tx_copy.inputs.iter_mut().enumerate() {
@@ -150,7 +167,15 @@ pub fn legacy_p2pkh_sighash(
     }
     let mut preimage = tx_copy.serialize_legacy();
     preimage.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
-    sha256d(&preimage)
+    Ok(sha256d(&preimage))
+}
+
+/// Backwards-compatible wrapper over [`try_legacy_p2pkh_sighash`]; kept
+/// for existing callers that pass a checked in-bounds index. New code
+/// should use the `try_` form so bad indices fail as errors, not panics.
+pub fn legacy_p2pkh_sighash(tx: &Transaction, input_index: usize, pubkey_hash: &[u8; 20]) -> [u8; 32] {
+    try_legacy_p2pkh_sighash(tx, input_index, pubkey_hash)
+        .expect("legacy_p2pkh_sighash: input_index out of bounds")
 }
 
 /// Sign a P2SH-P2WPKH input in-place and self-verify the produced signature.
@@ -174,7 +199,7 @@ pub fn sign_p2sh_p2wpkh_input(
     }
     let pubkey = sk.compressed_pubkey();
     let pkh = hash160(&pubkey);
-    let sighash = bip143_p2wpkh_sighash(tx, input_index, &pkh, amount_sats);
+    let sighash = try_bip143_p2wpkh_sighash(tx, input_index, &pkh, amount_sats)?;
     let der = sk.sign_ecdsa_der(&sighash);
     if !verify_ecdsa_der(&pubkey, &sighash, &der)? {
         return Err("internal self-verify failed for P2SH-P2WPKH signature".to_string());
@@ -208,7 +233,7 @@ pub fn sign_p2wpkh_input(
     }
     let pubkey = sk.compressed_pubkey();
     let pkh = hash160(&pubkey);
-    let sighash = bip143_p2wpkh_sighash(tx, input_index, &pkh, amount_sats);
+    let sighash = try_bip143_p2wpkh_sighash(tx, input_index, &pkh, amount_sats)?;
     let der = sk.sign_ecdsa_der(&sighash);
     if !verify_ecdsa_der(&pubkey, &sighash, &der)? {
         return Err("internal self-verify failed for P2WPKH signature".to_string());
@@ -237,7 +262,7 @@ pub fn sign_p2pkh_input(
     }
     let pubkey = sk.sec1_pubkey_bytes();
     let pkh = hash160(&pubkey);
-    let sighash = legacy_p2pkh_sighash(tx, input_index, &pkh);
+    let sighash = try_legacy_p2pkh_sighash(tx, input_index, &pkh)?;
     let der = sk.sign_ecdsa_der(&sighash);
     if !verify_ecdsa_der_sec1(&pubkey, &sighash, &der)? {
         return Err("internal self-verify failed for P2PKH signature".to_string());
@@ -510,5 +535,26 @@ mod tests {
         let sig: [u8; 64] = tx.inputs[0].witness[0].clone().try_into().unwrap();
         assert!(verify_bip340_schnorr(&xonly, &sp, &sig).unwrap());
         assert!(!verify_bip340_schnorr(&xonly, &kp, &sig).unwrap());
+    }
+
+    #[test]
+    fn try_sighash_oob_returns_err_not_panic() {
+        let tx = Transaction {
+            version: 2,
+            lock_time: 0,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"11".repeat(32), 0).unwrap(),
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut { value: 1000, script_pubkey: vec![0x51, 0x20] }],
+        };
+        let pkh = [0u8; 20];
+        assert!(try_bip143_p2wpkh_sighash(&tx, 1, &pkh, 1000).is_err());
+        assert!(try_bip143_p2wpkh_sighash(&tx, usize::MAX, &pkh, 1000).is_err());
+        assert!(try_legacy_p2pkh_sighash(&tx, 1, &pkh).is_err());
+        assert!(try_legacy_p2pkh_sighash(&tx, usize::MAX, &pkh).is_err());
+        assert!(try_bip143_p2wpkh_sighash(&tx, 0, &pkh, 1000).is_ok());
     }
 }

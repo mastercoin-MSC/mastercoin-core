@@ -127,9 +127,22 @@ impl ZeroizingSeed {
     /// Load a 32-byte secret seed from disk (accepting either raw 32 bytes or a 64-character
     /// ASCII hex string with optional trailing whitespace), scrubbing the file buffer on all paths.
     pub fn from_file(path: &std::path::Path) -> Result<Self, WireError> {
-        let mut raw = std::fs::read(path).map_err(|e| {
+        // Read at most 257 bytes so the size cap bounds allocation too:
+        // a multi-GiB file must not be buffered whole before rejection.
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).map_err(|e| {
             WireError::InvalidPayload(format!("failed to read seed file '{}': {}", path.display(), e))
         })?;
+        let mut raw = Vec::with_capacity(257);
+        file.take(257)
+            .read_to_end(&mut raw)
+            .map_err(|e| {
+                WireError::InvalidPayload(format!(
+                    "failed to read seed file '{}': {}",
+                    path.display(),
+                    e
+                ))
+            })?;
         // Reject oversized files before inspecting contents
         if raw.len() > 256 {
             zeroize_bytes(&mut raw);
@@ -208,12 +221,13 @@ fn wots_chain(
         mask_h.update(pub_seed);
         mask_h.update(&leaf_index.to_be_bytes());
         mask_h.update(&[chain_index, s]);
-        let bitmask = mask_h.finalize();
+        let mut bitmask = mask_h.finalize();
 
         let mut masked = [0u8; 32];
         for j in 0..32 {
             masked[j] = cur[j] ^ bitmask[j];
         }
+        zeroize_bytes(&mut bitmask);
 
         let mut step_h = Sha256::new();
         step_h.update(DOMAIN_WOTS_CHAIN);
@@ -223,9 +237,11 @@ fn wots_chain(
         step_h.update(&[chain_index, s]);
         step_h.update(&masked);
         zeroize_bytes(&mut masked);
-        let next = step_h.finalize();
+        let mut next = step_h.finalize();
+        // Scrub the superseded chain value; only the returned tip remains.
         zeroize_bytes(&mut cur);
-        cur = next;
+        cur = std::mem::replace(&mut next, [0u8; 32]);
+        zeroize_bytes(&mut next);
     }
     let out = cur;
     zeroize_bytes(&mut cur);
@@ -618,7 +634,7 @@ impl HashMerkleKeypair {
         let mut leaves = Vec::with_capacity(num_leaves);
         for idx in 0..num_leaves {
             let leaf_u32 = idx as u32;
-            let mut leaf_sk = derive_merkle_leaf_sk(&master_seed, leaf_u32);
+            let mut leaf_sk = derive_merkle_leaf_sk(&master_seed, height, leaf_u32);
             let wots_res = WotsPlusSecretKey::from_seeds(leaf_sk, pub_seed, leaf_u32);
             zeroize_bytes(&mut leaf_sk);
             let wots_sk = match wots_res {
@@ -753,7 +769,7 @@ impl HashMerkleKeypair {
                 }
             }
         }
-        let mut leaf_sk = derive_merkle_leaf_sk(&self.master_seed, leaf_index);
+        let mut leaf_sk = derive_merkle_leaf_sk(&self.master_seed, self.height, leaf_index);
         let wots_sig = sign_wots_internal(&leaf_sk, &self.pub_seed, leaf_index, msg_hash);
         zeroize_bytes(&mut leaf_sk);
 
@@ -775,10 +791,14 @@ impl HashMerkleKeypair {
     }
 }
 
-fn derive_merkle_leaf_sk(master_seed: &[u8; 32], leaf_index: u32) -> [u8; 32] {
-    let mut info = [0u8; 35];
+fn derive_merkle_leaf_sk(master_seed: &[u8; 32], height: u8, leaf_index: u32) -> [u8; 32] {
+    // The tree height is bound into the derivation: reusing one master
+    // seed at two heights must never yield the same WOTS+ leaf key,
+    // or one leaf could sign under two different roots.
+    let mut info = [0u8; 36];
     info[..31].copy_from_slice(DOMAIN_MERKLE_LEAF_SK);
-    info[31..35].copy_from_slice(&leaf_index.to_be_bytes());
+    info[31] = height;
+    info[32..36].copy_from_slice(&leaf_index.to_be_bytes());
     hmac_sha256(master_seed, &info)
 }
 
@@ -1265,5 +1285,22 @@ mod tests {
         assert_ne!(d1, d2);
         assert_ne!(d2, d_signet);
         assert!(mcqr_claim_digest_with_network_tag("bogusnet", "1A", 1, "qs1a").is_err());
+    }
+
+    #[test]
+    fn merkle_leaf_keys_are_bound_to_tree_height() {
+        let seed = [0x42u8; 32];
+        assert_ne!(
+            derive_merkle_leaf_sk(&seed, 2, 0),
+            derive_merkle_leaf_sk(&seed, 3, 0),
+            "one seed at two heights must not share a WOTS+ leaf key"
+        );
+        // Signing still verifies end-to-end at each height.
+        for height in [2u8, 3] {
+            let kp = HashMerkleKeypair::from_seed(seed, height).unwrap();
+            let msg = [0x07u8; 32];
+            let sig = kp.sign_at_leaf(0, &msg).unwrap();
+            assert!(verify_hash_merkle_signature(&kp.root(), &msg, &sig));
+        }
     }
 }

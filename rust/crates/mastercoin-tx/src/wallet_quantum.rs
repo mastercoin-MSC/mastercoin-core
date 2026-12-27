@@ -217,17 +217,29 @@ fn severity_for(posture: ScriptQuantumPosture, mcqr_bound: bool) -> u8 {
 /// appears anywhere in the set with `spent_from` / a first-reveal txid has
 /// its public key revealed, so every hashed-at-rest entry for that same
 /// address flips to exposed (reused-address detection across the set).
+/// Canonical identity of an address string: its scriptPubKey bytes.
+/// Case (Bech32 `BC1Q...` vs `bc1q...`) and network-encoding aliases of
+/// the same script must key revealed/reused detection identically.
+fn address_script_key(address: &str) -> Result<Vec<u8>, String> {
+    let addr = Address::parse(address)
+        .map_err(|err| format!("invalid address '{address}': {err}"))?;
+    Ok(addr.script_pubkey())
+}
+
 pub fn scan_wallet_entries(entries: &[WalletEntry]) -> Result<WalletQuantumReport, String> {
     if entries.is_empty() {
         return Err("empty import: no entries".to_string());
     }
-    let mut revealed_addrs: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut revealed_addrs: BTreeMap<Vec<u8>, Option<String>> = BTreeMap::new();
+    let mut counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut script_keys: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
     for e in entries {
-        *counts.entry(e.address.clone()).or_default() += 1;
+        let key = address_script_key(&e.address)?;
+        script_keys.push(key.clone());
+        *counts.entry(key.clone()).or_default() += 1;
         if e.spent_from || e.first_reveal_txid.is_some() {
             revealed_addrs
-                .entry(e.address.clone())
+                .entry(key)
                 .or_insert_with(|| e.first_reveal_txid.clone());
         }
     }
@@ -236,13 +248,14 @@ pub fn scan_wallet_entries(entries: &[WalletEntry]) -> Result<WalletQuantumRepor
     let mut exposed_sats = 0u64;
     let mut exposed_count = 0usize;
     let mut unbound_hashed_count = 0usize;
-    for e in entries {
+    for (entry_idx, e) in entries.iter().enumerate() {
         // The address is always parsed and classified, even when a
         // script_hex is present: a script may only make an entry look
         // worse, never better, than its own address says (B1: a hashed
         // script_hex must not downgrade an exposed P2TR address).
         let addr = Address::parse(&e.address)
             .map_err(|err| format!("invalid address '{}': {err}", e.address))?;
+        let script_key = &script_keys[entry_idx];
         let addr_posture = classify_address_quantum_posture(&addr);
         let base = match &e.script_hex {
             Some(h) => {
@@ -251,7 +264,7 @@ pub fn scan_wallet_entries(entries: &[WalletEntry]) -> Result<WalletQuantumRepor
             }
             None => addr_posture,
         };
-        let revealed_here = revealed_addrs.contains_key(&e.address);
+        let revealed_here = revealed_addrs.contains_key(script_key);
         let posture = if revealed_here
             && matches!(
                 base,
@@ -282,9 +295,9 @@ pub fn scan_wallet_entries(entries: &[WalletEntry]) -> Result<WalletQuantumRepor
             sats: e.sats,
             posture,
             revealed: revealed_here && base != ScriptQuantumPosture::ExposedKeyAtRest,
-            reused: counts.get(&e.address).copied().unwrap_or(0) > 1,
+            reused: counts.get(script_key).copied().unwrap_or(0) > 1,
             mcqr_bound: e.mcqr_bound,
-            first_reveal_txid: revealed_addrs.get(&e.address).cloned().flatten(),
+            first_reveal_txid: revealed_addrs.get(script_key).cloned().flatten(),
             severity_rank: severity_for(posture, e.mcqr_bound),
             action: action_for(posture, revealed_here, e.mcqr_bound),
         });
@@ -340,6 +353,15 @@ fn entry_from_fields(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("{ctx}: missing address"))?;
     let get = |k: &str| fields.get(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // Txids flow into sweep skeletons and plain-text logs; anything that
+    // is not a canonical 64-hex txid fails the import closed.
+    for k in ["txid", "first_reveal_txid"] {
+        if let Some(v) = get(k) {
+            if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{ctx}: invalid {k} (expected 64 hex characters)"));
+            }
+        }
+    }
     let vout = match get("vout") {
         Some(v) => Some(v.parse::<u32>().map_err(|_| format!("{ctx}: invalid vout '{v}'"))?),
         None => None,
@@ -737,11 +759,11 @@ pub fn build_migration_plan(
             dest_posture.as_str()
         ));
     }
-    if report
-        .entries
-        .iter()
-        .any(|e| e.address == destination && e.posture == ScriptQuantumPosture::ExposedKeyAtRest)
-    {
+    let dest_spk = dest_addr.script_pubkey();
+    if report.entries.iter().any(|e| {
+        e.posture == ScriptQuantumPosture::ExposedKeyAtRest
+            && address_script_key(&e.address).map(|k| k == dest_spk).unwrap_or(false)
+    }) {
         return Err(format!(
             "destination '{destination}' is itself an exposed entry in the scanned set"
         ));
@@ -996,6 +1018,33 @@ mod tests {
             "[{{\"address\":\"{p2pkh}\",\"spent_from\":true,\"spent_from\":false}}]"
         );
         assert!(scan_wallet_import(&json).is_err());
+    }
+
+    #[test]
+    fn attack_mixed_case_bech32_reuse_and_destination_alias_and_bad_txid() {
+        let (_, p2wpkh, _) = addrs();
+        let upper = p2wpkh.to_ascii_uppercase();
+        assert_ne!(upper, p2wpkh);
+        // Same script in ALL-CAPS Bech32 spent-from form must flip the
+        // lowercase entry to exposed (keying is by script, not string).
+        let json = format!(
+            "[{{\"address\":\"{upper}\",\"spent_from\":true}},{{\"address\":\"{p2wpkh}\",\"sats\":1000}}]"
+        );
+        let rep = scan_wallet_import(&json).unwrap();
+        let lower = rep.entries.iter().find(|e| e.address == p2wpkh).unwrap();
+        assert_eq!(lower.posture, ScriptQuantumPosture::ExposedKeyAtRest);
+        assert!(lower.reused);
+        // A destination naming the same script in a different case must refuse.
+        let json2 = format!("[{{\"address\":\"{p2wpkh}\",\"sats\":1000,\"spent_from\":true}}]");
+        let rep2 = scan_wallet_import(&json2).unwrap();
+        let err = build_migration_plan(&rep2, &upper).unwrap_err();
+        assert!(err.contains("exposed"), "got: {err}");
+        // Non-txid strings must fail the import closed instead of
+        // flowing into sweep skeletons / text logs.
+        let bad = format!(
+            "[{{\"address\":\"{p2wpkh}\",\"txid\":\"x\\\\nFAKE\",\"vout\":0,\"sats\":1}}]"
+        );
+        assert!(scan_wallet_import(&bad).is_err());
     }
 
     #[test]
