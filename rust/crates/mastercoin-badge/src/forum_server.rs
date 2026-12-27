@@ -575,18 +575,28 @@ impl ForumRelayServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _peer)) => {
-                        let _ = stream.set_nonblocking(false);
                         let Some(slot_guard) =
                             try_acquire_conn_slot(&active_conns, MAX_CONCURRENT_CONNS)
                         else {
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                            let _ = write_json_response(
-                                &mut stream,
-                                503,
-                                &err_json("server busy: max concurrent connections reached"),
+                            // Never block the accept thread on overload shedding:
+                            // attempt a single non-blocking 503 write and drop immediately.
+                            let _ = stream.set_nonblocking(true);
+                            let body = err_json("server busy: max concurrent connections reached");
+                            let resp = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\n\
+                                 Content-Type: application/json; charset=utf-8\r\n\
+                                 Content-Length: {}\r\n\
+                                 Cache-Control: no-store\r\n\
+                                 X-Content-Type-Options: nosniff\r\n\
+                                 Connection: close\r\n\r\n\
+                                 {}",
+                                body.len(),
+                                body
                             );
+                            let _ = stream.write(resp.as_bytes());
                             continue;
                         };
+                        let _ = stream.set_nonblocking(false);
                         let shared_c = Arc::clone(&shared);
                         let cfg_c = Arc::clone(&cfg);
                         if thread::Builder::new()
@@ -837,10 +847,20 @@ fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) -> std::
     let _ = stream.shutdown(std::net::Shutdown::Write);
     // Bounded lingering drain so macOS/BSD kernels do not emit TCP RST when
     // unread request body bytes remain on early 400/401/413 rejections.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    // Enforce a strict cumulative wall-clock deadline so a trickling peer
+    // cannot extend the drain beyond 50ms by sending 1 byte per read timeout.
+    const LINGER_DRAIN_DEADLINE: Duration = Duration::from_millis(50);
+    let drain_deadline = Instant::now() + LINGER_DRAIN_DEADLINE;
     let mut drain = [0u8; 512];
     let mut drained = 0usize;
     while drained < 8192 {
+        let Some(rem) = drain_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut drain) {
             Ok(0) | Err(_) => break,
             Ok(n) => drained += n,
@@ -1593,6 +1613,35 @@ mod tests {
         );
         drop(server_stream);
         let _ = trickle_thread.join();
+    }
+
+    #[test]
+    fn linger_drain_enforces_cumulative_deadline_under_trickle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let trickle_client = thread::spawn(move || {
+            if let Ok(mut client) = TcpStream::connect(addr) {
+                for _ in 0..40 {
+                    if client.write_all(b"Z").is_err() {
+                        break;
+                    }
+                    let _ = client.flush();
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        write_json_response(&mut server_stream, 400, r#"{"ok":false}"#)
+            .expect("write_json_response must succeed");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "write_json_response lingered too long under trickle peer: {:?}",
+            elapsed
+        );
+        drop(server_stream);
+        let _ = trickle_client.join();
     }
 }
 
