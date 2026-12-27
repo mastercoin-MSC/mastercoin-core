@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -113,10 +114,47 @@ def _parse_toml_key_path(raw: str) -> List[str]:
             buf: List[str] = []
             while i < n:
                 ch = raw[i]
-                if quote == '"' and ch == "\\" and i + 1 < n:
-                    buf.append(raw[i + 1])
-                    i += 2
-                    continue
+                if quote == '"' and ch == "\\":
+                    # TOML basic-string escape: decode it properly. Appending the
+                    # escaped character verbatim (the old behaviour) turned e.g.
+                    # "dep\u0065ndencies" into "depu0065ndencies", so an escaped
+                    # [dependencies] header was never recognised and its deps
+                    # were silently uncounted (fail-open). Malformed escapes
+                    # fail closed with ValueError.
+                    if i + 1 >= n:
+                        raise ValueError(f"unterminated escape in quoted key {raw!r}")
+                    esc = raw[i + 1]
+                    simple = {
+                        "b": "\b",
+                        "t": "\t",
+                        "n": "\n",
+                        "f": "\f",
+                        "r": "\r",
+                        '"': '"',
+                        "\\": "\\",
+                    }
+                    if esc in simple:
+                        buf.append(simple[esc])
+                        i += 2
+                        continue
+                    if esc in ("u", "U"):
+                        width = 4 if esc == "u" else 8
+                        hexpart = raw[i + 2 : i + 2 + width]
+                        if len(hexpart) != width or not all(
+                            c in "0123456789abcdefABCDEF" for c in hexpart
+                        ):
+                            raise ValueError(
+                                f"malformed \\{esc} escape in quoted key {raw!r}"
+                            )
+                        codepoint = int(hexpart, 16)
+                        if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                            raise ValueError(
+                                f"invalid Unicode scalar \\{esc}{hexpart} in quoted key {raw!r}"
+                            )
+                        buf.append(chr(codepoint))
+                        i += 2 + width
+                        continue
+                    raise ValueError(f"invalid escape \\{esc} in quoted key {raw!r}")
                 if ch == quote:
                     i += 1
                     break
@@ -424,6 +462,14 @@ def check_guix_manifest(manifest_path: Path = GUIX_MANIFEST) -> CheckResult:
     bad = [ln for ln in lines if not SHA256_LINE_RE.match(ln)]
     if bad:
         return CheckResult("guix_manifest", False, f"{len(bad)} malformed SHA256SUMS line(s)")
+    if len(set(lines)) != len(lines):
+        return CheckResult("guix_manifest", False, "duplicate SHA256SUMS line(s) in Guix manifest")
+    filenames = [ln.split("  ", 1)[1] for ln in lines]
+    if len(set(filenames)) != len(filenames):
+        dupes = sorted({f for f in filenames if filenames.count(f) > 1})
+        return CheckResult(
+            "guix_manifest", False, f"duplicate artifact filename(s) in Guix manifest: {', '.join(dupes)}"
+        )
     if len(lines) != 13:
         return CheckResult("guix_manifest", False, f"expected 13 artifacts, found {len(lines)}")
     return CheckResult(
@@ -453,8 +499,13 @@ def check_shielded_mirror(script_path: Path = MIRROR_CHECK) -> CheckResult:
 
 
 def check_rust_core_tests() -> CheckResult:
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        return CheckResult(
+            "rust_core_tests", False, "cargo not found on PATH; Rust core tests not run"
+        )
     cmd = [
-        "cargo",
+        cargo,
         "test",
         "--release",
         "--manifest-path",
@@ -468,7 +519,10 @@ def check_rust_core_tests() -> CheckResult:
         "-p",
         "mastercoin-mcp",
     ]
-    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
+    except (FileNotFoundError, OSError) as exc:
+        return CheckResult("rust_core_tests", False, f"could not execute cargo: {exc}")
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout).splitlines()[-10:]
         return CheckResult("rust_core_tests", False, " | ".join(tail)[:240])
@@ -513,7 +567,7 @@ HONEST_STATUS = {
         "#65 Public Bitcoin Signet QSB standard-policy tx confirmed in block 336,575 (3fa3551944847a8d...)",
         "Guix 13/13 reproducible build match across 5 targets (8daa6a7c695d)",
         "Stage 0 mainnet replay to tip completed with 0 mismatches against embedded checkpoints",
-        "Zero external crates.io dependencies across all 14 core wallet/protocol crates + 287 KiB WASM build (external crates isolated to mastercoin-stark/Plonky3)",
+        f"Zero external crates.io dependencies across all {len(CORE_ZERO_DEP_CRATES)} core wallet/protocol crates + 287 KiB WASM build (external crates isolated to mastercoin-stark/Plonky3)",
     ],
     "pending_or_experimental": [
         "#448 First GPG-signed 24.1 release tag (pending green portable release.yml run + maintainer GPG signing)",
@@ -522,6 +576,40 @@ HONEST_STATUS = {
         "Native Mastercoin Private Perps CLOB L2 (Phase 2 design spec; Phase 1 Hyperliquid crate is dry-run/testnet-by-default)",
     ],
 }
+
+
+# Each "Verified Today" claim is gated on the check in THIS run that actually
+# backs it. Claims with no backing check in this tool are never presented as
+# verified by a run; they are reported as not verified by this run instead.
+_CLAIM_GATES = (
+    ("QSB", "signet_qsb_tx_65"),
+    ("Guix", "guix_manifest"),
+    ("Zero external crates.io", "zero_crates_io_core"),
+)
+
+
+def _claim_gate(claim: str) -> Optional[str]:
+    for needle, check_name in _CLAIM_GATES:
+        if needle in claim:
+            return check_name
+    return None
+
+
+def verified_today_for(results: List[CheckResult]) -> List[str]:
+    """Subset of HONEST_STATUS['verified_today'] backed by a passing check."""
+    by_name = {r.name: r.ok for r in results}
+    out: List[str] = []
+    for claim in HONEST_STATUS["verified_today"]:
+        gate = _claim_gate(claim)
+        if gate is not None and by_name.get(gate):
+            out.append(claim)
+    return out
+
+
+def unverified_claims_for(results: List[CheckResult]) -> List[str]:
+    """'Verified Today' claims this run did NOT back with a passing check."""
+    verified = set(verified_today_for(results))
+    return [c for c in HONEST_STATUS["verified_today"] if c not in verified]
 
 
 def run_checks(run_cargo: bool, online: bool) -> List[CheckResult]:
@@ -547,13 +635,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     results = run_checks(run_cargo=not args.no_cargo, online=args.online)
     all_ok = all(r.ok for r in results)
 
+    verified = verified_today_for(results)
+    pending = list(HONEST_STATUS["pending_or_experimental"]) + [
+        f"(not verified by this run) {c}" for c in unverified_claims_for(results)
+    ]
     if args.json:
         print(
             json.dumps(
                 {
                     "ok": all_ok,
                     "checks": [asdict(r) for r in results],
-                    "status": HONEST_STATUS,
+                    "status": {
+                        "verified_today": verified,
+                        "pending_or_experimental": pending,
+                    },
                 },
                 indent=2,
             )
@@ -564,10 +659,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             tag = "PASS" if r.ok else "FAIL"
             print(f"[{tag}] {r.name}: {r.detail}")
         print("\n--- Verified Today ---")
-        for item in HONEST_STATUS["verified_today"]:
+        for item in verified:
             print(f"  * {item}")
         print("\n--- Pending / Experimental (Not Yet Claimed Live) ---")
-        for item in HONEST_STATUS["pending_or_experimental"]:
+        for item in pending:
             print(f"  - {item}")
         print(f"\nOverall: {'PASS' if all_ok else 'FAIL'}")
 
