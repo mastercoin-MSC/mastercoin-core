@@ -818,6 +818,12 @@ impl Drop for SegwitKeyMaterial {
                 unsafe { std::ptr::write_volatile(b, 0) };
             }
         }
+        for tag in &mut self.tags {
+            for b in tag {
+                // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+        }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -1791,6 +1797,23 @@ pub fn verify_segwit_spend(
     {
         return Err(PqsbError::InvalidParams(
             "public_lock carries malformed witness_script".into(),
+        ));
+    }
+    let expected_script = build_published_witness_script(
+        &public_lock.commitment_pool,
+        &public_lock.schedule,
+        &public_lock.cosigner_pubkey,
+    )?;
+    if public_lock.witness_script != expected_script {
+        return Err(PqsbError::InvalidParams(
+            "public_lock witness_script does not match commitment_pool/schedule/cosigner_pubkey"
+                .into(),
+        ));
+    }
+    let expected_wrapper = wrap_p2sh_p2wsh(&expected_script)?;
+    if public_lock.wrapper != expected_wrapper {
+        return Err(PqsbError::InvalidParams(
+            "public_lock wrapper does not match witness_script".into(),
         ));
     }
     if witness.items.len() != WITNESS_ITEMS {

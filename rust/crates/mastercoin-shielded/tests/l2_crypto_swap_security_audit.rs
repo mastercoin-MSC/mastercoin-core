@@ -179,6 +179,8 @@ fn scalar_and_point_canonicality_gates() {
 
 #[test]
 fn surjection_verifier_rejects_noncanonical_aliased_response() {
+    use mastercoin_shielded::surjection::{surjection_assets_digest, SURJECTION_CHALLENGE_DOMAIN};
+
     // Hand-rolled AOS prover with a chosen small non-secret response (5),
     // so that the alias N + 5 is representable in 256 bits.
     let allowed: [u32; 3] = [1, 2, 3];
@@ -186,14 +188,21 @@ fn surjection_verifier_rejects_noncanonical_aliased_response() {
     let r_a = Scalar::from_u64(12_345);
     let tag = point_add(asset_generator(2), mul_g(r_a));
     let ctx: &[u8] = b"alias-test-context";
+    let assets_digest = surjection_assets_digest(&allowed);
     let tag_bytes = tag.to_bytes();
     let alpha = Scalar::from_u64(999);
     let mut challenges = vec![Scalar::ZERO; 3];
     let mut responses = vec![Scalar::ZERO; 3];
     let next = (secret_pos + 1) % 3;
     challenges[next] = hash_scalar(
-        b"Mastercoin:AssetSurjection:v2",
-        &[ctx, &tag_bytes, &mul_g(alpha).to_bytes()],
+        SURJECTION_CHALLENGE_DOMAIN,
+        &[
+            ctx,
+            &assets_digest,
+            &(secret_pos as u16).to_be_bytes(),
+            &tag_bytes,
+            &mul_g(alpha).to_bytes(),
+        ],
     );
     let mut idx = next;
     while idx != secret_pos {
@@ -203,8 +212,14 @@ fn surjection_verifier_rejects_noncanonical_aliased_response() {
         let l_i = point_add(mul_g(s_i), scalar_mul(challenges[idx], diff));
         let next_i = (idx + 1) % 3;
         challenges[next_i] = hash_scalar(
-            b"Mastercoin:AssetSurjection:v2",
-            &[ctx, &tag_bytes, &l_i.to_bytes()],
+            SURJECTION_CHALLENGE_DOMAIN,
+            &[
+                ctx,
+                &assets_digest,
+                &(idx as u16).to_be_bytes(),
+                &tag_bytes,
+                &l_i.to_bytes(),
+            ],
         );
         idx = next_i;
     }
@@ -224,6 +239,78 @@ fn surjection_verifier_rejects_noncanonical_aliased_response() {
     assert!(
         !verify_asset_surjection(&allowed, tag, ctx, &aliased),
         "response N + 5 must not alias 5 in the verifier"
+    );
+}
+
+#[test]
+fn surjection_v3_blocks_frozen_heart_cyclic_shift_and_duplicate_forgeries() {
+    let allowed: [u32; 3] = [1, 31, 42];
+    let r_a = Scalar::from_u64(777_777);
+    let tag = point_add(asset_generator(31), mul_g(r_a));
+    let ctx: &[u8] = b"frozen-heart-surjection-test";
+
+    let honest = prove_asset_surjection(&allowed, 1, r_a, tag, ctx).expect("honest prove");
+    assert!(verify_asset_surjection(&allowed, tag, ctx, &honest));
+
+    // 1. Cyclic shift forgery: rotating allowed_asset_ids and responses with the
+    //    shifted challenge previously verified under v2 (which omitted assets_digest
+    //    and ring index i from the challenge hash). Under v3 it MUST be rejected.
+    let shifted_allowed: [u32; 3] = [31, 42, 1];
+    let shifted_responses = vec![
+        honest.responses[1],
+        honest.responses[2],
+        honest.responses[0],
+    ];
+    // Recompute what c_1 was in the original ring as candidate c0 for shifted ring.
+    let diff0 = point_sub(tag, asset_generator(allowed[0]));
+    let l0 = point_add(mul_g(honest.responses[0]), scalar_mul(honest.c0, diff0));
+    let c1_orig = hash_scalar(
+        mastercoin_shielded::surjection::SURJECTION_CHALLENGE_DOMAIN,
+        &[
+            ctx,
+            &mastercoin_shielded::surjection::surjection_assets_digest(&allowed),
+            &0u16.to_be_bytes(),
+            &tag.to_bytes(),
+            &l0.to_bytes(),
+        ],
+    );
+    let shifted_proof = AssetSurjectionProof {
+        c0: c1_orig,
+        responses: shifted_responses,
+    };
+    assert!(
+        !verify_asset_surjection(&shifted_allowed, tag, ctx, &shifted_proof),
+        "cyclic-shifted surjection proof MUST fail under v3"
+    );
+
+    // 2. Duplicate-asset repetition forgery: allowed_asset_ids with duplicates
+    //    MUST be rejected by both prover and verifier.
+    let dup_allowed: [u32; 3] = [1, 31, 31];
+    assert!(
+        prove_asset_surjection(&dup_allowed, 1, r_a, tag, ctx).is_err(),
+        "prover must reject duplicate allowed_asset_ids"
+    );
+    assert!(
+        !verify_asset_surjection(&dup_allowed, tag, ctx, &honest),
+        "verifier must reject duplicate allowed_asset_ids"
+    );
+}
+
+#[test]
+fn hash_to_curve_ct_matches_reference_across_100_inputs() {
+    use mastercoin_shielded::secp256k1::{hash_to_curve, hash_to_curve_ct};
+
+    for i in 0u32..100 {
+        let pt_ref = hash_to_curve(b"Mastercoin:AssetGen:v1", &i.to_be_bytes());
+        let pt_ct = hash_to_curve_ct(b"Mastercoin:AssetGen:v1", &i.to_be_bytes());
+        assert_eq!(pt_ct, pt_ref, "hash_to_curve_ct mismatch on asset_id {i}");
+        assert!(pt_ct.is_on_curve());
+        assert!(!pt_ct.y.is_odd());
+    }
+    let pk = mul_g_ct(Scalar::from_u64(0x1337_cafe));
+    assert_eq!(
+        hash_to_curve_ct(b"Mastercoin:Nullifier:Hp:v1", &pk.to_bytes()),
+        hash_to_curve(b"Mastercoin:Nullifier:Hp:v1", &pk.to_bytes())
     );
 }
 
