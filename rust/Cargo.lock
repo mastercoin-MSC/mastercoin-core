@@ -339,7 +339,9 @@ dependencies = [
 name = "mastercoin-mobile-ffi"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-escrow",
  "mastercoin-shielded",
+ "mastercoin-swap",
  "mastercoin-tx",
  "mastercoin-wire",
 ]

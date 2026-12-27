@@ -36,6 +36,7 @@ use mastercoin_wire::address::Network;
 use mastercoin_wire::hex;
 
 pub mod batcher;
+pub mod commerce;
 pub mod hw;
 pub mod supervisor;
 pub mod swap_bridge;
@@ -491,6 +492,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
         .as_deref()
         .and_then(|u| validate_launch_uri(u).ok());
     let shared_pending_uri = Arc::new(Mutex::new(initial_uri_norm));
+    let shared_commerce = Arc::new(crate::commerce::CommerceHubState::new());
 
     let handle = thread::spawn(move || {
         while !shutdown_bg.load(Ordering::SeqCst) {
@@ -510,6 +512,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                     let wallet_conn = Arc::clone(&wallet_bg);
                     let watch_conn = Arc::clone(&shared_watch_only);
                     let pending_uri_conn = Arc::clone(&shared_pending_uri);
+                    let commerce_conn = Arc::clone(&shared_commerce);
                     thread::spawn(move || {
                         let _ = handle_connection(
                             stream,
@@ -522,6 +525,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                             &wallet_conn,
                             &watch_conn,
                             &pending_uri_conn,
+                            &commerce_conn,
                         );
                     });
                 }
@@ -546,6 +550,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     listen_addr: SocketAddr,
@@ -557,6 +562,7 @@ fn handle_connection(
     wallet_rt: &Mutex<WalletRuntime>,
     watch_only: &WatchOnlyStore,
     pending_uri: &Mutex<Option<String>>,
+    commerce_hub: &crate::commerce::CommerceHubState,
 ) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -1010,6 +1016,76 @@ fn handle_connection(
         ("GET", "/api/v1/commerce/wot/mirrors") => handle_wot_mirrors(&mut stream, cfg, wot_state),
         ("POST", "/api/v1/commerce/wot/mirror-sync") => {
             handle_wot_mirror_sync(&mut stream, cfg, wot_state, body)
+        }
+
+        // Trust-Adaptive 1-Tap Checkout, Zero-Gas Router, POS Mode, Order Hub, E2EE Chat,
+        // Selective-Disclosure Receipts, 45-Min Undo Window, & CPA-Safe CSV Export
+        ("POST", "/api/v1/commerce/checkout/evaluate") => {
+            let res = match lock_wot(&wot_state.graph) {
+                Ok(guard) => crate::commerce::handle_commerce_checkout_evaluate(body, &guard),
+                Err(e) => return write_json_error(&mut stream, 500, &e),
+            };
+            match res {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/pos/invoice") => {
+            match crate::commerce::handle_commerce_pos_invoice(body, &cfg.network) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("GET", "/api/v1/commerce/orders") => {
+            match crate::commerce::handle_commerce_orders_list(commerce_hub) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 500, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/orders/create") => {
+            match crate::commerce::handle_commerce_orders_create(body, commerce_hub) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/orders/undo") => {
+            match crate::commerce::handle_commerce_orders_undo(body, commerce_hub) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/orders/status") => {
+            match crate::commerce::handle_commerce_orders_status(body, commerce_hub) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/orders/chat") => {
+            match crate::commerce::handle_commerce_orders_chat(body, commerce_hub) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/orders/receipt-proof") => {
+            match crate::commerce::handle_commerce_orders_receipt_proof(body, commerce_hub) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("GET", "/api/v1/commerce/orders/csv") => {
+            match commerce_hub.export_orders_csv(crate::commerce::current_unix_secs()) {
+                Ok(csv) => write_http_with_headers(
+                    &mut stream,
+                    200,
+                    "text/csv; charset=utf-8",
+                    csv.as_bytes(),
+                    &[(
+                        "Content-Disposition",
+                        "attachment; filename=\"mastercoin-orders.csv\"",
+                    )],
+                ),
+                Err(e) => write_json_error(&mut stream, 500, &e),
+            }
         }
 
         // Transparent L1 Sponsor & MetaDEx bridge (opt-in fallback)
