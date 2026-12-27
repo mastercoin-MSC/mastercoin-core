@@ -1,0 +1,87 @@
+name: Apple Mobile CI
+
+on:
+  pull_request:
+    paths:
+      - 'mobile/mastercoin_wallet/**'
+      - 'rust/crates/mastercoin-mobile-ffi/**'
+      - 'contrib/mastercoin/macos/**'
+      - 'contrib/mastercoin/tools/verify_apple_icons.py'
+      - '.github/workflows/apple-mobile-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apple-mobile:
+    name: Apple icons, FFI and Flutter (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify Apple icons and plists (opaque iOS when macOS target exists)
+        run: |
+          if [ -d mobile/mastercoin_wallet/macos ]; then
+            python3 contrib/mastercoin/tools/verify_apple_icons.py --require-opaque-ios
+          else
+            python3 contrib/mastercoin/tools/verify_apple_icons.py
+          fi
+
+      - name: Unit-test the icon verifier
+        run: python3 -m unittest discover -s contrib/mastercoin/tools/tests -t . -p 'test_verify_apple_icons.py'
+
+      - name: plutil -lint plist and xcprivacy files
+        run: |
+          found=0
+          while IFS= read -r -d '' file; do
+            found=1
+            echo "lint: $file"
+            plutil -lint "$file"
+          done < <(find mobile/mastercoin_wallet contrib/mastercoin/macos \
+            -type f \( -name '*.plist' -o -name '*.xcprivacy' \) -print0 2>/dev/null)
+          if [ "$found" -eq 0 ]; then
+            echo "No plist/xcprivacy files found; nothing to lint."
+          fi
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build mastercoin-mobile-ffi (release, macOS)
+        run: cargo build --release --locked -p mastercoin-mobile-ffi --manifest-path rust/Cargo.toml
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Run Flutter tests against the release FFI library
+        working-directory: mobile/mastercoin_wallet
+        env:
+          MASTERCOIN_MOBILE_LIB: ${{ github.workspace }}/rust/target/release/libmastercoin_mobile.dylib
+        run: |
+          test -f "$MASTERCOIN_MOBILE_LIB"
+          flutter test
+
+      - name: Build macOS release app and verify codesign (when script exists)
+        run: |
+          if [ ! -f mobile/mastercoin_wallet/scripts/build_macos_app.sh ]; then
+            echo "mobile/mastercoin_wallet/scripts/build_macos_app.sh not present; skipping macOS app build."
+            exit 0
+          fi
+          bash mobile/mastercoin_wallet/scripts/build_macos_app.sh
+          app="$(find mobile/mastercoin_wallet contrib/mastercoin/macos -type d -name '*.app' 2>/dev/null | head -n 1)"
+          if [ -z "$app" ]; then
+            echo "No .app bundle produced; skipping codesign/otool verification."
+            exit 0
+          fi
+          echo "Verifying $app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          exe="$(find "$app/Contents/MacOS" -type f | head -n 1)"
+          if [ -n "$exe" ]; then
+            otool -L "$exe"
+          fi
