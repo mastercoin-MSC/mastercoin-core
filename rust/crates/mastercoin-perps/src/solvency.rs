@@ -7,13 +7,14 @@
 //!      blinding key (`MC_PERPS_LEAF_SALT_V2 || epoch_secret || epoch || mark_price ||
 //!      account_id`) so offline dictionary/hash-matching against neighbor `AccountId`s
 //!      is infeasible.
-//!    - Each real account leaf at even index `2 * i` is paired at level 0 with a
-//!      zero-equity, zero-balance, zero-position CSPRNG-blinded dummy sibling leaf at
-//!      odd index `2 * i + 1` so `proof_steps[0]` never leaks an adjacent trader's
-//!      individual balance, equity, or position.
-//!    - **Honest privacy trade-off:** Higher internal levels (`proof_steps[1..]`) in a
-//!      Maxwell Merkle-Sum tree reveal aggregate subtree sums across groups of accounts
-//!      (inherent to transparent Merkle-Sum proofs without ZK-SNARKs/STARKs).
+//!    - Active leaves are permuted per epoch using an unbiased Fisher-Yates CSPRNG
+//!      shuffle (`MC_PERPS_SHUFFLE_V1 || epoch_secret || epoch || counter`) so accounts
+//!      are never placed in deterministic lexical `BTreeMap` order across epochs.
+//!    - **Honest privacy trade-off:** A transparent Maxwell Merkle-Sum proof reveals
+//!      aggregate sibling subtree sums (`proof_steps[0..]`) along the inclusion path;
+//!      per-epoch CSPRNG leaf permutation prevents deterministic neighbor correlation
+//!      by `AccountId` sort order, while hiding subtree sums completely requires
+//!      zero-knowledge proofs (Phase 2D).
 //!    - Uses Euclidean floor division (`div_euclid(SCALE)`) for mark-to-market equity
 //!      so zero-sum markets satisfy `sum(equity) <= vault_reserves` unconditionally
 //!      even when `mark_price` is not divisible by `SCALE` (preventing rounding-drift DoS).
@@ -36,7 +37,7 @@
 //!      exclusion, bounds tree depth (`MAX_SOLVENCY_TREE_DEPTH`), and prevents
 //!      double-exit replay via domain-separated `exit_nullifier`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::pq_hash::zeroize_bytes;
@@ -55,12 +56,11 @@ pub const PERPS_CHECKPOINT_WIRE_BYTES: usize = 76;
 /// Default L1 halt window before unilateral force-exit unlocks (~24 hours of Bitcoin blocks).
 pub const DEFAULT_FORCE_EXIT_HALT_BLOCKS: u64 = 144;
 
-/// Maximum Merkle-Sum tree depth accepted by the offline force-exit verifier
-/// (up to 2^32 real accounts + 1 paired zero-balance blinding level).
+/// Maximum Merkle-Sum tree depth accepted by the offline force-exit verifier.
 pub const MAX_SOLVENCY_TREE_DEPTH: usize = 33;
 
 const DOMAIN_LEAF_SALT: &[u8] = b"MC_PERPS_LEAF_SALT_V2";
-const DOMAIN_DUMMY_LEAF: &[u8] = b"MC_PERPS_DUMMY_LEAF_V1";
+const DOMAIN_SHUFFLE: &[u8] = b"MC_PERPS_SHUFFLE_V1";
 const DOMAIN_SUM_LEAF: &[u8] = b"MC_PERPS_SUM_LEAF_V1";
 const DOMAIN_SUM_NODE: &[u8] = b"MC_PERPS_SUM_NODE_V1";
 const DOMAIN_EMPTY_ROOT: &[u8] = b"MC_PERPS_EMPTY_ROOT_V1";
@@ -296,15 +296,40 @@ fn derive_leaf_salt(
     out
 }
 
-fn derive_dummy_leaf_hash(epoch_secret: &[u8; 32], epoch: u64, pair_index: u64) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(DOMAIN_DUMMY_LEAF.len() + 32 + 8 + 8);
-    pre.extend_from_slice(DOMAIN_DUMMY_LEAF);
+fn permute_leaves_csprng(leaves: &mut [SolvencyLeaf], epoch_secret: &[u8; 32], epoch: u64) {
+    if leaves.len() <= 1 {
+        return;
+    }
+    let mut pre = Vec::with_capacity(DOMAIN_SHUFFLE.len() + 32 + 8 + 8);
+    pre.extend_from_slice(DOMAIN_SHUFFLE);
     pre.extend_from_slice(epoch_secret);
     pre.extend_from_slice(&epoch.to_be_bytes());
-    pre.extend_from_slice(&pair_index.to_be_bytes());
-    let out = sha256(&pre);
+    let counter_offset = pre.len();
+    pre.extend_from_slice(&0u64.to_be_bytes());
+
+    let mut counter: u64 = 0;
+    let mut next_u64 = || -> u64 {
+        pre[counter_offset..counter_offset + 8].copy_from_slice(&counter.to_be_bytes());
+        counter = counter.wrapping_add(1);
+        let digest = sha256(&pre);
+        u64::from_be_bytes(digest[0..8].try_into().unwrap())
+    };
+
+    for i in (1..leaves.len()).rev() {
+        let bound = (i + 1) as u64;
+        // Unbiased rejection sampling in [0, bound).
+        let limit = u64::MAX - (u64::MAX % bound);
+        let r = loop {
+            let candidate = next_u64();
+            if candidate < limit {
+                break candidate;
+            }
+        };
+        let j = (r % bound) as usize;
+        leaves.swap(i, j);
+    }
+
     zeroize_bytes(&mut pre);
-    out
 }
 
 fn hash_leaf(leaf: &SolvencyLeaf) -> [u8; 32] {
@@ -356,12 +381,13 @@ pub struct SolvencyTree {
     pub checkpoint: PerpsL1Checkpoint,
     pub root: SolvencyNode,
     pub leaves: Vec<SolvencyLeaf>,
+    index_by_account: BTreeMap<AccountId, usize>,
     levels: Vec<Vec<SolvencyNode>>,
 }
 
 impl SolvencyTree {
     /// Build a verified [`SolvencyTree`] and 76-byte [`PerpsL1Checkpoint`] from a live [`PerpMarket`]
-    /// using fresh 32-byte OS CSPRNG blinding entropy for per-leaf salts and zero-balance dummy siblings.
+    /// using fresh 32-byte OS CSPRNG blinding entropy for per-leaf salts and unbiased leaf permutation.
     pub fn build(market: &PerpMarket, epoch: u64) -> Result<Self, String> {
         let mut epoch_secret = [0u8; 32];
         fill_os_random_bytes(&mut epoch_secret)?;
@@ -418,12 +444,10 @@ impl SolvencyTree {
         let insurance_fund_atomic = u64::try_from(market.insurance_fund)
             .map_err(|_| "insurance fund exceeds u64::MAX".to_string())?;
 
-        // Build leaves ordered by AccountId (BTreeMap order), pairing every real account
-        // leaf at `2 * i` with a zero-balance CSPRNG-blinded dummy sibling at `2 * i + 1`
-        // so `proof_steps[0]` never exposes an adjacent real trader's balance or position.
+        // Build salted leaves from active accounts, then apply an unbiased per-epoch
+        // CSPRNG Fisher-Yates permutation so leaves are not placed in lexical BTreeMap order.
         let mut leaves = Vec::with_capacity(market.accounts.len());
-        let mut leaf_nodes = Vec::with_capacity(market.accounts.len().saturating_mul(2));
-        for (pair_idx, (acct_id, st)) in market.accounts.iter().enumerate() {
+        for (acct_id, st) in &market.accounts {
             let eq_i128 = compute_leaf_equity_at_mark(
                 st.collateral,
                 st.position_size,
@@ -436,7 +460,7 @@ impl SolvencyTree {
                 .checked_sub(st.open_notional)
                 .ok_or_else(|| "leaf net_balance underflow".to_string())?;
             let leaf_salt = derive_leaf_salt(epoch_secret, epoch, market.mark_price, acct_id);
-            let leaf = SolvencyLeaf {
+            leaves.push(SolvencyLeaf {
                 account_id: *acct_id,
                 collateral: st.collateral,
                 position_size: st.position_size,
@@ -444,22 +468,20 @@ impl SolvencyTree {
                 net_balance,
                 equity: equity_u128,
                 leaf_salt,
-            };
-            let node = SolvencyNode {
-                hash: hash_leaf(&leaf),
-                sum_equity: equity_u128,
-                sum_net_balance: net_balance,
-                sum_position: st.position_size as i128,
-            };
-            let dummy = SolvencyNode {
-                hash: derive_dummy_leaf_hash(epoch_secret, epoch, pair_idx as u64),
-                sum_equity: 0,
-                sum_net_balance: 0,
-                sum_position: 0,
-            };
-            leaves.push(leaf);
-            leaf_nodes.push(node);
-            leaf_nodes.push(dummy);
+            });
+        }
+        permute_leaves_csprng(&mut leaves, epoch_secret, epoch);
+
+        let mut index_by_account = BTreeMap::new();
+        let mut leaf_nodes = Vec::with_capacity(leaves.len());
+        for (idx, leaf) in leaves.iter().enumerate() {
+            index_by_account.insert(leaf.account_id, idx);
+            leaf_nodes.push(SolvencyNode {
+                hash: hash_leaf(leaf),
+                sum_equity: leaf.equity,
+                sum_net_balance: leaf.net_balance,
+                sum_position: leaf.position_size as i128,
+            });
         }
 
         let (root, levels) = if leaf_nodes.is_empty() {
@@ -537,6 +559,7 @@ impl SolvencyTree {
             checkpoint,
             root,
             leaves,
+            index_by_account,
             levels,
         })
     }
@@ -551,10 +574,10 @@ impl SolvencyTree {
                     .to_string(),
             );
         }
-        let pos = self
-            .leaves
-            .binary_search_by(|l| l.account_id.cmp(account_id))
-            .map_err(|_| "account not present in solvency checkpoint".to_string())?;
+        let pos = *self
+            .index_by_account
+            .get(account_id)
+            .ok_or_else(|| "account not present in solvency checkpoint".to_string())?;
         let leaf = self.leaves[pos].clone();
         if leaf.equity == 0 {
             return Err("account has zero claimable equity at checkpoint mark".to_string());
@@ -566,10 +589,7 @@ impl SolvencyTree {
         }
 
         let mut steps = Vec::new();
-        // Real leaves occupy even positions `pos * 2` paired with blinded dummy siblings at `pos * 2 + 1`.
-        let mut idx = pos
-            .checked_mul(2)
-            .ok_or_else(|| "leaf index overflow".to_string())?;
+        let mut idx = pos;
         // Walk every level below the root (levels[0..levels.len()-1]).
         for lvl in self.levels.iter().take(self.levels.len().saturating_sub(1)) {
             if idx % 2 == 0 {

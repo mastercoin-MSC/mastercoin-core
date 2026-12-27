@@ -381,24 +381,49 @@ fn test_adversarial_secret_salt_blinding_floor_division_and_conservation_check()
         "all-zero blinding secret must fail closed"
     );
 
-    // 2. Immediate sibling (proof_steps[0]) MUST be a zero-balance blinded dummy leaf,
-    //    revealing zero adjacent trader balance, equity, or position!
-    for acct in [alice, bob, carol] {
-        let proof = tree1.generate_force_exit_proof(&acct).unwrap();
-        assert!(!proof.proof_steps.is_empty());
-        let step0 = proof.proof_steps[0];
-        assert!(step0.is_right_sibling);
-        assert_eq!(step0.sibling_sum_equity, 0);
-        assert_eq!(step0.sibling_sum_net_balance, 0);
-        assert_eq!(step0.sibling_sum_position, 0);
-        let (payout, _) = verify_force_exit_proof(
+    // 2. All accounts verify offline against both CSPRNG builds, and per-epoch CSPRNG
+    //    Fisher-Yates leaf permutation breaks deterministic lexical BTreeMap neighbor order!
+    for tree in [&tree1, &tree2] {
+        for acct in [alice, bob, carol] {
+            let proof = tree.generate_force_exit_proof(&acct).unwrap();
+            let (payout, _) = verify_force_exit_proof(
+                &proof,
+                900_000,
+                900_000 + DEFAULT_FORCE_EXIT_HALT_BLOCKS,
+                DEFAULT_FORCE_EXIT_HALT_BLOCKS,
+            )
+            .expect("verified offline force-exit proof");
+            assert!(payout > 0);
+        }
+    }
+
+    // Verify with an 8-account market that leaves are permuted away from lexical BTreeMap
+    // order and vary across epochs/secrets (no deterministic neighbor correlation).
+    let mut perm_market = PerpMarket::new(btc_perp_params(), entry_px).unwrap();
+    let mut sorted_accts = Vec::new();
+    for i in 1u8..=8u8 {
+        let acct = [i; 32];
+        perm_market
+            .deposit_collateral(acct, 1_000_000 * (i as i128))
+            .unwrap();
+        sorted_accts.push(acct);
+    }
+    let det_a = SolvencyTree::build_with_secret_salt(&perm_market, 1, &[0x11u8; 32]).unwrap();
+    let det_b = SolvencyTree::build_with_secret_salt(&perm_market, 2, &[0x22u8; 32]).unwrap();
+    let order_a: Vec<[u8; 32]> = det_a.leaves.iter().map(|l| l.account_id).collect();
+    let order_b: Vec<[u8; 32]> = det_b.leaves.iter().map(|l| l.account_id).collect();
+    assert_ne!(order_a, sorted_accts, "leaves must not stay in lexical BTreeMap order");
+    assert_ne!(order_b, sorted_accts, "leaves must not stay in lexical BTreeMap order");
+    assert_ne!(order_a, order_b, "distinct epoch secrets must produce distinct leaf permutations");
+    for acct in &sorted_accts {
+        let proof = det_a.generate_force_exit_proof(acct).unwrap();
+        verify_force_exit_proof(
             &proof,
             900_000,
             900_000 + DEFAULT_FORCE_EXIT_HALT_BLOCKS,
             DEFAULT_FORCE_EXIT_HALT_BLOCKS,
         )
-        .expect("verified offline force-exit proof");
-        assert!(payout > 0);
+        .expect("permuted leaf force-exit proof must verify offline");
     }
 
     // 3. Offline verifier MUST reject a forged proof whose root sum_net_balance + insurance_fund
