@@ -198,9 +198,17 @@ fn send(args: Vec<String>, via_alias: bool) -> SResult<()> {
     let (commit, reveal, used) = build_carrier_txs(&wire, &utxos, &w.btc_key()?, rate)?;
     let tx_hex = format!("commit_tx={}\nreveal_tx={}\n",
                          hex::encode(&commit.serialize()), hex::encode(&reveal.serialize()));
-    if let Some(f) = out_tx { std::fs::write(f, &tx_hex).map_err(|e| e.to_string())?; }
-    if let Some(f) = out_packet { std::fs::write(f, w.packet(&p)?).map_err(|e| e.to_string())?; }
+    // Build the packet before publishing anything: if export fails, no
+    // --out-tx (whose salts live only in the saved wallet) may escape.
+    let packet_text = match &out_packet {
+        Some(_) => Some(w.packet(&p)?),
+        None => None,
+    };
+    // Save the wallet before publishing outputs, so a later write failure
+    // cannot leave an --out-tx whose salts were never saved.
     w.apply_prepared(&p); w.save(&path)?;
+    if let (Some(f), Some(text)) = (&out_packet, &packet_text) { std::fs::write(f, text).map_err(|e| e.to_string())?; }
+    if let Some(f) = &out_tx { std::fs::write(f, &tx_hex).map_err(|e| e.to_string())?; }
     eprintln!("consumed_utxos={used} wire_bytes={} commit_txid={} reveal_txid={} (not broadcast; send commit first, wait for confirmation, then reveal)",
               wire.len(), commit.txid_hex(), reveal.txid_hex());
     print!("{tx_hex}");
@@ -253,6 +261,20 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.contains("no recipient note to export"), "unexpected err: {err}");
+
+        // 1b. Regression (Gemini job 20261224-1355): self-shield with
+        // --shield --out --out-tx must not leave a valid-looking --out-tx
+        // whose random salts were never saved to the wallet.
+        let orphan_tx = dir.join("orphan.tx");
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--shield",
+            "--utxos", u_path, "--out", valid_out_s, "--out-tx", orphan_tx.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("no recipient note to export"), "unexpected err: {err}");
+        assert!(!orphan_tx.exists(), "--out-tx must not be created when --out export is rejected");
+        assert!(!valid_out.exists(), "packet file must not be created when --out export is rejected");
+        assert_eq!(std::fs::read(&alice_path).unwrap(), alice_before, "wallet bytes must be unchanged");
 
         // 2. Self-transfer with --out fails fast before proving (even with 0 notes).
         let alice_priv = alice.private_address();

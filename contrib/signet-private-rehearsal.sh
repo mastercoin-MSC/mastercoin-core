@@ -142,6 +142,23 @@ rpc() {
     "$MASTERCOIN_CLI" "${args[@]}" "$@"
 }
 
+# Like rpc(), but passes a single (potentially ~480 KB) argument on stdin
+# via bitcoin-cli's -stdin (one argument per line) instead of argv, which
+# can exceed command-line limits for large reveal transactions.
+rpc_stdin() {
+    local method="$1"
+    local payload="$2"
+    local args=("-signet")
+    if [[ -n "$SIGNET_DATADIR" ]]; then
+        args+=("-datadir=$SIGNET_DATADIR")
+    fi
+    if [[ -n "$SIGNET_RPCWALLET" ]]; then
+        args+=("-rpcwallet=$SIGNET_RPCWALLET")
+    fi
+    args+=("-stdin" "$method")
+    printf '%s\n' "$payload" | "$MASTERCOIN_CLI" "${args[@]}"
+}
+
 # Extract a field from JSON on stdin using jq or python3/python.
 # Usage: json_get "<dot_path>"
 # Supported paths: simple keys ("chain"), nested keys ("mine.trusted"),
@@ -397,7 +414,7 @@ assert_mempool_accept() {
     local hex="$1"
     local label="$2"
     local res allowed reason vsize
-    res="$(rpc testmempoolaccept "[\"$hex\"]")" || die "testmempoolaccept RPC failed for $label"
+    res="$(rpc_stdin testmempoolaccept "[\"$hex\"]")" || die "testmempoolaccept RPC failed for $label"
     allowed="$(printf '%s' "$res" | json_get "0.allowed")"
     reason="$(printf '%s' "$res" | json_get "0.reject-reason")"
     vsize="$(printf '%s' "$res" | json_get "0.vsize")"
@@ -412,7 +429,7 @@ txid_of_hex() {
     local hex="$1"
     local label="$2"
     local decoded txid
-    decoded="$(rpc decoderawtransaction "$hex")" || die "decoderawtransaction failed for $label"
+    decoded="$(rpc_stdin decoderawtransaction "$hex")" || die "decoderawtransaction failed for $label"
     txid="$(printf '%s' "$decoded" | json_get "txid")"
     [[ "$txid" =~ ^[0-9a-fA-F]{64}$ ]] || die "could not decode $label txid from decoderawtransaction output"
     printf '%s' "$txid"
@@ -447,7 +464,7 @@ broadcast_raw_tx() {
     fi
 
     assert_mempool_accept "$hex" "$label"
-    if sent="$(rpc sendrawtransaction "$hex" 2>/dev/null | tr -d '\r')"; then
+    if sent="$(rpc_stdin sendrawtransaction "$hex" 2>/dev/null | tr -d '\r')"; then
         note "Broadcasted ${label}_txid=${sent:-$txid}"
         return 0
     fi

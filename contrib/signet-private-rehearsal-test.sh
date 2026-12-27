@@ -50,11 +50,16 @@ cat > "$MOCK_CLI" <<'MOCK_EOF'
 #!/usr/bin/env bash
 printf 'CLI %s\n' "$*" >> "$MOCK_CLI_LOG"
 method=""; args=()
-seen_method=0
+seen_method=0; use_stdin=0
 for a in "$@"; do
+    if [[ "$a" == "-stdin" ]]; then use_stdin=1; continue; fi
     if [[ $seen_method -eq 0 && "$a" == -* ]]; then continue; fi
     if [[ $seen_method -eq 0 ]]; then method="$a"; seen_method=1; else args+=("$a"); fi
 done
+if [[ $use_stdin -eq 1 ]]; then
+    while IFS= read -r line; do args+=("$line"); done
+fi
+printf 'CLI %s %s\n' "$method" "${args[*]}" >> "$MOCK_CLI_LOG"
 txid_for_hex() {
     case "$1" in
         *"$COMMIT_HEX"*) printf '%s' "$COMMIT_TXID" ;;
