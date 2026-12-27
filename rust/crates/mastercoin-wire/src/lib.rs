@@ -18,6 +18,7 @@ pub mod qsb;
 pub mod script;
 pub mod single_use;
 pub mod tx;
+pub mod universal_addr;
 pub mod uri;
 pub mod vote;
 pub mod vsize;
@@ -34,6 +35,14 @@ pub use ductor_anchor::{
 pub use wallet_import::{
     bip39_mnemonic_to_seed64, hmac_sha512, inspect_wallet_import, normalize_wallet_import, sha512,
     ImportedWalletFormat, NormalizedWalletImport, WalletImportInspection, MAX_WALLET_IMPORT_BYTES,
+};
+pub use universal_addr::{
+    is_canonical_stark_pk_hash, select_best_conversion_route, AcceptedCurrencies,
+    AcceptedCurrency, ConversionQuote, L1FallbackReceiver, RejectedQuote, RouteSelectionPolicy,
+    SelectedConversionRoute, SelectedRouteKind, UniversalAddress, UniversalAddressError,
+    UniversalNetwork, ACCEPTED_CURRENCY_VALID_MASK, MAX_BIP21_UNIVERSAL_URI_LEN,
+    MAX_UNIVERSAL_ADDR_CHARS, UNIVERSAL_HRP_MAINNET, UNIVERSAL_HRP_REGTEST, UNIVERSAL_HRP_SIGNET,
+    UNIVERSAL_HRP_TESTNET, UNIVERSAL_PAYLOAD_VERSION, UNIVERSAL_WITNESS_VERSION_CHAR_INDEX,
 };
 pub use uri::{
     MastercoinPaymentUri, PaymentRail, PaymentUriError, RecipientKind, UriNetwork,
