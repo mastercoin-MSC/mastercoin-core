@@ -49,29 +49,38 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
+import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_SECURITY_MD = REPO_ROOT / "SECURITY.md"
+RELEASE_GPG_FPR = "5E2BCEFBED00B4FE2F58062811C96EA594D5694D"
 
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?\Z")
 DEV_RE = re.compile(r"^dev-[0-9a-f]{7,40}\Z")
 _SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})[ ]([ *])([^ \t\r\n][^\r\n]*)\Z")
 _BUNDLE_RE = re.compile(
     r"^mastercoin-core-(.+)-(x86_64-linux-gnu\.tar\.gz"
-    r"|arm64-apple-darwin\.tar\.gz|win64\.zip|win64-setup\.exe)\Z"
+    r"|arm64-apple-darwin\.tar\.gz|arm64-apple-darwin\.dmg"
+    r"|win64\.zip|win64-setup\.exe)\Z"
 )
 _DIR_VERSION_RE = re.compile(r"mastercoin-core-(v[0-9][^/\\]*)-")
 
 CPP_BINS = ("omnicored", "omnicore-cli", "bitcoin-tx", "bitcoin-wallet",
             "omnicore-qt")
 WINDOWS_EXTRA_BINS = ("bitcoin-util",)
-# poc-rs binary first, then the 14 rust/ binaries packaged by release.yml.
+# poc-rs binary first, then the 16 rust/ binaries packaged by release.yml.
 RUST_BINS = ("mastercoin-shielded", "mastercoin-desktop", "mastercoin-dlc",
              "mastercoin-indexer", "mastercoin-issuer", "mastercoin-mcp",
+             "mastercoin-pqsb", "mastercoin-private-sender",
              "mastercoin-proxy", "mastercoin-shielded-bridge",
              "mastercoin-shielded-operator", "mastercoin-shielded-pool",
              "mastercoin-shielded-wallet", "mastercoin-sponsor",
@@ -84,6 +93,7 @@ _SUFFIX = {"linux": "x86_64-linux-gnu.tar.gz",
            "macos": "arm64-apple-darwin.tar.gz",
            "windows": "win64.zip"}
 _SETUP_SUFFIX = "win64-setup.exe"
+_MACOS_DMG_SUFFIX = "arm64-apple-darwin.dmg"
 
 MAX_SHA256SUMS_BYTES = 1_048_576
 MAX_MEMBERS = 4096
@@ -390,12 +400,63 @@ def check_extracted_layout(directory: Path, rep: Report) -> None:
     rep.contents_checked.append("bin/ (extracted layout)")
 
 
+def _verify_gpg_signature(directory: Path, rep: Report,
+                          security_md: Path, expected_fpr: str) -> None:
+    norm_fpr = re.sub(r"\s+", "", expected_fpr).upper()
+    if not re.fullmatch(r"[0-9A-F]{40}", norm_fpr):
+        rep.error(f"gpg: invalid --expected-fpr {expected_fpr!r} (need 40 hex chars)")
+        return
+    if not security_md.is_file():
+        rep.error(f"gpg: SECURITY.md key source not found: {security_md}")
+        return
+    sums_path = directory / "SHA256SUMS"
+    asc_path = directory / "SHA256SUMS.asc"
+    with tempfile.TemporaryDirectory(prefix="msc-gpg-verify-") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        env = {k: v for k, v in os.environ.items() if k != "GNUPGHOME"}
+        env["GNUPGHOME"] = tmpdir
+        try:
+            imp = subprocess.run(
+                ["gpg", "--batch", "--quiet", "--import", str(security_md)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+        except FileNotFoundError:
+            rep.error("gpg: `gpg` executable not found on PATH")
+            return
+        if imp.returncode != 0:
+            rep.error(f"gpg: failed to import key from {security_md}: "
+                      f"{imp.stderr.strip()}")
+            return
+        ver = subprocess.run(
+            ["gpg", "--batch", "--status-fd=1", "--verify",
+             str(asc_path), str(sums_path)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        if ver.returncode != 0:
+            rep.error("gpg: cryptographic verification of SHA256SUMS.asc FAILED")
+            return
+        matched_fpr = False
+        for line in ver.stdout.splitlines():
+            if line.startswith("[GNUPG:] VALIDSIG "):
+                parts = line.split()
+                # VALIDSIG <sig_fpr> ... [<primary_fpr> at index 11]
+                fprs = {p.upper() for p in parts[2:] if re.fullmatch(r"[0-9A-Fa-f]{40}", p)}
+                if norm_fpr in fprs:
+                    matched_fpr = True
+                    break
+        if not matched_fpr:
+            rep.error(f"gpg: valid signature did not match pinned key {norm_fpr}")
+
+
 def _check_signature(directory: Path, rep: Report,
-                     allow_unsigned: bool) -> None:
+                     allow_unsigned: bool,
+                     gpg_verify: bool = False,
+                     security_md: Path = DEFAULT_SECURITY_MD,
+                     expected_fpr: str = RELEASE_GPG_FPR) -> None:
     asc = directory / "SHA256SUMS.asc"
     if not asc.is_file():
         message = "signature: SHA256SUMS.asc is missing (unsigned release)"
-        if allow_unsigned:
+        if allow_unsigned and not gpg_verify:
             rep.warn(message + "; --allow-unsigned given (dry run)")
         else:
             rep.error(message + "; run the signing ceremony or pass "
@@ -416,11 +477,17 @@ def _check_signature(directory: Path, rep: Report,
             or PGP_ARMOR_END not in lines:
         rep.error("signature: SHA256SUMS.asc does not carry a complete "
                   "PGP signature armor block")
+        return
+    if gpg_verify:
+        _verify_gpg_signature(directory, rep, security_md, expected_fpr)
 
 
 def verify(directory: Path, tag: str | None = None, platform: str = "all",
            allow_unsigned: bool = False, allow_dev: bool = False,
-           skip_contents: bool = False) -> Report:
+           skip_contents: bool = False,
+           gpg_verify: bool = False,
+           security_md: Path = DEFAULT_SECURITY_MD,
+           expected_fpr: str = RELEASE_GPG_FPR) -> Report:
     rep = Report(directory=str(directory), platform=platform)
     directory = Path(directory)
     if not directory.is_dir():
@@ -489,6 +556,10 @@ def verify(directory: Path, tag: str | None = None, platform: str = "all",
         rep.error("version: cannot determine the bundle version")
         return rep
     expected = expected_bundle_names(rep.version, platforms)
+    if "macos" in platforms:
+        dmg_name = f"mastercoin-core-{rep.version}-{_MACOS_DMG_SUFFIX}"
+        if dmg_name in detected:
+            expected[dmg_name] = "macos"
     rep.bundles = sorted(expected)
     for name in expected:
         if name not in detected:
@@ -536,7 +607,8 @@ def verify(directory: Path, tag: str | None = None, platform: str = "all",
         elif name in entries and sub[name] != entries[name]:
             rep.error(f"SHA256SUMS: {name}.sha256 disagrees with SHA256SUMS")
 
-    _check_signature(directory, rep, allow_unsigned)
+    _check_signature(directory, rep, allow_unsigned, gpg_verify=gpg_verify,
+                     security_md=security_md, expected_fpr=expected_fpr)
 
     if not skip_contents:
         for name, plat in sorted(expected.items()):
@@ -582,6 +654,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="accept dev-<short-sha> bundle labels")
     ap.add_argument("--skip-contents", action="store_true",
                     help="hash/metadata checks only; do not open archives")
+    ap.add_argument("--gpg-verify", action="store_true",
+                    help="cryptographically verify SHA256SUMS.asc in an "
+                         "isolated temp keyring seeded from --security-md")
+    ap.add_argument("--security-md", type=Path, default=DEFAULT_SECURITY_MD,
+                    help="path to SECURITY.md containing the release PGP key")
+    ap.add_argument("--expected-fpr", default=RELEASE_GPG_FPR,
+                    help="expected 40-hex GPG signing fingerprint")
     ap.add_argument("--json", action="store_true",
                     help="emit a JSON report")
     args = ap.parse_args(argv)
@@ -589,7 +668,10 @@ def main(argv: list[str] | None = None) -> int:
     rep = verify(args.directory, tag=args.tag, platform=args.platform,
                  allow_unsigned=args.allow_unsigned,
                  allow_dev=args.allow_dev,
-                 skip_contents=args.skip_contents)
+                 skip_contents=args.skip_contents,
+                 gpg_verify=args.gpg_verify,
+                 security_md=args.security_md,
+                 expected_fpr=args.expected_fpr)
     print(json.dumps(asdict(rep), indent=2) if args.json else _render(rep))
     return 0 if rep.ok else 1
 

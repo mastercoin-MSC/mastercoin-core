@@ -11,11 +11,16 @@ https://github.com/mastercoin-MSC/mastercoin-core/releases
 
 To report security issues please send an email to antonyvo [at] mastercoin.org.
 
-The following GPG key may be used to communicate sensitive information to developers:
+## Release Signing & Security GPG Key
 
-| Fingerprint |
-|-------------|
-| 5E2B CEFB ED00 B4FE 2F58  0628 11C9 6EA5 94D5 694D |
+The following GPG key is used both to communicate sensitive vulnerability reports and to sign official Mastercoin Core release checksum manifests (`SHA256SUMS.asc`) and `v*` release tags:
+
+| Field | Value |
+|-------|-------|
+| Fingerprint | `5E2B CEFB ED00 B4FE 2F58  0628 11C9 6EA5 94D5 694D` |
+| Key Type | `ed25519` (`[SC]`) + `cv25519` (`[E]`) |
+| UID | `Antony Vo <security@antonyvo.com>` |
+| Validity | `2026-12-11` to `2030-12-11` |
 
 ```
 -----BEGIN PGP PUBLIC KEY BLOCK-----

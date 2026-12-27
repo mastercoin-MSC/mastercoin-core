@@ -439,6 +439,49 @@ class TestEdgeCases(ReleaseDirTestCase):
         self.assertEqual(rc_bad, 1)
         self.assertIn("FAIL:", bad_out.getvalue())
 
+    def test_rust_bins_include_pqsb_and_private_sender(self) -> None:
+        self.assertIn("mastercoin-pqsb", vra.RUST_BINS)
+        self.assertIn("mastercoin-private-sender", vra.RUST_BINS)
+
+    def test_macos_optional_dmg_verified_when_present(self) -> None:
+        make_release_dir(self.dir, platforms=("macos",))
+        dmg_name = f"mastercoin-core-{VERSION}-arm64-apple-darwin.dmg"
+        dmg_bytes = b"fake-macos-dmg-payload\n"
+        (self.dir / dmg_name).write_bytes(dmg_bytes)
+        dmg_hash = _sha256(dmg_bytes)
+        (self.dir / f"{dmg_name}.sha256").write_text(f"{dmg_hash}  {dmg_name}\n")
+        sums = (self.dir / "SHA256SUMS").read_text()
+        (self.dir / "SHA256SUMS").write_text(sums + f"{dmg_hash}  {dmg_name}\n")
+        rep = vra.verify(self.dir, platform="macos")
+        self.assertTrue(rep.ok, rep.errors)
+        self.assertIn(dmg_name, rep.hashed)
+
+    def test_gpg_verify_rejects_forged_sig_and_checks_pinned_fpr(self) -> None:
+        make_release_dir(self.dir, platforms=("linux",))
+        # Forged FAKE_ASC fails real gpg --verify against SECURITY.md
+        rep_bad = vra.verify(self.dir, platform="linux", gpg_verify=True)
+        self.assertErrorContains(rep_bad, "gpg:")
+
+        # Mocked VALIDSIG with matching pinned fingerprint succeeds; mismatched fails
+        ok_imp = mock.Mock(returncode=0, stdout="", stderr="")
+        ok_ver = mock.Mock(
+            returncode=0,
+            stdout=f"[GNUPG:] VALIDSIG {vra.RELEASE_GPG_FPR} 2026-12-26 1798329600 0 4 0 22 8 00 {vra.RELEASE_GPG_FPR}\n",
+            stderr="",
+        )
+        with mock.patch.object(vra.subprocess, "run", side_effect=[ok_imp, ok_ver]):
+            rep_ok = vra.verify(self.dir, platform="linux", gpg_verify=True)
+        self.assertTrue(rep_ok.ok, rep_ok.errors)
+
+        wrong_ver = mock.Mock(
+            returncode=0,
+            stdout="[GNUPG:] VALIDSIG " + ("A" * 40) + " 2026-12-26 1798329600 0 4 0 22 8 00 " + ("A" * 40) + "\n",
+            stderr="",
+        )
+        with mock.patch.object(vra.subprocess, "run", side_effect=[ok_imp, wrong_ver]):
+            rep_wrong = vra.verify(self.dir, platform="linux", gpg_verify=True)
+        self.assertErrorContains(rep_wrong, "did not match pinned key")
+
 
 if __name__ == "__main__":
     unittest.main()
