@@ -33,6 +33,7 @@ use mastercoin_wire::pq_hash::{
 use mastercoin_wire::script::{
     p2pkh_script_pubkey, p2sh_p2wpkh_redeem_script, p2sh_script_pubkey, p2wpkh_script_pubkey,
 };
+use mastercoin_wire::single_use::{SingleUseStore, WotsLeafKey};
 use mastercoin_wire::{Address, AddressKind, Network};
 
 use crate::wot::{AttestationKind, WotRole, MAX_BOND_ADDRESS_BYTES};
@@ -1843,7 +1844,83 @@ pub fn parse_pq_wot_artifact_json(raw: &str) -> Result<PqWotArtifact, String> {
     }
 }
 
+/// Pin `(kp.root(), leaf)` to `digest` in `store` (appended + synced) before any
+/// signing with that leaf, so a spent WOTS+ leaf stays spent across processes.
+fn pin_leaf_before_sign(
+    store: &SingleUseStore,
+    kp: &HashMerkleKeypair,
+    leaf: u32,
+    digest: &[u8; 32],
+) -> Result<(), String> {
+    store
+        .claim_pin_digest(WotsLeafKey::new(kp.root(), leaf), *digest)
+        .map_err(|e| e.to_string())
+}
+
 impl PqIdentityBinding {
+    /// Guarded variant of [`Self::create_initial_at_leaf`]: pins the leaf in `store`
+    /// (which must already exist and be bound to this key's root) before signing.
+    pub fn create_initial_at_leaf_guarded(
+        store: &SingleUseStore,
+        identity_sk: &SecretKey,
+        pq_kp: &HashMerkleKeypair,
+        pq_leaf: u32,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
+        let digest = compute_pq_identity_bind_digest(
+            1,
+            &identity_sk.compressed_pubkey(),
+            role,
+            McqrScheme::HashMerkleWotsSha256,
+            &pq_kp.root(),
+            None,
+            bound_at,
+        );
+        pin_leaf_before_sign(store, pq_kp, pq_leaf, &digest)?;
+        Self::create_initial_at_leaf(identity_sk, pq_kp, pq_leaf, role, bound_at)
+    }
+
+    /// Two-store guarded rotation (#482 SR-2): pin the previous leaf in the previous
+    /// key's store AND the new leaf in the **new key's own store**, both synced
+    /// before any signing. Pinning only in the previous store left the rotated
+    /// leaf free to sign a second message through the new key's registry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_rotation_at_leaves_guarded_two_stores(
+        prev_store: &SingleUseStore,
+        new_store: &SingleUseStore,
+        identity_pubkey: [u8; 33],
+        identity_sk: Option<&SecretKey>,
+        prev_pq_kp: &HashMerkleKeypair,
+        prev_leaf: u32,
+        new_pq_kp: &HashMerkleKeypair,
+        new_leaf: u32,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
+        let digest = compute_pq_identity_bind_digest(
+            1,
+            &identity_pubkey,
+            role,
+            McqrScheme::HashMerkleWotsSha256,
+            &new_pq_kp.root(),
+            Some(&prev_pq_kp.root()),
+            bound_at,
+        );
+        pin_leaf_before_sign(prev_store, prev_pq_kp, prev_leaf, &digest)?;
+        pin_leaf_before_sign(new_store, new_pq_kp, new_leaf, &digest)?;
+        Self::create_rotation_at_leaves(
+            identity_pubkey,
+            identity_sk,
+            prev_pq_kp,
+            prev_leaf,
+            new_pq_kp,
+            new_leaf,
+            role,
+            bound_at,
+        )
+    }
+
     /// Stateless CLI variant of [`Self::create_initial`] signing at an explicit `leaf_index`.
     pub fn create_initial_at_leaf(
         identity_sk: &SecretKey,
