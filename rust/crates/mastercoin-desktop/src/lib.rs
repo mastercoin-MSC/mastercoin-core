@@ -37,6 +37,7 @@ use mastercoin_wire::hex;
 
 pub mod hw;
 pub mod supervisor;
+pub mod swap_bridge;
 pub mod ux;
 use crate::hw::{
     build_class_c_simple_send_psbt, enumerate_hwi_devices, hwi_get_descriptors, hwi_sign_psbt,
@@ -75,6 +76,7 @@ pub struct DesktopConfig {
     pub qsb_rpc_wallet: Option<String>,
     pub qsb_rpc_user: Option<String>,
     pub qsb_rpc_pass: Option<String>,
+    pub swap_journal_dir: Option<PathBuf>,
 }
 
 impl Default for DesktopConfig {
@@ -98,6 +100,7 @@ impl Default for DesktopConfig {
             qsb_rpc_wallet: None,
             qsb_rpc_user: None,
             qsb_rpc_pass: None,
+            swap_journal_dir: None,
         }
     }
 }
@@ -849,6 +852,18 @@ fn handle_connection(
         ("POST", "/api/v1/exchange/quote") => match handle_easy_exchange_quote(body, cfg) {
             Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
             Err(e) => write_json_error(&mut stream, 400, &e),
+        },
+
+        // Live Atomic Swap (BTC / Omni / Shielded <-> XMR) quote & journal status bridge
+        ("POST", "/api/v1/swap/maker-quote") => {
+            match crate::swap_bridge::handle_swap_maker_quote(body, cfg) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("GET", "/api/v1/swap/list") => match crate::swap_bridge::handle_swap_list(cfg) {
+            Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+            Err(e) => write_json_error(&mut stream, 500, &e),
         },
 
         // Guided 4-Step Quantum-Safe (QSB) Spend Wizard bundle safety auditor
@@ -4603,6 +4618,17 @@ pub fn handle_easy_exchange_quote(body: &str, cfg: &DesktopConfig) -> Result<Str
         ));
     }
 
+    let maker_endpoints_opt = take_unique_str(&fields, "maker_endpoints")?;
+    let candidates = match maker_endpoints_opt {
+        Some(csv) if !csv.trim().is_empty() => crate::swap_bridge::fetch_exchange_candidates(
+            csv,
+            cfg,
+            from_rail,
+            l1_fee_rate_sat_vb,
+        )?,
+        _ => Vec::new(),
+    };
+
     let source_network = match cfg.network.to_ascii_lowercase().as_str() {
         "mainnet" | "main" => NetworkClass::Mainnet,
         _ => NetworkClass::Testnet,
@@ -4620,7 +4646,7 @@ pub fn handle_easy_exchange_quote(body: &str, cfg: &DesktopConfig) -> Result<Str
         batch_participants,
         max_privacy_overhead_bps: DEFAULT_MAX_PRIVACY_OVERHEAD_BPS,
     };
-    let plan = plan_easy_exchange(&req, &[]).map_err(|e| e.to_string())?;
+    let plan = plan_easy_exchange(&req, &candidates).map_err(|e| e.to_string())?;
     Ok(plan.to_json())
 }
 

@@ -32,6 +32,7 @@ fn usage() {
            --qsb-rpc-wallet <name>           Optional wallet name on QSB RPC node (e.g. qsb_signet)\n\
            --qsb-rpc-user <user>             RPC username (or env MASTERCOIN_RPC_USER; kept server-side)\n\
            --qsb-rpc-pass <pass>             RPC password (or env MASTERCOIN_RPC_PASS; kept server-side)\n\
+           --swap-journal-dir <dir>          Optional atomic-swap journal dir for GET /api/v1/swap/list (or env MASTERCOIN_SWAP_JOURNAL_DIR)\n\
            --managed                         Auto-start local sibling daemons with an auto-generated loopback token\n\
            --open                            Open the desktop UI in the default browser\n\
            -h, --help                        Show this help message"
@@ -85,6 +86,10 @@ fn main() {
         .filter(|s| !s.trim().is_empty())
         .map(|s| std::path::PathBuf::from(s.trim()));
     cfg.wot_cursors_path = std::env::var("MASTERCOIN_WOT_CURSORS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| std::path::PathBuf::from(s.trim()));
+    cfg.swap_journal_dir = std::env::var("MASTERCOIN_SWAP_JOURNAL_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| std::path::PathBuf::from(s.trim()));
@@ -275,6 +280,18 @@ fn main() {
                     eprintln!("missing value for --qsb-rpc-pass");
                     std::process::exit(2);
                 }));
+            }
+            "--swap-journal-dir" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --swap-journal-dir");
+                    std::process::exit(2);
+                });
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    eprintln!("--swap-journal-dir cannot be empty");
+                    std::process::exit(2);
+                }
+                cfg.swap_journal_dir = Some(std::path::PathBuf::from(trimmed));
             }
             other => {
                 eprintln!("unknown option: {}", other);

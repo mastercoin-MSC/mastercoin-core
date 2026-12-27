@@ -331,6 +331,17 @@ pub struct BitcoinTxOutInfo {
     pub script_pubkey_hex: String,
 }
 
+/// Signed but unbroadcast SegWit Bitcoin funding transaction whose `(txid, vout)` is
+/// non-malleable (BIP-141/BIP-341) and safe for pre-signing a dual-key CSV refund adaptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedBtcFundingTx {
+    pub txid: String,
+    pub vout: u32,
+    pub amount_sats: u64,
+    pub raw_tx_hex: String,
+    pub start_height: u64,
+}
+
 /// Zero-dependency HTTP/1.1 JSON-RPC 2.0 client for `bitcoind` / `omnicored`.
 #[derive(Clone)]
 pub struct BitcoinRpcClient {
@@ -523,6 +534,81 @@ impl BitcoinRpcClient {
         let resp = self.call_raw("sendtoaddress", &params)?;
         extract_json_string(&resp, "result")
             .ok_or_else(|| SwapError::Rpc(format!("missing txid in sendtoaddress: {resp}")))
+    }
+
+    /// Create, fund (`lockUnspents: true`), and sign a SegWit funding transaction to `address`
+    /// WITHOUT broadcasting it, so a dual-key Taproot refund pre-signature can be verified over
+    /// its non-malleable `(txid, vout)` BEFORE any BTC leaves the Maker's hot wallet.
+    pub fn create_and_sign_funding_tx(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        expected_spk: &[u8],
+    ) -> Result<PreparedBtcFundingTx, SwapError> {
+        if amount_sats == 0 {
+            return Err(SwapError::InvalidProof("amount_sats must be > 0".to_string()));
+        }
+        let start_height = self.get_block_count()?;
+        let btc_str = format_sats_as_btc(amount_sats);
+        let create_params = format!(r#"[[],{{"{}":{}}}]"#, json_escape(address), btc_str);
+        let create_resp = self.call_raw("createrawtransaction", &create_params)?;
+        let unsigned_hex = extract_json_string(&create_resp, "result").ok_or_else(|| {
+            SwapError::Rpc(format!("missing hex in createrawtransaction: {create_resp}"))
+        })?;
+
+        let fund_params = format!(
+            r#"["{}",{{"lockUnspents":true}}]"#,
+            json_escape(&unsigned_hex)
+        );
+        let fund_resp = self.call_raw("fundrawtransaction", &fund_params)?;
+        let funded_hex = extract_json_string(&fund_resp, "hex").ok_or_else(|| {
+            SwapError::Rpc(format!("missing hex in fundrawtransaction: {fund_resp}"))
+        })?;
+
+        let sign_params = format!(r#"["{}"]"#, json_escape(&funded_hex));
+        let sign_resp = self.call_raw("signrawtransactionwithwallet", &sign_params)?;
+        if !(sign_resp.contains(r#""complete":true"#) || sign_resp.contains(r#""complete": true"#)) {
+            return Err(SwapError::Rpc(format!(
+                "signrawtransactionwithwallet did not complete signing: {sign_resp}"
+            )));
+        }
+        let signed_hex = extract_json_string(&sign_resp, "hex").ok_or_else(|| {
+            SwapError::Rpc(format!(
+                "missing hex in signrawtransactionwithwallet: {sign_resp}"
+            ))
+        })?;
+
+        let raw_bytes = mastercoin_wire::hex::decode(&signed_hex)
+            .map_err(|e| SwapError::Rpc(format!("invalid signed funding tx hex: {e}")))?;
+        let tx = mastercoin_wire::tx::Transaction::deserialize(&raw_bytes)
+            .map_err(|e| SwapError::Rpc(format!("deserialize signed funding tx: {e}")))?;
+        if tx.inputs.is_empty() || !tx.inputs.iter().all(|inp| !inp.witness.is_empty()) {
+            return Err(SwapError::InvalidProof(
+                "funding tx contains non-SegWit input; refusing malleable txid before refund_presig"
+                    .to_string(),
+            ));
+        }
+
+        let mut matched: Option<(u32, u64)> = None;
+        for (idx, out) in tx.outputs.iter().enumerate() {
+            if out.script_pubkey == expected_spk && out.value >= amount_sats {
+                matched = Some((idx as u32, out.value));
+                break;
+            }
+        }
+        let (vout, actual_sats) = matched.ok_or_else(|| {
+            SwapError::InvalidProof(format!(
+                "signed funding tx does not contain output matching expected P2TR scriptPubKey with >= {amount_sats} sats"
+            ))
+        })?;
+
+        Ok(PreparedBtcFundingTx {
+            txid: tx.txid_hex(),
+            vout,
+            amount_sats: actual_sats,
+            raw_tx_hex: signed_hex,
+            start_height,
+        })
     }
 
     /// Fetch raw serialized transaction hex (`getrawtransaction <txid> false [blockhash]`).
