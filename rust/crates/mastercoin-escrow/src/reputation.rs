@@ -16,6 +16,7 @@ use mastercoin_wire::payload::OmniPayload;
 
 const AGENT_CARD_DOMAIN: &[u8] = b"mastercoin-agent-card-v1\0";
 const TRADE_RECEIPT_DOMAIN: &[u8] = b"mastercoin-escrow-receipt-v1\0";
+const DIRECT_TRADE_RECEIPT_DOMAIN: &[u8] = b"mastercoin-direct-receipt-v1\0";
 const ANYDATA_AGENT_MAGIC: &[u8; 4] = b"MSA1";
 const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
 
@@ -373,6 +374,494 @@ impl TradeReceipt {
     }
 }
 
+/// Settlement mode for an escrow-optional [`DirectTradeReceipt`] (`COMMERCE-PRIMITIVES.md` §1.7.1).
+///
+/// Commerce on Mastercoin never requires an escrow agent:
+/// - Established vendors can settle directly with buyers (`DirectPayment`, 1 tx, 0% escrow fee).
+/// - Cold-start vendors can bootstrap portable standing via free/micro samples delivered to
+///   established buyers (`FreeSample`, zero token transfer, bound to an off-chain reference hash).
+/// - Escrow agents compete as optional buyer-protection / underwriting services
+///   (`OptionalInsuredEscrow`) rather than mandatory gatekeepers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TradeSettlementMode {
+    /// Direct 2-party settlement with no escrow agent (1 tx, 0% escrow fee).
+    DirectPayment = 1,
+    /// Cold-start free/micro sample delivered to an established buyer (no escrow agent,
+    /// zero token amount, bound to a 32-byte off-chain sample reference commitment).
+    FreeSample = 2,
+    /// Optional buyer-protection / underwritten escrow with an independent third-party agent.
+    OptionalInsuredEscrow = 3,
+}
+
+impl TradeSettlementMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TradeSettlementMode::DirectPayment => "direct_payment",
+            TradeSettlementMode::FreeSample => "free_sample",
+            TradeSettlementMode::OptionalInsuredEscrow => "optional_insured_escrow",
+        }
+    }
+}
+
+/// Off-chain counterparty-signed commerce receipt supporting escrow-optional direct payments,
+/// cold-start free samples, and optional insured escrows (`COMMERCE-PRIMITIVES.md` §1.7.1).
+///
+/// Distinct from [`TradeReceipt`] (v1, which always requires an escrow agent and distinct
+/// funding/settlement txids) and domain-separated via `mastercoin-direct-receipt-v1\0` so
+/// signatures can never replay across receipt types or settlement modes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectTradeReceipt {
+    pub version: u8,
+    pub mode: TradeSettlementMode,
+    /// Settled L1 payment `txid` (`Some(non-zero)` for `DirectPayment` and
+    /// `OptionalInsuredEscrow`; `None` for `FreeSample`).
+    pub payment_txid: Option<[u8; 32]>,
+    /// 32-byte off-chain commitment (e.g. SHA-256 of listing/sample delivery manifest)
+    /// required for `FreeSample` (`Some(non-zero)`) and forbidden (`None`) for funded modes.
+    pub sample_reference: Option<[u8; 32]>,
+    /// Omni property ID (`> 0` for funded modes; `0` for `FreeSample`).
+    pub property_id: u32,
+    /// Settled amount in base units (`1..=MAX_INT_8_BYTES` for funded modes; `0` for `FreeSample`).
+    pub amount: u64,
+    /// Optional buyer-protection coverage cap in base units (`0` for non-escrow modes;
+    /// `<= MAX_INT_8_BYTES` for `OptionalInsuredEscrow`). Contractual/reputational signal only.
+    pub insurance_cap_willets: u64,
+    pub buyer_pubkey: [u8; 33],
+    pub seller_pubkey: [u8; 33],
+    /// Independent escrow/insurance agent pubkey (`Some` only for `OptionalInsuredEscrow`).
+    pub agent_pubkey: Option<[u8; 33]>,
+    pub outcome: ReceiptOutcome,
+    pub buyer_sig: Option<Vec<u8>>,
+    pub seller_sig: Option<Vec<u8>>,
+    pub agent_sig: Option<Vec<u8>>,
+}
+
+impl DirectTradeReceipt {
+    /// Anti-Sybil disclosure required by `COMMERCE-PRIMITIVES.md` §1.7.1.
+    pub const SYBIL_DISCLOSURE: &'static str = "Direct and free-sample receipts prove bilateral participation only; directories must weight them by the buyer's independent Web-of-Trust standing (seed distance/max-flow, key age, MSC-owner badge, or prior independent history) and never rank by raw receipt count.";
+
+    /// Create a direct 2-party payment receipt (no escrow agent, 0% escrow fee).
+    pub fn new_direct_payment(
+        payment_txid: [u8; 32],
+        property_id: u32,
+        amount: u64,
+        buyer_pubkey: [u8; 33],
+        seller_pubkey: [u8; 33],
+    ) -> Self {
+        Self {
+            version: 1,
+            mode: TradeSettlementMode::DirectPayment,
+            payment_txid: Some(payment_txid),
+            sample_reference: None,
+            property_id,
+            amount,
+            insurance_cap_willets: 0,
+            buyer_pubkey,
+            seller_pubkey,
+            agent_pubkey: None,
+            outcome: ReceiptOutcome::HappyPath,
+            buyer_sig: None,
+            seller_sig: None,
+            agent_sig: None,
+        }
+    }
+
+    /// Create a cold-start free-sample receipt (no escrow agent, zero token transfer, bound to
+    /// an off-chain 32-byte `sample_reference` commitment).
+    pub fn new_free_sample(
+        sample_reference: [u8; 32],
+        buyer_pubkey: [u8; 33],
+        seller_pubkey: [u8; 33],
+    ) -> Self {
+        Self {
+            version: 1,
+            mode: TradeSettlementMode::FreeSample,
+            payment_txid: None,
+            sample_reference: Some(sample_reference),
+            property_id: 0,
+            amount: 0,
+            insurance_cap_willets: 0,
+            buyer_pubkey,
+            seller_pubkey,
+            agent_pubkey: None,
+            outcome: ReceiptOutcome::HappyPath,
+            buyer_sig: None,
+            seller_sig: None,
+            agent_sig: None,
+        }
+    }
+
+    /// Create an optional insured-escrow receipt where an independent agent provides
+    /// opt-in buyer-protection coverage up to `insurance_cap_willets`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_optional_insured_escrow(
+        payment_txid: [u8; 32],
+        property_id: u32,
+        amount: u64,
+        insurance_cap_willets: u64,
+        buyer_pubkey: [u8; 33],
+        seller_pubkey: [u8; 33],
+        agent_pubkey: [u8; 33],
+        outcome: ReceiptOutcome,
+    ) -> Self {
+        Self {
+            version: 1,
+            mode: TradeSettlementMode::OptionalInsuredEscrow,
+            payment_txid: Some(payment_txid),
+            sample_reference: None,
+            property_id,
+            amount,
+            insurance_cap_willets,
+            buyer_pubkey,
+            seller_pubkey,
+            agent_pubkey: Some(agent_pubkey),
+            outcome,
+            buyer_sig: None,
+            seller_sig: None,
+            agent_sig: None,
+        }
+    }
+
+    /// Fail-closed structural validation for all three settlement modes.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!(
+                "unsupported DirectTradeReceipt version {}",
+                self.version
+            ));
+        }
+        validate_compressed_pubkey(&self.buyer_pubkey)?;
+        validate_compressed_pubkey(&self.seller_pubkey)?;
+        if self.buyer_pubkey == self.seller_pubkey {
+            return Err(
+                "DirectTradeReceipt buyer and seller public keys must be distinct".to_string(),
+            );
+        }
+
+        match self.mode {
+            TradeSettlementMode::DirectPayment => {
+                if self.agent_pubkey.is_some() || self.agent_sig.is_some() {
+                    return Err(
+                        "DirectPayment receipt must not carry agent_pubkey or agent_sig"
+                            .to_string(),
+                    );
+                }
+                match self.payment_txid {
+                    Some(txid) if txid != [0u8; 32] => {}
+                    _ => {
+                        return Err(
+                            "DirectPayment receipt requires a non-zero payment_txid".to_string()
+                        );
+                    }
+                }
+                if self.sample_reference.is_some() {
+                    return Err(
+                        "DirectPayment receipt must not set sample_reference".to_string(),
+                    );
+                }
+                if self.property_id == 0 {
+                    return Err("DirectPayment receipt property_id must be non-zero".to_string());
+                }
+                if self.amount == 0 || self.amount > MAX_INT_8_BYTES {
+                    return Err(
+                        "DirectPayment receipt amount must be in 1..=MAX_INT_8_BYTES".to_string(),
+                    );
+                }
+                if self.insurance_cap_willets != 0 {
+                    return Err(
+                        "DirectPayment receipt must have insurance_cap_willets == 0".to_string(),
+                    );
+                }
+                if self.outcome != ReceiptOutcome::HappyPath {
+                    return Err(
+                        "DirectPayment receipt outcome must be ReceiptOutcome::HappyPath"
+                            .to_string(),
+                    );
+                }
+            }
+            TradeSettlementMode::FreeSample => {
+                if self.agent_pubkey.is_some() || self.agent_sig.is_some() {
+                    return Err(
+                        "FreeSample receipt must not carry agent_pubkey or agent_sig".to_string(),
+                    );
+                }
+                if self.payment_txid.is_some() {
+                    return Err("FreeSample receipt must not set payment_txid".to_string());
+                }
+                match self.sample_reference {
+                    Some(r) if r != [0u8; 32] => {}
+                    _ => {
+                        return Err(
+                            "FreeSample receipt requires a non-zero sample_reference".to_string()
+                        );
+                    }
+                }
+                if self.property_id != 0 {
+                    return Err("FreeSample receipt property_id must be 0".to_string());
+                }
+                if self.amount != 0 {
+                    return Err("FreeSample receipt amount must be 0".to_string());
+                }
+                if self.insurance_cap_willets != 0 {
+                    return Err(
+                        "FreeSample receipt must have insurance_cap_willets == 0".to_string(),
+                    );
+                }
+                if self.outcome != ReceiptOutcome::HappyPath {
+                    return Err(
+                        "FreeSample receipt outcome must be ReceiptOutcome::HappyPath".to_string(),
+                    );
+                }
+            }
+            TradeSettlementMode::OptionalInsuredEscrow => {
+                let agent_pk = self.agent_pubkey.ok_or_else(|| {
+                    "OptionalInsuredEscrow receipt requires agent_pubkey".to_string()
+                })?;
+                validate_compressed_pubkey(&agent_pk)?;
+                if agent_pk == self.buyer_pubkey || agent_pk == self.seller_pubkey {
+                    return Err(
+                        "OptionalInsuredEscrow agent_pubkey must be distinct from buyer and seller"
+                            .to_string(),
+                    );
+                }
+                match self.payment_txid {
+                    Some(txid) if txid != [0u8; 32] => {}
+                    _ => {
+                        return Err(
+                            "OptionalInsuredEscrow receipt requires a non-zero payment_txid"
+                                .to_string(),
+                        );
+                    }
+                }
+                if self.sample_reference.is_some() {
+                    return Err(
+                        "OptionalInsuredEscrow receipt must not set sample_reference".to_string(),
+                    );
+                }
+                if self.property_id == 0 {
+                    return Err(
+                        "OptionalInsuredEscrow receipt property_id must be non-zero".to_string(),
+                    );
+                }
+                if self.amount == 0 || self.amount > MAX_INT_8_BYTES {
+                    return Err(
+                        "OptionalInsuredEscrow receipt amount must be in 1..=MAX_INT_8_BYTES"
+                            .to_string(),
+                    );
+                }
+                if self.insurance_cap_willets > MAX_INT_8_BYTES {
+                    return Err(
+                        "OptionalInsuredEscrow insurance_cap_willets exceeds MAX_INT_8_BYTES"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Canonical domain-separated digest with explicit presence tags (`0x00` vs `0x01`) for
+    /// all optional fields so distinct modes and field combinations never collide.
+    pub fn signing_digest(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(240);
+        buf.extend_from_slice(DIRECT_TRADE_RECEIPT_DOMAIN);
+        buf.push(self.version);
+        buf.push(self.mode as u8);
+        match &self.payment_txid {
+            None => buf.push(0x00),
+            Some(txid) => {
+                buf.push(0x01);
+                buf.extend_from_slice(txid);
+            }
+        }
+        match &self.sample_reference {
+            None => buf.push(0x00),
+            Some(reference) => {
+                buf.push(0x01);
+                buf.extend_from_slice(reference);
+            }
+        }
+        buf.extend_from_slice(&self.property_id.to_be_bytes());
+        buf.extend_from_slice(&self.amount.to_be_bytes());
+        buf.extend_from_slice(&self.insurance_cap_willets.to_be_bytes());
+        buf.extend_from_slice(&self.buyer_pubkey);
+        buf.extend_from_slice(&self.seller_pubkey);
+        match &self.agent_pubkey {
+            None => buf.push(0x00),
+            Some(agent_pk) => {
+                buf.push(0x01);
+                buf.extend_from_slice(agent_pk);
+            }
+        }
+        buf.push(self.outcome as u8);
+        sha256(&buf)
+    }
+
+    pub fn sign_as_buyer(&mut self, buyer_sk: &SecretKey) -> Result<(), String> {
+        self.validate()?;
+        if buyer_sk.compressed_pubkey() != self.buyer_pubkey {
+            return Err("secret key does not match buyer_pubkey".to_string());
+        }
+        let sig = buyer_sk.sign_ecdsa_der(&self.signing_digest());
+        self.buyer_sig = Some(sig);
+        Ok(())
+    }
+
+    pub fn sign_as_seller(&mut self, seller_sk: &SecretKey) -> Result<(), String> {
+        self.validate()?;
+        if seller_sk.compressed_pubkey() != self.seller_pubkey {
+            return Err("secret key does not match seller_pubkey".to_string());
+        }
+        let sig = seller_sk.sign_ecdsa_der(&self.signing_digest());
+        self.seller_sig = Some(sig);
+        Ok(())
+    }
+
+    pub fn sign_as_agent(&mut self, agent_sk: &SecretKey) -> Result<(), String> {
+        if self.mode != TradeSettlementMode::OptionalInsuredEscrow {
+            return Err(format!(
+                "cannot sign_as_agent on {} receipt",
+                self.mode.as_str()
+            ));
+        }
+        self.validate()?;
+        let agent_pk = self
+            .agent_pubkey
+            .ok_or_else(|| "OptionalInsuredEscrow receipt missing agent_pubkey".to_string())?;
+        if agent_sk.compressed_pubkey() != agent_pk {
+            return Err("secret key does not match agent_pubkey".to_string());
+        }
+        let sig = agent_sk.sign_ecdsa_der(&self.signing_digest());
+        self.agent_sig = Some(sig);
+        Ok(())
+    }
+
+    /// Verify structural invariants and all present signatures, returning
+    /// `(buyer_ok, seller_ok, agent_ok)`.
+    /// Returns `Err` if invariants fail or any *present* signature is invalid.
+    pub fn verify_signatures(&self) -> Result<(bool, bool, bool), String> {
+        self.validate()?;
+        let digest = self.signing_digest();
+
+        let buyer_ok = match &self.buyer_sig {
+            Some(sig) => {
+                if !verify_ecdsa_der(&self.buyer_pubkey, &digest, sig)? {
+                    return Err("invalid buyer signature on DirectTradeReceipt".to_string());
+                }
+                true
+            }
+            None => false,
+        };
+        let seller_ok = match &self.seller_sig {
+            Some(sig) => {
+                if !verify_ecdsa_der(&self.seller_pubkey, &digest, sig)? {
+                    return Err("invalid seller signature on DirectTradeReceipt".to_string());
+                }
+                true
+            }
+            None => false,
+        };
+        let agent_ok = match (&self.agent_pubkey, &self.agent_sig) {
+            (Some(agent_pk), Some(sig)) => {
+                if !verify_ecdsa_der(agent_pk, &digest, sig)? {
+                    return Err("invalid agent signature on DirectTradeReceipt".to_string());
+                }
+                true
+            }
+            (_, None) => false,
+            (None, Some(_)) => {
+                return Err(
+                    "DirectTradeReceipt has agent_sig without agent_pubkey".to_string(),
+                );
+            }
+        };
+
+        Ok((buyer_ok, seller_ok, agent_ok))
+    }
+
+    /// True when the receipt meets the attestation quorum for its settlement mode:
+    /// - `DirectPayment` / `FreeSample`: both buyer AND seller validly countersigned.
+    /// - `OptionalInsuredEscrow`: at least 2 of the 3 distinct participants validly signed.
+    pub fn is_quorum_attested(&self) -> Result<bool, String> {
+        let (b, s, a) = self.verify_signatures()?;
+        match self.mode {
+            TradeSettlementMode::DirectPayment | TradeSettlementMode::FreeSample => Ok(b && s),
+            TradeSettlementMode::OptionalInsuredEscrow => {
+                let count = (b as u8) + (s as u8) + (a as u8);
+                Ok(count >= 2)
+            }
+        }
+    }
+
+    /// Compute the buyer-weighted reputation credit contributed by this receipt under the
+    /// anti-Sybil rule (`COMMERCE-PRIMITIVES.md` §1.7.1):
+    /// - Fails closed (`Err`) on any structural violation or forged signature.
+    /// - Returns `Ok(0)` if the receipt is not quorum-attested OR if the buyer has zero
+    ///   independent WoT standing (`buyer_wot_weight == 0`, blocking sockpuppet farming).
+    /// - Returns `Ok(buyer_wot_weight)` when quorum-attested by an established buyer.
+    pub fn effective_buyer_weight(&self, buyer_wot_weight: u64) -> Result<u64, String> {
+        if !self.is_quorum_attested()? {
+            return Ok(0);
+        }
+        Ok(buyer_wot_weight)
+    }
+
+    /// Render the receipt as canonical JSON for wallets and off-chain marketplace directories.
+    pub fn to_json(&self) -> String {
+        let payment_txid = match &self.payment_txid {
+            Some(txid) => format!("\"{}\"", hex::encode(txid)),
+            None => "null".to_string(),
+        };
+        let sample_reference = match &self.sample_reference {
+            Some(r) => format!("\"{}\"", hex::encode(r)),
+            None => "null".to_string(),
+        };
+        let agent_pubkey = match &self.agent_pubkey {
+            Some(pk) => format!("\"{}\"", hex::encode(pk)),
+            None => "null".to_string(),
+        };
+        let buyer_sig = match &self.buyer_sig {
+            Some(s) => format!("\"{}\"", hex::encode(s)),
+            None => "null".to_string(),
+        };
+        let seller_sig = match &self.seller_sig {
+            Some(s) => format!("\"{}\"", hex::encode(s)),
+            None => "null".to_string(),
+        };
+        let agent_sig = match &self.agent_sig {
+            Some(s) => format!("\"{}\"", hex::encode(s)),
+            None => "null".to_string(),
+        };
+        let outcome = match self.outcome {
+            ReceiptOutcome::HappyPath => "happy_path",
+            ReceiptOutcome::DisputeBuyer => "dispute_buyer",
+            ReceiptOutcome::DisputeSeller => "dispute_seller",
+            ReceiptOutcome::DisputeSplit => "dispute_split",
+            ReceiptOutcome::TimeoutRefund => "timeout_refund",
+        };
+        format!(
+            "{{\"version\":{},\"mode\":\"{}\",\"escrow_required\":false,\"payment_txid\":{},\"sample_reference\":{},\"property_id\":{},\"amount\":{},\"insurance_cap_willets\":{},\"buyer_pubkey\":\"{}\",\"seller_pubkey\":\"{}\",\"agent_pubkey\":{},\"outcome\":\"{}\",\"buyer_sig\":{},\"seller_sig\":{},\"agent_sig\":{},\"sybil_disclosure\":\"{}\"}}",
+            self.version,
+            self.mode.as_str(),
+            payment_txid,
+            sample_reference,
+            self.property_id,
+            self.amount,
+            self.insurance_cap_willets,
+            hex::encode(&self.buyer_pubkey),
+            hex::encode(&self.seller_pubkey),
+            agent_pubkey,
+            outcome,
+            buyer_sig,
+            seller_sig,
+            agent_sig,
+            escape_json(Self::SYBIL_DISCLOSURE),
+        )
+    }
+}
+
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -534,3 +1023,304 @@ mod bond_tests {
         assert!(j.contains("\"tier\":\"bonded\""), "{}", j);
     }
 }
+
+#[cfg(test)]
+mod direct_receipt_tests {
+    use super::*;
+    use mastercoin_wire::address::Network;
+
+    fn test_key(seed: u8) -> SecretKey {
+        let mut bytes = [0u8; 32];
+        bytes[31] = seed;
+        SecretKey::from_bytes(bytes, Network::Regtest).expect("valid test key")
+    }
+
+    #[test]
+    fn test_direct_payment_happy_path_and_single_sided_not_quorum() {
+        let buyer = test_key(11);
+        let seller = test_key(12);
+        let agent = test_key(13);
+        let txid = [0x42u8; 32];
+
+        let mut receipt = DirectTradeReceipt::new_direct_payment(
+            txid,
+            31,
+            5_000_000_000,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+        );
+        assert_eq!(receipt.validate(), Ok(()));
+        assert_eq!(receipt.verify_signatures(), Ok((false, false, false)));
+        assert_eq!(receipt.is_quorum_attested(), Ok(false));
+        assert_eq!(receipt.effective_buyer_weight(500), Ok(0));
+
+        // DirectPayment rejects agent signing
+        assert!(receipt.sign_as_agent(&agent).is_err());
+
+        // Single-sided signature is NOT enough for a direct payment receipt
+        receipt.sign_as_buyer(&buyer).unwrap();
+        assert_eq!(receipt.verify_signatures(), Ok((true, false, false)));
+        assert_eq!(receipt.is_quorum_attested(), Ok(false));
+        assert_eq!(receipt.effective_buyer_weight(500), Ok(0));
+
+        // Countersigned by seller -> quorum attested
+        receipt.sign_as_seller(&seller).unwrap();
+        assert_eq!(receipt.verify_signatures(), Ok((true, true, false)));
+        assert_eq!(receipt.is_quorum_attested(), Ok(true));
+        // Anti-Sybil: sockpuppet buyer with 0 WoT weight yields 0 credit
+        assert_eq!(receipt.effective_buyer_weight(0), Ok(0));
+        // Established buyer with positive WoT standing yields positive weighted credit
+        assert_eq!(receipt.effective_buyer_weight(750), Ok(750));
+
+        let json = receipt.to_json();
+        assert!(json.contains("\"mode\":\"direct_payment\""), "{}", json);
+        assert!(json.contains("\"escrow_required\":false"), "{}", json);
+        assert!(json.contains("\"agent_pubkey\":null"), "{}", json);
+        assert!(json.contains("\"sample_reference\":null"), "{}", json);
+        assert!(json.contains("\"sybil_disclosure\":"), "{}", json);
+    }
+
+    #[test]
+    fn test_direct_payment_adversarial_rejections() {
+        let buyer = test_key(21);
+        let seller = test_key(22);
+        let agent = test_key(23);
+
+        // Zero txid
+        let mut r = DirectTradeReceipt::new_direct_payment(
+            [0u8; 32],
+            31,
+            100,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+        );
+        assert!(r.validate().is_err());
+        assert!(r.sign_as_buyer(&buyer).is_err());
+
+        // Zero amount & > MAX_INT_8_BYTES
+        r.payment_txid = Some([0x11u8; 32]);
+        r.amount = 0;
+        assert!(r.validate().is_err());
+        r.amount = MAX_INT_8_BYTES + 1;
+        assert!(r.validate().is_err());
+        r.amount = 100;
+
+        // Zero property_id
+        r.property_id = 0;
+        assert!(r.validate().is_err());
+        r.property_id = 31;
+
+        // Self-signing Sybil (buyer == seller)
+        let self_r = DirectTradeReceipt::new_direct_payment(
+            [0x11u8; 32],
+            31,
+            100,
+            buyer.compressed_pubkey(),
+            buyer.compressed_pubkey(),
+        );
+        assert!(self_r.validate().is_err());
+
+        // Stray agent_pubkey or stray agent_sig
+        let mut stray = r.clone();
+        stray.agent_pubkey = Some(agent.compressed_pubkey());
+        assert!(stray.validate().is_err());
+        stray.agent_pubkey = None;
+        stray.agent_sig = Some(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+        assert!(stray.validate().is_err());
+
+        // Dispute outcome invalid for DirectPayment
+        let mut bad_outcome = r.clone();
+        bad_outcome.outcome = ReceiptOutcome::DisputeBuyer;
+        assert!(bad_outcome.validate().is_err());
+
+        // Non-zero insurance_cap_willets invalid for DirectPayment
+        let mut bad_cap = r.clone();
+        bad_cap.insurance_cap_willets = 1;
+        assert!(bad_cap.validate().is_err());
+
+        // Sample reference forbidden on DirectPayment
+        let mut bad_ref = r.clone();
+        bad_ref.sample_reference = Some([0x22u8; 32]);
+        assert!(bad_ref.validate().is_err());
+
+        // Tampered amount after signing invalidates signature
+        r.sign_as_buyer(&buyer).unwrap();
+        r.sign_as_seller(&seller).unwrap();
+        assert_eq!(r.is_quorum_attested(), Ok(true));
+        r.amount = 101;
+        assert!(r.verify_signatures().is_err());
+        assert!(r.effective_buyer_weight(1000).is_err());
+    }
+
+    #[test]
+    fn test_free_sample_happy_path_and_adversarial_rejections() {
+        let buyer = test_key(31);
+        let seller = test_key(32);
+        let agent = test_key(33);
+        let sample_ref = sha256(b"free-sample-listing-42-manifest");
+
+        let mut sample = DirectTradeReceipt::new_free_sample(
+            sample_ref,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+        );
+        assert_eq!(sample.validate(), Ok(()));
+        assert!(sample.sign_as_agent(&agent).is_err());
+
+        sample.sign_as_buyer(&buyer).unwrap();
+        assert_eq!(sample.is_quorum_attested(), Ok(false));
+        sample.sign_as_seller(&seller).unwrap();
+        assert_eq!(sample.is_quorum_attested(), Ok(true));
+        assert_eq!(sample.effective_buyer_weight(0), Ok(0));
+        assert_eq!(sample.effective_buyer_weight(250), Ok(250));
+
+        let json = sample.to_json();
+        assert!(json.contains("\"mode\":\"free_sample\""), "{}", json);
+        assert!(json.contains("\"payment_txid\":null"), "{}", json);
+        assert!(json.contains("\"property_id\":0"), "{}", json);
+        assert!(json.contains("\"amount\":0"), "{}", json);
+
+        // Adversarial checks
+        let mut bad = sample.clone();
+        bad.sample_reference = Some([0u8; 32]);
+        assert!(bad.validate().is_err());
+
+        let mut bad_amt = sample.clone();
+        bad_amt.amount = 1;
+        assert!(bad_amt.validate().is_err());
+
+        let mut bad_prop = sample.clone();
+        bad_prop.property_id = 1;
+        assert!(bad_prop.validate().is_err());
+
+        let mut bad_tx = sample.clone();
+        bad_tx.payment_txid = Some([0x99u8; 32]);
+        assert!(bad_tx.validate().is_err());
+
+        let mut bad_agent = sample.clone();
+        bad_agent.agent_pubkey = Some(agent.compressed_pubkey());
+        assert!(bad_agent.validate().is_err());
+
+        let self_sample = DirectTradeReceipt::new_free_sample(
+            sample_ref,
+            seller.compressed_pubkey(),
+            seller.compressed_pubkey(),
+        );
+        assert!(self_sample.validate().is_err());
+    }
+
+    #[test]
+    fn test_optional_insured_escrow_quorum_and_bounds() {
+        let buyer = test_key(41);
+        let seller = test_key(42);
+        let agent = test_key(43);
+        let txid = [0x77u8; 32];
+
+        let mut insured = DirectTradeReceipt::new_optional_insured_escrow(
+            txid,
+            31,
+            10_000_000_000,
+            10_000_000_000,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+            agent.compressed_pubkey(),
+            ReceiptOutcome::DisputeBuyer,
+        );
+        assert_eq!(insured.validate(), Ok(()));
+
+        // 2-of-3 quorum attested by buyer + agent (even if seller refuses to sign dispute)
+        insured.sign_as_buyer(&buyer).unwrap();
+        assert_eq!(insured.is_quorum_attested(), Ok(false));
+        insured.sign_as_agent(&agent).unwrap();
+        assert_eq!(insured.verify_signatures(), Ok((true, false, true)));
+        assert_eq!(insured.is_quorum_attested(), Ok(true));
+        assert_eq!(insured.effective_buyer_weight(900), Ok(900));
+
+        let json = insured.to_json();
+        assert!(json.contains("\"mode\":\"optional_insured_escrow\""), "{}", json);
+        assert!(json.contains("\"insurance_cap_willets\":10000000000"), "{}", json);
+        assert!(json.contains("\"outcome\":\"dispute_buyer\""), "{}", json);
+
+        // Missing agent_pubkey fails
+        let mut no_agent = insured.clone();
+        no_agent.agent_pubkey = None;
+        assert!(no_agent.validate().is_err());
+
+        // Agent colliding with buyer or seller fails
+        let mut dup_agent = insured.clone();
+        dup_agent.agent_pubkey = Some(buyer.compressed_pubkey());
+        assert!(dup_agent.validate().is_err());
+        dup_agent.agent_pubkey = Some(seller.compressed_pubkey());
+        assert!(dup_agent.validate().is_err());
+
+        // Insurance cap above MAX_INT_8_BYTES fails
+        let mut bad_cap = insured.clone();
+        bad_cap.insurance_cap_willets = MAX_INT_8_BYTES + 1;
+        assert!(bad_cap.validate().is_err());
+
+        // Forged seller signature (signed with wrong key) fails verification
+        let mut forged = insured.clone();
+        forged.seller_sig = Some(agent.sign_ecdsa_der(&forged.signing_digest()));
+        assert!(forged.verify_signatures().is_err());
+    }
+
+    #[test]
+    fn test_cross_domain_and_cross_mode_non_replay() {
+        let buyer = test_key(51);
+        let seller = test_key(52);
+        let agent = test_key(53);
+        let txid = [0x55u8; 32];
+
+        let v1_escrow = TradeReceipt::new(
+            [0x54u8; 32],
+            txid,
+            31,
+            1_000,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+            agent.compressed_pubkey(),
+            ReceiptOutcome::HappyPath,
+        );
+        let direct = DirectTradeReceipt::new_direct_payment(
+            txid,
+            31,
+            1_000,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+        );
+        let sample = DirectTradeReceipt::new_free_sample(
+            txid,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+        );
+        let insured = DirectTradeReceipt::new_optional_insured_escrow(
+            txid,
+            31,
+            1_000,
+            0,
+            buyer.compressed_pubkey(),
+            seller.compressed_pubkey(),
+            agent.compressed_pubkey(),
+            ReceiptOutcome::HappyPath,
+        );
+
+        let d_v1 = v1_escrow.signing_digest();
+        let d_direct = direct.signing_digest();
+        let d_sample = sample.signing_digest();
+        let d_insured = insured.signing_digest();
+
+        assert_ne!(d_v1, d_direct);
+        assert_ne!(d_v1, d_insured);
+        assert_ne!(d_direct, d_sample);
+        assert_ne!(d_direct, d_insured);
+        assert_ne!(d_sample, d_insured);
+
+        // Signature generated for DirectPayment cannot validate on OptionalInsuredEscrow
+        let mut signed_direct = direct;
+        signed_direct.sign_as_buyer(&buyer).unwrap();
+        let mut replay_target = insured;
+        replay_target.buyer_sig = signed_direct.buyer_sig.clone();
+        assert!(replay_target.verify_signatures().is_err());
+    }
+}
+
