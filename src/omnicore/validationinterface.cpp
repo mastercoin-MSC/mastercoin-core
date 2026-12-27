@@ -164,9 +164,21 @@ void COmniValidationInterface::RewindDBsState(const CBlockIndex* pindex)
     if (reorgContainsFreeze) {
         PrintToConsole("Reorganization containing freeze related transactions detected, forcing a rescan...\n");
     }
+    // Activation/deactivation transactions mutate the in-memory consensus
+    // parameters (ActivateFeature/DeactivateFeature in rules.cpp); the fast
+    // in-memory rewind path never recomputes those parameters from the
+    // surviving chain, so an orphaned activation/deactivation would stay in
+    // force (PR #573 Finding 1). Force the same full rescan as freeze
+    // transactions: clear_all_state() resets the parameters and the rescan
+    // re-applies only the activations/deactivations still in the chain.
+    bool reorgContainsActivation = pDbTransactionList->CheckForActivationTxs(nHeight);
+    if (reorgContainsActivation) {
+        PrintToConsole("Reorganization containing activation related transactions detected, forcing a rescan...\n");
+    }
 
     int best_state_block = 0;
     if (reorgContainsFreeze
+    || reorgContainsActivation
     || (best_state_block = LoadMostRelevantInMemoryState()) < 0
     || best_state_block > nHeight) {
         extern void clear_all_state();

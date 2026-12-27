@@ -476,6 +476,19 @@ std::map<uint256, int> CMPTxList::LoadValidTxs(int blockHeight, const std::set<i
     return txs;
 }
 
+bool CMPTxList::CheckForActivationTxs(int blockHeight)
+{
+    for (CDBaseIterator it{NewIterator(), CTxKey{}}; it; ++it) {
+        auto key = it.Key<CTxKey>();
+        if (key.block < blockHeight) continue;
+        auto txtype = key.type;
+        if (txtype == OMNICORE_MESSAGE_TYPE_ACTIVATION || txtype == OMNICORE_MESSAGE_TYPE_DEACTIVATION) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool CMPTxList::CheckForFreezeTxs(int blockHeight)
 {
     for (CDBaseIterator it{NewIterator(), CTxKey{}}; it; ++it) {

@@ -183,4 +183,72 @@ BOOST_AUTO_TEST_CASE(pending_activation_completes_at_activation_block)
     ClearActivations();
 }
 
+BOOST_AUTO_TEST_CASE(activation_reorg_rewind_reverts_and_reparse_reapplies)
+{
+    // Regression test for PR #573 Finding 1 (job 20261225-0231): an
+    // activation orphaned by a reorg must not stay in force. RewindDBsState
+    // now forces a full rescan when the reorg contains an activation, which
+    // is exactly: ResetConsensusParams() + ClearActivations() (via
+    // clear_all_state) followed by a reparse that re-applies only the
+    // activations still in the active chain. This test exercises that
+    // state sequence at the parameter level.
+    ClearActivations();
+    ResetConsensusParams();
+
+    const int txBlock = 100000;
+    const int activationBlock = txBlock + 2048; // mainnet MIN_ACTIVATION_BLOCKS
+
+    // Chain tip includes the activation: feature goes live at its block.
+    BOOST_CHECK(ActivateFeature(FEATURE_AMOUNTBOUNDS, activationBlock, 0, txBlock));
+    BOOST_CHECK(IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock));
+
+    // Reorg crosses the activation boundary, orphaning the activation tx:
+    // the rescan reset must revert the parameter to its default.
+    ResetConsensusParams();
+    ClearActivations();
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock));
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock + 1000));
+
+    // Re-connecting a fork that still carries the activation re-applies it
+    // during reparse.
+    BOOST_CHECK(ActivateFeature(FEATURE_AMOUNTBOUNDS, activationBlock, 0, txBlock));
+    BOOST_CHECK(IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock));
+
+    // A second crossing of the same boundary reverts it again (the state is
+    // a pure function of the active chain, not of history).
+    ResetConsensusParams();
+    ClearActivations();
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock));
+
+    ClearActivations();
+    ResetConsensusParams();
+}
+
+BOOST_AUTO_TEST_CASE(deactivation_reorg_rewind_restores_surviving_activation)
+{
+    // Same defect in the deactivation direction: a deactivation orphaned by
+    // a reorg must not stay in force; after the rescan reset, reparse
+    // re-applies the surviving activation and the feature is live again.
+    ClearActivations();
+    ResetConsensusParams();
+
+    const int txBlock = 100000;
+    const int activationBlock = txBlock + 2048;
+
+    BOOST_CHECK(ActivateFeature(FEATURE_AMOUNTBOUNDS, activationBlock, 0, txBlock));
+    BOOST_CHECK(IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock));
+    BOOST_CHECK(DeactivateFeature(FEATURE_AMOUNTBOUNDS, activationBlock));
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock));
+
+    // Rewind across the deactivation only: reset, then reparse replays the
+    // surviving activation (and not the orphaned deactivation).
+    ResetConsensusParams();
+    ClearActivations();
+    BOOST_CHECK(ActivateFeature(FEATURE_AMOUNTBOUNDS, activationBlock, 0, txBlock));
+    BOOST_CHECK(IsFeatureActivated(FEATURE_AMOUNTBOUNDS, activationBlock));
+
+    ClearActivations();
+    ResetConsensusParams();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
