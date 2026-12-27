@@ -322,6 +322,9 @@ fn read_push_element<'a>(script: &'a [u8], cursor: &mut usize) -> Result<&'a [u8
         }
         let n = script[*cursor] as usize;
         *cursor += 1;
+        if n <= 75 {
+            return Err("non-minimal OP_PUSHDATA1 encoding (violates BIP-62 MINIMALDATA)".to_string());
+        }
         n
     } else if op == OP_PUSHDATA2 {
         if *cursor + 2 > script.len() {
@@ -329,6 +332,9 @@ fn read_push_element<'a>(script: &'a [u8], cursor: &mut usize) -> Result<&'a [u8
         }
         let n = u16::from_le_bytes([script[*cursor], script[*cursor + 1]]) as usize;
         *cursor += 2;
+        if n <= 255 {
+            return Err("non-minimal OP_PUSHDATA2 encoding (violates BIP-62 MINIMALDATA)".to_string());
+        }
         n
     } else {
         return Err(format!("unexpected opcode 0x{:02x} in scriptSig", op));
@@ -383,6 +389,12 @@ pub fn verify_p2sh_multisig_script_sig(
     }
 
     // Parse redeemScript: OP_M <pk_1> ... <pk_N> OP_N OP_CHECKMULTISIG
+    if redeem_script.len() > 520 {
+        return Err(format!(
+            "redeemScript length {} exceeds 520-byte P2SH consensus limit",
+            redeem_script.len()
+        ));
+    }
     if redeem_script.len() < 3 || *redeem_script.last().unwrap() != OP_CHECKMULTISIG {
         return Err("redeemScript does not end with OP_CHECKMULTISIG".to_string());
     }
@@ -412,6 +424,9 @@ pub fn verify_p2sh_multisig_script_sig(
         let mut pk = [0u8; 33];
         pk.copy_from_slice(pk_bytes);
         validate_compressed_pubkey(&pk)?;
+        if pubkeys.contains(&pk) {
+            return Err("redeemScript contains duplicate public keys".to_string());
+        }
         pubkeys.push(pk);
     }
     if pubkeys.len() != n {

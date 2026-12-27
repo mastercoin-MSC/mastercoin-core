@@ -982,6 +982,23 @@ fn handle_dex_quote(relay: &GaslessRelay, query: &str) -> Result<String, String>
 
 fn handle_escrow_draft(relay: &GaslessRelay, body: &str) -> Result<String, String> {
     let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(
+            k.as_str(),
+            "topology"
+                | "property_id"
+                | "amount"
+                | "buyer_pubkey"
+                | "seller_pubkey"
+                | "agent_pubkey"
+                | "fee_bps"
+                | "refund_locktime"
+                | "mode"
+                | "seller_pct"
+        ) {
+            return Err(format!("unknown field '{}' in /api/v1/escrow/draft", k));
+        }
+    }
     let topology_name = opt_str(&fields, "topology")?.unwrap_or_else(|| "2of3".to_string());
     let property_id = opt_u32(&fields, "property_id")?.unwrap_or(3);
     if property_id == 0 {
@@ -1185,6 +1202,21 @@ fn parse_pubkey33(hex_str: &str) -> Result<[u8; 33], String> {
 
 fn parse_prepare_json(body: &str) -> Result<PrepareRequest, String> {
     let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(
+            k.as_str(),
+            "sender_address"
+                | "sender_txid"
+                | "sender_vout"
+                | "sender_value_sats"
+                | "sender_kind"
+                | "property_id"
+                | "amount"
+                | "recipient_address"
+        ) {
+            return Err(format!("unknown field '{}' in /api/v1/sponsor/prepare", k));
+        }
+    }
     let sender_address = req_str(&fields, "sender_address")?;
     let sender_txid = req_str(&fields, "sender_txid")?;
     let sender_vout = req_u32(&fields, "sender_vout")?;
@@ -1209,6 +1241,23 @@ fn parse_prepare_json(body: &str) -> Result<PrepareRequest, String> {
 
 fn parse_prepare_batch_json(body: &str) -> Result<PrepareBatchRequest, String> {
     let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(
+            k.as_str(),
+            "sender_address"
+                | "sender_txid"
+                | "sender_vout"
+                | "sender_value_sats"
+                | "sender_kind"
+                | "property_id"
+                | "recipients"
+        ) {
+            return Err(format!(
+                "unknown field '{}' in /api/v1/sponsor/prepare-batch",
+                k
+            ));
+        }
+    }
     let sender_address = req_str(&fields, "sender_address")?;
     let sender_txid = req_str(&fields, "sender_txid")?;
     let sender_vout = req_u32(&fields, "sender_vout")?;
@@ -1232,6 +1281,14 @@ fn parse_prepare_batch_json(body: &str) -> Result<PrepareBatchRequest, String> {
                 ))
             }
         };
+        for (rk, _) in obj {
+            if !matches!(rk.as_str(), "address" | "amount") {
+                return Err(format!(
+                    "unknown field '{}' in recipients[{}]",
+                    rk, idx
+                ));
+            }
+        }
         let address = req_str(obj, "address")
             .map_err(|_| format!("missing or invalid recipients[{}].address", idx))?;
         let amount = req_u64(obj, "amount")
@@ -1252,6 +1309,26 @@ fn parse_prepare_batch_json(body: &str) -> Result<PrepareBatchRequest, String> {
 
 fn parse_prepare_swap_json(body: &str) -> Result<PrepareSwapRequest, String> {
     let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(
+            k.as_str(),
+            "sender_address"
+                | "sender_txid"
+                | "sender_vout"
+                | "sender_value_sats"
+                | "sender_kind"
+                | "property_for_sale"
+                | "property_desired"
+                | "cancel_pair"
+                | "amount_for_sale"
+                | "amount_desired"
+        ) {
+            return Err(format!(
+                "unknown field '{}' in /api/v1/sponsor/prepare-swap",
+                k
+            ));
+        }
+    }
     let sender_address = req_str(&fields, "sender_address")?;
     let sender_txid = req_str(&fields, "sender_txid")?;
     let sender_vout = req_u32(&fields, "sender_vout")?;
@@ -1280,6 +1357,11 @@ fn parse_prepare_swap_json(body: &str) -> Result<PrepareSwapRequest, String> {
 
 fn parse_finalize_json(body: &str, default_broadcast: bool) -> Result<FinalizeRequest, String> {
     let fields = parse_json_object(body)?;
+    for (k, _) in &fields {
+        if !matches!(k.as_str(), "lease_id" | "user_signed_tx_hex" | "broadcast") {
+            return Err(format!("unknown field '{}' in /api/v1/sponsor/finalize", k));
+        }
+    }
     let lease_id = req_str(&fields, "lease_id")?;
     let user_signed_tx_hex = req_str(&fields, "user_signed_tx_hex")?;
     let broadcast = opt_bool(&fields, "broadcast")?.unwrap_or(default_broadcast);
@@ -1868,12 +1950,18 @@ fn write_http(
         503 => "Service Unavailable",
         _ => "Error",
     };
+    let cache_hdr = if content_type.starts_with("application/json") {
+        "Cache-Control: no-store\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         status,
         reason,
         content_type,
-        body.len()
+        body.len(),
+        cache_hdr
     );
     let mut out = Vec::with_capacity(head.len() + body.len());
     out.extend_from_slice(head.as_bytes());

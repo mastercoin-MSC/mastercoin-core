@@ -37,6 +37,14 @@ pub struct UpstreamResponse {
     pub body: Vec<u8>,
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Forward a single JSON-RPC POST request to `backend_addr` with Basic Auth,
 /// strict deadline, and strict response body size cap. Never retries.
 pub fn forward_rpc_once(
@@ -46,6 +54,7 @@ pub fn forward_rpc_once(
     deadline: Duration,
     max_response_bytes: usize,
 ) -> Result<UpstreamResponse, String> {
+    let t0 = std::time::Instant::now();
     let mut stream = TcpStream::connect_timeout(&backend_addr, deadline)
         .map_err(|e| format!("backend connect failed: {}", e))?;
     let _ = stream.set_read_timeout(Some(deadline));
@@ -58,15 +67,17 @@ pub fn forward_rpc_once(
         auth_b64,
         body.len()
     );
+    let mut auth_bytes = auth_b64.into_bytes();
+    zeroize_bytes(&mut auth_bytes);
     let mut full_req = Vec::with_capacity(req_head.len() + body.len());
     full_req.extend_from_slice(req_head.as_bytes());
+    let mut head_bytes = req_head.into_bytes();
+    zeroize_bytes(&mut head_bytes);
     full_req.extend_from_slice(body);
-    stream
-        .write_all(&full_req)
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("backend write failed: {}", e))?;
+    let write_res = stream.write_all(&full_req).and_then(|_| stream.flush());
+    zeroize_bytes(&mut full_req);
+    write_res.map_err(|e| format!("backend write failed: {}", e))?;
 
-    let t0 = std::time::Instant::now();
     // Allow chunk-header framing slack while decode_chunked / body check enforces exact max_response_bytes
     let hard_cap = max_response_bytes
         .saturating_add(max_response_bytes / 16)
@@ -74,9 +85,11 @@ pub fn forward_rpc_once(
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        if t0.elapsed() > deadline {
+        let remaining = deadline.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
             return Err("backend read exceeded wall-clock deadline".to_string());
         }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -89,14 +102,24 @@ pub fn forward_rpc_once(
         }
     }
 
+    parse_upstream_response(&raw, max_response_bytes)
+}
+
+fn parse_upstream_response(
+    raw: &[u8],
+    max_response_bytes: usize,
+) -> Result<UpstreamResponse, String> {
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed backend HTTP response".to_string())?;
     let head_str = std::str::from_utf8(&raw[..header_end])
         .map_err(|_| "non-UTF8 backend HTTP headers".to_string())?;
-    let mut lines = head_str.lines();
+    let mut lines = head_str.split("\r\n");
     let status_line = lines.next().ok_or("empty backend status line")?;
+    if status_line.contains('\r') || status_line.contains('\n') {
+        return Err("bare CR/LF in backend status line".to_string());
+    }
     let status_code = status_line
         .split_whitespace()
         .nth(1)
@@ -104,14 +127,24 @@ pub fn forward_rpc_once(
         .ok_or_else(|| format!("invalid backend status line '{}'", status_line))?;
 
     let mut is_chunked = false;
+    let mut has_content_length = false;
     for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err("bare CR/LF in backend HTTP header".to_string());
+        }
         if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
             if k.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                has_content_length = true;
             }
         }
+    }
+    if is_chunked && has_content_length {
+        return Err("ambiguous backend response: both transfer-encoding and content-length".to_string());
     }
 
     let body_raw = &raw[header_end + 4..];
@@ -145,6 +178,10 @@ fn decode_chunked(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
             usize::from_str_radix(size_str, 16).map_err(|_| "invalid chunked hex length")?;
         pos += crlf + 2;
         if chunk_len == 0 {
+            // Require terminating CRLF after the 0-length chunk and reject trailing smuggled bytes.
+            if data.get(pos..pos + 2) != Some(b"\r\n") || pos + 2 != data.len() {
+                return Err("malformed or trailing data after terminal chunk".to_string());
+            }
             break;
         }
         if out.len().saturating_add(chunk_len) > max_bytes {
@@ -165,4 +202,31 @@ fn decode_chunked(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
 /// Quick TCP reachability check for `/readyz`.
 pub fn probe_backend_tcp(backend_addr: SocketAddr, timeout: Duration) -> bool {
     TcpStream::connect_timeout(&backend_addr, timeout).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_sec2_decode_chunked_rejects_trailing_smuggled_data_and_missing_crlf() {
+        assert_eq!(decode_chunked(b"2\r\n{}\r\n0\r\n\r\n", 1024).unwrap(), b"{}");
+        assert!(decode_chunked(b"2\r\n{}\r\n0\r\n\r\nSMUGGLED", 1024).is_err());
+        assert!(decode_chunked(b"2\r\n{}\r\n0\r\n", 1024).is_err());
+        assert!(decode_chunked(b"2\r\n{}\r\n0\r\nX-Trailer: 1\r\n\r\n", 1024).is_err());
+    }
+
+    #[test]
+    fn proxy_sec2_parse_upstream_response_rejects_ambiguous_te_cl_and_bare_lf() {
+        let te_cl = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert!(parse_upstream_response(te_cl, 4096).is_err());
+
+        let bare_lf = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\nContent-Length: 2\r\n\r\n{}";
+        assert!(parse_upstream_response(bare_lf, 4096).is_err());
+
+        let ok_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        let resp = parse_upstream_response(ok_chunked, 4096).unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, b"{}");
+    }
 }

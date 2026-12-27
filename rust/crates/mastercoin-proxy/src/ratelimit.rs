@@ -108,14 +108,18 @@ impl RateLimiter {
             }
         };
 
-        let mut key_map = self.key_buckets.lock().unwrap();
+        let Ok(mut key_map) = self.key_buckets.lock() else {
+            return Err(60);
+        };
         let kb = key_map
             .entry((key_id.to_string(), class_tag))
             .or_insert_with(|| Bucket::new(key_limit_per_min, now));
         kb.check_available(now)?;
 
         if ip_limit > 0 {
-            let mut ip_map = self.ip_buckets.lock().unwrap();
+            let Ok(mut ip_map) = self.ip_buckets.lock() else {
+                return Err(60);
+            };
             if !ip_map.contains_key(&(ip, class_tag)) && ip_map.len() >= MAX_IP_BUCKETS {
                 // Evict entries idle >= 60s; if still full, evict the oldest entry.
                 ip_map.retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);

@@ -49,7 +49,9 @@ impl ProxyState {
     fn check_readyz(&self) -> bool {
         let now = Instant::now();
         {
-            let guard = self.readyz_cache.lock().unwrap();
+            let Ok(guard) = self.readyz_cache.lock() else {
+                return false;
+            };
             if let Some((ts, ok)) = *guard {
                 if now.saturating_duration_since(ts) < Duration::from_secs(1) {
                     return ok;
@@ -57,7 +59,9 @@ impl ProxyState {
             }
         }
         let ok = probe_backend_tcp(self.config.backend_addr, Duration::from_millis(1000));
-        *self.readyz_cache.lock().unwrap() = Some((now, ok));
+        if let Ok(mut guard) = self.readyz_cache.lock() {
+            *guard = Some((now, ok));
+        }
         ok
     }
 }
@@ -137,7 +141,7 @@ fn write_http_response(
     body: &[u8],
 ) {
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         status,
         reason,
         body.len()
@@ -149,6 +153,17 @@ fn write_http_response(
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+    // Half-close write side before drop (RFC 9112 §9.6) so early 400/413 responses
+    // are delivered cleanly without a TCP RST on Windows when unread request bytes remain.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedHttpHead {
+    method: String,
+    path: String,
+    api_key: Option<String>,
+    content_len: Option<usize>,
 }
 
 struct ParsedHttp {
@@ -158,44 +173,21 @@ struct ParsedHttp {
     body: Vec<u8>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum HttpReadErr {
     PayloadTooLarge,
     BadRequest(&'static str),
 }
 
-fn read_http_request(
-    stream: &mut TcpStream,
-    max_body_bytes: usize,
-    t0: Instant,
-    deadline: Duration,
-) -> Result<ParsedHttp, HttpReadErr> {
-    const MAX_HEADER_BYTES: usize = 16_384;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if t0.elapsed() > deadline {
-            return Err(HttpReadErr::BadRequest("request deadline exceeded"));
-        }
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            if pos > MAX_HEADER_BYTES {
-                return Err(HttpReadErr::BadRequest("headers too large"));
-            }
-            break pos;
-        }
-        if buf.len() > MAX_HEADER_BYTES {
-            return Err(HttpReadErr::BadRequest("headers too large"));
-        }
-        match stream.read(&mut tmp) {
-            Ok(0) => return Err(HttpReadErr::BadRequest("unexpected EOF")),
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(_) => return Err(HttpReadErr::BadRequest("read timeout or error")),
-        }
-    };
-
-    let head_str = std::str::from_utf8(&buf[..header_end])
+fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHttpHead, HttpReadErr> {
+    let head_str = std::str::from_utf8(head_bytes)
         .map_err(|_| HttpReadErr::BadRequest("invalid UTF-8 headers"))?;
-    let mut lines = head_str.lines();
+    // Strictly split on CRLF so bare LF inside headers cannot smuggle lines.
+    let mut lines = head_str.split("\r\n");
     let req_line = lines.next().ok_or(HttpReadErr::BadRequest("empty request"))?;
+    if req_line.contains('\r') || req_line.contains('\n') {
+        return Err(HttpReadErr::BadRequest("bare CR/LF in request line"));
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
@@ -208,8 +200,12 @@ fn read_http_request(
 
     let mut content_len: Option<usize> = None;
     let mut api_key: Option<String> = None;
+    let mut auth_header_count = 0usize;
 
     for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err(HttpReadErr::BadRequest("bare CR/LF in HTTP header"));
+        }
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
             let v = v.trim();
@@ -226,28 +222,100 @@ fn read_http_request(
                     .map_err(|_| HttpReadErr::BadRequest("invalid content-length"))?;
                 content_len = Some(parsed);
             } else if k.eq_ignore_ascii_case("x-api-key") {
+                auth_header_count += 1;
+                if auth_header_count > 1 {
+                    return Err(HttpReadErr::BadRequest("duplicate or conflicting auth headers"));
+                }
                 api_key = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header_count += 1;
+                if auth_header_count > 1 {
+                    return Err(HttpReadErr::BadRequest("duplicate or conflicting auth headers"));
+                }
                 if let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
                     api_key = Some(tok.trim().to_string());
                 }
             }
+        } else {
+            return Err(HttpReadErr::BadRequest("malformed HTTP header"));
         }
     }
 
-    let content_len = content_len.unwrap_or(0);
-    if content_len > max_body_bytes {
-        return Err(HttpReadErr::PayloadTooLarge);
-    }
+    Ok(ParsedHttpHead {
+        method,
+        path,
+        api_key,
+        content_len,
+    })
+}
 
-    let mut body = buf[header_end + 4..].to_vec();
-    if body.len() > max_body_bytes {
+fn validate_body_framing(
+    content_len: Option<usize>,
+    body_start: &[u8],
+    max_body_bytes: usize,
+) -> Result<usize, HttpReadErr> {
+    if content_len.is_none() && !body_start.is_empty() {
+        return Err(HttpReadErr::BadRequest(
+            "unexpected request body without content-length",
+        ));
+    }
+    let content_len = content_len.unwrap_or(0);
+    if content_len > max_body_bytes || body_start.len() > max_body_bytes {
         return Err(HttpReadErr::PayloadTooLarge);
     }
+    Ok(content_len)
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    max_body_bytes: usize,
+    t0: Instant,
+    deadline: Duration,
+) -> Result<ParsedHttp, HttpReadErr> {
+    const MAX_HEADER_BYTES: usize = 16_384;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let remaining = deadline.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
+            return Err(HttpReadErr::BadRequest("request deadline exceeded"));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err(HttpReadErr::BadRequest("headers too large"));
+            }
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(HttpReadErr::BadRequest("headers too large"));
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return Err(HttpReadErr::BadRequest("unexpected EOF")),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return Err(HttpReadErr::BadRequest("read timeout or error")),
+        }
+    };
+
+    let parsed_head = parse_http_head(&buf[..header_end])?;
+    let body_start = &buf[header_end + 4..];
+    let content_len = validate_body_framing(parsed_head.content_len, body_start, max_body_bytes)?;
+
+    let mut body = body_start.to_vec();
     while body.len() < content_len {
-        if t0.elapsed() > deadline {
+        let remaining = deadline.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
             return Err(HttpReadErr::BadRequest("request body deadline exceeded"));
         }
+        let _ = stream.set_read_timeout(Some(remaining));
         let need = (content_len - body.len()).min(tmp.len());
         match stream.read(&mut tmp[..need]) {
             Ok(0) => return Err(HttpReadErr::BadRequest("truncated body")),
@@ -258,9 +326,9 @@ fn read_http_request(
     body.truncate(content_len);
 
     Ok(ParsedHttp {
-        method,
-        path,
-        api_key,
+        method: parsed_head.method,
+        path: parsed_head.path,
+        api_key: parsed_head.api_key,
         body,
     })
 }
@@ -327,12 +395,19 @@ fn handle_connection(mut stream: TcpStream, state: &ProxyState) {
         return;
     }
 
-    // 1. Authenticate client API key (constant-time SHA-256 compare)
-    let key_entry = match req
-        .api_key
-        .as_deref()
-        .and_then(|k| state.key_store.authenticate(k))
-    {
+    // 1. Authenticate client API key (constant-time SHA-256 compare) and scrub presented secret.
+    let key_entry = {
+        let mut presented = req.api_key;
+        let matched = presented
+            .as_deref()
+            .and_then(|k| state.key_store.authenticate(k));
+        if let Some(s) = presented.take() {
+            let mut b = s.into_bytes();
+            zeroize_bytes(&mut b);
+        }
+        matched
+    };
+    let key_entry = match key_entry {
         Some(entry) => entry,
         None => {
             write_http_response(
@@ -507,4 +582,59 @@ fn log_request(method: &str, key_id: &str, status: u16, outcome: &str, t0: Insta
         outcome,
         ms
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_sec1_parse_http_head_rejects_smuggling_and_conflicting_auth() {
+        // 1. Bare LF header smuggling is rejected.
+        let bare_lf = b"POST / HTTP/1.1\r\nHost: 127.0.0.1\nX-Api-Key: secret\r\nContent-Length: 2";
+        assert_eq!(
+            parse_http_head(bare_lf),
+            Err(HttpReadErr::BadRequest("bare CR/LF in HTTP header"))
+        );
+
+        // 2. Bare LF in request line is rejected.
+        let bare_req = b"POST / HTTP/1.1\nHost: 127.0.0.1";
+        assert_eq!(
+            parse_http_head(bare_req),
+            Err(HttpReadErr::BadRequest("bare CR/LF in request line"))
+        );
+
+        // 3. Conflicting X-Api-Key + Authorization headers are rejected.
+        let dup_auth = b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: a\r\nAuthorization: Bearer b\r\nContent-Length: 2";
+        assert_eq!(
+            parse_http_head(dup_auth),
+            Err(HttpReadErr::BadRequest("duplicate or conflicting auth headers"))
+        );
+
+        // 4. Duplicate Content-Length is rejected.
+        let dup_cl = b"POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2";
+        assert_eq!(
+            parse_http_head(dup_cl),
+            Err(HttpReadErr::BadRequest("duplicate content-length header"))
+        );
+
+        // 5. Body without Content-Length is rejected.
+        assert_eq!(
+            validate_body_framing(None, b"{}", 1024),
+            Err(HttpReadErr::BadRequest(
+                "unexpected request body without content-length"
+            ))
+        );
+
+        // 6. Canonical request parses cleanly.
+        let ok = parse_http_head(
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: mykey\r\nContent-Length: 2",
+        )
+        .unwrap();
+        assert_eq!(ok.method, "POST");
+        assert_eq!(ok.path, "/");
+        assert_eq!(ok.api_key.as_deref(), Some("mykey"));
+        assert_eq!(ok.content_len, Some(2));
+        assert_eq!(validate_body_framing(ok.content_len, b"{}", 1024), Ok(2));
+    }
 }

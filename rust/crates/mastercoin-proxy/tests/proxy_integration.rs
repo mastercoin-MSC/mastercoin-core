@@ -50,12 +50,41 @@ fn spawn_mock_backend(hits: Arc<AtomicUsize>) -> SocketAddr {
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let mut s = conn;
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req = Vec::new();
             let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).unwrap_or(0);
-            if n == 0 {
+            let mut expected_total: Option<usize> = None;
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                }
+                if let Some(tot) = expected_total {
+                    if req.len() >= tot {
+                        break;
+                    }
+                }
+            }
+            if req.is_empty() {
                 continue;
             }
-            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let req_text = String::from_utf8_lossy(&req);
             // Only count HTTP POSTs (ignore /readyz TCP probes)
             if req_text.starts_with("POST ") {
                 hits.fetch_add(1, Ordering::SeqCst);
@@ -71,6 +100,7 @@ fn spawn_mock_backend(hits: Arc<AtomicUsize>) -> SocketAddr {
                 );
                 let _ = s.write_all(resp.as_bytes());
                 let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
             }
         }
     });
