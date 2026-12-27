@@ -7,15 +7,17 @@
 //! methods return an explicit not-yet-implemented error until then.
 
 use super::evm_rpc::{
-    abi_encode_claim, abi_encode_lock, abi_encode_next_nonce_query, abi_encode_refund,
+    abi_encode_claim, abi_encode_erc20_allowance, abi_encode_erc20_approve,
+    abi_encode_erc20_balance_of, abi_encode_lock, abi_encode_next_nonce_query, abi_encode_refund,
     abi_encode_revealed_secret_query, abi_encode_set_ready, abi_encode_swaps_query,
-    compute_evm_swap_id, parse_eth_address, Eip1559Tx, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
+    compute_evm_swap_id, decode_abi_u128, decode_abi_u64, parse_eth_address, Eip1559Tx,
+    EvmRpcClient, EvmSwapStage, EvmSwapTuple,
 };
 use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
     CounterpartySettlementStatus, VerifiedCounterpartyLock,
 };
-use crate::monero_leg::MoneroNetwork;
+use crate::monero_leg::{keccak256, MoneroNetwork};
 use crate::secp340::{mul_g_ct, AffinePoint, Scalar};
 use crate::swap_leg::SwapError;
 use mastercoin_wire::hex;
@@ -54,6 +56,63 @@ pub const SUPPORTED_CHAINS: &[EvmChain] = &[
     EvmChain { chain_id: 1, name: "ethereum", finality: EvmFinalityTag::Safe, mainnet: true },
     EvmChain { chain_id: 11155111, name: "ethereum-sepolia", finality: EvmFinalityTag::Safe, mainnet: false },
 ];
+
+/// Canonical Tether USD (USDT0 / USDT, 6 decimals) on Arbitrum One (`0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9`).
+pub const ARBITRUM_ONE_USDT: [u8; 20] = [
+    0xfd, 0x08, 0x6b, 0xc7, 0xcd, 0x5c, 0x48, 0x1d, 0xcc, 0x9c,
+    0x85, 0xeb, 0xe4, 0x78, 0xa1, 0xc0, 0xb6, 0x9f, 0xcb, 0xb9,
+];
+/// Canonical Native USDC (6 decimals) on Arbitrum One (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`).
+pub const ARBITRUM_ONE_USDC: [u8; 20] = [
+    0xaf, 0x88, 0xd0, 0x65, 0xe7, 0x7c, 0x8c, 0xc2, 0x23, 0x93,
+    0x27, 0xc5, 0xed, 0xb3, 0xa4, 0x32, 0x26, 0x8e, 0x58, 0x31,
+];
+/// Canonical Native USDC (6 decimals) on Base (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
+pub const BASE_USDC: [u8; 20] = [
+    0x83, 0x35, 0x89, 0xfc, 0xd6, 0xed, 0xb6, 0xe0, 0x8f, 0x4c,
+    0x7c, 0x32, 0xd4, 0xf7, 0x1b, 0x54, 0xbd, 0xa0, 0x29, 0x13,
+];
+/// Canonical USDT (6 decimals) on Optimism (`0x94b008aA00579c1307B0EF2c499aD98a8ce58e58`).
+pub const OPTIMISM_USDT: [u8; 20] = [
+    0x94, 0xb0, 0x08, 0xaa, 0x00, 0x57, 0x9c, 0x13, 0x07, 0xb0,
+    0xef, 0x2c, 0x49, 0x9a, 0xd9, 0x8a, 0x8c, 0xe5, 0x8e, 0x58,
+];
+/// Canonical USDT (6 decimals) on Ethereum Mainnet (`0xdAC17F958D2ee523a2206206994597C13D831ec7`).
+pub const ETHEREUM_USDT: [u8; 20] = [
+    0xda, 0xc1, 0x7f, 0x95, 0x8d, 0x2e, 0xe5, 0x23, 0xa2, 0x20,
+    0x62, 0x06, 0x99, 0x45, 0x97, 0xc1, 0x3d, 0x83, 0x1e, 0xc7,
+];
+/// Canonical USDC (6 decimals) on Ethereum Mainnet (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`).
+pub const ETHEREUM_USDC: [u8; 20] = [
+    0xa0, 0xb8, 0x69, 0x91, 0xc6, 0x21, 0x8b, 0x36, 0xc1, 0xd1,
+    0x9d, 0x4a, 0x2e, 0x9e, 0xb0, 0xce, 0x36, 0x06, 0xeb, 0x48,
+];
+
+/// Resolve a human-friendly EVM asset specifier (`"eth"`, `"usdt"`, `"usdc"`, or `"0x..."`)
+/// for `chain_id` into its 20-byte token address (`[0u8; 20]` for native ETH).
+pub fn resolve_evm_asset_address(chain_id: u64, asset_spec: &str) -> Result<[u8; 20], SwapError> {
+    let trimmed = asset_spec.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "eth" | "native" => Ok([0u8; 20]),
+        "usdt" | "usdt0" => match chain_id {
+            42161 => Ok(ARBITRUM_ONE_USDT),
+            10 => Ok(OPTIMISM_USDT),
+            1 => Ok(ETHEREUM_USDT),
+            _ => Err(SwapError::InvalidState(format!(
+                "no canonical USDT address for chain_id {chain_id}; pass an explicit 0x token address"
+            ))),
+        },
+        "usdc" => match chain_id {
+            42161 => Ok(ARBITRUM_ONE_USDC),
+            8453 => Ok(BASE_USDC),
+            1 => Ok(ETHEREUM_USDC),
+            _ => Err(SwapError::InvalidState(format!(
+                "no canonical USDC address for chain_id {chain_id}; pass an explicit 0x token address"
+            ))),
+        },
+        _ => parse_eth_address(trimmed),
+    }
+}
 
 pub fn chain_by_id(chain_id: u64) -> Option<EvmChain> {
     SUPPORTED_CHAINS.iter().copied().find(|c| c.chain_id == chain_id)
@@ -122,6 +181,9 @@ pub struct EvmAdapter {
     signer_sk: Option<Scalar>,
     pub socks5_proxy: Option<String>,
     pub gas_limit: u64,
+    /// Optional pinned `keccak256(runtime_bytecode)` for `MastercoinXmrEvmSwap.sol`.
+    /// When set, `verify_escrow_bytecode` fails closed if on-chain code differs.
+    pub expected_escrow_code_hash: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for EvmAdapter {
@@ -133,6 +195,10 @@ impl std::fmt::Debug for EvmAdapter {
             .field("signer_sk", &self.signer_sk.as_ref().map(|_| "[redacted]"))
             .field("socks5_proxy", &self.socks5_proxy)
             .field("gas_limit", &self.gas_limit)
+            .field(
+                "expected_escrow_code_hash",
+                &self.expected_escrow_code_hash.map(|h| hex::encode(&h)),
+            )
             .finish()
     }
 }
@@ -147,6 +213,11 @@ impl Drop for EvmAdapter {
 
 impl EvmAdapter {
     pub fn new(chain_id: u64, rpc_url: String, escrow: [u8; 20]) -> Result<Self, SwapError> {
+        if escrow == [0u8; 20] {
+            return Err(SwapError::InvalidState(
+                "EvmAdapter escrow contract address must not be zero".into(),
+            ));
+        }
         let chain = chain_by_id(chain_id)
             .ok_or_else(|| SwapError::InvalidState(format!("unsupported EVM chain_id {chain_id}")))?;
         if escrow == [0u8; 20] {
@@ -161,6 +232,7 @@ impl EvmAdapter {
             signer_sk: None,
             socks5_proxy: None,
             gas_limit: 250_000,
+            expected_escrow_code_hash: None,
         })
     }
 
@@ -176,6 +248,11 @@ impl EvmAdapter {
 
     pub fn with_gas_limit(mut self, gas_limit: u64) -> Self {
         self.gas_limit = gas_limit;
+        self
+    }
+
+    pub fn with_expected_escrow_code_hash(mut self, code_hash: [u8; 32]) -> Self {
+        self.expected_escrow_code_hash = Some(code_hash);
         self
     }
 
@@ -216,7 +293,24 @@ impl EvmAdapter {
         }
     }
 
-    fn sign_and_send(&self, calldata: Vec<u8>, value_wei: u128) -> Result<String, SwapError> {
+    pub fn signer_address(&self) -> Result<[u8; 20], SwapError> {
+        self.require_signer().map(|(_, addr)| addr)
+    }
+
+    pub fn query_erc20_balance(&self, token: &[u8; 20], owner: &[u8; 20]) -> Result<u128, SwapError> {
+        let rpc = self.rpc_client();
+        let raw = rpc.eth_call(token, &abi_encode_erc20_balance_of(owner), "latest")?;
+        decode_abi_u128(&raw)
+    }
+
+    fn sign_and_send_to_with_nonce(
+        &self,
+        to: [u8; 20],
+        calldata: Vec<u8>,
+        value_wei: u128,
+        gas_limit: u64,
+        explicit_nonce: Option<u64>,
+    ) -> Result<String, SwapError> {
         let (sk, sender) = self.require_signer()?;
         let rpc = self.rpc_client();
         let chain_id = rpc.eth_chain_id()?;
@@ -226,22 +320,335 @@ impl EvmAdapter {
                 chain_id, self.chain.chain_id
             )));
         }
-        let nonce = rpc.eth_get_transaction_count(&sender)?;
+        let nonce = match explicit_nonce {
+            Some(n) => n,
+            None => rpc.eth_get_transaction_count(&sender)?,
+        };
         let gas_price = rpc.eth_gas_price()?;
-        let max_priority = (gas_price / 10).max(1_000_000_000);
+        // L2 rollups (Arbitrum/Base/Optimism) routinely price gas at 0.01-0.1 gwei;
+        // avoid a 1 gwei floor that would overpay 10x-100x on Arbitrum.
+        let min_priority = match self.chain.chain_id {
+            42161 | 421614 | 8453 | 10 => 1_000_000u128, // 0.001 gwei on L2
+            _ => 1_000_000_000u128,                      // 1 gwei on L1/Polygon
+        };
+        let max_priority = (gas_price / 10).max(min_priority);
         let max_fee = gas_price.saturating_mul(2).max(max_priority);
         let tx = Eip1559Tx {
             chain_id: self.chain.chain_id,
             nonce,
             max_priority_fee_per_gas: max_priority,
             max_fee_per_gas: max_fee,
-            gas_limit: self.gas_limit,
-            to: self.escrow,
+            gas_limit,
+            to,
             value: value_wei,
             data: calldata,
         };
         let raw = tx.sign(sk)?;
         rpc.eth_send_raw_transaction(&raw)
+    }
+
+    fn sign_and_send_to(
+        &self,
+        to: [u8; 20],
+        calldata: Vec<u8>,
+        value_wei: u128,
+        gas_limit: u64,
+    ) -> Result<String, SwapError> {
+        self.sign_and_send_to_with_nonce(to, calldata, value_wei, gas_limit, None)
+    }
+
+    fn sign_and_send(&self, calldata: Vec<u8>, value_wei: u128) -> Result<String, SwapError> {
+        self.sign_and_send_to(self.escrow, calldata, value_wei, self.gas_limit)
+    }
+
+    fn ensure_erc20_allowance_with_nonce(
+        &self,
+        token: &[u8; 20],
+        required_amount: u128,
+        next_nonce: &mut Option<u64>,
+    ) -> Result<Vec<String>, SwapError> {
+        if *token == [0u8; 20] || required_amount == 0 {
+            return Ok(Vec::new());
+        }
+        // Fail closed before broadcasting any ERC-20 approve() to an EOA,
+        // undeployed address, or fake/proxy contract whose bytecode differs from pin.
+        self.verify_escrow_bytecode("latest")?;
+        let (_, sender) = self.require_signer()?;
+        let rpc = self.rpc_client();
+        let raw = rpc.eth_call(token, &abi_encode_erc20_allowance(&sender, &self.escrow), "latest")?;
+        if raw.len() < 32 {
+            return Err(SwapError::Rpc("short ABI uint256 word for allowance".into()));
+        }
+        // Any pre-existing allowance > u128::MAX (e.g. type(uint256).max) already satisfies
+        // any u128 required_amount; do not fail closed on decode_abi_u128 overflow.
+        if raw[..16].iter().any(|&b| b != 0) {
+            return Ok(Vec::new());
+        }
+        let current = decode_abi_u128(&raw)?;
+        if current >= required_amount {
+            return Ok(Vec::new());
+        }
+        let mut nonce = match *next_nonce {
+            Some(n) => n,
+            None => rpc.eth_get_transaction_count(&sender)?,
+        };
+        let approve_gas = self.gas_limit.max(100_000);
+        let mut txs = Vec::new();
+        if current > 0 {
+            let reset_tx = self.sign_and_send_to_with_nonce(
+                *token,
+                abi_encode_erc20_approve(&self.escrow, 0),
+                0,
+                approve_gas,
+                Some(nonce),
+            )?;
+            nonce = nonce.checked_add(1).ok_or_else(|| SwapError::InvalidState("EVM nonce overflow".into()))?;
+            txs.push(reset_tx);
+        }
+        let approve_tx = self.sign_and_send_to_with_nonce(
+            *token,
+            abi_encode_erc20_approve(&self.escrow, required_amount),
+            0,
+            approve_gas,
+            Some(nonce),
+        )?;
+        nonce = nonce.checked_add(1).ok_or_else(|| SwapError::InvalidState("EVM nonce overflow".into()))?;
+        txs.push(approve_tx);
+        *next_nonce = Some(nonce);
+        Ok(txs)
+    }
+
+    /// Ensure ERC-20 `allowance(signer, self.escrow) >= required_amount`.
+    /// Handles legacy USDT's non-zero-to-non-zero approve revert quirk by resetting
+    /// allowance to `0` first when `0 < current < required_amount`, assigning
+    /// deterministic sequential nonces so load-balanced RPCs cannot collide.
+    pub fn ensure_erc20_allowance(
+        &self,
+        token: &[u8; 20],
+        required_amount: u128,
+    ) -> Result<Vec<String>, SwapError> {
+        let mut next_nonce = None;
+        self.ensure_erc20_allowance_with_nonce(token, required_amount, &mut next_nonce)
+    }
+
+    fn fund_counterparty_lock_with_nonce(
+        &self,
+        p: &EvmLockParams,
+        explicit_nonce: Option<u64>,
+    ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
+        self.validate_params(p)?;
+        // Fail closed on empty or mismatched escrow bytecode before sending lock() / ETH.
+        self.verify_escrow_bytecode("latest")?;
+        let (_, sender) = self.require_signer()?;
+        if sender != p.depositor {
+            return Err(SwapError::InvalidState(format!(
+                "signer address 0x{} != depositor 0x{}",
+                hex::encode(&sender),
+                hex::encode(&p.depositor)
+            )));
+        }
+        let rpc = self.rpc_client();
+        let nonce_raw = rpc.eth_call(&self.escrow, &abi_encode_next_nonce_query(), "latest")?;
+        let escrow_nonce = decode_abi_u64(&nonce_raw)?;
+        let tuple = Self::swap_tuple(p, escrow_nonce);
+        let swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+
+        let calldata = abi_encode_lock(
+            &p.recipient,
+            &p.asset,
+            p.amount_atomic,
+            &p.claim_commitment,
+            &p.refund_commitment,
+            p.t0,
+            p.t1,
+        );
+        let value_wei = if p.asset == [0u8; 20] {
+            p.amount_atomic
+        } else {
+            0
+        };
+        let tx_hash =
+            self.sign_and_send_to_with_nonce(self.escrow, calldata, value_wei, self.gas_limit, explicit_nonce)?;
+        let latest = rpc.eth_get_block_by_tag("latest")?;
+        let handle = EvmLockHandle {
+            swap_id,
+            nonce: escrow_nonce,
+            lock_tx_hash: tx_hash,
+            lock_block: latest.number,
+        };
+        let env = CounterpartyJournalEnvelope::Evm(EvmJournalState {
+            params: p.clone(),
+            handle: Some(handle.clone()),
+        });
+        Ok((handle, env))
+    }
+
+    /// Verify deployed runtime bytecode at `self.escrow` via `eth_getCode`:
+    /// - Always fails closed if `self.escrow` has empty bytecode (EOA / undeployed / self-destructed).
+    /// - Computes `keccak256(runtime_code)` and, when `self.expected_escrow_code_hash` is pinned,
+    ///   fails closed if the on-chain runtime bytecode differs (blocks fake/proxy escrow contracts).
+    pub fn verify_escrow_bytecode(&self, block_tag: &str) -> Result<[u8; 32], SwapError> {
+        let rpc = self.rpc_client();
+        let code = rpc.eth_get_code(&self.escrow, block_tag)?;
+        if code.is_empty() {
+            return Err(SwapError::InvalidProof(format!(
+                "escrow address 0x{} has empty runtime bytecode at '{block_tag}' (not a deployed contract)",
+                hex::encode(&self.escrow)
+            )));
+        }
+        let code_hash = keccak256(&code);
+        if let Some(expected) = self.expected_escrow_code_hash {
+            if code_hash != expected {
+                return Err(SwapError::InvalidProof(format!(
+                    "escrow 0x{} runtime bytecode hash 0x{} != pinned expected 0x{} (possible fake or proxy contract)",
+                    hex::encode(&self.escrow),
+                    hex::encode(&code_hash),
+                    hex::encode(&expected),
+                )));
+            }
+        }
+        Ok(code_hash)
+    }
+
+    /// Recover the authoritative on-chain [`EvmLockHandle`] (`swap_id`, `nonce`, `lock_block`)
+    /// from the mined `SwapLocked` event in `lock_tx_hash`'s receipt, verifying that
+    /// `compute_evm_swap_id(chain_id, escrow, tuple(p, logged_nonce)) == logged_swap_id`.
+    /// Eliminates concurrent-user `nextNonce()` drift when multiple swaps lock into the shared escrow.
+    pub fn resolve_locked_swap_from_receipt(
+        &self,
+        p: &EvmLockParams,
+        lock_tx_hash: &str,
+    ) -> Result<Option<EvmLockHandle>, SwapError> {
+        self.validate_params(p)?;
+        let rpc = self.rpc_client();
+        let Some((block_number, logged_swap_id, logged_nonce)) =
+            rpc.eth_get_swap_locked_receipt(lock_tx_hash, &self.escrow)?
+        else {
+            return Ok(None);
+        };
+        let tuple = Self::swap_tuple(p, logged_nonce);
+        let recomputed = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+        if recomputed != logged_swap_id {
+            return Err(SwapError::InvalidProof(format!(
+                "receipt SwapLocked swap_id 0x{} != recomputed canonical swap_id 0x{} for nonce {logged_nonce}",
+                hex::encode(&logged_swap_id),
+                hex::encode(&recomputed),
+            )));
+        }
+        Ok(Some(EvmLockHandle {
+            swap_id: logged_swap_id,
+            nonce: logged_nonce,
+            lock_tx_hash: lock_tx_hash.to_string(),
+            lock_block: block_number,
+        }))
+    }
+
+    /// Approve ERC-20 allowance if needed (USDT-safe, monotonic sequential nonces)
+    /// and lock into `MastercoinXmrEvmSwap`.
+    pub fn fund_erc20_lock_with_approve(
+        &self,
+        p: &EvmLockParams,
+    ) -> Result<(Vec<String>, EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
+        self.validate_params(p)?;
+        // Verify escrow bytecode up front before approving or locking any asset.
+        self.verify_escrow_bytecode("latest")?;
+        let mut next_nonce = None;
+        let approval_txs = if p.asset != [0u8; 20] {
+            self.ensure_erc20_allowance_with_nonce(&p.asset, p.amount_atomic, &mut next_nonce)?
+        } else {
+            Vec::new()
+        };
+        let (handle, env) = self.fund_counterparty_lock_with_nonce(p, next_nonce)?;
+        Ok((approval_txs, handle, env))
+    }
+
+    /// Verify an on-chain EVM escrow lock for a direct **same-curve (`secp256k1`)**
+    /// BTC Taproot <-> EVM (Arbitrum USDT / USDC / ETH) swap, enforcing:
+    /// - `ethAddr(expected_claim_pt) == p.claim_commitment`
+    /// - `ethAddr(expected_refund_pt) == p.refund_commitment`
+    /// - canonical `computeSwapId` parity and `eth_chainId` match
+    /// - non-empty deployed escrow bytecode (and pinned `keccak256(runtime_code)` when configured)
+    /// - finalized (`safe` / `finalized`) block inclusion
+    /// - **irrevocable claim window (closes `Stage.Pending && now < t0` early-abort theft)**:
+    ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0`)
+    /// - remaining claim window before `t1` is at least `min_remaining_to_t1_secs`
+    pub fn verify_lock_finalized_same_curve(
+        &self,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        expected_claim_pt: AffinePoint,
+        expected_refund_pt: AffinePoint,
+        min_remaining_to_t1_secs: u64,
+    ) -> Result<VerifiedCounterpartyLock, SwapError> {
+        self.validate_params(p)?;
+        let expected_claim = commitment_from_secp_point(expected_claim_pt)?;
+        let expected_refund = commitment_from_secp_point(expected_refund_pt)?;
+        if expected_claim != p.claim_commitment || expected_refund != p.refund_commitment {
+            return Err(SwapError::InvalidProof(
+                "EVM lock commitments do not match expected secp256k1 points".into(),
+            ));
+        }
+
+        let tuple = Self::swap_tuple(p, h.nonce);
+        let expected_swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+        if h.swap_id != expected_swap_id {
+            return Err(SwapError::InvalidProof(
+                "EVM handle swap_id does not match canonical computeSwapId".into(),
+            ));
+        }
+
+        let rpc = self.rpc_client();
+        let chain_id = rpc.eth_chain_id()?;
+        if chain_id != self.chain.chain_id {
+            return Err(SwapError::InvalidState(format!(
+                "RPC chain_id {chain_id} != adapter chain_id {}",
+                self.chain.chain_id
+            )));
+        }
+
+        let tag = self.finality_tag();
+        self.verify_escrow_bytecode(tag)?;
+        let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
+        if finalized_blk.number < h.lock_block {
+            return Err(SwapError::InsufficientConfirmations {
+                have: finalized_blk.number,
+                need: h.lock_block,
+            });
+        }
+        let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
+        let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+        let early_refund_closed = match stage {
+            EvmSwapStage::Ready => true,
+            EvmSwapStage::Pending => finalized_blk.timestamp >= p.t0,
+            _ => false,
+        };
+        if !early_refund_closed {
+            return Err(SwapError::InvalidState(format!(
+                "EVM swap at '{tag}' block is not irrevocably claimable (stage={stage:?}, finalized_timestamp={}, t0={}); require Stage::Ready or timestamp >= t0 before funding BTC",
+                finalized_blk.timestamp, p.t0
+            )));
+        }
+        if finalized_blk
+            .timestamp
+            .saturating_add(min_remaining_to_t1_secs)
+            > p.t1
+        {
+            return Err(SwapError::InvalidState(format!(
+                "insufficient EVM claim window before t1={} at finalized timestamp {} (need {}s)",
+                p.t1, finalized_blk.timestamp, min_remaining_to_t1_secs
+            )));
+        }
+
+        Ok(VerifiedCounterpartyLock {
+            adapter_id: EVM_ADAPTER_ID,
+            chain_domain_id: format!("eip155:{}", self.chain.chain_id),
+            lock_tx_id: h.lock_tx_hash.clone(),
+            asset_id: format!("0x{}", hex::encode(&p.asset)),
+            amount_atomic: p.amount_atomic,
+            finalized_at_height_or_slot: finalized_blk.number,
+            t0_unix_or_height: p.t0,
+            t1_unix_or_height: p.t1,
+        })
     }
 
     /// Reject lock params that do not match this adapter or carry zero /
@@ -436,49 +843,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         &self,
         p: &EvmLockParams,
     ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
-        self.validate_params(p)?;
-        let (_sk, sender) = self.require_signer()?;
-        if sender != p.depositor {
-            return Err(SwapError::InvalidState(
-                "EvmAdapter signer address does not match params.depositor".into(),
-            ));
-        }
-        let rpc = self.rpc_client();
-        let nonce_raw = rpc.eth_call(&self.escrow, &abi_encode_next_nonce_query(), "latest")?;
-        if nonce_raw.len() < 32 {
-            return Err(SwapError::Rpc("short ABI response for nextNonce()".into()));
-        }
-        let escrow_nonce = u64::from_be_bytes(nonce_raw[24..32].try_into().unwrap());
-        let tuple = Self::swap_tuple(p, escrow_nonce);
-        let swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
-
-        let calldata = abi_encode_lock(
-            &p.recipient,
-            &p.asset,
-            p.amount_atomic,
-            &p.claim_commitment,
-            &p.refund_commitment,
-            p.t0,
-            p.t1,
-        );
-        let value_wei = if p.asset == [0u8; 20] {
-            p.amount_atomic
-        } else {
-            0
-        };
-        let tx_hash = self.sign_and_send(calldata, value_wei)?;
-        let latest = rpc.eth_get_block_by_tag("latest")?;
-        let handle = EvmLockHandle {
-            swap_id,
-            nonce: escrow_nonce,
-            lock_tx_hash: tx_hash,
-            lock_block: latest.number,
-        };
-        let env = CounterpartyJournalEnvelope::Evm(EvmJournalState {
-            params: p.clone(),
-            handle: Some(handle.clone()),
-        });
-        Ok((handle, env))
+        self.fund_counterparty_lock_with_nonce(p, None)
     }
 
     fn signal_xmr_locked_ready(

@@ -298,6 +298,61 @@ pub fn abi_encode_next_nonce_query() -> Vec<u8> {
     abi_selector("nextNonce()").to_vec()
 }
 
+/// ERC-20 `allowance(address owner, address spender)` calldata (`0xdd62ed3e`).
+pub fn abi_encode_erc20_allowance(owner: &[u8; 20], spender: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&abi_selector("allowance(address,address)"));
+    out.extend_from_slice(&abi_word_address(owner));
+    out.extend_from_slice(&abi_word_address(spender));
+    out
+}
+
+/// ERC-20 `approve(address spender, uint256 value)` calldata (`0x095ea7b3`).
+pub fn abi_encode_erc20_approve(spender: &[u8; 20], amount: u128) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&abi_selector("approve(address,uint256)"));
+    out.extend_from_slice(&abi_word_address(spender));
+    out.extend_from_slice(&abi_word_u128(amount));
+    out
+}
+
+/// ERC-20 `balanceOf(address account)` calldata (`0x70a08231`).
+pub fn abi_encode_erc20_balance_of(owner: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&abi_selector("balanceOf(address)"));
+    out.extend_from_slice(&abi_word_address(owner));
+    out
+}
+
+/// Decode a 32-byte big-endian ABI `uint256` into `u128` (fails closed on overflow).
+pub fn decode_abi_u128(word: &[u8]) -> Result<u128, SwapError> {
+    if word.len() < 32 {
+        return Err(SwapError::Rpc("short ABI uint256 word".into()));
+    }
+    if word[..16].iter().any(|&b| b != 0) {
+        return Err(SwapError::Rpc("ABI uint256 value overflows u128".into()));
+    }
+    Ok(u128::from_be_bytes(word[16..32].try_into().unwrap()))
+}
+
+/// Decode a 32-byte big-endian ABI `uint256` into `u64` (fails closed on non-zero upper 24 bytes).
+pub fn decode_abi_u64(word: &[u8]) -> Result<u64, SwapError> {
+    if word.len() < 32 {
+        return Err(SwapError::Rpc("short ABI uint256 word".into()));
+    }
+    if word[..24].iter().any(|&b| b != 0) {
+        return Err(SwapError::Rpc("ABI uint256 value overflows u64".into()));
+    }
+    Ok(u64::from_be_bytes(word[24..32].try_into().unwrap()))
+}
+
+/// Canonical EVM log topic0 for `MastercoinXmrEvmSwap.SwapLocked`.
+pub fn swap_locked_event_topic() -> [u8; 32] {
+    keccak256(
+        b"SwapLocked(bytes32,address,address,(address,address,address,uint256,address,address,uint64,uint64,uint256))",
+    )
+}
+
 /// On-chain `MastercoinXmrEvmSwap.Stage` enum decoded from `swaps(bytes32)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvmSwapStage {
@@ -389,7 +444,28 @@ impl EvmRpcClient {
     }
 
     pub fn call_raw(&self, method: &str, params_json: &str) -> Result<String, SwapError> {
+        if self.url.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(SwapError::Rpc(
+                "EVM RPC URL contains forbidden CR/LF or NUL byte".into(),
+            ));
+        }
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        {
+            return Err(SwapError::Rpc(
+                "EVM RPC method contains invalid characters".into(),
+            ));
+        }
         let (host_port, path) = self.parse_host_path()?;
+        if host_port.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+            || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        {
+            return Err(SwapError::Rpc(
+                "EVM RPC host/path contains forbidden control or whitespace characters".into(),
+            ));
+        }
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params_json}}}"#
         );
@@ -489,6 +565,203 @@ impl EvmRpcClient {
         let resp = self.call_raw("eth_sendRawTransaction", &params)?;
         extract_json_str(&resp, "result")
             .ok_or_else(|| SwapError::Rpc(format!("missing tx hash in eth_sendRawTransaction: {resp}")))
+    }
+
+    /// Query deployed runtime bytecode at `addr` (`eth_getCode`).
+    pub fn eth_get_code(&self, addr: &[u8; 20], block_tag: &str) -> Result<Vec<u8>, SwapError> {
+        let params = format!(r#"["0x{}","{block_tag}"]"#, hex::encode(addr));
+        let resp = self.call_raw("eth_getCode", &params)?;
+        let hex_str = extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_getCode: {resp}")))?;
+        let stripped = hex_str
+            .strip_prefix("0x")
+            .or_else(|| hex_str.strip_prefix("0X"))
+            .unwrap_or(&hex_str);
+        if stripped.is_empty() {
+            return Ok(Vec::new());
+        }
+        hex::decode(stripped).map_err(|e| SwapError::Rpc(format!("invalid eth_getCode hex: {e}")))
+    }
+
+    /// Query `eth_getTransactionReceipt`: returns `Ok(None)` while pending, or
+    /// `Ok(Some((block_number, status_ok)))` once mined.
+    pub fn eth_get_transaction_receipt_status(
+        &self,
+        tx_hash: &str,
+    ) -> Result<Option<(u64, bool)>, SwapError> {
+        let clean = tx_hash.strip_prefix("0x").or_else(|| tx_hash.strip_prefix("0X")).unwrap_or(tx_hash);
+        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SwapError::InvalidProof("invalid EVM tx_hash hex".into()));
+        }
+        let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
+        let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
+        if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+            return Ok(None);
+        }
+        let blk_hex = extract_json_str(&resp, "blockNumber").ok_or_else(|| {
+            SwapError::Rpc(format!("missing blockNumber in receipt: {resp}"))
+        })?;
+        let status_hex = extract_json_str(&resp, "status").ok_or_else(|| {
+            SwapError::Rpc(format!("missing status in receipt: {resp}"))
+        })?;
+        let block_number = parse_hex_u64(&blk_hex)?;
+        let status = parse_hex_u64(&status_hex)?;
+        Ok(Some((block_number, status == 1)))
+    }
+
+    /// Parse the authoritative on-chain `SwapLocked(bytes32 indexed swapId, address indexed depositor,
+    /// address indexed recipient, Swap swap)` log emitted by `expected_escrow` in `tx_hash`.
+    /// Returns `Ok(None)` while pending, or `Ok(Some((block_number, swap_id, nonce)))` once mined
+    /// and succeeded (`status == 1`). Eliminates the global `nextNonce()` concurrent-user race.
+    pub fn eth_get_swap_locked_receipt(
+        &self,
+        tx_hash: &str,
+        expected_escrow: &[u8; 20],
+    ) -> Result<Option<(u64, [u8; 32], u64)>, SwapError> {
+        let clean = tx_hash
+            .strip_prefix("0x")
+            .or_else(|| tx_hash.strip_prefix("0X"))
+            .unwrap_or(tx_hash);
+        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SwapError::InvalidProof("invalid EVM tx_hash hex".into()));
+        }
+        let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
+        let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
+        if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+            return Ok(None);
+        }
+        let blk_hex = extract_json_str(&resp, "blockNumber")
+            .ok_or_else(|| SwapError::Rpc(format!("missing blockNumber in receipt: {resp}")))?;
+        let status_hex = extract_json_str(&resp, "status")
+            .ok_or_else(|| SwapError::Rpc(format!("missing status in receipt: {resp}")))?;
+        let block_number = parse_hex_u64(&blk_hex)?;
+        if parse_hex_u64(&status_hex)? != 1 {
+            return Err(SwapError::InvalidState(format!(
+                "EVM lock transaction 0x{clean} reverted on-chain"
+            )));
+        }
+
+        let topic0_hex = format!("0x{}", hex::encode(&swap_locked_event_topic()));
+        let escrow_hex = format!("0x{}", hex::encode(expected_escrow));
+
+        let logs_key = resp
+            .find(r#""logs""#)
+            .ok_or_else(|| SwapError::Rpc("receipt missing logs array".into()))?;
+        let after_logs = &resp[logs_key + 6..];
+        let arr_start = after_logs
+            .find('[')
+            .ok_or_else(|| SwapError::Rpc("receipt logs missing opening '['".into()))?;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut arr_end_opt = None;
+        for (idx, b) in after_logs[arr_start..].bytes().enumerate() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if in_str {
+                if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        arr_end_opt = Some(arr_start + idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let arr_end = arr_end_opt
+            .ok_or_else(|| SwapError::Rpc("receipt logs missing closing ']'".into()))?;
+        let logs_slice = &after_logs[arr_start + 1..arr_end];
+        let mut cursor = 0usize;
+        while let Some(obj_rel) = logs_slice[cursor..].find('{') {
+            let start = cursor + obj_rel;
+            let Some(end_rel) = logs_slice[start..].find('}') else {
+                break;
+            };
+            let entry = &logs_slice[start..=start + end_rel];
+            cursor = start + end_rel + 1;
+
+            let addr_ok = extract_json_str(entry, "address")
+                .map(|a| a.eq_ignore_ascii_case(&escrow_hex))
+                .unwrap_or(false);
+            if !addr_ok {
+                continue;
+            }
+            let Some(t_pos) = entry.find(r#""topics""#) else {
+                continue;
+            };
+            let Some(t_open) = entry[t_pos..].find('[') else {
+                continue;
+            };
+            let Some(t_close) = entry[t_pos + t_open..].find(']') else {
+                continue;
+            };
+            let topics_str = &entry[t_pos + t_open + 1..t_pos + t_open + t_close];
+            let mut topics: Vec<String> = Vec::new();
+            let mut ti = 0usize;
+            let tb = topics_str.as_bytes();
+            while ti < tb.len() {
+                if tb[ti] == b'"' {
+                    let s = ti + 1;
+                    let mut e = s;
+                    while e < tb.len() && tb[e] != b'"' {
+                        e += 1;
+                    }
+                    topics.push(topics_str[s..e].to_string());
+                    ti = e + 1;
+                } else {
+                    ti += 1;
+                }
+            }
+            if topics.len() < 2 || !topics[0].eq_ignore_ascii_case(&topic0_hex) {
+                continue;
+            }
+            let swap_id_clean = topics[1]
+                .strip_prefix("0x")
+                .or_else(|| topics[1].strip_prefix("0X"))
+                .unwrap_or(&topics[1]);
+            let swap_id_bytes = hex::decode(swap_id_clean)
+                .map_err(|e| SwapError::Rpc(format!("invalid SwapLocked swapId hex: {e}")))?;
+            if swap_id_bytes.len() != 32 {
+                return Err(SwapError::Rpc("SwapLocked topic1 swapId != 32 bytes".into()));
+            }
+            let mut swap_id = [0u8; 32];
+            swap_id.copy_from_slice(&swap_id_bytes);
+
+            let data_hex = extract_json_str(entry, "data")
+                .ok_or_else(|| SwapError::Rpc("SwapLocked log missing data".into()))?;
+            let data_clean = data_hex
+                .strip_prefix("0x")
+                .or_else(|| data_hex.strip_prefix("0X"))
+                .unwrap_or(&data_hex);
+            let data_bytes = hex::decode(data_clean)
+                .map_err(|e| SwapError::Rpc(format!("invalid SwapLocked data hex: {e}")))?;
+            // Swap struct is 9 static ABI words (288 bytes); field 8 (bytes 256..288) is `nonce`.
+            if data_bytes.len() < 9 * 32 {
+                return Err(SwapError::Rpc(format!(
+                    "SwapLocked data too short: {} bytes (need >= 288)",
+                    data_bytes.len()
+                )));
+            }
+            let nonce = decode_abi_u64(&data_bytes[8 * 32..9 * 32])?;
+            return Ok(Some((block_number, swap_id, nonce)));
+        }
+
+        Err(SwapError::InvalidProof(format!(
+            "EVM receipt for 0x{clean} did not emit SwapLocked from escrow {escrow_hex}"
+        )))
     }
 }
 
