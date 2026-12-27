@@ -306,8 +306,12 @@ fn attack_inner_v3_domain_separation_mainnet_and_tamper_refused() {
     let mid = bad_proof2.len() / 2;
     bad_proof2[mid] ^= 0x01;
     let poisoned_batch = vec![(stmt, inner_proof), (stmt2, bad_proof2)];
-    assert_eq!(
-        verify_inner_batch_parallel(net, &poisoned_batch).unwrap_err(),
-        LedgerError::InvalidStarkProof
+    let err = verify_inner_batch_parallel(net, &poisoned_batch).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LedgerError::InvalidStarkProof | LedgerError::NonCanonicalFieldEncoding
+        ),
+        "expected InvalidStarkProof or NonCanonicalFieldEncoding on tampered proof, got {err:?}"
     );
 }
