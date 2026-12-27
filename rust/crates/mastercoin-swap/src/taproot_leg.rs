@@ -168,6 +168,23 @@ impl TaprootLockDescriptor {
                 "refund_blocks must be in 1..=65535 for BIP-68 block CSV, got {refund_blocks}"
             )));
         }
+        if AffinePoint::lift_x(&maker_refund_xonly).is_none() {
+            return Err(SwapError::Crypto(
+                "invalid maker refund x-only pubkey".to_string(),
+            ));
+        }
+        if let Some(taker_x) = &taker_refund_xonly {
+            if AffinePoint::lift_x(taker_x).is_none() {
+                return Err(SwapError::Crypto(
+                    "invalid taker refund x-only pubkey".to_string(),
+                ));
+            }
+            if *taker_x == maker_refund_xonly {
+                return Err(SwapError::InvalidProof(
+                    "dual refund maker and taker x-only keys must differ (one key controlling both signatures defeats the dual-key refund)".to_string(),
+                ));
+            }
+        }
         let refund_script = match taker_refund_xonly {
             Some(taker_x) => {
                 build_csv_refund_tapscript_dual(refund_blocks, &maker_refund_xonly, &taker_x)

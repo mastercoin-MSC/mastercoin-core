@@ -248,6 +248,14 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
         .strip_prefix("0x")
         .or_else(|| evm_addr_part.strip_prefix("0X"))
     {
+        if hex_body.len() == 40
+            && is_hex_str(hex_body)
+            && hex_body.bytes().all(|b| b == b'0')
+        {
+            return Err(SwapError::InvalidProof(
+                "EVM zero address is not a valid payment destination (funds would be burned)".into(),
+            ));
+        }
         if hex_body.len() == 40 && is_hex_str(hex_body) {
             let net = match evm_chain_id {
                 Some(11_155_111 | 421_614 | 84_532 | 11_155_420 | 80_002 | 31_337) => {
@@ -430,10 +438,9 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
             });
         }
 
-        // Dogecoin (`D...` / `A...`, 34 chars)
-        if (len == 34 && (target_raw.starts_with('D') || target_raw.starts_with('A')))
-            || scheme_opt.as_deref() == Some("dogecoin")
-        {
+        // Dogecoin (`D...` / `A...`, 34 chars). The scheme label alone
+        // must not rescue a malformed address.
+        if len == 34 && (target_raw.starts_with('D') || target_raw.starts_with('A')) {
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Dogecoin,
                 network: NetworkClass::Mainnet,
@@ -445,8 +452,9 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
             });
         }
 
-        // Dash (`X...`, 34 chars)
-        if (len == 34 && target_raw.starts_with('X')) || scheme_opt.as_deref() == Some("dash") {
+        // Dash (`X...`, 34 chars). The scheme label alone must not
+        // rescue a malformed address.
+        if len == 34 && target_raw.starts_with('X') {
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Dash,
                 network: NetworkClass::Mainnet,

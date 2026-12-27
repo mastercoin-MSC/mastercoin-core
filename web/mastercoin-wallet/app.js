@@ -139,7 +139,25 @@ function showBanner(msg, isErr = false) {
   b.classList.remove("hidden");
 }
 
+function scrubSessionSecrets() {
+  if (session) {
+    delete session.mnemonic;
+    delete session.recovery_code;
+  }
+  const backupText = $("backup-mnemonic");
+  if (backupText) backupText.textContent = "";
+  const backupBox = $("backup-box");
+  if (backupBox) backupBox.classList.add("hidden");
+}
+
 function showUnlocked(sess, mnemonicOnce = null) {
+  // The WASM create/restore result carries the plaintext mnemonic and
+  // recovery code exactly once for the backup dialog. Never retain them
+  // on the long-lived module-scoped session object.
+  if (sess) {
+    delete sess.mnemonic;
+    delete sess.recovery_code;
+  }
   session = sess;
   nextSubIdx = 1;
   $("view-locked").classList.add("hidden");
@@ -165,6 +183,7 @@ function scrubUnlockedDomAndLock() {
       wasm.lockWallet(session.handle);
     } catch (_) {}
   }
+  scrubSessionSecrets();
   session = null;
   nextSubIdx = 1;
   $("backup-mnemonic").textContent = "";
@@ -268,8 +287,9 @@ async function boot() {
   });
 
   $("btn-dismiss-backup").addEventListener("click", () => {
-    $("backup-mnemonic").textContent = "";
-    $("backup-box").classList.add("hidden");
+    // Acknowledging the backup must erase the plaintext mnemonic /
+    // recovery code from the DOM and from the session object alike.
+    scrubSessionSecrets();
   });
 
   $("btn-lock").addEventListener("click", () => {
