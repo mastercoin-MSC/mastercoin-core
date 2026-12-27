@@ -41,6 +41,9 @@
       <button type="button" class="mode-tab" role="tab" id="tab-btn-l1-anchor" aria-selected="false" aria-controls="panel-l1-anchor">
         6. Verify L1 Anchor
       </button>
+      <button type="button" class="mode-tab" role="tab" id="tab-btn-commercial-desk" aria-selected="false" aria-controls="panel-commercial-desk">
+        7. Vendor &amp; Customer Desk
+      </button>
     </nav>
 
     <main>
@@ -597,6 +600,121 @@
             <div class="honesty-note">
               <strong>Zero-trust offline guarantee:</strong> Verification runs 100% client-side with strict minimal-push Class C checks, zero-protocol-fee enforcement (<code>MCPP1</code>), reserve coverage checks (<code>MCPR1</code>), and 144-block unilateral Perps halt detection.
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 7: VENDOR & CUSTOMER COMMERCIAL DESK -->
+      <section id="panel-commercial-desk" class="panel-section" role="tabpanel" aria-labelledby="tab-btn-commercial-desk" hidden>
+        <div class="two-col-layout">
+          <div class="surface-card">
+            <h2>Vendor &amp; Customer Commercial Desk</h2>
+            <p class="card-lead">
+              Plan milestone draw schedules with exact retainage, direct supplier splits (preventing mechanic's liens), punch-list &amp; lien-waiver release gates, transferable home-sale warranty passports, zero-PII proof packets, and CPA-safe bookkeeping CSVs — 100% offline with exact <code>BigInt</code> integer math.
+            </p>
+            <form id="commercial-desk-form" class="field-stack">
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="cd-contract-id">Job / Contract ID</label>
+                  <input id="cd-contract-id" type="text" value="job-2026-win-01" required />
+                </div>
+                <div class="field-group">
+                  <label for="cd-vault-id">Property Vault ID</label>
+                  <input id="cd-vault-id" type="text" value="vault-oak-st-42" required />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="cd-vendor-name">Vendor / Contractor Name</label>
+                  <input id="cd-vendor-name" type="text" value="Apex Windows LLC" required />
+                </div>
+                <div class="field-group">
+                  <label for="cd-total-amount">Contract Total (USDm / Tokens · exact 8 dec)</label>
+                  <input id="cd-total-amount" type="text" value="10000.00" required />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="cd-retainage-pct">Retainage % (0–50%)</label>
+                  <input id="cd-retainage-pct" type="number" min="0" max="50" value="10" required />
+                </div>
+                <div class="field-group">
+                  <label for="cd-milestones-csv">Milestone Weights % (CSV summing to 100)</label>
+                  <input id="cd-milestones-csv" type="text" value="30,40,30" required />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="cd-supplier-name">Direct-Pay Supplier on Draw 1 (Optional)</label>
+                  <input id="cd-supplier-name" type="text" value="Acme Glass Supply" />
+                </div>
+                <div class="field-group">
+                  <label for="cd-supplier-amount">Supplier Direct Payout on Draw 1</label>
+                  <input id="cd-supplier-amount" type="text" value="1500.00" />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="cd-blocking-punch">Open Blocking Punch Items</label>
+                  <input id="cd-blocking-punch" type="number" min="0" value="0" />
+                </div>
+                <div class="field-group">
+                  <label for="cd-minor-punch">Open Minor Punch Items (Non-Blocking)</label>
+                  <input id="cd-minor-punch" type="number" min="0" value="1" />
+                </div>
+              </div>
+              <div class="field-row">
+                <label style="display:flex;align-items:center;gap:8px;font-size:0.86rem;color:var(--ink-secondary);cursor:pointer;">
+                  <input id="cd-progress-waivers" type="checkbox" checked />
+                  <span>Progress Lien Waivers Signed</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;font-size:0.86rem;color:var(--ink-secondary);cursor:pointer;">
+                  <input id="cd-final-waiver" type="checkbox" checked />
+                  <span>Final Lien Waiver Signed</span>
+                </label>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="cd-transfer-warranties">Transferable Warranties (CSV)</label>
+                  <input id="cd-transfer-warranties" type="text" value="25yr Window Seal, 20yr Solar" />
+                </div>
+                <div class="field-group">
+                  <label for="cd-nontransfer-warranties">Non-Transferable Warranties (CSV)</label>
+                  <input id="cd-nontransfer-warranties" type="text" value="5yr Roof Labor" />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="cd-audience">Scoped Zero-PII Packet Audience</label>
+                  <select id="cd-audience">
+                    <option value="lender_draw">Lender Draw Verification</option>
+                    <option value="insurer_warranty">Insurer Warranty Proof</option>
+                    <option value="home_buyer_passport">Home Buyer Sale Passport</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="cd-private-note">Private Note (Never Exported to Packet)</label>
+                  <input id="cd-private-note" type="text" autocomplete="off" placeholder="e.g. Gate code / phone (redacted)" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn-primary" id="btn-cd-build">Build Plan, Packet &amp; CPA CSV</button>
+              </div>
+            </form>
+            <div id="cd-error" class="error-box" hidden></div>
+          </div>
+
+          <div class="surface-card">
+            <h2>Release Gate, Scoped Packet &amp; Bookkeeping CSV</h2>
+            <p class="card-lead">Exact 8-decimal atomic accounting with zero floating-point rounding and formula-injection-safe CSV export.</p>
+            <ul class="spec-list">
+              <li class="spec-item"><span class="spec-label">Retainage Held</span><span class="spec-val" id="cd-st-retainage">—</span></li>
+              <li class="spec-item"><span class="spec-label">Final Release Gate</span><span class="spec-val" id="cd-st-gate">Awaiting calculation</span></li>
+              <li class="spec-item"><span class="spec-label">Home-Sale Warranties</span><span class="spec-val" id="cd-st-warranty">—</span></li>
+              <li class="spec-item"><span class="spec-label">Zero-PII Privacy Check</span><span class="spec-val" id="cd-st-privacy">—</span></li>
+            </ul>
+            <div class="code-drawer" id="cd-out-json">Configure milestones, retainage, lien waivers, and warranties, then click "Build Plan, Packet &amp; CPA CSV".</div>
+            <div class="code-drawer" id="cd-out-csv" style="margin-top:12px;">CPA / QuickBooks-safe CSV ledger will appear here.</div>
           </div>
         </div>
       </section>

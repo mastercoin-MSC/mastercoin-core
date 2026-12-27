@@ -284,10 +284,245 @@
     throw new Error("Unrecognized Bitcoin L1 anchor magic (expected MCPP1, MCPR1, or DCAN)");
   }
 
+  // =========================================================================
+  // Vendor & Customer Commercial Desk (exact BigInt math, zero-XSS, CPA CSV)
+  // =========================================================================
+
+  function parseDecimalToAtomic8(raw) {
+    const clean = String(raw ?? "").trim();
+    if (!/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,8})?$/.test(clean)) {
+      throw new Error("Amount must be a non-negative decimal with up to 8 decimal places");
+    }
+    const [whole, frac = ""] = clean.split(".");
+    const padded = frac.padEnd(8, "0");
+    return BigInt(whole) * 100000000n + BigInt(padded);
+  }
+
+  function formatAtomic8(atomic) {
+    const neg = atomic < 0n;
+    const abs = neg ? -atomic : atomic;
+    const whole = abs / 100000000n;
+    const frac = (abs % 100000000n).toString(10).padStart(8, "0");
+    return `${neg ? "-" : ""}${whole.toString(10)}.${frac}`;
+  }
+
+  function csvSafeCell(raw) {
+    const s = String(raw ?? "");
+    const trimmed = s.replace(/^ +/, "");
+    const first = trimmed.charAt(0);
+    const neutralized =
+      first === "=" || first === "+" || first === "-" || first === "@" || first === "\t" || first === "\r"
+        ? `'${s}`
+        : s;
+    const singleLine = neutralized.replace(/[\r\n]+/g, " ");
+    if (singleLine.includes(",") || singleLine.includes('"') || singleLine.includes("'")) {
+      return `"${singleLine.replace(/"/g, '""')}"`;
+    }
+    return singleLine;
+  }
+
+  function buildCommercialDeskPlan(input) {
+    const contractId = String(input.contractId ?? "").trim();
+    const vaultId = String(input.vaultId ?? "").trim();
+    const vendorName = String(input.vendorName ?? "").trim();
+    if (!contractId || !vaultId || !vendorName) {
+      throw new Error("contractId, vaultId, and vendorName are required");
+    }
+    const totalGross = parseDecimalToAtomic8(input.totalAmountStr);
+    if (totalGross <= 0n) {
+      throw new Error("Contract total must be > 0");
+    }
+    const retainagePctInt = Number.parseInt(String(input.retainagePct ?? "0"), 10);
+    if (!Number.isInteger(retainagePctInt) || retainagePctInt < 0 || retainagePctInt > 50) {
+      throw new Error("Retainage % must be an integer between 0 and 50");
+    }
+    const retainageBps = BigInt(retainagePctInt * 100);
+
+    const pctTokens = String(input.milestonesCsv ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (pctTokens.length === 0 || pctTokens.length > 64) {
+      throw new Error("Provide 1..=64 milestone percentages");
+    }
+    const pcts = pctTokens.map((t) => {
+      if (!/^[1-9][0-9]*$/.test(t)) {
+        throw new Error(`Invalid milestone weight '${t}'`);
+      }
+      return BigInt(t);
+    });
+    const pctSum = pcts.reduce((a, b) => a + b, 0n);
+    if (pctSum !== 100n) {
+      throw new Error(`Milestone percentages must sum to 100 (got ${pctSum.toString(10)})`);
+    }
+
+    const supplierName = String(input.supplierName ?? "").trim();
+    const supplierAmt =
+      supplierName && String(input.supplierAmountStr ?? "").trim()
+        ? parseDecimalToAtomic8(input.supplierAmountStr)
+        : 0n;
+
+    let allocatedGross = 0n;
+    let totalRetainage = 0n;
+    const milestones = [];
+    for (let i = 0; i < pcts.length; i += 1) {
+      const isLast = i === pcts.length - 1;
+      const gross = isLast ? totalGross - allocatedGross : (totalGross * pcts[i]) / 100n;
+      allocatedGross += gross;
+      const retainageHeld = (gross * retainageBps) / 10000n;
+      const netRelease = gross - retainageHeld;
+      totalRetainage += retainageHeld;
+      const splits = [];
+      if (i === 0 && supplierAmt > 0n) {
+        if (supplierAmt > netRelease) {
+          throw new Error(
+            `Supplier direct payout (${formatAtomic8(supplierAmt)}) exceeds Draw 1 net release (${formatAtomic8(netRelease)})`
+          );
+        }
+        splits.push({
+          payee_label: supplierName,
+          role: "direct_supplier",
+          amount_atomic: supplierAmt.toString(10),
+          amount_display: formatAtomic8(supplierAmt),
+        });
+        const vendorRem = netRelease - supplierAmt;
+        if (vendorRem > 0n) {
+          splits.push({
+            payee_label: vendorName,
+            role: "general_contractor",
+            amount_atomic: vendorRem.toString(10),
+            amount_display: formatAtomic8(vendorRem),
+          });
+        }
+      } else {
+        splits.push({
+          payee_label: vendorName,
+          role: "general_contractor",
+          amount_atomic: netRelease.toString(10),
+          amount_display: formatAtomic8(netRelease),
+        });
+      }
+      milestones.push({
+        milestone_id: `ms-${i + 1}`,
+        weight_pct: Number(pcts[i]),
+        gross_atomic: gross.toString(10),
+        gross_display: formatAtomic8(gross),
+        retainage_atomic: retainageHeld.toString(10),
+        retainage_display: formatAtomic8(retainageHeld),
+        net_release_atomic: netRelease.toString(10),
+        net_release_display: formatAtomic8(netRelease),
+        splits,
+      });
+    }
+
+    const blockingPunch = Math.max(0, Number.parseInt(String(input.blockingPunch ?? "0"), 10) || 0);
+    const minorPunch = Math.max(0, Number.parseInt(String(input.minorPunch ?? "0"), 10) || 0);
+    const progressWaiversSigned = Boolean(input.progressWaiversSigned);
+    const finalWaiverSigned = Boolean(input.finalWaiverSigned);
+
+    const releaseBlockers = [];
+    if (!progressWaiversSigned) {
+      releaseBlockers.push("missing_progress_lien_waivers");
+    }
+    if (blockingPunch > 0) {
+      releaseBlockers.push(`open_blocking_punch_items:${blockingPunch}`);
+    }
+    if (totalRetainage > 0n && !finalWaiverSigned) {
+      releaseBlockers.push("missing_final_lien_waiver");
+    }
+
+    const transferable = String(input.transferWarrantiesCsv ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const nonTransferable = String(input.nonTransferWarrantiesCsv ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const allowedAudiences = new Set(["lender_draw", "insurer_warranty", "home_buyer_passport"]);
+    const audience = allowedAudiences.has(input.audience) ? input.audience : "lender_draw";
+    const privateNote = String(input.privateNote ?? "").trim();
+
+    const scopedPacket = {
+      schema: "mastercoin.scoped-packet/v1",
+      audience,
+      contract_id: contractId,
+      property_vault_id: vaultId,
+      vendor_name: vendorName,
+      total_gross_atomic: totalGross.toString(10),
+      total_gross_display: formatAtomic8(totalGross),
+      total_retainage_atomic: totalRetainage.toString(10),
+      total_retainage_display: formatAtomic8(totalRetainage),
+      retainage_release_ready: releaseBlockers.length === 0,
+      release_blockers: releaseBlockers,
+      open_blocking_punch_items: blockingPunch,
+      open_minor_punch_items: minorPunch,
+      milestones,
+      home_sale_warranty_passport: {
+        transfers_to_new_owner: transferable,
+        voided_on_sale: nonTransferable,
+      },
+    };
+    const packetJson = JSON.stringify(scopedPacket, null, 2);
+    if (privateNote && packetJson.includes(privateNote)) {
+      throw new Error("Privacy leak detected: private note appeared in scoped proof packet");
+    }
+
+    const csvLines = [
+      "contract_id,milestone_id,payee_label,role,gross_atomic,retainage_atomic,net_payout_atomic,release_gate",
+    ];
+    const gateLabel = releaseBlockers.length === 0 ? "ready" : "blocked";
+    for (const ms of milestones) {
+      for (let j = 0; j < ms.splits.length; j += 1) {
+        const sp = ms.splits[j];
+        csvLines.push(
+          [
+            csvSafeCell(contractId),
+            csvSafeCell(ms.milestone_id),
+            csvSafeCell(sp.payee_label),
+            csvSafeCell(sp.role),
+            j === 0 ? ms.gross_atomic : "0",
+            j === 0 ? ms.retainage_atomic : "0",
+            sp.amount_atomic,
+            gateLabel,
+          ].join(",")
+        );
+      }
+    }
+    if (totalRetainage > 0n) {
+      csvLines.push(
+        [
+          csvSafeCell(contractId),
+          "FINAL-RETAINAGE",
+          csvSafeCell(vendorName),
+          "retainage_release",
+          "0",
+          "0",
+          totalRetainage.toString(10),
+          gateLabel,
+        ].join(",")
+      );
+    }
+
+    return {
+      scopedPacket,
+      packetJson,
+      csv: csvLines.join("\n") + "\n",
+      privacyVerified: true,
+    };
+  }
+
   if (typeof globalThis !== "undefined") {
     globalThis.__mastercoinUiL1Anchor = {
       verifyL1AnchorHex,
       evaluatePerpsHalt,
+    };
+    globalThis.__mastercoinCommercialDesk = {
+      parseDecimalToAtomic8,
+      formatAtomic8,
+      csvSafeCell,
+      buildCommercialDeskPlan,
     };
   }
 
@@ -302,6 +537,7 @@
     { btn: "tab-btn-swap", panel: "panel-swap" },
     { btn: "tab-btn-shielded", panel: "panel-shielded" },
     { btn: "tab-btn-l1-anchor", panel: "panel-l1-anchor" },
+    { btn: "tab-btn-commercial-desk", panel: "panel-commercial-desk" },
   ];
 
   tabs.forEach(({ btn, panel }) => {
@@ -1092,6 +1328,54 @@
       } catch (err) {
         setText("la-st-kind", "Invalid anchor");
         setText("la-st-status", "Verification rejected");
+        errBox.textContent = err.message;
+        errBox.hidden = false;
+      }
+    });
+  }
+
+  const cdForm = document.getElementById("commercial-desk-form");
+  if (cdForm) {
+    cdForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const errBox = document.getElementById("cd-error");
+      errBox.hidden = true;
+      try {
+        const plan = buildCommercialDeskPlan({
+          contractId: document.getElementById("cd-contract-id").value,
+          vaultId: document.getElementById("cd-vault-id").value,
+          vendorName: document.getElementById("cd-vendor-name").value,
+          totalAmountStr: document.getElementById("cd-total-amount").value,
+          retainagePct: document.getElementById("cd-retainage-pct").value,
+          milestonesCsv: document.getElementById("cd-milestones-csv").value,
+          supplierName: document.getElementById("cd-supplier-name").value,
+          supplierAmountStr: document.getElementById("cd-supplier-amount").value,
+          blockingPunch: document.getElementById("cd-blocking-punch").value,
+          minorPunch: document.getElementById("cd-minor-punch").value,
+          progressWaiversSigned: document.getElementById("cd-progress-waivers").checked,
+          finalWaiverSigned: document.getElementById("cd-final-waiver").checked,
+          transferWarrantiesCsv: document.getElementById("cd-transfer-warranties").value,
+          nonTransferWarrantiesCsv: document.getElementById("cd-nontransfer-warranties").value,
+          audience: document.getElementById("cd-audience").value,
+          privateNote: document.getElementById("cd-private-note").value,
+        });
+        const p = plan.scopedPacket;
+        setText("cd-st-retainage", `${p.total_retainage_display} (${p.total_retainage_atomic} atomic)`);
+        setText(
+          "cd-st-gate",
+          p.retainage_release_ready
+            ? "READY TO RELEASE (0 blocking punch · waivers signed)"
+            : `BLOCKED (${p.release_blockers.join(", ")})`
+        );
+        setText(
+          "cd-st-warranty",
+          `${p.home_sale_warranty_passport.transfers_to_new_owner.length} transfer on sale · ${p.home_sale_warranty_passport.voided_on_sale.length} void on sale`
+        );
+        setText("cd-st-privacy", "PASS (0 private fields leaked)");
+        setText("cd-out-json", plan.packetJson);
+        setText("cd-out-csv", plan.csv);
+      } catch (err) {
+        setText("cd-st-gate", "Validation failed");
         errBox.textContent = err.message;
         errBox.hidden = false;
       }
