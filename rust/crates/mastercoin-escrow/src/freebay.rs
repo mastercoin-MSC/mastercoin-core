@@ -61,6 +61,9 @@ pub const MAX_DIRECTORY_LISTINGS: usize = 4_096;
 pub const MAX_UNVERIFIED_LISTINGS_PER_SELLER: usize = 3;
 pub const MAX_TRUSTED_LISTINGS_PER_SELLER: usize = 128;
 pub const MAX_SEARCH_KEYWORD_LEN: usize = 128;
+pub const MIN_AUCTION_SETTLEMENT_GRACE_SECS: u64 = 3_600;
+pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
+pub const MAX_LISTING_TTL_SECS: u64 = 90 * 86_400;
 
 pub const BADGE_TRUSTED_DIRECT_ZERO_FEE: &str = "Trusted in Network · Direct 0% OK";
 pub const BADGE_ESCROW_RECOMMENDED: &str = "Protected Escrow Recommended (+0.5%)";
@@ -225,6 +228,58 @@ fn validate_omni_atomic_amount(amount: u64, field: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn compute_milestone_tranche_amounts_checked(
+    total_price_atomic: u64,
+    tranche_shares_bps: &[u16],
+) -> Result<Vec<u64>, String> {
+    validate_omni_atomic_amount(total_price_atomic, "total_price_atomic")?;
+    if tranche_shares_bps.is_empty() || tranche_shares_bps.len() > MAX_MILESTONE_TRANCHES {
+        return Err(format!(
+            "tranche_shares_bps must contain 1..={MAX_MILESTONE_TRANCHES} shares"
+        ));
+    }
+    let mut sum_bps: u32 = 0;
+    for (idx, &share) in tranche_shares_bps.iter().enumerate() {
+        if share == 0 {
+            return Err(format!("tranche_shares_bps[{idx}] must be > 0"));
+        }
+        sum_bps = sum_bps
+            .checked_add(u32::from(share))
+            .ok_or_else(|| "tranche_shares_bps sum overflow".to_string())?;
+    }
+    if sum_bps != u32::from(TOTAL_BPS) {
+        return Err(format!(
+            "tranche_shares_bps must sum strictly to {TOTAL_BPS} bps, got {sum_bps}"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(tranche_shares_bps.len());
+    let mut allocated: u64 = 0;
+    for (idx, &bps) in tranche_shares_bps.iter().enumerate() {
+        let amt = if idx + 1 == tranche_shares_bps.len() {
+            total_price_atomic
+                .checked_sub(allocated)
+                .ok_or_else(|| "milestone tranche allocation underflow".to_string())?
+        } else {
+            let prod = u128::from(total_price_atomic)
+                .checked_mul(u128::from(bps))
+                .ok_or_else(|| "milestone tranche multiplication overflow".to_string())?;
+            (prod / u128::from(TOTAL_BPS)) as u64
+        };
+        if amt == 0 {
+            return Err(
+                "milestone tranche rounds to 0 atomic units; increase total_price_atomic"
+                    .to_string(),
+            );
+        }
+        allocated = allocated
+            .checked_add(amt)
+            .ok_or_else(|| "milestone tranche sum overflow".to_string())?;
+        out.push(amt);
+    }
+    Ok(out)
 }
 
 fn network_tag(net: Network) -> u8 {
@@ -482,6 +537,34 @@ impl SignedFreebayListing {
         }
     }
 
+    /// Return the advertised escrow arbiter terms, if any, across `BuyItNow`,
+    /// `MilestoneCustomService`, and `EnglishAuction` modes.
+    pub fn advertised_arbiter(&self) -> Option<&AdvertisedEscrowTerms> {
+        match &self.kind {
+            FreebayListingKind::BuyItNow {
+                optional_arbiter, ..
+            }
+            | FreebayListingKind::EnglishAuction {
+                optional_arbiter, ..
+            } => optional_arbiter.as_ref(),
+            FreebayListingKind::MilestoneCustomService { arbiter, .. } => Some(arbiter),
+            FreebayListingKind::AtomicDigitalDownload { .. } => None,
+        }
+    }
+
+    /// Deterministic order-binding memo hash embedded in a direct fixed-price
+    /// [`CommercePaymentLink`].
+    pub fn direct_checkout_memo_hash(&self, quantity: u32, amount_atomic: u64) -> [u8; 32] {
+        let mut memo_pre = Vec::with_capacity(96);
+        memo_pre.extend_from_slice(FREEBAY_CHECKOUT_MEMO_DOMAIN);
+        memo_pre.push(0x01); // direct fixed-price checkout tag
+        memo_pre.extend_from_slice(&self.listing_id);
+        memo_pre.extend_from_slice(&self.signing_digest());
+        memo_pre.extend_from_slice(&quantity.to_be_bytes());
+        memo_pre.extend_from_slice(&amount_atomic.to_be_bytes());
+        sha256(&memo_pre)
+    }
+
     /// Compute exact per-tranche atomic payout amounts for a `MilestoneCustomService` listing,
     /// assigning any integer division remainder to the final tranche so legs sum strictly to
     /// `total_price_atomic` with zero rounding drift.
@@ -495,31 +578,7 @@ impl SignedFreebayListing {
             return Err("listing is not a MilestoneCustomService".to_string());
         };
         self.validate_fields()?;
-        let mut out = Vec::with_capacity(tranche_shares_bps.len());
-        let mut allocated: u64 = 0;
-        for (idx, &bps) in tranche_shares_bps.iter().enumerate() {
-            let amt = if idx + 1 == tranche_shares_bps.len() {
-                total_price_atomic
-                    .checked_sub(allocated)
-                    .ok_or_else(|| "milestone tranche allocation underflow".to_string())?
-            } else {
-                let prod = (*total_price_atomic as u128)
-                    .checked_mul(bps as u128)
-                    .ok_or_else(|| "milestone tranche multiplication overflow".to_string())?;
-                (prod / (TOTAL_BPS as u128)) as u64
-            };
-            if amt == 0 {
-                return Err(
-                    "milestone tranche rounds to 0 atomic units; increase total_price_atomic"
-                        .to_string(),
-                );
-            }
-            allocated = allocated
-                .checked_add(amt)
-                .ok_or_else(|| "milestone tranche sum overflow".to_string())?;
-            out.push(amt);
-        }
-        Ok(out)
+        compute_milestone_tranche_amounts_checked(*total_price_atomic, tranche_shares_bps)
     }
 
     /// Validate all untrusted field bounds, Class C recipient rules, and mode-specific invariants.
@@ -593,10 +652,16 @@ impl SignedFreebayListing {
         if self.created_at_unix == 0 {
             return Err("created_at_unix must be > 0".to_string());
         }
-        if self.expires_at_unix <= self.created_at_unix {
-            return Err(
-                "expires_at_unix must be strictly greater than created_at_unix".to_string(),
-            );
+        let ttl = self
+            .expires_at_unix
+            .checked_sub(self.created_at_unix)
+            .ok_or_else(|| {
+                "expires_at_unix must be strictly greater than created_at_unix".to_string()
+            })?;
+        if ttl == 0 || ttl > MAX_LISTING_TTL_SECS {
+            return Err(format!(
+                "listing TTL ({ttl}s) must be in 1..={MAX_LISTING_TTL_SECS}"
+            ));
         }
 
         match &self.kind {
@@ -638,28 +703,7 @@ impl SignedFreebayListing {
                 tranche_shares_bps,
                 arbiter,
             } => {
-                validate_omni_atomic_amount(*total_price_atomic, "total_price_atomic")?;
-                if tranche_shares_bps.is_empty()
-                    || tranche_shares_bps.len() > MAX_MILESTONE_TRANCHES
-                {
-                    return Err(format!(
-                        "tranche_shares_bps must contain 1..={MAX_MILESTONE_TRANCHES} shares"
-                    ));
-                }
-                let mut sum_bps: u32 = 0;
-                for (idx, &share) in tranche_shares_bps.iter().enumerate() {
-                    if share == 0 {
-                        return Err(format!("tranche_shares_bps[{idx}] must be > 0"));
-                    }
-                    sum_bps = sum_bps
-                        .checked_add(share as u32)
-                        .ok_or_else(|| "tranche_shares_bps sum overflow".to_string())?;
-                }
-                if sum_bps != TOTAL_BPS as u32 {
-                    return Err(format!(
-                        "tranche_shares_bps must sum strictly to {TOTAL_BPS} bps, got {sum_bps}"
-                    ));
-                }
+                compute_milestone_tranche_amounts_checked(*total_price_atomic, tranche_shares_bps)?;
                 validate_advertised_arbiter(arbiter, &self.seller_pubkey)?;
             }
             FreebayListingKind::EnglishAuction {
@@ -876,6 +920,11 @@ impl SignedFreebayListing {
         if checkout_expires_at_unix <= now_unix {
             return Err("checkout_expires_at_unix must be > now_unix".to_string());
         }
+        if checkout_expires_at_unix > self.expires_at_unix {
+            return Err(
+                "checkout_expires_at_unix cannot exceed listing.expires_at_unix".to_string(),
+            );
+        }
 
         let (amount_atomic, escrow_terms) = match &self.kind {
             FreebayListingKind::BuyItNow {
@@ -890,7 +939,7 @@ impl SignedFreebayListing {
                     ));
                 }
                 let total = price_atomic
-                    .checked_mul(quantity as u64)
+                    .checked_mul(u64::from(quantity))
                     .ok_or_else(|| "checkout total amount overflow".to_string())?;
                 validate_omni_atomic_amount(total, "checkout_total_atomic")?;
                 let terms =
@@ -938,14 +987,7 @@ impl SignedFreebayListing {
             }
         };
 
-        let mut memo_pre = Vec::with_capacity(96);
-        memo_pre.extend_from_slice(FREEBAY_CHECKOUT_MEMO_DOMAIN);
-        memo_pre.push(0x01); // direct fixed-price checkout tag
-        memo_pre.extend_from_slice(&self.listing_id);
-        memo_pre.extend_from_slice(&self.signing_digest());
-        memo_pre.extend_from_slice(&quantity.to_be_bytes());
-        memo_pre.extend_from_slice(&amount_atomic.to_be_bytes());
-        let memo_hash = sha256(&memo_pre);
+        let memo_hash = self.direct_checkout_memo_hash(quantity, amount_atomic);
 
         let kind = if escrow_terms.is_some() {
             CommerceLinkKind::EscrowTermsAdvertisement
@@ -957,7 +999,7 @@ impl SignedFreebayListing {
             kind,
             seller_pubkey: self.seller_pubkey,
             settle_asset: self.settle_asset.clone(),
-            amount_atomic: amount_atomic as u128,
+            amount_atomic: u128::from(amount_atomic),
             network: network_to_commerce_str(self.network).to_string(),
             accepted_rails: self.accepted_rails.clone(),
             private_onion: self.private_onion.clone(),
@@ -968,6 +1010,165 @@ impl SignedFreebayListing {
         };
         link.sign(seller_sk)?;
         Ok(link)
+    }
+
+    /// Buyer-side verification of a fixed-price [`CommercePaymentLink`] against this signed
+    /// [`SignedFreebayListing`], blocking amount tampering, escrow-protection stripping,
+    /// unagreed arbiter substitution, rail/network/onion mismatch, and expired invoices.
+    pub fn verify_direct_checkout_link(
+        &self,
+        link: &CommercePaymentLink,
+        quantity: u32,
+        require_escrow: bool,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        self.verify(now_unix)?;
+        link.verify_at(now_unix)?;
+        if now_unix >= link.expires_at_unix {
+            return Err(format!(
+                "direct checkout payment link expired (now={now_unix} >= expires_at={})",
+                link.expires_at_unix
+            ));
+        }
+        if link.expires_at_unix > self.expires_at_unix {
+            return Err(format!(
+                "direct checkout link expires_at_unix ({}) exceeds listing expires_at_unix ({})",
+                link.expires_at_unix, self.expires_at_unix
+            ));
+        }
+        if quantity == 0 {
+            return Err("checkout quantity must be >= 1".to_string());
+        }
+
+        let expected_amount_atomic = match &self.kind {
+            FreebayListingKind::BuyItNow {
+                price_atomic,
+                quantity_available,
+                optional_arbiter,
+                ..
+            } => {
+                if quantity > *quantity_available {
+                    return Err(format!(
+                        "checkout quantity ({quantity}) exceeds quantity_available ({quantity_available})"
+                    ));
+                }
+                let total = price_atomic
+                    .checked_mul(u64::from(quantity))
+                    .ok_or_else(|| "checkout total amount overflow".to_string())?;
+                validate_omni_atomic_amount(total, "checkout_total_atomic")?;
+                if require_escrow {
+                    let expected_arb = optional_arbiter.as_ref().ok_or_else(|| {
+                        "buyer requires escrow protection, but listing has no optional_arbiter"
+                            .to_string()
+                    })?;
+                    if link.kind != CommerceLinkKind::EscrowTermsAdvertisement
+                        || link.escrow_terms.as_ref() != Some(expected_arb)
+                    {
+                        return Err(
+                            "checkout payment link stripped required escrow protection or substituted unagreed arbiter"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    match link.kind {
+                        CommerceLinkKind::DirectPay => {
+                            if link.escrow_terms.is_some() {
+                                return Err("DirectPay link cannot carry escrow_terms".to_string());
+                            }
+                        }
+                        CommerceLinkKind::EscrowTermsAdvertisement => {
+                            let expected_arb = optional_arbiter.as_ref().ok_or_else(|| {
+                                "payment link advertises escrow, but listing has no optional_arbiter"
+                                    .to_string()
+                            })?;
+                            if link.escrow_terms.as_ref() != Some(expected_arb) {
+                                return Err(
+                                    "checkout payment link substituted unagreed escrow_terms"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                total
+            }
+            FreebayListingKind::AtomicDigitalDownload { price_atomic, .. } => {
+                if quantity != 1 {
+                    return Err("AtomicDigitalDownload checkout quantity must be 1".to_string());
+                }
+                if require_escrow {
+                    return Err(
+                        "AtomicDigitalDownload uses 0%-fee adaptor-sig atomic settlement, not arbiter escrow"
+                            .to_string(),
+                    );
+                }
+                if link.kind != CommerceLinkKind::DirectPay || link.escrow_terms.is_some() {
+                    return Err(
+                        "AtomicDigitalDownload payment link must be DirectPay without arbiter escrow"
+                            .to_string(),
+                    );
+                }
+                *price_atomic
+            }
+            FreebayListingKind::MilestoneCustomService {
+                total_price_atomic,
+                arbiter,
+                ..
+            } => {
+                if quantity != 1 {
+                    return Err("MilestoneCustomService checkout quantity must be 1".to_string());
+                }
+                if link.kind != CommerceLinkKind::EscrowTermsAdvertisement
+                    || link.escrow_terms.as_ref() != Some(arbiter)
+                {
+                    return Err(
+                        "MilestoneCustomService payment link must preserve exact listing arbiter escrow_terms"
+                            .to_string(),
+                    );
+                }
+                *total_price_atomic
+            }
+            FreebayListingKind::EnglishAuction { .. } => {
+                return Err(
+                    "EnglishAuction requires SignedOfferAcceptance::verify_checkout_payment_link"
+                        .to_string(),
+                );
+            }
+        };
+
+        if link.seller_pubkey != self.seller_pubkey {
+            return Err("payment link seller_pubkey does not match listing".to_string());
+        }
+        if link.settle_asset != self.settle_asset {
+            return Err("payment link settle_asset does not match listing".to_string());
+        }
+        if link.amount_atomic != u128::from(expected_amount_atomic) {
+            return Err(format!(
+                "payment link amount_atomic ({}) does not match expected checkout total ({expected_amount_atomic})",
+                link.amount_atomic
+            ));
+        }
+        if link.network != network_to_commerce_str(self.network) {
+            return Err("payment link network does not match listing.network".to_string());
+        }
+        if link.accepted_rails != self.accepted_rails {
+            return Err(
+                "payment link accepted_rails do not match listing.accepted_rails".to_string(),
+            );
+        }
+        if link.private_onion != self.private_onion {
+            return Err(
+                "payment link private_onion does not match listing.private_onion".to_string(),
+            );
+        }
+        let expected_memo = self.direct_checkout_memo_hash(quantity, expected_amount_atomic);
+        if link.memo_hash != Some(expected_memo) {
+            return Err(
+                "payment link memo_hash does not match deterministic listing checkout memo_hash"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1292,6 +1493,7 @@ pub struct AuctionBook {
     effective_ends_at_unix: u64,
     extensions_count: u32,
     require_proof_of_funds: bool,
+    last_bid_received_at_unix: Option<u64>,
     bids: Vec<SignedBidOrOffer>,
 }
 
@@ -1325,6 +1527,7 @@ impl AuctionBook {
             effective_ends_at_unix: ends_at_unix,
             extensions_count: 0,
             require_proof_of_funds,
+            last_bid_received_at_unix: None,
             bids: Vec::new(),
         })
     }
@@ -1349,6 +1552,28 @@ impl AuctionBook {
         self.bids.last()
     }
 
+    /// Worst-case auction close timestamp if all remaining `MAX_AUCTION_EXTENSIONS` anti-snipe
+    /// extensions are triggered.
+    pub fn max_possible_close_unix(&self) -> Result<u64, String> {
+        let remaining_extensions =
+            u64::from(MAX_AUCTION_EXTENSIONS.saturating_sub(self.extensions_count));
+        let max_ext_secs = remaining_extensions
+            .checked_mul(u64::from(self.anti_snipe_extend_secs))
+            .ok_or_else(|| "max_possible_close extension multiplication overflow".to_string())?;
+        self.effective_ends_at_unix
+            .checked_add(max_ext_secs)
+            .ok_or_else(|| "max_possible_close addition overflow".to_string())
+    }
+
+    /// Minimum `expires_at_unix` required on any submitted [`SignedBidOrOffer`] so an attacker
+    /// cannot win an auction with a short-TTL bid that expires before post-close settlement
+    /// (`max_possible_close + MIN_AUCTION_SETTLEMENT_GRACE_SECS`).
+    pub fn min_bid_expires_at_unix(&self) -> Result<u64, String> {
+        self.max_possible_close_unix()?
+            .checked_add(MIN_AUCTION_SETTLEMENT_GRACE_SECS)
+            .ok_or_else(|| "min_bid_expires_at_unix addition overflow".to_string())
+    }
+
     /// Minimum atomic bid required for the next bid:
     /// - `starting_bid_atomic` on the first bid
     /// - `high_bid + max(1, (high_bid * min_increment_bps) / 10_000)` on subsequent bids (checked `u128`).
@@ -1356,24 +1581,33 @@ impl AuctionBook {
         let Some(current) = self.high_bid() else {
             return Ok(self.starting_bid_atomic);
         };
-        let high = current.amount_atomic as u128;
+        let high = u128::from(current.amount_atomic);
         let prod = high
-            .checked_mul(self.min_increment_bps as u128)
+            .checked_mul(u128::from(self.min_increment_bps))
             .ok_or_else(|| "auction bid increment multiplication overflow".to_string())?;
-        let inc = (prod / (TOTAL_BPS as u128)).max(1);
+        let inc = (prod / u128::from(TOTAL_BPS)).max(1);
         let next = high
             .checked_add(inc)
             .ok_or_else(|| "auction next bid overflow".to_string())?;
-        if next > MAX_INT_8_BYTES as u128 {
+        if next > u128::from(MAX_INT_8_BYTES) {
             return Err("minimum next bid exceeds MAX_INT_8_BYTES".to_string());
         }
         Ok(next as u64)
     }
 
-    /// Verify and record a new high [`SignedBidOrOffer`], automatically extending
-    /// `effective_ends_at_unix` by `anti_snipe_extend_secs` (up to `MAX_AUCTION_EXTENSIONS = 32`)
-    /// whenever the bid lands inside `[effective_ends_at_unix - anti_snipe_window_secs, effective_ends_at_unix)`.
-    pub fn submit_bid(&mut self, bid: SignedBidOrOffer) -> Result<BidSubmitOutcome, String> {
+    /// Verify and record a new high [`SignedBidOrOffer`] at authoritative wall-clock `now_unix`:
+    /// - Enforces `bid.submitted_at_unix <= now_unix + MAX_CLOCK_SKEW_SECS` and monotonic
+    ///   `now_unix` so a future-dated `submitted_at_unix` can never lock out honest bidders.
+    /// - Enforces `bid.expires_at_unix >= max_possible_close + MIN_AUCTION_SETTLEMENT_GRACE_SECS`
+    ///   so winning bids remain valid for post-close seller settlement even after max extensions.
+    /// - Automatically extends `effective_ends_at_unix` by `anti_snipe_extend_secs` (up to
+    ///   `MAX_AUCTION_EXTENSIONS = 32`) whenever `now_unix` lands inside
+    ///   `[effective_ends_at_unix - anti_snipe_window_secs, effective_ends_at_unix)`.
+    pub fn submit_bid(
+        &mut self,
+        bid: SignedBidOrOffer,
+        now_unix: u64,
+    ) -> Result<BidSubmitOutcome, String> {
         if self.bids.len() >= MAX_BIDS_PER_AUCTION {
             return Err(format!("auction bid cap ({MAX_BIDS_PER_AUCTION}) reached"));
         }
@@ -1396,17 +1630,32 @@ impl AuctionBook {
             );
         }
 
-        bid.verify_at(bid.submitted_at_unix)?;
+        if now_unix < self.listing.created_at_unix {
+            return Err("now_unix precedes listing created_at_unix".to_string());
+        }
+        if let Some(last_now) = self.last_bid_received_at_unix {
+            if now_unix < last_now {
+                return Err(format!(
+                    "non-monotonic auction clock (now={now_unix} < previous bid arrival={last_now})"
+                ));
+            }
+        }
+        if now_unix >= self.effective_ends_at_unix {
+            return Err(format!(
+                "auction already closed at {} (now={now_unix})",
+                self.effective_ends_at_unix
+            ));
+        }
 
         if bid.submitted_at_unix < self.listing.created_at_unix {
             return Err("bid submitted_at_unix precedes listing created_at_unix".to_string());
         }
-        if let Some(prev) = self.bids.last() {
-            if bid.submitted_at_unix < prev.submitted_at_unix {
-                return Err(
-                    "out-of-order backdated bid timestamp precedes current high bid".to_string(),
-                );
-            }
+        let max_allowed_submitted = now_unix.saturating_add(MAX_CLOCK_SKEW_SECS);
+        if bid.submitted_at_unix > max_allowed_submitted {
+            return Err(format!(
+                "future-dated bid submitted_at_unix ({}) exceeds now_unix ({now_unix}) + MAX_CLOCK_SKEW_SECS ({MAX_CLOCK_SKEW_SECS})",
+                bid.submitted_at_unix
+            ));
         }
         if bid.submitted_at_unix >= self.effective_ends_at_unix {
             return Err(format!(
@@ -1414,6 +1663,17 @@ impl AuctionBook {
                 self.effective_ends_at_unix, bid.submitted_at_unix
             ));
         }
+
+        let min_bid_expiry = self.min_bid_expires_at_unix()?;
+        if bid.expires_at_unix < min_bid_expiry {
+            return Err(format!(
+                "auction bid expires_at_unix ({}) is below required settlement horizon ({min_bid_expiry})",
+                bid.expires_at_unix
+            ));
+        }
+
+        bid.verify_at(bid.submitted_at_unix)?;
+        bid.verify_at(now_unix)?;
 
         let min_required = self.min_next_bid_atomic()?;
         if bid.amount_atomic < min_required {
@@ -1430,13 +1690,11 @@ impl AuctionBook {
         {
             let window_start = self
                 .effective_ends_at_unix
-                .saturating_sub(self.anti_snipe_window_secs as u64);
-            if bid.submitted_at_unix >= window_start
-                && bid.submitted_at_unix < self.effective_ends_at_unix
-            {
+                .saturating_sub(u64::from(self.anti_snipe_window_secs));
+            if now_unix >= window_start && now_unix < self.effective_ends_at_unix {
                 self.effective_ends_at_unix = self
                     .effective_ends_at_unix
-                    .checked_add(self.anti_snipe_extend_secs as u64)
+                    .checked_add(u64::from(self.anti_snipe_extend_secs))
                     .ok_or_else(|| {
                         "effective_ends_at_unix overflow during anti-snipe extension".to_string()
                     })?;
@@ -1445,6 +1703,7 @@ impl AuctionBook {
             }
         }
 
+        self.last_bid_received_at_unix = Some(now_unix);
         self.bids.push(bid);
         Ok(BidSubmitOutcome {
             effective_ends_at_unix: self.effective_ends_at_unix,
@@ -1523,8 +1782,14 @@ impl SignedOfferAcceptance {
         if self.accepted_at_unix == 0 {
             return Err("accepted_at_unix must be > 0".to_string());
         }
-        if self.checkout_expires_at_unix <= self.accepted_at_unix {
-            return Err("checkout_expires_at_unix must be > accepted_at_unix".to_string());
+        let checkout_ttl = self
+            .checkout_expires_at_unix
+            .checked_sub(self.accepted_at_unix)
+            .ok_or_else(|| "checkout_expires_at_unix must be > accepted_at_unix".to_string())?;
+        if checkout_ttl == 0 || checkout_ttl > MAX_LISTING_TTL_SECS {
+            return Err(format!(
+                "checkout_expires_at_unix TTL ({checkout_ttl}s) must be in 1..={MAX_LISTING_TTL_SECS}"
+            ));
         }
         Ok(())
     }
@@ -1569,19 +1834,24 @@ impl SignedOfferAcceptance {
         Ok(())
     }
 
-    pub fn verify_at(&self, now_unix: u64) -> Result<(), String> {
+    pub fn verify_signature_only(&self) -> Result<(), String> {
         self.validate_fields()?;
-        if now_unix >= self.checkout_expires_at_unix {
-            return Err(format!(
-                "SignedOfferAcceptance expired (now={now_unix} >= checkout_expires_at={})",
-                self.checkout_expires_at_unix
-            ));
-        }
         let digest = self.signing_digest();
         let ok = verify_ecdsa_der(&self.seller_pubkey, &digest, &self.signature)
             .map_err(|e| format!("SignedOfferAcceptance signature error: {e}"))?;
         if !ok {
             return Err("SignedOfferAcceptance ECDSA signature invalid".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn verify_at(&self, now_unix: u64) -> Result<(), String> {
+        self.verify_signature_only()?;
+        if now_unix >= self.checkout_expires_at_unix {
+            return Err(format!(
+                "SignedOfferAcceptance expired (now={now_unix} >= checkout_expires_at={})",
+                self.checkout_expires_at_unix
+            ));
         }
         Ok(())
     }
@@ -1643,6 +1913,7 @@ impl SignedOfferAcceptance {
             signature: Vec::new(),
         };
         acc.sign(seller_sk)?;
+        acc.verify_against_bid_and_listing(listing, offer)?;
         Ok(acc)
     }
 
@@ -1704,18 +1975,16 @@ impl SignedOfferAcceptance {
             signature: Vec::new(),
         };
         acc.sign(seller_sk)?;
+        acc.verify_against_bid_and_listing(listing, winning_bid)?;
         Ok(acc)
     }
 
-    /// Verify this acceptance's signature, expiry, and strict consistency against the signed
+    /// Verify this acceptance's signature and strict consistency against the signed
     /// [`SignedFreebayListing`] (blocking bait-and-switch arbiter substitution, BestOffer acceptance
-    /// when `allow_best_offer == false`, and below-reserve auction acceptances).
-    pub fn verify_against_listing(
-        &self,
-        listing: &SignedFreebayListing,
-        now_unix: u64,
-    ) -> Result<(), String> {
-        self.verify_at(now_unix)?;
+    /// when `allow_best_offer == false` or after listing expiry, and below-reserve or pre-close
+    /// auction acceptances).
+    pub fn verify_against_listing(&self, listing: &SignedFreebayListing) -> Result<(), String> {
+        self.verify_signature_only()?;
         listing.verify_signature_only()?;
         if self.listing_id != listing.listing_id
             || self.seller_pubkey != listing.seller_pubkey
@@ -1744,6 +2013,12 @@ impl SignedOfferAcceptance {
                 if !*allow_best_offer {
                     return Err("listing does not permit BestOffer acceptance".to_string());
                 }
+                if self.accepted_at_unix >= listing.expires_at_unix {
+                    return Err(
+                        "BestOffer accepted_at_unix must be strictly before listing.expires_at_unix"
+                            .to_string(),
+                    );
+                }
                 if let Some(ref terms) = self.escrow_terms {
                     if optional_arbiter.as_ref() != Some(terms) {
                         return Err(
@@ -1757,6 +2032,7 @@ impl SignedOfferAcceptance {
                 let FreebayListingKind::EnglishAuction {
                     starting_bid_atomic,
                     reserve_atomic,
+                    ends_at_unix,
                     optional_arbiter,
                     ..
                 } = &listing.kind
@@ -1765,6 +2041,12 @@ impl SignedOfferAcceptance {
                         "AuctionBid acceptance requires an EnglishAuction listing".to_string()
                     );
                 };
+                if self.accepted_at_unix < *ends_at_unix {
+                    return Err(
+                        "AuctionBid acceptance accepted_at_unix precedes auction ends_at_unix"
+                            .to_string(),
+                    );
+                }
                 let min_floor = reserve_atomic.unwrap_or(*starting_bid_atomic);
                 if self.agreed_amount_atomic < min_floor {
                     return Err(
@@ -1785,6 +2067,57 @@ impl SignedOfferAcceptance {
         Ok(())
     }
 
+    /// Verify full 3-way cryptographic binding across `(self, listing, bid)`:
+    /// blocks seller amount inflation (`agreed_amount_atomic != bid.amount_atomic`), bidder
+    /// impersonation, bid-digest swapping, and acceptance outside `[bid.submitted_at_unix, bid.expires_at_unix)`.
+    pub fn verify_against_bid_and_listing(
+        &self,
+        listing: &SignedFreebayListing,
+        bid: &SignedBidOrOffer,
+    ) -> Result<(), String> {
+        self.verify_against_listing(listing)?;
+        bid.verify_signature_only()?;
+        if bid.listing_id != listing.listing_id {
+            return Err("bid.listing_id does not match listing.listing_id".to_string());
+        }
+        if bid.seller_pubkey != listing.seller_pubkey {
+            return Err("bid.seller_pubkey does not match listing.seller_pubkey".to_string());
+        }
+        if self.bid_digest != bid.signing_digest() {
+            return Err("acceptance bid_digest does not match bid.signing_digest()".to_string());
+        }
+        if self.bid_kind != bid.bid_kind {
+            return Err("acceptance bid_kind does not match bid.bid_kind".to_string());
+        }
+        if self.buyer_pubkey != bid.bidder_pubkey {
+            return Err("acceptance buyer_pubkey does not match bid.bidder_pubkey".to_string());
+        }
+        if self.agreed_amount_atomic != bid.amount_atomic {
+            return Err(format!(
+                "acceptance agreed_amount_atomic ({}) does not match buyer-signed bid.amount_atomic ({})",
+                self.agreed_amount_atomic, bid.amount_atomic
+            ));
+        }
+        if self.accepted_at_unix < bid.submitted_at_unix
+            || self.accepted_at_unix >= bid.expires_at_unix
+        {
+            return Err(
+                "accepted_at_unix must fall within [bid.submitted_at_unix, bid.expires_at_unix)"
+                    .to_string(),
+            );
+        }
+        if self.bid_kind == BidOrOfferKind::BestOffer
+            && (self.accepted_at_unix < listing.created_at_unix
+                || self.accepted_at_unix >= listing.expires_at_unix)
+        {
+            return Err(
+                "BestOffer accepted_at_unix must fall within [listing.created_at_unix, listing.expires_at_unix)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Deterministically generate a seller-signed [`CommercePaymentLink`]
     /// (`mastercoin://pay?...` when direct or `mastercoin://escrow?...` when `escrow_terms`
     /// is selected) locked to the exact agreed `agreed_amount_atomic`.
@@ -1797,7 +2130,8 @@ impl SignedOfferAcceptance {
         if seller_sk.compressed_pubkey() != self.seller_pubkey {
             return Err("seller_sk does not match acceptance.seller_pubkey".to_string());
         }
-        self.verify_against_listing(listing, now_unix)?;
+        self.verify_at(now_unix)?;
+        self.verify_against_listing(listing)?;
 
         let kind = if self.escrow_terms.is_some() {
             CommerceLinkKind::EscrowTermsAdvertisement
@@ -1809,7 +2143,7 @@ impl SignedOfferAcceptance {
             kind,
             seller_pubkey: self.seller_pubkey,
             settle_asset: self.settle_asset.clone(),
-            amount_atomic: self.agreed_amount_atomic as u128,
+            amount_atomic: u128::from(self.agreed_amount_atomic),
             network: network_to_commerce_str(listing.network).to_string(),
             accepted_rails: listing.accepted_rails.clone(),
             private_onion: listing.private_onion.clone(),
@@ -1820,6 +2154,104 @@ impl SignedOfferAcceptance {
         };
         link.sign(seller_sk)?;
         Ok(link)
+    }
+
+    /// Verified checkout link builder enforcing full 3-way `(self, listing, bid)` binding before
+    /// signing and emitting the [`CommercePaymentLink`].
+    pub fn to_verified_checkout_payment_link(
+        &self,
+        seller_sk: &SecretKey,
+        listing: &SignedFreebayListing,
+        bid: &SignedBidOrOffer,
+        now_unix: u64,
+    ) -> Result<CommercePaymentLink, String> {
+        self.verify_against_bid_and_listing(listing, bid)?;
+        self.to_checkout_payment_link(seller_sk, listing, now_unix)
+    }
+
+    /// Buyer-side verification of a [`CommercePaymentLink`] against `(self, listing, bid)`:
+    /// blocks seller amount inflation, escrow-protection stripping, unagreed arbiter substitution,
+    /// asset/network/rail/onion/memo tampering, and expired invoices.
+    pub fn verify_checkout_payment_link(
+        &self,
+        link: &CommercePaymentLink,
+        listing: &SignedFreebayListing,
+        bid: &SignedBidOrOffer,
+        require_escrow: bool,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        self.verify_at(now_unix)?;
+        self.verify_against_bid_and_listing(listing, bid)?;
+        link.verify_at(now_unix)?;
+        if now_unix >= link.expires_at_unix {
+            return Err(format!(
+                "checkout payment link expired (now={now_unix} >= expires_at={})",
+                link.expires_at_unix
+            ));
+        }
+        if require_escrow && self.escrow_terms.is_none() {
+            return Err(
+                "buyer requires escrow protection, but SignedOfferAcceptance omitted escrow_terms"
+                    .to_string(),
+            );
+        }
+        match &self.escrow_terms {
+            Some(expected_terms) => {
+                if link.kind != CommerceLinkKind::EscrowTermsAdvertisement
+                    || link.escrow_terms.as_ref() != Some(expected_terms)
+                {
+                    return Err(
+                        "payment link stripped agreed escrow_terms or substituted unagreed arbiter"
+                            .to_string(),
+                    );
+                }
+            }
+            None => {
+                if link.kind != CommerceLinkKind::DirectPay || link.escrow_terms.is_some() {
+                    return Err(
+                        "payment link kind/escrow_terms do not match direct SignedOfferAcceptance"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if link.seller_pubkey != listing.seller_pubkey {
+            return Err("payment link seller_pubkey does not match listing".to_string());
+        }
+        if link.settle_asset != listing.settle_asset {
+            return Err("payment link settle_asset does not match listing".to_string());
+        }
+        if link.amount_atomic != u128::from(self.agreed_amount_atomic) {
+            return Err(format!(
+                "payment link amount_atomic ({}) does not match agreed_amount_atomic ({})",
+                link.amount_atomic, self.agreed_amount_atomic
+            ));
+        }
+        if link.network != network_to_commerce_str(listing.network) {
+            return Err("payment link network does not match listing.network".to_string());
+        }
+        if link.accepted_rails != listing.accepted_rails {
+            return Err(
+                "payment link accepted_rails do not match listing.accepted_rails".to_string(),
+            );
+        }
+        if link.private_onion != listing.private_onion {
+            return Err(
+                "payment link private_onion does not match listing.private_onion".to_string(),
+            );
+        }
+        if link.memo_hash != Some(self.checkout_memo_hash()) {
+            return Err(
+                "payment link memo_hash does not match acceptance.checkout_memo_hash()".to_string(),
+            );
+        }
+        if link.expires_at_unix != self.checkout_expires_at_unix {
+            return Err(
+                "payment link expires_at_unix does not match acceptance.checkout_expires_at_unix"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1859,13 +2291,16 @@ fn verdict_rank_tier(verdict: TrustVerdict) -> u8 {
 }
 
 fn compute_composite_ranking_score(eval: &TrustEvaluation) -> u64 {
-    // Combine all three Sybil-resistant WoT signals with exact integer math:
-    // 1. Local 2-hop WoT trust score (0..=100) * 10        -> 0..=1_000
-    // 2. WoT-weighted happy trade receipts (0..=100) * 20  -> 0..=2_000
+    // Combine all three Sybil-resistant WoT signals with exact integer math, weighting
+    // per-peer-capped `eval.score` dominant over raw `happy_wot_receipts` count so a single
+    // hop-1 peer signing 100 receipts cannot push a `score = 60` seller above a `score = 100`
+    // seed-trusted seller:
+    // 1. Local 2-hop WoT trust score (0..=100) * 50        -> 0..=5_000
+    // 2. WoT-weighted happy trade receipts (0..=50) * 5    -> 0..=250
     // 3. Independent blind-signed review avg (0..=50) * 10 -> 0..=500
-    let base = (eval.score as u64) * 10;
-    let receipts = (eval.happy_wot_receipts.min(100) as u64) * 20;
-    let reviews = (eval.anon_rating_avg_tenths as u64) * 10;
+    let base = u64::from(eval.score) * 50;
+    let receipts = (eval.happy_wot_receipts.min(50) as u64) * 5;
+    let reviews = u64::from(eval.anon_rating_avg_tenths) * 10;
     base + receipts + reviews
 }
 
@@ -1919,22 +2354,48 @@ impl FreebayDirectory {
         }
     }
 
-    fn prune_expired(&mut self, now_unix: u64) {
-        let expired_ids: Vec<[u8; 32]> = self
+    fn is_listing_revoked_in_wot(listing: &SignedFreebayListing, wot: &WotGraph) -> bool {
+        let seller_revoked = wot
+            .evaluate(listing.seller_pubkey, WotRole::Seller)
+            .map(|e| e.verdict == TrustVerdict::Revoked)
+            .unwrap_or(true);
+        if seller_revoked {
+            return true;
+        }
+        if let Some(arb) = listing.advertised_arbiter() {
+            let arbiter_revoked = wot
+                .evaluate(arb.arbiter_pubkey, WotRole::Arbiter)
+                .map(|e| e.verdict == TrustVerdict::Revoked)
+                .unwrap_or(true);
+            if arbiter_revoked {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn prune_expired_and_revoked(&mut self, wot: &WotGraph, now_unix: u64) {
+        let dead_ids: Vec<[u8; 32]> = self
             .listings
             .iter()
-            .filter(|(_, l)| now_unix >= l.expires_at_unix)
+            .filter(|(_, l)| {
+                now_unix >= l.expires_at_unix || Self::is_listing_revoked_in_wot(l, wot)
+            })
             .map(|(id, _)| *id)
             .collect();
-        for id in expired_ids {
+        for id in dead_ids {
             self.listings.remove(&id);
             self.updates.remove(&id);
         }
     }
 
     /// Verify and ingest a [`SignedFreebayListing`] under local Web-of-Trust admission rules:
-    /// - Rejects invalid/expired signatures (`listing.verify(now_unix)?`).
-    /// - Immediately rejects actively revoked sellers (`TrustVerdict::Revoked`).
+    /// - Prunes expired listings and any previously ingested listings whose seller or advertised
+    ///   arbiter has since become `TrustVerdict::Revoked` before duplicate/quota/capacity checks.
+    /// - Rejects future-dated `created_at_unix > now_unix + MAX_CLOCK_SKEW_SECS` and invalid/expired
+    ///   signatures (`listing.verify(now_unix)?`).
+    /// - Immediately rejects actively revoked sellers (`WotRole::Seller`) AND listings advertising
+    ///   an actively revoked escrow arbiter (`WotRole::Arbiter`).
     /// - Caps cold-start / unverified sellers (`TrustVerdict::Untrusted` / `Cautious`) at
     ///   `MAX_UNVERIFIED_LISTINGS_PER_SELLER = 3` to defeat Sybil catalog flooding.
     /// - Allows `TrustVerdict::Trusted` sellers up to `MAX_TRUSTED_LISTINGS_PER_SELLER = 128`.
@@ -1944,6 +2405,14 @@ impl FreebayDirectory {
         wot: &WotGraph,
         now_unix: u64,
     ) -> Result<(), String> {
+        self.prune_expired_and_revoked(wot, now_unix);
+
+        if listing.created_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(format!(
+                "listing created_at_unix ({}) exceeds now_unix ({now_unix}) + MAX_CLOCK_SKEW_SECS ({MAX_CLOCK_SKEW_SECS})",
+                listing.created_at_unix
+            ));
+        }
         listing.verify(now_unix)?;
         if self.listings.contains_key(&listing.listing_id) {
             return Err("duplicate listing_id in FreebayDirectory".to_string());
@@ -1956,8 +2425,15 @@ impl FreebayDirectory {
                     .to_string(),
             );
         }
-
-        self.prune_expired(now_unix);
+        if let Some(arb) = listing.advertised_arbiter() {
+            let arb_eval = wot.evaluate(arb.arbiter_pubkey, WotRole::Arbiter)?;
+            if arb_eval.verdict == TrustVerdict::Revoked {
+                return Err(
+                    "FreebayDirectory rejected listing: advertised escrow arbiter is actively revoked in Web of Trust"
+                        .to_string(),
+                );
+            }
+        }
 
         let per_seller_cap = if eval.verdict == TrustVerdict::Trusted {
             MAX_TRUSTED_LISTINGS_PER_SELLER
@@ -2139,6 +2615,14 @@ impl FreebayDirectory {
             };
             if wot_eval.verdict == TrustVerdict::Revoked {
                 continue;
+            }
+            if let Some(arb) = listing.advertised_arbiter() {
+                let Ok(arb_eval) = wot.evaluate(arb.arbiter_pubkey, WotRole::Arbiter) else {
+                    continue;
+                };
+                if arb_eval.verdict == TrustVerdict::Revoked {
+                    continue;
+                }
             }
             if query.trusted_network_only && wot_eval.verdict != TrustVerdict::Trusted {
                 continue;
@@ -2578,6 +3062,8 @@ mod tests {
 
         let mut book = AuctionBook::new(listing.clone(), true).unwrap();
 
+        let min_expiry = book.min_bid_expires_at_unix().unwrap();
+
         // 1. Self-bid shill attempt by seller_pubkey MUST be mechanically rejected!
         assert!(SignedBidOrOffer::create_signed(
             &seller_sk,
@@ -2586,7 +3072,7 @@ mod tests {
             10_000_000,
             pof.clone(),
             created + 10,
-            created + 3_600,
+            min_expiry + 600,
         )
         .is_err());
 
@@ -2598,10 +3084,10 @@ mod tests {
             10_000_000,
             None,
             created + 15,
-            created + 3_600,
+            min_expiry + 600,
         )
         .unwrap();
-        assert!(book.submit_bid(spam_bid).is_err());
+        assert!(book.submit_bid(spam_bid, created + 15).is_err());
 
         // 3. First valid bid at starting_bid_atomic (10_000_000), well before anti-snipe window
         let bid1 = SignedBidOrOffer::create_signed(
@@ -2611,10 +3097,10 @@ mod tests {
             10_000_000,
             pof.clone(),
             created + 100, // 500s left (> 60s window) -> no extension
-            created + 7_200,
+            min_expiry + 600,
         )
         .unwrap();
-        let out1 = book.submit_bid(bid1).unwrap();
+        let out1 = book.submit_bid(bid1, created + 100).unwrap();
         assert!(!out1.extended);
         assert_eq!(out1.effective_ends_at_unix, initial_end);
 
@@ -2642,10 +3128,10 @@ mod tests {
             10_999_999,
             pof.clone(),
             created + 200,
-            created + 7_200,
+            min_expiry + 600,
         )
         .unwrap();
-        assert!(book.submit_bid(under_bid).is_err());
+        assert!(book.submit_bid(under_bid, created + 200).is_err());
 
         // 5. Sniping attempt inside final 60s (`initial_end - 15`) -> extends `effective_ends_at_unix` by +120s!
         let snipe_bid = SignedBidOrOffer::create_signed(
@@ -2655,10 +3141,10 @@ mod tests {
             15_000_000, // meets reserve!
             pof.clone(),
             initial_end - 15,
-            created + 7_200,
+            min_expiry + 600,
         )
         .unwrap();
-        let out2 = book.submit_bid(snipe_bid).unwrap();
+        let out2 = book.submit_bid(snipe_bid, initial_end - 15).unwrap();
         assert!(out2.extended);
         assert_eq!(out2.extensions_count, 1);
         assert_eq!(out2.effective_ends_at_unix, initial_end + 120);
@@ -2671,10 +3157,12 @@ mod tests {
             16_500_000, // 15_000_000 + 10% = 16_500_000
             pof.clone(),
             initial_end + 10, // 110s before `initial_end + 120` (> 60s window -> no further extension)
-            created + 7_200,
+            min_expiry + 600,
         )
         .unwrap();
-        let out3 = book.submit_bid(counter_bid).unwrap();
+        let out3 = book
+            .submit_bid(counter_bid.clone(), initial_end + 10)
+            .unwrap();
         assert!(!out3.extended);
         assert_eq!(out3.effective_ends_at_unix, initial_end + 120);
 
@@ -2686,10 +3174,10 @@ mod tests {
             20_000_000,
             pof,
             initial_end + 120,
-            created + 7_200,
+            min_expiry + 600,
         )
         .unwrap();
-        assert!(book.submit_bid(late_bid).is_err());
+        assert!(book.submit_bid(late_bid, initial_end + 120).is_err());
 
         // 7. Resolve winning auction & generate verified `mastercoin://escrow` link locked to 16_500_000!
         let close_ts = initial_end + 120;
@@ -2711,8 +3199,17 @@ mod tests {
         )
         .expect("seller signs winning auction acceptance");
         let checkout_link = acceptance
-            .to_checkout_payment_link(&seller_sk, &listing, close_ts + 5)
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &counter_bid, close_ts + 5)
             .expect("winning auction checkout link");
+        acceptance
+            .verify_checkout_payment_link(
+                &checkout_link,
+                &listing,
+                &counter_bid,
+                true,
+                close_ts + 5,
+            )
+            .expect("buyer verifies winning auction checkout link");
         let uri = checkout_link.to_uri().unwrap();
         assert!(uri.starts_with("mastercoin://escrow?pk="));
         let verified = CommercePaymentLink::parse_and_verify_uri(&uri, close_ts + 5).unwrap();
@@ -3119,6 +3616,7 @@ mod tests {
         auction.sign(&seller_sk).unwrap();
 
         let mut book = AuctionBook::new(auction, false).unwrap();
+        let min_bid_exp = book.min_bid_expires_at_unix().unwrap();
         for step in 0..(MAX_AUCTION_EXTENSIONS + 2) {
             let cur_end = book.effective_ends_at_unix();
             let bidder = if step % 2 == 0 { &bidder_a } else { &bidder_b };
@@ -3131,10 +3629,10 @@ mod tests {
                 amt,
                 None,
                 ts,
-                ts + 3_600,
+                min_bid_exp,
             )
             .unwrap();
-            let out = book.submit_bid(bid).unwrap();
+            let out = book.submit_bid(bid, ts).unwrap();
             if step < MAX_AUCTION_EXTENSIONS {
                 assert!(out.extended);
                 assert_eq!(out.extensions_count, step + 1);
@@ -3279,5 +3777,781 @@ mod tests {
         )
         .unwrap();
         assert!(dir2.apply_state_update(backdated_update).is_err());
+    }
+
+    #[test]
+    fn regression_blocking1_auction_bid_expiry_enforces_max_extensions_plus_settlement_grace() {
+        let net = Network::Regtest;
+        let seller_sk = sk(61, net);
+        let dos_bidder_sk = sk(62, net);
+        let honest_bidder_a = sk(63, net);
+        let honest_bidder_b = sk(64, net);
+        let arbiter_sk = sk(65, net);
+
+        let created = 1_800_200_000;
+        let initial_end = created + 600;
+        let extend_secs = 120u32;
+
+        let mut auction = base_buy_it_now_listing(&seller_sk, Some(&arbiter_sk), net, 81);
+        auction.created_at_unix = created;
+        auction.expires_at_unix = created + 86_400;
+        auction.kind = FreebayListingKind::EnglishAuction {
+            starting_bid_atomic: 1_000_000,
+            reserve_atomic: None,
+            buy_it_now_atomic: None,
+            min_increment_bps: 100, // 1%
+            ends_at_unix: initial_end,
+            anti_snipe_window_secs: 60,
+            anti_snipe_extend_secs: extend_secs,
+            optional_arbiter: Some(sample_arbiter_terms(&arbiter_sk)),
+        };
+        auction.sign(&seller_sk).unwrap();
+
+        let mut book = AuctionBook::new(auction.clone(), false).unwrap();
+        let expected_max_close =
+            initial_end + u64::from(MAX_AUCTION_EXTENSIONS) * u64::from(extend_secs);
+        let expected_min_expiry = expected_max_close + MIN_AUCTION_SETTLEMENT_GRACE_SECS;
+        assert_eq!(book.max_possible_close_unix().unwrap(), expected_max_close);
+        assert_eq!(book.min_bid_expires_at_unix().unwrap(), expected_min_expiry);
+
+        // 1. Bid expiring before initial close or 1s short of `max_possible_close + 3600` MUST be rejected!
+        for short_expiry in [
+            initial_end - 1,
+            initial_end + 100,
+            expected_max_close,
+            expected_min_expiry - 1,
+        ] {
+            let dos_bid = SignedBidOrOffer::create_signed(
+                &dos_bidder_sk,
+                &auction,
+                BidOrOfferKind::AuctionBid,
+                1_000_000,
+                None,
+                created + 10,
+                short_expiry,
+            )
+            .unwrap();
+            assert!(
+                book.submit_bid(dos_bid, created + 10).is_err(),
+                "short-expiry bid ({short_expiry} < {expected_min_expiry}) must be rejected"
+            );
+        }
+
+        // 2. Exact boundary `expires_at_unix == expected_min_expiry` succeeds and remains valid
+        //    even after ALL 32 anti-snipe extensions are exhausted + 3,599s into post-close grace!
+        let mut last_bid = None;
+        for step in 0..=MAX_AUCTION_EXTENSIONS {
+            let ts = book.effective_ends_at_unix() - 10;
+            let bidder = if step % 2 == 0 {
+                &honest_bidder_a
+            } else {
+                &honest_bidder_b
+            };
+            let amt = book.min_next_bid_atomic().unwrap();
+            let bid = SignedBidOrOffer::create_signed(
+                bidder,
+                &auction,
+                BidOrOfferKind::AuctionBid,
+                amt,
+                None,
+                ts,
+                expected_min_expiry,
+            )
+            .unwrap();
+            book.submit_bid(bid.clone(), ts).unwrap();
+            last_bid = Some(bid);
+        }
+        assert_eq!(book.effective_ends_at_unix(), expected_max_close);
+        let winning_bid = last_bid.unwrap();
+
+        // Settle near the end of the 1-hour grace window (`expected_max_close + 3_500`)
+        let settle_at = expected_max_close + MIN_AUCTION_SETTLEMENT_GRACE_SECS - 100;
+        let acc = SignedOfferAcceptance::accept_winning_auction_bid(
+            &seller_sk,
+            &book,
+            true,
+            settle_at,
+            settle_at + 3_600,
+        )
+        .expect("winning bid remains valid throughout post-close settlement grace window");
+        let link = acc
+            .to_verified_checkout_payment_link(&seller_sk, &auction, &winning_bid, settle_at + 10)
+            .unwrap();
+        acc.verify_checkout_payment_link(&link, &auction, &winning_bid, true, settle_at + 10)
+            .unwrap();
+    }
+
+    #[test]
+    fn regression_blocking2_strict_bid_acceptance_and_payment_link_buyer_seller_binding() {
+        let net = Network::Mainnet;
+        let seller_sk = sk(71, net);
+        let buyer_sk = sk(72, net);
+        let other_buyer_sk = sk(73, net);
+        let arbiter_sk = sk(74, net);
+        let rogue_arbiter_sk = sk(75, net);
+        let adaptor_sk = sk(76, net);
+        let now = 1_800_300_000;
+
+        let mut listing = base_buy_it_now_listing(&seller_sk, Some(&arbiter_sk), net, 91);
+        listing.created_at_unix = now - 100;
+        listing.expires_at_unix = now + 86_400;
+        listing.sign(&seller_sk).unwrap();
+
+        let offer = SignedBidOrOffer::create_signed(
+            &buyer_sk,
+            &listing,
+            BidOrOfferKind::BestOffer,
+            11_000_000_000,
+            None,
+            now,
+            now + 7_200,
+        )
+        .unwrap();
+        let other_offer = SignedBidOrOffer::create_signed(
+            &other_buyer_sk,
+            &listing,
+            BidOrOfferKind::BestOffer,
+            11_000_000_000,
+            None,
+            now,
+            now + 7_200,
+        )
+        .unwrap();
+
+        let valid_acc = SignedOfferAcceptance::accept_best_offer(
+            &seller_sk,
+            &listing,
+            &offer,
+            true,
+            now + 20,
+            now + 3_600,
+        )
+        .unwrap();
+        valid_acc
+            .verify_against_bid_and_listing(&listing, &offer)
+            .expect("valid 3-way offer acceptance binding");
+
+        // 1. Seller amount inflation in SignedOfferAcceptance MUST fail verification!
+        let mut inflated_acc = valid_acc.clone();
+        inflated_acc.agreed_amount_atomic = offer.amount_atomic + 1;
+        inflated_acc.sign(&seller_sk).unwrap();
+        assert!(inflated_acc
+            .verify_against_bid_and_listing(&listing, &offer)
+            .is_err());
+        assert!(inflated_acc
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, now + 30)
+            .is_err());
+
+        // 2. Swapped bid_digest / swapped buyer_pubkey / wrong bid_kind / out-of-window accepted_at_unix
+        let mut wrong_digest_acc = valid_acc.clone();
+        wrong_digest_acc.bid_digest = other_offer.signing_digest();
+        wrong_digest_acc.sign(&seller_sk).unwrap();
+        assert!(wrong_digest_acc
+            .verify_against_bid_and_listing(&listing, &offer)
+            .is_err());
+
+        let mut wrong_buyer_acc = valid_acc.clone();
+        wrong_buyer_acc.buyer_pubkey = other_buyer_sk.compressed_pubkey();
+        wrong_buyer_acc.sign(&seller_sk).unwrap();
+        assert!(wrong_buyer_acc
+            .verify_against_bid_and_listing(&listing, &offer)
+            .is_err());
+
+        let mut before_bid_acc = valid_acc.clone();
+        before_bid_acc.accepted_at_unix = offer.submitted_at_unix - 1;
+        before_bid_acc.sign(&seller_sk).unwrap();
+        assert!(before_bid_acc
+            .verify_against_bid_and_listing(&listing, &offer)
+            .is_err());
+
+        let mut expired_bid_acc = valid_acc.clone();
+        expired_bid_acc.accepted_at_unix = offer.expires_at_unix;
+        expired_bid_acc.checkout_expires_at_unix = offer.expires_at_unix + 1_800;
+        expired_bid_acc.sign(&seller_sk).unwrap();
+        assert!(expired_bid_acc
+            .verify_against_bid_and_listing(&listing, &offer)
+            .is_err());
+
+        // BestOffer accepted at/after listing.expires_at_unix MUST be rejected even if bid hasn't expired
+        let long_offer = SignedBidOrOffer::create_signed(
+            &buyer_sk,
+            &listing,
+            BidOrOfferKind::BestOffer,
+            11_000_000_000,
+            None,
+            now,
+            listing.expires_at_unix + 3_600,
+        )
+        .unwrap();
+        let mut post_listing_expiry_acc = valid_acc.clone();
+        post_listing_expiry_acc.bid_digest = long_offer.signing_digest();
+        post_listing_expiry_acc.accepted_at_unix = listing.expires_at_unix;
+        post_listing_expiry_acc.checkout_expires_at_unix = listing.expires_at_unix + 1_800;
+        post_listing_expiry_acc.sign(&seller_sk).unwrap();
+        assert!(post_listing_expiry_acc
+            .verify_against_bid_and_listing(&listing, &long_offer)
+            .is_err());
+
+        // 3. Buyer-side `verify_checkout_payment_link` blocks escrow stripping, arbiter swap,
+        //    amount inflation, memo/rail/onion/network/expiry tampering!
+        let valid_link = valid_acc
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, now + 30)
+            .unwrap();
+        valid_acc
+            .verify_checkout_payment_link(&valid_link, &listing, &offer, true, now + 30)
+            .expect("valid escrowed checkout payment link");
+
+        // 3a. Seller strips escrow in SignedOfferAcceptance + DirectPay link while buyer requires escrow
+        let stripped_acc = SignedOfferAcceptance::accept_best_offer(
+            &seller_sk,
+            &listing,
+            &offer,
+            false, // seller omitted escrow!
+            now + 20,
+            now + 3_600,
+        )
+        .unwrap();
+        let stripped_direct_link = stripped_acc
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, now + 30)
+            .unwrap();
+        assert!(
+            stripped_acc
+                .verify_checkout_payment_link(
+                    &stripped_direct_link,
+                    &listing,
+                    &offer,
+                    true, // buyer requires escrow!
+                    now + 30,
+                )
+                .is_err(),
+            "escrow stripping via direct acceptance must fail when require_escrow == true"
+        );
+        stripped_acc
+            .verify_checkout_payment_link(&stripped_direct_link, &listing, &offer, false, now + 30)
+            .expect("direct checkout link allowed when buyer set require_escrow == false");
+
+        // 3b. Seller signed escrowed acceptance (`valid_acc`), then emits DirectPay link stripping escrow
+        let mut downgraded_link = valid_link.clone();
+        downgraded_link.kind = CommerceLinkKind::DirectPay;
+        downgraded_link.escrow_terms = None;
+        downgraded_link.sign(&seller_sk).unwrap();
+        assert!(valid_acc
+            .verify_checkout_payment_link(&downgraded_link, &listing, &offer, false, now + 30)
+            .is_err());
+
+        // 3c. Seller substitutes rogue arbiter in CommercePaymentLink
+        let mut rogue_link = valid_link.clone();
+        rogue_link.escrow_terms = Some(sample_arbiter_terms(&rogue_arbiter_sk));
+        rogue_link.sign(&seller_sk).unwrap();
+        assert!(valid_acc
+            .verify_checkout_payment_link(&rogue_link, &listing, &offer, true, now + 30)
+            .is_err());
+
+        // 3d. Seller inflates amount, alters rails/onion/memo/expiry/asset/network in CommercePaymentLink
+        let mut amt_link = valid_link.clone();
+        amt_link.amount_atomic += 1;
+        amt_link.sign(&seller_sk).unwrap();
+        assert!(valid_acc
+            .verify_checkout_payment_link(&amt_link, &listing, &offer, true, now + 30)
+            .is_err());
+
+        let mut rail_link = valid_link.clone();
+        rail_link.accepted_rails = vec!["btc-ln".to_string()];
+        rail_link.sign(&seller_sk).unwrap();
+        assert!(valid_acc
+            .verify_checkout_payment_link(&rail_link, &listing, &offer, true, now + 30)
+            .is_err());
+
+        let mut onion_link = valid_link.clone();
+        onion_link.private_onion = None;
+        onion_link.sign(&seller_sk).unwrap();
+        assert!(valid_acc
+            .verify_checkout_payment_link(&onion_link, &listing, &offer, true, now + 30)
+            .is_err());
+
+        let mut memo_link = valid_link.clone();
+        memo_link.memo_hash = Some([0xee; 32]);
+        memo_link.sign(&seller_sk).unwrap();
+        assert!(valid_acc
+            .verify_checkout_payment_link(&memo_link, &listing, &offer, true, now + 30)
+            .is_err());
+
+        let mut exp_link = valid_link.clone();
+        exp_link.expires_at_unix += 60;
+        exp_link.sign(&seller_sk).unwrap();
+        assert!(valid_acc
+            .verify_checkout_payment_link(&exp_link, &listing, &offer, true, now + 30)
+            .is_err());
+
+        // 4. Buyer-side `SignedFreebayListing::verify_direct_checkout_link` across fixed-price modes
+        let bin_escrow_link = listing
+            .to_direct_checkout_link(&seller_sk, 2, true, now, now + 1_800)
+            .unwrap();
+        listing
+            .verify_direct_checkout_link(&bin_escrow_link, 2, true, now + 10)
+            .expect("valid BuyItNow qty=2 escrowed direct checkout link");
+        // Quantity mismatch (`qty=1` vs `qty=2`) MUST fail!
+        assert!(listing
+            .verify_direct_checkout_link(&bin_escrow_link, 1, true, now + 10)
+            .is_err());
+
+        let bin_direct_link = listing
+            .to_direct_checkout_link(&seller_sk, 2, false, now, now + 1_800)
+            .unwrap();
+        // Escrow-stripping attack on direct checkout when buyer sets `require_escrow = true` MUST fail!
+        assert!(listing
+            .verify_direct_checkout_link(&bin_direct_link, 2, true, now + 10)
+            .is_err());
+        listing
+            .verify_direct_checkout_link(&bin_direct_link, 2, false, now + 10)
+            .expect("valid BuyItNow direct 0%-fee checkout link");
+
+        // Rogue arbiter in direct BuyItNow link MUST fail even when `require_escrow == false`!
+        let mut rogue_direct_escrow = bin_escrow_link.clone();
+        rogue_direct_escrow.escrow_terms = Some(sample_arbiter_terms(&rogue_arbiter_sk));
+        rogue_direct_escrow.sign(&seller_sk).unwrap();
+        assert!(listing
+            .verify_direct_checkout_link(&rogue_direct_escrow, 2, false, now + 10)
+            .is_err());
+
+        // AtomicDigitalDownload direct link verification
+        let mut digital = listing.clone();
+        digital.listing_id = [0x92; 32];
+        digital.kind = FreebayListingKind::AtomicDigitalDownload {
+            price_atomic: 4_000_000,
+            adaptor_point_t: adaptor_sk.compressed_pubkey(),
+            ciphertext_sha256: sha256(b"cipher"),
+            plaintext_sha256: sha256(b"plain"),
+        };
+        digital.sign(&seller_sk).unwrap();
+        let dig_link = digital
+            .to_direct_checkout_link(&seller_sk, 1, false, now, now + 1_800)
+            .unwrap();
+        digital
+            .verify_direct_checkout_link(&dig_link, 1, false, now + 5)
+            .unwrap();
+        assert!(digital
+            .verify_direct_checkout_link(&dig_link, 1, true, now + 5)
+            .is_err());
+
+        // MilestoneCustomService MUST reject escrow-stripping even when `require_escrow == false`!
+        let mut service = listing.clone();
+        service.listing_id = [0x93; 32];
+        service.kind = FreebayListingKind::MilestoneCustomService {
+            total_price_atomic: 50_000_000,
+            tranche_shares_bps: vec![5_000, 5_000],
+            arbiter: sample_arbiter_terms(&arbiter_sk),
+        };
+        service.sign(&seller_sk).unwrap();
+        let svc_link = service
+            .to_direct_checkout_link(&seller_sk, 1, true, now, now + 1_800)
+            .unwrap();
+        service
+            .verify_direct_checkout_link(&svc_link, 1, true, now + 5)
+            .unwrap();
+        let mut stripped_svc_link = svc_link.clone();
+        stripped_svc_link.kind = CommerceLinkKind::DirectPay;
+        stripped_svc_link.escrow_terms = None;
+        stripped_svc_link.sign(&seller_sk).unwrap();
+        assert!(service
+            .verify_direct_checkout_link(&stripped_svc_link, 1, false, now + 5)
+            .is_err());
+    }
+
+    #[test]
+    fn regression_blocking3_future_timestamp_bid_lockout_and_immortal_listing_ttl_bounds() {
+        let net = Network::Regtest;
+        let seller_sk = sk(81, net);
+        let attacker_sk = sk(82, net);
+        let honest_sk = sk(83, net);
+        let now = 1_800_400_000;
+
+        // 1. Immortal `u64::MAX` and `> MAX_LISTING_TTL_SECS` (90 days) listings MUST fail validation
+        let mut immortal = base_buy_it_now_listing(&seller_sk, None, net, 101);
+        immortal.created_at_unix = now;
+        immortal.expires_at_unix = u64::MAX;
+        assert!(immortal.sign(&seller_sk).is_err());
+
+        immortal.expires_at_unix = now + MAX_LISTING_TTL_SECS + 1;
+        assert!(immortal.sign(&seller_sk).is_err());
+
+        immortal.expires_at_unix = now + MAX_LISTING_TTL_SECS;
+        immortal
+            .sign(&seller_sk)
+            .expect("exact 90-day MAX_LISTING_TTL_SECS allowed");
+
+        // Future-dated listing `created_at_unix > now + MAX_CLOCK_SKEW_SECS` rejected on directory ingest
+        let wot = WotGraph::new();
+        let mut dir = FreebayDirectory::new();
+        let mut future_listing = base_buy_it_now_listing(&seller_sk, None, net, 102);
+        future_listing.created_at_unix = now + MAX_CLOCK_SKEW_SECS + 1;
+        future_listing.expires_at_unix = future_listing.created_at_unix + 3_600;
+        future_listing.sign(&seller_sk).unwrap();
+        assert!(dir.ingest_listing(future_listing, &wot, now).is_err());
+
+        let mut skew_boundary_listing = base_buy_it_now_listing(&seller_sk, None, net, 103);
+        skew_boundary_listing.created_at_unix = now + MAX_CLOCK_SKEW_SECS;
+        skew_boundary_listing.expires_at_unix = skew_boundary_listing.created_at_unix + 3_600;
+        skew_boundary_listing.sign(&seller_sk).unwrap();
+        dir.ingest_listing(skew_boundary_listing, &wot, now)
+            .expect("listing within MAX_CLOCK_SKEW_SECS allowed");
+
+        // 2. Auction future-timestamp bid lockout defense (`created = 1_000`, `ends_at = 1_600`)
+        let created = 1_000u64;
+        let ends_at = 1_600u64;
+        let mut auction = base_buy_it_now_listing(&seller_sk, None, net, 104);
+        auction.created_at_unix = created;
+        auction.expires_at_unix = created + 86_400;
+        auction.kind = FreebayListingKind::EnglishAuction {
+            starting_bid_atomic: 1_000_000,
+            reserve_atomic: None,
+            buy_it_now_atomic: None,
+            min_increment_bps: 500, // 5%
+            ends_at_unix: ends_at,
+            anti_snipe_window_secs: 60,
+            anti_snipe_extend_secs: 120,
+            optional_arbiter: None,
+        };
+        auction.sign(&seller_sk).unwrap();
+
+        let mut book = AuctionBook::new(auction.clone(), false).unwrap();
+        let min_exp = book.min_bid_expires_at_unix().unwrap();
+
+        // 2a. Attacker at `now = 1_010` submits `submitted_at_unix = 1_599` -> REJECTED!
+        let lockout_attempt = SignedBidOrOffer::create_signed(
+            &attacker_sk,
+            &auction,
+            BidOrOfferKind::AuctionBid,
+            1_000_000,
+            None,
+            1_599,
+            min_exp,
+        )
+        .unwrap();
+        assert!(
+            book.submit_bid(lockout_attempt, 1_010).is_err(),
+            "future-dated bid submitted_at_unix=1599 at now=1010 must be rejected"
+        );
+
+        // 2b. Even if attacker uses maximum allowed +300s clock skew (`submitted_at_unix = 1_310` at `now = 1_010`),
+        //     honest bidder with accurate clock `submitted_at_unix = 1_020` at `now = 1_020` is NOT locked out!
+        let max_skew_bid = SignedBidOrOffer::create_signed(
+            &attacker_sk,
+            &auction,
+            BidOrOfferKind::AuctionBid,
+            1_000_000,
+            None,
+            1_010 + MAX_CLOCK_SKEW_SECS,
+            min_exp,
+        )
+        .unwrap();
+        book.submit_bid(max_skew_bid, 1_010).unwrap();
+
+        let honest_counter = SignedBidOrOffer::create_signed(
+            &honest_sk,
+            &auction,
+            BidOrOfferKind::AuctionBid,
+            1_050_000,
+            None,
+            1_020,
+            min_exp,
+        )
+        .unwrap();
+        let honest_out = book
+            .submit_bid(honest_counter, 1_020)
+            .expect("honest bidder at now=1020 must never be locked out by prior +300s clock skew");
+        assert!(!honest_out.extended);
+
+        // 2c. At `now = 1_500` (100s before close, outside 60s anti-snipe window), a +50s skewed
+        //     `submitted_at_unix = 1_550` CANNOT prematurely trigger/burn an anti-snipe extension!
+        let skew_outside_window = SignedBidOrOffer::create_signed(
+            &attacker_sk,
+            &auction,
+            BidOrOfferKind::AuctionBid,
+            1_200_000,
+            None,
+            1_550,
+            min_exp,
+        )
+        .unwrap();
+        let out_no_ext = book.submit_bid(skew_outside_window, 1_500).unwrap();
+        assert!(!out_no_ext.extended);
+        assert_eq!(out_no_ext.effective_ends_at_unix, ends_at);
+
+        // 2d. At `now = 1_595` (5s before close, inside 60s anti-snipe window), a backdated
+        //     `submitted_at_unix = 1_500` CANNOT bypass anti-snipe window extension!
+        let backdated_snipe = SignedBidOrOffer::create_signed(
+            &honest_sk,
+            &auction,
+            BidOrOfferKind::AuctionBid,
+            1_300_000,
+            None,
+            1_500,
+            min_exp,
+        )
+        .unwrap();
+        let out_ext = book.submit_bid(backdated_snipe, 1_595).unwrap();
+        assert!(out_ext.extended);
+        assert_eq!(out_ext.effective_ends_at_unix, ends_at + 120);
+    }
+
+    #[test]
+    fn regression_blocking4_and_hardening_revoked_arbiter_zero_willet_tranche_pruning_and_wot_ranking(
+    ) {
+        let net = Network::Mainnet;
+        let seed_sk = sk(91, net);
+        let top_seed_seller_sk = sk(92, net);
+        let receipt_farmer_seller_sk = sk(93, net);
+        let hop1_peer_sk = sk(94, net);
+        let revoked_arbiter_sk = sk(95, net);
+        let later_revoked_arbiter_sk = sk(96, net);
+        let healthy_arbiter_sk = sk(97, net);
+        let cold_seller_sk = sk(98, net);
+        let now = 1_800_500_000;
+
+        // 1. Hardening Note #1: 0-willet rounded MilestoneCustomService tranche MUST fail validate_fields/sign
+        let mut zero_willet_svc =
+            base_buy_it_now_listing(&top_seed_seller_sk, Some(&healthy_arbiter_sk), net, 111);
+        zero_willet_svc.kind = FreebayListingKind::MilestoneCustomService {
+            total_price_atomic: 5, // 5 willets * 1000 bps / 10000 = 0 atomic units in tranche 0!
+            tranche_shares_bps: vec![1_000, 9_000],
+            arbiter: sample_arbiter_terms(&healthy_arbiter_sk),
+        };
+        assert!(
+            zero_willet_svc.validate_fields().is_err(),
+            "0-willet rounded tranche must fail validate_fields before signing/ingest"
+        );
+        assert!(zero_willet_svc.sign(&top_seed_seller_sk).is_err());
+
+        // 2. [BLOCKING-4] + Hardening Note #2: Revoked Arbiter rejected on ingest across BuyItNow,
+        //    MilestoneCustomService & EnglishAuction; hidden dynamically in search; and pruned on next ingest
+        let mut wot = WotGraph::new();
+        wot.add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        wot.add_trusted_seed(top_seed_seller_sk.compressed_pubkey(), 100)
+            .unwrap();
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                revoked_arbiter_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"colluding-escrow-arbiter"),
+                },
+                now - 500,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut dir = FreebayDirectory::new();
+
+        // 2a. BuyItNow advertising revoked_arbiter_sk -> REJECTED even for a seed-trusted seller!
+        let bad_bin =
+            base_buy_it_now_listing(&top_seed_seller_sk, Some(&revoked_arbiter_sk), net, 112);
+        assert_eq!(
+            bad_bin.advertised_arbiter(),
+            Some(&sample_arbiter_terms(&revoked_arbiter_sk))
+        );
+        assert!(dir.ingest_listing(bad_bin.clone(), &wot, now).is_err());
+
+        // 2b. MilestoneCustomService advertising revoked_arbiter_sk -> REJECTED!
+        let mut bad_svc = bad_bin.clone();
+        bad_svc.listing_id = [0xb2; 32];
+        bad_svc.kind = FreebayListingKind::MilestoneCustomService {
+            total_price_atomic: 10_000_000,
+            tranche_shares_bps: vec![5_000, 5_000],
+            arbiter: sample_arbiter_terms(&revoked_arbiter_sk),
+        };
+        bad_svc.sign(&top_seed_seller_sk).unwrap();
+        assert!(dir.ingest_listing(bad_svc, &wot, now).is_err());
+
+        // 2c. EnglishAuction advertising revoked_arbiter_sk -> REJECTED!
+        let mut bad_auc = bad_bin;
+        bad_auc.listing_id = [0xb3; 32];
+        bad_auc.kind = FreebayListingKind::EnglishAuction {
+            starting_bid_atomic: 1_000_000,
+            reserve_atomic: None,
+            buy_it_now_atomic: None,
+            min_increment_bps: 500,
+            ends_at_unix: bad_auc.created_at_unix + 3_600,
+            anti_snipe_window_secs: 60,
+            anti_snipe_extend_secs: 60,
+            optional_arbiter: Some(sample_arbiter_terms(&revoked_arbiter_sk)),
+        };
+        bad_auc.sign(&top_seed_seller_sk).unwrap();
+        assert!(dir.ingest_listing(bad_auc, &wot, now).is_err());
+
+        // 2d. Cold-start seller fills all 3 `MAX_UNVERIFIED_LISTINGS_PER_SELLER` slots using
+        //     `later_revoked_arbiter_sk`. Once `later_revoked_arbiter_sk` is revoked in WotRole::Arbiter:
+        //     - `search` hides all 3 immediately
+        //     - next `ingest_listing` prunes those 3 dead entries at the top of `ingest_listing`
+        //       so `cold_seller_sk` is NOT permanently quota-blocked from posting with `healthy_arbiter_sk`!
+        let mut old_ids = Vec::new();
+        for idx in 1..=3u8 {
+            let mut l = base_buy_it_now_listing(
+                &cold_seller_sk,
+                Some(&later_revoked_arbiter_sk),
+                net,
+                120 + idx,
+            );
+            l.created_at_unix = now - 30 + u64::from(idx);
+            l.expires_at_unix = now + 86_400;
+            l.sign(&cold_seller_sk).unwrap();
+            old_ids.push(l.listing_id);
+            dir.ingest_listing(l, &wot, now).unwrap();
+        }
+        assert_eq!(
+            dir.search(&FreebaySearchQuery::default(), &wot, now).len(),
+            3
+        );
+
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                later_revoked_arbiter_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"arbiter-key-compromised"),
+                },
+                now + 5,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Dynamically excluded from search immediately!
+        assert!(dir
+            .search(&FreebaySearchQuery::default(), &wot, now + 5)
+            .is_empty());
+
+        // Top-of-ingest pruning cleans up the 3 revoked-arbiter listings before quota checks!
+        let mut replacement =
+            base_buy_it_now_listing(&cold_seller_sk, Some(&healthy_arbiter_sk), net, 129);
+        replacement.created_at_unix = now + 5;
+        replacement.expires_at_unix = now + 86_400;
+        replacement.sign(&cold_seller_sk).unwrap();
+        dir.ingest_listing(replacement.clone(), &wot, now + 5)
+            .expect("pruning revoked-arbiter listings frees seller quota");
+        for old_id in &old_ids {
+            assert!(dir.get_listing(old_id).is_none());
+        }
+        assert_eq!(dir.len(), 1);
+
+        // 3. Hardening Note #3: `eval.score` dominates `happy_wot_receipts` so a single hop-1 peer
+        //    signing 100 receipts cannot push a `score = 60` seller above a `score = 100` seed seller!
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                hop1_peer_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Vouch { weight: 100 },
+                now - 400,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // Give receipt_farmer_seller_sk a seed vouch of 50 -> with +10 capped peer receipt bonus, score = 60!
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                receipt_farmer_seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 50 },
+                now - 400,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for i in 0..100u32 {
+            let mut txid = [0x31u8; 32];
+            txid[0..4].copy_from_slice(&i.to_be_bytes());
+            let comm = private_receipt_commitment(
+                &txid,
+                31,
+                1_000_000,
+                ReceiptOutcome::HappyPath,
+                &[9u8; 32],
+            )
+            .unwrap();
+            let proof = BlindedTradeProof::create_signed(
+                &hop1_peer_sk,
+                receipt_farmer_seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                comm,
+                2,
+                ReceiptOutcome::HappyPath,
+                now - 200,
+            )
+            .unwrap();
+            wot.ingest_blinded_trade(proof).unwrap();
+        }
+        let rev_5star = make_blind_anon_review(
+            &hop1_peer_sk,
+            receipt_farmer_seller_sk.compressed_pubkey(),
+            101,
+            102,
+            b"farmer-5star",
+            5,
+            now - 100,
+        );
+        wot.ingest_anonymous_review(rev_5star).unwrap();
+
+        let eval_seed_100 = wot
+            .evaluate(top_seed_seller_sk.compressed_pubkey(), WotRole::Seller)
+            .unwrap();
+        let eval_farmer_60 = wot
+            .evaluate(
+                receipt_farmer_seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+            )
+            .unwrap();
+        assert_eq!(eval_seed_100.score, 100);
+        assert_eq!(eval_farmer_60.score, 60);
+        assert_eq!(eval_farmer_60.happy_wot_receipts, 100);
+
+        let mut seed_listing =
+            base_buy_it_now_listing(&top_seed_seller_sk, Some(&healthy_arbiter_sk), net, 130);
+        seed_listing.created_at_unix = now - 100; // older timestamp than farmer!
+        seed_listing.expires_at_unix = now + 86_400;
+        seed_listing.sign(&top_seed_seller_sk).unwrap();
+
+        let mut farmer_listing = base_buy_it_now_listing(
+            &receipt_farmer_seller_sk,
+            Some(&healthy_arbiter_sk),
+            net,
+            131,
+        );
+        farmer_listing.created_at_unix = now + 5; // newer timestamp + 100 receipts + 5.0 review!
+        farmer_listing.expires_at_unix = now + 86_400;
+        farmer_listing.sign(&receipt_farmer_seller_sk).unwrap();
+
+        dir.ingest_listing(seed_listing.clone(), &wot, now + 10)
+            .unwrap();
+        dir.ingest_listing(farmer_listing.clone(), &wot, now + 10)
+            .unwrap();
+
+        let ranked_trusted = dir.search(
+            &FreebaySearchQuery {
+                trusted_network_only: true,
+                ..Default::default()
+            },
+            &wot,
+            now + 10,
+        );
+        assert_eq!(ranked_trusted.len(), 2);
+        assert_eq!(
+            ranked_trusted[0].listing.listing_id, seed_listing.listing_id,
+            "score=100 seed-trusted seller must rank above score=60 seller with 100 single-peer receipts"
+        );
+        assert_eq!(
+            ranked_trusted[1].listing.listing_id,
+            farmer_listing.listing_id
+        );
+        assert!(ranked_trusted[0].ranking_score > ranked_trusted[1].ranking_score);
     }
 }
