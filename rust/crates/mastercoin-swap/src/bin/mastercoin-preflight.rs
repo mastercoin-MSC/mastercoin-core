@@ -6,6 +6,7 @@
 //! (`REFUSE TO SIGN`) on ANY failed check.
 
 use std::env;
+use std::fs;
 use std::process::ExitCode;
 
 use mastercoin_shielded::force_exit::Outpoint as VaultOutpoint;
@@ -14,9 +15,10 @@ use mastercoin_swap::adapter::evm_rpc::{
     compute_evm_swap_id, parse_eth_address, EvmSwapStage, EvmSwapTuple,
 };
 use mastercoin_swap::safety_receipt::{
-    fetch_live_evm_escrow_state, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
-    verify_shielded_vault_preflight, BtcMscFundingOrder, BtcMscPreflightInput,
-    BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt, ShieldedVaultPreflightInput,
+    fetch_live_evm_escrow_state, unix_secs_to_iso8601_utc, verify_btc_msc_preflight,
+    verify_btc_usdt_arb_preflight, verify_shielded_vault_preflight, BtcMscFundingOrder,
+    BtcMscPreflightInput, BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt,
+    SettlementReceiptExport, SettlementReceiptInput, SettlementStatus, ShieldedVaultPreflightInput,
     CANONICAL_ARBITRUM_ONE_USDC, CANONICAL_ARBITRUM_ONE_USDT, CANONICAL_ETHEREUM_USDC,
     CANONICAL_ETHEREUM_USDT,
 };
@@ -38,9 +40,13 @@ USAGE:\n\
   mastercoin-preflight shielded-vault [FLAGS] [--json]\n\
       Verify #306 P2WSH shielded BTC vault via wallet_verify_vault (zero operator-only\n\
       path), pre-broadcast ExitPackage, and unilateral CLTV ExitTx with CPFP anchor.\n\n\
+  mastercoin-preflight export-receipt --format json|csv [FLAGS]\n\
+      Export an opt-in, single-settlement selective disclosure tax-lot / proof-of-payment\n\
+      record (timestamp, asset IDs, txids, lock/claim hashes, fees, status) without\n\
+      exposing unrelated wallet history.\n\n\
 EXIT CODES:\n\
-  0  SAFE TO SIGN (all pre-flight safety invariants verified)\n\
-  1  Usage / argument parse / RPC transport error\n\
+  0  SAFE TO SIGN (all pre-flight safety invariants verified) / export succeeded\n\
+  1  Usage / argument parse / validation / RPC transport error\n\
   2  REFUSE TO SIGN (one or more safety invariants FAILED)\n"
 }
 
@@ -206,8 +212,12 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     let omni_claim_dest_address = req_flag(args, "--omni-claim-dest")?;
     let omni_refund_dest_address = req_flag(args, "--omni-refund-dest")?;
     let expected_omni_p2sh_address = flag_value(args, "--expected-omni-p2sh");
+    let max_slippage_bps: u32 = flag_value(args, "--max-slippage-bps")
+        .unwrap_or_else(|| "0".to_string())
+        .parse()
+        .map_err(|_| "invalid --max-slippage-bps")?;
 
-    Ok(verify_btc_msc_preflight(&BtcMscPreflightInput {
+    let receipt = verify_btc_msc_preflight(&BtcMscPreflightInput {
         btc_network,
         omni_network,
         funding_order,
@@ -231,7 +241,12 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         omni_claim_dest_address,
         omni_refund_dest_address,
         expected_omni_p2sh_address,
-    }))
+    });
+    Ok(if max_slippage_bps > 0 {
+        receipt.with_max_slippage_bps(max_slippage_bps)
+    } else {
+        receipt
+    })
 }
 
 fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
@@ -350,7 +365,12 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         None
     };
 
-    Ok(verify_btc_usdt_arb_preflight(&BtcUsdtArbPreflightInput {
+    let max_slippage_bps: u32 = flag_value(args, "--max-slippage-bps")
+        .unwrap_or_else(|| "0".to_string())
+        .parse()
+        .map_err(|_| "invalid --max-slippage-bps")?;
+
+    let receipt = verify_btc_usdt_arb_preflight(&BtcUsdtArbPreflightInput {
         btc_network,
         evm_chain_id,
         escrow,
@@ -374,7 +394,12 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         escrow_nonce,
         expected_escrow_code_hash,
         observed_evm_state,
-    }))
+    });
+    Ok(if max_slippage_bps > 0 {
+        receipt.with_max_slippage_bps(max_slippage_bps)
+    } else {
+        receipt
+    })
 }
 
 fn run_shielded_vault(args: &[String]) -> Result<SafetyReceipt, String> {
@@ -427,6 +452,141 @@ fn run_shielded_vault(args: &[String]) -> Result<SafetyReceipt, String> {
     }))
 }
 
+fn run_export_receipt(args: &[String]) -> Result<(), String> {
+    let format = flag_value(args, "--format")
+        .unwrap_or_else(|| "json".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if format != "json" && format != "csv" {
+        return Err(format!(
+            "unsupported --format '{format}' (expected json|csv)"
+        ));
+    }
+
+    let linked_preflight = match flag_value(args, "--preflight-receipt") {
+        Some(path) => {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read --preflight-receipt '{path}': {e}"))?;
+            Some(SafetyReceipt::from_json(&raw)?)
+        }
+        None => None,
+    };
+
+    let timestamp_utc = if let Some(ts) = flag_value(args, "--timestamp-utc") {
+        ts
+    } else if let Some(u) = flag_value(args, "--timestamp-unix") {
+        let secs: u64 = u.parse().map_err(|_| "invalid --timestamp-unix")?;
+        unix_secs_to_iso8601_utc(secs)
+    } else {
+        return Err("missing required --timestamp-utc or --timestamp-unix".into());
+    };
+
+    let flow = flag_value(args, "--flow")
+        .or_else(|| linked_preflight.as_ref().map(|r| r.flow.clone()))
+        .ok_or_else(|| "missing required flag --flow (or --preflight-receipt)".to_string())?;
+    let status = SettlementStatus::parse(&req_flag(args, "--status")?)?;
+    let send_asset_id = flag_value(args, "--send-asset")
+        .or_else(|| {
+            linked_preflight
+                .as_ref()
+                .map(|r| r.quote_summary.send_asset.clone())
+        })
+        .ok_or_else(|| "missing required flag --send-asset (or --preflight-receipt)".to_string())?;
+    let send_amount = flag_value(args, "--send-amount")
+        .or_else(|| {
+            linked_preflight
+                .as_ref()
+                .map(|r| r.quote_summary.send_amount.clone())
+        })
+        .ok_or_else(|| "missing required flag --send-amount (or --preflight-receipt)".to_string())?;
+    let receive_asset_id = flag_value(args, "--receive-asset")
+        .or_else(|| {
+            linked_preflight
+                .as_ref()
+                .map(|r| r.quote_summary.receive_asset.clone())
+        })
+        .ok_or_else(|| {
+            "missing required flag --receive-asset (or --preflight-receipt)".to_string()
+        })?;
+    let receive_amount = flag_value(args, "--receive-amount")
+        .or_else(|| {
+            linked_preflight
+                .as_ref()
+                .map(|r| r.quote_summary.receive_amount.clone())
+        })
+        .ok_or_else(|| {
+            "missing required flag --receive-amount (or --preflight-receipt)".to_string()
+        })?;
+    let funding_txid = req_flag(args, "--funding-txid")?;
+    let settlement_txid = flag_value(args, "--settlement-txid");
+    let lock_hash = req_flag(args, "--lock-hash")?;
+    let claim_hash = flag_value(args, "--claim-hash");
+    let miner_fee_sats: u64 = match flag_value(args, "--miner-fee-sats") {
+        Some(v) => v.parse().map_err(|_| "invalid --miner-fee-sats")?,
+        None => linked_preflight
+            .as_ref()
+            .map(|r| r.quote_summary.estimated_miner_fee_sats)
+            .ok_or_else(|| {
+                "missing required flag --miner-fee-sats (or --preflight-receipt)".to_string()
+            })?,
+    };
+    let worst_case_refund_fee_sats: u64 = match flag_value(args, "--worst-case-refund-fee-sats") {
+        Some(v) => v
+            .parse()
+            .map_err(|_| "invalid --worst-case-refund-fee-sats")?,
+        None => linked_preflight
+            .as_ref()
+            .map(|r| r.quote_summary.worst_case_refund_fee_sats)
+            .ok_or_else(|| {
+                "missing required flag --worst-case-refund-fee-sats (or --preflight-receipt)"
+                    .to_string()
+            })?,
+    };
+    let refund_lock_height: u32 = match flag_value(args, "--refund-lock-height") {
+        Some(v) => v.parse().map_err(|_| "invalid --refund-lock-height")?,
+        None => linked_preflight
+            .as_ref()
+            .map(|r| r.quote_summary.refund_lock_height)
+            .ok_or_else(|| {
+                "missing required flag --refund-lock-height (or --preflight-receipt)".to_string()
+            })?,
+    };
+    let preflight_receipt_hash = flag_value(args, "--preflight-receipt-hash")
+        .or_else(|| linked_preflight.as_ref().map(|r| r.receipt_hash_sha256.clone()));
+
+    let export = SettlementReceiptExport::new(SettlementReceiptInput {
+        timestamp_utc,
+        flow,
+        status,
+        send_asset_id,
+        send_amount,
+        receive_asset_id,
+        receive_amount,
+        funding_txid,
+        settlement_txid,
+        lock_hash,
+        claim_hash,
+        miner_fee_sats,
+        worst_case_refund_fee_sats,
+        refund_lock_height,
+        preflight_receipt_hash,
+    })?;
+
+    let rendered = match format.as_str() {
+        "json" => format!("{}\n", export.render_json()),
+        "csv" => export.render_csv(),
+        _ => unreachable!(),
+    };
+
+    if let Some(out_path) = flag_value(args, "--out") {
+        fs::write(&out_path, &rendered)
+            .map_err(|e| format!("failed to write --out '{out_path}': {e}"))?;
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 || matches!(args[1].as_str(), "-h" | "--help" | "help") {
@@ -435,6 +595,17 @@ fn main() -> ExitCode {
     }
     let cmd = args[1].as_str();
     let rest = &args[2..];
+
+    if cmd == "export-receipt" {
+        return match run_export_receipt(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let json = has_flag(rest, "--json");
 
     let res = match cmd {

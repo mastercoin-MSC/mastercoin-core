@@ -20,8 +20,10 @@ use mastercoin_swap::omni_p2sh_spend::EXODUS_ADDRESS;
 use mastercoin_swap::safety_receipt::{
     fetch_live_evm_escrow_state, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
     verify_shielded_vault_preflight, BtcMscFundingOrder, BtcMscPreflightInput,
-    BtcUsdtArbPreflightInput, ObservedEvmEscrowState, ShieldedVaultPreflightInput,
-    CANONICAL_ARBITRUM_ONE_USDT,
+    BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt,
+    SettlementReceiptExport, SettlementReceiptInput, SettlementStatus,
+    ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDT, SAFETY_RECEIPT_SCHEMA_VERSION,
+    SELECTIVE_DISCLOSURE_SCOPE,
 };
 use mastercoin_swap::secp340::{mul_g_ct, point_add, AffinePoint, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
@@ -426,9 +428,38 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 32768];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut expected_total: Option<usize> = None;
+                    while let Ok(n) = stream.read(&mut tmp) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                                let cl = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + cl);
+                            }
+                        }
+                        if let Some(tot) = expected_total {
+                            if raw.len() >= tot {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
                     let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                     let resp_body = if body.contains(r#""method":"eth_chainId""#) {
                         r#"{"jsonrpc":"2.0","id":1,"result":"0xa4b1"}"#.to_string()
@@ -452,6 +483,8 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
                         resp_body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2));
@@ -785,4 +818,294 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn test_safety_receipt_schema_v1_json_roundtrip_and_bip340_signature() {
+    let code_hash = keccak256(b"MastercoinXmrEvmSwap:v1:roundtrip");
+    let msc_receipt = verify_btc_msc_preflight(&valid_btc_msc_input()).with_max_slippage_bps(25);
+    let arb_receipt = verify_btc_usdt_arb_preflight(&valid_btc_usdt_arb_input(code_hash));
+    let vault_receipt = verify_shielded_vault_preflight(&valid_shielded_vault_input());
+
+    for (label, mut receipt) in [
+        ("btc-msc", msc_receipt),
+        ("btc-usdt-arb", arb_receipt),
+        ("shielded-vault", vault_receipt),
+    ] {
+        assert_eq!(receipt.schema_version, SAFETY_RECEIPT_SCHEMA_VERSION, "{label}");
+        assert!(receipt.verdict_safe_to_sign, "{label}");
+        assert!(receipt.policy_assertions.safe_to_sign, "{label}");
+        assert!(receipt.policy_assertions.all_checks_passed, "{label}");
+        assert_eq!(receipt.policy_assertions.checks_failed, 0, "{label}");
+        assert!(receipt.policy_assertions.failed_check_ids.is_empty(), "{label}");
+        assert!(receipt.policy_assertions.unilateral_refund_verified, "{label}");
+        assert!(receipt.policy_assertions.fee_and_lock_fields_complete, "{label}");
+        assert_eq!(
+            receipt.policy_assertions.canonical_payload_sha256,
+            receipt.receipt_hash_sha256,
+            "{label}"
+        );
+
+        // Unsigned round-trip
+        let json = receipt.render_json();
+        assert!(json.contains(r#""schema_version": "1.0""#), "{label}");
+        assert!(json.contains(r#""quote_summary":"#), "{label}");
+        assert!(json.contains(r#""policy_assertions":"#), "{label}");
+        let parsed = SafetyReceipt::from_json(&json)
+            .unwrap_or_else(|e| panic!("{label} unsigned round-trip failed: {e}\n{json}"));
+        assert_eq!(parsed, receipt, "{label} unsigned round-trip mismatch");
+
+        // BIP-340 Schnorr signed round-trip
+        let sk = Scalar::from_be_bytes_mod_n(&sha256(b"preflight-receipt-signer-sk"));
+        let aux = sha256(b"preflight-receipt-aux-rand");
+        receipt.sign_bip340(sk, &aux).expect("bip340 sign");
+        receipt.verify_bip340_signature().expect("bip340 verify");
+
+        let signed_json = receipt.render_json();
+        let parsed_signed = SafetyReceipt::from_json(&signed_json)
+            .unwrap_or_else(|e| panic!("{label} signed round-trip failed: {e}\n{signed_json}"));
+        assert_eq!(parsed_signed, receipt, "{label} signed round-trip mismatch");
+        parsed_signed
+            .verify_bip340_signature()
+            .expect("parsed signature must verify");
+
+        // Tampering with signed JSON MUST fail closed
+        let tampered = signed_json.replace(
+            &format!("\"estimated_miner_fee_sats\": {}", receipt.quote_summary.estimated_miner_fee_sats),
+            "\"estimated_miner_fee_sats\": 9999999",
+        );
+        assert!(
+            SafetyReceipt::from_json(&tampered).is_err(),
+            "{label}: tampered fee in signed JSON must fail closed"
+        );
+    }
+}
+
+#[test]
+fn test_fail_closed_rejection_of_missing_or_invalid_fee_and_lock_fields() {
+    let good_receipt = verify_btc_msc_preflight(&valid_btc_msc_input());
+    let good_json = good_receipt.render_json();
+
+    // 1. Strip each required fee/lock field from JSON and assert fail-closed rejection
+    for field_line in [
+        format!("    \"estimated_miner_fee_sats\": {},\n", good_receipt.quote_summary.estimated_miner_fee_sats),
+        format!("    \"worst_case_refund_fee_sats\": {},\n", good_receipt.quote_summary.worst_case_refund_fee_sats),
+        format!("    \"refund_lock_height\": {},\n", good_receipt.quote_summary.refund_lock_height),
+        format!("    \"refund_eta_utc\": \"{}\"\n", good_receipt.quote_summary.refund_eta_utc),
+    ] {
+        // Also remove trailing comma on preceding line when stripping last key (`refund_eta_utc`)
+        let broken = if field_line.contains("refund_eta_utc") {
+            good_json
+                .replace(&field_line, "")
+                .replace(
+                    &format!("    \"refund_lock_height\": {},\n", good_receipt.quote_summary.refund_lock_height),
+                    &format!("    \"refund_lock_height\": {}\n", good_receipt.quote_summary.refund_lock_height),
+                )
+        } else {
+            good_json.replace(&field_line, "")
+        };
+        let err = SafetyReceipt::from_json(&broken)
+            .expect_err(&format!("missing field must fail closed: {field_line}"));
+        assert!(
+            err.contains("missing required field"),
+            "expected missing required field error, got: {err}"
+        );
+    }
+
+    // 2. Unsupported schema_version -> fail closed
+    let bad_ver = good_json.replace(r#""schema_version": "1.0""#, r#""schema_version": "2.0""#);
+    assert!(SafetyReceipt::from_json(&bad_ver).is_err());
+
+    // 3. Direct QuoteSummary validation rejects zero fees, inverted worst-case fee, zero lock height, bad UTC
+    let base_qs = good_receipt.quote_summary.clone();
+    assert!(base_qs.validate().is_ok());
+
+    let mut zero_fee = base_qs.clone();
+    zero_fee.estimated_miner_fee_sats = 0;
+    assert!(zero_fee.validate().is_err());
+
+    let mut bad_worst = base_qs.clone();
+    bad_worst.worst_case_refund_fee_sats = bad_worst.estimated_miner_fee_sats - 1;
+    assert!(bad_worst.validate().is_err());
+
+    let mut zero_lock = base_qs.clone();
+    zero_lock.refund_lock_height = 0;
+    assert!(zero_lock.validate().is_err());
+
+    let mut bad_eta = base_qs.clone();
+    bad_eta.refund_eta_utc = "not-a-timestamp".into();
+    assert!(bad_eta.validate().is_err());
+
+    // 4. Preflight input with zero BTC fee or zero CSV lock blocks -> REFUSE_TO_SIGN + quote_summary_complete FAIL
+    let mut zero_fee_input = valid_btc_msc_input();
+    zero_fee_input.btc_fee_sats = 0;
+    zero_fee_input.omni_fee_sats = 0;
+    let r = verify_btc_msc_preflight(&zero_fee_input);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(!r.policy_assertions.fee_and_lock_fields_complete);
+    assert!(r.failed_checks().iter().any(|c| c.id == "quote_summary_complete"));
+    assert!(SafetyReceipt::from_json(&r.render_json()).is_err());
+}
+
+#[test]
+fn test_selective_disclosure_settlement_export_json_csv_and_cli() {
+    let preflight = verify_btc_msc_preflight(&valid_btc_msc_input());
+    let funding_txid = hex::encode(&sha256(b"export-funding-tx"));
+    let settlement_txid = hex::encode(&sha256(b"export-claim-tx"));
+    let lock_hash = hex::encode(&sha256(b"export-lock-hash"));
+    let claim_hash = hex::encode(&sha256(b"export-claim-hash"));
+
+    // 1. Unit round-trip & CSV formatting (including RFC-4180 comma escaping)
+    let export = SettlementReceiptExport::new(SettlementReceiptInput {
+        timestamp_utc: "2026-12-27T14:00:00Z".into(),
+        flow: preflight.flow.clone(),
+        status: SettlementStatus::Claimed,
+        send_asset_id: "BTC".into(),
+        send_amount: "200000".into(),
+        receive_asset_id: "OMNI:PROPERTY:1,MSC".into(), // contains comma to test RFC-4180 quoting
+        receive_amount: "100000000".into(),
+        funding_txid: funding_txid.clone(),
+        settlement_txid: Some(settlement_txid.clone()),
+        lock_hash: lock_hash.clone(),
+        claim_hash: Some(claim_hash.clone()),
+        miner_fee_sats: preflight.quote_summary.estimated_miner_fee_sats,
+        worst_case_refund_fee_sats: preflight.quote_summary.worst_case_refund_fee_sats,
+        refund_lock_height: preflight.quote_summary.refund_lock_height,
+        preflight_receipt_hash: Some(preflight.receipt_hash_sha256.clone()),
+    })
+    .expect("valid settlement export");
+
+    assert_eq!(export.schema_version, SAFETY_RECEIPT_SCHEMA_VERSION);
+    assert_eq!(export.disclosure_scope, SELECTIVE_DISCLOSURE_SCOPE);
+
+    let json = export.render_json();
+    let parsed = SettlementReceiptExport::from_json(&json).expect("settlement JSON round-trip");
+    assert_eq!(parsed, export);
+
+    // Tampered settlement JSON must fail closed
+    let tampered = json.replace("\"status\": \"claimed\"", "\"status\": \"refunded\"");
+    assert!(SettlementReceiptExport::from_json(&tampered).is_err());
+
+    // CSV output: exact header + single row, comma field properly quoted, no extra wallet history
+    let csv = export.render_csv();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "selective disclosure CSV must contain exactly header + 1 row");
+    assert_eq!(lines[0], SettlementReceiptExport::csv_header());
+    assert!(lines[1].contains("\"OMNI:PROPERTY:1,MSC\""));
+    assert!(lines[1].contains(&funding_txid));
+    assert!(lines[1].contains(&settlement_txid));
+    assert!(lines[1].contains(&export.record_hash_sha256));
+
+    // 2. CLI `mastercoin-preflight export-receipt` linked to a preflight receipt JSON file
+    let tmp_dir = std::env::temp_dir().join("mastercoin_preflight_export_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pf_path = tmp_dir.join("preflight.json");
+    std::fs::write(&pf_path, preflight.render_json()).expect("write preflight.json");
+
+    let bin = env!("CARGO_BIN_EXE_mastercoin-preflight");
+
+    let json_cli = Command::new(bin)
+        .args([
+            "export-receipt",
+            "--format",
+            "json",
+            "--preflight-receipt",
+            pf_path.to_str().unwrap(),
+            "--timestamp-utc",
+            "2026-12-27T14:05:00Z",
+            "--status",
+            "claimed",
+            "--funding-txid",
+            &funding_txid,
+            "--settlement-txid",
+            &settlement_txid,
+            "--lock-hash",
+            &lock_hash,
+            "--claim-hash",
+            &claim_hash,
+        ])
+        .output()
+        .expect("run export-receipt json");
+    assert_eq!(
+        json_cli.status.code(),
+        Some(0),
+        "export-receipt json failed: stderr={}",
+        String::from_utf8_lossy(&json_cli.stderr)
+    );
+    let cli_parsed = SettlementReceiptExport::from_json(&String::from_utf8_lossy(&json_cli.stdout))
+        .expect("parse CLI exported JSON");
+    assert_eq!(
+        cli_parsed.preflight_receipt_hash.as_deref(),
+        Some(preflight.receipt_hash_sha256.as_str())
+    );
+    assert_eq!(cli_parsed.miner_fee_sats, preflight.quote_summary.estimated_miner_fee_sats);
+    assert_eq!(cli_parsed.refund_lock_height, preflight.quote_summary.refund_lock_height);
+
+    let csv_cli = Command::new(bin)
+        .args([
+            "export-receipt",
+            "--format",
+            "csv",
+            "--preflight-receipt",
+            pf_path.to_str().unwrap(),
+            "--timestamp-unix",
+            "1798380300",
+            "--status",
+            "claimed",
+            "--funding-txid",
+            &funding_txid,
+            "--lock-hash",
+            &lock_hash,
+        ])
+        .output()
+        .expect("run export-receipt csv");
+    assert_eq!(
+        csv_cli.status.code(),
+        Some(0),
+        "export-receipt csv failed: stderr={}",
+        String::from_utf8_lossy(&csv_cli.stderr)
+    );
+    let csv_stdout = String::from_utf8_lossy(&csv_cli.stdout);
+    let csv_lines: Vec<&str> = csv_stdout.lines().collect();
+    assert_eq!(csv_lines.len(), 2);
+    assert_eq!(csv_lines[0], SettlementReceiptExport::csv_header());
+    assert!(csv_lines[1].contains(&preflight.receipt_hash_sha256));
+
+    // 3. CLI fail-closed rejection when fee or lock fields are missing/zero
+    let bad_cli = Command::new(bin)
+        .args([
+            "export-receipt",
+            "--format",
+            "json",
+            "--timestamp-utc",
+            "2026-12-27T14:05:00Z",
+            "--flow",
+            "btc-msc-atomic-swap",
+            "--status",
+            "claimed",
+            "--send-asset",
+            "BTC",
+            "--send-amount",
+            "200000",
+            "--receive-asset",
+            "OMNI:PROPERTY:1",
+            "--receive-amount",
+            "100000000",
+            "--funding-txid",
+            &funding_txid,
+            "--lock-hash",
+            &lock_hash,
+            "--miner-fee-sats",
+            "0",
+            "--worst-case-refund-fee-sats",
+            "3000",
+            "--refund-lock-height",
+            "890096",
+        ])
+        .output()
+        .expect("run export-receipt zero fee");
+    assert_eq!(bad_cli.status.code(), Some(1), "zero miner_fee_sats must fail closed");
+    assert!(String::from_utf8_lossy(&bad_cli.stderr).contains("miner_fee_sats"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

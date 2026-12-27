@@ -43,7 +43,10 @@ use crate::omni_p2sh_spend::{
     OmniP2shSpend, OmniP2shSpendLockDescriptor, MAX_REFUND_LOCKTIME, MIN_REFUND_LOCKTIME,
     REFUND_SEQUENCE,
 };
-use crate::secp340::{agg_internal_xonly, AffinePoint, Bip340AdaptorPreSig};
+use crate::secp340::{
+    agg_internal_xonly, bip340_sign, bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig,
+    Scalar,
+};
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
 
@@ -83,27 +86,208 @@ pub const PREFLIGHT_MAINNET_POST_BTC_EVM_MARGIN_SECS: u64 = 93_600;
 pub const PREFLIGHT_TESTNET_POST_BTC_EVM_MARGIN_SECS: u64 = 600;
 /// Nominal Bitcoin block interval (seconds) for conservative cross-chain bounds.
 pub const PREFLIGHT_BTC_BLOCK_SECS: u64 = 600;
+/// Canonical JSON schema version for machine-readable pre-flight & settlement receipts.
+pub const SAFETY_RECEIPT_SCHEMA_VERSION: &str = "1.0";
+/// Selective disclosure scope label guaranteeing single-settlement isolation.
+pub const SELECTIVE_DISCLOSURE_SCOPE: &str = "single-settlement-selective-disclosure";
+/// Deterministic Bitcoin block-height anchor (block 840,000 = 2024-04-20T00:09:27Z).
+const BTC_ANCHOR_HEIGHT: u64 = 840_000;
+const BTC_ANCHOR_UNIX_SECS: u64 = 1_713_571_767;
+const BTC_GENESIS_UNIX_SECS: u64 = 1_231_006_505;
+
+/// Convert Unix epoch seconds to a canonical ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Zero external dependencies (Howard Hinnant's civil-from-days algorithm).
+pub fn unix_secs_to_iso8601_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Validate a canonical ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn is_valid_iso8601_utc(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 20 {
+        return false;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+        return false;
+    }
+    let parse_u32 = |slice: &str| slice.parse::<u32>().ok();
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        parse_u32(&s[0..4]),
+        parse_u32(&s[5..7]),
+        parse_u32(&s[8..10]),
+        parse_u32(&s[11..13]),
+        parse_u32(&s[14..16]),
+        parse_u32(&s[17..19]),
+    ) else {
+        return false;
+    };
+    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
+        return false;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
+
+fn estimate_btc_height_eta_utc(target_height: u32) -> String {
+    if target_height == 0 {
+        return String::new();
+    }
+    let h = target_height as u64;
+    let unix_secs = if h >= BTC_ANCHOR_HEIGHT {
+        BTC_ANCHOR_UNIX_SECS.saturating_add((h - BTC_ANCHOR_HEIGHT).saturating_mul(PREFLIGHT_BTC_BLOCK_SECS))
+    } else {
+        BTC_ANCHOR_UNIX_SECS
+            .saturating_sub((BTC_ANCHOR_HEIGHT - h).saturating_mul(PREFLIGHT_BTC_BLOCK_SECS))
+            .max(BTC_GENESIS_UNIX_SECS)
+    };
+    unix_secs_to_iso8601_utc(unix_secs)
+}
+
+fn validate_positive_decimal_u128(s: &str, field: &str) -> Result<u128, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{field} must be a non-empty base-10 unsigned integer"));
+    }
+    let val = s
+        .parse::<u128>()
+        .map_err(|_| format!("{field} overflows u128"))?;
+    if val == 0 {
+        return Err(format!("{field} must be > 0"));
+    }
+    Ok(val)
+}
+
+fn validate_hex32_str(s: &str, field: &str) -> Result<String, String> {
+    let clean = s
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| s.trim().strip_prefix("0X"))
+        .unwrap_or(s.trim());
+    let bytes = hex::decode(clean).map_err(|e| format!("{field} invalid hex: {e}"))?;
+    if bytes.len() != 32 {
+        return Err(format!(
+            "{field} must be 32 bytes (64 hex chars), got {} bytes",
+            bytes.len()
+        ));
+    }
+    Ok(hex::encode(&bytes))
+}
+
+/// All-in pre-trade quote summary embedded in every canonical [`SafetyReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuoteSummary {
+    pub send_asset: String,
+    pub send_amount: String,
+    pub receive_asset: String,
+    pub receive_amount: String,
+    pub max_slippage_bps: u32,
+    pub estimated_miner_fee_sats: u64,
+    pub worst_case_refund_fee_sats: u64,
+    pub refund_lock_height: u32,
+    pub refund_eta_utc: String,
+}
+
+impl QuoteSummary {
+    /// Fail-closed validation of all required quote, fee, and refund-lock fields.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.send_asset.trim().is_empty() {
+            return Err("quote_summary.send_asset is missing or empty".into());
+        }
+        validate_positive_decimal_u128(&self.send_amount, "quote_summary.send_amount")?;
+        if self.receive_asset.trim().is_empty() {
+            return Err("quote_summary.receive_asset is missing or empty".into());
+        }
+        validate_positive_decimal_u128(&self.receive_amount, "quote_summary.receive_amount")?;
+        if self.max_slippage_bps > 10_000 {
+            return Err(format!(
+                "quote_summary.max_slippage_bps ({}) exceeds 10000",
+                self.max_slippage_bps
+            ));
+        }
+        if self.estimated_miner_fee_sats == 0 {
+            return Err("quote_summary.estimated_miner_fee_sats must be > 0".into());
+        }
+        if self.worst_case_refund_fee_sats == 0 {
+            return Err("quote_summary.worst_case_refund_fee_sats must be > 0".into());
+        }
+        if self.worst_case_refund_fee_sats < self.estimated_miner_fee_sats {
+            return Err(format!(
+                "quote_summary.worst_case_refund_fee_sats ({}) < estimated_miner_fee_sats ({})",
+                self.worst_case_refund_fee_sats, self.estimated_miner_fee_sats
+            ));
+        }
+        if self.refund_lock_height == 0 {
+            return Err("quote_summary.refund_lock_height must be > 0".into());
+        }
+        if !is_valid_iso8601_utc(&self.refund_eta_utc) {
+            return Err(format!(
+                "quote_summary.refund_eta_utc '{}' is missing or not valid ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)",
+                self.refund_eta_utc
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic policy-assertion summary for automated AI agent callers and policy engines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyAssertions {
+    pub safe_to_sign: bool,
+    pub all_checks_passed: bool,
+    pub checks_total: usize,
+    pub checks_passed: usize,
+    pub checks_failed: usize,
+    pub failed_check_ids: Vec<String>,
+    pub network_parity_verified: bool,
+    pub unilateral_refund_verified: bool,
+    pub fee_and_lock_fields_complete: bool,
+    pub canonical_payload_sha256: String,
+}
 
 /// Single auditable check inside a [`SafetyReceipt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetyCheck {
-    pub id: &'static str,
+    pub id: String,
     pub passed: bool,
     pub detail: String,
 }
 
 impl SafetyCheck {
-    pub fn pass(id: &'static str, detail: impl Into<String>) -> Self {
+    pub fn pass(id: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            id,
+            id: id.into(),
             passed: true,
             detail: detail.into(),
         }
     }
 
-    pub fn fail(id: &'static str, detail: impl Into<String>) -> Self {
+    pub fn fail(id: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            id,
+            id: id.into(),
             passed: false,
             detail: detail.into(),
         }
@@ -113,34 +297,319 @@ impl SafetyCheck {
 /// Complete, self-contained pre-flight safety receipt produced BEFORE signing or funding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetyReceipt {
-    pub flow: &'static str,
+    pub schema_version: String,
+    pub flow: String,
     pub verdict_safe_to_sign: bool,
     pub network_summary: String,
     pub lock_address_or_id: String,
     pub unilateral_exit_summary: String,
+    pub quote_summary: QuoteSummary,
+    pub policy_assertions: PolicyAssertions,
     pub checks: Vec<SafetyCheck>,
     pub external_risks: Vec<String>,
+    pub receipt_hash_sha256: String,
+    pub signer_pubkey_hex: Option<String>,
+    pub signature_hex: Option<String>,
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn compute_safety_receipt_hash(
+    schema_version: &str,
+    flow: &str,
+    verdict_safe_to_sign: bool,
+    network_summary: &str,
+    lock_address_or_id: &str,
+    unilateral_exit_summary: &str,
+    quote_summary: &QuoteSummary,
+    checks: &[SafetyCheck],
+    external_risks: &[String],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"MCL1PREFLIGHT1\0");
+    push_len_prefixed(&mut buf, schema_version.as_bytes());
+    push_len_prefixed(&mut buf, flow.as_bytes());
+    buf.push(u8::from(verdict_safe_to_sign));
+    push_len_prefixed(&mut buf, network_summary.as_bytes());
+    push_len_prefixed(&mut buf, lock_address_or_id.as_bytes());
+    push_len_prefixed(&mut buf, unilateral_exit_summary.as_bytes());
+    push_len_prefixed(&mut buf, quote_summary.send_asset.as_bytes());
+    push_len_prefixed(&mut buf, quote_summary.send_amount.as_bytes());
+    push_len_prefixed(&mut buf, quote_summary.receive_asset.as_bytes());
+    push_len_prefixed(&mut buf, quote_summary.receive_amount.as_bytes());
+    buf.extend_from_slice(&quote_summary.max_slippage_bps.to_be_bytes());
+    buf.extend_from_slice(&quote_summary.estimated_miner_fee_sats.to_be_bytes());
+    buf.extend_from_slice(&quote_summary.worst_case_refund_fee_sats.to_be_bytes());
+    buf.extend_from_slice(&quote_summary.refund_lock_height.to_be_bytes());
+    push_len_prefixed(&mut buf, quote_summary.refund_eta_utc.as_bytes());
+    buf.extend_from_slice(&(checks.len() as u64).to_be_bytes());
+    for c in checks {
+        push_len_prefixed(&mut buf, c.id.as_bytes());
+        buf.push(u8::from(c.passed));
+        push_len_prefixed(&mut buf, c.detail.as_bytes());
+    }
+    buf.extend_from_slice(&(external_risks.len() as u64).to_be_bytes());
+    for r in external_risks {
+        push_len_prefixed(&mut buf, r.as_bytes());
+    }
+    sha256(&buf)
+}
+
+fn build_policy_assertions(
+    verdict_safe_to_sign: bool,
+    quote_summary: &QuoteSummary,
+    checks: &[SafetyCheck],
+    canonical_payload_sha256: String,
+) -> PolicyAssertions {
+    let checks_total = checks.len();
+    let checks_passed = checks.iter().filter(|c| c.passed).count();
+    let checks_failed = checks_total - checks_passed;
+    let failed_check_ids: Vec<String> = checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| c.id.clone())
+        .collect();
+    let all_checks_passed = checks_total > 0 && checks_failed == 0;
+    let network_parity_verified = checks
+        .iter()
+        .find(|c| c.id == "network_parity")
+        .map(|c| c.passed)
+        .unwrap_or(true);
+    let unilateral_refund_verified = checks.iter().any(|c| {
+        matches!(
+            c.id.as_str(),
+            "unilateral_refund_templates_verified"
+                | "btc_unilateral_csv_refund_verified"
+                | "unilateral_cltv_exit_tx_verified"
+        ) && c.passed
+    });
+    let fee_and_lock_fields_complete = quote_summary.validate().is_ok();
+    PolicyAssertions {
+        safe_to_sign: verdict_safe_to_sign,
+        all_checks_passed,
+        checks_total,
+        checks_passed,
+        checks_failed,
+        failed_check_ids,
+        network_parity_verified,
+        unilateral_refund_verified,
+        fee_and_lock_fields_complete,
+        canonical_payload_sha256,
+    }
 }
 
 impl SafetyReceipt {
     fn from_parts(
-        flow: &'static str,
+        flow: &str,
         network_summary: String,
         lock_address_or_id: String,
         unilateral_exit_summary: String,
-        checks: Vec<SafetyCheck>,
+        quote_summary: QuoteSummary,
+        mut checks: Vec<SafetyCheck>,
         external_risks: Vec<String>,
     ) -> Self {
+        match quote_summary.validate() {
+            Ok(()) => checks.push(SafetyCheck::pass(
+                "quote_summary_complete",
+                format!(
+                    "all-in quote complete: {} {} -> {} {} (miner_fee={} sats, worst_refund_fee={} sats, refund_lock_height={}, eta={})",
+                    quote_summary.send_amount,
+                    quote_summary.send_asset,
+                    quote_summary.receive_amount,
+                    quote_summary.receive_asset,
+                    quote_summary.estimated_miner_fee_sats,
+                    quote_summary.worst_case_refund_fee_sats,
+                    quote_summary.refund_lock_height,
+                    quote_summary.refund_eta_utc
+                ),
+            )),
+            Err(e) => checks.push(SafetyCheck::fail(
+                "quote_summary_complete",
+                format!("fail-closed quote/fee/lock check failed: {e}"),
+            )),
+        }
+        let schema_version = SAFETY_RECEIPT_SCHEMA_VERSION.to_string();
         let verdict_safe_to_sign = !checks.is_empty() && checks.iter().all(|c| c.passed);
-        Self {
+        let hash = compute_safety_receipt_hash(
+            &schema_version,
             flow,
+            verdict_safe_to_sign,
+            &network_summary,
+            &lock_address_or_id,
+            &unilateral_exit_summary,
+            &quote_summary,
+            &checks,
+            &external_risks,
+        );
+        let receipt_hash_sha256 = hex::encode(&hash);
+        let policy_assertions = build_policy_assertions(
+            verdict_safe_to_sign,
+            &quote_summary,
+            &checks,
+            receipt_hash_sha256.clone(),
+        );
+        Self {
+            schema_version,
+            flow: flow.to_string(),
             verdict_safe_to_sign,
             network_summary,
             lock_address_or_id,
             unilateral_exit_summary,
+            quote_summary,
+            policy_assertions,
             checks,
             external_risks,
+            receipt_hash_sha256,
+            signer_pubkey_hex: None,
+            signature_hex: None,
         }
+    }
+
+    /// Update `max_slippage_bps` (e.g. from CLI `--max-slippage-bps`) and recompute canonical hash & assertions.
+    pub fn with_max_slippage_bps(mut self, max_slippage_bps: u32) -> Self {
+        self.quote_summary.max_slippage_bps = max_slippage_bps;
+        if let Some(c) = self.checks.iter_mut().find(|c| c.id == "quote_summary_complete") {
+            match self.quote_summary.validate() {
+                Ok(()) => {
+                    c.passed = true;
+                    c.detail = format!(
+                        "all-in quote complete: {} {} -> {} {} (max_slippage_bps={}, miner_fee={} sats, worst_refund_fee={} sats, refund_lock_height={}, eta={})",
+                        self.quote_summary.send_amount,
+                        self.quote_summary.send_asset,
+                        self.quote_summary.receive_amount,
+                        self.quote_summary.receive_asset,
+                        self.quote_summary.max_slippage_bps,
+                        self.quote_summary.estimated_miner_fee_sats,
+                        self.quote_summary.worst_case_refund_fee_sats,
+                        self.quote_summary.refund_lock_height,
+                        self.quote_summary.refund_eta_utc
+                    );
+                }
+                Err(e) => {
+                    c.passed = false;
+                    c.detail = format!("fail-closed quote/fee/lock check failed: {e}");
+                }
+            }
+        }
+        self.verdict_safe_to_sign = !self.checks.is_empty() && self.checks.iter().all(|c| c.passed);
+        let hash = self.compute_canonical_hash();
+        self.receipt_hash_sha256 = hex::encode(&hash);
+        self.policy_assertions = build_policy_assertions(
+            self.verdict_safe_to_sign,
+            &self.quote_summary,
+            &self.checks,
+            self.receipt_hash_sha256.clone(),
+        );
+        self.signer_pubkey_hex = None;
+        self.signature_hex = None;
+        self
+    }
+
+    pub fn compute_canonical_hash(&self) -> [u8; 32] {
+        compute_safety_receipt_hash(
+            &self.schema_version,
+            &self.flow,
+            self.verdict_safe_to_sign,
+            &self.network_summary,
+            &self.lock_address_or_id,
+            &self.unilateral_exit_summary,
+            &self.quote_summary,
+            &self.checks,
+            &self.external_risks,
+        )
+    }
+
+    /// Sign the canonical receipt payload hash with a BIP-340 Schnorr secret key.
+    pub fn sign_bip340(&mut self, sk: Scalar, aux_rand: &[u8; 32]) -> Result<(), String> {
+        let msg = self.compute_canonical_hash();
+        self.receipt_hash_sha256 = hex::encode(&msg);
+        self.policy_assertions.canonical_payload_sha256 = self.receipt_hash_sha256.clone();
+        let sig = bip340_sign(sk, &msg, aux_rand)?;
+        let pk_xonly = mul_g_ct(sk).x_only_bytes();
+        self.signer_pubkey_hex = Some(hex::encode(&pk_xonly));
+        self.signature_hex = Some(hex::encode(&sig));
+        Ok(())
+    }
+
+    /// Verify the attached BIP-340 Schnorr signature against the recomputed canonical hash.
+    pub fn verify_bip340_signature(&self) -> Result<(), String> {
+        let expected_hash = self.compute_canonical_hash();
+        if self.receipt_hash_sha256 != hex::encode(&expected_hash) {
+            return Err("receipt_hash_sha256 mismatch against recomputed canonical payload".into());
+        }
+        let pk_hex = self
+            .signer_pubkey_hex
+            .as_deref()
+            .ok_or_else(|| "missing signer_pubkey_hex".to_string())?;
+        let sig_hex = self
+            .signature_hex
+            .as_deref()
+            .ok_or_else(|| "missing signature_hex".to_string())?;
+        let pk_bytes = hex::decode(pk_hex).map_err(|e| format!("invalid signer_pubkey_hex: {e}"))?;
+        if pk_bytes.len() != 32 {
+            return Err(format!("signer_pubkey_hex must be 32 bytes, got {}", pk_bytes.len()));
+        }
+        let sig_bytes = hex::decode(sig_hex).map_err(|e| format!("invalid signature_hex: {e}"))?;
+        if sig_bytes.len() != 64 {
+            return Err(format!("signature_hex must be 64 bytes, got {}", sig_bytes.len()));
+        }
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&pk_bytes);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&sig_bytes);
+        if !bip340_verify(&pk, &expected_hash, &sig) {
+            return Err("BIP-340 Schnorr signature verification failed".into());
+        }
+        Ok(())
+    }
+
+    /// Fail-closed validation of schema version, required fee/lock fields, policy assertions,
+    /// canonical hash integrity, and optional BIP-340 signature.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SAFETY_RECEIPT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schema_version '{}' (expected '{}')",
+                self.schema_version, SAFETY_RECEIPT_SCHEMA_VERSION
+            ));
+        }
+        if self.flow.trim().is_empty() {
+            return Err("flow must not be empty".into());
+        }
+        self.quote_summary.validate()?;
+        let recomputed_hash = hex::encode(&self.compute_canonical_hash());
+        if self.receipt_hash_sha256 != recomputed_hash {
+            return Err(format!(
+                "receipt_hash_sha256 mismatch: got '{}', expected '{recomputed_hash}'",
+                self.receipt_hash_sha256
+            ));
+        }
+        let expected_verdict = !self.checks.is_empty() && self.checks.iter().all(|c| c.passed);
+        if self.verdict_safe_to_sign != expected_verdict {
+            return Err("verdict_safe_to_sign inconsistent with checks".into());
+        }
+        let expected_pa = build_policy_assertions(
+            self.verdict_safe_to_sign,
+            &self.quote_summary,
+            &self.checks,
+            recomputed_hash,
+        );
+        if self.policy_assertions != expected_pa {
+            return Err("policy_assertions inconsistent with receipt contents".into());
+        }
+        match (&self.signer_pubkey_hex, &self.signature_hex) {
+            (Some(_), Some(_)) => self.verify_bip340_signature()?,
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "partial signature envelope: both signer_pubkey_hex and signature_hex are required"
+                        .into(),
+                )
+            }
+        }
+        Ok(())
     }
 
     pub fn failed_checks(&self) -> Vec<&SafetyCheck> {
@@ -150,10 +619,29 @@ impl SafetyReceipt {
     /// Render a human-readable terminal safety receipt.
     pub fn render_human(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("=== Mastercoin Pre-Flight Safety Receipt ({}) ===\n", self.flow));
+        out.push_str(&format!(
+            "=== Mastercoin Pre-Flight Safety Receipt ({}, schema v{}) ===\n",
+            self.flow, self.schema_version
+        ));
         out.push_str(&format!("Network:          {}\n", self.network_summary));
         out.push_str(&format!("Lock / Target:    {}\n", self.lock_address_or_id));
-        out.push_str(&format!("Unilateral Exit:  {}\n\n", self.unilateral_exit_summary));
+        out.push_str(&format!("Unilateral Exit:  {}\n", self.unilateral_exit_summary));
+        out.push_str(&format!(
+            "Quote:            {} {} -> {} {} (max slippage: {} bps)\n",
+            self.quote_summary.send_amount,
+            self.quote_summary.send_asset,
+            self.quote_summary.receive_amount,
+            self.quote_summary.receive_asset,
+            self.quote_summary.max_slippage_bps
+        ));
+        out.push_str(&format!(
+            "Fees & Refund:    est_miner={} sats | worst_refund={} sats | lock_height={} | eta={}\n",
+            self.quote_summary.estimated_miner_fee_sats,
+            self.quote_summary.worst_case_refund_fee_sats,
+            self.quote_summary.refund_lock_height,
+            self.quote_summary.refund_eta_utc
+        ));
+        out.push_str(&format!("Receipt SHA-256:  {}\n\n", self.receipt_hash_sha256));
         out.push_str("Invariants:\n");
         for c in &self.checks {
             let tag = if c.passed { "PASS" } else { "FAIL" };
@@ -172,10 +660,14 @@ impl SafetyReceipt {
         out
     }
 
-    /// Render a deterministic, zero-dependency JSON safety receipt for wallet/UI gating.
+    /// Render a deterministic, zero-dependency canonical JSON safety receipt for wallet/UI/agent gating.
     pub fn render_json(&self) -> String {
         let mut out = String::from("{\n");
-        out.push_str(&format!("  \"flow\": \"{}\",\n", json_escape(self.flow)));
+        out.push_str(&format!(
+            "  \"schema_version\": \"{}\",\n",
+            json_escape(&self.schema_version)
+        ));
+        out.push_str(&format!("  \"flow\": \"{}\",\n", json_escape(&self.flow)));
         out.push_str(&format!(
             "  \"verdict_safe_to_sign\": {},\n",
             self.verdict_safe_to_sign
@@ -200,12 +692,96 @@ impl SafetyReceipt {
             "  \"unilateral_exit_summary\": \"{}\",\n",
             json_escape(&self.unilateral_exit_summary)
         ));
+        out.push_str("  \"quote_summary\": {\n");
+        out.push_str(&format!(
+            "    \"send_asset\": \"{}\",\n",
+            json_escape(&self.quote_summary.send_asset)
+        ));
+        out.push_str(&format!(
+            "    \"send_amount\": \"{}\",\n",
+            json_escape(&self.quote_summary.send_amount)
+        ));
+        out.push_str(&format!(
+            "    \"receive_asset\": \"{}\",\n",
+            json_escape(&self.quote_summary.receive_asset)
+        ));
+        out.push_str(&format!(
+            "    \"receive_amount\": \"{}\",\n",
+            json_escape(&self.quote_summary.receive_amount)
+        ));
+        out.push_str(&format!(
+            "    \"max_slippage_bps\": {},\n",
+            self.quote_summary.max_slippage_bps
+        ));
+        out.push_str(&format!(
+            "    \"estimated_miner_fee_sats\": {},\n",
+            self.quote_summary.estimated_miner_fee_sats
+        ));
+        out.push_str(&format!(
+            "    \"worst_case_refund_fee_sats\": {},\n",
+            self.quote_summary.worst_case_refund_fee_sats
+        ));
+        out.push_str(&format!(
+            "    \"refund_lock_height\": {},\n",
+            self.quote_summary.refund_lock_height
+        ));
+        out.push_str(&format!(
+            "    \"refund_eta_utc\": \"{}\"\n",
+            json_escape(&self.quote_summary.refund_eta_utc)
+        ));
+        out.push_str("  },\n");
+        out.push_str("  \"policy_assertions\": {\n");
+        out.push_str(&format!(
+            "    \"safe_to_sign\": {},\n",
+            self.policy_assertions.safe_to_sign
+        ));
+        out.push_str(&format!(
+            "    \"all_checks_passed\": {},\n",
+            self.policy_assertions.all_checks_passed
+        ));
+        out.push_str(&format!(
+            "    \"checks_total\": {},\n",
+            self.policy_assertions.checks_total
+        ));
+        out.push_str(&format!(
+            "    \"checks_passed\": {},\n",
+            self.policy_assertions.checks_passed
+        ));
+        out.push_str(&format!(
+            "    \"checks_failed\": {},\n",
+            self.policy_assertions.checks_failed
+        ));
+        out.push_str("    \"failed_check_ids\": [");
+        for (i, id) in self.policy_assertions.failed_check_ids.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("\"{}\"", json_escape(id)));
+        }
+        out.push_str("],\n");
+        out.push_str(&format!(
+            "    \"network_parity_verified\": {},\n",
+            self.policy_assertions.network_parity_verified
+        ));
+        out.push_str(&format!(
+            "    \"unilateral_refund_verified\": {},\n",
+            self.policy_assertions.unilateral_refund_verified
+        ));
+        out.push_str(&format!(
+            "    \"fee_and_lock_fields_complete\": {},\n",
+            self.policy_assertions.fee_and_lock_fields_complete
+        ));
+        out.push_str(&format!(
+            "    \"canonical_payload_sha256\": \"{}\"\n",
+            json_escape(&self.policy_assertions.canonical_payload_sha256)
+        ));
+        out.push_str("  },\n");
         out.push_str("  \"checks\": [\n");
         for (i, c) in self.checks.iter().enumerate() {
             let comma = if i + 1 < self.checks.len() { "," } else { "" };
             out.push_str(&format!(
                 "    {{\"id\": \"{}\", \"passed\": {}, \"detail\": \"{}\"}}{comma}\n",
-                json_escape(c.id),
+                json_escape(&c.id),
                 c.passed,
                 json_escape(&c.detail)
             ));
@@ -216,8 +792,117 @@ impl SafetyReceipt {
             let comma = if i + 1 < self.external_risks.len() { "," } else { "" };
             out.push_str(&format!("    \"{}\"{comma}\n", json_escape(r)));
         }
-        out.push_str("  ]\n}");
+        out.push_str("  ],\n");
+        out.push_str(&format!(
+            "  \"receipt_hash_sha256\": \"{}\"",
+            json_escape(&self.receipt_hash_sha256)
+        ));
+        if let (Some(ref pk), Some(ref sig)) = (&self.signer_pubkey_hex, &self.signature_hex) {
+            out.push_str(",\n");
+            out.push_str(&format!(
+                "  \"signer_pubkey_hex\": \"{}\",\n",
+                json_escape(pk)
+            ));
+            out.push_str(&format!("  \"signature_hex\": \"{}\"\n", json_escape(sig)));
+        } else {
+            out.push('\n');
+        }
+        out.push('}');
         out
+    }
+
+    /// Deserialize and fail-closed validate a canonical JSON [`SafetyReceipt`].
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let root = parse_json(json)?;
+        let obj = root.as_object("root")?;
+        let schema_version = obj.req_str("schema_version")?;
+        let flow = obj.req_str("flow")?;
+        let verdict_safe_to_sign = obj.req_bool("verdict_safe_to_sign")?;
+        let verdict_str = obj.req_str("verdict")?;
+        let expected_verdict_str = if verdict_safe_to_sign {
+            "SAFE_TO_SIGN"
+        } else {
+            "REFUSE_TO_SIGN"
+        };
+        if verdict_str != expected_verdict_str {
+            return Err(format!(
+                "verdict '{verdict_str}' disagrees with verdict_safe_to_sign={verdict_safe_to_sign}"
+            ));
+        }
+        let network_summary = obj.req_str("network_summary")?;
+        let lock_address_or_id = obj.req_str("lock_address_or_id")?;
+        let unilateral_exit_summary = obj.req_str("unilateral_exit_summary")?;
+
+        let qs_obj = obj.req_obj("quote_summary")?;
+        let quote_summary = QuoteSummary {
+            send_asset: qs_obj.req_str("send_asset")?,
+            send_amount: qs_obj.req_str("send_amount")?,
+            receive_asset: qs_obj.req_str("receive_asset")?,
+            receive_amount: qs_obj.req_str("receive_amount")?,
+            max_slippage_bps: qs_obj.req_u32("max_slippage_bps")?,
+            estimated_miner_fee_sats: qs_obj.req_u64("estimated_miner_fee_sats")?,
+            worst_case_refund_fee_sats: qs_obj.req_u64("worst_case_refund_fee_sats")?,
+            refund_lock_height: qs_obj.req_u32("refund_lock_height")?,
+            refund_eta_utc: qs_obj.req_str("refund_eta_utc")?,
+        };
+
+        let pa_obj = obj.req_obj("policy_assertions")?;
+        let failed_ids_arr = pa_obj.req_arr("failed_check_ids")?;
+        let mut failed_check_ids = Vec::with_capacity(failed_ids_arr.len());
+        for item in failed_ids_arr {
+            failed_check_ids.push(item.as_str("failed_check_ids[]")?.to_string());
+        }
+        let policy_assertions = PolicyAssertions {
+            safe_to_sign: pa_obj.req_bool("safe_to_sign")?,
+            all_checks_passed: pa_obj.req_bool("all_checks_passed")?,
+            checks_total: pa_obj.req_usize("checks_total")?,
+            checks_passed: pa_obj.req_usize("checks_passed")?,
+            checks_failed: pa_obj.req_usize("checks_failed")?,
+            failed_check_ids,
+            network_parity_verified: pa_obj.req_bool("network_parity_verified")?,
+            unilateral_refund_verified: pa_obj.req_bool("unilateral_refund_verified")?,
+            fee_and_lock_fields_complete: pa_obj.req_bool("fee_and_lock_fields_complete")?,
+            canonical_payload_sha256: pa_obj.req_str("canonical_payload_sha256")?,
+        };
+
+        let checks_arr = obj.req_arr("checks")?;
+        let mut checks = Vec::with_capacity(checks_arr.len());
+        for item in checks_arr {
+            let c_obj = item.as_object("checks[]")?;
+            checks.push(SafetyCheck {
+                id: c_obj.req_str("id")?,
+                passed: c_obj.req_bool("passed")?,
+                detail: c_obj.req_str("detail")?,
+            });
+        }
+
+        let risks_arr = obj.req_arr("external_risks")?;
+        let mut external_risks = Vec::with_capacity(risks_arr.len());
+        for item in risks_arr {
+            external_risks.push(item.as_str("external_risks[]")?.to_string());
+        }
+
+        let receipt_hash_sha256 = obj.req_str("receipt_hash_sha256")?;
+        let signer_pubkey_hex = obj.opt_str("signer_pubkey_hex")?;
+        let signature_hex = obj.opt_str("signature_hex")?;
+
+        let receipt = Self {
+            schema_version,
+            flow,
+            verdict_safe_to_sign,
+            network_summary,
+            lock_address_or_id,
+            unilateral_exit_summary,
+            quote_summary,
+            policy_assertions,
+            checks,
+            external_risks,
+            receipt_hash_sha256,
+            signer_pubkey_hex,
+            signature_hex,
+        };
+        receipt.validate()?;
+        Ok(receipt)
     }
 }
 
@@ -739,6 +1424,30 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         "Audit Status: do not commit high-value mainnet funds until pending swap hardening PRs (#873/#810) merge and an independent external security audit completes.".into(),
     ];
 
+    let estimated_miner_fee_sats = input.btc_fee_sats.saturating_add(input.omni_fee_sats);
+    let worst_case_refund_fee_sats = estimated_miner_fee_sats.saturating_mul(2);
+    let refund_lock_height = match input.funding_order {
+        BtcMscFundingOrder::BtcLocksFirst => {
+            if input.btc_csv_blocks == 0 {
+                0
+            } else {
+                input.current_btc_height.saturating_add(input.btc_csv_blocks)
+            }
+        }
+        BtcMscFundingOrder::OmniLocksFirst => input.omni_refund_locktime,
+    };
+    let quote_summary = QuoteSummary {
+        send_asset: "BTC".to_string(),
+        send_amount: input.btc_amount_sats.to_string(),
+        receive_asset: format!("OMNI:PROPERTY:{}", input.omni_property_id),
+        receive_amount: input.omni_property_amount.to_string(),
+        max_slippage_bps: 0,
+        estimated_miner_fee_sats,
+        worst_case_refund_fee_sats,
+        refund_lock_height,
+        refund_eta_utc: estimate_btc_height_eta_utc(refund_lock_height),
+    };
+
     SafetyReceipt::from_parts(
         "btc-msc-atomic-swap",
         format!("BTC {:?} <-> Omni {:?}", input.btc_network, input.omni_network),
@@ -749,6 +1458,7 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
             (input.btc_csv_blocks as f64) / 6.0,
             input.omni_refund_locktime
         ),
+        quote_summary,
         checks,
         external_risks,
     )
@@ -1277,6 +1987,28 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         "Audit & Deployment Status: MastercoinXmrEvmSwap.sol and mastercoin-swap have NOT yet completed an independent third-party mainnet audit; verify exact Arbiscan/Sourcify bytecode before real funds.".into(),
     ];
 
+    let receive_asset = match asset_label {
+        Some(lbl) => format!("{lbl} (chain_id={})", input.evm_chain_id),
+        None => format!("ERC20:0x{} (chain_id={})", hex::encode(&input.evm_asset), input.evm_chain_id),
+    };
+    let worst_case_refund_fee_sats = input.btc_fee_sats.saturating_mul(2);
+    let refund_eta_utc = if input.t1_unix > 0 {
+        unix_secs_to_iso8601_utc(input.t1_unix)
+    } else {
+        String::new()
+    };
+    let quote_summary = QuoteSummary {
+        send_asset: "BTC".to_string(),
+        send_amount: input.btc_amount_sats.to_string(),
+        receive_asset,
+        receive_amount: input.evm_amount_atomic.to_string(),
+        max_slippage_bps: 0,
+        estimated_miner_fee_sats: input.btc_fee_sats,
+        worst_case_refund_fee_sats,
+        refund_lock_height: input.csv_btc_blocks,
+        refund_eta_utc,
+    };
+
     SafetyReceipt::from_parts(
         "btc-usdt-arbitrum-atomic-swap",
         format!("BTC {:?} <-> {} (chain_id={})", input.btc_network, chain_name, input.evm_chain_id),
@@ -1288,6 +2020,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             input.t1_unix,
             input.t0_unix
         ),
+        quote_summary,
         checks,
         external_risks,
     )
@@ -1370,6 +2103,8 @@ pub fn verify_shielded_vault_preflight(input: &ShieldedVaultPreflightInput) -> S
 
     // 3. Pre-broadcast ExitPackage & unilateral CLTV ExitTx verification (with CPFP anchor)
     let mut exit_summary = String::from("<unverified>");
+    let mut exit_fee_sats: u64 = 0;
+    let mut exit_lock_height: u32 = vault_opt.as_ref().map(|v| v.cltv_height()).unwrap_or(0);
     if let Some(ref vault) = vault_opt {
         let nullifier = derive_nullifier(&input.note_commitment, &input.vault_outpoint);
         match ExitPackage::new(
@@ -1389,6 +2124,8 @@ pub fn verify_shielded_vault_preflight(input: &ShieldedVaultPreflightInput) -> S
                 ));
                 match build_unilateral_exit(&pkg, input.exit_fee_rate_sat_per_vb, vault.cltv_height()) {
                     Ok(exit_tx) => {
+                        exit_fee_sats = exit_tx.fee_sats;
+                        exit_lock_height = exit_tx.locktime;
                         let op_ok = exit_tx.nullifier_opreturn.len() == 36
                             && &exit_tx.nullifier_opreturn[..4] == EXIT_MARKER
                             && &exit_tx.nullifier_opreturn[4..] == nullifier;
@@ -1461,12 +2198,710 @@ pub fn verify_shielded_vault_preflight(input: &ShieldedVaultPreflightInput) -> S
         "Intra-Epoch Exposure (FORCE-EXIT.md §11.3): received shielded notes carry previous-holder collusion exposure until an L1 vault rotation confirms.".into(),
     ];
 
+    let worst_case_refund_fee_sats = exit_fee_sats.saturating_add(CPFP_ANCHOR_SATS);
+    let quote_summary = QuoteSummary {
+        send_asset: "BTC".to_string(),
+        send_amount: input.denomination_sats.to_string(),
+        receive_asset: "BTC-SHIELDED-VAULT-306".to_string(),
+        receive_amount: input.denomination_sats.to_string(),
+        max_slippage_bps: 0,
+        estimated_miner_fee_sats: exit_fee_sats,
+        worst_case_refund_fee_sats,
+        refund_lock_height: exit_lock_height,
+        refund_eta_utc: estimate_btc_height_eta_utc(exit_lock_height),
+    };
+
     SafetyReceipt::from_parts(
         "shielded-btc-vault-deposit",
         "Bitcoin L1 P2WSH Segregated Vault (#306)".into(),
         spk_hex,
         exit_summary,
+        quote_summary,
         checks,
         external_risks,
     )
+}
+
+// ===========================================================================
+// Flow 4: Opt-In Selective Disclosure Settlement / Tax-Lot Receipt Export
+// ===========================================================================
+
+/// Settlement lifecycle status for an exported tax-lot / proof-of-payment receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettlementStatus {
+    Pending,
+    Locked,
+    Claimed,
+    Refunded,
+    Failed,
+}
+
+impl SettlementStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Locked => "locked",
+            Self::Claimed => "claimed",
+            Self::Refunded => "refunded",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "locked" => Ok(Self::Locked),
+            "claimed" => Ok(Self::Claimed),
+            "refunded" => Ok(Self::Refunded),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!(
+                "invalid settlement status '{other}' (expected pending|locked|claimed|refunded|failed)"
+            )),
+        }
+    }
+}
+
+/// Input parameters for constructing an opt-in selective disclosure [`SettlementReceiptExport`].
+#[derive(Clone, Debug)]
+pub struct SettlementReceiptInput {
+    pub timestamp_utc: String,
+    pub flow: String,
+    pub status: SettlementStatus,
+    pub send_asset_id: String,
+    pub send_amount: String,
+    pub receive_asset_id: String,
+    pub receive_amount: String,
+    pub funding_txid: String,
+    pub settlement_txid: Option<String>,
+    pub lock_hash: String,
+    pub claim_hash: Option<String>,
+    pub miner_fee_sats: u64,
+    pub worst_case_refund_fee_sats: u64,
+    pub refund_lock_height: u32,
+    pub preflight_receipt_hash: Option<String>,
+}
+
+/// Opt-in selective disclosure settlement / tax-lot receipt for exchange ramps and accounting.
+///
+/// Strictly scoped to a single settlement record (`SELECTIVE_DISCLOSURE_SCOPE`): never exports
+/// unrelated wallet history, xpubs, change outputs, or other transactions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlementReceiptExport {
+    pub schema_version: String,
+    pub disclosure_scope: String,
+    pub timestamp_utc: String,
+    pub flow: String,
+    pub status: SettlementStatus,
+    pub send_asset_id: String,
+    pub send_amount: String,
+    pub receive_asset_id: String,
+    pub receive_amount: String,
+    pub funding_txid: String,
+    pub settlement_txid: Option<String>,
+    pub lock_hash: String,
+    pub claim_hash: Option<String>,
+    pub miner_fee_sats: u64,
+    pub worst_case_refund_fee_sats: u64,
+    pub refund_lock_height: u32,
+    pub preflight_receipt_hash: Option<String>,
+    pub record_hash_sha256: String,
+}
+
+impl SettlementReceiptExport {
+    /// Construct and fail-closed validate a single-settlement selective disclosure record.
+    pub fn new(input: SettlementReceiptInput) -> Result<Self, String> {
+        let funding_txid = validate_hex32_str(&input.funding_txid, "funding_txid")?;
+        let settlement_txid = match input.settlement_txid {
+            Some(ref s) if !s.trim().is_empty() => {
+                Some(validate_hex32_str(s, "settlement_txid")?)
+            }
+            _ => None,
+        };
+        let lock_hash = validate_hex32_str(&input.lock_hash, "lock_hash")?;
+        let claim_hash = match input.claim_hash {
+            Some(ref s) if !s.trim().is_empty() => Some(validate_hex32_str(s, "claim_hash")?),
+            _ => None,
+        };
+        let preflight_receipt_hash = match input.preflight_receipt_hash {
+            Some(ref s) if !s.trim().is_empty() => {
+                Some(validate_hex32_str(s, "preflight_receipt_hash")?)
+            }
+            _ => None,
+        };
+
+        let mut rec = Self {
+            schema_version: SAFETY_RECEIPT_SCHEMA_VERSION.to_string(),
+            disclosure_scope: SELECTIVE_DISCLOSURE_SCOPE.to_string(),
+            timestamp_utc: input.timestamp_utc.trim().to_string(),
+            flow: input.flow.trim().to_string(),
+            status: input.status,
+            send_asset_id: input.send_asset_id.trim().to_string(),
+            send_amount: input.send_amount.trim().to_string(),
+            receive_asset_id: input.receive_asset_id.trim().to_string(),
+            receive_amount: input.receive_amount.trim().to_string(),
+            funding_txid,
+            settlement_txid,
+            lock_hash,
+            claim_hash,
+            miner_fee_sats: input.miner_fee_sats,
+            worst_case_refund_fee_sats: input.worst_case_refund_fee_sats,
+            refund_lock_height: input.refund_lock_height,
+            preflight_receipt_hash,
+            record_hash_sha256: String::new(),
+        };
+        rec.record_hash_sha256 = hex::encode(&rec.compute_record_hash());
+        rec.validate()?;
+        Ok(rec)
+    }
+
+    pub fn compute_record_hash(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(b"MCL1SETTLE1\0");
+        push_len_prefixed(&mut buf, self.schema_version.as_bytes());
+        push_len_prefixed(&mut buf, self.disclosure_scope.as_bytes());
+        push_len_prefixed(&mut buf, self.timestamp_utc.as_bytes());
+        push_len_prefixed(&mut buf, self.flow.as_bytes());
+        push_len_prefixed(&mut buf, self.status.as_str().as_bytes());
+        push_len_prefixed(&mut buf, self.send_asset_id.as_bytes());
+        push_len_prefixed(&mut buf, self.send_amount.as_bytes());
+        push_len_prefixed(&mut buf, self.receive_asset_id.as_bytes());
+        push_len_prefixed(&mut buf, self.receive_amount.as_bytes());
+        push_len_prefixed(&mut buf, self.funding_txid.as_bytes());
+        push_len_prefixed(
+            &mut buf,
+            self.settlement_txid.as_deref().unwrap_or("").as_bytes(),
+        );
+        push_len_prefixed(&mut buf, self.lock_hash.as_bytes());
+        push_len_prefixed(
+            &mut buf,
+            self.claim_hash.as_deref().unwrap_or("").as_bytes(),
+        );
+        buf.extend_from_slice(&self.miner_fee_sats.to_be_bytes());
+        buf.extend_from_slice(&self.worst_case_refund_fee_sats.to_be_bytes());
+        buf.extend_from_slice(&self.refund_lock_height.to_be_bytes());
+        push_len_prefixed(
+            &mut buf,
+            self.preflight_receipt_hash.as_deref().unwrap_or("").as_bytes(),
+        );
+        sha256(&buf)
+    }
+
+    /// Fail-closed validation of all required settlement, fee, lock, and integrity fields.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SAFETY_RECEIPT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schema_version '{}' (expected '{}')",
+                self.schema_version, SAFETY_RECEIPT_SCHEMA_VERSION
+            ));
+        }
+        if self.disclosure_scope != SELECTIVE_DISCLOSURE_SCOPE {
+            return Err(format!(
+                "invalid disclosure_scope '{}' (expected '{}')",
+                self.disclosure_scope, SELECTIVE_DISCLOSURE_SCOPE
+            ));
+        }
+        if !is_valid_iso8601_utc(&self.timestamp_utc) {
+            return Err(format!(
+                "timestamp_utc '{}' is missing or not valid ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)",
+                self.timestamp_utc
+            ));
+        }
+        if self.flow.trim().is_empty() {
+            return Err("flow must not be empty".into());
+        }
+        if self.send_asset_id.trim().is_empty() {
+            return Err("send_asset_id must not be empty".into());
+        }
+        validate_positive_decimal_u128(&self.send_amount, "send_amount")?;
+        if self.receive_asset_id.trim().is_empty() {
+            return Err("receive_asset_id must not be empty".into());
+        }
+        validate_positive_decimal_u128(&self.receive_amount, "receive_amount")?;
+        validate_hex32_str(&self.funding_txid, "funding_txid")?;
+        if let Some(ref txid) = self.settlement_txid {
+            validate_hex32_str(txid, "settlement_txid")?;
+        }
+        validate_hex32_str(&self.lock_hash, "lock_hash")?;
+        if let Some(ref ch) = self.claim_hash {
+            validate_hex32_str(ch, "claim_hash")?;
+        }
+        if let Some(ref ph) = self.preflight_receipt_hash {
+            validate_hex32_str(ph, "preflight_receipt_hash")?;
+        }
+        if self.miner_fee_sats == 0 {
+            return Err("miner_fee_sats must be > 0".into());
+        }
+        if self.worst_case_refund_fee_sats == 0 {
+            return Err("worst_case_refund_fee_sats must be > 0".into());
+        }
+        if self.worst_case_refund_fee_sats < self.miner_fee_sats {
+            return Err(format!(
+                "worst_case_refund_fee_sats ({}) < miner_fee_sats ({})",
+                self.worst_case_refund_fee_sats, self.miner_fee_sats
+            ));
+        }
+        if self.refund_lock_height == 0 {
+            return Err("refund_lock_height must be > 0".into());
+        }
+        let expected_hash = hex::encode(&self.compute_record_hash());
+        if self.record_hash_sha256 != expected_hash {
+            return Err(format!(
+                "record_hash_sha256 mismatch: got '{}', expected '{expected_hash}'",
+                self.record_hash_sha256
+            ));
+        }
+        Ok(())
+    }
+
+    /// Render canonical JSON for opt-in selective disclosure / exchange-ramp verification.
+    pub fn render_json(&self) -> String {
+        let opt_json = |v: &Option<String>| match v {
+            Some(s) => format!("\"{}\"", json_escape(s)),
+            None => "null".to_string(),
+        };
+        let mut out = String::from("{\n");
+        out.push_str(&format!(
+            "  \"schema_version\": \"{}\",\n",
+            json_escape(&self.schema_version)
+        ));
+        out.push_str(&format!(
+            "  \"disclosure_scope\": \"{}\",\n",
+            json_escape(&self.disclosure_scope)
+        ));
+        out.push_str(&format!(
+            "  \"timestamp_utc\": \"{}\",\n",
+            json_escape(&self.timestamp_utc)
+        ));
+        out.push_str(&format!("  \"flow\": \"{}\",\n", json_escape(&self.flow)));
+        out.push_str(&format!(
+            "  \"status\": \"{}\",\n",
+            json_escape(self.status.as_str())
+        ));
+        out.push_str(&format!(
+            "  \"send_asset_id\": \"{}\",\n",
+            json_escape(&self.send_asset_id)
+        ));
+        out.push_str(&format!(
+            "  \"send_amount\": \"{}\",\n",
+            json_escape(&self.send_amount)
+        ));
+        out.push_str(&format!(
+            "  \"receive_asset_id\": \"{}\",\n",
+            json_escape(&self.receive_asset_id)
+        ));
+        out.push_str(&format!(
+            "  \"receive_amount\": \"{}\",\n",
+            json_escape(&self.receive_amount)
+        ));
+        out.push_str(&format!(
+            "  \"funding_txid\": \"{}\",\n",
+            json_escape(&self.funding_txid)
+        ));
+        out.push_str(&format!(
+            "  \"settlement_txid\": {},\n",
+            opt_json(&self.settlement_txid)
+        ));
+        out.push_str(&format!(
+            "  \"lock_hash\": \"{}\",\n",
+            json_escape(&self.lock_hash)
+        ));
+        out.push_str(&format!("  \"claim_hash\": {},\n", opt_json(&self.claim_hash)));
+        out.push_str(&format!("  \"miner_fee_sats\": {},\n", self.miner_fee_sats));
+        out.push_str(&format!(
+            "  \"worst_case_refund_fee_sats\": {},\n",
+            self.worst_case_refund_fee_sats
+        ));
+        out.push_str(&format!(
+            "  \"refund_lock_height\": {},\n",
+            self.refund_lock_height
+        ));
+        out.push_str(&format!(
+            "  \"preflight_receipt_hash\": {},\n",
+            opt_json(&self.preflight_receipt_hash)
+        ));
+        out.push_str(&format!(
+            "  \"record_hash_sha256\": \"{}\"\n",
+            json_escape(&self.record_hash_sha256)
+        ));
+        out.push('}');
+        out
+    }
+
+    /// Parse and fail-closed validate a JSON [`SettlementReceiptExport`].
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let root = parse_json(json)?;
+        let obj = root.as_object("root")?;
+        let rec = Self {
+            schema_version: obj.req_str("schema_version")?,
+            disclosure_scope: obj.req_str("disclosure_scope")?,
+            timestamp_utc: obj.req_str("timestamp_utc")?,
+            flow: obj.req_str("flow")?,
+            status: SettlementStatus::parse(&obj.req_str("status")?)?,
+            send_asset_id: obj.req_str("send_asset_id")?,
+            send_amount: obj.req_str("send_amount")?,
+            receive_asset_id: obj.req_str("receive_asset_id")?,
+            receive_amount: obj.req_str("receive_amount")?,
+            funding_txid: obj.req_str("funding_txid")?,
+            settlement_txid: obj.opt_str("settlement_txid")?,
+            lock_hash: obj.req_str("lock_hash")?,
+            claim_hash: obj.opt_str("claim_hash")?,
+            miner_fee_sats: obj.req_u64("miner_fee_sats")?,
+            worst_case_refund_fee_sats: obj.req_u64("worst_case_refund_fee_sats")?,
+            refund_lock_height: obj.req_u32("refund_lock_height")?,
+            preflight_receipt_hash: obj.opt_str("preflight_receipt_hash")?,
+            record_hash_sha256: obj.req_str("record_hash_sha256")?,
+        };
+        rec.validate()?;
+        Ok(rec)
+    }
+
+    /// Canonical CSV header row for tax-lot / accounting export.
+    pub fn csv_header() -> &'static str {
+        "schema_version,disclosure_scope,timestamp_utc,flow,status,send_asset_id,send_amount,receive_asset_id,receive_amount,funding_txid,settlement_txid,lock_hash,claim_hash,miner_fee_sats,worst_case_refund_fee_sats,refund_lock_height,preflight_receipt_hash,record_hash_sha256"
+    }
+
+    /// Render a single RFC-4180 escaped CSV data row (without header).
+    pub fn render_csv_row(&self) -> String {
+        let fields = [
+            csv_escape(&self.schema_version),
+            csv_escape(&self.disclosure_scope),
+            csv_escape(&self.timestamp_utc),
+            csv_escape(&self.flow),
+            csv_escape(self.status.as_str()),
+            csv_escape(&self.send_asset_id),
+            csv_escape(&self.send_amount),
+            csv_escape(&self.receive_asset_id),
+            csv_escape(&self.receive_amount),
+            csv_escape(&self.funding_txid),
+            csv_escape(self.settlement_txid.as_deref().unwrap_or("")),
+            csv_escape(&self.lock_hash),
+            csv_escape(self.claim_hash.as_deref().unwrap_or("")),
+            self.miner_fee_sats.to_string(),
+            self.worst_case_refund_fee_sats.to_string(),
+            self.refund_lock_height.to_string(),
+            csv_escape(self.preflight_receipt_hash.as_deref().unwrap_or("")),
+            csv_escape(&self.record_hash_sha256),
+        ];
+        fields.join(",")
+    }
+
+    /// Render a complete 2-line CSV document (header + single tax-lot row).
+    pub fn render_csv(&self) -> String {
+        format!("{}\n{}\n", Self::csv_header(), self.render_csv_row())
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    let needs_quote = field.contains(',')
+        || field.contains('"')
+        || field.contains('\n')
+        || field.contains('\r');
+    if needs_quote {
+        let escaped = field.replace('"', "\"\"");
+        format!("\"{escaped}\"")
+    } else {
+        field.to_string()
+    }
+}
+
+// ===========================================================================
+// Zero-Dependency Strict JSON Parser (for fail-closed receipt round-trips)
+// ===========================================================================
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Uint(u64),
+    Str(String),
+    Arr(Vec<JsonValue>),
+    Obj(JsonObject),
+}
+
+#[derive(Debug)]
+struct JsonObject {
+    entries: Vec<(String, JsonValue)>,
+}
+
+impl JsonValue {
+    fn as_object(&self, ctx: &str) -> Result<&JsonObject, String> {
+        match self {
+            JsonValue::Obj(o) => Ok(o),
+            _ => Err(format!("expected JSON object for '{ctx}'")),
+        }
+    }
+
+    fn as_str(&self, ctx: &str) -> Result<&str, String> {
+        match self {
+            JsonValue::Str(s) => Ok(s.as_str()),
+            _ => Err(format!("expected JSON string for '{ctx}'")),
+        }
+    }
+}
+
+impl JsonObject {
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn req_str(&self, key: &str) -> Result<String, String> {
+        match self.get(key) {
+            Some(JsonValue::Str(s)) => Ok(s.clone()),
+            Some(_) => Err(format!("field '{key}' must be a JSON string")),
+            None => Err(format!("missing required field '{key}'")),
+        }
+    }
+
+    fn opt_str(&self, key: &str) -> Result<Option<String>, String> {
+        match self.get(key) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::Str(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("field '{key}' must be a JSON string or null")),
+        }
+    }
+
+    fn req_bool(&self, key: &str) -> Result<bool, String> {
+        match self.get(key) {
+            Some(JsonValue::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("field '{key}' must be a JSON boolean")),
+            None => Err(format!("missing required field '{key}'")),
+        }
+    }
+
+    fn req_u64(&self, key: &str) -> Result<u64, String> {
+        match self.get(key) {
+            Some(JsonValue::Uint(n)) => Ok(*n),
+            Some(_) => Err(format!("field '{key}' must be an unsigned integer")),
+            None => Err(format!("missing required field '{key}'")),
+        }
+    }
+
+    fn req_u32(&self, key: &str) -> Result<u32, String> {
+        let v = self.req_u64(key)?;
+        u32::try_from(v).map_err(|_| format!("field '{key}' ({v}) overflows u32"))
+    }
+
+    fn req_usize(&self, key: &str) -> Result<usize, String> {
+        let v = self.req_u64(key)?;
+        usize::try_from(v).map_err(|_| format!("field '{key}' ({v}) overflows usize"))
+    }
+
+    fn req_obj(&self, key: &str) -> Result<&JsonObject, String> {
+        match self.get(key) {
+            Some(JsonValue::Obj(o)) => Ok(o),
+            Some(_) => Err(format!("field '{key}' must be a JSON object")),
+            None => Err(format!("missing required field '{key}'")),
+        }
+    }
+
+    fn req_arr(&self, key: &str) -> Result<&[JsonValue], String> {
+        match self.get(key) {
+            Some(JsonValue::Arr(a)) => Ok(a.as_slice()),
+            Some(_) => Err(format!("field '{key}' must be a JSON array")),
+            None => Err(format!("missing required field '{key}'")),
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 32 {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::Str),
+            Some(b't') => self.consume_lit(b"true").map(|()| JsonValue::Bool(true)),
+            Some(b'f') => self.consume_lit(b"false").map(|()| JsonValue::Bool(false)),
+            Some(b'n') => self.consume_lit(b"null").map(|()| JsonValue::Null),
+            Some(b'0'..=b'9') => self.parse_uint().map(JsonValue::Uint),
+            Some(c) => Err(format!("unexpected byte '{}' at offset {}", c as char, self.pos)),
+            None => Err("unexpected end of JSON input".into()),
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_uint(&mut self) -> Result<u64, String> {
+        let start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in integer")?;
+        slice
+            .parse::<u64>()
+            .map_err(|e| format!("invalid unsigned integer '{slice}': {e}"))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at offset {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            } else if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err("unterminated escape sequence".into());
+                }
+                match self.bytes[self.pos] {
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        self.pos += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        self.pos += 1;
+                    }
+                    b'u' => {
+                        self.pos += 1;
+                        if self.pos + 4 > self.bytes.len() {
+                            return Err("truncated \\uXXXX escape".into());
+                        }
+                        let hex_str = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            .map_err(|_| "invalid UTF-8 in \\u escape")?;
+                        let code = u32::from_str_radix(hex_str, 16)
+                            .map_err(|_| format!("invalid \\u escape '{hex_str}'"))?;
+                        let ch = char::from_u32(code)
+                            .ok_or_else(|| format!("invalid Unicode scalar U+{code:04X}"))?;
+                        out.push(ch);
+                        self.pos += 4;
+                    }
+                    other => return Err(format!("unsupported JSON escape '\\{}'", other as char)),
+                }
+            } else {
+                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid UTF-8 in JSON string")?;
+                let ch = s.chars().next().ok_or("unexpected EOF in string")?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Arr(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Obj(JsonObject { entries }));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            if entries.iter().any(|(k, _)| k == &key) {
+                return Err(format!("duplicate JSON object key '{key}'"));
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' after key '{key}' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Obj(JsonObject { entries }));
+                }
+                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+    }
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonParser::new(input);
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("trailing bytes in JSON at offset {}", parser.pos));
+    }
+    Ok(val)
 }
