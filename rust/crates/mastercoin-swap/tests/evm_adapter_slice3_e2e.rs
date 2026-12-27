@@ -56,9 +56,35 @@ impl MockEvmServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = vec![0u8; 65536];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let mut data = Vec::with_capacity(1024);
+                        let mut buf = [0u8; 8192];
+                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        while std::time::Instant::now() < deadline {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    data.extend_from_slice(&buf[..n]);
+                                    if let Some(hdr_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let hdrs = String::from_utf8_lossy(&data[..hdr_end]);
+                                        let content_len = hdrs
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                                            })
+                                            .unwrap_or(0);
+                                        if data.len() >= hdr_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&data).to_string();
                         let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                         let resp_body = handle_evm_rpc(body, &state);
                         let resp = format!(
@@ -67,6 +93,8 @@ impl MockEvmServer {
                             resp_body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));

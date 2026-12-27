@@ -8,10 +8,12 @@
 
 use super::evm_rpc::{
     abi_encode_claim, abi_encode_erc20_allowance, abi_encode_erc20_approve,
-    abi_encode_erc20_balance_of, abi_encode_lock, abi_encode_next_nonce_query, abi_encode_refund,
-    abi_encode_revealed_secret_query, abi_encode_set_ready, abi_encode_swaps_query,
-    compute_evm_swap_id, decode_abi_u128, decode_abi_u64, parse_eth_address, Eip1559Tx,
-    EvmRpcClient, EvmSwapStage, EvmSwapTuple,
+    abi_encode_erc20_balance_of, abi_encode_erc20_decimals, abi_encode_is_blacklisted_usdc,
+    abi_encode_is_blacklisted_usdt, abi_encode_lock, abi_encode_next_nonce_query,
+    abi_encode_paused, abi_encode_refund, abi_encode_revealed_secret_query, abi_encode_set_ready,
+    abi_encode_swaps_query, compute_evm_swap_id, decode_abi_bool, decode_abi_u128, decode_abi_u64,
+    decode_safe_erc20_return, parse_eth_address, Eip1559Tx, EvmRpcClient, EvmSwapStage,
+    EvmSwapTuple,
 };
 use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
@@ -72,6 +74,11 @@ pub const BASE_USDC: [u8; 20] = [
     0x83, 0x35, 0x89, 0xfc, 0xd6, 0xed, 0xb6, 0xe0, 0x8f, 0x4c,
     0x7c, 0x32, 0xd4, 0xf7, 0x1b, 0x54, 0xbd, 0xa0, 0x29, 0x13,
 ];
+/// Canonical L2 Standard Bridged USDT (6 decimals) on Base (`0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2`).
+pub const BASE_USDT: [u8; 20] = [
+    0xfd, 0xe4, 0xc9, 0x6c, 0x85, 0x93, 0x53, 0x6e, 0x31, 0xf2,
+    0x29, 0xea, 0x8f, 0x37, 0xb2, 0xad, 0xa2, 0x69, 0x9b, 0xb2,
+];
 /// Canonical USDT (6 decimals) on Optimism (`0x94b008aA00579c1307B0EF2c499aD98a8ce58e58`).
 pub const OPTIMISM_USDT: [u8; 20] = [
     0x94, 0xb0, 0x08, 0xaa, 0x00, 0x57, 0x9c, 0x13, 0x07, 0xb0,
@@ -88,6 +95,93 @@ pub const ETHEREUM_USDC: [u8; 20] = [
     0x9d, 0x4a, 0x2e, 0x9e, 0xb0, 0xce, 0x36, 0x06, 0xeb, 0x48,
 ];
 
+/// Pinned canonical EVM stablecoin metadata (contract address + decimals + freeze-selector family).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonicalEvmAsset {
+    pub chain_id: u64,
+    pub symbol: &'static str,
+    pub label: &'static str,
+    pub address: [u8; 20],
+    pub decimals: u8,
+    pub is_usdt_family: bool,
+    pub is_usdc_family: bool,
+}
+
+/// Canonical pinned USDT & USDC contracts across Arbitrum One, Base, Ethereum Mainnet, and Optimism.
+pub const CANONICAL_EVM_ASSETS: &[CanonicalEvmAsset] = &[
+    CanonicalEvmAsset {
+        chain_id: 42161,
+        symbol: "USDT",
+        label: "Canonical Arbitrum One USDT (USDT0)",
+        address: ARBITRUM_ONE_USDT,
+        decimals: 6,
+        is_usdt_family: true,
+        is_usdc_family: false,
+    },
+    CanonicalEvmAsset {
+        chain_id: 42161,
+        symbol: "USDC",
+        label: "Canonical Arbitrum One USDC",
+        address: ARBITRUM_ONE_USDC,
+        decimals: 6,
+        is_usdt_family: false,
+        is_usdc_family: true,
+    },
+    CanonicalEvmAsset {
+        chain_id: 8453,
+        symbol: "USDT",
+        label: "Canonical Base Bridged USDT",
+        address: BASE_USDT,
+        decimals: 6,
+        is_usdt_family: true,
+        is_usdc_family: false,
+    },
+    CanonicalEvmAsset {
+        chain_id: 8453,
+        symbol: "USDC",
+        label: "Canonical Base Native USDC",
+        address: BASE_USDC,
+        decimals: 6,
+        is_usdt_family: false,
+        is_usdc_family: true,
+    },
+    CanonicalEvmAsset {
+        chain_id: 1,
+        symbol: "USDT",
+        label: "Canonical Ethereum Mainnet USDT",
+        address: ETHEREUM_USDT,
+        decimals: 6,
+        is_usdt_family: true,
+        is_usdc_family: false,
+    },
+    CanonicalEvmAsset {
+        chain_id: 1,
+        symbol: "USDC",
+        label: "Canonical Ethereum Mainnet USDC",
+        address: ETHEREUM_USDC,
+        decimals: 6,
+        is_usdt_family: false,
+        is_usdc_family: true,
+    },
+    CanonicalEvmAsset {
+        chain_id: 10,
+        symbol: "USDT",
+        label: "Canonical Optimism USDT",
+        address: OPTIMISM_USDT,
+        decimals: 6,
+        is_usdt_family: true,
+        is_usdc_family: false,
+    },
+];
+
+/// Look up pinned canonical asset metadata (including decimals) for `(chain_id, address)`.
+pub fn canonical_evm_asset(chain_id: u64, asset: &[u8; 20]) -> Option<CanonicalEvmAsset> {
+    CANONICAL_EVM_ASSETS
+        .iter()
+        .copied()
+        .find(|a| a.chain_id == chain_id && a.address == *asset)
+}
+
 /// Resolve a human-friendly EVM asset specifier (`"eth"`, `"usdt"`, `"usdc"`, or `"0x..."`)
 /// for `chain_id` into its 20-byte token address (`[0u8; 20]` for native ETH).
 pub fn resolve_evm_asset_address(chain_id: u64, asset_spec: &str) -> Result<[u8; 20], SwapError> {
@@ -96,6 +190,7 @@ pub fn resolve_evm_asset_address(chain_id: u64, asset_spec: &str) -> Result<[u8;
         "eth" | "native" => Ok([0u8; 20]),
         "usdt" | "usdt0" => match chain_id {
             42161 => Ok(ARBITRUM_ONE_USDT),
+            8453 => Ok(BASE_USDT),
             10 => Ok(OPTIMISM_USDT),
             1 => Ok(ETHEREUM_USDT),
             _ => Err(SwapError::InvalidState(format!(
@@ -113,6 +208,70 @@ pub fn resolve_evm_asset_address(chain_id: u64, asset_spec: &str) -> Result<[u8;
         _ => parse_eth_address(trimmed),
     }
 }
+
+/// EIP-1167 minimal proxy runtime bytecode prefix (`363d3d373d3d3d363d73`).
+const EIP1167_MINIMAL_PROXY_PREFIX: &[u8] = &[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
+
+/// Inspect deployed EVM runtime bytecode and fail closed on empty code, EIP-1167 minimal
+/// proxies, or upgradeable/mutable proxy opcodes (`DELEGATECALL` `0xf4`, `CALLCODE` `0xf2`,
+/// `SELFDESTRUCT` `0xff`), properly skipping `PUSH1..PUSH32` (`0x60..=0x7f`) immediate data.
+pub fn detect_proxy_or_mutable_opcodes(runtime_code: &[u8]) -> Result<(), SwapError> {
+    if runtime_code.is_empty() {
+        return Err(SwapError::InvalidProof(
+            "escrow runtime bytecode is empty (EOA or undeployed contract)".into(),
+        ));
+    }
+    if runtime_code.starts_with(EIP1167_MINIMAL_PROXY_PREFIX) {
+        return Err(SwapError::InvalidProof(
+            "refusing EIP-1167 minimal proxy escrow contract (must be immutable bytecode)".into(),
+        ));
+    }
+    let mut pc = 0usize;
+    while pc < runtime_code.len() {
+        let op = runtime_code[pc];
+        match op {
+            0x60..=0x7f => {
+                // PUSH1..PUSH32: skip immediate operand bytes so data bytes are never misread as opcodes.
+                let imm_len = (op - 0x5f) as usize;
+                pc = pc.saturating_add(1 + imm_len);
+                continue;
+            }
+            0xf4 => {
+                return Err(SwapError::InvalidProof(format!(
+                    "refusing upgradeable/proxy escrow bytecode containing DELEGATECALL (0xf4) at offset {pc}"
+                )));
+            }
+            0xf2 => {
+                return Err(SwapError::InvalidProof(format!(
+                    "refusing proxy escrow bytecode containing CALLCODE (0xf2) at offset {pc}"
+                )));
+            }
+            0xff => {
+                return Err(SwapError::InvalidProof(format!(
+                    "refusing mutable escrow bytecode containing SELFDESTRUCT (0xff) at offset {pc}"
+                )));
+            }
+            _ => {
+                pc += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Live ERC-20 freeze/blacklist/pause health snapshot for pre-flight gating.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvmTokenHealth {
+    pub paused: bool,
+    pub depositor_blacklisted: bool,
+    pub recipient_blacklisted: bool,
+    pub escrow_blacklisted: bool,
+    pub decimals: Option<u8>,
+}
+
+/// Maximum tolerated age (30 minutes) of an L2 finalized/safe block header relative to local wall clock
+/// before failing closed on a suspected L2 sequencer outage / stall.
+pub const MAX_EVM_SEQUENCER_STALL_SECS: u64 = 1_800;
 
 pub fn chain_by_id(chain_id: u64) -> Option<EvmChain> {
     SUPPORTED_CHAINS.iter().copied().find(|c| c.chain_id == chain_id)
@@ -298,9 +457,183 @@ impl EvmAdapter {
     }
 
     pub fn query_erc20_balance(&self, token: &[u8; 20], owner: &[u8; 20]) -> Result<u128, SwapError> {
+        self.query_erc20_balance_at(token, owner, "latest")
+    }
+
+    pub fn query_erc20_balance_at(
+        &self,
+        token: &[u8; 20],
+        owner: &[u8; 20],
+        block_tag: &str,
+    ) -> Result<u128, SwapError> {
         let rpc = self.rpc_client();
-        let raw = rpc.eth_call(token, &abi_encode_erc20_balance_of(owner), "latest")?;
+        let raw = rpc.eth_call(token, &abi_encode_erc20_balance_of(owner), block_tag)?;
         decode_abi_u128(&raw)
+    }
+
+    /// Query `decimals()` on an ERC-20 token and verify it matches `expected_decimals`.
+    pub fn verify_erc20_decimals(
+        &self,
+        token: &[u8; 20],
+        expected_decimals: u8,
+        block_tag: &str,
+    ) -> Result<u8, SwapError> {
+        let rpc = self.rpc_client();
+        let raw = rpc.eth_call(token, &abi_encode_erc20_decimals(), block_tag)?;
+        let dec_u64 = decode_abi_u64(&raw)?;
+        if dec_u64 > u8::MAX as u64 {
+            return Err(SwapError::InvalidProof(format!(
+                "ERC-20 0x{} decimals() out of range: {dec_u64}",
+                hex::encode(token)
+            )));
+        }
+        let dec = dec_u64 as u8;
+        if dec != expected_decimals {
+            return Err(SwapError::InvalidProof(format!(
+                "ERC-20 0x{} decimals() = {dec} != pinned expected {expected_decimals}",
+                hex::encode(token)
+            )));
+        }
+        Ok(dec)
+    }
+
+    /// Dry-run an ERC-20 `approve`/`transfer`/`transferFrom` call via `eth_call` using SafeERC20
+    /// return-value semantics (accepts legacy USDT empty return `[]` or ABI `true`; refuses `false`
+    /// or malformed return data).
+    pub fn simulate_safe_erc20_call(
+        &self,
+        token: &[u8; 20],
+        calldata: &[u8],
+        block_tag: &str,
+    ) -> Result<(), SwapError> {
+        let rpc = self.rpc_client();
+        let raw = rpc.eth_call(token, calldata, block_tag)?;
+        decode_safe_erc20_return(&raw)
+    }
+
+    /// Verify exact post-transfer `balanceOf` delta on `account` (blocks fee-on-transfer
+    /// and rebasing short-deposit traps).
+    pub fn verify_erc20_balance_delta(
+        &self,
+        token: &[u8; 20],
+        account: &[u8; 20],
+        balance_before: u128,
+        expected_delta: u128,
+        block_tag: &str,
+    ) -> Result<u128, SwapError> {
+        if *token == [0u8; 20] {
+            return Ok(expected_delta);
+        }
+        let balance_after = self.query_erc20_balance_at(token, account, block_tag)?;
+        let delta = balance_after.saturating_sub(balance_before);
+        if delta != expected_delta {
+            return Err(SwapError::InvalidState(format!(
+                "ERC-20 fee-on-transfer / rebasing short deposit on 0x{}: expected balanceOf delta {expected_delta}, observed {delta} (before={balance_before}, after={balance_after})",
+                hex::encode(token)
+            )));
+        }
+        Ok(delta)
+    }
+
+    /// Verify the escrow contract actually holds at least `expected_min_amount` of `token`
+    /// at `block_tag` (defends against fee-on-transfer or rebasing shortfall).
+    pub fn verify_erc20_escrow_funded(
+        &self,
+        token: &[u8; 20],
+        expected_min_amount: u128,
+        block_tag: &str,
+    ) -> Result<u128, SwapError> {
+        if *token == [0u8; 20] {
+            return Ok(expected_min_amount);
+        }
+        let bal = self.query_erc20_balance_at(token, &self.escrow, block_tag)?;
+        if bal < expected_min_amount {
+            return Err(SwapError::InvalidState(format!(
+                "ERC-20 escrow 0x{} balanceOf ({bal}) < required swap amount ({expected_min_amount}) at '{block_tag}' (fee-on-transfer or underfunded escrow)",
+                hex::encode(&self.escrow)
+            )));
+        }
+        Ok(bal)
+    }
+
+    /// Query a single boolean freeze/pause selector; treats explicit EVM contract revert
+    /// (unsupported selector on another token family) as `Ok(false)` while failing closed on
+    /// `true`, malformed return words, or transport errors.
+    fn query_optional_bool_flag(
+        rpc: &EvmRpcClient,
+        token: &[u8; 20],
+        calldata: &[u8],
+        block_tag: &str,
+    ) -> Result<bool, SwapError> {
+        match rpc.eth_call(token, calldata, block_tag) {
+            Ok(raw) if raw.is_empty() => Ok(false),
+            Ok(raw) => decode_abi_bool(&raw),
+            Err(SwapError::Rpc(msg)) if msg.to_ascii_lowercase().contains("revert") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Pre-flight stablecoin freeze/blacklist/pause check across `paused()`, USDT
+    /// `isBlackListed(address)`, and USDC `isBlacklisted(address)` for `depositor`,
+    /// `recipient`, and `escrow`. Fails closed if the token is paused or ANY party/escrow
+    /// is blacklisted so neither party ever locks BTC against a frozen EVM address.
+    pub fn check_token_freeze_and_pause(
+        &self,
+        token: &[u8; 20],
+        depositor: &[u8; 20],
+        recipient: &[u8; 20],
+        escrow: &[u8; 20],
+        block_tag: &str,
+    ) -> Result<EvmTokenHealth, SwapError> {
+        if *token == [0u8; 20] {
+            return Ok(EvmTokenHealth::default());
+        }
+        let rpc = self.rpc_client();
+        let paused = Self::query_optional_bool_flag(&rpc, token, &abi_encode_paused(), block_tag)?;
+        if paused {
+            return Err(SwapError::InvalidState(format!(
+                "ERC-20 token 0x{} is PAUSED at '{block_tag}'; refusing swap",
+                hex::encode(token)
+            )));
+        }
+        let check_addr = |role: &str, addr: &[u8; 20]| -> Result<(), SwapError> {
+            let usdt_bl = Self::query_optional_bool_flag(
+                &rpc,
+                token,
+                &abi_encode_is_blacklisted_usdt(addr),
+                block_tag,
+            )?;
+            let usdc_bl = Self::query_optional_bool_flag(
+                &rpc,
+                token,
+                &abi_encode_is_blacklisted_usdc(addr),
+                block_tag,
+            )?;
+            if usdt_bl || usdc_bl {
+                return Err(SwapError::InvalidState(format!(
+                    "ERC-20 token 0x{} has BLACKLISTED {role} address 0x{} at '{block_tag}'; refusing swap",
+                    hex::encode(token),
+                    hex::encode(addr)
+                )));
+            }
+            Ok(())
+        };
+        check_addr("depositor", depositor)?;
+        check_addr("recipient", recipient)?;
+        check_addr("escrow", escrow)?;
+
+        let decimals = if let Some(pinned) = canonical_evm_asset(self.chain.chain_id, token) {
+            Some(self.verify_erc20_decimals(token, pinned.decimals, block_tag)?)
+        } else {
+            None
+        };
+        Ok(EvmTokenHealth {
+            paused: false,
+            depositor_blacklisted: false,
+            recipient_blacklisted: false,
+            escrow_blacklisted: false,
+            decimals,
+        })
     }
 
     fn sign_and_send_to_with_nonce(
@@ -485,6 +818,8 @@ impl EvmAdapter {
 
     /// Verify deployed runtime bytecode at `self.escrow` via `eth_getCode`:
     /// - Always fails closed if `self.escrow` has empty bytecode (EOA / undeployed / self-destructed).
+    /// - Always scans opcodes and fails closed on EIP-1167 minimal proxies or `DELEGATECALL` /
+    ///   `CALLCODE` / `SELFDESTRUCT` (refuses upgradeable proxy escrows fail-closed).
     /// - Computes `keccak256(runtime_code)` and, when `self.expected_escrow_code_hash` is pinned,
     ///   fails closed if the on-chain runtime bytecode differs (blocks fake/proxy escrow contracts).
     pub fn verify_escrow_bytecode(&self, block_tag: &str) -> Result<[u8; 32], SwapError> {
@@ -496,6 +831,7 @@ impl EvmAdapter {
                 hex::encode(&self.escrow)
             )));
         }
+        detect_proxy_or_mutable_opcodes(&code)?;
         let code_hash = keccak256(&code);
         if let Some(expected) = self.expected_escrow_code_hash {
             if code_hash != expected {
@@ -544,14 +880,29 @@ impl EvmAdapter {
     }
 
     /// Approve ERC-20 allowance if needed (USDT-safe, monotonic sequential nonces)
-    /// and lock into `MastercoinXmrEvmSwap`.
+    /// and lock into `MastercoinXmrEvmSwap`, after verifying immutable escrow bytecode
+    /// and stablecoin freeze/blacklist/pause/decimals health.
     pub fn fund_erc20_lock_with_approve(
         &self,
         p: &EvmLockParams,
     ) -> Result<(Vec<String>, EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
         self.validate_params(p)?;
-        // Verify escrow bytecode up front before approving or locking any asset.
+        // Verify immutable escrow bytecode up front before approving or locking any asset.
         self.verify_escrow_bytecode("latest")?;
+        // Verify stablecoin is not paused, none of depositor/recipient/escrow are blacklisted,
+        // and canonical decimals() match before approving or locking.
+        let bal_before = if p.asset != [0u8; 20] {
+            self.check_token_freeze_and_pause(
+                &p.asset,
+                &p.depositor,
+                &p.recipient,
+                &self.escrow,
+                "latest",
+            )?;
+            Some(self.query_erc20_balance_at(&p.asset, &self.escrow, "latest")?)
+        } else {
+            None
+        };
         let mut next_nonce = None;
         let approval_txs = if p.asset != [0u8; 20] {
             self.ensure_erc20_allowance_with_nonce(&p.asset, p.amount_atomic, &mut next_nonce)?
@@ -559,26 +910,39 @@ impl EvmAdapter {
             Vec::new()
         };
         let (handle, env) = self.fund_counterparty_lock_with_nonce(p, next_nonce)?;
+        if let Some(before) = bal_before {
+            self.verify_erc20_balance_delta(
+                &p.asset,
+                &self.escrow,
+                before,
+                p.amount_atomic,
+                "latest",
+            )?;
+        }
         Ok((approval_txs, handle, env))
     }
 
     /// Verify an on-chain EVM escrow lock for a direct **same-curve (`secp256k1`)**
-    /// BTC Taproot <-> EVM (Arbitrum USDT / USDC / ETH) swap, enforcing:
+    /// BTC Taproot <-> EVM (Arbitrum/Base/Ethereum USDT / USDC / ETH) swap, enforcing:
     /// - `ethAddr(expected_claim_pt) == p.claim_commitment`
     /// - `ethAddr(expected_refund_pt) == p.refund_commitment`
     /// - canonical `computeSwapId` parity and `eth_chainId` match
-    /// - non-empty deployed escrow bytecode (and pinned `keccak256(runtime_code)` when configured)
+    /// - immutable non-proxy escrow bytecode (and pinned `keccak256(runtime_code)` when configured)
+    /// - ERC-20 not paused, depositor/recipient/escrow not blacklisted, pinned decimals match,
+    ///   and escrow `balanceOf >= p.amount_atomic` (blocks fee-on-transfer/rebasing short deposits)
     /// - finalized (`safe` / `finalized`) block inclusion
+    /// - optional L2 sequencer freshness check when `local_now_unix` is supplied
     /// - **irrevocable claim window (closes `Stage.Pending && now < t0` early-abort theft)**:
     ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0`)
     /// - remaining claim window before `t1` is at least `min_remaining_to_t1_secs`
-    pub fn verify_lock_finalized_same_curve(
+    pub fn verify_lock_finalized_same_curve_at_time(
         &self,
         p: &EvmLockParams,
         h: &EvmLockHandle,
         expected_claim_pt: AffinePoint,
         expected_refund_pt: AffinePoint,
         min_remaining_to_t1_secs: u64,
+        local_now_unix: Option<u64>,
     ) -> Result<VerifiedCounterpartyLock, SwapError> {
         self.validate_params(p)?;
         let expected_claim = commitment_from_secp_point(expected_claim_pt)?;
@@ -608,12 +972,31 @@ impl EvmAdapter {
 
         let tag = self.finality_tag();
         self.verify_escrow_bytecode(tag)?;
+        if p.asset != [0u8; 20] {
+            self.check_token_freeze_and_pause(
+                &p.asset,
+                &p.depositor,
+                &p.recipient,
+                &self.escrow,
+                tag,
+            )?;
+            self.verify_erc20_escrow_funded(&p.asset, p.amount_atomic, tag)?;
+        }
         let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
         if finalized_blk.number < h.lock_block {
             return Err(SwapError::InsufficientConfirmations {
                 have: finalized_blk.number,
                 need: h.lock_block,
             });
+        }
+        if let Some(now_unix) = local_now_unix {
+            let stall_age = now_unix.saturating_sub(finalized_blk.timestamp);
+            if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
+                return Err(SwapError::InvalidState(format!(
+                    "EVM L2 sequencer stall detected: finalized '{tag}' block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s); refusing to lock BTC",
+                    finalized_blk.timestamp, now_unix, MAX_EVM_SEQUENCER_STALL_SECS
+                )));
+            }
         }
         let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
         let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
@@ -628,14 +1011,13 @@ impl EvmAdapter {
                 finalized_blk.timestamp, p.t0
             )));
         }
-        if finalized_blk
-            .timestamp
-            .saturating_add(min_remaining_to_t1_secs)
-            > p.t1
-        {
+        let effective_now = local_now_unix
+            .map(|n| n.max(finalized_blk.timestamp))
+            .unwrap_or(finalized_blk.timestamp);
+        if effective_now.saturating_add(min_remaining_to_t1_secs) > p.t1 {
             return Err(SwapError::InvalidState(format!(
-                "insufficient EVM claim window before t1={} at finalized timestamp {} (need {}s)",
-                p.t1, finalized_blk.timestamp, min_remaining_to_t1_secs
+                "insufficient EVM claim window before t1={} at effective timestamp {} (need {}s)",
+                p.t1, effective_now, min_remaining_to_t1_secs
             )));
         }
 
@@ -649,6 +1031,26 @@ impl EvmAdapter {
             t0_unix_or_height: p.t0,
             t1_unix_or_height: p.t1,
         })
+    }
+
+    /// Convenience wrapper for [`Self::verify_lock_finalized_same_curve_at_time`] without a
+    /// local wall-clock sequencer stall bound.
+    pub fn verify_lock_finalized_same_curve(
+        &self,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        expected_claim_pt: AffinePoint,
+        expected_refund_pt: AffinePoint,
+        min_remaining_to_t1_secs: u64,
+    ) -> Result<VerifiedCounterpartyLock, SwapError> {
+        self.verify_lock_finalized_same_curve_at_time(
+            p,
+            h,
+            expected_claim_pt,
+            expected_refund_pt,
+            min_remaining_to_t1_secs,
+            None,
+        )
     }
 
     /// Reject lock params that do not match this adapter or carry zero /

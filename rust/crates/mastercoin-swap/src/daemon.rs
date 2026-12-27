@@ -4628,6 +4628,21 @@ impl TakerSwapClient {
         }
         let t_secp_pt = parse_secp_compressed(&t_secp)
             .ok_or_else(|| SwapError::Crypto("invalid local t_secp".to_string()))?;
+        // Mandatory mastercoin-preflight (#891) fail-closed gate before signing or locking funds.
+        let preflight = crate::safety_receipt::verify_btc_xmr_preflight(
+            quote.btc_network,
+            quote.xmr_network,
+            quote.btc_amount_sats,
+            params.btc_fee_sats,
+            quote.csv_refund_blocks,
+            &quote.maker_internal_xonly,
+            &quote.maker_refund_xonly,
+            t_secp_pt,
+        );
+        if let Err(e) = preflight.enforce_safe_to_sign() {
+            taker_refund_sk.zeroize();
+            return Err(e);
+        }
         let agg_internal_x = agg_internal_xonly(&quote.maker_internal_xonly, t_secp_pt)
             .ok_or_else(|| SwapError::Crypto("degenerate aggregate internal key".to_string()))?;
         if agg_internal_x == quote.maker_internal_xonly
