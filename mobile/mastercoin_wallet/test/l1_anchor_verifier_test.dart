@@ -178,6 +178,24 @@ void main() {
         () => verifyL1AnchorHex('deadbeef'),
         throwsA(isA<L1AnchorException>()),
       );
+      // Malformed hex with +/- signs or internal whitespace must fail closed
+      final dcanHex = _toHex(_buildDcan());
+      for (final bad in [
+        '-1${dcanHex.substring(2)}',
+        '+1${dcanHex.substring(2)}',
+        ' 1${dcanHex.substring(2)}',
+        '${dcanHex.substring(0, 10)}-1${dcanHex.substring(12)}',
+      ]) {
+        expect(
+          () => verifyL1AnchorHex(bad),
+          throwsA(isA<L1AnchorException>()),
+        );
+      }
+      // Negative nowUnix on MCPR1 must fail closed
+      expect(
+        () => verifyL1AnchorHex(_toHex(_buildMcpr1()), nowUnix: BigInt.from(-1)),
+        throwsA(isA<L1AnchorException>()),
+      );
     });
   });
 
