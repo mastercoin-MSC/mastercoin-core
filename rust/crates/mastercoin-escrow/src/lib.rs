@@ -18,6 +18,7 @@ pub mod commercial_desk;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
+pub mod freebay;
 pub mod funding_policy;
 pub mod multisig;
 pub mod privacy;
@@ -58,6 +59,21 @@ pub use flow::{
     build_settlement_leg, finalize_escrow_spend, next_continuation_outpoint, plan_split_legs,
     sign_escrow_input, txid_of, EscrowFundingResult, EscrowSpendDraft, EscrowTerms, SettlementLeg,
     LOCKTIME_ENABLED_SEQUENCE,
+};
+pub use freebay::{
+    AuctionBook, AuctionResolution, BidOrOfferKind, BidSubmitOutcome, FreebayCategory,
+    FreebayDirectory, FreebayListingKind, FreebaySearchQuery, ItemCondition, ListingLifecycleState,
+    RankedFreebayListing, SignedBidOrOffer, SignedFreebayListing, SignedListingStateUpdate,
+    SignedOfferAcceptance, StateUpdateOutcome, BADGE_ATOMIC_DIGITAL_ZERO_FEE,
+    BADGE_ESCROW_RECOMMENDED, BADGE_TRUSTED_DIRECT_ZERO_FEE, FREEBAY_ACCEPT_DOMAIN,
+    FREEBAY_BID_DOMAIN, FREEBAY_CHECKOUT_MEMO_DOMAIN, FREEBAY_LISTING_DOMAIN,
+    FREEBAY_LISTING_UPDATE_DOMAIN, FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS,
+    MAX_ANTI_SNIPE_EXTEND_SECS, MAX_ANTI_SNIPE_WINDOW_SECS, MAX_ARBITER_FEE_BPS,
+    MAX_AUCTION_EXTENSIONS, MAX_AUCTION_INCREMENT_BPS, MAX_BIDS_PER_AUCTION,
+    MAX_DIRECTORY_LISTINGS, MAX_LISTING_MEDIA_HASHES, MAX_LISTING_SUMMARY_CHARS,
+    MAX_LISTING_TITLE_CHARS, MAX_MILESTONE_TRANCHES, MAX_RAIL_TOKEN_LEN, MAX_SEARCH_KEYWORD_LEN,
+    MAX_SETTLE_ASSET_LEN, MAX_SHIPS_FROM_REGION_CHARS, MAX_TRUSTED_LISTINGS_PER_SELLER,
+    MAX_UNVERIFIED_LISTINGS_PER_SELLER, MIN_AUCTION_INCREMENT_BPS,
 };
 pub use funding_policy::{
     classify_address, classify_script_pubkey, ensure_long_lived_funding_address_allowed,
