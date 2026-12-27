@@ -120,7 +120,9 @@ If you have limited time, attack these three failure classes first — they repr
 
 ---
 
-## 4. Known Open Gates (Out-of-Scope to Re-Report)
+## 4. Known Parked / In-Flight Items (Already Tracked — Critiques of Existing Code/Specs Still Welcome)
+
+To save reviewers from re-reporting work already in flight, the items below are known open gates (all new mainnet consensus features remain parked at `NEVER_ACTIVATED_BLOCK`). **Adversarial critiques of the existing specs and primitives behind them are still welcome:**
 
 - **#751** — Live Signet shielded tx milestone closure (Signet rehearsal is live for testing; mainnet shielded activation remains parked at `NEVER_ACTIVATED_BLOCK`).
 - **#482** — Settlement R1 / SR-2 WOTS+ post-rollback leaf-pin enforcement across bundles (documented, enforcement gate open).

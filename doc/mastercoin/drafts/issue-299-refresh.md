@@ -30,7 +30,7 @@ We are asking independent cryptographers and security researchers for **hostile,
 4. **Plonky3 STARK Soundness & Recursive Batching** (`rust/crates/mastercoin-stark/`): `TransferAir` / `BatchTransferAir` constraints, SAFE Poseidon2 & Fiat-Shamir domain separation, `HidingFriPcs` / `P3A3` recursive verifier cross-binding, and `< p` canonical encoding.
 5. **MCQR / WOTS+ Hash-Based PQ Signatures & `SingleUseStore`** (`rust/crates/mastercoin-wire/`): non-normalizing canonical replay keys, WOTS+ / `HashMerkle` leaf-reuse guards, OS-locked WAL integrity, and network/key-rotation domain separation.
 
-### Known Open Gates (Out-of-Scope to Re-Report)
+### Known Parked / In-Flight Items (Already Tracked — Critiques of Existing Code/Specs Still Welcome)
 
 All new mainnet consensus features remain parked at `NEVER_ACTIVATED_BLOCK`. The following are already tracked as open gates:
 
