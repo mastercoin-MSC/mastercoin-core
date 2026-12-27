@@ -757,6 +757,7 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
     // 4. OG bond delegation (leaf 0) + `pq-verify --mode hash-only --mcqr-root` + pure-SHA256 `bond-revoke` (leaf 1)
     let del_json = run_ok(&[
         "bond-delegate",
+        "--create-pq-registry",
         "--wif-file",
         og_wif_file.to_str().unwrap(),
         "--pq-seed-file",

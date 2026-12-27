@@ -1852,6 +1852,20 @@ fn pin_leaf_before_sign(
     leaf: u32,
     digest: &[u8; 32],
 ) -> Result<(), String> {
+    // The store must be bound to this key's root (#932 B-4): pinning into an
+    // unbound or foreign registry leaves the leaf spendable elsewhere.
+    if store.issuer() != Some(SingleUseStore::pq_root_binding(&kp.root())) {
+        return Err(
+            "SingleUseStore: leaf registry is not bound to this PQ root".to_string(),
+        );
+    }
+    if leaf >= kp.max_signatures() {
+        return Err(format!(
+            "pq_leaf {} >= tree capacity {}",
+            leaf,
+            kp.max_signatures()
+        ));
+    }
     store
         .claim_pin_digest(WotsLeafKey::new(kp.root(), leaf), *digest)
         .map_err(|e| e.to_string())
@@ -1898,13 +1912,40 @@ impl PqIdentityBinding {
         role: WotRole,
         bound_at: u64,
     ) -> Result<Self, String> {
+        // Validate every pure input before pinning either leaf (#932 B-4), so a
+        // rejected rotation never burns a still-usable leaf in the WAL.
+        validate_compressed_pubkey(&identity_pubkey)?;
+        if let Some(sk) = identity_sk {
+            if sk.compressed_pubkey() != identity_pubkey {
+                return Err("identity_sk does not match identity_pubkey".to_string());
+            }
+        }
+        let prev_root = prev_pq_kp.root();
+        let new_root = new_pq_kp.root();
+        if ct_eq_32(&prev_root, &new_root) {
+            return Err("new_pq_kp root must differ from prev_pq_kp root".to_string());
+        }
+        if prev_leaf >= prev_pq_kp.max_signatures() {
+            return Err(format!(
+                "prev_leaf {} >= prev_pq_kp tree capacity {}",
+                prev_leaf,
+                prev_pq_kp.max_signatures()
+            ));
+        }
+        if new_leaf >= new_pq_kp.max_signatures() {
+            return Err(format!(
+                "new_leaf {} >= new_pq_kp tree capacity {}",
+                new_leaf,
+                new_pq_kp.max_signatures()
+            ));
+        }
         let digest = compute_pq_identity_bind_digest(
             1,
             &identity_pubkey,
             role,
             McqrScheme::HashMerkleWotsSha256,
-            &new_pq_kp.root(),
-            Some(&prev_pq_kp.root()),
+            &new_root,
+            Some(&prev_root),
             bound_at,
         );
         pin_leaf_before_sign(prev_store, prev_pq_kp, prev_leaf, &digest)?;
@@ -2221,6 +2262,70 @@ impl PqWotAttestation {
         Ok(att)
     }
 
+    /// Guarded variant of [`Self::create_signed_at_leaf`]: validates every pure
+    /// input, then pins `pq_leaf` in `store` (bound to the issuer key's root,
+    /// synced) before signing (#932 B-1/B-4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf_guarded(
+        store: &SingleUseStore,
+        issuer_pubkey: [u8; 33],
+        issuer_sk: Option<&SecretKey>,
+        issuer_pq_kp: &HashMerkleKeypair,
+        pq_leaf: u32,
+        subject_pubkey: [u8; 33],
+        subject_pq_root: Option<[u8; 32]>,
+        role: WotRole,
+        kind: AttestationKind,
+        issued_at: u64,
+        note_hash: [u8; 32],
+    ) -> Result<Self, String> {
+        if let Some(sk) = issuer_sk {
+            if sk.compressed_pubkey() != issuer_pubkey {
+                return Err("issuer_sk does not match issuer_pubkey".to_string());
+            }
+        }
+        let issuer_pq_root = issuer_pq_kp.root();
+        Self::validate_raw_fields(
+            1,
+            &issuer_pubkey,
+            &issuer_pq_root,
+            &subject_pubkey,
+            subject_pq_root.as_ref(),
+            kind,
+        )?;
+        if pq_leaf >= issuer_pq_kp.max_signatures() {
+            return Err(format!(
+                "pq_leaf {} >= issuer_pq_kp tree capacity {}",
+                pq_leaf,
+                issuer_pq_kp.max_signatures()
+            ));
+        }
+        let digest = compute_pq_attestation_digest(
+            1,
+            &issuer_pubkey,
+            &issuer_pq_root,
+            &subject_pubkey,
+            subject_pq_root.as_ref(),
+            role,
+            kind,
+            issued_at,
+            &note_hash,
+        );
+        pin_leaf_before_sign(store, issuer_pq_kp, pq_leaf, &digest)?;
+        Self::create_signed_at_leaf(
+            issuer_pubkey,
+            issuer_sk,
+            issuer_pq_kp,
+            pq_leaf,
+            subject_pubkey,
+            subject_pq_root,
+            role,
+            kind,
+            issued_at,
+            note_hash,
+        )
+    }
+
     pub fn from_json(raw: &str) -> Result<Self, String> {
         if raw.len() > MAX_PQ_ARTIFACT_JSON_BYTES {
             return Err(format!(
@@ -2436,6 +2541,83 @@ impl BondDelegationProof {
         Ok(proof)
     }
 
+    /// Guarded variant of [`Self::create_signed_at_leaf`]: when a PQ key signs,
+    /// `store` (bound to that key's root) is required and the leaf is pinned
+    /// after full pure-input validation, before signing (#932 B-1/B-4). With
+    /// no PQ key there is no WOTS+ leaf to pin and `store` must be `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf_guarded(
+        store: Option<&SingleUseStore>,
+        network: &str,
+        bond_address: String,
+        bond_sk: &SecretKey,
+        bond_pq: Option<(&HashMerkleKeypair, u32)>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        share_bps: u16,
+        issued_at: u64,
+        expires_at: Option<u64>,
+    ) -> Result<Self, String> {
+        if let Some((kp, leaf)) = bond_pq {
+            let store = store.ok_or_else(|| {
+                "guarded bond delegation with a PQ key requires a leaf registry store"
+                    .to_string()
+            })?;
+            let (canonical_net, _) = canonical_network_tag(network)?;
+            let bond_pubkey = bond_sk.compressed_pubkey();
+            validate_compressed_pubkey(&operator_pubkey)?;
+            let canonical_addr =
+                verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+            if share_bps == 0 || share_bps > FULL_BOND_SHARE_BPS {
+                return Err(format!(
+                    "share_bps {} must be in 1..={}",
+                    share_bps, FULL_BOND_SHARE_BPS
+                ));
+            }
+            if let Some(exp) = expires_at {
+                if exp <= issued_at {
+                    return Err("expires_at must be strictly greater than issued_at".to_string());
+                }
+            }
+            if leaf >= kp.max_signatures() {
+                return Err(format!(
+                    "pq_leaf {} >= bond_pq_kp tree capacity {}",
+                    leaf,
+                    kp.max_signatures()
+                ));
+            }
+            let bond_pq_root = kp.root();
+            let digest = compute_bond_delegation_digest(
+                1,
+                canonical_net,
+                &canonical_addr,
+                &bond_pubkey,
+                Some(&bond_pq_root),
+                &operator_pubkey,
+                role,
+                share_bps,
+                issued_at,
+                expires_at,
+            );
+            pin_leaf_before_sign(store, kp, leaf, &digest)?;
+        } else if store.is_some() {
+            return Err(
+                "leaf registry store given without a PQ key for bond delegation".to_string(),
+            );
+        }
+        Self::create_signed_at_leaf(
+            network,
+            bond_address,
+            bond_sk,
+            bond_pq,
+            operator_pubkey,
+            role,
+            share_bps,
+            issued_at,
+            expires_at,
+        )
+    }
+
     pub fn from_json(raw: &str) -> Result<Self, String> {
         if raw.len() > MAX_PQ_ARTIFACT_JSON_BYTES {
             return Err(format!(
@@ -2620,6 +2802,73 @@ impl BondRevocationProof {
             return Err("internal self-verify failed for BondRevocationProof".to_string());
         }
         Ok(rev)
+    }
+
+    /// Guarded variant of [`Self::create_signed_at_leaf`]: when a PQ key signs,
+    /// `store` (bound to that key's root) is required and the leaf is pinned
+    /// after full pure-input validation, before signing (#932 B-1/B-4). With
+    /// no PQ key there is no WOTS+ leaf to pin and `store` must be `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf_guarded(
+        store: Option<&SingleUseStore>,
+        network: &str,
+        bond_address: String,
+        bond_sk: Option<&SecretKey>,
+        bond_pubkey: [u8; 33],
+        bond_pq: Option<(&HashMerkleKeypair, u32)>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        revoked_at: u64,
+    ) -> Result<Self, String> {
+        if let Some((kp, leaf)) = bond_pq {
+            let store = store.ok_or_else(|| {
+                "guarded bond revocation with a PQ key requires a leaf registry store"
+                    .to_string()
+            })?;
+            validate_compressed_pubkey(&bond_pubkey)?;
+            validate_compressed_pubkey(&operator_pubkey)?;
+            if let Some(sk) = bond_sk {
+                if sk.compressed_pubkey() != bond_pubkey {
+                    return Err("bond_sk does not match bond_pubkey".to_string());
+                }
+            }
+            let (canonical_net, _) = canonical_network_tag(network)?;
+            let canonical_addr =
+                verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+            if leaf >= kp.max_signatures() {
+                return Err(format!(
+                    "pq_leaf {} >= bond_pq_kp tree capacity {}",
+                    leaf,
+                    kp.max_signatures()
+                ));
+            }
+            let bond_pq_root = kp.root();
+            let digest = compute_bond_revocation_digest(
+                1,
+                canonical_net,
+                &canonical_addr,
+                &bond_pubkey,
+                Some(&bond_pq_root),
+                &operator_pubkey,
+                role,
+                revoked_at,
+            );
+            pin_leaf_before_sign(store, kp, leaf, &digest)?;
+        } else if store.is_some() {
+            return Err(
+                "leaf registry store given without a PQ key for bond revocation".to_string(),
+            );
+        }
+        Self::create_signed_at_leaf(
+            network,
+            bond_address,
+            bond_sk,
+            bond_pubkey,
+            bond_pq,
+            operator_pubkey,
+            role,
+            revoked_at,
+        )
     }
 
     pub fn from_json(raw: &str) -> Result<Self, String> {
