@@ -28,6 +28,7 @@ use mastercoin_shielded::wallet_store::{
     MAX_KDF_ROUNDS, MAX_WALLET_FILE_BYTES, MIN_BACKUP_PASSPHRASE_LEN,
 };
 use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
+use mastercoin_record_vault::dispatch_json;
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
 
 const ABI_VERSION: u32 = 1;
@@ -970,6 +971,73 @@ pub extern "C" fn wasm_build_payment_uri(params_json: *const c_char) -> *mut c_c
     wasm_guard(|| build_payment_uri_impl(read_c_str(params_json, "params_json")?))
 }
 
+fn record_vault_call(op: &str, params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| {
+        let input = read_c_str(params_json, "params_json")?;
+        Ok(dispatch_json(op, input))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_record_vault_create_bundle(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("create_record_bundle", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_transfer_record_bundle(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("transfer_record_bundle", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_record_bundle_transfer(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("verify_record_bundle_transfer", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_delete_record_bundle(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("delete_record_bundle", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_place_legal_hold(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("place_legal_hold", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_sign_legal_release(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("sign_legal_release", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_grant_agent_read(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("grant_agent_read", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_agent_claim(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("verify_agent_claim", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_revoke_agent_read(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("revoke_agent_read", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_issue_loyalty_pass(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("issue_loyalty_pass", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_loyalty_pass(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("verify_loyalty_pass", params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_redeem_perk(params_json: *const c_char) -> *mut c_char {
+    record_vault_call("redeem_perk", params_json)
+}
+
 #[no_mangle]
 pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char {
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
@@ -1310,5 +1378,71 @@ mod tests {
         )
         .is_err());
         assert!(estimate_send_impl(r#"{"rail":"public_l1","fee_rate_sat_vb":0}"#).is_err());
+    }
+
+    fn extract_json_object_after<'a>(json: &'a str, key: &str) -> &'a str {
+        let needle = format!("\"{key}\":");
+        let start = json.find(&needle).expect("key") + needle.len();
+        let bytes = json.as_bytes();
+        assert_eq!(bytes[start], b'{');
+        let mut depth = 0i32;
+        for (i, b) in bytes[start..].iter().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &json[start..start + i + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated object for {key}");
+    }
+
+    #[test]
+    fn wasm_record_vault_create_transfer_and_legal_hold_fence() {
+        let owner = "11".repeat(32);
+        let buyer = "44".repeat(32);
+        let authority = "66".repeat(32);
+        let create = CString::new(format!(
+            r#"{{"owner_sk_hex":"{owner}","created_unix":1700000000,"entropy_hex":"{}","dek_hex":"{}","records":[{{"record_id":"ins-1","kind":"insurance","fields":{{"insurance.active_through":"2027-12-31"}}}}]}}"#,
+            "22".repeat(32),
+            "33".repeat(32)
+        ))
+        .unwrap();
+        let created = take(wasm_record_vault_create_bundle(create.as_ptr()));
+        assert!(created.contains("\"ok\":true"), "created: {created}");
+        assert!(!created.contains("master_vault_key"));
+        let bundle = extract_json_object_after(&created, "bundle").to_string();
+
+        let transfer = CString::new(format!(
+            r#"{{"bundle":{bundle},"seller_sk_hex":"{owner}","buyer_sk_hex":"{buyer}","now_unix":1700000100,"entropy_hex":"{}"}}"#,
+            "55".repeat(32)
+        ))
+        .unwrap();
+        let transferred = take(wasm_transfer_record_bundle(transfer.as_ptr()));
+        assert!(transferred.contains("\"ok\":true"), "transferred: {transferred}");
+
+        let hold_req = CString::new(format!(
+            r#"{{"bundle":{bundle},"authority_sk_hex":"{authority}","hold_id":"hold-9","placed_unix":1700000050,"reason":"court-order"}}"#
+        ))
+        .unwrap();
+        let held = take(wasm_place_legal_hold(hold_req.as_ptr()));
+        assert!(held.contains("\"ok\":true"), "held: {held}");
+        let held_bundle = extract_json_object_after(&held, "bundle").to_string();
+        let blocked = CString::new(format!(
+            r#"{{"bundle":{held_bundle},"seller_sk_hex":"{owner}","buyer_sk_hex":"{buyer}","now_unix":1700000100,"entropy_hex":"{}"}}"#,
+            "55".repeat(32)
+        ))
+        .unwrap();
+        let denied = take(wasm_transfer_record_bundle(blocked.as_ptr()));
+        assert!(denied.contains("\"ok\":false"), "denied: {denied}");
+        assert!(denied.contains("legal_hold"), "denied: {denied}");
+
+        let dup = CString::new(r#"{"owner_sk_hex":"aa","owner_sk_hex":"bb"}"#).unwrap();
+        let rejected = take(wasm_record_vault_create_bundle(dup.as_ptr()));
+        assert!(rejected.contains("\"ok\":false"), "rejected: {rejected}");
     }
 }

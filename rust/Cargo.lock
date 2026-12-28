@@ -271,6 +271,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-record-vault"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-shielded"
 version = "0.1.0"
 dependencies = [
@@ -333,6 +341,7 @@ dependencies = [
 name = "mastercoin-wasm"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-record-vault",
  "mastercoin-shielded",
  "mastercoin-tx",
  "mastercoin-wire",

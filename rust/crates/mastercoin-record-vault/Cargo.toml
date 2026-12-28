@@ -1,0 +1,11 @@
+[package]
+name = "mastercoin-record-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency Mastercoin Record Vault v1: P2P bundle transfer, permissioned agent reads, and non-security loyalty passes"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }
