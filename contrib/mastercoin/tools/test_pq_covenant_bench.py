@@ -63,15 +63,17 @@ class TestPqCovenantBench(unittest.TestCase):
         self.assertNotEqual(r1, r2)
 
     def test_benchmark_policy_cliffs_and_reductions(self):
-        """Verify 10-of-10 PQ breaks TRUC parent 40k WU and stateless PQ breaks TRUC child 4k WU."""
-        w1 = bench.bench_workload_1_institutional_vault("shrincs_compact")
-        self.assertGreater(w1["vbyte_reduction_factor"], 25.0)
-        self.assertEqual(w1["cases"][1]["vbytes"], 126)
+        """Verify 10-of-10 stateless SHRINCS breaks TRUC parent 40k WU and stateless SHRINCS breaks TRUC child 4k WU."""
+        w1_stateful = bench.bench_workload_1_institutional_vault("shrincs_stateful_q1")
+        w1_stateless = bench.bench_workload_1_institutional_vault("shrincs_stateless")
+        self.assertGreater(w1_stateful["vbyte_reduction_factor"], 4.5)
+        self.assertGreater(w1_stateless["vbyte_reduction_factor"], 35.0)
+        self.assertEqual(w1_stateless["cases"][1]["vbytes"], 126)
 
         w2 = bench.bench_workload_2_bridge_committee_cliff()
         by_name = {c["name"]: c for c in w2["cases"]}
         self.assertFalse(
-            by_name["P2MR 10-of-10 Pre-Signed PQ Committee (shrincs_compact, no covenant)"]["truc_v3_parent_ok"]
+            by_name["P2MR 10-of-10 Pre-Signed PQ Committee (shrincs_stateless, no covenant)"]["truc_v3_parent_ok"]
         )
         self.assertTrue(
             by_name["P2MR + OP_TEMPLATEHASH Keyless Covenant Hop (N=0 committee)"]["truc_v3_parent_ok"]
@@ -82,8 +84,9 @@ class TestPqCovenantBench(unittest.TestCase):
 
         w4 = bench.bench_workload_4_fee_war_truc_cpfp()
         by_prof = {c["pq_fee_input_profile"]: c for c in w4["child_profiles"]}
+        self.assertTrue(by_prof["shrincs_stateful_q1"]["fits_current_truc_4000_wu"])
         self.assertTrue(by_prof["wots_merkle_h6"]["fits_current_truc_4000_wu"])
-        self.assertFalse(by_prof["shrincs_compact"]["fits_current_truc_4000_wu"])
+        self.assertFalse(by_prof["shrincs_stateless"]["fits_current_truc_4000_wu"])
         self.assertFalse(by_prof["slh_dsa_128s"]["fits_current_truc_4000_wu"])
         self.assertTrue(all(c["fits_proposed_pq_truc_12000_wu"] for c in w4["child_profiles"]))
 

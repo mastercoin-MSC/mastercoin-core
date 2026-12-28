@@ -53,22 +53,27 @@ OP_NUMEQUAL = 0x9C
 OP_SHA256 = 0xA8
 OP_TEMPLATEHASH = 0xCE         # BIP-446 (OP_SUCCESS206)
 
-# Signature / key profile byte lengths
+# Signature / key profile byte lengths (exact Waystone t/3789 & BIP-363 SHRINCS specs)
 SCHNORR_SIG_BYTES = 64
 XONLY_PUBKEY_BYTES = 32
-# Shipped in mastercoin-wire::pq_hash (WOTS+-SHA256 HashMerkle at height h=6):
-# 1 (height) + 4 (leaf_idx) + 32 (pub_seed) + 2144 (67 * 32B chains) + 192 (6 * 32B path)
+# BIP-363 SHRINCS stateful minimum (q=1 first leaf, intact local signer state): 548 bytes
+SHRINCS_STATEFUL_Q1_SIG_BYTES = 548
+# Shipped in mastercoin-wire::pq_hash (WOTS+-SHA256 HashMerkle at height h=6): 2,373 bytes
 WOTS_MERKLE_H6_SIG_BYTES = 2_373
-# Compact hash-based PQ signature profile (Waystone SHRINCS target band ~4.2 KiB)
-SHRINCS_COMPACT_SIG_BYTES = 4_200
-# NIST FIPS 205 stateless hash-based signature (SLH-DSA-SHA2-128s exact byte length)
+# BIP-363 SHRINCS stateless signature (mandatory on static-seed restore / multi-device): 5,777 bytes
+SHRINCS_STATELESS_SIG_BYTES = 5_777
+# NIST FIPS 205 stateless hash-based signature (SLH-DSA-SHA2-128s): 7,856 bytes
 SLH_DSA_128S_SIG_BYTES = 7_856
-PQ_PUBKEY_ROOT_BYTES = 32
 
-PQ_PROFILES: Dict[str, int] = {
-    "wots_merkle_h6": WOTS_MERKLE_H6_SIG_BYTES,
-    "shrincs_compact": SHRINCS_COMPACT_SIG_BYTES,
-    "slh_dsa_128s": SLH_DSA_128S_SIG_BYTES,
+# Waystone P2MR CHECKSIGMUX key lengths: 1B type prefix + 48B BIP-363 SHRINCS pk = 49B (32B for WOTS+/SLH root)
+WAYSTONE_SHRINCS_MUX_PK_BYTES = 49
+PQ_HASH_ROOT_PK_BYTES = 32
+
+PQ_PROFILES: Dict[str, Tuple[int, int]] = {
+    "shrincs_stateful_q1": (SHRINCS_STATEFUL_Q1_SIG_BYTES, WAYSTONE_SHRINCS_MUX_PK_BYTES),
+    "wots_merkle_h6": (WOTS_MERKLE_H6_SIG_BYTES, PQ_HASH_ROOT_PK_BYTES),
+    "shrincs_stateless": (SHRINCS_STATELESS_SIG_BYTES, WAYSTONE_SHRINCS_MUX_PK_BYTES),
+    "slh_dsa_128s": (SLH_DSA_128S_SIG_BYTES, PQ_HASH_ROOT_PK_BYTES),
 }
 
 
@@ -245,14 +250,15 @@ def compute_p2mr_ccv_root(script_merkle_root: bytes, state_data: bytes) -> bytes
     return tagged_hash("P2MRContractData", script_merkle_root + sha256(state_data))
 
 
-def build_pq_threshold_script(threshold: int, total: int) -> bytes:
-    """Keyless P2MR script checking `threshold` of `total` 32-byte PQ public roots."""
+def build_pq_threshold_script(threshold: int, total: int, pk_bytes: int = 32) -> bytes:
+    """Keyless P2MR script checking `threshold` of `total` PQ public keys (`pk_bytes` each)."""
     if not (1 <= threshold <= total):
         raise ValueError("invalid threshold/total")
     chunks: List[bytes] = []
     for idx in range(total):
-        pk_root = sha256(f"pq-signer-root-{idx}".encode("utf-8"))
-        chunks.append(push_bytes(pk_root))
+        raw = sha256(f"pq-signer-root-{idx}".encode("utf-8")) + sha256(f"pq-ext-{idx}".encode("utf-8"))
+        pk_blob = raw[:pk_bytes]
+        chunks.append(push_bytes(pk_blob))
         chunks.append(bytes([OP_CHECKSIG if idx == 0 else OP_CHECKSIGADD]))
     # Minimal numeric push for small integers (OP_1..OP_16 or scriptnum)
     if 1 <= threshold <= 16:
@@ -310,15 +316,15 @@ def summarize_tx(name: str, tx: Transaction, tier: str, notes: str) -> CaseResul
     )
 
 
-def bench_workload_1_institutional_vault(sig_profile: str = "shrincs_compact") -> Dict[str, object]:
+def bench_workload_1_institutional_vault(sig_profile: str = "shrincs_stateless") -> Dict[str, object]:
     """Workload 1: Institutional 3-of-5 Cold Vault Reactive PQ Clawback Sweep."""
-    sig_len = PQ_PROFILES[sig_profile]
+    sig_len, pk_len = PQ_PROFILES[sig_profile]
     prev_txid = sha256(b"w1-unvault-staging-utxo")
     cold_pq_dest = TxOut(10_000_000_000, p2mr_spk(sha256(b"institutional-cold-pq-root")))
     anchor_out = TxOut(0, p2a_spk())
 
     # Baseline A: P2MR + 3-of-5 PQ Multisig pre-signed clawback (no covenants)
-    msig_script = build_pq_threshold_script(3, 5)
+    msig_script = build_pq_threshold_script(3, 5, pk_len)
     # 5 witness items for CHECKSIGADD (3 valid sigs, 2 empty vectors) + script + control block (depth 1)
     msig_witness = (
         b"",
@@ -354,13 +360,13 @@ def bench_workload_1_institutional_vault(sig_profile: str = "shrincs_compact") -
         f"P2MR 3-of-5 PQ Multisig Clawback ({sig_profile}, no covenant)",
         tx_no_cov,
         "Tier 3 (SHA-256)",
-        "Requires interactive pre-signing & storing 3 PQ sigs per vault UTXO",
+        "Requires interactive per-UTXO pre-signing & storing 3 PQ sigs per vault UTXO",
     )
     res_cov = summarize_tx(
         "P2MR + OP_TEMPLATEHASH Keyless Clawback + P2A Anchor",
         tx_cov,
         "Tier 3 (SHA-256)",
-        "Zero signatures in emergency sweep; non-interactive; immune to key leak",
+        "Zero signatures in emergency sweep; rebindable across deposits; non-interactive",
     )
     return {
         "workload": "1. Institutional 3-of-5 Cold Vault Reactive Clawback Sweep",
@@ -395,29 +401,34 @@ def bench_workload_2_bridge_committee_cliff() -> Dict[str, object]:
     )
 
     # 2. Post-Quantum P2MR N-of-N without covenants (non-aggregatable hash signatures!)
-    for n_signers in (10, 20):
-        for profile_name, sig_len in (
-            ("shrincs_compact", SHRINCS_COMPACT_SIG_BYTES),
-            ("slh_dsa_128s", SLH_DSA_128S_SIG_BYTES),
-        ):
-            script_n = build_pq_threshold_script(n_signers, n_signers)
-            wit_n = tuple(b"\x33" * sig_len for _ in range(n_signers)) + (
-                script_n,
-                p2mr_control_block(merkle_depth=1),
+    # Includes single-use fresh-key per edge stateful q=1 (548B) AND multi-branch / seed-backup stateless (5,777B)
+    cases_spec = [
+        (10, "shrincs_stateful_q1"),
+        (10, "shrincs_stateless"),
+        (10, "slh_dsa_128s"),
+        (20, "shrincs_stateless"),
+        (20, "slh_dsa_128s"),
+    ]
+    for n_signers, profile_name in cases_spec:
+        sig_len, pk_len = PQ_PROFILES[profile_name]
+        script_n = build_pq_threshold_script(n_signers, n_signers, pk_len)
+        wit_n = tuple(b"\x33" * sig_len for _ in range(n_signers)) + (
+            script_n,
+            p2mr_control_block(merkle_depth=1),
+        )
+        tx_pq_n = Transaction(
+            version=3,
+            inputs=(TxIn(prev_txid, 0, 0xFFFFFFFE, wit_n),),
+            outputs=(assert_out, anchor_out),
+        )
+        cases.append(
+            summarize_tx(
+                f"P2MR {n_signers}-of-{n_signers} Pre-Signed PQ Committee ({profile_name}, no covenant)",
+                tx_pq_n,
+                "Tier 3 (SHA-256)",
+                "Non-aggregatable PQ committee; stateless fallback blows 40k WU TRUC parent cap",
             )
-            tx_pq_n = Transaction(
-                version=3,
-                inputs=(TxIn(prev_txid, 0, 0xFFFFFFFE, wit_n),),
-                outputs=(assert_out, anchor_out),
-            )
-            cases.append(
-                summarize_tx(
-                    f"P2MR {n_signers}-of-{n_signers} Pre-Signed PQ Committee ({profile_name}, no covenant)",
-                    tx_pq_n,
-                    "Tier 3 (SHA-256)",
-                    "Hash-based PQ sigs cannot MuSig2-aggregate; blows TRUC/standardness limits",
-                )
-            )
+        )
 
     # 3. Post-Quantum P2MR + OP_TEMPLATEHASH (N = 0 setup committee!)
     skel = Transaction(
@@ -437,7 +448,7 @@ def bench_workload_2_bridge_committee_cliff() -> Dict[str, object]:
             "P2MR + OP_TEMPLATEHASH Keyless Covenant Hop (N=0 committee)",
             tx_th,
             "Tier 3 (SHA-256)",
-            "Replaces 42-157 KiB PQ committee with 32B SHA-256 template hash & 0 setup trust",
+            "Replaces N-of-N PQ committee with 32B SHA-256 template hash & 0 setup trust",
         )
     )
 
@@ -552,10 +563,11 @@ def bench_workload_4_fee_war_truc_cpfp() -> Dict[str, object]:
     )
 
     # Child CPFP spends: consumes parent's 0-sat P2A anchor (empty witness!) + 1 PQ fee-wallet UTXO
-    fee_wallet_script = push_bytes(sha256(b"fee-sponsor-pq-root")) + bytes([OP_CHECKSIG])
     parent_wu = parent_tx.weight_wu()
     child_profiles: List[Dict[str, object]] = []
-    for profile_name, sig_len in PQ_PROFILES.items():
+    for profile_name, (sig_len, pk_len) in PQ_PROFILES.items():
+        raw_pk = (sha256(b"fee-sponsor-pq-root") + sha256(b"fee-sponsor-ext"))[:pk_len]
+        fee_wallet_script = push_bytes(raw_pk) + bytes([OP_CHECKSIG])
         child_tx = Transaction(
             version=3,
             inputs=(
@@ -575,6 +587,7 @@ def bench_workload_4_fee_war_truc_cpfp() -> Dict[str, object]:
             {
                 "pq_fee_input_profile": profile_name,
                 "sig_bytes": sig_len,
+                "pk_bytes": pk_len,
                 "child_weight_wu": c_wu,
                 "child_vbytes": child_tx.vbytes(),
                 "fits_current_truc_4000_wu": c_wu <= MAX_TRUC_V3_CHILD_WEIGHT_WU,
@@ -596,9 +609,10 @@ def bench_workload_4_fee_war_truc_cpfp() -> Dict[str, object]:
 
 def run_all_benchmarks() -> Dict[str, object]:
     return {
-        "benchmark_suite": "Mastercoin PQ-Covenant & Waystone (P2MR) Evaluation",
+        "benchmark_suite": "Mastercoin PQ-Covenant & Waystone (P2MR / BIP-363 SHRINCS) Evaluation",
         "workloads": [
-            bench_workload_1_institutional_vault("shrincs_compact"),
+            bench_workload_1_institutional_vault("shrincs_stateful_q1"),
+            bench_workload_1_institutional_vault("shrincs_stateless"),
             bench_workload_1_institutional_vault("slh_dsa_128s"),
             bench_workload_2_bridge_committee_cliff(),
             bench_workload_3_omnibus_partial_withdrawal(),
