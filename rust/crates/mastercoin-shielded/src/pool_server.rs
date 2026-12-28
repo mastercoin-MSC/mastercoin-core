@@ -904,7 +904,7 @@ impl ShieldedPoolState {
             self.exit_registry.clone()
         };
         let bind_idx = staged_reg
-            .bind(&commitment, &vault_outpoint, vault.denomination_sats())
+            .bind_vault(&commitment, &vault_outpoint, &vault)
             .map_err(|e| format!("vault bind refused: {e}"))?;
 
         if write_wal {

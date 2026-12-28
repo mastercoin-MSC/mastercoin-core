@@ -818,6 +818,12 @@ impl Drop for SegwitKeyMaterial {
                 unsafe { std::ptr::write_volatile(b, 0) };
             }
         }
+        for tag in &mut self.tags {
+            for b in tag {
+                // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+        }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
