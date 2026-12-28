@@ -157,6 +157,23 @@ void main() {
     expect(find.byKey(const Key('desktop-nav-rail')), findsOneWidget);
     expect(find.byKey(const Key('mobile-nav-bar')), findsNothing);
 
+    // Toggle balance privacy mask -> hides balances behind bullets
+    expect(find.text('•••••• MSC'), findsNothing);
+    await tester.tap(find.byKey(const Key('btn-toggle-balance-privacy')));
+    await tester.pumpAndSettle();
+    expect(find.text('•••••• MSC'), findsWidgets);
+    await tester.tap(find.byKey(const Key('btn-toggle-balance-privacy')));
+    await tester.pumpAndSettle();
+
+    // Jump to Receive tab and verify live payment-request URI QR builder
+    await tester.tap(find.byKey(const Key('btn-home-receive')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('receive-amount-input')), '2.5');
+    await tester.enterText(find.byKey(const Key('receive-memo-input')), 'coffee');
+    await tester.pumpAndSettle();
+    expect(find.text('Copy Payment URI'), findsOneWidget);
+    expect(find.textContaining('amount=2.5'), findsOneWidget);
+
     // Simulate an incoming mastercoin:// deep-link — should jump to Send Studio & pre-fill!
     controller.setPendingPaymentUri(
       'mastercoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?property=1&amount=4.25&message=mac-test',
