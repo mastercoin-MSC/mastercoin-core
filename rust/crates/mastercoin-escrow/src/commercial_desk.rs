@@ -26,8 +26,8 @@ use std::fmt;
 
 use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
 use mastercoin_wire::ductor_anchor::{
-    ductor_merkle_path, ductor_merkle_root, ductor_profile_digest, verify_ductor_merkle_path,
-    DuctorL1Anchor, MAX_DUCTOR_WITNESS_WINDOW,
+    ductor_merkle_path, ductor_merkle_root, ductor_profile_digest, is_canonical_chain_hash,
+    verify_ductor_merkle_path, DuctorL1Anchor, MAX_DUCTOR_WITNESS_WINDOW,
 };
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
@@ -37,8 +37,13 @@ use mastercoin_wire::tx::OutPoint;
 pub const COMMERCIAL_DESK_DOMAIN: &[u8] = b"mastercoin-commercial-desk-v1\0";
 /// Protocol version bound into every typed signature digest.
 pub const COMMERCIAL_DESK_VERSION: u8 = 1;
-/// Witness profile name hashed into Bitcoin L1 `DCAN` `profile_digest` (16 bytes).
+/// Witness profile name hashed into Bitcoin L1 `DCAN` `profile_digest` (16 bytes) for contracts.
 pub const COMMERCIAL_DESK_DCAN_PROFILE: &str = "mastercoin-commercial-desk/v1";
+/// Distinct witness profile name hashed into Bitcoin L1 `DCAN` `profile_digest` for Warranty Passports.
+pub const WARRANTY_PASSPORT_DCAN_PROFILE: &str = "mastercoin-warranty-passport/v1";
+/// Genesis previous chain hash (64 lowercase ASCII zero hex digits) for entry index 0.
+pub const COMMERCIAL_GENESIS_CHAIN_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Maximum retainage percentage in basis points (`5000` bps = `50.00%`).
 pub const MAX_RETAINAGE_BPS: u16 = 5_000;
@@ -347,11 +352,45 @@ pub struct PunchListItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommercialAuditEntry {
+    pub prev_chain_hash_hex: String,
     pub event_id: String,
     pub kind: String,
     pub digest: [u8; 32],
     pub recorded_unix: u64,
+    pub contract_id: String,
+    pub property_vault_id: String,
+    pub property_id: u32,
+    pub vendor_pubkey: [u8; 33],
+    pub customer_pubkey: [u8; 33],
+    pub total_gross_atomic: u64,
+    pub total_net_released_atomic: u64,
+    pub retainage_released: bool,
+    pub open_blocking_punch_items: usize,
     pub chain_hash_hex: String,
+}
+
+impl CommercialAuditEntry {
+    /// Deterministic domain-separated chain hash committing to both the audit event
+    /// and the exact contract snapshot state at the moment the event was recorded.
+    pub fn compute_chain_hash(&self) -> String {
+        let mut pre = Vec::new();
+        pre.extend_from_slice(b"mastercoin-commercial-chain-v1\0");
+        push_lp_str(&mut pre, &self.prev_chain_hash_hex);
+        push_lp_str(&mut pre, &self.event_id);
+        push_lp_str(&mut pre, &self.kind);
+        pre.extend_from_slice(&self.digest);
+        pre.extend_from_slice(&self.recorded_unix.to_be_bytes());
+        push_lp_str(&mut pre, &self.contract_id);
+        push_lp_str(&mut pre, &self.property_vault_id);
+        pre.extend_from_slice(&self.property_id.to_be_bytes());
+        pre.extend_from_slice(&self.vendor_pubkey);
+        pre.extend_from_slice(&self.customer_pubkey);
+        pre.extend_from_slice(&self.total_gross_atomic.to_be_bytes());
+        pre.extend_from_slice(&self.total_net_released_atomic.to_be_bytes());
+        pre.push(u8::from(self.retainage_released));
+        pre.extend_from_slice(&(self.open_blocking_punch_items as u64).to_be_bytes());
+        hex::encode(&sha256(&pre))
+    }
 }
 
 /// Complete Vendor + Customer commercial job contract with milestone draws,
@@ -409,8 +448,10 @@ impl CommercialProjectContract {
         validate_id("contract_id", &contract_id)?;
         validate_id("property_vault_id", &property_vault_id)?;
         validate_desc("vendor_name", &vendor_name)?;
-        if property_id == 0 {
-            return Err(CommercialError::InvalidInput("property_id must be >= 1".into()));
+        if property_id == 0 || created_unix == 0 {
+            return Err(CommercialError::InvalidInput(
+                "property_id and created_unix must be >= 1".into(),
+            ));
         }
         validate_compressed_pubkey(&vendor_pubkey)
             .map_err(|e| CommercialError::InvalidInput(format!("vendor_pubkey: {e}")))?;
@@ -547,7 +588,16 @@ impl CommercialProjectContract {
             audit_log: Vec::new(),
             private_customer_notes: Vec::new(),
         };
-        let init_digest = sha256(contract.contract_id.as_bytes());
+        let mut init_body = Vec::new();
+        push_lp_str(&mut init_body, &contract.contract_id);
+        push_lp_str(&mut init_body, &contract.property_vault_id);
+        init_body.extend_from_slice(&contract.property_id.to_be_bytes());
+        init_body.extend_from_slice(&contract.vendor_pubkey);
+        init_body.extend_from_slice(&contract.customer_pubkey);
+        init_body.extend_from_slice(&contract.retainage_bps.to_be_bytes());
+        init_body.extend_from_slice(&contract.total_gross_atomic.to_be_bytes());
+        init_body.extend_from_slice(&contract.total_retainage_held_atomic.to_be_bytes());
+        let init_digest = typed_digest("commercial_contract/v1", &init_body);
         contract.record_event("contract-created", "commercial_contract/v1", init_digest, created_unix)?;
         Ok(contract)
     }
@@ -579,12 +629,51 @@ impl CommercialProjectContract {
                         "final lien waiver must be signed by vendor_pubkey".into(),
                     ));
                 }
-                if waiver.amount_atomic != self.total_retainage_held_atomic
-                    && waiver.amount_atomic != self.total_gross_atomic
-                {
+                let expected_retainage_match = self.total_retainage_held_atomic > 0
+                    && waiver.amount_atomic == self.total_retainage_held_atomic;
+                if !expected_retainage_match && waiver.amount_atomic != self.total_gross_atomic {
                     return Err(CommercialError::InvalidInput(
                         "final lien waiver amount must cover retainage or full contract total".into(),
                     ));
+                }
+                if waiver.kind == LienWaiverKind::ConditionalFinal {
+                    if self.retainage_released {
+                        return Err(CommercialError::InvalidState(
+                            "cannot submit conditional final waiver after final retainage release"
+                                .into(),
+                        ));
+                    }
+                    if matches!(
+                        self.final_waivers.get(&waiver.claimant_pubkey).map(|w| w.kind),
+                        Some(LienWaiverKind::UnconditionalFinal)
+                    ) {
+                        return Err(CommercialError::InvalidState(
+                            "cannot downgrade unconditional final waiver to conditional".into(),
+                        ));
+                    }
+                } else {
+                    if !self.retainage_released {
+                        return Err(CommercialError::InvalidState(
+                            "unconditional final waiver requires final retainage already released"
+                                .into(),
+                        ));
+                    }
+                    if self.retainage_outpoint.is_none()
+                        || waiver.settlement_outpoint != self.retainage_outpoint
+                    {
+                        return Err(CommercialError::InvalidInput(
+                            "unconditional final waiver settlement_outpoint does not match retainage_outpoint"
+                                .into(),
+                        ));
+                    }
+                    if matches!(
+                        self.final_waivers.get(&waiver.claimant_pubkey).map(|w| w.kind),
+                        Some(LienWaiverKind::UnconditionalFinal)
+                    ) {
+                        return Err(CommercialError::InvalidState(
+                            "unconditional final waiver already recorded".into(),
+                        ));
+                    }
                 }
                 let ev_id = format!("waiver-final-{}", waiver.waiver_id);
                 self.final_waivers.insert(waiver.claimant_pubkey, waiver);
@@ -614,11 +703,30 @@ impl CommercialProjectContract {
                 }
                 let ev_id = format!("waiver-{}", waiver.waiver_id);
                 if waiver.kind == LienWaiverKind::ConditionalProgress {
+                    if ms.status == MilestoneStatus::Released {
+                        return Err(CommercialError::InvalidState(
+                            "cannot submit conditional progress waiver after milestone release"
+                                .into(),
+                        ));
+                    }
                     ms.conditional_waivers.insert(waiver.claimant_pubkey, waiver);
                 } else {
                     if ms.status != MilestoneStatus::Released {
                         return Err(CommercialError::InvalidState(
                             "unconditional progress waiver requires milestone already Released".into(),
+                        ));
+                    }
+                    if ms.settlement_outpoint.is_none()
+                        || waiver.settlement_outpoint != ms.settlement_outpoint
+                    {
+                        return Err(CommercialError::InvalidInput(
+                            "unconditional progress waiver settlement_outpoint does not match milestone settlement_outpoint"
+                                .into(),
+                        ));
+                    }
+                    if ms.unconditional_waivers.contains_key(&waiver.claimant_pubkey) {
+                        return Err(CommercialError::InvalidState(
+                            "unconditional progress waiver already recorded for claimant".into(),
                         ));
                     }
                     ms.unconditional_waivers.insert(waiver.claimant_pubkey, waiver);
@@ -717,13 +825,23 @@ impl CommercialProjectContract {
         let description = description.into();
         validate_id("item_id", &item_id)?;
         validate_desc("description", &description)?;
-        if reported_evidence_hash == [0u8; 32] {
+        if reported_evidence_hash == [0u8; 32] || now_unix == 0 {
             return Err(CommercialError::InvalidInput(
-                "reported_evidence_hash must be non-zero".into(),
+                "reported_evidence_hash and now_unix must be non-zero".into(),
             ));
         }
-        if self.punch_list.len() >= MAX_PUNCH_LIST_ITEMS && !self.punch_list.contains_key(&item_id)
-        {
+        if self.retainage_released && severity == PunchSeverity::Blocking {
+            return Err(CommercialError::InvalidState(
+                "cannot add blocking punch-list item after final retainage has been released"
+                    .into(),
+            ));
+        }
+        if self.punch_list.contains_key(&item_id) {
+            return Err(CommercialError::InvalidState(format!(
+                "punch-list item '{item_id}' already exists and cannot be overwritten"
+            )));
+        }
+        if self.punch_list.len() >= MAX_PUNCH_LIST_ITEMS {
             return Err(CommercialError::InvalidInput(format!(
                 "punch-list item cap ({MAX_PUNCH_LIST_ITEMS}) reached"
             )));
@@ -804,6 +922,16 @@ impl CommercialProjectContract {
             .punch_list
             .get_mut(item_id)
             .ok_or_else(|| CommercialError::PunchItemNotFound(item_id.to_string()))?;
+        if item.status == PunchStatus::CustomerAccepted {
+            return Err(CommercialError::InvalidState(
+                "punch item already accepted by customer".into(),
+            ));
+        }
+        if item.status != PunchStatus::VendorMarkedFixed {
+            return Err(CommercialError::InvalidState(
+                "vendor has not submitted fix evidence yet".into(),
+            ));
+        }
         let fix_hash = item.fix_evidence_hash.ok_or_else(|| {
             CommercialError::InvalidState("vendor has not submitted fix evidence yet".into())
         })?;
@@ -856,9 +984,7 @@ impl CommercialProjectContract {
                 open_count: open_blocking,
             });
         }
-        if self.total_retainage_held_atomic > 0
-            && !self.final_waivers.contains_key(&self.vendor_pubkey)
-        {
+        if !self.final_waivers.contains_key(&self.vendor_pubkey) {
             return Err(CommercialError::LienWaiverRequired {
                 missing_signers: vec![self.vendor_pubkey],
             });
@@ -898,23 +1024,27 @@ impl CommercialProjectContract {
         let prev = self
             .audit_log
             .last()
-            .map(|e| e.chain_hash_hex.as_str())
-            .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
-        let mut pre = Vec::new();
-        pre.extend_from_slice(b"mastercoin-commercial-chain-v1\0");
-        push_lp_str(&mut pre, prev);
-        push_lp_str(&mut pre, event_id);
-        push_lp_str(&mut pre, kind);
-        pre.extend_from_slice(&digest);
-        pre.extend_from_slice(&recorded_unix.to_be_bytes());
-        let chain_hash_hex = hex::encode(&sha256(&pre));
-        self.audit_log.push(CommercialAuditEntry {
+            .map(|e| e.chain_hash_hex.clone())
+            .unwrap_or_else(|| COMMERCIAL_GENESIS_CHAIN_HASH.to_string());
+        let mut entry = CommercialAuditEntry {
+            prev_chain_hash_hex: prev,
             event_id: event_id.to_string(),
             kind: kind.to_string(),
             digest,
             recorded_unix,
-            chain_hash_hex,
-        });
+            contract_id: self.contract_id.clone(),
+            property_vault_id: self.property_vault_id.clone(),
+            property_id: self.property_id,
+            vendor_pubkey: self.vendor_pubkey,
+            customer_pubkey: self.customer_pubkey,
+            total_gross_atomic: self.total_gross_atomic,
+            total_net_released_atomic: self.total_net_released_atomic,
+            retainage_released: self.retainage_released,
+            open_blocking_punch_items: self.open_blocking_punch_count(),
+            chain_hash_hex: String::new(),
+        };
+        entry.chain_hash_hex = entry.compute_chain_hash();
+        self.audit_log.push(entry);
         Ok(())
     }
 
@@ -1049,13 +1179,24 @@ impl CommercialProjectContract {
         }
     }
 
-    /// Generate a zero-PII scoped proof packet for a Lender, Insurer, or Home Buyer.
+    /// Generate an authenticated zero-PII scoped proof packet for a Lender, Insurer, or Home Buyer.
+    ///
+    /// Signed by an anchored contract party (`customer_pubkey` or `vendor_pubkey`) so that
+    /// `audience`, `payload_json`, `entry_index`, `entry_count`, and the historical contract
+    /// snapshot at `entry_index` are all cryptographically bound to the Bitcoin L1 `DCAN` anchor.
     pub fn export_scoped_packet(
         &self,
+        signer_sk: &SecretKey,
         audience: PacketAudience,
         entry_index: usize,
         epoch_seq: u64,
     ) -> Result<ScopedProofPacket, CommercialError> {
+        let signer_pk = signer_sk.compressed_pubkey();
+        if signer_pk != self.customer_pubkey && signer_pk != self.vendor_pubkey {
+            return Err(CommercialError::UnauthorizedSigner(
+                "only customer_pubkey or vendor_pubkey may export scoped proof packets".into(),
+            ));
+        }
         if entry_index >= self.audit_log.len() {
             return Err(CommercialError::DcanAnchorError("entry_index out of bounds".into()));
         }
@@ -1072,36 +1213,76 @@ impl CommercialProjectContract {
                 .encode()
                 .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))?,
         );
-        let entry = &self.audit_log[entry_index];
-        let payload_json = format!(
-            "{{\"schema\":\"mastercoin.scoped-packet/v1\",\"audience\":\"{}\",\"contract_id\":\"{}\",\"property_vault_id\":\"{}\",\"property_id\":{},\"total_gross_atomic\":{},\"total_net_released_atomic\":{},\"retainage_released\":{},\"open_blocking_punch_items\":{},\"event_id\":\"{}\",\"event_kind\":\"{}\",\"dcan_anchor_hex\":\"{}\"}}",
-            audience.as_str(),
-            escape_json(&self.contract_id),
-            escape_json(&self.property_vault_id),
-            self.property_id,
-            self.total_gross_atomic,
-            self.total_net_released_atomic,
-            self.retainage_released,
-            self.open_blocking_punch_count(),
-            escape_json(&entry.event_id),
-            escape_json(&entry.kind),
-            anchor_hex,
-        );
+        let entry = self.audit_log[entry_index].clone();
+        let payload_json = build_scoped_payload_json(audience, &entry, &anchor_hex);
         for secret in &self.private_customer_notes {
             if !secret.is_empty() && payload_json.contains(secret.as_str()) {
                 return Err(CommercialError::PrivacyLeakDetected);
             }
         }
+        let sig_body = scoped_packet_signing_payload(
+            audience,
+            entry_index,
+            self.audit_log.len(),
+            &entry.chain_hash_hex,
+            &anchor_hex,
+            &payload_json,
+        );
+        let (_, packet_signature_der) = sign_typed(signer_sk, "scoped_proof_packet/v1", &sig_body);
         Ok(ScopedProofPacket {
             audience,
             entry_index,
             entry_count: self.audit_log.len(),
             chain_hash_hex: entry.chain_hash_hex.clone(),
+            disclosed_entry: entry,
             audit_path_hex: path,
             anchor_bytes_hex: anchor_hex,
             payload_json,
+            signer_pubkey: signer_pk,
+            packet_signature_der,
         })
     }
+}
+
+fn build_scoped_payload_json(
+    audience: PacketAudience,
+    entry: &CommercialAuditEntry,
+    anchor_hex: &str,
+) -> String {
+    format!(
+        "{{\"schema\":\"mastercoin.scoped-packet/v1\",\"audience\":\"{}\",\"contract_id\":\"{}\",\"property_vault_id\":\"{}\",\"property_id\":{},\"total_gross_atomic\":{},\"total_net_released_atomic\":{},\"retainage_released\":{},\"open_blocking_punch_items\":{},\"event_id\":\"{}\",\"event_kind\":\"{}\",\"recorded_unix\":{},\"dcan_anchor_hex\":\"{}\"}}",
+        audience.as_str(),
+        escape_json(&entry.contract_id),
+        escape_json(&entry.property_vault_id),
+        entry.property_id,
+        entry.total_gross_atomic,
+        entry.total_net_released_atomic,
+        entry.retainage_released,
+        entry.open_blocking_punch_items,
+        escape_json(&entry.event_id),
+        escape_json(&entry.kind),
+        entry.recorded_unix,
+        anchor_hex,
+    )
+}
+
+fn scoped_packet_signing_payload(
+    audience: PacketAudience,
+    entry_index: usize,
+    entry_count: usize,
+    chain_hash_hex: &str,
+    anchor_bytes_hex: &str,
+    payload_json: &str,
+) -> Vec<u8> {
+    let payload_hash = sha256(payload_json.as_bytes());
+    let mut body = Vec::new();
+    push_lp_str(&mut body, audience.as_str());
+    body.extend_from_slice(&(entry_index as u64).to_be_bytes());
+    body.extend_from_slice(&(entry_count as u64).to_be_bytes());
+    push_lp_str(&mut body, chain_hash_hex);
+    push_lp_str(&mut body, anchor_bytes_hex);
+    body.extend_from_slice(&payload_hash);
+    body
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1126,25 +1307,98 @@ pub struct ScopedProofPacket {
     pub audience: PacketAudience,
     pub entry_index: usize,
     pub entry_count: usize,
+    pub disclosed_entry: CommercialAuditEntry,
     pub chain_hash_hex: String,
     pub audit_path_hex: Vec<String>,
     pub anchor_bytes_hex: String,
     pub payload_json: String,
+    pub signer_pubkey: [u8; 33],
+    pub packet_signature_der: Vec<u8>,
 }
 
 pub fn verify_scoped_proof_packet(
     packet: &ScopedProofPacket,
     expected_anchor: &DuctorL1Anchor,
 ) -> Result<(), CommercialError> {
+    expected_anchor
+        .validate()
+        .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))?;
     let raw = hex::decode(&packet.anchor_bytes_hex)
         .map_err(|e| CommercialError::DcanAnchorError(format!("anchor hex: {e}")))?;
     let decoded = DuctorL1Anchor::decode(&raw)
         .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))?;
+    let canonical_anchor_hex = hex::encode(
+        &decoded
+            .encode()
+            .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))?,
+    );
+    if packet.anchor_bytes_hex != canonical_anchor_hex {
+        return Err(CommercialError::DcanAnchorError(
+            "packet anchor_bytes_hex must be canonical lowercase hex".into(),
+        ));
+    }
     if &decoded != expected_anchor {
         return Err(CommercialError::DcanAnchorError(
             "packet DCAN anchor does not match expected L1 anchor".into(),
         ));
     }
+    if decoded.profile_digest != ductor_profile_digest(COMMERCIAL_DESK_DCAN_PROFILE) {
+        return Err(CommercialError::DcanAnchorError(
+            "DCAN anchor profile_digest does not match commercial desk profile".into(),
+        ));
+    }
+    if packet.entry_count != decoded.entry_count as usize {
+        return Err(CommercialError::DcanAnchorError(format!(
+            "packet entry_count ({}) does not match DCAN anchor entry_count ({})",
+            packet.entry_count, decoded.entry_count
+        )));
+    }
+
+    let entry = &packet.disclosed_entry;
+    validate_id("contract_id", &entry.contract_id)?;
+    validate_id("property_vault_id", &entry.property_vault_id)?;
+    validate_id("event_id", &entry.event_id)?;
+    validate_id("kind", &entry.kind)?;
+    if entry.property_id == 0 || entry.recorded_unix == 0 {
+        return Err(CommercialError::DcanAnchorError(
+            "disclosed entry property_id and recorded_unix must be > 0".into(),
+        ));
+    }
+    validate_compressed_pubkey(&entry.vendor_pubkey)
+        .map_err(|e| CommercialError::DcanAnchorError(format!("vendor_pubkey: {e}")))?;
+    validate_compressed_pubkey(&entry.customer_pubkey)
+        .map_err(|e| CommercialError::DcanAnchorError(format!("customer_pubkey: {e}")))?;
+    if entry.vendor_pubkey == entry.customer_pubkey {
+        return Err(CommercialError::DcanAnchorError(
+            "disclosed entry vendor_pubkey and customer_pubkey must be distinct".into(),
+        ));
+    }
+    if !is_canonical_chain_hash(&entry.prev_chain_hash_hex) {
+        return Err(CommercialError::DcanAnchorError(
+            "disclosed entry prev_chain_hash_hex is not canonical lowercase hex".into(),
+        ));
+    }
+    if packet.entry_index == 0 {
+        if entry.prev_chain_hash_hex != COMMERCIAL_GENESIS_CHAIN_HASH {
+            return Err(CommercialError::DcanAnchorError(
+                "entry_index 0 must link to genesis prev_chain_hash_hex".into(),
+            ));
+        }
+    } else if entry.prev_chain_hash_hex == COMMERCIAL_GENESIS_CHAIN_HASH {
+        return Err(CommercialError::DcanAnchorError(
+            "non-genesis entry cannot use genesis prev_chain_hash_hex".into(),
+        ));
+    }
+
+    let recomputed_chain_hash = entry.compute_chain_hash();
+    if entry.chain_hash_hex != recomputed_chain_hash
+        || packet.chain_hash_hex != recomputed_chain_hash
+    {
+        return Err(CommercialError::DcanAnchorError(
+            "disclosed entry snapshot does not hash to packet chain_hash_hex".into(),
+        ));
+    }
+
     let path_refs: Vec<&str> = packet.audit_path_hex.iter().map(|s| s.as_str()).collect();
     verify_ductor_merkle_path(
         packet.entry_index,
@@ -1153,7 +1407,38 @@ pub fn verify_scoped_proof_packet(
         &path_refs,
         &decoded.merkle_root,
     )
-    .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))
+    .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))?;
+
+    let expected_payload =
+        build_scoped_payload_json(packet.audience, entry, &canonical_anchor_hex);
+    if packet.payload_json != expected_payload {
+        return Err(CommercialError::DcanAnchorError(
+            "packet payload_json does not match canonical anchored snapshot and audience".into(),
+        ));
+    }
+
+    if packet.signer_pubkey != entry.customer_pubkey
+        && packet.signer_pubkey != entry.vendor_pubkey
+    {
+        return Err(CommercialError::UnauthorizedSigner(
+            "scoped proof packet signer is not an anchored contract party".into(),
+        ));
+    }
+    let sig_body = scoped_packet_signing_payload(
+        packet.audience,
+        packet.entry_index,
+        packet.entry_count,
+        &packet.chain_hash_hex,
+        &canonical_anchor_hex,
+        &packet.payload_json,
+    );
+    verify_typed(
+        &packet.signer_pubkey,
+        "scoped_proof_packet/v1",
+        &sig_body,
+        &packet.packet_signature_der,
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1238,10 +1523,20 @@ impl WarrantyPassport {
                 "invalid warranty window or zero coverage_terms_digest".into(),
             ));
         }
+        if self.warranties.contains_key(&warranty_id) {
+            return Err(CommercialError::InvalidState(format!(
+                "warranty '{warranty_id}' already registered and cannot be overwritten"
+            )));
+        }
         if self.warranties.len() >= MAX_WARRANTIES_PER_PASSPORT {
             return Err(CommercialError::InvalidInput(format!(
                 "passport warranty cap ({MAX_WARRANTIES_PER_PASSPORT}) reached"
             )));
+        }
+        if self.chain_hashes.len() >= MAX_DUCTOR_WITNESS_WINDOW {
+            return Err(CommercialError::DcanAnchorError(
+                "warranty passport log exceeds MAX_DUCTOR_WITNESS_WINDOW".into(),
+            ));
         }
         let issuer_pk = issuer_sk.compressed_pubkey();
         let mut body = Vec::new();
@@ -1255,6 +1550,7 @@ impl WarrantyPassport {
         let (digest, sig) = sign_typed(issuer_sk, "warranty_register/v1", &body);
         verify_typed(&issuer_pk, "warranty_register/v1", &body, &sig)?;
 
+        let ev_id = format!("warranty-register-{warranty_id}");
         self.warranties.insert(
             warranty_id.clone(),
             WarrantyRecord {
@@ -1269,7 +1565,7 @@ impl WarrantyPassport {
                 claims_fulfilled: 0,
             },
         );
-        self.chain_hashes.push(hex::encode(&digest));
+        self.append_chain_event(&ev_id, "warranty_register/v1", digest, start_unix)?;
         Ok(digest)
     }
 
@@ -1280,27 +1576,55 @@ impl WarrantyPassport {
         warranty_id: &str,
         now_unix: u64,
     ) -> Result<(), CommercialError> {
-        let w = self
-            .warranties
-            .get_mut(warranty_id)
-            .ok_or_else(|| CommercialError::WarrantyNotFound(warranty_id.to_string()))?;
-        if issuer_sk.compressed_pubkey() != w.issuer_pubkey {
-            return Err(CommercialError::UnauthorizedSigner(
-                "only warranty issuer may record claim fulfillment".into(),
+        if self.chain_hashes.len() >= MAX_DUCTOR_WITNESS_WINDOW {
+            return Err(CommercialError::DcanAnchorError(
+                "warranty passport log exceeds MAX_DUCTOR_WITNESS_WINDOW".into(),
             ));
         }
-        if w.status != WarrantyStatus::Active {
-            return Err(CommercialError::WarrantyVoided);
+        let (issuer_pk, next_claims) = {
+            let w = self
+                .warranties
+                .get(warranty_id)
+                .ok_or_else(|| CommercialError::WarrantyNotFound(warranty_id.to_string()))?;
+            if issuer_sk.compressed_pubkey() != w.issuer_pubkey {
+                return Err(CommercialError::UnauthorizedSigner(
+                    "only warranty issuer may record claim fulfillment".into(),
+                ));
+            }
+            if w.status != WarrantyStatus::Active {
+                return Err(CommercialError::WarrantyVoided);
+            }
+            if now_unix < w.start_unix {
+                return Err(CommercialError::InvalidInput(format!(
+                    "warranty claim timestamp ({now_unix}) precedes start_unix ({})",
+                    w.start_unix
+                )));
+            }
+            if now_unix > w.expires_unix {
+                return Err(CommercialError::WarrantyExpired {
+                    now_unix,
+                    expires_unix: w.expires_unix,
+                });
+            }
+            let next_claims = w.claims_fulfilled.checked_add(1).ok_or_else(|| {
+                CommercialError::InvalidState("warranty claims_fulfilled overflow".into())
+            })?;
+            (w.issuer_pubkey, next_claims)
+        };
+        let mut body = Vec::new();
+        push_lp_str(&mut body, &self.property_vault_id);
+        push_lp_str(&mut body, warranty_id);
+        body.extend_from_slice(&issuer_pk);
+        body.extend_from_slice(&next_claims.to_be_bytes());
+        body.extend_from_slice(&now_unix.to_be_bytes());
+        let (digest, sig) = sign_typed(issuer_sk, "warranty_claim/v1", &body);
+        verify_typed(&issuer_pk, "warranty_claim/v1", &body, &sig)?;
+
+        if let Some(w) = self.warranties.get_mut(warranty_id) {
+            w.claims_fulfilled = next_claims;
         }
-        if now_unix > w.expires_unix {
-            return Err(CommercialError::WarrantyExpired {
-                now_unix,
-                expires_unix: w.expires_unix,
-            });
-        }
-        w.claims_fulfilled = w.claims_fulfilled.saturating_add(1);
-        let d = sha256(&[warranty_id.as_bytes(), &now_unix.to_be_bytes()].concat());
-        self.chain_hashes.push(hex::encode(&d));
+        let ev_id = format!("warranty-claim-{warranty_id}-{next_claims}");
+        self.append_chain_event(&ev_id, "warranty_claim/v1", digest, now_unix)?;
         Ok(())
     }
 
@@ -1317,11 +1641,19 @@ impl WarrantyPassport {
                 "only current_owner_pubkey may transfer warranty passport".into(),
             ));
         }
+        if sale_unix == 0 {
+            return Err(CommercialError::InvalidInput("sale_unix must be > 0".into()));
+        }
         validate_compressed_pubkey(&new_owner_pubkey)
             .map_err(|e| CommercialError::InvalidInput(format!("new_owner_pubkey: {e}")))?;
         if new_owner_pubkey == self.current_owner_pubkey {
             return Err(CommercialError::InvalidInput(
                 "new_owner_pubkey must differ from current owner".into(),
+            ));
+        }
+        if self.chain_hashes.len() >= MAX_DUCTOR_WITNESS_WINDOW {
+            return Err(CommercialError::DcanAnchorError(
+                "warranty passport log exceeds MAX_DUCTOR_WITNESS_WINDOW".into(),
             ));
         }
         let mut body = Vec::new();
@@ -1346,11 +1678,42 @@ impl WarrantyPassport {
         }
         self.current_owner_pubkey = new_owner_pubkey;
         self.transfer_count = self.transfer_count.saturating_add(1);
-        self.chain_hashes.push(hex::encode(&digest));
+        let ev_id = format!("passport-transfer-{}", self.transfer_count);
+        self.append_chain_event(&ev_id, "passport_transfer/v1", digest, sale_unix)?;
         Ok((transferred, voided, digest))
     }
 
-    /// Seal the full warranty passport history into a 65-byte Bitcoin L1 `DCAN` anchor.
+    fn append_chain_event(
+        &mut self,
+        event_id: &str,
+        kind: &str,
+        digest: [u8; 32],
+        recorded_unix: u64,
+    ) -> Result<(), CommercialError> {
+        if self.chain_hashes.len() >= MAX_DUCTOR_WITNESS_WINDOW {
+            return Err(CommercialError::DcanAnchorError(
+                "warranty passport log exceeds MAX_DUCTOR_WITNESS_WINDOW".into(),
+            ));
+        }
+        let prev = self
+            .chain_hashes
+            .last()
+            .map(|s| s.as_str())
+            .unwrap_or(COMMERCIAL_GENESIS_CHAIN_HASH);
+        let mut pre = Vec::new();
+        pre.extend_from_slice(b"mastercoin-warranty-passport-chain-v1\0");
+        push_lp_str(&mut pre, prev);
+        push_lp_str(&mut pre, &self.property_vault_id);
+        push_lp_str(&mut pre, event_id);
+        push_lp_str(&mut pre, kind);
+        pre.extend_from_slice(&digest);
+        pre.extend_from_slice(&recorded_unix.to_be_bytes());
+        self.chain_hashes.push(hex::encode(&sha256(&pre)));
+        Ok(())
+    }
+
+    /// Seal the full warranty passport history into a 65-byte Bitcoin L1 `DCAN` anchor
+    /// under `WARRANTY_PASSPORT_DCAN_PROFILE` (domain-separated from commercial contracts).
     pub fn seal_dcan_anchor(&self, epoch_seq: u64) -> Result<DuctorL1Anchor, CommercialError> {
         let refs: Vec<&str> = self.chain_hashes.iter().map(|s| s.as_str()).collect();
         let root = ductor_merkle_root(&refs)
@@ -1359,7 +1722,7 @@ impl WarrantyPassport {
             epoch_seq,
             entry_count: refs.len() as u32,
             merkle_root: root,
-            profile_digest: ductor_profile_digest(COMMERCIAL_DESK_DCAN_PROFILE),
+            profile_digest: ductor_profile_digest(WARRANTY_PASSPORT_DCAN_PROFILE),
         };
         anchor
             .validate()
@@ -1368,21 +1731,42 @@ impl WarrantyPassport {
     }
 }
 
-/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`) and quote RFC-4180 CSV cells.
+/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `|`, leading control/whitespace)
+/// and quote RFC-4180 CSV cells. Control & newline characters are normalized *before* inspecting
+/// the first non-whitespace/non-control character so payloads like `"\n=CMD|..."` cannot bypass.
 pub fn csv_safe_cell(raw: &str) -> String {
-    let trimmed_start = raw.trim_start_matches(' ');
+    let normalized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed_start = normalized.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
+    });
     let needs_neutralize = trimmed_start
         .chars()
         .next()
-        .map(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
-        .unwrap_or(false);
-    let mut safe = if needs_neutralize {
-        format!("'{raw}")
+        .map(|c| matches!(c, '=' | '+' | '-' | '@' | '|'))
+        .unwrap_or(false)
+        || raw.starts_with(['\t', '\r', '\n']);
+    let safe = if needs_neutralize {
+        format!("'{normalized}")
     } else {
-        raw.to_string()
+        normalized
     };
-    safe = safe.replace('\r', " ").replace('\n', " ");
-    if safe.contains(',') || safe.contains('"') || safe.contains('\'') {
+    if safe.contains(',')
+        || safe.contains('"')
+        || safe.contains('\'')
+        || safe.starts_with(' ')
+        || safe.ends_with(' ')
+    {
         format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
         safe
@@ -1628,7 +2012,7 @@ mod tests {
         // Zero-PII Scoped Proof Packet for Lender verifies offline against 65-byte L1 DCAN anchor!
         let anchor = contract.seal_dcan_anchor(12).unwrap();
         let packet = contract
-            .export_scoped_packet(PacketAudience::LenderDraw, 3, 12)
+            .export_scoped_packet(&customer, PacketAudience::LenderDraw, 3, 12)
             .unwrap();
         assert!(!packet.payload_json.contains("GATE-CODE-7741"));
         verify_scoped_proof_packet(&packet, &anchor).unwrap();
@@ -1689,8 +2073,791 @@ mod tests {
             Err(CommercialError::WarrantyVoided)
         );
 
-        // Seals cleanly into 65-byte Bitcoin L1 DCAN anchor
+        // Seals cleanly into 65-byte Bitcoin L1 DCAN anchor under dedicated warranty profile
         let anchor = passport.seal_dcan_anchor(5).unwrap();
         assert_eq!(anchor.encode().unwrap().len(), 65);
+        assert_eq!(
+            anchor.profile_digest,
+            ductor_profile_digest(WARRANTY_PASSPORT_DCAN_PROFILE)
+        );
+        assert_ne!(
+            anchor.profile_digest,
+            ductor_profile_digest(COMMERCIAL_DESK_DCAN_PROFILE)
+        );
+    }
+
+    fn build_two_milestone_contract(
+        vendor: &SecretKey,
+        customer: &SecretKey,
+        retainage_bps: u16,
+    ) -> CommercialProjectContract {
+        let specs = vec![
+            MilestoneSpec {
+                milestone_id: "ms-1".into(),
+                title: "Phase 1".into(),
+                gross_amount_atomic: 4_000_000_000,
+                due_unix: 1_800_050_000,
+                require_lien_waiver: true,
+                splits: vec![],
+            },
+            MilestoneSpec {
+                milestone_id: "ms-2".into(),
+                title: "Phase 2".into(),
+                gross_amount_atomic: 6_000_000_000,
+                due_unix: 1_800_100_000,
+                require_lien_waiver: true,
+                splits: vec![],
+            },
+        ];
+        CommercialProjectContract::create(
+            "job-neg-01",
+            "vault-neg-01",
+            31,
+            "Apex Builders",
+            vendor.compressed_pubkey(),
+            customer.compressed_pubkey(),
+            retainage_bps,
+            specs,
+            1_800_000_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scoped_proof_packet_rejects_payload_audience_entry_count_snapshot_and_profile_tampering() {
+        let vendor = sk(31);
+        let customer = sk(32);
+        let attacker = sk(33);
+
+        let mut contract = build_two_milestone_contract(&vendor, &customer, 1_000);
+        // Add 3 more events so audit_log has exactly 4 entries (entry_count = 4).
+        let w1 = SignedLienWaiver {
+            waiver_id: "lw-1".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract.submit_lien_waiver(w1, 1_800_010_000).unwrap();
+        contract
+            .release_milestone_draw("ms-1", &customer, op(0x41, 0), 1_800_010_005)
+            .unwrap();
+        contract
+            .add_punch_item(
+                &customer,
+                "punch-open-1",
+                "Blocking defect",
+                PunchSeverity::Blocking,
+                sha256(b"defect"),
+                1_800_011_000,
+            )
+            .unwrap();
+        assert_eq!(contract.audit_log.len(), 4);
+
+        // Unauthorized third party cannot export a scoped proof packet.
+        assert!(matches!(
+            contract.export_scoped_packet(&attacker, PacketAudience::LenderDraw, 0, 7),
+            Err(CommercialError::UnauthorizedSigner(_))
+        ));
+
+        let anchor = contract.seal_dcan_anchor(7).unwrap();
+        let valid_packet = contract
+            .export_scoped_packet(&customer, PacketAudience::LenderDraw, 0, 7)
+            .unwrap();
+        verify_scoped_proof_packet(&valid_packet, &anchor).unwrap();
+
+        // Vendor (anchored party) can also export and verify.
+        let vendor_packet = contract
+            .export_scoped_packet(&vendor, PacketAudience::InsurerWarranty, 3, 7)
+            .unwrap();
+        verify_scoped_proof_packet(&vendor_packet, &anchor).unwrap();
+        assert!(vendor_packet.payload_json.contains("\"open_blocking_punch_items\":1"));
+
+        // 1. Overwriting payload_json on entry_index=0 to forge settled/released claims MUST fail.
+        let mut forged_payload = valid_packet.clone();
+        forged_payload.payload_json = forged_payload
+            .payload_json
+            .replace("\"retainage_released\":false", "\"retainage_released\":true")
+            .replace(
+                "\"total_net_released_atomic\":0",
+                "\"total_net_released_atomic\":10000000000",
+            );
+        assert!(matches!(
+            verify_scoped_proof_packet(&forged_payload, &anchor),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+
+        // 2. Mutating disclosed_entry snapshot + matching payload_json MUST fail chain_hash/Merkle check.
+        let mut forged_snapshot = valid_packet.clone();
+        forged_snapshot.disclosed_entry.retainage_released = true;
+        forged_snapshot.disclosed_entry.total_net_released_atomic = 10_000_000_000;
+        forged_snapshot.payload_json = build_scoped_payload_json(
+            forged_snapshot.audience,
+            &forged_snapshot.disclosed_entry,
+            &forged_snapshot.anchor_bytes_hex,
+        );
+        assert!(matches!(
+            verify_scoped_proof_packet(&forged_snapshot, &anchor),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+
+        // 3. Mutating audience alone MUST fail.
+        let mut forged_aud_only = valid_packet.clone();
+        forged_aud_only.audience = PacketAudience::HomeBuyerPassport;
+        assert!(matches!(
+            verify_scoped_proof_packet(&forged_aud_only, &anchor),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+
+        // 4. Mutating BOTH packet.audience AND payload_json "audience" MUST fail ECDSA signature check.
+        let mut forged_aud_both = valid_packet.clone();
+        forged_aud_both.audience = PacketAudience::HomeBuyerPassport;
+        forged_aud_both.payload_json = build_scoped_payload_json(
+            forged_aud_both.audience,
+            &forged_aud_both.disclosed_entry,
+            &forged_aud_both.anchor_bytes_hex,
+        );
+        assert!(matches!(
+            verify_scoped_proof_packet(&forged_aud_both, &anchor),
+            Err(CommercialError::InvalidSignature(_))
+        ));
+
+        // 5. Re-signing mutated audience with an unauthorized attacker key MUST fail UnauthorizedSigner.
+        let mut attacker_signed = forged_aud_both.clone();
+        let sig_body = scoped_packet_signing_payload(
+            attacker_signed.audience,
+            attacker_signed.entry_index,
+            attacker_signed.entry_count,
+            &attacker_signed.chain_hash_hex,
+            &attacker_signed.anchor_bytes_hex,
+            &attacker_signed.payload_json,
+        );
+        let (_, attacker_sig) = sign_typed(&attacker, "scoped_proof_packet/v1", &sig_body);
+        attacker_signed.signer_pubkey = attacker.compressed_pubkey();
+        attacker_signed.packet_signature_der = attacker_sig;
+        assert!(matches!(
+            verify_scoped_proof_packet(&attacker_signed, &anchor),
+            Err(CommercialError::UnauthorizedSigner(_))
+        ));
+
+        // 6. Mutating entry_count from 4 to 3 on entry_index=0 (RFC 9162 split k=2 edge case) MUST fail.
+        let mut forged_count = valid_packet.clone();
+        forged_count.entry_count = 3;
+        assert!(matches!(
+            verify_scoped_proof_packet(&forged_count, &anchor),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+
+        // 7. Wrong profile_digest (e.g., WarrantyPassport DCAN anchor) MUST fail even if expected_anchor matches it.
+        let mut wrong_profile_anchor = anchor.clone();
+        wrong_profile_anchor.profile_digest = ductor_profile_digest(WARRANTY_PASSPORT_DCAN_PROFILE);
+        let wrong_anchor_hex = hex::encode(&wrong_profile_anchor.encode().unwrap());
+        let mut wrong_profile_packet = valid_packet.clone();
+        wrong_profile_packet.anchor_bytes_hex = wrong_anchor_hex.clone();
+        wrong_profile_packet.payload_json = build_scoped_payload_json(
+            wrong_profile_packet.audience,
+            &wrong_profile_packet.disclosed_entry,
+            &wrong_anchor_hex,
+        );
+        assert!(matches!(
+            verify_scoped_proof_packet(&wrong_profile_packet, &wrong_profile_anchor),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+    }
+
+    #[test]
+    fn csv_safe_cell_neutralizes_newline_control_and_whitespace_formula_injection() {
+        let probes = [
+            "\n=CMD|' /C calc'!A0",
+            "\r\n+1+1",
+            "\x0b-2+3",
+            "\x0c@SUM(A1:A2)",
+            "\t|calc",
+            "  \n\u{00a0}=HYPERLINK(\"http://evil\")",
+            "\u{feff}=1+1",
+            "\u{2028}=1+1",
+        ];
+        for probe in probes {
+            let cell = csv_safe_cell(probe);
+            assert!(
+                cell.starts_with("\"'"),
+                "expected quoted single-quote neutralization for {probe:?}, got {cell:?}"
+            );
+            assert!(!cell.contains('\n'), "cell must not contain raw LF: {cell:?}");
+            assert!(!cell.contains('\r'), "cell must not contain raw CR: {cell:?}");
+            assert!(!cell.contains('\x0b'), "cell must not contain raw VT: {cell:?}");
+            assert!(!cell.contains('\x0c'), "cell must not contain raw FF: {cell:?}");
+        }
+
+        // End-to-end bookkeeping CSV with leading-newline formula payload in payee_label.
+        let vendor = sk(41);
+        let customer = sk(42);
+        let specs = vec![MilestoneSpec {
+            milestone_id: "ms-csv".into(),
+            title: "CSV test".into(),
+            gross_amount_atomic: 1_000_000,
+            due_unix: 1_800_050_000,
+            require_lien_waiver: false,
+            splits: vec![DirectPaySplit {
+                payee_label: "\n=CMD|' /C calc'!A0".into(),
+                payee_pubkey: vendor.compressed_pubkey(),
+                amount_atomic: 1_000_000,
+                role: "general_contractor".into(),
+            }],
+        }];
+        let contract = CommercialProjectContract::create(
+            "job-csv-01",
+            "vault-csv-01",
+            31,
+            "Clean Vendor",
+            vendor.compressed_pubkey(),
+            customer.compressed_pubkey(),
+            0,
+            specs,
+            1_800_000_000,
+        )
+        .unwrap();
+        let csv = contract.export_bookkeeping_csv(1).unwrap();
+        assert!(csv.contains("\"' =CMD|' /C calc'!A0\""));
+        // Header + 1 milestone row (retainage is 0) -> no injected extra newline rows!
+        assert_eq!(csv.lines().count(), 2);
+    }
+
+    #[test]
+    fn warranty_passport_rejects_cross_issuer_clobbering_resurrection_and_enforces_chained_logs() {
+        let owner1 = sk(51);
+        let owner2 = sk(52);
+        let issuer_a = sk(53);
+        let issuer_b = sk(54);
+
+        let mut passport = WarrantyPassport::new("vault-w-01", owner1.compressed_pubkey()).unwrap();
+        passport
+            .register_warranty(
+                &issuer_a,
+                "war-roof-1",
+                "roof",
+                1_800_000_000,
+                1_900_000_000,
+                false,
+                sha256(b"orig-roof-terms"),
+            )
+            .unwrap();
+
+        // Cross-issuer overwrite of an active warranty MUST fail!
+        assert!(matches!(
+            passport.register_warranty(
+                &issuer_b,
+                "war-roof-1",
+                "roof",
+                1_800_000_000,
+                2_900_000_000,
+                true,
+                sha256(b"hijacked-terms"),
+            ),
+            Err(CommercialError::InvalidState(_))
+        ));
+        assert_eq!(passport.warranties["war-roof-1"].issuer_pubkey, issuer_a.compressed_pubkey());
+
+        // Claim before start_unix and after expires_unix MUST fail; unauthorized issuer MUST fail.
+        assert!(matches!(
+            passport.record_claim_fulfilled(&issuer_a, "war-roof-1", 1_799_999_999),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            passport.record_claim_fulfilled(&issuer_a, "war-roof-1", 1_900_000_001),
+            Err(CommercialError::WarrantyExpired { .. })
+        ));
+        assert!(matches!(
+            passport.record_claim_fulfilled(&issuer_b, "war-roof-1", 1_810_000_000),
+            Err(CommercialError::UnauthorizedSigner(_))
+        ));
+
+        // Valid claim produces domain-separated, hash-chained entry (not bare sha256(id || ts)).
+        passport
+            .record_claim_fulfilled(&issuer_a, "war-roof-1", 1_810_000_000)
+            .unwrap();
+        let naive_hash = hex::encode(&sha256(
+            &[b"war-roof-1".as_slice(), &1_810_000_000u64.to_be_bytes()].concat(),
+        ));
+        assert_ne!(passport.chain_hashes[1], naive_hash);
+
+        // Transfer voids non-transferable warranty; attempting to resurrect via register_warranty MUST fail!
+        passport
+            .transfer_to_new_owner(&owner1, owner2.compressed_pubkey(), 1_820_000_000)
+            .unwrap();
+        assert_eq!(passport.warranties["war-roof-1"].status, WarrantyStatus::VoidOnTransfer);
+        assert!(matches!(
+            passport.register_warranty(
+                &issuer_a,
+                "war-roof-1",
+                "roof",
+                1_820_000_001,
+                2_900_000_000,
+                true,
+                sha256(b"resurrected"),
+            ),
+            Err(CommercialError::InvalidState(_))
+        ));
+        assert_eq!(passport.warranties["war-roof-1"].status, WarrantyStatus::VoidOnTransfer);
+        assert_eq!(passport.warranties["war-roof-1"].claims_fulfilled, 1);
+    }
+
+    #[test]
+    fn punch_list_rejects_post_acceptance_overwrite_and_post_release_blocking_items() {
+        let vendor = sk(61);
+        let customer = sk(62);
+        let mut contract = build_two_milestone_contract(&vendor, &customer, 1_000);
+
+        contract
+            .add_punch_item(
+                &customer,
+                "punch-1",
+                "Fix flashing",
+                PunchSeverity::Blocking,
+                sha256(b"before"),
+                1_800_001_000,
+            )
+            .unwrap();
+        // Overwriting an existing Open punch item MUST fail.
+        assert!(matches!(
+            contract.add_punch_item(
+                &customer,
+                "punch-1",
+                "Overwrite attempt",
+                PunchSeverity::Minor,
+                sha256(b"other"),
+                1_800_001_001,
+            ),
+            Err(CommercialError::InvalidState(_))
+        ));
+        // Accepting before vendor fix MUST fail.
+        assert!(matches!(
+            contract.customer_accept_punch_item(&customer, "punch-1", 1_800_001_002),
+            Err(CommercialError::InvalidState(_))
+        ));
+
+        contract
+            .vendor_mark_punch_fixed(&vendor, "punch-1", sha256(b"fixed"), 1_800_002_000)
+            .unwrap();
+        contract
+            .customer_accept_punch_item(&customer, "punch-1", 1_800_003_000)
+            .unwrap();
+        // Double-accepting and overwriting a CustomerAccepted item MUST fail.
+        assert!(matches!(
+            contract.customer_accept_punch_item(&customer, "punch-1", 1_800_003_001),
+            Err(CommercialError::InvalidState(_))
+        ));
+        assert!(matches!(
+            contract.add_punch_item(
+                &customer,
+                "punch-1",
+                "Re-open overwrite",
+                PunchSeverity::Blocking,
+                sha256(b"reopen"),
+                1_800_003_002,
+            ),
+            Err(CommercialError::InvalidState(_))
+        ));
+        assert_eq!(contract.punch_list["punch-1"].status, PunchStatus::CustomerAccepted);
+
+        // Complete both milestones and final retainage release.
+        for (ms_id, amt, out) in [
+            ("ms-1", 3_600_000_000u64, op(0x61, 0)),
+            ("ms-2", 5_400_000_000u64, op(0x62, 0)),
+        ] {
+            let w = SignedLienWaiver {
+                waiver_id: format!("lw-{ms_id}"),
+                contract_id: "job-neg-01".into(),
+                milestone_id: ms_id.into(),
+                kind: LienWaiverKind::ConditionalProgress,
+                property_id: 31,
+                amount_atomic: amt,
+                through_unix: 1_800_010_000,
+                settlement_outpoint: None,
+                claimant_pubkey: [0u8; 33],
+                claimant_label: "Apex Builders".into(),
+                signature_der: Vec::new(),
+            }
+            .sign(&vendor);
+            contract.submit_lien_waiver(w, 1_800_010_000).unwrap();
+            contract
+                .release_milestone_draw(ms_id, &customer, out, 1_800_010_005)
+                .unwrap();
+        }
+        let wf = SignedLienWaiver {
+            waiver_id: "lw-final".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::ConditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_020_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract.submit_lien_waiver(wf, 1_800_020_000).unwrap();
+        contract
+            .release_final_retainage(&customer, op(0x63, 0), 1_800_020_005)
+            .unwrap();
+
+        // Adding a Blocking punch item AFTER retainage_released == true MUST fail!
+        assert!(matches!(
+            contract.add_punch_item(
+                &customer,
+                "punch-post-release",
+                "Late blocking item",
+                PunchSeverity::Blocking,
+                sha256(b"late"),
+                1_800_030_000,
+            ),
+            Err(CommercialError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn lien_waivers_enforce_settlement_outpoints_forbid_downgrade_and_gate_zero_retainage() {
+        let vendor = sk(71);
+        let customer = sk(72);
+        let outsider = sk(73);
+        let mut contract = build_two_milestone_contract(&vendor, &customer, 1_000);
+
+        // 1. Forged/tampered waiver signature MUST fail InvalidSignature.
+        let mut tampered = SignedLienWaiver {
+            waiver_id: "lw-tampered".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        tampered.amount_atomic += 1;
+        assert!(matches!(
+            contract.submit_lien_waiver(tampered, 1_800_010_000),
+            Err(CommercialError::InvalidSignature(_))
+        ));
+
+        // 2. Non-payee signing progress waiver MUST fail UnauthorizedSigner.
+        let outsider_w = SignedLienWaiver {
+            waiver_id: "lw-outsider".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Outsider".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&outsider);
+        assert!(matches!(
+            contract.submit_lien_waiver(outsider_w, 1_800_010_000),
+            Err(CommercialError::UnauthorizedSigner(_))
+        ));
+
+        // 3. Release ms-1 and verify UnconditionalProgress outpoint matching + no post-release conditional mutation.
+        let ms1_op = op(0x71, 2);
+        let w1 = SignedLienWaiver {
+            waiver_id: "lw-ms1-cond".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract.submit_lien_waiver(w1.clone(), 1_800_010_000).unwrap();
+        contract
+            .release_milestone_draw("ms-1", &customer, ms1_op.clone(), 1_800_010_005)
+            .unwrap();
+
+        // ConditionalProgress post-release MUST fail.
+        assert!(matches!(
+            contract.submit_lien_waiver(w1, 1_800_010_006),
+            Err(CommercialError::InvalidState(_))
+        ));
+        // UnconditionalProgress with WRONG settlement_outpoint MUST fail!
+        let bad_uncond_ms1 = SignedLienWaiver {
+            waiver_id: "lw-ms1-uncond-bad".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::UnconditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_010,
+            settlement_outpoint: Some(op(0x99, 0)),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        assert!(matches!(
+            contract.submit_lien_waiver(bad_uncond_ms1, 1_800_010_010),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        // UnconditionalProgress with EXACT ms1_op succeeds; duplicate fails.
+        let good_uncond_ms1 = SignedLienWaiver {
+            waiver_id: "lw-ms1-uncond-ok".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::UnconditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_010,
+            settlement_outpoint: Some(ms1_op),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract
+            .submit_lien_waiver(good_uncond_ms1.clone(), 1_800_010_010)
+            .unwrap();
+        assert!(matches!(
+            contract.submit_lien_waiver(good_uncond_ms1, 1_800_010_011),
+            Err(CommercialError::InvalidState(_))
+        ));
+
+        // 4. Complete ms-2 and test UnconditionalFinal pre-release rejection, wrong-outpoint rejection,
+        //    valid upgrade, and post-release downgrade rejection!
+        let w2 = SignedLienWaiver {
+            waiver_id: "lw-ms2-cond".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-2".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 5_400_000_000,
+            through_unix: 1_800_020_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract.submit_lien_waiver(w2, 1_800_020_000).unwrap();
+        contract
+            .release_milestone_draw("ms-2", &customer, op(0x72, 0), 1_800_020_005)
+            .unwrap();
+
+        let ret_op = op(0x73, 1);
+        let early_uncond_final = SignedLienWaiver {
+            waiver_id: "lw-final-early".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::UnconditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_025_000,
+            settlement_outpoint: Some(ret_op.clone()),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        // UnconditionalFinal BEFORE retainage release MUST fail.
+        assert!(matches!(
+            contract.submit_lien_waiver(early_uncond_final, 1_800_025_000),
+            Err(CommercialError::InvalidState(_))
+        ));
+
+        let cond_final = SignedLienWaiver {
+            waiver_id: "lw-final-cond".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::ConditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_025_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract.submit_lien_waiver(cond_final.clone(), 1_800_025_000).unwrap();
+        contract
+            .release_final_retainage(&customer, ret_op.clone(), 1_800_025_005)
+            .unwrap();
+
+        // UnconditionalFinal with WRONG settlement_outpoint MUST fail!
+        let bad_uncond_final = SignedLienWaiver {
+            waiver_id: "lw-final-uncond-bad".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::UnconditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_026_000,
+            settlement_outpoint: Some(op(0x88, 9)),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        assert!(matches!(
+            contract.submit_lien_waiver(bad_uncond_final, 1_800_026_000),
+            Err(CommercialError::InvalidInput(_))
+        ));
+
+        // UnconditionalFinal with EXACT retainage_outpoint upgrades final_waivers cleanly.
+        let good_uncond_final = SignedLienWaiver {
+            waiver_id: "lw-final-uncond-ok".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::UnconditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_026_000,
+            settlement_outpoint: Some(ret_op),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract.submit_lien_waiver(good_uncond_final, 1_800_026_000).unwrap();
+        assert_eq!(
+            contract.final_waivers[&vendor.compressed_pubkey()].kind,
+            LienWaiverKind::UnconditionalFinal
+        );
+
+        // Downgrading UnconditionalFinal -> ConditionalFinal (or mutating post-release) MUST fail!
+        assert!(matches!(
+            contract.submit_lien_waiver(cond_final, 1_800_027_000),
+            Err(CommercialError::InvalidState(_))
+        ));
+        assert_eq!(
+            contract.final_waivers[&vendor.compressed_pubkey()].kind,
+            LienWaiverKind::UnconditionalFinal
+        );
+
+        // 5. Zero-retainage contract (retainage_bps == 0) MUST STILL require final lien waiver!
+        let mut zero_ret = build_two_milestone_contract(&vendor, &customer, 0);
+        assert_eq!(zero_ret.total_retainage_held_atomic, 0);
+        for (ms_id, amt, out) in [
+            ("ms-1", 4_000_000_000u64, op(0x74, 0)),
+            ("ms-2", 6_000_000_000u64, op(0x75, 0)),
+        ] {
+            let w = SignedLienWaiver {
+                waiver_id: format!("lw-zr-{ms_id}"),
+                contract_id: "job-neg-01".into(),
+                milestone_id: ms_id.into(),
+                kind: LienWaiverKind::ConditionalProgress,
+                property_id: 31,
+                amount_atomic: amt,
+                through_unix: 1_800_010_000,
+                settlement_outpoint: None,
+                claimant_pubkey: [0u8; 33],
+                claimant_label: "Apex Builders".into(),
+                signature_der: Vec::new(),
+            }
+            .sign(&vendor);
+            zero_ret.submit_lien_waiver(w, 1_800_010_000).unwrap();
+            zero_ret
+                .release_milestone_draw(ms_id, &customer, out, 1_800_010_005)
+                .unwrap();
+        }
+        assert!(matches!(
+            zero_ret.release_final_retainage(&customer, op(0x76, 0), 1_800_030_000),
+            Err(CommercialError::LienWaiverRequired { .. })
+        ));
+        let zr_final = SignedLienWaiver {
+            waiver_id: "lw-zr-final".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::ConditionalFinal,
+            property_id: 31,
+            amount_atomic: zero_ret.total_gross_atomic,
+            through_unix: 1_800_030_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        zero_ret.submit_lien_waiver(zr_final, 1_800_030_000).unwrap();
+        zero_ret
+            .release_final_retainage(&customer, op(0x76, 0), 1_800_030_005)
+            .unwrap();
+    }
+
+    #[test]
+    fn split_conservation_and_privacy_leak_refusal() {
+        let vendor = sk(81);
+        let customer = sk(82);
+        let supplier = sk(83);
+
+        // Supplier splits summing to 3.5B instead of net 3.6B MUST fail SplitConservationMismatch!
+        let bad_specs = vec![MilestoneSpec {
+            milestone_id: "ms-bad-split".into(),
+            title: "Bad Split".into(),
+            gross_amount_atomic: 4_000_000_000,
+            due_unix: 1_800_050_000,
+            require_lien_waiver: true,
+            splits: vec![
+                DirectPaySplit {
+                    payee_label: "Supplier".into(),
+                    payee_pubkey: supplier.compressed_pubkey(),
+                    amount_atomic: 2_000_000_000,
+                    role: "supplier".into(),
+                },
+                DirectPaySplit {
+                    payee_label: "Vendor".into(),
+                    payee_pubkey: vendor.compressed_pubkey(),
+                    amount_atomic: 1_500_000_000, // 100M short of 3.6B net!
+                    role: "general_contractor".into(),
+                },
+            ],
+        }];
+        assert_eq!(
+            CommercialProjectContract::create(
+                "job-split-01",
+                "vault-split-01",
+                31,
+                "Apex",
+                vendor.compressed_pubkey(),
+                customer.compressed_pubkey(),
+                1_000,
+                bad_specs,
+                1_800_000_000,
+            )
+            .unwrap_err(),
+            CommercialError::SplitConservationMismatch {
+                expected: 3_600_000_000,
+                actual: 3_500_000_000,
+            }
+        );
+
+        // Privacy-leak refusal: if a private customer note collides with exported payload_json,
+        // export_scoped_packet MUST fail closed with PrivacyLeakDetected!
+        let mut contract = build_two_milestone_contract(&vendor, &customer, 1_000);
+        contract
+            .add_private_customer_note("vault-neg-01")
+            .unwrap();
+        assert_eq!(
+            contract.export_scoped_packet(&customer, PacketAudience::LenderDraw, 0, 1),
+            Err(CommercialError::PrivacyLeakDetected)
+        );
     }
 }

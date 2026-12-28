@@ -36,8 +36,9 @@ pub use commercial_desk::{
     MilestoneState, MilestoneStatus, PacketAudience, PunchListItem, PunchSeverity, PunchStatus,
     ScopedProofPacket, SignedLienWaiver, VendorTrackRecord, WarrantyPassport, WarrantyRecord,
     WarrantyStatus, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
-    COMMERCIAL_DESK_VERSION, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS, MAX_RETAINAGE_BPS,
-    MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
+    COMMERCIAL_DESK_VERSION, COMMERCIAL_GENESIS_CHAIN_HASH, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS,
+    MAX_RETAINAGE_BPS, MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
+    WARRANTY_PASSPORT_DCAN_PROFILE,
 };
 pub use dispute::{
     compute_dispute_payout_split, DisputeError, DisputeFreezeEvent, DisputeOutcome,
