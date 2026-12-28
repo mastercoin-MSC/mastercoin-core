@@ -807,6 +807,21 @@ impl OrderedTrustManifest {
         &self.active_generations
     }
 
+    /// Highest witness key generation ever registered in this manifest (`>= last active generation`).
+    pub fn highest_generation(&self) -> u32 {
+        self.highest_generation
+    }
+
+    pub(crate) fn with_highest_generation(mut self, highest_generation: u32) -> Result<Self, ReceiptProofError> {
+        if highest_generation < self.highest_generation {
+            return Err(ReceiptProofError::InvalidTrustManifest(
+                "highest_generation cannot be less than highest active generation".to_string(),
+            ));
+        }
+        self.highest_generation = highest_generation;
+        Ok(self)
+    }
+
     /// Append a newly rotated witness key generation (`next.generation > highest_generation`).
     /// Preserves [`Self::stream_fingerprint`] unchanged.
     pub fn rotate_key(&mut self, next: WitnessKeyGeneration) -> Result<(), ReceiptProofError> {

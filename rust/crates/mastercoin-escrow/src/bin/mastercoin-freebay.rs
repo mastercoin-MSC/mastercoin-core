@@ -12,17 +12,22 @@ use mastercoin_escrow::commerce_link::AdvertisedEscrowTerms;
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
     decode_freebay_dcan_anchor, ensure_provenance_clear_for_checkout_with_wot,
-    load_or_new_wot_graph, parse_address_for_network, sync_mirror_into_directory,
-    verify_freebay_dcan_provenance_proof,
-    FreebayCategory, FreebayDcanProvenanceLog, FreebayDcanProvenanceProof, FreebayDirectory,
-    FreebayFeedArtifact, FreebayListingKind, FreebayMirrorClient, FreebayMirrorServer,
-    FreebayPropertyVaultBinding, FreebayProvenanceEventKind, FreebaySearchQuery, ItemCondition,
-    ListingLifecycleState, SignedFreebayListing, SignedListingStateUpdate, SubmitOutcome, WotGraph,
-    FREEBAY_VERSION_V1, MAX_FREEBAY_ARTIFACT_JSON_BYTES,
+    load_or_new_wot_graph, parse_address_for_network, parse_anonymous_reviews_collection_json,
+    parse_blinded_proofs_collection_json, parse_identity_card_json,
+    parse_selective_merkle_bundle_json, sync_mirror_into_directory_with_privacy,
+    verify_freebay_dcan_provenance_proof, CircleListingKey, FreebayCategory,
+    FreebayDcanProvenanceLog, FreebayDcanProvenanceProof, FreebayDirectory, FreebayFeedArtifact,
+    FreebayListingKind, FreebayMirrorClient, FreebayMirrorServer, FreebayPropertyVaultBinding,
+    FreebayProvenanceEventKind, FreebaySearchQuery, ItemCondition, ListingLifecycleState,
+    ListingVisibility, PrivacyStandingPassport, SealedFreebayListing, SealedListingBucket,
+    SignedFreebayListing, SignedListingStateUpdate, StandingDisclosureLevel, SubmitOutcome,
+    WotGraph, FREEBAY_VERSION_V1, MAX_FREEBAY_ARTIFACT_JSON_BYTES, MAX_SEALED_LISTING_JSON_BYTES,
+    MAX_STANDING_PASSPORT_JSON_BYTES,
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::hex;
+use mastercoin_wire::single_use::SingleUseStore;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,6 +41,10 @@ fn main() {
         "keygen" => cmd_keygen(rest),
         "listing-create" => cmd_listing_create(rest),
         "listing-update" => cmd_listing_update(rest),
+        "listing-seal" => cmd_listing_seal(rest),
+        "listing-unseal" => cmd_listing_unseal(rest),
+        "standing-create" => cmd_standing_create(rest),
+        "standing-verify" => cmd_standing_verify(rest),
         "dcan-prove" => cmd_dcan_prove(rest),
         "dcan-verify" => cmd_dcan_verify(rest),
         "mirror-serve" => cmd_mirror_serve(rest),
@@ -51,7 +60,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "mastercoin-freebay — Freebay P2P Marketplace CLI, Bitcoin L1 DCAN Provenance & Tor Mirror\n\
+        "mastercoin-freebay — Freebay P2P Marketplace CLI, 3-Axis Privacy Dial, L1 DCAN & Tor Mirror\n\
          \n\
          SUBCOMMANDS:\n\
          \x20 keygen [--network mainnet|testnet|regtest]\n\
@@ -59,6 +68,7 @@ fn print_usage() {
          \x20                --title <str> --category <cat> --condition <cond> --summary <str>\n\
          \x20                --asset <str> --property-id <u32> --price-atomic <u64>\n\
          \x20                [--mode buy-now|auction] [--quantity <u32>]\n\
+         \x20                [--visibility public|trusted-circle|direct-subaddress-only]\n\
          \x20                [--arbiter-pubkey <66hex> --timeout-blocks <u32> --arbiter-fee-bps <u16>]\n\
          \x20                [--allow-best-offer true|false] [--rails <r1,r2>]\n\
          \x20                [--ships-from <str>] [--onion <v3.onion:port>] [--media-sha256s <h1,h2>]\n\
@@ -69,6 +79,18 @@ fn print_usage() {
          \x20 listing-update (--wif <wif> | --wif-file <path>) --listing-id <64hex> --seq <u64>\n\
          \x20                --state <active:<qty>|sold-out|delisted> [--txid <64hex>]\n\
          \x20                [--timestamp <u64>] [--out <file.json>]\n\
+         \x20 listing-seal --listing-file <listing.json> (--circle-key <64hex> | --circle-key-file <path>)\n\
+         \x20              [--bucket 4k|16k|auto] [--timestamp <u64>] [--out <sealed.json>]\n\
+         \x20 listing-unseal --sealed-file <sealed.json> (--circle-key <64hex> | --circle-key-file <path>)\n\
+         \x20                [--timestamp <u64>] [--out <listing.json>]\n\
+         \x20 standing-create (--wif <wif> | --wif-file <path>)\n\
+         \x20                 --tier <stealth|blinded-proofs|reviews-merkle|full-passport>\n\
+         \x20                 [--min-happy-trades <u32>] [--proofs-file <json>]\n\
+         \x20                 [--min-rating <1..5>] [--reviews-file <json>]\n\
+         \x20                 [--selective-merkle-file <json>] [--card-file <json>]\n\
+         \x20                 [--created-at <u64>] [--ttl-secs <u64>] [--out <passport.json>]\n\
+         \x20 standing-verify --file <passport.json> [--wot-store <path>] [--replay-store <wal>]\n\
+         \x20                 [--timestamp <u64>]\n\
          \x20 dcan-prove (--wif <wif> | --wif-file <path>) --listing-file <listing.json>\n\
          \x20            --vault-id <str>\n\
          \x20            --event <title-minted|inspection-passed|service-record|warranty-issued|legal-hold-placed|legal-hold-released>\n\
@@ -79,6 +101,7 @@ fn print_usage() {
          \x20 mirror-serve --bind <127.0.0.1:port> [--feed <path>]\n\
          \x20 mirror-submit --mirror <host:port> [--socks5 <127.0.0.1:port>] --file <artifact.json>\n\
          \x20 search --mirror <host:port> [--socks5 <127.0.0.1:port>] [--wot-store <path>]\n\
+         \x20        [--circle-key <64hex> | --circle-key-file <path>]\n\
          \x20        [--keyword <str>] [--category <cat>] [--max-price-atomic <u64>] [--rail <str>]\n\
          \x20        [--trusted-only true|false] [--timestamp <u64>]"
     );
@@ -177,6 +200,45 @@ fn load_secret_key_from_flags(
             res
         }
         (None, None) => Err(format!("missing required '{wif_flag}' or '{file_flag}'")),
+    }
+}
+
+fn load_circle_key_from_flags(
+    flags: &BTreeMap<String, String>,
+    key_flag: &str,
+    file_flag: &str,
+) -> Result<CircleListingKey, String> {
+    match (flags.get(key_flag), flags.get(file_flag)) {
+        (Some(_), Some(_)) => Err(format!("specify only one of '{key_flag}' or '{file_flag}'")),
+        (Some(k), None) => CircleListingKey::from_hex(k),
+        (None, Some(path)) => {
+            let f = File::open(path).map_err(|e| format!("open {file_flag}: {e}"))?;
+            let mut raw = Vec::new();
+            if let Err(e) = f.take(256).read_to_end(&mut raw) {
+                zeroize_bytes(&mut raw);
+                return Err(format!("read {file_flag}: {e}"));
+            }
+            let res = std::str::from_utf8(&raw)
+                .map_err(|_| format!("{file_flag} is not valid UTF-8"))
+                .and_then(CircleListingKey::from_hex);
+            zeroize_bytes(&mut raw);
+            res
+        }
+        (None, None) => Err(format!("missing required '{key_flag}' or '{file_flag}'")),
+    }
+}
+
+fn load_optional_circle_keys(
+    flags: &BTreeMap<String, String>,
+) -> Result<Vec<CircleListingKey>, String> {
+    if flags.contains_key("--circle-key") || flags.contains_key("--circle-key-file") {
+        Ok(vec![load_circle_key_from_flags(
+            flags,
+            "--circle-key",
+            "--circle-key-file",
+        )?])
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -392,6 +454,7 @@ fn cmd_listing_create(args: &[String]) -> Result<(), String> {
             "--price-atomic",
             "--mode",
             "--quantity",
+            "--visibility",
             "--arbiter-pubkey",
             "--timeout-blocks",
             "--arbiter-fee-bps",
@@ -558,6 +621,11 @@ fn cmd_listing_create(args: &[String]) -> Result<(), String> {
         }
     };
 
+    let visibility = match flags.get("--visibility") {
+        Some(v) => ListingVisibility::parse(v)?,
+        None => ListingVisibility::Public,
+    };
+
     let mut salt = [0u8; 32];
     fill_os_random(&mut salt)?;
     let listing_id =
@@ -583,12 +651,290 @@ fn cmd_listing_create(args: &[String]) -> Result<(), String> {
         created_at_unix,
         expires_at_unix,
         property_vault,
+        visibility,
         signature: Vec::new(),
     };
     listing.sign(&seller_sk)?;
 
     let json = FreebayFeedArtifact::Listing(listing).to_json();
     emit_output(&json, flags.get("--out"))
+}
+
+fn cmd_listing_seal(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--listing-file",
+            "--circle-key",
+            "--circle-key-file",
+            "--bucket",
+            "--timestamp",
+            "--out",
+        ],
+    )?;
+
+    let listing = load_verified_listing_file(req_flag(&flags, "--listing-file")?)?;
+    let circle_key = load_circle_key_from_flags(&flags, "--circle-key", "--circle-key-file")?;
+    let requested_bucket = match flags.get("--bucket").map(|s| s.trim().to_ascii_lowercase()) {
+        None => None,
+        Some(b) if b == "auto" => None,
+        Some(b) if b == "4k" || b == "4096" => Some(SealedListingBucket::Bucket4K),
+        Some(b) if b == "16k" || b == "16384" => Some(SealedListingBucket::Bucket16K),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --bucket '{other}' (expected 4k, 16k, or auto)"
+            ))
+        }
+    };
+    let now_unix = match flags.get("--timestamp") {
+        Some(s) => parse_u64_flag(s, "--timestamp")?,
+        None => now_unix_secs()?,
+    };
+
+    let sealed = SealedFreebayListing::seal(
+        &listing,
+        circle_key.as_bytes(),
+        requested_bucket,
+        now_unix,
+    )?;
+    let json = FreebayFeedArtifact::SealedListing(sealed).to_json();
+    emit_output(&json, flags.get("--out"))
+}
+
+fn cmd_listing_unseal(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--sealed-file",
+            "--circle-key",
+            "--circle-key-file",
+            "--timestamp",
+            "--out",
+        ],
+    )?;
+
+    let raw = read_bounded_utf8_file(
+        req_flag(&flags, "--sealed-file")?,
+        MAX_SEALED_LISTING_JSON_BYTES,
+        "sealed listing file",
+    )?;
+    let sealed = SealedFreebayListing::from_json(&raw)?;
+    let circle_key = load_circle_key_from_flags(&flags, "--circle-key", "--circle-key-file")?;
+    let now_unix = match flags.get("--timestamp") {
+        Some(s) => parse_u64_flag(s, "--timestamp")?,
+        None => now_unix_secs()?,
+    };
+
+    match sealed.try_unseal(circle_key.as_bytes(), now_unix)? {
+        Some(listing) => {
+            let listing_json = FreebayFeedArtifact::Listing(listing.clone()).to_json();
+            if let Some(p) = flags.get("--out") {
+                write_json_atomic(Path::new(p), &listing_json)?;
+            }
+            println!(
+                "{{\"ok\":true,\"matched_circle\":true,\"listing_id\":\"{}\",\"visibility\":\"{}\",\"listing\":{}}}",
+                hex::encode(&listing.listing_id),
+                listing.visibility.as_str(),
+                listing_json
+            );
+            Ok(())
+        }
+        None => {
+            println!("{{\"ok\":true,\"matched_circle\":false,\"listing\":null}}");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_standing_create(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--wif",
+            "--wif-file",
+            "--tier",
+            "--min-happy-trades",
+            "--proofs-file",
+            "--min-rating",
+            "--reviews-file",
+            "--selective-merkle-file",
+            "--card-file",
+            "--created-at",
+            "--ttl-secs",
+            "--out",
+        ],
+    )?;
+
+    let seller_sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
+    let created_at_unix = match flags.get("--created-at") {
+        Some(s) => parse_u64_flag(s, "--created-at")?,
+        None => now_unix_secs()?,
+    };
+    let ttl_secs = match flags.get("--ttl-secs") {
+        Some(s) => parse_u64_flag(s, "--ttl-secs")?,
+        None => 7 * 86_400,
+    };
+    let expires_at_unix = created_at_unix
+        .checked_add(ttl_secs)
+        .ok_or_else(|| "expires_at_unix addition overflow".to_string())?;
+
+    let tier = req_flag(&flags, "--tier")?.trim().to_ascii_lowercase();
+    let level = match tier.as_str() {
+        "stealth" | "zero-history-stealth" | "zero_history_stealth" => {
+            StandingDisclosureLevel::ZeroHistoryStealth
+        }
+        "blinded-proofs" | "threshold-blinded-proofs" | "threshold_blinded_proofs" => {
+            let proofs_raw = read_bounded_utf8_file(
+                req_flag(&flags, "--proofs-file")?,
+                MAX_STANDING_PASSPORT_JSON_BYTES,
+                "--proofs-file",
+            )?;
+            let blinded_proofs = parse_blinded_proofs_collection_json(&proofs_raw)?;
+            let claimed_min_happy_trades = match flags.get("--min-happy-trades") {
+                Some(s) => parse_u32_flag(s, "--min-happy-trades")?,
+                None => u32::try_from(blinded_proofs.len())
+                    .map_err(|_| "blinded_proofs count exceeds u32::MAX".to_string())?,
+            };
+            StandingDisclosureLevel::ThresholdBlindedProofs {
+                claimed_min_happy_trades,
+                blinded_proofs,
+            }
+        }
+        "reviews-merkle"
+        | "curated-reviews-merkle"
+        | "curated_blind_reviews_and_selective_merkle" => {
+            let min_rating_stars = match flags.get("--min-rating") {
+                Some(s) => {
+                    let v = parse_u32_flag(s, "--min-rating")?;
+                    u8::try_from(v).map_err(|_| "--min-rating exceeds u8::MAX".to_string())?
+                }
+                None => 4,
+            };
+            let blind_reviews = match flags.get("--reviews-file") {
+                Some(p) => {
+                    let raw = read_bounded_utf8_file(
+                        p,
+                        MAX_STANDING_PASSPORT_JSON_BYTES,
+                        "--reviews-file",
+                    )?;
+                    parse_anonymous_reviews_collection_json(&raw)?
+                }
+                None => Vec::new(),
+            };
+            let (selective_merkle_proofs, trusted_manifest) =
+                match flags.get("--selective-merkle-file") {
+                    Some(p) => {
+                        let raw = read_bounded_utf8_file(
+                            p,
+                            MAX_STANDING_PASSPORT_JSON_BYTES,
+                            "--selective-merkle-file",
+                        )?;
+                        parse_selective_merkle_bundle_json(&raw)?
+                    }
+                    None => (Vec::new(), None),
+                };
+            StandingDisclosureLevel::CuratedBlindReviewsAndSelectiveMerkle {
+                min_rating_stars,
+                blind_reviews,
+                selective_merkle_proofs,
+                trusted_manifest,
+            }
+        }
+        "full-passport" | "full-public-passport" | "full_public_passport" => {
+            let card_raw = read_bounded_utf8_file(
+                req_flag(&flags, "--card-file")?,
+                MAX_STANDING_PASSPORT_JSON_BYTES,
+                "--card-file",
+            )?;
+            let card = parse_identity_card_json(&card_raw)?;
+            let blinded_proofs = match flags.get("--proofs-file") {
+                Some(p) => {
+                    let raw = read_bounded_utf8_file(
+                        p,
+                        MAX_STANDING_PASSPORT_JSON_BYTES,
+                        "--proofs-file",
+                    )?;
+                    parse_blinded_proofs_collection_json(&raw)?
+                }
+                None => Vec::new(),
+            };
+            let blind_reviews = match flags.get("--reviews-file") {
+                Some(p) => {
+                    let raw = read_bounded_utf8_file(
+                        p,
+                        MAX_STANDING_PASSPORT_JSON_BYTES,
+                        "--reviews-file",
+                    )?;
+                    parse_anonymous_reviews_collection_json(&raw)?
+                }
+                None => Vec::new(),
+            };
+            StandingDisclosureLevel::FullPublicPassport {
+                card,
+                blinded_proofs,
+                blind_reviews,
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported --tier '{other}' (expected stealth, blinded-proofs, reviews-merkle, or full-passport)"
+            ))
+        }
+    };
+
+    let passport = PrivacyStandingPassport::create_signed(
+        &seller_sk,
+        created_at_unix,
+        expires_at_unix,
+        level,
+    )?;
+    let json = passport.to_json();
+    emit_output(&json, flags.get("--out"))
+}
+
+fn cmd_standing_verify(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &["--file", "--wot-store", "--replay-store", "--timestamp"],
+    )?;
+
+    let raw = read_bounded_utf8_file(
+        req_flag(&flags, "--file")?,
+        MAX_STANDING_PASSPORT_JSON_BYTES,
+        "standing passport file",
+    )?;
+    let passport = PrivacyStandingPassport::from_unverified_json(&raw)?;
+    let wot_opt = match flags.get("--wot-store") {
+        Some(p) => Some(load_or_new_wot_graph(Path::new(p))?),
+        None => None,
+    };
+    let store_opt = match flags.get("--replay-store") {
+        Some(p) => {
+            let path = Path::new(p);
+            let st = if path.exists() {
+                SingleUseStore::open(path).map_err(|e| format!("open --replay-store: {e}"))?
+            } else {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("create --replay-store dir: {e}"))?;
+                    }
+                }
+                SingleUseStore::create(path).map_err(|e| format!("create --replay-store: {e}"))?
+            };
+            Some(st)
+        }
+        None => None,
+    };
+    let now_unix = match flags.get("--timestamp") {
+        Some(t) => parse_u64_flag(t, "--timestamp")?,
+        None => now_unix_secs()?,
+    };
+
+    let report =
+        passport.verify_with_replay_store(wot_opt.as_ref(), store_opt.as_ref(), now_unix)?;
+    println!("{}", report.to_json());
+    Ok(())
 }
 
 fn cmd_listing_update(args: &[String]) -> Result<(), String> {
@@ -876,6 +1222,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             "--mirror",
             "--socks5",
             "--wot-store",
+            "--circle-key",
+            "--circle-key-file",
             "--keyword",
             "--category",
             "--max-price-atomic",
@@ -891,6 +1239,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         Some(p) => load_or_new_wot_graph(Path::new(p))?,
         None => WotGraph::new(),
     };
+    let circle_keys = load_optional_circle_keys(&flags)?;
     let trusted_network_only = match flags.get("--trusted-only") {
         Some(b) => parse_bool_flag(b, "--trusted-only")?,
         None => false,
@@ -911,11 +1260,13 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let client = FreebayMirrorClient::new(mirror, socks5)?;
     let mut directory = FreebayDirectory::new();
     let mut provenance_map: BTreeMap<[u8; 32], FreebayDcanProvenanceProof> = BTreeMap::new();
-    let sync_rep = sync_mirror_into_directory(
+    let sync_rep = sync_mirror_into_directory_with_privacy(
         &client,
         0,
         &mut directory,
         &mut provenance_map,
+        &circle_keys,
+        None,
         &wot,
         now_unix,
     )?;
@@ -948,11 +1299,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 None => "null".to_string(),
             };
             format!(
-                "{{\"listing_id\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"seller_pubkey\":\"{}\",\"settle_asset\":\"{}\",\"property_id\":{},\"headline_price_atomic\":{},\"ranking_score\":{},\"wot_verdict\":\"{}\",\"wot_score\":{},\"trust_badge\":\"{}\",\"has_property_vault\":{},\"asset_vault_id\":{},\"dcan_verified\":{},\"dcan_vault_id\":{},\"dcan_event_kind\":{},\"active_legal_hold\":false}}",
+                "{{\"listing_id\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"visibility\":\"{}\",\"seller_pubkey\":\"{}\",\"settle_asset\":\"{}\",\"property_id\":{},\"headline_price_atomic\":{},\"ranking_score\":{},\"wot_verdict\":\"{}\",\"wot_score\":{},\"trust_badge\":\"{}\",\"has_property_vault\":{},\"asset_vault_id\":{},\"dcan_verified\":{},\"dcan_vault_id\":{},\"dcan_event_kind\":{},\"active_legal_hold\":false}}",
                 hex::encode(&hit.listing.listing_id),
                 escape_json_str(&hit.listing.title),
                 hit.listing.category.as_str(),
                 hit.listing.condition.as_str(),
+                hit.listing.visibility.as_str(),
                 hex::encode(&hit.listing.seller_pubkey),
                 escape_json_str(&hit.listing.settle_asset),
                 hit.listing.property_id,
@@ -971,8 +1323,10 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         .collect();
 
     println!(
-        "{{\"ok\":true,\"synced_items\":{},\"legal_holds_fenced\":{},\"count\":{},\"results\":[{}]}}",
+        "{{\"ok\":true,\"synced_items\":{},\"sealed_listings_unsealed\":{},\"stealth_envelopes_observed\":{},\"legal_holds_fenced\":{},\"count\":{},\"results\":[{}]}}",
         sync_rep.fetched,
+        sync_rep.sealed_listings_unsealed,
+        sync_rep.stealth_envelopes_observed,
         sync_rep.legal_holds_active,
         hits.len(),
         items_json.join(",")

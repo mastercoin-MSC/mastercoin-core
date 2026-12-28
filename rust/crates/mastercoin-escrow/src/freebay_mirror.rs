@@ -25,7 +25,7 @@
 //! - RFC 7686 fail-closed `.onion` support via loopback SOCKS5 `ATYP = 0x03` remote domain
 //!   resolution so `.onion` hostnames never leak to clearnet DNS.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -51,6 +51,9 @@ use crate::freebay::{
     FreebayPropertyVaultBinding, ItemCondition, ListingLifecycleState, SignedBidOrOffer,
     SignedFreebayListing, SignedListingStateUpdate, SignedOfferAcceptance, StateUpdateOutcome,
     FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS, MAX_LISTING_MEDIA_HASHES, MAX_MILESTONE_TRANCHES,
+};
+use crate::freebay_privacy::{
+    validate_mscm1_stealth_envelope, CircleListingKey, ListingVisibility, SealedFreebayListing,
 };
 use crate::privacy::fill_os_random;
 use crate::wot::{TrustVerdict, WotGraph, WotRole};
@@ -90,10 +93,12 @@ pub const MAX_PROVENANCE_SUMMARY_CHARS: usize = 512;
 /// Maximum RFC 9162 Merkle inclusion sibling path length accepted on untrusted proofs.
 pub const MAX_DCAN_MERKLE_SIBLINGS: usize = 32;
 
-/// Maximum JSON byte length of a single serialized [`FreebayFeedArtifact`].
-pub const MAX_FREEBAY_ARTIFACT_JSON_BYTES: usize = 32_768;
+/// Maximum JSON byte length of a single serialized [`FreebayFeedArtifact`]
+/// (`40 KiB` comfortably accommodates `17,552`-byte hex-encoded `MSCM1` envelopes ~`35.3 KiB`
+/// and `16,384`-byte hex-encoded `FBP1` `SealedFreebayListing`s ~`33.1 KiB`).
+pub const MAX_FREEBAY_ARTIFACT_JSON_BYTES: usize = 40_960;
 
-/// Maximum page size served by `GET /freebay/feed?since=<N>&limit=<K>`.
+/// Maximum page size served by `GET /freebay/feed?since=<N>&limit=<K>` (or `?cursor=<N>`).
 pub const MAX_FREEBAY_FEED_LIMIT: usize = 256;
 
 /// Default page size served by `GET /freebay/feed` when `limit` is omitted.
@@ -102,11 +107,11 @@ pub const DEFAULT_FREEBAY_FEED_LIMIT: usize = 128;
 /// Maximum HTTP request header bytes accepted by [`FreebayMirrorServer`].
 pub const MAX_FREEBAY_HTTP_HEADER_BYTES: usize = 8_192;
 
-/// Maximum HTTP request body bytes accepted by `POST /freebay/submit`.
+/// Maximum HTTP request body bytes accepted by [`FreebayMirrorServer`] (`64 KiB > 40 KiB`).
 pub const MAX_FREEBAY_REQUEST_BODY_BYTES: usize = 65_536;
 
-/// Maximum HTTP response bytes read by [`FreebayMirrorClient`] (9 MiB > 256 * 32 KiB).
-pub const MAX_FREEBAY_RESPONSE_BYTES: usize = 9 * 1024 * 1024;
+/// Maximum HTTP response bytes read by [`FreebayMirrorClient`] (`12 MiB > 256 * 40 KiB`).
+pub const MAX_FREEBAY_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 
 /// Maximum concurrent client connections handled by [`FreebayMirrorServer`].
 pub const MAX_FREEBAY_CONCURRENT_CONNS: usize = 64;
@@ -117,6 +122,12 @@ pub const MAX_FREEBAY_FEED_ITEMS: usize = 8_192;
 /// Per-signer submission cap on [`FreebayMirrorServer`] so one Sybil key cannot exhaust the feed.
 pub const MAX_FREEBAY_ITEMS_PER_SIGNER: usize = 64;
 
+/// Bounded mirror retention cap for `FBP1` circle-encrypted [`SealedFreebayListing`] envelopes.
+pub const MAX_MIRROR_SEALED_LISTINGS: usize = 512;
+
+/// Bounded mirror retention cap for `MSCM1` hybrid-PQ stealth communication envelopes.
+pub const MAX_MIRROR_STEALTH_ENVELOPES: usize = 1_024;
+
 /// Maximum persisted mirror feed snapshot file size (64 MiB).
 pub const MAX_FREEBAY_FEED_FILE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -124,6 +135,13 @@ const MAX_FREEBAY_FEED_PAYLOAD_BYTES: usize = MAX_FREEBAY_FEED_FILE_BYTES - (256
 const MAX_FREEBAY_SYNC_PAGES: usize = 64;
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
+}
 
 // ---------------------------------------------------------------------------
 // Part A — 65-Byte Bitcoin L1 `DCAN` Physical-Asset Provenance & Legal-Hold Fence
@@ -742,6 +760,13 @@ pub enum FreebayFeedArtifact {
     Bid(SignedBidOrOffer),
     Acceptance(SignedOfferAcceptance),
     DcanProvenance(FreebayDcanProvenanceProof),
+    SealedListing(SealedFreebayListing),
+    StealthCommEnvelope {
+        envelope_id_hex: String,
+        created_at_unix: u64,
+        expires_at_unix: u64,
+        envelope_bytes: Vec<u8>,
+    },
 }
 
 impl FreebayFeedArtifact {
@@ -752,21 +777,26 @@ impl FreebayFeedArtifact {
             Self::Bid(_) => "bid",
             Self::Acceptance(_) => "acceptance",
             Self::DcanProvenance(_) => "dcan_provenance",
+            Self::SealedListing(_) => "sealed_listing",
+            Self::StealthCommEnvelope { .. } => "stealth_envelope",
         }
     }
 
-    /// Returns the authenticated ECDSA signer pubkey for per-signer Sybil quota tracking.
-    pub fn signer_pubkey(&self) -> [u8; 33] {
+    /// Returns the authenticated ECDSA signer pubkey for per-signer Sybil quota tracking, or
+    /// `None` for anonymous encrypted relay envelopes (`SealedListing` / `StealthCommEnvelope`).
+    pub fn signer_pubkey(&self) -> Option<[u8; 33]> {
         match self {
-            Self::Listing(l) => l.seller_pubkey,
-            Self::StateUpdate(u) => u.seller_pubkey,
-            Self::Bid(b) => b.bidder_pubkey,
-            Self::Acceptance(a) => a.seller_pubkey,
-            Self::DcanProvenance(p) => p.claim.issuer_pubkey,
+            Self::Listing(l) => Some(l.seller_pubkey),
+            Self::StateUpdate(u) => Some(u.seller_pubkey),
+            Self::Bid(b) => Some(b.bidder_pubkey),
+            Self::Acceptance(a) => Some(a.seller_pubkey),
+            Self::DcanProvenance(p) => Some(p.claim.issuer_pubkey),
+            Self::SealedListing(_) | Self::StealthCommEnvelope { .. } => None,
         }
     }
 
-    /// Re-verify the cryptographic signature (and `DCAN` anchor Merkle proof) on this artifact.
+    /// Re-verify the cryptographic signature / `DCAN` proof / `FBP1` or `MSCM1` wire invariants
+    /// on this artifact.
     pub fn verify(&self) -> Result<(), String> {
         match self {
             Self::Listing(l) => l.verify_signature_only(),
@@ -774,6 +804,41 @@ impl FreebayFeedArtifact {
             Self::Bid(b) => b.verify_signature_only(),
             Self::Acceptance(a) => a.verify_signature_only(),
             Self::DcanProvenance(p) => verify_freebay_dcan_provenance_proof(p, None),
+            Self::SealedListing(s) => s.validate_structure(),
+            Self::StealthCommEnvelope {
+                envelope_id_hex,
+                created_at_unix,
+                expires_at_unix,
+                envelope_bytes,
+            } => validate_mscm1_stealth_envelope(
+                envelope_id_hex,
+                *created_at_unix,
+                *expires_at_unix,
+                envelope_bytes,
+                None,
+            )
+            .map(|_| ()),
+        }
+    }
+
+    /// Verify both structural/cryptographic invariants and wall-clock `now_unix` expiry/skew bounds.
+    pub fn verify_at(&self, now_unix: u64) -> Result<(), String> {
+        match self {
+            Self::SealedListing(s) => s.validate_at(now_unix),
+            Self::StealthCommEnvelope {
+                envelope_id_hex,
+                created_at_unix,
+                expires_at_unix,
+                envelope_bytes,
+            } => validate_mscm1_stealth_envelope(
+                envelope_id_hex,
+                *created_at_unix,
+                *expires_at_unix,
+                envelope_bytes,
+                Some(now_unix),
+            )
+            .map(|_| ()),
+            other => other.verify(),
         }
     }
 
@@ -785,6 +850,18 @@ impl FreebayFeedArtifact {
             Self::Bid(b) => serialize_bid_json(b),
             Self::Acceptance(a) => serialize_acceptance_json(a),
             Self::DcanProvenance(p) => serialize_dcan_proof_json(p),
+            Self::SealedListing(s) => s.to_json(),
+            Self::StealthCommEnvelope {
+                envelope_id_hex,
+                created_at_unix,
+                expires_at_unix,
+                envelope_bytes,
+            } => serialize_stealth_envelope_json(
+                envelope_id_hex,
+                *created_at_unix,
+                *expires_at_unix,
+                envelope_bytes,
+            ),
         }
     }
 
@@ -1012,7 +1089,7 @@ fn serialize_listing_json(l: &SignedFreebayListing) -> String {
     };
 
     format!(
-        "{{\"artifact_kind\":\"listing\",\"version\":{},\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",\"seller_receive_address\":\"{}\",\"network\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"summary\":\"{}\",\"media_sha256s\":[{}],\"settle_asset\":\"{}\",\"property_id\":{},\"accepted_rails\":[{}],\"ships_from_region\":{},\"private_onion\":{},{},\"created_at_unix\":{},\"expires_at_unix\":{},\"property_vault\":{},\"signature\":\"{}\"}}",
+        "{{\"artifact_kind\":\"listing\",\"version\":{},\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",\"seller_receive_address\":\"{}\",\"network\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"summary\":\"{}\",\"media_sha256s\":[{}],\"settle_asset\":\"{}\",\"property_id\":{},\"accepted_rails\":[{}],\"ships_from_region\":{},\"private_onion\":{},{},\"created_at_unix\":{},\"expires_at_unix\":{},\"property_vault\":{},\"visibility\":\"{}\",\"signature\":\"{}\"}}",
         l.version,
         hex::encode(&l.listing_id),
         hex::encode(&l.seller_pubkey),
@@ -1032,7 +1109,23 @@ fn serialize_listing_json(l: &SignedFreebayListing) -> String {
         l.created_at_unix,
         l.expires_at_unix,
         serialize_opt_property_vault_json(&l.property_vault),
+        l.visibility.as_str(),
         hex::encode(&l.signature),
+    )
+}
+
+fn serialize_stealth_envelope_json(
+    envelope_id_hex: &str,
+    created_at_unix: u64,
+    expires_at_unix: u64,
+    envelope_bytes: &[u8],
+) -> String {
+    format!(
+        "{{\"artifact_kind\":\"stealth_envelope\",\"envelope_id_hex\":\"{}\",\"created_at_unix\":{},\"expires_at_unix\":{},\"envelope_hex\":\"{}\"}}",
+        escape_json(envelope_id_hex),
+        created_at_unix,
+        expires_at_unix,
+        hex::encode(envelope_bytes),
     )
 }
 
@@ -1458,6 +1551,10 @@ fn parse_and_verify_freebay_artifact_fields(
                 Some(obj) => Some(parse_property_vault_fields(obj)?),
                 None => None,
             };
+            let visibility = match field_unique_str(fields, "visibility")? {
+                Some(v) => ListingVisibility::parse(v)?,
+                None => ListingVisibility::Public,
+            };
             let signature = parse_der_sig_hex(
                 field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
                 "signature",
@@ -1483,6 +1580,7 @@ fn parse_and_verify_freebay_artifact_fields(
                 created_at_unix,
                 expires_at_unix,
                 property_vault,
+                visibility,
                 signature,
             })
         }
@@ -1728,40 +1826,162 @@ fn parse_and_verify_freebay_artifact_fields(
                 },
             })
         }
+        "sealed_listing" => {
+            FreebayFeedArtifact::SealedListing(SealedFreebayListing::from_json_fields(fields)?)
+        }
+        "stealth_envelope" => parse_stealth_envelope_artifact_fields(fields)?,
         other => return Err(format!("unsupported Freebay artifact_kind '{other}'")),
     };
 
-    // Fail-closed cryptographic signature & DCAN proof verification on every decoded artifact!
+    // Fail-closed cryptographic signature / DCAN proof / FBP1 / MSCM1 verification on every decoded artifact!
     artifact.verify()?;
     Ok(artifact)
+}
+
+fn parse_stealth_envelope_artifact_fields(
+    fields: &[(String, JsonVal)],
+) -> Result<FreebayFeedArtifact, String> {
+    if let Some(kind) = field_unique_str(fields, "artifact_kind")? {
+        if kind != "stealth_envelope" {
+            return Err(format!(
+                "expected artifact_kind 'stealth_envelope', got '{kind}'"
+            ));
+        }
+    }
+    let envelope_id_hex = field_unique_str(fields, "envelope_id_hex")?
+        .ok_or("missing 'envelope_id_hex'")?
+        .to_string();
+    let created_at_unix =
+        field_unique_u64(fields, "created_at_unix")?.ok_or("missing 'created_at_unix'")?;
+    let expires_at_unix =
+        field_unique_u64(fields, "expires_at_unix")?.ok_or("missing 'expires_at_unix'")?;
+    let env_hex = field_unique_str(fields, "envelope_hex")?.ok_or("missing 'envelope_hex'")?;
+    if env_hex.is_empty()
+        || env_hex.len() % 2 != 0
+        || !env_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(
+            "'envelope_hex' must be non-empty even-length canonical lowercase hex".to_string(),
+        );
+    }
+    let envelope_bytes =
+        hex::decode(env_hex).map_err(|e| format!("decode 'envelope_hex': {e}"))?;
+    validate_mscm1_stealth_envelope(
+        &envelope_id_hex,
+        created_at_unix,
+        expires_at_unix,
+        &envelope_bytes,
+        None,
+    )?;
+    Ok(FreebayFeedArtifact::StealthCommEnvelope {
+        envelope_id_hex,
+        created_at_unix,
+        expires_at_unix,
+        envelope_bytes,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Zero-Search-Leakage Tor-Aware Freebay Mirror Server & Client
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct PreparedMirrorPush {
-    canonical: String,
-    digest: [u8; 32],
-    signer: [u8; 33],
-    next_bytes: usize,
-    next_signer_count: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirrorEntryRetention {
+    Signed { signer: [u8; 33] },
+    SealedListing {
+        created_at_unix: u64,
+        expires_at_unix: u64,
+    },
+    StealthEnvelope {
+        created_at_unix: u64,
+        expires_at_unix: u64,
+    },
 }
 
-#[derive(Debug, Default)]
+impl MirrorEntryRetention {
+    fn from_artifact(artifact: &FreebayFeedArtifact) -> Self {
+        match artifact {
+            FreebayFeedArtifact::SealedListing(s) => Self::SealedListing {
+                created_at_unix: s.created_at_unix,
+                expires_at_unix: s.expires_at_unix,
+            },
+            FreebayFeedArtifact::StealthCommEnvelope {
+                created_at_unix,
+                expires_at_unix,
+                ..
+            } => Self::StealthEnvelope {
+                created_at_unix: *created_at_unix,
+                expires_at_unix: *expires_at_unix,
+            },
+            other => Self::Signed {
+                signer: other.signer_pubkey().expect("signed artifact has signer"),
+            },
+        }
+    }
+
+    fn is_expired_at(self, now_unix: u64) -> bool {
+        match self {
+            Self::Signed { .. } => false,
+            Self::SealedListing {
+                expires_at_unix, ..
+            }
+            | Self::StealthEnvelope {
+                expires_at_unix, ..
+            } => now_unix >= expires_at_unix,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MirrorStoredEntry {
+    canonical: String,
+    digest: [u8; 32],
+    retention: MirrorEntryRetention,
+}
+
+#[derive(Debug, Clone, Default)]
 struct FreebayMirrorState {
-    entries: Vec<String>,
+    entries: Vec<MirrorStoredEntry>,
     total_payload_bytes: usize,
-    digests: BTreeSet<[u8; 32]>,
-    signer_counts: BTreeMap<[u8; 33], usize>,
 }
 
 impl FreebayMirrorState {
-    fn prepare_push(
+    fn sealed_listing_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.retention, MirrorEntryRetention::SealedListing { .. }))
+            .count()
+    }
+
+    fn stealth_envelope_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.retention, MirrorEntryRetention::StealthEnvelope { .. }))
+            .count()
+    }
+
+    fn from_entries_recomputed(entries: Vec<MirrorStoredEntry>) -> Result<Self, (u16, String)> {
+        let mut total_payload_bytes = 0usize;
+        for (idx, e) in entries.iter().enumerate() {
+            let added = e.canonical.len() + usize::from(idx > 0);
+            total_payload_bytes = total_payload_bytes.saturating_add(added);
+        }
+        if total_payload_bytes > MAX_FREEBAY_FEED_PAYLOAD_BYTES {
+            return Err((429, "freebay mirror feed byte capacity reached".to_string()));
+        }
+        Ok(Self {
+            entries,
+            total_payload_bytes,
+        })
+    }
+
+    fn prepare_mutation(
         &self,
         artifact: &FreebayFeedArtifact,
-    ) -> Result<PreparedMirrorPush, (u16, String)> {
+        prune_now_unix: Option<u64>,
+    ) -> Result<Self, (u16, String)> {
         let canonical = artifact.to_json();
         if canonical.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
             return Err((
@@ -1773,72 +1993,145 @@ impl FreebayMirrorState {
             ));
         }
         let digest = sha256(canonical.as_bytes());
-        if self.digests.contains(&digest) {
+        let retention = MirrorEntryRetention::from_artifact(artifact);
+
+        let mut kept: Vec<MirrorStoredEntry> = match prune_now_unix {
+            Some(now) => self
+                .entries
+                .iter()
+                .filter(|e| !e.retention.is_expired_at(now))
+                .cloned()
+                .collect(),
+            None => self.entries.clone(),
+        };
+
+        if kept.iter().any(|e| e.digest == digest) {
             return Err((409, "duplicate artifact".to_string()));
         }
-        if self.entries.len() >= MAX_FREEBAY_FEED_ITEMS {
-            return Err((429, "freebay mirror feed capacity reached".to_string()));
-        }
-        let added_bytes = canonical.len() + usize::from(!self.entries.is_empty());
-        let next_bytes = self.total_payload_bytes.saturating_add(added_bytes);
-        if next_bytes > MAX_FREEBAY_FEED_PAYLOAD_BYTES {
-            return Err((429, "freebay mirror feed byte capacity reached".to_string()));
+
+        match retention {
+            MirrorEntryRetention::Signed { signer } => {
+                let count = kept
+                    .iter()
+                    .filter(|e| e.retention == MirrorEntryRetention::Signed { signer })
+                    .count();
+                if count >= MAX_FREEBAY_ITEMS_PER_SIGNER {
+                    return Err((
+                        429,
+                        format!(
+                            "per-signer mirror quota ({MAX_FREEBAY_ITEMS_PER_SIGNER}) reached"
+                        ),
+                    ));
+                }
+                if kept.len() >= MAX_FREEBAY_FEED_ITEMS {
+                    return Err((429, "freebay mirror feed capacity reached".to_string()));
+                }
+            }
+            MirrorEntryRetention::SealedListing { .. } => {
+                loop {
+                    let sealed_cnt = kept
+                        .iter()
+                        .filter(|e| {
+                            matches!(e.retention, MirrorEntryRetention::SealedListing { .. })
+                        })
+                        .count();
+                    let need_evict = sealed_cnt >= MAX_MIRROR_SEALED_LISTINGS
+                        || (kept.len() >= MAX_FREEBAY_FEED_ITEMS && sealed_cnt > 0);
+                    if !need_evict {
+                        break;
+                    }
+                    // Deterministic earliest-expiry FIFO eviction for SealedListing
+                    if let Some(victim_idx) = kept
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, e)| match e.retention {
+                            MirrorEntryRetention::SealedListing {
+                                created_at_unix,
+                                expires_at_unix,
+                            } => Some(((expires_at_unix, created_at_unix, idx), idx)),
+                            _ => None,
+                        })
+                        .min_by_key(|(k, _)| *k)
+                        .map(|(_, idx)| idx)
+                    {
+                        kept.remove(victim_idx);
+                    } else {
+                        break;
+                    }
+                }
+                if kept.len() >= MAX_FREEBAY_FEED_ITEMS {
+                    return Err((429, "freebay mirror feed capacity reached".to_string()));
+                }
+            }
+            MirrorEntryRetention::StealthEnvelope { .. } => {
+                loop {
+                    let stealth_cnt = kept
+                        .iter()
+                        .filter(|e| {
+                            matches!(e.retention, MirrorEntryRetention::StealthEnvelope { .. })
+                        })
+                        .count();
+                    let need_evict = stealth_cnt >= MAX_MIRROR_STEALTH_ENVELOPES
+                        || (kept.len() >= MAX_FREEBAY_FEED_ITEMS && stealth_cnt > 0);
+                    if !need_evict {
+                        break;
+                    }
+                    // Deterministic earliest-expiry FIFO eviction for StealthEnvelope
+                    if let Some(victim_idx) = kept
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, e)| match e.retention {
+                            MirrorEntryRetention::StealthEnvelope {
+                                created_at_unix,
+                                expires_at_unix,
+                            } => Some(((expires_at_unix, created_at_unix, idx), idx)),
+                            _ => None,
+                        })
+                        .min_by_key(|(k, _)| *k)
+                        .map(|(_, idx)| idx)
+                    {
+                        kept.remove(victim_idx);
+                    } else {
+                        break;
+                    }
+                }
+                if kept.len() >= MAX_FREEBAY_FEED_ITEMS {
+                    return Err((429, "freebay mirror feed capacity reached".to_string()));
+                }
+            }
         }
 
-        let signer = artifact.signer_pubkey();
-        let count = self.signer_counts.get(&signer).copied().unwrap_or(0);
-        if count >= MAX_FREEBAY_ITEMS_PER_SIGNER {
-            return Err((
-                429,
-                format!(
-                    "per-signer mirror quota ({MAX_FREEBAY_ITEMS_PER_SIGNER}) reached"
-                ),
-            ));
-        }
-
-        Ok(PreparedMirrorPush {
+        kept.push(MirrorStoredEntry {
             canonical,
             digest,
-            signer,
-            next_bytes,
-            next_signer_count: count + 1,
-        })
+            retention,
+        });
+        Self::from_entries_recomputed(kept)
     }
 
-    fn candidate_snapshot_json(&self, next_canonical: &str) -> String {
-        let mut out =
-            String::with_capacity(64 + self.total_payload_bytes + 1 + next_canonical.len());
+    fn snapshot_json(&self) -> String {
+        let mut out = String::with_capacity(64 + self.total_payload_bytes);
         out.push_str("{\"schema\":\"mastercoin-freebay-mirror-v1\",\"artifacts\":[");
         for (i, entry) in self.entries.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(entry);
+            out.push_str(&entry.canonical);
         }
-        if !self.entries.is_empty() {
-            out.push(',');
-        }
-        out.push_str(next_canonical);
         out.push_str("]}");
         out
     }
 
-    fn commit_prepared(&mut self, prep: PreparedMirrorPush) -> (u64, usize) {
-        let seq = self.entries.len() as u64;
-        self.entries.push(prep.canonical);
-        self.total_payload_bytes = prep.next_bytes;
-        self.digests.insert(prep.digest);
-        self.signer_counts
-            .insert(prep.signer, prep.next_signer_count);
-        (seq, self.entries.len())
-    }
-
-    fn push_verified(
+    fn push_verified_at(
         &mut self,
-        artifact: FreebayFeedArtifact,
+        artifact: &FreebayFeedArtifact,
+        prune_now_unix: Option<u64>,
     ) -> Result<(u64, usize), (u16, String)> {
-        let prep = self.prepare_push(&artifact)?;
-        Ok(self.commit_prepared(prep))
+        let next_state = self.prepare_mutation(artifact, prune_now_unix)?;
+        let total = next_state.entries.len();
+        let seq = (total - 1) as u64;
+        *self = next_state;
+        Ok((seq, total))
     }
 
     fn load_from_file(f: File) -> Result<Self, String> {
@@ -1868,7 +2161,7 @@ impl FreebayMirrorState {
             };
             let artifact = parse_and_verify_freebay_artifact_fields(fields)?;
             state
-                .push_verified(artifact)
+                .push_verified_at(&artifact, None)
                 .map_err(|(_, msg)| format!("load freebay mirror feed entry rejected: {msg}"))?;
         }
         Ok(state)
@@ -2249,13 +2542,13 @@ fn parse_freebay_feed_query(query: Option<&str>) -> Result<(u64, usize), String>
                     .split_once('=')
                     .ok_or_else(|| "malformed query parameter".to_string())?;
                 match k {
-                    "since" => {
+                    "since" | "cursor" => {
                         if since.is_some() {
-                            return Err("duplicate 'since' parameter".to_string());
+                            return Err("duplicate 'since'/'cursor' parameter".to_string());
                         }
                         since = Some(
                             parse_strict_u64(v)
-                                .map_err(|_| "invalid 'since' parameter".to_string())?,
+                                .map_err(|_| format!("invalid '{k}' parameter"))?,
                         );
                     }
                     "limit" => {
@@ -2272,12 +2565,67 @@ fn parse_freebay_feed_query(query: Option<&str>) -> Result<(u64, usize), String>
                         limit = Some(parsed);
                     }
                     // Privacy invariant: reject any search keyword / target pubkey query param!
-                    _ => return Err("unsupported query parameter (mirror accepts only since & limit)".to_string()),
+                    _ => {
+                        return Err(
+                            "unsupported query parameter (mirror accepts only since/cursor & limit)"
+                                .to_string(),
+                        )
+                    }
                 }
             }
         }
     }
     Ok((since.unwrap_or(0), limit.unwrap_or(DEFAULT_FREEBAY_FEED_LIMIT)))
+}
+
+fn commit_verified_mirror_artifact(
+    verified: &FreebayFeedArtifact,
+    prune_now_unix: Option<u64>,
+    state: &Mutex<FreebayMirrorState>,
+    persist_lock: &Mutex<()>,
+    persist_path: Option<&Path>,
+) -> Result<(u64, usize), (u16, String)> {
+    if let Some(path) = persist_path {
+        match persist_lock.lock() {
+            Err(_) => Err((500, "mirror persist lock poisoned".to_string())),
+            Ok(_io_guard) => {
+                // Prepare & serialize candidate snapshot BEFORE mutating visible `state` so
+                // concurrent `GET /freebay/feed` readers NEVER observe an unpersisted dirty entry.
+                let prepared = match state.lock() {
+                    Ok(guard) => guard
+                        .prepare_mutation(verified, prune_now_unix)
+                        .map(|next_state| {
+                            let snap = next_state.snapshot_json();
+                            (next_state, snap)
+                        }),
+                    Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+                };
+                match prepared {
+                    Ok((next_state, snap)) => {
+                        if let Err(e) = save_freebay_feed_atomic(path, &snap) {
+                            Err((500, format!("persist freebay mirror feed failed: {e}")))
+                        } else {
+                            match state.lock() {
+                                Ok(mut guard) => {
+                                    let total = next_state.entries.len();
+                                    let seq = (total - 1) as u64;
+                                    *guard = next_state;
+                                    Ok((seq, total))
+                                }
+                                Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+                            }
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    } else {
+        match state.lock() {
+            Ok(mut guard) => guard.push_verified_at(verified, prune_now_unix),
+            Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+        }
+    }
 }
 
 fn handle_freebay_mirror_conn(
@@ -2315,12 +2663,19 @@ fn handle_freebay_mirror_conn(
                 match state.lock() {
                     Ok(guard) => {
                         let feed_len = guard.entries.len();
+                        let sealed_cnt = guard.sealed_listing_count();
+                        let stealth_cnt = guard.stealth_envelope_count();
                         drop(guard);
                         (
                             200,
                             format!(
-                                "{{\"ok\":true,\"feed_len\":{},\"max_feed_items\":{}}}",
-                                feed_len, MAX_FREEBAY_FEED_ITEMS
+                                "{{\"ok\":true,\"feed_len\":{},\"max_feed_items\":{},\"sealed_listings\":{},\"max_sealed_listings\":{},\"stealth_envelopes\":{},\"max_stealth_envelopes\":{}}}",
+                                feed_len,
+                                MAX_FREEBAY_FEED_ITEMS,
+                                sealed_cnt,
+                                MAX_MIRROR_SEALED_LISTINGS,
+                                stealth_cnt,
+                                MAX_MIRROR_STEALTH_ENVELOPES,
                             ),
                         )
                     }
@@ -2343,13 +2698,17 @@ fn handle_freebay_mirror_conn(
                         .unwrap_or(guard.entries.len())
                         .min(guard.entries.len());
                     let end = start.saturating_add(limit).min(guard.entries.len());
-                    let slice = guard.entries[start..end].join(",");
+                    let slice: Vec<&str> = guard.entries[start..end]
+                        .iter()
+                        .map(|e| e.canonical.as_str())
+                        .collect();
+                    let joined = slice.join(",");
                     drop(guard);
                     (
                         200,
                         format!(
-                            "{{\"ok\":true,\"since\":{},\"next_since\":{},\"total\":{},\"artifacts\":[{}]}}",
-                            since, end as u64, total, slice
+                            "{{\"ok\":true,\"since\":{},\"next_since\":{},\"cursor\":{},\"next_cursor\":{},\"total\":{},\"artifacts\":[{}]}}",
+                            since, end as u64, since, end as u64, total, joined
                         ),
                     )
                 }
@@ -2359,7 +2718,7 @@ fn handle_freebay_mirror_conn(
                 ),
             },
         },
-        ("POST", "/freebay/submit") => {
+        ("POST", "/freebay/submit" | "/freebay/sealed-listing" | "/freebay/stealth-envelope") => {
             if query.is_some() {
                 (
                     400,
@@ -2386,9 +2745,47 @@ fn handle_freebay_mirror_conn(
                     let _ = write_http_json(&mut stream, 413, "Payload Too Large", &body);
                     return;
                 }
-                // Verify JSON & cryptography BEFORE taking state lock!
-                let verified = match FreebayFeedArtifact::from_verified_json(body_str) {
-                    Ok(a) => a,
+
+                let server_now = unix_now_secs();
+                let parse_res: Result<(FreebayFeedArtifact, Option<u64>), String> = match path {
+                    "/freebay/submit" => {
+                        FreebayFeedArtifact::from_verified_json(body_str).and_then(|art| {
+                            match &art {
+                                FreebayFeedArtifact::Listing(l)
+                                    if l.visibility != ListingVisibility::Public =>
+                                {
+                                    Err(format!(
+                                        "non-public listing visibility '{}' cannot be submitted in cleartext to /freebay/submit (use /freebay/sealed-listing or /freebay/stealth-envelope)",
+                                        l.visibility.as_str()
+                                    ))
+                                }
+                                FreebayFeedArtifact::SealedListing(_) => {
+                                    Err("submit SealedListing via POST /freebay/sealed-listing".to_string())
+                                }
+                                FreebayFeedArtifact::StealthCommEnvelope { .. } => {
+                                    Err("submit StealthCommEnvelope via POST /freebay/stealth-envelope".to_string())
+                                }
+                                _ => Ok((art, None)),
+                            }
+                        })
+                    }
+                    "/freebay/sealed-listing" => parse_json_root_object(body_str)
+                        .and_then(|fields| SealedFreebayListing::from_json_fields(&fields))
+                        .and_then(|sealed| {
+                            sealed.validate_at(server_now)?;
+                            Ok((FreebayFeedArtifact::SealedListing(sealed), Some(server_now)))
+                        }),
+                    "/freebay/stealth-envelope" => parse_json_root_object(body_str)
+                        .and_then(|fields| parse_stealth_envelope_artifact_fields(&fields))
+                        .and_then(|art| {
+                            art.verify_at(server_now)?;
+                            Ok((art, Some(server_now)))
+                        }),
+                    _ => unreachable!(),
+                };
+
+                let (verified, prune_now) = match parse_res {
+                    Ok(pair) => pair,
                     Err(e) => {
                         let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
                         let _ = write_http_json(&mut stream, 400, "Bad Request", &body);
@@ -2396,50 +2793,13 @@ fn handle_freebay_mirror_conn(
                     }
                 };
 
-                let submit_res: Result<(u64, usize), (u16, String)> =
-                    if let Some(path) = persist_path {
-                        match persist_lock.lock() {
-                            Err(_) => Err((500, "mirror persist lock poisoned".to_string())),
-                            Ok(_io_guard) => {
-                                // Prepare & serialize candidate snapshot BEFORE mutating visible
-                                // `state` so concurrent `GET /freebay/feed` readers NEVER observe
-                                // an unpersisted dirty entry if disk write fails.
-                                let prepared = match state.lock() {
-                                    Ok(guard) => guard.prepare_push(&verified).map(|prep| {
-                                        let snap = guard.candidate_snapshot_json(&prep.canonical);
-                                        (prep, snap)
-                                    }),
-                                    Err(_) => Err((500, "mirror state lock poisoned".to_string())),
-                                };
-                                match prepared {
-                                    Ok((prep, snap)) => {
-                                        if let Err(e) = save_freebay_feed_atomic(path, &snap) {
-                                            Err((
-                                                500,
-                                                format!("persist freebay mirror feed failed: {e}"),
-                                            ))
-                                        } else {
-                                            match state.lock() {
-                                                Ok(mut guard) => Ok(guard.commit_prepared(prep)),
-                                                Err(_) => Err((
-                                                    500,
-                                                    "mirror state lock poisoned".to_string(),
-                                                )),
-                                            }
-                                        }
-                                    }
-                                    Err(err) => Err(err),
-                                }
-                            }
-                        }
-                    } else {
-                        match state.lock() {
-                            Ok(mut guard) => guard.push_verified(verified),
-                            Err(_) => Err((500, "mirror state lock poisoned".to_string())),
-                        }
-                    };
-
-                match submit_res {
+                match commit_verified_mirror_artifact(
+                    &verified,
+                    prune_now,
+                    state,
+                    persist_lock,
+                    persist_path,
+                ) {
                     Ok((seq, total)) => (
                         200,
                         format!("{{\"ok\":true,\"seq\":{},\"total\":{}}}", seq, total),
@@ -2451,7 +2811,14 @@ fn handle_freebay_mirror_conn(
                 }
             }
         }
-        (_, "/freebay/health" | "/freebay/feed" | "/freebay/submit") => (
+        (
+            _,
+            "/freebay/health"
+            | "/freebay/feed"
+            | "/freebay/submit"
+            | "/freebay/sealed-listing"
+            | "/freebay/stealth-envelope",
+        ) => (
             405,
             "{\"ok\":false,\"error\":\"method not allowed\"}".to_string(),
         ),
@@ -2476,7 +2843,8 @@ pub struct FreebayFeedPage {
     pub errors: Vec<String>,
 }
 
-/// Summary report returned by [`sync_mirror_into_directory`].
+/// Summary report returned by [`sync_mirror_into_directory`] and
+/// [`sync_mirror_into_directory_with_privacy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreebaySyncReport {
     pub fetched: usize,
@@ -2485,6 +2853,9 @@ pub struct FreebaySyncReport {
     pub provenance_accepted: usize,
     pub bids_observed: usize,
     pub acceptances_observed: usize,
+    pub sealed_listings_observed: usize,
+    pub sealed_listings_unsealed: usize,
+    pub stealth_envelopes_observed: usize,
     pub legal_holds_active: usize,
     pub rejected: usize,
     pub next_since: u64,
@@ -2501,13 +2872,16 @@ impl FreebaySyncReport {
             .map(|e| format!("\"{}\"", escape_json(e)))
             .collect();
         format!(
-            "{{\"ok\":true,\"fetched\":{},\"listings_accepted\":{},\"state_updates_applied\":{},\"provenance_accepted\":{},\"bids_observed\":{},\"acceptances_observed\":{},\"legal_holds_active\":{},\"rejected\":{},\"next_since\":{},\"total\":{},\"errors\":[{}]}}",
+            "{{\"ok\":true,\"fetched\":{},\"listings_accepted\":{},\"state_updates_applied\":{},\"provenance_accepted\":{},\"bids_observed\":{},\"acceptances_observed\":{},\"sealed_listings_observed\":{},\"sealed_listings_unsealed\":{},\"stealth_envelopes_observed\":{},\"legal_holds_active\":{},\"rejected\":{},\"next_since\":{},\"total\":{},\"errors\":[{}]}}",
             self.fetched,
             self.listings_accepted,
             self.state_updates_applied,
             self.provenance_accepted,
             self.bids_observed,
             self.acceptances_observed,
+            self.sealed_listings_observed,
+            self.sealed_listings_unsealed,
+            self.stealth_envelopes_observed,
             self.legal_holds_active,
             self.rejected,
             self.next_since,
@@ -2731,7 +3105,8 @@ impl FreebayMirrorClient {
         Ok((feed_len, max_items))
     }
 
-    /// Submit a locally verified [`FreebayFeedArtifact`] to `POST /freebay/submit`.
+    /// Submit a locally verified [`FreebayFeedArtifact`] to its canonical mirror endpoint
+    /// (`/freebay/sealed-listing`, `/freebay/stealth-envelope`, or `/freebay/submit`).
     pub fn submit_artifact(&self, artifact: &FreebayFeedArtifact) -> Result<u64, String> {
         match self.submit_artifact_status(artifact)? {
             SubmitOutcome::Accepted { seq } => Ok(seq),
@@ -2741,13 +3116,39 @@ impl FreebayMirrorClient {
         }
     }
 
-    /// Submit a locally verified [`FreebayFeedArtifact`] to `POST /freebay/submit`, returning
-    /// [`SubmitOutcome::Duplicate`] on HTTP 409 duplicate conflict.
+    /// Submit a circle-encrypted [`SealedFreebayListing`] to `POST /freebay/sealed-listing`.
+    pub fn submit_sealed_listing(&self, sealed: &SealedFreebayListing) -> Result<u64, String> {
+        self.submit_artifact(&FreebayFeedArtifact::SealedListing(sealed.clone()))
+    }
+
+    /// Submit an `MSCM1` hybrid-PQ stealth communication envelope to `POST /freebay/stealth-envelope`.
+    pub fn submit_stealth_envelope(
+        &self,
+        created_at_unix: u64,
+        expires_at_unix: u64,
+        envelope_bytes: &[u8],
+    ) -> Result<u64, String> {
+        let envelope_id_hex = hex::encode(&sha256(envelope_bytes));
+        self.submit_artifact(&FreebayFeedArtifact::StealthCommEnvelope {
+            envelope_id_hex,
+            created_at_unix,
+            expires_at_unix,
+            envelope_bytes: envelope_bytes.to_vec(),
+        })
+    }
+
+    /// Submit a locally verified [`FreebayFeedArtifact`] to its canonical mirror endpoint,
+    /// returning [`SubmitOutcome::Duplicate`] on HTTP 409 duplicate conflict.
     pub fn submit_artifact_status(
         &self,
         artifact: &FreebayFeedArtifact,
     ) -> Result<SubmitOutcome, String> {
         artifact.verify()?;
+        let endpoint = match artifact {
+            FreebayFeedArtifact::SealedListing(_) => "/freebay/sealed-listing",
+            FreebayFeedArtifact::StealthCommEnvelope { .. } => "/freebay/stealth-envelope",
+            _ => "/freebay/submit",
+        };
         let payload = artifact.to_json();
         if payload.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
             return Err(format!(
@@ -2755,7 +3156,7 @@ impl FreebayMirrorClient {
                 payload.len()
             ));
         }
-        let (status, body) = self.http_request("POST", "/freebay/submit", Some(&payload))?;
+        let (status, body) = self.http_request("POST", endpoint, Some(&payload))?;
         let root = parse_json_root_object(&body)?;
         if status == 409 {
             if field_unique_bool(&root, "ok")? == Some(false) {
@@ -2777,11 +3178,26 @@ impl FreebayMirrorClient {
         Ok(SubmitOutcome::Accepted { seq })
     }
 
+    /// Fetch a single incremental page from `GET /freebay/feed?cursor=<cursor>&limit=<limit>`,
+    /// cryptographically verifying every returned artifact locally.
+    pub fn fetch_feed_cursor(&self, cursor: u64, limit: usize) -> Result<FreebayFeedPage, String> {
+        self.fetch_feed_with_param("cursor", cursor, limit)
+    }
+
     /// Fetch a single incremental page from `GET /freebay/feed?since=<since>&limit=<limit>`,
     /// cryptographically verifying every returned artifact before returning it.
     pub fn fetch_feed(&self, since: u64, limit: usize) -> Result<FreebayFeedPage, String> {
+        self.fetch_feed_with_param("since", since, limit)
+    }
+
+    fn fetch_feed_with_param(
+        &self,
+        cursor_param: &str,
+        since: u64,
+        limit: usize,
+    ) -> Result<FreebayFeedPage, String> {
         let clamped_limit = limit.clamp(1, MAX_FREEBAY_FEED_LIMIT);
-        let path = format!("/freebay/feed?since={since}&limit={clamped_limit}");
+        let path = format!("/freebay/feed?{cursor_param}={since}&limit={clamped_limit}");
         let (status, body) = self.http_request("GET", &path, None)?;
         let root = parse_json_root_object(&body)?;
         if status != 200 || field_unique_bool(&root, "ok")? != Some(true) {
@@ -3166,6 +3582,33 @@ pub fn sync_mirror_into_directory(
     wot: &WotGraph,
     now_unix: u64,
 ) -> Result<FreebaySyncReport, String> {
+    sync_mirror_into_directory_with_privacy(
+        client,
+        since_seq,
+        directory,
+        provenance_map,
+        &[],
+        None,
+        wot,
+        now_unix,
+    )
+}
+
+/// Zero-leakage incremental mirror sync (`GET /freebay/feed?cursor=<cursor_seq>`) that ALSO
+/// locally trial-unseals matching `SealedListing`s with `circle_keys` and collects verified
+/// `MSCM1` `StealthCommEnvelope`s into `stealth_envelopes_out` for O(1) `SubaddressViewKey`
+/// view-tag scanning.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_mirror_into_directory_with_privacy(
+    client: &FreebayMirrorClient,
+    since_seq: u64,
+    directory: &mut FreebayDirectory,
+    provenance_map: &mut BTreeMap<[u8; 32], FreebayDcanProvenanceProof>,
+    circle_keys: &[CircleListingKey],
+    mut stealth_envelopes_out: Option<&mut Vec<FreebayFeedArtifact>>,
+    wot: &WotGraph,
+    now_unix: u64,
+) -> Result<FreebaySyncReport, String> {
     let mut cur_since = since_seq;
     let mut fetched = 0usize;
     let mut rejected = 0usize;
@@ -3176,7 +3619,7 @@ pub fn sync_mirror_into_directory(
     let mut staged_artifacts: Vec<FreebayFeedArtifact> = Vec::new();
 
     for page_idx in 0..MAX_FREEBAY_SYNC_PAGES {
-        let page = client.fetch_feed(cur_since, DEFAULT_FREEBAY_FEED_LIMIT)?;
+        let page = client.fetch_feed_cursor(cur_since, DEFAULT_FREEBAY_FEED_LIMIT)?;
         if let Some(prev_max) = max_seen_total {
             if page.total < prev_max {
                 return Err(format!(
@@ -3233,46 +3676,97 @@ pub fn sync_mirror_into_directory(
     let mut provenance_accepted = 0usize;
     let mut bids_observed = 0usize;
     let mut acceptances_observed = 0usize;
+    let mut sealed_listings_observed = 0usize;
+    let mut sealed_listings_unsealed = 0usize;
+    let mut stealth_envelopes_observed = 0usize;
 
-    // Pass 1: ingest all `Listing` artifacts from the synced pages first so out-of-order
-    // `StateUpdate` or `DcanProvenance` items within the same sync window find their listing.
+    let ingest_one_listing = |listing: SignedFreebayListing,
+                              directory: &mut FreebayDirectory,
+                              provenance_map: &mut BTreeMap<[u8; 32], FreebayDcanProvenanceProof>,
+                              listings_accepted: &mut usize,
+                              rejected: &mut usize,
+                              errors: &mut Vec<String>| {
+        let lid = listing.listing_id;
+        match directory.ingest_listing(listing, wot, now_unix) {
+            Ok(()) => {
+                *listings_accepted += 1;
+                let has_applied_cursors = directory
+                    .dcan_ledger
+                    .get(&lid)
+                    .is_some_and(|st| !st.issuer_cursors.is_empty());
+                if !has_applied_cursors {
+                    if let Some(existing_prov) = provenance_map.get(&lid).cloned() {
+                        if let Some(ingested_listing) = directory.get_listing(&lid).cloned() {
+                            let mut st = ListingDcanState::for_listing(&ingested_listing);
+                            if st
+                                .apply_verified_proof(existing_prov, &ingested_listing, wot)
+                                .is_ok()
+                            {
+                                let fenced = st.is_hold_active();
+                                directory.dcan_ledger.insert(lid, st);
+                                directory.set_legal_hold_fence(lid, fenced);
+                            } else {
+                                provenance_map.remove(&lid);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                *rejected += 1;
+                if errors.len() < 16 {
+                    errors.push(e);
+                }
+            }
+        }
+    };
+
+    // Pass 1: ingest all cleartext `Listing`s AND locally trial-unsealed `SealedListing`s first
+    // so out-of-order `StateUpdate` or `DcanProvenance` items within the same sync window find their listing.
     let mut non_listing_artifacts: Vec<FreebayFeedArtifact> = Vec::new();
     for art in staged_artifacts {
         match art {
             FreebayFeedArtifact::Listing(listing) => {
-                let lid = listing.listing_id;
-                match directory.ingest_listing(listing, wot, now_unix) {
-                    Ok(()) => {
-                        listings_accepted += 1;
-                        let has_applied_cursors = directory
-                            .dcan_ledger
-                            .get(&lid)
-                            .is_some_and(|st| !st.issuer_cursors.is_empty());
-                        if !has_applied_cursors {
-                            if let Some(existing_prov) = provenance_map.get(&lid).cloned() {
-                                if let Some(ingested_listing) = directory.get_listing(&lid).cloned()
-                                {
-                                    let mut st = ListingDcanState::for_listing(&ingested_listing);
-                                    if st
-                                        .apply_verified_proof(existing_prov, &ingested_listing, wot)
-                                        .is_ok()
-                                    {
-                                        let fenced = st.is_hold_active();
-                                        directory.dcan_ledger.insert(lid, st);
-                                        directory.set_legal_hold_fence(lid, fenced);
-                                    } else {
-                                        provenance_map.remove(&lid);
-                                    }
-                                }
+                ingest_one_listing(
+                    listing,
+                    directory,
+                    provenance_map,
+                    &mut listings_accepted,
+                    &mut rejected,
+                    &mut errors,
+                );
+            }
+            FreebayFeedArtifact::SealedListing(sealed) => {
+                sealed_listings_observed += 1;
+                for ck in circle_keys {
+                    match sealed.try_unseal(ck.as_bytes(), now_unix) {
+                        Ok(Some(unsealed_listing)) => {
+                            sealed_listings_unsealed += 1;
+                            ingest_one_listing(
+                                unsealed_listing,
+                                directory,
+                                provenance_map,
+                                &mut listings_accepted,
+                                &mut rejected,
+                                &mut errors,
+                            );
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            rejected += 1;
+                            if errors.len() < 16 {
+                                errors.push(e);
                             }
+                            break;
                         }
                     }
-                    Err(e) => {
-                        rejected += 1;
-                        if errors.len() < 16 {
-                            errors.push(e);
-                        }
-                    }
+                }
+            }
+            FreebayFeedArtifact::StealthCommEnvelope { .. } => {
+                stealth_envelopes_observed += 1;
+                if let Some(ref mut out) = stealth_envelopes_out {
+                    out.push(art);
                 }
             }
             other => non_listing_artifacts.push(other),
@@ -3282,7 +3776,9 @@ pub fn sync_mirror_into_directory(
     // Pass 2: apply `StateUpdate`s, `DcanProvenance` proofs, `Bid`s, and `Acceptance`s in exact feed order.
     for art in non_listing_artifacts {
         match art {
-            FreebayFeedArtifact::Listing(_) => unreachable!(),
+            FreebayFeedArtifact::Listing(_)
+            | FreebayFeedArtifact::SealedListing(_)
+            | FreebayFeedArtifact::StealthCommEnvelope { .. } => unreachable!(),
             FreebayFeedArtifact::StateUpdate(upd) => match directory.apply_state_update(upd) {
                 Ok(StateUpdateOutcome::Applied) => state_updates_applied += 1,
                 Ok(StateUpdateOutcome::Superseded | StateUpdateOutcome::Duplicate) => {}
@@ -3424,6 +3920,9 @@ pub fn sync_mirror_into_directory(
         provenance_accepted,
         bids_observed,
         acceptances_observed,
+        sealed_listings_observed,
+        sealed_listings_unsealed,
+        stealth_envelopes_observed,
         legal_holds_active,
         rejected,
         next_since: cur_since,
@@ -3599,6 +4098,7 @@ mod tests {
             created_at_unix: created_at,
             expires_at_unix: created_at + 7 * 86_400,
             property_vault: None,
+            visibility: ListingVisibility::Public,
             signature: Vec::new(),
         };
         listing.sign(seller_sk).expect("sign listing");
@@ -5652,6 +6152,206 @@ mod tests {
                 .is_err(),
             "unvouched third-party issuer MUST fail standalone WoT checkout gate"
         );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn mirror_sealed_listing_and_mscm1_stealth_envelope_relay_cursor_sync_and_bounded_eviction() {
+        use crate::freebay_privacy::{
+            SealedListingBucket, MSCM1_BUCKET_16K_TOTAL_BYTES, MSCM1_BUCKET_2K_TOTAL_BYTES,
+            MSCM1_MAGIC, MSCM1_VERSION_V1,
+        };
+
+        let server = FreebayMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = FreebayMirrorClient::new(&server.local_addr().to_string(), None).unwrap();
+
+        let seller_sk = test_sk(111, Network::Regtest);
+        let now = unix_now_secs();
+        let circle_a = CircleListingKey::from_bytes([0x51; 32]).unwrap();
+        let circle_b = CircleListingKey::from_bytes([0x52; 32]).unwrap();
+        let outsider_circle = CircleListingKey::from_bytes([0x53; 32]).unwrap();
+
+        // 1. Cleartext TrustedCircle or DirectSubaddressOnly listing MUST be rejected by POST /freebay/submit!
+        let mut circle_listing =
+            make_buy_now_listing(&seller_sk, None, "VIP Circle Precision Gyroscope", now - 5);
+        circle_listing
+            .set_visibility(&seller_sk, ListingVisibility::TrustedCircle)
+            .unwrap();
+        let (leak_status, leak_body) = client
+            .http_request(
+                "POST",
+                "/freebay/submit",
+                Some(&FreebayFeedArtifact::Listing(circle_listing.clone()).to_json()),
+            )
+            .unwrap();
+        assert_eq!(leak_status, 400, "cleartext leak must fail: {leak_body}");
+
+        // 2. Seal under `circle_a` (16 KiB bucket) and `circle_b` (4 KiB bucket) and relay via POST /freebay/sealed-listing!
+        let sealed_a_16k = SealedFreebayListing::seal(
+            &circle_listing,
+            circle_a.as_bytes(),
+            Some(SealedListingBucket::Bucket16K),
+            now,
+        )
+        .unwrap();
+        let mut other_circle_listing =
+            make_buy_now_listing(&seller_sk, None, "Other Circle Spectrometer", now - 4);
+        other_circle_listing
+            .set_visibility(&seller_sk, ListingVisibility::TrustedCircle)
+            .unwrap();
+        let sealed_b_4k = SealedFreebayListing::seal(
+            &other_circle_listing,
+            circle_b.as_bytes(),
+            Some(SealedListingBucket::Bucket4K),
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(client.submit_sealed_listing(&sealed_a_16k).unwrap(), 0);
+        assert_eq!(client.submit_sealed_listing(&sealed_b_4k).unwrap(), 1);
+
+        // 3. Submit both a 3,216B (0x01) AND a full 17,552B (0x03, ~35.3 KiB JSON) MSCM1 StealthCommEnvelope
+        //    to POST /freebay/stealth-envelope!
+        let make_mscm1 = |bucket_code: u8, len: usize, fill: u8| -> Vec<u8> {
+            let mut env = vec![fill; len];
+            env[0..5].copy_from_slice(MSCM1_MAGIC);
+            env[5] = MSCM1_VERSION_V1;
+            env[6] = bucket_code;
+            env
+        };
+        let env_2k = make_mscm1(0x01, MSCM1_BUCKET_2K_TOTAL_BYTES, 0xaa);
+        let env_16k = make_mscm1(0x03, MSCM1_BUCKET_16K_TOTAL_BYTES, 0xbb);
+        assert_eq!(
+            client
+                .submit_stealth_envelope(now - 3, now + 3_600, &env_2k)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            client
+                .submit_stealth_envelope(now - 2, now + 7_200, &env_16k)
+                .unwrap(),
+            3
+        );
+
+        // Malformed MSCM1 (bad magic, bad bucket length, expired, or future clock skew) rejected with HTTP 400!
+        let mut bad_env = env_2k.clone();
+        bad_env[0] = b'X';
+        let bad_payload = format!(
+            "{{\"artifact_kind\":\"stealth_envelope\",\"envelope_id_hex\":\"{}\",\"created_at_unix\":{},\"expires_at_unix\":{},\"envelope_hex\":\"{}\"}}",
+            hex::encode(&sha256(&bad_env)),
+            now - 1,
+            now + 600,
+            hex::encode(&bad_env)
+        );
+        let (bad_st, _) = client
+            .http_request("POST", "/freebay/stealth-envelope", Some(&bad_payload))
+            .unwrap();
+        assert_eq!(bad_st, 400);
+
+        let expired_payload = format!(
+            "{{\"artifact_kind\":\"stealth_envelope\",\"envelope_id_hex\":\"{}\",\"created_at_unix\":{},\"expires_at_unix\":{},\"envelope_hex\":\"{}\"}}",
+            hex::encode(&sha256(&env_2k)),
+            now - 600,
+            now - 1,
+            hex::encode(&env_2k)
+        );
+        let (exp_st, _) = client
+            .http_request("POST", "/freebay/stealth-envelope", Some(&expired_payload))
+            .unwrap();
+        assert_eq!(exp_st, 400);
+
+        // 4. Sync via `GET /freebay/feed?cursor=0` with `circle_a`:
+        //    - Unseals `sealed_a_16k` into local directory (`listings_accepted == 1`),
+        //    - Skips `sealed_b_4k` (`Ok(None)`),
+        //    - Collects both `StealthCommEnvelope`s for O(1) view-key scanning!
+        let page_cursor = client.fetch_feed_cursor(0, 10).unwrap();
+        assert_eq!(page_cursor.verified_artifacts.len(), 4);
+        assert_eq!(page_cursor.next_since, 4);
+
+        let wot = WotGraph::new();
+        let mut dir_member_a = FreebayDirectory::new();
+        let mut prov_a = BTreeMap::new();
+        let mut collected_stealth = Vec::new();
+        let rep_a = sync_mirror_into_directory_with_privacy(
+            &client,
+            0,
+            &mut dir_member_a,
+            &mut prov_a,
+            std::slice::from_ref(&circle_a),
+            Some(&mut collected_stealth),
+            &wot,
+            now,
+        )
+        .unwrap();
+        assert_eq!(rep_a.sealed_listings_observed, 2);
+        assert_eq!(rep_a.sealed_listings_unsealed, 1);
+        assert_eq!(rep_a.listings_accepted, 1);
+        assert_eq!(rep_a.stealth_envelopes_observed, 2);
+        assert_eq!(collected_stealth.len(), 2);
+        let hits_a = dir_member_a.search(&FreebaySearchQuery::default(), &wot, now);
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0].listing.title, "VIP Circle Precision Gyroscope");
+
+        // Outsider without `circle_a` or `circle_b` sees 0 listings!
+        let mut dir_outsider = FreebayDirectory::new();
+        let mut prov_out = BTreeMap::new();
+        let rep_out = sync_mirror_into_directory_with_privacy(
+            &client,
+            0,
+            &mut dir_outsider,
+            &mut prov_out,
+            &[outsider_circle],
+            None,
+            &wot,
+            now,
+        )
+        .unwrap();
+        assert_eq!(rep_out.sealed_listings_observed, 2);
+        assert_eq!(rep_out.sealed_listings_unsealed, 0);
+        assert_eq!(rep_out.listings_accepted, 0);
+
+        // 5. Verify deterministic bounded storage eviction (`MAX_MIRROR_SEALED_LISTINGS = 512`,
+        //    `MAX_MIRROR_STEALTH_ENVELOPES = 1_024`) and expiry pruning in `FreebayMirrorState`!
+        let mut st = FreebayMirrorState::default();
+        for i in 0..(MAX_MIRROR_SEALED_LISTINGS + 5) {
+            let mut s = sealed_b_4k.clone();
+            s.created_at_unix = 1_000 + i as u64;
+            s.expires_at_unix = 2_000 + i as u64;
+            s.nonce[0..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            st.push_verified_at(&FreebayFeedArtifact::SealedListing(s), Some(1_000))
+                .unwrap();
+        }
+        assert_eq!(st.sealed_listing_count(), MAX_MIRROR_SEALED_LISTINGS);
+        // Earliest 5 entries (`expires_at_unix` 2000..=2004) were deterministically evicted; first survivor has expires_at_unix == 2005!
+        match st.entries[0].retention {
+            MirrorEntryRetention::SealedListing {
+                expires_at_unix, ..
+            } => assert_eq!(expires_at_unix, 2_005),
+            other => panic!("unexpected retention: {other:?}"),
+        }
+
+        for i in 0..(MAX_MIRROR_STEALTH_ENVELOPES + 3) {
+            let mut env = vec![0u8; MSCM1_BUCKET_2K_TOTAL_BYTES];
+            env[0..5].copy_from_slice(MSCM1_MAGIC);
+            env[5] = MSCM1_VERSION_V1;
+            env[6] = 0x01;
+            env[16..24].copy_from_slice(&(i as u64).to_be_bytes());
+            let id_hex = hex::encode(&sha256(&env));
+            st.push_verified_at(
+                &FreebayFeedArtifact::StealthCommEnvelope {
+                    envelope_id_hex: id_hex,
+                    created_at_unix: 1_000 + i as u64,
+                    expires_at_unix: 5_000 + i as u64,
+                    envelope_bytes: env,
+                },
+                Some(1_000),
+            )
+            .unwrap();
+        }
+        assert_eq!(st.stealth_envelope_count(), MAX_MIRROR_STEALTH_ENVELOPES);
+        assert_eq!(st.sealed_listing_count(), MAX_MIRROR_SEALED_LISTINGS);
 
         server.shutdown();
     }

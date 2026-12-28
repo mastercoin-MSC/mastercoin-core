@@ -1370,3 +1370,698 @@ fn freebay_cli_stranger_signed_legal_hold_released_mismatched_vault_checkout_rej
     );
 }
 
+#[test]
+fn freebay_cli_three_axis_privacy_dial_sealed_listing_stealth_relay_and_standing_e2e() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use mastercoin_escrow::reputation::ReceiptOutcome;
+    use mastercoin_escrow::wot::{
+        AnonymousReview, AttestationKind, BlindReviewToken, BlindedTradeProof, IdentityCard,
+        WotAttestation, WotGraph, WotRole,
+    };
+    use mastercoin_escrow::wot_store::save_wot_graph;
+    use mastercoin_escrow::{
+        private_receipt_commitment, serialize_selective_receipt_proof_json,
+        serialize_trust_manifest_json, sign_and_export_selective_receipt_proof, FreebayFeedArtifact,
+        FreebayMirrorClient, JournalPostingInput, OrderedTrustManifest, SettlementJournal,
+        SignedWitnessCheckpoint, WitnessKeyGeneration, MSCM1_BUCKET_16K_TOTAL_BYTES, MSCM1_MAGIC,
+        MSCM1_VERSION_V1,
+    };
+    use mastercoin_tx::crypto::SecretKey;
+    use mastercoin_wire::tx::OutPoint;
+
+    let dir = TempDir::new("privacy_dial");
+    let feed_file = dir.0.join("privacy_mirror_feed.json");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // 1. Spawn live `mastercoin-freebay mirror-serve` daemon
+    let mut child = Command::new(bin())
+        .args([
+            "mirror-serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--feed",
+            feed_file.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mirror-serve");
+    let stdout = child.stdout.take().expect("child stdout");
+    let _daemon = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read mirror-serve ready banner");
+    let mirror_addr = json_str_field(&ready_line, "listening");
+
+    let seller_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let seller_wif = json_str_field(&seller_kg, "wif");
+    let seller_p2pkh = json_str_field(&seller_kg, "p2pkh_address");
+    let seller_sk = SecretKey::from_wif(&seller_wif).unwrap();
+
+    let seed_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let seed_sk = SecretKey::from_wif(&json_str_field(&seed_kg, "wif")).unwrap();
+    let buyer_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let buyer_sk = SecretKey::from_wif(&json_str_field(&buyer_kg, "wif")).unwrap();
+    let arb_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let arb_sk = SecretKey::from_wif(&json_str_field(&arb_kg, "wif")).unwrap();
+    let witness_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let witness_sk = SecretKey::from_wif(&json_str_field(&witness_kg, "wif")).unwrap();
+
+    let seller_wif_file = dir.0.join("seller.wif");
+    fs::write(&seller_wif_file, format!("{seller_wif}\n")).unwrap();
+
+    let circle_key_hex = "5a".repeat(32);
+    let wrong_circle_key_hex = "9b".repeat(32);
+    let circle_key_file = dir.0.join("circle.key");
+    fs::write(&circle_key_file, format!("{circle_key_hex}\n")).unwrap();
+
+    // Secret circle key redaction on invalid hex
+    let bad_ck_secret = "SUPER_SECRET_INVALID_CIRCLE_KEY_777";
+    let bad_ck_err = run_err(&[
+        "listing-unseal",
+        "--sealed-file",
+        circle_key_file.to_str().unwrap(),
+        "--circle-key",
+        bad_ck_secret,
+    ]);
+    assert!(
+        !bad_ck_err.contains(bad_ck_secret),
+        "circle-key error leaked secret: {bad_ck_err}"
+    );
+
+    // 2. Axis 1: Create `--visibility trusted-circle` listing -> cleartext `mirror-submit` rejected!
+    let circle_listing_file = dir.0.join("circle_listing.json");
+    let now_s = (now - 5).to_string();
+    let eval_now_s = now.to_string();
+    run_ok(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--visibility",
+        "trusted-circle",
+        "--title",
+        "Trusted Circle Cryogenic Amplifier",
+        "--category",
+        "electronics",
+        "--condition",
+        "new",
+        "--summary",
+        "Low-noise amplifier visible only to trusted repeat buyer circle",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "320000000",
+        "--created-at",
+        &now_s,
+        "--ttl-secs",
+        "86400",
+        "--out",
+        circle_listing_file.to_str().unwrap(),
+    ]);
+
+    let cleartext_leak_err = run_err(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        circle_listing_file.to_str().unwrap(),
+    ]);
+    assert!(
+        cleartext_leak_err.contains("non-public listing visibility"),
+        "got: {cleartext_leak_err}"
+    );
+
+    // Seal in BOTH `4k` and `16k` buckets via `listing-seal`, verify `listing-unseal` with wrong vs right key,
+    // tamper MAC/ciphertext negative check, submit to mirror (`POST /freebay/sealed-listing`), and search!
+    let sealed_4k_file = dir.0.join("sealed_4k.json");
+    let sealed_4k_out = run_ok(&[
+        "listing-seal",
+        "--listing-file",
+        circle_listing_file.to_str().unwrap(),
+        "--circle-key-file",
+        circle_key_file.to_str().unwrap(),
+        "--bucket",
+        "4k",
+        "--timestamp",
+        &eval_now_s,
+        "--out",
+        sealed_4k_file.to_str().unwrap(),
+    ]);
+    assert!(!sealed_4k_out.contains("Cryogenic Amplifier"));
+
+    let sealed_16k_file = dir.0.join("sealed_16k.json");
+    run_ok(&[
+        "listing-seal",
+        "--listing-file",
+        circle_listing_file.to_str().unwrap(),
+        "--circle-key-file",
+        circle_key_file.to_str().unwrap(),
+        "--bucket",
+        "16k",
+        "--timestamp",
+        &eval_now_s,
+        "--out",
+        sealed_16k_file.to_str().unwrap(),
+    ]);
+
+    // Wrong CircleListingKey -> `matched_circle: false` (Ok(None))
+    let unseal_wrong = run_ok(&[
+        "listing-unseal",
+        "--sealed-file",
+        sealed_16k_file.to_str().unwrap(),
+        "--circle-key",
+        &wrong_circle_key_hex,
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        unseal_wrong.contains("\"matched_circle\":false"),
+        "got: {unseal_wrong}"
+    );
+
+    // Correct CircleListingKey -> `matched_circle: true` & recovers full signed listing
+    let unsealed_out_file = dir.0.join("unsealed_recovered.json");
+    let unseal_ok = run_ok(&[
+        "listing-unseal",
+        "--sealed-file",
+        sealed_16k_file.to_str().unwrap(),
+        "--circle-key-file",
+        circle_key_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+        "--out",
+        unsealed_out_file.to_str().unwrap(),
+    ]);
+    assert!(
+        unseal_ok.contains("\"matched_circle\":true"),
+        "got: {unseal_ok}"
+    );
+    assert!(unseal_ok.contains("Trusted Circle Cryogenic Amplifier"));
+
+    // Tampered MAC on `sealed_4k.json` MUST fail closed!
+    let orig_mac = json_str_field(&sealed_4k_out, "mac");
+    let mut flipped_mac = orig_mac.clone();
+    let replacement = if flipped_mac.ends_with('0') { "1" } else { "0" };
+    flipped_mac.replace_range(63..64, replacement);
+    let tampered_sealed_file = dir.0.join("tampered_sealed.json");
+    fs::write(
+        &tampered_sealed_file,
+        sealed_4k_out.replace(&orig_mac, &flipped_mac),
+    )
+    .unwrap();
+    let tamper_unseal_err = run_err(&[
+        "listing-unseal",
+        "--sealed-file",
+        tampered_sealed_file.to_str().unwrap(),
+        "--circle-key-file",
+        circle_key_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        tamper_unseal_err.contains("MAC"),
+        "got: {tamper_unseal_err}"
+    );
+
+    // Submit `sealed_4k.json` AND a 17,552-byte `MSCM1` `StealthCommEnvelope` via `mirror-submit`!
+    let sub_sealed = run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        sealed_4k_file.to_str().unwrap(),
+    ]);
+    assert!(
+        sub_sealed.contains("\"artifact_kind\":\"sealed_listing\""),
+        "got: {sub_sealed}"
+    );
+
+    let mut mscm1_bytes = vec![0x4du8; MSCM1_BUCKET_16K_TOTAL_BYTES];
+    mscm1_bytes[0..5].copy_from_slice(MSCM1_MAGIC);
+    mscm1_bytes[5] = MSCM1_VERSION_V1;
+    mscm1_bytes[6] = 0x03;
+    let mscm1_art = FreebayFeedArtifact::StealthCommEnvelope {
+        envelope_id_hex: hex::encode(&sha256(&mscm1_bytes)),
+        created_at_unix: now - 3,
+        expires_at_unix: now + 3_600,
+        envelope_bytes: mscm1_bytes,
+    };
+    let stealth_file = dir.0.join("stealth_16k.json");
+    fs::write(&stealth_file, mscm1_art.to_json()).unwrap();
+    let sub_stealth = run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        stealth_file.to_str().unwrap(),
+    ]);
+    assert!(
+        sub_stealth.contains("\"artifact_kind\":\"stealth_envelope\""),
+        "got: {sub_stealth}"
+    );
+
+    // Verify `GET /freebay/feed?cursor=0` directly via client
+    let cli = FreebayMirrorClient::new(&mirror_addr, None).unwrap();
+    let cursor_page = cli.fetch_feed_cursor(0, 10).unwrap();
+    assert_eq!(cursor_page.verified_artifacts.len(), 2);
+
+    // Outsider `search` without `--circle-key` sees `count: 0`, `stealth_envelopes_observed: 1`
+    let search_outsider = run_ok(&[
+        "search",
+        "--mirror",
+        &mirror_addr,
+        "--keyword",
+        "cryogenic",
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        search_outsider.contains("\"count\":0"),
+        "got: {search_outsider}"
+    );
+    assert!(
+        search_outsider.contains("\"stealth_envelopes_observed\":1"),
+        "got: {search_outsider}"
+    );
+
+    // Circle member `search --circle-key-file` locally unseals and finds the listing (`count: 1`)!
+    let search_member = run_ok(&[
+        "search",
+        "--mirror",
+        &mirror_addr,
+        "--circle-key-file",
+        circle_key_file.to_str().unwrap(),
+        "--keyword",
+        "cryogenic",
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        search_member.contains("\"count\":1"),
+        "got: {search_member}"
+    );
+    assert!(
+        search_member.contains("\"sealed_listings_unsealed\":1"),
+        "got: {search_member}"
+    );
+    assert!(
+        search_member.contains("\"visibility\":\"trusted_circle\""),
+        "got: {search_member}"
+    );
+
+    // 3. Axis 2: `standing-create` & `standing-verify` across all 4 disclosure tiers + adversarial negatives!
+    let mut wot = WotGraph::new();
+    wot.add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+        .unwrap();
+    wot.ingest_attestation(
+        WotAttestation::create_signed(
+            &seed_sk,
+            buyer_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 95 },
+            now - 200,
+            [0u8; 32],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    wot.ingest_attestation(
+        WotAttestation::create_signed(
+            &seed_sk,
+            arb_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            AttestationKind::Vouch { weight: 100 },
+            now - 200,
+            [0u8; 32],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let wot_file = dir.0.join("viewer_wot.json");
+    save_wot_graph(&wot_file, &wot).unwrap();
+
+    // Tier 1: `stealth`
+    let st_stealth_file = dir.0.join("standing_stealth.json");
+    run_ok(&[
+        "standing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--tier",
+        "stealth",
+        "--created-at",
+        &now_s,
+        "--ttl-secs",
+        "86400",
+        "--out",
+        st_stealth_file.to_str().unwrap(),
+    ]);
+    let ver_stealth = run_ok(&[
+        "standing-verify",
+        "--file",
+        st_stealth_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        ver_stealth.contains("\"tier\":\"zero_history_stealth\""),
+        "got: {ver_stealth}"
+    );
+
+    // Tier 2: `blinded-proofs` (+ duplicate stuffing negative!)
+    let comm1 = private_receipt_commitment(
+        &[0x11; 32],
+        1,
+        50_000_000,
+        ReceiptOutcome::HappyPath,
+        &[0x22; 32],
+    )
+    .unwrap();
+    let bp1 = BlindedTradeProof::create_signed(
+        &buyer_sk,
+        seller_sk.compressed_pubkey(),
+        WotRole::Seller,
+        comm1,
+        2,
+        ReceiptOutcome::HappyPath,
+        now - 50,
+    )
+    .unwrap();
+    let proofs_ok_file = dir.0.join("proofs_ok.json");
+    fs::write(
+        &proofs_ok_file,
+        format!("{{\"blinded_proofs\":[{}]}}", bp1.to_json()),
+    )
+    .unwrap();
+    let proofs_dup_file = dir.0.join("proofs_dup.json");
+    fs::write(
+        &proofs_dup_file,
+        format!(
+            "{{\"blinded_proofs\":[{},{}]}}",
+            bp1.to_json(),
+            bp1.to_json()
+        ),
+    )
+    .unwrap();
+
+    let dup_bp_err = run_err(&[
+        "standing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--tier",
+        "blinded-proofs",
+        "--min-happy-trades",
+        "2",
+        "--proofs-file",
+        proofs_dup_file.to_str().unwrap(),
+        "--created-at",
+        &now_s,
+    ]);
+    assert!(
+        dup_bp_err.contains("duplicate BlindedTradeProof"),
+        "got: {dup_bp_err}"
+    );
+
+    let st_bp_file = dir.0.join("standing_bp.json");
+    run_ok(&[
+        "standing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--tier",
+        "blinded-proofs",
+        "--min-happy-trades",
+        "1",
+        "--proofs-file",
+        proofs_ok_file.to_str().unwrap(),
+        "--created-at",
+        &now_s,
+        "--out",
+        st_bp_file.to_str().unwrap(),
+    ]);
+    let ver_bp = run_ok(&[
+        "standing-verify",
+        "--file",
+        st_bp_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        ver_bp.contains("\"wot_reachable_counterparties\":1"),
+        "got: {ver_bp}"
+    );
+
+    // Tier 3: `reviews-merkle` (+ SingleUseStore `--replay-store` token burn check!)
+    let nonce_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let nonce_sk = SecretKey::from_wif(&json_str_field(&nonce_kg, "wif")).unwrap();
+    let eph_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let eph_sk = SecretKey::from_wif(&json_str_field(&eph_kg, "wif")).unwrap();
+    let token_id = sha256(b"cli-e2e-review-token-1");
+    let alpha = [0x13u8; 32];
+    let beta = [0x17u8; 32];
+    let (r_prime, blinded_c) = BlindReviewToken::prepare_blind_request(
+        &arb_sk.compressed_pubkey(),
+        &seller_sk.compressed_pubkey(),
+        WotRole::Seller,
+        &token_id,
+        &eph_sk.compressed_pubkey(),
+        &nonce_sk.compressed_pubkey(),
+        &alpha,
+        &beta,
+    )
+    .unwrap();
+    let blind_s = BlindReviewToken::issue_blind_signature(&arb_sk, nonce_sk, &blinded_c).unwrap();
+    let tok = BlindReviewToken::finalize_unblinded(
+        arb_sk.compressed_pubkey(),
+        seller_sk.compressed_pubkey(),
+        WotRole::Seller,
+        token_id,
+        eph_sk.compressed_pubkey(),
+        r_prime,
+        &blind_s,
+        &alpha,
+    )
+    .unwrap();
+    let review =
+        AnonymousReview::create_signed(&eph_sk, tok, 5, sha256(b"5-star-calibration"), now - 40)
+            .unwrap();
+    let reviews_file = dir.0.join("reviews.json");
+    fs::write(
+        &reviews_file,
+        format!("{{\"blind_reviews\":[{}]}}", review.to_json()),
+    )
+    .unwrap();
+
+    let mut journal = SettlementJournal::new();
+    journal
+        .append_posting(JournalPostingInput {
+            receipt_id: [0x81; 32],
+            funding_outpoint: OutPoint {
+                txid: [0x91; 32],
+                vout: 0,
+            },
+            property_id: 1,
+            buyer_refund: 0,
+            seller_payout: 75_000_000,
+            captured_fee: 0,
+            memo_hash: sha256(b"cli-merkle-entry"),
+        })
+        .unwrap();
+    let manifest = OrderedTrustManifest::new(WitnessKeyGeneration {
+        key_id: "cli-witness-1".to_string(),
+        generation: 1,
+        pubkey: witness_sk.compressed_pubkey(),
+    })
+    .unwrap();
+    let ckpt = SignedWitnessCheckpoint::sign_v1(&journal, 1, now - 30, &witness_sk).unwrap();
+    let sel_proof = sign_and_export_selective_receipt_proof(
+        &journal,
+        &ckpt,
+        &manifest,
+        [0x81; 32],
+        OutPoint {
+            txid: [0x91; 32],
+            vout: 0,
+        },
+        1,
+        sha256(b"cli-policy"),
+        75_000_000,
+        0,
+        75_000_000,
+        0,
+        vec![0],
+        now - 25,
+        &seller_sk,
+    )
+    .unwrap();
+    let merkle_bundle_file = dir.0.join("selective_merkle.json");
+    fs::write(
+        &merkle_bundle_file,
+        format!(
+            "{{\"trusted_manifest\":{},\"selective_merkle_proofs\":[{}]}}",
+            serialize_trust_manifest_json(&manifest),
+            serialize_selective_receipt_proof_json(&sel_proof)
+        ),
+    )
+    .unwrap();
+
+    let st_curated_file = dir.0.join("standing_curated.json");
+    run_ok(&[
+        "standing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--tier",
+        "reviews-merkle",
+        "--min-rating",
+        "4",
+        "--reviews-file",
+        reviews_file.to_str().unwrap(),
+        "--selective-merkle-file",
+        merkle_bundle_file.to_str().unwrap(),
+        "--created-at",
+        &now_s,
+        "--out",
+        st_curated_file.to_str().unwrap(),
+    ]);
+
+    let replay_wal = dir.0.join("review_replay.wal");
+    let ver_curated = run_ok(&[
+        "standing-verify",
+        "--file",
+        st_curated_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--replay-store",
+        replay_wal.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        ver_curated.contains("\"selective_merkle_proofs_verified\":1"),
+        "got: {ver_curated}"
+    );
+    // Second verification against the same `--replay-store` WAL MUST reject the replayed `token_id`!
+    let replay_err = run_err(&[
+        "standing-verify",
+        "--file",
+        st_curated_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--replay-store",
+        replay_wal.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        replay_err.contains("SingleUseStore"),
+        "got: {replay_err}"
+    );
+
+    // Tier 4: `full-passport` (+ tampered `seller_sig` & revoked seller under `viewer_wot` rejections!)
+    let card = IdentityCard::create_signed(
+        &seller_sk,
+        WotRole::Seller,
+        "Zurich Cryogenics Lab".to_string(),
+        None,
+        None,
+        0,
+        None,
+        now - 100,
+    )
+    .unwrap();
+    let card_file = dir.0.join("seller_card.json");
+    fs::write(&card_file, card.to_ingest_json()).unwrap();
+
+    let st_full_file = dir.0.join("standing_full.json");
+    let st_full_json = run_ok(&[
+        "standing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--tier",
+        "full-passport",
+        "--card-file",
+        card_file.to_str().unwrap(),
+        "--proofs-file",
+        proofs_ok_file.to_str().unwrap(),
+        "--reviews-file",
+        reviews_file.to_str().unwrap(),
+        "--created-at",
+        &now_s,
+        "--out",
+        st_full_file.to_str().unwrap(),
+    ]);
+    let ver_full = run_ok(&[
+        "standing-verify",
+        "--file",
+        st_full_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        ver_full.contains("\"tier\":\"full_public_passport\""),
+        "got: {ver_full}"
+    );
+
+    // Tampered `seller_sig` rejected
+    let tampered_full_file = dir.0.join("tampered_standing_full.json");
+    fs::write(
+        &tampered_full_file,
+        st_full_json.replace("Zurich Cryogenics Lab", "Forged Storefront Name"),
+    )
+    .unwrap();
+    let sig_err = run_err(&[
+        "standing-verify",
+        "--file",
+        tampered_full_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(sig_err.contains("seller_sig"), "got: {sig_err}");
+
+    // Revoke seller in `viewer_wot` -> `standing-verify` fails closed!
+    wot.ingest_attestation(
+        WotAttestation::create_signed(
+            &seed_sk,
+            seller_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Revoke {
+                reason_hash: sha256(b"revoked-seller-e2e"),
+            },
+            now + 1,
+            [0u8; 32],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    save_wot_graph(&wot_file, &wot).unwrap();
+
+    let revoked_err = run_err(&[
+        "standing-verify",
+        "--file",
+        st_full_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--timestamp",
+        &(now + 2).to_string(),
+    ]);
+    assert!(revoked_err.contains("revoked"), "got: {revoked_err}");
+}
+
+

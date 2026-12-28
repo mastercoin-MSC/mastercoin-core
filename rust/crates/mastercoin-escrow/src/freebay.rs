@@ -27,6 +27,7 @@ use crate::commerce_link::{
     AdvertisedEscrowTerms, CommerceLinkKind, CommercePaymentLink, ESCROW_TIMEOUT_MAX_BLOCKS,
     ESCROW_TIMEOUT_MIN_BLOCKS,
 };
+use crate::freebay_privacy::ListingVisibility;
 use crate::wot::{TrustEvaluation, TrustVerdict, WotGraph, WotRole};
 
 // ---------------------------------------------------------------------------
@@ -568,6 +569,7 @@ pub struct SignedFreebayListing {
     pub created_at_unix: u64,
     pub expires_at_unix: u64,
     pub property_vault: Option<FreebayPropertyVaultBinding>,
+    pub visibility: ListingVisibility,
     pub signature: Vec<u8>,
 }
 
@@ -961,6 +963,7 @@ impl SignedFreebayListing {
                 }
             }
         }
+        pre.push(self.visibility as u8);
         sha256(&pre)
     }
 
@@ -983,6 +986,51 @@ impl SignedFreebayListing {
             self.property_vault = prev_pv;
             self.signature = prev_sig;
             return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Update the signed Axis-1 [`ListingVisibility`] and atomically re-sign with `seller_sk`.
+    pub fn set_visibility(
+        &mut self,
+        seller_sk: &SecretKey,
+        visibility: ListingVisibility,
+    ) -> Result<(), String> {
+        if seller_sk.compressed_pubkey() != self.seller_pubkey {
+            return Err("seller_sk does not match listing.seller_pubkey".to_string());
+        }
+        let prev_vis = std::mem::replace(&mut self.visibility, visibility);
+        let prev_sig = self.signature.clone();
+        if let Err(e) = self.sign(seller_sk) {
+            self.visibility = prev_vis;
+            self.signature = prev_sig;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Explicitly verify a 1-to-1 [`ListingVisibility::DirectSubaddressOnly`] bespoke quote
+    /// received inside an `MSCM1` stealth envelope (checking ECDSA signature, non-expiry, clock
+    /// skew, and optional `viewer_wot` revocation gates without indexing into public directory search).
+    pub fn verify_direct_subaddress_quote(
+        &self,
+        viewer_wot: Option<&WotGraph>,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        if self.visibility != ListingVisibility::DirectSubaddressOnly {
+            return Err(format!(
+                "expected ListingVisibility::DirectSubaddressOnly for private quote, got '{}'",
+                self.visibility.as_str()
+            ));
+        }
+        self.verify(now_unix)?;
+        if let Some(wot) = viewer_wot {
+            if FreebayDirectory::is_listing_revoked_in_wot(self, wot) {
+                return Err(
+                    "DirectSubaddressOnly quote rejected: seller or advertised arbiter is actively revoked in Web of Trust"
+                        .to_string(),
+                );
+            }
         }
         Ok(())
     }
@@ -2665,6 +2713,16 @@ impl FreebayDirectory {
     /// - Caps cold-start / unverified sellers (`TrustVerdict::Untrusted` / `Cautious`) at
     ///   `MAX_UNVERIFIED_LISTINGS_PER_SELLER = 3` to defeat Sybil catalog flooding.
     /// - Allows `TrustVerdict::Trusted` sellers up to `MAX_TRUSTED_LISTINGS_PER_SELLER = 128`.
+    /// Explicitly verify a 1-to-1 [`ListingVisibility::DirectSubaddressOnly`] private quote
+    /// against `wot` and `now_unix` without indexing it into searchable directory storage.
+    pub fn verify_private_quote(
+        listing: &SignedFreebayListing,
+        wot: &WotGraph,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        listing.verify_direct_subaddress_quote(Some(wot), now_unix)
+    }
+
     pub fn ingest_listing(
         &mut self,
         listing: SignedFreebayListing,
@@ -2672,6 +2730,13 @@ impl FreebayDirectory {
         now_unix: u64,
     ) -> Result<(), String> {
         self.prune_expired_and_revoked(wot, now_unix);
+
+        if listing.visibility == ListingVisibility::DirectSubaddressOnly {
+            return Err(
+                "FreebayDirectory rejected DirectSubaddressOnly listing: 1-to-1 private stealth quotes cannot be ingested into directory search (use verify_private_quote / verify_direct_subaddress_quote)"
+                    .to_string(),
+            );
+        }
 
         if listing.created_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
             return Err(format!(
@@ -3026,6 +3091,7 @@ mod tests {
             created_at_unix,
             expires_at_unix: created_at_unix + 86_400 * 14,
             property_vault: None,
+            visibility: ListingVisibility::Public,
             signature: Vec::new(),
         };
         listing.sign(seller_sk).expect("sign BuyItNow listing");
@@ -3333,6 +3399,7 @@ mod tests {
             created_at_unix: created,
             expires_at_unix: created + 86_400,
             property_vault: None,
+            visibility: ListingVisibility::Public,
             signature: Vec::new(),
         };
         listing.sign(&seller_sk).unwrap();
