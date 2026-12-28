@@ -318,3 +318,79 @@ fn wave7b_high4_high5_high6_server_nonce_dos_utf8_speed_and_session_notional_cap
 
     srv.shutdown();
 }
+
+#[test]
+fn wave7b_qa_finding1_bankrupt_reduce_only_close_at_mark_blocked() {
+    let mark = 100_000 * SCALE as u64;
+    let mut m = btc_market(mark);
+    let a = sk(51).xonly_pubkey();
+    let b = sk(52).xonly_pubkey();
+    let honest = sk(53).xonly_pubkey();
+
+    // Honest depositor puts $1,000,000 in vault; A and B each deposit $20,000.
+    m.deposit_collateral(honest, 1_000_000 * SCALE).unwrap();
+    m.deposit_collateral(a, 20_000 * SCALE).unwrap();
+    m.deposit_collateral(b, 20_000 * SCALE).unwrap();
+
+    // B opens Long 1 BTC, A opens Short 1 BTC @ $100,000.
+    m.place_order(b, Side::Buy, mark, SCALE as u64, TimeInForce::Gtc, false)
+        .unwrap();
+    m.place_order(a, Side::Sell, mark, SCALE as u64, TimeInForce::Ioc, false)
+        .unwrap();
+
+    // Mark jumps +50% to $150,000 -> A is bankrupt (equity = -$30,000), B has +$50,000 unrealized PnL.
+    let new_mark = 150_000 * SCALE as u64;
+    m.update_mark_price(new_mark).unwrap();
+
+    // B rests reduce_only Sell @ $150,000; bankrupt A attempts reduce_only Buy @ $150,000.
+    m.place_order(b, Side::Sell, new_mark, SCALE as u64, TimeInForce::Gtc, true)
+        .unwrap();
+    let (_, fills) = m
+        .place_order(a, Side::Buy, new_mark, SCALE as u64, TimeInForce::Ioc, true)
+        .unwrap();
+    assert!(
+        fills.is_empty(),
+        "QA Finding #1: bankrupt account (post_eq < 0) must NOT close via reduce_only P2P matching"
+    );
+
+    // Solvency invariant still holds, B still cannot withdraw unbacked PnL, and A remains liquidatable!
+    assert!(m.check_solvency_invariant().is_ok());
+    assert!(m.withdraw_collateral(b, 70_000 * SCALE).is_err());
+    assert!(
+        m.liquidate_if_underwater(a).unwrap(),
+        "bankrupt A must remain liquidatable via insurance/backstop"
+    );
+    assert!(m.check_solvency_invariant().is_ok());
+    // Honest depositor's full $1,000,000 remains safe and withdrawable.
+    m.withdraw_collateral(honest, 1_000_000 * SCALE).unwrap();
+    assert!(m.check_solvency_invariant().is_ok());
+}
+
+#[test]
+fn wave7b_qa_finding2_session_authorize_revoke_churn_capped_per_owner() {
+    use mastercoin_perps::SessionKeyRegistry;
+    let mut reg = SessionKeyRegistry::default();
+    let owner = sk(60).xonly_pubkey();
+
+    // Churn authorize + revoke up to the lifetime per-owner cap (64).
+    for i in 1..=64u8 {
+        let mut key = [0u8; 32];
+        key[0] = i;
+        key[31] = 0xAA;
+        reg.authorize(owner, key, 100 * SCALE, 10_000).unwrap();
+        reg.revoke(owner, key).unwrap();
+    }
+
+    // 65th distinct key from the same owner MUST fail closed, preventing 100k global table DoS.
+    let mut overflow_key = [0u8; 32];
+    overflow_key[0] = 65;
+    overflow_key[31] = 0xAA;
+    let err = reg
+        .authorize(owner, overflow_key, 100 * SCALE, 10_000)
+        .unwrap_err();
+    assert!(
+        err.contains("lifetime session keys"),
+        "QA Finding #2: expected lifetime per-owner cap error, got: {err}"
+    );
+}
+

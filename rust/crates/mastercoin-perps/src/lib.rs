@@ -183,19 +183,30 @@ impl SessionKeyRegistry {
                 return Err("revoked session_key cannot be re-authorized".to_string());
             }
         } else {
-            const MAX_GRANTS_PER_OWNER: usize = 16;
+            const MAX_ACTIVE_GRANTS_PER_OWNER: usize = 16;
+            const MAX_TOTAL_GRANTS_PER_OWNER: usize = 64;
             const MAX_TOTAL_SESSION_GRANTS: usize = 100_000;
             if self.grants.len() >= MAX_TOTAL_SESSION_GRANTS {
                 return Err("session key registry full".to_string());
             }
-            let owner_count = self
+            let owner_total_count = self
+                .grants
+                .values()
+                .filter(|g| g.owner == owner)
+                .count();
+            if owner_total_count >= MAX_TOTAL_GRANTS_PER_OWNER {
+                return Err(format!(
+                    "account reached maximum {MAX_TOTAL_GRANTS_PER_OWNER} lifetime session keys"
+                ));
+            }
+            let owner_active_count = self
                 .grants
                 .values()
                 .filter(|g| g.owner == owner && !g.revoked)
                 .count();
-            if owner_count >= MAX_GRANTS_PER_OWNER {
+            if owner_active_count >= MAX_ACTIVE_GRANTS_PER_OWNER {
                 return Err(format!(
-                    "account already has maximum {MAX_GRANTS_PER_OWNER} active session keys"
+                    "account already has maximum {MAX_ACTIVE_GRANTS_PER_OWNER} active session keys"
                 ));
             }
         }
@@ -633,9 +644,12 @@ impl PerpMarket {
             || (acct.position_size < 0 && new_pos <= 0 && new_abs < old_abs);
 
         if strictly_reduces {
-            // Reducing fills are allowed as long as they don't push equity negative below MM worse than before.
-            let pre_eq = self.account_equity(&maker)?;
-            return Ok(post_eq >= 0 || post_eq >= pre_eq);
+            // Reducing fills are only allowed if post-fill equity remains non-negative (`post_eq >= 0`).
+            // Bankrupt accounts (`post_eq < 0`) MUST be resolved via `liquidate_if_underwater`
+            // (insurance fund / backstop) rather than P2P matching, which would otherwise leave
+            // unliquidatable flat negative collateral (ghost bad debt) and realize unbacked gains
+            // for the counterparty.
+            return Ok(post_eq >= 0);
         }
 
         let req_im = self.required_initial_margin(new_abs, self.mark_price)?;
