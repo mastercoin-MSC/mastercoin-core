@@ -9,7 +9,12 @@
 //! - **RT-C1**: `resume_swap_from_journal` (Taker recovery) MUST accept consensus-valid
 //!   65-byte `SIGHASH_ALL` (`0x01`) Schnorr signatures in dual-key CSV refund witnesses.
 //! - **SWAP-C3**: Maker CSV refund at 0-conf MUST NOT zeroize recovery secrets on disk
-//!   before the refund transaction reaches >= 1 confirmation.
+//!   before the refund transaction reaches >= 1 confirmation — both when the Maker
+//!   broadcasts the refund and when a previously broadcast refund is only discovered
+//!   (mempool-first scan, `block_hash == None`) during `resume_swap_from_journal`.
+//! - **SWAP-H4**: On `-txindex=0` nodes, a recorded claim/refund txid whose lookup
+//!   without `block_hash` fails MUST fall back to a block scan that resolves the
+//!   spending txid + `block_hash` (Taker confirmations loop and Maker recorded-claim path).
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -35,7 +40,8 @@ use mastercoin_swap::monero_leg::{
     combine_monero_spend_keys_from_shares_be, monero_public_from_secret_le, MoneroNetwork,
 };
 use mastercoin_swap::secp340::{
-    bip340_adaptor_complete, bip340_adaptor_presign, mul_g_ct, Bip340AdaptorPreSig, Scalar,
+    bip340_adaptor_complete, bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey,
+    Bip340AdaptorPreSig, Scalar,
 };
 use mastercoin_swap::taproot_leg::{
     BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork,
@@ -539,5 +545,542 @@ fn swap_c3_maker_zero_conf_csv_refund_retains_recovery_secrets_in_journal() {
     assert!(reloaded.secrets.xmr_view_sk_le.is_some());
     assert!(reloaded.secrets.btc_refund_sk_be.is_some());
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Build a cross-curve-valid adaptor secret `t` (< 2^192, so the same scalar
+/// is canonical on both secp256k1 and Ed25519) plus its two public points.
+fn test_adaptor_t(seed: &[u8]) -> (Scalar, [u8; 33], [u8; 32]) {
+    let mut t_bytes = [0u8; 32];
+    t_bytes[8..32].copy_from_slice(&sha256(seed)[..24]);
+    let scalar = Scalar::from_be_bytes_mod_n(&t_bytes);
+    let pt = mul_g_ct(scalar);
+    let mut le = scalar.to_be_bytes();
+    le.reverse();
+    let ed = ed_point_to_bytes(ed_mul_g_ct(ed_reduce_mod_l(U256::from_le_bytes(&le))));
+    (scalar, pt.to_compressed_bytes(), ed)
+}
+
+/// Minimal dual-refund journal record; callers override secrets/presigs/txids.
+#[allow(clippy::too_many_arguments)]
+fn base_journal_record(
+    role: SwapRole,
+    swap_id: [u8; 32],
+    desc: &TaprootLockDescriptor,
+    internal_xonly: [u8; 32],
+    refund_xonly: [u8; 32],
+    taker_xonly: [u8; 32],
+    t_secp: [u8; 33],
+    t_ed: [u8; 32],
+    funding: &OutPoint,
+    dest_spk: Vec<u8>,
+) -> SwapJournalRecord {
+    SwapJournalRecord {
+        version: JOURNAL_SCHEMA_VERSION,
+        swap_id,
+        role,
+        phase: SwapPhase::BtcFunded,
+        btc_network: TaprootNetwork::Regtest,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        btc_fee_sats: 500,
+        btc_min_confs: 1,
+        csv_refund_blocks: 2,
+        xmr_amount_piconero: 1_000_000_000,
+        xmr_min_confs: 1,
+        btc_internal_xonly: internal_xonly,
+        btc_refund_xonly: refund_xonly,
+        taker_refund_xonly: Some(taker_xonly),
+        btc_p2tr_address: desc.address.clone(),
+        btc_output_xonly: desc.output_xonly,
+        t_secp,
+        t_ed,
+        claim_sighash: [0u8; 32],
+        presig: None,
+        refund_presig: None,
+        maker_share_secp: None,
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        btc_funding_txid: Some(funding.display_txid()),
+        btc_funding_vout: Some(funding.vout),
+        btc_funding_sats: Some(100_000),
+        btc_funding_height: Some(500),
+        btc_claim_txid: None,
+        btc_refund_txid: None,
+        btc_claim_dest_spk: Some(dest_spk.clone()),
+        btc_refund_dest_spk: Some(dest_spk),
+        xmr_lock_address: "55".repeat(47),
+        xmr_lock_spend_pk: [0x33u8; 32],
+        xmr_lock_view_pk: [0x11u8; 32],
+        xmr_lock_txid: None,
+        xmr_restore_height: Some(1),
+        xmr_claim_dest_address: None,
+        xmr_refund_dest_address: None,
+        xmr_sweep_txid: None,
+        xmr_refund_sweep_txid: None,
+        omni_property: None,
+        shielded_swap: None,
+        secrets: SwapJournalSecrets::default(),
+    }
+}
+
+/// SWAP-C3 discovery-path fixture: the Maker broadcast its CSV refund, then
+/// crashed before journaling it. On resume with `force_refund=true`,
+/// `gettxout` (mempool-aware) reports the funding UTXO spent and
+/// `find_spending_txid_with_block` discovers the refund — from the mempool
+/// (`confirmed == false`, `block_hash == None`) or from a block
+/// (`confirmed == true`, exactly 1 confirmation). Returns the reloaded
+/// journal record and the discovered refund txid.
+fn run_discovered_csv_refund(confirmed: bool) -> (SwapJournalRecord, String) {
+    let maker_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"c3disc-maker-int"));
+    let maker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"c3disc-maker-ref"));
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"c3disc-taker-ref"));
+    let maker_share_sk = Scalar::from_be_bytes_mod_n(&sha256(b"c3disc-maker-share"));
+    let (_t_scalar, t_secp, t_ed) = test_adaptor_t(b"c3disc-t-secret");
+
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        TaprootNetwork::Regtest,
+        mul_g_ct(maker_internal_sk).x_only_bytes(),
+        mul_g_ct(maker_refund_sk).x_only_bytes(),
+        mul_g_ct(taker_refund_sk).x_only_bytes(),
+        2,
+    )
+    .expect("descriptor");
+
+    let funding_outpoint = OutPoint {
+        txid: sha256(b"c3disc-funding"),
+        vout: 0,
+    };
+    let dest_spk: Vec<u8> = vec![0x51, 0x20].into_iter().chain([0xEEu8; 32]).collect();
+
+    // The Maker's own dual-key CSV refund, as broadcast before the crash.
+    let refund_tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: funding_outpoint.clone(),
+            script_sig: Vec::new(),
+            sequence: 2,
+            witness: vec![
+                vec![0x11u8; 64],
+                vec![0x22u8; 64],
+                desc.refund_script.clone(),
+                desc.control_block.to_vec(),
+            ],
+        }],
+        outputs: vec![TxOut {
+            value: 99_500,
+            script_pubkey: dest_spk.clone(),
+        }],
+        lock_time: 0,
+    };
+    let refund_tx_hex = hex::encode(&refund_tx.serialize());
+    let refund_txid = hex::encode(&sha256(b"c3disc-refund-txid"));
+    let block_hash = "ab".repeat(32);
+
+    let rtx = refund_txid.clone();
+    let bhash_bg = block_hash.clone();
+    let (rpc_url, stop) = start_mock_btc_rpc(move |body| {
+        if body.contains(r#""method":"gettxout""#) {
+            // Mempool-aware UTXO lookup: spent (even at 0-conf) reads as null.
+            r#"{"result":null,"error":null,"id":"m"}"#.to_string()
+        } else if body.contains(r#""method":"getrawmempool""#) {
+            if confirmed {
+                r#"{"result":[],"error":null,"id":"m"}"#.to_string()
+            } else {
+                format!(r#"{{"result":["{rtx}"],"error":null,"id":"m"}}"#)
+            }
+        } else if body.contains(r#""method":"getblockcount""#) {
+            r#"{"result":500,"error":null,"id":"m"}"#.to_string()
+        } else if body.contains(r#""method":"getblockhash""#) {
+            format!(r#"{{"result":"{bhash_bg}","error":null,"id":"m"}}"#)
+        } else if body.contains(r#""method":"getblock""#) {
+            format!(r#"{{"result":{{"tx":["{rtx}"]}},"error":null,"id":"m"}}"#)
+        } else if body.contains(r#""method":"getrawtransaction""#) {
+            if body.contains(",true") {
+                // Confirmed case sits exactly on the >= 1 confirmation boundary.
+                let confs = if confirmed { 1 } else { 0 };
+                format!(
+                    r#"{{"result":{{"txid":"{rtx}","confirmations":{confs}}},"error":null,"id":"m"}}"#
+                )
+            } else {
+                format!(r#"{{"result":"{refund_tx_hex}","error":null,"id":"m"}}"#)
+            }
+        } else {
+            r#"{"result":null,"error":{"code":-1,"message":"unexpected"},"id":"m"}"#.to_string()
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mc-swap-c3disc{}-{}",
+        confirmed as u8,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let journal = SwapJournal::open(&tmp_dir).unwrap();
+    let swap_id = sha256(if confirmed {
+        b"c3disc-conf-swap-id".as_slice()
+    } else {
+        b"c3disc-mempool-swap-id".as_slice()
+    });
+    let mut rec = base_journal_record(
+        SwapRole::Maker,
+        swap_id,
+        &desc,
+        mul_g_ct(maker_internal_sk).x_only_bytes(),
+        mul_g_ct(maker_refund_sk).x_only_bytes(),
+        mul_g_ct(taker_refund_sk).x_only_bytes(),
+        t_secp,
+        t_ed,
+        &funding_outpoint,
+        dest_spk,
+    );
+    rec.secrets = SwapJournalSecrets {
+        adaptor_secret_be: None,
+        xmr_view_sk_le: Some([0x22u8; 32]),
+        xmr_spend_share_le: Some({
+            let mut le = maker_share_sk.to_be_bytes();
+            le.reverse();
+            le
+        }),
+        btc_internal_sk_be: Some(maker_internal_sk.to_be_bytes()),
+        btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
+    };
+    journal.save(&rec).unwrap();
+
+    let btc_rpc = BitcoinRpcClient::new(&rpc_url);
+    let resumed = resume_swap_from_journal(
+        &journal,
+        &swap_id,
+        &btc_rpc,
+        None,
+        true, // force_refund = true (post-crash watchtower resume)
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+    )
+    .expect("resume must discover the previously broadcast CSV refund");
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(resumed.btc_refund_txid.as_deref(), Some(refund_txid.as_str()));
+
+    let reloaded = journal.load(&swap_id).expect("reload journal");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    (reloaded, refund_txid)
+}
+
+#[test]
+fn swap_c3_discovered_mempool_csv_refund_retains_recovery_secrets_in_journal() {
+    let (reloaded, refund_txid) = run_discovered_csv_refund(false);
+    assert_eq!(reloaded.btc_refund_txid.as_deref(), Some(refund_txid.as_str()));
+    assert_ne!(
+        reloaded.phase,
+        SwapPhase::BtcRefunded,
+        "SWAP-C3: a 0-conf mempool refund must not be marked terminally refunded"
+    );
+    assert!(
+        !reloaded.secrets.is_empty(),
+        "SWAP-C3: Maker secrets MUST NOT be scrubbed when the discovered refund is still 0-conf"
+    );
+    assert!(reloaded.secrets.xmr_spend_share_le.is_some());
+    assert!(reloaded.secrets.xmr_view_sk_le.is_some());
+    assert!(reloaded.secrets.btc_refund_sk_be.is_some());
+}
+
+#[test]
+fn swap_c3_discovered_confirmed_csv_refund_zeroizes_recovery_secrets_in_journal() {
+    let (reloaded, refund_txid) = run_discovered_csv_refund(true);
+    assert_eq!(reloaded.btc_refund_txid.as_deref(), Some(refund_txid.as_str()));
+    assert_eq!(reloaded.phase, SwapPhase::BtcRefunded);
+    assert!(
+        reloaded.secrets.is_empty(),
+        "SWAP-C3: once the discovered refund has >= 1 confirmation, secrets must be scrubbed"
+    );
+}
+
+#[test]
+fn swap_h4_taker_recorded_txid_lookup_error_rescans_to_confirmed_claim() {
+    let maker_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"h4t-maker-int"));
+    let maker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"h4t-maker-ref"));
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"h4t-taker-ref"));
+    let (t_scalar, t_secp, t_ed) = test_adaptor_t(b"h4t-t-secret");
+
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        TaprootNetwork::Regtest,
+        mul_g_ct(maker_internal_sk).x_only_bytes(),
+        mul_g_ct(maker_refund_sk).x_only_bytes(),
+        mul_g_ct(taker_refund_sk).x_only_bytes(),
+        2,
+    )
+    .expect("descriptor");
+
+    let funding_outpoint = OutPoint {
+        txid: sha256(b"h4t-funding"),
+        vout: 0,
+    };
+    let dest_spk: Vec<u8> = vec![0x51, 0x20].into_iter().chain([0xAAu8; 32]).collect();
+
+    // The confirmed spend the rescan must find: Taker's own key-path claim
+    // (single 64-byte witness; the Taker branch classifies it as its claim).
+    let claim_tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: funding_outpoint.clone(),
+            script_sig: Vec::new(),
+            sequence: 0xffff_ffff,
+            witness: vec![vec![0x42u8; 64]],
+        }],
+        outputs: vec![TxOut {
+            value: 99_500,
+            script_pubkey: dest_spk.clone(),
+        }],
+        lock_time: 0,
+    };
+    let claim_tx_hex = hex::encode(&claim_tx.serialize());
+    let recorded_txid = hex::encode(&sha256(b"h4t-recorded-stale-txid"));
+    let found_txid = hex::encode(&sha256(b"h4t-found-claim-txid"));
+    let block_hash = "cd".repeat(32);
+
+    let getblockhash_calls = Arc::new(AtomicUsize::new(0));
+    let gbh = getblockhash_calls.clone();
+    let ftx = found_txid.clone();
+    let bhash_bg = block_hash.clone();
+    // Strict `-txindex=0` mock: `getrawtransaction` without the block hash fails.
+    let (rpc_url, stop) = start_mock_btc_rpc(move |body| {
+        if body.contains(r#""method":"getrawmempool""#) {
+            r#"{"result":[],"error":null,"id":"m"}"#.to_string()
+        } else if body.contains(r#""method":"getblockcount""#) {
+            r#"{"result":500,"error":null,"id":"m"}"#.to_string()
+        } else if body.contains(r#""method":"getblockhash""#) {
+            gbh.fetch_add(1, Ordering::SeqCst);
+            format!(r#"{{"result":"{bhash_bg}","error":null,"id":"m"}}"#)
+        } else if body.contains(r#""method":"getblock""#) {
+            format!(r#"{{"result":{{"tx":["{ftx}"]}},"error":null,"id":"m"}}"#)
+        } else if body.contains(r#""method":"getrawtransaction""#) {
+            if !body.contains(&bhash_bg) {
+                r#"{"result":null,"error":{"code":-5,"message":"No such mempool transaction. Use -txindex or provide a block hash."},"id":"m"}"#
+                    .to_string()
+            } else if body.contains(",true") {
+                format!(
+                    r#"{{"result":{{"txid":"{ftx}","confirmations":12}},"error":null,"id":"m"}}"#
+                )
+            } else {
+                format!(r#"{{"result":"{claim_tx_hex}","error":null,"id":"m"}}"#)
+            }
+        } else {
+            r#"{"result":null,"error":{"code":-1,"message":"unexpected"},"id":"m"}"#.to_string()
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("mc-swap-h4t-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let journal = SwapJournal::open(&tmp_dir).unwrap();
+    let swap_id = sha256(b"h4t-swap-id");
+    let mut rec = base_journal_record(
+        SwapRole::Taker,
+        swap_id,
+        &desc,
+        mul_g_ct(maker_internal_sk).x_only_bytes(),
+        mul_g_ct(maker_refund_sk).x_only_bytes(),
+        mul_g_ct(taker_refund_sk).x_only_bytes(),
+        t_secp,
+        t_ed,
+        &funding_outpoint,
+        dest_spk,
+    );
+    // Recorded (stale) claim txid is what drives the loop into the H4 fallback:
+    // its bare lookup errors on `-txindex=0`, so only the rescan can proceed.
+    rec.btc_claim_txid = Some(recorded_txid.clone());
+    rec.secrets = SwapJournalSecrets {
+        adaptor_secret_be: Some(t_scalar.to_be_bytes()),
+        xmr_view_sk_le: Some([0x22u8; 32]),
+        xmr_spend_share_le: None,
+        btc_internal_sk_be: None,
+        btc_refund_sk_be: None,
+    };
+    journal.save(&rec).unwrap();
+
+    let btc_rpc = BitcoinRpcClient::new(&rpc_url);
+    let recovered = resume_swap_from_journal(
+        &journal,
+        &swap_id,
+        &btc_rpc,
+        None,
+        false,
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+    )
+    .expect("SWAP-H4: Taker loop must rescan after the recorded-txid lookup errors");
+    stop.store(true, Ordering::Relaxed);
+
+    assert!(
+        getblockhash_calls.load(Ordering::SeqCst) >= 1,
+        "SWAP-H4: fallback must scan blocks (getblockhash) after the lookup error"
+    );
+    assert_eq!(recovered.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        recovered.btc_claim_txid.as_deref(),
+        Some(found_txid.as_str()),
+        "SWAP-H4: the rescanned spend txid replaces the stale recorded txid"
+    );
+    assert_ne!(recovered.btc_claim_txid.as_deref(), Some(recorded_txid.as_str()));
+    let reloaded = journal.load(&swap_id).expect("reload journal");
+    assert!(reloaded.secrets.is_empty(), "confirmed claim scrubs secrets");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn swap_h4_maker_recorded_claim_txid_lookup_error_rescans_and_extracts_secret() {
+    use mastercoin_swap::swap_leg::SwapLeg;
+
+    let maker_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"h4m-maker-int"));
+    let maker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"h4m-maker-ref"));
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"h4m-taker-ref"));
+    let maker_share_sk = Scalar::from_be_bytes_mod_n(&sha256(b"h4m-maker-share"));
+    let (t_scalar, t_secp, t_ed) = test_adaptor_t(b"h4m-t-secret");
+    let t_pt = mul_g_ct(t_scalar);
+
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        TaprootNetwork::Regtest,
+        mul_g_ct(maker_internal_sk).x_only_bytes(),
+        mul_g_ct(maker_refund_sk).x_only_bytes(),
+        mul_g_ct(taker_refund_sk).x_only_bytes(),
+        2,
+    )
+    .expect("descriptor");
+
+    let funding_outpoint = OutPoint {
+        txid: sha256(b"h4m-funding"),
+        vout: 0,
+    };
+    let dest_spk: Vec<u8> = vec![0x51, 0x20].into_iter().chain([0xBBu8; 32]).collect();
+
+    // Real adaptor claim so secret extraction + cross-curve checks succeed.
+    let mut leg = BitcoinTaprootLeg {
+        descriptor: desc.clone(),
+        funding_outpoint: funding_outpoint.clone(),
+        funding_amount_sats: 100_000,
+        funding_confirmations: 1,
+        claim_dest_script_pubkey: dest_spk.clone(),
+        refund_dest_script_pubkey: dest_spk.clone(),
+        fee_sats: 500,
+        min_confs: 1,
+        adaptor_point: t_pt,
+        adaptor_presig: Bip340AdaptorPreSig {
+            r_compressed: [0x02u8; 33],
+            s_hat: [0x01u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: Some(maker_refund_sk),
+        agg_internal_claim: false,
+    };
+    let real_sighash = leg.claim_sighash().unwrap();
+    let (tweaked_sk, _) = taproot_tweak_seckey(maker_internal_sk, Some(&desc.merkle_root)).unwrap();
+    let real_presig =
+        bip340_adaptor_presign(tweaked_sk, t_pt, &real_sighash, &sha256(b"h4m-nonce")).unwrap();
+    leg.adaptor_presig = real_presig.clone();
+    let claim_artifact = leg.claim_with_secret(&t_scalar.to_be_bytes()).unwrap();
+    let claim_hex = claim_artifact.txid_or_hex;
+    let claim_tx = Transaction::deserialize(&hex::decode(&claim_hex).unwrap()).unwrap();
+    let actual_txid = claim_tx.txid_hex();
+    let recorded_txid = hex::encode(&sha256(b"h4m-recorded-stale-txid"));
+    let block_hash = "ef".repeat(32);
+
+    let getblockhash_calls = Arc::new(AtomicUsize::new(0));
+    let gbh = getblockhash_calls.clone();
+    let atx = actual_txid.clone();
+    let bhash_bg = block_hash.clone();
+    let claim_hex_bg = claim_hex.clone();
+    // Strict `-txindex=0` mock: `getrawtransaction` without the block hash fails,
+    // so extraction can only succeed via the H4-rescanned (txid, block_hash).
+    let (rpc_url, stop) = start_mock_btc_rpc(move |body| {
+        if body.contains(r#""method":"getrawmempool""#) {
+            r#"{"result":[],"error":null,"id":"m"}"#.to_string()
+        } else if body.contains(r#""method":"getblockcount""#) {
+            r#"{"result":500,"error":null,"id":"m"}"#.to_string()
+        } else if body.contains(r#""method":"getblockhash""#) {
+            gbh.fetch_add(1, Ordering::SeqCst);
+            format!(r#"{{"result":"{bhash_bg}","error":null,"id":"m"}}"#)
+        } else if body.contains(r#""method":"getblock""#) {
+            format!(r#"{{"result":{{"tx":["{atx}"]}},"error":null,"id":"m"}}"#)
+        } else if body.contains(r#""method":"getrawtransaction""#) {
+            if !body.contains(&bhash_bg) {
+                r#"{"result":null,"error":{"code":-5,"message":"No such mempool transaction. Use -txindex or provide a block hash."},"id":"m"}"#
+                    .to_string()
+            } else if body.contains(",true") {
+                format!(
+                    r#"{{"result":{{"txid":"{atx}","confirmations":12}},"error":null,"id":"m"}}"#
+                )
+            } else {
+                format!(r#"{{"result":"{claim_hex_bg}","error":null,"id":"m"}}"#)
+            }
+        } else {
+            r#"{"result":null,"error":{"code":-1,"message":"unexpected"},"id":"m"}"#.to_string()
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("mc-swap-h4m-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let journal = SwapJournal::open(&tmp_dir).unwrap();
+    let swap_id = sha256(b"h4m-swap-id");
+    let mut rec = base_journal_record(
+        SwapRole::Maker,
+        swap_id,
+        &desc,
+        mul_g_ct(maker_internal_sk).x_only_bytes(),
+        mul_g_ct(maker_refund_sk).x_only_bytes(),
+        mul_g_ct(taker_refund_sk).x_only_bytes(),
+        t_secp,
+        t_ed,
+        &funding_outpoint,
+        dest_spk,
+    );
+    rec.claim_sighash = real_sighash;
+    rec.presig = Some(real_presig);
+    // Recorded claim txid present (unlike the pre-existing scan-discovery test):
+    // its bare `-txindex=0` lookup errors, forcing the Maker H4 fallback.
+    rec.btc_claim_txid = Some(recorded_txid.clone());
+    rec.secrets = SwapJournalSecrets {
+        adaptor_secret_be: None,
+        xmr_view_sk_le: Some([0x22u8; 32]),
+        xmr_spend_share_le: Some({
+            let mut le = maker_share_sk.to_be_bytes();
+            le.reverse();
+            le
+        }),
+        btc_internal_sk_be: Some(maker_internal_sk.to_be_bytes()),
+        btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
+    };
+    journal.save(&rec).unwrap();
+
+    let btc_rpc = BitcoinRpcClient::new(&rpc_url);
+    // No XMR RPC: resume stops after persisting the extracted secret.
+    let recovered = resume_swap_from_journal(
+        &journal,
+        &swap_id,
+        &btc_rpc,
+        None,
+        false,
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+    )
+    .expect("SWAP-H4: Maker must rescan for block_hash after the recorded-txid lookup errors");
+    stop.store(true, Ordering::Relaxed);
+
+    assert!(
+        getblockhash_calls.load(Ordering::SeqCst) >= 1,
+        "SWAP-H4: fallback must scan blocks (getblockhash) after the lookup error"
+    );
+    assert_eq!(recovered.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        recovered.btc_claim_txid.as_deref(),
+        Some(actual_txid.as_str()),
+        "SWAP-H4: the rescanned claim txid replaces the stale recorded txid"
+    );
+    assert_ne!(recovered.btc_claim_txid.as_deref(), Some(recorded_txid.as_str()));
+    assert_eq!(
+        recovered.secrets.adaptor_secret_be,
+        Some(t_scalar.to_be_bytes()),
+        "SWAP-H4: extracted adaptor secret must be persisted for the XMR sweep"
+    );
+    let reloaded = journal.load(&swap_id).expect("reload journal");
+    assert_eq!(reloaded.secrets.adaptor_secret_be, Some(t_scalar.to_be_bytes()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

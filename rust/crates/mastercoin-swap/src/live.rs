@@ -1166,9 +1166,31 @@ pub fn resume_swap_from_journal(
                                 })
                                 .unwrap_or(false);
                             if is_our_csv_refund {
-                                rec.btc_refund_txid = Some(spend_txid);
-                                rec.phase = SwapPhase::BtcRefunded;
-                                rec.secrets.zeroize_all();
+                                rec.btc_refund_txid = Some(spend_txid.clone());
+                                // SWAP-C3 (discovery path): `find_spending_txid_with_block`
+                                // scans the mempool first and returns `block_hash == None`
+                                // for a 0-conf spend, and `get_tx_out` above is mempool-aware,
+                                // so a discovered refund may still be evicted or replaced by
+                                // the Taker's claim. Only once the spend is observed in a
+                                // block with >= 1 confirmation is it safe to mark the swap
+                                // refunded and scrub the Maker's recovery secrets
+                                // (`xmr_spend_share_le`, `xmr_view_sk_le`, `btc_refund_sk_be`)
+                                // needed to extract `t` and sweep the XMR if the claim wins.
+                                // At 0-conf, persist the discovered txid but keep both the
+                                // secrets and the non-terminal phase so a later resume can
+                                // still confirm the refund or fall through to claim handling.
+                                let refund_confirmed = spend_bhash.is_some()
+                                    && btc_rpc
+                                        .get_raw_transaction_confirmations_in_block(
+                                            &spend_txid,
+                                            spend_bhash.as_deref(),
+                                        )
+                                        .unwrap_or(0)
+                                        >= 1;
+                                if refund_confirmed {
+                                    rec.phase = SwapPhase::BtcRefunded;
+                                    rec.secrets.zeroize_all();
+                                }
                                 journal.save(&rec)?;
                                 return Ok(rec);
                             }
