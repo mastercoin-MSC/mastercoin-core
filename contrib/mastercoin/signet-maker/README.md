@@ -14,8 +14,8 @@ This directory provides a hardened, zero-dependency Python 3 wrapper (`signet_ma
 | **Bitcoin Signet only** | Queries `getblockchaininfo` at startup and periodically; **hard-refuses** `chain != "signet"` (`main`, `test`, `testnet4`, `regtest`) and blocks mainnet RPC port `8332`. |
 | **Monero Stagenet only** | Queries `monero-wallet-rpc` `get_address` at startup and periodically; **hard-refuses** mainnet (`4...`/`8...`) and testnet (`9...`/`A...`/`B...`) addresses and blocks mainnet ports `18081`/`18082`/`18083`. |
 | **Per-swap max cap** | Rejects startup if `btc_sats > max_btc_sats` (default `500,000` sats, hard ceiling `5,000,000` sats) or `xmr_piconero > max_xmr_piconero` (default `2.0 XMR`, hard ceiling `20.0 XMR`), and re-validates every proxied `GET /swap/quote` response. |
-| **Per-IP rate limiting** | Sliding-window rate limiter with separate read (`30 req/min`) and write (`6 POST/min`) budgets, bounded IP table (`4096` max), HTTP `429` + `Retry-After`, and optional `CF-Connecting-IP` trust when fronted by local `cloudflared`. |
-| **Automatic watchtower loop** | Runs `mastercoin-swap watchtower --once` every 30s to auto-sweep revealed secrets and auto-refund expired BIP-68 CSV locks from the `0700` swap journal. |
+| **Per-IP rate limiting** | Sliding-window limiter: read `30/min`, strict writes (`propose`/`prepare_btc_funding`/`fund_btc`) `6/min`, poll/continuation writes (`claim_presig`/`refund_presig`/`fund`/`settle`) `60/min`; bounded IP table, `429` + `Retry-After`. `CF-Connecting-IP` trust defaults off; never share a trusted-CF listener with a Tor `.onion` on the same port. |
+| **Watchtower** | External `watchtower --once` is **disabled by default** — live `maker-serve` owns the Monero wallet and SwapJournal, and a second process would clobber both. Enable only against a separate wallet/journal. `SIGNET_MAKER_XMR_CLAIM_DEST` is required at startup (except `--check-only`). |
 | **Secret-redacted `/status`** | Serves `GET /status` (and `GET /maker/status`) with network verification state, chain heights, quote caps, watchtower report, and request/rate-limit counters — never exposing RPC credentials or keys. |
 
 ---
