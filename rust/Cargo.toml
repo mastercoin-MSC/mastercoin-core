@@ -23,6 +23,7 @@ members = [
     "crates/mastercoin-perps",
     "crates/mastercoin-badge",
     "crates/mastercoin-batcher",
+    "crates/mastercoin-channel-escrow",
 ]
 exclude = [
     "crates/mastercoin-shielded/fuzz",
