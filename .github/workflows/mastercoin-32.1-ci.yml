@@ -142,7 +142,8 @@ jobs:
           # 5. Verify live regtest competing-fork reorg triggers Omni RewindDBsState cleanly
           TIP_HASH="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getbestblockhash)"
           ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" invalidateblock "$TIP_HASH"
-          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generatetoaddress 1 "$MINER_ADDR" >/dev/null
+          FORK_ADDR="bcrt1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpvxat9t"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generatetoaddress 1 "$FORK_ADDR" >/dev/null
           ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
           NEW_TIP="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getbestblockhash)"
           test "$NEW_TIP" != "$TIP_HASH"
