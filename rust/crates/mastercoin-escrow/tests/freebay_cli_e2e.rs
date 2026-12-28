@@ -1201,3 +1201,172 @@ fn freebay_cli_property_vault_binding_mirror_search_and_adversarial_e2e() {
     );
 }
 
+#[test]
+fn freebay_cli_stranger_signed_legal_hold_released_mismatched_vault_checkout_rejected() {
+    use mastercoin_escrow::FREEBAY_DCAN_PROFILE;
+    use mastercoin_wire::ductor_anchor::{ductor_profile_digest, DuctorL1Anchor};
+
+    let dir = TempDir::new("stranger_release");
+
+    let seller_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let seller_wif = json_str_field(&seller_kg, "wif");
+    let seller_p2pkh = json_str_field(&seller_kg, "p2pkh_address");
+    let arb_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let arb_wif = json_str_field(&arb_kg, "wif");
+    let arb_pk = json_str_field(&arb_kg, "pubkey");
+    let stranger_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let stranger_wif = json_str_field(&stranger_kg, "wif");
+
+    let seller_wif_file = dir.0.join("seller.wif");
+    fs::write(&seller_wif_file, format!("{seller_wif}\n")).unwrap();
+
+    let anchor = DuctorL1Anchor {
+        epoch_seq: 1,
+        entry_count: 1,
+        merkle_root: sha256(b"stranger-release-vault-real-1"),
+        profile_digest: ductor_profile_digest(FREEBAY_DCAN_PROFILE),
+    };
+    let anchor_hex = hex::encode(&anchor.encode().unwrap());
+
+    // Seller listing bound to VAULT-REAL-1, with an advertised arbiter.
+    let listing_file = dir.0.join("listing.json");
+    run_ok(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "Stranger Release Attack Target",
+        "--category",
+        "collectibles",
+        "--condition",
+        "good",
+        "--summary",
+        "Listing bound to VAULT-REAL-1 for stranger release attack",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "500000000",
+        "--arbiter-pubkey",
+        &arb_pk,
+        "--timeout-blocks",
+        "144",
+        "--arbiter-fee-bps",
+        "50",
+        "--vault-id",
+        "VAULT-REAL-1",
+        "--dcan-anchor",
+        &anchor_hex,
+        "--created-at",
+        "1767000000",
+        "--ttl-secs",
+        "604800",
+        "--out",
+        listing_file.to_str().unwrap(),
+    ]);
+
+    // Attack: fresh stranger key signs legal-hold-released for COURT-WARRANT-77.
+    // dcan-prove succeeds because authority holds are exempt from the seller
+    // vault-ID binding; this is exactly the packet the old checkout accepted.
+    let stranger_proof_file = dir.0.join("stranger_release.json");
+    let ev = hex::encode(&sha256(b"stranger-court-warrant-77"));
+    run_ok(&[
+        "dcan-prove",
+        "--wif",
+        &stranger_wif,
+        "--listing-file",
+        listing_file.to_str().unwrap(),
+        "--vault-id",
+        "COURT-WARRANT-77",
+        "--event",
+        "legal-hold-released",
+        "--summary",
+        "Stranger-signed legal hold release",
+        "--evidence-sha256",
+        &ev,
+        "--epoch-seq",
+        "1",
+        "--timestamp",
+        "1767000010",
+        "--out",
+        stranger_proof_file.to_str().unwrap(),
+    ]);
+
+    // Audit mode still verifies the signature/anchor; checkout must refuse it,
+    // both with no --wot-store (fail closed, empty WoT) and with an empty store.
+    let audit = run_ok(&[
+        "dcan-verify",
+        "--proof-file",
+        stranger_proof_file.to_str().unwrap(),
+        "--listing-file",
+        listing_file.to_str().unwrap(),
+        "--for-checkout",
+        "false",
+    ]);
+    assert!(audit.contains("\"active_legal_hold\":false"), "got: {audit}");
+
+    let wot_path = dir.0.join("wot.json");
+    let wot_path_str = wot_path.to_str().unwrap();
+    for extra in [Vec::new(), vec!["--wot-store", wot_path_str]] {
+        let mut args = vec![
+            "dcan-verify",
+            "--proof-file",
+            stranger_proof_file.to_str().unwrap(),
+            "--listing-file",
+            listing_file.to_str().unwrap(),
+            "--for-checkout",
+            "true",
+        ];
+        args.extend(extra.iter().copied());
+        let err = run_err(&args);
+        assert!(
+            err.contains("not listing seller, advertised arbiter, or WoT-trusted"),
+            "stranger legal-hold-released must be refused at checkout, got: {err}"
+        );
+    }
+
+    // Positive control: the advertised arbiter releasing under the same
+    // mismatched warrant vault ID passes checkout without any WoT store.
+    let arb_proof_file = dir.0.join("arbiter_release.json");
+    run_ok(&[
+        "dcan-prove",
+        "--wif",
+        &arb_wif,
+        "--listing-file",
+        listing_file.to_str().unwrap(),
+        "--vault-id",
+        "COURT-WARRANT-77",
+        "--event",
+        "legal-hold-released",
+        "--summary",
+        "Advertised arbiter legal hold release",
+        "--evidence-sha256",
+        &ev,
+        "--epoch-seq",
+        "1",
+        "--timestamp",
+        "1767000020",
+        "--out",
+        arb_proof_file.to_str().unwrap(),
+    ]);
+    let arb_verify = run_ok(&[
+        "dcan-verify",
+        "--proof-file",
+        arb_proof_file.to_str().unwrap(),
+        "--listing-file",
+        listing_file.to_str().unwrap(),
+        "--for-checkout",
+        "true",
+    ]);
+    assert!(arb_verify.contains("\"ok\":true"), "got: {arb_verify}");
+    assert!(
+        arb_verify.contains("\"active_legal_hold\":false"),
+        "got: {arb_verify}"
+    );
+}
+

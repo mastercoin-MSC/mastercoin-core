@@ -11,8 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mastercoin_escrow::commerce_link::AdvertisedEscrowTerms;
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
-    decode_freebay_dcan_anchor, ensure_provenance_clear_for_checkout, load_or_new_wot_graph,
-    parse_address_for_network, sync_mirror_into_directory, verify_freebay_dcan_provenance_proof,
+    decode_freebay_dcan_anchor, ensure_provenance_clear_for_checkout_with_wot,
+    load_or_new_wot_graph, parse_address_for_network, sync_mirror_into_directory,
+    verify_freebay_dcan_provenance_proof,
     FreebayCategory, FreebayDcanProvenanceLog, FreebayDcanProvenanceProof, FreebayDirectory,
     FreebayFeedArtifact, FreebayListingKind, FreebayMirrorClient, FreebayMirrorServer,
     FreebayPropertyVaultBinding, FreebayProvenanceEventKind, FreebaySearchQuery, ItemCondition,
@@ -74,7 +75,7 @@ fn print_usage() {
          \x20            --summary <str> --evidence-sha256 <64hex> [--prev-proof-file <path>]\n\
          \x20            [--epoch-seq <u64>] [--timestamp <u64>] [--out <proof.json>]\n\
          \x20 dcan-verify --proof-file <proof.json> [--listing-file <listing.json>]\n\
-         \x20             [--for-checkout true|false]\n\
+         \x20             [--for-checkout true|false] [--wot-store <path>]\n\
          \x20 mirror-serve --bind <127.0.0.1:port> [--feed <path>]\n\
          \x20 mirror-submit --mirror <host:port> [--socks5 <127.0.0.1:port>] --file <artifact.json>\n\
          \x20 search --mirror <host:port> [--socks5 <127.0.0.1:port>] [--wot-store <path>]\n\
@@ -757,7 +758,7 @@ fn cmd_dcan_prove(args: &[String]) -> Result<(), String> {
 fn cmd_dcan_verify(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
-        &["--proof-file", "--listing-file", "--for-checkout"],
+        &["--proof-file", "--listing-file", "--for-checkout", "--wot-store"],
     )?;
 
     let proof = load_verified_proof_file(req_flag(&flags, "--proof-file")?)?;
@@ -772,7 +773,13 @@ fn cmd_dcan_verify(args: &[String]) -> Result<(), String> {
 
     if for_checkout {
         if let Some(ref listing) = listing_opt {
-            ensure_provenance_clear_for_checkout(&proof, listing)?;
+            // WoT-aware gate: fail closed with an empty graph when no store is
+            // supplied, so only the seller or advertised arbiter can pass.
+            let wot = match flags.get("--wot-store") {
+                Some(p) => load_or_new_wot_graph(Path::new(p))?,
+                None => WotGraph::new(),
+            };
+            ensure_provenance_clear_for_checkout_with_wot(&proof, listing, &wot)?;
         } else {
             verify_freebay_dcan_provenance_proof(&proof, None)?;
             if proof.claim.active_legal_hold {
