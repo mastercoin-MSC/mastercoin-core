@@ -6,3 +6,12 @@ pubspec.lock
 .idea/
 .flutter-plugins
 .flutter-plugins-dependencies
+
+# Generated iOS XCFramework and its local linker config.
+ios/Frameworks/MastercoinMobile.xcframework/
+ios/Flutter/MastercoinFFI.xcconfig
+
+# Keep required Apple bundle manifests tracked despite root `*.plist` ignore.
+!ios/Runner/Info.plist
+!ios/Flutter/AppFrameworkInfo.plist
+!macos/Runner/Info.plist

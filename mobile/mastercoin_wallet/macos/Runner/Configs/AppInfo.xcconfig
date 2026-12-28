@@ -1,0 +1,5 @@
+// Application-level settings for the Mastercoin macOS target.
+
+PRODUCT_NAME = Mastercoin
+PRODUCT_BUNDLE_IDENTIFIER = org.mastercoin.wallet
+PRODUCT_COPYRIGHT = Copyright © 2026 Mastercoin Contributors. All rights reserved.

@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../ffi/mastercoin_ffi.dart';
 import '../models/wallet_models.dart';
+import '../platform/apple_native_bridge.dart';
 import '../storage/vault_storage.dart';
 
 /// Application state controller coordinating the Rust FFI wallet session,
@@ -9,10 +10,14 @@ import '../storage/vault_storage.dart';
 class WalletController extends ChangeNotifier {
   final MastercoinFfi ffi;
   final VaultStorage storage;
+  final AppleNativeBridge? appleBridge;
 
   bool darkMode = true;
   bool initialized = false;
   bool hasSavedVault = false;
+  AppleBiometricsInfo biometricsInfo = AppleBiometricsInfo.unavailable;
+  bool biometricUnlockEnabled = false;
+  String? pendingPaymentUri;
   MobileWalletSessionInfo? session;
   String? lastError;
   String? lastNotice;
@@ -20,7 +25,11 @@ class WalletController extends ChangeNotifier {
   final List<SubaddressEntry> subaddresses = [];
   List<ContactEntry> contacts = [];
 
-  WalletController({required this.ffi, required this.storage});
+  WalletController({
+    required this.ffi,
+    required this.storage,
+    this.appleBridge,
+  });
 
   bool get isUnlocked => session != null;
 
@@ -28,8 +37,106 @@ class WalletController extends ChangeNotifier {
     final saved = await storage.loadEncryptedMcwBase64();
     hasSavedVault = saved != null && saved.isNotEmpty;
     contacts = await storage.loadContacts();
+    final bridge = appleBridge;
+    if (bridge != null) {
+      bridge.setIncomingUriHandler(setPendingPaymentUri);
+      biometricsInfo = await bridge.getBiometricsInfo();
+      biometricUnlockEnabled =
+          biometricsInfo.available && await bridge.hasBiometricPassphrase();
+      final initialUri = await bridge.getInitialUri();
+      if (initialUri != null && initialUri.isNotEmpty) {
+        pendingPaymentUri = initialUri;
+      }
+    }
     initialized = true;
     notifyListeners();
+  }
+
+  void setPendingPaymentUri(String uri) {
+    final trimmed = uri.trim();
+    if (trimmed.isEmpty) return;
+    pendingPaymentUri = trimmed;
+    lastNotice = 'Received payment URI — ready in Send Studio.';
+    notifyListeners();
+  }
+
+  String? consumePendingPaymentUri() {
+    final uri = pendingPaymentUri;
+    pendingPaymentUri = null;
+    return uri;
+  }
+
+  Future<bool> enableBiometricUnlock(String passphrase) async {
+    lastError = null;
+    final bridge = appleBridge;
+    if (bridge == null || !biometricsInfo.available) {
+      lastError = 'Face ID / Touch ID is not available on this device.';
+      notifyListeners();
+      return false;
+    }
+    if (passphrase.isEmpty) {
+      lastError = 'Enter your vault passphrase to enable ${biometricsInfo.displayLabel}.';
+      notifyListeners();
+      return false;
+    }
+    // Verify the passphrase actually opens the stored encrypted MCW1 vault first!
+    try {
+      final mcw = await storage.loadEncryptedMcwBase64();
+      if (mcw == null || mcw.isEmpty) {
+        lastError = 'No encrypted MCW1 vault stored on this device.';
+        notifyListeners();
+        return false;
+      }
+      final testSess = ffi.unlockFromMcw(mcwBase64: mcw, passphrase: passphrase);
+      ffi.lockWallet(testSess.handle);
+    } catch (e) {
+      lastError = 'Passphrase did not unlock the saved vault: $e';
+      notifyListeners();
+      return false;
+    }
+    final ok = await bridge.saveBiometricPassphrase(passphrase);
+    if (!ok) {
+      lastError = 'Failed to seal biometric unlock item in Apple Keychain.';
+      notifyListeners();
+      return false;
+    }
+    biometricUnlockEnabled = true;
+    lastNotice = '${biometricsInfo.displayLabel} unlock enabled (hardware-sealed, never iCloud-synced).';
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> disableBiometricUnlock() async {
+    await appleBridge?.clearBiometricPassphrase();
+    biometricUnlockEnabled = false;
+    lastNotice = '${biometricsInfo.displayLabel} unlock disabled and removed from Keychain.';
+    notifyListeners();
+  }
+
+  Future<bool> unlockWithBiometrics({
+    String? poolAddr,
+    String socks5Proxy = '',
+  }) async {
+    lastError = null;
+    final bridge = appleBridge;
+    if (bridge == null || !biometricUnlockEnabled) {
+      lastError = 'Biometric unlock is not enabled on this device.';
+      notifyListeners();
+      return false;
+    }
+    final pass = await bridge.readBiometricPassphrase(
+      reason: 'Unlock Mastercoin Vault with ${biometricsInfo.displayLabel}',
+    );
+    if (pass == null || pass.isEmpty) {
+      lastError = '${biometricsInfo.displayLabel} authentication cancelled or failed.';
+      notifyListeners();
+      return false;
+    }
+    return unlockSavedVault(
+      passphrase: pass,
+      poolAddr: poolAddr,
+      socks5Proxy: socks5Proxy,
+    );
   }
 
   void toggleTheme() {
