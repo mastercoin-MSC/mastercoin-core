@@ -122,6 +122,10 @@ MAX_CEL_EXPR_LEN = 4_096
 MAX_CEL_TOKENS = 512
 MAX_CEL_DEPTH = 64
 MAX_ATTR_PATH_SEGMENTS = 16
+# Ductor #310 static CEL & text-pattern cost budget (checked before evaluation).
+MAX_CEL_EXPR_COST = 256
+MAX_CEL_STRING_LITERAL_LEN = 512
+MAX_PATTERN_COST = 64
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)\Z")
@@ -637,10 +641,235 @@ def _validate_cel_comparison(op: str, left: CelNode, right: CelNode) -> None:
         )
 
 
+def estimate_text_pattern_cost(pattern: str) -> int:
+    """Estimate static complexity cost of a text/glob/regex pattern (Ductor #310).
+
+    Bounded O(n) scan using a per-group stack that tracks inner quantifiers and
+    alternations across nested groups, character classes, and escapes so
+    catastrophic backtracking patterns like ``(a+)+``, ``([a-z]+)*$``,
+    ``((a+)b)+``, and ``(a|aa)+`` score strictly above ``MAX_PATTERN_COST``.
+    Regex comment groups ``(?#...)`` and inline verbose ``x`` flags
+    (``(?...x...)`` / ``(?...x...:...)``) fail closed strictly above
+    ``MAX_PATTERN_COST``.
+    """
+    if not isinstance(pattern, str):
+        raise CelValidationError("Pattern must be a string")
+    if len(pattern) > MAX_CEL_STRING_LITERAL_LEN:
+        raise CelValidationError(
+            f"Text pattern length {len(pattern)} exceeds maximum {MAX_CEL_STRING_LITERAL_LEN}"
+        )
+    cost = max(1, len(pattern) // 8)
+    # Each stack frame holds [inner_quantifiers, inner_alternations] for an open `(...)`.
+    group_stack: list[list[int]] = []
+    last_closed_group: Optional[Tuple[int, int]] = None
+    in_char_class = False
+    char_class_pos = 0
+    in_brace_quant = False
+    escaped = False
+    prev_char = ""
+    prev_was_quantifier = False
+    n = len(pattern)
+
+    for i, ch in enumerate(pattern):
+        if escaped:
+            escaped = False
+            cost += 1
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ""
+            if in_char_class:
+                char_class_pos += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = "\\"
+            continue
+
+        if in_char_class:
+            # In POSIX/PCRE/Python regex, `]` immediately after `[` or `[^` is literal.
+            if ch == "]" and not (
+                char_class_pos == 0 or (char_class_pos == 1 and prev_char == "^")
+            ):
+                in_char_class = False
+                cost += 3 * (1 + len(group_stack))
+            else:
+                char_class_pos += 1
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if in_brace_quant:
+            if ch == "}":
+                in_brace_quant = False
+                prev_was_quantifier = True
+                last_closed_group = None
+                prev_char = ch
+                continue
+            if ch.isdigit() or ch == ",":
+                last_closed_group = None
+                prev_char = ch
+                continue
+            # Not a valid `{m,n}` quantifier body: exit brace mode and fall
+            # through so `ch` (e.g. `(`, `[`, `\`) is scanned normally.
+            in_brace_quant = False
+            prev_was_quantifier = False
+
+        if ch == "[":
+            in_char_class = True
+            char_class_pos = 0
+            cost += 3 * (1 + len(group_stack))
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if ch == "(":
+            if i + 1 < n and pattern[i + 1] == "?":
+                # Fail closed on regex comment groups `(?#...)` and inline
+                # verbose mode `x` flags (`(?x)`, `(?imx:...)`, `(?ix-m:...)`)
+                # so neither `[` inside comments nor ignored whitespace/comments
+                # between `)` and a quantifier can blind the scanner or erase
+                # `last_closed_group`.
+                j = i + 2
+                if j < n and pattern[j] == "#":
+                    return cost + MAX_PATTERN_COST + 1
+                k = j
+                while k < n and pattern[k].isascii() and pattern[k].isalpha():
+                    k += 1
+                if k < n and pattern[k] in (")", ":", "-"):
+                    enabled_flags = pattern[j:k]
+                    if "x" in enabled_flags:
+                        return cost + MAX_PATTERN_COST + 1
+            group_stack.append([0, 0])
+            cost += 4 * len(group_stack)
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if ch == ")":
+            if group_stack:
+                inner_q, inner_alt = group_stack.pop()
+                last_closed_group = (inner_q, inner_alt)
+                if group_stack:
+                    group_stack[-1][0] += inner_q
+                    group_stack[-1][1] += inner_alt
+            else:
+                cost += 4
+                last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if ch == "|":
+            if group_stack:
+                group_stack[-1][1] += 1
+            cost += 3 * (1 + len(group_stack))
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if ch in ("*", "+", "?", "{"):
+            # `(?` starts a group modifier (`(?:`, `(?=`, `(?i)`), not a quantifier.
+            if ch == "?" and prev_char == "(":
+                prev_was_quantifier = False
+                prev_char = ch
+                continue
+            # Lazy modifier (`*?`, `+?`, `??`, `{m,n}?`) following a quantifier is benign.
+            if ch == "?" and prev_was_quantifier:
+                cost += 1
+                last_closed_group = None
+                prev_was_quantifier = False
+                prev_char = ch
+                continue
+
+            depth = len(group_stack)
+            if group_stack:
+                group_stack[-1][0] += 1
+                q_in_group = group_stack[-1][0]
+            else:
+                q_in_group = 1
+
+            is_repeating_quant = ch in ("*", "+", "{")
+            if prev_was_quantifier and is_repeating_quant:
+                # Directly stacked repeating quantifiers (e.g. `a++`, `a*+`, `a{1,5}+`).
+                cost += MAX_PATTERN_COST + 1
+            elif last_closed_group is not None and is_repeating_quant:
+                closed_q, closed_alt = last_closed_group
+                if closed_q > 0 or closed_alt > 0:
+                    # Repeating quantifier applied to a group containing inner quantifiers
+                    # or alternations (e.g. `(a+)+`, `([a-z]+)*$`, `((a+)b)+`, `(a|aa)+`).
+                    cost += (MAX_PATTERN_COST + 1) * max(1, closed_q + closed_alt)
+
+            cost += 6 * (1 + depth) * q_in_group
+            last_closed_group = None
+            if ch == "{":
+                in_brace_quant = True
+                prev_was_quantifier = False
+            else:
+                prev_was_quantifier = True
+            prev_char = ch
+            continue
+
+        last_closed_group = None
+        prev_was_quantifier = False
+        prev_char = ch
+
+    return cost
+
+
+def validate_text_pattern(pattern: str) -> int:
+    """Validate a text/glob/regex pattern against ``MAX_PATTERN_COST`` (Ductor #310).
+
+    Returns the estimated static cost when within budget and raises
+    :class:`CelValidationError` fail-closed when the cost exceeds
+    ``MAX_PATTERN_COST``.
+    """
+    cost = estimate_text_pattern_cost(pattern)
+    if cost > MAX_PATTERN_COST:
+        raise CelValidationError(
+            f"Text pattern static cost {cost} exceeds maximum {MAX_PATTERN_COST}"
+        )
+    return cost
+
+
+def estimate_cel_expression_cost(node: CelNode) -> int:
+    """Compute a deterministic static evaluation cost for a CEL AST (Ductor #310)."""
+    if isinstance(node, (BoolLiteral, IntLiteral)):
+        return 1
+    if isinstance(node, StrLiteral):
+        if len(node.value) > MAX_CEL_STRING_LITERAL_LEN:
+            raise CelValidationError(
+                f"CEL string literal length {len(node.value)} exceeds maximum {MAX_CEL_STRING_LITERAL_LEN}"
+            )
+        return 1 + (len(node.value) // 32)
+    if isinstance(node, AttrPath):
+        return 1 + len(node.parts)
+    if isinstance(node, HasExpr):
+        return 2 + len(node.target.parts)
+    if isinstance(node, UnaryNot):
+        return 1 + estimate_cel_expression_cost(node.operand)
+    if isinstance(node, BinaryBool):
+        return 2 + estimate_cel_expression_cost(node.left) + estimate_cel_expression_cost(node.right)
+    if isinstance(node, CompareExpr):
+        return 2 + estimate_cel_expression_cost(node.left) + estimate_cel_expression_cost(node.right)
+    return 1
+
+
 def parse_cel_expression(source: str) -> CelNode:
     """Parse and statically validate a CEL-subset predicate expression."""
     tokens = tokenize_cel(source)
-    return _CelParser(tokens, source).parse()
+    ast = _CelParser(tokens, source).parse()
+    cost = estimate_cel_expression_cost(ast)
+    if cost > MAX_CEL_EXPR_COST:
+        raise CelValidationError(
+            f"CEL expression static cost {cost} exceeds maximum {MAX_CEL_EXPR_COST}"
+        )
+    return ast
 
 
 def cel_uses_namespace(node: CelNode, namespace: str) -> bool:

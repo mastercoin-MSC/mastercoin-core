@@ -10,6 +10,7 @@
 //!   (Gasless Pay, 2-of-3 / 3-of-5 Protected Escrow Checkout, and Live Reserve & Fee Pool).
 
 pub mod batch_pot;
+pub mod clearing_router;
 pub mod dex;
 pub mod policy;
 pub mod pool;
@@ -25,6 +26,14 @@ pub use batch_pot::{
     DEFAULT_MAX_PER_SENDER_QUEUED, DEFAULT_MAX_QUEUE_SIZE, DEFAULT_MIN_MARGINAL_FLOOR_SATS,
     DEFAULT_TARGET_L1_FEE_SATS, MAX_ALLOWED_BATCH_SIZE, MAX_ALLOWED_QUEUE_SIZE,
     MAX_BATCH_TIP_SATS, MAX_FLUSHED_HISTORY, MAX_SENDER_ID_LEN,
+};
+pub use clearing_router::{
+    CanonicalRoutingKey, ClaimLease, ClaimStatus, ClearingError, JobClass, LeaseFencedClaimStore,
+    RecipientSlot, StoredRotationRouter, WeightUpdateItem, WeightUpdateReceipt,
+    WeightUpdateStatus, MAX_CACHED_REJECTED_WEIGHT_BATCHES, MAX_CACHED_WEIGHT_BATCHES,
+    MAX_CONCURRENT_JOBS_PER_WORKER, MAX_LEASE_TTL_SECS, MAX_POOL_TOTAL_WEIGHT,
+    MAX_RECIPIENTS_PER_POOL, MAX_RECIPIENT_WEIGHT, MAX_TENANT_POOLS, MAX_TRACKED_CLAIMS,
+    MAX_WEBHOOK_SLOTS_PER_WORKER, MAX_WEIGHT_UPDATES_PER_BATCH,
 };
 
 pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
