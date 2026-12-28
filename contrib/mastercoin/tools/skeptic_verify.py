@@ -69,6 +69,7 @@ CORE_ZERO_DEP_CRATES = (
     "mastercoin-pqsb",
     "mastercoin-perps",
     "mastercoin-badge",
+    "mastercoin-record-vault",
 )
 
 DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")

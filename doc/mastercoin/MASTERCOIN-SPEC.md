@@ -235,7 +235,7 @@ Normative specifications: [BITVM-BRIDGE.md](BITVM-BRIDGE.md), [BITVM-WATCHER-DES
 
 ### 5.7 Zero-Dependency (`std`-Only) Rust Workspace & Standalone L1 Indexer (`rust/`)
 
-To eliminate external `crates.io` supply-chain attacks and ensure reproducible offline/sandboxed builds everywhere, the entire modern Mastercoin stack is implemented across **17 pure-Rust (`std`-only) workspace crates** (`rust/Cargo.toml`):
+To eliminate external `crates.io` supply-chain attacks and ensure reproducible offline/sandboxed builds everywhere, the entire modern Mastercoin stack is implemented across **18 pure-Rust (`std`-only) workspace crates** (`rust/Cargo.toml`):
 
 | Crate | Role |
 |---|---|
@@ -256,6 +256,7 @@ To eliminate external `crates.io` supply-chain attacks and ensure reproducible o
 | `mastercoin-desktop` | Standalone local desktop UI & HTTP controller unifying L1, Light Mode, Easy Exchange, Shielded wallet, Escrow/WoT passports, Sponsor swaps, Pegs, and NFTs |
 | `mastercoin-mcp` | Model Context Protocol (MCP) JSON-RPC stdio server exposing deterministic read-only Mastercoin L1, Commerce, Bond, Peg, and NFT tools to AI agents |
 | `mastercoin-mobile-ffi` | Zero-dependency `std`-only Rust C-ABI core (`include/mastercoin_mobile.h`) for Mastercoin Mobile (iOS / Android / Flutter `dart:ffi`), wrapping the workspace's wire, transaction, shielded, and escrow primitives |
+| `mastercoin-record-vault` | Record Vault coverage attestation (`mastercoin-coverage-proof/v1`): holder policy commitment, underwriter-signed reserve floor and revocation bitmap, `MCCV1` Class C anchor, fail-closed verifier |
 
 ---
 

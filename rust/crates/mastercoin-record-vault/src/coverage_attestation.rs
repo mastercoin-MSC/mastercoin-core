@@ -1,0 +1,338 @@
+//! Signed underwriter coverage attestation and fail-closed verifier.
+
+use mastercoin_tx::crypto::{tagged_hash, validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
+use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
+
+use crate::reserve_proof::{verify_reserve_proof, ReserveProof};
+use crate::underwriter_registry::{RevocationBitmap, UnderwriterRegistry};
+
+/// Protocol profile identifier.
+pub const COVERAGE_PROFILE_V1: &str = "mastercoin-coverage-proof/v1";
+
+/// Domain tag for `CoverageAttestation` ECDSA digests.
+pub const COVERAGE_ATTEST_TAG: &str = "MC_COVERAGE_ATTEST_V1";
+
+const HOLDER_COMMIT_DOMAIN: &[u8] = b"mastercoin-coverage-proof/v1/holder";
+
+/// Signed underwriter statement that a policy commitment is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageAttestation {
+    pub underwriter_pubkey: [u8; 33],
+    pub policy_id: [u8; 32],
+    pub policy_index: u32,
+    pub policy_commitment: [u8; 32],
+    pub coverage_ceiling: u64,
+    pub reserve_floor_commitment: [u8; 32],
+    pub valid_from: u64,
+    pub valid_until: u64,
+    pub revocation_epoch: u64,
+    pub signature_der: Vec<u8>,
+}
+
+/// Inputs required by the fail-closed verifier.
+#[derive(Debug, Clone)]
+pub struct CoverageVerifyRequest<'a> {
+    pub attestation: &'a CoverageAttestation,
+    pub reserve_proof: &'a ReserveProof,
+    pub revocation: &'a RevocationBitmap,
+    pub holder_policy_commitment: [u8; 32],
+    pub requested_amount: u64,
+    pub now_unix: u64,
+    pub registry: Option<&'a UnderwriterRegistry>,
+}
+
+fn is_zero32(b: &[u8; 32]) -> bool {
+    b.iter().all(|&x| x == 0)
+}
+
+fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for i in 0..32 {
+        acc |= a[i] ^ b[i];
+    }
+    acc == 0
+}
+
+/// Holder-side hiding commitment. The policy document is never an input to
+/// verification — only this 32-byte value is compared.
+pub fn holder_policy_commitment(
+    holder_pubkey: &[u8; 33],
+    policy_id: &[u8; 32],
+    policy_document_hash: &[u8; 32],
+    salt: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    validate_compressed_pubkey(holder_pubkey)?;
+    if is_zero32(policy_id) {
+        return Err("policy_id must not be all-zero".to_string());
+    }
+    if is_zero32(policy_document_hash) {
+        return Err("policy_document_hash must not be all-zero".to_string());
+    }
+    if is_zero32(salt) {
+        return Err("salt must not be all-zero".to_string());
+    }
+    let mut pre = Vec::with_capacity(HOLDER_COMMIT_DOMAIN.len() + 33 + 32 + 32 + 32);
+    pre.extend_from_slice(HOLDER_COMMIT_DOMAIN);
+    pre.extend_from_slice(holder_pubkey);
+    pre.extend_from_slice(policy_id);
+    pre.extend_from_slice(policy_document_hash);
+    pre.extend_from_slice(salt);
+    Ok(sha256(&pre))
+}
+
+impl CoverageAttestation {
+    pub fn canonical_body(&self) -> Result<Vec<u8>, String> {
+        validate_compressed_pubkey(&self.underwriter_pubkey)?;
+        if is_zero32(&self.policy_id) {
+            return Err("policy_id must not be all-zero".to_string());
+        }
+        if is_zero32(&self.policy_commitment) {
+            return Err("policy_commitment must not be all-zero".to_string());
+        }
+        if is_zero32(&self.reserve_floor_commitment) {
+            return Err("reserve_floor_commitment must not be all-zero".to_string());
+        }
+        if self.coverage_ceiling == 0 {
+            return Err("coverage_ceiling must be > 0".to_string());
+        }
+        if self.valid_until <= self.valid_from {
+            return Err("valid_until must be > valid_from".to_string());
+        }
+        if self.revocation_epoch == 0 {
+            return Err("revocation_epoch must be >= 1".to_string());
+        }
+        let mut body = Vec::with_capacity(33 + 32 + 4 + 32 + 8 + 32 + 8 + 8 + 8);
+        body.extend_from_slice(&self.underwriter_pubkey);
+        body.extend_from_slice(&self.policy_id);
+        body.extend_from_slice(&self.policy_index.to_be_bytes());
+        body.extend_from_slice(&self.policy_commitment);
+        body.extend_from_slice(&self.coverage_ceiling.to_be_bytes());
+        body.extend_from_slice(&self.reserve_floor_commitment);
+        body.extend_from_slice(&self.valid_from.to_be_bytes());
+        body.extend_from_slice(&self.valid_until.to_be_bytes());
+        body.extend_from_slice(&self.revocation_epoch.to_be_bytes());
+        Ok(body)
+    }
+
+    pub fn digest(&self) -> Result<[u8; 32], String> {
+        Ok(tagged_hash(COVERAGE_ATTEST_TAG, &self.canonical_body()?))
+    }
+}
+
+/// Sign a coverage attestation with the underwriter key. The pubkey on the
+/// attestation MUST match `sk`.
+pub fn sign_coverage_attestation(
+    sk: &SecretKey,
+    mut attestation: CoverageAttestation,
+) -> Result<CoverageAttestation, String> {
+    let pk = sk.compressed_pubkey();
+    if pk != attestation.underwriter_pubkey {
+        return Err("underwriter_pubkey does not match signing key".to_string());
+    }
+    let digest = attestation.digest()?;
+    attestation.signature_der = sk.sign_ecdsa_der(&digest);
+    Ok(attestation)
+}
+
+fn verify_attestation_signature(attestation: &CoverageAttestation) -> Result<(), String> {
+    if attestation.signature_der.is_empty() {
+        return Err("missing coverage attestation signature".to_string());
+    }
+    let digest = attestation.digest()?;
+    match verify_ecdsa_der(
+        &attestation.underwriter_pubkey,
+        &digest,
+        &attestation.signature_der,
+    ) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("forged or invalid underwriter coverage signature".to_string()),
+        Err(e) => Err(format!("coverage signature rejected: {e}")),
+    }
+}
+
+/// Fail-closed coverage verifier. Every check must pass.
+pub fn verify_coverage_attestation(req: &CoverageVerifyRequest<'_>) -> Result<(), String> {
+    let att = req.attestation;
+    verify_attestation_signature(att)?;
+
+    if req.now_unix < att.valid_from {
+        return Err("coverage not yet valid".to_string());
+    }
+    if req.now_unix > att.valid_until {
+        return Err("expired policy".to_string());
+    }
+
+    if req.requested_amount == 0 {
+        return Err("requested_amount must be > 0".to_string());
+    }
+    if att.coverage_ceiling < req.requested_amount {
+        return Err("under-insured: coverage_ceiling < requested amount".to_string());
+    }
+
+    if is_zero32(&req.holder_policy_commitment) {
+        return Err("holder policy commitment must not be all-zero".to_string());
+    }
+    if !ct_eq32(&req.holder_policy_commitment, &att.policy_commitment) {
+        return Err("mismatched holder policy commitment".to_string());
+    }
+
+    verify_reserve_proof(req.reserve_proof)?;
+    if req.reserve_proof.underwriter_pubkey != att.underwriter_pubkey {
+        return Err("reserve proof underwriter mismatch".to_string());
+    }
+    if !ct_eq32(&req.reserve_proof.commitment, &att.reserve_floor_commitment) {
+        return Err("tampered reserve commitment".to_string());
+    }
+    if req.reserve_proof.reserve_floor < att.coverage_ceiling {
+        return Err("reserve floor below coverage ceiling".to_string());
+    }
+
+    req.revocation.verify_signature()?;
+    if req.revocation.underwriter_pubkey != att.underwriter_pubkey {
+        return Err("revocation bitmap underwriter mismatch".to_string());
+    }
+    if req.revocation.epoch != att.revocation_epoch {
+        return Err("revocation epoch mismatch".to_string());
+    }
+    if req.revocation.is_revoked(att.policy_index)? {
+        return Err("revoked or lapsed policy".to_string());
+    }
+
+    if let Some(registry) = req.registry {
+        registry.check_attestation(att)?;
+    }
+    Ok(())
+}
+
+fn parse_hex_fixed<const N: usize>(s: &str, label: &str) -> Result<[u8; N], String> {
+    let trimmed = s.trim();
+    if trimmed.len() != N * 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{label} must be exactly {} hex characters", N * 2));
+    }
+    let raw = hex::decode(trimmed).map_err(|_| format!("invalid {label}"))?;
+    let mut arr = [0u8; N];
+    arr.copy_from_slice(&raw);
+    Ok(arr)
+}
+
+fn parse_hex_vec(s: &str, label: &str) -> Result<Vec<u8>, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.len() % 2 != 0
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!("{label} must be even-length hex"));
+    }
+    hex::decode(trimmed).map_err(|_| format!("invalid {label}"))
+}
+
+/// JSON verifier used by the WASM entrypoint. Fail-closed on any parse error.
+pub fn verify_coverage_attestation_json(params_json: &str) -> Result<String, String> {
+    use crate::json::{json_req_str, json_req_u64};
+
+    let now_unix = json_req_u64(params_json, "now_unix")?;
+    let requested_amount = json_req_u64(params_json, "requested_amount")?;
+    let holder_policy_commitment = parse_hex_fixed::<32>(
+        &json_req_str(params_json, "holder_policy_commitment_hex")?,
+        "holder_policy_commitment_hex",
+    )?;
+
+    let attestation = CoverageAttestation {
+        underwriter_pubkey: parse_hex_fixed::<33>(
+            &json_req_str(params_json, "underwriter_pubkey_hex")?,
+            "underwriter_pubkey_hex",
+        )?,
+        policy_id: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "policy_id_hex")?,
+            "policy_id_hex",
+        )?,
+        policy_index: {
+            let idx = json_req_u64(params_json, "policy_index")?;
+            if idx > u32::MAX as u64 {
+                return Err("policy_index out of u32 range".to_string());
+            }
+            idx as u32
+        },
+        policy_commitment: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "policy_commitment_hex")?,
+            "policy_commitment_hex",
+        )?,
+        coverage_ceiling: json_req_u64(params_json, "coverage_ceiling")?,
+        reserve_floor_commitment: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "reserve_floor_commitment_hex")?,
+            "reserve_floor_commitment_hex",
+        )?,
+        valid_from: json_req_u64(params_json, "valid_from")?,
+        valid_until: json_req_u64(params_json, "valid_until")?,
+        revocation_epoch: json_req_u64(params_json, "revocation_epoch")?,
+        signature_der: parse_hex_vec(
+            &json_req_str(params_json, "attestation_signature_der_hex")?,
+            "attestation_signature_der_hex",
+        )?,
+    };
+
+    let reserve_proof = ReserveProof {
+        underwriter_pubkey: parse_hex_fixed::<33>(
+            &json_req_str(params_json, "reserve_underwriter_pubkey_hex")?,
+            "reserve_underwriter_pubkey_hex",
+        )?,
+        epoch: json_req_u64(params_json, "reserve_epoch")?,
+        reserve_floor: json_req_u64(params_json, "reserve_floor")?,
+        assets_commitment: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "assets_commitment_hex")?,
+            "assets_commitment_hex",
+        )?,
+        commitment: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "reserve_commitment_hex")?,
+            "reserve_commitment_hex",
+        )?,
+        signature_der: parse_hex_vec(
+            &json_req_str(params_json, "reserve_signature_der_hex")?,
+            "reserve_signature_der_hex",
+        )?,
+    };
+
+    let bit_len = {
+        let n = json_req_u64(params_json, "revocation_bit_len")?;
+        if n > u32::MAX as u64 {
+            return Err("revocation_bit_len out of u32 range".to_string());
+        }
+        n as u32
+    };
+    let revocation = RevocationBitmap {
+        underwriter_pubkey: parse_hex_fixed::<33>(
+            &json_req_str(params_json, "revocation_underwriter_pubkey_hex")?,
+            "revocation_underwriter_pubkey_hex",
+        )?,
+        epoch: json_req_u64(params_json, "revocation_bitmap_epoch")?,
+        bit_len,
+        bits: parse_hex_vec(
+            &json_req_str(params_json, "revocation_bits_hex")?,
+            "revocation_bits_hex",
+        )?,
+        merkle_root: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "revocation_merkle_root_hex")?,
+            "revocation_merkle_root_hex",
+        )?,
+        signature_der: parse_hex_vec(
+            &json_req_str(params_json, "revocation_signature_der_hex")?,
+            "revocation_signature_der_hex",
+        )?,
+    };
+
+    verify_coverage_attestation(&CoverageVerifyRequest {
+        attestation: &attestation,
+        reserve_proof: &reserve_proof,
+        revocation: &revocation,
+        holder_policy_commitment,
+        requested_amount,
+        now_unix,
+        registry: None,
+    })?;
+
+    Ok(format!(
+        r#"{{"ok":true,"profile":"{COVERAGE_PROFILE_V1}","coverage_ceiling":{},"policy_index":{}}}"#,
+        attestation.coverage_ceiling, attestation.policy_index
+    ))
+}

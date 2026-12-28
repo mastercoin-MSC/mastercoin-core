@@ -28,6 +28,7 @@ use mastercoin_shielded::wallet_store::{
     MAX_KDF_ROUNDS, MAX_WALLET_FILE_BYTES, MIN_BACKUP_PASSPHRASE_LEN,
 };
 use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
+use mastercoin_record_vault::verify_coverage_attestation_json;
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
 
 const ABI_VERSION: u32 = 1;
@@ -975,6 +976,16 @@ pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char 
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
 }
 
+fn verify_coverage_attestation_impl(params_json: &str) -> Result<String, String> {
+    verify_coverage_attestation_json(params_json)
+}
+
+/// Browser / wallet fail-closed verifier for `mastercoin-coverage-proof/v1`.
+#[no_mangle]
+pub extern "C" fn wasm_verify_coverage_attestation(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| verify_coverage_attestation_impl(read_c_str(params_json, "params_json")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,6 +1198,18 @@ mod tests {
             "session handles must not be a guessable +1 sequence (got {h1}, {h2})"
         );
         assert_ne!(h1, 1, "first session handle must not be the guessable 1");
+    }
+
+    #[test]
+    fn wasm_verify_coverage_attestation_rejects_malformed_json() {
+        let bad = take(wasm_verify_coverage_attestation(
+            CString::new("{}").unwrap().as_ptr(),
+        ));
+        assert!(bad.contains("\"ok\":false"), "bad: {bad}");
+        let empty = take(wasm_verify_coverage_attestation(
+            CString::new("not-json").unwrap().as_ptr(),
+        ));
+        assert!(empty.contains("\"ok\":false"), "empty: {empty}");
     }
 
     #[test]
