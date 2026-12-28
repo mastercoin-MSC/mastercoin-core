@@ -1,5 +1,16 @@
 // Mastercoin Standalone Web Wallet — Zero-dep Browser WASM + IndexedDB MCW1 PWA
 
+// A wallet must never run over plaintext HTTP (WebCrypto is unavailable
+// there and the page/WASM can be tampered with in transit): redirect to
+// HTTPS immediately, except on loopback where local development is safe.
+if (
+  typeof location !== "undefined" &&
+  location.protocol === "http:" &&
+  !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
+) {
+  location.replace("https:" + location.href.slice("http:".length));
+}
+
 const DB_NAME = "mastercoin_web_vault_v1";
 const STORE_NAME = "vault";
 const MCW_KEY = "mcw_base64";
@@ -146,10 +157,10 @@ class MastercoinWasm {
       if (!parsed.ok) throw new Error(parsed.error || "WASM call failed");
       return parsed;
     } finally {
-      const memNow = new Uint8Array(this.e.memory.buffer);
-      if (ptr < memNow.length && end <= memNow.length && end > ptr) {
-        memNow.fill(0, ptr, end);
-      }
+      // Do NOT zero the buffer here: `wasm_free_string` reconstructs the
+      // allocation from its registry-recorded length and zeroizes it in
+      // Rust. Zeroing from JS first used to shrink the strlen the free
+      // path relied on to 0 and panic the allocator (unreachable abort).
       this.e.wasm_free_string(ptr);
     }
   }
@@ -502,7 +513,34 @@ function wireOfflineAnchorVerifier() {
 async function boot() {
   wireOfflineAnchorVerifier();
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    // Silent PWA auto-update: always check for a fresh service worker,
+    // re-check periodically and whenever the tab becomes visible again,
+    // and reload exactly once when the new worker takes control so users
+    // land on the latest wallet without ever seeing an update prompt.
+    let reloading = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloading) return;
+      reloading = true;
+      location.reload();
+    });
+    navigator.serviceWorker
+      .register("./sw.js", { updateViaCache: "none" })
+      .then((reg) => {
+        reg.update().catch(() => {});
+        setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") reg.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
+  }
+  if (!window.isSecureContext || !crypto.subtle) {
+    $("wasm-status").textContent = "HTTPS Required";
+    showBanner(
+      "This wallet requires HTTPS: open https://wallet.mastercoin.org/ (WebCrypto is unavailable on insecure origins).",
+      true
+    );
+    return;
   }
   try {
     wasm = await MastercoinWasm.load("./mastercoin_wasm.wasm");
@@ -510,7 +548,7 @@ async function boot() {
     $("wasm-status").textContent = `WASM v${v.abi_version} Ready (${v.crate_version})`;
   } catch (e) {
     $("wasm-status").textContent = "WASM Load Error";
-    showBanner(`Run ./build.sh first to compile mastercoin_wasm.wasm (${e.message})`, true);
+    showBanner(`Failed to load the wallet WASM module (${e.message}). Reload to retry; if this persists, the deployment is broken — do not use a cached or third-party copy.`, true);
     return;
   }
 

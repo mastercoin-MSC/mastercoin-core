@@ -106,7 +106,11 @@ assert.ok(appJs.includes("verifyWasmIntegrity"), "app.js must verify WASM SHA-25
 assert.ok(appJs.includes("REQUIRED_WASM_EXPORTS"), "app.js must validate required WASM exports");
 assert.ok(appJs.includes("encoded.fill(0)"), "app.js must zeroize JS secret input buffer");
 assert.ok(appJs.includes("memNow.fill(0, ptr, ptr + total)"), "app.js must zeroize WASM input memory");
-assert.ok(appJs.includes("memNow.fill(0, ptr, end)"), "app.js must zeroize WASM output memory");
+assert.ok(
+  !appJs.includes("memNow.fill(0, ptr, end)"),
+  "app.js must NOT zeroize WASM output memory before wasm_free_string (strlen-based free panics); Rust zeroizes on free"
+);
+assert.ok(appJs.includes("this.e.wasm_free_string(ptr)"), "app.js must free WASM output via wasm_free_string");
 
 const distDir = path.join(webDir, "dist");
 if (fs.existsSync(path.join(distDir, "index.html")) && fs.existsSync(path.join(distDir, "mastercoin_wasm.wasm"))) {
