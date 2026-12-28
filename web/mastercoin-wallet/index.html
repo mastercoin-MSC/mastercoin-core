@@ -140,6 +140,85 @@
       </section>
     </section>
 
+    <!-- ROLL / UPGRADE OLD WALLET (READ-ONLY INSPECT + UNSIGNED PSBT) -->
+    <section id="view-rollover" class="card">
+      <div class="row-between">
+        <div>
+          <span class="badge">ROLL / UPGRADE WALLET · UNSIGNED PSBT</span>
+          <h2 class="section-title">Roll / Upgrade Old Wallet</h2>
+        </div>
+      </div>
+      <p class="muted">
+        Read-only inspect of a legacy <code>1...</code> / <code>3...</code> address, then a safe ordered sweep:
+        Mastercoin <strong>Send All</strong> first, BTC remainder last. This panel never asks for a WIF, seed, or private key.
+        Download the unsigned BIP-174 PSBT and sign it offline.
+      </p>
+      <div id="roll-banner" class="banner hidden"></div>
+
+      <h3>1. Read-only inspect</h3>
+      <label><span>Source address</span>
+        <input type="text" id="roll-address" autocomplete="off" spellcheck="false" placeholder="Legacy 1... or 3... address" />
+      </label>
+      <label><span>Watch-only xpub (optional)</span>
+        <input type="text" id="roll-xpub" autocomplete="off" spellcheck="false" placeholder="xpub... (never paste xprv / WIF)" />
+      </label>
+      <label class="checkbox">
+        <input type="checkbox" id="roll-spent" />
+        <span>Address has spent before (public key exposed on-chain)</span>
+      </label>
+      <label><span>BTC UTXOs JSON</span>
+        <textarea id="roll-utxos" rows="3" class="mono" spellcheck="false" placeholder='[{"txid":"aa...","vout":0,"sats":500000}]'></textarea>
+      </label>
+      <label><span>Mastercoin properties JSON (property 1 = MSC)</span>
+        <textarea id="roll-properties" rows="3" class="mono" spellcheck="false" placeholder='[{"property_id":1,"balance":1000},{"property_id":31,"balance":5}]'></textarea>
+      </label>
+      <div class="row">
+        <button id="btn-roll-inspect" type="button" class="btn primary">Inspect Address</button>
+      </div>
+      <div id="roll-badges" class="row"></div>
+      <pre id="roll-inspect-out" class="mono-box hidden"></pre>
+
+      <hr />
+      <h3>2. Fresh destination</h3>
+      <label><span>Destination mode</span>
+        <select id="roll-dest-mode">
+          <option value="custom">Custom / hardware-wallet L1 address</option>
+          <option value="fresh">Fresh local MCW1 vault + L1 address</option>
+        </select>
+      </label>
+      <p id="roll-fresh-note" class="muted hidden">
+        Create a new encrypted <code>MCW1</code> vault above, then paste its <code>msc1...</code> shield target
+        and a hashed-at-rest Bitcoin L1 address you control. Class C cannot credit <code>msc1...</code> directly.
+      </p>
+      <label><span>L1 destination (1... / 3... on mainnet)</span>
+        <input type="text" id="roll-l1-dest" autocomplete="off" spellcheck="false" placeholder="Fresh hashed-at-rest Bitcoin address" />
+      </label>
+      <label><span>Optional msc1... shield target</span>
+        <input type="text" id="roll-shield-dest" autocomplete="off" spellcheck="false" placeholder="msc1... from a fresh MCW1 vault" />
+      </label>
+      <label><span>Fee rate (sat/vB)</span>
+        <input type="number" id="roll-fee-rate" value="5" min="1" max="5000" />
+      </label>
+
+      <hr />
+      <h3>3. Ordered sweep preview + air-gapped PSBT</h3>
+      <p class="muted">Send All (type 4) is always first. BTC remainder sweep is last. Unsafe BTC-first order is refused.</p>
+      <div class="row">
+        <button id="btn-roll-plan" type="button" class="btn primary">Build Unsigned Sweep Plan</button>
+      </div>
+      <pre id="roll-plan-preview" class="mono-box hidden"></pre>
+      <div id="roll-psbt-box" class="stack hidden">
+        <label><span>Unsigned PSBT (base64)</span>
+          <textarea id="roll-psbt" rows="4" class="mono" readonly></textarea>
+        </label>
+        <div class="row">
+          <button id="btn-roll-copy-psbt" type="button" class="btn">Copy PSBT</button>
+          <button id="btn-roll-download-psbt" type="button" class="btn primary">Download PSBT</button>
+        </div>
+      </div>
+      <p class="muted">4. After offline signing, wipe any temporary key material. This page retains none.</p>
+    </section>
+
     <!-- OFFLINE BITCOIN L1 ANCHOR VERIFIER (WORKS PRE-WASM / NO NETWORK) -->
     <section id="view-l1-verifier" class="card">
       <div class="row-between">
@@ -229,5 +308,6 @@
   </main>
 
   <script type="module" src="./app.js"></script>
+  <script type="module" src="./rollover.js"></script>
 </body>
 </html>

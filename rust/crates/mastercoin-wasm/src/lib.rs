@@ -975,6 +975,26 @@ pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char 
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
 }
 
+/// Read-only rollover inspect. New export; does not overlap `wasm_verify_l1_anchor`.
+pub fn assess_address_exposure_impl(params_json: &str) -> Result<String, String> {
+    mastercoin_tx::assess_address_exposure_json(params_json)
+}
+
+/// Unsigned Send-All-then-BTC rollover plan + BIP-174 PSBT. New export.
+pub fn build_rollover_plan_impl(params_json: &str) -> Result<String, String> {
+    mastercoin_tx::build_rollover_plan_json(params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_assess_address_exposure(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| assess_address_exposure_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_build_rollover_plan(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| build_rollover_plan_impl(read_c_str(params_json, "params_json")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,5 +1330,56 @@ mod tests {
         )
         .is_err());
         assert!(estimate_send_impl(r#"{"rail":"public_l1","fee_rate_sat_vb":0}"#).is_err());
+    }
+
+    #[test]
+    fn wasm_rollover_inspect_plan_and_secret_reject() {
+        let src = {
+            let sk = mastercoin_tx::crypto::SecretKey::from_bytes([0x42; 32], Network::Mainnet).unwrap();
+            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Mainnet).encode()
+        };
+        let dst = {
+            let sk = mastercoin_tx::crypto::SecretKey::from_bytes([0x43; 32], Network::Mainnet).unwrap();
+            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Mainnet).encode()
+        };
+        let inspect = format!(
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1000}}]}}"#,
+            "11".repeat(32)
+        );
+        let report = take(wasm_assess_address_exposure(
+            CString::new(inspect.clone()).unwrap().as_ptr(),
+        ));
+        assert!(report.contains("\"ok\":true"), "{report}");
+        assert!(report.contains("\"pubkey_exposed\":true"), "{report}");
+        assert!(report.contains("\"legacy_p2pkh\":true"), "{report}");
+
+        let secret = format!(r#"{{"address":"{src}","wif":"not-a-real-wif","utxos":[]}}"#);
+        let rejected = take(wasm_assess_address_exposure(
+            CString::new(secret).unwrap().as_ptr(),
+        ));
+        assert!(rejected.contains("\"ok\":false"), "{rejected}");
+        assert!(rejected.contains("secret field"), "{rejected}");
+
+        let plan_req = format!(
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1000}},{{"property_id":31,"balance":9}}],"l1_destination":"{dst}","order":"send_all_then_btc"}}"#,
+            "11".repeat(32)
+        );
+        let plan = take(wasm_build_rollover_plan(
+            CString::new(plan_req).unwrap().as_ptr(),
+        ));
+        assert!(plan.contains("\"ok\":true"), "{plan}");
+        assert!(plan.contains("send_all_ecosystem_1"), "{plan}");
+        assert!(plan.contains("btc_sweep"), "{plan}");
+        assert!(plan.contains("cHNidP8"), "{plan}");
+
+        let trap = format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1}}],"l1_destination":"{dst}","order":"btc_first"}}"#,
+            "11".repeat(32)
+        );
+        let trap_out = take(wasm_build_rollover_plan(
+            CString::new(trap).unwrap().as_ptr(),
+        ));
+        assert!(trap_out.contains("\"ok\":false"), "{trap_out}");
+        assert!(trap_out.contains("BTC-before-MSC"), "{trap_out}");
     }
 }
