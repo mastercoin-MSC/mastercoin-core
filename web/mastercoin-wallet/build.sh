@@ -22,6 +22,46 @@ if [ -n "${WALLET_CUSTOM_DOMAIN:-}" ]; then
   printf '%s\n' "$WALLET_CUSTOM_DOMAIN" > "$DIST/CNAME"
 fi
 
+# Stamp cryptographic Subresource Integrity (SHA-384), pinned WASM SHA-256,
+# and per-build Service Worker cache key into dist/ before checksum generation.
+python3 - "$DIST" <<'PY'
+import base64, hashlib, pathlib, sys
+
+dist = pathlib.Path(sys.argv[1])
+wasm_bytes = (dist / "mastercoin_wasm.wasm").read_bytes()
+styles_bytes = (dist / "styles.css").read_bytes()
+app_bytes = (dist / "app.js").read_bytes()
+
+wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
+styles_sri = "sha384-" + base64.b64encode(hashlib.sha384(styles_bytes).digest()).decode("ascii")
+app_sri = "sha384-" + base64.b64encode(hashlib.sha384(app_bytes).digest()).decode("ascii")
+
+html_path = dist / "index.html"
+html = html_path.read_text(encoding="utf-8")
+assert "__WASM_SHA256__" in html, "index.html missing __WASM_SHA256__ placeholder"
+html = html.replace("__WASM_SHA256__", wasm_sha256, 1)
+assert '<link rel="stylesheet" href="./styles.css" />' in html, "index.html missing styles.css link"
+html = html.replace(
+    '<link rel="stylesheet" href="./styles.css" />',
+    f'<link rel="stylesheet" href="./styles.css" integrity="{styles_sri}" crossorigin="anonymous" />',
+    1,
+)
+assert '<script type="module" src="./app.js"></script>' in html, "index.html missing app.js script"
+html = html.replace(
+    '<script type="module" src="./app.js"></script>',
+    f'<script type="module" src="./app.js" integrity="{app_sri}" crossorigin="anonymous"></script>',
+    1,
+)
+html_path.write_text(html, encoding="utf-8")
+
+build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + html.encode("utf-8")).hexdigest()[:12]
+sw_path = dist / "sw.js"
+sw = sw_path.read_text(encoding="utf-8")
+assert 'const CACHE = "mastercoin-pwa-v2";' in sw, "sw.js missing CACHE declaration"
+sw = sw.replace('const CACHE = "mastercoin-pwa-v2";', f'const CACHE = "mastercoin-pwa-{build_fp}";', 1)
+sw_path.write_text(sw, encoding="utf-8")
+PY
+
 (
   cd "$DIST"
   if command -v sha256sum >/dev/null 2>&1; then

@@ -94,4 +94,50 @@ assert.ok(appDelegate.includes("errSecItemNotFound"));
 assert.ok(appDelegate.includes("applicationWillResignActive"));
 assert.ok(appDelegate.includes("privacyCurtain"));
 
+// 7. Wave 6 DPRK supply-chain & memory-safety invariants:
+//    WASM SHA-256 pinning, SHA-384 SRI stamping, atomic SW cache version, and WASM zeroization.
+assert.ok(
+  html.includes('name="mastercoin-wasm-sha256"'),
+  "index.html must carry mastercoin-wasm-sha256 integrity meta tag"
+);
+assert.ok(buildSh.includes("sha384-"), "build.sh must stamp SHA-384 SRI into dist/index.html");
+assert.ok(buildSh.includes("__WASM_SHA256__"), "build.sh must stamp pinned WASM SHA-256");
+assert.ok(appJs.includes("verifyWasmIntegrity"), "app.js must verify WASM SHA-256 before instantiate");
+assert.ok(appJs.includes("REQUIRED_WASM_EXPORTS"), "app.js must validate required WASM exports");
+assert.ok(appJs.includes("encoded.fill(0)"), "app.js must zeroize JS secret input buffer");
+assert.ok(appJs.includes("memNow.fill(0, ptr, ptr + total)"), "app.js must zeroize WASM input memory");
+assert.ok(appJs.includes("memNow.fill(0, ptr, end)"), "app.js must zeroize WASM output memory");
+
+const distDir = path.join(webDir, "dist");
+if (fs.existsSync(path.join(distDir, "index.html")) && fs.existsSync(path.join(distDir, "mastercoin_wasm.wasm"))) {
+  const { createHash } = await import("node:crypto");
+  const distHtml = fs.readFileSync(path.join(distDir, "index.html"), "utf8");
+  const distWasm = fs.readFileSync(path.join(distDir, "mastercoin_wasm.wasm"));
+  const distCss = fs.readFileSync(path.join(distDir, "styles.css"));
+  const distApp = fs.readFileSync(path.join(distDir, "app.js"));
+  const distSw = fs.readFileSync(path.join(distDir, "sw.js"), "utf8");
+
+  const expectedWasmHex = createHash("sha256").update(distWasm).digest("hex");
+  const expectedCssSri = "sha384-" + createHash("sha384").update(distCss).digest("base64");
+  const expectedAppSri = "sha384-" + createHash("sha384").update(distApp).digest("base64");
+
+  assert.ok(!distHtml.includes("__WASM_SHA256__"), "dist/index.html must replace __WASM_SHA256__");
+  assert.ok(
+    distHtml.includes(`name="mastercoin-wasm-sha256" content="${expectedWasmHex}"`),
+    "dist/index.html pinned WASM SHA-256 must match dist/mastercoin_wasm.wasm"
+  );
+  assert.ok(
+    distHtml.includes(`integrity="${expectedCssSri}"`),
+    "dist/index.html styles.css SRI must match dist/styles.css"
+  );
+  assert.ok(
+    distHtml.includes(`integrity="${expectedAppSri}"`),
+    "dist/index.html app.js SRI must match dist/app.js"
+  );
+  assert.ok(
+    !distSw.includes('"mastercoin-pwa-v2"'),
+    "dist/sw.js must stamp per-build atomic cache name"
+  );
+}
+
 console.log("PASS: Mobile (Android/iOS) & Cloudflare PWA security hardening audit checks passed.");
