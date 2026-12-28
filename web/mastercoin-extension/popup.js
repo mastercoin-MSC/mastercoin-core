@@ -1,5 +1,73 @@
 import { MastercoinWasm } from "./wasm_client.js";
 import { isValidOrigin } from "./background.js";
+import { freebayTrustStrip, validateFreebayCheckout } from "./uri_parser.js";
+
+export { freebayTrustStrip, validateFreebayCheckout };
+export const STORAGE_PENDING_CHECKOUT = "pending_freebay_checkouts";
+export const STORAGE_APPROVED_CHECKOUT = "approved_freebay_checkouts";
+
+/** Pure view model for the Freebay 1-Tap Checkout Sheet (no DOM, unit-testable). */
+export function buildFreebayCheckoutViewModel(checkout, { trusted = false } = {}) {
+  const validated = validateFreebayCheckout(checkout);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const value = validated.value;
+  const strip = freebayTrustStrip({
+    trusted: trusted || value.trusted === true,
+    amountAtomic: BigInt(value.amount_atomic),
+    adaptorPoint: value.adaptor_point,
+  });
+  return {
+    ok: true,
+    value: {
+      ...value,
+      trust: strip,
+      trust_label: strip.label,
+      adaptor_badge: strip.adaptor_badge,
+      gas_label: strip.gas_label,
+      undo_label: strip.undo_label,
+      undo_window_minutes: strip.undo_window_minutes,
+      rail: value.rail,
+    },
+  };
+}
+
+/**
+ * Origin-isolated popup approval: a pending checkout stored under one origin
+ * can only be approved for that exact origin. Approval is the ONLY path from
+ * pending to approved — background/dApp code can never approve or sign.
+ */
+export async function approvePendingFreebayCheckout(origin, storageApi = chrome.storage.local) {
+  if (!isValidOrigin(origin)) return { ok: false, error: "Invalid origin" };
+  const res = await storageApi.get(STORAGE_PENDING_CHECKOUT);
+  const pending = res[STORAGE_PENDING_CHECKOUT] ?? {};
+  if (!pending || typeof pending !== "object" || !Object.hasOwn(pending, origin)) {
+    return { ok: false, error: "No pending Freebay checkout for this origin" };
+  }
+  const entry = pending[origin];
+  if (!entry || entry.origin !== origin) {
+    return { ok: false, error: "Pending checkout origin mismatch — refused" };
+  }
+  const approvedRes = await storageApi.get(STORAGE_APPROVED_CHECKOUT);
+  const approved = { ...(approvedRes[STORAGE_APPROVED_CHECKOUT] ?? {}) };
+  approved[origin] = { ...entry, approvedAt: Date.now(), status: "user-confirmed" };
+  const nextPending = { ...pending };
+  delete nextPending[origin];
+  await storageApi.set({
+    [STORAGE_PENDING_CHECKOUT]: nextPending,
+    [STORAGE_APPROVED_CHECKOUT]: approved,
+  });
+  return { ok: true, value: approved[origin] };
+}
+
+export async function rejectPendingFreebayCheckout(origin, storageApi = chrome.storage.local) {
+  if (!isValidOrigin(origin)) return { ok: false, error: "Invalid origin" };
+  const res = await storageApi.get(STORAGE_PENDING_CHECKOUT);
+  const pending = { ...(res[STORAGE_PENDING_CHECKOUT] ?? {}) };
+  if (!Object.hasOwn(pending, origin)) return { ok: false, error: "No pending Freebay checkout for this origin" };
+  delete pending[origin];
+  await storageApi.set({ [STORAGE_PENDING_CHECKOUT]: pending });
+  return { ok: true };
+}
 
 export const STORAGE_VAULT = "mcw_encrypted_vault_b64";
 export const STORAGE_APPROVED = "approved_origins";
@@ -84,7 +152,74 @@ async function confirmVaultOverwriteIfExists() {
   );
 }
 
+async function renderFreebayPending() {
+  const section = $("freebay-section");
+  if (!section) return;
+  const pending = await getStore(STORAGE_PENDING_CHECKOUT, {});
+  const list = $("freebay-pending-list");
+  list.textContent = "";
+  const origins = Object.keys(pending).filter(isValidOrigin);
+  if (origins.length === 0) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+  for (const origin of origins) {
+    const entry = pending[origin];
+    const vm = buildFreebayCheckoutViewModel(entry?.checkout ?? {});
+    const row = document.createElement("div");
+    row.className = "stack freebay-row";
+    const title = document.createElement("span");
+    title.className = "muted";
+    title.textContent = origin;
+    row.append(title);
+    if (vm.ok) {
+      const detail = document.createElement("span");
+      detail.className = "mono-box";
+      detail.textContent = `${vm.value.kind} · amount ${vm.value.amount_atomic} · rail ${vm.value.rail} · seller ${vm.value.seller}`;
+      row.append(detail);
+      $("freebay-trust-label").textContent = vm.value.trust_label;
+      const badge = $("freebay-adaptor-badge");
+      if (vm.value.adaptor_badge) {
+        badge.textContent = vm.value.adaptor_badge;
+        badge.classList.remove("hidden");
+      } else {
+        badge.textContent = "";
+        badge.classList.add("hidden");
+      }
+      const railSel = $("freebay-rail");
+      if (railSel) railSel.value = vm.value.rail;
+    } else {
+      const detail = document.createElement("span");
+      detail.className = "muted";
+      detail.textContent = `Invalid checkout refused: ${vm.error}`;
+      row.append(detail);
+    }
+    const actions = document.createElement("div");
+    actions.className = "row";
+    const confirmBtn = document.createElement("button");
+    confirmBtn.className = "btn sm primary";
+    confirmBtn.textContent = "Confirm Checkout";
+    confirmBtn.addEventListener("click", async () => {
+      const res = await approvePendingFreebayCheckout(origin);
+      showBanner(res.ok ? `Freebay checkout confirmed for ${origin}.` : res.error, !res.ok);
+      renderPendingAndConnected();
+    });
+    const rejectBtn = document.createElement("button");
+    rejectBtn.className = "btn sm danger";
+    rejectBtn.textContent = "Reject";
+    rejectBtn.addEventListener("click", async () => {
+      await rejectPendingFreebayCheckout(origin);
+      renderPendingAndConnected();
+    });
+    actions.append(confirmBtn, rejectBtn);
+    row.append(actions);
+    list.append(row);
+  }
+}
+
 async function renderPendingAndConnected() {
+  await renderFreebayPending();
   const pending = await getStore(STORAGE_PENDING, {});
   const pendingKeys = Object.keys(pending).filter(isValidOrigin);
   const pSec = $("pending-section");
@@ -300,6 +435,23 @@ async function init() {
   });
 
   $("btn-lock").addEventListener("click", () => lockAndScrub(true));
+
+  const undoToggle = $("freebay-undo-toggle");
+  if (undoToggle) {
+    undoToggle.addEventListener("change", () => {
+      $("freebay-undo-status").textContent = undoToggle.checked
+        ? "Pending · Final in 45 min"
+        : "Final immediately on confirmation";
+    });
+  }
+  const protectionToggle = $("freebay-protection-toggle");
+  if (protectionToggle) {
+    protectionToggle.addEventListener("change", () => {
+      $("freebay-trust-label").textContent = protectionToggle.checked
+        ? "Add Buyer Protection · +0.5% · 7d Auto-Refund"
+        : "Pay Direct · 0% Fee";
+    });
+  }
 
   $("btn-copy-addr").addEventListener("click", async () => {
     if (!session) return;

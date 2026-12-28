@@ -3,6 +3,7 @@
 // SECURITY: Never reads, decrypts, or transmits raw wallet seeds or MCW1 vault bytes to pages.
 
 import { MastercoinWasm } from "./wasm_client.js";
+import { validateFreebayCheckout } from "./uri_parser.js";
 
 export const ALLOWED_DAPP_METHODS = new Set([
   "mastercoin_connect",
@@ -10,11 +11,13 @@ export const ALLOWED_DAPP_METHODS = new Set([
   "mastercoin_classifyAddress",
   "mastercoin_buildPaymentUri",
   "mastercoin_verifyL1Anchor",
+  "mastercoin_requestFreebayCheckout",
   "mastercoin_disconnect",
 ]);
 
 export const STORAGE_APPROVED = "approved_origins";
 export const STORAGE_PENDING = "pending_connect_requests";
+export const STORAGE_PENDING_CHECKOUT = "pending_freebay_checkouts";
 export const MAX_PENDING_REQUESTS = 32;
 export const PENDING_TTL_MS = 10 * 60 * 1000;
 const MAX_U32 = 0xffff_ffff;
@@ -260,6 +263,43 @@ export async function handleDappRequest(origin, method, params, deps = {}) {
     const wasm = await loadWasm();
     const res = wasm.buildPaymentUri(validated.value);
     return { ok: true, result: res };
+  }
+
+  if (method === "mastercoin_requestFreebayCheckout") {
+    // Strict origin + schema validation, then USER-APPROVAL GATING ONLY:
+    // this handler never signs, broadcasts, or completes a checkout. It
+    // queues a pending checkout keyed by the resolved sender origin; only an
+    // explicit confirmation in the extension popup can approve it.
+    const rawCheckout =
+      params && typeof params === "object" && "checkout" in params ? params.checkout : params;
+    const validated = validateFreebayCheckout(rawCheckout);
+    if (!validated.ok) {
+      return { ok: false, error: `Invalid Freebay checkout: ${validated.error}` };
+    }
+    const pendingCheckouts = toSafeMap(await loadStore(STORAGE_PENDING_CHECKOUT, {}));
+    for (const key of Object.keys(pendingCheckouts)) {
+      const req = pendingCheckouts[key];
+      if (!req || typeof req.requestedAt !== "number" || now - req.requestedAt > PENDING_TTL_MS) {
+        delete pendingCheckouts[key];
+      }
+    }
+    if (
+      !Object.hasOwn(pendingCheckouts, origin) &&
+      Object.keys(pendingCheckouts).length >= MAX_PENDING_REQUESTS
+    ) {
+      return {
+        ok: false,
+        error: "Too many pending Freebay checkouts — review pending checkouts in the Mastercoin popup.",
+      };
+    }
+    pendingCheckouts[origin] = { origin, requestedAt: now, checkout: validated.value };
+    await saveStore({ [STORAGE_PENDING_CHECKOUT]: toPlainObject(pendingCheckouts) });
+    await refreshBadge();
+    return {
+      ok: false,
+      error:
+        "Freebay checkout pending user approval — open the Mastercoin popup to review and explicitly confirm; nothing was signed.",
+    };
   }
 
   if (method === "mastercoin_verifyL1Anchor") {

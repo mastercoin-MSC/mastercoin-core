@@ -9,6 +9,7 @@
     "mastercoin_classifyAddress",
     "mastercoin_buildPaymentUri",
     "mastercoin_verifyL1Anchor",
+    "mastercoin_requestFreebayCheckout",
     "mastercoin_disconnect",
   ]);
   const MAX_PAYLOAD_BYTES = 16 * 1024;
