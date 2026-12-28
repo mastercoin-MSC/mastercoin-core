@@ -648,6 +648,9 @@ def estimate_text_pattern_cost(pattern: str) -> int:
     alternations across nested groups, character classes, and escapes so
     catastrophic backtracking patterns like ``(a+)+``, ``([a-z]+)*$``,
     ``((a+)b)+``, and ``(a|aa)+`` score strictly above ``MAX_PATTERN_COST``.
+    Regex comment groups ``(?#...)`` and inline verbose ``x`` flags
+    (``(?...x...)`` / ``(?...x...:...)``) fail closed strictly above
+    ``MAX_PATTERN_COST``.
     """
     if not isinstance(pattern, str):
         raise CelValidationError("Pattern must be a string")
@@ -657,7 +660,7 @@ def estimate_text_pattern_cost(pattern: str) -> int:
         )
     cost = max(1, len(pattern) // 8)
     # Each stack frame holds [inner_quantifiers, inner_alternations] for an open `(...)`.
-    group_stack: List[List[int]] = []
+    group_stack: list[list[int]] = []
     last_closed_group: Optional[Tuple[int, int]] = None
     in_char_class = False
     char_class_pos = 0
@@ -665,8 +668,9 @@ def estimate_text_pattern_cost(pattern: str) -> int:
     escaped = False
     prev_char = ""
     prev_was_quantifier = False
+    n = len(pattern)
 
-    for ch in pattern:
+    for i, ch in enumerate(pattern):
         if escaped:
             escaped = False
             cost += 1
@@ -701,12 +705,17 @@ def estimate_text_pattern_cost(pattern: str) -> int:
             if ch == "}":
                 in_brace_quant = False
                 prev_was_quantifier = True
-            elif not (ch.isdigit() or ch == ","):
-                in_brace_quant = False
-                prev_was_quantifier = False
-            last_closed_group = None
-            prev_char = ch
-            continue
+                last_closed_group = None
+                prev_char = ch
+                continue
+            if ch.isdigit() or ch == ",":
+                last_closed_group = None
+                prev_char = ch
+                continue
+            # Not a valid `{m,n}` quantifier body: exit brace mode and fall
+            # through so `ch` (e.g. `(`, `[`, `\`) is scanned normally.
+            in_brace_quant = False
+            prev_was_quantifier = False
 
         if ch == "[":
             in_char_class = True
@@ -718,6 +727,22 @@ def estimate_text_pattern_cost(pattern: str) -> int:
             continue
 
         if ch == "(":
+            if i + 1 < n and pattern[i + 1] == "?":
+                # Fail closed on regex comment groups `(?#...)` and inline
+                # verbose mode `x` flags (`(?x)`, `(?imx:...)`, `(?ix-m:...)`)
+                # so neither `[` inside comments nor ignored whitespace/comments
+                # between `)` and a quantifier can blind the scanner or erase
+                # `last_closed_group`.
+                j = i + 2
+                if j < n and pattern[j] == "#":
+                    return cost + MAX_PATTERN_COST + 1
+                k = j
+                while k < n and pattern[k].isascii() and pattern[k].isalpha():
+                    k += 1
+                if k < n and pattern[k] in (")", ":", "-"):
+                    enabled_flags = pattern[j:k]
+                    if "x" in enabled_flags:
+                        return cost + MAX_PATTERN_COST + 1
             group_stack.append([0, 0])
             cost += 4 * len(group_stack)
             last_closed_group = None

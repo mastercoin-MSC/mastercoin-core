@@ -838,6 +838,42 @@ rules:
                 cost = rbv.validate_text_pattern(pat)
                 self.assertLessEqual(cost, rbv.MAX_PATTERN_COST)
 
+    def test_ductor_310_regex_comment_verbose_and_brace_redos_fail_closed(self) -> None:
+        # Regex comment groups `(?#...)`, inline verbose `x` flags, and
+        # malformed `{` fallthrough before groups must fail closed (> MAX_PATTERN_COST).
+        bypass_payloads = [
+            "(?#[)((a+)+)+$",
+            "(?x)#[\n((a+)+)+$",
+            "(a+)(?#)+$",
+            "(a|aa)(?#)+$",
+            "(?x)(a+) +$",
+            "(?imx:(a+) +)$",
+            "(?ix-m:(a+) +)$",
+            "a{(a+)+$",
+            "{(a+)+$",
+            "a{1,(a+)+$",
+        ]
+        for pat in bypass_payloads:
+            with self.subTest(bypass_payload=pat):
+                self.assertGreater(
+                    rbv.estimate_text_pattern_cost(pat), rbv.MAX_PATTERN_COST
+                )
+                with self.assertRaisesRegex(rbv.CelValidationError, r"static cost"):
+                    rbv.validate_text_pattern(pat)
+
+        # Benign inline flags without enabled `x` (including disabled `-x`) still pass.
+        benign_inline_flags = [
+            "(?i)^[a-z]+$",
+            "(?i-x:^[a-z]+$)",
+            "(?-x:^[a-z]+$)",
+            "(?m)^foo$",
+            "[(?#]+",
+        ]
+        for pat in benign_inline_flags:
+            with self.subTest(benign_inline_flag=pat):
+                cost = rbv.validate_text_pattern(pat)
+                self.assertLessEqual(cost, rbv.MAX_PATTERN_COST)
+
 
 if __name__ == "__main__":
     unittest.main()
