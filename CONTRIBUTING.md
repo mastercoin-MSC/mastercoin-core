@@ -92,12 +92,18 @@ Where to start & codebase layout
 You do **not** need to build the full C++ daemon if you are working purely on
 the Rust workspace, tooling, or documentation:
 
-- **`rust/crates/` (`std`-only Rust workspace — fastest newcomer entry):**
-  12 crates with **zero external `crates.io` dependencies** (`mastercoin-wire`,
-  `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`,
-  `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`,
-  `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`,
-  `mastercoin-mcp`, `mastercoin-mobile-ffi`). Builds and tests offline in seconds with standard `cargo`.
+- **`rust/crates/` (22-crate Rust workspace — fastest newcomer entry):**
+  17 pure-`std` crates with **zero external `crates.io` dependencies**
+  (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`,
+  `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`,
+  `mastercoin-issuer`, `mastercoin-shielded`, `mastercoin-swap`,
+  `mastercoin-desktop`, `mastercoin-mcp`, `mastercoin-mobile-ffi`,
+  `mastercoin-pqsb`, `mastercoin-wasm`, `mastercoin-hyperliquid`,
+  `mastercoin-perps`, `mastercoin-badge`) plus 5 isolated Plonky3 STARK
+  boundary crates (`mastercoin-stark`, `mastercoin-ledger-core`,
+  `mastercoin-consensus-ffi`, `mastercoin-private-sender`,
+  `mastercoin-batcher`, pinned in `rust/Cargo.lock` and enforced by
+  `contrib/mastercoin/tools/audit_codebase_cohesion.py`).
 - **`contrib/mastercoin/`:** Hybrid-PQ shielded proof-of-concept (`poc/`,
   `poc-rs/`), QSB GPU grinders (`qsb/`), Web UI assets (`ui/`), and
   verification tools (`tools/regtest_rust_e2e.py`,
