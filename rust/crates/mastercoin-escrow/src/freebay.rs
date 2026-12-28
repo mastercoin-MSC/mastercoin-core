@@ -2445,6 +2445,7 @@ fn derive_trust_badge(listing: &SignedFreebayListing, eval: &TrustEvaluation) ->
 pub struct FreebayDirectory {
     listings: HashMap<[u8; 32], SignedFreebayListing>,
     updates: HashMap<[u8; 32], SignedListingStateUpdate>,
+    legal_hold_fenced: HashSet<[u8; 32]>,
 }
 
 impl FreebayDirectory {
@@ -2462,6 +2463,23 @@ impl FreebayDirectory {
 
     pub fn get_listing(&self, listing_id: &[u8; 32]) -> Option<&SignedFreebayListing> {
         self.listings.get(listing_id)
+    }
+
+    pub fn is_legal_hold_fenced(&self, listing_id: &[u8; 32]) -> bool {
+        self.legal_hold_fenced.contains(listing_id)
+    }
+
+    /// Update the Bitcoin L1 `DCAN` active legal-hold fence status for an ingested `listing_id`.
+    /// When `active_hold` is `true`, [`FreebayDirectory::search`] blocks the listing until a
+    /// higher-sequence release proof sets `active_hold` back to `false`.
+    pub fn set_legal_hold_fence(&mut self, listing_id: [u8; 32], active_hold: bool) {
+        if self.listings.contains_key(&listing_id) {
+            if active_hold {
+                self.legal_hold_fenced.insert(listing_id);
+            } else {
+                self.legal_hold_fenced.remove(&listing_id);
+            }
+        }
     }
 
     pub fn lifecycle_state(&self, listing_id: &[u8; 32]) -> Option<ListingLifecycleState> {
@@ -2507,6 +2525,7 @@ impl FreebayDirectory {
         for id in dead_ids {
             self.listings.remove(&id);
             self.updates.remove(&id);
+            self.legal_hold_fenced.remove(&id);
         }
     }
 
@@ -2591,6 +2610,7 @@ impl FreebayDirectory {
                 if let Some(vid) = victim {
                     self.listings.remove(&vid);
                     self.updates.remove(&vid);
+                    self.legal_hold_fenced.remove(&vid);
                 } else {
                     return Err(format!(
                         "FreebayDirectory capacity ({MAX_DIRECTORY_LISTINGS}) reached"
@@ -2693,6 +2713,9 @@ impl FreebayDirectory {
 
         for (id, listing) in &self.listings {
             if now_unix >= listing.expires_at_unix {
+                continue;
+            }
+            if self.legal_hold_fenced.contains(id) {
                 continue;
             }
             let state = match self.updates.get(id) {

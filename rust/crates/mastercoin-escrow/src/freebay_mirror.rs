@@ -1,0 +1,3953 @@
+//! Bitcoin L1 `DCAN` Physical-Asset Provenance & Legal-Hold Fence + Zero-Search-Leakage
+//! Tor-Aware Freebay P2P Mirror (`std`-only, zero external dependencies, zero consensus changes).
+//!
+//! ## Part A — 65-Byte Bitcoin L1 `DCAN` Physical-Asset Provenance & Legal-Hold Fence
+//! - Built directly over [`mastercoin_wire::ductor_anchor::DuctorL1Anchor`] (`MSC_TYPE_ANYDATA = 200`,
+//!   65-byte body -> 75-byte standard Class C `OP_RETURN` <= 83-byte relay policy) under profile
+//!   [`FREEBAY_DCAN_PROFILE`] (`"mastercoin-freebay-provenance/v1"`).
+//! - Anti-forgery binding: [`FreebayDcanProvenanceClaim::canonical_chain_hash_hex`] verifies the
+//!   strict BIP-66 low-S DER `issuer_sig` and commits **every** disclosed field (`seq`,
+//!   `prev_chain_hash_hex`, `asset_vault_id`, `listing_id`, `seller_pubkey`, `issuer_pubkey`,
+//!   `event_kind`, `summary`, `evidence_sha256`, `active_legal_hold`, `recorded_at_unix`) into the
+//!   RFC 9162 §2.1 leaf hash verified against `anchor.merkle_root`. Even an attacker holding
+//!   `issuer_sk` cannot mutate an already-anchored claim without breaking the L1 Merkle root.
+//! - Legal-hold fence: when `active_legal_hold == true` (`LegalHoldPlaced`), checkout
+//!   ([`ensure_provenance_clear_for_checkout`]) and mirror directory search automatically freeze
+//!   the listing until superseded by a higher-sequence `LegalHoldReleased` proof.
+//!
+//! ## Part B — Zero-Search-Leakage Tor-Aware Freebay Mirror
+//! - Clients NEVER send search keywords, categories, or target pubkeys to the mirror.
+//! - Mirrors serve an incremental append-only feed `GET /freebay/feed?since=<N>&limit=<K>` and
+//!   accept `POST /freebay/submit` with local cryptographic verification, SHA-256 deduplication,
+//!   per-signer Sybil quotas (`MAX_FREEBAY_ITEMS_PER_SIGNER = 64`), and atomic persistence with
+//!   in-memory rollback on disk write failure.
+//! - RFC 7686 fail-closed `.onion` support via loopback SOCKS5 `ATYP = 0x03` remote domain
+//!   resolution so `.onion` hostnames never leak to clearnet DNS.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
+use mastercoin_wire::address::{Address, AddressKind, Network};
+use mastercoin_wire::ductor_anchor::{
+    ductor_merkle_path, ductor_merkle_root, ductor_profile_digest, is_canonical_chain_hash,
+    verify_ductor_merkle_path, DuctorL1Anchor, DUCTOR_ANCHOR_LEN, MAX_DUCTOR_WITNESS_WINDOW,
+};
+use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
+use mastercoin_wire::tx::OutPoint;
+
+use crate::commerce_link::AdvertisedEscrowTerms;
+use crate::freebay::{
+    BidOrOfferKind, FreebayCategory, FreebayDirectory, FreebayListingKind, ItemCondition,
+    ListingLifecycleState, SignedBidOrOffer, SignedFreebayListing, SignedListingStateUpdate,
+    SignedOfferAcceptance, StateUpdateOutcome, FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS,
+    MAX_LISTING_MEDIA_HASHES, MAX_MILESTONE_TRANCHES,
+};
+use crate::privacy::fill_os_random;
+use crate::wot::{TrustVerdict, WotGraph, WotRole};
+use crate::wot_mirror::SubmitOutcome;
+use crate::wot_store::{
+    escape_json, field_unique_array, field_unique_bool, field_unique_nullable_str,
+    field_unique_str, field_unique_u64, parse_der_sig_hex, parse_hex_32, parse_json_root_object,
+    parse_pubkey_hex, JsonVal,
+};
+
+// ---------------------------------------------------------------------------
+// Protocol Constants & Bounds
+// ---------------------------------------------------------------------------
+
+/// `DCAN` v1 16-byte `profile_digest` preimage for Freebay physical-asset provenance anchors.
+pub const FREEBAY_DCAN_PROFILE: &str = "mastercoin-freebay-provenance/v1";
+
+/// Null-terminated ECDSA signing domain for [`FreebayDcanProvenanceClaim`].
+pub const FREEBAY_DCAN_CLAIM_DOMAIN: &[u8] = b"Mastercoin:FreebayDcanClaim:v1\0";
+
+/// Null-terminated Ductor RFC 9162 chain-hash domain for [`FreebayDcanProvenanceClaim`].
+pub const FREEBAY_DCAN_CHAIN_DOMAIN: &[u8] = b"Mastercoin:FreebayDcanChain:v1\0";
+
+/// Canonical 64-zero lowercase hex genesis chain hash required iff `seq == 0`.
+pub const GENESIS_FREEBAY_DCAN_CHAIN_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Maximum claims in a single [`FreebayDcanProvenanceLog`].
+pub const MAX_FREEBAY_DCAN_LOG_CLAIMS: usize = 4_096;
+
+/// Maximum ASCII byte length of `asset_vault_id`.
+pub const MAX_ASSET_VAULT_ID_LEN: usize = 128;
+
+/// Maximum printable character count of a provenance claim `summary`.
+pub const MAX_PROVENANCE_SUMMARY_CHARS: usize = 512;
+
+/// Maximum RFC 9162 Merkle inclusion sibling path length accepted on untrusted proofs.
+pub const MAX_DCAN_MERKLE_SIBLINGS: usize = 32;
+
+/// Maximum JSON byte length of a single serialized [`FreebayFeedArtifact`].
+pub const MAX_FREEBAY_ARTIFACT_JSON_BYTES: usize = 32_768;
+
+/// Maximum page size served by `GET /freebay/feed?since=<N>&limit=<K>`.
+pub const MAX_FREEBAY_FEED_LIMIT: usize = 256;
+
+/// Default page size served by `GET /freebay/feed` when `limit` is omitted.
+pub const DEFAULT_FREEBAY_FEED_LIMIT: usize = 128;
+
+/// Maximum HTTP request header bytes accepted by [`FreebayMirrorServer`].
+pub const MAX_FREEBAY_HTTP_HEADER_BYTES: usize = 8_192;
+
+/// Maximum HTTP request body bytes accepted by `POST /freebay/submit`.
+pub const MAX_FREEBAY_REQUEST_BODY_BYTES: usize = 65_536;
+
+/// Maximum HTTP response bytes read by [`FreebayMirrorClient`] (9 MiB > 256 * 32 KiB).
+pub const MAX_FREEBAY_RESPONSE_BYTES: usize = 9 * 1024 * 1024;
+
+/// Maximum concurrent client connections handled by [`FreebayMirrorServer`].
+pub const MAX_FREEBAY_CONCURRENT_CONNS: usize = 64;
+
+/// Maximum verified artifacts retained in a [`FreebayMirrorServer`] feed.
+pub const MAX_FREEBAY_FEED_ITEMS: usize = 8_192;
+
+/// Per-signer submission cap on [`FreebayMirrorServer`] so one Sybil key cannot exhaust the feed.
+pub const MAX_FREEBAY_ITEMS_PER_SIGNER: usize = 64;
+
+/// Maximum persisted mirror feed snapshot file size (64 MiB).
+pub const MAX_FREEBAY_FEED_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+const MAX_FREEBAY_FEED_PAYLOAD_BYTES: usize = MAX_FREEBAY_FEED_FILE_BYTES - (256 * 1024);
+const MAX_FREEBAY_SYNC_PAGES: usize = 64;
+const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+// ---------------------------------------------------------------------------
+// Part A — 65-Byte Bitcoin L1 `DCAN` Physical-Asset Provenance & Legal-Hold Fence
+// ---------------------------------------------------------------------------
+
+/// Physical-asset provenance or legal-hold lifecycle event anchored via Bitcoin L1 `DCAN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FreebayProvenanceEventKind {
+    TitleMinted = 1,
+    InspectionPassed = 2,
+    ServiceRecord = 3,
+    WarrantyIssued = 4,
+    LegalHoldPlaced = 5,
+    LegalHoldReleased = 6,
+}
+
+impl FreebayProvenanceEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TitleMinted => "title_minted",
+            Self::InspectionPassed => "inspection_passed",
+            Self::ServiceRecord => "service_record",
+            Self::WarrantyIssued => "warranty_issued",
+            Self::LegalHoldPlaced => "legal_hold_placed",
+            Self::LegalHoldReleased => "legal_hold_released",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "title_minted" | "title-minted" => Ok(Self::TitleMinted),
+            "inspection_passed" | "inspection-passed" => Ok(Self::InspectionPassed),
+            "service_record" | "service-record" => Ok(Self::ServiceRecord),
+            "warranty_issued" | "warranty-issued" => Ok(Self::WarrantyIssued),
+            "legal_hold_placed" | "legal-hold-placed" => Ok(Self::LegalHoldPlaced),
+            "legal_hold_released" | "legal-hold-released" => Ok(Self::LegalHoldReleased),
+            other => Err(format!(
+                "unsupported FreebayProvenanceEventKind '{other}'"
+            )),
+        }
+    }
+}
+
+fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn validate_asset_vault_id(vault_id: &str) -> Result<(), String> {
+    if vault_id.trim().is_empty() {
+        return Err("asset_vault_id must not be empty or whitespace-only".to_string());
+    }
+    if vault_id.len() > MAX_ASSET_VAULT_ID_LEN {
+        return Err(format!(
+            "asset_vault_id length ({}) exceeds MAX_ASSET_VAULT_ID_LEN ({MAX_ASSET_VAULT_ID_LEN})",
+            vault_id.len()
+        ));
+    }
+    if !vault_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(
+            "asset_vault_id must contain only printable non-control ASCII (0x20..=0x7e)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_provenance_summary(summary: &str) -> Result<(), String> {
+    if summary.trim().is_empty() {
+        return Err("provenance summary must not be empty or whitespace-only".to_string());
+    }
+    if summary.len() > MAX_PROVENANCE_SUMMARY_CHARS.saturating_mul(4) {
+        return Err("provenance summary exceeds maximum UTF-8 byte length".to_string());
+    }
+    let chars = summary.chars().count();
+    if chars == 0 || chars > MAX_PROVENANCE_SUMMARY_CHARS {
+        return Err(format!(
+            "provenance summary length ({chars} chars) must be in 1..={MAX_PROVENANCE_SUMMARY_CHARS}"
+        ));
+    }
+    if summary.chars().any(|c| c.is_control()) {
+        return Err("provenance summary must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Issuer-signed physical-asset provenance or legal-hold claim committed into a `DCAN` Merkle tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreebayDcanProvenanceClaim {
+    pub seq: u64,
+    pub prev_chain_hash_hex: String,
+    pub asset_vault_id: String,
+    pub listing_id: [u8; 32],
+    pub seller_pubkey: [u8; 33],
+    pub issuer_pubkey: [u8; 33],
+    pub event_kind: FreebayProvenanceEventKind,
+    pub summary: String,
+    pub evidence_sha256: [u8; 32],
+    pub active_legal_hold: bool,
+    pub recorded_at_unix: u64,
+    pub issuer_sig: Vec<u8>,
+}
+
+impl FreebayDcanProvenanceClaim {
+    /// Validate all untrusted field invariants and decode `prev_chain_hash_hex` to 32 bytes.
+    pub fn validate_fields(&self) -> Result<[u8; 32], String> {
+        if !is_canonical_chain_hash(&self.prev_chain_hash_hex) {
+            return Err(
+                "prev_chain_hash_hex must be 64 canonical lowercase hex characters".to_string(),
+            );
+        }
+        if self.seq == 0 {
+            if self.prev_chain_hash_hex != GENESIS_FREEBAY_DCAN_CHAIN_HASH {
+                return Err(
+                    "prev_chain_hash_hex must be all-zero genesis hash when seq == 0".to_string(),
+                );
+            }
+        } else if self.prev_chain_hash_hex == GENESIS_FREEBAY_DCAN_CHAIN_HASH {
+            return Err(
+                "prev_chain_hash_hex must be non-zero 64-char lowercase hex when seq > 0"
+                    .to_string(),
+            );
+        }
+
+        let prev_vec = hex::decode(&self.prev_chain_hash_hex)
+            .map_err(|e| format!("invalid prev_chain_hash_hex: {e}"))?;
+        let mut prev_bytes = [0u8; 32];
+        prev_bytes.copy_from_slice(&prev_vec);
+
+        validate_asset_vault_id(&self.asset_vault_id)?;
+        if self.listing_id == [0u8; 32] {
+            return Err("listing_id must be non-zero".to_string());
+        }
+        validate_compressed_pubkey(&self.seller_pubkey)
+            .map_err(|e| format!("invalid seller_pubkey: {e}"))?;
+        validate_compressed_pubkey(&self.issuer_pubkey)
+            .map_err(|e| format!("invalid issuer_pubkey: {e}"))?;
+        validate_provenance_summary(&self.summary)?;
+        if self.evidence_sha256 == [0u8; 32] {
+            return Err("evidence_sha256 must be non-zero".to_string());
+        }
+        if self.event_kind == FreebayProvenanceEventKind::LegalHoldPlaced && !self.active_legal_hold
+        {
+            return Err(
+                "active_legal_hold must be true when event_kind == LegalHoldPlaced".to_string(),
+            );
+        }
+        if self.event_kind == FreebayProvenanceEventKind::LegalHoldReleased
+            && self.active_legal_hold
+        {
+            return Err(
+                "active_legal_hold must be false when event_kind == LegalHoldReleased".to_string(),
+            );
+        }
+        if self.recorded_at_unix == 0 {
+            return Err("recorded_at_unix must be > 0".to_string());
+        }
+        Ok(prev_bytes)
+    }
+
+    fn encode_injective_body(&self, domain: &[u8], prev_bytes: &[u8; 32]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            domain.len() + 200 + self.asset_vault_id.len() + self.summary.len(),
+        );
+        buf.extend_from_slice(domain);
+        buf.extend_from_slice(&self.seq.to_be_bytes());
+        buf.extend_from_slice(prev_bytes);
+        push_lp_str(&mut buf, &self.asset_vault_id);
+        buf.extend_from_slice(&self.listing_id);
+        buf.extend_from_slice(&self.seller_pubkey);
+        buf.extend_from_slice(&self.issuer_pubkey);
+        buf.push(self.event_kind as u8);
+        push_lp_str(&mut buf, &self.summary);
+        buf.extend_from_slice(&self.evidence_sha256);
+        buf.push(u8::from(self.active_legal_hold));
+        buf.extend_from_slice(&self.recorded_at_unix.to_be_bytes());
+        buf
+    }
+
+    /// Compute the 1-to-1 injective ECDSA signing digest under `b"Mastercoin:FreebayDcanClaim:v1\0"`.
+    pub fn signing_digest(&self) -> Result<[u8; 32], String> {
+        let prev_bytes = self.validate_fields()?;
+        Ok(sha256(&self.encode_injective_body(
+            FREEBAY_DCAN_CLAIM_DOMAIN,
+            &prev_bytes,
+        )))
+    }
+
+    /// Sign this provenance claim with `issuer_sk` and self-verify strict BIP-66 low-S DER.
+    pub fn sign(&mut self, issuer_sk: &SecretKey) -> Result<(), String> {
+        if issuer_sk.compressed_pubkey() != self.issuer_pubkey {
+            return Err("issuer_sk does not match claim.issuer_pubkey".to_string());
+        }
+        let digest = self.signing_digest()?;
+        let sig = issuer_sk.sign_ecdsa_der(&digest);
+        if !verify_ecdsa_der(&self.issuer_pubkey, &digest, &sig)? {
+            return Err("internal self-verify failed on FreebayDcanProvenanceClaim".to_string());
+        }
+        self.issuer_sig = sig;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed(
+        issuer_sk: &SecretKey,
+        seq: u64,
+        prev_chain_hash_hex: String,
+        asset_vault_id: String,
+        listing_id: [u8; 32],
+        seller_pubkey: [u8; 33],
+        event_kind: FreebayProvenanceEventKind,
+        summary: String,
+        evidence_sha256: [u8; 32],
+        active_legal_hold: bool,
+        recorded_at_unix: u64,
+    ) -> Result<Self, String> {
+        let mut claim = Self {
+            seq,
+            prev_chain_hash_hex,
+            asset_vault_id,
+            listing_id,
+            seller_pubkey,
+            issuer_pubkey: issuer_sk.compressed_pubkey(),
+            event_kind,
+            summary,
+            evidence_sha256,
+            active_legal_hold,
+            recorded_at_unix,
+            issuer_sig: Vec::new(),
+        };
+        claim.sign(issuer_sk)?;
+        Ok(claim)
+    }
+
+    /// Validate all fields and verify `issuer_sig` (strict BIP-66 low-S DER ECDSA).
+    pub fn verify_signature(&self) -> Result<(), String> {
+        let digest = self.signing_digest()?;
+        let ok = verify_ecdsa_der(&self.issuer_pubkey, &digest, &self.issuer_sig)
+            .map_err(|e| format!("FreebayDcanProvenanceClaim signature error: {e}"))?;
+        if !ok {
+            return Err("FreebayDcanProvenanceClaim ECDSA signature invalid".to_string());
+        }
+        Ok(())
+    }
+
+    /// Validate all fields, verify `issuer_sig`, and compute the canonical 64-char lowercase hex
+    /// chain hash committed as an RFC 9162 §2.1 leaf in `DuctorL1Anchor`.
+    ///
+    /// Commits every disclosed field under `b"Mastercoin:FreebayDcanChain:v1\0"` so zero fields
+    /// are ever unauthenticated or mutable post-anchor.
+    pub fn canonical_chain_hash_hex(&self) -> Result<String, String> {
+        let prev_bytes = self.validate_fields()?;
+        let sign_digest = sha256(&self.encode_injective_body(
+            FREEBAY_DCAN_CLAIM_DOMAIN,
+            &prev_bytes,
+        ));
+        let ok = verify_ecdsa_der(&self.issuer_pubkey, &sign_digest, &self.issuer_sig)
+            .map_err(|e| format!("FreebayDcanProvenanceClaim signature error: {e}"))?;
+        if !ok {
+            return Err("FreebayDcanProvenanceClaim ECDSA signature invalid".to_string());
+        }
+        let chain_preimage = self.encode_injective_body(FREEBAY_DCAN_CHAIN_DOMAIN, &prev_bytes);
+        Ok(hex::encode(&sha256(&chain_preimage)))
+    }
+}
+
+/// Self-contained selective-disclosure Bitcoin L1 `DCAN` provenance inclusion proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreebayDcanProvenanceProof {
+    /// Canonical 130-char lowercase hex encoding of the 65-byte [`DuctorL1Anchor`].
+    pub anchor_65_hex: String,
+    /// 0-based index of `claim` inside the `DCAN` witness batch (`== claim.seq as usize`).
+    pub entry_index: usize,
+    /// Total leaves committed in the `DCAN` witness batch (`== anchor.entry_count as usize`).
+    pub entry_count: usize,
+    /// Ordered 64-char lowercase hex RFC 9162 §2.1 Merkle sibling hashes.
+    pub sibling_hashes: Vec<String>,
+    /// Disclosed signed provenance or legal-hold claim.
+    pub claim: FreebayDcanProvenanceClaim,
+}
+
+/// Append-only bounded provenance log (`<= 4,096` claims) sealing into a 65-byte [`DuctorL1Anchor`].
+#[derive(Debug, Clone, Default)]
+pub struct FreebayDcanProvenanceLog {
+    claims: Vec<FreebayDcanProvenanceClaim>,
+    chain_hashes: Vec<String>,
+}
+
+impl FreebayDcanProvenanceLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.claims.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.claims.is_empty()
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.claims.len() as u64
+    }
+
+    pub fn tip_chain_hash_hex(&self) -> &str {
+        self.chain_hashes
+            .last()
+            .map(String::as_str)
+            .unwrap_or(GENESIS_FREEBAY_DCAN_CHAIN_HASH)
+    }
+
+    pub fn claims(&self) -> &[FreebayDcanProvenanceClaim] {
+        &self.claims
+    }
+
+    pub fn chain_hashes(&self) -> &[String] {
+        &self.chain_hashes
+    }
+
+    /// Verify and append a signed [`FreebayDcanProvenanceClaim`], enforcing monotonic `seq`
+    /// and unbroken `prev_chain_hash_hex` linkage.
+    pub fn append_claim(&mut self, claim: FreebayDcanProvenanceClaim) -> Result<String, String> {
+        if self.claims.len() >= MAX_FREEBAY_DCAN_LOG_CLAIMS
+            || self.claims.len() >= MAX_DUCTOR_WITNESS_WINDOW
+        {
+            return Err(format!(
+                "FreebayDcanProvenanceLog capacity ({MAX_FREEBAY_DCAN_LOG_CLAIMS}) reached"
+            ));
+        }
+        let expected_seq = self.next_seq();
+        if claim.seq != expected_seq {
+            return Err(format!(
+                "FreebayDcanProvenanceLog expected seq {expected_seq}, got {}",
+                claim.seq
+            ));
+        }
+        let expected_prev = self.tip_chain_hash_hex();
+        if claim.prev_chain_hash_hex != expected_prev {
+            return Err(format!(
+                "FreebayDcanProvenanceLog prev_chain_hash_hex mismatch at seq {expected_seq}"
+            ));
+        }
+        let chain_hash = claim.canonical_chain_hash_hex()?;
+        self.claims.push(claim);
+        self.chain_hashes.push(chain_hash.clone());
+        Ok(chain_hash)
+    }
+
+    /// Sign and append a new provenance event chained directly onto `self.tip_chain_hash_hex()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_signed_claim(
+        &mut self,
+        issuer_sk: &SecretKey,
+        asset_vault_id: String,
+        listing_id: [u8; 32],
+        seller_pubkey: [u8; 33],
+        event_kind: FreebayProvenanceEventKind,
+        summary: String,
+        evidence_sha256: [u8; 32],
+        active_legal_hold: bool,
+        recorded_at_unix: u64,
+    ) -> Result<String, String> {
+        let claim = FreebayDcanProvenanceClaim::create_signed(
+            issuer_sk,
+            self.next_seq(),
+            self.tip_chain_hash_hex().to_string(),
+            asset_vault_id,
+            listing_id,
+            seller_pubkey,
+            event_kind,
+            summary,
+            evidence_sha256,
+            active_legal_hold,
+            recorded_at_unix,
+        )?;
+        self.append_claim(claim)
+    }
+
+    /// Seal the log into a 65-byte Bitcoin L1 [`DuctorL1Anchor`] (`MSC_TYPE_ANYDATA = 200`).
+    pub fn seal_anchor(&self, epoch_seq: u64) -> Result<DuctorL1Anchor, String> {
+        if self.claims.is_empty() {
+            return Err("cannot seal empty FreebayDcanProvenanceLog".to_string());
+        }
+        if epoch_seq == 0 {
+            return Err("DCAN epoch_seq must be >= 1".to_string());
+        }
+        let refs: Vec<&str> = self.chain_hashes.iter().map(String::as_str).collect();
+        let merkle_root =
+            ductor_merkle_root(&refs).map_err(|e| format!("ductor_merkle_root failed: {e}"))?;
+        let anchor = DuctorL1Anchor {
+            epoch_seq,
+            entry_count: self.claims.len() as u32,
+            merkle_root,
+            profile_digest: ductor_profile_digest(FREEBAY_DCAN_PROFILE),
+        };
+        anchor
+            .validate()
+            .map_err(|e| format!("invalid DuctorL1Anchor: {e}"))?;
+        Ok(anchor)
+    }
+
+    /// Export and self-verify a selective-disclosure [`FreebayDcanProvenanceProof`] for `entry_index`.
+    pub fn export_proof(
+        &self,
+        epoch_seq: u64,
+        entry_index: usize,
+    ) -> Result<FreebayDcanProvenanceProof, String> {
+        if entry_index >= self.claims.len() {
+            return Err(format!(
+                "entry_index ({entry_index}) out of bounds for log of length {}",
+                self.claims.len()
+            ));
+        }
+        let anchor = self.seal_anchor(epoch_seq)?;
+        let anchor_bytes = anchor
+            .encode()
+            .map_err(|e| format!("encode DuctorL1Anchor: {e}"))?;
+        let refs: Vec<&str> = self.chain_hashes.iter().map(String::as_str).collect();
+        let sibling_hashes = ductor_merkle_path(&refs, entry_index)
+            .map_err(|e| format!("ductor_merkle_path failed: {e}"))?;
+        let proof = FreebayDcanProvenanceProof {
+            anchor_65_hex: hex::encode(&anchor_bytes),
+            entry_index,
+            entry_count: self.claims.len(),
+            sibling_hashes,
+            claim: self.claims[entry_index].clone(),
+        };
+        verify_freebay_dcan_provenance_proof(&proof, None)?;
+        Ok(proof)
+    }
+}
+
+/// Strictly decode a 130-char lowercase hex string into a 65-byte [`DuctorL1Anchor`] and enforce
+/// [`FREEBAY_DCAN_PROFILE`].
+pub fn decode_freebay_dcan_anchor(anchor_65_hex: &str) -> Result<DuctorL1Anchor, String> {
+    if anchor_65_hex.len() != DUCTOR_ANCHOR_LEN * 2
+        || !anchor_65_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(
+            "anchor_65_hex must be strictly 130 canonical lowercase hex characters (65 bytes)"
+                .to_string(),
+        );
+    }
+    let raw = hex::decode(anchor_65_hex).map_err(|e| format!("decode anchor_65_hex: {e}"))?;
+    let anchor =
+        DuctorL1Anchor::decode(&raw).map_err(|e| format!("invalid DuctorL1Anchor: {e}"))?;
+    let expected_profile = ductor_profile_digest(FREEBAY_DCAN_PROFILE);
+    if anchor.profile_digest != expected_profile {
+        return Err(format!(
+            "DCAN profile_digest mismatch: expected {}, got {}",
+            hex::encode(&expected_profile),
+            hex::encode(&anchor.profile_digest)
+        ));
+    }
+    Ok(anchor)
+}
+
+/// Offline fail-closed cryptographic verifier for a [`FreebayDcanProvenanceProof`].
+///
+/// 1. Decodes [`DuctorL1Anchor`] from strict 130-char lowercase hex `anchor_65_hex`.
+/// 2. Enforces `anchor.profile_digest == ductor_profile_digest(FREEBAY_DCAN_PROFILE)`.
+/// 3. Enforces `proof.entry_count == anchor.entry_count as usize`, `proof.entry_index < proof.entry_count`,
+///    `proof.entry_count <= MAX_FREEBAY_DCAN_LOG_CLAIMS`, and `proof.claim.seq == proof.entry_index as u64`.
+/// 4. Recomputes `canonical_chain_hash_hex()` from the disclosed claim fields + verifies strict
+///    BIP-66 low-S DER `issuer_sig`.
+/// 5. If `expected_listing` is `Some(listing)`, verifies `listing` signature and enforces
+///    `listing_id` + `seller_pubkey` match.
+/// 6. Verifies RFC 9162 §2.1 Merkle inclusion of `recomputed_chain_hex` against `anchor.merkle_root`.
+pub fn verify_freebay_dcan_provenance_proof(
+    proof: &FreebayDcanProvenanceProof,
+    expected_listing: Option<&SignedFreebayListing>,
+) -> Result<(), String> {
+    let anchor = decode_freebay_dcan_anchor(&proof.anchor_65_hex)?;
+    if proof.entry_count == 0
+        || proof.entry_count > MAX_FREEBAY_DCAN_LOG_CLAIMS
+        || proof.entry_count > MAX_DUCTOR_WITNESS_WINDOW
+    {
+        return Err(format!(
+            "proof.entry_count ({}) must be in 1..={MAX_FREEBAY_DCAN_LOG_CLAIMS}",
+            proof.entry_count
+        ));
+    }
+    if proof.entry_count != anchor.entry_count as usize {
+        return Err(format!(
+            "proof.entry_count ({}) does not match anchor.entry_count ({})",
+            proof.entry_count, anchor.entry_count
+        ));
+    }
+    if proof.entry_index >= proof.entry_count {
+        return Err(format!(
+            "proof.entry_index ({}) must be < proof.entry_count ({})",
+            proof.entry_index, proof.entry_count
+        ));
+    }
+    if proof.claim.seq != proof.entry_index as u64 {
+        return Err(format!(
+            "proof.claim.seq ({}) must equal proof.entry_index ({})",
+            proof.claim.seq, proof.entry_index
+        ));
+    }
+    if proof.sibling_hashes.len() > MAX_DCAN_MERKLE_SIBLINGS {
+        return Err(format!(
+            "proof.sibling_hashes count ({}) exceeds MAX_DCAN_MERKLE_SIBLINGS ({MAX_DCAN_MERKLE_SIBLINGS})",
+            proof.sibling_hashes.len()
+        ));
+    }
+
+    let recomputed_chain_hex = proof.claim.canonical_chain_hash_hex()?;
+
+    if let Some(listing) = expected_listing {
+        listing.verify_signature_only()?;
+        if proof.claim.listing_id != listing.listing_id {
+            return Err(
+                "DCAN provenance claim listing_id does not match expected listing".to_string(),
+            );
+        }
+        if proof.claim.seller_pubkey != listing.seller_pubkey {
+            return Err(
+                "DCAN provenance claim seller_pubkey does not match expected listing".to_string(),
+            );
+        }
+    }
+
+    let sib_refs: Vec<&str> = proof.sibling_hashes.iter().map(String::as_str).collect();
+    verify_ductor_merkle_path(
+        proof.entry_index,
+        proof.entry_count,
+        &recomputed_chain_hex,
+        &sib_refs,
+        &anchor.merkle_root,
+    )
+    .map_err(|e| format!("DCAN Merkle path verification failed: {e}"))?;
+
+    Ok(())
+}
+
+/// Checkout gate verifying full `DCAN` provenance against `listing` AND failing closed whenever
+/// `proof.claim.active_legal_hold` is `true`.
+pub fn ensure_provenance_clear_for_checkout(
+    proof: &FreebayDcanProvenanceProof,
+    listing: &SignedFreebayListing,
+) -> Result<(), String> {
+    verify_freebay_dcan_provenance_proof(proof, Some(listing))?;
+    if proof.claim.active_legal_hold {
+        return Err(format!(
+            "checkout blocked: asset vault '{}' is under an active DCAN legal hold (seq={}, event={})",
+            proof.claim.asset_vault_id,
+            proof.claim.seq,
+            proof.claim.event_kind.as_str()
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Part B — Canonical JSON Serialization for `FreebayFeedArtifact`
+// ---------------------------------------------------------------------------
+
+/// Self-authenticating Freebay P2P marketplace feed artifact replicated across zero-search-leakage
+/// Tor/loopback mirrors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreebayFeedArtifact {
+    Listing(SignedFreebayListing),
+    StateUpdate(SignedListingStateUpdate),
+    Bid(SignedBidOrOffer),
+    Acceptance(SignedOfferAcceptance),
+    DcanProvenance(FreebayDcanProvenanceProof),
+}
+
+impl FreebayFeedArtifact {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Listing(_) => "listing",
+            Self::StateUpdate(_) => "state_update",
+            Self::Bid(_) => "bid",
+            Self::Acceptance(_) => "acceptance",
+            Self::DcanProvenance(_) => "dcan_provenance",
+        }
+    }
+
+    /// Returns the authenticated ECDSA signer pubkey for per-signer Sybil quota tracking.
+    pub fn signer_pubkey(&self) -> [u8; 33] {
+        match self {
+            Self::Listing(l) => l.seller_pubkey,
+            Self::StateUpdate(u) => u.seller_pubkey,
+            Self::Bid(b) => b.bidder_pubkey,
+            Self::Acceptance(a) => a.seller_pubkey,
+            Self::DcanProvenance(p) => p.claim.issuer_pubkey,
+        }
+    }
+
+    /// Re-verify the cryptographic signature (and `DCAN` anchor Merkle proof) on this artifact.
+    pub fn verify(&self) -> Result<(), String> {
+        match self {
+            Self::Listing(l) => l.verify_signature_only(),
+            Self::StateUpdate(u) => u.verify(),
+            Self::Bid(b) => b.verify_signature_only(),
+            Self::Acceptance(a) => a.verify_signature_only(),
+            Self::DcanProvenance(p) => verify_freebay_dcan_provenance_proof(p, None),
+        }
+    }
+
+    /// Encode to canonical deterministic JSON.
+    pub fn to_json(&self) -> String {
+        match self {
+            Self::Listing(l) => serialize_listing_json(l),
+            Self::StateUpdate(u) => serialize_state_update_json(u),
+            Self::Bid(b) => serialize_bid_json(b),
+            Self::Acceptance(a) => serialize_acceptance_json(a),
+            Self::DcanProvenance(p) => serialize_dcan_proof_json(p),
+        }
+    }
+
+    /// Parse and cryptographically verify a [`FreebayFeedArtifact`] from untrusted JSON
+    /// (`<= MAX_FREEBAY_ARTIFACT_JSON_BYTES`), failing closed on any malformed field or bad signature.
+    pub fn from_verified_json(json: &str) -> Result<Self, String> {
+        if json.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
+            return Err(format!(
+                "Freebay artifact JSON ({} bytes) exceeds MAX_FREEBAY_ARTIFACT_JSON_BYTES ({MAX_FREEBAY_ARTIFACT_JSON_BYTES})",
+                json.len()
+            ));
+        }
+        let fields = parse_json_root_object(json)?;
+        parse_and_verify_freebay_artifact_fields(&fields)
+    }
+}
+
+fn network_as_str(net: Network) -> &'static str {
+    match net {
+        Network::Mainnet => "mainnet",
+        Network::Testnet => "testnet",
+        Network::Regtest => "regtest",
+    }
+}
+
+fn parse_network_str(s: &str) -> Result<Network, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => Ok(Network::Mainnet),
+        "testnet" | "test" | "signet" => Ok(Network::Testnet),
+        "regtest" => Ok(Network::Regtest),
+        other => Err(format!("unsupported network '{other}'")),
+    }
+}
+
+/// Parse an [`Address`] for `expected_network`, normalizing Base58 version `0x6f`/`0xc4`
+/// (`Testnet` vs `Regtest`) while strictly enforcing Bech32/Bech32m HRP parity.
+pub fn parse_address_for_network(addr_str: &str, expected_network: Network) -> Result<Address, String> {
+    let trimmed = addr_str.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("invalid address length".to_string());
+    }
+    let mut parsed =
+        Address::parse(trimmed).map_err(|e| format!("invalid address '{trimmed}': {e}"))?;
+    let is_witness = matches!(
+        parsed.kind,
+        AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
+    );
+    if is_witness {
+        if parsed.network != expected_network {
+            return Err(format!(
+                "witness address network ({:?}) does not match expected network ({:?})",
+                parsed.network, expected_network
+            ));
+        }
+    } else {
+        if (parsed.network == Network::Mainnet) != (expected_network == Network::Mainnet) {
+            return Err(format!(
+                "base58 address network ({:?}) does not match expected network ({:?})",
+                parsed.network, expected_network
+            ));
+        }
+        parsed.network = expected_network;
+    }
+    Ok(parsed)
+}
+
+fn parse_category_str(s: &str) -> Result<FreebayCategory, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "electronics" => Ok(FreebayCategory::Electronics),
+        "collectibles" => Ok(FreebayCategory::Collectibles),
+        "digital_software" | "digital-software" => Ok(FreebayCategory::DigitalSoftware),
+        "custom_services" | "custom-services" => Ok(FreebayCategory::CustomServices),
+        "home_and_tools" | "home-and-tools" => Ok(FreebayCategory::HomeAndTools),
+        "apparel" => Ok(FreebayCategory::Apparel),
+        "books_and_media" | "books-and-media" => Ok(FreebayCategory::BooksAndMedia),
+        "other" => Ok(FreebayCategory::Other),
+        other => Err(format!("unsupported FreebayCategory '{other}'")),
+    }
+}
+
+fn parse_condition_str(s: &str) -> Result<ItemCondition, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "new" => Ok(ItemCondition::New),
+        "like_new" | "like-new" => Ok(ItemCondition::LikeNew),
+        "good" => Ok(ItemCondition::Good),
+        "fair" => Ok(ItemCondition::Fair),
+        "digital" => Ok(ItemCondition::Digital),
+        "service" => Ok(ItemCondition::Service),
+        other => Err(format!("unsupported ItemCondition '{other}'")),
+    }
+}
+
+fn bid_kind_as_str(k: BidOrOfferKind) -> &'static str {
+    match k {
+        BidOrOfferKind::AuctionBid => "auction_bid",
+        BidOrOfferKind::BestOffer => "best_offer",
+    }
+}
+
+fn parse_bid_kind_str(s: &str) -> Result<BidOrOfferKind, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auction_bid" | "auction-bid" => Ok(BidOrOfferKind::AuctionBid),
+        "best_offer" | "best-offer" => Ok(BidOrOfferKind::BestOffer),
+        other => Err(format!("unsupported BidOrOfferKind '{other}'")),
+    }
+}
+
+fn serialize_opt_str(opt: &Option<String>) -> String {
+    match opt {
+        Some(s) => format!("\"{}\"", escape_json(s)),
+        None => "null".to_string(),
+    }
+}
+
+fn serialize_opt_u64(opt: Option<u64>) -> String {
+    match opt {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn serialize_arbiter_json(arb: &AdvertisedEscrowTerms) -> String {
+    format!(
+        "{{\"arbiter_pubkey\":\"{}\",\"timeout_blocks\":{},\"arbiter_fee_bps\":{}}}",
+        hex::encode(&arb.arbiter_pubkey),
+        arb.timeout_blocks,
+        arb.arbiter_fee_bps
+    )
+}
+
+fn serialize_opt_arbiter_json(opt: &Option<AdvertisedEscrowTerms>) -> String {
+    match opt {
+        Some(arb) => serialize_arbiter_json(arb),
+        None => "null".to_string(),
+    }
+}
+
+fn serialize_listing_json(l: &SignedFreebayListing) -> String {
+    let media: Vec<String> = l
+        .media_sha256s
+        .iter()
+        .map(|h| format!("\"{}\"", hex::encode(h)))
+        .collect();
+    let rails: Vec<String> = l
+        .accepted_rails
+        .iter()
+        .map(|r| format!("\"{}\"", escape_json(r)))
+        .collect();
+    let mode_fields = match &l.kind {
+        FreebayListingKind::BuyItNow {
+            price_atomic,
+            quantity_available,
+            optional_arbiter,
+            allow_best_offer,
+        } => format!(
+            "\"listing_mode\":\"buy_it_now\",\"price_atomic\":{},\"quantity_available\":{},\"optional_arbiter\":{},\"allow_best_offer\":{}",
+            price_atomic,
+            quantity_available,
+            serialize_opt_arbiter_json(optional_arbiter),
+            allow_best_offer
+        ),
+        FreebayListingKind::AtomicDigitalDownload {
+            price_atomic,
+            adaptor_point_t,
+            ciphertext_sha256,
+            plaintext_sha256,
+        } => format!(
+            "\"listing_mode\":\"atomic_digital_download\",\"price_atomic\":{},\"adaptor_point_t\":\"{}\",\"ciphertext_sha256\":\"{}\",\"plaintext_sha256\":\"{}\"",
+            price_atomic,
+            hex::encode(adaptor_point_t),
+            hex::encode(ciphertext_sha256),
+            hex::encode(plaintext_sha256)
+        ),
+        FreebayListingKind::MilestoneCustomService {
+            total_price_atomic,
+            tranche_shares_bps,
+            arbiter,
+        } => {
+            let shares: Vec<String> = tranche_shares_bps.iter().map(u16::to_string).collect();
+            format!(
+                "\"listing_mode\":\"milestone_custom_service\",\"total_price_atomic\":{},\"tranche_shares_bps\":[{}],\"arbiter\":{}",
+                total_price_atomic,
+                shares.join(","),
+                serialize_arbiter_json(arbiter)
+            )
+        }
+        FreebayListingKind::EnglishAuction {
+            starting_bid_atomic,
+            reserve_atomic,
+            buy_it_now_atomic,
+            min_increment_bps,
+            ends_at_unix,
+            anti_snipe_window_secs,
+            anti_snipe_extend_secs,
+            optional_arbiter,
+        } => format!(
+            "\"listing_mode\":\"english_auction\",\"starting_bid_atomic\":{},\"reserve_atomic\":{},\"buy_it_now_atomic\":{},\"min_increment_bps\":{},\"ends_at_unix\":{},\"anti_snipe_window_secs\":{},\"anti_snipe_extend_secs\":{},\"optional_arbiter\":{}",
+            starting_bid_atomic,
+            serialize_opt_u64(*reserve_atomic),
+            serialize_opt_u64(*buy_it_now_atomic),
+            min_increment_bps,
+            ends_at_unix,
+            anti_snipe_window_secs,
+            anti_snipe_extend_secs,
+            serialize_opt_arbiter_json(optional_arbiter)
+        ),
+    };
+
+    format!(
+        "{{\"artifact_kind\":\"listing\",\"version\":{},\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",\"seller_receive_address\":\"{}\",\"network\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"summary\":\"{}\",\"media_sha256s\":[{}],\"settle_asset\":\"{}\",\"property_id\":{},\"accepted_rails\":[{}],\"ships_from_region\":{},\"private_onion\":{},{},\"created_at_unix\":{},\"expires_at_unix\":{},\"signature\":\"{}\"}}",
+        l.version,
+        hex::encode(&l.listing_id),
+        hex::encode(&l.seller_pubkey),
+        escape_json(&l.seller_receive_address.encode()),
+        network_as_str(l.network),
+        escape_json(&l.title),
+        l.category.as_str(),
+        l.condition.as_str(),
+        escape_json(&l.summary),
+        media.join(","),
+        escape_json(&l.settle_asset),
+        l.property_id,
+        rails.join(","),
+        serialize_opt_str(&l.ships_from_region),
+        serialize_opt_str(&l.private_onion),
+        mode_fields,
+        l.created_at_unix,
+        l.expires_at_unix,
+        hex::encode(&l.signature),
+    )
+}
+
+fn serialize_state_update_json(u: &SignedListingStateUpdate) -> String {
+    let state_fields = match &u.new_state {
+        ListingLifecycleState::Active { remaining_qty } => format!(
+            "\"state\":\"active\",\"remaining_qty\":{},\"settlement_txid\":null",
+            remaining_qty
+        ),
+        ListingLifecycleState::SoldOut { settlement_txid } => {
+            let txid_json = match settlement_txid {
+                Some(txid) => format!("\"{}\"", hex::encode(txid)),
+                None => "null".to_string(),
+            };
+            format!(
+                "\"state\":\"sold_out\",\"remaining_qty\":null,\"settlement_txid\":{}",
+                txid_json
+            )
+        }
+        ListingLifecycleState::Delisted => {
+            "\"state\":\"delisted\",\"remaining_qty\":null,\"settlement_txid\":null".to_string()
+        }
+    };
+    format!(
+        "{{\"artifact_kind\":\"state_update\",\"seq\":{},\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",{},\"updated_at_unix\":{},\"signature\":\"{}\"}}",
+        u.seq,
+        hex::encode(&u.listing_id),
+        hex::encode(&u.seller_pubkey),
+        state_fields,
+        u.updated_at_unix,
+        hex::encode(&u.signature),
+    )
+}
+
+fn serialize_bid_json(b: &SignedBidOrOffer) -> String {
+    let pof_json = match &b.proof_of_funds_utxo {
+        Some(op) => format!("{{\"txid\":\"{}\",\"vout\":{}}}", hex::encode(&op.txid), op.vout),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"artifact_kind\":\"bid\",\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",\"bidder_pubkey\":\"{}\",\"bid_kind\":\"{}\",\"amount_atomic\":{},\"proof_of_funds_utxo\":{},\"submitted_at_unix\":{},\"expires_at_unix\":{},\"signature\":\"{}\"}}",
+        hex::encode(&b.listing_id),
+        hex::encode(&b.seller_pubkey),
+        hex::encode(&b.bidder_pubkey),
+        bid_kind_as_str(b.bid_kind),
+        b.amount_atomic,
+        pof_json,
+        b.submitted_at_unix,
+        b.expires_at_unix,
+        hex::encode(&b.signature),
+    )
+}
+
+fn serialize_acceptance_json(a: &SignedOfferAcceptance) -> String {
+    format!(
+        "{{\"artifact_kind\":\"acceptance\",\"listing_id\":\"{}\",\"bid_digest\":\"{}\",\"bid_kind\":\"{}\",\"seller_pubkey\":\"{}\",\"buyer_pubkey\":\"{}\",\"agreed_amount_atomic\":{},\"settle_asset\":\"{}\",\"property_id\":{},\"escrow_terms\":{},\"accepted_at_unix\":{},\"checkout_expires_at_unix\":{},\"signature\":\"{}\"}}",
+        hex::encode(&a.listing_id),
+        hex::encode(&a.bid_digest),
+        bid_kind_as_str(a.bid_kind),
+        hex::encode(&a.seller_pubkey),
+        hex::encode(&a.buyer_pubkey),
+        a.agreed_amount_atomic,
+        escape_json(&a.settle_asset),
+        a.property_id,
+        serialize_opt_arbiter_json(&a.escrow_terms),
+        a.accepted_at_unix,
+        a.checkout_expires_at_unix,
+        hex::encode(&a.signature),
+    )
+}
+
+fn serialize_dcan_proof_json(p: &FreebayDcanProvenanceProof) -> String {
+    let sibs: Vec<String> = p
+        .sibling_hashes
+        .iter()
+        .map(|s| format!("\"{}\"", escape_json(s)))
+        .collect();
+    let c = &p.claim;
+    format!(
+        "{{\"artifact_kind\":\"dcan_provenance\",\"anchor_65_hex\":\"{}\",\"entry_index\":{},\"entry_count\":{},\"sibling_hashes\":[{}],\"claim\":{{\"seq\":{},\"prev_chain_hash_hex\":\"{}\",\"asset_vault_id\":\"{}\",\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",\"issuer_pubkey\":\"{}\",\"event_kind\":\"{}\",\"summary\":\"{}\",\"evidence_sha256\":\"{}\",\"active_legal_hold\":{},\"recorded_at_unix\":{},\"issuer_sig\":\"{}\"}}}}",
+        escape_json(&p.anchor_65_hex),
+        p.entry_index,
+        p.entry_count,
+        sibs.join(","),
+        c.seq,
+        escape_json(&c.prev_chain_hash_hex),
+        escape_json(&c.asset_vault_id),
+        hex::encode(&c.listing_id),
+        hex::encode(&c.seller_pubkey),
+        hex::encode(&c.issuer_pubkey),
+        c.event_kind.as_str(),
+        escape_json(&c.summary),
+        hex::encode(&c.evidence_sha256),
+        c.active_legal_hold,
+        c.recorded_at_unix,
+        hex::encode(&c.issuer_sig),
+    )
+}
+
+fn field_unique_object<'a>(
+    fields: &'a [(String, JsonVal)],
+    key: &str,
+) -> Result<Option<&'a [(String, JsonVal)]>, String> {
+    let mut seen = false;
+    let mut found: Option<&'a [(String, JsonVal)]> = None;
+    for (k, v) in fields {
+        if k == key {
+            if seen {
+                return Err(format!("duplicate '{key}' field"));
+            }
+            seen = true;
+            match v {
+                JsonVal::Object(obj) => found = Some(obj.as_slice()),
+                JsonVal::Null => found = None,
+                _ => return Err(format!("'{key}' must be a JSON object or null")),
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn field_unique_nullable_u64(
+    fields: &[(String, JsonVal)],
+    key: &str,
+) -> Result<Option<u64>, String> {
+    let mut seen = false;
+    let mut found: Option<u64> = None;
+    for (k, v) in fields {
+        if k == key {
+            if seen {
+                return Err(format!("duplicate '{key}' field"));
+            }
+            seen = true;
+            match v {
+                JsonVal::Null => found = None,
+                JsonVal::Num(raw) => {
+                    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("'{key}' must be an unsigned integer or null"));
+                    }
+                    let n = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("'{key}' integer overflow"))?;
+                    found = Some(n);
+                }
+                _ => return Err(format!("'{key}' must be an unsigned integer or null")),
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn req_u32_field(fields: &[(String, JsonVal)], key: &str) -> Result<u32, String> {
+    let raw = field_unique_u64(fields, key)?.ok_or_else(|| format!("missing '{key}'"))?;
+    u32::try_from(raw).map_err(|_| format!("'{key}' exceeds u32::MAX"))
+}
+
+fn req_u16_field(fields: &[(String, JsonVal)], key: &str) -> Result<u16, String> {
+    let raw = field_unique_u64(fields, key)?.ok_or_else(|| format!("missing '{key}'"))?;
+    u16::try_from(raw).map_err(|_| format!("'{key}' exceeds u16::MAX"))
+}
+
+fn req_usize_field(fields: &[(String, JsonVal)], key: &str) -> Result<usize, String> {
+    let raw = field_unique_u64(fields, key)?.ok_or_else(|| format!("missing '{key}'"))?;
+    usize::try_from(raw).map_err(|_| format!("'{key}' exceeds usize::MAX"))
+}
+
+fn parse_arbiter_fields(fields: &[(String, JsonVal)]) -> Result<AdvertisedEscrowTerms, String> {
+    let arbiter_pubkey = parse_pubkey_hex(
+        field_unique_str(fields, "arbiter_pubkey")?.ok_or("missing arbiter_pubkey")?,
+        "arbiter_pubkey",
+    )?;
+    let timeout_blocks = req_u32_field(fields, "timeout_blocks")?;
+    let arbiter_fee_bps = req_u16_field(fields, "arbiter_fee_bps")?;
+    Ok(AdvertisedEscrowTerms {
+        arbiter_pubkey,
+        timeout_blocks,
+        arbiter_fee_bps,
+    })
+}
+
+fn parse_and_verify_freebay_artifact_fields(
+    fields: &[(String, JsonVal)],
+) -> Result<FreebayFeedArtifact, String> {
+    let kind = field_unique_str(fields, "artifact_kind")?
+        .ok_or_else(|| "missing 'artifact_kind'".to_string())?;
+    let artifact = match kind {
+        "listing" => {
+            let version_u64 = field_unique_u64(fields, "version")?.ok_or("missing 'version'")?;
+            let version =
+                u8::try_from(version_u64).map_err(|_| "'version' exceeds u8::MAX".to_string())?;
+            if version != FREEBAY_VERSION_V1 {
+                return Err(format!("unsupported listing version {version}"));
+            }
+            let listing_id = parse_hex_32(
+                field_unique_str(fields, "listing_id")?.ok_or("missing 'listing_id'")?,
+                "listing_id",
+            )?;
+            let seller_pubkey = parse_pubkey_hex(
+                field_unique_str(fields, "seller_pubkey")?.ok_or("missing 'seller_pubkey'")?,
+                "seller_pubkey",
+            )?;
+            let network = parse_network_str(
+                field_unique_str(fields, "network")?.ok_or("missing 'network'")?,
+            )?;
+            let seller_receive_address = parse_address_for_network(
+                field_unique_str(fields, "seller_receive_address")?
+                    .ok_or("missing 'seller_receive_address'")?,
+                network,
+            )?;
+            let title = field_unique_str(fields, "title")?
+                .ok_or("missing 'title'")?
+                .to_string();
+            let category = parse_category_str(
+                field_unique_str(fields, "category")?.ok_or("missing 'category'")?,
+            )?;
+            let condition = parse_condition_str(
+                field_unique_str(fields, "condition")?.ok_or("missing 'condition'")?,
+            )?;
+            let summary = field_unique_str(fields, "summary")?
+                .ok_or("missing 'summary'")?
+                .to_string();
+
+            let media_arr =
+                field_unique_array(fields, "media_sha256s")?.ok_or("missing 'media_sha256s'")?;
+            if media_arr.len() > MAX_LISTING_MEDIA_HASHES {
+                return Err("media_sha256s exceeds MAX_LISTING_MEDIA_HASHES".to_string());
+            }
+            let mut media_sha256s = Vec::with_capacity(media_arr.len());
+            for item in media_arr {
+                let JsonVal::Str(s) = item else {
+                    return Err("media_sha256s item must be hex string".to_string());
+                };
+                media_sha256s.push(parse_hex_32(s, "media_sha256")?);
+            }
+
+            let settle_asset = field_unique_str(fields, "settle_asset")?
+                .ok_or("missing 'settle_asset'")?
+                .to_string();
+            let property_id = req_u32_field(fields, "property_id")?;
+
+            let rails_arr =
+                field_unique_array(fields, "accepted_rails")?.ok_or("missing 'accepted_rails'")?;
+            if rails_arr.is_empty() || rails_arr.len() > MAX_ACCEPTED_RAILS {
+                return Err("accepted_rails count out of bounds".to_string());
+            }
+            let mut accepted_rails = Vec::with_capacity(rails_arr.len());
+            for item in rails_arr {
+                let JsonVal::Str(s) = item else {
+                    return Err("accepted_rails item must be string".to_string());
+                };
+                accepted_rails.push(s.clone());
+            }
+
+            let ships_from_region =
+                field_unique_nullable_str(fields, "ships_from_region")?.map(str::to_string);
+            let private_onion =
+                field_unique_nullable_str(fields, "private_onion")?.map(str::to_string);
+
+            let mode =
+                field_unique_str(fields, "listing_mode")?.ok_or("missing 'listing_mode'")?;
+            let listing_kind = match mode {
+                "buy_it_now" => {
+                    let price_atomic =
+                        field_unique_u64(fields, "price_atomic")?.ok_or("missing 'price_atomic'")?;
+                    let quantity_available = req_u32_field(fields, "quantity_available")?;
+                    let optional_arbiter = match field_unique_object(fields, "optional_arbiter")? {
+                        Some(obj) => Some(parse_arbiter_fields(obj)?),
+                        None => None,
+                    };
+                    let allow_best_offer = field_unique_bool(fields, "allow_best_offer")?
+                        .ok_or("missing 'allow_best_offer'")?;
+                    FreebayListingKind::BuyItNow {
+                        price_atomic,
+                        quantity_available,
+                        optional_arbiter,
+                        allow_best_offer,
+                    }
+                }
+                "atomic_digital_download" => {
+                    let price_atomic =
+                        field_unique_u64(fields, "price_atomic")?.ok_or("missing 'price_atomic'")?;
+                    let adaptor_point_t = parse_pubkey_hex(
+                        field_unique_str(fields, "adaptor_point_t")?
+                            .ok_or("missing 'adaptor_point_t'")?,
+                        "adaptor_point_t",
+                    )?;
+                    let ciphertext_sha256 = parse_hex_32(
+                        field_unique_str(fields, "ciphertext_sha256")?
+                            .ok_or("missing 'ciphertext_sha256'")?,
+                        "ciphertext_sha256",
+                    )?;
+                    let plaintext_sha256 = parse_hex_32(
+                        field_unique_str(fields, "plaintext_sha256")?
+                            .ok_or("missing 'plaintext_sha256'")?,
+                        "plaintext_sha256",
+                    )?;
+                    FreebayListingKind::AtomicDigitalDownload {
+                        price_atomic,
+                        adaptor_point_t,
+                        ciphertext_sha256,
+                        plaintext_sha256,
+                    }
+                }
+                "milestone_custom_service" => {
+                    let total_price_atomic = field_unique_u64(fields, "total_price_atomic")?
+                        .ok_or("missing 'total_price_atomic'")?;
+                    let shares_arr = field_unique_array(fields, "tranche_shares_bps")?
+                        .ok_or("missing 'tranche_shares_bps'")?;
+                    if shares_arr.is_empty() || shares_arr.len() > MAX_MILESTONE_TRANCHES {
+                        return Err("tranche_shares_bps count out of bounds".to_string());
+                    }
+                    let mut tranche_shares_bps = Vec::with_capacity(shares_arr.len());
+                    for item in shares_arr {
+                        let JsonVal::Num(raw) = item else {
+                            return Err("tranche_shares_bps item must be integer".to_string());
+                        };
+                        if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err("tranche_shares_bps item must be unsigned".to_string());
+                        }
+                        let val = raw
+                            .parse::<u16>()
+                            .map_err(|_| "tranche_shares_bps u16 overflow".to_string())?;
+                        tranche_shares_bps.push(val);
+                    }
+                    let arb_obj = field_unique_object(fields, "arbiter")?
+                        .ok_or("missing 'arbiter' object")?;
+                    let arbiter = parse_arbiter_fields(arb_obj)?;
+                    FreebayListingKind::MilestoneCustomService {
+                        total_price_atomic,
+                        tranche_shares_bps,
+                        arbiter,
+                    }
+                }
+                "english_auction" => {
+                    let starting_bid_atomic = field_unique_u64(fields, "starting_bid_atomic")?
+                        .ok_or("missing 'starting_bid_atomic'")?;
+                    let reserve_atomic = field_unique_nullable_u64(fields, "reserve_atomic")?;
+                    let buy_it_now_atomic =
+                        field_unique_nullable_u64(fields, "buy_it_now_atomic")?;
+                    let min_increment_bps = req_u16_field(fields, "min_increment_bps")?;
+                    let ends_at_unix = field_unique_u64(fields, "ends_at_unix")?
+                        .ok_or("missing 'ends_at_unix'")?;
+                    let anti_snipe_window_secs = req_u32_field(fields, "anti_snipe_window_secs")?;
+                    let anti_snipe_extend_secs = req_u32_field(fields, "anti_snipe_extend_secs")?;
+                    let optional_arbiter = match field_unique_object(fields, "optional_arbiter")? {
+                        Some(obj) => Some(parse_arbiter_fields(obj)?),
+                        None => None,
+                    };
+                    FreebayListingKind::EnglishAuction {
+                        starting_bid_atomic,
+                        reserve_atomic,
+                        buy_it_now_atomic,
+                        min_increment_bps,
+                        ends_at_unix,
+                        anti_snipe_window_secs,
+                        anti_snipe_extend_secs,
+                        optional_arbiter,
+                    }
+                }
+                other => return Err(format!("unsupported listing_mode '{other}'")),
+            };
+
+            let created_at_unix = field_unique_u64(fields, "created_at_unix")?
+                .ok_or("missing 'created_at_unix'")?;
+            let expires_at_unix = field_unique_u64(fields, "expires_at_unix")?
+                .ok_or("missing 'expires_at_unix'")?;
+            let signature = parse_der_sig_hex(
+                field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
+                "signature",
+            )?;
+
+            FreebayFeedArtifact::Listing(SignedFreebayListing {
+                version,
+                listing_id,
+                seller_pubkey,
+                seller_receive_address,
+                network,
+                title,
+                category,
+                condition,
+                summary,
+                media_sha256s,
+                settle_asset,
+                property_id,
+                accepted_rails,
+                ships_from_region,
+                private_onion,
+                kind: listing_kind,
+                created_at_unix,
+                expires_at_unix,
+                signature,
+            })
+        }
+        "state_update" => {
+            let seq = field_unique_u64(fields, "seq")?.ok_or("missing 'seq'")?;
+            let listing_id = parse_hex_32(
+                field_unique_str(fields, "listing_id")?.ok_or("missing 'listing_id'")?,
+                "listing_id",
+            )?;
+            let seller_pubkey = parse_pubkey_hex(
+                field_unique_str(fields, "seller_pubkey")?.ok_or("missing 'seller_pubkey'")?,
+                "seller_pubkey",
+            )?;
+            let state_str = field_unique_str(fields, "state")?.ok_or("missing 'state'")?;
+            let new_state = match state_str {
+                "active" => {
+                    let qty_u64 = field_unique_nullable_u64(fields, "remaining_qty")?
+                        .ok_or("missing 'remaining_qty' for active state")?;
+                    let remaining_qty = u32::try_from(qty_u64)
+                        .map_err(|_| "'remaining_qty' exceeds u32::MAX".to_string())?;
+                    if field_unique_nullable_str(fields, "settlement_txid")?.is_some() {
+                        return Err("'settlement_txid' must be null for active state".to_string());
+                    }
+                    ListingLifecycleState::Active { remaining_qty }
+                }
+                "sold_out" => {
+                    if field_unique_nullable_u64(fields, "remaining_qty")?.is_some() {
+                        return Err("'remaining_qty' must be null for sold_out state".to_string());
+                    }
+                    let settlement_txid = match field_unique_nullable_str(fields, "settlement_txid")?
+                    {
+                        Some(h) => Some(parse_hex_32(h, "settlement_txid")?),
+                        None => None,
+                    };
+                    ListingLifecycleState::SoldOut { settlement_txid }
+                }
+                "delisted" => {
+                    if field_unique_nullable_u64(fields, "remaining_qty")?.is_some() {
+                        return Err("'remaining_qty' must be null for delisted state".to_string());
+                    }
+                    if field_unique_nullable_str(fields, "settlement_txid")?.is_some() {
+                        return Err("'settlement_txid' must be null for delisted state".to_string());
+                    }
+                    ListingLifecycleState::Delisted
+                }
+                other => return Err(format!("unsupported listing state '{other}'")),
+            };
+            let updated_at_unix = field_unique_u64(fields, "updated_at_unix")?
+                .ok_or("missing 'updated_at_unix'")?;
+            let signature = parse_der_sig_hex(
+                field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
+                "signature",
+            )?;
+            FreebayFeedArtifact::StateUpdate(SignedListingStateUpdate {
+                seq,
+                listing_id,
+                seller_pubkey,
+                new_state,
+                updated_at_unix,
+                signature,
+            })
+        }
+        "bid" => {
+            let listing_id = parse_hex_32(
+                field_unique_str(fields, "listing_id")?.ok_or("missing 'listing_id'")?,
+                "listing_id",
+            )?;
+            let seller_pubkey = parse_pubkey_hex(
+                field_unique_str(fields, "seller_pubkey")?.ok_or("missing 'seller_pubkey'")?,
+                "seller_pubkey",
+            )?;
+            let bidder_pubkey = parse_pubkey_hex(
+                field_unique_str(fields, "bidder_pubkey")?.ok_or("missing 'bidder_pubkey'")?,
+                "bidder_pubkey",
+            )?;
+            let bid_kind = parse_bid_kind_str(
+                field_unique_str(fields, "bid_kind")?.ok_or("missing 'bid_kind'")?,
+            )?;
+            let amount_atomic = field_unique_u64(fields, "amount_atomic")?
+                .ok_or("missing 'amount_atomic'")?;
+            let proof_of_funds_utxo = match field_unique_object(fields, "proof_of_funds_utxo")? {
+                Some(op_fields) => {
+                    let txid = parse_hex_32(
+                        field_unique_str(op_fields, "txid")?.ok_or("missing utxo 'txid'")?,
+                        "proof_of_funds_utxo.txid",
+                    )?;
+                    let vout = req_u32_field(op_fields, "vout")?;
+                    Some(OutPoint { txid, vout })
+                }
+                None => None,
+            };
+            let submitted_at_unix = field_unique_u64(fields, "submitted_at_unix")?
+                .ok_or("missing 'submitted_at_unix'")?;
+            let expires_at_unix = field_unique_u64(fields, "expires_at_unix")?
+                .ok_or("missing 'expires_at_unix'")?;
+            let signature = parse_der_sig_hex(
+                field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
+                "signature",
+            )?;
+            FreebayFeedArtifact::Bid(SignedBidOrOffer {
+                listing_id,
+                seller_pubkey,
+                bidder_pubkey,
+                bid_kind,
+                amount_atomic,
+                proof_of_funds_utxo,
+                submitted_at_unix,
+                expires_at_unix,
+                signature,
+            })
+        }
+        "acceptance" => {
+            let listing_id = parse_hex_32(
+                field_unique_str(fields, "listing_id")?.ok_or("missing 'listing_id'")?,
+                "listing_id",
+            )?;
+            let bid_digest = parse_hex_32(
+                field_unique_str(fields, "bid_digest")?.ok_or("missing 'bid_digest'")?,
+                "bid_digest",
+            )?;
+            let bid_kind = parse_bid_kind_str(
+                field_unique_str(fields, "bid_kind")?.ok_or("missing 'bid_kind'")?,
+            )?;
+            let seller_pubkey = parse_pubkey_hex(
+                field_unique_str(fields, "seller_pubkey")?.ok_or("missing 'seller_pubkey'")?,
+                "seller_pubkey",
+            )?;
+            let buyer_pubkey = parse_pubkey_hex(
+                field_unique_str(fields, "buyer_pubkey")?.ok_or("missing 'buyer_pubkey'")?,
+                "buyer_pubkey",
+            )?;
+            let agreed_amount_atomic = field_unique_u64(fields, "agreed_amount_atomic")?
+                .ok_or("missing 'agreed_amount_atomic'")?;
+            let settle_asset = field_unique_str(fields, "settle_asset")?
+                .ok_or("missing 'settle_asset'")?
+                .to_string();
+            let property_id = req_u32_field(fields, "property_id")?;
+            let escrow_terms = match field_unique_object(fields, "escrow_terms")? {
+                Some(obj) => Some(parse_arbiter_fields(obj)?),
+                None => None,
+            };
+            let accepted_at_unix = field_unique_u64(fields, "accepted_at_unix")?
+                .ok_or("missing 'accepted_at_unix'")?;
+            let checkout_expires_at_unix = field_unique_u64(fields, "checkout_expires_at_unix")?
+                .ok_or("missing 'checkout_expires_at_unix'")?;
+            let signature = parse_der_sig_hex(
+                field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
+                "signature",
+            )?;
+            FreebayFeedArtifact::Acceptance(SignedOfferAcceptance {
+                listing_id,
+                bid_digest,
+                bid_kind,
+                seller_pubkey,
+                buyer_pubkey,
+                agreed_amount_atomic,
+                settle_asset,
+                property_id,
+                escrow_terms,
+                accepted_at_unix,
+                checkout_expires_at_unix,
+                signature,
+            })
+        }
+        "dcan_provenance" => {
+            let anchor_65_hex = field_unique_str(fields, "anchor_65_hex")?
+                .ok_or("missing 'anchor_65_hex'")?
+                .to_string();
+            let entry_index = req_usize_field(fields, "entry_index")?;
+            let entry_count = req_usize_field(fields, "entry_count")?;
+            let sib_arr = field_unique_array(fields, "sibling_hashes")?
+                .ok_or("missing 'sibling_hashes'")?;
+            if sib_arr.len() > MAX_DCAN_MERKLE_SIBLINGS {
+                return Err("sibling_hashes exceeds MAX_DCAN_MERKLE_SIBLINGS".to_string());
+            }
+            let mut sibling_hashes = Vec::with_capacity(sib_arr.len());
+            for item in sib_arr {
+                let JsonVal::Str(s) = item else {
+                    return Err("sibling_hashes item must be hex string".to_string());
+                };
+                sibling_hashes.push(s.clone());
+            }
+
+            let cf =
+                field_unique_object(fields, "claim")?.ok_or("missing 'claim' object in proof")?;
+            let seq = field_unique_u64(cf, "seq")?.ok_or("missing claim 'seq'")?;
+            let prev_chain_hash_hex = field_unique_str(cf, "prev_chain_hash_hex")?
+                .ok_or("missing claim 'prev_chain_hash_hex'")?
+                .to_string();
+            let asset_vault_id = field_unique_str(cf, "asset_vault_id")?
+                .ok_or("missing claim 'asset_vault_id'")?
+                .to_string();
+            let listing_id = parse_hex_32(
+                field_unique_str(cf, "listing_id")?.ok_or("missing claim 'listing_id'")?,
+                "claim.listing_id",
+            )?;
+            let seller_pubkey = parse_pubkey_hex(
+                field_unique_str(cf, "seller_pubkey")?.ok_or("missing claim 'seller_pubkey'")?,
+                "claim.seller_pubkey",
+            )?;
+            let issuer_pubkey = parse_pubkey_hex(
+                field_unique_str(cf, "issuer_pubkey")?.ok_or("missing claim 'issuer_pubkey'")?,
+                "claim.issuer_pubkey",
+            )?;
+            let event_kind = FreebayProvenanceEventKind::parse(
+                field_unique_str(cf, "event_kind")?.ok_or("missing claim 'event_kind'")?,
+            )?;
+            let summary = field_unique_str(cf, "summary")?
+                .ok_or("missing claim 'summary'")?
+                .to_string();
+            let evidence_sha256 = parse_hex_32(
+                field_unique_str(cf, "evidence_sha256")?
+                    .ok_or("missing claim 'evidence_sha256'")?,
+                "claim.evidence_sha256",
+            )?;
+            let active_legal_hold = field_unique_bool(cf, "active_legal_hold")?
+                .ok_or("missing claim 'active_legal_hold'")?;
+            let recorded_at_unix = field_unique_u64(cf, "recorded_at_unix")?
+                .ok_or("missing claim 'recorded_at_unix'")?;
+            let issuer_sig = parse_der_sig_hex(
+                field_unique_str(cf, "issuer_sig")?.ok_or("missing claim 'issuer_sig'")?,
+                "claim.issuer_sig",
+            )?;
+
+            FreebayFeedArtifact::DcanProvenance(FreebayDcanProvenanceProof {
+                anchor_65_hex,
+                entry_index,
+                entry_count,
+                sibling_hashes,
+                claim: FreebayDcanProvenanceClaim {
+                    seq,
+                    prev_chain_hash_hex,
+                    asset_vault_id,
+                    listing_id,
+                    seller_pubkey,
+                    issuer_pubkey,
+                    event_kind,
+                    summary,
+                    evidence_sha256,
+                    active_legal_hold,
+                    recorded_at_unix,
+                    issuer_sig,
+                },
+            })
+        }
+        other => return Err(format!("unsupported Freebay artifact_kind '{other}'")),
+    };
+
+    // Fail-closed cryptographic signature & DCAN proof verification on every decoded artifact!
+    artifact.verify()?;
+    Ok(artifact)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Search-Leakage Tor-Aware Freebay Mirror Server & Client
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct FreebayPushUndo {
+    digest: [u8; 32],
+    signer: [u8; 33],
+    added_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct FreebayMirrorState {
+    entries: Vec<String>,
+    total_payload_bytes: usize,
+    digests: BTreeSet<[u8; 32]>,
+    signer_counts: BTreeMap<[u8; 33], usize>,
+}
+
+impl FreebayMirrorState {
+    fn push_verified(
+        &mut self,
+        artifact: FreebayFeedArtifact,
+    ) -> Result<(u64, usize, FreebayPushUndo), (u16, String)> {
+        let canonical = artifact.to_json();
+        if canonical.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
+            return Err((
+                413,
+                format!(
+                    "canonical artifact JSON exceeds {} byte cap",
+                    MAX_FREEBAY_ARTIFACT_JSON_BYTES
+                ),
+            ));
+        }
+        let digest = sha256(canonical.as_bytes());
+        if self.digests.contains(&digest) {
+            return Err((409, "duplicate artifact".to_string()));
+        }
+        if self.entries.len() >= MAX_FREEBAY_FEED_ITEMS {
+            return Err((429, "freebay mirror feed capacity reached".to_string()));
+        }
+        let added_bytes = canonical.len() + usize::from(!self.entries.is_empty());
+        let next_bytes = self.total_payload_bytes.saturating_add(added_bytes);
+        if next_bytes > MAX_FREEBAY_FEED_PAYLOAD_BYTES {
+            return Err((429, "freebay mirror feed byte capacity reached".to_string()));
+        }
+
+        let signer = artifact.signer_pubkey();
+        let count = self.signer_counts.get(&signer).copied().unwrap_or(0);
+        if count >= MAX_FREEBAY_ITEMS_PER_SIGNER {
+            return Err((
+                429,
+                format!(
+                    "per-signer mirror quota ({MAX_FREEBAY_ITEMS_PER_SIGNER}) reached"
+                ),
+            ));
+        }
+
+        let seq = self.entries.len() as u64;
+        self.entries.push(canonical);
+        self.total_payload_bytes = next_bytes;
+        self.digests.insert(digest);
+        self.signer_counts.insert(signer, count + 1);
+        Ok((
+            seq,
+            self.entries.len(),
+            FreebayPushUndo {
+                digest,
+                signer,
+                added_bytes,
+            },
+        ))
+    }
+
+    fn rollback_last(&mut self, undo: FreebayPushUndo) {
+        self.entries.pop();
+        self.total_payload_bytes = self.total_payload_bytes.saturating_sub(undo.added_bytes);
+        self.digests.remove(&undo.digest);
+        if let Some(c) = self.signer_counts.get_mut(&undo.signer) {
+            if *c <= 1 {
+                self.signer_counts.remove(&undo.signer);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+
+    fn load_from_file(f: File) -> Result<Self, String> {
+        let mut raw = Vec::new();
+        f.take((MAX_FREEBAY_FEED_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("read freebay mirror feed: {e}"))?;
+        if raw.len() > MAX_FREEBAY_FEED_FILE_BYTES {
+            return Err(format!(
+                "freebay mirror feed exceeds {MAX_FREEBAY_FEED_FILE_BYTES} byte cap"
+            ));
+        }
+        let text = String::from_utf8(raw)
+            .map_err(|_| "freebay mirror feed is not valid UTF-8".to_string())?;
+        let root = parse_json_root_object(&text)?;
+        let schema =
+            field_unique_str(&root, "schema")?.ok_or("missing freebay mirror feed schema")?;
+        if schema != "mastercoin-freebay-mirror-v1" {
+            return Err("unsupported freebay mirror feed schema".to_string());
+        }
+        let arr = field_unique_array(&root, "artifacts")?
+            .ok_or_else(|| "missing 'artifacts' array in freebay mirror feed".to_string())?;
+        let mut state = FreebayMirrorState::default();
+        for item in arr {
+            let JsonVal::Object(fields) = item else {
+                return Err("freebay mirror feed entry is not a JSON object".to_string());
+            };
+            let artifact = parse_and_verify_freebay_artifact_fields(fields)?;
+            state
+                .push_verified(artifact)
+                .map_err(|(_, msg)| format!("load freebay mirror feed entry rejected: {msg}"))?;
+        }
+        Ok(state)
+    }
+
+    fn snapshot_json(&self) -> String {
+        format!(
+            "{{\"schema\":\"mastercoin-freebay-mirror-v1\",\"artifacts\":[{}]}}",
+            self.entries.join(",")
+        )
+    }
+}
+
+fn save_freebay_feed_atomic(path: &Path, json: &str) -> Result<(), String> {
+    if json.len() > MAX_FREEBAY_FEED_FILE_BYTES {
+        return Err(format!(
+            "freebay mirror snapshot ({} bytes) exceeds {MAX_FREEBAY_FEED_FILE_BYTES} byte cap",
+            json.len()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create mirror dir: {e}"))?;
+        }
+    }
+    let mut rnd = [0u8; 8];
+    fill_os_random(&mut rnd)?;
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("freebay-mirror.json"),
+        std::process::id(),
+        hex::encode(&rnd),
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp freebay mirror file: {e}"))?;
+    if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write temp freebay mirror file: {e}"));
+    }
+    drop(f);
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename freebay mirror file: {e}")
+    })
+}
+
+/// Loopback-bound Zero-Search-Leakage Freebay P2P Mirror HTTP server.
+pub struct FreebayMirrorServer {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FreebayMirrorServer {
+    /// Start an in-memory Freebay mirror bound strictly to a loopback `SocketAddr`.
+    pub fn bind_in_memory(bind_addr: SocketAddr) -> Result<Self, String> {
+        Self::bind(bind_addr, None)
+    }
+
+    /// Start a Freebay mirror bound strictly to loopback (`127.0.0.1` / `::1`), optionally
+    /// loading and atomically persisting its append-only verified feed at `persist_path`.
+    pub fn bind(bind_addr: SocketAddr, persist_path: Option<PathBuf>) -> Result<Self, String> {
+        if !bind_addr.ip().is_loopback() {
+            return Err(format!(
+                "refusing non-loopback Freebay mirror bind '{bind_addr}'; bind to 127.0.0.1 or ::1 (expose via Tor HiddenServicePort)"
+            ));
+        }
+
+        let initial_state = match persist_path.as_ref() {
+            Some(p) => match File::open(p) {
+                Ok(f) => FreebayMirrorState::load_from_file(f)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => FreebayMirrorState::default(),
+                Err(e) => return Err(format!("open freebay mirror feed '{}': {e}", p.display())),
+            },
+            None => FreebayMirrorState::default(),
+        };
+
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| format!("bind freebay mirror {bind_addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("freebay mirror local_addr: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("freebay mirror set_nonblocking: {e}"))?;
+
+        let state = Arc::new(Mutex::new(initial_state));
+        let persist_lock = Arc::new(Mutex::new(()));
+        let persist_path = persist_path.map(Arc::new);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_FREEBAY_CONCURRENT_CONNS {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                            let mut s = stream;
+                            let _ = write_http_json(
+                                &mut s,
+                                503,
+                                "Service Unavailable",
+                                "{\"ok\":false,\"error\":\"mirror busy\"}",
+                            );
+                            continue;
+                        }
+                        let st = Arc::clone(&state);
+                        let pl = Arc::clone(&persist_lock);
+                        let pp = persist_path.clone();
+                        let ac = Arc::clone(&active_conns);
+                        let _ = thread::spawn(move || {
+                            let _guard = ConnGuard(ac);
+                            handle_freebay_mirror_conn(
+                                stream,
+                                &st,
+                                &pl,
+                                pp.as_deref().map(PathBuf::as_path),
+                            );
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Block until stopped (used by `mastercoin-freebay mirror-serve`).
+    pub fn wait(mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Gracefully stop the accept loop and join the listener thread.
+    pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for FreebayMirrorServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_strict_usize(s: &str) -> Result<usize, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid unsigned integer".to_string());
+    }
+    s.parse::<usize>()
+        .map_err(|_| "unsigned integer overflow".to_string())
+}
+
+fn parse_strict_u64(s: &str) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid unsigned integer".to_string());
+    }
+    s.parse::<u64>()
+        .map_err(|_| "unsigned integer overflow".to_string())
+}
+
+fn remaining_until(deadline: Instant) -> Result<Duration, (u16, String)> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| (408, "request deadline exceeded".to_string()))
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<HttpRequest, (u16, String)> {
+    let max_header_buf = MAX_FREEBAY_HTTP_HEADER_BYTES + 4;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = find_crlfcrlf(&buf) {
+            if pos > MAX_FREEBAY_HTTP_HEADER_BYTES {
+                return Err((431, "HTTP headers exceed cap".to_string()));
+            }
+            break pos;
+        }
+        if buf.len() >= max_header_buf {
+            return Err((431, "HTTP headers exceed cap".to_string()));
+        }
+        let rem = remaining_until(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        let max_read = (max_header_buf - buf.len()).min(tmp.len());
+        let n = stream
+            .read(&mut tmp[..max_read])
+            .map_err(|e| (400, format!("read request: {e}")))?;
+        if n == 0 {
+            return Err((400, "unexpected EOF reading HTTP headers".to_string()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let header_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| (400, "non-UTF-8 HTTP headers".to_string()))?;
+    let mut lines = header_str.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or_else(|| (400, "empty HTTP request".to_string()))?;
+    let mut parts = req_line.split(' ');
+    let method = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, "missing HTTP method".to_string()))?
+        .to_string();
+    let target = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (400, "missing HTTP target".to_string()))?
+        .to_string();
+    let version = parts
+        .next()
+        .ok_or_else(|| (400, "missing HTTP version".to_string()))?;
+    if parts.next().is_some() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return Err((400, "invalid HTTP request line".to_string()));
+    }
+
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, val) = line
+            .split_once(':')
+            .ok_or_else(|| (400, "malformed HTTP header".to_string()))?;
+        let lname = name.trim().to_ascii_lowercase();
+        let vtrim = val.trim();
+        if lname == "transfer-encoding" {
+            return Err((400, "Transfer-Encoding is not supported".to_string()));
+        }
+        if lname == "content-length" {
+            if content_length.is_some() {
+                return Err((400, "duplicate Content-Length header".to_string()));
+            }
+            let len = parse_strict_usize(vtrim)
+                .map_err(|_| (400, "invalid Content-Length".to_string()))?;
+            if len > MAX_FREEBAY_REQUEST_BODY_BYTES {
+                return Err((
+                    413,
+                    format!(
+                        "request body exceeds {MAX_FREEBAY_REQUEST_BODY_BYTES} byte cap"
+                    ),
+                ));
+            }
+            content_length = Some(len);
+        }
+    }
+
+    let want_len = content_length.unwrap_or(0);
+    let body_start = header_end + 4;
+    let mut body = Vec::with_capacity(want_len);
+    if buf.len() > body_start {
+        let extra = &buf[body_start..];
+        let copy_n = extra.len().min(want_len);
+        body.extend_from_slice(&extra[..copy_n]);
+    }
+    let mut chunk = [0u8; 4096];
+    while body.len() < want_len {
+        let rem = remaining_until(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        let need = (want_len - body.len()).min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..need])
+            .map_err(|e| (400, format!("read request body: {e}")))?;
+        if n == 0 {
+            return Err((400, "truncated HTTP request body".to_string()));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+
+    Ok(HttpRequest {
+        method,
+        target,
+        body,
+    })
+}
+
+fn write_http_json(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> Result<(), String> {
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{}",
+        status,
+        reason,
+        body.len(),
+        body
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write response: {e}"))?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn parse_freebay_feed_query(query: Option<&str>) -> Result<(u64, usize), String> {
+    let mut since: Option<u64> = None;
+    let mut limit: Option<usize> = None;
+    if let Some(q) = query {
+        if !q.is_empty() {
+            for pair in q.split('&') {
+                let (k, v) = pair
+                    .split_once('=')
+                    .ok_or_else(|| "malformed query parameter".to_string())?;
+                match k {
+                    "since" => {
+                        if since.is_some() {
+                            return Err("duplicate 'since' parameter".to_string());
+                        }
+                        since = Some(
+                            parse_strict_u64(v)
+                                .map_err(|_| "invalid 'since' parameter".to_string())?,
+                        );
+                    }
+                    "limit" => {
+                        if limit.is_some() {
+                            return Err("duplicate 'limit' parameter".to_string());
+                        }
+                        let parsed = parse_strict_usize(v)
+                            .map_err(|_| "invalid 'limit' parameter".to_string())?;
+                        if parsed == 0 || parsed > MAX_FREEBAY_FEED_LIMIT {
+                            return Err(format!(
+                                "'limit' must be in 1..={MAX_FREEBAY_FEED_LIMIT}"
+                            ));
+                        }
+                        limit = Some(parsed);
+                    }
+                    // Privacy invariant: reject any search keyword / target pubkey query param!
+                    _ => return Err("unsupported query parameter (mirror accepts only since & limit)".to_string()),
+                }
+            }
+        }
+    }
+    Ok((since.unwrap_or(0), limit.unwrap_or(DEFAULT_FREEBAY_FEED_LIMIT)))
+}
+
+fn handle_freebay_mirror_conn(
+    mut stream: TcpStream,
+    state: &Mutex<FreebayMirrorState>,
+    persist_lock: &Mutex<()>,
+    persist_path: Option<&Path>,
+) {
+    let deadline = Instant::now() + SERVER_IO_TIMEOUT;
+    let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
+
+    let req = match read_http_request(&mut stream, deadline) {
+        Ok(r) => r,
+        Err((code, msg)) => {
+            let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&msg));
+            let _ = write_http_json(&mut stream, code, status_reason(code), &body);
+            return;
+        }
+    };
+
+    let (path, query) = match req.target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (req.target.as_str(), None),
+    };
+
+    let (status, resp_body) = match (req.method.as_str(), path) {
+        ("GET", "/freebay/health") => {
+            if query.is_some() {
+                (
+                    400,
+                    "{\"ok\":false,\"error\":\"unexpected query parameters\"}".to_string(),
+                )
+            } else {
+                match state.lock() {
+                    Ok(guard) => {
+                        let feed_len = guard.entries.len();
+                        drop(guard);
+                        (
+                            200,
+                            format!(
+                                "{{\"ok\":true,\"feed_len\":{},\"max_feed_items\":{}}}",
+                                feed_len, MAX_FREEBAY_FEED_ITEMS
+                            ),
+                        )
+                    }
+                    Err(_) => (
+                        500,
+                        "{\"ok\":false,\"error\":\"mirror state lock poisoned\"}".to_string(),
+                    ),
+                }
+            }
+        }
+        ("GET", "/freebay/feed") => match parse_freebay_feed_query(query) {
+            Err(e) => (
+                400,
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e)),
+            ),
+            Ok((since, limit)) => match state.lock() {
+                Ok(guard) => {
+                    let total = guard.entries.len() as u64;
+                    let start = usize::try_from(since)
+                        .unwrap_or(guard.entries.len())
+                        .min(guard.entries.len());
+                    let end = start.saturating_add(limit).min(guard.entries.len());
+                    let slice = guard.entries[start..end].join(",");
+                    drop(guard);
+                    (
+                        200,
+                        format!(
+                            "{{\"ok\":true,\"since\":{},\"next_since\":{},\"total\":{},\"artifacts\":[{}]}}",
+                            since, end as u64, total, slice
+                        ),
+                    )
+                }
+                Err(_) => (
+                    500,
+                    "{\"ok\":false,\"error\":\"mirror state lock poisoned\"}".to_string(),
+                ),
+            },
+        },
+        ("POST", "/freebay/submit") => {
+            if query.is_some() {
+                (
+                    400,
+                    "{\"ok\":false,\"error\":\"unexpected query parameters\"}".to_string(),
+                )
+            } else {
+                let body_str = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "{\"ok\":false,\"error\":\"request body must be UTF-8\"}",
+                        );
+                        return;
+                    }
+                };
+                if body_str.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
+                    let body = format!(
+                        "{{\"ok\":false,\"error\":\"artifact JSON exceeds {} byte cap\"}}",
+                        MAX_FREEBAY_ARTIFACT_JSON_BYTES
+                    );
+                    let _ = write_http_json(&mut stream, 413, "Payload Too Large", &body);
+                    return;
+                }
+                // Verify JSON & cryptography BEFORE taking state lock!
+                let verified = match FreebayFeedArtifact::from_verified_json(body_str) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
+                        let _ = write_http_json(&mut stream, 400, "Bad Request", &body);
+                        return;
+                    }
+                };
+
+                let submit_res: Result<(u64, usize), (u16, String)> =
+                    if let Some(path) = persist_path {
+                        match persist_lock.lock() {
+                            Err(_) => Err((500, "mirror persist lock poisoned".to_string())),
+                            Ok(_io_guard) => {
+                                let pushed = match state.lock() {
+                                    Ok(mut guard) => guard.push_verified(verified).map(
+                                        |(seq, total, undo)| {
+                                            (seq, total, undo, guard.snapshot_json())
+                                        },
+                                    ),
+                                    Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+                                };
+                                match pushed {
+                                    Ok((seq, total, undo, snap)) => {
+                                        if let Err(e) = save_freebay_feed_atomic(path, &snap) {
+                                            if let Ok(mut guard) = state.lock() {
+                                                guard.rollback_last(undo);
+                                            }
+                                            Err((
+                                                500,
+                                                format!("persist freebay mirror feed failed: {e}"),
+                                            ))
+                                        } else {
+                                            Ok((seq, total))
+                                        }
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                        }
+                    } else {
+                        match state.lock() {
+                            Ok(mut guard) => guard
+                                .push_verified(verified)
+                                .map(|(seq, total, _undo)| (seq, total)),
+                            Err(_) => Err((500, "mirror state lock poisoned".to_string())),
+                        }
+                    };
+
+                match submit_res {
+                    Ok((seq, total)) => (
+                        200,
+                        format!("{{\"ok\":true,\"seq\":{},\"total\":{}}}", seq, total),
+                    ),
+                    Err((code, msg)) => (
+                        code,
+                        format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&msg)),
+                    ),
+                }
+            }
+        }
+        (_, "/freebay/health" | "/freebay/feed" | "/freebay/submit") => (
+            405,
+            "{\"ok\":false,\"error\":\"method not allowed\"}".to_string(),
+        ),
+        _ => (404, "{\"ok\":false,\"error\":\"not found\"}".to_string()),
+    };
+
+    let _ = write_http_json(&mut stream, status, status_reason(status), &resp_body);
+}
+
+// ---------------------------------------------------------------------------
+// Tor-Aware Freebay Mirror Client & Directory Sync
+// ---------------------------------------------------------------------------
+
+/// Single verified page fetched from `GET /freebay/feed`.
+#[derive(Debug, Clone)]
+pub struct FreebayFeedPage {
+    pub since: u64,
+    pub next_since: u64,
+    pub total: u64,
+    pub verified_artifacts: Vec<FreebayFeedArtifact>,
+    pub rejected_count: usize,
+    pub errors: Vec<String>,
+}
+
+/// Summary report returned by [`sync_mirror_into_directory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreebaySyncReport {
+    pub fetched: usize,
+    pub listings_accepted: usize,
+    pub state_updates_applied: usize,
+    pub provenance_accepted: usize,
+    pub bids_observed: usize,
+    pub acceptances_observed: usize,
+    pub legal_holds_active: usize,
+    pub rejected: usize,
+    pub next_since: u64,
+    pub total: u64,
+    pub errors: Vec<String>,
+}
+
+impl FreebaySyncReport {
+    pub fn to_json(&self) -> String {
+        let errs: Vec<String> = self
+            .errors
+            .iter()
+            .take(16)
+            .map(|e| format!("\"{}\"", escape_json(e)))
+            .collect();
+        format!(
+            "{{\"ok\":true,\"fetched\":{},\"listings_accepted\":{},\"state_updates_applied\":{},\"provenance_accepted\":{},\"bids_observed\":{},\"acceptances_observed\":{},\"legal_holds_active\":{},\"rejected\":{},\"next_since\":{},\"total\":{},\"errors\":[{}]}}",
+            self.fetched,
+            self.listings_accepted,
+            self.state_updates_applied,
+            self.provenance_accepted,
+            self.bids_observed,
+            self.acceptances_observed,
+            self.legal_holds_active,
+            self.rejected,
+            self.next_since,
+            self.total,
+            errs.join(",")
+        )
+    }
+}
+
+/// Tor-aware Freebay mirror client enforcing RFC 7686 `.onion` fail-closed routing via loopback
+/// SOCKS5 (`ATYP = 0x03`) and local cryptographic verification of every feed entry.
+#[derive(Debug, Clone)]
+pub struct FreebayMirrorClient {
+    host: String,
+    port: u16,
+    socks5_proxy: Option<SocketAddr>,
+}
+
+impl FreebayMirrorClient {
+    pub fn new(mirror_addr: &str, socks5_proxy: Option<SocketAddr>) -> Result<Self, String> {
+        let (host, port) = parse_host_port(mirror_addr)?;
+        if let Some(proxy) = socks5_proxy {
+            if !proxy.ip().is_loopback() {
+                return Err(format!(
+                    "refusing non-loopback SOCKS5 proxy '{proxy}'; bind Tor SOCKS5 on 127.0.0.1 or ::1"
+                ));
+            }
+        }
+        if is_onion_host(&host) && socks5_proxy.is_none() {
+            return Err(format!(
+                "refusing clearnet connection to .onion mirror '{host}:{port}' without --socks5 proxy (RFC 7686 fail-closed)"
+            ));
+        }
+        Ok(Self {
+            host,
+            port,
+            socks5_proxy,
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn canonical_key(&self) -> String {
+        if let Ok(ip6) = self.host.parse::<Ipv6Addr>() {
+            format!("[{ip6}]:{}", self.port)
+        } else {
+            format!(
+                "{}:{}",
+                self.host.trim_end_matches('.').to_ascii_lowercase(),
+                self.port
+            )
+        }
+    }
+
+    fn connect(&self) -> Result<TcpStream, String> {
+        let stream = if let Some(proxy) = self.socks5_proxy {
+            connect_via_socks5(proxy, &self.host, self.port)?
+        } else {
+            if is_onion_host(&self.host) {
+                return Err("refusing clearnet DNS lookup for .onion host".to_string());
+            }
+            if let Ok(ip) = self.host.parse::<std::net::IpAddr>() {
+                let addr = SocketAddr::new(ip, self.port);
+                TcpStream::connect_timeout(&addr, CLIENT_IO_TIMEOUT)
+                    .map_err(|e| format!("connect freebay mirror {addr}: {e}"))?
+            } else {
+                let mut addrs = (self.host.as_str(), self.port)
+                    .to_socket_addrs()
+                    .map_err(|e| {
+                        format!(
+                            "resolve freebay mirror '{}:{}': {e}",
+                            self.host, self.port
+                        )
+                    })?;
+                let first = addrs
+                    .next()
+                    .ok_or_else(|| format!("no address resolved for '{}'", self.host))?;
+                TcpStream::connect_timeout(&first, CLIENT_IO_TIMEOUT)
+                    .map_err(|e| format!("connect freebay mirror {first}: {e}"))?
+            }
+        };
+        stream
+            .set_read_timeout(Some(CLIENT_IO_TIMEOUT))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(CLIENT_IO_TIMEOUT))
+            .map_err(|e| format!("set_write_timeout: {e}"))?;
+        Ok(stream)
+    }
+
+    fn http_request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&str>,
+    ) -> Result<(u16, String), String> {
+        let deadline = Instant::now() + CLIENT_IO_TIMEOUT;
+        let mut stream = self.connect()?;
+        let host_header = if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+        let req = match body {
+            Some(b) => format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                method,
+                path_and_query,
+                host_header,
+                b.len(),
+                b
+            ),
+            None => format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                method, path_and_query, host_header
+            ),
+        };
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("send HTTP request: {e}"))?;
+
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| "freebay mirror HTTP response deadline exceeded".to_string())?;
+            let _ = stream.set_read_timeout(Some(rem));
+            let cap_left = (MAX_FREEBAY_RESPONSE_BYTES + 1).saturating_sub(raw.len());
+            if cap_left == 0 {
+                break;
+            }
+            let to_read = cap_left.min(chunk.len());
+            let n = stream
+                .read(&mut chunk[..to_read])
+                .map_err(|e| format!("read HTTP response: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        if raw.len() > MAX_FREEBAY_RESPONSE_BYTES {
+            return Err(format!(
+                "freebay mirror HTTP response exceeds {MAX_FREEBAY_RESPONSE_BYTES} byte cap"
+            ));
+        }
+
+        let header_end = find_crlfcrlf(&raw)
+            .ok_or_else(|| "malformed HTTP response (missing header end)".to_string())?;
+        let head_str = std::str::from_utf8(&raw[..header_end])
+            .map_err(|_| "non-UTF-8 HTTP response headers".to_string())?;
+        let mut lines = head_str.split("\r\n");
+        let status_line = lines
+            .next()
+            .ok_or_else(|| "empty HTTP response".to_string())?;
+        let mut sp = status_line.split(' ');
+        let proto = sp.next().ok_or("missing HTTP response version")?;
+        if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
+            return Err("unsupported HTTP response version".to_string());
+        }
+        let code_str = sp.next().ok_or("missing HTTP status code")?;
+        if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid HTTP status code".to_string());
+        }
+        let status = code_str
+            .parse::<u16>()
+            .map_err(|_| "invalid HTTP status code".to_string())?;
+
+        let mut expected_len: Option<usize> = None;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                let lname = name.trim().to_ascii_lowercase();
+                if lname == "transfer-encoding" {
+                    return Err("chunked Transfer-Encoding responses are not supported".to_string());
+                }
+                if lname == "content-length" {
+                    if expected_len.is_some() {
+                        return Err("duplicate Content-Length in response".to_string());
+                    }
+                    expected_len = Some(
+                        parse_strict_usize(val.trim())
+                            .map_err(|_| "invalid response Content-Length".to_string())?,
+                    );
+                }
+            }
+        }
+
+        let body_bytes = &raw[header_end + 4..];
+        if let Some(len) = expected_len {
+            if body_bytes.len() != len {
+                return Err(format!(
+                    "HTTP response length mismatch (got {}, expected {len})",
+                    body_bytes.len()
+                ));
+            }
+        }
+        let body_text = String::from_utf8(body_bytes.to_vec())
+            .map_err(|_| "non-UTF-8 HTTP response body".to_string())?;
+        Ok((status, body_text))
+    }
+
+    /// Query `GET /freebay/health` and return `(feed_len, max_feed_items)`.
+    pub fn health(&self) -> Result<(u64, u64), String> {
+        let (status, body) = self.http_request("GET", "/freebay/health", None)?;
+        let root = parse_json_root_object(&body)?;
+        if status != 200 || field_unique_bool(&root, "ok")? != Some(true) {
+            let err = field_unique_str(&root, "error")?.unwrap_or("mirror health check failed");
+            return Err(format!("mirror error (HTTP {status}): {err}"));
+        }
+        let feed_len = field_unique_u64(&root, "feed_len")?.ok_or("missing feed_len")?;
+        let max_items =
+            field_unique_u64(&root, "max_feed_items")?.ok_or("missing max_feed_items")?;
+        Ok((feed_len, max_items))
+    }
+
+    /// Submit a locally verified [`FreebayFeedArtifact`] to `POST /freebay/submit`.
+    pub fn submit_artifact(&self, artifact: &FreebayFeedArtifact) -> Result<u64, String> {
+        match self.submit_artifact_status(artifact)? {
+            SubmitOutcome::Accepted { seq } => Ok(seq),
+            SubmitOutcome::Duplicate => {
+                Err("mirror submit failed (HTTP 409): duplicate artifact".to_string())
+            }
+        }
+    }
+
+    /// Submit a locally verified [`FreebayFeedArtifact`] to `POST /freebay/submit`, returning
+    /// [`SubmitOutcome::Duplicate`] on HTTP 409 duplicate conflict.
+    pub fn submit_artifact_status(
+        &self,
+        artifact: &FreebayFeedArtifact,
+    ) -> Result<SubmitOutcome, String> {
+        artifact.verify()?;
+        let payload = artifact.to_json();
+        if payload.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
+            return Err(format!(
+                "artifact JSON ({} bytes) exceeds {MAX_FREEBAY_ARTIFACT_JSON_BYTES} byte cap",
+                payload.len()
+            ));
+        }
+        let (status, body) = self.http_request("POST", "/freebay/submit", Some(&payload))?;
+        let root = parse_json_root_object(&body)?;
+        if status == 409 {
+            if field_unique_bool(&root, "ok")? == Some(false) {
+                if let Some(err) = field_unique_str(&root, "error")? {
+                    if err.to_ascii_lowercase().contains("duplicate") {
+                        return Ok(SubmitOutcome::Duplicate);
+                    }
+                }
+            }
+            let err = field_unique_str(&root, "error")?.unwrap_or("HTTP 409 conflict");
+            return Err(format!("mirror submit failed (HTTP 409): {err}"));
+        }
+        if status != 200 || field_unique_bool(&root, "ok")? != Some(true) {
+            let err = field_unique_str(&root, "error")?.unwrap_or("mirror submit rejected");
+            return Err(format!("mirror submit failed (HTTP {status}): {err}"));
+        }
+        let seq = field_unique_u64(&root, "seq")?
+            .ok_or_else(|| "missing 'seq' in mirror response".to_string())?;
+        Ok(SubmitOutcome::Accepted { seq })
+    }
+
+    /// Fetch a single incremental page from `GET /freebay/feed?since=<since>&limit=<limit>`,
+    /// cryptographically verifying every returned artifact before returning it.
+    pub fn fetch_feed(&self, since: u64, limit: usize) -> Result<FreebayFeedPage, String> {
+        let clamped_limit = limit.clamp(1, MAX_FREEBAY_FEED_LIMIT);
+        let path = format!("/freebay/feed?since={since}&limit={clamped_limit}");
+        let (status, body) = self.http_request("GET", &path, None)?;
+        let root = parse_json_root_object(&body)?;
+        if status != 200 || field_unique_bool(&root, "ok")? != Some(true) {
+            let err = field_unique_str(&root, "error")?.unwrap_or("mirror feed fetch failed");
+            return Err(format!("mirror feed failed (HTTP {status}): {err}"));
+        }
+        let next_since = field_unique_u64(&root, "next_since")?.ok_or("missing next_since")?;
+        let total = field_unique_u64(&root, "total")?.ok_or("missing total")?;
+        if next_since > total {
+            return Err("malicious mirror returned next_since > total".to_string());
+        }
+        let arr = field_unique_array(&root, "artifacts")?
+            .ok_or_else(|| "missing 'artifacts' array in feed response".to_string())?;
+        if arr.len() > MAX_FREEBAY_FEED_LIMIT {
+            return Err(format!(
+                "mirror returned {} artifacts exceeding {MAX_FREEBAY_FEED_LIMIT} page cap",
+                arr.len()
+            ));
+        }
+
+        let mut verified_artifacts = Vec::with_capacity(arr.len());
+        let mut rejected_count = 0usize;
+        let mut errors = Vec::new();
+        for (idx, item) in arr.iter().enumerate() {
+            match item {
+                JsonVal::Object(fields) => match parse_and_verify_freebay_artifact_fields(fields) {
+                    Ok(art) => verified_artifacts.push(art),
+                    Err(e) => {
+                        rejected_count += 1;
+                        if errors.len() < 16 {
+                            errors.push(format!("seq {}: {e}", since.saturating_add(idx as u64)));
+                        }
+                    }
+                },
+                _ => {
+                    rejected_count += 1;
+                    if errors.len() < 16 {
+                        errors.push(format!(
+                            "seq {}: feed entry is not a JSON object",
+                            since.saturating_add(idx as u64)
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(FreebayFeedPage {
+            since,
+            next_since,
+            total,
+            verified_artifacts,
+            rejected_count,
+            errors,
+        })
+    }
+}
+
+fn is_authorized_provenance_issuer(
+    issuer_pubkey: &[u8; 33],
+    listing: &SignedFreebayListing,
+    wot: &WotGraph,
+) -> Result<(), String> {
+    let revoked_as_arbiter = wot
+        .evaluate(*issuer_pubkey, WotRole::Arbiter)
+        .map(|e| e.verdict == TrustVerdict::Revoked)
+        .unwrap_or(true);
+    let revoked_as_seller = wot
+        .evaluate(*issuer_pubkey, WotRole::Seller)
+        .map(|e| e.verdict == TrustVerdict::Revoked)
+        .unwrap_or(true);
+    if revoked_as_arbiter || revoked_as_seller {
+        return Err("DCAN provenance issuer_pubkey is actively revoked in Web of Trust".to_string());
+    }
+
+    if issuer_pubkey == &listing.seller_pubkey {
+        return Ok(());
+    }
+    if listing
+        .advertised_arbiter()
+        .is_some_and(|arb| &arb.arbiter_pubkey == issuer_pubkey)
+    {
+        return Ok(());
+    }
+    let trusted_arbiter = wot
+        .evaluate(*issuer_pubkey, WotRole::Arbiter)
+        .map(|e| e.verdict == TrustVerdict::Trusted)
+        .unwrap_or(false);
+    let trusted_seller = wot
+        .evaluate(*issuer_pubkey, WotRole::Seller)
+        .map(|e| e.verdict == TrustVerdict::Trusted)
+        .unwrap_or(false);
+    if trusted_arbiter || trusted_seller {
+        return Ok(());
+    }
+
+    Err(
+        "DCAN provenance issuer_pubkey is not listing seller, advertised arbiter, or WoT-trusted authority"
+            .to_string(),
+    )
+}
+
+/// Incrementally page through `GET /freebay/feed?since=<since_seq>` without leaking any search
+/// keywords or pubkeys, verifying & applying `Listing`s, `StateUpdate`s, and `DcanProvenance`
+/// proofs while automatically fencing/blocking any listing whose latest verified `DcanProvenance`
+/// has `active_legal_hold == true`.
+pub fn sync_mirror_into_directory(
+    client: &FreebayMirrorClient,
+    since_seq: u64,
+    directory: &mut FreebayDirectory,
+    provenance_map: &mut BTreeMap<[u8; 32], FreebayDcanProvenanceProof>,
+    wot: &WotGraph,
+    now_unix: u64,
+) -> Result<FreebaySyncReport, String> {
+    let mut cur_since = since_seq;
+    let mut fetched = 0usize;
+    let mut rejected = 0usize;
+    let mut total = since_seq;
+    let mut max_seen_total: Option<u64> = None;
+    let mut reached_tip = false;
+    let mut errors = Vec::new();
+    let mut staged_artifacts: Vec<FreebayFeedArtifact> = Vec::new();
+
+    for page_idx in 0..MAX_FREEBAY_SYNC_PAGES {
+        let page = client.fetch_feed(cur_since, DEFAULT_FREEBAY_FEED_LIMIT)?;
+        if let Some(prev_max) = max_seen_total {
+            if page.total < prev_max {
+                return Err(format!(
+                    "malicious mirror rolled back feed total mid-sync ({} < {prev_max})",
+                    page.total
+                ));
+            }
+            if page.next_since < cur_since {
+                return Err(format!(
+                    "malicious mirror rewound next_since cursor mid-sync ({} < {cur_since})",
+                    page.next_since
+                ));
+            }
+        } else if page_idx == 0 && page.total >= cur_since && page.next_since < cur_since {
+            return Err(format!(
+                "malicious mirror rewound next_since cursor ({} < {cur_since})",
+                page.next_since
+            ));
+        }
+        max_seen_total = Some(max_seen_total.map_or(page.total, |m| m.max(page.total)));
+        total = page.total;
+        fetched = fetched
+            .saturating_add(page.verified_artifacts.len())
+            .saturating_add(page.rejected_count);
+        rejected = rejected.saturating_add(page.rejected_count);
+        for e in page.errors {
+            if errors.len() < 16 {
+                errors.push(e);
+            }
+        }
+        staged_artifacts.extend(page.verified_artifacts);
+
+        if page.next_since >= page.total {
+            cur_since = page.next_since;
+            reached_tip = true;
+            break;
+        }
+        if page.next_since <= cur_since {
+            return Err(
+                "malicious mirror returned non-advancing next_since pagination cursor".to_string(),
+            );
+        }
+        cur_since = page.next_since;
+    }
+
+    if !reached_tip {
+        return Err(format!(
+            "freebay mirror sync exceeded {MAX_FREEBAY_SYNC_PAGES} page cap before reaching feed total ({cur_since} < {total})"
+        ));
+    }
+
+    let mut listings_accepted = 0usize;
+    let mut state_updates_applied = 0usize;
+    let mut provenance_accepted = 0usize;
+    let mut bids_observed = 0usize;
+    let mut acceptances_observed = 0usize;
+
+    // Pass 1: ingest all `Listing` artifacts from the synced pages first so out-of-order
+    // `StateUpdate` or `DcanProvenance` items within the same sync window find their listing.
+    let mut non_listing_artifacts: Vec<FreebayFeedArtifact> = Vec::new();
+    for art in staged_artifacts {
+        match art {
+            FreebayFeedArtifact::Listing(listing) => {
+                let lid = listing.listing_id;
+                match directory.ingest_listing(listing, wot, now_unix) {
+                    Ok(()) => {
+                        listings_accepted += 1;
+                        if let Some(existing_prov) = provenance_map.get(&lid) {
+                            directory
+                                .set_legal_hold_fence(lid, existing_prov.claim.active_legal_hold);
+                        }
+                    }
+                    Err(e) => {
+                        rejected += 1;
+                        if errors.len() < 16 {
+                            errors.push(e);
+                        }
+                    }
+                }
+            }
+            other => non_listing_artifacts.push(other),
+        }
+    }
+
+    // Pass 2: apply `StateUpdate`s, `DcanProvenance` proofs, `Bid`s, and `Acceptance`s in exact feed order.
+    for art in non_listing_artifacts {
+        match art {
+            FreebayFeedArtifact::Listing(_) => unreachable!(),
+            FreebayFeedArtifact::StateUpdate(upd) => match directory.apply_state_update(upd) {
+                Ok(StateUpdateOutcome::Applied) => state_updates_applied += 1,
+                Ok(StateUpdateOutcome::Superseded | StateUpdateOutcome::Duplicate) => {}
+                Err(e) => {
+                    rejected += 1;
+                    if errors.len() < 16 {
+                        errors.push(e);
+                    }
+                }
+            },
+            FreebayFeedArtifact::DcanProvenance(proof) => {
+                let res: Result<bool, String> = (|| {
+                    let listing = directory
+                        .get_listing(&proof.claim.listing_id)
+                        .ok_or_else(|| {
+                            "unknown listing_id in FreebayDirectory for DcanProvenance".to_string()
+                        })?;
+                    verify_freebay_dcan_provenance_proof(&proof, Some(listing))?;
+                    is_authorized_provenance_issuer(&proof.claim.issuer_pubkey, listing, wot)?;
+                    let new_anchor = decode_freebay_dcan_anchor(&proof.anchor_65_hex)?;
+                    let new_key = (new_anchor.epoch_seq, proof.claim.seq);
+                    let new_chain_hash = proof.claim.canonical_chain_hash_hex()?;
+
+                    if let Some(existing) = provenance_map.get(&proof.claim.listing_id) {
+                        if existing.claim.asset_vault_id != proof.claim.asset_vault_id {
+                            return Err(format!(
+                                "DcanProvenance asset_vault_id mismatch ('{}' != '{}')",
+                                proof.claim.asset_vault_id, existing.claim.asset_vault_id
+                            ));
+                        }
+                        let cur_anchor = decode_freebay_dcan_anchor(&existing.anchor_65_hex)?;
+                        let cur_key = (cur_anchor.epoch_seq, existing.claim.seq);
+                        if new_key < cur_key {
+                            return Ok(false);
+                        }
+                        let cur_chain_hash = existing.claim.canonical_chain_hash_hex()?;
+                        if new_key == cur_key {
+                            if proof.anchor_65_hex == existing.anchor_65_hex
+                                && new_chain_hash == cur_chain_hash
+                            {
+                                return Ok(false);
+                            }
+                            return Err(format!(
+                                "equivocating DcanProvenance rejected at epoch={} seq={}",
+                                new_anchor.epoch_seq, proof.claim.seq
+                            ));
+                        }
+                        if new_anchor.epoch_seq == cur_anchor.epoch_seq
+                            && proof.claim.seq == existing.claim.seq + 1
+                            && proof.claim.prev_chain_hash_hex != cur_chain_hash
+                        {
+                            return Err(
+                                "broken DcanProvenance prev_chain_hash_hex linkage within epoch"
+                                    .to_string(),
+                            );
+                        }
+                    }
+
+                    let lid = proof.claim.listing_id;
+                    let hold = proof.claim.active_legal_hold;
+                    directory.set_legal_hold_fence(lid, hold);
+                    provenance_map.insert(lid, proof);
+                    Ok(true)
+                })();
+
+                match res {
+                    Ok(true) => provenance_accepted += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        rejected += 1;
+                        if errors.len() < 16 {
+                            errors.push(e);
+                        }
+                    }
+                }
+            }
+            FreebayFeedArtifact::Bid(bid) => {
+                if let Some(listing) = directory.get_listing(&bid.listing_id) {
+                    if bid.seller_pubkey != listing.seller_pubkey {
+                        rejected += 1;
+                        if errors.len() < 16 {
+                            errors.push("bid seller_pubkey mismatches listing".to_string());
+                        }
+                    } else {
+                        bids_observed += 1;
+                    }
+                } else {
+                    rejected += 1;
+                    if errors.len() < 16 {
+                        errors.push("unknown listing_id for Bid".to_string());
+                    }
+                }
+            }
+            FreebayFeedArtifact::Acceptance(acc) => {
+                if let Some(listing) = directory.get_listing(&acc.listing_id) {
+                    match acc.verify_against_listing(listing) {
+                        Ok(()) => acceptances_observed += 1,
+                        Err(e) => {
+                            rejected += 1;
+                            if errors.len() < 16 {
+                                errors.push(e);
+                            }
+                        }
+                    }
+                } else {
+                    rejected += 1;
+                    if errors.len() < 16 {
+                        errors.push("unknown listing_id for Acceptance".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Prune any provenance_map entries whose listings were evicted/expired/revoked from `directory`,
+    // and ensure `directory` fence state matches `provenance_map` 1-to-1.
+    let stale_ids: Vec<[u8; 32]> = provenance_map
+        .keys()
+        .filter(|id| directory.get_listing(id).is_none())
+        .copied()
+        .collect();
+    for id in stale_ids {
+        provenance_map.remove(&id);
+    }
+    for (id, proof) in provenance_map.iter() {
+        directory.set_legal_hold_fence(*id, proof.claim.active_legal_hold);
+    }
+
+    let legal_holds_active = provenance_map
+        .values()
+        .filter(|p| p.claim.active_legal_hold)
+        .count();
+
+    Ok(FreebaySyncReport {
+        fetched,
+        listings_accepted,
+        state_updates_applied,
+        provenance_accepted,
+        bids_observed,
+        acceptances_observed,
+        legal_holds_active,
+        rejected,
+        next_since: cur_since,
+        total,
+        errors,
+    })
+}
+
+fn is_onion_host(host: &str) -> bool {
+    let norm = host.trim_end_matches('.').to_ascii_lowercase();
+    norm == "onion" || norm.ends_with(".onion")
+}
+
+fn parse_host_port(addr: &str) -> Result<(String, u16), String> {
+    let s = addr.trim();
+    if s.is_empty() {
+        return Err("mirror address cannot be empty".to_string());
+    }
+    let (host, port_str) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .ok_or_else(|| "IPv6 mirror address must use [host]:port format".to_string())?;
+        h.parse::<Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 address inside [...]".to_string())?;
+        (h, p)
+    } else {
+        let (h, p) = s
+            .rsplit_once(':')
+            .ok_or_else(|| "mirror address must be in host:port format".to_string())?;
+        if h.is_empty()
+            || h.len() > 253
+            || h.trim_end_matches('.').is_empty()
+            || h.starts_with('.')
+            || h.contains("..")
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return Err("invalid mirror hostname (ASCII alphanumeric, '-', '.' only)".to_string());
+        }
+        (h, p)
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid mirror port".to_string());
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| "invalid mirror port".to_string())?;
+    if port == 0 {
+        return Err("mirror port must be > 0".to_string());
+    }
+    Ok((host.to_string(), port))
+}
+
+/// Pure-Rust RFC 1928 SOCKS5 `CONNECT` using `ATYP = 0x03` (remote domain resolution so `.onion`
+/// hostnames never leak to clearnet DNS).
+fn connect_via_socks5(proxy: SocketAddr, host: &str, port: u16) -> Result<TcpStream, String> {
+    if host.is_empty() || host.len() > 255 {
+        return Err("SOCKS5 target host must be 1..=255 bytes".to_string());
+    }
+    let mut stream = TcpStream::connect_timeout(&proxy, CLIENT_IO_TIMEOUT)
+        .map_err(|e| format!("connect SOCKS5 proxy {proxy}: {e}"))?;
+    stream
+        .set_read_timeout(Some(CLIENT_IO_TIMEOUT))
+        .map_err(|e| format!("socks5 set_read_timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(CLIENT_IO_TIMEOUT))
+        .map_err(|e| format!("socks5 set_write_timeout: {e}"))?;
+
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .map_err(|e| format!("socks5 write greeting: {e}"))?;
+    let mut greet_resp = [0u8; 2];
+    stream
+        .read_exact(&mut greet_resp)
+        .map_err(|e| format!("socks5 read greeting: {e}"))?;
+    if greet_resp != [0x05, 0x00] {
+        return Err(format!("socks5 auth negotiation failed: {greet_resp:?}"));
+    }
+
+    let hb = host.as_bytes();
+    let mut req = Vec::with_capacity(7 + hb.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+    req.extend_from_slice(hb);
+    req.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("socks5 write connect: {e}"))?;
+
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|e| format!("socks5 read reply header: {e}"))?;
+    if head[0] != 0x05 || head[1] != 0x00 {
+        return Err(format!("socks5 connect rejected (rep=0x{:02x})", head[1]));
+    }
+    let drain_len = match head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut dlen = [0u8; 1];
+            stream
+                .read_exact(&mut dlen)
+                .map_err(|e| format!("socks5 read domain len: {e}"))?;
+            dlen[0] as usize + 2
+        }
+        other => return Err(format!("socks5 unknown ATYP 0x{other:02x}")),
+    };
+    let mut discard = vec![0u8; drain_len];
+    stream
+        .read_exact(&mut discard)
+        .map_err(|e| format!("socks5 read bound addr: {e}"))?;
+
+    Ok(stream)
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit & Adversarial Security Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::freebay::FreebaySearchQuery;
+    use crate::wot::{AttestationKind, WotAttestation};
+    use mastercoin_wire::ductor_anchor::DUCTOR_BATCH_PROFILE_V1;
+    use mastercoin_wire::script::MAX_OP_RETURN_RELAY;
+
+    fn test_sk(seed: u8, net: Network) -> SecretKey {
+        let mut raw = [0u8; 32];
+        raw[0] = 0x42;
+        raw[31] = seed;
+        SecretKey::from_bytes(raw, net).expect("valid test SecretKey")
+    }
+
+    fn make_buy_now_listing(
+        seller_sk: &SecretKey,
+        arbiter_pk: Option<[u8; 33]>,
+        title: &str,
+        created_at: u64,
+    ) -> SignedFreebayListing {
+        let seller_pk = seller_sk.compressed_pubkey();
+        let salt = sha256(title.as_bytes());
+        let listing_id =
+            SignedFreebayListing::derive_listing_id(&seller_pk, title, created_at, &salt);
+        let optional_arbiter = arbiter_pk.map(|arbiter_pubkey| AdvertisedEscrowTerms {
+            arbiter_pubkey,
+            timeout_blocks: 144,
+            arbiter_fee_bps: 50,
+        });
+        let mut listing = SignedFreebayListing {
+            version: FREEBAY_VERSION_V1,
+            listing_id,
+            seller_pubkey: seller_pk,
+            seller_receive_address: Address::p2pkh_from_pubkey(&seller_pk, Network::Regtest),
+            network: Network::Regtest,
+            title: title.to_string(),
+            category: FreebayCategory::Collectibles,
+            condition: ItemCondition::LikeNew,
+            summary: format!("Verified physical asset listing for {title}"),
+            media_sha256s: vec![sha256(b"photo-front"), sha256(b"photo-serial")],
+            settle_asset: "MSC".to_string(),
+            property_id: 1,
+            accepted_rails: vec!["omni-l1".to_string(), "escrow-2of3".to_string()],
+            ships_from_region: Some("US-CA".to_string()),
+            private_onion: Some(format!("{}.onion:18900", "a".repeat(56))),
+            kind: FreebayListingKind::BuyItNow {
+                price_atomic: 250_000_000,
+                quantity_available: 2,
+                optional_arbiter,
+                allow_best_offer: true,
+            },
+            created_at_unix: created_at,
+            expires_at_unix: created_at + 7 * 86_400,
+            signature: Vec::new(),
+        };
+        listing.sign(seller_sk).expect("sign listing");
+        listing
+    }
+
+    #[test]
+    fn multi_entry_dcan_provenance_log_seals_standard_l1_anchor_and_verifies_offline() {
+        let seller_sk = test_sk(1, Network::Regtest);
+        let inspector_sk = test_sk(2, Network::Regtest);
+        let title_ctrl_sk = test_sk(3, Network::Regtest);
+        let listing = make_buy_now_listing(
+            &seller_sk,
+            Some(title_ctrl_sk.compressed_pubkey()),
+            "1967 Vintage Mechanical Chronograph",
+            1_760_000_000,
+        );
+
+        let mut log = FreebayDcanProvenanceLog::new();
+        let vault_id = "VAULT-CHRONO-1967-001".to_string();
+
+        // Entry 0: TitleMinted
+        let h0 = log
+            .append_signed_claim(
+                &seller_sk,
+                vault_id.clone(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::TitleMinted,
+                "Original vault title deed minted with macro serial photos".to_string(),
+                sha256(b"deed-pdf-v1"),
+                false,
+                1_760_000_010,
+            )
+            .expect("append TitleMinted");
+
+        // Entry 1: InspectionPassed
+        let h1 = log
+            .append_signed_claim(
+                &inspector_sk,
+                vault_id.clone(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::InspectionPassed,
+                "Independent horological movement & authenticity inspection passed".to_string(),
+                sha256(b"inspection-report-v1"),
+                false,
+                1_760_000_020,
+            )
+            .expect("append InspectionPassed");
+        assert_eq!(log.claims()[1].prev_chain_hash_hex, h0);
+
+        // Entry 2: LegalHoldPlaced
+        let h2 = log
+            .append_signed_claim(
+                &title_ctrl_sk,
+                vault_id.clone(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Temporary customs lien review hold placed".to_string(),
+                sha256(b"lien-notice-v1"),
+                true,
+                1_760_000_030,
+            )
+            .expect("append LegalHoldPlaced");
+        assert_eq!(log.claims()[2].prev_chain_hash_hex, h1);
+
+        // Entry 3: LegalHoldReleased
+        let _h3 = log
+            .append_signed_claim(
+                &title_ctrl_sk,
+                vault_id,
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldReleased,
+                "Customs clearance verified; legal hold released".to_string(),
+                sha256(b"lien-release-v1"),
+                false,
+                1_760_000_040,
+            )
+            .expect("append LegalHoldReleased");
+        assert_eq!(log.claims()[3].prev_chain_hash_hex, h2);
+        assert_eq!(log.len(), 4);
+
+        // Seal into 65-byte Bitcoin L1 DCAN AnyData Type 200 anchor and verify <= 83-byte OP_RETURN
+        let anchor = log.seal_anchor(7).expect("seal DCAN L1 anchor");
+        assert_eq!(anchor.encode().unwrap().len(), DUCTOR_ANCHOR_LEN);
+        let script = anchor.to_op_return_script().expect("Class C OP_RETURN");
+        assert_eq!(script.len(), 75);
+        assert!(script.len() <= MAX_OP_RETURN_RELAY);
+        let roundtrip_anchor =
+            DuctorL1Anchor::from_op_return_script(&script).expect("decode OP_RETURN");
+        assert_eq!(roundtrip_anchor, anchor);
+
+        // Export and verify all 4 selective-disclosure proofs offline
+        for idx in 0..4 {
+            let proof = log.export_proof(7, idx).expect("export proof");
+            verify_freebay_dcan_provenance_proof(&proof, None).expect("offline verify");
+            verify_freebay_dcan_provenance_proof(&proof, Some(&listing))
+                .expect("offline verify bound to listing");
+            if idx == 2 {
+                // LegalHoldPlaced MUST fail closed for checkout!
+                assert!(ensure_provenance_clear_for_checkout(&proof, &listing).is_err());
+            } else {
+                ensure_provenance_clear_for_checkout(&proof, &listing)
+                    .expect("non-held proof must pass checkout fence");
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_dcan_forgery_every_tampered_field_fails_closed() {
+        let seller_sk = test_sk(11, Network::Regtest);
+        let issuer_sk = test_sk(12, Network::Regtest);
+        let other_seller_sk = test_sk(13, Network::Regtest);
+        let listing = make_buy_now_listing(&seller_sk, None, "Titanium Field Watch", 1_760_100_000);
+        let other_listing =
+            make_buy_now_listing(&other_seller_sk, None, "Decoy Watch", 1_760_100_000);
+
+        let mut log = FreebayDcanProvenanceLog::new();
+        log.append_signed_claim(
+            &issuer_sk,
+            "VAULT-TI-01".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::TitleMinted,
+            "Genesis vault mint".to_string(),
+            sha256(b"ev-0"),
+            false,
+            1_760_100_010,
+        )
+        .unwrap();
+        log.append_signed_claim(
+            &issuer_sk,
+            "VAULT-TI-01".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::InspectionPassed,
+            "Ultrasonic pressure test passed 200m".to_string(),
+            sha256(b"ev-1"),
+            false,
+            1_760_100_020,
+        )
+        .unwrap();
+
+        let base_proof = log.export_proof(1, 1).expect("valid base proof");
+        verify_freebay_dcan_provenance_proof(&base_proof, Some(&listing)).unwrap();
+
+        // 1. Mutate `summary` (both without re-signing AND even if colluding issuer re-signs after L1 anchor!)
+        let mut bad_summary = base_proof.clone();
+        bad_summary.claim.summary = "Tampered summary after L1 anchor".to_string();
+        assert!(verify_freebay_dcan_provenance_proof(&bad_summary, Some(&listing)).is_err());
+        bad_summary.claim.sign(&issuer_sk).unwrap();
+        assert!(
+            verify_freebay_dcan_provenance_proof(&bad_summary, Some(&listing)).is_err(),
+            "even re-signed post-anchor summary mutation MUST fail Merkle root check"
+        );
+
+        // 2. Mutate `event_kind`
+        let mut bad_event = base_proof.clone();
+        bad_event.claim.event_kind = FreebayProvenanceEventKind::WarrantyIssued;
+        assert!(verify_freebay_dcan_provenance_proof(&bad_event, Some(&listing)).is_err());
+        bad_event.claim.sign(&issuer_sk).unwrap();
+        assert!(verify_freebay_dcan_provenance_proof(&bad_event, Some(&listing)).is_err());
+
+        // 3. Mutate `evidence_sha256`
+        let mut bad_evidence = base_proof.clone();
+        bad_evidence.claim.evidence_sha256 = sha256(b"forged-pdf");
+        assert!(verify_freebay_dcan_provenance_proof(&bad_evidence, Some(&listing)).is_err());
+        bad_evidence.claim.sign(&issuer_sk).unwrap();
+        assert!(verify_freebay_dcan_provenance_proof(&bad_evidence, Some(&listing)).is_err());
+
+        // 4. Mutate `active_legal_hold` (and test LegalHoldPlaced with active_legal_hold == false invariant)
+        let mut bad_hold = base_proof.clone();
+        bad_hold.claim.active_legal_hold = true;
+        assert!(verify_freebay_dcan_provenance_proof(&bad_hold, Some(&listing)).is_err());
+        bad_hold.claim.sign(&issuer_sk).unwrap();
+        assert!(verify_freebay_dcan_provenance_proof(&bad_hold, Some(&listing)).is_err());
+        assert!(FreebayDcanProvenanceClaim::create_signed(
+            &issuer_sk,
+            0,
+            GENESIS_FREEBAY_DCAN_CHAIN_HASH.to_string(),
+            "VAULT-X".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::LegalHoldPlaced,
+            "Illegal false flag on hold".to_string(),
+            sha256(b"ev"),
+            false,
+            1_760_100_050,
+        )
+        .is_err());
+
+        // 5. Mutate `recorded_at_unix`
+        let mut bad_time = base_proof.clone();
+        bad_time.claim.recorded_at_unix += 1;
+        assert!(verify_freebay_dcan_provenance_proof(&bad_time, Some(&listing)).is_err());
+        bad_time.claim.sign(&issuer_sk).unwrap();
+        assert!(verify_freebay_dcan_provenance_proof(&bad_time, Some(&listing)).is_err());
+
+        // 6. Mutate `prev_chain_hash_hex` (flipped nibble, all-zero at seq>0, non-zero at seq==0)
+        let mut bad_prev = base_proof.clone();
+        bad_prev.claim.prev_chain_hash_hex = "ff".repeat(32);
+        assert!(verify_freebay_dcan_provenance_proof(&bad_prev, Some(&listing)).is_err());
+        bad_prev.claim.sign(&issuer_sk).unwrap();
+        assert!(verify_freebay_dcan_provenance_proof(&bad_prev, Some(&listing)).is_err());
+
+        let mut zero_prev_nonzero_seq = base_proof.clone();
+        zero_prev_nonzero_seq.claim.prev_chain_hash_hex =
+            GENESIS_FREEBAY_DCAN_CHAIN_HASH.to_string();
+        assert!(zero_prev_nonzero_seq.claim.validate_fields().is_err());
+
+        let proof0 = log.export_proof(1, 0).unwrap();
+        let mut nonzero_prev_seq0 = proof0.clone();
+        nonzero_prev_seq0.claim.prev_chain_hash_hex = "11".repeat(32);
+        assert!(nonzero_prev_seq0.claim.validate_fields().is_err());
+
+        // 7. Mutate `entry_count` & `entry_index`
+        let mut bad_count = base_proof.clone();
+        bad_count.entry_count = 3;
+        assert!(verify_freebay_dcan_provenance_proof(&bad_count, Some(&listing)).is_err());
+
+        let mut bad_idx = base_proof.clone();
+        bad_idx.entry_index = 0;
+        assert!(verify_freebay_dcan_provenance_proof(&bad_idx, Some(&listing)).is_err());
+
+        // 8. Mutate `profile_digest` in 65-byte `DuctorL1Anchor` (cross-profile substitution attack)
+        let mut wrong_profile_anchor = decode_freebay_dcan_anchor(&base_proof.anchor_65_hex).unwrap();
+        wrong_profile_anchor.profile_digest = ductor_profile_digest(DUCTOR_BATCH_PROFILE_V1);
+        let mut bad_profile_proof = base_proof.clone();
+        bad_profile_proof.anchor_65_hex = hex::encode(&wrong_profile_anchor.encode().unwrap());
+        assert!(verify_freebay_dcan_provenance_proof(&bad_profile_proof, Some(&listing)).is_err());
+
+        // Uppercase `anchor_65_hex` rejected (strict 130 lowercase hex rule)
+        let mut upper_anchor_proof = base_proof.clone();
+        upper_anchor_proof.anchor_65_hex = base_proof.anchor_65_hex.to_ascii_uppercase();
+        assert!(verify_freebay_dcan_provenance_proof(&upper_anchor_proof, None).is_err());
+
+        // 9. Mutate `listing_id` / verify against wrong `expected_listing`
+        assert!(
+            verify_freebay_dcan_provenance_proof(&base_proof, Some(&other_listing)).is_err(),
+            "cross-listing provenance replay must fail closed"
+        );
+        let mut bad_lid = base_proof.clone();
+        bad_lid.claim.listing_id = other_listing.listing_id;
+        assert!(verify_freebay_dcan_provenance_proof(&bad_lid, None).is_err());
+        bad_lid.claim.sign(&issuer_sk).unwrap();
+        assert!(verify_freebay_dcan_provenance_proof(&bad_lid, None).is_err());
+    }
+
+    #[test]
+    fn active_legal_hold_fence_blocks_search_and_checkout_until_superseded_by_release() {
+        let server = FreebayMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = FreebayMirrorClient::new(&server.local_addr().to_string(), None).unwrap();
+
+        let seed_sk = test_sk(21, Network::Regtest);
+        let title_authority_sk = test_sk(22, Network::Regtest);
+        let seller_sk = test_sk(23, Network::Regtest);
+        let random_attacker_sk = test_sk(24, Network::Regtest);
+
+        let mut wot = WotGraph::new();
+        wot.add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        let vouch_authority = WotAttestation::create_signed(
+            &seed_sk,
+            title_authority_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            AttestationKind::Vouch { weight: 100 },
+            1_760_200_000,
+            [0u8; 32],
+        )
+        .unwrap();
+        wot.ingest_attestation(vouch_authority).unwrap();
+
+        let now = 1_760_200_100;
+        let listing = make_buy_now_listing(&seller_sk, None, " CNC Milling Machine", now - 10);
+
+        let mut log = FreebayDcanProvenanceLog::new();
+        log.append_signed_claim(
+            &title_authority_sk,
+            "VAULT-CNC-88".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::TitleMinted,
+            "Industrial machinery serial registered".to_string(),
+            sha256(b"cnc-title"),
+            false,
+            now - 5,
+        )
+        .unwrap();
+        let proof_minted = log.export_proof(1, 0).unwrap();
+
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(listing.clone()))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(proof_minted.clone()))
+            .unwrap();
+
+        let mut dir = FreebayDirectory::new();
+        let mut prov_map = BTreeMap::new();
+        let rep1 =
+            sync_mirror_into_directory(&client, 0, &mut dir, &mut prov_map, &wot, now).unwrap();
+        assert_eq!(rep1.listings_accepted, 1);
+        assert_eq!(rep1.provenance_accepted, 1);
+        assert_eq!(rep1.legal_holds_active, 0);
+        ensure_provenance_clear_for_checkout(&prov_map[&listing.listing_id], &listing).unwrap();
+        assert_eq!(
+            dir.search(&FreebaySearchQuery::default(), &wot, now).len(),
+            1
+        );
+
+        // Adversarial griefing attempt: random untrusted key submits a bogus LegalHoldPlaced on victim's listing!
+        let mut grief_log = FreebayDcanProvenanceLog::new();
+        grief_log
+            .append_signed_claim(
+                &random_attacker_sk,
+                "VAULT-CNC-88".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Bogus Sybil censorship hold".to_string(),
+                sha256(b"fake"),
+                true,
+                now,
+            )
+            .unwrap();
+        let grief_proof = grief_log.export_proof(99, 0).unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(grief_proof))
+            .unwrap();
+        let rep_grief = sync_mirror_into_directory(
+            &client,
+            rep1.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now,
+        )
+        .unwrap();
+        assert_eq!(rep_grief.rejected, 1);
+        assert_eq!(rep_grief.legal_holds_active, 0);
+        assert_eq!(
+            dir.search(&FreebaySearchQuery::default(), &wot, now).len(),
+            1,
+            "unauthorized third-party LegalHoldPlaced must NEVER censor an honest listing"
+        );
+
+        // Authorized WoT-trusted title authority places LegalHoldPlaced (seq = 1)
+        log.append_signed_claim(
+            &title_authority_sk,
+            "VAULT-CNC-88".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::LegalHoldPlaced,
+            "Stolen-equipment investigation freeze".to_string(),
+            sha256(b"court-order-1"),
+            true,
+            now + 10,
+        )
+        .unwrap();
+        let proof_hold = log.export_proof(2, 1).unwrap();
+        assert!(ensure_provenance_clear_for_checkout(&proof_hold, &listing).is_err());
+
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(proof_hold))
+            .unwrap();
+        let rep2 = sync_mirror_into_directory(
+            &client,
+            rep_grief.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 15,
+        )
+        .unwrap();
+        assert_eq!(rep2.provenance_accepted, 1);
+        assert_eq!(rep2.legal_holds_active, 1);
+        assert!(dir.is_legal_hold_fenced(&listing.listing_id));
+        assert!(
+            dir.search(&FreebaySearchQuery::default(), &wot, now + 15)
+                .is_empty(),
+            "fenced listing under LegalHoldPlaced must be hidden from search"
+        );
+
+        // Higher-seq LegalHoldReleased (seq = 2) supersedes the hold and restores the listing!
+        log.append_signed_claim(
+            &title_authority_sk,
+            "VAULT-CNC-88".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::LegalHoldReleased,
+            "Ownership verified; hold lifted".to_string(),
+            sha256(b"court-release-2"),
+            false,
+            now + 20,
+        )
+        .unwrap();
+        let proof_release = log.export_proof(3, 2).unwrap();
+        ensure_provenance_clear_for_checkout(&proof_release, &listing).unwrap();
+
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(proof_release))
+            .unwrap();
+        let rep3 = sync_mirror_into_directory(
+            &client,
+            rep2.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 25,
+        )
+        .unwrap();
+        assert_eq!(rep3.provenance_accepted, 1);
+        assert_eq!(rep3.legal_holds_active, 0);
+        assert!(!dir.is_legal_hold_fenced(&listing.listing_id));
+        assert_eq!(
+            dir.search(&FreebaySearchQuery::default(), &wot, now + 25)
+                .len(),
+            1,
+            "listing must reappear once higher-seq LegalHoldReleased supersedes hold"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn canonical_json_roundtrip_all_five_artifact_variants_and_negative_bounds() {
+        let seller_sk = test_sk(31, Network::Regtest);
+        let buyer_sk = test_sk(32, Network::Regtest);
+        let arb_sk = test_sk(33, Network::Regtest);
+        let adaptor_sk = test_sk(34, Network::Regtest);
+        let now = 1_760_300_000;
+
+        // 1. Listing (all 4 modes: BuyItNow, AtomicDigitalDownload, MilestoneCustomService, EnglishAuction)
+        let bin_listing =
+            make_buy_now_listing(&seller_sk, Some(arb_sk.compressed_pubkey()), "Laptop", now);
+        let mut atomic_listing = bin_listing.clone();
+        atomic_listing.kind = FreebayListingKind::AtomicDigitalDownload {
+            price_atomic: 10_000_000,
+            adaptor_point_t: adaptor_sk.compressed_pubkey(),
+            ciphertext_sha256: sha256(b"cipher"),
+            plaintext_sha256: sha256(b"plain"),
+        };
+        atomic_listing.sign(&seller_sk).unwrap();
+
+        let mut milestone_listing = bin_listing.clone();
+        milestone_listing.kind = FreebayListingKind::MilestoneCustomService {
+            total_price_atomic: 90_000_000,
+            tranche_shares_bps: vec![3_000, 3_000, 4_000],
+            arbiter: AdvertisedEscrowTerms {
+                arbiter_pubkey: arb_sk.compressed_pubkey(),
+                timeout_blocks: 288,
+                arbiter_fee_bps: 75,
+            },
+        };
+        milestone_listing.sign(&seller_sk).unwrap();
+
+        let mut auction_listing = bin_listing.clone();
+        auction_listing.seller_receive_address =
+            Address::p2wpkh_from_pubkey(&seller_sk.compressed_pubkey(), Network::Regtest);
+        auction_listing.kind = FreebayListingKind::EnglishAuction {
+            starting_bid_atomic: 50_000_000,
+            reserve_atomic: Some(75_000_000),
+            buy_it_now_atomic: Some(150_000_000),
+            min_increment_bps: 500,
+            ends_at_unix: now + 3_600,
+            anti_snipe_window_secs: 300,
+            anti_snipe_extend_secs: 300,
+            optional_arbiter: None,
+        };
+        auction_listing.sign(&seller_sk).unwrap();
+
+        for l in [
+            &bin_listing,
+            &atomic_listing,
+            &milestone_listing,
+            &auction_listing,
+        ] {
+            let art = FreebayFeedArtifact::Listing(l.clone());
+            let json = art.to_json();
+            let decoded = FreebayFeedArtifact::from_verified_json(&json).expect("roundtrip listing");
+            assert_eq!(decoded, art);
+        }
+
+        // 2. StateUpdate
+        let upd = SignedListingStateUpdate::create_signed(
+            &seller_sk,
+            bin_listing.listing_id,
+            1,
+            ListingLifecycleState::SoldOut {
+                settlement_txid: Some([0x77; 32]),
+            },
+            now + 100,
+        )
+        .unwrap();
+        let art_upd = FreebayFeedArtifact::StateUpdate(upd);
+        assert_eq!(
+            FreebayFeedArtifact::from_verified_json(&art_upd.to_json()).unwrap(),
+            art_upd
+        );
+
+        // 3. Bid
+        let offer = SignedBidOrOffer::create_signed(
+            &buyer_sk,
+            &bin_listing,
+            BidOrOfferKind::BestOffer,
+            200_000_000,
+            Some(OutPoint {
+                txid: [0x55; 32],
+                vout: 1,
+            }),
+            now + 10,
+            now + 3_600,
+        )
+        .unwrap();
+        let art_bid = FreebayFeedArtifact::Bid(offer.clone());
+        assert_eq!(
+            FreebayFeedArtifact::from_verified_json(&art_bid.to_json()).unwrap(),
+            art_bid
+        );
+
+        // 4. Acceptance
+        let acc = SignedOfferAcceptance::accept_best_offer(
+            &seller_sk,
+            &bin_listing,
+            &offer,
+            true,
+            now + 20,
+            now + 7_200,
+        )
+        .unwrap();
+        let art_acc = FreebayFeedArtifact::Acceptance(acc);
+        assert_eq!(
+            FreebayFeedArtifact::from_verified_json(&art_acc.to_json()).unwrap(),
+            art_acc
+        );
+
+        // 5. DcanProvenance
+        let mut log = FreebayDcanProvenanceLog::new();
+        log.append_signed_claim(
+            &seller_sk,
+            "VAULT-LAPTOP-1".to_string(),
+            bin_listing.listing_id,
+            bin_listing.seller_pubkey,
+            FreebayProvenanceEventKind::TitleMinted,
+            "Sealed factory box serial verified".to_string(),
+            sha256(b"box-photo"),
+            false,
+            now + 1,
+        )
+        .unwrap();
+        let art_prov = FreebayFeedArtifact::DcanProvenance(log.export_proof(1, 0).unwrap());
+        assert_eq!(
+            FreebayFeedArtifact::from_verified_json(&art_prov.to_json()).unwrap(),
+            art_prov
+        );
+
+        // Negative: tampered price in JSON fails ECDSA verification
+        let tampered_json = FreebayFeedArtifact::Listing(bin_listing)
+            .to_json()
+            .replace("250000000", "1");
+        assert!(FreebayFeedArtifact::from_verified_json(&tampered_json).is_err());
+
+        // Negative: oversized JSON > MAX_FREEBAY_ARTIFACT_JSON_BYTES fails closed
+        let huge = format!("{{\"artifact_kind\":\"listing\",\"pad\":\"{}\"}}", "x".repeat(MAX_FREEBAY_ARTIFACT_JSON_BYTES));
+        assert!(FreebayFeedArtifact::from_verified_json(&huge).is_err());
+    }
+
+    #[test]
+    fn mirror_server_pagination_quotas_dedup_persistence_rollback_and_onion_socks5() {
+        let mut rnd = [0u8; 6];
+        fill_os_random(&mut rnd).unwrap();
+        let feed_path =
+            std::env::temp_dir().join(format!("mc_freebay_mirror_{}.json", hex::encode(&rnd)));
+
+        let server =
+            FreebayMirrorServer::bind("127.0.0.1:0".parse().unwrap(), Some(feed_path.clone()))
+                .unwrap();
+        let addr_str = server.local_addr().to_string();
+        let client = FreebayMirrorClient::new(&addr_str, None).unwrap();
+
+        let (len0, max_items) = client.health().unwrap();
+        assert_eq!(len0, 0);
+        assert_eq!(max_items, MAX_FREEBAY_FEED_ITEMS as u64);
+
+        let seller_sk = test_sk(41, Network::Regtest);
+        let other_sk = test_sk(42, Network::Regtest);
+        let now = 1_760_400_000;
+
+        let l1 = make_buy_now_listing(&seller_sk, None, "Item One", now);
+        let a1 = FreebayFeedArtifact::Listing(l1.clone());
+        assert_eq!(
+            client.submit_artifact_status(&a1).unwrap(),
+            SubmitOutcome::Accepted { seq: 0 }
+        );
+        // Duplicate -> 409 SubmitOutcome::Duplicate
+        assert_eq!(
+            client.submit_artifact_status(&a1).unwrap(),
+            SubmitOutcome::Duplicate
+        );
+
+        // Zero-search-leakage guard: GET /freebay/feed?keyword=Item MUST be rejected with HTTP 400!
+        let (q_status, _) = client
+            .http_request("GET", "/freebay/feed?keyword=Item", None)
+            .unwrap();
+        assert_eq!(q_status, 400);
+
+        // Forged JSON -> HTTP 400
+        let forged = a1.to_json().replace("Item One", "Item Forged");
+        let (f_status, _) = client
+            .http_request("POST", "/freebay/submit", Some(&forged))
+            .unwrap();
+        assert_eq!(f_status, 400);
+
+        // Oversized Content-Length (> MAX_FREEBAY_REQUEST_BODY_BYTES = 65_536) -> HTTP 413
+        {
+            let mut s413 = TcpStream::connect(server.local_addr()).unwrap();
+            s413.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req413 = format!(
+                "POST /freebay/submit HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                addr_str,
+                MAX_FREEBAY_REQUEST_BODY_BYTES + 1
+            );
+            s413.write_all(req413.as_bytes()).unwrap();
+            let mut resp413 = String::new();
+            s413.read_to_string(&mut resp413).unwrap();
+            assert!(resp413.starts_with("HTTP/1.1 413 "), "got: {resp413}");
+        }
+
+        // Oversized artifact JSON (> MAX_FREEBAY_ARTIFACT_JSON_BYTES = 32_768) -> HTTP 413
+        let oversized_artifact = "x".repeat(MAX_FREEBAY_ARTIFACT_JSON_BYTES + 512);
+        let (o_status, _) = client
+            .http_request("POST", "/freebay/submit", Some(&oversized_artifact))
+            .unwrap();
+        assert_eq!(o_status, 413);
+
+        // Oversized HTTP headers (> MAX_FREEBAY_HTTP_HEADER_BYTES = 8_192) -> HTTP 431
+        {
+            let mut s431 = TcpStream::connect(server.local_addr()).unwrap();
+            s431.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req431 = format!(
+                "GET /freebay/health HTTP/1.1\r\nHost: {}\r\nX-Huge: {}\r\n\r\n",
+                addr_str,
+                "h".repeat(MAX_FREEBAY_HTTP_HEADER_BYTES + 64)
+            );
+            s431.write_all(req431.as_bytes()).unwrap();
+            let mut resp431 = String::new();
+            s431.read_to_string(&mut resp431).unwrap();
+            assert!(resp431.starts_with("HTTP/1.1 431 "), "got: {resp431}");
+        }
+
+        // Per-signer Sybil quota: seller_sk already submitted 1 item; submit 63 more (seq 1..=63)
+        // to reach MAX_FREEBAY_ITEMS_PER_SIGNER = 64, then verify the 65th fails with HTTP 429!
+        for seq_u in 1..MAX_FREEBAY_ITEMS_PER_SIGNER {
+            let upd = SignedListingStateUpdate::create_signed(
+                &seller_sk,
+                l1.listing_id,
+                seq_u as u64,
+                ListingLifecycleState::Active { remaining_qty: 1 },
+                now + seq_u as u64,
+            )
+            .unwrap();
+            client
+                .submit_artifact(&FreebayFeedArtifact::StateUpdate(upd))
+                .unwrap();
+        }
+        let over_quota_upd = SignedListingStateUpdate::create_signed(
+            &seller_sk,
+            l1.listing_id,
+            999,
+            ListingLifecycleState::Delisted,
+            now + 999,
+        )
+        .unwrap();
+        let over_err = client
+            .submit_artifact(&FreebayFeedArtifact::StateUpdate(over_quota_upd))
+            .unwrap_err();
+        assert!(over_err.contains("429"), "expected 429, got: {over_err}");
+
+        // Another independent honest signer STILL succeeds even when seller_sk hit quota!
+        let l_other = make_buy_now_listing(&other_sk, None, "Other Honest Item", now);
+        let seq_other = client
+            .submit_artifact(&FreebayFeedArtifact::Listing(l_other))
+            .unwrap();
+        assert_eq!(seq_other, MAX_FREEBAY_ITEMS_PER_SIGNER as u64);
+
+        // Incremental cursor pagination test (limit = 10 across 65 items)
+        let page0 = client.fetch_feed(0, 10).unwrap();
+        assert_eq!(page0.verified_artifacts.len(), 10);
+        assert_eq!(page0.next_since, 10);
+        assert_eq!(page0.total, 65);
+
+        // Shut down & reload from persisted disk snapshot (re-verifying all 65 artifacts!)
+        server.shutdown();
+        let reloaded =
+            FreebayMirrorServer::bind("127.0.0.1:0".parse().unwrap(), Some(feed_path.clone()))
+                .unwrap();
+        let reloaded_addr = reloaded.local_addr();
+        let reloaded_client = FreebayMirrorClient::new(&reloaded_addr.to_string(), None).unwrap();
+        assert_eq!(reloaded_client.health().unwrap().0, 65);
+
+        // RFC 7686 `.onion` fail-closed without SOCKS5 + success via mock SOCKS5 ATYP=0x03 proxy!
+        assert!(FreebayMirrorClient::new("freebaymarket777.onion:80", None).is_err());
+        assert!(FreebayMirrorClient::new("FREEBAYMARKET777.ONION.:80", None).is_err());
+        assert!(FreebayMirrorClient::new("onion:80", None).is_err());
+        assert!(FreebayMirrorClient::new(
+            "freebaymarket777.onion:80",
+            Some("8.8.8.8:9050".parse().unwrap())
+        )
+        .is_err());
+        assert!(FreebayMirrorServer::bind_in_memory("0.0.0.0:0".parse().unwrap()).is_err());
+
+        let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let expected_onion = "freebaymarket777.onion".to_string();
+        let expected_onion_bg = expected_onion.clone();
+        let proxy_thread = thread::spawn(move || {
+            let (mut cs, _) = socks_listener.accept().unwrap();
+            let mut g = [0u8; 3];
+            cs.read_exact(&mut g).unwrap();
+            assert_eq!(g, [0x05, 0x01, 0x00]);
+            cs.write_all(&[0x05, 0x00]).unwrap();
+
+            let mut hdr = [0u8; 5];
+            cs.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], 0x05);
+            assert_eq!(hdr[1], 0x01);
+            assert_eq!(hdr[3], 0x03); // ATYP=DOMAIN (zero clearnet DNS leak!)
+            let dlen = hdr[4] as usize;
+            let mut dom = vec![0u8; dlen];
+            cs.read_exact(&mut dom).unwrap();
+            assert_eq!(std::str::from_utf8(&dom).unwrap(), expected_onion_bg);
+            let mut pb = [0u8; 2];
+            cs.read_exact(&mut pb).unwrap();
+            assert_eq!(u16::from_be_bytes(pb), 80);
+
+            cs.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                .unwrap();
+
+            let mut up = TcpStream::connect(reloaded_addr).unwrap();
+            let mut c2 = cs.try_clone().unwrap();
+            let mut u2 = up.try_clone().unwrap();
+            let t = thread::spawn(move || {
+                let _ = std::io::copy(&mut c2, &mut u2);
+                let _ = u2.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut up, &mut cs);
+            let _ = cs.shutdown(std::net::Shutdown::Write);
+            let _ = t.join();
+        });
+
+        let onion_client =
+            FreebayMirrorClient::new(&format!("{expected_onion}:80"), Some(socks_addr)).unwrap();
+        assert_eq!(onion_client.health().unwrap().0, 65);
+        let _ = proxy_thread.join();
+        reloaded.shutdown();
+        let _ = fs::remove_file(&feed_path);
+
+        // Disk-failure rollback test: bind first while path is NotFound, then place a regular file
+        // at parent path so atomic save fails with HTTP 500 and rolls back in-memory state!
+        let blocker_file =
+            std::env::temp_dir().join(format!("mc_freebay_blocker_{}", hex::encode(&rnd)));
+        let unwritable_feed = blocker_file.join("nested").join("feed.json");
+        let broken_srv =
+            FreebayMirrorServer::bind("127.0.0.1:0".parse().unwrap(), Some(unwritable_feed))
+                .unwrap();
+        fs::write(&blocker_file, b"not-a-dir").unwrap();
+        let broken_cli = FreebayMirrorClient::new(&broken_srv.local_addr().to_string(), None).unwrap();
+        let err_500 = broken_cli.submit_artifact(&a1).unwrap_err();
+        assert!(err_500.contains("500"), "expected 500, got: {err_500}");
+        assert_eq!(
+            broken_cli.health().unwrap().0,
+            0,
+            "failed persistence MUST roll back in-memory mirror state"
+        );
+        // Once disk obstacle is cleared, the exact same artifact succeeds at seq 0 (proving digest & quota rollback!)
+        fs::remove_file(&blocker_file).unwrap();
+        assert_eq!(broken_cli.submit_artifact(&a1).unwrap(), 0);
+        broken_srv.shutdown();
+        let _ = fs::remove_dir_all(&blocker_file);
+    }
+}
