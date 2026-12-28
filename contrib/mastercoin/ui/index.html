@@ -616,51 +616,51 @@
               <div class="field-row">
                 <div class="field-group">
                   <label for="cd-contract-id">Job / Contract ID</label>
-                  <input id="cd-contract-id" type="text" value="job-2026-win-01" required />
+                  <input id="cd-contract-id" type="text" maxlength="128" value="job-2026-win-01" required />
                 </div>
                 <div class="field-group">
                   <label for="cd-vault-id">Property Vault ID</label>
-                  <input id="cd-vault-id" type="text" value="vault-oak-st-42" required />
+                  <input id="cd-vault-id" type="text" maxlength="128" value="vault-oak-st-42" required />
                 </div>
               </div>
               <div class="field-row">
                 <div class="field-group">
                   <label for="cd-vendor-name">Vendor / Contractor Name</label>
-                  <input id="cd-vendor-name" type="text" value="Apex Windows LLC" required />
+                  <input id="cd-vendor-name" type="text" maxlength="128" value="Apex Windows LLC" required />
                 </div>
                 <div class="field-group">
                   <label for="cd-total-amount">Contract Total (USDm / Tokens · exact 8 dec)</label>
-                  <input id="cd-total-amount" type="text" value="10000.00" required />
+                  <input id="cd-total-amount" type="text" maxlength="20" value="10000.00" required />
                 </div>
               </div>
               <div class="field-row">
                 <div class="field-group">
                   <label for="cd-retainage-pct">Retainage % (0–50%)</label>
-                  <input id="cd-retainage-pct" type="number" min="0" max="50" value="10" required />
+                  <input id="cd-retainage-pct" type="number" min="0" max="50" step="1" value="10" required />
                 </div>
                 <div class="field-group">
                   <label for="cd-milestones-csv">Milestone Weights % (CSV summing to 100)</label>
-                  <input id="cd-milestones-csv" type="text" value="30,40,30" required />
+                  <input id="cd-milestones-csv" type="text" maxlength="512" value="30,40,30" required />
                 </div>
               </div>
               <div class="field-row">
                 <div class="field-group">
                   <label for="cd-supplier-name">Direct-Pay Supplier on Draw 1 (Optional)</label>
-                  <input id="cd-supplier-name" type="text" value="Acme Glass Supply" />
+                  <input id="cd-supplier-name" type="text" maxlength="128" value="Acme Glass Supply" />
                 </div>
                 <div class="field-group">
                   <label for="cd-supplier-amount">Supplier Direct Payout on Draw 1</label>
-                  <input id="cd-supplier-amount" type="text" value="1500.00" />
+                  <input id="cd-supplier-amount" type="text" maxlength="20" value="1500.00" />
                 </div>
               </div>
               <div class="field-row">
                 <div class="field-group">
                   <label for="cd-blocking-punch">Open Blocking Punch Items</label>
-                  <input id="cd-blocking-punch" type="number" min="0" value="0" />
+                  <input id="cd-blocking-punch" type="number" min="0" max="10000" step="1" value="0" required />
                 </div>
                 <div class="field-group">
                   <label for="cd-minor-punch">Open Minor Punch Items (Non-Blocking)</label>
-                  <input id="cd-minor-punch" type="number" min="0" value="1" />
+                  <input id="cd-minor-punch" type="number" min="0" max="10000" step="1" value="1" required />
                 </div>
               </div>
               <div class="field-row">
@@ -676,11 +676,11 @@
               <div class="field-row">
                 <div class="field-group">
                   <label for="cd-transfer-warranties">Transferable Warranties (CSV)</label>
-                  <input id="cd-transfer-warranties" type="text" value="25yr Window Seal, 20yr Solar" />
+                  <input id="cd-transfer-warranties" type="text" maxlength="2048" value="25yr Window Seal, 20yr Solar" />
                 </div>
                 <div class="field-group">
                   <label for="cd-nontransfer-warranties">Non-Transferable Warranties (CSV)</label>
-                  <input id="cd-nontransfer-warranties" type="text" value="5yr Roof Labor" />
+                  <input id="cd-nontransfer-warranties" type="text" maxlength="2048" value="5yr Roof Labor" />
                 </div>
               </div>
               <div class="field-row">
@@ -694,7 +694,7 @@
                 </div>
                 <div class="field-group">
                   <label for="cd-private-note">Private Note (Never Exported to Packet)</label>
-                  <input id="cd-private-note" type="text" autocomplete="off" placeholder="e.g. Gate code / phone (redacted)" />
+                  <input id="cd-private-note" type="text" maxlength="512" autocomplete="off" placeholder="e.g. Gate code / phone (redacted)" />
                 </div>
               </div>
               <div class="btn-row">

@@ -288,14 +288,39 @@
   // Vendor & Customer Commercial Desk (exact BigInt math, zero-XSS, CPA CSV)
   // =========================================================================
 
+  const MAX_INT_8_BYTES = 9223372036854775807n;
+  const MAX_DECIMAL_INPUT_LEN = 64;
+  const MAX_TEXT_FIELD_LEN = 128;
+  const MAX_MILESTONES_CSV_LEN = 512;
+  const MAX_CSV_INPUT_LEN = 2048;
+  const MAX_PRIVATE_NOTE_LEN = 512;
+  const MAX_WARRANTY_ITEMS = 32;
+  const MAX_PUNCH_ITEMS = 10000;
+
   function parseDecimalToAtomic8(raw) {
-    const clean = String(raw ?? "").trim();
-    if (!/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,8})?$/.test(clean)) {
+    if (
+      typeof raw === "boolean" ||
+      typeof raw === "object" ||
+      typeof raw === "symbol" ||
+      typeof raw === "function"
+    ) {
       throw new Error("Amount must be a non-negative decimal with up to 8 decimal places");
+    }
+    const rawStr = String(raw ?? "");
+    if (rawStr.length > MAX_DECIMAL_INPUT_LEN) {
+      throw new Error(`Amount input exceeds maximum length (${MAX_DECIMAL_INPUT_LEN} chars)`);
+    }
+    const clean = rawStr.trim();
+    if (clean.length > 20 || !/^(?:0|[1-9][0-9]{0,10})(?:\.[0-9]{1,8})?$/.test(clean)) {
+      throw new Error("Amount must be a non-negative decimal with up to 8 decimal places within 64-bit bounds");
     }
     const [whole, frac = ""] = clean.split(".");
     const padded = frac.padEnd(8, "0");
-    return BigInt(whole) * 100000000n + BigInt(padded);
+    const atomic = BigInt(whole) * 100000000n + BigInt(padded);
+    if (atomic > MAX_INT_8_BYTES) {
+      throw new Error(`Amount exceeds Mastercoin 64-bit maximum (${formatAtomic8(MAX_INT_8_BYTES)})`);
+    }
+    return atomic;
   }
 
   function formatAtomic8(atomic) {
@@ -306,39 +331,120 @@
     return `${neg ? "-" : ""}${whole.toString(10)}.${frac}`;
   }
 
-  function csvSafeCell(raw) {
-    const s = String(raw ?? "");
-    const trimmed = s.replace(/^ +/, "");
-    const first = trimmed.charAt(0);
-    const neutralized =
-      first === "=" || first === "+" || first === "-" || first === "@" || first === "\t" || first === "\r"
-        ? `'${s}`
-        : s;
-    const singleLine = neutralized.replace(/[\r\n]+/g, " ");
-    if (singleLine.includes(",") || singleLine.includes('"') || singleLine.includes("'")) {
-      return `"${singleLine.replace(/"/g, '""')}"`;
+  function parseStrictNonNegInt(raw, fieldName, maxVal) {
+    if (raw === undefined || raw === null) {
+      return 0;
     }
-    return singleLine;
+    if (
+      typeof raw === "boolean" ||
+      typeof raw === "object" ||
+      typeof raw === "symbol" ||
+      typeof raw === "function"
+    ) {
+      throw new Error(`${fieldName} must be an integer between 0 and ${maxVal}`);
+    }
+    if (typeof raw === "number") {
+      if (!Number.isInteger(raw) || raw < 0 || raw > maxVal) {
+        throw new Error(`${fieldName} must be an integer between 0 and ${maxVal}`);
+      }
+      return raw === 0 ? 0 : raw;
+    }
+    const rawStr = String(raw);
+    if (rawStr.length > MAX_DECIMAL_INPUT_LEN) {
+      throw new Error(`${fieldName} exceeds maximum length (${MAX_DECIMAL_INPUT_LEN} chars)`);
+    }
+    const clean = rawStr.trim();
+    if (clean.length > 16 || !/^(?:0|[1-9][0-9]*)$/.test(clean)) {
+      throw new Error(`${fieldName} must be an integer between 0 and ${maxVal}`);
+    }
+    const parsed = Number(clean);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > maxVal) {
+      throw new Error(`${fieldName} must be an integer between 0 and ${maxVal}`);
+    }
+    return parsed;
+  }
+
+  function parseStrictBool(raw, fieldName) {
+    if (raw === undefined || raw === null) {
+      return false;
+    }
+    if (typeof raw !== "boolean") {
+      throw new Error(`${fieldName} must be a boolean`);
+    }
+    return raw;
+  }
+
+  function parseBoundedText(raw, fieldName, maxLen, required) {
+    if (raw !== undefined && raw !== null && typeof raw !== "string") {
+      throw new Error(`${fieldName} must be a string`);
+    }
+    const rawStr = raw ?? "";
+    if (rawStr.length > maxLen) {
+      throw new Error(`${fieldName} exceeds maximum length (${maxLen} chars)`);
+    }
+    const clean = rawStr.trim();
+    if (required && clean.length === 0) {
+      throw new Error(`${fieldName} is required`);
+    }
+    return clean;
+  }
+
+  function parseWarrantyList(raw, fieldName) {
+    const rawStr = parseBoundedText(raw, fieldName, MAX_CSV_INPUT_LEN, false);
+    if (!rawStr) {
+      return [];
+    }
+    const items = rawStr
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (items.length > MAX_WARRANTY_ITEMS) {
+      throw new Error(`${fieldName} exceeds maximum item count (${MAX_WARRANTY_ITEMS})`);
+    }
+    for (const item of items) {
+      if (item.length > MAX_TEXT_FIELD_LEN) {
+        throw new Error(`${fieldName} item exceeds maximum length (${MAX_TEXT_FIELD_LEN} chars)`);
+      }
+    }
+    return items;
+  }
+
+  function csvSafeCell(raw) {
+    const singleLine = String(raw ?? "")
+      .replace(/[\r\n\t\v\f\u2028\u2029]+/g, " ")
+      .replace(/[\u0000-\u001f\u007f]/g, "");
+    const first = singleLine.trimStart().charAt(0);
+    const neutralized =
+      first === "=" || first === "+" || first === "-" || first === "@" || first === "|"
+        ? `'${singleLine}`
+        : singleLine;
+    if (neutralized.includes(",") || neutralized.includes('"') || neutralized.includes("'")) {
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    }
+    return neutralized;
   }
 
   function buildCommercialDeskPlan(input) {
-    const contractId = String(input.contractId ?? "").trim();
-    const vaultId = String(input.vaultId ?? "").trim();
-    const vendorName = String(input.vendorName ?? "").trim();
-    if (!contractId || !vaultId || !vendorName) {
-      throw new Error("contractId, vaultId, and vendorName are required");
+    if (!input || typeof input !== "object") {
+      throw new Error("Commercial desk input object is required");
     }
+    const contractId = parseBoundedText(input.contractId, "contractId", MAX_TEXT_FIELD_LEN, true);
+    const vaultId = parseBoundedText(input.vaultId, "vaultId", MAX_TEXT_FIELD_LEN, true);
+    const vendorName = parseBoundedText(input.vendorName, "vendorName", MAX_TEXT_FIELD_LEN, true);
     const totalGross = parseDecimalToAtomic8(input.totalAmountStr);
     if (totalGross <= 0n) {
       throw new Error("Contract total must be > 0");
     }
-    const retainagePctInt = Number.parseInt(String(input.retainagePct ?? "0"), 10);
-    if (!Number.isInteger(retainagePctInt) || retainagePctInt < 0 || retainagePctInt > 50) {
-      throw new Error("Retainage % must be an integer between 0 and 50");
-    }
+    const retainagePctInt = parseStrictNonNegInt(input.retainagePct, "retainagePct", 50);
     const retainageBps = BigInt(retainagePctInt * 100);
 
-    const pctTokens = String(input.milestonesCsv ?? "")
+    const milestonesRaw = parseBoundedText(
+      input.milestonesCsv,
+      "milestonesCsv",
+      MAX_MILESTONES_CSV_LEN,
+      true
+    );
+    const pctTokens = milestonesRaw
       .split(",")
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
@@ -346,7 +452,7 @@
       throw new Error("Provide 1..=64 milestone percentages");
     }
     const pcts = pctTokens.map((t) => {
-      if (!/^[1-9][0-9]*$/.test(t)) {
+      if (!/^[1-9][0-9]{0,2}$/.test(t)) {
         throw new Error(`Invalid milestone weight '${t}'`);
       }
       return BigInt(t);
@@ -356,11 +462,34 @@
       throw new Error(`Milestone percentages must sum to 100 (got ${pctSum.toString(10)})`);
     }
 
-    const supplierName = String(input.supplierName ?? "").trim();
-    const supplierAmt =
-      supplierName && String(input.supplierAmountStr ?? "").trim()
-        ? parseDecimalToAtomic8(input.supplierAmountStr)
-        : 0n;
+    const supplierName = parseBoundedText(input.supplierName, "supplierName", MAX_TEXT_FIELD_LEN, false);
+    const hasRawSupplierAmount =
+      input.supplierAmountStr !== undefined && input.supplierAmountStr !== null;
+    if (
+      hasRawSupplierAmount &&
+      typeof input.supplierAmountStr === "string" &&
+      input.supplierAmountStr.length > MAX_DECIMAL_INPUT_LEN
+    ) {
+      throw new Error(`supplierAmountStr exceeds maximum length (${MAX_DECIMAL_INPUT_LEN} chars)`);
+    }
+    const supplierAmountPresent =
+      hasRawSupplierAmount &&
+      (typeof input.supplierAmountStr !== "string" || input.supplierAmountStr.trim().length > 0);
+    let supplierAmt = 0n;
+    if (supplierName) {
+      if (!supplierAmountPresent) {
+        throw new Error("Supplier direct payout amount is required and must be > 0 when supplierName is set");
+      }
+      supplierAmt = parseDecimalToAtomic8(input.supplierAmountStr);
+      if (supplierAmt <= 0n) {
+        throw new Error("Supplier direct payout amount must be > 0 when supplierName is set");
+      }
+    } else if (supplierAmountPresent) {
+      const parsedSup = parseDecimalToAtomic8(input.supplierAmountStr);
+      if (parsedSup > 0n) {
+        throw new Error("supplierName is required when supplier direct payout amount is > 0");
+      }
+    }
 
     let allocatedGross = 0n;
     let totalRetainage = 0n;
@@ -415,10 +544,10 @@
       });
     }
 
-    const blockingPunch = Math.max(0, Number.parseInt(String(input.blockingPunch ?? "0"), 10) || 0);
-    const minorPunch = Math.max(0, Number.parseInt(String(input.minorPunch ?? "0"), 10) || 0);
-    const progressWaiversSigned = Boolean(input.progressWaiversSigned);
-    const finalWaiverSigned = Boolean(input.finalWaiverSigned);
+    const blockingPunch = parseStrictNonNegInt(input.blockingPunch, "blockingPunch", MAX_PUNCH_ITEMS);
+    const minorPunch = parseStrictNonNegInt(input.minorPunch, "minorPunch", MAX_PUNCH_ITEMS);
+    const progressWaiversSigned = parseStrictBool(input.progressWaiversSigned, "progressWaiversSigned");
+    const finalWaiverSigned = parseStrictBool(input.finalWaiverSigned, "finalWaiverSigned");
 
     const releaseBlockers = [];
     if (!progressWaiversSigned) {
@@ -431,18 +560,21 @@
       releaseBlockers.push("missing_final_lien_waiver");
     }
 
-    const transferable = String(input.transferWarrantiesCsv ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    const nonTransferable = String(input.nonTransferWarrantiesCsv ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+    const transferable = parseWarrantyList(input.transferWarrantiesCsv, "transferWarrantiesCsv");
+    const nonTransferable = parseWarrantyList(
+      input.nonTransferWarrantiesCsv,
+      "nonTransferWarrantiesCsv"
+    );
 
     const allowedAudiences = new Set(["lender_draw", "insurer_warranty", "home_buyer_passport"]);
-    const audience = allowedAudiences.has(input.audience) ? input.audience : "lender_draw";
-    const privateNote = String(input.privateNote ?? "").trim();
+    let audience = "lender_draw";
+    if (input.audience !== undefined && input.audience !== null && input.audience !== "") {
+      if (typeof input.audience !== "string" || !allowedAudiences.has(input.audience)) {
+        throw new Error("Unsupported scoped packet audience");
+      }
+      audience = input.audience;
+    }
+    const privateNote = parseBoundedText(input.privateNote, "privateNote", MAX_PRIVATE_NOTE_LEN, false);
 
     const scopedPacket = {
       schema: "mastercoin.scoped-packet/v1",
@@ -505,10 +637,15 @@
       );
     }
 
+    const csv = csvLines.join("\n") + "\n";
+    if (privateNote && csv.includes(privateNote)) {
+      throw new Error("Privacy leak detected: private note appeared in CPA CSV");
+    }
+
     return {
       scopedPacket,
       packetJson,
-      csv: csvLines.join("\n") + "\n",
+      csv,
       privacyVerified: true,
     };
   }
@@ -519,8 +656,10 @@
       evaluatePerpsHalt,
     };
     globalThis.__mastercoinCommercialDesk = {
+      MAX_INT_8_BYTES,
       parseDecimalToAtomic8,
       formatAtomic8,
+      parseStrictNonNegInt,
       csvSafeCell,
       buildCommercialDeskPlan,
     };
