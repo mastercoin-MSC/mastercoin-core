@@ -133,6 +133,13 @@ use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
 pub const FORCE_EXIT_ACTIVATION_BLOCK: i32 = i32::MAX;
 
 pub const DENOMINATIONS_SATS: [u64; 4] = [10_000, 100_000, 1_000_000, 10_000_000];
+/// Bitcoin `nLockTime` values strictly below this threshold are block heights;
+/// values at or above it are Unix timestamps. Vault CLTV must stay in the
+/// block-height domain (BIP-65) so a timestamp-mode lock cannot mature early.
+pub const CLTV_LOCKTIME_THRESHOLD: u32 = 500_000_000;
+/// BIP-65 / `OP_CHECKLOCKTIMEVERIFY` ignores locktimes `<= 16` as disabled
+/// in some historical paths; vault CLTV must be a usable future height.
+pub const CLTV_MIN_HEIGHT: u32 = 16;
 pub const CLTV_INITIAL_DELAY: u32 = 26_208;
 pub const CLTV_DECREMENT_STEP: u32 = 1_008;
 pub const CLTV_FLOOR_DELAY: u32 = 2_016;
@@ -417,6 +424,11 @@ impl VaultDescriptor {
         if self.cltv_height != expected {
             return Err(ForceExitError::ScriptMismatch);
         }
+        // BIP-65: refuse timestamp-mode locktimes and the disabled-CLTV floor
+        // so a vault cannot unlock before its intended block height.
+        if self.cltv_height <= CLTV_MIN_HEIGHT || self.cltv_height >= CLTV_LOCKTIME_THRESHOLD {
+            return Err(ForceExitError::Overflow);
+        }
         Ok(())
     }
     pub fn new(
@@ -469,7 +481,10 @@ impl VaultDescriptor {
             holder_pubkey: new_holder,
             exit_preimage_hash: new_preimage_hash,
             cltv_height: next,
-            rebind_count: self.rebind_count + 1,
+            rebind_count: self
+                .rebind_count
+                .checked_add(1)
+                .ok_or(ForceExitError::Overflow)?,
             ..self.clone()
         };
         v.validate()?;
@@ -996,7 +1011,11 @@ pub fn verify_rotation_outputs(
     {
         return Err(ForceExitError::ScriptMismatch);
     }
-    if new_v.cltv_height as i64 != old.cltv_height as i64 - CLTV_DECREMENT_STEP as i64 {
+    let expected_cltv = old
+        .cltv_height
+        .checked_sub(CLTV_DECREMENT_STEP)
+        .ok_or(ForceExitError::Overflow)?;
+    if new_v.cltv_height != expected_cltv {
         return Err(ForceExitError::ScriptMismatch);
     }
     new_v.form.ensure_usable()?;
@@ -1200,6 +1219,12 @@ impl BindingRegistry {
     ) -> FxResult<u64> {
         if self.leaves.len() >= MAX_BINDING_COUNT {
             return Err(ForceExitError::CountTooLarge);
+        }
+        if denomination_sats == 0
+            || denomination_sats > i64::MAX as u64
+            || !DENOMINATIONS_SATS.contains(&denomination_sats)
+        {
+            return Err(ForceExitError::InvalidDenomination);
         }
         let key = (vault_outpoint.tx_hash, vault_outpoint.vout);
         if self.by_vault.contains_key(&key) {
@@ -2326,6 +2351,26 @@ mod tests {
             }
         }
         assert_eq!(err, Some(ForceExitError::CltvScheduleExhausted));
+    }
+
+    #[test]
+    fn bind_and_cltv_boundary_values_fail_closed() {
+        let mut reg = BindingRegistry::new(0);
+        let mut note = [0u8; 33];
+        note[0] = 2;
+        note[1] = 11;
+        let vault = Outpoint { tx_hash: [4u8; 32], vout: 0 };
+        assert_eq!(reg.bind(&note, &vault, 0), Err(ForceExitError::InvalidDenomination));
+        assert_eq!(reg.bind(&note, &vault, u64::MAX), Err(ForceExitError::InvalidDenomination));
+        assert!(reg.bind(&note, &vault, 10_000).is_ok());
+
+        let ts_funding = CLTV_LOCKTIME_THRESHOLD - CLTV_INITIAL_DELAY;
+        assert_eq!(
+            VaultDescriptor::new(
+                VaultOuterForm::P2wsh, 10_000, holder(), ops(), ts_funding, sha256(&[1u8; 32]),
+            ).err(),
+            Some(ForceExitError::Overflow)
+        );
     }
 }
 

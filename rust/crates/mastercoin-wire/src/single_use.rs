@@ -571,6 +571,100 @@ fn io_err(context: &str, e: std::io::Error) -> WireError {
     err(format!("SingleUseStore {}: {}", context, e))
 }
 
+// ---------------------------------------------------------------------------
+// O_NOFOLLOW: architecture-correct Linux/Android constants (no libc)
+// ---------------------------------------------------------------------------
+//
+// Linux `O_NOFOLLOW` is **not** a single numeric value:
+//   * asm-generic / x86 / x86_64 / riscv / s390 / mips / sparc / loongarch:
+//     `0o400_000` (`0x20000`)
+//   * aarch64 / arm / powerpc / powerpc64:
+//     `0o100_000` (`0x8000`); on those arches `0o400_000` is `O_LARGEFILE`
+//     (a silent no-op on 64-bit), which would disable symlink refusal.
+// The workspace is `std`-only, so the flag is selected by `target_arch`
+// rather than `libc::O_NOFOLLOW`.
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+// Unknown Unix: no portable O_NOFOLLOW value without libc. Callers still
+// refuse a followed symlink via `symlink_metadata` before open.
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0;
+
+/// `OpenOptions` that never follows a final-component symlink on Unix.
+fn open_options_no_follow() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    opts
+}
+
+/// Refuse a store path whose final component is a symlink. Combined with
+/// `O_NOFOLLOW` this closes the `lstat` → `open` TOCTOU on Unix.
+fn refuse_symlink_store_path(path: &Path) -> Result<(), WireError> {
+    #[cfg(unix)]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(err(format!(
+                    "SingleUseStore: {} is a symlink; refusing to follow it",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err("lstat store path", e)),
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
 fn bound_issuer(records: &[Record]) -> Option<[u8; 33]> {
     match records.first() {
         Some(Record::BindIssuer(pk)) => Some(*pk),
@@ -618,7 +712,9 @@ impl SingleUseStore {
         issuer_pubkey: [u8; 33],
     ) -> Result<Self, WireError> {
         if issuer_pubkey[0] != 0x02 && issuer_pubkey[0] != 0x03 {
-            return Err(err("SingleUseStore: issuer pubkey prefix must be 0x02/0x03"));
+            return Err(err(
+                "SingleUseStore: issuer pubkey prefix must be 0x02/0x03",
+            ));
         }
         Self::create_inner(path.as_ref(), Some(issuer_pubkey))
     }
@@ -628,7 +724,8 @@ impl SingleUseStore {
         if let Some(pk) = issuer {
             bytes.extend_from_slice(&encode_record(RECORD_KIND_BIND_ISSUER, &pk, &[0u8; 32]));
         }
-        let mut opts = OpenOptions::new();
+        refuse_symlink_store_path(path)?;
+        let mut opts = open_options_no_follow();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
@@ -697,22 +794,24 @@ impl SingleUseStore {
     }
 
     /// Open the store file (existing only, read+write) and take the OS lock on it.
+    /// The final path component is never followed as a symlink (`O_NOFOLLOW` +
+    /// `symlink_metadata`), so a retargeted alias cannot split the lock or
+    /// replay a different WAL.
     fn lock_store_file(&self) -> Result<File, WireError> {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    err(format!(
-                        "SingleUseStore: registry {} is missing; refusing to recreate it \
-                         empty (explicit create required)",
-                        self.path.display()
-                    ))
-                } else {
-                    io_err("open", e)
-                }
-            })?;
+        refuse_symlink_store_path(&self.path)?;
+        let mut opts = open_options_no_follow();
+        opts.read(true).write(true);
+        let f = opts.open(&self.path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                err(format!(
+                    "SingleUseStore: registry {} is missing; refusing to recreate it \
+                     empty (explicit create required)",
+                    self.path.display()
+                ))
+            } else {
+                io_err("open", e)
+            }
+        })?;
         for _ in 0..MAX_LOCK_ATTEMPTS {
             match f.try_lock() {
                 Ok(()) => return Ok(f),
@@ -906,5 +1005,113 @@ mod audit_tests {
             WotsLeafPinSet::from_snapshot_bytes(&bytes).is_err(),
             "a same-length digest bitflip must not load as a poisoned pin"
         );
+    }
+
+    #[test]
+    fn linux_o_nofollow_matches_architecture_fcntl_constant() {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ))]
+        {
+            assert_eq!(
+                O_NOFOLLOW_FLAG, 0o100_000,
+                "ARM/PPC Linux O_NOFOLLOW is 0o100_000; 0o400_000 is O_LARGEFILE"
+            );
+            assert_ne!(
+                O_NOFOLLOW_FLAG, 0o400_000,
+                "must never reuse the x86_64 O_NOFOLLOW / ARM O_LARGEFILE bit"
+            );
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            ))
+        ))]
+        {
+            assert_eq!(
+                O_NOFOLLOW_FLAG, 0o400_000,
+                "asm-generic / x86_64 Linux O_NOFOLLOW is 0o400_000"
+            );
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            assert_eq!(O_NOFOLLOW_FLAG, 0x0100);
+        }
+        #[cfg(unix)]
+        {
+            // Known Unix targets we ship must not silently drop the flag.
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            assert_ne!(O_NOFOLLOW_FLAG, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_and_claim_refuse_symlink_store_path() {
+        let dir = std::env::temp_dir();
+        let stamp = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let real = dir.join(format!("mc_single_use_real_{stamp}.wal"));
+        let link = dir.join(format!("mc_single_use_link_{stamp}.wal"));
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(&link);
+
+        let store = SingleUseStore::create(&real).expect("create real store");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        assert!(
+            SingleUseStore::open(&link).is_err(),
+            "open must refuse a symlink path"
+        );
+
+        // Retarget the live handle's path onto a symlink after create: the next
+        // claim re-opens by path and must refuse rather than follow.
+        std::fs::rename(&real, dir.join(format!("mc_single_use_moved_{stamp}.wal"))).unwrap();
+        std::os::unix::fs::symlink(dir.join(format!("mc_single_use_moved_{stamp}.wal")), &real)
+            .unwrap();
+        let mut pt = [0u8; 33];
+        pt[0] = 0x02;
+        pt[32] = 0x43;
+        let nonce = NoncePoint33::from_array(pt).unwrap();
+        assert!(
+            store.claim_burn_once(nonce).is_err(),
+            "claim must refuse a store path that became a symlink"
+        );
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(dir.join(format!("mc_single_use_moved_{stamp}.wal")));
     }
 }
