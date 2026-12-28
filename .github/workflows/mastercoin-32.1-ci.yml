@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -44,7 +44,7 @@ jobs:
             libboost-dev libevent-dev
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/ccache
           key: ccache-32.1-nowallet-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/CMakeLists.txt', 'src/omnicore/CMakeLists.txt') }}
@@ -139,4 +139,15 @@ jobs:
           done
           HASH2="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
           test "$HASH1" = "$HASH2"
-          echo "Core 32.1 Stage 2B unit + regtest Omni smoke & restart persistence PASSED!"
+          # 5. Verify live regtest reorg rollback & reconsiderblock consensus-hash parity
+          TIP_HASH="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getbestblockhash)"
+          PREV_HASH="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getblockhash 104)"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" invalidateblock "$TIP_HASH"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
+          HASH_REORG="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
+          echo "$HASH_REORG" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["block"] == 104 and len(d["consensushash"]) == 64, d'
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" reconsiderblock "$TIP_HASH"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
+          HASH3="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
+          test "$HASH1" = "$HASH3"
+          echo "Core 32.1 Stage 2B unit + regtest Omni smoke, restart persistence & reorg rollback PASSED!"
