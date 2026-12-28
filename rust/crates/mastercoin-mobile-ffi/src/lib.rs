@@ -33,6 +33,7 @@ use mastercoin_wire::hex;
 use mastercoin_wire::{decode_qsb_address, Address, AddressKind, Network, OutPoint};
 
 mod batcher_bridge;
+mod swap_bridge;
 
 const ABI_VERSION: u32 = 1;
 const MAX_FFI_INPUT_BYTES: usize = 256 * 1024;
@@ -292,7 +293,7 @@ fn balances_json(w: &ShieldedWallet) -> String {
 
 pub fn version_json() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","bip39_recovery_phrase","mscseed1_recovery","universal_payment_uri","universal_wallet_import","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","mcw1_backup","bip39_recovery_phrase","mscseed1_recovery","universal_payment_uri","universal_wallet_import","l1_class_c_simple_send","gasless_sponsor_estimate","qsb_cloud_gpu_delegate","tor_socks5","atomic_swaps_experimental"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -1596,6 +1597,37 @@ pub extern "C" fn mastercoin_mobile_batcher_auto_split_plan(
     ffi_guard(|| {
         let s = read_c_str(params_json, "params_json")?;
         batcher_bridge::batcher_auto_split_plan_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_swap_supported_pairs() -> *mut c_char {
+    ffi_guard(|| swap_bridge::swap_supported_pairs_impl())
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_swap_plan(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        swap_bridge::swap_plan_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_swap_safety_check(params_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        swap_bridge::swap_safety_check_impl(s)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mastercoin_mobile_swap_maker_url_check(
+    params_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let s = read_c_str(params_json, "params_json")?;
+        swap_bridge::swap_maker_url_check_impl(s)
     })
 }
 
