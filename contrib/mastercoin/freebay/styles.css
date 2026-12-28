@@ -11,10 +11,10 @@ h2 { font-size:1.35rem; margin:.2rem 0 .8rem; }
 form { display:flex; flex-wrap:wrap; gap:.75rem 1rem; align-items:end; }
 label { display:flex; flex-direction:column; gap:.25rem; font-size:.9rem; }
 label.check { flex-direction:row; align-items:center; }
-input, textarea { font:inherit; padding:.45rem .55rem; border:1px solid #9aa5b1; border-radius:4px; background:#fff; color:var(--ink); }
+input, textarea, select { font:inherit; padding:.45rem .55rem; border:1px solid #9aa5b1; border-radius:4px; background:#fff; color:var(--ink); }
 textarea { width:100%; }
 button { font:inherit; padding:.5rem .9rem; border:1px solid var(--ink); border-radius:4px; background:var(--accent); color:#fff; cursor:pointer; }
-button:focus-visible, input:focus-visible { outline:3px solid var(--warn); outline-offset:2px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline:3px solid var(--warn); outline-offset:2px; }
 .listing-list { list-style:none; padding:0; display:grid; gap:.75rem; }
 .listing-list li { border:1px solid var(--line); border-radius:6px; padding:.75rem; }
 .receipt { background:#f3f5f7; border:1px solid var(--line); padding:.75rem; overflow:auto; min-height:2rem; }

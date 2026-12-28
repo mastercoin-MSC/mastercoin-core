@@ -28,27 +28,26 @@
   <section aria-labelledby="sell-h">
     <h2 id="sell-h">Sell — create listing</h2>
     <form id="listing-form">
-      <label>Seller ID <input id="listing-seller" required type="text"></label>
-      <label>Title <input id="listing-title" required type="text"></label>
+      <label>Seller ID <input id="listing-seller" required type="text" maxlength="128"></label>
+      <label>Title <input id="listing-title" required type="text" maxlength="160"></label>
       <label>Price (coin, 8dp) <input id="listing-price" required type="text" inputmode="decimal" placeholder="0.05000000"></label>
-      <label>Category <input id="listing-category" type="text" value="general"></label>
+      <label>Category <input id="listing-category" type="text" value="general" maxlength="64"></label>
       <label>Auction ends (unix seconds, optional) <input id="listing-auction-end" type="text" inputmode="numeric"></label>
-      <label class="check"><input id="listing-verified" type="checkbox"> Verified seller (lifts the 3-listing unverified cap)</label>
       <button type="submit">Publish listing</button>
     </form>
-    <p>Unverified sellers are capped at 3 active listings to resist Sybil floods. Revoked sellers cannot publish.</p>
+    <p>Unverified sellers are capped at 3 active listings to resist Sybil floods. Seller verification and revocation are operator-authenticated actions only.</p>
     <div id="listing-msg" aria-live="polite"></div>
   </section>
 
   <section aria-labelledby="auction-h">
     <h2 id="auction-h">Anti-Snipe Auctions</h2>
     <form id="bid-form">
-      <label>Listing ID <input id="bid-listing" required type="text"></label>
-      <label>Bidder ID <input id="bid-bidder" required type="text"></label>
+      <label>Listing ID <input id="bid-listing" required type="text" maxlength="128"></label>
+      <label>Bidder ID <input id="bid-bidder" required type="text" maxlength="128"></label>
       <label>Bid (coin, 8dp) <input id="bid-amount" required type="text" inputmode="decimal"></label>
       <button type="submit">Place bid</button>
     </form>
-    <p>Bids in the final 300 seconds extend the auction by 300 seconds. Sellers cannot bid on their own listings.</p>
+    <p>Bids in the final 300 seconds (authoritative node clock) extend the auction by 300 seconds. Sellers cannot bid on their own listings.</p>
     <div id="bid-msg" aria-live="polite"></div>
   </section>
 
@@ -63,7 +62,7 @@
         <label class="check"><input type="radio" name="mode" value="escrow"> 0%-Escrow Digital Adaptor</label>
       </fieldset>
       <p>0 BTC Sponsored Gas · 45m Undo Window on every checkout.</p>
-      <button type="submit">1-Tap Checkout</button>
+      <button type="submit">Preview 1-Tap Checkout</button>
     </form>
     <div id="checkout-out" aria-live="polite"></div>
   </section>
@@ -71,6 +70,7 @@
   <section aria-labelledby="order-h">
     <h2 id="order-h">Order Hub</h2>
     <form id="order-form">
+      <label>Seller ID <input id="order-seller" type="text" maxlength="128" placeholder="defaults to listing seller"></label>
       <label>Order memo <input id="order-memo" type="text" placeholder="E2EE memo stays on your device"></label>
       <label class="check"><input id="disc-seller" type="checkbox" checked> Disclose seller in receipt</label>
       <label class="check"><input id="disc-amount" type="checkbox" checked> Disclose amount in receipt</label>
@@ -84,7 +84,7 @@
   <section aria-labelledby="passport-h">
     <h2 id="passport-h">Storefront Passport</h2>
     <p>Portable anti-deplatforming passport: export your storefront identity and import it on any mirror node.</p>
-    <label>Storefront name <input id="passport-name" type="text" value="my-store"></label>
+    <label>Storefront name <input id="passport-name" type="text" value="my-store" maxlength="128"></label>
     <button id="passport-export" type="button">Export passport JSON</button>
     <button id="passport-import" type="button">Import passport JSON</button>
     <textarea id="passport-json" rows="6" aria-label="Passport JSON"></textarea>
@@ -97,6 +97,17 @@
       <label>Total (coin, 8dp) <input id="pos-total" type="text" value="2.50000000" inputmode="decimal"></label>
       <label>Seller share (bps) <input id="pos-seller-bps" type="text" value="9000" inputmode="numeric"></label>
       <label>Fee share (bps) <input id="pos-fee-bps" type="text" value="1000" inputmode="numeric"></label>
+      <label>Seller compressed pubkey (66 hex) <input id="pos-seller-pk" type="text" value="0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" maxlength="66"></label>
+      <label>Asset <input id="pos-asset" type="text" value="MSC" maxlength="32"></label>
+      <label>Network
+        <select id="pos-network">
+          <option value="mainnet" selected>mainnet</option>
+          <option value="signet">signet</option>
+          <option value="regtest">regtest</option>
+        </select>
+      </label>
+      <label>Accepted rails (csv) <input id="pos-rails" type="text" value="msc-l1,btc-ln"></label>
+      <label>Wallet DER signature hex (optional; blank = unsigned draft) <input id="pos-sig" type="text" placeholder="3044..."></label>
       <button type="submit">Generate POS QR &amp; split</button>
     </form>
     <div id="pos-qr" class="pos-qr"></div>
