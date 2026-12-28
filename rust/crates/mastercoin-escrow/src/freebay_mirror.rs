@@ -650,7 +650,13 @@ pub fn verify_freebay_dcan_provenance_proof(
         }
         if let Some(ref pv) = listing.property_vault {
             let pinned_anchor = pv.validate()?;
-            if proof.claim.asset_vault_id != pv.asset_vault_id {
+            let is_authority_hold = proof.claim.issuer_pubkey != listing.seller_pubkey
+                && matches!(
+                    proof.claim.event_kind,
+                    FreebayProvenanceEventKind::LegalHoldPlaced
+                        | FreebayProvenanceEventKind::LegalHoldReleased
+                );
+            if !is_authority_hold && proof.claim.asset_vault_id != pv.asset_vault_id {
                 return Err(format!(
                     "DCAN provenance claim asset_vault_id ('{}') does not match listing.property_vault.asset_vault_id ('{}')",
                     proof.claim.asset_vault_id, pv.asset_vault_id
@@ -690,6 +696,10 @@ pub fn verify_freebay_dcan_provenance_proof(
 
 /// Checkout gate verifying full `DCAN` provenance against `listing` AND failing closed whenever
 /// `proof.claim.active_legal_hold` is `true`.
+///
+/// Note: For proofs produced via [`sync_mirror_into_directory`], issuer authorization against the
+/// local [`WotGraph`] is already enforced. Standalone callers verifying an untrusted proof packet
+/// directly should prefer [`ensure_provenance_clear_for_checkout_with_wot`].
 pub fn ensure_provenance_clear_for_checkout(
     proof: &FreebayDcanProvenanceProof,
     listing: &SignedFreebayListing,
@@ -703,6 +713,19 @@ pub fn ensure_provenance_clear_for_checkout(
             proof.claim.event_kind.as_str()
         ));
     }
+    Ok(())
+}
+
+/// Standalone WoT-aware checkout gate that enforces [`is_authorized_provenance_issuer`] (seller,
+/// unrevoked advertised listing arbiter, or WoT-trusted `WotRole::Arbiter`) in addition to
+/// [`ensure_provenance_clear_for_checkout`].
+pub fn ensure_provenance_clear_for_checkout_with_wot(
+    proof: &FreebayDcanProvenanceProof,
+    listing: &SignedFreebayListing,
+    wot: &WotGraph,
+) -> Result<(), String> {
+    ensure_provenance_clear_for_checkout(proof, listing)?;
+    is_authorized_provenance_issuer(&proof.claim.issuer_pubkey, listing, wot)?;
     Ok(())
 }
 
@@ -5503,6 +5526,131 @@ mod tests {
         assert!(
             prov_map.contains_key(&listing.listing_id),
             "unrevoked seller's latest_clear_proof MUST remain intact"
+        );
+
+        // NB-2: JSON wire uppercase `dcan_anchor_hex` rejected
+        let anchor_hex_lower = listing.property_vault.as_ref().unwrap().anchor_hex();
+        let anchor_hex_upper = anchor_hex_lower.to_ascii_uppercase();
+        let upper_anchor_json = listing_json.replace(&anchor_hex_lower, &anchor_hex_upper);
+        assert!(
+            FreebayFeedArtifact::from_verified_json(&upper_anchor_json).is_err(),
+            "uppercase dcan_anchor_hex MUST be rejected on JSON wire"
+        );
+
+        // BLOCKING-1 & NB-1 regression:
+        // (a) Seller re-signs the SAME `listing_id` swapping `property_vault.asset_vault_id` to `"VAULT-SWAP-B"`,
+        //     yet an advertised arbiter's `LegalHoldPlaced` under judicial warrant ID `"COURT-WARRANT-77"`
+        //     still passes `verify_freebay_dcan_provenance_proof` and fences `listing_id` on fresh mirrors/buyers!
+        let swap_arb_sk = test_sk(191, Network::Regtest);
+        let mut swap_listing = make_buy_now_listing(
+            &seller_sk,
+            Some(swap_arb_sk.compressed_pubkey()),
+            "Twin Vault Swap Test Asset",
+            now - 15,
+        );
+        let orig_lid = swap_listing.listing_id;
+        swap_listing
+            .set_property_vault(
+                &seller_sk,
+                Some(
+                    FreebayPropertyVaultBinding::new("VAULT-SWAP-B".into(), rc_bytes, None)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(swap_listing.listing_id, orig_lid);
+
+        let mut warrant_hold_log = FreebayDcanProvenanceLog::new();
+        warrant_hold_log
+            .append_signed_claim(
+                &swap_arb_sk,
+                "COURT-WARRANT-77".to_string(),
+                orig_lid,
+                swap_listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Judicial seizure warrant on disputed serial".to_string(),
+                sha256(b"warrant-77"),
+                true,
+                now - 10,
+            )
+            .unwrap();
+        let warrant_hold_proof = warrant_hold_log.export_proof(1, 0).unwrap();
+        verify_freebay_dcan_provenance_proof(&warrant_hold_proof, Some(&swap_listing))
+            .expect("authority LegalHoldPlaced with warrant ID must not be blocked by seller vault ID");
+
+        let mut dir2 = FreebayDirectory::new();
+        let mut prov_map2 = BTreeMap::new();
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(swap_listing.clone()))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                warrant_hold_proof.clone(),
+            ))
+            .unwrap();
+        let rep_swap = sync_mirror_into_directory(
+            &client,
+            rep_pruned.next_since,
+            &mut dir2,
+            &mut prov_map2,
+            &wot,
+            now + 3,
+        )
+        .unwrap();
+        assert_eq!(rep_swap.listings_accepted, 1);
+        assert_eq!(rep_swap.provenance_accepted, 1);
+        assert!(
+            dir2.is_legal_hold_fenced(&orig_lid),
+            "seller asset_vault_id swap MUST NOT defeat authority LegalHoldPlaced"
+        );
+        assert!(ensure_provenance_clear_for_checkout_with_wot(
+            &warrant_hold_proof,
+            &swap_listing,
+            &wot
+        )
+        .is_err());
+
+        // Matching authority `LegalHoldReleased` under `"COURT-WARRANT-77"` cleanly lifts the hold
+        warrant_hold_log
+            .append_signed_claim(
+                &swap_arb_sk,
+                "COURT-WARRANT-77".to_string(),
+                orig_lid,
+                swap_listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldReleased,
+                "Judicial warrant lifted after title verification".to_string(),
+                sha256(b"warrant-77-clear"),
+                false,
+                now - 5,
+            )
+            .unwrap();
+        let warrant_rel_proof = warrant_hold_log.export_proof(2, 1).unwrap();
+        verify_freebay_dcan_provenance_proof(&warrant_rel_proof, Some(&swap_listing))
+            .expect("authority LegalHoldReleased with warrant ID must verify");
+        ensure_provenance_clear_for_checkout_with_wot(&warrant_rel_proof, &swap_listing, &wot)
+            .expect("authorized arbiter release must pass WoT checkout gate");
+
+        // NB-1: Unvouched stranger key forging a `TitleMinted` / `LegalHoldReleased` fails `ensure_provenance_clear_for_checkout_with_wot`
+        let stranger_sk = test_sk(192, Network::Regtest);
+        let mut stranger_log = FreebayDcanProvenanceLog::new();
+        stranger_log
+            .append_signed_claim(
+                &stranger_sk,
+                "COURT-WARRANT-77".to_string(),
+                orig_lid,
+                swap_listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldReleased,
+                "Unvouched stranger attempting hold clearance".to_string(),
+                sha256(b"fake-clear"),
+                false,
+                now - 4,
+            )
+            .unwrap();
+        let stranger_proof = stranger_log.export_proof(1, 0).unwrap();
+        assert!(
+            ensure_provenance_clear_for_checkout_with_wot(&stranger_proof, &swap_listing, &wot)
+                .is_err(),
+            "unvouched third-party issuer MUST fail standalone WoT checkout gate"
         );
 
         server.shutdown();

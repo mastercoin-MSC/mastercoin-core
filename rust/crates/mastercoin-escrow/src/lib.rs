@@ -94,7 +94,8 @@ pub use freebay::{
     MIN_AUCTION_SETTLEMENT_GRACE_SECS, RECORD_CONTRACT_DCAN_PROFILE,
 };
 pub use freebay_mirror::{
-    decode_freebay_dcan_anchor, ensure_provenance_clear_for_checkout, parse_address_for_network,
+    decode_freebay_dcan_anchor, ensure_provenance_clear_for_checkout,
+    ensure_provenance_clear_for_checkout_with_wot, parse_address_for_network,
     sync_mirror_into_directory, verify_freebay_dcan_provenance_proof, FreebayDcanProvenanceClaim,
     FreebayDcanProvenanceLog, FreebayDcanProvenanceProof, FreebayFeedArtifact, FreebayFeedPage,
     FreebayMirrorClient, FreebayMirrorServer, FreebayProvenanceEventKind, FreebaySyncReport,
