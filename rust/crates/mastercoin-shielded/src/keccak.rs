@@ -233,17 +233,28 @@ impl Drop for Shake128Xof {
     }
 }
 
+#[inline(never)]
+fn zeroize_bytes_local(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, uniquely borrowed `&mut u8`.
+        unsafe { core::ptr::write_volatile(b, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn sha3_256(input: &[u8]) -> [u8; 32] {
-    let v = sponge(136, 0x06, input, 32);
+    let mut v = sponge(136, 0x06, input, 32);
     let mut out = [0u8; 32];
     out.copy_from_slice(&v);
+    zeroize_bytes_local(&mut v);
     out
 }
 
 pub fn sha3_512(input: &[u8]) -> [u8; 64] {
-    let v = sponge(72, 0x06, input, 64);
+    let mut v = sponge(72, 0x06, input, 64);
     let mut out = [0u8; 64];
     out.copy_from_slice(&v);
+    zeroize_bytes_local(&mut v);
     out
 }
 
