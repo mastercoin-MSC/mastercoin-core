@@ -4,7 +4,7 @@
 //! tagged hashing so oracle keys and signatures are directly compatible with Bitcoin
 //! Taproot / DLC oracle keypairs (`mastercoin-escrow`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mastercoin_tx::crypto::{
     tagged_hash, validate_compressed_pubkey, verify_bip340_schnorr, SecretKey,
@@ -17,6 +17,10 @@ pub const ORACLE_ATTESTATION_TAG: &str = "mastercoin-perps-mark-v1";
 
 /// Maximum authorized oracle pubkeys in a quorum configuration (DoS bound).
 pub const MAX_ORACLE_QUORUM_SIZE: usize = 32;
+
+/// Maximum timestamp spread (`max_ts - min_ts`) allowed across valid attestations in a single
+/// oracle quorum batch (HIGH #3: defeats stale-attestation mix-and-match price yo-yo).
+pub const MAX_ORACLE_BATCH_TS_SKEW_SECS: u64 = 30;
 
 /// Maximum symbol length accepted in an attestation.
 pub const MAX_MARKET_SYMBOL_LEN: usize = 64;
@@ -208,6 +212,9 @@ pub struct VerifiedOracleUpdate {
 pub struct OracleQuorumVerifier {
     pub config: OracleQuorumConfig,
     pub last_accepted_timestamp: u64,
+    /// Per-oracle highest accepted attestation timestamp (HIGH #3: defeats cross-batch
+    /// stale-attestation replay and mix-and-match price yo-yo attacks).
+    pub last_signer_timestamps: BTreeMap<[u8; 32], u64>,
 }
 
 impl OracleQuorumVerifier {
@@ -216,6 +223,7 @@ impl OracleQuorumVerifier {
         Ok(Self {
             config,
             last_accepted_timestamp: 0,
+            last_signer_timestamps: BTreeMap::new(),
         })
     }
 
@@ -223,14 +231,16 @@ impl OracleQuorumVerifier {
     /// the aggregated median mark price if valid.
     ///
     /// Security invariants enforced:
-    /// 1. Batch length bounded to `MAX_ORACLE_QUORUM_SIZE * 2`.
+    /// 1. Batch length bounded to `MAX_ORACLE_QUORUM_SIZE`.
     /// 2. Duplicate oracle pubkeys within a batch are rejected (no single-oracle replay amplification).
     /// 3. Every valid attestation must be from an authorized pubkey, match `market_symbol`,
     ///    have `mark_price > 0`, lie within `[now - max_staleness, now + max_future_drift]`,
+    ///    be strictly newer than that signer's last accepted attestation (`ts > last_signer_ts`),
     ///    and pass strict BIP-340 Schnorr verification.
     /// 4. At least `threshold` valid distinct oracle signatures are required.
     /// 5. Price spread `(max - min) / min` across valid attestations must be `<= max_price_spread_bps`.
-    /// 6. Median quorum timestamp must be monotonically non-decreasing (`>= last_accepted_timestamp`).
+    /// 6. Batch timestamp skew `max_ts - min_ts` must be `<= MAX_ORACLE_BATCH_TS_SKEW_SECS`,
+    ///    and median quorum timestamp must strictly advance (`> last_accepted_timestamp`).
     pub fn verify_and_aggregate(
         &mut self,
         attestations: &[OraclePriceAttestation],
@@ -250,7 +260,8 @@ impl OracleQuorumVerifier {
         let mut seen_signers = BTreeSet::new();
         let mut valid_prices: Vec<u64> = Vec::new();
         let mut valid_timestamps: Vec<u64> = Vec::new();
-        let mut valid_signers: Vec<[u8; 32]> = Vec::new();
+        let mut valid_signer_ts: Vec<([u8; 32], u64)> = Vec::new();
+        let mut replay_rejected = 0usize;
 
         for att in attestations {
             if !seen_signers.insert(att.oracle_pubkey) {
@@ -264,6 +275,14 @@ impl OracleQuorumVerifier {
             }
             if att.mark_price == 0 || att.timestamp_unix == 0 {
                 continue;
+            }
+            // Per-oracle monotonic timestamp check: prevents replaying an old attestation
+            // paired with fresher signers to yo-yo mark price across batches.
+            if let Some(&prev_ts) = self.last_signer_timestamps.get(&att.oracle_pubkey) {
+                if att.timestamp_unix <= prev_ts {
+                    replay_rejected += 1;
+                    continue;
+                }
             }
             let min_ts = now_unix.saturating_sub(self.config.max_staleness_secs);
             let max_ts = now_unix.saturating_add(self.config.max_future_drift_secs);
@@ -283,10 +302,17 @@ impl OracleQuorumVerifier {
             }
             valid_prices.push(att.mark_price);
             valid_timestamps.push(att.timestamp_unix);
-            valid_signers.push(att.oracle_pubkey);
+            valid_signer_ts.push((att.oracle_pubkey, att.timestamp_unix));
         }
 
         if valid_prices.len() < self.config.threshold {
+            if replay_rejected > 0 {
+                return Err(format!(
+                    "oracle quorum not met (per-signer rollback/replay rejected {replay_rejected}): got {} valid attestations, need {}",
+                    valid_prices.len(),
+                    self.config.threshold
+                ));
+            }
             return Err(format!(
                 "oracle quorum not met: got {} valid attestations, need {}",
                 valid_prices.len(),
@@ -296,6 +322,15 @@ impl OracleQuorumVerifier {
 
         valid_prices.sort_unstable();
         valid_timestamps.sort_unstable();
+
+        let min_batch_ts = *valid_timestamps.first().unwrap();
+        let max_batch_ts = *valid_timestamps.last().unwrap();
+        if max_batch_ts.saturating_sub(min_batch_ts) > MAX_ORACLE_BATCH_TS_SKEW_SECS {
+            return Err(format!(
+                "oracle batch timestamp skew ({}s) exceeds max ({MAX_ORACLE_BATCH_TS_SKEW_SECS}s)",
+                max_batch_ts.saturating_sub(min_batch_ts)
+            ));
+        }
 
         let min_p = *valid_prices.first().unwrap();
         let max_p = *valid_prices.last().unwrap();
@@ -327,6 +362,11 @@ impl OracleQuorumVerifier {
         }
 
         self.last_accepted_timestamp = quorum_timestamp_unix;
+        let mut valid_signers = Vec::with_capacity(valid_signer_ts.len());
+        for (pk, ts) in valid_signer_ts {
+            self.last_signer_timestamps.insert(pk, ts);
+            valid_signers.push(pk);
+        }
         Ok(VerifiedOracleUpdate {
             median_mark_price,
             quorum_timestamp_unix,

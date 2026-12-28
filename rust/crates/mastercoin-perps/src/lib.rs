@@ -182,6 +182,22 @@ impl SessionKeyRegistry {
             if existing.revoked {
                 return Err("revoked session_key cannot be re-authorized".to_string());
             }
+        } else {
+            const MAX_GRANTS_PER_OWNER: usize = 16;
+            const MAX_TOTAL_SESSION_GRANTS: usize = 100_000;
+            if self.grants.len() >= MAX_TOTAL_SESSION_GRANTS {
+                return Err("session key registry full".to_string());
+            }
+            let owner_count = self
+                .grants
+                .values()
+                .filter(|g| g.owner == owner && !g.revoked)
+                .count();
+            if owner_count >= MAX_GRANTS_PER_OWNER {
+                return Err(format!(
+                    "account already has maximum {MAX_GRANTS_PER_OWNER} active session keys"
+                ));
+            }
         }
         self.grants.insert(
             session_key,
@@ -194,6 +210,12 @@ impl SessionKeyRegistry {
             },
         );
         Ok(())
+    }
+
+    pub fn has_grant_for_owner(&self, owner: &AccountId, session_key: &SessionPubKey) -> bool {
+        self.grants
+            .get(session_key)
+            .map_or(false, |g| g.owner == *owner)
     }
 
     pub fn revoke(&mut self, owner: AccountId, session_key: SessionPubKey) -> Result<(), String> {
@@ -534,6 +556,27 @@ impl PerpMarket {
                 "withdrawal refused: post-withdrawal equity ({post_eq}) < initial margin with open orders ({req_im})"
             ));
         }
+        let acct_col = self
+            .accounts
+            .get(&account)
+            .ok_or_else(|| "unknown account".to_string())?
+            .collateral;
+        // CRITICAL #2: Cap withdrawals at realized free collateral (never allow withdrawing
+        // unbacked unrealized PnL or driving vault reserves negative).
+        if amount > acct_col {
+            return Err(format!(
+                "withdrawal refused: amount ({amount}) exceeds realized collateral ({acct_col})"
+            ));
+        }
+        let vault_available = self
+            .total_deposits
+            .checked_sub(self.total_withdrawals)
+            .ok_or_else(|| "vault reserve accounting overflow".to_string())?;
+        if amount > vault_available {
+            return Err(format!(
+                "withdrawal refused: amount ({amount}) exceeds vault reserves ({vault_available})"
+            ));
+        }
         let acct = self
             .accounts
             .get_mut(&account)
@@ -773,8 +816,9 @@ impl PerpMarket {
                 continue;
             }
 
-            // Re-verify taker margin at match_px for non-reduce-only orders (defense-in-depth).
-            if !reduce_only && !self.maker_can_afford_fill(account, taker_delta, match_px)? {
+            // Re-verify taker affordability at match_px for ALL orders including reduce_only
+            // (CRITICAL #1: defeats colluding adverse-price reduce_only vault drain & ghost bad debt).
+            if !self.maker_can_afford_fill(account, taker_delta, match_px)? {
                 break;
             }
 
@@ -991,21 +1035,31 @@ impl PerpMarket {
         let mut net_account_delta: i128 = 0;
         let mark = self.mark_price as i128;
         let rate = rate_bps as i128;
+        let denom = SCALE
+            .checked_mul(BPS_DENOM)
+            .ok_or_else(|| "funding denominator overflow".to_string())?;
 
         // Pre-compute all deltas with checked arithmetic before mutating state.
+        // Round against traders (payers round UP toward +inf; receivers round toward 0)
+        // so sybil-splitting can NEVER drain insurance_fund (HIGH #7).
         let mut updates: Vec<(AccountId, i128)> = Vec::new();
         for (&id, acct) in &self.accounts {
             if acct.position_size == 0 {
                 continue;
             }
-            let notional_signed = (acct.position_size as i128)
+            let num = (acct.position_size as i128)
                 .checked_mul(mark)
-                .ok_or_else(|| "funding notional overflow".to_string())?
-                / SCALE;
-            let payment = notional_signed
-                .checked_mul(rate)
-                .ok_or_else(|| "funding payment overflow".to_string())?
-                / BPS_DENOM;
+                .and_then(|v| v.checked_mul(rate))
+                .ok_or_else(|| "funding numerator overflow".to_string())?;
+            let payment = if num > 0 {
+                // Payer debit: ceil(num / denom)
+                num.checked_add(denom - 1)
+                    .ok_or_else(|| "funding ceil overflow".to_string())?
+                    / denom
+            } else {
+                // Receiver credit (num <= 0): truncate toward 0 (floor of |num| / denom)
+                num / denom
+            };
             let new_col = acct
                 .collateral
                 .checked_sub(payment)
@@ -1020,6 +1074,11 @@ impl PerpMarket {
             .insurance_fund
             .checked_sub(net_account_delta)
             .ok_or_else(|| "insurance_fund funding balance overflow".to_string())?;
+        if new_insurance < 0 {
+            return Err(format!(
+                "funding refused: insurance_fund would become negative ({new_insurance})"
+            ));
+        }
 
         for (id, new_col) in updates {
             if let Some(acct) = self.accounts.get_mut(&id) {
@@ -1053,40 +1112,44 @@ impl PerpMarket {
             return Ok(false);
         }
 
-        // Cancel all resting open orders before seizing collateral/position.
-        self.cancel_all_orders_for_account(account);
+        // Pre-compute ALL backstop transitions BEFORE mutating either account (MEDIUM #8).
+        let closed_pos = acct.position_size;
+        let old_open_notional = acct.open_notional;
+        let old_collateral = acct.collateral;
 
-        let (closed_pos, old_open_notional, old_collateral) = {
-            let acct_mut = self.accounts.get_mut(&account).unwrap();
-            let p = acct_mut.position_size;
-            let n = acct_mut.open_notional;
-            let c = acct_mut.collateral;
-            acct_mut.collateral = 0;
-            acct_mut.position_size = 0;
-            acct_mut.open_notional = 0;
-            acct_mut.entry_price = 0;
-            (p, n, c)
-        };
+        let (bs_pos, bs_col, bs_notional) = self
+            .accounts
+            .get(&INSURANCE_BACKSTOP_ACCOUNT)
+            .map(|b| (b.position_size, b.collateral, b.open_notional))
+            .unwrap_or((0, 0, 0));
 
-        // Transfer exact (collateral, position_size, open_notional) to backstop.
-        let backstop = self.accounts.entry(INSURANCE_BACKSTOP_ACCOUNT).or_default();
-        let new_bs_pos = backstop
-            .position_size
+        let new_bs_pos = bs_pos
             .checked_add(closed_pos)
             .ok_or_else(|| "backstop position overflow".to_string())?;
-        let base_bs_col = backstop
-            .collateral
+        let base_bs_col = bs_col
             .checked_add(old_collateral)
             .ok_or_else(|| "backstop collateral overflow".to_string())?;
 
         let (final_bs_col, final_bs_notional) = merge_cost_basis_exact(
             base_bs_col,
-            backstop.position_size,
-            backstop.open_notional,
+            bs_pos,
+            bs_notional,
             closed_pos,
             old_open_notional,
         )?;
 
+        // Cancel all resting open orders and commit atomically now that all math succeeded.
+        self.cancel_all_orders_for_account(account);
+
+        {
+            let acct_mut = self.accounts.get_mut(&account).unwrap();
+            acct_mut.collateral = 0;
+            acct_mut.position_size = 0;
+            acct_mut.open_notional = 0;
+            acct_mut.entry_price = 0;
+        }
+
+        let backstop = self.accounts.entry(INSURANCE_BACKSTOP_ACCOUNT).or_default();
         backstop.collateral = final_bs_col;
         backstop.position_size = new_bs_pos;
         backstop.open_notional = final_bs_notional;
@@ -1110,6 +1173,7 @@ impl PerpMarket {
     /// - `sum(account.collateral - account.open_notional) + insurance_fund == total_deposits - total_withdrawals`
     /// - `sum(account.position_size) == 0` (every long has a matching short)
     /// - `position_size == 0 ==> open_notional == 0` for every account
+    /// - No flat non-backstop account may carry negative bad-debt collateral; `expected_vault >= 0`, `insurance_fund >= 0`.
     pub fn check_solvency_invariant(&self) -> Result<[u8; 32], String> {
         let mut sum_net_cashflow: i128 = 0;
         let mut sum_open_interest: i128 = 0;
@@ -1119,6 +1183,13 @@ impl PerpMarket {
                     "OPEN NOTIONAL VIOLATION: flat account {} has non-zero open_notional {}",
                     hex::encode(id),
                     acct.open_notional
+                ));
+            }
+            if *id != INSURANCE_BACKSTOP_ACCOUNT && acct.position_size == 0 && acct.collateral < 0 {
+                return Err(format!(
+                    "BAD DEBT VIOLATION: flat non-backstop account {} has negative collateral {}",
+                    hex::encode(id),
+                    acct.collateral
                 ));
             }
             let net_acct = acct
@@ -1141,6 +1212,17 @@ impl PerpMarket {
             .total_deposits
             .checked_sub(self.total_withdrawals)
             .ok_or_else(|| "expected_vault overflow".to_string())?;
+        if expected_vault < 0 {
+            return Err(format!(
+                "SOLVENCY VIOLATION: expected_vault is negative ({expected_vault})"
+            ));
+        }
+        if self.insurance_fund < 0 {
+            return Err(format!(
+                "SOLVENCY VIOLATION: insurance_fund is negative ({})",
+                self.insurance_fund
+            ));
+        }
         let actual_vault = sum_net_cashflow
             .checked_add(self.insurance_fund)
             .ok_or_else(|| "actual_vault overflow".to_string())?;
