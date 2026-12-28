@@ -66,6 +66,9 @@ CORE_ZERO_DEP_CRATES = (
     "mastercoin-sponsor",
     "mastercoin-issuer",
     "mastercoin-indexer",
+    "mastercoin-pqsb",
+    "mastercoin-perps",
+    "mastercoin-badge",
 )
 
 DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -564,16 +567,17 @@ def check_signet_qsb_online(timeout_sec: int = 10) -> CheckResult:
 HONEST_STATUS = {
     "verified_today": [
         "#30 Live BTC Signet <-> Monero Stagenet atomic swap (happy-path Taproot sweep + 2-block CSV refund, CLOSED)",
-        "#65 Public Bitcoin Signet QSB standard-policy tx confirmed in block 336,575 (3fa3551944847a8d...)",
+        "#65 Bitcoin Mainnet PQSB-SegWit (bits80) spend confirmed in block 981,797 (4164f23ff8221365...) & Signet QSB block 336,575 (3fa3551944847a8d..., CLOSED)",
+        "#751 Public Signet Plonky3 STARK Shield/Private Transfer/Unshield confirmed on signet.mastercoin.org (mainnet activation stays NEVER_ACTIVATED_BLOCK)",
         "Guix 13/13 reproducible build match across 5 targets (8daa6a7c695d)",
         "Stage 0 mainnet replay to tip completed with 0 mismatches against embedded checkpoints",
-        f"Zero external crates.io dependencies across all {len(CORE_ZERO_DEP_CRATES)} core wallet/protocol crates + 287 KiB WASM build (external crates isolated to mastercoin-stark/Plonky3)",
+        f"Zero external crates.io dependencies across all {len(CORE_ZERO_DEP_CRATES)} core wallet/protocol crates (external crates isolated to the 5 Plonky3 STARK boundary crates)",
     ],
     "pending_or_experimental": [
-        "#448 First GPG-signed 24.1 release tag (pending green portable release.yml run + maintainer GPG signing)",
-        "#65 Mainnet QSB ceremony (scheduled with David & Bernardo)",
-        "#751 Live Signet shielded quantum-safe transfer rehearsal txid (receivers posted; rehearsal in progress)",
-        "Native Mastercoin Private Perps CLOB L2 (Phase 2 design spec; Phase 1 Hyperliquid crate is dry-run/testnet-by-default)",
+        "#448 First GPG-signed 24.1 release tag (pending Wave A security convergence + maintainer GPG signing)",
+        "Config A QSB mainnet treasury ceremony (higher-assurance line beyond #65 PQSB-SegWit bits80)",
+        "#751 / #306 Mainnet shielded activation (parked at NEVER_ACTIVATED_BLOCK pending external #299 audit & unilateral exit bar)",
+        "Native Mastercoin Private Perps CLOB L2 (audit-hardened engine in rust/; Phase 1 Hyperliquid crate is dry-run/testnet-by-default)",
     ],
 }
 
