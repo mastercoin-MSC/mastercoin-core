@@ -66,6 +66,8 @@ UI_AUDIT_DIRS: Tuple[str, ...] = (
 ALLOWED_DESKTOP_LOCALSTORAGE_KEYS: Set[str] = {
     "mastercoin-desktop-mode",
     "mastercoin-desktop-backup-banner-dismissed",
+    "mastercoin-desktop-theme",
+    "mastercoin-desktop-privacy-mask",
 }
 
 FORBIDDEN_JS_SINKS: Tuple[Tuple[str, re.Pattern[str]], ...] = (

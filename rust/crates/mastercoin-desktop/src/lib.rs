@@ -80,6 +80,8 @@ pub struct DesktopConfig {
     pub qsb_rpc_user: Option<String>,
     pub qsb_rpc_pass: Option<String>,
     pub swap_journal_dir: Option<PathBuf>,
+    pub initial_uri: Option<String>,
+    pub app_window_mode: bool,
 }
 
 impl Default for DesktopConfig {
@@ -106,8 +108,29 @@ impl Default for DesktopConfig {
             qsb_rpc_user: None,
             qsb_rpc_pass: None,
             swap_journal_dir: None,
+            initial_uri: None,
+            app_window_mode: false,
         }
     }
+}
+
+/// Validates a CLI/OS-protocol launch URI (`mastercoin:` or `bitcoin:`) strictly.
+pub fn validate_launch_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--uri cannot be empty".to_string());
+    }
+    if trimmed.len() > 2048 {
+        return Err("--uri exceeds 2048 byte limit".to_string());
+    }
+    if trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err("--uri contains forbidden ASCII control characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("mastercoin:") && !lower.starts_with("bitcoin:") {
+        return Err("--uri must start with mastercoin: or bitcoin:".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Returns true iff `addr` is strictly a loopback IP (`127.0.0.0/8` or `::1`).
@@ -181,6 +204,9 @@ impl DesktopConfig {
         for m in &self.wot_mirrors {
             WotMirrorClient::new(m, self.socks5_proxy)
                 .map_err(|e| format!("invalid --wot-mirrors entry '{}': {}", m, e))?;
+        }
+        if let Some(ref raw_uri) = self.initial_uri {
+            validate_launch_uri(raw_uri)?;
         }
         Ok(())
     }
@@ -460,6 +486,11 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
     let shared_wallet = Arc::new(Mutex::new(WalletRuntime::new()));
     let wallet_bg = Arc::clone(&shared_wallet);
     let shared_watch_only = Arc::new(WatchOnlyStore::new());
+    let initial_uri_norm = shared_cfg
+        .initial_uri
+        .as_deref()
+        .and_then(|u| validate_launch_uri(u).ok());
+    let shared_pending_uri = Arc::new(Mutex::new(initial_uri_norm));
 
     let handle = thread::spawn(move || {
         while !shutdown_bg.load(Ordering::SeqCst) {
@@ -478,6 +509,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                     let wot_conn = Arc::clone(&shared_wot);
                     let wallet_conn = Arc::clone(&wallet_bg);
                     let watch_conn = Arc::clone(&shared_watch_only);
+                    let pending_uri_conn = Arc::clone(&shared_pending_uri);
                     thread::spawn(move || {
                         let _ = handle_connection(
                             stream,
@@ -489,6 +521,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                             &wot_conn,
                             &wallet_conn,
                             &watch_conn,
+                            &pending_uri_conn,
                         );
                     });
                 }
@@ -523,6 +556,7 @@ fn handle_connection(
     wot_state: &WotSharedState,
     wallet_rt: &Mutex<WalletRuntime>,
     watch_only: &WatchOnlyStore,
+    pending_uri: &Mutex<Option<String>>,
 ) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -798,6 +832,8 @@ fn handle_connection(
             UI_APP_JS.as_bytes(),
         ),
         ("GET", "/api/v1/health") => handle_health(&mut stream, cfg),
+        ("GET", "/api/v1/platform") => handle_platform(&mut stream, cfg, pending_uri),
+        ("GET", "/api/v1/ui/pending-uri") => handle_pending_uri(&mut stream, pending_uri),
 
         // MetaWallet-style 1-click Shielded Wallet lifecycle & Auto-Tor controls
         ("GET", "/api/v1/wallet/setup") => handle_wallet_setup(&mut stream, cfg, wallet_rt),
@@ -1036,6 +1072,40 @@ fn canonical_configured_mirrors(cfg: &DesktopConfig) -> Vec<String> {
         }
     }
     out
+}
+
+fn handle_platform(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    pending_uri: &Mutex<Option<String>>,
+) -> Result<(), String> {
+    let has_pending = pending_uri
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    let json = format!(
+        "{{\"ok\":true,\"os\":\"{}\",\"arch\":\"{}\",\"app_window_mode\":{},\"uri_scheme_supported\":true,\"secure_clipboard_ttl_s\":60,\"has_pending_uri\":{}}}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg.app_window_mode,
+        has_pending
+    );
+    write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn handle_pending_uri(
+    stream: &mut TcpStream,
+    pending_uri: &Mutex<Option<String>>,
+) -> Result<(), String> {
+    let taken = match pending_uri.lock() {
+        Ok(mut g) => g.take(),
+        Err(_) => return write_json_error(stream, 500, "pending URI lock poisoned"),
+    };
+    let json = match taken {
+        Some(u) => format!("{{\"ok\":true,\"uri\":\"{}\"}}", crate::ux::escape_json(&u)),
+        None => "{\"ok\":true,\"uri\":null}".to_string(),
+    };
+    write_http(stream, 200, "application/json", json.as_bytes())
 }
 
 fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
@@ -4728,15 +4798,54 @@ mod tests {
         }
     }
 
+    fn read_mock_http_request(s: &mut TcpStream) -> String {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut raw = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let mut header_end: Option<usize> = None;
+        let mut expected_total: Option<usize> = None;
+        while raw.len() < 65_536 {
+            match s.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                            let hend = pos + 4;
+                            header_end = Some(hend);
+                            let cl = String::from_utf8_lossy(&raw[..hend])
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hend + cl);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if raw.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
     fn spawn_mock_http(expected_auth: Option<&'static str>, resp_body: &'static str) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             for _ in 0..8 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_mock_http_request(&mut s);
                     let ok = match expected_auth {
                         Some(tok) => req.contains(&format!("Authorization: Bearer {}", tok)),
                         None => true,
@@ -4763,9 +4872,7 @@ mod tests {
         thread::spawn(move || {
             for _ in 0..8 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 8192];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_mock_http_request(&mut s);
                     let ok = req.contains(&format!("Authorization: Bearer {}", expected_auth));
                     let req_line = req.lines().next().unwrap_or("");
                     let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
@@ -6115,9 +6222,7 @@ mod tests {
         thread::spawn(move || {
             for _ in 0..3 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 8192];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_mock_http_request(&mut s);
                     let body = if req.starts_with("GET /wallet/address") {
                         format!(
                             "{{\"address\":\"{}\",\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\",\"mlkem768_ek\":\"{}\"}}",
@@ -6233,9 +6338,7 @@ mod tests {
         thread::spawn(move || {
             for _ in 0..5 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 8192];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_mock_http_request(&mut s);
                     assert!(req.contains("Authorization: Basic "));
                     assert!(req.contains("POST /wallet/qsb_signet "));
                     let body = if req.contains("qsbpoolstatus") {
@@ -6730,7 +6833,7 @@ mod tests {
 
     #[test]
     fn desktop_shielded_subaddress_proxy_live_bridge() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpListener;
 
         let mock_wallet = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6741,9 +6844,7 @@ mod tests {
         let wallet_thread = thread::spawn(move || {
             for _ in 0..2 {
                 let (mut s, _) = mock_wallet.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req = read_mock_http_request(&mut s);
                 let auth_ok = req.contains(&format!("Authorization: Bearer {}", tok_bg));
                 let body = if !auth_ok {
                     r#"{"error":"unauthorized"}"#.to_string()
@@ -6834,9 +6935,7 @@ mod tests {
         thread::spawn(move || {
             for _ in 0..5 {
                 if let Ok((mut s, _)) = sh_listener.accept() {
-                    let mut buf = [0u8; 8192];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_mock_http_request(&mut s);
                     let body = if req.starts_with("GET /wallet/status") {
                         r#"{"persistent":false,"wallet_file":"","pool_addr":"127.0.0.1:18700","address":"msc1qtest","seed_fingerprint":"0123456789abcdef","owned_note_count":0}"#.to_string()
                     } else if req.starts_with("POST /wallet/backup") {
@@ -6872,9 +6971,7 @@ mod tests {
         let qsb_addr = qsb_listener.local_addr().unwrap();
         thread::spawn(move || {
             if let Ok((mut s, _)) = qsb_listener.accept() {
-                let mut buf = [0u8; 8192];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_mock_http_request(&mut s);
                 assert!(req.contains("backupwallet"));
                 assert!(req.contains(&qsb_expected), "expected {qsb_expected} in {req}");
                 let body = r#"{"result":null,"error":null}"#;
@@ -7275,6 +7372,61 @@ mod tests {
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn desktop_platform_and_pending_uri_lifecycle() {
+        // Validation rejects unsafe or non-payment launch URIs
+        assert!(validate_launch_uri("").is_err());
+        assert!(validate_launch_uri("javascript:alert(1)").is_err());
+        assert!(validate_launch_uri("https://example.com").is_err());
+        assert!(validate_launch_uri("mastercoin:bc1qtest\r\nInjected: 1").is_err());
+        assert!(validate_launch_uri(&format!("mastercoin:{}", "a".repeat(2050))).is_err());
+        assert!(validate_launch_uri("mastercoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?asset=1&amount=100").is_ok());
+        assert!(validate_launch_uri("bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx").is_ok());
+
+        let launch_uri = "mastercoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?asset=31&amount=250000000";
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network: "signet".to_string(),
+            initial_uri: Some(launch_uri.to_string()),
+            app_window_mode: true,
+            ..DesktopConfig::default()
+        };
+        let mut srv = spawn_desktop_server(cfg).expect("spawn desktop with initial_uri");
+        let auth = [("X-Mastercoin-Session", srv.session_token.as_str())];
+
+        // Unauthenticated requests must be rejected with 401 (use super::http_forward to bypass test auto-auth)
+        let (st_unauth_p, _) =
+            super::http_forward(srv.listen_addr, "GET", "/api/v1/platform", &[], None).unwrap();
+        assert_eq!(st_unauth_p, 401);
+        let (st_unauth_u, _) =
+            super::http_forward(srv.listen_addr, "GET", "/api/v1/ui/pending-uri", &[], None)
+                .unwrap();
+        assert_eq!(st_unauth_u, 401);
+
+        // Authenticated /api/v1/platform reports OS, app_window_mode, and has_pending_uri=true
+        let (st, plat) = http_forward(srv.listen_addr, "GET", "/api/v1/platform", &auth, None).unwrap();
+        assert_eq!(st, 200, "{}", plat);
+        assert!(plat.contains("\"app_window_mode\":true"), "{}", plat);
+        assert!(plat.contains("\"uri_scheme_supported\":true"), "{}", plat);
+        assert!(plat.contains("\"has_pending_uri\":true"), "{}", plat);
+
+        // First GET /api/v1/ui/pending-uri returns and consumes the URI
+        let (st, first) = http_forward(srv.listen_addr, "GET", "/api/v1/ui/pending-uri", &auth, None).unwrap();
+        assert_eq!(st, 200, "{}", first);
+        assert_eq!(extract_json_str(&first, "uri").as_deref(), Some(launch_uri));
+
+        // Second GET returns null (one-shot consumption) and platform flips has_pending_uri=false
+        let (st, second) = http_forward(srv.listen_addr, "GET", "/api/v1/ui/pending-uri", &auth, None).unwrap();
+        assert_eq!(st, 200, "{}", second);
+        assert!(second.contains("\"uri\":null"), "{}", second);
+
+        let (st, plat2) = http_forward(srv.listen_addr, "GET", "/api/v1/platform", &auth, None).unwrap();
+        assert_eq!(st, 200, "{}", plat2);
+        assert!(plat2.contains("\"has_pending_uri\":false"), "{}", plat2);
+
+        srv.stop();
     }
 }
 
